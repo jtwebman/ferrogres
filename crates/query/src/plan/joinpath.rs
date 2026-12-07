@@ -172,9 +172,13 @@ enum OjClause {
         outer_left: bool,
         /// The nullable side's join domain.
         domain: usize,
+        /// The join domain the join is in.
+        at: usize,
         /// The outer operand is on a lower outer join's nullable side:
         /// stock clones the clause (identity 3) and throws it back as is.
         keep: bool,
+        /// Kept for identity 3 (a LEFT join on our nullable side).
+        cloned: bool,
     },
     Full {
         c: usize,
@@ -355,6 +359,10 @@ struct Build<'c> {
     oj: Vec<OjClause>,
     /// Restrictions for a join domain from `reconsider_full`.
     later: Vec<(usize, Expr)>,
+    /// `expr = constant` conjuncts of the top join domain that aren't
+    /// class members (their expression is on an outer join's nullable
+    /// side), for `reconsider_outer_join_clause`.
+    top_consts: Vec<Expr>,
 }
 
 /// The relations on the nullable side of an outer join (or an anti
@@ -553,7 +561,9 @@ impl Build<'_> {
                     c,
                     outer_left,
                     domain: nullable.domain,
+                    at: self.domain,
                     keep: !ok(&outer, nonnull),
+                    cloned: false,
                 })
             }
             _ => None,
@@ -575,19 +585,21 @@ impl Build<'_> {
                     c,
                     outer_left,
                     domain,
+                    at,
                     keep,
+                    cloned,
                 } = self.oj[k]
                 else {
                     k += 1;
                     continue;
                 };
-                if !self.reconsider_left(c, outer_left, domain) {
+                let Some(top) = self.reconsider_left(c, outer_left, domain, at) else {
                     k += 1;
                     continue;
-                }
+                };
                 found = true;
                 self.oj.remove(k);
-                if !keep {
+                if !keep || top && !cloned {
                     self.clauses[c] = super::clauses::bool_const(Some(true));
                 }
             }
@@ -597,44 +609,79 @@ impl Build<'_> {
         }
     }
 
-    /// equivclass.c `reconsider_outer_join_clause`.
-    fn reconsider_left(&mut self, c: usize, outer_left: bool, domain: usize) -> bool {
+    /// equivclass.c `reconsider_outer_join_clause`: whether it matched
+    /// (by a top-level conjunct, not a class: Some(true)).
+    fn reconsider_left(
+        &mut self,
+        c: usize,
+        outer_left: bool,
+        domain: usize,
+        at: usize,
+    ) -> Option<bool> {
         let q = self.q;
         let cat = self.cat;
         let e = self.clauses[c].clone();
         let Some(families) = equivclass::candidate(cat, &e) else {
-            return false;
+            return None;
         };
-        let Expr::Op(o) = &e else { return false };
+        let Expr::Op(o) = &e else { return None };
         let Some(op) = cat.oper(o.opno) else {
-            return false;
+            return None;
         };
         let (outer, inner, inner_typ) = if outer_left {
             (&o.args[0], &o.args[1], op.oprright)
         } else {
             (&o.args[1], &o.args[0], op.oprleft)
         };
-        let Some(ec) = self.ecs.0.iter().find(|ec| {
+        let ec = self.ecs.0.iter().find(|ec| {
             ec.has_const()
                 && ec.coll == o.inputcollid
                 && ec.families == families
                 && ec.members.iter().any(|m| equivclass::same(outer, &m.expr))
-        }) else {
-            return false;
+        });
+        let made: Vec<Expr> = match ec {
+            Some(ec) => (ec.members.iter())
+                .filter(|m| m.is_const)
+                .filter_map(|m| {
+                    let op = equivclass::eq_op(cat, &ec.families, inner_typ, m.typ)?;
+                    Some(equivclass::make_eq(
+                        cat,
+                        op,
+                        ec.coll,
+                        inner.clone(),
+                        m.expr.clone(),
+                    ))
+                })
+                .collect(),
+            // (stock's class has the nulled expression as a member: a
+            // top-level `outer = constant` above a join in the top domain
+            // holds on every row the join returns)
+            None if at == 1 => (self.top_consts.iter())
+                .filter_map(|q| {
+                    let Expr::Op(qo) = q else { return None };
+                    if qo.inputcollid != o.inputcollid
+                        || equivclass::candidate(cat, q).as_ref() != Some(&families)
+                    {
+                        return None;
+                    }
+                    let k = match (&qo.args[0], &qo.args[1]) {
+                        (x, k) if equivclass::same(outer, x) && level0(k).is_empty() => k,
+                        (k, x) if equivclass::same(outer, x) && level0(k).is_empty() => k,
+                        _ => return None,
+                    };
+                    let op = equivclass::eq_op(cat, &families, inner_typ, k.typ())?;
+                    Some(equivclass::make_eq(
+                        cat,
+                        op,
+                        o.inputcollid,
+                        inner.clone(),
+                        k.clone(),
+                    ))
+                })
+                .collect(),
+            None => return None,
         };
-        let made: Vec<Expr> = (ec.members.iter())
-            .filter(|m| m.is_const)
-            .filter_map(|m| {
-                let op = equivclass::eq_op(cat, &ec.families, inner_typ, m.typ)?;
-                Some(equivclass::make_eq(
-                    cat,
-                    op,
-                    ec.coll,
-                    inner.clone(),
-                    m.expr.clone(),
-                ))
-            })
-            .collect();
+        let top = ec.is_none();
         let mut matched = false;
         for e in made {
             matched |= self
@@ -642,7 +689,7 @@ impl Build<'_> {
                 .process_with(cat, e, domain, &|e| clause_varnos(q, e))
                 .is_ok();
         }
-        matched
+        matched.then_some(top)
     }
 
     /// equivclass.c `reconsider_full_join_clause`, for a qual
@@ -984,10 +1031,13 @@ impl Build<'_> {
                         continue;
                     }
                     for oc in &mut self.oj {
-                        if let OjClause::Left { c, keep, .. } = oc
+                        if let OjClause::Left {
+                            c, keep, cloned, ..
+                        } = oc
                             && lo.on.contains(c)
                         {
                             *keep = true;
+                            *cloned = true;
                         }
                     }
                 }
@@ -1028,6 +1078,14 @@ impl Build<'_> {
                 Err(c) => c,
             }
         } else {
+            if self.domain == 1
+                && self.secure(&c)
+                && equivclass::candidate(self.cat, &c).is_some()
+                && matches!(&c, Expr::Op(o)
+                    if level0(&o.args[0]).is_empty() != level0(&o.args[1]).is_empty())
+            {
+                self.top_consts.push(c.clone());
+            }
             c
         };
         self.place(p, c);
@@ -6167,6 +6225,7 @@ impl Planner<'_, '_> {
                 .collect(),
             oj: Vec::new(),
             later: Vec::new(),
+            top_consts: Vec::new(),
         };
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let mut top = b.problem(&nodes, pool, true);
