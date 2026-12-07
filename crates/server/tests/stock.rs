@@ -7357,6 +7357,150 @@ fn client_encoding_wire() {
     }
 }
 
+/// P1-346b: LATIN1, WIN1252 and SQL_ASCII databases store text in their
+/// encoding: `sql/single_byte_enc.sql` (pageinspect heap and btree bytes,
+/// octet_length/chr/ascii/convert_*, untranslatable input, C-collation byte
+/// order, LIKE/ILIKE/regex, COPY, catalogs) with zero differences, and raw
+/// protocol messages for UTF8 and LATIN1 clients (startup refusal of a
+/// client encoding without a conversion included) identical to stock.
+#[test]
+fn single_byte_server_encoding() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let dbs = [
+        ("sb_l1", "LATIN1"),
+        ("sb_w1252", "WIN1252"),
+        ("sb_ascii", "SQL_ASCII"),
+    ];
+    let create: String = dbs
+        .iter()
+        .map(|(n, e)| {
+            format!("CREATE DATABASE {n} TEMPLATE template0 ENCODING '{e}' LOCALE 'C';\n")
+        })
+        .collect();
+    let (stock, ours) = both(&bin);
+    let opts = difftest::Options::default();
+    let session = |s: &Server, db: &str| {
+        let mut c = config(s);
+        c.dbname = db.into();
+        difftest::Session::connect(c).unwrap()
+    };
+    let mut out = Vec::new();
+    let (mut a, mut b) = (session(&stock, "postgres"), session(&ours, "postgres"));
+    let create = difftest::split::split(&create);
+    let sum = difftest::compare(&mut a, &mut b, &create, "create", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    // SQL_ASCII: bytes as given (stock's per-byte character semantics
+    // aren't ours, see storage::dbenc)
+    let ascii = "CREATE EXTENSION pageinspect;\n\
+        CREATE TABLE t (a text, d name);\n\
+        INSERT INTO t VALUES ('café €', 'naïve');\n\
+        CREATE INDEX ti ON t (a);\n\
+        SELECT a, d, octet_length(a), md5(a), convert_to(a, 'UTF8') FROM t;\n\
+        SELECT t_data FROM heap_page_items(get_raw_page('t', 0));\n\
+        SELECT data FROM bt_page_items('ti', 1);\n\
+        SET client_encoding = 'LATIN1';\nSET client_encoding = 'UTF8';\n";
+    for (name, script) in [
+        ("sb_l1", include_str!("sql/single_byte_enc.sql")),
+        ("sb_w1252", include_str!("sql/single_byte_enc.sql")),
+        ("sb_ascii", ascii),
+    ] {
+        let script = difftest::split::split(script);
+        let (mut a, mut b) = (session(&stock, name), session(&ours, name));
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, name, &opts, &mut out).unwrap();
+        assert_eq!(sum.differ, 0, "{name}:\n{}", String::from_utf8_lossy(&out));
+        assert!(sum.statements > 8, "{name}: {sum:?}");
+    }
+    // raw messages for UTF8 and LATIN1 clients (SQL_ASCII: UTF8 bytes only,
+    // without functions of characters)
+    let runs = dbs[..2]
+        .iter()
+        .flat_map(|d| [(d.0, "UTF8"), (d.0, "LATIN1")])
+        .chain([("sb_ascii", "UTF8")]);
+    for (db, client) in runs {
+        let chars = db != "sb_ascii";
+        let e = |s: &str| types::mb::from_utf8(client, s.as_bytes()).unwrap();
+        let run = |srv: &Server| {
+            let mut st = UnixStream::connect(srv.socket()).unwrap();
+            st.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            Startup::Message {
+                version: wire::PROTOCOL_3_0,
+                params: vec![
+                    (b"user".to_vec(), b"postgres".to_vec()),
+                    (b"database".to_vec(), db.as_bytes().to_vec()),
+                    (b"client_encoding".to_vec(), client.as_bytes().to_vec()),
+                ],
+            }
+            .write(&mut st)
+            .unwrap();
+            let mut out = Vec::new();
+            loop {
+                let m = wire::read_backend(&mut r).unwrap();
+                match m {
+                    B::ReadyForQuery(_) => break,
+                    B::ErrorResponse(_) => return vec![comparable(m)],
+                    B::ParameterStatus { ref name, .. } if name.ends_with(b"_encoding") => {
+                        out.push(m)
+                    }
+                    _ => {}
+                }
+            }
+            let mut q = |sql: Vec<u8>, copy_in: &[u8]| {
+                F::Query(sql).write(&mut st).unwrap();
+                loop {
+                    let m = wire::read_backend(&mut r).unwrap();
+                    if matches!(m, B::CopyInResponse(_)) {
+                        F::CopyData(copy_in.to_vec()).write(&mut st).unwrap();
+                        F::CopyDone.write(&mut st).unwrap();
+                    }
+                    let done = matches!(m, B::ReadyForQuery(_));
+                    out.push(comparable(m));
+                    if done {
+                        break;
+                    }
+                }
+            };
+            q(e("SELECT 'café ü' AS \"çol\", octet_length('café')"), b"");
+            if chars {
+                q(
+                    e("SELECT length('café'), ascii('é'), chr(233), 'é' LIKE '_'"),
+                    b"",
+                );
+            }
+            q(b"SELECT U&'\\00E9\\00FC', U&'\\20AC'".to_vec(), b"");
+            q("SELECT 'Ā'".as_bytes().to_vec(), b"");
+            q(
+                e("CREATE TEMP TABLE w (a text); INSERT INTO w VALUES ('déjà')"),
+                b"",
+            );
+            q(b"COPY w FROM STDIN".to_vec(), &e("ñu\n"));
+            q(b"COPY w FROM STDIN".to_vec(), "ā\n".as_bytes());
+            q(b"COPY w TO STDOUT".to_vec(), b"");
+            q(
+                e("SELECT a, octet_length(a) FROM w WHERE a <> 'ü' ORDER BY a"),
+                b"",
+            );
+            q(e("DO $$ BEGIN RAISE NOTICE 'é %', 'ü'; END $$"), b"");
+            q(e("SELECT 'é'::int"), b"");
+            q(b"SET client_encoding = 'WIN1252'".to_vec(), b"");
+            q(b"SET client_encoding = 'UTF8'".to_vec(), b"");
+            if chars {
+                q(b"SELECT chr(233), 'x' || chr(252)".to_vec(), b"");
+            }
+            out
+        };
+        let (a, b) = (run(&stock), run(&ours));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x, y, "{db} {client}: message {i}");
+        }
+        assert_eq!(a.len(), b.len(), "{db} {client}: message count");
+    }
+}
+
 /// P1-215: `sql/regex_locale.sql` (regex character classes and case-insensitive
 /// matching per builtin-provider collation): identical to stock.
 #[test]

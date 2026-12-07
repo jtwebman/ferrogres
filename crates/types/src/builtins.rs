@@ -350,6 +350,22 @@ pub fn libc_builtin(prosrc: &str) -> Option<Support> {
     cmp_support(prosrc, true, crate::libc_collate::compare_bytes)
 }
 
+/// The string comparisons of `prosrc` under the C collation in a database
+/// whose encoding `enc` orders bytes unlike UTF8 (memcmp of the stored
+/// bytes, P1-346b). `None` for other functions.
+// ponytail: converts both strings per comparison; cache or sort keys if slow
+pub fn encoded_builtin(prosrc: &str, enc: &'static str) -> Option<Support> {
+    cmp_support(prosrc, true, move |a: &[u8], b: &[u8]| {
+        if a.is_ascii() && b.is_ascii() {
+            return a.cmp(b);
+        }
+        match (crate::mb::to_server(enc, a), crate::mb::to_server(enc, b)) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => a.cmp(b),
+        }
+    })
+}
+
 /// The comparison operators and support functions of the string types, given
 /// `raw`, the collation's comparison of two (unpadded) values.
 fn cmp_support(

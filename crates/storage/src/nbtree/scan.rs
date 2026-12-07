@@ -452,7 +452,7 @@ impl<'a> BtScan<'a> {
     /// `_bt_checkkeys` for one tuple: `(matches, continue the scan)`.
     fn checkkeys(&self, t: &[u8]) -> Result<(bool, bool)> {
         let n = self.keys.iter().map(|k| k.k.attno).max().unwrap_or(0);
-        let vals = deform(t, &self.ix.atts, n)?;
+        let vals = self.ix.deform(t, n)?;
         for k in &self.keys {
             let col = &self.ix.keys[k.k.attno - 1];
             let req = if self.backward { k.req_bkwd } else { k.req_fwd };

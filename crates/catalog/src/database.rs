@@ -37,62 +37,11 @@ const DATCONNLIMIT_INVALID_DB: i32 = -2;
 const SQL_ASCII: i32 = 0;
 const UTF8: i32 = 6;
 
-/// `pg_enc2name_tbl` names by encoding id (src/common/encnames.c); id 7
-/// is unused in 19.
-const ENCODINGS: [&str; 42] = [
-    "SQL_ASCII",
-    "EUC_JP",
-    "EUC_CN",
-    "EUC_KR",
-    "EUC_TW",
-    "EUC_JIS_2004",
-    "UTF8",
-    "",
-    "LATIN1",
-    "LATIN2",
-    "LATIN3",
-    "LATIN4",
-    "LATIN5",
-    "LATIN6",
-    "LATIN7",
-    "LATIN8",
-    "LATIN9",
-    "LATIN10",
-    "WIN1256",
-    "WIN1258",
-    "WIN866",
-    "WIN874",
-    "KOI8R",
-    "WIN1251",
-    "WIN1252",
-    "ISO_8859_5",
-    "ISO_8859_6",
-    "ISO_8859_7",
-    "ISO_8859_8",
-    "WIN1250",
-    "WIN1253",
-    "WIN1254",
-    "WIN1255",
-    "WIN1257",
-    "KOI8U",
-    "SJIS",
-    "BIG5",
-    "GBK",
-    "UHC",
-    "GB18030",
-    "JOHAB",
-    "SHIFT_JIS_2004",
-];
+use types::mb::ENCODINGS;
+pub use types::mb::encoding_name;
+
 /// `PG_ENCODING_BE_LAST` (KOI8U): ids above are client-only.
 const ENCODING_BE_LAST: i32 = 34;
-
-/// `pg_encoding_to_char`: "" for an invalid id.
-pub fn encoding_name(enc: i32) -> &'static str {
-    usize::try_from(enc)
-        .ok()
-        .and_then(|i| ENCODINGS.get(i))
-        .unwrap_or(&"")
-}
 
 /// `PG_VALID_BE_ENCODING`.
 pub fn valid_server_encoding(enc: i32) -> bool {
@@ -626,6 +575,7 @@ impl CatalogSnapshot {
         };
 
         let opt_text = |v: &Option<String>| v.as_deref().and_then(text);
+        x.cluster().set_db_encoding(dboid, encoding_name(encoding));
         let w = Writer { snap: self, x };
         w.insert(
             PG_DATABASE,

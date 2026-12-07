@@ -1605,6 +1605,16 @@ impl Guc {
             Source::DynamicDefault,
             Action::Set,
         )?;
+        // mbutils.c InitializeClientEncoding: the startup packet's
+        // client_encoding was checked before the database encoding was known
+        if let Err(Some(c)) = hooks::client_encoding(self.str("client_encoding"), db_encoding) {
+            return Err(errors::error!(
+                errors::sqlstate::FEATURE_NOT_SUPPORTED,
+                "conversion between %s and %s is not supported",
+                c,
+                db_encoding
+            ));
+        }
         Ok(())
     }
 

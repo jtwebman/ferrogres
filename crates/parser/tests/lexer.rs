@@ -389,6 +389,7 @@ fn backslash_quote() {
     let with = |bq, client_only| LexerOptions {
         backslash_quote: bq,
         client_only_encoding: client_only,
+        server_encoding: None,
     };
     let sql = r"select E'\''";
     assert_eq!(

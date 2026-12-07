@@ -37,50 +37,83 @@
 //! payloads, notices sent from a lock wait or COPY), non-ASCII bytes go out as
 //! `?`, like `pq_send_ascii_string` in error recursion.
 //!
-//! Slices b/c (non-UTF8 *server* encodings on disk) fit in two ways, neither
-//! touching the hooks above:
-//! - convert at the storage boundary (forming/deforming text-like values), so
-//!   in-memory text stays UTF8 and this module is unchanged; only the
-//!   functions that see bytes (octet_length, chr, ascii, convert_*, the
-//!   `server_encoding` validity checks on input) learn the database encoding;
-//! - or keep text Datums in the database encoding: then [`Conv::new`]'s
-//!   server side becomes that encoding and the `to_utf8` / `from_utf8` calls
-//!   become `types::mb::convert(client, server)` and back.
+//! # Non-UTF8 database encodings (P1-346b)
 //!
-//! Today a non-UTF8 database already gets client-encoding bytes on the wire
-//! (its UTF8 text converted to, e.g., LATIN1), but input is not checked
-//! against the database encoding, and `SET client_encoding` allows what
-//! UTF8 allows (stock: what has a pg_conversion to the database encoding;
-//! MULE_INTERNAL is refused here, single-byte databases accept it).
+//! Two ways were open: keep text Datums in the database encoding, or keep
+//! them UTF8 and convert at the storage boundary. We convert at the storage
+//! boundary (`storage::dbenc`): heap and btree tuples are formed with text
+//! in `pg_database.encoding` and deformed back to UTF8, so pages (heap,
+//! index, TOAST, catalogs) are stock's bytes, pageinspect and the page
+//! oracles see what stock writes, and a stock-written LATIN1 database reads
+//! correctly. Why not the other way: thousands of call sites treat text
+//! Datums as `&str` (regex, LIKE, formatting, json, every input function),
+//! and all of them would need per-encoding byte logic (`pg_mblen`); the
+//! boundary is a handful of places and works for multibyte encodings
+//! (slice c) unchanged, since `types::mb` has every table.
+//!
+//! What the choice costs, and how it is paid:
+//! - functions of the stored bytes ask the catalog for the encoding
+//!   (`CatalogSnapshot::encoding`): octet_length, md5(text), chr, ascii,
+//!   convert_to/convert_from, pg_column_size, byteain/charin of non-ASCII
+//!   literals, `\xE9` escapes (lexer `ServerEncoding`);
+//! - input must exist in the database encoding: [`Conv`]'s second part
+//!   checks client input (the `pg_client_to_server` conversion error), the
+//!   lexer checks Unicode escapes, COPY FROM checks each line, and storage
+//!   fails the same way as a last resort;
+//! - C-collation order is the database bytes' order, which isn't UTF8's in
+//!   encodings other than LATIN1 (`types::encoded_builtin`, through
+//!   `collated_builtin`); libc single-byte collations still compare code
+//!   points (P1-337's tables, keyed by code point, stay as they are);
+//! - left as UTF8 (round-trips, not stock's bytes): text inside arrays,
+//!   composites, jsonb, tsvector, domains over text, extension types,
+//!   shared catalogs; hashing (hashtext, hash indexes and partitions) sees
+//!   UTF8 bytes; GIN/GiST/SP-GiST/BRIN keys stay UTF8; SQL_ASCII databases
+//!   keep UTF8 text with character (not byte) semantics.
+//!
+//! `SET client_encoding` (and the startup packet's, `InitializeClientEncoding`)
+//! accepts what has a pg_conversion to and from the database encoding.
 
 use errors::PgError;
 use std::borrow::Cow;
 use wire::{BackendMessage as B, FrontendMessage as F};
 
-/// The client encoding text must be converted to and from, if any.
+/// The client encoding text must be converted to and from, if any, and the
+/// database encoding input must be representable in (when the database
+/// stores text in another encoding than the client's, [`storage::dbenc`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Conv(Option<&'static str>);
+pub struct Conv(Option<&'static str>, Option<&'static str>);
 
 impl Conv {
     /// For `client_encoding` and `server_encoding` as the GUCs show them.
     pub fn new(client: &str, server: &str) -> Conv {
         let client = catalog::encoding_name(catalog::encoding_by_name(client));
+        let server = catalog::encoding_name(catalog::encoding_by_name(server));
         Conv(
             (!matches!(client, "UTF8" | "SQL_ASCII" | "") && server != "SQL_ASCII")
                 .then_some(client),
+            (types::mb::stored_differently(server) && client != server && client != "SQL_ASCII")
+                .then_some(server),
         )
     }
 
+    /// No output conversion.
     pub fn is_none(self) -> bool {
         self.0.is_none()
     }
 
-    /// `pg_client_to_server` (validation of UTF8 input stays with the caller).
+    /// `pg_client_to_server` (validation of UTF8 input stays with the caller,
+    /// unless the database encoding isn't UTF8).
     pub fn to_server(self, b: &[u8]) -> Result<Cow<'_, [u8]>, PgError> {
-        match self.0 {
-            Some(enc) if !b.is_ascii() => Ok(Cow::Owned(types::mb::to_utf8(enc, b)?)),
-            _ => Ok(Cow::Borrowed(b)),
+        let out = match self.0 {
+            Some(enc) if !b.is_ascii() => Cow::Owned(types::mb::to_utf8(enc, b)?),
+            _ => Cow::Borrowed(b),
+        };
+        if let Some(db) = self.1
+            && !out.is_ascii()
+        {
+            types::mb::from_utf8(db, &out)?;
         }
+        Ok(out)
     }
 
     fn in_place(self, b: &mut Vec<u8>) -> Result<(), PgError> {
@@ -112,7 +145,7 @@ impl Conv {
 
     /// The strings of a message just read (`pq_getmsgstring`).
     pub fn frontend(self, m: F) -> Result<F, PgError> {
-        if self.is_none() {
+        if self == Conv::default() {
             return Ok(m);
         }
         Ok(match m {
@@ -273,5 +306,13 @@ mod tests {
         assert_eq!(v, b"??");
         let s = Conv::new("SJIS", "UTF8");
         assert!(s.to_server(b"\x82").is_err());
+        // input must exist in a non-UTF8 database encoding
+        let l = Conv::new("UTF8", "LATIN1");
+        assert!(l.is_none());
+        assert_eq!(&*l.to_server("é".as_bytes()).unwrap(), "é".as_bytes());
+        let e = l.to_server("ā".as_bytes()).unwrap_err();
+        assert_eq!(e.code, errors::sqlstate::UNTRANSLATABLE_CHARACTER);
+        let l = Conv::new("LATIN1", "LATIN1");
+        assert_eq!(&*l.to_server(b"\xe9").unwrap(), "é".as_bytes());
     }
 }
