@@ -292,6 +292,8 @@ pub struct DateTimeConfig {
     /// contrib/isn's `isn.weak` GUC (the input functions see only this
     /// struct while a statement is analyzed).
     pub isn_weak: bool,
+    /// The default collation's case mapping (jsonpath `.lower()`/`.upper()`/`.initcap()`).
+    pub case_mode: crate::CaseMode,
     /// WARNINGs raised by functions that only see this config (jsonpath
     /// datetime precision); the executor moves them to the session's notices.
     pub warnings: Arc<std::sync::Mutex<Vec<errors::PgError>>>,
@@ -314,6 +316,7 @@ impl Default for DateTimeConfig {
             stmt_start: 0,
             max_stack_depth_kb: 2048,
             isn_weak: false,
+            case_mode: crate::CaseMode::C,
             warnings: Default::default(),
         }
     }
@@ -507,6 +510,7 @@ impl DateTimeConfig {
             stmt_start: 0,
             max_stack_depth_kb: 2048,
             isn_weak: false,
+            case_mode: crate::CaseMode::C,
             warnings: Default::default(),
         }
     }

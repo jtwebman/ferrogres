@@ -1304,9 +1304,19 @@ impl<'a> Cx<'a> {
                 jsp.left().unwrap().str().as_bytes(),
                 jsp.right().unwrap().str().as_bytes(),
             ),
-            jpi::StrLower => crate::lower(b),
-            jpi::StrUpper => crate::upper(b),
-            jpi::StrInitcap => crate::initcap(b),
+            // DirectFunctionCall1Coll(lower/upper/initcap, DEFAULT_COLLATION_OID)
+            jpi::StrLower => self
+                .dt
+                .case_mode
+                .convert(b, crate::unicode_case::Kind::Lower),
+            jpi::StrUpper => self
+                .dt
+                .case_mode
+                .convert(b, crate::unicode_case::Kind::Upper),
+            jpi::StrInitcap => self
+                .dt
+                .case_mode
+                .convert(b, crate::unicode_case::Kind::Title),
             jpi::StrLtrim | jpi::StrRtrim | jpi::StrBtrim => match jsp.arg() {
                 Some(a) => {
                     let set = a.str().as_bytes();

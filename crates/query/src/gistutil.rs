@@ -109,6 +109,7 @@ pub(crate) fn column_opclass(
             return Err(unsupported(&o.opcname));
         }
         return Ok(Arc::new(contrib::TrgmGist {
+            mode: cat.case_mode(100),
             limits,
             siglen: siglen.unwrap_or(contrib::TRGM_GIST_SIGLEN_DEFAULT),
         }));

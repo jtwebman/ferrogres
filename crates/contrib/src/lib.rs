@@ -57,7 +57,7 @@ pub fn lookup(
         "_int" => intarray::lookup(symbol),
         "ltree" => ltree::lookup(symbol),
         "isn" => isn::lookup(symbol),
-        "pg_trgm" => pg_trgm::lookup(symbol),
+        "pg_trgm" => pg_trgm::lookup(symbol, mode),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates

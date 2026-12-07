@@ -5,7 +5,7 @@
 //! GIN (`TrgmGin`) and GiST (`TrgmGist`) opclass support are at the end.
 
 use errors::{error, sqlstate};
-use types::{Builtin, Datum, Result};
+use types::{Builtin, CaseMode, Datum, Result};
 
 /// `trgm`: three bytes, compared as signed chars.
 type Trgm = [i8; 3];
@@ -21,8 +21,18 @@ const DEFAULT_SIMILARITY: f64 = 0.3f32 as f64;
 const DEFAULT_WORD_SIMILARITY: f64 = 0.6f32 as f64;
 const DEFAULT_STRICT_WORD_SIMILARITY: f64 = 0.5f32 as f64;
 
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
+/// `ISWORDCHR` (t_isalnum_with_len): is the character at the start of `s`
+/// alphanumeric in the database ctype.
+// ponytail: UTF-8 databases only (single-byte encodings take this path too).
+fn is_word(m: CaseMode, s: &[u8]) -> bool {
+    match s.first() {
+        None => false,
+        Some(b) if *b < 0x80 => b.is_ascii_alphanumeric(),
+        _ => std::str::from_utf8(&s[..mblen(s)])
+            .ok()
+            .and_then(|c| c.chars().next())
+            .is_some_and(|c| m.isalnum(c as u32)),
+    }
 }
 
 /// Byte length of the (UTF-8) character starting at `s[0]`, clipped.
@@ -82,23 +92,27 @@ fn make_trigrams(dst: &mut Vec<Trgm>, s: &[u8]) {
 
 /// `generate_trgm_only`: trigrams in order, with duplicates, and their
 /// word bounds.
-fn generate_only(s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
+fn generate_only(m: CaseMode, s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
     let mut out = Vec::new();
     let mut bounds = Vec::new();
     let mut pos = 0;
     while pos < s.len() {
         // find_word
-        let Some(b) = s[pos..].iter().position(|&c| is_word(c)) else {
+        let mut begin = pos;
+        while begin < s.len() && !is_word(m, &s[begin..]) {
+            begin += mblen(&s[begin..]);
+        }
+        if begin >= s.len() {
             break;
-        };
-        let begin = pos + b;
-        let end = s[begin..]
-            .iter()
-            .position(|&c| !is_word(c))
-            .map_or(s.len(), |e| begin + e);
+        }
+        let mut end = begin;
+        while end < s.len() && is_word(m, &s[end..]) {
+            end += mblen(&s[end..]);
+        }
         pos = end;
         let mut buf = vec![b' '; LPADDING];
-        buf.extend(s[begin..end].to_ascii_lowercase());
+        // str_tolower of the word (IGNORECASE)
+        buf.extend(m.lower(&s[begin..end]));
         buf.push(b' '); // RPADDING 1
         let old = out.len();
         make_trigrams(&mut out, &buf);
@@ -110,8 +124,8 @@ fn generate_only(s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
 }
 
 /// `generate_trgm`: sorted, unique.
-fn sorted_unique(s: &[u8]) -> Vec<Trgm> {
-    let mut v = generate_only(s).0;
+fn sorted_unique(m: CaseMode, s: &[u8]) -> Vec<Trgm> {
+    let mut v = generate_only(m, s).0;
     v.sort_unstable();
     v.dedup();
     v
@@ -221,9 +235,9 @@ fn iterate_word_similarity(
 }
 
 /// `calc_word_similarity`.
-fn calc_word_similarity(s1: &[u8], s2: &[u8], flags: u8, threshold: f64) -> f32 {
-    let (trg1, _) = generate_only(s1);
-    let (trg2, bounds) = generate_only(s2);
+fn calc_word_similarity(m: CaseMode, s1: &[u8], s2: &[u8], flags: u8, threshold: f64) -> f32 {
+    let (trg1, _) = generate_only(m, s1);
+    let (trg2, bounds) = generate_only(m, s2);
     let (len1, len2) = (trg1.len(), trg2.len());
     // (trigram, index); the pattern's index is -1
     let mut ptrg: Vec<(Trgm, i64)> = trg1.iter().map(|&t| (t, -1)).collect();
@@ -262,19 +276,20 @@ fn boolean(b: bool) -> Result<Datum> {
     Ok(Datum::from_bool(b))
 }
 
-fn similarity(a: &[Datum]) -> f32 {
-    cnt_sml(&sorted_unique(txt(&a[0])), &sorted_unique(txt(&a[1])))
+fn similarity<const M: u8>(a: &[Datum]) -> f32 {
+    let m = CaseMode::from_u8(M);
+    cnt_sml(&sorted_unique(m, txt(&a[0])), &sorted_unique(m, txt(&a[1])))
 }
 
 /// word similarity of pattern `a[0]` in text `a[1]` (`swap`: the
 /// commutator operators).
-fn word_sim(a: &[Datum], flags: u8, swap: bool, threshold: f64) -> f32 {
+fn word_sim<const M: u8>(a: &[Datum], flags: u8, swap: bool, threshold: f64) -> f32 {
     let (p, t) = if swap { (&a[1], &a[0]) } else { (&a[0], &a[1]) };
-    calc_word_similarity(txt(p), txt(t), flags, threshold)
+    calc_word_similarity(CaseMode::from_u8(M), txt(p), txt(t), flags, threshold)
 }
 
-fn show_trgm(a: &[Datum]) -> Result<Datum> {
-    let items = sorted_unique(txt(&a[0]))
+fn show_trgm<const M: u8>(a: &[Datum]) -> Result<Datum> {
+    let items = sorted_unique(CaseMode::from_u8(M), txt(&a[0]))
         .into_iter()
         .map(|t| {
             let t = t.map(|c| c as u8);
@@ -300,8 +315,8 @@ fn unsupported(_: &[Datum]) -> Result<Datum> {
 
 macro_rules! dist {
     ($name:ident, $flags:expr, $swap:expr) => {
-        fn $name(a: &[Datum]) -> Result<Datum> {
-            f4((1.0 - word_sim(a, $flags, $swap, 0.0) as f64) as f32)
+        fn $name<const M: u8>(a: &[Datum]) -> Result<Datum> {
+            f4((1.0 - word_sim::<M>(a, $flags, $swap, 0.0) as f64) as f32)
         }
     };
 }
@@ -310,36 +325,48 @@ dist!(word_dist_comm, 0, true);
 dist!(strict_dist, STRICT, false);
 dist!(strict_dist_comm, STRICT, true);
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "show_trgm" => show_trgm,
-        "similarity" => |a| f4(similarity(a)),
-        "word_similarity" => |a| f4(word_sim(a, 0, false, 0.0)),
-        "strict_word_similarity" => |a| f4(word_sim(a, STRICT, false, 0.0)),
-        "similarity_dist" => |a| f4((1.0 - similarity(a) as f64) as f32),
-        "word_similarity_dist_op" => word_dist,
-        "word_similarity_dist_commutator_op" => word_dist_comm,
-        "strict_word_similarity_dist_op" => strict_dist,
-        "strict_word_similarity_dist_commutator_op" => strict_dist_comm,
-        // the gtrgm type and GiST/GIN support (the AMs don't exist yet)
-        "gtrgm_in"
-        | "gtrgm_out"
-        | "gtrgm_consistent"
-        | "gtrgm_distance"
-        | "gtrgm_compress"
-        | "gtrgm_decompress"
-        | "gtrgm_penalty"
-        | "gtrgm_picksplit"
-        | "gtrgm_union"
-        | "gtrgm_same"
-        | "gin_extract_value_trgm"
-        | "gin_extract_query_trgm"
-        | "gin_trgm_consistent"
-        | "gin_trgm_triconsistent"
-        | "gtrgm_options"
-        | "gin_extract_trgm" => unsupported,
-        _ => return None,
-    })
+macro_rules! table {
+    ($symbol:expr, $m:literal) => {
+        Some(match $symbol {
+            "show_trgm" => show_trgm::<$m>,
+            "similarity" => |a| f4(similarity::<$m>(a)),
+            "word_similarity" => |a| f4(word_sim::<$m>(a, 0, false, 0.0)),
+            "strict_word_similarity" => |a| f4(word_sim::<$m>(a, STRICT, false, 0.0)),
+            "similarity_dist" => |a| f4((1.0 - similarity::<$m>(a) as f64) as f32),
+            "word_similarity_dist_op" => word_dist::<$m>,
+            "word_similarity_dist_commutator_op" => word_dist_comm::<$m>,
+            "strict_word_similarity_dist_op" => strict_dist::<$m>,
+            "strict_word_similarity_dist_commutator_op" => strict_dist_comm::<$m>,
+            // the gtrgm type and GiST/GIN support (the AMs don't exist yet)
+            "gtrgm_in"
+            | "gtrgm_out"
+            | "gtrgm_consistent"
+            | "gtrgm_distance"
+            | "gtrgm_compress"
+            | "gtrgm_decompress"
+            | "gtrgm_penalty"
+            | "gtrgm_picksplit"
+            | "gtrgm_union"
+            | "gtrgm_same"
+            | "gin_extract_value_trgm"
+            | "gin_extract_query_trgm"
+            | "gin_trgm_consistent"
+            | "gin_trgm_triconsistent"
+            | "gtrgm_options"
+            | "gin_extract_trgm" => unsupported,
+            _ => return None,
+        })
+    };
+}
+
+/// The built-in for `symbol` under the database ctype's case mode.
+pub fn lookup(symbol: &str, mode: CaseMode) -> Option<Builtin> {
+    match mode {
+        CaseMode::C => table!(symbol, 0),
+        CaseMode::Libc => table!(symbol, 1),
+        CaseMode::Simple => table!(symbol, 2),
+        CaseMode::Full => table!(symbol, 3),
+    }
 }
 
 /// A function of its arguments and a threshold GUC's value.
@@ -347,7 +374,16 @@ pub type ThresholdFn = fn(&[Datum], f64) -> Result<Datum>;
 
 /// The functions that read a threshold GUC (the caller has the session):
 /// `(GUC name, boot value, function)`. `show_limit` returns the threshold.
-pub fn guc_fn(symbol: &str) -> Option<(&'static str, f64, ThresholdFn)> {
+pub fn guc_fn(symbol: &str, mode: CaseMode) -> Option<(&'static str, f64, ThresholdFn)> {
+    match mode {
+        CaseMode::C => guc_fn_m::<0>(symbol),
+        CaseMode::Libc => guc_fn_m::<1>(symbol),
+        CaseMode::Simple => guc_fn_m::<2>(symbol),
+        CaseMode::Full => guc_fn_m::<3>(symbol),
+    }
+}
+
+fn guc_fn_m<const M: u8>(symbol: &str) -> Option<(&'static str, f64, ThresholdFn)> {
     const S: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
     const W: (&str, f64) = ("pg_trgm.word_similarity_threshold", DEFAULT_WORD_SIMILARITY);
     const X: (&str, f64) = (
@@ -357,16 +393,18 @@ pub fn guc_fn(symbol: &str) -> Option<(&'static str, f64, ThresholdFn)> {
     const CS: u8 = CHECK_ONLY | STRICT;
     let ((n, d), f): ((&str, f64), ThresholdFn) = match symbol {
         "show_limit" => (S, |_, t| f4(t as f32)),
-        "similarity_op" => (S, |a, t| boolean(similarity(a) as f64 >= t)),
+        "similarity_op" => (S, |a, t| boolean(similarity::<M>(a) as f64 >= t)),
         "word_similarity_op" => (W, |a, t| {
-            boolean(word_sim(a, CHECK_ONLY, false, t) as f64 >= t)
+            boolean(word_sim::<M>(a, CHECK_ONLY, false, t) as f64 >= t)
         }),
         "word_similarity_commutator_op" => (W, |a, t| {
-            boolean(word_sim(a, CHECK_ONLY, true, t) as f64 >= t)
+            boolean(word_sim::<M>(a, CHECK_ONLY, true, t) as f64 >= t)
         }),
-        "strict_word_similarity_op" => (X, |a, t| boolean(word_sim(a, CS, false, t) as f64 >= t)),
+        "strict_word_similarity_op" => (X, |a, t| {
+            boolean(word_sim::<M>(a, CS, false, t) as f64 >= t)
+        }),
         "strict_word_similarity_commutator_op" => {
-            (X, |a, t| boolean(word_sim(a, CS, true, t) as f64 >= t))
+            (X, |a, t| boolean(word_sim::<M>(a, CS, true, t) as f64 >= t))
         }
         _ => return None,
     };
@@ -398,13 +436,13 @@ fn is_wildcard(b: u8) -> bool {
 
 /// `get_wildcard_part`: the next blank-padded word of a LIKE pattern (no
 /// padding next to a wildcard) and where to go on from.
-fn wildcard_part(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+fn wildcard_part(m: CaseMode, s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     let (mut leading, mut trailing, mut esc) = (false, false, false);
     let mut b = start;
     while b < s.len() {
         let clen = mblen(&s[b..]);
         if esc {
-            if is_word(s[b]) {
+            if is_word(m, &s[b..]) {
                 break;
             }
             esc = false;
@@ -413,7 +451,7 @@ fn wildcard_part(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
             esc = true;
         } else if is_wildcard(s[b]) {
             leading = true;
-        } else if is_word(s[b]) {
+        } else if is_word(m, &s[b..]) {
             break;
         } else {
             leading = false;
@@ -431,7 +469,7 @@ fn wildcard_part(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     while e < s.len() {
         let clen = mblen(&s[e..]);
         if esc {
-            if is_word(s[e]) {
+            if is_word(m, &s[e..]) {
                 buf.extend_from_slice(&s[e..e + clen]);
             } else {
                 e -= 1;
@@ -443,7 +481,7 @@ fn wildcard_part(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
         } else if is_wildcard(s[e]) {
             trailing = true;
             break;
-        } else if is_word(s[e]) {
+        } else if is_word(m, &s[e..]) {
             buf.extend_from_slice(&s[e..e + clen]);
         } else {
             break;
@@ -458,14 +496,14 @@ fn wildcard_part(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
 
 /// `generate_wildcard_trgm`: the trigrams every match of a LIKE pattern
 /// has, sorted and unique.
-fn wildcard_trgm(s: &[u8]) -> Vec<Trgm> {
+fn wildcard_trgm(m: CaseMode, s: &[u8]) -> Vec<Trgm> {
     let mut out = Vec::new();
     if s.len() + LPADDING + 1 < 3 || s.is_empty() {
         return out;
     }
     let mut at = 0;
-    while let Some((word, next)) = wildcard_part(s, at) {
-        make_trigrams(&mut out, &word.to_ascii_lowercase());
+    while let Some((word, next)) = wildcard_part(m, s, at) {
+        make_trigrams(&mut out, &m.lower(&word));
         at = next;
     }
     out.sort_unstable();
@@ -479,6 +517,7 @@ fn wildcard_trgm(s: &[u8]) -> Vec<Trgm> {
 /// ponytail: regular expressions (`~`, `~*`) extract no trigrams and scan
 /// the whole index (trgm_regexp.c's NFA isn't ported); results are right.
 pub struct TrgmGin {
+    pub mode: CaseMode,
     pub limits: [f64; 3],
 }
 
@@ -507,7 +546,7 @@ fn bad_strategy(s: u16) -> errors::PgError {
 
 impl types::gin::GinOpclass for TrgmGin {
     fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
-        Ok(int_entries(&sorted_unique(txt(v))))
+        Ok(int_entries(&sorted_unique(self.mode, txt(v))))
     }
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<types::gin::GinQuery> {
         use types::gin::{GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
@@ -515,8 +554,8 @@ impl types::gin::GinOpclass for TrgmGin {
             SIMILARITY_STRATEGY
             | WORD_SIMILARITY_STRATEGY
             | STRICT_WORD_SIMILARITY_STRATEGY
-            | EQUAL_STRATEGY => sorted_unique(txt(q)),
-            LIKE_STRATEGY | ILIKE_STRATEGY => wildcard_trgm(txt(q)),
+            | EQUAL_STRATEGY => sorted_unique(self.mode, txt(q)),
+            LIKE_STRATEGY | ILIKE_STRATEGY => wildcard_trgm(self.mode, txt(q)),
             REGEXP_STRATEGY | REGEXP_ICASE_STRATEGY => Vec::new(),
             s => return Err(bad_strategy(s)),
         };
@@ -568,6 +607,7 @@ const STRICT_WORD_DISTANCE_STRATEGY: u16 = 10;
 /// ponytail: regular expressions match every key (rechecked), as with
 /// GIN: trgm_regexp.c's NFA isn't ported.
 pub struct TrgmGist {
+    pub mode: CaseMode,
     pub limits: [f64; 3],
     pub siglen: usize,
 }
@@ -722,7 +762,7 @@ impl types::gist::GistOpclass for TrgmGist {
     }
     fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
         if leaf {
-            return Ok(gdatum(&GKey::Arr(sorted_unique(txt(v)))));
+            return Ok(gdatum(&GKey::Arr(sorted_unique(self.mode, txt(v)))));
         }
         if let GKey::Sign(s) = gkey(v)
             && s.iter().take(self.siglen).all(|&b| b == 0xff)
@@ -870,7 +910,7 @@ impl types::gist::GistOpclass for TrgmGist {
         Ok(match strategy {
             SIMILARITY_STRATEGY | WORD_SIMILARITY_STRATEGY | STRICT_WORD_SIMILARITY_STRATEGY => {
                 let recheck = strategy != SIMILARITY_STRATEGY;
-                let qtrg = sorted_unique(q);
+                let qtrg = sorted_unique(self.mode, q);
                 let limit = self.limit(strategy);
                 let r = match &k {
                     GKey::Arr(a) if leaf => cnt_sml_inexact(&qtrg, a, recheck) as f64 >= limit,
@@ -885,9 +925,9 @@ impl types::gist::GistOpclass for TrgmGist {
             }
             LIKE_STRATEGY | ILIKE_STRATEGY | EQUAL_STRATEGY => {
                 let qtrg = if strategy == EQUAL_STRATEGY {
-                    sorted_unique(q)
+                    sorted_unique(self.mode, q)
                 } else {
-                    wildcard_trgm(q)
+                    wildcard_trgm(self.mode, q)
                 };
                 let r = match &k {
                     GKey::Arr(a) => contained_by(&qtrg, a),
@@ -911,7 +951,7 @@ impl types::gist::GistOpclass for TrgmGist {
         _subtype: u32,
         leaf: bool,
     ) -> Result<(f64, bool)> {
-        let qtrg = sorted_unique(txt(query));
+        let qtrg = sorted_unique(self.mode, txt(query));
         match strategy {
             DISTANCE_STRATEGY | WORD_DISTANCE_STRATEGY | STRICT_WORD_DISTANCE_STRATEGY => {
                 let recheck = strategy != DISTANCE_STRATEGY;
@@ -941,7 +981,7 @@ mod tests {
     #[test]
     fn wildcard() {
         let show = |s: &str| -> Vec<String> {
-            wildcard_trgm(s.as_bytes())
+            wildcard_trgm(CaseMode::C, s.as_bytes())
                 .iter()
                 .map(|t| t.iter().map(|&c| c as u8 as char).collect())
                 .collect()
@@ -958,7 +998,7 @@ mod tests {
         Datum::from_bytes(s.as_bytes())
     }
     fn show(s: &str) -> Vec<String> {
-        sorted_unique(s.as_bytes())
+        sorted_unique(CaseMode::C, s.as_bytes())
             .iter()
             .map(|t| String::from_utf8_lossy(&t.map(|c| c as u8)).into_owned())
             .collect()
@@ -974,9 +1014,12 @@ mod tests {
 
     #[test]
     fn similarities() {
-        assert_eq!(similarity(&[t("word"), t("word")]), 1.0);
-        assert_eq!(word_sim(&[t("word"), t("two words")], 0, false, 0.0), 0.8);
-        assert!(word_sim(&[t("word"), t("two words")], STRICT, false, 0.0) < 0.8);
+        assert_eq!(similarity::<0>(&[t("word"), t("word")]), 1.0);
+        assert_eq!(
+            word_sim::<0>(&[t("word"), t("two words")], 0, false, 0.0),
+            0.8
+        );
+        assert!(word_sim::<0>(&[t("word"), t("two words")], STRICT, false, 0.0) < 0.8);
         assert_eq!(legacy_crc32(b""), 0);
     }
 }

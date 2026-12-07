@@ -63,3 +63,34 @@ SELECT id FROM cx WHERE c ILIKE 'äöü%' ORDER BY id;
 SELECT id FROM cx WHERE c ~* 'äöü' ORDER BY id;
 SELECT lower(c), upper(c) FROM cx WHERE id BETWEEN 20 AND 31 ORDER BY id;
 -- (libc collation order of citext is not covered)
+
+-- P1-327: pg_trgm word characters and lowercasing (the database ctype)
+CREATE EXTENSION pg_trgm;
+SELECT i, show_trgm(t) FROM s ORDER BY i;
+SELECT show_trgm('ÄÖÜ café'), show_trgm('École élan'), show_trgm('Привет МИР');
+SELECT similarity('ÄÖÜ', 'äöü'), similarity('Café', 'CAFÉ'), similarity('École', 'ecole'),
+  word_similarity('élan', 'ÉLAN vital'), strict_word_similarity('élan', 'ÉLAN vital'),
+  'äöü' % 'ÄÖÜ', 'Привет' <-> 'привет', 'ǅ' % 'ǆ';
+CREATE TABLE tg (id int, t text);
+INSERT INTO tg SELECT i, t FROM s;
+INSERT INTO tg VALUES (20, 'ÄÖÜ'), (21, 'äöü'), (22, 'École élan'), (23, 'ÉCOLE'), (24, 'café');
+CREATE INDEX tg_gin ON tg USING gin (t gin_trgm_ops);
+SET enable_seqscan = off;
+SELECT id FROM tg WHERE t % 'äöü' ORDER BY id;
+SELECT id FROM tg WHERE t ILIKE '%école%' ORDER BY id;
+SELECT id FROM tg WHERE t LIKE 'École%' ORDER BY id;
+RESET enable_seqscan;
+DROP INDEX tg_gin;
+CREATE INDEX tg_gist ON tg USING gist (t gist_trgm_ops);
+SET enable_seqscan = off;
+SELECT id FROM tg WHERE t % 'äöü' ORDER BY id;
+SELECT id FROM tg WHERE t ILIKE '%école%' ORDER BY id;
+SELECT id, t <-> 'ÉCOLE' AS d FROM tg ORDER BY d, id LIMIT 3;
+RESET enable_seqscan;
+
+-- jsonpath string methods use the default collation
+SELECT jsonb_path_query(to_jsonb(t), '$.lower()') FROM s ORDER BY i;
+SELECT jsonb_path_query(to_jsonb(t), '$.upper()') FROM s ORDER BY i;
+SELECT jsonb_path_query(to_jsonb(t), '$.initcap()') FROM s ORDER BY i;
+SELECT jsonb_path_query('["ÄÖÜ", "École"]', '$[*].lower()'),
+  jsonb_path_query('["äöü", "straße"]', '$[*].upper()');

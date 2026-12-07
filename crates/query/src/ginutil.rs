@@ -112,7 +112,10 @@ pub(crate) fn column_opclass(
         if p.prosrc != "gin_extract_value_trgm" {
             return Err(unsupported(&o.opcname));
         }
-        Box::new(contrib::TrgmGin { limits })
+        Box::new(contrib::TrgmGin {
+            mode: cat.case_mode(100),
+            limits,
+        })
     } else if contrib_lib == Some("btree_gin") {
         contrib::btree_gin(&p.prosrc).ok_or_else(|| unsupported(&o.opcname))?
     } else if intarray {

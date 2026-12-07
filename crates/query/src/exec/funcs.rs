@@ -2620,7 +2620,8 @@ fn trgm_function(symbol: &str) -> Option<Native> {
         Ok(g.get(guc).and_then(|v| v.parse().ok()).unwrap_or(boot))
     }
     fn call(cx: &FnCx, a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
-        let (guc, boot, f) = contrib::trgm_guc_fn(symbol).expect("pg_trgm symbol");
+        let (guc, boot, f) =
+            contrib::trgm_guc_fn(symbol, cx.io.cat.case_mode(100)).expect("pg_trgm symbol");
         let args: Option<Vec<Datum>> = a.iter().cloned().collect();
         let Some(args) = args else { return Ok(None) };
         f(&args, threshold(cx, guc, boot)?).map(Some)
