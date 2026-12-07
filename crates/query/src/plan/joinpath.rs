@@ -78,6 +78,11 @@ enum Item {
     /// A semi or anti join's RHS (pulled-up sublinks): joined only to
     /// relations having all of `lhs`.
     Semi(Box<SemiJoin>),
+    /// A sub-joinlist past `join_collapse_limit` / `from_collapse_limit`
+    /// (initsplan.c `deconstruct_recurse`): planned as a problem of its
+    /// own whose result is one item here (allpaths.c
+    /// `make_rel_from_joinlist`).
+    Sub(Box<Problem>),
 }
 
 /// `SpecialJoinInfo` of a semi or anti join whose LHS is the rest of the
@@ -261,6 +266,7 @@ fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
             problem_rels(&o.right, out);
         }
         Item::Semi(s) => problem_rels(&s.right, out),
+        Item::Sub(p) => problem_rels(p, out),
     }
 }
 
@@ -296,6 +302,7 @@ fn oj_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
                 add(out, &sj.on, &scope);
                 oj_scopes(&sj.right, out);
             }
+            Item::Sub(sp) => oj_scopes(sp, out),
         }
     }
 }
@@ -306,7 +313,8 @@ struct Build<'c> {
     q: &'c Query,
     clauses: Vec<Expr>,
     pushed: HashMap<usize, Vec<Expr>>,
-    too_big: bool,
+    /// `join_collapse_limit`, `from_collapse_limit`.
+    limits: (usize, usize),
     ecs: Ecs,
     /// The join domain being built, and the last one made.
     domain: usize,
@@ -342,6 +350,7 @@ fn nullable_rels(p: &Problem, out: &mut BTreeSet<usize>) {
             },
             Item::Semi(s) if s.jointype == JoinType::Semi => nullable_rels(&s.right, out),
             Item::Semi(s) => problem_rels(&s.right, out),
+            Item::Sub(sp) => nullable_rels(sp, out),
         }
     }
 }
@@ -411,11 +420,8 @@ impl Build<'_> {
         }
         let mut p = Problem::default();
         let mut own = Vec::new();
-        for n in nodes {
-            self.flatten(n, &mut p, &mut own);
-        }
+        self.from_list(nodes, &mut p, &mut own);
         own.extend(pool);
-        self.too_big |= p.items.len() > COLLAPSE_LIMIT;
         for c in own {
             self.distribute(&mut p, c);
         }
@@ -439,6 +445,7 @@ impl Build<'_> {
                     self.base_clauses(&mut o.right);
                 }
                 Item::Semi(s) => self.base_clauses(&mut s.right),
+                Item::Sub(sp) => self.base_clauses(sp),
             }
         }
         if p.domain == 0 {
@@ -683,13 +690,69 @@ impl Build<'_> {
         !rels.is_empty() && rels.is_disjoint(&nulls)
     }
 
+    /// The length of `p`'s joinlist in stock (what `deconstruct_recurse`
+    /// counts against the collapse limits): an outer join item counts its
+    /// sides' items when [`Flat`] can make them items here.
+    fn width(&self, p: &Problem) -> usize {
+        let jl = self.limits.0;
+        (p.items.iter())
+            .map(|it| match it {
+                Item::Rel(_) | Item::Sub(_) => 1,
+                Item::Outer(o) if o.jointype == JoinType::Full => 1,
+                Item::Outer(o) => match self.width(&o.left) + self.width(&o.right) {
+                    w if w <= jl => w,
+                    _ => 2,
+                },
+                Item::Semi(sj) => self.width(&sj.right).min(jl).max(1),
+            })
+            .sum()
+    }
+
+    /// `sp`'s items added to `p`.
+    fn concat(p: &mut Problem, sp: Problem) {
+        p.items.extend(sp.items);
+        p.consts.extend(sp.consts);
+    }
+
+    /// A join's side past `join_collapse_limit`: its item, or a
+    /// sub-problem of several ("avoid creating useless 1-element
+    /// sublists").
+    fn part(&self, p: &mut Problem, sp: Problem) {
+        if self.width(&sp) <= 1 {
+            Self::concat(p, sp);
+        } else {
+            p.items.push(Item::Sub(Box::new(sp)));
+        }
+    }
+
+    /// A FROM list's (`FromExpr`'s) joinlist added to `p`: an item's
+    /// joinlist is merged while the result stays within
+    /// `from_collapse_limit` (always, for one of one item), else it is a
+    /// sub-problem.
+    // matches src/backend/optimizer/plan/initsplan.c deconstruct_recurse
+    fn from_list(&mut self, kids: &[&JoinNode], p: &mut Problem, pool: &mut Vec<Expr>) {
+        let mut fp = Problem::default();
+        for (k, n) in kids.iter().enumerate() {
+            let mut sp = Problem::default();
+            self.flatten(n, &mut sp, pool);
+            let (w, remaining) = (self.width(&sp), kids.len() - k - 1);
+            if w <= 1 || self.width(&fp) + w + remaining <= self.limits.1 {
+                Self::concat(&mut fp, sp);
+            } else {
+                fp.items.push(Item::Sub(Box::new(sp)));
+            }
+        }
+        Self::concat(p, fp);
+    }
+
     fn flatten(&mut self, n: &JoinNode, p: &mut Problem, pool: &mut Vec<Expr>) {
         match n {
             JoinNode::Rel(r) => p.items.push(Item::Rel(*r)),
             JoinNode::Join(j) if matches!(j.jointype, JoinType::Semi | JoinType::Anti) => {
                 // the LHS joins this problem; quals of one side alone go
                 // below the join (an anti join keeps its LHS ones)
-                self.flatten(&j.larg, p, pool);
+                let mut lp = Problem::default();
+                self.flatten(&j.larg, &mut lp, pool);
                 let mut lrels = BTreeSet::new();
                 rels_of(&j.larg, &mut lrels);
                 let mut rrels = BTreeSet::new();
@@ -726,7 +789,7 @@ impl Build<'_> {
                 for c in onq {
                     let ok = j.jointype == JoinType::Semi
                         && self.secure(&c)
-                        && Self::ec_ok(&level0(&c), p)
+                        && Self::ec_ok(&level0(&c), &lp)
                         && Self::ec_ok(&level0(&c), &right);
                     let c = if ok {
                         match self.ecs.process(self.cat, c.clone(), self.domain) {
@@ -743,6 +806,12 @@ impl Build<'_> {
                     on.push(i);
                     uniq.push(i);
                 }
+                // (stock's rule for a join's sides, the RHS staying one item)
+                if self.width(&lp) + self.width(&right) <= self.limits.0 {
+                    Self::concat(p, lp);
+                } else {
+                    self.part(p, lp);
+                }
                 p.items.push(Item::Semi(Box::new(SemiJoin {
                     jointype: j.jointype,
                     right,
@@ -755,15 +824,50 @@ impl Build<'_> {
                 // (an empty RESULT entry joins nothing: a FromExpr of the
                 // other side, [`super::pullup`])
                 let empty = |n: &JoinNode| matches!(n, JoinNode::Rel(r) if super::pullup::empty_result(self.q.rte(*r)));
-                if !empty(&j.larg) {
-                    self.flatten(&j.larg, p, pool);
-                }
-                if !empty(&j.rarg) || empty(&j.larg) {
-                    self.flatten(&j.rarg, p, pool);
-                }
                 let mut on = Vec::new();
-                if let Some(q) = j.quals.clone() {
-                    conjuncts(q, &mut on);
+                if j.rtindex == 0 {
+                    // a FROM list (a pulled-up subquery's): the left spine
+                    // of join-less inner joins
+                    // ponytail: a FROM list first in another reads as part
+                    // of it (the joins don't say where one ends)
+                    let mut kids = Vec::new();
+                    let mut n = n;
+                    while let JoinNode::Join(j) = n
+                        && j.jointype == JoinType::Inner
+                        && j.rtindex == 0
+                    {
+                        if let Some(q) = j.quals.clone() {
+                            conjuncts(q, &mut on);
+                        }
+                        kids.push(&j.rarg);
+                        n = &j.larg;
+                    }
+                    kids.push(n);
+                    kids.reverse();
+                    if kids.iter().any(|k| !empty(k)) {
+                        kids.retain(|k| !empty(k));
+                    } else {
+                        kids.drain(..kids.len() - 1);
+                    }
+                    self.from_list(&kids, p, pool);
+                } else {
+                    let (mut lp, mut rp) = (Problem::default(), Problem::default());
+                    if !empty(&j.larg) {
+                        self.flatten(&j.larg, &mut lp, pool);
+                    }
+                    if !empty(&j.rarg) || empty(&j.larg) {
+                        self.flatten(&j.rarg, &mut rp, pool);
+                    }
+                    if self.width(&lp) + self.width(&rp) <= self.limits.0 {
+                        Self::concat(p, lp);
+                        Self::concat(p, rp);
+                    } else {
+                        self.part(p, lp);
+                        self.part(p, rp);
+                    }
+                    if let Some(q) = j.quals.clone() {
+                        conjuncts(q, &mut on);
+                    }
                 }
                 for c in on {
                     if c.vars().is_empty() {
@@ -910,8 +1014,21 @@ impl Build<'_> {
                 }
             }
             Item::Semi(sj) => self.place(&mut sj.right, c),
+            Item::Sub(sp) => self.place(sp, c),
         }
     }
+}
+
+/// The most items of a problem in `p`.
+fn max_items(p: &Problem) -> usize {
+    (p.items.iter())
+        .map(|it| match it {
+            Item::Rel(_) => 0,
+            Item::Outer(o) => max_items(&o.left).max(max_items(&o.right)),
+            Item::Semi(sj) => max_items(&sj.right),
+            Item::Sub(sp) => max_items(sp),
+        })
+        .fold(p.items.len(), usize::max)
 }
 
 fn collect_rels(p: &Problem, out: &mut Vec<usize>) {
@@ -923,6 +1040,7 @@ fn collect_rels(p: &Problem, out: &mut Vec<usize>) {
                 collect_rels(&o.right, out);
             }
             Item::Semi(s) => collect_rels(&s.right, out),
+            Item::Sub(sp) => collect_rels(sp, out),
         }
     }
 }
@@ -937,6 +1055,7 @@ fn inner_rels(p: &Problem) -> BTreeSet<usize> {
             out.extend(inner_rels(&o.left));
             out.extend(inner_rels(&o.right));
         }
+        [Item::Sub(sp)] => out = inner_rels(sp),
         _ => problem_rels(p, &mut out),
     }
     out
@@ -954,6 +1073,8 @@ fn inner_rels(p: &Problem) -> BTreeSet<usize> {
 /// need (PG15's `required_relids`), not by Vars marked as nulled.
 struct Flat<'a> {
     clauses: &'a [Expr],
+    /// `join_collapse_limit`.
+    join_limit: usize,
     lateral: &'a HashMap<usize, BTreeSet<usize>>,
     req: HashMap<usize, BTreeSet<usize>>,
     /// The PlaceHolderVars' `ph_eval_at`.
@@ -986,6 +1107,7 @@ impl Flat<'_> {
                     out.items.push(Item::Semi(sj));
                 }
                 Item::Rel(r) => out.items.push(Item::Rel(r)),
+                Item::Sub(sp) => out.items.push(Item::Sub(Box::new(self.problem(*sp)))),
             }
         }
         // its own quals (and its semi joins') are above its outer joins
@@ -1067,8 +1189,8 @@ impl Flat<'_> {
         let flat = jointype == JoinType::Left
             && l.consts.is_empty()
             && (r.consts.is_empty() || one.is_some())
-            && size <= COLLAPSE_LIMIT
-            && *n + size - 1 <= COLLAPSE_LIMIT
+            && size <= self.join_limit
+            && *n + size - 1 <= self.join_limit
             // (a LATERAL reference out of the nullable side only into the
             // LHS, from a nullable side that is one relation)
             // ponytail: stock flattens the others too, joining the LATERAL
@@ -2366,9 +2488,13 @@ impl<'a> Solver<'_, 'a> {
         let lat: BTreeSet<usize> = (self.lateral.get(&r))
             .map(|l| l & s.orels)
             .unwrap_or_default();
+        // (and by what the outer side is: a sub-problem's relation
+        // reading one outside it)
+        let avail = s.orels | &self.req(s.orels);
         let mut push = |v: BTreeSet<usize>| {
             let v = &v | &lat;
-            if !v.is_empty() && v.is_subset(s.orels) && !reqs.contains(&v) {
+            if !v.is_empty() && v.is_subset(&avail) && !v.is_disjoint(s.orels) && !reqs.contains(&v)
+            {
                 reqs.push(v);
             }
         };
@@ -2536,10 +2662,33 @@ impl<'a> Solver<'_, 'a> {
             return (ci, s.quals.to_vec());
         }
         let need = self.req(s.irels);
-        let (moved, rest): (Vec<usize>, Vec<usize>) = s.quals.iter().partition(|&&c| {
-            let v = self.req_rels(c);
-            v.is_subset(s.jrels) && !v.is_disjoint(s.irels) && !v.is_disjoint(&need)
-        });
+        // (not one movable into a parameterized input of the inner join:
+        // that input's, as stock sees it; get_joinrel_parampathinfo)
+        let inputs: Vec<(BTreeSet<usize>, BTreeSet<usize>)> = [outer, inner]
+            .iter()
+            .filter_map(|sh| {
+                let r = shape_rels(sh);
+                let mut req = self.req(&r);
+                let mut pc = Vec::new();
+                param_clauses(sh, &mut pc);
+                req.extend(pc.iter().flat_map(|&c| varnos(&self.clauses[c])));
+                (!req.is_subset(&r)).then(|| (&r | &req, r))
+            })
+            .collect();
+        // (and none its parameterized paths enforce: create_nestloop_path
+        // drops those, get_param_path_clause_serials)
+        let mut done = Vec::new();
+        param_clauses(&ci.shape, &mut done);
+        let (moved, rest): (Vec<usize>, Vec<usize>) = (s.quals.iter())
+            .filter(|c| !done.contains(c))
+            .partition(|&&c| {
+                let v = self.req_rels(c);
+                v.is_subset(s.jrels)
+                    && !v.is_disjoint(s.irels)
+                    && !v.is_disjoint(&need)
+                    && !(inputs.iter())
+                        .any(|(and_req, r)| v.is_subset(and_req) && !v.is_disjoint(r))
+            });
         if moved.is_empty() {
             return (ci, rest);
         }
@@ -4144,6 +4293,7 @@ impl<'a> Solver<'_, 'a> {
             ),
             Item::Outer(o) => self.outer_join(o)?,
             Item::Semi(sj) => (self.solve(&sj.right)?, self.top_partial.take()),
+            Item::Sub(sp) => (self.solve(sp)?, self.top_partial.take()),
         };
         let (partial, paths): (Vec<Path>, Vec<Path>) =
             paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
@@ -4470,7 +4620,7 @@ impl<'a> Solver<'_, 'a> {
                 (Item::Outer(_), None) => None,
                 // (a semi join's RHS of more than one table: its join's)
                 (it, opw) => match (self.base_pw(it, 1 << k)?, it, opw) {
-                    (None, Item::Semi(_), Some(mut pw)) => {
+                    (None, Item::Semi(_) | Item::Sub(_), Some(mut pw)) => {
                         for c in pw.kids.iter_mut().flatten() {
                             c.mask = 1 << k;
                         }
@@ -5680,7 +5830,10 @@ impl Planner<'_, '_> {
             q,
             clauses: Vec::new(),
             pushed: HashMap::new(),
-            too_big: false,
+            limits: (
+                self.g.env?.enable.join_collapse_limit,
+                self.g.env?.enable.from_collapse_limit,
+            ),
             ecs: Ecs::default(),
             domain: 0,
             ndomains: 0,
@@ -5727,9 +5880,6 @@ impl Planner<'_, '_> {
             .filter(|r: &BTreeSet<usize>| r.len() > 1)
             .collect();
         b.base_clauses(&mut top);
-        if b.too_big {
-            return None;
-        }
         for (r, qs) in b.pushed {
             self.pushed.entry(r).or_default().extend(qs);
         }
@@ -5738,6 +5888,7 @@ impl Planner<'_, '_> {
         collect_rels(&top, &mut rels);
         let mut f = Flat {
             clauses: &b.clauses,
+            join_limit: b.limits.0,
             lateral: &lateral,
             req: HashMap::new(),
             // (a scan's: its table)
@@ -5750,6 +5901,12 @@ impl Planner<'_, '_> {
             gating: Vec::new(),
         };
         let top = f.problem(top);
+        // ponytail: no GEQO: a problem of geqo_threshold items or more
+        // keeps the FROM order of nested loops
+        let geqo = self.g.env?.enable.geqo_threshold;
+        if geqo > 0 && max_items(&top) >= geqo.min(COLLAPSE_LIMIT + 1) {
+            return None;
+        }
         for (x, c) in f.gating {
             self.pushed.entry(x).or_default().push(b.clauses[c].clone());
         }
@@ -6787,6 +6944,11 @@ fn or_candidates(p: &Problem, out: &mut Vec<(usize, BTreeSet<usize>)>) {
                 item_rels(it, &mut nullable);
                 or_candidates(&sj.right, out);
             }
+            Item::Sub(sp) => {
+                nullable.extend(sp.ojs.iter().flat_map(|sj| sj.syn_r.iter().copied()));
+                nullable_rels(sp, &mut nullable);
+                or_candidates(sp, out);
+            }
             Item::Rel(_) => {}
         }
     }
@@ -6858,6 +7020,7 @@ fn throw_back_order(p: &mut Problem, oj: &[OjClause]) {
                 throw_back_order(&mut o.right, oj);
             }
             Item::Semi(s) => throw_back_order(&mut s.right, oj),
+            Item::Sub(sp) => throw_back_order(sp, oj),
         }
     }
 }
@@ -6884,6 +7047,7 @@ fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {
                     on.extend(&sj.on);
                 }
             }
+            Item::Sub(sp) => join_clauses(sp, inner, on),
             Item::Rel(_) => {}
         }
     }
@@ -7107,6 +7271,20 @@ impl EcInfo {
 }
 
 /// The relations a plan shape reads.
+/// The join clauses the parameterized scans in `s` enforce
+/// (`get_param_path_clause_serials`).
+fn param_clauses(s: &Shape, out: &mut Vec<usize>) {
+    match s {
+        Shape::Param(_, pp) => out.extend(&pp.clauses),
+        Shape::Join { outer, inner, .. } => {
+            param_clauses(outer, out);
+            param_clauses(inner, out);
+        }
+        Shape::Memo(c, _) | Shape::Unique { child: c, .. } => param_clauses(c, out),
+        _ => {}
+    }
+}
+
 fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
         Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
