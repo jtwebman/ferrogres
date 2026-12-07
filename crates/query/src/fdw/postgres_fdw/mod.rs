@@ -291,7 +291,10 @@ fn connect_server(cx: &ExecCx, serverid: Oid, will_prep_stmt: bool) -> Result<Pg
 
 /// `process_query_params`: the parameters' text (the types' output, as the
 /// remote's `$n::type` casts read them).
-pub(super) fn process_query_params(cx: &ExecCx, args: &[(Oid, Option<Datum>)]) -> Vec<Option<String>> {
+pub(super) fn process_query_params(
+    cx: &ExecCx,
+    args: &[(Oid, Option<Datum>)],
+) -> Vec<Option<String>> {
     (args.iter())
         .map(|(t, d)| d.as_ref().map(|d| deparse::output(cx.io.cat, *t, d)))
         .collect()

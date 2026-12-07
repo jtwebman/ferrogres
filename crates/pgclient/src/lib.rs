@@ -607,13 +607,13 @@ impl Conn {
         let ok = self.start();
         self.prepare_only = ok;
         ok && self.send_all(&[
-                F::Parse {
-                    name: name.as_bytes().to_vec(),
-                    query: sql.as_bytes().to_vec(),
-                    param_types: types.to_vec(),
-                },
-                F::Sync,
-            ])
+            F::Parse {
+                name: name.as_bytes().to_vec(),
+                query: sql.as_bytes().to_vec(),
+                param_types: types.to_vec(),
+            },
+            F::Sync,
+        ])
     }
 
     /// `PQsendQueryPrepared` with text parameters and results.

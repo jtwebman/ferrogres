@@ -211,24 +211,26 @@ pub(super) fn begin(
         .into_iter()
         .filter(|&a| attrs.iter().any(|c| c.attnum == a && c.attgenerated == 0))
         .collect();
-    Ok(Box::new(Shared(std::rc::Rc::new(std::cell::RefCell::new(Modify {
-        conn,
-        relid,
-        query: private[0].clone(),
-        params,
-        has_returning: private[3] == "true",
-        retrieved: parse_csv(&private[4]),
-        p_name: None,
-        batch: if op == CmdType::Insert {
-            private.get(5).and_then(|b| b.parse().ok()).unwrap_or(1)
-        } else {
-            1
+    Ok(Box::new(Shared(std::rc::Rc::new(std::cell::RefCell::new(
+        Modify {
+            conn,
+            relid,
+            query: private[0].clone(),
+            params,
+            has_returning: private[3] == "true",
+            retrieved: parse_csv(&private[4]),
+            p_name: None,
+            batch: if op == CmdType::Insert {
+                private.get(5).and_then(|b| b.parse().ok()).unwrap_or(1)
+            } else {
+                1
+            },
+            values_end: private[2].parse().unwrap_or(0),
+            target: parse_csv(&private[1]),
+            pending: Vec::new(),
+            prepared_rows: 1,
         },
-        values_end: private[2].parse().unwrap_or(0),
-        target: parse_csv(&private[1]),
-        pending: Vec::new(),
-        prepared_rows: 1,
-    })))))
+    )))))
 }
 
 impl Modify {
