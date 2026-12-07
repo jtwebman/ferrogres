@@ -654,10 +654,9 @@ fn cmp(a: &Datum, b: &Datum) -> i32 {
     }
     for (x, y) in e1.iter().zip(&e2) {
         if x != y {
-            return if x.0 < y.0 {
-                -1
-            } else if x.0 > y.0 {
-                1
+            // by end offset, then the null one is larger
+            return if x.0 != y.0 {
+                if x.0 < y.0 { -1 } else { 1 }
             } else if x.1 {
                 1
             } else {
