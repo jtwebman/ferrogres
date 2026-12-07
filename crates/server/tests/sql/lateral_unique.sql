@@ -57,3 +57,17 @@ select pg_get_viewdef('locked_v'::regclass);
 create view locked_v2 as select * from sm x for share of x nowait;
 select pg_get_viewdef('locked_v2'::regclass);
 select count(*) from locked_v2;
+-- a rule action's FOR UPDATE: its row marks follow the action's range
+-- table into the rewritten query
+create table rules_base(f1 int, f2 int);
+insert into rules_base values (1, 2), (11, 12);
+create rule r1 as on update to rules_base do instead
+  select * from rules_base where f1 = 1 for update;
+update rules_base set f2 = f2 + 1;
+create or replace rule r1 as on update to rules_base do instead
+  select * from rules_base where f1 = 11 for update of rules_base;
+update rules_base set f2 = f2 + 1;
+select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r1';
+create or replace rule r1 as on update to rules_base do instead
+  select * from rules_base where f1 = 11 for update of old;
+drop table rules_base;

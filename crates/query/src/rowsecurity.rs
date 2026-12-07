@@ -165,9 +165,13 @@ pub(crate) fn reads_result(q: &Query) -> bool {
 
 /// The relations of `q`'s FROM that `locking` (FOR UPDATE/SHARE) locks.
 pub(crate) fn locked_rels(q: &Query, locking: &[parser::ast::LockingClause]) -> Vec<usize> {
+    let from = in_from(q);
     let mut out = Vec::new();
     for l in locking {
         for (i, rte) in q.rtable.iter().enumerate() {
+            if !from.contains(&(i + 1)) {
+                continue;
+            }
             let named = l.locked_rels.is_empty()
                 || (l.locked_rels.iter()).any(|rv| rv.relname == rte.eref.aliasname);
             if named && matches!(rte.kind, RteKind::Relation { .. }) && !out.contains(&(i + 1)) {
@@ -175,6 +179,23 @@ pub(crate) fn locked_rels(q: &Query, locking: &[parser::ast::LockingClause]) -> 
             }
         }
     }
+    out
+}
+
+/// The entries of `q`'s FROM clause (`inFromCl`: not a rule's OLD and NEW).
+fn in_from(q: &Query) -> Vec<usize> {
+    fn walk(n: &JoinNode, out: &mut Vec<usize>) {
+        match n {
+            JoinNode::Rel(r) => out.push(*r),
+            JoinNode::Join(j) => {
+                out.push(j.rtindex);
+                walk(&j.larg, out);
+                walk(&j.rarg, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    q.jointree.fromlist.iter().for_each(|n| walk(n, &mut out));
     out
 }
 
@@ -191,9 +212,13 @@ pub(crate) fn row_marks(
         W::Skip => 1,
         W::Error => 2,
     };
+    let from = in_from(q);
     let mut out: Vec<crate::nodes::RowMark> = Vec::new();
     for l in locking {
         for (i, rte) in q.rtable.iter().enumerate() {
+            if !from.contains(&(i + 1)) {
+                continue;
+            }
             let named = l.locked_rels.is_empty()
                 || (l.locked_rels.iter()).any(|rv| rv.relname == rte.eref.aliasname);
             if !named || !matches!(rte.kind, RteKind::Relation { .. }) {
