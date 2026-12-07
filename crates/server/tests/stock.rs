@@ -13835,6 +13835,18 @@ fn lateral_partial() {
     );
 }
 
+/// `sql/lateral_phv_param.sql` (P1-315: a table computing lateral
+/// PlaceHolderVars gets parameterized paths, partitioned and
+/// partitionwise too).
+#[test]
+fn lateral_phv_param() {
+    difftest_file(
+        "lateral_phv_param.sql",
+        include_str!("sql/lateral_phv_param.sql"),
+        30,
+    );
+}
+
 /// `sql/param_join.sql` (P1-308: parameterized join paths: a LEFT join's
 /// nullable side or a star schema's fact table joined under a nested loop
 /// as a join needing the outer side's rows).

@@ -3969,6 +3969,35 @@ fn lateral_params_of<'e>(
     params
 }
 
+/// Exec parameters in `e` become Vars of `rti` with no statistics (a
+/// lateral PlaceHolderVar for selectivity: examine_variable).
+pub(super) fn phv_params_as_rel_vars(e: &mut Expr, rti: usize) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+    {
+        *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
+        return;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| phv_params_as_rel_vars(c, rti));
+}
+
+/// The exec parameters of `params` (parameter → relation) in `e` become
+/// Vars of their relations with no statistics.
+pub(crate) fn phv_params_as_vars(e: &mut Expr, params: &HashMap<usize, usize>) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+        && let Some(&rti) = params.get(&p.paramid)
+    {
+        *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
+        return;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| phv_params_as_vars(c, params));
+}
+
 /// Exec parameter `from` in `e` becomes `to`.
 fn renumber_param(e: &mut Expr, from: usize, to: usize) {
     if let Expr::Param(p) = e
@@ -7462,7 +7491,6 @@ impl Planner<'_, '_> {
         let mut pre = Vec::new();
         let mut phv_only: Vec<usize> = Vec::new();
         if matches!(self.q.rte(rti).kind, RteKind::Relation { .. })
-            && !self.inh.contains_key(&rti)
             && !self.phv_lateral(rti).is_empty()
             && let Some(qs) = self.pushed.get_mut(&rti)
         {
@@ -7570,7 +7598,13 @@ impl Planner<'_, '_> {
                 self.phv_keys.insert(rti, keys);
                 let mut exprs = Vec::new();
                 tlists(&mut plan, &mut exprs);
-                phv_params = lateral_params(self.g, exprs.into_iter(), rti);
+                // (an inheritance parent's members compute them over their
+                // own columns)
+                let own: BTreeSet<usize> = (self.inh.get(&rti).into_iter().flatten())
+                    .map(|c| c.rti)
+                    .chain([rti])
+                    .collect();
+                phv_params = lateral_params_of(self.g, exprs.into_iter(), |r| own.contains(&r));
             }
             // (the other paths' read the same parameters)
             if let Some(mut paths) = self.scan_paths.remove(&rti) {
@@ -7944,6 +7978,10 @@ impl Planner<'_, '_> {
                             if self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
+                                    // a table computing lateral PlaceHolderVars:
+                                    // its seq scan is parameterized too
+                                    || (self.join_wants.contains_key(&rti)
+                                        && !self.phv_lateral(rti).is_empty())
                                     // a TID scan is a path too (parameterized
                                     // by a join clause on ctid: tidpath.c)
                                     || (self.join_wants.contains_key(&rti) && cols.contains(&-1))
