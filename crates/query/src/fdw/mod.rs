@@ -276,6 +276,26 @@ pub(crate) fn scan_node(
     Ok((qual, Some(Box::new(ForeignScan { private }))))
 }
 
+/// plancat.c `get_relation_info`: access to non-system foreign tables is
+/// restricted by `restrict_nonsystem_relation_kind` (checked when the
+/// statement starts running, ponytail: not when it is planned).
+pub(crate) fn check_restricted(cx: &ExecCx, relid: Oid) -> Result<()> {
+    let restricted = cx.io.env.is_some_and(|e| {
+        e.guc
+            .guc()
+            .str("restrict_nonsystem_relation_kind")
+            .split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("foreign-table"))
+    });
+    if restricted && relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "access to non-system foreign table is restricted"
+        ));
+    }
+    Ok(())
+}
+
 /// `BeginForeignInsert` (COPY and tuple routing): the wrapper's state for
 /// inserting into foreign table `relid`.
 pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignModifyState>> {

@@ -1657,6 +1657,7 @@ fn start_rows<'c, 'p>(
     let mut mt = mt;
     // ExecInitModifyTable: BeginForeignModify of the foreign result relations
     for (oid, private) in fdw_modify {
+        crate::fdw::check_restricted(cx, *oid)?;
         mt.fdw.insert(
             *oid,
             crate::fdw::routine_by_relid(cat, *oid)?.begin_modify(cx, *oid, *operation, private)?,

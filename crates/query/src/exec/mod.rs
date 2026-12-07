@@ -1206,6 +1206,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             ..
         } => {
             // ExecInitForeignScan: BeginForeignScan
+            crate::fdw::check_restricted(cx, *relid)?;
             let r = crate::fdw::routine_by_relid(cat, *relid)?;
             Node::ForeignScan(Box::new(ForeignNode {
                 state: r.begin_scan(cx, *relid, cols, fdw)?,
