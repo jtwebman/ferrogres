@@ -2469,13 +2469,16 @@ pub enum Plan {
     /// `rows` and `width`: the planner's estimate of the table (all
     /// workers' rows for a Parallel Hash, `rows_total`); `workers`: a
     /// Parallel Hash's other participants. The executor sizes its table
-    /// with them (`ExecHashTableCreate`).
+    /// with them (`ExecHashTableCreate`). `skew`: the table column the
+    /// outer key is (`skewTable`, `skewColumn`, `skewInherit`), whose most
+    /// common values get skew buckets.
     Hash {
         child: Box<Plan>,
         parallel: bool,
         rows: f64,
         width: i32,
         workers: u32,
+        skew: Option<(Oid, i16, bool)>,
     },
     /// `child`'s rows, kept for rescans (nodeMaterial.c). A nested loop
     /// reads its inner side once anyway and a merge join keeps the rows

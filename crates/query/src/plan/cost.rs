@@ -623,18 +623,20 @@ impl Params {
         width: i32,
         combined: Option<u32>,
     ) -> (f64, f64) {
-        let (b, n, _) = self.hash_table_dims(ntuples, width, combined);
+        let (b, n, _, _) = self.hash_table_dims(ntuples, width, combined, true);
         (b as f64, n as f64)
     }
 
     /// [`Params::hash_table_size_ex`] as the executor wants it: buckets,
-    /// batches and `space_allowed` (bytes).
+    /// batches, `space_allowed` (bytes) and the skew buckets' MCVs
+    /// (`num_skew_mcvs`; `useskew`: there may be skew buckets).
     pub fn hash_table_dims(
         &self,
         ntuples: f64,
         width: i32,
         combined: Option<u32>,
-    ) -> (usize, usize, usize) {
+        useskew: bool,
+    ) -> (usize, usize, usize, usize) {
         // HJTUPLE_OVERHEAD + MAXALIGN(SizeofMinimalTupleHeader) + MAXALIGN(width)
         const MAX_ALLOC: usize = 0x3fff_ffff;
         const PTR: usize = 8;
@@ -650,7 +652,10 @@ impl Params {
         // skew: tupsize + 8 bucket pointers + an int + SKEW_BUCKET_OVERHEAD,
         // SKEW_HASH_MEM_PERCENT of the memory
         let bytes_per_mcv = tupsize + 8 * PTR + 4 + 16;
-        let skew_mcvs = (hash_table_bytes / bytes_per_mcv) * 2 / 100;
+        let mut skew_mcvs = match useskew {
+            true => (hash_table_bytes / bytes_per_mcv) * 2 / 100,
+            false => 0,
+        };
         hash_table_bytes -= skew_mcvs * bytes_per_mcv;
         let prev_pow2 = |n: usize| {
             if n == 0 {
@@ -667,7 +672,7 @@ impl Params {
         let bucket_bytes = PTR * nbuckets;
         if inner_rel_bytes + bucket_bytes as f64 > hash_table_bytes as f64 {
             if combined.is_some() {
-                return self.hash_table_dims(ntuples, width, None);
+                return self.hash_table_dims(ntuples, width, None, useskew);
             }
             let bucket_size = tupsize + PTR;
             let sbuckets = if hash_table_bytes <= bucket_size {
@@ -690,10 +695,11 @@ impl Params {
                 break;
             }
             nbuckets *= 2;
+            skew_mcvs *= 2;
             space_allowed *= 2;
             nbatch /= 2;
         }
-        (nbuckets, nbatch, space_allowed)
+        (nbuckets, nbatch, space_allowed, skew_mcvs)
     }
 
     /// `initial_cost_hashjoin` + `final_cost_hashjoin` (no semi/anti or
