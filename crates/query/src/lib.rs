@@ -1096,14 +1096,21 @@ pub(crate) fn prepare_full(
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
         _ => rule_tl(),
     };
+    // A set operation's columns have the planner's typmods, not the parser's.
+    let setop_tms = match (&query.set_operations, query.command_type) {
+        (Some(op), CmdType::Select) if !none => plan::setop_plan_typmods(op),
+        _ => Vec::new(),
+    };
     let columns = tl.map(|tl| {
         tl.iter()
             .filter(|t| !t.resjunk)
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
                 // RowDescription gives a domain's base type and typmod
-                let (typ, typmod) = ctx
-                    .catalog
-                    .base_type_and_typmod(t.expr.typ(), t.expr.typmod());
+                let (typ, typmod) = ctx.catalog.base_type_and_typmod(
+                    t.expr.typ(),
+                    setop_tms.get(i).copied().unwrap_or_else(|| t.expr.typmod()),
+                );
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
                     // (a rule's rows have no column origins)

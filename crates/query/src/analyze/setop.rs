@@ -335,11 +335,17 @@ impl ParseState<'_> {
                 };
                 coerced.push(e);
             }
-            // select_common_typmod
-            let typmod = if coerced.iter().all(|e| e.typ() == t)
-                && coerced[0].typmod() == coerced[1].typmod()
+            // select_common_typmod: compares the inputs as they were, before
+            // coercion (an unknown literal leaf was coerced in place).
+            let inputs: Vec<&Expr> = [&l, &r]
+                .iter()
+                .zip(&coerced)
+                .map(|(c, e)| if c.expr.typ() == UNKNOWN { e } else { &c.expr })
+                .collect();
+            let typmod = if inputs.iter().all(|e| e.typ() == t)
+                && inputs[0].typmod() == inputs[1].typmod()
             {
-                coerced[0].typmod()
+                inputs[0].typmod()
             } else {
                 -1
             };

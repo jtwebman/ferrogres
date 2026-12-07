@@ -9637,3 +9637,35 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
         _ => {}
     }
 }
+
+/// The typmods of a set operation's planned output columns: a UNION's
+/// (`generate_append_tlist`) are those its inputs agree on, else -1; the
+/// others' (`generate_setop_tlist`) are the left input's.
+pub(crate) fn setop_plan_typmods(op: &SetOperationStmt) -> Vec<i32> {
+    let child = |c: &SetOpChild, tl: &[Expr]| -> Vec<i32> {
+        match c {
+            SetOpChild::Leaf(_) => tl.iter().map(Expr::typmod).collect(),
+            SetOpChild::Op(o) => {
+                let tm = setop_plan_typmods(o);
+                (0..tm.len())
+                    .map(|i| {
+                        if o.col_types[i] == op.col_types[i] {
+                            tm[i]
+                        } else {
+                            -1
+                        }
+                    })
+                    .collect()
+            }
+        }
+    };
+    let l = child(&op.larg, &op.larg_tlist);
+    if op.op != SetOpKind::Union {
+        return l;
+    }
+    let r = child(&op.rarg, &op.rarg_tlist);
+    l.iter()
+        .zip(r)
+        .map(|(&a, b)| if a == b { a } else { -1 })
+        .collect()
+}

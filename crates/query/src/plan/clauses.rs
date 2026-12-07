@@ -886,6 +886,8 @@ impl Ece<'_, '_> {
             }
             Expr::Case(c) => self.fold_case(c)?,
             Expr::Coalesce(c) => {
+                // exprTypmod of the unsimplified node
+                let orig_tm = Expr::Coalesce(c.clone()).typmod();
                 let mut args = Vec::new();
                 for a in c.args {
                     let a = self.fold(a)?;
@@ -907,11 +909,10 @@ impl Ece<'_, '_> {
                     0 => make_const(self.cat(), c.coalescetype, -1, c.coalescecollid, None),
                     1 => {
                         let a = args.pop().expect("one argument");
-                        let tm = a.typmod();
                         relabel(
                             a,
                             c.coalescetype,
-                            tm,
+                            orig_tm,
                             c.coalescecollid,
                             CoercionForm::ImplicitCast,
                             Loc(-1),
