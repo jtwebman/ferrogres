@@ -2178,8 +2178,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P2-62's gaps: a named prepared statement (Parse once, Bind/Execute many) never locks or revalidates its plan, so after concurrent DDL (DROP INDEX, CREATE UNIQUE INDEX, ALTER COLUMN TYPE, ADD COLUMN with SELECT *) the next Execute runs a stale plan (P2-62 saw unreadable files, corrupted line pointers and a unique index bypassed for the PL/pgSQL equivalent). Stock: exec_bind_message → GetCachedPlan → CheckCachedPlan / AcquireExecutorLocks / RevalidateCachedQuery (also result-shape change: `cached plan must not change result type`). Also utility statements restarted after a lock wait keep the first snapshot like stock (CREATE TABLE AS after a rewrite); stale plans release their locks.
 - done when: a stock test drives named statements over the extended protocol through the P2-62 DDL scenarios (with and without lock wait) and matches stock, including `cached plan must not change result type`.
 
-### P1-316 join_collapse_limit / from_collapse_limit
+### P1-333 lateral PHV leftovers from P1-315
 - status: todo
+- deps: P1-315
+- owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, partwise.rs, placeholder handling)
+- do: from P1-315: partition_join 445/2376 need lateral PlaceHolderVars evaluated at join level (an attempt gave wrong plans, reverted); partition_join 781/939/878, 834; join's PHV pullup hunks (nt, star); param.rs parameterized join rels inside LATERAL problems; EXPLAIN VERBOSE PHV shows the wrong child's column, row estimates with COSTS ON.
+
+### P1-316 join_collapse_limit / from_collapse_limit
+- status: doing (p1-316)
 - deps: P1-315, P1-312
 - owns: crates/query/src/plan/joinpath.rs (sub-problem item kind), pullup/deconstruct_jointree
 - do: from P1-312: both are hardcoded at 8; stock's deconstruct_jointree keeps sub-joinlists past the limits (and explicit JOIN syntax at join_collapse_limit = 1). Needs a sub-problem item kind across ~12 match sites in joinpath.rs. Causes join 9405 (x2), 6808, 6977, 10942, part of 4733.
