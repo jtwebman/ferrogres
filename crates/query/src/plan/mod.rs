@@ -7692,6 +7692,10 @@ impl Planner<'_, '_> {
         if out.len() > 1 {
             out.retain(|&a| a < PHV_ATTNO || !self.scan_only.contains(&(rti, a)));
         }
+        // (none returned: the plain scan, its quals computing them)
+        if !out.iter().any(|a| exprs.iter().any(|e| e.0 == *a)) {
+            return scan;
+        }
         if let Some(up) = self.upper_needed.get(&rti) {
             out.sort_by_key(|a| {
                 let phv = match exprs.iter().find(|e| e.0 == *a) {
