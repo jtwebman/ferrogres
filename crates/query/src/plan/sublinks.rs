@@ -848,11 +848,38 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     if !is_simple(cat, sub) || sub.jointree.fromlist.is_empty() {
         return;
     }
+    let lateral = !query_level_varnos(sub, 1).is_empty();
     // (its own SubLinks first, as pull_up_simple_subquery's pull_up_sublinks)
     let mut sub = (**sub).clone();
     pull_up_sublinks(cat, &mut sub);
     if !is_simple(cat, &sub) {
         return;
+    }
+    // is_simple_subquery's LATERAL restrictions, the semi join being the
+    // lowest outer join: no outer references outside it, nor in or below
+    // an outer join of the subquery
+    if lateral {
+        let mut safe = BTreeSet::new();
+        if let Some(j) = q
+            .jointree
+            .fromlist
+            .iter_mut()
+            .find_map(|n| find_semi(n, rti))
+        {
+            rels_of(&j.larg, &mut safe);
+            rels_of(&j.rarg, &mut safe);
+            join_rtis(&j.larg, &mut safe);
+            join_rtis(&j.rarg, &mut safe);
+        }
+        if sub.jointree.fromlist.iter().any(|n| outer_refs(n, &safe))
+            || refs_outside(&sub.jointree.quals, &safe)
+            || sub
+                .target_list
+                .iter()
+                .any(|t| !level_varnos(&t.expr, 1).is_subset(&safe))
+        {
+            return;
+        }
     }
     if let RteKind::Subquery(dead) = &mut q.rtable[rti - 1].kind {
         dead.rtable.clear();
@@ -886,6 +913,25 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
         conjuncts(t, &mut quals);
     }
     j.quals = (!quals.is_empty()).then(|| and_of(quals));
+}
+
+/// Whether `n`'s join quals read relations of the level above outside
+/// `safe` (none below an outer join): prepjointree.c
+/// `jointree_contains_lateral_outer_refs`.
+fn outer_refs(n: &JoinNode, safe: &BTreeSet<usize>) -> bool {
+    let JoinNode::Join(j) = n else { return false };
+    let none = BTreeSet::new();
+    let safe = if j.jointype == JoinType::Inner {
+        safe
+    } else {
+        &none
+    };
+    outer_refs(&j.larg, safe) || outer_refs(&j.rarg, safe) || refs_outside(&j.quals, safe)
+}
+
+fn refs_outside(e: &Option<Expr>, safe: &BTreeSet<usize>) -> bool {
+    e.as_ref()
+        .is_some_and(|e| !level_varnos(e, 1).is_subset(safe))
 }
 
 /// The semi join whose right side is `rti`.

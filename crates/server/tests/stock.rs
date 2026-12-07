@@ -7737,6 +7737,17 @@ fn sublink_join() {
     difftest_file("sublink_join.sql", include_str!("sql/sublink_join.sql"), 50);
 }
 
+/// `sql/qfuzz_planner.sql` (P1-329: qfuzz's planner wrong results, over
+/// its `qf` schema: hashed EXISTS-as-ANY, IN pullup, gating quals under
+/// FULL JOIN, constant grouping-set keys).
+#[test]
+fn qfuzz_planner() {
+    let text = "SET search_path = qf;\n".to_string()
+        + &difftest::qgen::schema_sql()
+        + include_str!("sql/qfuzz_planner.sql");
+    difftest_file("qfuzz_planner.sql", &text, 10);
+}
+
 /// `sql/join_planning.sql` (P1-123: equivalence classes, outer joins
 /// reduced to inner and anti joins, Material over uncorrelated SubPlans).
 #[test]

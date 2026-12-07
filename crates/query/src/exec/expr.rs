@@ -191,6 +191,7 @@ pub struct SubPlanState {
     /// expression with its hash function and the subquery output column
     /// with its.
     hash: Option<Vec<HashKey>>,
+    unknown_eq_false: bool,
 }
 
 /// A hashed ANY key: outer expression, its hash function, subquery column, its hash function.
@@ -1663,6 +1664,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             } else {
                 None
             },
+            unknown_eq_false: sp.unknown_eq_false,
         })),
     })
 }
@@ -2665,15 +2667,20 @@ impl SubPlanState {
                         _ => None,
                     };
                 }
+                // matches nodeSubplan.c ExecHashSubPlan: no hashnulls table
+                // when UNKNOWN may be FALSE
                 let Some(h) = h else {
+                    if self.unknown_eq_false {
+                        return Ok(Some(Datum::from_bool(false)));
+                    }
                     // a NULL outer key: NULL unless the subquery is empty
                     let mut it = rows.iter();
                     return self.scan(&mut || Ok(it.next().cloned()), row, cx);
                 };
                 let mut it = table.get(&h).into_iter().flatten().map(|&i| &rows[i]);
                 let r = self.scan(&mut || Ok(it.next().cloned()), row, cx)?;
-                if r.as_ref().is_some_and(|d| d.as_bool()) {
-                    return Ok(r);
+                if r.as_ref().is_some_and(|d| d.as_bool()) || self.unknown_eq_false {
+                    return Ok(r.or(Some(Datum::from_bool(false))));
                 }
                 // not found: NULL if a row with a NULL key could match
                 let mut it = nulls.iter().map(|&i| &rows[i]);
