@@ -241,6 +241,7 @@ impl FdwRoutine for FileFdw {
         _rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        _retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath> {
         let startup = restrict.startup;

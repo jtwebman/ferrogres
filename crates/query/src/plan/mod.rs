@@ -6548,10 +6548,7 @@ impl Planner<'_, '_> {
         top_quals: &[Expr],
     ) -> Option<Plan> {
         let q = self.q;
-        // ponytail: window functions over a pushed grouping (their input
-        // target) aren't pushed.
-        if !q.grouping_sets.is_empty() || q.has_window_funcs || q.command_type != CmdType::Select
-        {
+        if !q.grouping_sets.is_empty() || q.command_type != CmdType::Select {
             return None;
         }
         let leaf = (inputs.iter().filter_map(|(c, _)| c.as_ref()))
@@ -6595,10 +6592,29 @@ impl Planner<'_, '_> {
         let est = self.estimator()?;
         let e = est.est(leaf, LVL);
         let in_group = |r: u32| r > 0 && q.group_clause.iter().any(|g| g.tle_sort_group_ref == r);
-        let target: Vec<(&Expr, u32)> = (q.target_list.iter())
+        let mut target: Vec<(&Expr, u32)> = (q.target_list.iter())
+            .filter(|t| !q.has_window_funcs || t.ressortgroupref > 0)
             .map(|t| (&t.expr, t.ressortgroupref))
             .map(|(e, r)| (e, if in_group(r) { r } else { 0 }))
             .collect();
+        if q.has_window_funcs {
+            // make_window_input_target: the other columns flattened to
+            // their Vars and aggregates, window functions to their arguments
+            fn flat<'e>(e: &'e Expr, out: &mut Vec<(&'e Expr, u32)>) {
+                match e {
+                    Expr::Var(v) if v.varlevelsup == 0 => {}
+                    Expr::Aggref(a) if a.agglevelsup == 0 => {}
+                    Expr::GroupingFunc(_) => {}
+                    _ => return e.children().into_iter().for_each(|c| flat(c, out)),
+                }
+                if !out.iter().any(|(x, _)| *x == e) {
+                    out.push((e, 0));
+                }
+            }
+            for t in q.target_list.iter().filter(|t| t.ressortgroupref == 0) {
+                flat(&t.expr, &mut target);
+            }
+        }
         let mut having = Vec::new();
         if let Some(h) = &q.having_qual {
             conjuncts(h.clone(), &mut having);
@@ -6615,7 +6631,12 @@ impl Planner<'_, '_> {
         };
         fn aggrefs<'e>(e: &'e Expr, out: &mut Vec<&'e Aggref>) {
             match e {
-                Expr::Aggref(a) if a.agglevelsup == 0 => out.push(a),
+                Expr::Aggref(a) if a.agglevelsup == 0 => {
+                    // (one transition state per distinct aggregate)
+                    if !out.contains(&&**a) {
+                        out.push(a)
+                    }
+                }
                 _ => e.children().into_iter().for_each(|c| aggrefs(c, out)),
             }
         }
@@ -6648,7 +6669,8 @@ impl Planner<'_, '_> {
         let gp = routine.push_group(&g)?;
         // setrefs.c fix_upper_expr over the scan's tlist (search_indexed_tlist_for_non_var)
         fn over(e: &Expr, tl: &[Expr]) -> Expr {
-            if let Some(i) = tl.iter().position(|t| t == e) {
+            // (search_indexed_tlist_for_non_var leaves a Const)
+            if let Some(i) = tl.iter().position(|t| t == e && !matches!(e, Expr::Const(_))) {
                 return crate::analyze::var(
                     FDW_VARNO,
                     i as i16 + 1,

@@ -98,17 +98,17 @@ impl FdwRoutine for PostgresFdw {
     }
 
     /// `postgresGetForeignPaths`, `estimate_path_cost_size` of a base
-    /// relation. ponytail: the rows retrieved are taken to be all the
-    /// table's (the local conditions' selectivity isn't known here).
+    /// relation.
     fn get_paths(
         &self,
         rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath> {
         let o = rel_options(rel.cat, rel.relid);
-        let retrieved = clamp_row_est(size.tuples);
+        let retrieved = clamp_row_est(retrieved).min(size.tuples.max(1.0));
         let mut startup = restrict.startup;
         let run =
             cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + restrict.per_tuple) * size.tuples;

@@ -5385,12 +5385,17 @@ impl<'a> Estimator<'a> {
                     (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
                 };
                 insert(size.tuples);
-                let quals: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let quals: Vec<&Expr> =
+                    (qual.iter().chain(&f.remote)).chain(merged.iter().copied()).collect();
                 let qc = self.qual_cost(quals.iter().copied());
                 let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
                 insert(rows);
-                let path =
-                    routine.and_then(|r| r.get_paths(&rel, &size, qc, &cp).into_iter().next());
+                // retrieved_rows: before the local conditions
+                let local: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let retrieved = rows / self.selectivity(&local, lvl);
+                let path = routine.and_then(|r| {
+                    (r.get_paths(&rel, &size, qc, retrieved, &cp).into_iter()).next()
+                });
                 // (one doing the ORDER BY or LIMIT too)
                 if let Some((startup, total, rows)) = f.cost {
                     return Est {
@@ -6882,13 +6887,13 @@ impl<'a> Estimator<'a> {
             if split == AggSplit::Final {
                 continue;
             }
-            let ac = self.qual_cost(
-                (a.aggdirectargs.iter())
-                    .chain(a.args.iter().map(|t| &t.expr))
-                    .chain(&a.aggfilter),
-            );
+            let ac = self.qual_cost(a.args.iter().map(|t| &t.expr).chain(&a.aggfilter));
             trans.startup += ac.startup;
             trans.per_tuple += ac.per_tuple;
+            // direct arguments: like the final function's
+            let dc = self.qual_cost(&a.aggdirectargs);
+            fin.startup += dc.startup;
+            fin.per_tuple += dc.per_tuple;
         }
         (trans, fin)
     }

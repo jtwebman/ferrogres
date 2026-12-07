@@ -9,7 +9,7 @@ use crate::nodes::ForeignScan;
 use crate::plan::cost::clamp_row_est;
 
 /// `DEFAULT_FDW_SORT_MULTIPLIER`.
-const SORT_MULTIPLIER: f64 = 1.05;
+const SORT_MULTIPLIER: f64 = 1.2;
 
 /// The scan doing `f`'s ORDER BY and LIMIT too, and its costs; `None` if
 /// it can't.

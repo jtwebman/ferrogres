@@ -9,11 +9,12 @@ use crate::fdw::{GroupPlan, GroupRel};
 use crate::nodes::{Expr, ForeignScan};
 use crate::plan::cost::clamp_row_est;
 
-/// `pull_var_clause(PVC_INCLUDE_AGGREGATES)`: the aggregates and the Vars
-/// outside them.
+/// `pull_var_clause(PVC_INCLUDE_AGGREGATES)`: the aggregates (and
+/// GROUPING()s) and the Vars outside them.
 fn aggs_and_vars<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match e {
         Expr::Aggref(a) if a.agglevelsup == 0 => out.push(e),
+        Expr::GroupingFunc(_) => out.push(e),
         Expr::Var(v) if v.varlevelsup == 0 => out.push(e),
         _ => e.children().into_iter().for_each(|c| aggs_and_vars(c, out)),
     }
@@ -68,7 +69,7 @@ pub(super) fn push_group(g: &GroupRel) -> Option<GroupPlan> {
             if !found.iter().all(|x| ok(x)) {
                 return None;
             }
-            for a in found.into_iter().filter(|x| matches!(x, Expr::Aggref(_))) {
+            for a in found.into_iter().filter(|x| !matches!(x, Expr::Var(_))) {
                 add_flat(&mut tlist, a);
             }
         }
@@ -77,7 +78,7 @@ pub(super) fn push_group(g: &GroupRel) -> Option<GroupPlan> {
     for c in &local {
         let mut found = Vec::new();
         aggs_and_vars(c, &mut found);
-        for a in found.into_iter().filter(|x| matches!(x, Expr::Aggref(_))) {
+        for a in found.into_iter().filter(|x| !matches!(x, Expr::Var(_))) {
             if !ok(a) {
                 return None;
             }

@@ -252,11 +252,13 @@ pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignPaths`: the scan's paths, `rows` its rows after the
     /// quals, `restrict` their cost. ponytail: the planner takes the
     /// first (the wrappers have one, unparameterized and unsorted).
+    /// `retrieved`: the rows it fetches (before the local quals).
     fn get_paths(
         &self,
         rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath>;
 
