@@ -2327,6 +2327,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/types/src/case_mode.rs, scripts/gen-unicode-tables.py
 - do: from P1-327: stock uses strlower_libc_sb when pg_database_encoding_max_length() == 1; we take the UTF-8 path. CaseMode needs the encoding plus 256-entry tables per single-byte ctype (en_US.ISO8859-1 exists on macOS for a dump). Affects lower/upper/initcap, pg_trgm, jsonpath (ponytail notes at CaseMode::libc and pg_trgm is_word).
 
+### P2-67 GIN fastupdate: deleted pending-list pages never reused (index bloat)
+- status: doing (p2-67)
+- deps: none
+- owns: crates/storage (gin fast/pending list, FSM for indexes)
+- do: from P1-336: a fastupdate trigram GIN index had 2380 pages vs stock's 1228; pending-list pages deleted when the list is cleaned aren't recorded in the index FSM (ginfast.c shiftList / ginInsertCleanup -> RecordFreeIndexPage, IndexFreeSpaceMapVacuum) and new pages always extend. Match stock's page reuse (GinNewBuffer -> GetFreeIndexPage) so page counts and layout match.
+
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
 - deps: P1-328, P1-329, P1-330, P1-331
