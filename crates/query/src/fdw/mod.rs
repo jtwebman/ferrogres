@@ -155,7 +155,11 @@ pub(crate) type Validator = fn(&CatalogSnapshot, Oid, &[String], Oid) -> Result<
 
 /// The validator function `prosrc` of a wrapper we implement, if it is one.
 pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
-    (prosrc == "file_fdw_validator").then_some(file_fdw::validator as _)
+    match prosrc {
+        "file_fdw_validator" => Some(file_fdw::validator as _),
+        "dblink_fdw_validator" => Some(crate::dblink::fdw_validator as _),
+        _ => None,
+    }
 }
 
 /// A scan of `relid` with quals `qual`: for a foreign table, its plan

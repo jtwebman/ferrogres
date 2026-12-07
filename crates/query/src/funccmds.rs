@@ -1835,6 +1835,7 @@ fn validate(
                     || (module == "tablefunc"
                         && crate::exec::tablefuncs::native(&p.prosrc).is_some())
                     || crate::exec::funcs::c_function(p).is_some()
+                    || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

@@ -124,6 +124,8 @@ pub fn is_module(module: &str) -> bool {
             | "tsm_system_rows"
             | "tsm_system_time"
             | "file_fdw"
+            | "dblink"
+            | "postgres_fdw"
             | "_int"
             | "isn"
             | "ltree"

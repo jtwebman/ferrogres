@@ -1997,10 +1997,43 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pg_stash_advice" {
         return crate::stash_advice::native(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "dblink" {
+        return crate::dblink::native(&p.prosrc, p.prosecdef);
+    }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
     }
     Some(match p.prosrc.as_str() {
+        // until the backend (session) `pid` is gone
+        "wait_pid" => Native::Scalar(|cx, a| {
+            let env = cx.env()?;
+            if !env.superuser {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "must be superuser to check PID liveness"
+                ));
+            }
+            let pid = a[0].as_ref().map_or(0, |d| d.as_i32());
+            while (env.session.signal.as_ref()).is_some_and(|f| f(pid, crate::Sig::Exists)) {
+                if env.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(error!(
+                        sqlstate::QUERY_CANCELED,
+                        "canceling statement due to user request"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(Some(Datum::ByVal(0)))
+        }),
+        // a per-session environment (libpq connections read it)
+        "regress_setenv" => Native::Scalar(|cx, a| {
+            let (Some(k), Some(v)) = (&a[0], &a[1]) else {
+                return Ok(None);
+            };
+            let s = |d: &Datum| String::from_utf8_lossy(d.as_bytes()).into_owned();
+            cx.env()?.session.env_vars.borrow_mut().insert(s(k), s(v));
+            Ok(Some(Datum::ByVal(0)))
+        }),
         "binary_coercible" => Native::Scalar(|cx, a| {
             let (Some(s), Some(t)) = (&a[0], &a[1]) else {
                 return Ok(None);
