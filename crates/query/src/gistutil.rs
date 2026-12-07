@@ -90,6 +90,7 @@ pub(crate) fn column_opclass(
     valtype: Oid,
     attoptions: &[String],
     limits: [f64; 3],
+    natts: usize,
 ) -> Result<Arc<dyn GistOpclass>> {
     let siglen = attoptions
         .iter()
@@ -111,6 +112,16 @@ pub(crate) fn column_opclass(
             limits,
             siglen: siglen.unwrap_or(contrib::TRGM_GIST_SIGLEN_DEFAULT),
         }));
+    }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("btree_gist") {
+        let order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
+            cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
+        } else {
+            Vec::new()
+        };
+        return Ok(Arc::from(
+            contrib::btree_gist(&p.prosrc, natts, &order).ok_or_else(|| unsupported(&o.opcname))?,
+        ));
     }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
@@ -180,7 +191,14 @@ fn gist_index_limits(
             .get(i)
             .and_then(|a| a.attoptions.as_deref())
             .unwrap_or(&[]);
-        ops.push(column_opclass(cat, ind.indclass[i], t, opts, limits)?);
+        ops.push(column_opclass(
+            cat,
+            ind.indclass[i],
+            t,
+            opts,
+            limits,
+            cols.len(),
+        )?);
     }
     Ok(GistIndex {
         loc: cat.locator(c, index)?,

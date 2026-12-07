@@ -1277,10 +1277,20 @@ fn exclusion_op(
         return Ok(opid);
     }
     // gist_translate_cmptype_common: COMPARE_EQ = RTEqual, COMPARE_OVERLAP = RTOverlap
-    let (strat, cmptype, what) = if i + 1 == nkey {
-        (3, 7, "overlaps")
+    let (cmptype, what) = if i + 1 == nkey {
+        (7, "overlaps")
     } else {
-        (18, 3, "equality")
+        (3, "equality")
+    };
+    let strat = match crate::fkeys::gist_translate_cmptype(cat, fam, cmptype) {
+        0 if cat.amproc(fam, 2276, 2276, 12).is_none() => {
+            if cmptype == 7 {
+                3
+            } else {
+                18
+            }
+        }
+        s => s,
     };
     let t = oc.opcintype;
     let tname = cx.format_type(t);
@@ -1668,18 +1678,18 @@ fn clone_index(
         .rows
         .constraint
         .iter()
-        .find(|c| c.conindid == parent_index && matches!(c.contype, b'p' | b'u'));
+        .find(|c| c.conindid == parent_index && matches!(c.contype, b'p' | b'u' | b'x'));
     let colnames: Vec<String> = pcols.iter().map(|a| a.attname.clone()).collect();
     let nsp = crel.relnamespace;
     let name = match pcon {
         Some(c) if c.contype == b'p' => {
             choose_relation_name(cat, &crel.relname, "", "pkey", nsp, true)
         }
-        Some(_) => choose_relation_name(
+        Some(c) => choose_relation_name(
             cat,
             &crel.relname,
             &index_name_addition(&colnames),
-            "key",
+            if c.contype == b'x' { "excl" } else { "key" },
             nsp,
             true,
         ),

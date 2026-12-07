@@ -108,6 +108,8 @@ pub(crate) fn column_opclass(
             return Err(unsupported(&o.opcname));
         }
         Box::new(contrib::TrgmGin { limits })
+    } else if contrib_lib == Some("btree_gin") {
+        contrib::btree_gin(&p.prosrc).ok_or_else(|| unsupported(&o.opcname))?
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
         types::gin::opclass(&p.prosrc, elem).ok_or_else(|| unsupported(&o.opcname))?
@@ -268,7 +270,7 @@ impl GinKeys {
             let Some(v) = q.arg.eval(&[], cx, None)? else {
                 return Ok(None);
             };
-            let query = self.info.ops[q.col - 1].extract_query(&v, q.strategy)?;
+            let query = self.info.ops[q.col - 1].extract_query_dt(&v, q.strategy, cx.io.dt)?;
             let mut mode = query.search_mode;
             if !(SEARCH_MODE_DEFAULT..=SEARCH_MODE_ALL).contains(&mode) {
                 mode = SEARCH_MODE_ALL;

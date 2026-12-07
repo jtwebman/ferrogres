@@ -1820,6 +1820,11 @@ impl Rel<'_, '_> {
     /// `match_clause_to_indexcol`.
     fn match_clause_to_col(&self, ix: &IndexOpt, col: usize, clause: &Expr) -> Option<IClause> {
         let fam = ix.opfamily[col];
+        if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
+            && let Some(c) = self.match_boolean(ix, col, clause)
+        {
+            return Some(c);
+        }
         // (function calls: their support functions' index conditions)
         // GIN: operator clauses only (no amsearcharray, amsearchnulls)
         let gin = ix.gin.is_some();
@@ -1838,11 +1843,6 @@ impl Rel<'_, '_> {
         // amsearcharray, amsearchnulls)
         if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_) | Expr::Func(_)) {
             return None;
-        }
-        if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
-            && let Some(c) = self.match_boolean(ix, col, clause)
-        {
-            return Some(c);
         }
         let one = |q: Expr| {
             Some(IClause {
