@@ -10,7 +10,9 @@
 //! with the costs of [`Estimator`] (costsize.c).
 //!
 //! Inner joins and the FROM list are flattened into one join problem
-//! whose items are joined in any order; each WHERE or inner ON conjunct
+//! whose items are joined in any order (within `join_collapse_limit` /
+//! `from_collapse_limit`: past them a sub-joinlist is a sub-problem,
+//! [`Item::Sub`]); each WHERE or inner ON conjunct
 //! goes to the scan of the one relation it reads, else to the lowest join
 //! that has all its relations. An outer join is built as one item: its
 //! two sides are join problems of their own, an ON conjunct on its
@@ -38,8 +40,8 @@
 //! open (no parameterized join paths otherwise), no `have_join_order_restriction` for
 //! semi and anti joins (a clauseless join one needs is tried only when a
 //! level has no other join), no incremental sort, ORDER BY's order is used only without
-//! LIMIT, and problems of more than eight items (or with LATERAL
-//! references) keep the FROM order of nested loops.
+//! LIMIT, and problems of more than eight items (or `geqo_threshold`: no
+//! GEQO; or with LATERAL references) keep the FROM order of nested loops.
 
 use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
