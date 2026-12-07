@@ -118,6 +118,50 @@ pub(crate) trait ForeignScanState {
     fn end(&mut self, cx: &ExecCx) -> Result<()>;
 }
 
+/// A relation's `fdw_private` for join and upper relation pushdown: the
+/// wrapper's state of a base or join relation it may push down.
+pub(crate) type RelPrivate = std::rc::Rc<dyn std::any::Any>;
+
+/// A base relation's scan as join pushdown sees it (`GetForeignRelSize`'s
+/// `fdw_private`).
+pub(crate) struct BaseRel<'a> {
+    pub rel: ForeignRel<'a>,
+    pub rti: usize,
+    /// The scan's quals the wrapper checks, and the ones left to the
+    /// executor (`remote_conds`, `local_conds`).
+    pub remote: &'a [Expr],
+    pub local: &'a [Expr],
+    /// The scan's plan node part.
+    pub scan: &'a ForeignScan,
+    /// The scan's rows (after all its quals), and its quals' cost.
+    pub rows: f64,
+    pub restrict: QualCost,
+    pub cp: &'a Params,
+}
+
+/// What `GetForeignJoinPaths` is given: one join relation, from its first
+/// pair of input relations.
+pub(crate) struct JoinRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub est: &'a crate::explain::Estimator<'a>,
+    pub cp: &'a Params,
+    pub jointype: parser::ast::JoinType,
+    pub outer: &'a RelPrivate,
+    pub inner: &'a RelPrivate,
+    /// The join's restriction clauses, each with whether it is pushed
+    /// down to the join (`RINFO_IS_PUSHED_DOWN`: not an outer join's ON
+    /// clause).
+    pub restrict: Vec<(&'a Expr, bool)>,
+    /// The join relation's rows.
+    pub rows: f64,
+    /// A PlaceHolderVar is evaluated inside the join (not at its top).
+    pub phv_inside: bool,
+    /// `relation_index` (subquery aliases).
+    pub index: usize,
+    /// The query level for `est`.
+    pub lvl: usize,
+}
+
 /// `FdwRoutine`: a wrapper's callbacks.
 pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignRelSize`.
@@ -153,7 +197,9 @@ pub(crate) trait FdwRoutine: Sync {
         args: &[(Oid, Option<types::Datum>)],
     ) -> Result<Box<dyn ForeignScanState>>;
 
-    /// `ExplainForeignScan`: its extra lines.
+    /// `ExplainForeignScan`: its extra lines; `names` gives a range table
+    /// index's table and EXPLAIN's name for it (a join's `Relations`).
+    #[allow(clippy::too_many_arguments)]
     fn explain_scan(
         &self,
         cat: &CatalogSnapshot,
@@ -161,8 +207,34 @@ pub(crate) trait FdwRoutine: Sync {
         scan: &ForeignScan,
         costs: bool,
         verbose: bool,
+        names: &dyn Fn(usize) -> (Oid, String),
         out: &mut crate::explain::format::Out,
     );
+
+    /// The `fdw_private` of a base relation's scan for join pushdown
+    /// (`None`: it can't be joined remotely).
+    fn base_private(&self, _b: &BaseRel) -> Option<RelPrivate> {
+        None
+    }
+
+    /// `GetForeignJoinPaths`: the join relation's `fdw_private` and its
+    /// path, if the wrapper can do the join.
+    fn get_join_paths(&self, _j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
+        None
+    }
+
+    /// `GetForeignPlan` of a join relation: its quals the executor checks,
+    /// `fdw_private` and `fdw_exprs`; `target` gives the columns a
+    /// relation (by its base relations) returns, the join's first.
+    #[allow(clippy::type_complexity)]
+    fn get_join_plan(
+        &self,
+        _cat: &CatalogSnapshot,
+        _private: &RelPrivate,
+        _target: &dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
+    ) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
+        unreachable!("get_join_paths returned no path")
+    }
 
     /// `ImportForeignSchema`: the CREATE FOREIGN TABLE commands for the
     /// remote schema; `None` where the wrapper can't.
@@ -244,6 +316,12 @@ pub(crate) trait FdwRoutine: Sync {
 
     /// `AnalyzeForeignTable`: the table's pages if it can be analyzed.
     fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    /// The table's pages where [`FdwRoutine::analyze_table`] can't tell
+    /// without a session (postgres_fdw asks the remote server).
+    fn analyze_pages(&self, _cx: &ExecCx, _relid: Oid) -> Result<Option<u32>> {
         Ok(None)
     }
 
@@ -338,13 +416,15 @@ pub(crate) fn scan_node(
         width: 0,
         lock,
     };
-    let (qual, private, exprs) = r.get_plan(&rel, qual.clone())?;
+    let (local, private, exprs) = r.get_plan(&rel, qual.clone())?;
+    let remote = qual.into_iter().filter(|q| !local.contains(q)).collect();
     Ok((
-        qual,
+        local,
         Some(Box::new(ForeignScan {
             private,
             exprs,
             operation: None,
+            remote,
         })),
     ))
 }

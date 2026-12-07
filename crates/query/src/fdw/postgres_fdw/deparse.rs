@@ -23,9 +23,36 @@ pub(crate) struct Ctx<'a> {
     pub exts: &'a [Oid],
     /// Qualify columns with `r<n>` (joins); 0: no qualifier.
     pub qualify: usize,
+    /// A join's base relations (range table index, table): a Var of one
+    /// is `r<n>.col`, of another relation a parameter. Empty: a scan of
+    /// `relid`.
+    pub rels: &'a [(usize, Oid)],
+    /// The relations deparsed as subqueries (`lower_subquery_rels`): their
+    /// alias index and output columns (a Var of one is `s<n>.c<k>`).
+    pub subqs: &'a [Subq],
+}
+
+/// A relation deparsed as a subquery: its base relations, alias index
+/// (`relation_index`) and the columns it returns.
+pub(crate) struct Subq {
+    pub relids: Vec<usize>,
+    pub index: usize,
+    pub cols: Vec<(usize, i16)>,
 }
 
 impl Ctx<'_> {
+    /// A Var's table and the qualifier of its columns (`None`: another
+    /// relation's).
+    fn var_rel(&self, varno: usize) -> Option<(Oid, usize)> {
+        if self.rels.is_empty() {
+            return Some((self.relid, self.qualify));
+        }
+        self.rels
+            .iter()
+            .find(|r| r.0 == varno)
+            .map(|&(rti, relid)| (relid, rti))
+    }
+
     /// `is_shippable`.
     // matches contrib/postgres_fdw/shippable.c is_shippable
     fn shippable(&self, oid: Oid, class: Oid) -> bool {
@@ -125,7 +152,7 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
     let (collation, state) = match e {
         Expr::Var(v) => {
             if v.varlevelsup == 0 {
-                if v.varattno < 0 && v.varattno != -1 {
+                if v.varattno < 0 && v.varattno != -1 || cx.var_rel(v.varno).is_none() {
                     return false;
                 }
                 let c = v.varcollid;
@@ -404,6 +431,19 @@ pub(crate) fn relation(cat: &CatalogSnapshot, relid: Oid) -> String {
 
 /// `deparseColumnRef` of a column of the scanned table.
 fn column_ref(cx: &Ctx, buf: &mut String, attnum: i16) {
+    column_ref_of(cx, buf, cx.relid, cx.qualify, attnum)
+}
+
+/// `deparseColumnRef` of column `attnum` of `relid`, qualified with
+/// `r<qualify>` if not 0.
+fn column_ref_of(cx: &Ctx, buf: &mut String, relid: Oid, qualify: usize, attnum: i16) {
+    let cx = &Ctx {
+        relid,
+        qualify,
+        rels: &[],
+        subqs: &[],
+        ..*cx
+    };
     let q = |buf: &mut String| {
         if cx.qualify > 0 {
             buf.push_str(&format!("r{}.", cx.qualify));
@@ -534,7 +574,17 @@ impl Expr2Sql<'_, '_> {
     /// `deparseExpr`.
     pub(crate) fn expr(&mut self, e: &Expr) {
         match e {
-            Expr::Var(v) if v.varlevelsup == 0 => column_ref(self.cx, &mut self.buf, v.varattno),
+            Expr::Var(v) if v.varlevelsup == 0 && self.cx.var_rel(v.varno).is_some() => {
+                // deparseVar: a column of a lower subquery is its alias
+                if let Some(sq) = self.cx.subqs.iter().find(|q| q.relids.contains(&v.varno)) {
+                    let k = sq.cols.iter().position(|c| *c == (v.varno, v.varattno));
+                    self.buf
+                        .push_str(&format!("s{}.c{}", sq.index, k.map_or(0, |k| k + 1)));
+                    return;
+                }
+                let (relid, q) = self.cx.var_rel(v.varno).expect("checked");
+                column_ref_of(self.cx, &mut self.buf, relid, q, v.varattno)
+            }
             Expr::Var(v) => self.param(e, v.vartype, v.vartypmod),
             Expr::Const(c) => self.constant(c, 0),
             Expr::Param(p) => self.param(e, p.paramtype, p.paramtypmod),

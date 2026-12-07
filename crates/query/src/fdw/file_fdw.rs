@@ -295,6 +295,7 @@ impl FdwRoutine for FileFdw {
         _scan: &crate::nodes::ForeignScan,
         costs: bool,
         _verbose: bool,
+        _names: &dyn Fn(usize) -> (Oid, String),
         out: &mut crate::explain::format::Out,
     ) {
         let Ok((name, is_program, _)) = get_options(cat, relid) else {

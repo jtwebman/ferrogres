@@ -848,6 +848,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             pw: self.pw,
             kid: Some(kd),
             top_pw: RefCell::default(),
+            top_fdw: RefCell::default(),
             pairs: self.pairs,
             joininfo: RefCell::default(),
             ec_made: self.ec_made,
@@ -887,6 +888,8 @@ impl<'s, 'a> Solver<'s, 'a> {
                     let kid = &self.kids[i];
                     let (paths, _, relids) = kid.item(&Item::Rel(c.rti))?;
                     Some(JoinRel {
+                        fdw: None,
+                        fdw_tried: false,
                         mask,
                         rows: cheapest(&paths).est.rows,
                         relids,
@@ -1430,6 +1433,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             return Ok(None);
         };
         let wrap = |pw, relids| JoinRel {
+            fdw: None,
+            fdw_tried: false,
             mask: 0,
             relids,
             rows: 0.0,
@@ -1503,6 +1508,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             };
             let pw = kid.outer_partitionwise(oj, (sub_pw(kl)?, sub_pw(kr)?), &mut paths)?;
             pj.kids[i] = Some(JoinRel {
+                fdw: None,
+                fdw_tried: false,
                 mask: 0,
                 relids: &kl.relids | &kr.relids,
                 rows: cheapest(&paths).est.rows,
@@ -1515,6 +1522,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             });
         }
         let mut rel = JoinRel {
+            fdw: None,
+            fdw_tried: false,
             mask: 0,
             relids: &l.relids | &r.relids,
             rows: 0.0,

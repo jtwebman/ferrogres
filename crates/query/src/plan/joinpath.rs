@@ -1667,6 +1667,9 @@ enum Shape {
         sort: Option<Vec<Pk>>,
         hash: Option<AggHash>,
     },
+    /// A join the foreign tables' wrapper does remotely (a `ForeignPath`
+    /// of a join relation).
+    Foreign(Rc<FdwRel>, BTreeSet<usize>, Est),
     /// Eager aggregation's Partial Agg of a grouped relation over `child`
     /// (sorted on the keys first if `sort`; hashed with `hash`).
     PartialAgg {
@@ -2027,6 +2030,10 @@ fn cheapest_for_pathkeys<'p>(list: &'p [Path], keys: &[Pk], startup: bool) -> Op
 /// A join relation of a problem: its items (bitmask), relations, rows
 /// and paths.
 struct JoinRel {
+    /// What the wrapper of its foreign tables knows of it (`fdw_private`;
+    /// set once, from the first pair of input relations: `fdw_tried`).
+    fdw: Option<FdwRel>,
+    fdw_tried: bool,
     mask: Mask,
     relids: BTreeSet<usize>,
     rows: f64,
@@ -2042,6 +2049,15 @@ struct JoinRel {
     grouped: Option<Box<eager::Grouped>>,
     /// Its parameterized paths.
     param: ParamRel,
+}
+
+/// A relation the wrapper of its foreign tables can do remotely: one of
+/// them (the routine's), their server, and the wrapper's state.
+#[derive(Clone)]
+struct FdwRel {
+    relid: Oid,
+    server: Oid,
+    private: crate::fdw::RelPrivate,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -2191,6 +2207,8 @@ struct Solver<'s, 'a> {
     /// The partitioning of the last solved problem's (or outer join
     /// item's) relation.
     top_pw: RefCell<Option<Box<partwise::PwJoin>>>,
+    /// Its wrapper's state, if its foreign tables' wrapper can do it.
+    top_fdw: RefCell<Option<FdwRel>>,
     /// The join clauses pushed into LATERAL TABLESAMPLE scans (still join
     /// clauses for `have_partkey_equi_join`).
     lat_quals: &'s [Expr],
@@ -4272,7 +4290,7 @@ impl<'a> Solver<'_, 'a> {
                         .chain(qual.iter().copied())
                         .all(|c| super::parallel::safe(cat, [&self.clauses[c]]))
             }
-            Shape::Gather { .. } => false,
+            Shape::Gather { .. } | Shape::Foreign(..) => false,
             Shape::Dummy(..) => true,
             Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
@@ -4918,12 +4936,12 @@ impl<'a> Solver<'_, 'a> {
         let mut grouped: HashMap<Mask, eager::Grouped> = HashMap::new();
         // (an outer join item's partitioning comes with its paths)
         let base: Vec<_> = (p.items.iter())
-            .map(|it| Ok((self.item(it)?, self.top_pw.take())))
+            .map(|it| Ok((self.item(it)?, self.top_pw.take(), self.top_fdw.take())))
             .collect::<Result<_>>()?;
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<Mask, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
-        for (k, ((paths, partial, relids), opw)) in base.into_iter().enumerate() {
+        for (k, ((paths, partial, relids), opw, fdw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
             levels[1].push(rels.len());
             let safe = matches!(p.items[k], Item::Rel(r) if self.rel_safe(r));
@@ -4946,9 +4964,16 @@ impl<'a> Solver<'_, 'a> {
                     (pw, ..) => pw,
                 },
             };
+            let rows = cheapest(&paths).est.rows;
+            let fdw = match &p.items[k] {
+                Item::Rel(r) => self.base_fdw(*r, rows),
+                _ => fdw,
+            };
             rels.push(JoinRel {
+                fdw,
+                fdw_tried: true,
                 mask: 1 << k,
-                rows: cheapest(&paths).est.rows,
+                rows,
                 relids,
                 paths,
                 partial,
@@ -5209,6 +5234,8 @@ impl<'a> Solver<'_, 'a> {
                 let mut rel = std::mem::replace(
                     &mut rels[j],
                     JoinRel {
+                        fdw: None,
+                        fdw_tried: false,
                         mask: 0,
                         relids: BTreeSet::new(),
                         rows: 0.0,
@@ -5298,6 +5325,7 @@ impl<'a> Solver<'_, 'a> {
         };
         // (variable-free conjuncts aren't in the child joins)
         *self.top_pw.borrow_mut() = rels[top].pw.take().filter(|_| p.consts.is_empty());
+        *self.top_fdw.borrow_mut() = rels[top].fdw.clone().filter(|_| p.consts.is_empty());
         let top = &rels[top];
         *self.top_partial.borrow_mut() = top.partial.clone();
         if eager.is_some()
@@ -5474,6 +5502,119 @@ impl<'a> Solver<'_, 'a> {
     /// unique, any relation). `masks`: the items each clause reads (a semi
     /// or anti join's quals with its RHS item).
     #[allow(clippy::too_many_arguments)]
+    /// `GetForeignRelSize`'s `fdw_private` of base relation `r` if it is
+    /// a foreign table scan (`set_foreign_rel_properties`).
+    fn base_fdw(&self, r: usize, rows: f64) -> Option<FdwRel> {
+        let plan = &self.plans.get(&r)?.first()?.0;
+        let Plan::SeqScan {
+            relid,
+            cols,
+            qual,
+            fdw: Some(f),
+            ..
+        } = plan
+        else {
+            return None;
+        };
+        let cat = self.est.cat;
+        if f.operation.is_some() || !self.req(&BTreeSet::from([r])).is_empty() {
+            return None;
+        }
+        let routine = crate::fdw::routine_by_relid(cat, *relid).ok()?;
+        let restrict =
+            (self.est.cp).qual_cost(cat, qual.iter().chain(&f.remote), &|_| Default::default());
+        let private = routine.base_private(&crate::fdw::BaseRel {
+            rel: crate::fdw::ForeignRel {
+                cat,
+                relid: *relid,
+                cols,
+                width: self.est.est(plan, LVL).width,
+                lock: "",
+            },
+            rti: r,
+            remote: &f.remote,
+            local: qual,
+            scan: f,
+            rows,
+            restrict,
+            cp: &self.est.cp,
+        })?;
+        Some(FdwRel {
+            relid: *relid,
+            server: cat.foreign_table(*relid)?.ftserver,
+            private,
+        })
+    }
+
+    /// `GetForeignJoinPaths`, once per join relation (its first pair of
+    /// input relations, `outer` first): the wrapper's path of the join.
+    fn foreign_join(
+        &self,
+        rels: &mut [JoinRel],
+        j: usize,
+        (a, b): (usize, usize),
+        jointype: JoinType,
+        restrict: Vec<(usize, bool)>,
+        list: &mut Vec<Path>,
+    ) {
+        if std::mem::replace(&mut rels[j].fdw_tried, true) {
+            return;
+        }
+        let (Some(o), Some(i)) = (&rels[a].fdw, &rels[b].fdw) else {
+            return;
+        };
+        let jrels = &rels[j].relids;
+        if o.server != i.server || !self.req(jrels).is_empty() {
+            return;
+        }
+        let cat = self.est.cat;
+        let Ok(routine) = crate::fdw::routine_by_relid(cat, o.relid) else {
+            return;
+        };
+        let jin = crate::fdw::JoinRel {
+            cat,
+            est: self.est,
+            cp: &self.est.cp,
+            jointype,
+            outer: &o.private,
+            inner: &i.private,
+            restrict: (restrict.iter())
+                .map(|&(c, pushed)| (&self.clauses[c], pushed))
+                .collect(),
+            rows: rels[j].rows,
+            phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
+            index: jrels.last().copied().unwrap_or(0) + j,
+            lvl: LVL,
+        };
+        let Some((private, fp)) = routine.get_join_paths(&jin) else {
+            return;
+        };
+        let fr = FdwRel {
+            relid: o.relid,
+            server: o.server,
+            private,
+        };
+        let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
+        let est = Est {
+            startup: fp.startup,
+            total: fp.total,
+            rows: rels[j].rows,
+            width,
+        };
+        let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
+        rels[j].fdw = Some(fr);
+        self.add_path(
+            list,
+            Path {
+                par_unsafe: true,
+                disabled: 0,
+                est,
+                shape: Rc::new(shape),
+                pathkeys: Vec::new(),
+            },
+        );
+    }
+
     fn make_join_rel(
         &self,
         rels: &mut Vec<JoinRel>,
@@ -5654,6 +5795,8 @@ impl<'a> Solver<'_, 'a> {
                     && super::parallel::safe(self.est.cat, self.exprs(&restrict));
                 let pw = self.joinrel_pw(&rels[pw_l], &rels[pw_r], pw_jt, &pw_quals);
                 rels.push(JoinRel {
+                    fdw: None,
+                    fdw_tried: false,
                     mask: m,
                     relids,
                     rows,
@@ -5739,6 +5882,10 @@ impl<'a> Solver<'_, 'a> {
                 rows,
                 Some((&mut pr, &rels[a].param.paths, bpp, &src, psjs)),
             );
+            let restrict_pd = (sj.on.iter().map(|&c| (c, false)))
+                .chain(restrict.iter().map(|&c| (c, true)))
+                .collect();
+            self.foreign_join(rels, j, (a, b), JoinType::Left, restrict_pd, &mut list);
             rels[j].paths = list;
             rels[j].partial = plist;
             rels[j].param = pr;
@@ -5780,6 +5927,8 @@ impl<'a> Solver<'_, 'a> {
                     self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
                 }
             }
+            let restrict_pd = restrict.iter().map(|&c| (c, true)).collect();
+            self.foreign_join(rels, j, (r1, r2), JoinType::Inner, restrict_pd, &mut list);
             rels[j].paths = list;
             rels[j].partial = plist;
             rels[j].param = pr;
@@ -5849,6 +5998,12 @@ impl<'a> Solver<'_, 'a> {
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
         }
+        let jt = match full {
+            true => sj.jointype,
+            false => JoinType::UniqueInner,
+        };
+        let restrict_pd = restrict.iter().map(|&c| (c, true)).collect();
+        self.foreign_join(rels, j, (a, b), jt, restrict_pd, &mut list);
         rels[j].paths = list;
         let jointype = sj.jointype;
         Some((
@@ -6092,6 +6247,8 @@ impl<'a> Solver<'_, 'a> {
             let prows = unique(&x.partial, &mut |p| add_path(&mut partial, p, false));
             if !partial.is_empty() {
                 let mut pu = JoinRel {
+                    fdw: None,
+                    fdw_tried: false,
                     mask: x.mask,
                     relids: x.relids.clone(),
                     rows: prows,
@@ -7107,6 +7264,7 @@ impl Planner<'_, '_> {
                     pw: pw.as_ref(),
                     kid: None,
                     top_pw: RefCell::default(),
+                    top_fdw: RefCell::default(),
                     lat_quals: &lat_quals,
                     pairs: &pairs,
                     joininfo: RefCell::default(),
@@ -7308,6 +7466,7 @@ impl Planner<'_, '_> {
             pvars: &bpvars,
             ec_made: &ec_made,
             join_order: &self.join_order,
+            attr_needed: &self.attr_needed,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -7703,7 +7862,7 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
         | Shape::Gather { child: c, .. }
         | Shape::PartialAgg { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
-        Shape::PwAppend(_, r, _) => r.clone(),
+        Shape::PwAppend(_, r, _) | Shape::Foreign(_, r, _) => r.clone(),
     }
 }
 
@@ -7736,6 +7895,8 @@ struct Builder<'b> {
     ec_made: &'b RefCell<EcMade>,
     /// The join relations' column orders.
     join_order: &'b super::JoinOrder,
+    /// [`super::Level::attr_needed`].
+    attr_needed: &'b super::AttrNeeded,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -7969,6 +8130,62 @@ impl Builder<'_> {
 
     /// The Var of column `a` of relation `r` a join returns, typed (a
     /// table's column or a join PlaceHolderVar; else untyped).
+    /// The columns of `rels`' base relations needed above their join
+    /// (`build_joinrel_tlist`'s `reltarget`), in its order.
+    fn reltarget(&self, rels: &BTreeSet<usize>) -> Vec<(usize, i16)> {
+        let mut keys = Vec::new();
+        for &r in rels {
+            let scan = self.plans.get(&r).and_then(|ps| ps.first()).map(|p| &p.0);
+            let Some(Plan::SeqScan { cols, .. }) = scan else {
+                continue;
+            };
+            for &a in cols {
+                let needed = !self.scan_only.contains(&(r, a))
+                    && (self.attr_needed.get(&(r, a)))
+                        .is_none_or(|at| at.iter().any(|s| s.is_empty() || !s.is_subset(rels)));
+                if needed {
+                    keys.push((r, a));
+                }
+            }
+        }
+        (self.join_order.order(rels, &keys).into_iter())
+            .map(|k| keys[k])
+            .collect()
+    }
+
+    /// The Foreign Scan of a join its wrapper does
+    /// (`create_foreignscan_plan` of a join relation).
+    fn foreign_join(&self, fr: &FdwRel, relids: &BTreeSet<usize>, est: &Est) -> Plan {
+        let target = |s: &BTreeSet<usize>| -> Vec<Expr> {
+            (self.reltarget(s).into_iter())
+                .map(|(r, a)| self.col_var(r, a))
+                .collect()
+        };
+        let routine =
+            crate::fdw::routine_by_relid(self.cat, fr.relid).expect("the wrapper made the path");
+        let (qual, private, exprs) = routine.get_join_plan(self.cat, &fr.private, &target);
+        // (the columns returned, then the ones the local quals read)
+        let mut layout = self.reltarget(relids);
+        for v in qual.iter().flat_map(|q| q.vars()) {
+            if v.varlevelsup == 0 && !layout.contains(&(v.varno, v.varattno)) {
+                layout.push((v.varno, v.varattno));
+            }
+        }
+        Plan::ForeignRel {
+            relid: fr.relid,
+            relids: relids.iter().copied().collect(),
+            layout,
+            qual,
+            fdw: Box::new(ForeignScan {
+                private,
+                exprs,
+                operation: None,
+                remote: Vec::new(),
+            }),
+            cost: (est.startup, est.total, est.rows),
+        }
+    }
+
     fn col_var(&self, r: usize, a: i16) -> Expr {
         if let Some(p) = self.phvs.iter().find(|p| (p.0, p.1) == (r, a)) {
             return crate::analyze::var(r, a, p.2.typ(), p.2.typmod(), p.2.collation());
@@ -8191,6 +8408,7 @@ impl Builder<'_> {
     fn build(&self, s: &Shape) -> Plan {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
+            Shape::Foreign(fr, relids, est) => self.foreign_join(fr, relids, est),
             Shape::Param(_, pp) => {
                 self.pending.borrow_mut().extend(pp.params.iter().cloned());
                 pp.plan.clone()

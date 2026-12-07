@@ -1213,6 +1213,26 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 done: false,
             }
         }
+        Plan::ForeignRel {
+            relid,
+            layout,
+            qual,
+            fdw,
+            ..
+        } => {
+            // a join or upper relation: the wrapper's rows are its columns
+            crate::fdw::check_restricted(cx, *relid)?;
+            let r = crate::fdw::routine_by_relid(cat, *relid)?;
+            let args = fdw_args(cx, fdw)?;
+            let cols: Vec<i16> = (1..=layout.len() as i16).collect();
+            Node::ForeignScan(Box::new(ForeignNode {
+                state: r.begin_scan(cx, *relid, &cols, fdw, &args)?,
+                relid: *relid,
+                cols,
+                qual: quals(qual, &layout_of(layout))?,
+                ended: false,
+            }))
+        }
         Plan::SeqScan {
             relid,
             cols,

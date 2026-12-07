@@ -310,8 +310,11 @@ pub(crate) fn analyze_rel(
     } else if cat.rel(relid).is_some_and(|r| r.relkind == b'f') {
         // the wrapper's AcquireSampleRowsFunc, and AnalyzeForeignTable's pages
         let r = crate::fdw::routine_by_relid(cat, relid)?;
-        let pages = r.analyze_table(cat, relid)?.unwrap_or(0);
         let cx = crate::copy::bare_cx(ctx);
+        let pages = match r.analyze_pages(&cx, relid)? {
+            Some(p) => p,
+            None => r.analyze_table(cat, relid)?.unwrap_or(0),
+        };
         let (rows, total) = r.acquire_sample_rows(&cx, relid, targrows)?;
         fdw_notices = cx.notices.take();
         (pages as i32, rows, total, 0.0)

@@ -4536,6 +4536,7 @@ fn foreign_direct_plan(
             private,
             exprs: f.exprs.clone(),
             operation: Some(q.command_type),
+            remote: Vec::new(),
         })),
     }))
 }
@@ -9823,7 +9824,9 @@ fn foreign_copy_mark(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> Expr {
         args: (cat.columns(relid).iter())
             .map(|a| match a.attisdropped {
                 true => crate::analyze::null_const(types::typoid::INT4),
-                false => crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+                false => {
+                    crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
+                }
             })
             .collect(),
         row_typeid: cat.rel(relid).map_or(0, |r| r.reltype),

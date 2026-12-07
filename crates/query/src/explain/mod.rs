@@ -1869,6 +1869,10 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Dummy { relids, .. } => used.extend(relids.iter().map(|&r| (lvl, r))),
+            Plan::ForeignRel { relids, .. } => {
+                used.extend(relids.iter().map(|&r| (lvl, r)));
+                self.scanned.extend(relids.iter().map(|&r| (lvl, r)));
+            }
             // a partitionwise join's Append: its parents
             Plan::Append {
                 apprelid: 0,
@@ -2499,6 +2503,9 @@ impl<'a> Ex<'a> {
                     ("Result".into(), "Result", None, None)
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
+                Plan::ForeignRel { .. } => {
+                    ("Foreign Scan".into(), "Foreign Scan", None, Some("Select"))
+                }
                 Plan::SeqScan { fdw: Some(f), .. } => match f.operation {
                     Some(CmdType::Update) => (
                         "Foreign Update".into(),
@@ -4020,6 +4027,7 @@ impl<'a> Ex<'a> {
         }
         match p {
             Plan::SeqScan { qual, .. }
+            | Plan::ForeignRel { qual, .. }
             | Plan::ValuesScan { qual, .. }
             | Plan::CteScan { qual, .. }
             | Plan::WorkTableScan { qual, .. }
@@ -4090,15 +4098,26 @@ impl<'a> Ex<'a> {
                     relid,
                     fdw: Some(scan),
                     ..
+                }
+                | Plan::ForeignRel {
+                    relid, fdw: scan, ..
                 } = p
                     && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
                 {
+                    let names = |rti: usize| {
+                        let rte = self.p.levels[lvl].rtes.get(rti.wrapping_sub(1));
+                        let refname = (self.names.get(&(lvl, rti)).cloned())
+                            .or_else(|| rte.and_then(|r| r.refname.clone()))
+                            .unwrap_or_default();
+                        (rte.map_or(0, |r| r.relid), refname)
+                    };
                     r.explain_scan(
                         self.cat,
                         *relid,
                         scan,
                         self.opts.costs,
                         self.opts.verbose,
+                        &names,
                         &mut self.out,
                     );
                 }
@@ -5313,6 +5332,17 @@ impl<'a> Estimator<'a> {
                 total: 0.0,
                 rows: 0.0,
                 width: 0,
+            },
+            Plan::ForeignRel { layout, cost, .. } => Est {
+                startup: cost.0,
+                total: cost.1,
+                rows: cost.2,
+                width: (layout.iter())
+                    .map(|&(r, a)| {
+                        let relid = self.rels.borrow().get(&(lvl, r)).map_or(0, |x| x.2);
+                        self.cols_width(lvl, r, relid, &[a])
+                    })
+                    .sum(),
             },
             Plan::SeqScan {
                 scanrelid,

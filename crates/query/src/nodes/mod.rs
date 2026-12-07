@@ -1584,6 +1584,8 @@ pub struct ForeignScan {
     /// UPDATE or DELETE: the scan modifies the table itself, remotely
     /// (`PlanDirectModify`; `fdw_private` is then the wrapper's own).
     pub operation: Option<CmdType>,
+    /// The quals the wrapper checks itself (`fdw_recheck_quals`).
+    pub remote: Vec<Expr>,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
@@ -2335,6 +2337,20 @@ pub enum Plan {
         /// costed for; 0 if not parallel.
         parallel: u32,
     },
+    /// A Foreign Scan of a join or upper relation (`scanrelid` 0: the
+    /// wrapper does the join, grouping, sort or limit remotely): rows laid
+    /// out as `layout` that pass `qual`. `relid` is one of its foreign
+    /// tables (the wrapper's routine), `relids` the relations it reads
+    /// (`fs_base_relids`).
+    ForeignRel {
+        relid: Oid,
+        relids: Vec<usize>,
+        layout: Vec<(usize, i16)>,
+        qual: Vec<Expr>,
+        fdw: Box<ForeignScan>,
+        /// The wrapper's estimates: startup and total cost, rows.
+        cost: (f64, f64, f64),
+    },
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
     /// index order (reversed if `backward`), that pass `qual`. Output as
@@ -2911,6 +2927,7 @@ impl Plan {
             | Plan::WorkTableScan {
                 scanrelid, ncols, ..
             } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
+            Plan::ForeignRel { layout, .. } => layout.clone(),
             Plan::NestLoop { outer, inner, .. }
             | Plan::HashJoin { outer, inner, .. }
             | Plan::MergeJoin { outer, inner, .. } => {
