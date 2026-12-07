@@ -29,7 +29,18 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 
 /// Whether `module` is a library we implement.
 pub fn is_module(module: &str) -> bool {
-    matches!(module, "citext" | "pg_trgm" | "fuzzystrmatch")
+    matches!(
+        module,
+        "citext"
+            | "pg_trgm"
+            | "fuzzystrmatch"
+            // trigger functions and others that run queries live in crates/query
+            | "lo"
+            | "autoinc"
+            | "refint"
+            | "moddatetime"
+            | "insert_username"
+    )
 }
 
 /// Functions that may return NULL (or take NULLs): `Impl::Full` ones.

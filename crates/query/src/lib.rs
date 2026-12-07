@@ -87,6 +87,7 @@ mod cluster;
 mod collationcmds;
 mod comment;
 mod constraints;
+mod contribtrig;
 mod conversioncmds;
 mod crypt;
 mod extstats_build;

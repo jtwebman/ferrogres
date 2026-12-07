@@ -1820,6 +1820,7 @@ fn validate(
             } else if contrib::is_module(module) {
                 contrib::lookup(module, &p.prosrc).is_some()
                     || contrib::lookup_full(module, &p.prosrc).is_some()
+                    || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "pg_trgm"
                         && (p.prosrc == "set_limit" || contrib::trgm_guc_fn(&p.prosrc).is_some()))
             } else {
