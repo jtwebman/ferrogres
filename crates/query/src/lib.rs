@@ -506,7 +506,7 @@ impl Drop for SecRestricted<'_> {
             .sec_restricted
             .set(self.session.sec_restricted.get() - 1);
         if let Some((g, level)) = self.guc {
-            g.guc().end_nest_level(true, level);
+            g.guc().end_nest_level(false, level);
         }
     }
 }
@@ -543,7 +543,7 @@ impl<'a> QueryCtx<'a> {
                     ctx.search_path = self.session.intern_search_path(sp);
                 }
             }
-            Err(level) => self.guc.guc().end_nest_level(true, level),
+            Err(level) => self.guc.guc().end_nest_level(false, level),
         }
         (ctx, guard)
     }

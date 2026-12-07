@@ -208,7 +208,7 @@ pub fn icu_builtin(
     coll: std::sync::Arc<uca::Collator>,
     deterministic: bool,
 ) -> Option<Support> {
-    use crate::text::{bpchartruelen, name_str};
+    use crate::text::bpchartruelen;
     type Part = fn(&[u8]) -> &[u8];
     fn tx(a: &[u8]) -> &[u8] {
         a
@@ -216,7 +216,6 @@ pub fn icu_builtin(
     fn bp(a: &[u8]) -> &[u8] {
         &a[..bpchartruelen(a)]
     }
-    let nm: Part = name_str;
     // hashtext/hashbpchar under a nondeterministic collation hash the sort key
     let hash: Option<Part> = match prosrc {
         "hashtext" | "hashtextextended" => Some(tx),
@@ -335,6 +334,38 @@ pub fn icu_builtin(
             }
         }));
     }
+    cmp_support(prosrc, deterministic, move |a, b| {
+        if deterministic {
+            coll.compare_bytes(a, b)
+        } else {
+            coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+        }
+    })
+}
+
+/// The string comparisons of `prosrc` under a libc collation with a non-C
+/// LC_COLLATE (varstr_cmp: `strcoll`, ties bytewise; the collation is
+/// deterministic, so equality stays bytewise). `None` for other functions.
+pub fn libc_builtin(prosrc: &str) -> Option<Support> {
+    cmp_support(prosrc, true, crate::libc_collate::compare_bytes)
+}
+
+/// The comparison operators and support functions of the string types, given
+/// `raw`, the collation's comparison of two (unpadded) values.
+fn cmp_support(
+    prosrc: &str,
+    deterministic: bool,
+    raw: impl Fn(&[u8], &[u8]) -> Ordering + Send + Sync + 'static,
+) -> Option<Support> {
+    use crate::text::{bpchartruelen, name_str};
+    type Part = fn(&[u8]) -> &[u8];
+    fn tx(a: &[u8]) -> &[u8] {
+        a
+    }
+    fn bp(a: &[u8]) -> &[u8] {
+        &a[..bpchartruelen(a)]
+    }
+    let nm: Part = name_str;
     #[derive(Clone, Copy)]
     enum Op {
         Lt,
@@ -410,14 +441,7 @@ pub fn icu_builtin(
         _ => None,
     })?;
     let tie_first = prosrc.starts_with("bpchar");
-    let cmp = move |a: &[u8], b: &[u8]| {
-        let (a, b) = (l(a), r(b));
-        if deterministic {
-            coll.compare_bytes(a, b)
-        } else {
-            coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
-        }
-    };
+    let cmp = move |a: &[u8], b: &[u8]| raw(l(a), r(b));
     Some(Support::new(move |d: &[Datum]| {
         let (x, y): (&[u8], &[u8]) = (Arg::get(&d[0]), Arg::get(&d[1]));
         let o = cmp(x, y);
