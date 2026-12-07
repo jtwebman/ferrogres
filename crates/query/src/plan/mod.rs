@@ -1854,6 +1854,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         f(&mut q)?;
     }
     refresh_returning_extras(&mut q, extras);
+    // matches planner.c grouping_planner: const-folding may have removed
+    // every window function call (the window clauses then go unused)
+    if q.has_window_funcs {
+        let mut funcs = Vec::new();
+        q.target_list
+            .iter()
+            .for_each(|t| window_funcs(&t.expr, &mut funcs));
+        q.has_window_funcs = !funcs.is_empty();
+    }
     wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
