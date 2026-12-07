@@ -2076,6 +2076,10 @@ struct Solver<'s, 'a> {
     scansel_cache: ScanselCache,
     /// [`super::type_hashable`] by type (the typcache's).
     hashable: RefCell<HashMap<Oid, bool>>,
+    /// A child join's solver: the problem's relations (outside semi joins'
+    /// RHSs) and outer joins over its partitions, for parameterized paths
+    /// (set with `joininfo`).
+    kid_param: RefCell<Option<(BTreeSet<usize>, Rc<Vec<Sj>>)>>,
 }
 
 /// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
@@ -4769,6 +4773,13 @@ impl<'a> Solver<'_, 'a> {
                     rels[k].param.paths = self.base_ppaths(*r, &prels, &p.ojs, &rels[k].paths);
                 }
             }
+            // (and the partitions' in their child joins' solvers)
+            self.set_kid_params(&prels, &p.ojs);
+            for (k, it) in p.items.iter().enumerate() {
+                if let Item::Rel(_) = it {
+                    self.set_kids_param(&mut rels[k]);
+                }
+            }
         }
         // the items each clause reads
         let item_mask = |r: &BTreeSet<usize>| {
@@ -5275,11 +5286,17 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         let (fwd, rev) =
             self.lateral_legal(&rels[r1].relids, &rels[r2].relids, m, &items, ojs, semis)?;
-        // (the problem's relations outside semi joins' RHSs)
-        let prels: BTreeSet<usize> = (items.iter().enumerate())
-            .filter(|(k, _)| !semis.iter().any(|s| s.0 == *k))
-            .flat_map(|(_, r)| r.iter().copied())
-            .collect();
+        // (the problem's relations outside semi joins' RHSs; a child
+        // join's: over its partitions)
+        let kp = self.kid_param.borrow().clone();
+        let prels: BTreeSet<usize> = match &kp {
+            Some((p, _)) => p.clone(),
+            None => (items.iter().enumerate())
+                .filter(|(k, _)| !semis.iter().any(|s| s.0 == *k))
+                .flat_map(|(_, r)| r.iter().copied())
+                .collect(),
+        };
+        let psjs: &[Sj] = kp.as_ref().map_or(sjs, |(_, s)| &s[..]);
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
         for &(k, sj, lhs) in semis {
@@ -5500,7 +5517,7 @@ impl<'a> Solver<'_, 'a> {
             };
             let mut plist = std::mem::take(&mut rels[j].partial);
             let mut pr = std::mem::take(&mut rels[j].param);
-            let src = self.param_source(&rels[j].relids, &prels, sjs);
+            let src = self.param_source(&rels[j].relids, &prels, psjs);
             let bpp = match self.const_false(&sj.on) {
                 true => &[],
                 false => &rels[b].param.paths[..],
@@ -5513,7 +5530,7 @@ impl<'a> Solver<'_, 'a> {
                 &sj.on,
                 &restrict,
                 rows,
-                Some((&mut pr, &rels[a].param.paths, bpp, &src, sjs)),
+                Some((&mut pr, &rels[a].param.paths, bpp, &src, psjs)),
             );
             rels[j].paths = list;
             rels[j].partial = plist;
@@ -5527,7 +5544,7 @@ impl<'a> Solver<'_, 'a> {
         let Some((a, b, sj, full)) = special else {
             let mut plist = std::mem::take(&mut rels[j].partial);
             let mut pr = std::mem::take(&mut rels[j].param);
-            let src = self.param_source(&rels[j].relids, &prels, sjs);
+            let src = self.param_source(&rels[j].relids, &prels, psjs);
             for (a, b) in [(r1, r2), (r2, r1)] {
                 let s = JoinSides {
                     jointype: JoinType::Inner,
@@ -5550,7 +5567,7 @@ impl<'a> Solver<'_, 'a> {
                 self.add_paths(&mut list, &s);
                 if self.joininfo.borrow().is_some() {
                     let (op, ip) = (&rels[a].param.paths, &rels[b].param.paths);
-                    self.param_join_paths(&mut pr, &mut list, &s, op, ip, &src, sjs);
+                    self.param_join_paths(&mut pr, &mut list, &s, op, ip, &src, psjs);
                 }
                 if rels[j].safe {
                     self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
@@ -6847,6 +6864,7 @@ impl Planner<'_, '_> {
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
                     hashable: RefCell::default(),
+                    kid_param: RefCell::default(),
                 };
                 solver.query = (order.iter())
                     .map(|pk| {
