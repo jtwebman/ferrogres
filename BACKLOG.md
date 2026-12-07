@@ -2354,7 +2354,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass.
 
 ### P1-342 pg_visibility flake in full contrib run
-- status: doing (p1-342)
+- status: doing (p1-342 done on branch, unmerged: not a VM bug; pg_check_visible used the global horizon for temp tables where stock uses the backend's own (GetStrictOldestNonRemovableTransactionId); stock test visibility_with_snapshot_held; per-database horizons -> P2-69)
 - deps: none
 - owns: crates/query/src/exec/pgvisibility.rs, xmin horizon (procarray) if that's the cause
 - do: batch-1207d's full contrib run had pg_check_visible('test_on_access_vm') return every row (VM all-visible but tuples not all-visible to the horizon); passes alone. Likely a snapshot/xmin held elsewhere (autovacuum? another backend?) widening pg_check_visible's OldestXmin, or on-access VM setting racing. Stock's test assumes no other backend holds a snapshot: find what holds the horizon back and whether we set VM bits when we shouldn't (correctness if so).
@@ -2368,11 +2368,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join/partition_join hunks match.
 
 ### P2-68 GIN VACUUM: delete emptied posting-tree pages (index bloat)
-- status: todo
+- status: doing (p2-68)
 - deps: P2-67
 - owns: crates/storage/src/gin/vacuum.rs, crates/storage/src/gin/btree.rs
 - do: from P2-67: vacuum.rs never calls ginDeletePostingPage, so emptied posting-tree leaves stay (int[] GIN after delete+VACUUM+reload: stock 53 pages, ours 43; two update rounds with VACUUM between: stock 651, ours 1084). Port ginvacuum.c ginDeletePage (parent downlink removal, left sibling rightlink, deleteXid, XLOG_GIN_DELETE_PAGE) and GinPageIsRecyclable honouring the delete xid.
 - done when: those two cases (dropped from gin_pending_reuse) match stock page counts and page types; gin_index_check clean.
+
+### P2-69 per-database xmin horizons (GlobalVisState)
+- status: todo
+- deps: none
+- owns: crates/storage/src/xact.rs (procarray: snapshot/xact database), horizon callers (pruning, vacuum, pg_visibility)
+- do: from P1-342: our horizons ignore which database a snapshot/xact belongs to, so a snapshot held in another database blocks pruning/VM setting of plain tables (stock: summary (9,0), ours (0,0)). Record the database per running xact/snapshot like PGPROC databaseId and compute procarray.c ComputeXidHorizons' data/catalog/shared horizons; pg_check_visible for plain tables then uses stock's current-database rule. Conservative today (no wrong results), but VACUUM output and regress/isolation results that count removable tuples can differ.
+- done when: stock test with a snapshot held in another database shows the same VM bits, VACUUM VERBOSE removable counts and pg_check_visible output as stock.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
