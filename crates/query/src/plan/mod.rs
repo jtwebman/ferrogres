@@ -1674,8 +1674,6 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
         if sq.set_operations.is_some()
             || !sq.distinct_clause.is_empty()
             || sq.has_distinct_on
-            // ponytail: window functions are kept whole
-            || sq.has_window_funcs
         {
             continue;
         }
