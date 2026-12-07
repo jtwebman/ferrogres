@@ -1985,6 +1985,40 @@ struct InhRel<'a> {
     pruning: bool,
 }
 
+/// pg_plan_advice's join advice and the identifiers of the level's
+/// relations (`pgpa_compute_identifier_by_rti`).
+struct JoinAdvice {
+    entries: Vec<crate::plan_advice::Entry>,
+    rids: HashMap<usize, crate::plan_advice::Rid>,
+}
+
+impl JoinAdvice {
+    fn new(entries: &[crate::plan_advice::Entry], q: &Query) -> JoinAdvice {
+        let mut rids = HashMap::new();
+        let mut seen: HashMap<&str, i32> = HashMap::new();
+        for (i, rte) in q.rtable.iter().enumerate() {
+            if matches!(rte.kind, RteKind::Join { .. }) {
+                continue;
+            }
+            let n = seen.entry(&rte.eref.aliasname).or_insert(0);
+            *n += 1;
+            rids.insert(
+                i + 1,
+                crate::plan_advice::Rid {
+                    alias: rte.eref.aliasname.clone(),
+                    occurrence: *n,
+                    part: None,
+                    plan: None,
+                },
+            );
+        }
+        JoinAdvice {
+            entries: entries.to_vec(),
+            rids,
+        }
+    }
+}
+
 struct Solver<'s, 'a> {
     est: &'s Estimator<'a>,
     plans: &'a HashMap<usize, ScanPaths>,
@@ -2008,6 +2042,8 @@ struct Solver<'s, 'a> {
     unordered: Vec<Vec<Pk>>,
     en: Enable,
     env: &'s Env<'a>,
+    /// pg_plan_advice's join advice with the level's relation identifiers.
+    jadv: Option<&'s JoinAdvice>,
     /// The tables whose parameterized index scans a nested loop can use.
     scanrels: &'s HashMap<usize, ScanRel<'a>>,
     /// The inheritance parents whose parameterized Appends it can use.
@@ -3324,6 +3360,7 @@ impl<'a> Solver<'_, 'a> {
         pathkeys: Vec<Pk>,
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
+        let disabled = disabled + self.advice_off(s, &method, i);
         Path {
             par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
@@ -3343,6 +3380,39 @@ impl<'a> Solver<'_, 'a> {
                 req: BTreeSet::new(),
             }),
         }
+    }
+
+    /// pg_plan_advice: 1 if the supplied join advice disables a path
+    /// joining `s` with `method` (`pgpa_join_path_setup`'s pgs_mask).
+    fn advice_off(&self, s: &JoinSides, method: &Method, i: &Path) -> u32 {
+        use crate::plan_advice::Jm;
+        let Some(a) = self.jadv.filter(|_| self.kid.is_none()) else {
+            return 0;
+        };
+        let ids = |r: &BTreeSet<usize>| {
+            (r.iter())
+                .map(|x| a.rids.get(x).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        let (Some(o), Some(inn)) = (ids(s.orels), ids(s.irels)) else {
+            return 0;
+        };
+        let e = crate::plan_advice::join_effect(&a.entries, &o, &inn, s.jointype);
+        if e.deny {
+            return 1;
+        }
+        let Some(only) = e.only else { return 0 };
+        let jm = match method {
+            Method::Nest | Method::NestParam { .. } if matches!(&*i.shape, Shape::Memo(..)) => {
+                Jm::NestMemoize
+            }
+            Method::Nest | Method::NestParam { .. } => Jm::Nest,
+            Method::NestMat => Jm::NestMat,
+            Method::Hash { .. } => Jm::Hash,
+            Method::Merge { mat: true, .. } => Jm::MergeMat,
+            Method::Merge { .. } => Jm::Merge,
+        };
+        (jm != only) as u32
     }
 
     /// `try_mergejoin_path`.
@@ -6813,6 +6883,8 @@ impl Planner<'_, '_> {
                 .filter(|(ms, _, _)| ms.iter().any(|m| m.vars().is_empty()))
                 .cloned()
                 .collect();
+            let jadv = (!env.join_advice.is_empty() && self.g.level() == 0)
+                .then(|| JoinAdvice::new(&env.join_advice, q));
             let mut pass = 0;
             loop {
                 let mut solver = Solver {
@@ -6829,6 +6901,7 @@ impl Planner<'_, '_> {
                     qp: Vec::new(),
                     en: env.enable,
                     env,
+                    jadv: jadv.as_ref(),
                     scanrels: &scanrels,
                     inh_rels: &inh_rels,
                     ppaths: RefCell::default(),
