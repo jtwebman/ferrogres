@@ -25,7 +25,7 @@ fn open_table<'a>(cx: &'a FnCx, a: &[Option<Datum>]) -> Result<Rel<'a>> {
 }
 
 /// `visibilitymap_get_status`.
-fn vm_status(r: &Rel, blk: u32) -> Result<u8> {
+pub(super) fn vm_status(r: &Rel, blk: u32) -> Result<u8> {
     let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
     if map_blk >= r.nblocks(Fork::Vm)? {
         return Ok(0);
