@@ -22,6 +22,7 @@ const USAGE: &str = "usage: qfuzz --a TARGET --b TARGET [options]
   -d, --dbname DB  database (default postgres)
   --seed N         seed (default 1)
   --count N        queries (default 1000)
+  --start N        first query number (default 0), to rerun part of a seed
   --load           (re)create schema qf with the fuzz tables first
   --out DIR        where repros go (default build/qfuzz)
   --no-gucs        don't vary planner settings on B
@@ -243,6 +244,10 @@ struct Fuzz {
     invalid: BTreeMap<String, (usize, String)>,
     /// Record invalid queries (off while reducing).
     log_invalid: bool,
+    /// Original queries that timed out on either server, and that gave
+    /// rows on stock (non-empty ones).
+    timeouts: usize,
+    nonempty: usize,
 }
 
 impl Fuzz {
@@ -282,6 +287,11 @@ impl Fuzz {
                 .entry(format!("{c1} {}", norm(m1)))
                 .or_insert((0, sql));
             e.0 += 1;
+        }
+        if self.log_invalid {
+            let timeout = |r: &Res| matches!(r, Res::Err(c, _) if c == "57014");
+            self.timeouts += usize::from(timeout(&ra) || timeout(&rb));
+            self.nonempty += usize::from(matches!(&ra, Res::Rows(_, r) if !r.is_empty()));
         }
         compare(&ra, &rb, q.order)
     }
@@ -382,6 +392,7 @@ fn run() -> Result<bool, String> {
     let (mut a, mut b) = (None, None);
     let (mut user, mut dbname) = ("postgres".to_string(), "postgres".to_string());
     let (mut seed, mut count, mut load, mut verbose) = (1u64, 1000usize, false, false);
+    let mut start = 0usize;
     let (mut use_gucs, mut oracles) = (true, true);
     let mut out = std::path::PathBuf::from("build/qfuzz");
     let mut args = std::env::args().skip(1);
@@ -394,6 +405,7 @@ fn run() -> Result<bool, String> {
             "-d" | "--dbname" => dbname = val()?,
             "--seed" => seed = val()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--count" => count = val()?.parse().map_err(|e| format!("--count: {e}"))?,
+            "--start" => start = val()?.parse().map_err(|e| format!("--start: {e}"))?,
             "--out" => out = val()?.into(),
             "--load" => load = true,
             "--no-gucs" => use_gucs = false,
@@ -426,6 +438,8 @@ fn run() -> Result<bool, String> {
         gucs: vec![],
         invalid: BTreeMap::new(),
         log_invalid: true,
+        timeouts: 0,
+        nonempty: 0,
     };
     if load {
         let script = split::split(&schema_sql());
@@ -449,7 +463,7 @@ fn run() -> Result<bool, String> {
 
     let mut groups: BTreeMap<(Kind, String), (usize, String)> = BTreeMap::new();
     let (mut mismatches, mut reduced_wrong, mut oracle_checks) = (0, 0, 0);
-    for i in 0..count {
+    for i in start..start + count {
         if i > 0 && i % 250 == 0 {
             eprintln!("qfuzz: seed {seed}: {i} queries, {mismatches} mismatches");
         }
@@ -478,7 +492,7 @@ fn run() -> Result<bool, String> {
         let seen = groups.get(&pre).map_or(0, |g| g.0);
         // Reduce every wrong answer (up to 40 a run), each other group's first two.
         let reduce_it = match m.kind {
-            Kind::Wrong | Kind::MissingError | Kind::Oracle => reduced_wrong < 40,
+            Kind::Wrong | Kind::MissingError | Kind::Oracle | Kind::Typmod => reduced_wrong < 40,
             Kind::Crash => false,
             _ => seen < 2,
         };
@@ -513,7 +527,10 @@ fn run() -> Result<bool, String> {
                 },
             ),
         };
-        if matches!(m.kind, Kind::Wrong | Kind::MissingError | Kind::Oracle) {
+        if matches!(
+            m.kind,
+            Kind::Wrong | Kind::MissingError | Kind::Oracle | Kind::Typmod
+        ) {
             reduced_wrong += 1;
         }
         let final_m = match norec {
@@ -522,7 +539,9 @@ fn run() -> Result<bool, String> {
         }
         .unwrap_or(m);
         let key = match final_m.kind {
-            Kind::Wrong | Kind::Oracle => format!("{} [{}]", final_m.key, shape(&min_q.sql())),
+            Kind::Wrong | Kind::Oracle | Kind::Typmod => {
+                format!("{} [{}]", final_m.key, shape(&min_q.sql()))
+            }
             _ => final_m.key.clone(),
         };
         let path = out.join(format!("{seed}-{i}.sql"));
@@ -561,8 +580,10 @@ fn run() -> Result<bool, String> {
         }
     }
     println!(
-        "qfuzz: {count} queries, {mismatches} mismatches ({} distinct); {oracle_checks} oracle checks",
-        groups.len()
+        "qfuzz: {count} queries, {mismatches} mismatches ({} distinct); {oracle_checks} oracle checks; {} with rows, {} timed out",
+        groups.len(),
+        f.nonempty,
+        f.timeouts
     );
     Ok(mismatches == 0)
 }
