@@ -6,6 +6,7 @@
 //! [-c name=value | --name=value]...`
 
 mod autovacuum;
+mod clientenc;
 mod dbcommands;
 mod session;
 mod signals;
