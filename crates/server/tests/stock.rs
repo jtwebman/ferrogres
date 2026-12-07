@@ -5832,6 +5832,27 @@ fn gin_pending() {
     assert!(sum.statements > 50, "{sum:?}");
 }
 
+/// P2-67: `sql/gin_fsm.sql` (a fastupdate GIN index: inserts, cleanups,
+/// VACUUM) leaves the same index size, page types and amcheck result on
+/// ferrogres as on stock: deleted pending-list pages are reused.
+#[test]
+fn gin_pending_reuse() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = include_str!("sql/gin_fsm.sql");
+    let want = psql_sql(&stock, "gin_fsm.sql", sql);
+    let got = psql_sql(&ours, "gin_fsm.sql", sql);
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(
+        want == got,
+        "{}\nWANT\n{want}\nGOT\n{got}",
+        first_diff(&want, &got)
+    );
+}
+
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
 /// loops and hash joins; plans with and without costs, and results)
 /// through `difftest`, simple protocol: zero differences.
@@ -7613,6 +7634,98 @@ fn portal_names() {
     // Bind and DECLARE collisions, Execute and CLOSE of a closed portal
     assert_eq!(dbg.matches("ErrorResponse").count(), 4, "{dbg}");
     assert_eq!(a, run(&ours));
+}
+
+/// P2-7: protocol portals and savepoints (portalmem.c AtSubAbort_Portals,
+/// AtSubCleanup_Portals): one bound in a rolled-back savepoint is gone
+/// (after ROLLBACK TO; until then the transaction is aborted), one in a
+/// released one stays, one from outside run part-way inside keeps its
+/// place, one that failed inside can't be run: messages like stock's.
+#[test]
+fn subxact_protocol_portals() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let bind = |sql: &str, portal: &str| {
+        [
+            F::Parse {
+                name: vec![],
+                query: sql.into(),
+                param_types: vec![],
+            },
+            F::Bind {
+                portal: portal.as_bytes().to_vec(),
+                statement: vec![],
+                param_formats: vec![],
+                params: vec![],
+                result_formats: vec![],
+            },
+        ]
+    };
+    let ex = |portal: &str, n| F::Execute {
+        portal: portal.as_bytes().to_vec(),
+        max_rows: n,
+    };
+    let q = |s: &str| F::Query(s.into());
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut msgs = vec![q("BEGIN")];
+        msgs.extend(bind("SELECT generate_series(1, 4)", "outer"));
+        msgs.extend(bind(
+            "SELECT 10 / (3 - g) FROM generate_series(1, 5) g",
+            "bad",
+        ));
+        msgs.extend([ex("outer", 1), F::Sync, q("SAVEPOINT a")]);
+        msgs.extend(bind("SELECT generate_series(1, 3)", "inner"));
+        msgs.extend([ex("inner", 1), ex("outer", 1), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.extend([ex("outer", 0), F::Sync]);
+        msgs.extend([ex("inner", 0), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.extend([ex("bad", 5), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.extend([ex("bad", 1), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.push(q("SAVEPOINT b"));
+        msgs.extend(bind("SELECT 7", "kept"));
+        msgs.extend([F::Sync, q("RELEASE b"), q("SAVEPOINT c")]);
+        msgs.extend(bind("SELECT 8", "gone"));
+        msgs.extend([F::Sync, q("SELECT 1 / 0")]);
+        msgs.extend([ex("gone", 0), F::Sync, q("ROLLBACK TO c")]);
+        msgs.extend([ex("gone", 0), F::Sync]);
+        msgs.extend([ex("kept", 0), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.push(q("RELEASE a"));
+        msgs.push(q("COMMIT"));
+        let n = msgs
+            .iter()
+            .filter(|m| matches!(m, F::Sync | F::Query(_)))
+            .count();
+        for m in msgs {
+            m.write(&mut s).unwrap();
+        }
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.extend(until_ready(&mut r));
+        }
+        out.into_iter().map(comparable).collect::<Vec<_>>()
+    };
+    let a = run(&stock);
+    let errs: Vec<_> = a.iter().filter_map(|m| field(m, b'M')).collect();
+    assert!(
+        errs.iter().any(|e| e == "portal \"inner\" does not exist")
+            && errs.iter().any(|e| e == "portal \"bad\" cannot be run")
+            && errs.iter().any(|e| e == "portal \"gone\" does not exist"),
+        "{errs:?}"
+    );
+    let b = run(&ours);
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x, y, "message {i}");
+    }
+    assert_eq!(a.len(), b.len());
 }
 
 /// P1-88: a limited Execute over 1e8 rows returns its rows at once and
@@ -14441,6 +14554,18 @@ fn lateral_phv_param() {
     difftest_file(
         "lateral_phv_param.sql",
         include_str!("sql/lateral_phv_param.sql"),
+        30,
+    );
+}
+
+/// `sql/lateral_join_phv.sql` (P1-333: lateral PlaceHolderVars evaluated
+/// at joins, parameterized join rels inside LATERAL problems and child
+/// joins).
+#[test]
+fn lateral_join_phv() {
+    difftest_file(
+        "lateral_join_phv.sql",
+        include_str!("sql/lateral_join_phv.sql"),
         30,
     );
 }

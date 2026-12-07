@@ -420,6 +420,18 @@ impl Cluster {
     /// snapshot still sees as running, `latestCompletedXid + 1` at most.
     /// `vacuum`'s own snapshot doesn't count (`PROC_IN_VACUUM`).
     pub fn oldest_nonremovable(&self, vacuum: Option<&Transaction>) -> TransactionId {
+        self.horizon(vacuum, true)
+    }
+
+    /// `GetOldestTransactionIdConsideredRunning`: like
+    /// [`Self::oldest_nonremovable`], VACUUMs counted.
+    fn oldest_considered_running(&self) -> TransactionId {
+        self.horizon(None, false)
+    }
+
+    /// `ComputeXidHorizons`; `skip_vacuum`: leave out backends running
+    /// lazy VACUUM.
+    fn horizon(&self, vacuum: Option<&Transaction>, skip_vacuum: bool) -> TransactionId {
         let st = self.transam.lock();
         let older = |a: TransactionId, b: TransactionId| if xid_precedes(b, a) { b } else { a };
         let mut h = st.latest_completed.wrapping_add(1);
@@ -432,7 +444,7 @@ impl Cluster {
         let own = vacuum.map(|x| x.lock_owner);
         // ComputeXidHorizons skips backends running lazy VACUUM
         for &(o, x, _) in &st.xmins {
-            if Some(o) != own && !st.in_vacuum.iter().any(|v| v.0 == o) {
+            if Some(o) != own && !(skip_vacuum && st.in_vacuum.iter().any(|v| v.0 == o)) {
                 h = older(h, x);
             }
         }
@@ -574,7 +586,16 @@ impl Cluster {
             w.checkpoint(smgr, true, next_xid, next_oid, 0)?;
             w.writing = false;
             Ok(())
-        })
+        })?;
+        drop(st);
+        self.truncate_subtrans();
+        Ok(())
+    }
+
+    /// CreateCheckPoint's `TruncateSUBTRANS(GetOldestTransactionIdConsideredRunning())`.
+    fn truncate_subtrans(&self) {
+        let next = self.next_full_xid() as TransactionId;
+        (self.subtrans).truncate(&self.smgr, self.oldest_considered_running(), next);
     }
 
     /// An online checkpoint (`CreateCheckPoint(0)`): an
@@ -641,7 +662,10 @@ impl Cluster {
             w.set_multi(multi);
             w.set_oldest_xid(oldest_xid, oldest_db);
             w.checkpoint(smgr, false, next_xid, next_oid, active)
-        })
+        })?;
+        drop(st);
+        self.truncate_subtrans();
+        Ok(())
     }
 
     /// The `pg_control` bytes we last wrote (`ControlFile.raw` layout), if
