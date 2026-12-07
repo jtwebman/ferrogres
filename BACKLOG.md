@@ -2340,7 +2340,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-335: simple LATERAL subqueries with outer joins or PHVs are not pulled up where stock flattens them (join.out `v.k > s.x`, `s.a < s.c`, b2/i8b2 cases); join clause pushed onto a LATERAL subquery prints operands as written (`(q.a = x.a)` vs stock `(x.a = q.a)`); join Output lists unneeded columns (missing attr_needed entry treated as needed); Subquery Scan with Filter shows unread columns in Output (reltarget misses EC-derived columns; ponytail in explain).
 
 ### P1-340 postgres_fdw: modify, pushdown, import, analyze
-- status: doing (p1-340a/b merged: FdwRoutine modify + direct modify callbacks, ModifyTable on foreign tables with RETURNING/triggers, remote ctid + FOR UPDATE, deparse INSERT/UPDATE/DELETE, COPY and partition routing into foreign tables; postgres_fdw diff 12,235 -> 7,797 lines. $n remote quals (cursor SQL gets literal values: our DECLARE CURSOR takes no Bind params), IMPORT FOREIGN SCHEMA, TRUNCATE, batch insert; diff 7,797 -> 7,319. Next slices: (c) join/aggregate/ORDER BY/LIMIT pushdown + FOR UPDATE row locking; (d) use_remote_estimate + parameterized nestloop foreign paths, ANALYZE/statistics import; (e) cross-partition UPDATE into foreign partitions, transition tuples from foreign children, WHERE CURRENT OF, async Foreign Scan, COMMENT on foreign objects, opclass/family, extensions option, a 'variable not found in subplan target list', two missing 'user mapping not found'; wholerow for foreign inheritance children, RLS on foreign tables)
+- status: doing (p1-340c: join/aggregate/ORDER BY/LIMIT pushdown + FOR UPDATE row locking; p1-340a/b merged: FdwRoutine modify + direct modify callbacks, ModifyTable on foreign tables with RETURNING/triggers, remote ctid + FOR UPDATE, deparse INSERT/UPDATE/DELETE, COPY and partition routing into foreign tables; postgres_fdw diff 12,235 -> 7,797 lines. $n remote quals (cursor SQL gets literal values: our DECLARE CURSOR takes no Bind params), IMPORT FOREIGN SCHEMA, TRUNCATE, batch insert; diff 7,797 -> 7,319. Next slices: (c) join/aggregate/ORDER BY/LIMIT pushdown + FOR UPDATE row locking; (d) use_remote_estimate + parameterized nestloop foreign paths, ANALYZE/statistics import; (e) cross-partition UPDATE into foreign partitions, transition tuples from foreign children, WHERE CURRENT OF, async Foreign Scan, COMMENT on foreign objects, opclass/family, extensions option, a 'variable not found in subplan target list', two missing 'user mapping not found'; wholerow for foreign inheritance children, RLS on foreign tables)
 - deps: P1-323
 - owns: crates/query/src/fdw/postgres_fdw*, crates/query/src/fdw/mod.rs (FdwRoutine modify callbacks), executor ModifyTable/ForeignScan
 - do: from P1-323b (scan, qual pushdown, connection cache, column_name done; whole postgres_fdw.sql runs, ~10.3k diff lines): FdwRoutine modify callbacks + ModifyTable on foreign tables (~170 "cannot insert/update/delete" errors), IMPORT FOREIGN SCHEMA, ANALYZE, TRUNCATE; join/sort/limit/aggregate/upper-rel pushdown (deparse.c); use_remote_estimate; parameterized remote quals ($n); `extensions` option shippability; ALTER EXTENSION ADD OPERATOR CLASS/FAMILY; warnings at xact end go to the log not the client. Scratch runner: build/scratch/pf/run.sh. Slice it.
@@ -2389,7 +2389,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_plan_advice 9/9, pg_overexplain 1/1.
 
 ### P1-345 join/partition_join leftovers from P1-343
-- status: doing (p1-345)
+- status: doing (p1-345 done on branch, unmerged: parameterized Append under sub-partitioned partitions, scan PHVs without extra outputs (3e94a95c retried), EXISTS over GROUP BY simplified, reconsider_outer_join_clause for nullable = const, LATERAL subquery reading an outer join's nullable side pulled up; stock test join_pullup_345; join 62 -> 53, partition_join 9 -> 7; rest -> P1-347)
 - deps: P1-343
 - owns: crates/query/src/plan/ (joinpath, param.rs, equivclass, setrefs/createplan)
 - do: from P1-343: (1) parameterized Append for partitioned partitions (partition_join 2376/2409); (2) scan PHVs make scans output extra columns that a Result projects away (attempt 3e94a95c reverted: extra Result in result_rtes and join 8421); (3) partition_join 834 Merge Append Sort Key shows `t1.a` where stock shows the PHV expr; 939 clause order (stock reuses derived EC clauses: `t3_1.a = t4_1.a`); (4) join 4258, 8626 join order; 1710, 3656/3672 (not PHV); join widths.
@@ -2422,6 +2422,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/exec/hashjoin.rs (and hash table build)
 - do: from P0-11: we never build skew buckets, so when the outer key's MCVs cover >= SKEW_MIN_OUTER_FRACTION (1%) of outer rows stock's hash join output order (and batch/spill behaviour, EXPLAIN ANALYZE batch counts, work_mem accounting incl. SKEW_HASH_MEM_PERCENT) differs from ours. Port nodeHash.c ExecHashBuildSkewHash / ExecHashSkewTableInsert / ExecHashRemoveNextSkewBucket / ExecHashGetSkewBucket and nodeHashjoin.c's skew probe. Also seen: our ANALYZE produced exactly 6 MCVs for big.k every run where stock's random sample gives 1-9: check our sampling (analyze.c acquire_sample_rows + reservoir) is random like stock's.
 - done when: a stock test with a skewed outer key (MCVs > 1%) gives the same unordered row order and EXPLAIN ANALYZE output as stock; work_mem_spill can drop its statistics 0 workaround.
+
+### P1-347 join/partition_join leftovers from P1-345
+- status: todo
+- deps: P1-345
+- owns: crates/query/src/plan/ (setrefs/createplan, equivclass, costsize)
+- do: from P1-345: partition_join 834 (Merge Append sort key shows the PHV expr: child joins must output only the final tlist), 939 (clause order: stock's ec_derives reuse; an attempt didn't match), 1710 (Sort over a non-projecting Append needs a Result), 3656/3672 (join order by cost); join 4258 (1 row vs stock 5 for {i81,i42} parameterized path), 6981 (indexed column first: `(t3.unique2 = t1.f1)`), plus PHV display, parallel plans, Memoize, SubPlan numbering, self-join elimination hunks. Group the 53 join hunks first.
+- done when: those hunks match.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
