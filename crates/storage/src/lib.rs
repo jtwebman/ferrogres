@@ -493,6 +493,19 @@ impl Cluster {
         self.buffers.write().bulk_flush(&self.smgr, rel, None)
     }
 
+    /// A copy of block `blk` of `fork` as the pool sees it (contrib
+    /// pageinspect, pgstattuple, pg_visibility, amcheck read pages raw).
+    pub fn read_page(
+        &self,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Result<Box<[u8; BLCKSZ]>> {
+        let mut buf = Box::new([0u8; BLCKSZ]);
+        self.buffers.read(&self.smgr, rel, fork, blk, &mut buf)?;
+        Ok(buf)
+    }
+
     /// `smgrnblocks` of any fork (0 if it doesn't exist).
     pub fn fork_nblocks(&self, rel: RelFileLocator, fork: Fork) -> Result<u32> {
         self.buffers.nblocks(&self.smgr, rel, fork)

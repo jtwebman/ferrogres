@@ -20,6 +20,7 @@ pub mod lofuncs;
 mod memoize;
 mod mergejoin;
 pub mod modify;
+pub mod pageinspect;
 mod parallel;
 mod phj;
 pub mod pubfuncs;

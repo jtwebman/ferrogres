@@ -415,6 +415,10 @@ impl SetCall {
                 let rf = rf.clone();
                 Box::new(rows.map(move |r| {
                     let r = r?;
+                    // a native's PG_RETURN_NULL: the NULL record itself
+                    if r.len() == 1 && r[0].is_none() && rf.desc.len() != 1 {
+                        return Ok(r);
+                    }
                     if r.len() != rf.desc.len() {
                         return Err(error!(
                             sqlstate::DATATYPE_MISMATCH,

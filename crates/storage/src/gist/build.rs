@@ -153,7 +153,8 @@ impl Rel<'_> {
             self.level_flush(&mut levels, l)?;
             l += 1;
         }
-        let root = levels[l].pages[0].clone();
+        let mut root = levels[l].pages[0].clone();
+        crate::xlog::set_page_lsn(&mut root[..], super::BUILD_LSN);
         self.write(GIST_ROOT_BLKNO, &root[..])
     }
 
@@ -213,6 +214,8 @@ impl Rel<'_> {
                 set_rightlink(&mut p[..], levels[l].last_blkno);
             }
             let blkno = self.alloc(0)?;
+            // (what an unlogged index keeps: gist_indexsortbuild's PageSetLSN)
+            crate::xlog::set_page_lsn(&mut p[..], super::BUILD_LSN);
             self.write(blkno, &p[..])?;
             let mut u = d.itup;
             let off = u16_at(&u, 4);
