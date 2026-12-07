@@ -186,10 +186,10 @@ impl Ecs {
             return Err(c);
         }
         let (r1, r2) = (rels(&i1), rels(&i2));
-        // ponytail: a member spanning two relations another member reads
-        // (`t1.x = s.y + t1.x`) would need generate_join_implied_equalities'
-        // new_members; such a clause stays a plain join clause
-        if r1.is_empty() && r2.is_empty() || !r1.is_disjoint(&r2) && r1.union(&r2).count() > 1 {
+        // (a member spanning relations another member reads, `t1.a =
+        // PHV(t1, t2) + 0`, is a join's new member: the join search's
+        // new_member_clauses)
+        if r1.is_empty() && r2.is_empty() {
             return Err(c);
         }
         let Some(op) = cat.oper(o.opno) else {
