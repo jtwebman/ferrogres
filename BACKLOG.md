@@ -2322,7 +2322,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-322a: bt_index_check/parent_check, verify_heapam and gin_index_check only check structure (meta, sibling links, line pointer bounds). Port verify_nbtree.c invariants (item order, high keys, downlinks, heapallindexed bloom check, rootdescend, posting lists), verify_heapam.c tuple header/xmin/xmax/toast checks, verify_gin.c. Then use amcheck in stress tests as a corruption detector.
 
 ### P1-337 case mapping in single-byte encodings (LATIN1 etc. with libc ctype)
-- status: todo
+- status: doing (p1-337)
 - deps: P1-327
 - owns: crates/types/src/case_mode.rs, scripts/gen-unicode-tables.py
 - do: from P1-327: stock uses strlower_libc_sb when pg_database_encoding_max_length() == 1; we take the UTF-8 path. CaseMode needs the encoding plus 256-entry tables per single-byte ctype (en_US.ISO8859-1 exists on macOS for a dump). Affects lower/upper/initcap, pg_trgm, jsonpath (ponytail notes at CaseMode::libc and pg_trgm is_word).
@@ -2375,7 +2375,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those two cases (dropped from gin_pending_reuse) match stock page counts and page types; gin_index_check clean.
 
 ### P2-69 per-database xmin horizons (GlobalVisState)
-- status: doing (p2-69)
+- status: doing (p2-69 done on branch, unmerged: xacts/snapshots record their database, horizon() like ComputeXidHorizons, oldest_nonremovable(rel) by relation kind, strict_oldest_nonremovable for pg_check_visible, WaitForOlderSnapshots same-db only; stock test horizons_per_database. Gaps: VACUUM VERBOSE prints nothing -> P2-70; xacts with no database hold back every db (conservative); WaitForOlderSnapshots lacks PROC_IN_SAFE_IC exclusion)
 - deps: none
 - owns: crates/storage/src/xact.rs (procarray: snapshot/xact database), horizon callers (pruning, vacuum, pg_visibility)
 - do: from P1-342: our horizons ignore which database a snapshot/xact belongs to, so a snapshot held in another database blocks pruning/VM setting of plain tables (stock: summary (9,0), ours (0,0)). Record the database per running xact/snapshot like PGPROC databaseId and compute procarray.c ComputeXidHorizons' data/catalog/shared horizons; pg_check_visible for plain tables then uses stock's current-database rule. Conservative today (no wrong results), but VACUUM output and regress/isolation results that count removable tuples can differ.
@@ -2394,6 +2394,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (joinpath, param.rs, equivclass, setrefs/createplan)
 - do: from P1-343: (1) parameterized Append for partitioned partitions (partition_join 2376/2409); (2) scan PHVs make scans output extra columns that a Result projects away (attempt 3e94a95c reverted: extra Result in result_rtes and join 8421); (3) partition_join 834 Merge Append Sort Key shows `t1.a` where stock shows the PHV expr; 939 clause order (stock reuses derived EC clauses: `t3_1.a = t4_1.a`); (4) join 4258, 8626 join order; 1710, 3656/3672 (not PHV); join widths.
 - done when: those hunks match.
+
+### P2-70 VACUUM VERBOSE / ANALYZE VERBOSE output
+- status: todo
+- deps: P2-69
+- owns: crates/query/src/vacuum.rs, crates/query/src/analyze* (INFO messages)
+- do: from P2-69: VERBOSE is accepted but prints nothing. Match vacuumlazy.c heap_vacuum_rel / lazy_vacuum's INFO report (pages, tuples removed/remain/dead not yet removable, removable cutoff, frozen, index scan stats, buffer usage, WAL usage, system usage line), index vacuum INFOs, and analyze.c do_analyze_rel's INFO lines; exact upstream msgids.
+- done when: a stock test compares VACUUM (VERBOSE) / ANALYZE VERBOSE output with stock after filtering timing/usage numbers.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
