@@ -251,7 +251,7 @@ pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
 
 /// `visibilitymap_pin` + `visibilitymap_set`: the map block, extended
 /// (zero pages, initialized when used) as needed.
-fn vm_set(
+pub(crate) fn vm_set(
     pool: &mut crate::bufmgr::Pool,
     c: &Cluster,
     rel: RelFileLocator,
