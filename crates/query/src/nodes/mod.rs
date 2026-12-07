@@ -637,6 +637,8 @@ pub struct Aggref {
     /// FILTER (WHERE ...): rows where it isn't true are skipped.
     pub aggfilter: Option<Expr>,
     pub aggstar: bool,
+    /// The last argument was given as `VARIADIC` (or collected into one).
+    pub aggvariadic: bool,
     pub aggkind: u8,
     /// The planner sorted the input already (`aggpresorted`).
     pub aggpresorted: bool,

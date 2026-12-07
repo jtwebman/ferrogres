@@ -769,7 +769,7 @@ impl Expr2Sql<'_, '_> {
         }
     }
 
-    /// `deparseAggref`. ponytail: no `VARIADIC` (we keep no aggvariadic).
+    /// `deparseAggref`.
     // matches contrib/postgres_fdw/deparse.c deparseAggref
     fn aggref(&mut self, a: &Aggref) {
         self.function_name(a.aggfnoid);
@@ -790,9 +790,13 @@ impl Expr2Sql<'_, '_> {
             if a.aggstar {
                 self.buf.push('*');
             } else {
+                let nargs = a.args.iter().filter(|t| !t.resjunk).count();
                 for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
                     if i > 0 {
                         self.buf.push_str(", ");
+                    }
+                    if a.aggvariadic && i + 1 == nargs {
+                        self.buf.push_str("VARIADIC ");
                     }
                     self.expr(&t.expr);
                 }

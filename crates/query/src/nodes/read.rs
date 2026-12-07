@@ -941,7 +941,7 @@ impl<'a> Reader<'a> {
                 let aggdistinct = self.list_field("aggdistinct", Reader::sort_clause)?;
                 let aggfilter = self.node_field("aggfilter")?;
                 let aggstar = self.boolean("aggstar")?;
-                self.boolean("aggvariadic")?;
+                let aggvariadic = self.boolean("aggvariadic")?;
                 let aggkind = self.char_field("aggkind")?;
                 let aggpresorted = self.boolean("aggpresorted")?;
                 let agglevelsup = self.num("agglevelsup")?;
@@ -960,6 +960,7 @@ impl<'a> Reader<'a> {
                     aggdistinct,
                     aggfilter,
                     aggstar,
+                    aggvariadic,
                     aggkind,
                     aggpresorted,
                     agglevelsup,

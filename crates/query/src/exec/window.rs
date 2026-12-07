@@ -324,6 +324,7 @@ impl<'a> WindowNode {
                     aggdistinct: Vec::new(),
                     aggfilter: w.aggfilter.clone(),
                     aggstar: w.winstar,
+                    aggvariadic: false,
                     aggkind: b'n',
                     aggpresorted: false,
                     agglevelsup: 0,
