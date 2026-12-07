@@ -17,10 +17,7 @@ const SORT_MULTIPLIER: f64 = 1.05;
 pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
     let scan = f.scan;
     let p = &scan.private;
-    // (a join with subqueries: its columns' aliases aren't known here)
-    if p.get(8).is_some_and(|s| s == "sub") {
-        return None;
-    }
+    let subqs = super::join::decode_subqs(p.get(8).map_or("", String::as_str));
     let o = super::rel_options(f.cat, f.relid);
     let cx = Ctx {
         cat: f.cat,
@@ -29,7 +26,7 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
         exts: &o.extensions,
         qualify: 0,
         rels: f.rels,
-        subqs: &[],
+        subqs: &subqs,
     };
     // is_foreign_pathkey: the sort expressions and operators can run remotely
     for s in &f.sort {

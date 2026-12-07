@@ -4642,14 +4642,52 @@ impl<'a> Solver<'_, 'a> {
     fn outer_join(&self, oj: &OuterJoin) -> Result<(Vec<Path>, Vec<Path>)> {
         let l = self.side(&oj.left)?;
         let lpw = self.top_pw.take();
+        let lfdw = self.top_fdw.take();
         let r = self.side(&oj.right)?;
         let rpw = self.top_pw.take();
+        let rfdw = self.top_fdw.take();
         let sides = ((lpw, l.2.clone()), (rpw, r.2.clone()));
+        let width = |p: &[Path]| {
+            if p.is_empty() {
+                0
+            } else {
+                cheapest(p).est.width
+            }
+        };
+        let widths = (width(&l.0), width(&r.0));
         let (mut list, plist) = self.outer_join_paths(oj, l, r)?;
+        // GetForeignJoinPaths (a RIGHT join is a LEFT one the other way)
+        let fdw = match (lfdw, rfdw) {
+            (Some(lf), Some(rf)) if !list.is_empty() => {
+                let (o, i, jt) = match oj.jointype {
+                    JoinType::Right => (rf, lf, JoinType::Left),
+                    jt => (lf, rf, jt),
+                };
+                let jrels = &sides.0.1 | &sides.1.1;
+                let restrict = (oj.on.iter().map(|&c| (c, false)))
+                    .chain(oj.filter.iter().map(|&c| (c, true)))
+                    .collect();
+                let rows = cheapest(&list).est.rows;
+                let made = self.fdw_join_rel(
+                    (&o, &i),
+                    &jrels,
+                    jt,
+                    restrict,
+                    (rows, widths.0 + widths.1),
+                    jrels.len(),
+                );
+                made.map(|(fr, path)| {
+                    self.add_path(&mut list, path);
+                    fr
+                })
+            }
+            _ => None,
+        };
         if self.pw.is_some() {
             let pw = self.outer_partitionwise(oj, sides, &mut list)?;
             *self.top_pw.borrow_mut() = pw;
         }
+        *self.top_fdw.borrow_mut() = fdw;
         Ok((list, plist))
     }
 
@@ -5558,14 +5596,37 @@ impl<'a> Solver<'_, 'a> {
         let (Some(o), Some(i)) = (&rels[a].fdw, &rels[b].fdw) else {
             return;
         };
-        let jrels = &rels[j].relids;
-        if o.server != i.server || !self.req(jrels).is_empty() {
-            return;
-        }
-        let cat = self.est.cat;
-        let Ok(routine) = crate::fdw::routine_by_relid(cat, o.relid) else {
+        let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
+        let Some((fr, path)) = self.fdw_join_rel(
+            (o, i),
+            &rels[j].relids,
+            jointype,
+            restrict,
+            (rels[j].rows, width),
+            j,
+        ) else {
             return;
         };
+        rels[j].fdw = Some(fr);
+        self.add_path(list, path);
+    }
+
+    /// [`Self::foreign_join`] of `outer` and `inner` into `jrels` (`rows`
+    /// and `width` its estimates; `j`: its position, for its alias).
+    fn fdw_join_rel(
+        &self,
+        (o, i): (&FdwRel, &FdwRel),
+        jrels: &BTreeSet<usize>,
+        jointype: JoinType,
+        restrict: Vec<(usize, bool)>,
+        (rows, width): (f64, i32),
+        j: usize,
+    ) -> Option<(FdwRel, Path)> {
+        if o.server != i.server || !self.req(jrels).is_empty() {
+            return None;
+        }
+        let cat = self.est.cat;
+        let routine = crate::fdw::routine_by_relid(cat, o.relid).ok()?;
         let jin = crate::fdw::JoinRel {
             cat,
             est: self.est,
@@ -5576,38 +5637,32 @@ impl<'a> Solver<'_, 'a> {
             restrict: (restrict.iter())
                 .map(|&(c, pushed)| (&self.clauses[c], pushed))
                 .collect(),
-            rows: rels[j].rows,
+            rows,
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
             index: jrels.last().copied().unwrap_or(0) + j,
             lvl: LVL,
         };
-        let Some((private, fp)) = routine.get_join_paths(&jin) else {
-            return;
-        };
+        let (private, fp) = routine.get_join_paths(&jin)?;
         let fr = FdwRel {
             relid: o.relid,
             server: o.server,
             private,
         };
-        let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
         let est = Est {
             startup: fp.startup,
             total: fp.total,
-            rows: rels[j].rows,
+            rows,
             width,
         };
         let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
-        rels[j].fdw = Some(fr);
-        self.add_path(
-            list,
-            Path {
-                par_unsafe: true,
-                disabled: 0,
-                est,
-                shape: Rc::new(shape),
-                pathkeys: Vec::new(),
-            },
-        );
+        let path = Path {
+            par_unsafe: true,
+            disabled: 0,
+            est,
+            shape: Rc::new(shape),
+            pathkeys: Vec::new(),
+        };
+        Some((fr, path))
     }
 
     /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti

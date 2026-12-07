@@ -513,6 +513,8 @@ pub(super) fn plan(
         }
     }
     let lock_len = sql.len() - lock_at;
+    let mut subqs = Vec::new();
+    out.subqs(info, &mut subqs);
     let marks: Vec<String> = out.marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
     let types: Vec<String> = (tlist.iter())
         .map(|e| format!("{}:{}", e.typ(), e.typmod()))
@@ -526,13 +528,41 @@ pub(super) fn plan(
         info.name.clone(),
         types.join(","),
         lock_len.to_string(),
-        if info.lower_subquery_rels.is_empty() {
-            String::new()
-        } else {
-            "sub".into()
-        },
+        encode_subqs(&subqs),
     ];
     (info.local_conds.clone(), private, params)
+}
+
+/// `fdw_private`'s form of the join's subqueries: `index/rti.attno,...`
+/// each, `;` between.
+fn encode_subqs(subqs: &[Subq]) -> String {
+    let one = |s: &Subq| {
+        let cols: Vec<String> = s.cols.iter().map(|(r, a)| format!("{r}.{a}")).collect();
+        format!("{}/{}", s.index, cols.join(","))
+    };
+    subqs.iter().map(one).collect::<Vec<_>>().join(";")
+}
+
+/// [`encode_subqs`] undone.
+pub(super) fn decode_subqs(s: &str) -> Vec<Subq> {
+    (s.split(';').filter(|s| !s.is_empty()))
+        .filter_map(|s| {
+            let (index, cols) = s.split_once('/')?;
+            let cols: Vec<(usize, i16)> = (cols.split(',').filter(|c| !c.is_empty()))
+                .filter_map(|c| {
+                    let (r, a) = c.split_once('.')?;
+                    Some((r.parse().ok()?, a.parse().ok()?))
+                })
+                .collect();
+            let mut relids: Vec<usize> = cols.iter().map(|c| c.0).collect();
+            relids.dedup();
+            Some(Subq {
+                relids,
+                index: index.parse().ok()?,
+                cols,
+            })
+        })
+        .collect()
 }
 
 /// `postgresExplainForeignScan`'s `Relations`: the range table indexes in
