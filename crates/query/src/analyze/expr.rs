@@ -1355,6 +1355,56 @@ impl ParseState<'_> {
         })
     }
 
+    /// contrib/hstore/hstore_subs.c `hstore_subscript_transform`: one
+    /// subscript, coerced to text; the result is text.
+    fn hstore_subscript_transform(
+        &mut self,
+        base: Expr,
+        container: Oid,
+        ind: &[&ast::AIndices],
+    ) -> Result<SubscriptingRef> {
+        if ind.len() != 1 || ind[0].is_slice || ind[0].uidx.is_none() {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "hstore allows only one subscript"
+            ));
+        }
+        let n = ind[0].uidx.as_ref().unwrap();
+        let e = self.transform_expr(n)?;
+        let t = e.typ();
+        let sub = match self.cx.coerce_to_target_type(
+            e,
+            t,
+            TEXT,
+            -1,
+            CoercionContext::Assignment,
+            CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(e) => e,
+            None => {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "hstore subscript must have type text"
+                    ),
+                    n.location(),
+                ));
+            }
+        };
+        Ok(SubscriptingRef {
+            refcontainertype: container,
+            refelemtype: TEXT,
+            refrestype: TEXT,
+            reftypmod: -1,
+            refcollid: 0,
+            refupperindexpr: vec![Some(sub)],
+            reflowerindexpr: Vec::new(),
+            refexpr: base,
+            refassgnexpr: None,
+        })
+    }
+
     /// `transformContainerSubscripts` with `array_subscript_transform`.
     pub(crate) fn transform_container_subscripts(
         &mut self,
@@ -1381,6 +1431,9 @@ impl ParseState<'_> {
             .is_some_and(|t| t.typsubscript == crate::exec::expr::JSONB_SUBSCRIPT_HANDLER)
         {
             return self.jsonb_subscript_transform(base, container, ind);
+        }
+        if crate::exec::expr::is_hstore_container(self.cx.cat, container) {
+            return self.hstore_subscript_transform(base, container, ind);
         }
         let mut elem = self.cx.cat.element_type(container);
         // raw_array_subscript_handler: fixed-length "arrays" (point, box, ...)

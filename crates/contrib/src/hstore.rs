@@ -131,7 +131,7 @@ pub fn check_pair(key: &[u8], val: Option<&[u8]>) -> Result<()> {
 
 fn is_space(c: u8) -> bool {
     // scanner_isspace
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
 struct Parser<'a> {
@@ -363,7 +363,10 @@ fn text_array(items: Vec<Option<Vec<u8>>>, dims: Vec<i32>, lbounds: Vec<i32>) ->
         elemtype: 25,
         dims,
         lbounds,
-        items: items.into_iter().map(|i| i.map(Datum::from_bytes)).collect(),
+        items: items
+            .into_iter()
+            .map(|i| i.map(Datum::from_bytes))
+            .collect(),
     }
     .encode(&TEXT)
 }
@@ -387,7 +390,12 @@ fn bytes_of(d: Option<Datum>) -> Option<Vec<u8>> {
 /// `hstoreArrayToPairs`: the non-null keys, sorted and unique.
 fn array_keys(d: &Datum) -> Result<Vec<Vec<u8>>> {
     let a = decode_text(d)?;
-    let mut keys: Vec<Vec<u8>> = a.items.into_iter().flatten().map(|d| d.as_bytes().to_vec()).collect();
+    let mut keys: Vec<Vec<u8>> = a
+        .items
+        .into_iter()
+        .flatten()
+        .map(|d| d.as_bytes().to_vec())
+        .collect();
     keys.sort_by(|a, b| key_cmp(a, b));
     keys.dedup();
     Ok(keys)
@@ -503,12 +511,16 @@ pub fn fetchval_opt(hs: &Datum, key: &[u8]) -> Option<Datum> {
 
 fn exists_any(a: &[Datum]) -> Result<Datum> {
     let h = Hs::read(&a[0]);
-    Ok(Datum::from_bool(array_keys(&a[1])?.iter().any(|k| h.find(k).is_some())))
+    Ok(Datum::from_bool(
+        array_keys(&a[1])?.iter().any(|k| h.find(k).is_some()),
+    ))
 }
 
 fn exists_all(a: &[Datum]) -> Result<Datum> {
     let h = Hs::read(&a[0]);
-    Ok(Datum::from_bool(array_keys(&a[1])?.iter().all(|k| h.find(k).is_some())))
+    Ok(Datum::from_bool(
+        array_keys(&a[1])?.iter().all(|k| h.find(k).is_some()),
+    ))
 }
 
 fn delete(a: &[Datum]) -> Result<Datum> {
@@ -572,11 +584,15 @@ fn slice_to_hstore(a: &[Datum]) -> Result<Datum> {
 }
 
 fn akeys(a: &[Datum]) -> Result<Datum> {
-    Ok(one_dim(Hs::read(&a[0]).0.into_iter().map(|p| Some(p.0)).collect()))
+    Ok(one_dim(
+        Hs::read(&a[0]).0.into_iter().map(|p| Some(p.0)).collect(),
+    ))
 }
 
 fn avals(a: &[Datum]) -> Result<Datum> {
-    Ok(one_dim(Hs::read(&a[0]).0.into_iter().map(|p| p.1).collect()))
+    Ok(one_dim(
+        Hs::read(&a[0]).0.into_iter().map(|p| p.1).collect(),
+    ))
 }
 
 fn to_array_internal(d: &Datum, ndims: i32) -> Datum {
@@ -670,7 +686,8 @@ fn loose_kind(v: &[u8]) -> Option<bool> {
 fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
     let h = Hs::read(&a[0]);
     let mut s = String::from("{");
-    let esc = |s: &mut String, b: &[u8]| types::json::lex::escape_json(s, &String::from_utf8_lossy(b));
+    let esc =
+        |s: &mut String, b: &[u8]| types::json::lex::escape_json(s, &String::from_utf8_lossy(b));
     for (i, (k, v)) in h.0.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -679,9 +696,11 @@ fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
         s.push_str(": ");
         match v {
             None => s.push_str("null"),
-            Some(v) if loose && loose_kind(v).is_some() => {
-                s.push_str(if loose_kind(v).unwrap() { "true" } else { "false" })
-            }
+            Some(v) if loose && loose_kind(v).is_some() => s.push_str(if loose_kind(v).unwrap() {
+                "true"
+            } else {
+                "false"
+            }),
             Some(v) if loose && is_valid_number(v) => s.push_str(&String::from_utf8_lossy(v)),
             Some(v) => esc(&mut s, v),
         }
@@ -775,9 +794,17 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         },
         // GiST/GIN support functions are the traits below; hstore_recv/send
         // have no binary-protocol caller yet
-        "ghstore_compress" | "ghstore_decompress" | "ghstore_penalty" | "ghstore_picksplit"
-        | "ghstore_union" | "ghstore_same" | "ghstore_consistent" | "gin_extract_hstore"
-        | "gin_extract_hstore_query" | "gin_consistent_hstore" | "hstore_recv"
+        "ghstore_compress"
+        | "ghstore_decompress"
+        | "ghstore_penalty"
+        | "ghstore_picksplit"
+        | "ghstore_union"
+        | "ghstore_same"
+        | "ghstore_consistent"
+        | "gin_extract_hstore"
+        | "gin_extract_hstore_query"
+        | "gin_consistent_hstore"
+        | "hstore_recv"
         | "hstore_send" => unsupported,
         _ => return None,
     })
@@ -902,7 +929,10 @@ impl HstoreGist {
 }
 
 fn strategy_error(s: u16) -> errors::PgError {
-    error!(sqlstate::INTERNAL_ERROR, "Unsupported strategy number: %d", s as i32)
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "Unsupported strategy number: %d", s as i32
+    )
 }
 
 impl GistOpclass for HstoreGist {
@@ -961,8 +991,16 @@ impl GistOpclass for HstoreGist {
             seed_1 = 1;
             seed_2 = 2;
         }
-        let mut datum_l = GKey::alloc(k[seed_1 - 1].allistrue, self.siglen, Some(&k[seed_1 - 1].sign));
-        let mut datum_r = GKey::alloc(k[seed_2 - 1].allistrue, self.siglen, Some(&k[seed_2 - 1].sign));
+        let mut datum_l = GKey::alloc(
+            k[seed_1 - 1].allistrue,
+            self.siglen,
+            Some(&k[seed_1 - 1].sign),
+        );
+        let mut datum_r = GKey::alloc(
+            k[seed_2 - 1].allistrue,
+            self.siglen,
+            Some(&k[seed_2 - 1].sign),
+        );
         maxoff += 1;
         let mut cost: Vec<(usize, i32)> = (1..=maxoff)
             .map(|j| {
@@ -1033,8 +1071,7 @@ impl GistOpclass for HstoreGist {
         let sign = &entry.sign;
         let res = match strategy {
             7 | 13 => Hs::read(query).0.iter().all(|(k, v)| {
-                self.get(sign, crc32(k))
-                    && v.as_ref().is_none_or(|v| self.get(sign, crc32(v)))
+                self.get(sign, crc32(k)) && v.as_ref().is_none_or(|v| self.get(sign, crc32(v)))
             }),
             9 => self.get(sign, crc32(query.as_bytes())),
             11 => decode_text(query)?
@@ -1139,7 +1176,10 @@ mod tests {
 
     #[test]
     fn io() {
-        assert_eq!(rt("a=>1, b=>NULL, \"c d\"=>\"x\\\"y\""), "\"a\"=>\"1\", \"b\"=>NULL, \"c d\"=>\"x\\\"y\"");
+        assert_eq!(
+            rt("a=>1, b=>NULL, \"c d\"=>\"x\\\"y\""),
+            "\"a\"=>\"1\", \"b\"=>NULL, \"c d\"=>\"x\\\"y\""
+        );
         assert_eq!(rt("bb=>1, a=>2, a=>3"), "\"a\"=>\"2\", \"bb\"=>\"1\"");
         assert!(parse(b"a=>").is_err());
         assert!(parse(b"a b").is_err());

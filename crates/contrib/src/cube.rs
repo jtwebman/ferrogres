@@ -840,9 +840,15 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
                 ));
             }
             let n = n as usize - 1;
-            Ok(Datum::from_f64(if c.point { c.x[n % c.dim] } else { c.x[n] }))
+            Ok(Datum::from_f64(if c.point {
+                c.x[n % c.dim]
+            } else {
+                c.x[n]
+            }))
         },
-        "cube_coord_llur" => |a| coord_llur(&Cube::read(&a[0]), a[1].as_i32(), true).map(Datum::from_f64),
+        "cube_coord_llur" => {
+            |a| coord_llur(&Cube::read(&a[0]), a[1].as_i32(), true).map(Datum::from_f64)
+        }
         "cube_f8" => |a| ret(point(vec![a[0].as_f64()])),
         "cube_f8_f8" => cube_f8_f8,
         "cube_c_f8" => cube_c_f8,

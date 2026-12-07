@@ -223,6 +223,8 @@ pub struct SubscriptState {
     jsonb: Option<Vec<bool>>,
     /// raw_array_subscript_handler: the container's fixed `typlen`.
     fixed: Option<i32>,
+    /// contrib/hstore's `hstore_subscript_handler`.
+    hstore: bool,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -1465,6 +1467,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     .as_ref()
                     .is_some_and(is_assignment_indirection),
                 elem: elem_info(cat, r.refelemtype)?,
+                hstore: is_hstore_container(cat, r.refcontainertype),
                 fixed: cat
                     .typ(r.refcontainertype)
                     .filter(|t| t.typsubscript == RAW_ARRAY_SUBSCRIPT_HANDLER)
@@ -2242,6 +2245,17 @@ pub const JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
 /// `raw_array_subscript_handler`.
 pub const RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 
+/// Whether `typ`'s subscripting handler is contrib/hstore's.
+pub(crate) fn is_hstore_container(cat: &CatalogSnapshot, typ: Oid) -> bool {
+    cat.typ(typ).is_some_and(|t| {
+        t.typsubscript > 16384
+            && cat.proc(t.typsubscript).is_some_and(|p| {
+                p.prosrc == "hstore_subscript_handler"
+                    && p.probin.as_deref().map(contrib::library_stem) == Some("hstore")
+            })
+    })
+}
+
 impl SubscriptState {
     /// `ExecEvalSubscriptingRef` with the jsonb handlers (jsonbsubs.c).
     fn eval_jsonb(
@@ -2296,6 +2310,39 @@ impl SubscriptState {
         });
         let path: Vec<Option<String>> = path.into_iter().map(Some).collect();
         Ok(Some(jsonb::to_datum(&jf::set_element(&src, &path, &new)?)?))
+    }
+
+    /// `ExecEvalSubscriptingRef` with hstore_subs.c's fetch and assign.
+    fn eval_hstore(
+        &self,
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        use contrib::hstore::{self as hs, Hs};
+        let ev = |e: &ExprState| e.eval(row, cx, case);
+        let container = ev(&self.container)?;
+        let key = match self.upper[0].as_ref().map(ev).transpose()?.flatten() {
+            Some(k) => k,
+            None if self.assign.is_some() => {
+                return Err(error!(
+                    sqlstate::NULL_VALUE_NOT_ALLOWED,
+                    "hstore subscript in assignment must not be null"
+                ));
+            }
+            None => return Ok(None),
+        };
+        let Some(assign) = &self.assign else {
+            return Ok(container.and_then(|c| hs::fetchval_opt(&c, key.as_bytes())));
+        };
+        let val = ev(assign)?.map(|d| d.as_bytes().to_vec());
+        let key = key.as_bytes().to_vec();
+        hs::check_pair(&key, val.as_deref())?;
+        let one = Hs(vec![(key, val)]);
+        Ok(Some(match container {
+            None => one.datum(),
+            Some(c) => hs::concat(&Hs::read(&c), &one).datum(),
+        }))
     }
 
     /// Fixed-length arrays (arrayfuncs.c `array_get_element`/`array_set_element`
@@ -2387,6 +2434,9 @@ impl SubscriptState {
     ) -> Result<Option<Datum>> {
         if let Some(ints) = &self.jsonb {
             return self.eval_jsonb(ints, row, cx, case);
+        }
+        if self.hstore {
+            return self.eval_hstore(row, cx, case);
         }
         let ev = |e: &ExprState| e.eval(row, cx, case);
         let container = ev(&self.container)?;

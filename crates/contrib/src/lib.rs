@@ -32,7 +32,10 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 
 /// Whether `module` is a library we implement.
 pub fn is_module(module: &str) -> bool {
-    matches!(module, "citext" | "cube" | "earthdistance" | "hstore" | "pg_trgm")
+    matches!(
+        module,
+        "citext" | "cube" | "earthdistance" | "hstore" | "pg_trgm"
+    )
 }
 
 /// The library's file name without directory and extension.
