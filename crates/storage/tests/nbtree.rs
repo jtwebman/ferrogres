@@ -732,11 +732,10 @@ fn concurrent_vacuum() {
         let x = Transaction::start(c);
         let params = storage::vacuumlazy::Params {
             index_cleanup: Some(true),
-            aggressive: false,
-            freeze: false,
             nindexes: 1,
             old_rel_pages: 0,
             old_rel_tuples: 0.0,
+            ..Default::default()
         };
         let mut stats = None;
         let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {

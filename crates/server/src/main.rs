@@ -5,6 +5,7 @@
 //! Usage: `ferrogres -D datadir [-p port] [-k socketdir] [-h addresses]
 //! [-c name=value | --name=value]...`
 
+mod autovacuum;
 mod dbcommands;
 mod session;
 mod signals;
@@ -49,6 +50,8 @@ pub struct Handle {
     /// The login role, and whether it is a superuser.
     pub user: String,
     pub superuser: bool,
+    /// An autovacuum worker: DROP DATABASE ends it rather than failing.
+    pub autovacuum: bool,
 }
 
 /// State shared by all connections.
@@ -74,6 +77,8 @@ pub struct Shared {
     pub hub: Arc<query::NotifyHub>,
     /// The cumulative statistics and `pg_stat_activity`.
     pub stats: Arc<query::pgstat::StatsHub>,
+    /// The running autovacuum workers (`AutoVacuumShmem->av_runningWorkers`).
+    pub autovac: Mutex<Vec<autovacuum::Worker>>,
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -399,10 +404,15 @@ fn start() -> Result<(), PgError> {
         shutting_down: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
         stats: Arc::new(query::pgstat::StatsHub::default()),
+        autovac: Mutex::new(Vec::new()),
     });
     {
         let shared = shared.clone();
         thread::spawn(move || checkpointer(&shared));
+    }
+    {
+        let shared = shared.clone();
+        thread::spawn(move || autovacuum::launcher(shared));
     }
 
     let mut threads = Vec::new();

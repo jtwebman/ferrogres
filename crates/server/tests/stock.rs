@@ -4518,6 +4518,271 @@ fn vacuum_files() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P1-141: XID wraparound safety, side by side with stock. `pg_resetwal
+/// -x` moves the next xid (as upstream's xid_wraparound test module's
+/// `consume_xids` would, only faster) to 3 short of the stop limit: three
+/// inserts warn, the fourth fails with the stop limit's ERROR; VACUUM
+/// FREEZE of every database (no xid needed) advances `datfrozenxid`,
+/// truncates `pg_xact` and lifts the limit. Twice more and the counter
+/// wraps past 2^32 (epoch 1): the frozen rows are still there. Then stock
+/// opens our folder and `verify_heapam` finds nothing wrong (no xid before
+/// `relfrozenxid`, none whose `pg_xact` is gone).
+#[test]
+fn xid_wraparound() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table wt (id int4, t text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into wt select g, md5(g::text) from generate_series(1, 3000) g",
+        "-c",
+        "create index wt_id on wt (id)",
+        "-c",
+        "delete from wt where id % 10 = 0",
+        "-c",
+        "update wt set t = 'u' where id % 7 = 0",
+        "-c",
+        "alter database template0 allow_connections true",
+    ];
+    let rows = "select count(*), sum(id), count(*) filter (where t = 'u') from wt";
+    let freeze_all = |s: &Server| -> String {
+        let mut out = String::new();
+        for db in ["postgres", "template1", "template0"] {
+            out += &s.psql(&["-d", db, "-c", "vacuum freeze"]);
+        }
+        out
+    };
+    let mut outs = [String::new(), String::new()];
+    for (k, (s, is_stock)) in [(&mut stock, true), (&mut ours, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        let data = s.dir.join("data");
+        // Moves the next xid to `xid` of `epoch` (and gives pg_xact the
+        // segment it lands in).
+        let reset = |s: &mut Server, epoch: u32, xid: u32| {
+            stop(&bin, s);
+            let seg = data.join(format!("pg_xact/{:04X}", xid / (32768 * 32)));
+            if !seg.exists() {
+                std::fs::write(&seg, vec![0u8; 8192 * 32]).unwrap();
+            }
+            let st = Command::new(bin.join("pg_resetwal"))
+                .arg("-D")
+                .arg(&data)
+                .args(["-e", &epoch.to_string(), "-x", &xid.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "{}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+            restart(&bin, s, is_stock);
+        };
+        let oldest = |s: &Server| -> u32 {
+            s.psql(&["-c", "checkpoint"]);
+            controldata(&bin, &data, "Latest checkpoint's oldestXID:")
+                .parse()
+                .unwrap()
+        };
+        let o = &mut outs[k];
+        // round 1: up to the stop limit (varsup.c SetTransactionIdLimit)
+        let wrap = oldest(s).wrapping_add(u32::MAX >> 1);
+        let stop_limit = wrap - 3_000_000;
+        reset(s, 0, stop_limit - 3);
+        *o += &s.psql(&[
+            "-c",
+            "insert into wt values (-1, 'a')",
+            "-c",
+            "insert into wt values (-2, 'b')",
+            "-c",
+            "insert into wt values (-3, 'c')",
+            "-c",
+            "insert into wt values (-4, 'd')",
+            "-c",
+            rows,
+        ]);
+        *o += &freeze_all(s);
+        *o += &s.psql(&[
+            "-c",
+            "insert into wt values (-4, 'd')",
+            "-c",
+            rows,
+            "-c",
+            "select datname, age(datfrozenxid) < 100 from pg_database order by 1",
+        ]);
+        let mut xact: Vec<String> = (std::fs::read_dir(data.join("pg_xact")).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        xact.sort();
+        *o += &format!("pg_xact: {xact:?}\n");
+        // round 2: nearly 2^31 on
+        let next = oldest(s).wrapping_add(u32::MAX >> 1) - 3_000_100;
+        reset(s, 0, next);
+        *o += &freeze_all(s);
+        // round 3: past 2^32
+        let next = oldest(s).wrapping_add(50_000_000);
+        assert!(next < 1_000_000_000, "{next}");
+        reset(s, 1, next);
+        *o += &s.psql(&[
+            "-c",
+            "insert into wt values (-5, 'e')",
+            "-c",
+            rows,
+            "-c",
+            "select txid_current() >> 32 as epoch",
+            "-c",
+            "set enable_seqscan = off",
+            "-c",
+            "select count(*), sum(id) from wt where id between 100 and 2000",
+        ]);
+    }
+    assert!(
+        outs[0].contains("must be vacuumed within 3000003 transactions")
+            && outs[0].contains("not accepting commands")
+            && outs[0].contains(" epoch \n-------\n     1"),
+        "{}",
+        outs[0]
+    );
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+    // stock on our folder: the same rows, and nothing amiss with xids
+    stock_on_our_folder(&bin, &mut ours);
+    let check = [
+        "-c",
+        "create extension if not exists amcheck",
+        "-c",
+        rows,
+        "-c",
+        "select count(*) from verify_heapam('wt')",
+        "-c",
+        "select bt_index_check('wt_id', true)",
+        "-c",
+        "vacuum freeze wt",
+    ];
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// Appends `conf` to `s`'s postgresql.conf and restarts it.
+fn reconfigure(bin: &Path, s: &mut Server, stock: bool, conf: &str) {
+    stop(bin, s);
+    let path = s.dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&path).unwrap();
+    c += conf;
+    std::fs::write(&path, c).unwrap();
+    restart(bin, s, stock);
+}
+
+/// Runs `sql` on `s` until its output contains `want`, for at most
+/// `secs` seconds; the last output.
+fn poll(s: &Server, sql: &str, want: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let out = s.psql(&["-At", "-c", sql]);
+        if out.contains(want) || Instant::now() > deadline {
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// P2-64: autovacuum (autovacuum_naptime = 1s), on stock and ours: after
+/// a DELETE the table is vacuumed (no dead tuples left, last_autovacuum
+/// set) and analyzed (reltuples = the live rows), and pg_stat_activity
+/// shows the launcher.
+#[test]
+fn autovacuum_cleans() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure(&bin, s, is_stock, "autovacuum_naptime = 1\n");
+        let out = s.psql(&[
+            "-c",
+            "create table av (a int, b text)",
+            "-c",
+            "insert into av select g, md5(g::text) from generate_series(1, 2000) g",
+            "-c",
+            "delete from av where a <= 1000",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let check = "select last_autovacuum is not null, last_autoanalyze is not null, \
+                     n_dead_tup, n_live_tup, autovacuum_count > 0, reltuples \
+                     from pg_stat_user_tables join pg_class using (relname) where relname = 'av'";
+        let mut out = poll(s, check, "t|t|0|1000|t|1000", 60);
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            "select backend_type from pg_stat_activity where backend_type = 'autovacuum launcher'",
+        ]);
+        outs.push(out);
+    }
+    assert_eq!(outs[0], "t|t|0|1000|t|1000\nautovacuum launcher\n");
+    assert_eq!(outs[0], outs[1]);
+}
+
+/// P2-64: with autovacuum off (and the table's autovacuum_enabled off),
+/// an anti-wraparound autovacuum still runs once `pg_resetwal -x` puts
+/// the table's relfrozenxid more than autovacuum_freeze_max_age back:
+/// relfrozenxid and every datfrozenxid advance, on stock and ours.
+#[test]
+fn autovacuum_wraparound() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&[
+            "-c",
+            "create table aw (a int) with (autovacuum_enabled = off)",
+            "-c",
+            "insert into aw select generate_series(1, 100)",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let data = s.dir.join("data");
+        let xid: u32 = 250_000_000;
+        let seg = data.join(format!("pg_xact/{:04X}", xid / (32768 * 32)));
+        std::fs::write(&seg, vec![0u8; 8192 * 32]).unwrap();
+        let st = Command::new(bin.join("pg_resetwal"))
+            .arg("-D")
+            .arg(&data)
+            .args(["-x", &xid.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let path = data.join("postgresql.conf");
+        let conf =
+            std::fs::read_to_string(&path).unwrap() + "autovacuum = off\nautovacuum_naptime = 1\n";
+        std::fs::write(&path, conf).unwrap();
+        restart(&bin, s, is_stock);
+        let check = "select age(relfrozenxid) < 1000, \
+                     (select bool_and(age(datfrozenxid) < 1000) from pg_database) \
+                     from pg_class where relname = 'aw'";
+        let mut out = poll(s, check, "t|t", 120);
+        out += &s.psql(&["-At", "-c", "select count(*) from aw"]);
+        outs.push(out);
+    }
+    assert_eq!(outs[0], "t|t\n100\n");
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// P4-3: hash index files are stock's. `sql/hash_oracle.sql` (builds,
 /// splits, overflow pages, VACUUM) on stock and on ferrogres; stock opens
 /// our folder and sees the same index pages (`pageinspect`: all bytes but
@@ -7961,7 +8226,11 @@ fn hash_wal_records_match_stock() {
 /// records of the first pass (with the visibility map bits), the btree and
 /// hash bulk deletes, the second pass's cleanup records, and the tail
 /// truncation (the FSM and VM page images, then `TRUNCATE`). Hint-bit
-/// images (`FPI_FOR_HINT`) are left out.
+/// images (`FPI_FOR_HINT`) are left out. P1-141: freezing too (xmin, xmax
+/// and lock-only multixact xmaxes, the all-frozen bits); ferrogres is then
+/// killed and stock replays our WAL on our folder: the same frozen
+/// tuples, map bits and `relminmxid` as in its own, and `pg_check_frozen`
+/// finds no unfrozen tuple on an all-frozen page.
 #[test]
 fn vacuum_wal_records_match_stock() {
     let Some(bin) = bindir() else {
@@ -7994,6 +8263,10 @@ fn vacuum_wal_records_match_stock() {
         "insert into vd select generate_series(1, 10000)",
         "-c",
         "create index vd_a on vd (a)",
+        "-c",
+        "create table vm (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vm select g, md5(g::text) from generate_series(1, 1000) g",
     ];
     // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
     // so VACUUM freezes them too. vw's and vn's deletes come after the
@@ -8031,6 +8304,13 @@ fn vacuum_wal_records_match_stock() {
         "insert into vn values (0)",
         "-c",
         "vacuum vd",
+        // P1-141: lock-only multixacts (a FOR SHARE lock upgraded in a
+        // subtransaction), frozen away with the xmins
+        "-c",
+        "begin; select count(*) from (select a from vm where a <= 300 for share) s; \
+         savepoint s; select count(*) from (select a from vm where a <= 150 for update) s; commit",
+        "-c",
+        "vacuum (freeze) vm",
         "-c",
         "insert into vd select generate_series(1000, 1800)",
     ];
@@ -8044,7 +8324,14 @@ fn vacuum_wal_records_match_stock() {
         let start = controldata(&bin, &data, "Latest checkpoint location");
         let out = s.psql(&work);
         assert!(!out.contains("ERROR"), "{out}");
-        stop(&bin, s);
+        match s.child.take() {
+            // ours crashes: stock replays our WAL below
+            Some(mut c) => {
+                c.kill().unwrap();
+                c.wait().unwrap();
+            }
+            None => stop(&bin, s),
+        }
         let wd = waldump(&bin, &data, &start);
         let records: String = (wd.lines())
             .filter_map(|l| {
@@ -8081,6 +8368,40 @@ fn vacuum_wal_records_match_stock() {
         );
     }
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+    restart(&bin, &mut stock, true);
+    start_stock_on(&bin, &ours);
+    let mut check = vec![
+        "-c".to_string(),
+        "create extension if not exists pg_visibility".into(),
+        "-c".into(),
+        "create extension if not exists pageinspect".into(),
+        "-c".into(),
+        // (relfrozenxid itself differs: stock's truncations take an xid
+        // for the logged AccessExclusiveLock)
+        "select relname, relminmxid, age(relfrozenxid) < age((select relfrozenxid \
+         from pg_class where relname = 'pg_class')) from pg_class \
+         where relname in ('vw', 'vn', 'vf', 'vd', 'vm') order by 1"
+            .into(),
+    ];
+    for t in ["vw", "vn", "vf", "vd", "vm"] {
+        check.push("-c".into());
+        check.push(format!(
+            "select '{t}', s.*, (select count(*) from pg_check_frozen('{t}')) from pg_visibility_map_summary('{t}') s"
+        ));
+        // frozen xmins, invalid xmaxes, multixact xmaxes (not hints:
+        // replay doesn't bring back unlogged hint bits)
+        check.push("-c".into());
+        check.push(format!(
+            "select count(*) filter (where t_infomask & 768 = 768), \
+             count(*) filter (where t_xmax = '0'), count(*) filter (where t_infomask & 4096 <> 0) \
+             from generate_series(0, (pg_relation_size('{t}') / 8192)::int - 1) b, \
+             heap_page_items(get_raw_page('{t}', b))"
+        ));
+    }
+    let check: Vec<&str> = check.iter().map(String::as_str).collect();
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(!want.contains("ERROR") && want.contains(" vm "), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
 }
 
 /// P4-4: the SP-GiST records (and the build's `FPI`s) of builds, inserts

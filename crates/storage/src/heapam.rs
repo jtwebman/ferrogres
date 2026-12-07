@@ -871,7 +871,7 @@ impl Drop for TupLock<'_> {
 
 /// `GetMultiXactIdHintBits`: the infomask and infomask2 xmax bits for
 /// multixact `multi`.
-fn multi_hint_bits(c: &Cluster, multi: MultiXactId) -> Result<(u16, u16)> {
+pub(crate) fn multi_hint_bits(c: &Cluster, multi: MultiXactId) -> Result<(u16, u16)> {
     let (mut bits2, mut has_update, mut strongest) = (0, false, LockMode::KeyShare);
     for (_, s) in c.multi_members(multi)? {
         strongest = strongest.max(LockMode::of(s));
@@ -941,7 +941,7 @@ fn compute_new_xmax(
                 infomask = infomask & !HEAP_XMAX_IS_MULTI | HEAP_XMAX_INVALID;
                 continue;
             }
-            return with_multi(c.multi_expand(xmax, add, status)?);
+            return with_multi(c.multi_expand(xmax, add, status, x)?);
         }
         let old_update = if infomask2 & HEAP_KEYS_UPDATED != 0 {
             Status::Update
@@ -950,7 +950,11 @@ fn compute_new_xmax(
         };
         if infomask & HEAP_XMAX_COMMITTED != 0 {
             // A committed updater stays the tuple's updater.
-            return with_multi(c.multi_create(add, vec![(xmax, old_update), (add, status)])?);
+            return with_multi(c.multi_create(
+                add,
+                vec![(xmax, old_update), (add, status)],
+                Some(x),
+            )?);
         }
         if x.is_current(xmax) || c.xid_in_progress(xmax) {
             let old_status = if !locked_only {
@@ -974,10 +978,18 @@ fn compute_new_xmax(
                 infomask |= HEAP_XMAX_INVALID;
                 continue;
             }
-            return with_multi(c.multi_create(add, vec![(xmax, old_status), (add, status)])?);
+            return with_multi(c.multi_create(
+                add,
+                vec![(xmax, old_status), (add, status)],
+                Some(x),
+            )?);
         }
         if !locked_only && c.xid_did_commit(xmax)? {
-            return with_multi(c.multi_create(add, vec![(xmax, old_update), (add, status)])?);
+            return with_multi(c.multi_create(
+                add,
+                vec![(xmax, old_update), (add, status)],
+                Some(x),
+            )?);
         }
         // The locker or updater ended meanwhile (aborted, or only locked).
         infomask |= HEAP_XMAX_INVALID;
@@ -1895,6 +1907,12 @@ pub fn inplace_update(
         return Ok(Inplace::LengthDiffers);
     }
     let at = page::item_id(&p[..], tid.1).off as usize;
+    if p[at + hoff..at + new.len()] == new[hoff..] {
+        // the callers' `systable_inplace_update_cancel` when nothing
+        // changed (after the wait above, as stock's)
+        pool.skip_wal(rel, Fork::Main, tid.0);
+        return Ok(Inplace::Done);
+    }
     p[at + hoff..at + new.len()].copy_from_slice(&new[hoff..]);
     // xl_heap_inplace: offnum, dbId, tsId, relcacheInitFileInval, nmsgs.
     // ponytail: no invalidation messages (only a hot standby's backends

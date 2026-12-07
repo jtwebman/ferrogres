@@ -665,11 +665,10 @@ fn concurrent_writers() {
                 let x = Transaction::start(&c);
                 let params = storage::vacuumlazy::Params {
                     index_cleanup: Some(true),
-                    aggressive: false,
-                    freeze: false,
                     nindexes: 1,
                     old_rel_pages: 0,
                     old_rel_tuples: 0.0,
+                    ..Default::default()
                 };
                 let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
                     let s = storage::gist::vacuum::vacuum_scan(&c, &ix, Some(gone))?;
@@ -817,11 +816,10 @@ fn vacuum_deletes_and_reuses_pages() {
         let x = Transaction::start(&c);
         let params = storage::vacuumlazy::Params {
             index_cleanup: Some(true),
-            aggressive: false,
-            freeze: false,
             nindexes: 1,
             old_rel_pages: 0,
             old_rel_tuples: 0.0,
+            ..Default::default()
         };
         let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
             bulk_stats = Some(vacuum::vacuum_scan(&c, &ix, Some(gone))?);

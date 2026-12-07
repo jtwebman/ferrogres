@@ -178,6 +178,18 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             // an auxiliary process: just its pid and type
             r[1] = Some(Datum::from_i32(pid));
             r[17] = t(b.aux);
+            // an autovacuum worker: its database and what it runs
+            if b.db != 0 {
+                r[0] = Some(Datum::from_oid(b.db));
+                r[2] = Some(Datum::from_oid(b.user));
+                if env.superuser {
+                    r[4] = t(b.state);
+                    r[5] = t(&b.query);
+                    r[8] = ts(b.xact_start);
+                    r[9] = ts(b.query_start);
+                    r[10] = ts(b.backend_start);
+                }
+            }
             rows.push(Ok(r));
             continue;
         }

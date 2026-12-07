@@ -892,7 +892,7 @@ pub(crate) fn reloptions_for(
 }
 
 /// `parse_bool`.
-pub(crate) fn guc_bool(v: &str) -> Option<bool> {
+pub fn guc_bool(v: &str) -> Option<bool> {
     let v = v.to_ascii_lowercase();
     match v.as_str() {
         "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
