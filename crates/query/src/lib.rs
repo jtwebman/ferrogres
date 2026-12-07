@@ -98,6 +98,9 @@ mod notify;
 mod passwordcheck;
 mod plan_advice;
 pub mod stash_advice;
+pub use fdw::postgres_fdw::connection::{
+    Cache as FdwConnCache, XactEvent as FdwXactEvent, xact_callback as fdw_xact_callback,
+};
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -421,6 +424,8 @@ pub struct Session {
     /// Environment variables the session set (regress.c `regress_setenv`):
     /// what its libpq connections see.
     pub(crate) env_vars: RefCell<std::collections::HashMap<String, String>>,
+    /// postgres_fdw's connection cache.
+    pub pgfdw: std::rc::Rc<RefCell<FdwConnCache>>,
 }
 
 /// What `pg_signal_backend` sends.

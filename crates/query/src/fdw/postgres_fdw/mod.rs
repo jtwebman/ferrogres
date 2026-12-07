@@ -13,7 +13,7 @@ pub(crate) mod option;
 
 use super::{FdwRoutine, ForeignPath, ForeignRel, ForeignScanState, RelSize};
 use crate::exec::ExecCx;
-use crate::exec::expr::{ExprState, Row};
+use crate::exec::expr::Row;
 use crate::exec::funcs::{FnCx, Native, Rows};
 use crate::exec::typeio;
 use crate::nodes::{Expr, ForeignScan};
@@ -110,13 +110,8 @@ impl FdwRoutine for PostgresFdw {
     /// can run remotely go into the remote query; `fdw_private` is
     /// (SQL, retrieved attnums, fetch_size).
     fn get_plan(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>)> {
-        let (private, local, _) = plan_scan(rel, quals)?;
+        let (private, local) = plan_scan(rel, quals)?;
         Ok((local, private))
-    }
-
-    fn get_plan_params(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)> {
-        let (private, local, params) = plan_scan(rel, quals)?;
-        Ok((local, private, params))
     }
 
     /// `postgresBeginForeignScan`.
@@ -152,16 +147,12 @@ impl FdwRoutine for PostgresFdw {
             .map(|s| s.split(',').filter_map(|a| a.parse().ok()).collect())
             .unwrap_or_default();
         let fetch_size = scan.private.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
-        let params = (scan.exprs.iter())
-            .map(|e| Ok((crate::exec::expr::compile(cat, e, &Default::default())?, e.typ())))
-            .collect::<Result<_>>()?;
         Ok(Box::new(Scan {
             conn,
             relid,
             sql,
             retrieved,
             fetch_size,
-            params,
             cursor,
             open: false,
             eof: false,
@@ -176,8 +167,8 @@ impl FdwRoutine for PostgresFdw {
         _cat: &CatalogSnapshot,
         _relid: Oid,
         scan: &ForeignScan,
-        verbose: bool,
         _costs: bool,
+        verbose: bool,
         out: &mut crate::explain::format::Out,
     ) {
         if verbose && let Some(sql) = scan.private.first() {
@@ -188,22 +179,30 @@ impl FdwRoutine for PostgresFdw {
 
 /// The remote query of a base relation scan: (fdw_private, local quals,
 /// params).
-fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Expr>, Vec<Expr>)> {
+fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Expr>)> {
     let o = rel_options(rel.cat, rel.relid);
     let cx = deparse::Ctx {
         cat: rel.cat,
-        xact: rel.env.map(|e| e.xact),
+        xact: None,
         relid: rel.relid,
         exts: &o.extensions,
         qualify: 0,
     };
-    let (remote, local): (Vec<Expr>, Vec<Expr>) =
-        quals.into_iter().partition(|q| deparse::is_foreign_expr(&cx, q));
-    // attrs_used: the reltarget and the local conditions' columns
-    let mut attrs: Vec<i16> = match rel.upper {
-        Some(u) => u.to_vec(),
-        None => rel.cols.to_vec(),
+    // ponytail: a condition that needs a `$n` parameter (Param, outer
+    // Var) stays local; the scan has no parameter list yet.
+    let needs_param = |q: &Expr| {
+        let mut found = false;
+        crate::nodes::walk_expr(q, 0, &mut |e, depth| {
+            found |= matches!(e, Expr::Param(_)) || matches!(e, Expr::Var(v) if v.varlevelsup as u32 > depth);
+            !found
+        });
+        found
     };
+    let (remote, local): (Vec<Expr>, Vec<Expr>) = quals
+        .into_iter()
+        .partition(|q| !needs_param(q) && deparse::is_foreign_expr(&cx, q));
+    // attrs_used: the reltarget and the local conditions' columns
+    let mut attrs: Vec<i16> = rel.cols.to_vec();
     for q in &local {
         for v in q.vars() {
             if v.varlevelsup == 0 && !attrs.contains(&v.varattno) {
@@ -211,31 +210,24 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
             }
         }
     }
-    if rel.lock.is_some() && !attrs.contains(&-1) {
-        attrs.push(-1);
-    }
     // deparseSelectSql
     let mut buf = String::from("SELECT ");
     let retrieved = deparse::target_list(&cx, &mut buf, &attrs, false);
     buf.push_str(" FROM ");
     buf.push_str(&deparse::relation(rel.cat, rel.relid));
-    let mut params = Vec::new();
     if !remote.is_empty() {
         let mut d = deparse::Expr2Sql {
             cx: &cx,
             buf: std::mem::take(&mut buf),
-            params: Some(&mut params),
+            params: None,
         };
         d.buf.push_str(" WHERE ");
         d.conditions(&remote);
         buf = d.buf;
     }
-    if let Some(l) = rel.lock {
-        buf.push_str(l);
-    }
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
     let private = vec![buf, attrs.join(","), o.fetch_size.to_string()];
-    Ok((private, local, params))
+    Ok((private, local))
 }
 
 /// `PgFdwScanState`.
@@ -245,7 +237,6 @@ struct Scan {
     sql: String,
     retrieved: Vec<i16>,
     fetch_size: usize,
-    params: Vec<(ExprState, Oid)>,
     cursor: u32,
     open: bool,
     eof: bool,
@@ -256,14 +247,7 @@ struct Scan {
 impl Scan {
     /// `create_cursor`.
     fn create_cursor(&mut self, cx: &ExecCx) -> Result<()> {
-        let mut values = Vec::new();
-        for (p, typ) in &self.params {
-            let v = p.eval(&[], cx, None)?;
-            values.push(match v {
-                Some(d) => Some(typeio::output(&cx.io, *typ, &d)?),
-                None => None,
-            });
-        }
+        let values: Vec<Option<String>> = Vec::new();
         let sql = format!("DECLARE c{} CURSOR FOR\n{}", self.cursor, self.sql);
         let mut conn = self.conn.borrow_mut();
         if !conn.send_query_params(&sql, &[], &values) {
@@ -381,20 +365,17 @@ impl ForeignScanState for Scan {
         self.close()
     }
 
-    fn ctid(&self) -> Option<Datum> {
-        self.ctid.clone()
-    }
 }
 
 impl Drop for Scan {
     /// A scan stopped early (LIMIT) still closes its cursor; errors are
     /// the remote transaction's to report.
     fn drop(&mut self) {
-        if self.open
-            && let Ok(conn) = self.conn.try_borrow()
-            && conn.transaction_status() == Some(pgclient::XactStatus::InTrans)
-        {
-            drop(conn);
+        let in_block = self
+            .conn
+            .try_borrow()
+            .is_ok_and(|c| c.transaction_status() == Some(pgclient::XactStatus::InBlock));
+        if self.open && in_block {
             let _ = self.close();
         }
     }

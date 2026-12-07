@@ -17,6 +17,7 @@
 //! re-initializes a rescanned node, so a rescan is a new `begin_scan`.
 
 pub(crate) mod file_fdw;
+pub(crate) mod postgres_fdw;
 
 use crate::exec::ExecCx;
 use crate::exec::expr::Row;
@@ -94,7 +95,9 @@ pub(crate) trait FdwRoutine: Sync {
         &self,
         cat: &CatalogSnapshot,
         relid: Oid,
+        scan: &ForeignScan,
         costs: bool,
+        verbose: bool,
         out: &mut crate::explain::format::Out,
     );
 
@@ -126,6 +129,15 @@ pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<&'static dy
                 && p.prosrc == "file_fdw_handler" =>
         {
             Ok(&file_fdw::FileFdw)
+        }
+        Some(p)
+            if p.prolang == 13
+                && p.probin
+                    .as_deref()
+                    .is_some_and(|l| contrib::library_stem(l) == "postgres_fdw")
+                && p.prosrc == "postgres_fdw_handler" =>
+        {
+            Ok(&postgres_fdw::PostgresFdw)
         }
         _ => Err(crate::foreigncmds::call_handler(cat, handler)),
     }
@@ -159,6 +171,7 @@ pub(crate) type Validator =
 pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
     match prosrc {
         "file_fdw_validator" => Some(file_fdw::validator as _),
+        "postgres_fdw_validator" => Some(postgres_fdw::option::validator as _),
         "dblink_fdw_validator" => Some(crate::dblink::fdw_validator as _),
         _ => None,
     }

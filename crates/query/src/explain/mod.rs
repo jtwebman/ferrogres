@@ -4053,12 +4053,19 @@ impl<'a> Ex<'a> {
                 // show_foreignscan_info: ExplainForeignScan
                 if let Plan::SeqScan {
                     relid,
-                    fdw: Some(_),
+                    fdw: Some(scan),
                     ..
                 } = p
                     && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
                 {
-                    r.explain_scan(self.cat, *relid, self.opts.costs, &mut self.out);
+                    r.explain_scan(
+                        self.cat,
+                        *relid,
+                        scan,
+                        self.opts.costs,
+                        self.opts.verbose,
+                        &mut self.out,
+                    );
                 }
                 if let Plan::CteScan { cte, .. } = p
                     && self.opts.analyze

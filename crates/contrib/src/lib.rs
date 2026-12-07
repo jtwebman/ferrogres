@@ -77,6 +77,7 @@ pub fn lookup(
         "file_fdw" => {
             matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
         }
+        "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(template_stub),
         "seg" => seg::lookup(symbol),
         _ => None,
     }

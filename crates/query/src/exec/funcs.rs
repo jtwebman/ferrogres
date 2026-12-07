@@ -1997,6 +1997,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pg_stash_advice" {
         return crate::stash_advice::native(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "postgres_fdw" {
+        return crate::fdw::postgres_fdw::native(&p.prosrc);
+    }
     if super::super::funccmds::library_stem(lib) == "dblink" {
         return crate::dblink::native(&p.prosrc, p.prosecdef);
     }

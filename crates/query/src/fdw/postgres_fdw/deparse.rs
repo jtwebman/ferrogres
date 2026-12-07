@@ -7,7 +7,7 @@
 use crate::exec::typeio::{self, IoCx};
 use crate::nodes::*;
 use catalog::{CatalogSnapshot, SearchPath};
-use parser::ast::CoercionForm;
+use parser::ast::{BoolExprType, CoercionForm, NullTestType};
 use storage::{Oid, Transaction};
 use types::typoid;
 
@@ -236,7 +236,7 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
                     };
                     if o.args.len() != 2
                         || !matches!(
-                            crate::analyze::coerce::strip_implicit_coercions(&o.args[0]),
+                            crate::analyze::strip_implicit_coercions(&o.args[0]),
                             Expr::CaseTest(_)
                         )
                     {
@@ -690,7 +690,7 @@ impl Expr2Sql<'_, '_> {
             return;
         }
         let needlabel = match c.consttype {
-            typoid::BOOL | typoid::INT4 | typoid::UNKNOWN => false,
+            typoid::BOOL | typoid::INT4 | crate::exec::typeio::oid::UNKNOWN => false,
             1700 => !isfloat || c.consttypmod >= 0,
             _ if showtype == -2 => !isstring,
             _ => true,

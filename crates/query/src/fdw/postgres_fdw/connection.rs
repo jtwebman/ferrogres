@@ -492,7 +492,7 @@ fn abort_cleanup(e: &mut Entry, conn: &mut Conn, toplevel: bool, warnings: &mut 
     }
     e.changing_xact_state = true;
     e.have_error = true;
-    if conn.transaction_status() == Some(XactStatus::Active) && !cancel_query(conn, warnings) {
+    if conn.transaction_status().is_none() && !cancel_query(conn, warnings) {
         return;
     }
     let sql = if toplevel {
