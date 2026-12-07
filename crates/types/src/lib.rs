@@ -93,6 +93,8 @@ pub mod tid;
 pub mod tsearch;
 #[rustfmt::skip]
 mod libc_ctype_tables;
+#[rustfmt::skip]
+mod libc_sb_tables;
 pub use case_mode::CaseMode;
 pub mod libc_collate;
 #[rustfmt::skip]
