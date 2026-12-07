@@ -366,19 +366,6 @@ fn utf8(b: &[u8]) -> Result<&str, PgError> {
     })
 }
 
-/// `parse_bool`: `None` if not a boolean.
-fn parse_bool(s: &str) -> Option<bool> {
-    let s = s.to_ascii_lowercase();
-    let prefix = |w: &str, min: usize| s.len() >= min && w.starts_with(&s);
-    if prefix("true", 1) || prefix("yes", 1) || prefix("on", 2) || s == "1" {
-        Some(true)
-    } else if prefix("false", 1) || prefix("no", 1) || prefix("off", 2) || s == "0" {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 /// An `A_Const` argument of SET (`flatten_set_variable_args`).
 pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
     Ok(match n {
@@ -1901,53 +1888,10 @@ impl Session {
     }
 
     /// The check hooks of `transaction_isolation`, `transaction_read_only`
-    /// and `transaction_deferrable` (commands/variable.c), which need the
-    /// transaction state the guc crate doesn't have.
+    /// and `transaction_deferrable` (commands/variable.c).
     fn check_transaction_setting(&self, name: &str, v: &str) -> Result<(), PgError> {
         let (sub, snap) = (self.xact.is_sub(), self.xact.snapshot_set());
-        let msg = match name.to_ascii_lowercase().as_str() {
-            "transaction_isolation" => {
-                let v = v.to_ascii_lowercase();
-                let levels = [
-                    "serializable",
-                    "repeatable read",
-                    "read committed",
-                    "read uncommitted",
-                ];
-                let change = levels.contains(&v.as_str())
-                    && self.guc.get("transaction_isolation").as_deref() != Some(&v);
-                if change && snap {
-                    Some("SET TRANSACTION ISOLATION LEVEL must be called before any query")
-                } else if change && sub {
-                    Some("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")
-                } else {
-                    None
-                }
-            }
-            "transaction_read_only" => {
-                let to_rw = parse_bool(v) == Some(false) && self.guc.bool("transaction_read_only");
-                if to_rw && sub {
-                    Some("cannot set transaction read-write mode inside a read-only transaction")
-                } else if to_rw && snap {
-                    Some("transaction read-write mode must be set before any query")
-                } else {
-                    None
-                }
-            }
-            "transaction_deferrable" => (sub && parse_bool(v).is_some()).then_some(
-                "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction",
-            ),
-            _ => None,
-        };
-        match msg {
-            Some(m) => Err(PgError::new(
-                Severity::Error,
-                sqlstate::ACTIVE_SQL_TRANSACTION,
-                m,
-                vec![],
-            )),
-            None => Ok(()),
-        }
+        query::varcmds::check_transaction_setting(&self.guc, sub, snap, name, v)
     }
 
     /// A live portal (one from an ended transaction is gone).

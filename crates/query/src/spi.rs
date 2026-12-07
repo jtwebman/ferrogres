@@ -286,6 +286,8 @@ pub struct SubXact {
     guc_level: u32,
     catalog: Option<Arc<CatalogSnapshot>>,
     catalog_changed: bool,
+    /// `prevXactReadOnly`: `transaction_read_only` when it started.
+    read_only: String,
 }
 
 /// A connection to the executor for procedural code (`SPI_connect`).
@@ -452,8 +454,10 @@ impl<'a> Spi<'a> {
     pub fn begin_subxact(&self) -> SubXact {
         let s = self.session();
         self.xact.begin_sub();
+        let mut g = self.env.guc.guc();
         SubXact {
-            guc_level: self.env.guc.guc().new_nest_level(),
+            guc_level: g.new_nest_level(),
+            read_only: g.get("transaction_read_only").unwrap_or_default(),
             catalog: s.catalog.borrow().clone(),
             catalog_changed: s.catalog_changed.get(),
         }
@@ -461,7 +465,20 @@ impl<'a> Spi<'a> {
 
     /// `ReleaseCurrentSubTransaction`.
     pub fn release_subxact(&self, sub: SubXact) {
-        self.env.guc.guc().end_nest_level(true, sub.guc_level);
+        let mut g = self.env.guc.guc();
+        g.end_nest_level(true, sub.guc_level);
+        // matches xact.c CommitSubTransaction: `XactReadOnly =
+        // s->prevXactReadOnly`
+        if g.get("transaction_read_only").is_some_and(|v| v != sub.read_only) {
+            let _ = g.set(
+                "transaction_read_only",
+                Some(&sub.read_only),
+                guc::Context::Suset,
+                guc::Source::Session,
+                guc::Action::Local,
+            );
+        }
+        drop(g);
         let nest = self.xact.nest_level() + 1;
         (self.session().stats.borrow_mut()).at_eosubxact(true, nest);
         self.xact.commit_sub();

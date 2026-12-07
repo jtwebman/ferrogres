@@ -7615,6 +7615,87 @@ fn portal_names() {
     assert_eq!(a, run(&ours));
 }
 
+/// P2-7: protocol portals and savepoints (portalmem.c AtSubAbort_Portals,
+/// AtSubCleanup_Portals): one bound in a rolled-back savepoint is gone,
+/// one from outside it run part-way inside keeps its place, one that
+/// failed inside can't be run: messages like stock's.
+#[test]
+fn subxact_protocol_portals() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let bind = |sql: &str, portal: &str| {
+        [
+            F::Parse {
+                name: vec![],
+                query: sql.into(),
+                param_types: vec![],
+            },
+            F::Bind {
+                portal: portal.as_bytes().to_vec(),
+                statement: vec![],
+                param_formats: vec![],
+                params: vec![],
+                result_formats: vec![],
+            },
+        ]
+    };
+    let ex = |portal: &str, n| F::Execute {
+        portal: portal.as_bytes().to_vec(),
+        max_rows: n,
+    };
+    let q = |s: &str| F::Query(s.into());
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut msgs = vec![q("BEGIN")];
+        msgs.extend(bind("SELECT generate_series(1, 4)", "outer"));
+        msgs.extend(bind("SELECT 10 / (3 - g) FROM generate_series(1, 5) g", "bad"));
+        msgs.extend([ex("outer", 1), F::Sync, q("SAVEPOINT a")]);
+        msgs.extend(bind("SELECT generate_series(1, 3)", "inner"));
+        msgs.extend([ex("inner", 1), ex("outer", 1), F::Sync]);
+        msgs.push(q("SELECT name FROM pg_cursors ORDER BY name"));
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.push(q("SELECT name FROM pg_cursors ORDER BY name"));
+        msgs.extend([ex("outer", 0), F::Sync]);
+        msgs.extend([ex("inner", 0), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.extend([ex("bad", 5), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.extend([ex("bad", 1), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
+        msgs.push(q("RELEASE a"));
+        msgs.push(q("SELECT name FROM pg_cursors ORDER BY name"));
+        msgs.push(q("COMMIT"));
+        let n = msgs
+            .iter()
+            .filter(|m| matches!(m, F::Sync | F::Query(_)))
+            .count();
+        for m in msgs {
+            m.write(&mut s).unwrap();
+        }
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.extend(until_ready(&mut r));
+        }
+        out.into_iter().map(comparable).collect::<Vec<_>>()
+    };
+    let a = run(&stock);
+    let errs: Vec<_> = a.iter().filter_map(|m| field(m, b'M')).collect();
+    assert!(
+        errs.iter().any(|e| e == "portal \"inner\" does not exist")
+            && errs.iter().any(|e| e == "portal \"bad\" cannot be run"),
+        "{errs:?}"
+    );
+    let b = run(&ours);
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x, y, "message {i}");
+    }
+    assert_eq!(a.len(), b.len());
+}
+
 /// P1-88: a limited Execute over 1e8 rows returns its rows at once and
 /// the next Executes resume where it stopped: memory stays flat (nothing
 /// like the whole result is buffered).
