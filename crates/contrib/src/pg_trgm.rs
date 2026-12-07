@@ -93,8 +93,6 @@ fn make_trigrams(dst: &mut Vec<Trgm>, s: &[u8]) {
 /// `generate_trgm_only`: trigrams in order, with duplicates, and their
 /// word bounds.
 fn generate_only(m: CaseMode, s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
-    // lowerstr_with_len (IGNORECASE) before find_word
-    let s = &m.lower(s);
     let mut out = Vec::new();
     let mut bounds = Vec::new();
     let mut pos = 0;
@@ -113,7 +111,8 @@ fn generate_only(m: CaseMode, s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
         }
         pos = end;
         let mut buf = vec![b' '; LPADDING];
-        buf.extend_from_slice(&s[begin..end]);
+        // str_tolower of the word (IGNORECASE)
+        buf.extend(m.lower(&s[begin..end]));
         buf.push(b' '); // RPADDING 1
         let old = out.len();
         make_trigrams(&mut out, &buf);
