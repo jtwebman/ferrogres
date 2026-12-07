@@ -123,6 +123,10 @@ struct Sj {
     delay_upper: bool,
     /// ON conjuncts evaluated at the join.
     on: Vec<usize>,
+    /// The relations of the lower joins in its LHS it commutes with
+    /// (identity 3, `commute_below_l`): done below them, it isn't
+    /// complete (stock's joinrel lacks its relid) until they are.
+    commute_below: BTreeSet<usize>,
     /// It had ON conjuncts (some may have become constant TRUE in
     /// `reconsider_outer_join_clauses`): they join its sides.
     pairs: bool,
@@ -182,6 +186,32 @@ pub(super) struct JoinSearch {
     /// The relations a clause needs when they aren't the ones it reads
     /// (`required_relids`, see [`Flat::delay`]).
     req: HashMap<usize, BTreeSet<usize>>,
+    /// The foreign keys the join quals match.
+    fks: Vec<Fk<FkEc>>,
+}
+
+/// A foreign key column matched by a non-constant class: its two
+/// members, and the class's families (resolved to the class later).
+type FkEc = (Expr, Expr, Vec<Oid>);
+
+/// A foreign key from relation `con` to `refr` whose every column the
+/// join quals match (`ForeignKeyOptInfo` after initsplan.c
+/// `match_foreign_keys_to_quals`); `ref_tuples`: `refr`'s table size.
+struct Fk<E> {
+    con: usize,
+    refr: usize,
+    ref_tuples: f64,
+    cols: Vec<FkCol<E>>,
+}
+
+enum FkCol<E> {
+    /// An equivalence class without a constant.
+    Ec(E),
+    /// A class with a constant: the referenced column's restriction
+    /// (`find_derived_clause_for_ec_member`).
+    Const(Expr),
+    /// The non-class join clauses equating the two columns (`rinfos`).
+    Loose(Vec<usize>),
 }
 
 pub(super) fn varnos(e: &Expr) -> BTreeSet<usize> {
@@ -314,6 +344,18 @@ fn nullable_rels(p: &Problem, out: &mut BTreeSet<usize>) {
             Item::Semi(s) => problem_rels(&s.right, out),
         }
     }
+}
+
+/// lsyscache.c `get_mergejoin_opfamilies`: the btree families `opno` is
+/// the equality of (sorted).
+fn merge_families(cat: &catalog::CatalogSnapshot, opno: Oid) -> Vec<Oid> {
+    let mut fams: Vec<Oid> = (cat.amops_of(opno))
+        .filter(|a| a.amopmethod == 403 && a.amopstrategy == 3)
+        .map(|a| a.amopfamily)
+        .collect();
+    fams.sort_unstable();
+    fams.dedup();
+    fams
 }
 
 fn level0(e: &Expr) -> BTreeSet<usize> {
@@ -1065,10 +1107,22 @@ impl Flat<'_> {
             }
         }
         // a lower one in our LHS whose RHS our ON conjuncts read and
-        // aren't strict for can't commute with us (identity 3 needs it)
+        // aren't strict for can't commute with us (identity 3 needs it);
+        // if they read its LHS too, it must be complete below us (our
+        // min_lefthand keeps its ojrelid)
+        let mut commute_below = BTreeSet::new();
         for lo in &l.ojs {
-            if !clause_rels.is_disjoint(&lo.syn_r) && strict_rels.is_disjoint(&lo.min_r) {
+            if clause_rels.is_disjoint(&lo.syn_r) {
+                continue;
+            }
+            if strict_rels.is_disjoint(&lo.min_r) {
                 min_l.extend(&lo.syn_l | &lo.syn_r);
+            } else if clause_rels.is_disjoint(&lo.syn_l) {
+                commute_below.extend(&lo.min_l | &lo.min_r);
+                commute_below.extend(&lo.commute_below);
+            } else {
+                min_l.extend(&lo.min_l | &lo.min_r);
+                min_l.extend(&lo.commute_below);
             }
         }
         // one in our RHS commutes out of it only if its ON conjuncts are
@@ -1104,6 +1158,7 @@ impl Flat<'_> {
             min_r,
             delay_upper: false,
             on,
+            commute_below,
             pairs,
         };
         for p in [l, r] {
@@ -1323,6 +1378,9 @@ enum Shape {
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
+    /// A gating Result over `child` checking variable-free quals once
+    /// (createplan.c `create_gating_plan`).
+    Gate(Rc<Shape>, Vec<usize>),
     /// A partitionwise join: an Append of child joins, each a shape of
     /// its partition position's solver.
     /// With merge keys a Merge Append (the children flagged sorted first).
@@ -1813,6 +1871,9 @@ struct Solver<'s, 'a> {
     direct: &'s HashMap<usize, BTreeSet<usize>>,
     /// [`JoinSearch::const_ecs`].
     const_ecs: &'s [BTreeSet<usize>],
+    /// The members, btree families and collation of the classes with a
+    /// constant (a unique-ified semi join key in one is redundant).
+    const_classes: &'s [(Vec<Expr>, Vec<Oid>, Oid)],
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
     /// A table computing lateral PlaceHolderVars: its Memoize cache keys
@@ -1885,6 +1946,56 @@ impl<'a> Solver<'_, 'a> {
 
     fn plan_of(&self, r: usize, k: usize) -> &'a Plan {
         &self.plans[&r][k].0
+    }
+
+    /// costsize.c `get_foreign_key_join_selectivity` of an inner or left
+    /// join of `a` and `b`: the foreign keys' clauses leave `quals`, and
+    /// their selectivity is 1 / the referenced table's size.
+    /// ponytail: not for semi / anti joins (stock uses the referenced
+    /// relation's restriction selectivity there).
+    fn fk_sel(&self, a: &BTreeSet<usize>, b: &BTreeSet<usize>, quals: &mut Vec<usize>) -> f64 {
+        let mut sel = 1.0;
+        for fk in &self.ec.fks {
+            let across = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
+                x.contains(&fk.con) && y.contains(&fk.refr)
+            };
+            if !across(a, b) && !across(b, a) {
+                continue;
+            }
+            let matches = |c: usize| {
+                fk.cols.iter().any(|col| match col {
+                    FkCol::Ec(k) => self.ec.of.get(&c) == Some(k),
+                    FkCol::Loose(l) => l.contains(&c),
+                    FkCol::Const(_) => false,
+                })
+            };
+            let (removed, rest): (Vec<usize>, Vec<usize>) =
+                quals.iter().partition(|&&c| matches(c));
+            // (every clause expected, else it might double-count)
+            let want: usize = (fk.cols.iter())
+                .map(|col| match col {
+                    FkCol::Ec(_) => 1,
+                    FkCol::Loose(l) => l.len(),
+                    FkCol::Const(_) => 0,
+                })
+                .sum();
+            if removed.is_empty() || removed.len() != want {
+                continue;
+            }
+            *quals = rest;
+            sel *= 1.0 / fk.ref_tuples.max(1.0);
+            // a column a class with a constant restricts on both sides:
+            // the referenced side's restriction divided out
+            for col in &fk.cols {
+                if let FkCol::Const(e) = col {
+                    let s0 = self.est.selectivity(&[e], LVL);
+                    if s0 > 0.0 {
+                        sel /= s0;
+                    }
+                }
+            }
+        }
+        sel.clamp(0.0, 1.0)
     }
 
     /// `is_dummy_rel`.
@@ -3583,7 +3694,7 @@ impl<'a> Solver<'_, 'a> {
         match s {
             Shape::Rel(r, k) => crate::explain::partial_workers(self.plan_of(*r, *k)),
             Shape::Join { outer, .. } => self.workers(outer),
-            Shape::PartialAgg { child, .. } => self.workers(child),
+            Shape::PartialAgg { child, .. } | Shape::Gate(child, _) => self.workers(child),
             _ => 0,
         }
     }
@@ -3614,6 +3725,9 @@ impl<'a> Solver<'_, 'a> {
             Shape::Dummy(..) => true,
             Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
+            Shape::Gate(child, qs) => {
+                self.safe(child) && super::parallel::safe(cat, qs.iter().map(|&c| &self.clauses[c]))
+            }
             Shape::PartialAgg { child, aggs, .. } => {
                 self.safe(child)
                     && (aggs.iter())
@@ -4620,18 +4734,24 @@ impl<'a> Solver<'_, 'a> {
                     shape: Rc::new(Shape::Dummy(best.shape.clone(), relids)),
                 }]);
             }
+            // matches initsplan.c distribute_qual_to_rels: a non-volatile
+            // one is a pseudoconstant, checked by a gating Result
+            // (create_gating_plan); a volatile one is a qual of the join
+            let (vol, gate): (Vec<usize>, Vec<usize>) = (p.consts.iter())
+                .partition(|&&c| func_volatility(self.est.cat, &self.clauses[c], b'v'));
             for best in &mut paths {
-                if let Shape::Join {
-                    method,
-                    jointype,
-                    outer,
-                    inner,
-                    conds,
-                    joinqual,
-                    qual,
-                    unique,
-                    req,
-                } = &*best.shape
+                if !vol.is_empty()
+                    && let Shape::Join {
+                        method,
+                        jointype,
+                        outer,
+                        inner,
+                        conds,
+                        joinqual,
+                        qual,
+                        unique,
+                        req,
+                    } = &*best.shape
                 {
                     // (an outer join's result is filtered, not its ON)
                     let on = !matches!(
@@ -4643,7 +4763,7 @@ impl<'a> Solver<'_, 'a> {
                             | JoinType::RightAnti
                     );
                     let add = |l: &Vec<usize>, here: bool| -> Vec<usize> {
-                        let extra = if here { &p.consts[..] } else { &[] };
+                        let extra = if here { &vol[..] } else { &[] };
                         l.iter().chain(extra).copied().collect()
                     };
                     best.shape = Rc::new(Shape::Join {
@@ -4657,6 +4777,9 @@ impl<'a> Solver<'_, 'a> {
                         unique: *unique,
                         req: req.clone(),
                     });
+                }
+                if !gate.is_empty() {
+                    best.shape = Rc::new(Shape::Gate(best.shape.clone(), gate.clone()));
                 }
             }
         }
@@ -4872,16 +4995,24 @@ impl<'a> Solver<'_, 'a> {
             Some(&j) => j,
             None => {
                 let rows = match special {
-                    None if let Some((a, b, sj)) = lj => self.est.join_rows(
-                        JoinType::Left,
-                        rels[a].rows,
-                        rels[b].rows,
-                        &self.exprs(&sj.on),
-                        &self.exprs(&restrict),
-                        &BTreeSet::new(),
-                        0.0,
-                        LVL,
-                    ),
+                    None if let Some((a, b, sj)) = lj => {
+                        // (the key's selectivity scales the cross product)
+                        let mut all: Vec<usize> = sj.on.iter().chain(&restrict).copied().collect();
+                        let fk = self.fk_sel(&rels[a].relids, &rels[b].relids, &mut all);
+                        let kept = |l: &[usize]| -> Vec<usize> {
+                            l.iter().filter(|c| all.contains(c)).copied().collect()
+                        };
+                        self.est.join_rows(
+                            JoinType::Left,
+                            rels[a].rows,
+                            rels[b].rows * fk,
+                            &self.exprs(&kept(&sj.on)),
+                            &self.exprs(&kept(&restrict)),
+                            &BTreeSet::new(),
+                            0.0,
+                            LVL,
+                        )
+                    }
                     Some((a, b, sj, _)) => self.est.join_rows(
                         sj.jointype,
                         rels[a].rows,
@@ -4892,11 +5023,16 @@ impl<'a> Solver<'_, 'a> {
                         rels[b].rows,
                         LVL,
                     ),
-                    None => clamp_row_est(
-                        rels[r1].rows
-                            * rels[r2].rows
-                            * self.est.selectivity(&self.exprs(&restrict), LVL),
-                    ),
+                    None => {
+                        let mut kept = restrict.clone();
+                        let fk = self.fk_sel(&rels[r1].relids, &rels[r2].relids, &mut kept);
+                        clamp_row_est(
+                            rels[r1].rows
+                                * rels[r2].rows
+                                * fk
+                                * self.est.selectivity(&self.exprs(&kept), LVL),
+                        )
+                    }
                 };
                 let relids = rels[r1].relids.union(&rels[r2].relids).copied().collect();
                 // build_joinrel_tlist's order: make_join_rel's rel1 then
@@ -5181,10 +5317,28 @@ impl<'a> Solver<'_, 'a> {
             if !(all_btree || all_hash) {
                 return None;
             }
-            // (a column twice is one key: make_pathkeys_for_sortclauses
-            // drops the redundant one)
-            if !(keys.iter()).any(|k| same_member(&k.0, v)) {
-                keys.push((v.clone(), family, procs, o.inputcollid));
+            // matches planner.c create_unique_paths: a key the classes make
+            // redundant (equated to a constant or to an earlier key) is
+            // dropped (make_pathkeys_for_sortclauses)
+            let coll = o.inputcollid;
+            let redundant = family.is_some_and(|f| {
+                let in_const = self.const_classes.iter().any(|(ms, fams, c)| {
+                    fams.contains(&f) && *c == coll && ms.iter().any(|m| same_member(m, v))
+                });
+                let m = self.members.find(v);
+                in_const
+                    || keys.iter().any(|k| {
+                        k.1 == Some(f)
+                            && k.3 == coll
+                            && m.is_some_and(|m| {
+                                (self.members.find(&k.0)).is_some_and(|mk| {
+                                    self.closure(&[mk], None, f, coll).contains(&m)
+                                })
+                            })
+                    })
+            });
+            if !redundant && !(keys.iter()).any(|k| same_member(&k.0, v)) {
+                keys.push((v.clone(), family, procs, coll));
             }
         }
         if keys.is_empty() {
@@ -5418,6 +5572,7 @@ impl Planner<'_, '_> {
         let mut top = b.problem(&nodes, pool, true);
         b.reconsider();
         throw_back_order(&mut top, &b.oj);
+        let fks = self.foreign_keys(&all, &b.ecs.0, &b.clauses);
         // the top domain's classes with a constant, which base_clauses
         // turns into restrictions: GROUP BY / ORDER BY keys in them are
         // redundant (pathkey_is_redundant)
@@ -5499,7 +5654,113 @@ impl Planner<'_, '_> {
             direct,
             const_ecs,
             req,
+            fks,
         })
+    }
+
+    /// plancat.c `get_relation_foreign_keys` and initsplan.c
+    /// `match_foreign_keys_to_quals`: the enforced foreign keys between
+    /// two plain (non-inheritance) tables of `all` whose every column
+    /// an equivalence class or join clauses equate.
+    fn foreign_keys(&self, all: &BTreeSet<usize>, ecs: &[Ec], clauses: &[Expr]) -> Vec<Fk<FkEc>> {
+        let (cat, q) = (self.cat, self.q);
+        let Some(env) = self.g.env else {
+            return Vec::new();
+        };
+        let plain = |r: usize| match q.rte(r).kind {
+            RteKind::Relation { relid, .. } if !self.inh.contains_key(&r) => Some(relid),
+            _ => None,
+        };
+        let is_var = |e: &Expr, r: usize, a: i16| matches!(cost::strip(e), Expr::Var(v) if v.varlevelsup == 0 && (v.varno, v.varattno) == (r, a));
+        let mut out = Vec::new();
+        for &con in all {
+            let Some(conrel) = plain(con) else { continue };
+            for c in cat.constraints_of(conrel) {
+                if c.contype != b'f' || !c.conenforced {
+                    continue;
+                }
+                let (Some(conkey), Some(confkey), Some(eqops)) =
+                    (&c.conkey, &c.confkey, &c.conpfeqop)
+                else {
+                    continue;
+                };
+                for &refr in all {
+                    if refr == con || plain(refr) != Some(c.confrelid) {
+                        continue;
+                    }
+                    let mut cols = Vec::new();
+                    for ((&ca, &ra), &eqop) in conkey.iter().zip(confkey).zip(eqops) {
+                        // match_eclasses_to_foreign_key_col: the first class
+                        // with both columns, if its families are the
+                        // operator's (get_mergejoin_opfamilies)
+                        let ec = ecs.iter().find(|ec| {
+                            ec.members.iter().any(|m| is_var(&m.expr, con, ca))
+                                && ec.members.iter().any(|m| is_var(&m.expr, refr, ra))
+                        });
+                        if let Some(ec) = ec.filter(|ec| ec.families == merge_families(cat, eqop)) {
+                            let rm = ec.members.iter().find(|m| is_var(&m.expr, refr, ra));
+                            let rm = rm.expect("a member").expr.clone();
+                            if !ec.has_const() {
+                                let cm = ec.members.iter().find(|m| is_var(&m.expr, con, ca));
+                                let cm = cm.expect("a member").expr.clone();
+                                cols.push(FkCol::Ec((cm, rm, ec.families.clone())));
+                                continue;
+                            }
+                            // generate_base_implied_equalities_const's
+                            // clause of the member
+                            let k = (ec.members.iter())
+                                .find(|m| matches!(m.expr, Expr::Const(_)))
+                                .or_else(|| ec.members.iter().find(|m| m.is_const));
+                            let Some(k) = k else { break };
+                            let Some(op) = equivclass::eq_op(cat, &ec.families, rm.typ(), k.typ)
+                            else {
+                                break;
+                            };
+                            let e = equivclass::make_eq(cat, op, ec.coll, rm, k.expr.clone());
+                            cols.push(FkCol::Const(e));
+                            continue;
+                        }
+                        // loose join clauses: `ref = con` by the operator,
+                        // `con = ref` by its commutator
+                        let com = cat.oper(eqop).map_or(0, |o| o.oprcom);
+                        let loose: Vec<usize> = (clauses.iter().enumerate())
+                            .filter(|(_, e)| match e {
+                                Expr::Op(o) if o.args.len() == 2 => {
+                                    let (l, r) = (&o.args[0], &o.args[1]);
+                                    is_var(l, refr, ra) && is_var(r, con, ca) && o.opno == eqop
+                                        || is_var(l, con, ca)
+                                            && is_var(r, refr, ra)
+                                            && o.opno == com
+                                }
+                                _ => false,
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        if loose.is_empty() {
+                            break;
+                        }
+                        cols.push(FkCol::Loose(loose));
+                    }
+                    // (multicolumn keys only fully matched)
+                    if cols.len() != conkey.len() {
+                        continue;
+                    }
+                    let RteKind::Relation { relid, .. } = q.rte(refr).kind else {
+                        continue;
+                    };
+                    let cur = (cat.locator(env.cluster, relid))
+                        .and_then(|l| env.cluster.nblocks(l))
+                        .unwrap_or(0);
+                    out.push(Fk {
+                        con,
+                        refr,
+                        ref_tuples: cost::rel_size(cat, relid, cur).1,
+                        cols,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// initsplan.c `add_vars_to_targetlist`'s `attr_needed`, which
@@ -5718,6 +5979,7 @@ impl Planner<'_, '_> {
             direct,
             const_ecs,
             req,
+            fks,
         } = s;
         self.extract_restriction_or_clauses(&top, &clauses, &lateral);
         let phvs = self.join_phvs();
@@ -5789,6 +6051,30 @@ impl Planner<'_, '_> {
             }
             info.keys.push(keys);
             info.ecs.push(ec);
+        }
+        // the foreign keys' classes
+        for fk in fks {
+            let cols: Option<Vec<FkCol<usize>>> = (fk.cols.into_iter())
+                .map(|c| match c {
+                    FkCol::Ec((cm, rm, fams)) => (info.ecs.iter())
+                        .position(|ec| {
+                            ec.families == fams
+                                && ec.members.iter().any(|m| equivclass::same(&m.expr, &cm))
+                                && ec.members.iter().any(|m| equivclass::same(&m.expr, &rm))
+                        })
+                        .map(FkCol::Ec),
+                    FkCol::Const(e) => Some(FkCol::Const(e)),
+                    FkCol::Loose(l) => Some(FkCol::Loose(l)),
+                })
+                .collect();
+            if let Some(cols) = cols {
+                info.fks.push(Fk {
+                    con: fk.con,
+                    refr: fk.refr,
+                    ref_tuples: fk.ref_tuples,
+                    cols,
+                });
+            }
         }
         let joinclauses: Vec<usize> = inner.into_iter().chain(on).collect();
         // query_pathkeys: a plain SELECT's ORDER BY (with LIMIT too: a
@@ -6020,12 +6306,17 @@ impl Planner<'_, '_> {
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
                 .collect();
             est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+            est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
             est.reltarget_cur = Some(&self.upper_needed);
             est.members = g.done_levels.iter().map(|l| &l.members).collect();
             est.members_cur = Some(&self.members);
             let hashop: Vec<bool> = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
+            let const_classes: Vec<_> = (self.group_ecs.iter())
+                .filter(|(ms, _, _)| ms.iter().any(|m| m.vars().is_empty()))
+                .cloned()
+                .collect();
             let mut pass = 0;
             loop {
                 let mut solver = Solver {
@@ -6051,6 +6342,7 @@ impl Planner<'_, '_> {
                     lateral: &lateral,
                     direct: &direct,
                     const_ecs: &const_ecs,
+                    const_classes: &const_classes,
                     lparams: &lparams,
                     lkeys: &self.phv_keys,
                     phvs: &phvs,
@@ -6529,6 +6821,8 @@ struct EcInfo {
     of: HashMap<usize, usize>,
     /// The two members a made join clause equates.
     ems: HashMap<usize, (VarKey, VarKey)>,
+    /// The foreign keys the join quals match (class indexes).
+    fks: Vec<Fk<usize>>,
 }
 
 impl EcInfo {
@@ -6635,6 +6929,7 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
         Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
         Shape::Dummy(c, _)
+        | Shape::Gate(c, _)
         | Shape::Unique { child: c, .. }
         | Shape::Memo(c, _)
         | Shape::Gather { child: c, .. }
@@ -6847,6 +7142,25 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
+    /// The Var of column `a` of relation `r` a join returns, typed (a
+    /// table's column or a join PlaceHolderVar; else untyped).
+    fn col_var(&self, r: usize, a: i16) -> Expr {
+        if let Some(p) = self.phvs.iter().find(|p| (p.0, p.1) == (r, a)) {
+            return crate::analyze::var(r, a, p.2.typ(), p.2.typmod(), p.2.collation());
+        }
+        let relid = (self.plans.get(&r).and_then(|ps| ps.first())).and_then(|p| match &p.0 {
+            Plan::SeqScan { relid, .. }
+            | Plan::IndexScan { relid, .. }
+            | Plan::BitmapHeapScan { relid, .. }
+            | Plan::TidScan { relid, .. } => Some(*relid),
+            _ => None,
+        });
+        match relid.and_then(|relid| self.cat.attribute(relid, a)) {
+            Some(at) => crate::analyze::var(r, a, at.atttypid, at.atttypmod, at.attcollation),
+            None => crate::analyze::var(r, a, 0, -1, 0),
+        }
+    }
+
     /// Class-made clause `e` with the member reading `first` first.
     fn made_first(&self, e: &Expr, first: &BTreeSet<usize>) -> Expr {
         match e {
@@ -7055,6 +7369,26 @@ impl Builder<'_> {
                 hit_ratio: m.hit_ratio,
                 mem_limit: m.mem_limit,
             },
+            // (layout-preserving: a Result returning its child's columns
+            // under their own names)
+            Shape::Gate(c, qs) => {
+                let child = self.build(c);
+                let layout = child.layout();
+                let tlist: Vec<Expr> = layout.iter().map(|&(r, a)| self.col_var(r, a)).collect();
+                Plan::Project {
+                    tlist: (tlist.iter().zip(1..))
+                        .map(|(e, a)| {
+                            crate::analyze::var(RESULT_VARNO, a, e.typ(), e.typmod(), e.collation())
+                        })
+                        .collect(),
+                    layout,
+                    child: Box::new(Plan::Result {
+                        tlist,
+                        qual: self.exprs(qs),
+                        child: Some(Box::new(child)),
+                    }),
+                }
+            }
             // (the PlaceHolderVars stay computed above it, for EXPLAIN)
             Shape::Dummy(inner, relids) => match self.build(inner) {
                 Plan::Project {

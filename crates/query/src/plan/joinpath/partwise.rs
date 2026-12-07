@@ -770,6 +770,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             lateral: &kd.lateral,
             direct: &kd.direct,
             const_ecs: &kd.const_ecs,
+            // (parent terms: no partition column matches)
+            const_classes: &[],
             lparams: &kd.lparams,
             lkeys: self.lkeys,
             lat_quals: &kd.lat_quals,

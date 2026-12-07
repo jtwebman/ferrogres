@@ -254,6 +254,10 @@ pub struct Level {
     /// The level's Result stands for its (degenerate) aggregation:
     /// RESULT_TYPE_UPPER, shown as `Replaces: Aggregate`.
     pub degenerate_group: bool,
+    /// The query's GROUP BY items as written (before
+    /// `remove_useless_groupby_columns`): selfuncs.c examine_simple_variable
+    /// takes a subquery's column as unique only if it is the one.
+    pub group_keys: usize,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -581,8 +585,10 @@ fn live_levels(p: &Plan, out: &mut BTreeSet<usize>) {
     }
 }
 
-/// `create_degenerate_grouping_paths` applies: HAVING without GROUP BY or
-/// aggregates (the query level's Result replaces the aggregation).
+/// `create_degenerate_grouping_paths` applies (is_degenerate_grouping):
+/// HAVING or a lone empty grouping set (`GROUP BY ()`) without GROUP BY
+/// items or aggregates (the query level's Result replaces the
+/// aggregation). Several empty sets (an Append of Results) aren't done.
 fn degenerate_grouping(q: &Query) -> bool {
     let mut has_agg = false;
     for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
@@ -591,7 +597,13 @@ fn degenerate_grouping(q: &Query) -> bool {
             !has_agg
         });
     }
-    q.has_aggs && !has_agg && q.group_clause.is_empty() && q.grouping_sets.is_empty()
+    let one_empty_set = !q.grouping_sets.is_empty()
+        && crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, Some(2))
+            .is_some_and(|s| s.len() == 1 && s[0].is_empty());
+    (q.has_aggs || one_empty_set)
+        && !has_agg
+        && q.group_clause.is_empty()
+        && (q.grouping_sets.is_empty() || one_empty_set)
 }
 
 /// Plan `q` as a new query level: its plan and its index in
@@ -674,6 +686,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         dead_init,
         dead: false,
         degenerate_group: degenerate_grouping(q),
+        group_keys: q.group_clause.len(),
         grouping_sets: !q.grouping_sets.is_empty(),
         members,
         pruned,
@@ -1480,6 +1493,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
     est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+    est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
     est.members = g.done_levels.iter().map(|l| &l.members).collect();
     Some(est)
 }
@@ -6339,6 +6353,7 @@ impl Planner<'_, '_> {
             .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
             .collect();
         est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+        est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
         est.reltarget_cur = Some(&self.upper_needed);
         est.members = g.done_levels.iter().map(|l| &l.members).collect();
         est.members_cur = Some(&self.members);
