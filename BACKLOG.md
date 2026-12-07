@@ -2240,7 +2240,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-323 FDW infrastructure, file_fdw, postgres_fdw, dblink
-- status: doing (p1-323a merged: FDW API + file_fdw; p1-323b: dblink passes, postgres_fdw scan + qual pushdown + connection cache, unmerged; rest of postgres_fdw -> P1-340)
+- status: doing (p1-323a merged: FDW API + file_fdw; p1-323b: dblink passes, postgres_fdw scan + qual pushdown + connection cache, rebased on main (7a02c993), unmerged; rest of postgres_fdw -> P1-340)
 - deps: P0-8
 - owns: new crates (fdw, libpq-style client), crates/query (FDW API: ForeignScan/ModifyTable)
 - do: CREATE FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE plumbing + FdwRoutine in Rust, file_fdw (1), postgres_fdw (2), dblink (1) with a Rust protocol client.
@@ -2347,7 +2347,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: postgres_fdw 2/2 in contrib-regress.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
-- status: todo
+- status: doing (p1-341)
 - deps: P1-324
 - owns: crates/contrib (plan advice modules), crates/query/src/explain
 - do: from P1-324: pg_plan_advice 1/9, pg_stash_advice 1/2, pg_overexplain 0/1 in contrib-regress; group diffs and fix.
