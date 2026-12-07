@@ -576,16 +576,27 @@ impl Cluster {
             .any(|&(x, _)| self.xid_in_progress(x)))
     }
 
-    /// `MultiXactIdCreateFromMembers`: a new multixact of `members`
-    /// (sorted like stock's `mXactCacheGetBySet` does), WAL-logged as
-    /// transaction `xid`.
+    /// `MultiXactIdCreateFromMembers`: a new multixact of `members`,
+    /// WAL-logged as transaction `xid`; the one `x` already created of
+    /// the same members if any (`mXactCacheGetBySet`), and the wraparound
+    /// warning goes to `x`'s notices.
     pub(crate) fn multi_create(
         &self,
         xid: TransactionId,
         mut members: Vec<Member>,
-        warn: &mut dyn FnMut(errors::PgError),
+        x: Option<&crate::xact::Transaction>,
     ) -> Result<MultiXactId> {
         members.sort();
+        // matches src/backend/access/transam/multixact.c mXactCacheGetBySet
+        if let Some(x) = x {
+            let mut cache = x.mxact_cache.borrow_mut();
+            if let Some(i) = cache.iter().position(|e| e.0 == members) {
+                let e = cache.remove(i).unwrap();
+                let multi = e.1;
+                cache.push_front(e);
+                return Ok(multi);
+            }
+        }
         if members.iter().filter(|m| m.1.is_update()).count() > 1 {
             // mxid_to_string(InvalidMultiXactId, ...)
             let list: Vec<String> = (members.iter())
@@ -611,8 +622,8 @@ impl Cluster {
                 if !precedes(c.next, l.stop) {
                     return Err(l.stop_error());
                 }
-                if !precedes(c.next, l.warn) {
-                    warn(l.warning(c.next, false));
+                if let Some(x) = x.filter(|_| !precedes(c.next, l.warn)) {
+                    x.notice(l.warning(c.next, false));
                 }
             }
         }
@@ -656,6 +667,12 @@ impl Cluster {
         // between the record and the change (stock's DELAY_CHKPT_START).
         self.log(&r, false)?;
         pages.record(&self.smgr, multi, offset, &raw);
+        // mXactCachePut (MAX_CACHE_ENTRIES 256)
+        if let Some(x) = x {
+            let mut cache = x.mxact_cache.borrow_mut();
+            cache.push_front((members, multi));
+            cache.truncate(256);
+        }
         Ok(multi)
     }
 
@@ -667,7 +684,7 @@ impl Cluster {
         multi: MultiXactId,
         xid: TransactionId,
         status: Status,
-        warn: &mut dyn FnMut(errors::PgError),
+        x: &crate::xact::Transaction,
     ) -> Result<MultiXactId> {
         let old = self.multi_members(multi)?;
         if old.contains(&(xid, status)) {
@@ -680,7 +697,7 @@ impl Cluster {
             }
         }
         keep.push((xid, status));
-        self.multi_create(xid, keep, warn)
+        self.multi_create(xid, keep, Some(x))
     }
 }
 

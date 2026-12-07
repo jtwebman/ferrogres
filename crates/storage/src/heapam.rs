@@ -941,7 +941,7 @@ fn compute_new_xmax(
                 infomask = infomask & !HEAP_XMAX_IS_MULTI | HEAP_XMAX_INVALID;
                 continue;
             }
-            return with_multi(c.multi_expand(xmax, add, status, &mut |w| x.notice(w))?);
+            return with_multi(c.multi_expand(xmax, add, status, x)?);
         }
         let old_update = if infomask2 & HEAP_KEYS_UPDATED != 0 {
             Status::Update
@@ -953,7 +953,7 @@ fn compute_new_xmax(
             return with_multi(c.multi_create(
                 add,
                 vec![(xmax, old_update), (add, status)],
-                &mut |w| x.notice(w),
+                Some(x),
             )?);
         }
         if x.is_current(xmax) || c.xid_in_progress(xmax) {
@@ -981,14 +981,14 @@ fn compute_new_xmax(
             return with_multi(c.multi_create(
                 add,
                 vec![(xmax, old_status), (add, status)],
-                &mut |w| x.notice(w),
+                Some(x),
             )?);
         }
         if !locked_only && c.xid_did_commit(xmax)? {
             return with_multi(c.multi_create(
                 add,
                 vec![(xmax, old_update), (add, status)],
-                &mut |w| x.notice(w),
+                Some(x),
             )?);
         }
         // The locker or updater ended meanwhile (aborted, or only locked).

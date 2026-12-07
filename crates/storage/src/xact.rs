@@ -768,6 +768,10 @@ pub struct Transaction {
     /// WARNINGs raised below the executor (the xid wraparound warning),
     /// for the session to send ([`Transaction::take_notices`]).
     notices: RefCell<Vec<PgError>>,
+    /// `MXactCache`: the multixacts this transaction created, by their
+    /// sorted members, newest first ([`Cluster::multi_create`]).
+    pub(crate) mxact_cache:
+        RefCell<std::collections::VecDeque<(Vec<crate::multixact::Member>, u32)>>,
     /// A parallel worker's copy of its leader's transaction
     /// ([`Transaction::parallel_worker`]): it reads, never writes or ends.
     worker: bool,
@@ -853,6 +857,7 @@ impl Transaction {
             stable_xid: Cell::new(0),
             oldest_member: Cell::new(None),
             notices: RefCell::default(),
+            mxact_cache: RefCell::default(),
             worker: false,
         }
     }

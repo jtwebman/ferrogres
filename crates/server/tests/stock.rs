@@ -7991,7 +7991,11 @@ fn hash_wal_records_match_stock() {
 /// records of the first pass (with the visibility map bits), the btree and
 /// hash bulk deletes, the second pass's cleanup records, and the tail
 /// truncation (the FSM and VM page images, then `TRUNCATE`). Hint-bit
-/// images (`FPI_FOR_HINT`) are left out.
+/// images (`FPI_FOR_HINT`) are left out. P1-141: freezing too (xmin, xmax
+/// and lock-only multixact xmaxes, the all-frozen bits); ferrogres is then
+/// killed and stock replays our WAL on our folder: the same frozen
+/// tuples, map bits and `relminmxid` as in its own, and `pg_check_frozen`
+/// finds no unfrozen tuple on an all-frozen page.
 #[test]
 fn vacuum_wal_records_match_stock() {
     let Some(bin) = bindir() else {
@@ -8024,6 +8028,10 @@ fn vacuum_wal_records_match_stock() {
         "insert into vd select generate_series(1, 10000)",
         "-c",
         "create index vd_a on vd (a)",
+        "-c",
+        "create table vm (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vm select g, md5(g::text) from generate_series(1, 1000) g",
     ];
     // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
     // so VACUUM freezes them too. vw's and vn's deletes come after the
@@ -8061,6 +8069,13 @@ fn vacuum_wal_records_match_stock() {
         "insert into vn values (0)",
         "-c",
         "vacuum vd",
+        // P1-141: lock-only multixacts (a FOR SHARE lock upgraded in a
+        // subtransaction), frozen away with the xmins
+        "-c",
+        "begin; select count(*) from (select a from vm where a <= 300 for share) s; \
+         savepoint s; select count(*) from (select a from vm where a <= 150 for update) s; commit",
+        "-c",
+        "vacuum (freeze) vm",
         "-c",
         "insert into vd select generate_series(1000, 1800)",
     ];
@@ -8074,7 +8089,14 @@ fn vacuum_wal_records_match_stock() {
         let start = controldata(&bin, &data, "Latest checkpoint location");
         let out = s.psql(&work);
         assert!(!out.contains("ERROR"), "{out}");
-        stop(&bin, s);
+        match s.child.take() {
+            // ours crashes: stock replays our WAL below
+            Some(mut c) => {
+                c.kill().unwrap();
+                c.wait().unwrap();
+            }
+            None => stop(&bin, s),
+        }
         let wd = waldump(&bin, &data, &start);
         let records: String = (wd.lines())
             .filter_map(|l| {
@@ -8111,6 +8133,40 @@ fn vacuum_wal_records_match_stock() {
         );
     }
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+    restart(&bin, &mut stock, true);
+    start_stock_on(&bin, &ours);
+    let mut check = vec![
+        "-c".to_string(),
+        "create extension if not exists pg_visibility".into(),
+        "-c".into(),
+        "create extension if not exists pageinspect".into(),
+        "-c".into(),
+        // (relfrozenxid itself differs: stock's truncations take an xid
+        // for the logged AccessExclusiveLock)
+        "select relname, relminmxid, age(relfrozenxid) < age((select relfrozenxid \
+         from pg_class where relname = 'pg_class')) from pg_class \
+         where relname in ('vw', 'vn', 'vf', 'vd', 'vm') order by 1"
+            .into(),
+    ];
+    for t in ["vw", "vn", "vf", "vd", "vm"] {
+        check.push("-c".into());
+        check.push(format!(
+            "select '{t}', s.*, (select count(*) from pg_check_frozen('{t}')) from pg_visibility_map_summary('{t}') s"
+        ));
+        // frozen xmins, invalid xmaxes, multixact xmaxes (not hints:
+        // replay doesn't bring back unlogged hint bits)
+        check.push("-c".into());
+        check.push(format!(
+            "select count(*) filter (where t_infomask & 768 = 768), \
+             count(*) filter (where t_xmax = '0'), count(*) filter (where t_infomask & 4096 <> 0) \
+             from generate_series(0, (pg_relation_size('{t}') / 8192)::int - 1) b, \
+             heap_page_items(get_raw_page('{t}', b))"
+        ));
+    }
+    let check: Vec<&str> = check.iter().map(String::as_str).collect();
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(!want.contains("ERROR") && want.contains(" vm "), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
 }
 
 /// P4-4: the SP-GiST records (and the build's `FPI`s) of builds, inserts

@@ -471,7 +471,7 @@ fn freeze_multi(c: &Cluster, multi: u32, infomask: u16, st: &mut Plan) -> Result
     } else if update_xid != 0 && !has_lockers {
         Frm::Xid(update_xid, committed)
     } else {
-        Frm::Multi(c.multi_create(0, keep, &mut |_| {})?)
+        Frm::Multi(c.multi_create(0, keep, None)?)
     })
 }
 
