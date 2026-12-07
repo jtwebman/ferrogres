@@ -659,7 +659,10 @@ impl<'a> HashJoin {
         let b = self.t.batch_of(h);
         for id in ids.into_iter().rev() {
             let s = &mut self.t.skew;
-            let (row, size) = (std::mem::take(&mut s.rows[id ^ SKEW_ID]), s.sizes[id ^ SKEW_ID]);
+            let (row, size) = (
+                std::mem::take(&mut s.rows[id ^ SKEW_ID]),
+                s.sizes[id ^ SKEW_ID],
+            );
             s.used -= size;
             s.tuples -= 1;
             if b == self.curbatch {
