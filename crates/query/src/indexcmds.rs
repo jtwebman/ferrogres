@@ -2836,8 +2836,13 @@ pub(crate) fn build_index(
 }
 
 /// The index columns of every row of index `index`'s table, as a build
-/// scan sees them (`table_index_build_scan`), in heap order.
-pub(crate) fn index_rows(cx: &ExecCx, index: Oid) -> Result<Vec<(Tid, Vec<Option<Datum>>)>> {
+/// scan sees them (`table_index_build_scan`), in heap order; with `snap`
+/// only the rows it sees (amcheck's heapallindexed scan).
+pub(crate) fn index_rows(
+    cx: &ExecCx,
+    index: Oid,
+    snap: Option<&storage::Snapshot>,
+) -> Result<Vec<(Tid, Vec<Option<Datum>>)>> {
     let cat = cx.io.cat;
     let c = cx.cluster;
     let heap = cat.index(index).map_or(0, |i| i.indrelid);
@@ -2847,7 +2852,7 @@ pub(crate) fn index_rows(cx: &ExecCx, index: Oid) -> Result<Vec<(Tid, Vec<Option
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
     let mut out = Vec::new();
-    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, None, |tid, t, _| {
+    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, snap, |tid, t, _| {
         cx.check_cancel()?;
         let row = t.deform(c, &desc)?;
         let row: Row = (row.into_iter().enumerate())
