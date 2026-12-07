@@ -62,3 +62,22 @@ English, so every regress test is unaffected.
 - Field `S` (localized severity) is translated too, `V` stays English.
 
 No expected-file overrides.
+
+## No GEQO: a beam search past `geqo_threshold`
+
+Stock plans a join problem of `geqo_threshold` (12) items or more with GEQO
+(src/backend/optimizer/geqo), a genetic search seeded by `geqo_seed`. Its
+plan is whatever join order that search happens to reach: on ties and
+near-ties (a star of hash joins) a different seeded order, and it often
+isn't the exhaustive search's plan. We run the exhaustive search
+(`join_search_one_level`) level by level but keep only the 16 cheapest join
+relations of each level (falling back to the full search if they lead to no
+complete join). Plans of problems that size may differ from stock's;
+results don't. With `geqo = off` both run the exhaustive search and plan
+alike. The regression suite's GEQO tests (`geqo_threshold = 2` on two or
+three items) keep every join relation, so they plan as the exhaustive search.
+
+Problems of more than 63 items (stock: no limit) keep the FROM order of
+nested loops.
+
+No expected-file overrides.

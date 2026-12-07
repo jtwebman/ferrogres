@@ -97,6 +97,23 @@ pub(crate) fn slot(
     })
 }
 
+/// [`slot`]'s numbers only (`ATTSTATSSLOT_NUMBERS`: the values aren't
+/// decoded).
+pub(crate) fn slot_numbers(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    attno: i16,
+    inh: bool,
+    kind: i16,
+) -> Option<Vec<f64>> {
+    let t = stats_tuple(cat, relid, attno, inh)?;
+    let i = (0..5).find(|&i| t[STAKIND1 + i].as_ref().is_some_and(|d| d.as_i16() == kind))?;
+    Some(match &t[STANUMBERS1 + i] {
+        Some(d) => decode(cat, d)?.iter().map(|x| x.as_f32() as f64).collect(),
+        None => Vec::new(),
+    })
+}
+
 /// The built-in implementation of operator `opno`.
 pub(crate) fn op_fn(cat: &CatalogSnapshot, opno: Oid) -> Option<Builtin> {
     cat.oper(opno).and_then(|o| cat.builtin(o.oprcode))

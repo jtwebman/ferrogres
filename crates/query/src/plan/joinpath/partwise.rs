@@ -797,6 +797,9 @@ impl<'s, 'a> Solver<'s, 'a> {
             pairs: self.pairs,
             joininfo: RefCell::default(),
             ec_made: self.ec_made,
+            sel_cache: RefCell::default(),
+            scansel_cache: RefCell::default(),
+            hashable: RefCell::default(),
         };
         // (its sub-partitioned partitions' positions)
         let sub = kd.sub.iter().map(|k| s.kid(k)).collect();
@@ -806,7 +809,7 @@ impl<'s, 'a> Solver<'s, 'a> {
 
     /// The partitioning of base item `it` (a partitioned table's), its
     /// partitions as child relations.
-    pub(super) fn base_pw(&self, it: &Item, mask: u32) -> Result<Option<Box<PwJoin>>> {
+    pub(super) fn base_pw(&self, it: &Item, mask: Mask) -> Result<Option<Box<PwJoin>>> {
         // (a semi or anti join's RHS of one table: that table)
         let r = match it {
             Item::Rel(r) => r,
@@ -1144,8 +1147,8 @@ impl<'s, 'a> Solver<'s, 'a> {
         p2: usize,
         j: usize,
         jointype: JoinType,
-        masks: &[(usize, u32)],
-        semis: &[(usize, &SemiJoin, u32)],
+        masks: &[(usize, Mask)],
+        semis: &[(usize, &SemiJoin, Mask)],
         sjs: (&[Sj], &[SjMask]),
     ) {
         let (Some(pj), Some(a), Some(b)) = (&rels[j].pw, &rels[p1].pw, &rels[p2].pw) else {
@@ -1252,7 +1255,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             // the child join's grouped relation (make_grouped_join_rel of
             // the child join)
             if let (Some(st), Some((cj, restrict, kind))) = (kid.eager, made) {
-                let mut g: HashMap<u32, super::eager::Grouped> = HashMap::new();
+                let mut g: HashMap<Mask, super::eager::Grouped> = HashMap::new();
                 for r in tmp.iter_mut() {
                     if let Some(x) = r.grouped.take() {
                         g.insert(r.mask, *x);
@@ -1279,7 +1282,7 @@ impl<'s, 'a> Solver<'s, 'a> {
         &self,
         rel: &mut JoinRel,
         ojs: &[Sj],
-        semis: &[(usize, &SemiJoin, u32)],
+        semis: &[(usize, &SemiJoin, Mask)],
     ) {
         let Some(pw) = rel.pw.as_deref_mut() else {
             return;
