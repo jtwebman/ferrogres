@@ -6358,6 +6358,17 @@ impl Planner<'_, '_> {
         // (a table computing lateral PlaceHolderVars: they read the
         // parameters its plain scan's do)
         let virt = |r: usize, p: Plan| {
+            // (a partition's, in a child join: its parent's, translated)
+            let parent = (self.inh.iter())
+                .filter(|(pr, _)| self.virt.contains_key(pr))
+                .find_map(|(pr, ms)| Some((*pr, ms.iter().find(|c| c.rti == r)?)));
+            if let Some((pr, c)) = parent {
+                let mut p = self.member_phvs(p, pr, c, &self.virt[&pr].1);
+                if let Some(ps) = lparams.get(&pr) {
+                    lateral_phv_params(&mut p, ps);
+                }
+                return p;
+            }
             let mut p = self.virtual_scan(r, p);
             if let Some(ps) = lparams.get(&r) {
                 lateral_phv_params(&mut p, ps);
@@ -6390,13 +6401,15 @@ impl Planner<'_, '_> {
             // partitionwise join: its partitioned tables, their
             // partitions' paths and positions
             // (LATERAL references only of partitioned tables' TABLESAMPLEs
-            // to partitioned tables)
+            // or lateral PlaceHolderVars to partitioned tables)
             let part = |r: usize| matches!(q.rte(r).kind, RteKind::Relation { relkind: b'p', .. });
             let lateral_ok = (lateral.iter()).all(|(&r, refs)| {
-                part(r) && q.rte(r).tablesample.is_some() && refs.iter().all(|&x| part(x))
+                part(r)
+                    && (q.rte(r).tablesample.is_some() || !self.phv_lateral(r).is_empty())
+                    && refs.iter().all(|&x| part(x))
             });
             let pw = match env.enable.partitionwise_join && lateral_ok {
-                true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
+                true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels, &lparams)?,
                 false => None,
             };
             let lat = (
@@ -7190,7 +7203,7 @@ fn lateral_phv_params(p: &mut Plan, params: &[(usize, Expr)]) {
         Plan::Append { children, .. } => children
             .iter_mut()
             .for_each(|c| lateral_phv_params(c, params)),
-        Plan::Result { tlist, .. } => {
+        Plan::Result { tlist, .. } | Plan::Project { tlist, .. } => {
             for e in tlist {
                 crate::nodes::read::map_vars(e, 0, &mut |v, d| {
                     let var = Expr::Var(v.clone());

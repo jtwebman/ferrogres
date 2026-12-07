@@ -512,10 +512,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 match at.iter().collect::<Vec<_>>().as_slice() {
                     // a constant: a column of a RESULT entry that stays
                     _ if kept.is_some() && !lateral => Some(kept.map(|r| r + q.rtable.len())),
-                    [r] if plain_table(sub.rte(**r)) =>
-                    {
-                        Some(Some(**r + q.rtable.len()))
-                    }
+                    [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
                     // a join's, read only above the join search
                     [_, _, ..] if !lateral && !full.contains(&a) && !reads_below(q, s, a) => {
                         Some(None)

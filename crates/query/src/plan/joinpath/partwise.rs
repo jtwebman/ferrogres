@@ -336,6 +336,7 @@ impl Planner<'_, '_> {
         param_inh: &'q HashMap<usize, (Vec<MemberScan>, Vec<Expr>)>,
         plans: &mut HashMap<usize, ScanPaths>,
         scanrels: &mut HashMap<usize, ScanRel<'q>>,
+        lparams: &HashMap<usize, Vec<(usize, Expr)>>,
     ) -> Result<Option<Setup>> {
         let Some(env) = self.g.env else {
             return Ok(None);
@@ -386,7 +387,9 @@ impl Planner<'_, '_> {
                 Some(_) => continue,
                 None => &[],
             };
-            if self.phv_quals.contains_key(&r)
+            // (a parent's lateral PlaceHolderVars' quals read the
+            // parameters: its partitions' scans translate them)
+            if self.phv_quals.contains_key(&r) && self.phv_lateral(r).is_empty()
                 || (sampled && !phvs.is_empty())
                 || (self.upper_needed.get(&r).into_iter().flatten())
                     .any(|&a| a == 0 || a >= PHV_ATTNO && !phvs.iter().any(|(b, _)| *b == a))
@@ -452,6 +455,9 @@ impl Planner<'_, '_> {
                             },
                         );
                         p.0 = self.member_phvs(scan, r, &m.c, phvs);
+                        if let Some(ps) = lparams.get(&r) {
+                            super::lateral_phv_params(&mut p.0, ps);
+                        }
                     }
                 }
                 plans.insert(m.c.rti, paths);
@@ -716,7 +722,13 @@ impl Planner<'_, '_> {
 
     /// A partition's scan computing its parent's PlaceHolderVars `phvs`
     /// (translated) after its columns.
-    fn member_phvs(&self, scan: Plan, r: usize, c: &InhChild, phvs: &[(i16, Expr)]) -> Plan {
+    pub(super) fn member_phvs(
+        &self,
+        scan: Plan,
+        r: usize,
+        c: &InhChild,
+        phvs: &[(i16, Expr)],
+    ) -> Plan {
         let mut layout = scan.layout();
         let mut tlist: Vec<Expr> = (layout.iter())
             .map(|&(cr, a)| {
