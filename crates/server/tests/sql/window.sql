@@ -388,3 +388,10 @@ select g, i, row_number() over (order by g), nth_value(i, 2) over (order by g ro
 select g, i, array_agg(i) over (order by g rows between unbounded preceding and current row) from t order by i;
 select g, i, ntile(3) over (order by g nulls first) from t order by i;
 select depname, empno, string_agg(empno::text, ',') over (partition by depname order by salary rows between unbounded preceding and current row) from empsalary order by empno;
+-- P1-328: count(text) in a moving frame (int8dec_any ignores its by-ref input); the statement after it gets only its own rows
+create temp table wbr(n numeric(10,2), s text, i int);
+insert into wbr values (1,'a',1),(1,null,2),(2,'b',3),(null,'c',4),(null,null,5),(3,'d',6);
+select n, s, count(s) over (order by n range between current row and unbounded following) from wbr order by i;
+select 1.00 from (select count(s) over (order by n range between current row and unbounded following) from wbr) q;
+select 1;
+select i, count(s) over (order by i rows between current row and unbounded following) from wbr order by i;
