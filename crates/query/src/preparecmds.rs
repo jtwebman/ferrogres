@@ -64,6 +64,16 @@ pub struct PreparedStmt {
     pub cache: Rc<PlanCache>,
 }
 
+impl PlanCache {
+    /// Keep `p` as the generic plan, made with the session's catalogs and
+    /// search path in `ctx`.
+    pub fn keep(&self, ctx: &QueryCtx, p: &Rc<Prepared>) {
+        if let Some(now) = catalog_arc(ctx) {
+            *self.generic.borrow_mut() = Some((now, ctx.search_path.clone(), p.clone()));
+        }
+    }
+}
+
 impl PreparedStmt {
     pub fn new(
         sql: Rc<str>,
@@ -291,46 +301,84 @@ pub fn plan_execute(
         ent.cache.custom_plans.set(ent.cache.custom_plans.get() + 1);
         Rc::new(p)
     } else {
-        let cat = catalog_arc(ctx);
-        let kept = ent.cache.generic.borrow().clone();
-        let p = match (kept, &cat) {
-            (Some((c, sp, p)), Some(now))
-                if sp == *ctx.search_path && p.rls_valid(ctx) && p.catalog_valid(&c, now) =>
-            {
-                // CheckCachedPlan's AcquireExecutorLocks
-                p.lock(ctx)?;
-                *ent.cache.generic.borrow_mut() = Some((now.clone(), sp, p.clone()));
-                p
-            }
-            _ => {
-                let p = Rc::new(crate::prepare_full(
-                    &ent.sql,
-                    &raw,
-                    ctx,
-                    false,
-                    Some(&pp),
-                    None,
-                    None,
-                )?);
-                if let Some(now) = cat {
-                    *ent.cache.generic.borrow_mut() =
-                        Some((now, ctx.search_path.clone(), p.clone()));
-                }
-                p
-            }
-        };
-        ent.cache
-            .generic_plans
-            .set(ent.cache.generic_plans.get() + 1);
-        p
+        generic_plan(&ent, &raw, &pp, ctx)?
     };
-    if !same_result(&ent.result, p.columns()) {
+    check_result(&ent, &p)?;
+    Ok((p, vals))
+}
+
+/// `GetCachedPlan`'s generic plan for `ent`: the kept one if the catalogs
+/// it uses, the search path and the role it was made for are unchanged
+/// (`RevalidateCachedQuery`), once it holds the locks it needs
+/// (`CheckCachedPlan`: a lock wait that took up committed DDL starts the
+/// statement over, P2-42, which then finds it stale); else a new one.
+// matches src/backend/utils/cache/plancache.c GetCachedPlan
+fn generic_plan(
+    ent: &PreparedStmt,
+    raw: &RawStmt,
+    pp: &ParseParams,
+    ctx: &QueryCtx,
+) -> Result<Rc<Prepared>> {
+    let cat = catalog_arc(ctx);
+    let kept = ent.cache.generic.borrow().clone();
+    let p = match (kept, &cat) {
+        (Some((c, sp, p)), Some(now))
+            if sp == *ctx.search_path && p.rls_valid(ctx) && p.catalog_valid(&c, now) =>
+        {
+            // CheckCachedPlan's AcquireExecutorLocks
+            p.lock(ctx)?;
+            *ent.cache.generic.borrow_mut() = Some((now.clone(), sp, p.clone()));
+            p
+        }
+        _ => {
+            let p = Rc::new(crate::prepare_full(
+                &ent.sql,
+                raw,
+                ctx,
+                false,
+                Some(pp),
+                None,
+                None,
+            )?);
+            ent.cache.keep(ctx, &p);
+            p
+        }
+    };
+    ent.cache
+        .generic_plans
+        .set(ent.cache.generic_plans.get() + 1);
+    Ok(p)
+}
+
+/// `RevalidateCachedQuery`'s check of a fixed result: a plan made again
+/// returns the columns the statement was described with.
+fn check_result(ent: &PreparedStmt, p: &Prepared) -> Result<()> {
+    // (a protocol statement whose rows go to a simple Query only says
+    // NoData, see `Prepared::rows_simple_only`)
+    let simple_only = !ent.from_sql && p.rows_simple_only();
+    if !same_result(&ent.result, p.columns().filter(|_| !simple_only)) {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cached plan must not change result type"
         ));
     }
-    Ok((p, vals))
+    Ok(())
+}
+
+/// `exec_bind_message`'s `GetCachedPlan` for a protocol statement the
+/// query crate runs: its generic plan, rechecked.
+// ponytail: always the generic plan (stock plans custom ones for the
+// first five Binds with parameters), and the first one is Parse's (stock
+// plans at the first Bind, with the settings then).
+pub fn bind_plan(ent: &PreparedStmt, ctx: &QueryCtx) -> Result<Rc<Prepared>> {
+    let raw = ent.stmt.as_ref().expect("planned statement");
+    let pp = ParseParams {
+        types: RefCell::new(ent.param_types.clone()),
+        variable: false,
+    };
+    let p = generic_plan(ent, raw, &pp, ctx)?;
+    check_result(ent, &p)?;
+    Ok(p)
 }
 
 /// `ExecuteQuery`.

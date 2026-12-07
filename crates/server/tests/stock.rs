@@ -9598,11 +9598,39 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
         let mut s = difftest::Session::connect(config(srv)).unwrap();
         threads.push(std::thread::spawn(move || {
             for sql in qr {
-                // "ext:": over the extended protocol
+                // "ext:": over the extended protocol; "parse:NAME:SQL":
+                // Parse and Describe a named statement; "bind:NAME":
+                // Bind and Execute it
                 let (sql, ext) = sql
                     .strip_prefix("ext:")
                     .map_or((sql.as_str(), false), |q| (q, true));
-                let o = s.run(sql, None, ext, false);
+                let o = if let Some(r) = sql.strip_prefix("parse:") {
+                    let (name, q) = r.split_once(':').unwrap();
+                    s.run_msgs(&[
+                        F::Parse {
+                            name: name.into(),
+                            query: q.into(),
+                            param_types: vec![],
+                        },
+                        F::Describe(wire::Target::Statement, name.into()),
+                    ])
+                } else if let Some(name) = sql.strip_prefix("bind:") {
+                    s.run_msgs(&[
+                        F::Bind {
+                            portal: vec![],
+                            statement: name.into(),
+                            param_formats: vec![],
+                            params: vec![],
+                            result_formats: vec![],
+                        },
+                        F::Execute {
+                            portal: vec![],
+                            max_rows: 0,
+                        },
+                    ])
+                } else {
+                    s.run(sql, None, ext, false)
+                };
                 let ordered = difftest::diff::ordered(sql);
                 if at
                     .send(difftest::diff::render(&o, ordered, &Default::default()))
@@ -10996,6 +11024,142 @@ fn cached_plan_revalidation() {
                 steps.push((0, Run(call)));
                 scenarios.push((format!("{who}, {ddl}, wait {wait}"), steps));
             }
+        }
+    }
+    let (stock, ours) = both(&bin);
+    let mut bad = Vec::new();
+    for (name, steps) in &scenarios {
+        let a = lock_steps(&stock, 2, steps);
+        assert!(
+            a.iter().any(|l| l.contains("blocks: true")) || !name.ends_with("true"),
+            "{}",
+            a.join("\n")
+        );
+        let b = lock_steps(&ours, 2, steps);
+        if a != b {
+            bad.push(format!(
+                "{name}:\n--- stock\n{}\n--- ours\n{}",
+                a.join("\n"),
+                b.join("\n")
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// P2-63: a utility statement that waited for a lock behind a table
+/// rewrite reads with the snapshot it started with or a new one, as stock
+/// does (PortalRunUtility's snapshot comes before ProcessUtility's locks;
+/// parse analysis locks before it; a rewrite is not MVCC-safe). Same
+/// replies as stock.
+#[test]
+fn utility_lock_wait_snapshot() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let setup = "drop table if exists rw, rw2 cascade; \
+        create table rw (a int, b int); insert into rw values (1, 1), (2, 2); \
+        create materialized view rwm as select a from rw; \
+        deallocate all; prepare rwp as select * from rw";
+    let stmts = [
+        "create table rw2 as select * from rw",
+        "copy rw to stdout",
+        "copy (select * from rw) to stdout",
+        "refresh materialized view rwm",
+        "explain (analyze, costs off, timing off, summary off, buffers off) select * from rw",
+        "ext:create table rw2 as select * from rw",
+        "ext:copy rw to stdout",
+        "create table rw2 as execute rwp",
+        "select * into rw2 from rw",
+    ];
+    let (stock, ours) = both(&bin);
+    let mut bad = Vec::new();
+    for stmt in stmts {
+        let steps = [
+            (0, Run(setup)),
+            (1, Run("begin")),
+            (
+                1,
+                Run("alter table rw alter column b type text using b || 'x'"),
+            ),
+            (0, Blocks(stmt)),
+            (1, Run("commit")),
+            (0, Await),
+            (0, Run("select count(*) from rw2")),
+            (0, Run("select count(*) from rwm")),
+        ];
+        let a = lock_steps(&stock, 2, &steps);
+        let b = lock_steps(&ours, 2, &steps);
+        if a != b {
+            bad.push(format!(
+                "{stmt}:\n--- stock\n{}\n--- ours\n{}",
+                a.join("\n"),
+                b.join("\n")
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// P2-63: a named statement over the extended protocol (Parse once, then
+/// Bind/Execute) locks and rechecks its plan at Bind like stock's
+/// exec_bind_message → GetCachedPlan (CheckCachedPlan, AcquireExecutorLocks,
+/// RevalidateCachedQuery) after DDL another session committed, with or
+/// without a lock wait; a changed result shape is `cached plan must not
+/// change result type`. Same replies as stock.
+#[test]
+fn cached_plan_revalidation_extended() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let s = |x: String| -> &'static str { Box::leak(x.into_boxed_str()) };
+    let setup = "drop table if exists pc cascade; deallocate all; \
+        create table pc (a int, b int); \
+        insert into pc select g, g from generate_series(1, 2000) g; \
+        create index pc_a on pc (a); analyze pc";
+    let sel = "select pc::text from pc where a = 5";
+    let star = "select * from pc where a = 5";
+    let ins = "insert into pc values (0, -1) returning 'ok'";
+    let add = "alter table pc add column c int default 9";
+    let typ = "alter table pc alter column b type text using b::text || 'x'";
+    let cases: &[(&str, &str)] = &[
+        ("drop index pc_a", sel),
+        ("create unique index pc_b on pc (b)", ins),
+        (add, sel),
+        (add, star),
+        (typ, sel),
+        (typ, star),
+        (
+            "drop table pc; create table pc (a int, b text); insert into pc values (5, 'new')",
+            sel,
+        ),
+        ("drop table pc", sel),
+    ];
+    let mut scenarios: Vec<(String, Vec<(usize, Lk)>)> = Vec::new();
+    for &(ddl, q) in cases {
+        let parse = s(format!("parse:pcn:{q}"));
+        let call = "bind:pcn";
+        for wait in [false, true] {
+            let mut steps = vec![(0, Run(setup)), (0, Run(parse)), (0, Run(call))];
+            if wait {
+                steps.push((1, Run("begin")));
+            }
+            for d in ddl.split("; ") {
+                steps.push((1, Run(d)));
+            }
+            if wait {
+                steps.push((0, Blocks(call)));
+                steps.push((1, Run("commit")));
+                steps.push((0, Await));
+            } else {
+                steps.push((0, Run(call)));
+            }
+            steps.push((0, Run(call)));
+            scenarios.push((format!("{ddl}, {q}, wait {wait}"), steps));
         }
     }
     let (stock, ours) = both(&bin);

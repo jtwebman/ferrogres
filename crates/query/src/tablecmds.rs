@@ -4126,8 +4126,12 @@ pub(crate) fn create_table_as(
     } else {
         let mut q = analyze_query(cx, query)?;
         crate::aclchk::mark(cx.cat, &mut q, Some(query));
+        // parserOpenTable's locks
+        crate::lockcmds::lock_query(ctx, &q, Some(cx))?;
         let rls = crate::rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
         crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, Some(rls), &mut q)?;
+        // AcquireRewriteLocks
+        crate::lockcmds::lock_query(ctx, &q, None)?;
         q
     };
     // CreateTableAsRelExists
@@ -4278,15 +4282,17 @@ fn analyze_query(cx: &Cx, stmt: &Stmt) -> Result<crate::nodes::Query> {
 }
 
 /// Analyze the query of CREATE TABLE AS / SELECT INTO (others: nothing).
-pub(crate) fn analyze_ctas(cx: &Cx, stmt: &Stmt) -> Result<()> {
+/// The query of CREATE TABLE AS or SELECT INTO, analyzed (for its
+/// locks); `None` for other statements.
+pub(crate) fn analyze_ctas(cx: &Cx, stmt: &Stmt) -> Result<Option<crate::nodes::Query>> {
     match stmt {
-        Stmt::CreateTableAs(c) if matches!(*c.query, Stmt::Execute(_)) => Ok(()),
+        Stmt::CreateTableAs(c) if matches!(*c.query, Stmt::Execute(_)) => Ok(None),
         Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => {
-            crate::matview::transform(cx, c).map(drop)
+            crate::matview::transform(cx, c).map(|_| None)
         }
-        Stmt::CreateTableAs(c) => analyze_query(cx, &c.query).map(drop),
-        Stmt::Select(_) => analyze_query(cx, &strip_into(stmt)).map(drop),
-        _ => Ok(()),
+        Stmt::CreateTableAs(c) => analyze_query(cx, &c.query).map(Some),
+        Stmt::Select(_) => analyze_query(cx, &strip_into(stmt)).map(Some),
+        _ => Ok(None),
     }
 }
 

@@ -201,6 +201,15 @@ pub(crate) fn refresh(
             "permission denied for materialized view %s", &rel.relname
         ));
     }
+    // RangeVarGetRelidExtended's lock (a wait starts the statement over
+    // on the catalogs committed meanwhile, with its snapshot)
+    // matches src/backend/commands/matview.c ExecRefreshMatView
+    let mode = if stmt.concurrent {
+        storage::lmgr::EXCLUSIVE
+    } else {
+        storage::lmgr::ACCESS_EXCLUSIVE
+    };
+    crate::lockcmds::lock_rel(ctx, relid, mode)?;
     if rel.relkind != b'm' {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -298,6 +307,8 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
     let owner = cat.rel(relid).map_or(ctx.role, |r| r.relowner);
     let rls = crate::rowsecurity::RlsEnv::of(ctx.guc, owner);
     crate::rewrite::rewrite(cat, ctx.search_path, ctx.dt, Some(rls), &mut q)?;
+    // AcquireRewriteLocks
+    crate::lockcmds::lock_query(ctx, &q, None)?;
     let plan = crate::plan::plan(cat, &q)?;
     let p = crate::Prepared {
         perms: crate::aclchk::perms_of(&q),
