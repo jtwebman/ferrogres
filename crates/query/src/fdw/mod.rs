@@ -274,6 +274,25 @@ pub(crate) fn scan_node(
     Ok((qual, Some(Box::new(ForeignScan { private }))))
 }
 
+/// `BeginForeignInsert` (COPY and tuple routing): the wrapper's state for
+/// inserting into foreign table `relid`.
+pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignModifyState>> {
+    let cat = cx.io.cat;
+    let r = routine_by_relid(cat, relid)?;
+    let m = ModifyRel {
+        cat,
+        relid,
+        operation: CmdType::Insert,
+        updated: Vec::new(),
+        returning: Vec::new(),
+        do_nothing: false,
+    };
+    match r.plan_modify(&m)? {
+        Some(private) => r.begin_modify(cx, relid, CmdType::Insert, &private),
+        None => Err(result_rel_error(cat, relid, CmdType::Insert)),
+    }
+}
+
 /// `CheckValidResultRel` of foreign table `relid`: its error (no wrapper
 /// here has `ExecForeignInsert`/`Update`/`Delete`).
 pub(crate) fn result_rel_error(cat: &CatalogSnapshot, relid: Oid, op: CmdType) -> PgError {

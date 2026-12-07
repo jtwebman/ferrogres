@@ -2039,18 +2039,20 @@ fn copy_from(
             ));
         }
         // CheckValidResultRel: the wrapper's routine
-        return Err(crate::fdw::result_rel_error(
-            cat,
-            relid,
-            crate::nodes::CmdType::Insert,
-        ));
+        if !crate::fdw::routine_by_relid(cat, relid)?.can_modify() {
+            return Err(crate::fdw::result_rel_error(
+                cat,
+                relid,
+                crate::nodes::CmdType::Insert,
+            ));
+        }
     }
     relation_check_from(rel, instead)?;
     let partitioned = rel.relkind == b'p';
-    if !view && !partitioned {
+    if !view && !partitioned && rel.relkind != b'f' {
         modify::check_writable(rel)?;
     }
-    if rel.relkind != b'r' && !view && !partitioned {
+    if rel.relkind != b'r' && rel.relkind != b'f' && !view && !partitioned {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot write to table \"%s\": %s are not supported yet",
@@ -2135,7 +2137,8 @@ fn copy_from(
         modify::stored_generated(&ecx, relid, attrs)?
     };
     let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
-    let (loc, indexes) = match view || partitioned {
+    let foreign = rel.relkind == b'f';
+    let (loc, indexes) = match view || partitioned || foreign {
         true => (None, Vec::new()),
         false => (
             Some(cat.locator(ctx.xact.cluster(), relid)?),
@@ -2148,7 +2151,11 @@ fn copy_from(
     // as rows reach them; a partition copied into directly checks its
     // constraint.
     let router = match partitioned {
-        true => Some(crate::partition::Router::new(cat, relid)?),
+        true => Some(crate::partition::Router::for_insert(cat, relid)?),
+        false => None,
+    };
+    let mut fdw = match foreign {
+        true => Some(crate::fdw::begin_insert(&ecx, relid)?),
         false => None,
     };
     let mut leaves: Vec<(storage::Oid, LeafRel)> = Vec::new();
@@ -2222,6 +2229,7 @@ fn copy_from(
     let mut bi = heapam::BulkInsert::new(loc.is_some_and(|l| ctx.xact.storage_made_in_xact(l)));
     let multi = !view
         && !partitioned
+        && !foreign
         && !volatile_defexprs
         && trigs.as_ref().is_none_or(|t| !t.has_insert_before_row());
     let mut pend: Vec<Row> = Vec::new();
@@ -2343,7 +2351,7 @@ fn copy_from(
                 if !leaves.iter().any(|l| l.0 == leaf) {
                     leaves.push((leaf, LeafRel::open(&ecx, relid, leaf)?));
                 }
-                let l = &leaves.iter().find(|l| l.0 == leaf).unwrap().1;
+                let l = &mut leaves.iter_mut().find(|l| l.0 == leaf).unwrap().1;
                 if let Some(rt) = &l.trigs {
                     let n0 = ctx.session.notices.borrow().len();
                     let r = rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut lrow), None);
@@ -2357,8 +2365,21 @@ fn copy_from(
                 let shown = |e| modify::in_root(&ecx, e, attrs, &rr);
                 modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
                 modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow).map_err(shown)?;
-                let tid = heapam::insert(ctx.xact, l.loc, &l.desc, &lrow)?;
-                ecx.stat(|s, n| s.count_insert(leaf, n, 1));
+                let tid = match &mut l.fdw {
+                    Some(f) => {
+                        if f.exec(&ecx, crate::nodes::CmdType::Insert, None, &lrow)?
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        (u32::MAX, 0)
+                    }
+                    None => {
+                        let tid = heapam::insert(ctx.xact, l.loc, &l.desc, &lrow)?;
+                        ecx.stat(|s, n| s.count_insert(leaf, n, 1));
+                        tid
+                    }
+                };
                 if !l.indexes.is_empty() {
                     rd.wh.line = None;
                     crate::indexcmds::insert_entries(&ecx, l.loc, &l.indexes, &lrow, tid)?;
@@ -2382,10 +2403,24 @@ fn copy_from(
                 prog.set(2, processed as i64);
                 continue;
             }
-            let loc = loc.unwrap();
             modify::compute_generated(&ecx, rel, attrs, &gens, &mut row)?;
             modify::check_not_null(&ecx, rel, attrs, &row)?;
             modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
+            if let Some(f) = &mut fdw {
+                // ExecForeignInsert
+                if f.exec(&ecx, crate::nodes::CmdType::Insert, None, &row)?
+                    .is_some()
+                {
+                    if let Some(rt) = &trigs {
+                        after.add(&ecx, rt, ROW, INSERT, None, Some(&row), None, (None, None))?;
+                        after.capture(rt, INSERT, None, Some(&row));
+                    }
+                    processed += 1;
+                    prog.set(2, processed as i64);
+                }
+                continue;
+            }
+            let loc = loc.unwrap();
             if let Some(c) = &own_check
                 && c.eval(&row, &ecx, None)?.is_some_and(|v| !v.as_bool())
             {
@@ -2408,6 +2443,14 @@ fn copy_from(
         flush!();
         Ok(())
     })();
+    let ended = result.and_then(|()| {
+        // EndForeignInsert
+        for f in leaves.iter_mut().filter_map(|l| l.1.fdw.as_mut()) {
+            f.end(&ecx)?;
+        }
+        fdw.as_mut().map_or(Ok(()), |f| f.end(&ecx))
+    });
+    let result = ended;
     let wait = rd.wait_program();
     if let Err(mut e) = result {
         if e.context.is_none() && e.code != sqlstate::QUERY_CANCELED {
@@ -2524,24 +2567,44 @@ struct LeafRel<'c> {
     trigs: Option<std::rc::Rc<crate::trigger::RelTriggers>>,
     /// Per root column: this partition's attnum.
     map: Vec<i16>,
+    /// A foreign partition's wrapper (`BeginForeignInsert`).
+    fdw: Option<Box<dyn crate::fdw::ForeignModifyState>>,
 }
 
 impl<'c> LeafRel<'c> {
     fn open(cx: &ExecCx<'c>, root: storage::Oid, relid: storage::Oid) -> Result<LeafRel<'c>> {
         let cat = cx.io.cat;
         let rel = cat.rel(relid).unwrap();
-        modify::check_writable(rel)?;
+        let foreign = rel.relkind == b'f';
+        if !foreign {
+            modify::check_writable(rel)?;
+        }
         let attrs = cat.columns(relid);
         Ok(LeafRel {
             rel,
             attrs,
             desc: attrs.iter().map(PgAttribute::attr).collect(),
-            loc: cat.locator(cx.cluster, relid)?,
+            loc: match foreign {
+                true => storage::RelFileLocator {
+                    spc: 0,
+                    db: 0,
+                    rel: 0,
+                    backend: None,
+                },
+                false => cat.locator(cx.cluster, relid)?,
+            },
             checks: modify::check_constraints(cx, rel, attrs)?,
             gens: modify::stored_generated(cx, relid, attrs)?,
-            indexes: crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+            indexes: match foreign {
+                true => Vec::new(),
+                false => crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+            },
             trigs: crate::trigger::RelTriggers::load(cx, relid)?,
             map: crate::plan::inherit::translation(cat, root, relid)?,
+            fdw: match foreign {
+                true => Some(crate::fdw::begin_insert(cx, relid)?),
+                false => None,
+            },
         })
     }
 }
