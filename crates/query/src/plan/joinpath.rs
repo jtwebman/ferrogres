@@ -2620,7 +2620,7 @@ impl<'a> Solver<'_, 'a> {
         };
         push(BTreeSet::new());
         for &c in s.quals {
-            let mut v = varnos(&self.clauses[c]);
+            let mut v = phv_varnos(&self.clauses[c], self.phvs);
             if !self.ec.of.contains_key(&c) && v.remove(&r) {
                 push(v);
             }
@@ -2959,7 +2959,7 @@ impl<'a> Solver<'_, 'a> {
         let jr: BTreeSet<usize> = req | &rset;
         let mut clauses: Vec<usize> = (quals.iter().copied())
             .filter(|c| {
-                let v = varnos(&self.clauses[*c]);
+                let v = phv_varnos(&self.clauses[*c], self.phvs);
                 !self.ec.of.contains_key(c) && v.contains(&r) && v.is_subset(&jr)
             })
             .collect();
@@ -2977,7 +2977,10 @@ impl<'a> Solver<'_, 'a> {
         }
         let mut params = Vec::new();
         let ppi: Vec<Expr> = (clauses.iter())
-            .map(|&c| self.parameterize(&self.clauses[c], req, &mut params))
+            .map(|&c| {
+                let e = self.scan_phvs(&self.clauses[c], req);
+                self.parameterize(&e, req, &mut params)
+            })
             .collect();
         // generate_implied_equalities_for_column: each member of `r` with
         // the first member of `req`
@@ -3320,6 +3323,29 @@ impl<'a> Solver<'_, 'a> {
     /// (replace_nestloop_param_placeholdervar).
     fn phv_param(&self, v: &Var, req: &BTreeSet<usize>) -> bool {
         (self.phvs.iter()).any(|p| (p.0, p.1) == (v.varno, v.varattno) && p.3.is_subset(req))
+    }
+
+    /// A join clause moved into a scan parameterized by `req`: its join
+    /// PlaceHolderVars not computed within `req` are their expressions
+    /// (setrefs.c fix_scan_expr).
+    fn scan_phvs(&self, e: &Expr, req: &BTreeSet<usize>) -> Expr {
+        let mut e = e.clone();
+        crate::nodes::read::map_vars(&mut e, 0, &mut |v, depth| {
+            if v.varlevelsup != 0 || depth != 0 {
+                return None;
+            }
+            if let Some(p) = (self.placeholders.iter()).find(|p| {
+                p.eval_at.is_empty()
+                    && !req.contains(&p.rti)
+                    && (p.rti, p.attno) == (v.varno, v.varattno)
+            }) {
+                // (and the scan's own ones under them)
+                return Some(self.scan_phvs(&p.expr, req));
+            }
+            let p = (self.phvs.iter()).find(|p| (p.0, p.1) == (v.varno, v.varattno))?;
+            (!p.3.is_subset(req)).then(|| self.scan_phvs(&p.2, req))
+        });
+        e
     }
 
     fn parameterize(
