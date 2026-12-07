@@ -132,9 +132,23 @@ pub struct BtIndex {
     pub fillfactor: usize,
     /// Reloption `deduplicate_items`.
     pub deduplicate: bool,
+    /// The encoding its text is stored in ([`crate::dbenc`], [`Cluster::db_encoding`]).
+    pub enc: &'static str,
 }
 
 impl BtIndex {
+    /// `index_form_tuple` with text in the database encoding.
+    pub(crate) fn form(&self, values: &[Option<Datum>], tid: Tid) -> Result<Vec<u8>> {
+        form_tuple(&self.atts, &crate::dbenc::to_disk(|| self.enc, &self.atts, values)?, tid)
+    }
+
+    /// [`deform`], text back in UTF8.
+    pub(crate) fn deform(&self, t: &[u8], n: usize) -> Result<Vec<Option<Datum>>> {
+        let mut v = deform(t, &self.atts, n)?;
+        crate::dbenc::from_disk(|| self.enc, &self.atts, &mut v)?;
+        Ok(v)
+    }
+
     fn nkeyatts(&self) -> usize {
         self.keys.len()
     }
@@ -787,7 +801,7 @@ pub struct ScanInsert {
 /// `_bt_mkscankey` for an index tuple.
 pub fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInsert> {
     let n = ix.nkeyatts().min(tuple_natts(t, ix));
-    let keys = deform(t, &ix.atts, n)?;
+    let keys = ix.deform(t, n)?;
     let anynullkeys = keys.iter().any(Option::is_none) && !ix.nulls_not_distinct;
     Ok(ScanInsert {
         keys,
@@ -807,7 +821,7 @@ pub fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32
     let t = item(p, off);
     let ntupatts = tuple_natts(t, ix);
     let ncmp = ntupatts.min(key.keys.len());
-    let vals = deform(t, &ix.atts, ncmp)?;
+    let vals = ix.deform(t, ncmp)?;
     for (i, (k, v)) in ix.keys.iter().zip(&vals).enumerate().take(ncmp) {
         let r = match (&key.keys[i], v) {
             (None, None) => 0,

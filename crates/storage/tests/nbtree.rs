@@ -160,6 +160,7 @@ fn describe(s: &Stock, db: u32, name: &str) -> Ix {
             keys,
             unique: f[3] == "t",
             nulls_not_distinct: false,
+            enc: "UTF8",
             fillfactor: if f[5].contains("fillfactor=50") {
                 50
             } else {

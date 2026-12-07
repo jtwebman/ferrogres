@@ -307,13 +307,17 @@ impl HeapTuple {
     /// scans and fetches); a tuple without it errors on external values.
     pub fn deform(&self, c: &Cluster, desc: &[Attr]) -> Result<Vec<Option<Datum>>> {
         let rel = self.rel;
-        self.deform_with(desc, &mut |ptr| match rel {
+        let mut v = self.deform_with(desc, &mut |ptr| match rel {
             Some(rel) => crate::toast::detoast(c, rel, ptr),
             None => Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "out-of-line TOAST values are not supported here"
             )),
-        })
+        })?;
+        if let Some(rel) = rel {
+            crate::dbenc::from_disk(|| crate::dbenc::of(c, rel.db), desc, &mut v)?;
+        }
+        Ok(v)
     }
 
     /// [`HeapTuple::deform`] with external TOAST pointers handed to

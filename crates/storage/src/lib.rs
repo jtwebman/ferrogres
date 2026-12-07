@@ -58,6 +58,7 @@ pub mod buffile;
 pub mod bufmgr;
 pub mod clog;
 pub mod control;
+pub mod dbenc;
 pub mod freespace;
 mod fsync;
 pub mod gin;
@@ -182,6 +183,8 @@ pub struct Cluster {
     pub worker_ids: std::sync::atomic::AtomicI32,
     /// `WrapLimitsVacuumLock`: one [`Cluster::vac_truncate`] at a time.
     wrap_limits_vacuum: std::sync::Mutex<()>,
+    /// `pg_database.encoding` by database OID ([`Cluster::db_encoding`]).
+    db_encodings: std::sync::RwLock<std::collections::HashMap<Oid, &'static str>>,
 }
 
 impl Cluster {
@@ -217,6 +220,7 @@ impl Cluster {
             parallel_workers: Default::default(),
             worker_ids: Default::default(),
             wrap_limits_vacuum: Default::default(),
+            db_encodings: Default::default(),
         })
     }
 
@@ -234,6 +238,39 @@ impl Cluster {
             }
         }
         None
+    }
+
+    /// The server encoding of database `db` (`pg_database.encoding`, which
+    /// never changes): the encoding its relations store text in
+    /// ([`dbenc`]). Read from `pg_database` once; "UTF8" if not found.
+    pub fn db_encoding(&self, db: Oid) -> &'static str {
+        if let Some(e) = self.db_encodings.read().unwrap().get(&db) {
+            return e;
+        }
+        let found = (|| {
+            let loc = (self.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)).ok()?;
+            let desc = bootstrap::desc(bootstrap::PG_DATABASE)?;
+            let col = desc.iter().position(|a| a.name == "encoding")?;
+            for t in self.scan(loc).ok()? {
+                let v = t.ok()?.deform(self, &desc[..=col]).ok()?;
+                if v[0].as_ref().map(|d| d.as_oid()) == Some(db) {
+                    return Some(types::mb::encoding_name(v[col].as_ref()?.as_i32()));
+                }
+            }
+            None
+        })();
+        match found {
+            Some(e) => {
+                self.set_db_encoding(db, e);
+                e
+            }
+            None => "UTF8",
+        }
+    }
+
+    /// Remember database `db`'s encoding (CREATE DATABASE: an OID may be reused).
+    pub fn set_db_encoding(&self, db: Oid, enc: &'static str) {
+        self.db_encodings.write().unwrap().insert(db, enc);
     }
 
     /// The end of vacuum.c `vac_truncate_clog`, given the oldest

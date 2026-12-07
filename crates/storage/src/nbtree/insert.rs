@@ -165,7 +165,7 @@ fn insert_once(
     dup: &dyn Fn() -> PgError,
 ) -> Result<Result<bool, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
-    let itup = form_tuple(&ix.atts, values, htid)?;
+    let itup = ix.form(values, htid)?;
     let xid = x.xid()?;
     // Pages are locked child before parent, left before right, the
     // metapage last (nbtinsert.c).
@@ -319,7 +319,7 @@ fn find_once(
     own: Option<Tid>,
 ) -> Result<Result<Option<Tid>, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
-    let itup = form_tuple(&ix.atts, values, (0, 0))?;
+    let itup = ix.form(values, (0, 0))?;
     let mut pool = c.buffers.share();
     let mut r = Rel {
         pool: &mut pool,

@@ -54,6 +54,7 @@ fn prepare(
     rewrite: bool,
     reuse: &[Option<types::varlena::External>],
 ) -> Result<Vec<u8>> {
+    let values = &*crate::dbenc::to_disk(|| crate::dbenc::of(x.cluster(), rel.db), desc, values)?;
     let kept = crate::toast::kept_compressed(desc, values)?;
     let mut t = heap::form_tuple_raw(desc, values, &kept)?;
     // heap_prepare_insert / heap_update: heap_toast_insert_or_update
@@ -1942,6 +1943,7 @@ pub fn inplace_update(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Inplace> {
+    let values = &*crate::dbenc::to_disk(|| crate::dbenc::of(x.cluster(), rel.db), desc, values)?;
     let new = heap::form_tuple(desc, values)?;
     let hoff = new[22] as usize;
     let c = x.cluster();
