@@ -1434,7 +1434,7 @@ impl Rel<'_, '_> {
         let ok = keys.iter().all(|k| {
             let vs = k.expr.vars();
             vs.iter().all(|v| v.varno == rti && v.varlevelsup == 0)
-                && super::parallel::safe(self.cat, [&k.expr])
+                && super::parallel::sortable_early(self.cat, &k.expr)
         });
         if keys.is_empty() || !ok {
             return;

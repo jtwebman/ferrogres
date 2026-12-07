@@ -88,6 +88,22 @@ pub(crate) fn safe<'e>(cat: &CatalogSnapshot, es: impl IntoIterator<Item = &'e E
     es.into_iter().all(|e| hazard(cat, e) == SAFE)
 }
 
+/// equivclass.c `relation_can_be_sorted_early` (require_parallel_safe)
+/// for a sort key whose Vars a scan or join returns: parallel safe, not
+/// set-returning, and no aggregate or window function of this level
+/// (`find_computable_ec_member` treats those as Vars no reltarget has).
+pub(crate) fn sortable_early(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    let mut ok = safe(cat, [e]);
+    walk_expr(e, 0, &mut |x, d| {
+        ok &= d > 0
+            || !matches!(x, Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::GroupingFunc(_))
+                && !matches!(x, Expr::Func(f) if f.funcretset)
+                && !matches!(x, Expr::Op(o) if o.opretset);
+        ok
+    });
+    ok
+}
+
 fn safe_in<'e>(
     cat: &CatalogSnapshot,
     es: impl IntoIterator<Item = &'e Expr>,
