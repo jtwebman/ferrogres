@@ -543,7 +543,7 @@ impl GistOpclass for NumOps {
         let (mut left, mut right) = (Vec::new(), Vec::new());
         let (mut ld, mut rd) = (None, None);
         for (n, (idx, k)) in arr.iter().enumerate() {
-            if n + 1 <= maxoff / 2 {
+            if n < maxoff / 2 {
                 self.bin_union(&mut ld, k);
                 left.push(*idx as u16);
             } else {
@@ -933,7 +933,7 @@ impl GistOpclass for VarOps {
         let (mut left, mut right) = (Vec::new(), Vec::new());
         let (mut ld, mut rd) = (None, None);
         for (n, (idx, k)) in arr.iter().enumerate() {
-            if n + 1 <= maxoff / 2 {
+            if n < maxoff / 2 {
                 self.bin_union(&mut ld, k);
                 left.push(*idx as u16);
             } else {
@@ -1123,7 +1123,7 @@ fn cash_dist(a: &[Datum]) -> Result<Datum> {
 }
 fn oid_dist(a: &[Datum]) -> Result<Datum> {
     let (x, y) = (a[0].as_oid(), a[1].as_oid());
-    Ok(Datum::from_oid(if x < y { y - x } else { x - y }))
+    Ok(Datum::from_oid(x.abs_diff(y)))
 }
 fn float4_dist(a: &[Datum]) -> Result<Datum> {
     let (x, y) = (a[0].as_f32(), a[1].as_f32());
