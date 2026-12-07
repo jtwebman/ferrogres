@@ -1016,7 +1016,7 @@ impl Gen {
     fn from(&mut self, outer: &[Col], sub: u32) -> (Vec<FromItem>, Vec<Col>) {
         let (mut froms, mut cols) = (Vec::new(), Vec::new());
         for _ in 0..if self.rng.chance(15) { 2 } else { 1 } {
-            let (mut f, mut fc) = self.from_item(outer, sub);
+            let (mut f, mut fc) = self.rel_item(outer, sub);
             // fewer joins below the top level keeps queries cheap
             let joins = match self.rng.below(10) {
                 0..=3 => 0,
@@ -1041,7 +1041,7 @@ impl Gen {
                     lo.extend_from_slice(outer);
                     self.sub_item(&lo, sub - 1, true)
                 } else {
-                    self.from_item(outer, sub)
+                    self.rel_item(outer, sub)
                 };
                 let pairs: Vec<(Col, Col)> = fc
                     .iter()
@@ -1098,7 +1098,7 @@ impl Gen {
         (froms, cols)
     }
 
-    fn from_item(&mut self, outer: &[Col], sub: u32) -> (FromItem, Vec<Col>) {
+    fn rel_item(&mut self, outer: &[Col], sub: u32) -> (FromItem, Vec<Col>) {
         if sub > 0 && self.rng.chance(20) {
             return self.sub_item(outer, sub - 1, false);
         }
