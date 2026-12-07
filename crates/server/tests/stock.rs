@@ -4670,6 +4670,119 @@ fn xid_wraparound() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// Appends `conf` to `s`'s postgresql.conf and restarts it.
+fn reconfigure(bin: &Path, s: &mut Server, stock: bool, conf: &str) {
+    stop(bin, s);
+    let path = s.dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&path).unwrap();
+    c += conf;
+    std::fs::write(&path, c).unwrap();
+    restart(bin, s, stock);
+}
+
+/// Runs `sql` on `s` until its output contains `want`, for at most
+/// `secs` seconds; the last output.
+fn poll(s: &Server, sql: &str, want: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let out = s.psql(&["-At", "-c", sql]);
+        if out.contains(want) || Instant::now() > deadline {
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// P2-64: autovacuum (autovacuum_naptime = 1s), on stock and ours: after
+/// a DELETE the table is vacuumed (no dead tuples left, last_autovacuum
+/// set) and analyzed (reltuples = the live rows), and pg_stat_activity
+/// shows the launcher.
+#[test]
+fn autovacuum_cleans() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure(&bin, s, is_stock, "autovacuum_naptime = 1\n");
+        let out = s.psql(&[
+            "-c",
+            "create table av (a int, b text)",
+            "-c",
+            "insert into av select g, md5(g::text) from generate_series(1, 2000) g",
+            "-c",
+            "delete from av where a <= 1000",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let check = "select last_autovacuum is not null, last_autoanalyze is not null, \
+                     n_dead_tup, n_live_tup, autovacuum_count > 0, reltuples \
+                     from pg_stat_user_tables join pg_class using (relname) where relname = 'av'";
+        let mut out = poll(s, check, "t|t|0|1000|t|1000", 60);
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            "select backend_type from pg_stat_activity where backend_type = 'autovacuum launcher'",
+        ]);
+        outs.push(out);
+    }
+    assert_eq!(outs[0], "t|t|0|1000|t|1000\nautovacuum launcher\n");
+    assert_eq!(outs[0], outs[1]);
+}
+
+/// P2-64: with autovacuum off (and the table's autovacuum_enabled off),
+/// an anti-wraparound autovacuum still runs once `pg_resetwal -x` puts
+/// the table's relfrozenxid more than autovacuum_freeze_max_age back:
+/// relfrozenxid and every datfrozenxid advance, on stock and ours.
+#[test]
+fn autovacuum_wraparound() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&[
+            "-c",
+            "create table aw (a int) with (autovacuum_enabled = off)",
+            "-c",
+            "insert into aw select generate_series(1, 100)",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let data = s.dir.join("data");
+        let xid: u32 = 250_000_000;
+        let seg = data.join(format!("pg_xact/{:04X}", xid / (32768 * 32)));
+        std::fs::write(&seg, vec![0u8; 8192 * 32]).unwrap();
+        let st = Command::new(bin.join("pg_resetwal"))
+            .arg("-D")
+            .arg(&data)
+            .args(["-x", &xid.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let path = data.join("postgresql.conf");
+        let conf =
+            std::fs::read_to_string(&path).unwrap() + "autovacuum = off\nautovacuum_naptime = 1\n";
+        std::fs::write(&path, conf).unwrap();
+        restart(&bin, s, is_stock);
+        let check = "select age(relfrozenxid) < 1000, \
+                     (select bool_and(age(datfrozenxid) < 1000) from pg_database) \
+                     from pg_class where relname = 'aw'";
+        let mut out = poll(s, check, "t|t", 120);
+        out += &s.psql(&["-At", "-c", "select count(*) from aw"]);
+        outs.push(out);
+    }
+    assert_eq!(outs[0], "t|t\n100\n");
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// P4-3: hash index files are stock's. `sql/hash_oracle.sql` (builds,
 /// splits, overflow pages, VACUUM) on stock and on ferrogres; stock opens
 /// our folder and sees the same index pages (`pageinspect`: all bytes but

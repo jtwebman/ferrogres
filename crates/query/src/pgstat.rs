@@ -479,6 +479,7 @@ impl StatsHub {
 
     /// `pgstat_report_analyze`, with `live`/`dead` already corrected for
     /// the running transaction ([`Local::analyze_counts`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn report_analyze(
         &self,
         db: Oid,

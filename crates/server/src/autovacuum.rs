@@ -132,16 +132,17 @@ fn pick_database(
         g.int("autovacuum_freeze_max_age") as u32,
         FIRST_NORMAL_XID,
     );
-    let mxid_max_age = c.multixact_member_freeze_threshold(
-        g.int("autovacuum_multixact_freeze_max_age") as u32,
-    );
+    let mxid_max_age =
+        c.multixact_member_freeze_threshold(g.int("autovacuum_multixact_freeze_max_age") as u32);
     let multi_force = force_limit(c.next_multixact(), mxid_max_age, 1);
     let with_stats: Vec<Oid> = shared.stats.store().dbs.keys().copied().collect();
     let on = active(g);
     let (mut best, mut for_xid, mut for_multi, mut ndb) = (None, false, false, 0);
     for d in &cat.rows.database {
         if xid_precedes(d.datfrozenxid, xid_force) {
-            if best.is_none_or(|b: &catalog::PgDatabase| xid_precedes(d.datfrozenxid, b.datfrozenxid)) {
+            if best
+                .is_none_or(|b: &catalog::PgDatabase| xid_precedes(d.datfrozenxid, b.datfrozenxid))
+            {
                 best = Some(d);
             }
             for_xid = true;
@@ -149,7 +150,8 @@ fn pick_database(
         } else if for_xid {
             continue;
         } else if mxid_precedes(d.datminmxid, multi_force) {
-            if best.is_none_or(|b: &catalog::PgDatabase| mxid_precedes(d.datminmxid, b.datminmxid)) {
+            if best.is_none_or(|b: &catalog::PgDatabase| mxid_precedes(d.datminmxid, b.datminmxid))
+            {
                 best = Some(d);
             }
             for_multi = true;
@@ -166,13 +168,7 @@ fn pick_database(
             best = Some(d);
         }
     }
-    let pick = best.map(|d| {
-        (
-            d.oid,
-            d.datname.clone(),
-            d.datistemplate || !d.datallowconn,
-        )
-    });
+    let pick = best.map(|d| (d.oid, d.datname.clone(), d.datistemplate || !d.datallowconn));
     (pick, ndb)
 }
 
@@ -370,7 +366,7 @@ fn opts_of<'a>(cat: &'a CatalogSnapshot, r: &'a PgClass) -> Option<&'a [String]>
 fn tables_to_process(shared: &Shared, db: Oid, cat: &CatalogSnapshot) -> Vec<Oid> {
     let h = Horizon::now(shared);
     let mut out: Vec<(Oid, f64)> = Vec::new();
-    for kinds in [&[b'r', b'm'][..], &[b't']] {
+    for kinds in [&b"rm"[..], b"t"] {
         for r in &cat.rows.class {
             // other sessions' temp tables can't be touched
             if !kinds.contains(&r.relkind) || r.relpersistence == b't' {
@@ -454,7 +450,10 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         zero("lock_timeout"),
         zero("idle_in_transaction_session_timeout"),
         ("search_path".into(), "".into()),
-        ("default_transaction_isolation".into(), "read committed".into()),
+        (
+            "default_transaction_isolation".into(),
+            "read committed".into(),
+        ),
     ];
     if g.int("autovacuum_work_mem") != -1 {
         let v = g.int("autovacuum_work_mem").to_string();
@@ -510,19 +509,28 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         }
         if let Some(job) = recheck(shared, db, &cat, r, &defaults) {
             did_vacuum = true;
-            run_table(shared, &mut sess, pid, dbname, &cat, r, &job, &mut out, &mut io);
+            run_table(
+                shared, &mut sess, pid, dbname, &cat, r, &job, &mut out, &mut io,
+            );
         }
-        if let Some(me) = shared.autovac.lock().unwrap().iter_mut().find(|w| w.pid == pid) {
+        if let Some(me) = shared
+            .autovac
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w.pid == pid)
+        {
             me.table = 0;
             me.shared_rel = false;
             me.balance = true;
         }
     }
     // vac_update_datfrozenxid
-    if (did_vacuum || !concurrent) && !flags.terminate.load(Ordering::SeqCst) {
-        if let Err(e) = run(&mut sess, &mut out, &mut io, "VACUUM (ONLY_DATABASE_STATS)") {
-            report(e);
-        }
+    if (did_vacuum || !concurrent)
+        && !flags.terminate.load(Ordering::SeqCst)
+        && let Err(e) = run(&mut sess, &mut out, &mut io, "VACUUM (ONLY_DATABASE_STATS)")
+    {
+        report(e);
     }
     sess.end_session();
     sess.query.stats.borrow_mut().report(&shared.stats, true);
@@ -619,7 +627,10 @@ fn run_table(
         "vacuum_multixact_freeze_min_age",
         "vacuum_multixact_freeze_table_age",
     ];
-    let mut set = names.iter().zip(job.freeze.map(|f| f.to_string())).collect::<Vec<_>>();
+    let mut set = names
+        .iter()
+        .zip(job.freeze.map(|f| f.to_string()))
+        .collect::<Vec<_>>();
     let (d, l) = (delay.to_string(), limit.to_string());
     set.push((&"vacuum_cost_delay", d));
     set.push((&"vacuum_cost_limit", l));
@@ -638,9 +649,17 @@ fn run_table(
     let activity = format!(
         "autovacuum: {}{} {nsp}.{}{}",
         if need.vacuum { "VACUUM" } else { "ANALYZE" },
-        if need.vacuum && analyze { " ANALYZE" } else { "" },
+        if need.vacuum && analyze {
+            " ANALYZE"
+        } else {
+            ""
+        },
         r.relname,
-        if need.wraparound { " (to prevent wraparound)" } else { "" },
+        if need.wraparound {
+            " (to prevent wraparound)"
+        } else {
+            ""
+        },
     );
     let now = query::pgstat::now();
     shared.stats.set_backend(pid, |b| {
