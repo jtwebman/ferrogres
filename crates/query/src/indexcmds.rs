@@ -1193,7 +1193,7 @@ fn opclass_options(
     };
     // gtsvector_options, gtrgm_options: siglen up to GISTMaxIndexKeySize
     let kind = match proc.as_str() {
-        "gtsvector_options" | "gtrgm_options" => {
+        "gtsvector_options" | "gtrgm_options" | "ghstore_options" => {
             |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0))
         }
         // brin_bloom_options, brin_minmax_multi_options

@@ -10,6 +10,7 @@ pub mod expr;
 pub mod fdwfuncs;
 pub mod funcs;
 pub mod genfile;
+pub mod hstorefuncs;
 pub(crate) mod hashjoin;
 mod incsort;
 mod indexscan;

@@ -112,6 +112,11 @@ pub(crate) fn column_opclass(
             siglen: siglen.unwrap_or(contrib::TRGM_GIST_SIGLEN_DEFAULT),
         }));
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("hstore") {
+        return Ok(Arc::new(contrib::HstoreGist {
+            siglen: siglen.unwrap_or(contrib::HSTORE_SIGLEN_DEFAULT),
+        }));
+    }
     if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
         return Ok(Arc::new(contrib::CubeGist));
     }

@@ -108,6 +108,8 @@ pub(crate) fn column_opclass(
             return Err(unsupported(&o.opcname));
         }
         Box::new(contrib::TrgmGin { limits })
+    } else if contrib_lib == Some("hstore") {
+        Box::new(contrib::HstoreGin)
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
         types::gin::opclass(&p.prosrc, elem).ok_or_else(|| unsupported(&o.opcname))?

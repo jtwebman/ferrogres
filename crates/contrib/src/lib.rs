@@ -5,9 +5,11 @@
 mod citext;
 mod cube;
 mod earthdistance;
+pub mod hstore;
 mod pg_trgm;
 
 pub use cube::CubeGist;
+pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 pub use pg_trgm::{
     GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
     SET_LIMIT_GUC, ThresholdFn, TrgmGin, TrgmGist, guc_fn as trgm_guc_fn,
@@ -22,6 +24,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "citext" => citext::lookup(symbol),
         "cube" => cube::lookup(symbol),
         "earthdistance" => earthdistance::lookup(symbol),
+        "hstore" => hstore::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol),
         _ => None,
     }
@@ -29,7 +32,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 
 /// Whether `module` is a library we implement.
 pub fn is_module(module: &str) -> bool {
-    matches!(module, "citext" | "cube" | "earthdistance" | "pg_trgm")
+    matches!(module, "citext" | "cube" | "earthdistance" | "hstore" | "pg_trgm")
 }
 
 /// The library's file name without directory and extension.
