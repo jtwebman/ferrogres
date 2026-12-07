@@ -14,6 +14,7 @@ use crate::utility::UtilityResult;
 use catalog::{CatalogSnapshot, ObjAddr};
 use errors::{PgError, Result, error, report, sqlstate};
 use parser::ast::{self, DropBehavior, Node, ObjectType, Stmt};
+use std::sync::Arc;
 use storage::Oid;
 
 const PG_NAMESPACE: Oid = 2615;
@@ -245,11 +246,15 @@ fn create_schema(
         ));
         return Ok(None);
     }
-    let (nsp, mut snap) = cat.create_schema(ctx.xact, &name, owner)?;
+    let (nsp, snap) = cat.create_schema(ctx.xact, &name, owner)?;
+    let mut snap = Arc::new(snap);
     ctx.xact.command_counter_increment()?;
     let elts = schema_elements(cx, &s.schema_elts, &name)?;
     // The new schema goes first in the search path while the elements run,
     // and they are created as the new owner.
+    // Procedural code an element calls reads the session's catalogs, which
+    // must see the new schema (stock: plain catalog visibility).
+    ctx.session.set_catalog(snap.clone());
     let mut sp = ctx.search_path.clone();
     sp.path.retain(|&p| p != nsp);
     sp.path.insert(0, nsp);
@@ -280,11 +285,13 @@ fn create_schema(
         let r = r?;
         notices.extend(r.notices);
         if let Some(c) = r.catalog {
-            snap = c;
+            snap = Arc::new(c);
+            ctx.session.set_catalog(snap.clone());
         }
         ctx.xact.command_counter_increment()?;
     }
-    Ok(Some(snap))
+    // (the session already holds the result: Session::set_catalog)
+    Ok(None)
 }
 
 /// `get_object_address(OBJECT_SCHEMA, ...)`: `Ok(None)` (with a NOTICE) if
