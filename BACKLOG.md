@@ -2262,7 +2262,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-325: libc collations other than C/POSIX compare bytewise; stock uses strcoll/strxfrm (macOS en_US.UTF-8 orders äöü < Äöü < ÄÖÜ). Generate tables from the platform LC_COLLATE like P1-325's ctype tables, use them in ORDER BY, btree, text comparison operators and citext ordering; abbreviated keys must stay consistent.
 
 ### P1-327 ctype leftovers: pg_trgm word chars/lowercase, jsonpath .lower()/.upper(), single-byte encodings
-- status: todo
+- status: doing (p1-327)
 - deps: P1-325
 - owns: crates/contrib/src/pg_trgm*, crates/query jsonpath, crates/types/src/case_mode.rs
 - do: from P1-325: pg_trgm lowercases ASCII only and treats only ASCII as word chars (stock uses the database ctype); jsonpath .lower()/.upper() use ASCII instead of the default collation's mode; libc ctype in single-byte encodings is treated as the UTF-8 path.
