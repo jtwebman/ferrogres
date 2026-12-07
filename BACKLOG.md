@@ -2200,7 +2200,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pgcrypto 25/25 in contrib-regress.
 
 ### P1-319 small function-only contrib modules (~14 tests)
-- status: todo
+- status: doing (p1-319)
 - deps: P0-8
 - owns: crates/contrib
 - do: fuzzystrmatch (2), unaccent + rules file (1), dict_int (1), dict_xsyn (1), tablefunc (1), lo (1), tsm_system_rows (1), tsm_system_time (1), spi autoinc/refint/moddatetime/insert_username (2), passwordcheck (1).
