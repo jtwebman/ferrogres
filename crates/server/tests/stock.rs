@@ -13282,6 +13282,13 @@ fn agg_zero_keys() {
     );
 }
 
+/// `sql/typmod_exprs.sql` (P1-331: RowDescription typmods of set operations,
+/// NULLIF, COALESCE, CASE, GREATEST/LEAST, ARRAY); both protocols.
+#[test]
+fn typmod_exprs() {
+    difftest_file("typmod_exprs.sql", include_str!("sql/typmod_exprs.sql"), 20);
+}
+
 /// `sql/setop_plans.sql` (P1-177: quals pushed into set-operation leaves,
 /// DISTINCT and grouped subqueries); results and plans, both protocols.
 #[test]

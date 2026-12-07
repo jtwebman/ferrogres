@@ -1,0 +1,31 @@
+-- P1-331: result column typmods (RowDescription) of set operations, NULLIF,
+-- COALESCE, CASE, GREATEST/LEAST and ARRAY (nodeFuncs.c exprTypmod,
+-- analyze.c select_common_typmod); both protocols.
+CREATE TABLE tm1 (n numeric(10,2), m numeric(12,2), v varchar(5), w varchar(5), i int);
+INSERT INTO tm1 VALUES (1.5, 2.5, 'ab', 'cd', 1);
+SELECT n FROM tm1 INTERSECT SELECT 1.00 FROM tm1;
+SELECT n FROM tm1 EXCEPT SELECT 2.00 FROM tm1;
+SELECT n FROM tm1 EXCEPT ALL SELECT 2.00 FROM tm1;
+SELECT n FROM tm1 UNION SELECT m FROM tm1;
+SELECT n FROM tm1 UNION ALL SELECT n FROM tm1;
+SELECT n FROM tm1 UNION ALL SELECT i FROM tm1;
+SELECT v FROM tm1 UNION SELECT w FROM tm1;
+SELECT v FROM tm1 UNION SELECT 'x';
+SELECT n FROM tm1 UNION ALL SELECT n FROM tm1 UNION ALL SELECT m FROM tm1;
+VALUES (1.5::numeric(5,1)), (2.5::numeric(5,1));
+VALUES (1.5::numeric(5,1)), (2.5::numeric(6,1));
+SELECT NULLIF(n, 1) FROM tm1;
+SELECT NULLIF(1, n) FROM tm1;
+SELECT COALESCE(NULL::numeric, m) FROM tm1;
+SELECT COALESCE(n, n) FROM tm1;
+SELECT COALESCE(n, m) FROM tm1;
+SELECT COALESCE(n, i) FROM tm1;
+SELECT CASE WHEN i > 0 THEN n ELSE n END FROM tm1;
+SELECT CASE WHEN i > 0 THEN n END FROM tm1;
+SELECT CASE WHEN i > 0 THEN n ELSE m END FROM tm1;
+SELECT GREATEST(n, n) FROM tm1;
+SELECT LEAST(n, m) FROM tm1;
+SELECT LEAST(NULL::numeric, m) FROM tm1;
+SELECT ARRAY[n, n] FROM tm1;
+SELECT ARRAY[n, m] FROM tm1;
+SELECT ARRAY[ARRAY[v], ARRAY[v]] FROM tm1;
