@@ -57,30 +57,43 @@ use errors::PgError;
 use std::borrow::Cow;
 use wire::{BackendMessage as B, FrontendMessage as F};
 
-/// The client encoding text must be converted to and from, if any.
+/// The client encoding text must be converted to and from, if any, and the
+/// database encoding input must be representable in (when the database
+/// stores text in another encoding than the client's, [`storage::dbenc`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Conv(Option<&'static str>);
+pub struct Conv(Option<&'static str>, Option<&'static str>);
 
 impl Conv {
     /// For `client_encoding` and `server_encoding` as the GUCs show them.
     pub fn new(client: &str, server: &str) -> Conv {
         let client = catalog::encoding_name(catalog::encoding_by_name(client));
+        let server = catalog::encoding_name(catalog::encoding_by_name(server));
         Conv(
             (!matches!(client, "UTF8" | "SQL_ASCII" | "") && server != "SQL_ASCII")
                 .then_some(client),
+            (types::mb::stored_differently(server) && client != server && client != "SQL_ASCII")
+                .then_some(server),
         )
     }
 
+    /// No output conversion.
     pub fn is_none(self) -> bool {
         self.0.is_none()
     }
 
-    /// `pg_client_to_server` (validation of UTF8 input stays with the caller).
+    /// `pg_client_to_server` (validation of UTF8 input stays with the caller,
+    /// unless the database encoding isn't UTF8).
     pub fn to_server(self, b: &[u8]) -> Result<Cow<'_, [u8]>, PgError> {
-        match self.0 {
-            Some(enc) if !b.is_ascii() => Ok(Cow::Owned(types::mb::to_utf8(enc, b)?)),
-            _ => Ok(Cow::Borrowed(b)),
+        let out = match self.0 {
+            Some(enc) if !b.is_ascii() => Cow::Owned(types::mb::to_utf8(enc, b)?),
+            _ => Cow::Borrowed(b),
+        };
+        if let Some(db) = self.1
+            && !out.is_ascii()
+        {
+            types::mb::from_utf8(db, &out)?;
         }
+        Ok(out)
     }
 
     fn in_place(self, b: &mut Vec<u8>) -> Result<(), PgError> {
@@ -112,7 +125,7 @@ impl Conv {
 
     /// The strings of a message just read (`pq_getmsgstring`).
     pub fn frontend(self, m: F) -> Result<F, PgError> {
-        if self.is_none() {
+        if self == Conv::default() {
             return Ok(m);
         }
         Ok(match m {

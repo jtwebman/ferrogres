@@ -338,21 +338,43 @@ fn log_min_messages(s: &str) -> Result<String, HookErr> {
     Ok(list.join(", "))
 }
 
-/// `check_client_encoding`, minus the conversion check.
-fn client_encoding(s: &str) -> Option<String> {
+/// `check_client_encoding`: Ok(canonical name), Err(None) for an unknown
+/// (or server-only) encoding, Err(Some(name)) for one without a conversion
+/// to and from `server`.
+fn client_encoding(s: &str, server: &str) -> Result<String, Option<&'static str>> {
     let clean: String = s
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    let (_, canon) = crate::ENCODINGS.iter().find(|(a, _)| *a == clean)?;
-    // PrepareClientEncoding: no conversion between UTF8 and MULE_INTERNAL.
-    // ponytail: single-byte databases convert to MULE_INTERNAL (P1-346 b).
+    let (_, canon) = crate::ENCODINGS.iter().find(|(a, _)| *a == clean).ok_or(None)?;
     if *canon == "MULE_INTERNAL" {
-        return None;
+        return Err(None);
+    }
+    // PrepareClientEncoding: FindDefaultConversionProc both ways
+    // (pg_conversion.dat: everything to and from UTF8, plus these pairs).
+    const PAIRS: &[(&str, &str)] = &[
+        ("KOI8R", "WIN1251"),
+        ("KOI8R", "WIN866"),
+        ("WIN866", "WIN1251"),
+        ("ISO_8859_5", "KOI8R"),
+        ("ISO_8859_5", "WIN1251"),
+        ("ISO_8859_5", "WIN866"),
+        ("EUC_JP", "SJIS"),
+        ("EUC_TW", "BIG5"),
+        ("LATIN2", "WIN1250"),
+        ("EUC_JIS_2004", "SHIFT_JIS_2004"),
+    ];
+    let ok = server.is_empty()
+        || [*canon, server].iter().any(|e| matches!(*e, "UTF8" | "SQL_ASCII"))
+        || *canon == server
+        || PAIRS.contains(&(canon, server))
+        || PAIRS.contains(&(server, canon));
+    if !ok {
+        return Err(Some(canon));
     }
     // Pre-9.1 JDBC drivers want "UNICODE" read back as sent.
-    Some(if s == "UNICODE" {
+    Ok(if s == "UNICODE" {
         s.into()
     } else {
         canon.to_string()
@@ -413,11 +435,20 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
             })?;
         }
         ("client_encoding", Val::Str(Some(s))) => {
-            *s = client_encoding(s).ok_or(HookErr {
-                code: sqlstate::INVALID_PARAMETER_VALUE,
-                msg: None,
-                detail: None,
-                hint: None,
+            *s = client_encoding(s, g.str("server_encoding")).map_err(|e| match e {
+                None => HookErr {
+                    code: sqlstate::INVALID_PARAMETER_VALUE,
+                    msg: None,
+                    detail: None,
+                    hint: None,
+                },
+                Some(canon) => HookErr {
+                    code: sqlstate::FEATURE_NOT_SUPPORTED,
+                    ..detail(msg(
+                        "Conversion between %s and %s is not supported.",
+                        args![canon, g.str("server_encoding")],
+                    ))
+                },
             })?
         }
         ("search_path" | "temp_tablespaces", Val::Str(Some(s))) => {
@@ -629,11 +660,14 @@ mod tests {
 
     #[test]
     fn encodings() {
-        assert_eq!(client_encoding("utf-8").as_deref(), Some("UTF8"));
-        assert_eq!(client_encoding("UNICODE").as_deref(), Some("UNICODE"));
-        assert_eq!(client_encoding("unicode").as_deref(), Some("UTF8"));
-        assert_eq!(client_encoding("latin1").as_deref(), Some("LATIN1"));
-        assert_eq!(client_encoding("SQL_ASCII").as_deref(), Some("SQL_ASCII"));
-        assert_eq!(client_encoding("nope"), None);
+        assert_eq!(client_encoding("utf-8", "UTF8").ok().as_deref(), Some("UTF8"));
+        assert_eq!(client_encoding("UNICODE", "UTF8").ok().as_deref(), Some("UNICODE"));
+        assert_eq!(client_encoding("unicode", "UTF8").ok().as_deref(), Some("UTF8"));
+        assert_eq!(client_encoding("latin1", "UTF8").ok().as_deref(), Some("LATIN1"));
+        assert_eq!(client_encoding("SQL_ASCII", "UTF8").ok().as_deref(), Some("SQL_ASCII"));
+        assert_eq!(client_encoding("nope", "UTF8"), Err(None));
+        assert_eq!(client_encoding("win1252", "LATIN1"), Err(Some("WIN1252")));
+        assert!(client_encoding("win1250", "LATIN2").is_ok());
+        assert!(client_encoding("utf8", "LATIN2").is_ok());
     }
 }
