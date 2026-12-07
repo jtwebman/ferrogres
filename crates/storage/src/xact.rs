@@ -26,13 +26,15 @@
 //!
 //! Serializable snapshots and SSI: [`crate::predicate`].
 //!
-//! Not here yet: xid wraparound limits (`xidStopLimit`).
+//! Wraparound limits (varsup.c `SetTransactionIdLimit`): past
+//! `xidWarnLimit` each new xid warns, past `xidStopLimit` none is given
+//! out; VACUUM moves them on ([`Cluster::set_xid_limit`]).
 
 use crate::clog::{FIRST_NORMAL_XID, XidStatus};
 use crate::heap::{self, HeapScan, Vis};
 use crate::xlog::{self, Put, Record};
 use crate::{Cluster, Db, Oid, RelFileLocator, Result, TransactionId};
-use errors::{error, sqlstate};
+use errors::{PgError, args, error, report, sqlstate};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -85,6 +87,117 @@ pub(crate) struct TransamState {
     /// The last serial given to an `xmins` entry: `(owner, serial)` names
     /// one transaction of the owner (a virtual xid, `VirtualTransactionId`).
     xmin_serial: u64,
+    /// `OldestVisibleMXactId` by lock owner: the next multixact when it
+    /// took its first snapshot; the multixacts it may read are no older.
+    visible_mxacts: Vec<(u64, u32)>,
+    /// `oldestXid` and the limits derived from it.
+    pub limits: XidLimits,
+}
+
+/// `TransamVariables`' `oldestXid`, `oldestXidDB` and the limits
+/// `SetTransactionIdLimit` derives from them, with the name of that
+/// database (looked up when the limits are set: the checks can't read
+/// catalogs while holding locks).
+#[derive(Clone, Debug, Default)]
+pub struct XidLimits {
+    pub oldest: TransactionId,
+    pub oldest_db: Oid,
+    pub db_name: Option<String>,
+    pub vac: TransactionId,
+    pub warn: TransactionId,
+    pub stop: TransactionId,
+    pub wrap: TransactionId,
+}
+
+/// `autovacuum_freeze_max_age`'s default: where `xidVacLimit` goes.
+// ponytail: the GUC isn't plumbed down (no autovacuum to signal; the vac
+// limit only gates the warn/stop checks, which come later for any value).
+pub const AUTOVACUUM_FREEZE_MAX_AGE: u32 = 200_000_000;
+
+impl XidLimits {
+    /// varsup.c `SetTransactionIdLimit`'s arithmetic.
+    pub fn new(oldest: TransactionId, oldest_db: Oid, db_name: Option<String>) -> XidLimits {
+        let f = FIRST_NORMAL_XID;
+        let mut wrap = oldest.wrapping_add(u32::MAX >> 1);
+        if wrap < f {
+            wrap = wrap.wrapping_add(f);
+        }
+        let back = |by: u32| {
+            let mut l = wrap.wrapping_sub(by);
+            if l < f {
+                l = l.wrapping_sub(f);
+            }
+            l
+        };
+        let mut vac = oldest.wrapping_add(AUTOVACUUM_FREEZE_MAX_AGE);
+        if vac < f {
+            vac = vac.wrapping_add(f);
+        }
+        XidLimits {
+            oldest,
+            oldest_db,
+            db_name,
+            vac,
+            warn: back(100_000_000),
+            stop: back(3_000_000),
+            wrap,
+        }
+    }
+
+    /// The WARNING past `xidWarnLimit` for the next xid `xid`.
+    fn warning(&self, xid: TransactionId) -> PgError {
+        let left = self.wrap.wrapping_sub(xid);
+        let pct = left as f64 / (u32::MAX / 2) as f64 * 100.0;
+        let e = match &self.db_name {
+            Some(n) => report!(
+                Warning,
+                sqlstate::WARNING,
+                "database \"%s\" must be vacuumed within %u transactions",
+                n,
+                left
+            ),
+            None => report!(
+                Warning,
+                sqlstate::WARNING,
+                "database with OID %u must be vacuumed within %u transactions",
+                self.oldest_db,
+                left
+            ),
+        };
+        e.detail(
+            "Approximately %.2f%% of transaction ID space remains before wraparound.",
+            args![pct],
+        )
+        .hint(
+            "To avoid transaction ID assignment failures, execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions, or drop stale replication slots.",
+            args![],
+        )
+    }
+
+    /// The ERROR past `xidStopLimit`.
+    fn stop_error(&self) -> PgError {
+        let e = match &self.db_name {
+            Some(n) => error!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "database is not accepting commands that assign new transaction IDs to avoid wraparound data loss in database \"%s\"",
+                n
+            ),
+            None => error!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "database is not accepting commands that assign new transaction IDs to avoid wraparound data loss in database with OID %u",
+                self.oldest_db
+            ),
+        };
+        e.hint(
+            "Execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions, or drop stale replication slots.",
+            args![],
+        )
+    }
+}
+
+/// `TransactionIdFollowsOrEquals`.
+pub fn xid_follows_or_equals(a: TransactionId, b: TransactionId) -> bool {
+    !xid_precedes(a, b)
 }
 
 /// A running transaction's proc array entry: its top xid and cached subxids
@@ -98,10 +211,21 @@ struct Proc {
     overflowed: bool,
     /// A prepared transaction's dummy entry (its subxids all listed).
     prepared: bool,
+    /// `OldestMemberMXactId`: the next multixact when the xid was
+    /// assigned (0: none); it is a member of none older.
+    mxact: u32,
+}
+
+impl TransamState {
+    /// The owner's snapshot no longer holds back the horizons.
+    fn forget_xmin(&mut self, owner: u64) {
+        self.xmins.retain(|e| e.0 != owner);
+        self.visible_mxacts.retain(|e| e.0 != owner);
+    }
 }
 
 impl Transam {
-    pub fn new(next_xid: u64, next_oid: Oid) -> Transam {
+    pub fn new(next_xid: u64, next_oid: Oid, limits: XidLimits) -> Transam {
         Transam {
             inner: Mutex::new(TransamState {
                 next_xid,
@@ -111,6 +235,8 @@ impl Transam {
                 running: Vec::new(),
                 xmins: Vec::new(),
                 xmin_serial: 0,
+                visible_mxacts: Vec::new(),
+                limits,
             }),
             ended: Condvar::new(),
         }
@@ -247,6 +373,41 @@ impl Cluster {
         self.transam.lock().next_xid
     }
 
+    /// `oldestXid` and its limits (`TransamVariables`).
+    pub fn xid_limits(&self) -> XidLimits {
+        self.transam.lock().limits.clone()
+    }
+
+    /// varsup.c `SetTransactionIdLimit`: the new `oldestXid` (the oldest
+    /// `datfrozenxid`, of database `db` named `name`) and its limits; the
+    /// WARNING if the next xid is past the new warn limit already.
+    pub fn set_xid_limit(
+        &self,
+        oldest: TransactionId,
+        db: Oid,
+        name: Option<String>,
+    ) -> Option<PgError> {
+        let l = XidLimits::new(oldest, db, name);
+        let mut st = self.transam.lock();
+        let cur = st.next_xid as u32;
+        st.limits = l;
+        xid_follows_or_equals(cur, st.limits.warn).then(|| st.limits.warning(cur))
+    }
+
+    /// multixact.c `GetOldestMultiXactId`: the oldest multixact a running
+    /// transaction may be a member of or may read (`nextMXact` if none).
+    pub fn oldest_multixact(&self) -> u32 {
+        let st = self.transam.lock();
+        let mut oldest = self.multixact.counters().next;
+        let mine = (st.running.iter().map(|p| p.mxact)).chain(st.visible_mxacts.iter().map(|e| e.1));
+        for m in mine {
+            if m != 0 && crate::multixact::precedes(m, oldest) {
+                oldest = m;
+            }
+        }
+        oldest
+    }
+
     /// `GetOldestNonRemovableTransactionId` (procarray.c
     /// `ComputeXidHorizons`): the oldest xid any running transaction or
     /// snapshot still sees as running, `latestCompletedXid + 1` at most.
@@ -332,6 +493,7 @@ impl Cluster {
         xid: TransactionId,
         owner: u64,
         subxids: &[TransactionId],
+        oldest_member: Option<u32>,
     ) {
         let mut st = self.transam.lock();
         for &x in std::iter::once(&xid).chain(subxids) {
@@ -343,6 +505,7 @@ impl Cluster {
             subxids: subxids.to_vec(),
             overflowed: false,
             prepared: true,
+            mxact: oldest_member.unwrap_or(0),
         });
     }
 
@@ -386,10 +549,12 @@ impl Cluster {
         self.checkpoint_twophase(None)?;
         let multi = self.multixact.counters();
         let (next_xid, next_oid) = (st.next_xid, st.next_oid);
+        let (oldest, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
         // The record says exactly where OIDs continue.
         st.oid_count = 0;
         self.buffers.with_wal(false, |w, smgr| {
             w.set_multi(multi);
+            w.set_oldest_xid(oldest, oldest_db);
             w.checkpoint(smgr, true, next_xid, next_oid, 0)?;
             w.writing = false;
             Ok(())
@@ -449,6 +614,7 @@ impl Cluster {
             r.main.u32(*x);
         }
         let (next_xid, next_oid) = (st.next_xid, st.next_oid.wrapping_add(st.oid_count));
+        let (oldest_xid, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
         // GetOldestActiveTransactionId: top-level xids only.
         let active = xids
             .iter()
@@ -457,6 +623,7 @@ impl Cluster {
         self.buffers.with_wal(true, |w, smgr| {
             w.insert_simple(smgr, &r)?;
             w.set_multi(multi);
+            w.set_oldest_xid(oldest_xid, oldest_db);
             w.checkpoint(smgr, false, next_xid, next_oid, active)
         })
     }
@@ -597,6 +764,9 @@ pub struct Transaction {
     /// `OldestMemberMXactId` of our backend: the next multixact at our
     /// first row lock, update or delete; we are a member of none older.
     oldest_member: Cell<Option<u32>>,
+    /// WARNINGs raised below the executor (the xid wraparound warning),
+    /// for the session to send ([`Transaction::take_notices`]).
+    notices: RefCell<Vec<PgError>>,
     /// A parallel worker's copy of its leader's transaction
     /// ([`Transaction::parallel_worker`]): it reads, never writes or ends.
     worker: bool,
@@ -681,6 +851,7 @@ impl Transaction {
             sxact: Cell::new(None),
             stable_xid: Cell::new(0),
             oldest_member: Cell::new(None),
+            notices: RefCell::default(),
             worker: false,
         }
     }
@@ -849,6 +1020,15 @@ impl Transaction {
         let mut st = c.transam.lock();
         c.begin_writing()?;
         let xid = st.next_xid as u32;
+        // matches src/backend/access/transam/varsup.c GetNewTransactionId
+        if xid_follows_or_equals(xid, st.limits.vac) {
+            if xid_follows_or_equals(xid, st.limits.stop) {
+                return Err(st.limits.stop_error());
+            }
+            if xid_follows_or_equals(xid, st.limits.warn) {
+                self.notices.borrow_mut().push(st.limits.warning(xid));
+            }
+        }
         if xid.is_multiple_of(crate::clog::XACTS_PER_PAGE) || xid == FIRST_NORMAL_XID {
             // ExtendCLOG's CLOG_ZEROPAGE
             let mut r = Record::new(xlog::RM_CLOG_ID, 0x00, 0);
@@ -869,6 +1049,7 @@ impl Transaction {
                 subxids: Vec::new(),
                 overflowed: false,
                 prepared: false,
+                mxact: c.multixact.counters().next,
             }),
             Some(p) => {
                 c.subtrans.set_parent(xid, p);
@@ -959,6 +1140,17 @@ impl Transaction {
     /// The rows noted by [`Self::note_inplace`] since the last call.
     pub fn take_inplace(&self) -> Vec<(Oid, Oid)> {
         std::mem::take(&mut *self.inplace.borrow_mut())
+    }
+
+    /// The WARNINGs queued since the last call (the xid and multixact
+    /// wraparound warnings).
+    pub fn take_notices(&self) -> Vec<PgError> {
+        std::mem::take(&mut *self.notices.borrow_mut())
+    }
+
+    /// Queue a WARNING for the session ([`Self::take_notices`]).
+    pub fn notice(&self, e: PgError) {
+        self.notices.borrow_mut().push(e);
     }
 
     /// `GetCurrentTransactionNestLevel` - 1: 0 at top level.
@@ -1099,7 +1291,7 @@ impl Transaction {
     /// `SnapshotResetXmin` once no snapshot is left: until its next one,
     /// the transaction holds back no horizon and no WaitForOlderSnapshots.
     pub fn reset_xmin(&self) {
-        (self.cluster.transam.lock().xmins).retain(|e| e.0 != self.lock_owner);
+        self.cluster.transam.lock().forget_xmin(self.lock_owner);
     }
 
     /// `GetSnapshotData` (`GetTransactionSnapshot` / `GetLatestSnapshot`):
@@ -1138,6 +1330,9 @@ impl Transaction {
             st.xmin_serial += 1;
             let serial = st.xmin_serial;
             st.xmins.push((self.lock_owner, xmin, serial));
+            // MultiXactIdSetOldestVisible (lock order: transam, multixact)
+            let m = self.cluster.multixact.counters().next;
+            st.visible_mxacts.push((self.lock_owner, m));
         }
         drop(st);
         Snapshot {
@@ -1522,7 +1717,7 @@ impl Transaction {
     fn finish_xact(&self, commit: bool) -> Result<()> {
         self.done.set(true);
         let c = &self.cluster;
-        c.transam.lock().xmins.retain(|e| e.0 != self.lock_owner);
+        c.transam.lock().forget_xmin(self.lock_owner);
         let mut pending = self.log_pending_create();
         if let Some(top) = self.top_xid_if_any() {
             if commit && pending.is_ok() {
@@ -1723,7 +1918,7 @@ impl Transaction {
                 p.overflowed = false;
                 p.prepared = true;
             }
-            st.xmins.retain(|e| e.0 != self.lock_owner);
+            st.forget_xmin(self.lock_owner);
             drop(st);
             Ok((fxid, info, dummy, state, end))
         });

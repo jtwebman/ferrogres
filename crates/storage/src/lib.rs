@@ -179,6 +179,8 @@ pub struct Cluster {
     /// Parallel workers started so far: each gets its own (negative)
     /// process number, which names its temporary files.
     pub worker_ids: std::sync::atomic::AtomicI32,
+    /// `WrapLimitsVacuumLock`: one [`Cluster::vac_truncate`] at a time.
+    wrap_limits_vacuum: std::sync::Mutex<()>,
 }
 
 impl Cluster {
@@ -186,7 +188,8 @@ impl Cluster {
     pub fn open(datadir: impl Into<PathBuf>) -> Result<Cluster> {
         let smgr = Smgr::new(datadir);
         let control = ControlFile::read(&smgr)?;
-        let transam = xact::Transam::new(control.next_xid, control.next_oid);
+        let limits = xact::XidLimits::new(control.oldest_xid, control.oldest_xid_db, None);
+        let transam = xact::Transam::new(control.next_xid, control.next_oid, limits);
         let buffers = bufmgr::Buffers::new(smgr.clone(), &control);
         let multixact = multixact::MultiXact::new(&control);
         Ok(Cluster {
@@ -212,7 +215,43 @@ impl Cluster {
             btree_vacuum: Default::default(),
             parallel_workers: Default::default(),
             worker_ids: Default::default(),
+            wrap_limits_vacuum: Default::default(),
         })
+    }
+
+    /// `get_database_name` straight from `pg_database` (no locks held:
+    /// it reads pages).
+    pub fn database_name(&self, oid: Oid) -> Option<String> {
+        let loc = (self.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)).ok()?;
+        let desc = bootstrap::desc(bootstrap::PG_DATABASE)?;
+        for t in self.scan(loc).ok()? {
+            let v = t.ok()?.deform(self, &desc).ok()?;
+            if v[0].as_ref().map(|d| d.as_oid()) == Some(oid) {
+                let n = v[1].as_ref()?.as_bytes();
+                let n = &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())];
+                return Some(String::from_utf8_lossy(n).into_owned());
+            }
+        }
+        None
+    }
+
+    /// The end of vacuum.c `vac_truncate_clog`, given the oldest
+    /// `datfrozenxid` and `datminmxid` with their databases' OIDs and
+    /// names: `pg_xact` and the multixacts before them go
+    /// (`TruncateCLOG`, `TruncateMultiXact`) and the wraparound limits
+    /// move on (`SetTransactionIdLimit`, `SetMultiXactIdLimit`). The
+    /// WARNINGs of limits passed already.
+    pub fn vac_truncate(
+        &self,
+        frozen: (TransactionId, Oid, Option<String>),
+        min_multi: (u32, Oid, Option<String>),
+    ) -> Result<Vec<PgError>> {
+        let _one = self.wrap_limits_vacuum.lock().unwrap_or_else(|e| e.into_inner());
+        self.truncate_clog(frozen.0, frozen.1)?;
+        self.truncate_multixact(min_multi.0, min_multi.1)?;
+        let w1 = self.set_xid_limit(frozen.0, frozen.1, frozen.2);
+        let w2 = self.set_multixact_limit(min_multi.0, min_multi.1, min_multi.2);
+        Ok(w1.into_iter().chain(w2).collect())
     }
 
     /// Open a folder to run a server on (`StartupXLOG`): crash recovery
@@ -234,6 +273,16 @@ impl Cluster {
             None => c.set_shared_buffers(shared_buffers),
         }
         c.restore_twophase(log)?;
+        // StartupXLOG's SetTransactionIdLimit / SetMultiXactIdLimit (their
+        // WARNINGs name OIDs: no catalog access yet), then the databases'
+        // names for the checks' messages
+        let (x, m) = (c.control.oldest_xid, c.control.oldest_multi);
+        let (xdb, mdb) = (c.control.oldest_xid_db, c.control.oldest_multi_db);
+        let w1 = c.set_xid_limit(x, xdb, None);
+        let w2 = c.set_multixact_limit(m, mdb, None);
+        w1.into_iter().chain(w2).for_each(log);
+        c.set_xid_limit(x, xdb, c.database_name(xdb));
+        c.set_multixact_limit(m, mdb, c.database_name(mdb));
         Ok(c)
     }
 

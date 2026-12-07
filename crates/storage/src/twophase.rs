@@ -740,7 +740,7 @@ impl Cluster {
                 (fxid >> 32) as u32
             ));
             let owner = self.locks.new_owner();
-            self.proc_array_add_prepared(s.xid, owner, &s.subxids);
+            self.proc_array_add_prepared(s.xid, owner, &s.subxids, s.oldest_member);
             for &(tag, mode) in &s.locks {
                 self.locks.grant_now(owner, tag, mode);
             }
