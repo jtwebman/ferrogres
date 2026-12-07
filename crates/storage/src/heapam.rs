@@ -689,6 +689,64 @@ fn multi_insert_pages(tups: &[Vec<u8>], done: usize, save: usize) -> u32 {
     npages
 }
 
+/// The page-end of heap_multi_insert with `HEAP_INSERT_FROZEN`: a page
+/// that was empty and is filled by this call goes all-visible and
+/// all-frozen (`PageSetAllVisible`, `visibilitymap_set`), and one
+/// `XLOG_HEAP2_MULTI_INSERT` record (`XLH_INSERT_ALL_FROZEN_SET`) covers it.
+fn log_multi_insert_frozen(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    on_page: &[(u16, usize)],
+    tups: &[Vec<u8>],
+    xid: TransactionId,
+) -> Result<()> {
+    const XLOG_HEAP2_MULTI_INSERT: u8 = 0x50;
+    const XLH_INSERT_ALL_FROZEN_SET: u8 = 1 << 5;
+    let starting_empty = on_page[0].0 == 1;
+    let init = starting_empty && pool.nblocks(&c.smgr, rel, Fork::Main)? == blk + 1;
+    let mut vm = None;
+    if starting_empty {
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        let f = page::header(&p[..]).flags;
+        page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
+        p[20..24].fill(0); // pd_prune_xid: nothing to prune
+        vm = Some(crate::vacuumlazy::vm_set(pool, c, rel, blk, 3)?);
+    }
+    let (mut info, mut flags) = (XLOG_HEAP2_MULTI_INSERT, xlog::REGBUF_STANDARD);
+    if init {
+        info |= XLOG_HEAP_INIT_PAGE;
+        flags |= xlog::REGBUF_WILL_INIT;
+    }
+    let mut r = Record::new(xlog::RM_HEAP2_ID, info, xid);
+    // xl_heap_multi_insert: flags, pad, ntuples, offsets[] unless INIT_PAGE
+    r.main
+        .u8(if starting_empty { XLH_INSERT_ALL_FROZEN_SET } else { 0 })
+        .u8(0)
+        .u16(on_page.len() as u16);
+    if !init {
+        for &(off, _) in on_page {
+            r.main.u16(off);
+        }
+    }
+    let d = r.block(0, rel, Fork::Main, blk, flags);
+    for &(_, i) in on_page {
+        // xl_multi_insert_tuple: datalen, t_infomask2, t_infomask, t_hoff,
+        // SHORTALIGNed, then the bitmap and data
+        if !d.len().is_multiple_of(2) {
+            d.push(0);
+        }
+        let t = &tups[i];
+        d.extend_from_slice(&((t.len() - 23) as u16).to_le_bytes());
+        d.extend_from_slice(&t[18..]);
+    }
+    if let Some(vm) = vm {
+        r.block(1, rel, Fork::Vm, vm, 0);
+    }
+    c.buffers.log(pool, &r).map(drop)
+}
+
 /// `heap_multi_insert`: several rows at once (COPY's buffer). The page
 /// count the relation is extended by follows the rows still to place.
 pub fn insert_multi(
@@ -697,11 +755,14 @@ pub fn insert_multi(
     desc: &[Attr],
     rows: &[Vec<Option<Datum>>],
     bi: &mut BulkInsert,
+    frozen: bool,
 ) -> Result<Vec<Tid>> {
     let xid = x.xid()?;
     let cid = (xid, x.command_id(true));
+    // HEAP_INSERT_FROZEN: HeapTupleHeaderSetXminFrozen
+    let fz = if frozen { heap::HEAP_XMIN_FROZEN } else { 0 };
     let tups = (rows.iter())
-        .map(|r| prepare(x, rel, desc, r, cid, 0, false, &[]))
+        .map(|r| prepare(x, rel, desc, r, cid, fz, false, &[]))
         .collect::<Result<Vec<_>>>()?;
     let c = x.cluster();
     let mut pool = c.buffers.write();
@@ -729,12 +790,18 @@ pub fn insert_multi(
             Some(bi),
             (npages - npages_used).max(1),
             None,
-            true,
+            !frozen,
             None,
         )?;
         starting_empty = at.tid.1 == 1;
         let blk = at.tid.0;
-        log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
+        // heap_multi_insert: one XLOG_HEAP2_MULTI_INSERT per page when frozen
+        let mut on_page: Vec<(u16, usize)> = Vec::new();
+        if frozen {
+            on_page.push((at.tid.1, i));
+        } else {
+            log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
+        }
         out.push(at.tid);
         i += 1;
         // as many more as the page takes
@@ -744,10 +811,17 @@ pub fn insert_multi(
                 break;
             }
             let at =
-                put(&mut pool, c, rel, blk, &tups[i], xid, true)?.expect("free space was checked");
-            log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
+                put(&mut pool, c, rel, blk, &tups[i], xid, !frozen)?.expect("free space was checked");
+            if frozen {
+                on_page.push((at.tid.1, i));
+            } else {
+                log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
+            }
             out.push(at.tid);
             i += 1;
+        }
+        if frozen {
+            log_multi_insert_frozen(&mut pool, c, rel, blk, &on_page, &tups, xid)?;
         }
         // the page is full: let it (and its map page) go
         pool.log_touched()?;
