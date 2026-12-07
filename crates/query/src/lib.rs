@@ -87,11 +87,13 @@ mod cluster;
 mod collationcmds;
 mod comment;
 mod constraints;
+mod contribtrig;
 mod conversioncmds;
 mod crypt;
 mod extstats_build;
 mod locmds;
 mod notify;
+mod passwordcheck;
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -297,6 +299,8 @@ pub struct Session {
     pub(crate) sql_fns: RefCell<exec::sqlfunc::FnCache>,
     /// How many trigger functions are running (`pg_trigger_depth()`).
     pub(crate) trigger_depth: Cell<u32>,
+    /// contrib/passwordcheck is loaded (`check_password_hook` is set).
+    pub password_check: Cell<bool>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,

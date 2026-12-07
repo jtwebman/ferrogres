@@ -7257,6 +7257,12 @@ impl Planner<'_, '_> {
     /// the percentage argument as `estimate_expression_value` sees it
     /// (PlaceHolderVars stripped), else 10%.
     fn sample_fract(&self, ts: &TableSampleClause) -> f32 {
+        // ponytail: contrib's system_rows/system_time sizes (a row or time
+        // limit, not a percentage) are not estimated
+        if !crate::exec::sample::Method::of(self.cat, ts.tsmhandler).is_some_and(|m| m.repeatable())
+        {
+            return 0.1;
+        }
         let Some(mut e) = ts.args.first().cloned() else {
             return 0.1;
         };
@@ -8016,7 +8022,21 @@ impl Planner<'_, '_> {
                                 .iter_mut()
                                 .chain(sample.iter_mut().flat_map(|ts| ts.exprs_mut()));
                             let params = lateral_params(self.g, exprs, rti);
-                            let plan = Plan::SeqScan {
+                            // set_tablesample_rel_pathlist: a method that can't rescan
+                            // is wrapped in a Materialize if a join might rescan it
+                            let rescans = sample.as_ref().is_some_and(|ts| {
+                                !crate::exec::sample::Method::of(self.cat, ts.tsmhandler)
+                                    .is_some_and(|m| m.repeatable_across_scans())
+                            }) && (self.g.level() > 0 || {
+                                fn leaves(n: &JoinNode) -> usize {
+                                    match n {
+                                        JoinNode::Rel(_) => 1,
+                                        JoinNode::Join(j) => leaves(&j.larg) + leaves(&j.rarg),
+                                    }
+                                }
+                                self.q.jointree.fromlist.iter().map(leaves).sum::<usize>() != 1
+                            });
+                            let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,
                                 relid: *relid,
@@ -8024,6 +8044,12 @@ impl Planner<'_, '_> {
                                 qual,
                                 sample,
                             };
+                            if rescans {
+                                plan = Plan::Material {
+                                    child: Box::new(plan),
+                                    for_merge: false,
+                                };
+                            }
                             return Ok((plan, params));
                         }
                     }

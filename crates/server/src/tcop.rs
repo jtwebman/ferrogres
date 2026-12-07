@@ -1419,6 +1419,15 @@ impl Session {
                 {
                     self.guc.mark_prefix_reserved("plpgsql");
                 }
+                // ponytail: passwordcheck's GUC stays a placeholder (no range check,
+                // prefix not reserved)
+                if l.filename
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.split('.').next() == Some("passwordcheck"))
+                {
+                    self.query.password_check.set(true);
+                }
                 Ok(Done::tag("LOAD"))
             }
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),

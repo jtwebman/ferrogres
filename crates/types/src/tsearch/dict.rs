@@ -386,6 +386,10 @@ impl DataFile {
                     sqlstate::CONFIG_FILE_ERROR,
                     "could not open dictionary file \"%s\": %m", p, msg
                 ),
+                "unaccent" => error!(
+                    sqlstate::CONFIG_FILE_ERROR,
+                    "could not open unaccent file \"%s\": %m", p, msg
+                ),
                 _ => error!(
                     sqlstate::CONFIG_FILE_ERROR,
                     "could not open affix file \"%s\": %m", p, msg
@@ -474,6 +478,8 @@ pub enum Dictionary {
         stop: StopList,
         dict: Box<super::spell::IspellDict>,
     },
+    /// A contrib module's template (dict_int, dict_xsyn, unaccent).
+    Contrib(super::contribdict::ContribDict),
 }
 
 impl std::fmt::Debug for Dictionary {
@@ -484,6 +490,7 @@ impl std::fmt::Debug for Dictionary {
             Dictionary::Synonym { .. } => "synonym",
             Dictionary::Thesaurus(_) => "thesaurus",
             Dictionary::Ispell { .. } => "ispell",
+            Dictionary::Contrib(_) => "contrib",
         })
     }
 }
@@ -508,10 +515,12 @@ impl Dictionary {
             "dsynonym_init" => dsynonym_init(opts, env),
             "thesaurus_init" => thesaurus_init(opts, env),
             "dispell_init" => dispell_init(opts, env),
-            _ => Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "text search template function %s is not supported", tmplinit
-            )),
+            _ => super::contribdict::init(tmplinit, opts, env).unwrap_or_else(|| {
+                Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "text search template function %s is not supported", tmplinit
+                ))
+            }),
         }
     }
 
@@ -566,6 +575,7 @@ impl Dictionary {
                 )
             }
             Dictionary::Thesaurus(t) => t.lexize(word, state),
+            Dictionary::Contrib(c) => Ok(c.lexize(word)),
             Dictionary::Ispell { stop, dict } => {
                 if word.is_empty() {
                     return Ok(None);

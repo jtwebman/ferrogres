@@ -1949,6 +1949,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pg_trgm" {
         return trgm_function(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "unaccent" {
+        return super::tsfuncs::unaccent_function(&p.prosrc);
+    }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
     }
