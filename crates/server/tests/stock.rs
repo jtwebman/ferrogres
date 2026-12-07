@@ -5846,7 +5846,11 @@ fn gin_pending_reuse() {
     let want = psql_sql(&stock, "gin_fsm.sql", sql);
     let got = psql_sql(&ours, "gin_fsm.sql", sql);
     assert!(!want.contains("ERROR"), "{want}");
-    assert!(want == got, "{}\nWANT\n{want}\nGOT\n{got}", first_diff(&want, &got));
+    assert!(
+        want == got,
+        "{}\nWANT\n{want}\nGOT\n{got}",
+        first_diff(&want, &got)
+    );
 }
 
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
