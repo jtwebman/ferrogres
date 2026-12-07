@@ -3922,8 +3922,8 @@ pub(crate) fn truncate(
             .detail(relkind_detail(rel.relkind), vec![]));
         }
         if rel.relkind == b'f' {
-            // ExecuteTruncateGuts: no wrapper here has ExecForeignTruncate
-            return Err(crate::fdw::truncate_error(cat, relid));
+            crate::fdw::check_restricted(&crate::copy::bare_cx(ctx), relid)?;
+            crate::fdw::truncate_check(cat, relid)?;
         }
         if perms {
             crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
@@ -4026,9 +4026,19 @@ pub(crate) fn truncate(
         }
     }
     let mut cur = copy(cat);
+    // foreign tables, per server (ExecuteTruncateGuts' ft_htab)
+    let mut foreign: Vec<(Oid, Vec<Oid>)> = Vec::new();
     for relid in relids {
         // ExecuteTruncateGuts: partitioned tables have no storage.
         if cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
+            continue;
+        }
+        if cur.rel(relid).is_some_and(|r| r.relkind == b'f') {
+            let srv = cur.foreign_table(relid).map_or(0, |f| f.ftserver);
+            match foreign.iter_mut().find(|(s, _)| *s == srv) {
+                Some((_, v)) => v.push(relid),
+                None => foreign.push((srv, vec![relid])),
+            }
             continue;
         }
         // pgstat_count_truncate
@@ -4042,6 +4052,16 @@ pub(crate) fn truncate(
             note_new_files(ctx, relid)?;
         }
         ctx.xact.command_counter_increment()?;
+    }
+    for (_, rels) in &foreign {
+        let ecx = crate::copy::bare_cx(ctx);
+        let routine = crate::fdw::routine_by_relid(&cur, rels[0])?;
+        routine.exec_truncate(
+            &ecx,
+            rels,
+            stmt.behavior == ast::DropBehavior::Cascade,
+            stmt.restart_seqs,
+        )?;
     }
     for seq in seqs {
         cur = crate::seqcmds::reset_sequence(&cur, ctx, seq)?;

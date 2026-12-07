@@ -12,6 +12,7 @@ pub(crate) mod deparse;
 mod import;
 pub(crate) mod modify;
 pub(crate) mod option;
+mod truncate;
 
 use super::{FdwRoutine, ForeignPath, ForeignRel, ForeignScanState, RelSize};
 use crate::exec::ExecCx;
@@ -177,6 +178,21 @@ impl FdwRoutine for PostgresFdw {
         serverid: Oid,
     ) -> Option<Result<Vec<String>>> {
         Some(import::import_schema(cx, stmt, serverid))
+    }
+
+    fn can_truncate(&self) -> bool {
+        true
+    }
+
+    /// `postgresExecForeignTruncate`.
+    fn exec_truncate(
+        &self,
+        cx: &ExecCx,
+        relids: &[Oid],
+        cascade: bool,
+        restart_seqs: bool,
+    ) -> Result<()> {
+        truncate::truncate(cx, relids, cascade, restart_seqs)
     }
 
     fn can_modify(&self) -> bool {

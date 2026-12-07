@@ -175,6 +175,22 @@ pub(crate) trait FdwRoutine: Sync {
         None
     }
 
+    /// Whether the wrapper has `ExecForeignTruncate`.
+    fn can_truncate(&self) -> bool {
+        false
+    }
+
+    /// `ExecForeignTruncate`: truncate `relids`, all of one server.
+    fn exec_truncate(
+        &self,
+        _cx: &ExecCx,
+        _relids: &[Oid],
+        _cascade: bool,
+        _restart_seqs: bool,
+    ) -> Result<()> {
+        unreachable!("can_truncate returned false")
+    }
+
     /// `PlanForeignModify`: the `fdw_private` of a result relation of the
     /// statement; `None` where the wrapper can't write (`CheckValidResultRel`
     /// then refuses the statement).
@@ -422,6 +438,15 @@ pub(crate) fn check_result_rels(cat: &CatalogSnapshot, plan: &crate::nodes::Plan
     }) {
         Some(r) => Err(result_rel_error(cat, r, *operation)),
         None => Ok(()),
+    }
+}
+
+/// `truncate_check_rel` of a foreign table: its wrapper has
+/// `ExecForeignTruncate`.
+pub(crate) fn truncate_check(cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
+    match routine_by_relid(cat, relid) {
+        Ok(r) if r.can_truncate() => Ok(()),
+        _ => Err(truncate_error(cat, relid)),
     }
 }
 
