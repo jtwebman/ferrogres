@@ -139,7 +139,11 @@ pub struct BtIndex {
 impl BtIndex {
     /// `index_form_tuple` with text in the database encoding.
     pub(crate) fn form(&self, values: &[Option<Datum>], tid: Tid) -> Result<Vec<u8>> {
-        form_tuple(&self.atts, &crate::dbenc::to_disk(|| self.enc, &self.atts, values)?, tid)
+        form_tuple(
+            &self.atts,
+            &crate::dbenc::to_disk(|| self.enc, &self.atts, values)?,
+            tid,
+        )
     }
 
     /// [`deform`], text back in UTF8.

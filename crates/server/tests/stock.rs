@@ -7466,15 +7466,24 @@ fn single_byte_server_encoding() {
             };
             q(e("SELECT 'café ü' AS \"çol\", octet_length('café')"), b"");
             if chars {
-                q(e("SELECT length('café'), ascii('é'), chr(233), 'é' LIKE '_'"), b"");
+                q(
+                    e("SELECT length('café'), ascii('é'), chr(233), 'é' LIKE '_'"),
+                    b"",
+                );
             }
             q(b"SELECT U&'\\00E9\\00FC', U&'\\20AC'".to_vec(), b"");
             q("SELECT 'Ā'".as_bytes().to_vec(), b"");
-            q(e("CREATE TEMP TABLE w (a text); INSERT INTO w VALUES ('déjà')"), b"");
+            q(
+                e("CREATE TEMP TABLE w (a text); INSERT INTO w VALUES ('déjà')"),
+                b"",
+            );
             q(b"COPY w FROM STDIN".to_vec(), &e("ñu\n"));
             q(b"COPY w FROM STDIN".to_vec(), "ā\n".as_bytes());
             q(b"COPY w TO STDOUT".to_vec(), b"");
-            q(e("SELECT a, octet_length(a) FROM w WHERE a <> 'ü' ORDER BY a"), b"");
+            q(
+                e("SELECT a, octet_length(a) FROM w WHERE a <> 'ü' ORDER BY a"),
+                b"",
+            );
             q(e("DO $$ BEGIN RAISE NOTICE 'é %', 'ü'; END $$"), b"");
             q(e("SELECT 'é'::int"), b"");
             q(b"SET client_encoding = 'WIN1252'".to_vec(), b"");

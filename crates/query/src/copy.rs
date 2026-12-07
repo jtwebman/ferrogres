@@ -1977,7 +1977,10 @@ pub(crate) fn begin_copy_from(
     if let Some(env) = &ecx.io.env {
         o.db = {
             let g = env.guc.guc();
-            db_check(g.str("server_encoding"), o.encoding.as_deref().unwrap_or(g.str("client_encoding")))
+            db_check(
+                g.str("server_encoding"),
+                o.encoding.as_deref().unwrap_or(g.str("client_encoding")),
+            )
         };
     }
     if o.encoding.is_none()
@@ -3371,7 +3374,10 @@ pub fn run(
     let mut o = process_options(Some(&cx), stmt.is_from, &stmt.options)?;
     o.db = {
         let g = ctx.guc.guc();
-        db_check(g.str("server_encoding"), o.encoding.as_deref().unwrap_or(g.str("client_encoding")))
+        db_check(
+            g.str("server_encoding"),
+            o.encoding.as_deref().unwrap_or(g.str("client_encoding")),
+        )
     };
     if o.encoding.is_none() {
         // the file is in the client encoding

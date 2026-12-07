@@ -347,7 +347,10 @@ pub(crate) fn client_encoding(s: &str, server: &str) -> Result<String, Option<&'
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    let (_, canon) = crate::ENCODINGS.iter().find(|(a, _)| *a == clean).ok_or(None)?;
+    let (_, canon) = crate::ENCODINGS
+        .iter()
+        .find(|(a, _)| *a == clean)
+        .ok_or(None)?;
     if *canon == "MULE_INTERNAL" {
         return Err(None);
     }
@@ -646,11 +649,26 @@ mod tests {
 
     #[test]
     fn encodings() {
-        assert_eq!(client_encoding("utf-8", "UTF8").ok().as_deref(), Some("UTF8"));
-        assert_eq!(client_encoding("UNICODE", "UTF8").ok().as_deref(), Some("UNICODE"));
-        assert_eq!(client_encoding("unicode", "UTF8").ok().as_deref(), Some("UTF8"));
-        assert_eq!(client_encoding("latin1", "UTF8").ok().as_deref(), Some("LATIN1"));
-        assert_eq!(client_encoding("SQL_ASCII", "UTF8").ok().as_deref(), Some("SQL_ASCII"));
+        assert_eq!(
+            client_encoding("utf-8", "UTF8").ok().as_deref(),
+            Some("UTF8")
+        );
+        assert_eq!(
+            client_encoding("UNICODE", "UTF8").ok().as_deref(),
+            Some("UNICODE")
+        );
+        assert_eq!(
+            client_encoding("unicode", "UTF8").ok().as_deref(),
+            Some("UTF8")
+        );
+        assert_eq!(
+            client_encoding("latin1", "UTF8").ok().as_deref(),
+            Some("LATIN1")
+        );
+        assert_eq!(
+            client_encoding("SQL_ASCII", "UTF8").ok().as_deref(),
+            Some("SQL_ASCII")
+        );
         assert_eq!(client_encoding("nope", "UTF8"), Err(None));
         assert_eq!(client_encoding("win1252", "LATIN1"), Err(Some("WIN1252")));
         assert!(client_encoding("win1250", "LATIN2").is_ok());

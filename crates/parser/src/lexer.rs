@@ -540,7 +540,10 @@ impl<'a> Lexer<'a> {
     fn push_byte_escape(&self, lit: &mut Vec<u8>, v: u8, saw_non_ascii: &mut bool) {
         // ponytail: a multibyte server encoding's escaped bytes stay raw
         // (and fail as UTF8), as do bytes undefined in a single-byte one
-        if let Some(e) = self.opts.server_encoding.filter(|e| e.single_byte && v >= 0x80)
+        if let Some(e) = self
+            .opts
+            .server_encoding
+            .filter(|e| e.single_byte && v >= 0x80)
             && let Ok(u) = (e.to_utf8)(e.name, &[v])
         {
             lit.extend_from_slice(&u);

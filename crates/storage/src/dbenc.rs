@@ -22,12 +22,7 @@ fn needs(a: &Attr, v: &Option<Datum>) -> bool {
 
 /// `d` with its bytes passed through `f`; a `name` (`len` 64) stays
 /// NUL-padded, exactly 64 bytes on disk.
-fn convert(
-    a: &Attr,
-    d: &Datum,
-    disk: bool,
-    f: impl Fn(&[u8]) -> Result<Vec<u8>>,
-) -> Result<Datum> {
+fn convert(a: &Attr, d: &Datum, disk: bool, f: impl Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Datum> {
     let b = d.as_bytes();
     let out = if a.len > 0 {
         let len = a.len as usize;
@@ -146,7 +141,10 @@ mod tests {
         let mut back = disk.clone();
         from_disk(|| "WIN1252", &desc, &mut back).unwrap();
         assert_eq!(back[..2], vals[..2]);
-        assert!(to_disk(|| "LATIN1", &desc, &vals).is_err(), "€ is not LATIN1");
+        assert!(
+            to_disk(|| "LATIN1", &desc, &vals).is_err(),
+            "€ is not LATIN1"
+        );
         let ascii = [Some(Datum::from_bytes(&b"abc"[..]))];
         let r = to_disk(|| panic!("ASCII needs no encoding"), &desc[..1], &ascii);
         assert!(matches!(r, Ok(Cow::Borrowed(_))));
