@@ -1460,6 +1460,9 @@ pub struct Estimator<'a> {
     /// those quals the PlaceHolderVar is a variable of that relation
     /// without statistics (examine_variable).
     pub(crate) phv_params: HashMap<usize, usize>,
+    /// Join PlaceHolderVars over a plain column: that column (statistics
+    /// look through them, selfuncs.c examine_variable).
+    pub(crate) phv_vars: HashMap<(usize, i16), Var>,
 }
 
 impl<'a> Estimator<'a> {
@@ -1485,6 +1488,7 @@ impl<'a> Estimator<'a> {
             members_cur: None,
             expr_stats_denied: &[],
             phv_params: HashMap::new(),
+            phv_vars: HashMap::new(),
         }
     }
 }
@@ -1784,12 +1788,6 @@ impl<'a> Ex<'a> {
     /// nodes above the loop, through a LATERAL subquery's outputs).
     fn nestloop_params(&self, p: &'a Plan, lvl: usize) {
         let sh = shown(p, lvl);
-        if let Plan::NestLoop { params, outer, .. } = sh.p {
-            for (id, e) in params {
-                let s = self.referent(e, outer, sh.lvl);
-                self.params.borrow_mut().insert(*id, s);
-            }
-        }
         let mut sps = Vec::new();
         for e in self.node_exprs(&sh) {
             subplans(e.0, &mut sps);
@@ -1800,6 +1798,13 @@ impl<'a> Ex<'a> {
         }
         for (c, l, _) in self.children(&sh) {
             self.nestloop_params(c, l);
+        }
+        // (after the children: a referent can read a lower loop's parameter)
+        if let Plan::NestLoop { params, outer, .. } = sh.p {
+            for (id, e) in params {
+                let s = self.referent(e, outer, sh.lvl);
+                self.params.borrow_mut().insert(*id, s);
+            }
         }
     }
 
@@ -5065,6 +5070,13 @@ impl<'a> Estimator<'a> {
         lvl: usize,
         v: &Var,
     ) -> Option<cost::ColStat> {
+        if let Some(pv) = self
+            .phv_vars
+            .get(&(v.varno, v.varattno))
+            .filter(|_| lvl == usize::MAX)
+        {
+            return self.col_stat(rels, lvl, pv);
+        }
         let r = rels.get(&(lvl, v.varno))?;
         if self.inh_rels.borrow().contains(&(lvl, v.varno)) {
             let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, false);

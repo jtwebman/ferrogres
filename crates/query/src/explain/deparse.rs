@@ -177,6 +177,16 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),
+        // a partitionwise join's Merge Append's computed sort key
+        Plan::Append {
+            apprelid: 0,
+            exprs,
+            ..
+        } if !exprs.is_empty() && i >= p.layout().len() => Some(Col {
+            expr: Cow::Borrowed(exprs.get(i - p.layout().len())?),
+            ctx: p,
+            lvl,
+        }),
         // A partitionwise join's Append (each child projected to the same
         // parent join columns) returns the parent join's Vars.
         Plan::Append {
