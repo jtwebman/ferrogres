@@ -184,7 +184,7 @@ pub(super) struct JoinSearch {
     req: HashMap<usize, BTreeSet<usize>>,
 }
 
-fn varnos(e: &Expr) -> BTreeSet<usize> {
+pub(super) fn varnos(e: &Expr) -> BTreeSet<usize> {
     e.vars().iter().map(|v| v.varno).collect()
 }
 
@@ -2303,17 +2303,38 @@ impl<'a> Solver<'_, 'a> {
             JoinType::UniqueInner => return true,
             _ => {}
         }
-        if s.quals.is_empty() && s.filter.is_empty() || s.irels.len() != 1 {
+        if s.irels.len() != 1 {
             return false;
         }
         let r = *s.irels.first().expect("one relation");
+        // (a LATERAL relation's join clauses moved into its scan are still
+        // the join's restriction list)
+        let jr = s.orels | s.irels;
+        let lat: Vec<&Expr> = match self.lateral.contains_key(&r) {
+            true => (self.lat_quals.iter())
+                .filter(|e| {
+                    let v = varnos(e);
+                    v.contains(&r) && v.is_subset(&jr)
+                })
+                .collect(),
+            false => Vec::new(),
+        };
+        if s.quals.is_empty() && s.filter.is_empty() && lat.is_empty() {
+            return false;
+        }
         let Some(d) = self.distinct.get(&r) else {
             return false;
         };
+        let cat = self.est.cat;
         let cols: Vec<JoinCol> = (s.quals.iter())
-            .filter_map(|&c| {
-                self.mclause[c]?;
-                let Expr::Op(op) = &self.clauses[c] else {
+            .filter(|&&c| self.mclause[c].is_some())
+            .map(|&c| &self.clauses[c])
+            .chain(lat.into_iter().filter(|e| {
+                matches!(e, Expr::Op(o) if o.args.len() == 2
+                    && cat.oper(o.opno).is_some_and(|op| op.oprcanmerge))
+            }))
+            .filter_map(|e| {
+                let Expr::Op(op) = e else {
                     return None;
                 };
                 let (l, rr) = (varnos(&op.args[0]), varnos(&op.args[1]));
@@ -2367,6 +2388,61 @@ impl<'a> Solver<'_, 'a> {
         }
     }
 
+    /// A LATERAL join relation's path is parameterized by the outer side:
+    /// the join clauses movable into it go to its own quals
+    /// (`get_joinrel_parampathinfo`, `join_clause_is_movable_into`); the
+    /// path, and the clauses left to the join of `s`.
+    fn push_into_lateral_join(&self, s: &JoinSides, ci: Path) -> (Path, Vec<usize>) {
+        let Shape::Join {
+            method,
+            jointype,
+            outer,
+            inner,
+            conds,
+            joinqual,
+            qual,
+            unique,
+            req,
+        } = &*ci.shape
+        else {
+            return (ci, s.quals.to_vec());
+        };
+        if !matches!(s.jointype, JoinType::Inner | JoinType::Semi) {
+            return (ci, s.quals.to_vec());
+        }
+        let need = self.req(s.irels);
+        let (moved, rest): (Vec<usize>, Vec<usize>) = s.quals.iter().partition(|&&c| {
+            let v = self.req_rels(c);
+            v.is_subset(s.jrels) && !v.is_disjoint(s.irels) && !v.is_disjoint(&need)
+        });
+        if moved.is_empty() {
+            return (ci, rest);
+        }
+        let (mut joinqual, mut qual) = (joinqual.clone(), qual.clone());
+        match jointype {
+            JoinType::Inner | JoinType::Semi => joinqual.extend(&moved),
+            _ => qual.extend(&moved),
+        }
+        let shape = Shape::Join {
+            method: method.clone(),
+            jointype: *jointype,
+            outer: outer.clone(),
+            inner: inner.clone(),
+            conds: conds.clone(),
+            joinqual,
+            qual,
+            unique: *unique,
+            req: req | &need,
+        };
+        (
+            Path {
+                shape: Rc::new(shape),
+                ..ci
+            },
+            rest,
+        )
+    }
+
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
     /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail:
     /// never for semi or anti joins (no parameterized paths for them).
@@ -2381,10 +2457,13 @@ impl<'a> Solver<'_, 'a> {
         if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
             return None;
         }
+        // (a semi or anti join only with a unique inner side, whose
+        // Memoize then stops at the first row)
         if !matches!(
             s.jointype,
             JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
-        ) {
+        ) && !(s.unique && matches!(s.jointype, JoinType::Semi | JoinType::Anti))
+        {
             return None;
         }
         let cat = self.est.cat;
@@ -2510,6 +2589,8 @@ impl<'a> Solver<'_, 'a> {
         // generate_implied_equalities_for_column: each member of `r` with
         // the first member of `req`
         let mut ec_clauses: Vec<(Expr, usize)> = Vec::new();
+        // (each one's clause, for its orientation)
+        let mut ec_ids: Vec<usize> = Vec::new();
         for (k, keys) in self.ec.keys.iter().enumerate() {
             let Some(&x) = keys.iter().find(|&&x| self.member_rels(x).is_subset(req)) else {
                 continue;
@@ -2518,13 +2599,18 @@ impl<'a> Solver<'_, 'a> {
                 if let Some(&c) = self.ec.pair.get(&(k, x, m)) {
                     let e = self.parameterize(&self.clauses[c], req, &mut params);
                     ec_clauses.push((e, k));
+                    ec_ids.push(c);
                 }
             }
         }
         for (i, &c) in clauses.iter().enumerate() {
             if let Some(&k) = self.ec.of.get(&c) {
-                ec_clauses.retain(|(e, _)| *e != ppi[i]);
+                if let Some(j) = ec_clauses.iter().position(|(e, _)| *e == ppi[i]) {
+                    ec_clauses.remove(j);
+                    ec_ids.remove(j);
+                }
                 ec_clauses.insert(0, (ppi[i].clone(), k));
+                ec_ids.insert(0, c);
             }
         }
         let loop_count = (req.iter())
@@ -2562,20 +2648,79 @@ impl<'a> Solver<'_, 'a> {
             }
             _ => e.clone(),
         };
-        let (ppi, ec_clauses) = match self.inh_rels.contains_key(&r) || self.kid.is_some() {
-            true => (
-                (clauses.iter().zip(&ppi))
-                    .map(|(c, e)| match self.ec.of.get(c) {
-                        Some(&k) => orient(e, k),
-                        None => e.clone(),
-                    })
-                    .collect(),
-                (ec_clauses.iter())
-                    .map(|(e, k)| (orient(e, *k), *k))
-                    .collect(),
-            ),
-            false => (ppi, ec_clauses),
+        // a plain table's: built by whichever of the two tables' paths
+        // came first (set_base_rel_pathlists goes by range table index):
+        // its index paths, the member matching an index column first
+        // (generate_implied_equalities_for_column), else its
+        // parameterized paths, the outer member first
+        // (get_baserel_parampathinfo)
+        let flip = |e: &Expr| match e {
+            Expr::Op(op) if op.args.len() == 2 && varnos(&op.args[0]).is_empty() => {
+                commute(self.est.cat, e)
+            }
+            _ => e.clone(),
         };
+        let indexed = |rel: usize, c: usize, k: usize| {
+            let (Some(sr), Expr::Op(op)) = (self.scanrels.get(&rel), &self.clauses[c]) else {
+                return false;
+            };
+            let rels = BTreeSet::from([rel]);
+            op.args.iter().any(|a| {
+                varnos(a) == rels
+                    && matches!(cost::strip(a), Expr::Var(v)
+                        // (ctid: a TID scan's, ec_member_matches_ctid)
+                        if v.varattno == -1 || v.varattno > 0
+                        && indexed_col(self.est.cat, sr.relid, v.varattno, &self.ec.ecs[k].families))
+            })
+        };
+        let plain = |c: usize, e: &Expr, k: usize| -> Expr {
+            let others: Vec<usize> = varnos(&self.clauses[c])
+                .into_iter()
+                .filter(|&x| x != r)
+                .collect();
+            let [x] = others[..] else { return e.clone() };
+            let (lo, hi) = (r.min(x), r.max(x));
+            let lo_first = if indexed(lo, c, k) {
+                true
+            } else if lo == r
+                || (self.scanrels.contains_key(&lo)
+                    && self.param_path(lo, BTreeSet::from([hi]), quals).is_some())
+            {
+                false
+            } else {
+                !indexed(hi, c, k)
+            };
+            if (lo == r) == lo_first {
+                flip(&orient(e, k))
+            } else {
+                orient(e, k)
+            }
+        };
+        let (ppi, ec_clauses): (Vec<Expr>, Vec<(Expr, usize)>) =
+            match self.inh_rels.contains_key(&r) || self.kid.is_some() {
+                true => (
+                    (clauses.iter().zip(&ppi))
+                        .map(|(c, e)| match self.ec.of.get(c) {
+                            Some(&k) => orient(e, k),
+                            None => e.clone(),
+                        })
+                        .collect(),
+                    (ec_clauses.iter())
+                        .map(|(e, k)| (orient(e, *k), *k))
+                        .collect(),
+                ),
+                false => (
+                    (clauses.iter().zip(&ppi))
+                        .map(|(&c, e)| match self.ec.of.get(&c) {
+                            Some(&k) => plain(c, e, k),
+                            None => e.clone(),
+                        })
+                        .collect(),
+                    (ec_clauses.iter().zip(&ec_ids))
+                        .map(|((e, k), &c)| (plain(c, e, *k), *k))
+                        .collect(),
+                ),
+            };
         let found = match self.inh_rels.get(&r) {
             Some(ir) => self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count),
             None => super::indxpath::param_path(
@@ -3056,7 +3201,8 @@ impl<'a> Solver<'_, 'a> {
             if matches!(s.jointype, JoinType::Right | JoinType::Full) {
                 return;
             }
-            let ci = cheapest(s.inner);
+            let (ci, rest) = self.push_into_lateral_join(s, cheapest(s.inner));
+            let s = &JoinSides { quals: &rest, ..*s };
             let qc = self
                 .est
                 .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
@@ -3130,8 +3276,9 @@ impl<'a> Solver<'_, 'a> {
                     pathkeys.clone(),
                 );
                 self.add_path(list, p);
-                // (a unique inner side needs a parameterized path)
-                if !s.unique
+                // (a unique inner side needs a parameterized path with
+                // every join clause)
+                if (!s.unique || s.quals.is_empty() && s.filter.is_empty())
                     && let Some(mut mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
                 {
                     if let Shape::Memo(c, m) = &*mp.shape {
@@ -5706,7 +5853,12 @@ impl Planner<'_, '_> {
             }
         }
         let lat_quals: Vec<Expr> = (lateral.keys())
-            .filter(|&&r| matches!(q.rte(r).kind, RteKind::Relation { .. }))
+            .filter(|&&r| {
+                matches!(
+                    q.rte(r).kind,
+                    RteKind::Relation { .. } | RteKind::Subquery(_)
+                )
+            })
             .filter_map(|r| self.pushed.get(r))
             .flatten()
             .filter(|e| varnos(e).len() > 1)
@@ -6298,6 +6450,24 @@ fn hashable_op(cat: &catalog::CatalogSnapshot, c: &Expr) -> bool {
 }
 
 /// `c` with its arguments swapped (`commute_op_clause`).
+/// Column `attno` of table `relid` is a key column of a valid,
+/// non-partial index with an operator family of `families`
+/// (`ec_member_matches_indexcol`, plain columns only).
+fn indexed_col(cat: &catalog::CatalogSnapshot, relid: Oid, attno: i16, families: &[Oid]) -> bool {
+    cat.indexes_of(relid).any(|i| {
+        cat.index(i.indexrelid).is_some_and(|ind| {
+            ind.indisvalid
+                && ind.indpred.is_none()
+                && (0..ind.indnkeyatts as usize).any(|j| {
+                    ind.indkey.get(j) == Some(&attno)
+                        && (ind.indclass.get(j))
+                            .and_then(|&oc| cat.opclass(oc))
+                            .is_some_and(|o| families.contains(&o.opcfamily))
+                })
+        })
+    })
+}
+
 fn commute(cat: &catalog::CatalogSnapshot, c: &Expr) -> Expr {
     let mut e = c.clone();
     if let Expr::Op(o) = &mut e

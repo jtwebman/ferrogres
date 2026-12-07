@@ -1675,6 +1675,32 @@ impl Reader<'_> {
         })
     }
 
+    fn row_mark(&mut self) -> Result<RowMark> {
+        use parser::ast::{LockClauseStrength as S, LockWaitPolicy as W};
+        self.expect("{")?;
+        self.expect("ROWMARKCLAUSE")?;
+        let rti = self.num("rti")?;
+        let strength = match self.num::<u8>("strength")? {
+            1 => S::ForKeyShare,
+            2 => S::ForShare,
+            3 => S::ForNoKeyUpdate,
+            4 => S::ForUpdate,
+            _ => S::None,
+        };
+        let wait = match self.num::<u8>("waitPolicy")? {
+            1 => W::Skip,
+            2 => W::Error,
+            _ => W::Block,
+        };
+        self.boolean("pushedDown")?;
+        self.expect("}")?;
+        Ok(RowMark {
+            rti,
+            strength,
+            wait,
+        })
+    }
+
     fn sort_clause(&mut self) -> Result<SortGroupClause> {
         self.expect("{")?;
         self.expect("SORTGROUPCLAUSE")?;
@@ -1892,9 +1918,9 @@ impl Reader<'_> {
         self.boolean("hasSubLinks")?;
         q.has_distinct_on = self.boolean("hasDistinctOn")?;
         self.boolean("hasRecursive")?;
-        for f in ["hasModifyingCTE", "hasForUpdate", "hasRowSecurity"] {
-            self.fixed(f, "false")?;
-        }
+        self.fixed("hasModifyingCTE", "false")?;
+        self.boolean("hasForUpdate")?;
+        self.fixed("hasRowSecurity", "false")?;
         self.boolean("hasGroupRTE")?;
         q.is_return = self.boolean("isReturn")?;
         q.cte_list = self.list_field("cteList", Reader::cte)?;
@@ -1957,7 +1983,7 @@ impl Reader<'_> {
         q.limit_count = self.node_field("limitCount")?;
         self.expect(":limitOption")?;
         q.limit_with_ties = self.token() == Some("2");
-        self.fixed("rowMarks", "<>")?;
+        q.row_marks = self.list_field("rowMarks", Reader::row_mark)?;
         self.expect(":setOperations")?;
         if self.peek() == Some("<>") {
             self.token();

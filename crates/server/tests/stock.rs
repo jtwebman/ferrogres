@@ -3034,6 +3034,148 @@ fn createdb_no_stall() {
     );
 }
 
+/// Shared-catalog DDL (roles, ALTER DATABASE) doesn't stall other
+/// sessions (P1-144): each commit once dropped every database's catalog
+/// snapshot, and the next query anywhere reloaded it under the global
+/// Catalogs mutex. Sessions in another database still see each change as
+/// soon as its commit returns.
+#[test]
+fn shared_ddl_no_stall() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let mut c = difftest::Session::connect(config(&ours)).unwrap();
+    c.run("create database nostall_db", None, false, false);
+    let mut other = config(&ours);
+    other.dbname = "nostall_db".into();
+    let mut v = difftest::Session::connect(other).unwrap();
+    let has_row = |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::DataRow(_)));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let times = std::thread::scope(|s| {
+        let probe = s.spawn(|| {
+            let mut p = difftest::Session::connect(config(&ours)).unwrap();
+            p.run("select 1", None, false, false);
+            let mut times = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                p.run("select count(*) from pg_class", None, false, false);
+                times.push(t.elapsed());
+            }
+            times
+        });
+        for i in 0..20 {
+            c.run(&format!("create role nostall_r{i}"), None, false, false);
+            let q = format!("select 1 from pg_roles where rolname = 'nostall_r{i}'");
+            assert!(has_row(v.run(&q, None, false, false)), "role {i} not seen");
+            c.run(
+                &format!("alter database nostall_db connection limit {i}"),
+                None,
+                false,
+                false,
+            );
+            let q = format!("select 1 from pg_database where datconnlimit = {i}");
+            assert!(has_row(v.run(&q, None, false, false)), "limit {i} not seen");
+            c.run(
+                &format!("alter role nostall_r{i} createdb"),
+                None,
+                false,
+                false,
+            );
+            let q =
+                format!("select 1 from pg_roles where rolname = 'nostall_r{i}' and rolcreatedb");
+            assert!(
+                has_row(v.run(&q, None, false, false)),
+                "createdb {i} not seen"
+            );
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        probe.join().unwrap()
+    });
+    let worst = times.iter().max().copied().unwrap_or_default();
+    let slow = times.iter().filter(|t| t.as_millis() >= 50).count();
+    eprintln!(
+        "{} probes, worst {worst:?}, {slow} took 50 ms or more",
+        times.len()
+    );
+    // Before, nearly every one of the 60 commits stalled a probe ~300 ms;
+    // a few slow ones are allowed for a loaded machine (a commit's fsync
+    // still runs under the lock).
+    assert!(
+        slow <= 6,
+        "{slow} trivial queries took 50 ms or more (worst {worst:?}) while roles and databases changed"
+    );
+}
+
+/// Shared catalog writes other sessions must see at once: COMMIT inside a
+/// procedure, GRANT ON TABLESPACE, and superuser DML on pg_authid.
+#[test]
+fn shared_ddl_gaps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let mut c = difftest::Session::connect(config(&ours)).unwrap();
+    c.run("create database gaps_db", None, false, false);
+    let mut other = config(&ours);
+    other.dbname = "gaps_db".into();
+    let mut v = difftest::Session::connect(other).unwrap();
+    // B's own snapshot answers these (pg_roles reads the heap, so it can't tell).
+    let yes = |o: difftest::client::Outcome| {
+        o.msgs
+            .iter()
+            .any(|m| matches!(m, B::DataRow(r) if r[0].as_deref() == Some(b"t")))
+    };
+    c.run("create role gaps_p", None, false, false);
+    c.run("create role gaps_r", None, false, false);
+    let member = "select pg_has_role('gaps_p', 'pg_read_all_data', 'member')";
+    assert!(!yes(v.run(member, None, false, false)));
+    // 1: COMMIT in a procedure
+    c.run(
+        "create procedure gaps_proc() language plpgsql as $$ begin grant pg_read_all_data to gaps_p; commit; end $$",
+        None,
+        false,
+        false,
+    );
+    c.run("call gaps_proc()", None, false, false);
+    assert!(yes(v.run(member, None, false, false)), "procedure COMMIT");
+    // 2: GRANT ON TABLESPACE
+    let failed =
+        |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::ErrorResponse(_)));
+    c.run("set allow_in_place_tablespaces = true", None, false, false);
+    c.run("create tablespace gaps_ts location ''", None, false, false);
+    v.run(
+        "grant create on schema public to gaps_r",
+        None,
+        false,
+        false,
+    );
+    v.run("set role gaps_r", None, false, false);
+    let q = "create table gaps_t (a int) tablespace gaps_ts";
+    assert!(failed(v.run(q, None, false, false)));
+    c.run(
+        "grant create on tablespace gaps_ts to gaps_r",
+        None,
+        false,
+        false,
+    );
+    let o = v.run(q, None, false, false);
+    assert!(!failed(o), "tablespace grant");
+    v.run("reset role", None, false, false);
+    // 3: DML on a shared catalog
+    let su = "select has_table_privilege('gaps_r', 'pg_authid', 'select')";
+    assert!(!yes(v.run(su, None, false, false)));
+    c.run(
+        "update pg_authid set rolsuper = true where rolname = 'gaps_r'",
+        None,
+        false,
+        false,
+    );
+    assert!(yes(v.run(su, None, false, false)), "pg_authid update");
+}
+
 /// Other sessions in the database: CREATE DATABASE from it and DROP
 /// DATABASE wait 5 s, then fail with stock's DETAIL; FORCE ends them.
 #[test]
@@ -12365,6 +12507,18 @@ fn memoize_lateral() {
         "memoize_lateral.sql",
         include_str!("sql/memoize_lateral.sql"),
         25,
+    );
+}
+
+/// `sql/lateral_unique.sql` (P1-311: Memoize over LATERAL subqueries,
+/// unique anti joins, clause orientation in parameterized scans, views'
+/// FOR UPDATE).
+#[test]
+fn lateral_unique() {
+    difftest_file(
+        "lateral_unique.sql",
+        include_str!("sql/lateral_unique.sql"),
+        15,
     );
 }
 

@@ -881,13 +881,19 @@ pub(crate) const ACL_CATALOGS: &[(Oid, &str, Option<&str>, &str)] = &[
     (1213, "oid", None, "spcacl"),
 ];
 
-/// Every non-NULL ACL in the catalogs (`ACL_CATALOGS`).
+/// Every non-NULL ACL in the catalogs (`ACL_CATALOGS`), or only in
+/// those `only` names.
 pub(crate) fn read_acls(
     c: &storage::Cluster,
+    src: &crate::Source,
     s: &CatalogSnapshot,
+    only: Option<&[Oid]>,
 ) -> Result<std::collections::HashMap<(Oid, Oid, i16), Acl>> {
     let mut out = std::collections::HashMap::new();
     for &(relid, key, sub, col) in ACL_CATALOGS {
+        if only.is_some_and(|o| !o.contains(&relid)) {
+            continue;
+        }
         let desc = s.tuple_desc(relid);
         let pos = |n: &str| desc.iter().position(|a| a.name == n);
         let (Some(k), Some(a)) = (pos(key), pos(col)) else {
@@ -895,7 +901,7 @@ pub(crate) fn read_acls(
         };
         let sub = sub.and_then(pos);
         let last = a.max(k).max(sub.unwrap_or(0));
-        for t in c.scan(s.locator(c, relid)?)? {
+        for t in src.scan(c, s.locator(c, relid)?)? {
             let t = t?;
             // The columns before the ACL are not wanted: skip fetching
             // their TOASTed values.

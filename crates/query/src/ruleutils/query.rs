@@ -828,6 +828,28 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.expr(c, false);
             }
         }
+        // FOR [KEY] UPDATE/SHARE clauses (matches ruleutils.c
+        // get_select_query_def, get_lock_clause_strength)
+        for m in &q.row_marks {
+            use parser::ast::{LockClauseStrength as S, LockWaitPolicy as W};
+            let kw = match m.strength {
+                S::None => "",
+                S::ForKeyShare => " FOR KEY SHARE",
+                S::ForShare => " FOR SHARE",
+                S::ForNoKeyUpdate => " FOR NO KEY UPDATE",
+                S::ForUpdate => " FOR UPDATE",
+            };
+            self.keyword(kw, -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            let name = (self.ns.last())
+                .and_then(|n| n.names[m.rti - 1].clone())
+                .unwrap_or_default();
+            let _ = write!(self.buf, " OF {}", quote(&name));
+            self.buf.push_str(match m.wait {
+                W::Block => "",
+                W::Skip => " SKIP LOCKED",
+                W::Error => " NOWAIT",
+            });
+        }
     }
 
     /// `get_simple_values_rte`: the VALUES entry of `SELECT * FROM (VALUES ...)`.

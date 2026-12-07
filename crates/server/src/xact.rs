@@ -836,7 +836,11 @@ impl Xact {
         self.snapshot = None;
         let ddl = self.ddl.take();
         let changed = ddl.clone();
-        let shared = std::mem::take(&mut self.shared_ddl);
+        let shared = std::mem::take(&mut self.shared_ddl)
+            || self
+                .tx
+                .as_ref()
+                .is_some_and(|t| t.shared_catalogs_changed());
         self.stats_catalog();
         let r = match self.tx.take() {
             Some(tx) => match &self.storage {
