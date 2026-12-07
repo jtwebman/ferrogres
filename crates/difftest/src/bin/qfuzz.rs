@@ -255,8 +255,33 @@ impl Fuzz {
         res(&s.run(sql, None, false, false))
     }
 
-    /// Runs `sql` on B under the given settings.
+    /// Runs `sql` on B under the given settings. After an error, checks
+    /// that B's next reply is in step (no leftovers of the failed
+    /// statement); if not, reports the desync and reconnects.
     fn run_b(&mut self, sql: &str, gucs: &[&str]) -> Res {
+        let r = self.run_b_raw(sql, gucs);
+        if !matches!(&r, Res::Err(..)) {
+            return r;
+        }
+        let o = self.b.run("SELECT 1 AS qfuzz_sync", None, false, false);
+        let probe = res(&o);
+        let ok = Res::Rows(
+            vec!["qfuzz_sync 23(-1)".into()],
+            vec![vec![Some("1".into())]],
+        );
+        // exactly RowDescription, DataRow, CommandComplete, ReadyForQuery
+        if probe == ok && o.msgs.len() == 4 {
+            return r;
+        }
+        if let Ok(s) = Session::connect(self.b.config.clone()) {
+            self.b = s;
+        }
+        Res::Lost(format!(
+            "protocol desync: after {r:?} the next statement got {probe:?}"
+        ))
+    }
+
+    fn run_b_raw(&mut self, sql: &str, gucs: &[&str]) -> Res {
         if gucs.is_empty() {
             return Self::run(&mut self.b, sql);
         }
@@ -298,10 +323,12 @@ impl Fuzz {
 
     /// The (a, b) pair of a TLP or NoREC check gives different rows on
     /// `s`. Errors and timeouts don't count.
-    fn oracle_fails(s: &mut Session, pair: &(String, String)) -> Option<String> {
-        let (Res::Rows(_, mut x), Res::Rows(_, mut y)) =
-            (Self::run(s, &pair.0), Self::run(s, &pair.1))
-        else {
+    fn oracle_fails(&mut self, on_b: bool, pair: &(String, String)) -> Option<String> {
+        let mut run = |sql: &str| match on_b {
+            true => self.run_b(sql, &[]),
+            false => Self::run(&mut self.a, sql),
+        };
+        let (Res::Rows(_, mut x), Res::Rows(_, mut y)) = (run(&pair.0), run(&pair.1)) else {
             return None;
         };
         x.sort();
@@ -319,8 +346,8 @@ impl Fuzz {
     /// An oracle failure on B that stock doesn't share.
     fn oracle(&mut self, q: &Query, norec: bool) -> Option<Mismatch> {
         let pair = if norec { q.norec()? } else { q.tlp()? };
-        let detail = Self::oracle_fails(&mut self.b, &pair)?;
-        if let Some(d) = Self::oracle_fails(&mut self.a, &pair) {
+        let detail = self.oracle_fails(true, &pair)?;
+        if let Some(d) = self.oracle_fails(false, &pair) {
             eprintln!(
                 "qfuzz: oracle fails on stock too (fuzzer bug):\n{}\n{}\n{d}",
                 pair.0, pair.1
@@ -493,7 +520,6 @@ fn run() -> Result<bool, String> {
         // Reduce every wrong answer (up to 40 a run), each other group's first two.
         let reduce_it = match m.kind {
             Kind::Wrong | Kind::MissingError | Kind::Oracle | Kind::Typmod => reduced_wrong < 40,
-            Kind::Crash => false,
             _ => seen < 2,
         };
         if !reduce_it {
