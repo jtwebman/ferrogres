@@ -1821,6 +1821,7 @@ fn validate(
                 contrib::lookup(module, &p.prosrc).is_some()
                     || contrib::lookup_full(module, &p.prosrc).is_some()
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
+                    || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || (module == "pg_trgm"
                         && (p.prosrc == "set_limit" || contrib::trgm_guc_fn(&p.prosrc).is_some()))
             } else {

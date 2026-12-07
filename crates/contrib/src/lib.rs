@@ -23,8 +23,24 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "citext" => citext::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
+        // text search template functions: the dictionaries are
+        // types::tsearch::contribdict, called through their templates
+        "dict_int" => {
+            matches!(symbol, "dintdict_init" | "dintdict_lexize").then_some(template_stub)
+        }
+        "dict_xsyn" => matches!(symbol, "dxsyn_init" | "dxsyn_lexize").then_some(template_stub),
+        "unaccent" => {
+            matches!(symbol, "unaccent_init" | "unaccent_lexize").then_some(template_stub)
+        }
         _ => None,
     }
+}
+
+fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
+    Err(errors::error!(
+        errors::sqlstate::FEATURE_NOT_SUPPORTED,
+        "text search template functions can only be called by the dictionary"
+    ))
 }
 
 /// Whether `module` is a library we implement.
@@ -41,6 +57,9 @@ pub fn is_module(module: &str) -> bool {
             | "moddatetime"
             | "insert_username"
             | "passwordcheck"
+            | "dict_int"
+            | "dict_xsyn"
+            | "unaccent"
     )
 }
 

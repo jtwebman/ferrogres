@@ -20,6 +20,7 @@
 use std::cmp::Ordering;
 
 pub mod config;
+pub mod contribdict;
 pub mod dict;
 pub mod exec;
 pub mod rank;
