@@ -2303,6 +2303,24 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan (window pathkeys, remove_unused_subquery_outputs, setrefs trivial SubqueryScan)
 - do: from P1-330: constant PARTITION BY/ORDER BY window keys are kept (extra Sort, key shown in parentheses); a LATERAL subquery's unused outputs are not nulled (ponytail in remove_unused_subquery_outputs); a Subquery Scan emitting nulled unused columns is kept where stock removes it.
 
+### P2-66 COPY FREEZE: freeze tuples and set all-visible/all-frozen in the VM
+- status: doing (p2-66)
+- deps: P1-141
+- owns: crates/storage/src/heapam.rs (insert_multi frozen path), crates/query/src/copy*.rs
+- do: from P1-322a: COPY FREEZE neither freezes tuples nor sets the visibility map (pg_visibility_map('copyfreeze') shows f/f, stock t/t). Match heapam.c heap_multi_insert HEAP_INSERT_FROZEN (xmin frozen, PD_ALL_VISIBLE + VM bits set when the page was empty), copyfrom.c's eligibility checks and errors (table created/truncated in this subtransaction, no cursors/prior snapshots), WAL record flags.
+
+### P1-336 amcheck: real checks (key order, heapallindexed, rootdescend, tuple headers, posting trees)
+- status: todo
+- deps: P1-322
+- owns: crates/query/src/exec/amcheck.rs, storage read accessors
+- do: from P1-322a: bt_index_check/parent_check, verify_heapam and gin_index_check only check structure (meta, sibling links, line pointer bounds). Port verify_nbtree.c invariants (item order, high keys, downlinks, heapallindexed bloom check, rootdescend, posting lists), verify_heapam.c tuple header/xmin/xmax/toast checks, verify_gin.c. Then use amcheck in stress tests as a corruption detector.
+
+### P1-337 case mapping in single-byte encodings (LATIN1 etc. with libc ctype)
+- status: todo
+- deps: P1-327
+- owns: crates/types/src/case_mode.rs, scripts/gen-unicode-tables.py
+- do: from P1-327: stock uses strlower_libc_sb when pg_database_encoding_max_length() == 1; we take the UTF-8 path. CaseMode needs the encoding plus 256-entry tables per single-byte ctype (en_US.ISO8859-1 exists on macOS for a dump). Affects lower/upper/initcap, pg_trgm, jsonpath (ponytail notes at CaseMode::libc and pg_trgm is_word).
+
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
 - deps: P1-328, P1-329, P1-330, P1-331
