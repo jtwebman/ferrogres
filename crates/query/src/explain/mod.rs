@@ -6391,6 +6391,36 @@ impl<'a> Estimator<'a> {
         if let Some((tl, _, _)) = sh.proj {
             // (a pushed grouping's target is in the scan's own cost)
             if !matches!(p, Plan::ForeignRel { tlist, .. } if !tlist.is_empty()) {
+                // create_agg_path: the grouping target's expressions cost
+                // what they compute, a grouping expression included
+                let grouped: Vec<Expr>;
+                let tl = match p {
+                    Plan::Agg { group, child, .. } => {
+                        fn deep(e: &Expr, f: &dyn Fn(&Var) -> Option<Expr>) -> Expr {
+                            if let Expr::Var(v) = e
+                                && let Some(x) = f(v)
+                            {
+                                return x;
+                            }
+                            let mut out = e.clone();
+                            for c in out.children_mut() {
+                                *c = deep(c, f);
+                            }
+                            out
+                        }
+                        let f = |v: &Var| {
+                            (v.varno == AGG_VARNO
+                                && v.varattno > 0
+                                && v.varattno as usize <= group.len())
+                            .then(|| group_col(child, v.varattno as usize - 1, lvl))
+                            .flatten()
+                            .map(|c| c.expr.into_owned())
+                        };
+                        grouped = tl.iter().map(|t| deep(t, &f)).collect();
+                        &grouped[..]
+                    }
+                    _ => tl,
+                };
                 let tc = self.qual_cost(tl.iter());
                 e.startup += tc.startup;
                 e.total += tc.startup + tc.per_tuple * e.rows;
