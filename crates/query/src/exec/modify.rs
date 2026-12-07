@@ -1674,7 +1674,8 @@ fn start_rows<'c, 'p>(
         // ExecInitForeignScan, ExecForeignScan of a direct modify: the
         // wrapper changes the rows, RETURNING reads what it sends back
         crate::fdw::check_restricted(cx, *srel)?;
-        let (n, got) = crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private)?;
+        let (n, got) =
+            crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private)?;
         let mut rows = Vec::new();
         for mut r in got {
             r.push(None);
@@ -1792,20 +1793,20 @@ impl<'c> Plain<'c, '_> {
                             mt.fdw_old = Some((ctid, old));
                             (new, Some(tid), tableoid)
                         } else {
-                        // The old row, with the new values over it (UPDATE), or
-                        // for RETURNING (DELETE).
-                        let row = if *operation == CmdType::Update || !ret.is_empty() {
-                            let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
-                                continue 'rows;
+                            // The old row, with the new values over it (UPDATE), or
+                            // for RETURNING (DELETE).
+                            let row = if *operation == CmdType::Update || !ret.is_empty() {
+                                let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
+                                    continue 'rows;
+                                };
+                                for (v, &a) in row.into_iter().zip(attnums) {
+                                    old[a as usize - 1] = v;
+                                }
+                                old
+                            } else {
+                                row
                             };
-                            for (v, &a) in row.into_iter().zip(attnums) {
-                                old[a as usize - 1] = v;
-                            }
-                            old
-                        } else {
-                            row
-                        };
-                        (row, Some(tid), tableoid)
+                            (row, Some(tid), tableoid)
                         }
                     }
                 };
@@ -2733,10 +2734,12 @@ impl<'c> Mt<'c, '_> {
             }
             let ntid = if dt.rel.relkind == b'f' {
                 // ExecForeignInsert (BeginForeignInsert for the partition)
-                if !self.fdw.contains_key(&leaf) {
-                    self.fdw.insert(leaf, crate::fdw::begin_insert(cx, leaf)?);
-                }
-                let state = self.fdw.get_mut(&leaf).unwrap();
+                let state = match self.fdw.entry(leaf) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(crate::fdw::begin_insert(cx, leaf)?)
+                    }
+                };
                 if state.exec(cx, CmdType::Insert, None, &lrow)?.is_none() {
                     return Ok(None);
                 }
@@ -3122,10 +3125,15 @@ impl<'c> Mt<'c, '_> {
                 relid: toid,
                 operation,
                 updated: Vec::new(),
-                returning: if self.want_returning { vec![0] } else { Vec::new() },
-                do_nothing: self.conflict.as_ref().is_some_and(|c| {
-                    c.plan.action == OnConflictKind::Nothing
-                }),
+                returning: if self.want_returning {
+                    vec![0]
+                } else {
+                    Vec::new()
+                },
+                do_nothing: self
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.plan.action == OnConflictKind::Nothing),
                 plain: !self.want_returning,
             };
             let Some(private) = r.plan_modify(&m)? else {

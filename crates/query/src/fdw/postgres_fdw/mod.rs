@@ -170,12 +170,7 @@ impl FdwRoutine for PostgresFdw {
     }
 
     /// `postgresBeginDirectModify`, `postgresIterateDirectModify`.
-    fn exec_direct(
-        &self,
-        cx: &ExecCx,
-        relid: Oid,
-        private: &[String],
-    ) -> Result<(u64, Vec<Row>)> {
+    fn exec_direct(&self, cx: &ExecCx, relid: Oid, private: &[String]) -> Result<(u64, Vec<Row>)> {
         modify::exec_direct(cx, relid, private)
     }
 

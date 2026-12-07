@@ -305,10 +305,13 @@ pub(crate) fn scan_node(
         lock,
     };
     let (qual, private) = r.get_plan(&rel, qual.clone())?;
-    Ok((qual, Some(Box::new(ForeignScan {
-        private,
-        operation: None,
-    }))))
+    Ok((
+        qual,
+        Some(Box::new(ForeignScan {
+            private,
+            operation: None,
+        })),
+    ))
 }
 
 /// plancat.c `get_relation_info`: access to non-system foreign tables is

@@ -2365,8 +2365,7 @@ fn copy_from(
                 let shown = |e| modify::in_root(&ecx, e, attrs, &rr);
                 if l.fdw.is_none() {
                     modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
-                    modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow)
-                        .map_err(shown)?;
+                    modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow).map_err(shown)?;
                 }
                 let tid = match &mut l.fdw {
                     Some(f) => {

@@ -30,7 +30,10 @@ fn has_row_trigger(cat: &CatalogSnapshot, relid: Oid, before: bool, event: i16) 
 }
 
 fn csv(v: &[i16]) -> String {
-    v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",")
+    v.iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn parse_csv(s: &str) -> Vec<i16> {
@@ -76,8 +79,7 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
     let col = |a: i16| deparse::quote_ident(&deparse::column_name(&cx, relid, a));
     let mut buf = String::new();
     let mut values_end = 0;
-    let retrieved;
-    match m.operation {
+    let retrieved = match m.operation {
         CmdType::Insert => {
             buf.push_str("INSERT INTO ");
             buf.push_str(&deparse::relation(cat, relid));
@@ -105,12 +107,12 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
             if m.do_nothing {
                 buf.push_str(" ON CONFLICT DO NOTHING");
             }
-            retrieved = returning(
+            returning(
                 &cx,
                 &mut buf,
                 &m.returning,
                 has_row_trigger(cat, relid, false, INSERT),
-            );
+            )
         }
         CmdType::Update => {
             buf.push_str("UPDATE ");
@@ -130,25 +132,25 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
                 .collect();
             buf.push_str(&sets.join(", "));
             buf.push_str(" WHERE ctid = $1");
-            retrieved = returning(
+            returning(
                 &cx,
                 &mut buf,
                 &m.returning,
                 has_row_trigger(cat, relid, false, UPDATE),
-            );
+            )
         }
         _ => {
             buf.push_str("DELETE FROM ");
             buf.push_str(&deparse::relation(cat, relid));
             buf.push_str(" WHERE ctid = $1");
-            retrieved = returning(
+            returning(
                 &cx,
                 &mut buf,
                 &m.returning,
                 has_row_trigger(cat, relid, false, DELETE),
-            );
+            )
         }
-    }
+    };
     // postgresGetForeignModifyBatchSize (rows go one at a time here:
     // ponytail, the batch size is only what EXPLAIN shows)
     let batch = if m.operation != CmdType::Insert {
@@ -162,7 +164,9 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
         let n = if one {
             1
         } else {
-            super::rel_options(cat, relid).batch_size.min(65535 / p_nums)
+            super::rel_options(cat, relid)
+                .batch_size
+                .min(65535 / p_nums)
         };
         n.to_string()
     };
@@ -253,9 +257,11 @@ impl ForeignModifyState for Modify {
         }
         if op != CmdType::Delete {
             for &a in &self.params {
-                values.push(row[a as usize - 1].as_ref().map(|d| {
-                    deparse::output(cat, attrs[a as usize - 1].atttypid, d)
-                }));
+                values.push(
+                    row[a as usize - 1]
+                        .as_ref()
+                        .map(|d| deparse::output(cat, attrs[a as usize - 1].atttypid, d)),
+                );
             }
         }
         let name = self.p_name.clone().unwrap();
@@ -344,7 +350,9 @@ pub(super) fn plan_direct(d: &crate::fdw::DirectRel) -> Option<Vec<String>> {
                 e2s.buf.push_str(", ");
             }
             e2s.buf
-                .push_str(&deparse::quote_ident(&deparse::column_name(&cx, d.relid, *a)));
+                .push_str(&deparse::quote_ident(&deparse::column_name(
+                    &cx, d.relid, *a,
+                )));
             e2s.buf.push_str(" = ");
             e2s.expr(e);
         }
@@ -360,11 +368,7 @@ pub(super) fn plan_direct(d: &crate::fdw::DirectRel) -> Option<Vec<String>> {
 
 /// `postgresBeginDirectModify` and `postgresIterateDirectModify`: run the
 /// remote UPDATE or DELETE, and read what RETURNING sends back.
-pub(super) fn exec_direct(
-    cx: &ExecCx,
-    relid: Oid,
-    private: &[String],
-) -> Result<(u64, Vec<Row>)> {
+pub(super) fn exec_direct(cx: &ExecCx, relid: Oid, private: &[String]) -> Result<(u64, Vec<Row>)> {
     let conn = connect(cx, relid, false)?;
     let sql = &private[0];
     let retrieved = parse_csv(&private[1]);

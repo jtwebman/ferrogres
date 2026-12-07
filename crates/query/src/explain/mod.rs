@@ -2495,12 +2495,18 @@ impl<'a> Ex<'a> {
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
                 Plan::SeqScan { fdw: Some(f), .. } => match f.operation {
-                    Some(CmdType::Update) => {
-                        ("Foreign Update".into(), "Foreign Scan", None, Some("Update"))
-                    }
-                    Some(CmdType::Delete) => {
-                        ("Foreign Delete".into(), "Foreign Scan", None, Some("Delete"))
-                    }
+                    Some(CmdType::Update) => (
+                        "Foreign Update".into(),
+                        "Foreign Scan",
+                        None,
+                        Some("Update"),
+                    ),
+                    Some(CmdType::Delete) => (
+                        "Foreign Delete".into(),
+                        "Foreign Scan",
+                        None,
+                        Some("Delete"),
+                    ),
                     _ => ("Foreign Scan".into(), "Foreign Scan", None, Some("Select")),
                 },
                 Plan::SeqScan {
