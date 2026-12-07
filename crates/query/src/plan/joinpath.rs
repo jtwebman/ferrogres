@@ -7447,6 +7447,27 @@ impl Planner<'_, '_> {
                 relid != 0 && cat.indexes_of(relid).any(|i| i.indpred.is_some())
             })
             .collect();
+        // apply_scanjoin_target_to_paths: the top join relation's target
+        // is the final target list's (its Vars, for a foreign join's
+        // columns)
+        let q = self.q;
+        let mut top_order: Vec<(usize, i16)> = Vec::new();
+        if !q.has_aggs
+            && q.group_clause.is_empty()
+            && q.grouping_sets.is_empty()
+            && q.having_qual.is_none()
+            && !q.has_window_funcs
+        {
+            for t in &q.target_list {
+                for v in t.expr.vars() {
+                    let k = (v.varno, v.varattno);
+                    if v.varlevelsup == 0 && srels.contains(&v.varno) && !top_order.contains(&k) {
+                        top_order.push(k);
+                    }
+                }
+            }
+        }
+        let top_rels: BTreeSet<usize> = srels.iter().copied().collect();
         let next_param = Cell::new(nparams);
         let (pending, bpvars) = (RefCell::default(), RefCell::default());
         let b = Builder {
@@ -7467,6 +7488,7 @@ impl Planner<'_, '_> {
             ec_made: &ec_made,
             join_order: &self.join_order,
             attr_needed: &self.attr_needed,
+            top: (&top_rels, &top_order),
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -7897,6 +7919,8 @@ struct Builder<'b> {
     join_order: &'b super::JoinOrder,
     /// [`super::Level::attr_needed`].
     attr_needed: &'b super::AttrNeeded,
+    /// The level's relations and its final target list's Vars.
+    top: (&'b BTreeSet<usize>, &'b [(usize, i16)]),
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -8148,9 +8172,13 @@ impl Builder<'_> {
                 }
             }
         }
-        (self.join_order.order(rels, &keys).into_iter())
+        let mut out: Vec<(usize, i16)> = (self.join_order.order(rels, &keys).into_iter())
             .map(|k| keys[k])
-            .collect()
+            .collect();
+        if rels == self.top.0 && !self.top.1.is_empty() {
+            out.sort_by_key(|k| self.top.1.iter().position(|t| t == k).unwrap_or(usize::MAX));
+        }
+        out
     }
 
     /// The Foreign Scan of a join its wrapper does

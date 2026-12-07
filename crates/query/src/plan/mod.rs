@@ -6521,10 +6521,15 @@ impl Planner<'_, '_> {
                     child: Box::new(plan),
                 };
             }
-            if post.is_none() {
-                out.extend(self.foreign_final(&plan, &order));
-            }
+            // (the wrapper's paths come after the local ones: add_path
+            // keeps the first of equal costs)
+            let pushed = if post.is_none() {
+                self.foreign_final(&plan, &order)
+            } else {
+                Vec::new()
+            };
             out.push(plan);
+            out.extend(pushed);
         }
         Ok(out)
     }
@@ -6537,13 +6542,17 @@ impl Planner<'_, '_> {
     // create_final_paths (their FDW hooks)
     fn foreign_final(&self, plan: &Plan, order: &[&SortGroupClause]) -> Vec<Plan> {
         let q = self.q;
-        if q.set_operations.is_some()
+        if q.command_type != CmdType::Select
+            || q.set_operations.is_some()
             || q.has_aggs
             || !q.group_clause.is_empty()
             || !q.grouping_sets.is_empty()
             || q.having_qual.is_some()
             || q.has_window_funcs
             || !q.distinct_clause.is_empty()
+            // (ORDER BY keys all redundant: postgres_fdw's ordered
+            // relation isn't pushdown_safe, qp_is_pushdown_safe unset)
+            || (order.is_empty() && !q.sort_clause.is_empty())
         {
             return Vec::new();
         }
@@ -6557,7 +6566,8 @@ impl Planner<'_, '_> {
                 ties,
                 child,
             } if ties.is_empty() => (Some((offset.as_ref(), count.as_ref())), &**child),
-            Plan::Limit { .. } => return Vec::new(),
+            // (WITH TIES isn't shipped, the ORDER BY is)
+            Plan::Limit { child, .. } => (None, &**child),
             p => (None, p),
         };
         let (sorted, input) = match below {
@@ -8613,8 +8623,13 @@ impl Planner<'_, '_> {
                                 self.q.jointree.fromlist.iter().map(leaves).sum::<usize>() != 1
                             });
                             let lock = self.lock_clause(rti);
+                            // (a foreign table's reltarget: not the columns
+                            // only its quals read)
+                            let target: Vec<i16> = (cols.iter().copied())
+                                .filter(|&a| !self.scan_only.contains(&(rti, a)))
+                                .collect();
                             let (qual, fdw) =
-                                crate::fdw::scan_node(self.cat, *relid, &cols, qual, lock)?;
+                                crate::fdw::scan_node(self.cat, *relid, &target, qual, lock)?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,
