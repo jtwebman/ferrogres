@@ -199,14 +199,20 @@ impl crate::Cluster {
 
 /// clog.c `CLOGPagePrecedes`.
 pub(crate) fn page_precedes(p1: u64, p2: u64) -> bool {
+    xid_page_precedes(p1, p2, XACTS_PER_PAGE)
+}
+
+/// `CLOGPagePrecedes` / `SubTransPagePrecedes` for an SLRU of
+/// `per_page` xids a page.
+pub(crate) fn xid_page_precedes(p1: u64, p2: u64, per_page: u32) -> bool {
     let x = |p: u64| {
         (p as u32)
-            .wrapping_mul(XACTS_PER_PAGE)
+            .wrapping_mul(per_page)
             .wrapping_add(FIRST_NORMAL_XID + 1)
     };
     let (x1, x2) = (x(p1), x(p2));
     crate::xact::xid_precedes(x1, x2)
-        && crate::xact::xid_precedes(x1, x2.wrapping_add(XACTS_PER_PAGE - 1))
+        && crate::xact::xid_precedes(x1, x2.wrapping_add(per_page - 1))
 }
 
 impl Clog {

@@ -5,8 +5,9 @@
 //! Like stock after `StartupSUBTRANS`, every page starts zeroed: nothing
 //! from before our start is ever asked about, since all those xids are
 //! finished. Pages we touch are written by [`Subtrans::flush`] (at
-//! checkpoint, `CheckPointSUBTRANS`). ponytail: one lock, no eviction or
-//! `TruncateSUBTRANS` (8 KB per 2K xids).
+//! checkpoint, `CheckPointSUBTRANS`), and the ones before the oldest
+//! running xid go at checkpoint ([`Subtrans::truncate`]). ponytail: one
+//! lock, no eviction (8 KB per 2K xids still running or newer).
 
 use crate::clog::{FIRST_NORMAL_XID, INVALID_XID, SLRU_PAGES_PER_SEGMENT};
 use crate::{BLCKSZ, Smgr, TransactionId};
@@ -95,6 +96,30 @@ impl Subtrans {
         }
     }
 
+    /// `TruncateSUBTRANS`: drop the segments (files and pages) before the
+    /// one holding `oldest - 1`, `oldest` being the oldest xid considered
+    /// running; `next`: `nextXid`.
+    pub fn truncate(&self, smgr: &Smgr, oldest: TransactionId, next: TransactionId) {
+        let mut oldest = oldest.wrapping_sub(1); // TransactionIdRetreat
+        if oldest < FIRST_NORMAL_XID {
+            oldest = oldest.wrapping_sub(FIRST_NORMAL_XID);
+        }
+        let per = SLRU_PAGES_PER_SEGMENT as u64;
+        let precedes = |a: u64, b: u64| crate::clog::xid_page_precedes(a, b, XACTS_PER_PAGE);
+        let cutoff = (oldest / XACTS_PER_PAGE) as u64;
+        let latest = (next / XACTS_PER_PAGE) as u64;
+        // (SimpleLruTruncate's LOG for an apparent wraparound: nothing goes)
+        if crate::clog::slru_truncate(smgr, "pg_subtrans", false, cutoff, latest, &precedes)
+            .is_err()
+        {
+            return;
+        }
+        let cut = cutoff - cutoff % per;
+        let mut p = self.lock();
+        p.pages.retain(|&pg, _| !precedes(pg as u64, cut));
+        p.dirty.retain(|&pg| !precedes(pg as u64, cut));
+    }
+
     /// Write and fsync the changed pages (`CheckPointSUBTRANS`).
     pub fn flush(&self, smgr: &Smgr) -> Result<()> {
         let mut p = self.lock();
@@ -135,6 +160,18 @@ mod tests {
         assert_eq!(b.len(), 3 * BLCKSZ);
         let at = 2 * BLCKSZ + 904 * 4;
         assert_eq!(&b[at..at + 4], &4000u32.to_le_bytes());
+        // TruncateSUBTRANS: segment 0 (xids < 65536) goes once the oldest
+        // running xid is past it, files and pages; segment 1 stays.
+        s.set_parent(70_000, 69_999);
+        s.flush(&smgr).unwrap();
+        s.truncate(&smgr, 65_536, 70_010);
+        assert!(dir.join("pg_subtrans/0000").exists(), "oldest - 1 is in it");
+        s.truncate(&smgr, 70_001, 70_010);
+        assert!(!dir.join("pg_subtrans/0000").exists());
+        assert!(dir.join("pg_subtrans/0001").exists());
+        assert_eq!((s.parent(5000), s.parent(70_000)), (0, 69_999));
+        s.flush(&smgr).unwrap();
+        assert!(!dir.join("pg_subtrans/0000").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
