@@ -2248,6 +2248,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-321: core lower()/upper()/initcap() are ASCII-only for libc locales, so lower('Ä') = 'Ä' in a UTF-8 database with LC_CTYPE en_US.UTF-8 (stock: 'ä'). Match pg_locale.c / formatting.c str_tolower/str_toupper/str_initcap: libc provider with a UTF-8 ctype → per-character towlower/towupper semantics (macOS libc behaviour to compare against stock on this machine), C/POSIX ctype → ASCII only, builtin provider (PG17 C.UTF-8 / PG_UNICODE_FAST) and ICU per their rules; the database's datctype and COLLATE clauses pick the path. citext then uses it (drop its own ponytail lowering). Check ILIKE, regex (?i), and upper/lower in indexes / expression index consistency.
 - done when: stock test on a database created with LC_CTYPE en_US.UTF-8 and one with C compares lower/upper/initcap/ILIKE/citext over non-ASCII text against stock; regress collate*.sql not worse.
 
+
+### P1-326 libc collation ordering (strcoll) for non-C locales
+- status: doing (p1-326)
+- deps: P1-325
+- owns: crates/types (collation tables/compare), scripts/gen-unicode-tables.py, crates/catalog (collation -> comparator selection)
+- do: from P1-325: libc collations other than C/POSIX compare bytewise; stock uses strcoll/strxfrm (macOS en_US.UTF-8 orders äöü < Äöü < ÄÖÜ). Generate tables from the platform LC_COLLATE like P1-325's ctype tables, use them in ORDER BY, btree, text comparison operators and citext ordering; abbreviated keys must stay consistent.
+
+### P1-327 ctype leftovers: pg_trgm word chars/lowercase, jsonpath .lower()/.upper(), single-byte encodings
+- status: todo
+- deps: P1-325
+- owns: crates/contrib/src/pg_trgm*, crates/query jsonpath, crates/types/src/case_mode.rs
+- do: from P1-325: pg_trgm lowercases ASCII only and treats only ASCII as word chars (stock uses the database ctype); jsonpath .lower()/.upper() use ASCII instead of the default collation's mode; libc ctype in single-byte encodings is treated as the UTF-8 path.
 ### P2-64 autovacuum: launcher and workers (threads), thresholds, anti-wraparound
 - status: doing (p2-64)
 - deps: P1-141
