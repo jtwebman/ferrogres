@@ -227,7 +227,7 @@ pub struct Meta {
 const META: usize = page::HEADER_SIZE;
 
 /// `_bt_getmeta`: check and read the metapage.
-pub(crate) fn read_meta(p: &[u8], name: &str) -> Result<Meta> {
+pub fn read_meta(p: &[u8], name: &str) -> Result<Meta> {
     if opaque_flags(p) & BTP_META == 0 || u32_at(p, META) != BTREE_MAGIC {
         return Err(error!(
             sqlstate::INDEX_CORRUPTED,

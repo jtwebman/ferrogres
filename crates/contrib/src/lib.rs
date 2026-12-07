@@ -96,6 +96,11 @@ pub fn is_module(module: &str) -> bool {
             | "hstore"
             | "fuzzystrmatch"
             | "tablefunc"
+            // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
+            | "pageinspect"
+            | "amcheck"
+            | "pgstattuple"
+            | "pg_visibility"
             // trigger functions and others that run queries live in crates/query
             | "lo"
             | "autoinc"

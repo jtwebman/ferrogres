@@ -1748,3 +1748,23 @@ fn vm_prepare_truncate(
         Ok(Some(blk))
     }
 }
+
+/// contrib/pg_visibility `pg_truncate_visibility_map`: empty the VM fork
+/// (logged as `XLOG_SMGR_TRUNCATE` with `SMGR_TRUNCATE_VM` when the
+/// relation is WAL-logged).
+// matches contrib/pg_visibility/pg_visibility.c pg_truncate_visibility_map
+pub fn truncate_visibility_map(x: &Transaction, rel: RelFileLocator) -> Result<()> {
+    let c = x.cluster();
+    let mut pool = c.buffers.write();
+    let blocks = vm_prepare_truncate(&mut pool, c, rel, 0)?;
+    pool.log_touched()?;
+    if pool.needs_wal(&c.smgr, rel, Fork::Main) {
+        let mut r = Record::new(xlog::RM_SMGR_ID, 0x20 | xlog::XLR_SPECIAL_REL_UPDATE, 0);
+        r.main.u32(0).locator(&rel).u32(2); // SMGR_TRUNCATE_VM
+        c.log(&r, true)?;
+    }
+    if let Some(n) = blocks {
+        pool.truncate_to(&c.smgr, rel, Fork::Vm, n)?;
+    }
+    Ok(())
+}

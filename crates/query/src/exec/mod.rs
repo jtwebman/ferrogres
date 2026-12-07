@@ -3,6 +3,7 @@
 
 pub mod aclfuncs;
 pub mod agg;
+pub mod amcheck;
 pub mod amutils;
 pub mod arrayfuncs;
 pub mod dbsizefuncs;
@@ -22,7 +23,10 @@ pub mod ltreefuncs;
 mod memoize;
 mod mergejoin;
 pub mod modify;
+pub mod pageinspect;
 mod parallel;
+pub mod pgstattuple;
+pub mod pgvisibility;
 mod phj;
 pub mod pubfuncs;
 pub mod rangefuncs;

@@ -103,6 +103,13 @@ pub(crate) struct BrinDesc {
     stored: Vec<Vec<Attr>>,
 }
 
+impl BrinDesc {
+    /// The stored values' types per column (`oi_typcache`).
+    pub(crate) fn stored(&self) -> &[Vec<Attr>] {
+        &self.stored
+    }
+}
+
 fn unsupported(name: &str) -> errors::PgError {
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -676,7 +683,7 @@ impl BrinDesc {
         brin::form_tuple(&self.stored, blk, mt, cx.xact.default_toast_compression())
     }
 
-    fn deform(&self, t: &[u8]) -> Result<MemTuple> {
+    pub(crate) fn deform(&self, t: &[u8]) -> Result<MemTuple> {
         brin::deform_tuple(&self.stored, t)
     }
 
