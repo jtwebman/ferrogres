@@ -7,8 +7,10 @@ mod cube;
 mod earthdistance;
 pub mod hstore;
 mod pg_trgm;
+mod seg;
 
 pub use cube::CubeGist;
+pub use seg::SegGist;
 pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 pub use pg_trgm::{
     GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
@@ -26,6 +28,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "earthdistance" => earthdistance::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol),
+        "seg" => seg::lookup(symbol),
         _ => None,
     }
 }
@@ -34,7 +37,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        "citext" | "cube" | "earthdistance" | "hstore" | "pg_trgm"
+        "citext" | "cube" | "earthdistance" | "hstore" | "pg_trgm" | "seg"
     )
 }
 

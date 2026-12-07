@@ -120,6 +120,9 @@ pub(crate) fn column_opclass(
     if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
         return Ok(Arc::new(contrib::CubeGist));
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("seg") {
+        return Ok(Arc::new(contrib::SegGist));
+    }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
             Arc::new(types::gist::TsvectorOps {
