@@ -1025,6 +1025,7 @@ pub(crate) fn prepare_full(
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.inh_pins = ctx.xact.inh_pins();
     env.scan_advice = plan_advice::scan_advice(ctx, &queries);
+    env.join_advice = plan_advice::join_advice(ctx);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);

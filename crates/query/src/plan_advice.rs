@@ -526,6 +526,7 @@ pub fn parse(s: &str) -> Result<Vec<Item>, String> {
 }
 
 /// One entry of the trove (`pgpa_trove_entry`): a tag and one target.
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub tag: Tag,
     pub target: Target,
@@ -644,6 +645,259 @@ pub(crate) fn scan_advice(
         }
     }
     out
+}
+
+/// The join strategies advice can pick (`PGS_MERGEJOIN_PLAIN` ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Jm {
+    Merge,
+    MergeMat,
+    Nest,
+    NestMat,
+    NestMemoize,
+    Hash,
+}
+
+/// What the supplied advice does to the paths of one proposed join
+/// (`pgpa_planner_apply_join_path_advice`): every strategy off (`deny`),
+/// or all but `only`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Effect {
+    pub deny: bool,
+    pub only: Option<Jm>,
+}
+
+/// `pgpa_itm_type`.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Itm {
+    Equal,
+    KeysAreSubset,
+    TargetsAreSubset,
+    Intersecting,
+    Disjoint,
+}
+
+/// `pgpa_identifiers_cover_target`.
+fn cover(rids: &[Rid], t: &Target, used: &mut [bool]) -> bool {
+    match t {
+        Target::Id(r, _) => {
+            let mut any = false;
+            for (i, x) in rids.iter().enumerate() {
+                if x == r {
+                    used[i] = true;
+                    any = true;
+                }
+            }
+            any
+        }
+        // (every child is visited: they mark identifiers as used)
+        #[allow(clippy::unnecessary_fold)]
+        Target::Ordered(k) | Target::Unordered(k) => {
+            k.iter().fold(true, |ok, c| cover(rids, c, used) && ok)
+        }
+    }
+}
+
+/// `pgpa_identifiers_match_target`.
+fn itm(rids: &[Rid], t: &Target) -> Itm {
+    let mut used = vec![false; rids.len()];
+    let all_t = cover(rids, t, &mut used);
+    let (all, any) = (used.iter().all(|u| *u), used.iter().any(|u| *u));
+    match (all, all_t) {
+        (true, true) => Itm::Equal,
+        (true, false) => Itm::KeysAreSubset,
+        (false, true) => Itm::TargetsAreSubset,
+        (false, false) if any => Itm::Intersecting,
+        _ => Itm::Disjoint,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Jo {
+    Permitted,
+    Denied,
+    Indifferent,
+}
+
+/// `pgpa_join_order_permits_join`.
+fn order_permits(outer: &[Rid], inner: &[Rid], target: &Target) -> Jo {
+    let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
+    let mut target = target;
+    let mut sublist = false;
+    loop {
+        let Target::Ordered(kids) = target else {
+            return Jo::Indifferent;
+        };
+        let mut again = false;
+        for c in kids {
+            if matches!(c, Target::Id(..)) {
+                continue;
+            }
+            let m = itm(&all, c);
+            if m == Itm::Equal || m == Itm::KeysAreSubset {
+                if let Target::Ordered(_) = c {
+                    if kids.len() != 1 {
+                        sublist = true;
+                    }
+                    target = c;
+                    again = true;
+                    break;
+                }
+                return Jo::Indifferent;
+            }
+        }
+        if !again {
+            break;
+        }
+    }
+    let Target::Ordered(kids) = target else {
+        return Jo::Indifferent;
+    };
+    let length = kids.len();
+    let mut outer_length = 1;
+    while outer_length <= length {
+        let prefix = Target::Ordered(kids[..outer_length].to_vec());
+        match itm(outer, &prefix) {
+            Itm::Equal => break,
+            Itm::TargetsAreSubset => outer_length += 1,
+            _ => return Jo::Denied,
+        }
+    }
+    if outer_length < length {
+        return if itm(inner, &kids[outer_length]) == Itm::Equal {
+            Jo::Permitted
+        } else {
+            Jo::Denied
+        };
+    }
+    if sublist { Jo::Denied } else { Jo::Permitted }
+}
+
+/// `pgpa_join_method_permits_join`: whether the join is allowed, and
+/// whether the method is restricted.
+fn method_permits(outer: &[Rid], inner: &[Rid], t: &Target) -> (bool, bool) {
+    match itm(inner, t) {
+        Itm::Equal => return (true, true),
+        Itm::TargetsAreSubset => return (true, false),
+        _ => {}
+    }
+    match itm(outer, t) {
+        Itm::TargetsAreSubset => return (true, false),
+        Itm::Equal => return (false, false),
+        _ => {}
+    }
+    if matches!(t, Target::Id(..)) {
+        return (false, false);
+    }
+    let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
+    (
+        matches!(itm(&all, t), Itm::KeysAreSubset | Itm::Equal),
+        false,
+    )
+}
+
+/// `pgpa_semijoin_permits_join`.
+fn semijoin_permits(
+    outer: &[Rid],
+    inner: &[Rid],
+    t: &Target,
+    outer_nullable: bool,
+) -> (bool, bool) {
+    match itm(outer, t) {
+        Itm::Equal if outer_nullable => return (true, true),
+        Itm::TargetsAreSubset => return (true, false),
+        _ => {}
+    }
+    match itm(inner, t) {
+        Itm::Equal if !outer_nullable => return (true, true),
+        Itm::TargetsAreSubset => return (true, false),
+        _ => {}
+    }
+    let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
+    (
+        matches!(itm(&all, t), Itm::KeysAreSubset | Itm::Equal),
+        false,
+    )
+}
+
+/// The supplied join order, join method and semijoin advice, for the planner.
+pub(crate) fn join_advice(ctx: &crate::QueryCtx) -> Vec<Entry> {
+    let sql = ctx.session.debug_query_string.borrow().clone();
+    let Some(items) = supplied(ctx, &sql).and_then(|s| parse(&s).ok()) else {
+        return Vec::new();
+    };
+    trove(items)
+        .into_iter()
+        .filter(|e| !e.tag.is_scan() && !e.tag.is_rel())
+        .collect()
+}
+
+/// `pgpa_planner_apply_join_path_advice` for one proposed join of `outer`
+/// and `inner` (identifiers in range table order).
+pub(crate) fn join_effect(
+    entries: &[Entry],
+    outer: &[Rid],
+    inner: &[Rid],
+    jt: parser::ast::JoinType,
+) -> Effect {
+    use parser::ast::JoinType as J;
+    let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
+    let (mut permit, mut deny, mut sj_permit, mut sj_deny) = (false, false, false, false);
+    let (mut mask, mut conflict) = (None, false);
+    for e in entries {
+        if itm(&all, &e.target) == Itm::Disjoint {
+            continue;
+        }
+        let m = match e.tag {
+            Tag::JoinOrder => {
+                match order_permits(outer, inner, &e.target) {
+                    Jo::Permitted => permit = true,
+                    Jo::Denied => deny = true,
+                    Jo::Indifferent => {}
+                }
+                continue;
+            }
+            Tag::MergeJoinPlain => Jm::Merge,
+            Tag::MergeJoinMaterialize => Jm::MergeMat,
+            Tag::NestedLoopPlain => Jm::Nest,
+            Tag::NestedLoopMaterialize => Jm::NestMat,
+            Tag::NestedLoopMemoize => Jm::NestMemoize,
+            Tag::HashJoin => Jm::Hash,
+            Tag::SemijoinUnique | Tag::SemijoinNonUnique => {
+                let nullable = matches!(jt, J::UniqueOuter | J::RightSemi);
+                let (ok, restrict) = semijoin_permits(outer, inner, &e.target, nullable);
+                if !ok {
+                    deny = true;
+                } else if restrict {
+                    let unique = matches!(
+                        jt,
+                        J::UniqueInner | J::UniqueOuter | J::UniqueInnerPartial
+                    );
+                    let non_unique = matches!(jt, J::Semi | J::RightSemi);
+                    if unique || non_unique {
+                        if (e.tag == Tag::SemijoinUnique) != unique {
+                            sj_deny = true;
+                        } else {
+                            sj_permit = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let (ok, restrict) = method_permits(outer, inner, &e.target);
+        if !ok {
+            deny = true;
+        } else if restrict {
+            conflict |= mask.is_some_and(|x| x != m);
+            mask = Some(m);
+        }
+    }
+    Effect {
+        deny: (deny && !permit) || (sj_deny && !sj_permit),
+        only: mask.filter(|_| !conflict),
+    }
 }
 
 /// The plan's relation identifiers, by query level and range table index.
@@ -974,9 +1228,15 @@ pub(crate) fn explain(
     p: &crate::plan::Planned,
     sql: &str,
     plan_advice: bool,
+    executing: bool,
 ) -> (Option<String>, Option<String>) {
     let g = ctx.guc.guc();
     if !g.is_loaded("pg_plan_advice") {
+        return (None, None);
+    }
+    // a prepared statement was planned outside EXPLAIN: no details kept
+    // unless always_store_advice_details (pgpa_planner_setup)
+    if executing && !g.bool("pg_plan_advice.always_store_advice_details") {
         return (None, None);
     }
     let always = g.bool("pg_plan_advice.always_explain_supplied_advice");
