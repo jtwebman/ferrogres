@@ -181,7 +181,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: runs a file of queries against two stock servers with zero diffs and flags an injected difference.
 
 ### P1-12 i18n — message catalog
-- status: todo
+- status: doing (p1-12)
 - deps: —
 - owns: crates/errors
 - do: load upstream `.po` files (`src/backend/po/*.po`), look up msgid → msgstr (incl. plural forms), render per language; separate client vs. log language; stable message ID (hash of msgid, document it) sent as an extra ErrorResponse field (pick an unused field code, note it in `DEVIATIONS.md`).
@@ -2168,6 +2168,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/server/src/tcop.rs (Parse/Bind/Execute), crates/query (plan cache revalidation shared with P2-62's Spi::recheck / Prepared::lock)
 - do: from P2-62's gaps: a named prepared statement (Parse once, Bind/Execute many) never locks or revalidates its plan, so after concurrent DDL (DROP INDEX, CREATE UNIQUE INDEX, ALTER COLUMN TYPE, ADD COLUMN with SELECT *) the next Execute runs a stale plan (P2-62 saw unreadable files, corrupted line pointers and a unique index bypassed for the PL/pgSQL equivalent). Stock: exec_bind_message → GetCachedPlan → CheckCachedPlan / AcquireExecutorLocks / RevalidateCachedQuery (also result-shape change: `cached plan must not change result type`). Also utility statements restarted after a lock wait keep the first snapshot like stock (CREATE TABLE AS after a rewrite); stale plans release their locks.
 - done when: a stock test drives named statements over the extended protocol through the P2-62 DDL scenarios (with and without lock wait) and matches stock, including `cached plan must not change result type`.
+
+### P1-316 join_collapse_limit / from_collapse_limit
+- status: todo
+- deps: P1-315, P1-312
+- owns: crates/query/src/plan/joinpath.rs (sub-problem item kind), pullup/deconstruct_jointree
+- do: from P1-312: both are hardcoded at 8; stock's deconstruct_jointree keeps sub-joinlists past the limits (and explicit JOIN syntax at join_collapse_limit = 1). Needs a sub-problem item kind across ~12 match sites in joinpath.rs. Causes join 9405 (x2), 6808, 6977, 10942, part of 4733.
+- done when: those join hunks match; SET join_collapse_limit = 1 forces the written join order like stock.
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: done (slice 3: scroll/WITH HOLD cursor stores and function scans via tuplestore, lazy window partition reads with trim, aggregate ORDER BY/DISTINCT and ordered-set sorts and Incremental Sort external, HashAgg group limit from the planner's entry size, hashed grouping sets spilled together; stock test work_mem_spill_more. Leftovers: HashAgg batch counts ignore transition-state memory (array_agg 9 vs stock 85 batches), top-level Sort not random-access for scroll cursors, IGNORE NULLS windows keep extra rows) (slice 2 done: Tuplestore (exec/tuplestore.rs) with temp-file spill for CTE scans incl. lazy DML CTEs, recursive worktables, Material, window partitions; read pointers, mark/restore, random access; random-access external sort ('external sort'); HashAgg spill partitions (EXPLAIN Planned Partitions/Batches/Disk Usage real); Storage lines real incl. never-executed CTE scans; stock test work_mem_spill_store. Next slice: scroll cursor Portal store, function scans via tuplestore, lazy window partition reads with trim, HashAgg by-ref transition state accounting and group limit, hashed grouping sets spilled together (batch counts), sorts inside aggregates and Incremental Sort external) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
