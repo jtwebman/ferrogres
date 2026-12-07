@@ -2337,6 +2337,14 @@ impl<'a> Node {
                                 return Err(error!(sqlstate::INTERNAL_ERROR, "tableoid is NULL"));
                             };
                             let r = d.as_oid();
+                            // a foreign member's mark is ROW_MARK_COPY
+                            // (select_rowmark_type): nothing to lock
+                            if cx.io.cat.rel(r).is_some_and(|c| c.relkind == b'f') {
+                                let tid = row[m.col].as_ref().map(|d| d.as_bytes());
+                                let tid = tid.map_or((u32::MAX, 0), types::tid::tid_parts);
+                                locked.push((m.relid, r, tid));
+                                continue;
+                            }
                             member = cx.io.cat.rel(r).map(|c| c.relname.clone());
                             let n = member.as_deref().unwrap_or_default();
                             (r, cx.io.cat.locator(cx.cluster, r)?, n)

@@ -2738,7 +2738,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         .len();
         let mut row = modify_row_layout(&q.target_list, nx);
         if !children.is_empty()
-            && matches!(q.command_type, CmdType::Update | CmdType::Delete)
+            && matches!(
+                q.command_type,
+                CmdType::Update | CmdType::Delete | CmdType::Merge
+            )
             && let Plan::Result {
                 tlist,
                 child: Some(c),
@@ -2768,12 +2771,20 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 }
             }
         }
-        // CheckValidResultRel of the members (ExecInitModifyTable)
-        if matches!(q.command_type, CmdType::Update | CmdType::Delete)
-            && let Some(c) =
-                (children.iter()).find(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'))
+        // CheckValidResultRel of the members (ExecInitModifyTable), and
+        // make_modifytable's refusal of MERGE on a foreign one
+        if let Some(c) =
+            (children.iter()).find(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'))
         {
-            return Err(crate::fdw::result_rel_error(cat, c.relid, q.command_type));
+            return Err(match q.command_type {
+                CmdType::Merge => error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot execute MERGE on relation \"%s\"",
+                    cat.rel(c.relid).map_or("", |r| r.relname.as_str())
+                )
+                .detail(crate::tablecmds::relkind_detail(b'f'), vec![]),
+                op => crate::fdw::result_rel_error(cat, c.relid, op),
+            });
         }
         plan = Plan::ModifyTable {
             operation: q.command_type,
