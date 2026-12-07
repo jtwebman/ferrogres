@@ -243,8 +243,6 @@ pub(super) fn simplify_exists(q: &mut Query) -> bool {
         || q.limit_offset.is_some()
         || !q.locked.is_empty()
         || !q.row_marks.is_empty()
-        // ponytail: the GROUP entry isn't turned into a RESULT one
-        || q.group_rte().is_some()
     {
         return false;
     }
@@ -262,6 +260,13 @@ pub(super) fn simplify_exists(q: &mut Query) -> bool {
     q.distinct_clause.clear();
     q.sort_clause.clear();
     q.has_distinct_on = false;
+    // the GROUP entry goes (a RESULT-like entry outside the join tree
+    // keeps the range table's numbering)
+    if let Some((rti, _)) = q.group_rte() {
+        q.rtable[rti - 1].kind = RteKind::Subquery(Box::new(crate::analyze::empty_query(
+            CmdType::Select,
+        )));
+    }
     true
 }
 
