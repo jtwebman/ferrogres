@@ -39,6 +39,7 @@ mod sysfk;
 pub mod sysfuncs;
 pub mod sysviewfuncs;
 mod tablefunc;
+pub mod tablefuncs;
 pub(crate) mod tidscan;
 pub mod tsfuncs;
 mod tuplehash;

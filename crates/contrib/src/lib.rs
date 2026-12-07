@@ -95,6 +95,7 @@ pub fn is_module(module: &str) -> bool {
             | "earthdistance"
             | "hstore"
             | "fuzzystrmatch"
+            | "tablefunc"
             // trigger functions and others that run queries live in crates/query
             | "lo"
             | "autoinc"

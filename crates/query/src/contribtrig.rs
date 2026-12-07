@@ -83,7 +83,7 @@ fn is(c: &TriggerCall, bit: i16) -> bool {
     c.event & bit != 0
 }
 
-fn quote_literal(s: &str) -> String {
+pub(crate) fn quote_literal(s: &str) -> String {
     // quote_literal_cstr: backslashes force an E'' string
     let mut out = String::new();
     if s.contains('\\') {

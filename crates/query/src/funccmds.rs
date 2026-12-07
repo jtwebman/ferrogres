@@ -1827,6 +1827,8 @@ fn validate(
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
                     || (module == "isn" && contrib::isn::is_native(&p.prosrc))
                     || (module == "ltree" && contrib::ltree::is_native(&p.prosrc))
+                    || (module == "tablefunc"
+                        && crate::exec::tablefuncs::native(&p.prosrc).is_some())
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,
