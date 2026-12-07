@@ -2083,7 +2083,7 @@ fn copy_from(
             bin_support(cat, attrs[i].atttypid, false)?;
         }
     }
-    let (force_notnull, force_null, convert) = col_flags(&o, attrs, &attnums)?;
+    let (force_notnull, force_null, convert) = col_flags(o, attrs, &attnums)?;
     // WHERE
     let layout: Layout = attrs
         .iter()

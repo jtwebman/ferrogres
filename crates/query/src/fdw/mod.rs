@@ -150,10 +150,11 @@ pub(crate) fn routine_by_relid(
     }
 }
 
+/// A validator: (catalogs, user, options, the catalog they are for).
+pub(crate) type Validator = fn(&CatalogSnapshot, Oid, &[String], Oid) -> Result<()>;
+
 /// The validator function `prosrc` of a wrapper we implement, if it is one.
-pub(crate) fn validator(
-    prosrc: &str,
-) -> Option<fn(&CatalogSnapshot, Oid, &[String], Oid) -> Result<()>> {
+pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
     (prosrc == "file_fdw_validator").then_some(file_fdw::validator as _)
 }
 
