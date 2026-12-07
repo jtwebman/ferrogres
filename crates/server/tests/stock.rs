@@ -14533,6 +14533,65 @@ fn visibility_with_snapshot_held() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P2-69: a snapshot held in another database holds back only the shared
+/// catalogs' horizon (on-access pruning sets a plain table's VM bits,
+/// VACUUM removes dead rows of plain tables and catalogs, not of a shared
+/// catalog); one held in the same database holds back all of them. What
+/// VACUUM left is counted by pgstattuple (we print no VACUUM VERBOSE).
+#[test]
+fn horizons_per_database() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let vacuum = |r: &str| {
+        format!("vacuum {r};\nselect tuple_count > 0, dead_tuple_count from pgstattuple('{r}');\n")
+    };
+    let script = |t: &str| {
+        format!(
+            "create table {t}(a int, b text) with (fillfactor = 90, autovacuum_enabled = off);\n\
+             insert into {t} select g, repeat('x', 99) from generate_series(1, 500) g;\n\
+             update {t} set b = b where a % 20 = 0;\n\
+             select count(*) from {t};\n\
+             select pg_visibility_map_summary('{t}');\n\
+             select count(*) from pg_check_visible('{t}');\n\
+             create table {t}v(a int) with (autovacuum_enabled = off);\n\
+             insert into {t}v select generate_series(1, 100);\n\
+             delete from {t}v where a % 2 = 0;\n"
+        ) + &vacuum(&format!("{t}v"))
+            + &format!(
+                "comment on table {t} is 'a';\n\
+                 comment on table {t} is 'b';\n\
+                 comment on table {t} is null;\n"
+            )
+            + &vacuum("pg_description")
+            + "comment on database other is 'a';\n\
+               comment on database other is 'b';\n\
+               comment on database other is null;\n"
+            + &vacuum("pg_shdescription")
+    };
+    let outs = [&stock, &ours].map(|s| {
+        let setup = "create extension pg_visibility;\ncreate extension pgstattuple;\n\
+                     create database other;\n";
+        psql_sql(s, "hz69a.sql", setup);
+        let mut out = String::new();
+        for (db, t) in [("other", "o"), ("postgres", "s")] {
+            let (mut w, mut r) = s.connect_to(db);
+            until_ready(&mut r);
+            F::Query("begin isolation level repeatable read; select 1".into())
+                .write(&mut w)
+                .unwrap();
+            until_ready(&mut r);
+            out += &psql_sql(s, "hz69.sql", &script(t));
+            drop(w);
+        }
+        out
+    });
+    assert!(outs[0].contains(" (9,0)\n"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in
