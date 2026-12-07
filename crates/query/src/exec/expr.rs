@@ -580,6 +580,15 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     {
         return Ok((Impl::Native(n), p.proisstrict));
     }
+    // functions of text's bytes in a database that stores other bytes than UTF8
+    if matches!(
+        p.prosrc.as_str(),
+        "textoctetlen" | "bpcharoctetlen" | "md5_text" | "ascii" | "chr"
+    ) && types::mb::stored_differently(cat.encoding())
+        && let Some(n) = super::funcs::native(&p.prosrc)
+    {
+        return Ok((Impl::Native(n), p.proisstrict));
+    }
     // comparisons of types whose ordering needs the catalog
     if ctx {
         let n = (super::record::cmp_native(&p.prosrc))

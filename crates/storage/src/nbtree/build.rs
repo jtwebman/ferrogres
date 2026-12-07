@@ -208,7 +208,7 @@ pub fn build(
     if deduplicate {
         let mut d = Dedup::new(maxalign_down(BLCKSZ * 10 / 100) - ITEMID);
         for (i, t) in tuples.into_iter().enumerate() {
-            let itup = form_tuple(&ix.atts, &t.values, t.tid)?;
+            let itup = ix.form(&t.values, t.tid)?;
             if i == 0 {
                 w.start();
                 d.start_pending(&itup);
@@ -223,7 +223,7 @@ pub fn build(
         }
     } else {
         for (i, t) in tuples.into_iter().enumerate() {
-            let itup = form_tuple(&ix.atts, &t.values, t.tid)?;
+            let itup = ix.form(&t.values, t.tid)?;
             if i == 0 {
                 w.start();
             }

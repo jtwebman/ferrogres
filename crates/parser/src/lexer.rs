@@ -90,6 +90,34 @@ pub struct LexerOptions {
     /// The client encoding is client-only (SJIS, BIG5, GBK, UHC, GB18030):
     /// `PG_ENCODING_IS_CLIENT_ONLY(pg_get_client_encoding())`.
     pub client_only_encoding: bool,
+    /// The server encoding, when text is stored in another than UTF8
+    /// (P1-346b): escaped bytes (`\xE9`) are its characters, and Unicode
+    /// escapes must exist in it (`pg_unicode_to_server`).
+    pub server_encoding: Option<ServerEncoding>,
+}
+
+/// See [`LexerOptions::server_encoding`].
+#[derive(Clone, Copy, Debug)]
+pub struct ServerEncoding {
+    pub name: &'static str,
+    /// Each byte is a character.
+    pub single_byte: bool,
+    /// Bytes of the encoding to UTF8.
+    pub to_utf8: fn(&str, &[u8]) -> Result<Vec<u8>>,
+    /// UTF8 to the encoding.
+    pub from_utf8: fn(&str, &[u8]) -> Result<Vec<u8>>,
+}
+
+impl ServerEncoding {
+    /// `pg_unicode_to_server`'s check of the UTF8 character `ch`.
+    pub(crate) fn check(enc: Option<ServerEncoding>, ch: char) -> Result<()> {
+        match enc {
+            Some(e) if !ch.is_ascii() => {
+                (e.from_utf8)(e.name, ch.encode_utf8(&mut [0; 4]).as_bytes()).map(drop)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The core lexer (upstream's `core_yylex`). Most callers want [`crate::TokenStream`].
@@ -505,7 +533,23 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    pub(crate) fn server_encoding(&self) -> Option<ServerEncoding> {
+        self.opts.server_encoding
+    }
+
     fn push_byte_escape(&self, lit: &mut Vec<u8>, v: u8, saw_non_ascii: &mut bool) {
+        // ponytail: a multibyte server encoding's escaped bytes stay raw
+        // (and fail as UTF8), as do bytes undefined in a single-byte one
+        if let Some(e) = self
+            .opts
+            .server_encoding
+            .filter(|e| e.single_byte && v >= 0x80)
+            && let Ok(u) = (e.to_utf8)(e.name, &[v])
+        {
+            lit.extend_from_slice(&u);
+            *saw_non_ascii = true;
+            return;
+        }
         lit.push(v);
         if v == 0 || v >= 0x80 {
             *saw_non_ascii = true;
@@ -533,6 +577,7 @@ impl<'a> Lexer<'a> {
     fn add_unicode(&self, lit: &mut Vec<u8>, c: u32, p: usize) -> Result<()> {
         match char::from_u32(c).filter(|_| c != 0) {
             Some(ch) => {
+                ServerEncoding::check(self.opts.server_encoding, ch)?;
                 lit.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
                 Ok(())
             }

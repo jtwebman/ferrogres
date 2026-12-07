@@ -788,14 +788,63 @@ pub fn native(prosrc: &str) -> Option<Native> {
             )?;
             Ok(Some(Datum::ByVal(0)))
         }),
+        // Functions of the bytes text is stored as, in the database
+        // encoding (P1-346b, storage::dbenc; in-memory text is UTF8).
+        // matches src/backend/utils/adt/varlena.c textoctetlen, bpcharoctetlen
+        "textoctetlen" | "bpcharoctetlen" => Scalar(|cx, a| {
+            let b = types::mb::to_server(cx.io.cat.encoding(), bytes(&a[0]))?;
+            Ok(Some(Datum::from_i32(b.len() as i32)))
+        }),
+        // matches src/backend/utils/adt/varlena.c md5_text
+        "md5_text" => Scalar(|cx, a| {
+            let b = types::mb::to_server(cx.io.cat.encoding(), bytes(&a[0]))?;
+            Ok(Some(text(types::md5_hex(&b))))
+        }),
+        // matches src/backend/utils/adt/oracle_compat.c ascii
+        "ascii" => Scalar(|cx, a| {
+            let enc = cx.io.cat.encoding();
+            if !types::mb::stored_differently(enc) {
+                return Ok(Some(Datum::from_i32(types::ascii(bytes(&a[0]))?)));
+            }
+            let b = types::mb::to_server(enc, bytes(&a[0]))?;
+            let c = b.first().copied().unwrap_or(0);
+            // pg_encoding_max_length(encoding) > 1
+            if c > 127 && types::mb::encoding_mblen(enc, &[0xff]) > 1 {
+                return Err(error!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "requested character too large"
+                ));
+            }
+            Ok(Some(Datum::from_i32(c as i32)))
+        }),
+        // matches src/backend/utils/adt/oracle_compat.c chr
+        // ponytail: SQL_ASCII databases treat the argument as a code point
+        // (stock: a byte, which may not be UTF8)
+        "chr" => Scalar(|cx, a| {
+            let enc = cx.io.cat.encoding();
+            let n = a[0].as_ref().unwrap().as_i32();
+            if !types::mb::stored_differently(enc) || n <= 127 {
+                return Ok(Some(text(types::chr(n)?)));
+            }
+            let mb = types::mb::encoding_mblen(enc, &[0xff]) > 1;
+            if mb || n > 255 {
+                return Err(error!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "requested character too large for encoding: %u", n as u32
+                ));
+            }
+            Ok(Some(text(types::mb::from_server(enc, &[n as u8])?)))
+        }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_from
-        "pg_convert_from" => Scalar(|_, a| {
+        "pg_convert_from" => Scalar(|cx, a| {
             let enc = enc_arg(
                 &a[1],
                 sqlstate::INVALID_PARAMETER_VALUE,
                 "invalid source encoding name",
             )?;
-            Ok(Some(text(convert_checked(enc, "UTF8", bytes(&a[0]))?)))
+            let db = cx.io.cat.encoding();
+            let b = convert_checked(enc, db, bytes(&a[0]))?;
+            Ok(Some(text(types::mb::from_server(db, &b)?)))
         }),
         // matches src/backend/utils/mb/mbutils.c PG_encoding_to_char
         "PG_encoding_to_char" => Scalar(|_, a| {
@@ -817,13 +866,15 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(text(convert_checked(src, dst, bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_to
-        "pg_convert_to" => Scalar(|_, a| {
+        "pg_convert_to" => Scalar(|cx, a| {
             let enc = enc_arg(
                 &a[1],
                 sqlstate::INVALID_PARAMETER_VALUE,
                 "invalid destination encoding name",
             )?;
-            Ok(Some(text(convert_checked("UTF8", enc, bytes(&a[0]))?)))
+            let db = cx.io.cat.encoding();
+            let b = types::mb::to_server(db, bytes(&a[0]))?;
+            Ok(Some(text(convert_checked(db, enc, &b)?)))
         }),
         // matches src/backend/access/index/amapi.c amvalidate
         // ponytail: every existing operator class validates (btvalidate,
@@ -940,12 +991,23 @@ pub fn sql_value_function(op: parser::ast::SqlValueFunctionOp) -> Option<ScalarF
 /// if a test shows it.
 fn column_size(cx: &FnCx, a: &[Option<Datum>], stored: bool) -> Result<Option<Datum>> {
     let Some(d) = &a[0] else { return Ok(None) };
+    // text is stored in the database encoding (P1-346b)
+    let enc = cx.io.cat.encoding();
     let n = match (cx.io.cat.typ(cx.argtypes[0]).map_or(-1, |t| t.typlen), d) {
         (-1, Datum::Toasted(t)) => t.size as usize,
-        (-1, d) if stored && types::varlena::can_make_short(d.as_bytes().len()) => {
-            1 + d.as_bytes().len()
+        (-1, d) => {
+            let len = match cx.io.cat.base_type(cx.argtypes[0]) {
+                25 | 1042 | 1043 | 114 | 142 if types::mb::stored_differently(enc) => {
+                    types::mb::to_server(enc, d.as_bytes())?.len()
+                }
+                _ => d.as_bytes().len(),
+            };
+            if stored && types::varlena::can_make_short(len) {
+                1 + len
+            } else {
+                4 + len
+            }
         }
-        (-1, d) => 4 + d.as_bytes().len(),
         (-2, d) => d.as_bytes().len() + 1,
         (len, _) => len as usize,
     };
@@ -1580,6 +1642,17 @@ pub(crate) fn prng<T>(cx: &FnCx, f: impl FnOnce(&mut Prng) -> T) -> Result<T> {
 /// `pg_convert`: the source is verified, then converted.
 fn convert_checked(src: &str, dst: &str, b: &[u8]) -> Result<Vec<u8>> {
     types::mb::verify(src, b)?;
+    // pg_do_encoding_conversion: FindDefaultConversionProc
+    if !b.is_empty()
+        && src != dst
+        && ![src, dst].contains(&"SQL_ASCII")
+        && !types::mb::has_conversion(src, dst)
+    {
+        return Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "default conversion function for encoding \"%s\" to \"%s\" does not exist", src, dst
+        ));
+    }
     types::mb::convert(src, dst, b)
 }
 

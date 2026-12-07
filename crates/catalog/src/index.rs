@@ -932,8 +932,9 @@ impl CatalogSnapshot {
                 "on" | "true" | "yes" | "1" | "t" | "y"
             )
         });
+        let loc = self.locator(c, index)?;
         Ok(BtIndex {
-            loc: self.locator(c, index)?,
+            loc,
             name: rel.relname.clone(),
             heap_name: heap.relname.clone(),
             atts: self.columns(index).iter().map(|a| a.attr()).collect(),
@@ -942,6 +943,7 @@ impl CatalogSnapshot {
             nulls_not_distinct: ind.indnullsnotdistinct,
             fillfactor,
             deduplicate,
+            enc: storage::dbenc::of(c, loc.db),
         })
     }
 

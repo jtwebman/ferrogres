@@ -808,6 +808,7 @@ fn toast_btindex(
         nulls_not_distinct: false,
         fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
         deduplicate: true,
+        enc: "UTF8",
     })
 }
 

@@ -18,6 +18,105 @@ use errors::{error, sqlstate};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, OnceLock};
 
+/// `pg_enc2name_tbl` names by encoding id (src/common/encnames.c); id 7
+/// is unused in 19.
+pub const ENCODINGS: [&str; 42] = [
+    "SQL_ASCII",
+    "EUC_JP",
+    "EUC_CN",
+    "EUC_KR",
+    "EUC_TW",
+    "EUC_JIS_2004",
+    "UTF8",
+    "",
+    "LATIN1",
+    "LATIN2",
+    "LATIN3",
+    "LATIN4",
+    "LATIN5",
+    "LATIN6",
+    "LATIN7",
+    "LATIN8",
+    "LATIN9",
+    "LATIN10",
+    "WIN1256",
+    "WIN1258",
+    "WIN866",
+    "WIN874",
+    "KOI8R",
+    "WIN1251",
+    "WIN1252",
+    "ISO_8859_5",
+    "ISO_8859_6",
+    "ISO_8859_7",
+    "ISO_8859_8",
+    "WIN1250",
+    "WIN1253",
+    "WIN1254",
+    "WIN1255",
+    "WIN1257",
+    "KOI8U",
+    "SJIS",
+    "BIG5",
+    "GBK",
+    "UHC",
+    "GB18030",
+    "JOHAB",
+    "SHIFT_JIS_2004",
+];
+
+/// `pg_encoding_to_char`: "" for an invalid id.
+pub fn encoding_name(enc: i32) -> &'static str {
+    usize::try_from(enc)
+        .ok()
+        .and_then(|i| ENCODINGS.get(i))
+        .unwrap_or(&"")
+}
+
+/// Whether text in server encoding `enc` is stored as other bytes than our
+/// in-memory UTF8 (P1-346b): every server encoding but UTF8 and SQL_ASCII.
+pub fn stored_differently(enc: &str) -> bool {
+    !matches!(enc, "UTF8" | "SQL_ASCII" | "")
+}
+
+/// Whether pg_conversion.dat has a default conversion from `a` to `b`
+/// (`FindDefaultConversionProc`): every encoding to and from UTF8, plus
+/// these pairs both ways. Not SQL_ASCII, which needs none.
+pub fn has_conversion(a: &str, b: &str) -> bool {
+    const PAIRS: &[(&str, &str)] = &[
+        ("KOI8R", "WIN1251"),
+        ("KOI8R", "WIN866"),
+        ("WIN866", "WIN1251"),
+        ("ISO_8859_5", "KOI8R"),
+        ("ISO_8859_5", "WIN1251"),
+        ("ISO_8859_5", "WIN866"),
+        ("EUC_JP", "SJIS"),
+        ("EUC_TW", "BIG5"),
+        ("LATIN2", "WIN1250"),
+        ("EUC_JIS_2004", "SHIFT_JIS_2004"),
+    ];
+    a != b
+        && a != "SQL_ASCII"
+        && b != "SQL_ASCII"
+        && (a == "UTF8" || b == "UTF8" || PAIRS.contains(&(a, b)) || PAIRS.contains(&(b, a)))
+}
+
+/// Text of the database encoding `enc` from its UTF8 in-memory form.
+pub fn to_server(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
+    if !stored_differently(enc) || s.is_ascii() {
+        return Ok(s.to_vec());
+    }
+    from_utf8(enc, s)
+}
+
+/// The UTF8 in-memory form of text stored in the database encoding `enc`.
+pub fn from_server(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
+    if !stored_differently(enc) || s.is_ascii() {
+        return Ok(s.to_vec());
+    }
+    to_utf8(enc, s)
+}
+
 struct Map {
     fwd: Vec<(u32, u32)>,
     rev: Vec<(u32, u32)>,

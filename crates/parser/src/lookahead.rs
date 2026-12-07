@@ -112,7 +112,8 @@ impl<'a> TokenStream<'a> {
             self.lookahead = Some(next);
             (b'\\', end)
         };
-        let mut s = udeescape(self.sql(), &raw, escape, start)?;
+        let enc = self.lexer.server_encoding();
+        let mut s = udeescape(self.sql(), &raw, escape, start, enc)?;
         let kind = if ident {
             self.lexer.truncate_identifier(&mut s);
             TokenKind::Ident(s)
@@ -126,7 +127,13 @@ impl<'a> TokenStream<'a> {
 /// parser.c str_udeescape. `pos` is the byte offset of the `U&` token; error
 /// cursors are `pos + 3 + offset in the literal`, exactly as upstream computes them
 /// (so they drift after a doubled quote or a string continuation, like upstream).
-fn udeescape(sql: &str, s: &str, escape: u8, pos: usize) -> Result<String> {
+fn udeescape(
+    sql: &str,
+    s: &str,
+    escape: u8,
+    pos: usize,
+    enc: Option<crate::lexer::ServerEncoding>,
+) -> Result<String> {
     let b = s.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     let hex = |from: usize, n: usize| -> Option<u32> {
@@ -182,7 +189,9 @@ fn udeescape(sql: &str, s: &str, escape: u8, pos: usize) -> Result<String> {
         if is_surrogate_first(c) {
             pair_first = c;
         } else {
-            out.push(char::from_u32(c).ok_or_else(|| invalid_pair(i))?);
+            let ch = char::from_u32(c).ok_or_else(|| invalid_pair(i))?;
+            crate::lexer::ServerEncoding::check(enc, ch).map_err(|e| e.position(errpos(i)))?;
+            out.push(ch);
         }
         i += len;
     }

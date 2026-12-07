@@ -1911,6 +1911,7 @@ fn index_info(
             nulls_not_distinct: false,
             fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
             deduplicate: true,
+            enc: "UTF8",
         };
         (bt, None)
     } else if is_gin {
@@ -1927,6 +1928,7 @@ fn index_info(
             nulls_not_distinct: false,
             fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
             deduplicate: true,
+            enc: "UTF8",
         };
         (bt, Some(g))
     } else {
