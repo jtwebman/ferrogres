@@ -18,6 +18,8 @@ Decisions that need a human. Agents: add here, then work on something else.
 
 - Q4. zstd page images in WAL (P2-3b). Stock is built with `-Dzstd=enabled`, so a stock server with `wal_compression = zstd` writes full-page images we can't decompress: our crash recovery of its WAL stops with stock's "could not restore image ... compressed with zstd not supported by build" (an error, never a silent skip). pglz and lz4 are done without dependencies (types crate). Options: (a) the `zstd` crate (C libzstd via `cc`/pkg-config: fast, complete, a native build dependency, not WASM-friendly); (b) `ruzstd` (pure Rust decoder only, ~small, WASM-friendly; enough for redo, and for `pg_basebackup`/`COPY` decompression later); (c) write our own zstd frame decoder in the types crate (~1500 lines: FSE/Huffman tables, sequences; no dependency, the most work); (d) leave it unsupported (users who set `wal_compression = zstd` on stock can't have us recover that WAL). Recommendation: (b), or (c) if no new dependencies at all is the rule.
 
+- Q5. pgcrypto (25 contrib tests, P1-318): needs md5/sha1/sha2, HMAC, crypt (md5, blowfish/bcrypt, DES, xDES), AES and Blowfish ciphers, and OpenPGP (pgp_sym_*, pgp_pub_* incl. RSA/ElGamal, zlib compression, S2K). Options: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, rsa, flate2/miniz_oxide): fast to do, ~10 small pure-Rust deps, WASM-friendly; (b) hand-write it all (several thousand lines, risky for crypto); (c) leave pgcrypto for later. Recommend (a). Core already has md5/sha2 for SCRAM: check what's reusable either way.
+
 Answered:
 - Q3. ICU collations: (b) implement the Unicode Collation Algorithm in Rust with generated CLDR root tables (no ICU dependency, WASM-friendly), root first, then attributes/tailorings. Tasks P1-244, P1-245.
 - Q1. Push finished tasks straight to `main`. No GitHub Actions CI until a beta (CPU credits); all checks run locally via `scripts/check.sh`.
@@ -2182,6 +2184,62 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/joinpath.rs (sub-problem item kind), pullup/deconstruct_jointree
 - do: from P1-312: both are hardcoded at 8; stock's deconstruct_jointree keeps sub-joinlists past the limits (and explicit JOIN syntax at join_collapse_limit = 1). Needs a sub-problem item kind across ~12 match sites in joinpath.rs. Causes join 9405 (x2), 6808, 6977, 10942, part of 4733.
 - done when: those join hunks match; SET join_collapse_limit = 1 forces the written join order like stock.
+
+### P1-317 btree_gist and btree_gin opclasses (contrib, 62 tests)
+- status: doing (p1-317)
+- deps: P0-8
+- owns: crates/contrib (btree_gist.rs, btree_gin.rs), crates/query gistutil/ginutil hooks as needed
+- do: from P0-8 (contrib 6/165): bind btree_gist / btree_gin's C symbols to Rust impls: gist consistent/union/compress/decompress/penalty/picksplit/same/distance/fetch/sortsupport for every type the tests cover (int2/4/8, float4/8, numeric, text/bpchar/bytea, date/time/timetz/timestamp/tz/interval, oid, cash, macaddr/8, inet/cidr, uuid, bit/varbit, enum, bool), gin extractValue/extractQuery/consistent/comparePartial; register in contrib's lookup/is_module like citext/pg_trgm.
+- done when: FERRO_CONTRIB_ONLY='btree_gist|btree_gin' scripts/contrib-regress.sh passes both modules; contrib count up by 62.
+
+### P1-318 pgcrypto (contrib, 25 tests)
+- status: todo (blocked on Q5)
+- deps: P0-8
+- owns: crates/contrib/src/pgcrypto.rs
+- do: digest, hmac, crypt/gen_salt (md5, bf, des, xdes), encrypt/decrypt (aes, bf), pgp_sym_*, pgp_pub_*, armor/dearmor, gen_random_bytes/uuid.
+- done when: pgcrypto 25/25 in contrib-regress.
+
+### P1-319 small function-only contrib modules (~14 tests)
+- status: todo
+- deps: P0-8
+- owns: crates/contrib
+- do: fuzzystrmatch (2), unaccent + rules file (1), dict_int (1), dict_xsyn (1), tablefunc (1), lo (1), tsm_system_rows (1), tsm_system_time (1), spi autoinc/refint/moddatetime/insert_username (2), passwordcheck (1).
+- done when: those modules pass in contrib-regress.
+
+### P1-320 data-type contrib modules: hstore, cube, earthdistance, seg, ltree, isn, intarray
+- status: todo
+- deps: P0-8
+- owns: crates/contrib (one file per module)
+- do: hstore (2), cube (2) then earthdistance (1), seg (3), ltree (1), isn (1), intarray (1: query_int, @@, gist__int_ops/gin__int_ops). Split per module across agents.
+- done when: each module passes in contrib-regress.
+
+### P1-321 core gaps found by contrib: extension schema selection, citext leftovers
+- status: todo
+- deps: P0-8
+- owns: crates/query/src/extension.rs, crates/contrib/src/citext.rs
+- do: seg's `no schema has been selected to create in` (a SQL-only extension script path; stock's extension.c search_path handling), citext create_index_acl (missing ERROR 42704), citext_utf8 (case folding returns f instead of t).
+- done when: seg's `security` test passes; citext 3/3.
+
+### P1-322 introspection contrib modules: pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache, bloom
+- status: todo
+- deps: P0-8
+- owns: crates/contrib, storage accessors
+- do: pageinspect (8), amcheck (4; core has some amcheck: reuse), pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache evict/mark_dirty, bloom (index AM).
+- done when: those modules pass in contrib-regress.
+
+### P1-323 FDW infrastructure, file_fdw, postgres_fdw, dblink
+- status: todo
+- deps: P0-8
+- owns: new crates (fdw, libpq-style client), crates/query (FDW API: ForeignScan/ModifyTable)
+- do: CREATE FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE plumbing + FdwRoutine in Rust, file_fdw (1), postgres_fdw (2), dblink (1) with a Rust protocol client.
+- done when: those modules pass in contrib-regress.
+
+### P1-324 EXPLAIN extension options and hooks: pg_overexplain, auto_explain, pg_plan_advice
+- status: todo
+- deps: P0-8
+- owns: crates/query/src/explain, planner/executor hooks
+- do: EXPLAIN options range_table/debug, plan_advice, auto_explain (log on statement end), pg_stash_advice.
+- done when: those modules pass in contrib-regress.
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: done (slice 3: scroll/WITH HOLD cursor stores and function scans via tuplestore, lazy window partition reads with trim, aggregate ORDER BY/DISTINCT and ordered-set sorts and Incremental Sort external, HashAgg group limit from the planner's entry size, hashed grouping sets spilled together; stock test work_mem_spill_more. Leftovers: HashAgg batch counts ignore transition-state memory (array_agg 9 vs stock 85 batches), top-level Sort not random-access for scroll cursors, IGNORE NULLS windows keep extra rows) (slice 2 done: Tuplestore (exec/tuplestore.rs) with temp-file spill for CTE scans incl. lazy DML CTEs, recursive worktables, Material, window partitions; read pointers, mark/restore, random access; random-access external sort ('external sort'); HashAgg spill partitions (EXPLAIN Planned Partitions/Batches/Disk Usage real); Storage lines real incl. never-executed CTE scans; stock test work_mem_spill_store. Next slice: scroll cursor Portal store, function scans via tuplestore, lazy window partition reads with trim, HashAgg by-ref transition state accounting and group limit, hashed grouping sets spilled together (batch counts), sorts inside aggregates and Incremental Sort external) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
