@@ -260,6 +260,7 @@ PgAttribute = 1249; {
     attidentity: u8, attgenerated: u8, attisdropped: bool, attislocal: bool,
     attinhcount: i16, attcollation: Oid, attoptions: Option<Vec<String>>,
     attmissingval: Option<Datum>, attstattarget: Option<i16>,
+    attfdwoptions: Option<Vec<String>>,
 });
 
 impl PgAttribute {

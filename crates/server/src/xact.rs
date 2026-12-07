@@ -138,6 +138,8 @@ pub struct Xact {
     )>,
     /// The session's pending NOTIFYs and LISTENs, told of subtransactions.
     pub notify: Option<Notify>,
+    /// postgres_fdw's connections, told of (sub)transaction ends.
+    pub pgfdw: Option<std::rc::Rc<std::cell::RefCell<query::FdwConnCache>>>,
     /// PREPARE TRANSACTION's gid and the user preparing.
     prepare: Option<(String, Oid)>,
 }
@@ -237,6 +239,7 @@ impl Xact {
             generation: 0,
             stats: None,
             notify: None,
+            pgfdw: None,
             notices: Vec::new(),
             storage,
             tx: None,
@@ -831,6 +834,7 @@ impl Xact {
     /// `CommitTransaction`: commit the storage transaction and publish its
     /// catalog changes.
     fn commit_transaction(&mut self, guc: &mut Guc) -> Result<(), PgError> {
+        self.fdw_event(query::FdwXactEvent::PreCommit, 1)?;
         guc.end_nest_level(true, 1);
         self.generation += 1;
         self.snapshot = None;
@@ -864,6 +868,19 @@ impl Xact {
                 }
                 Err(_) => n.borrow_mut().abort(),
             }
+        }
+        r
+    }
+
+    /// `pgfdw_xact_callback` and `pgfdw_subxact_callback`.
+    fn fdw_event(&self, event: query::FdwXactEvent, level: usize) -> Result<(), PgError> {
+        let Some(c) = &self.pgfdw else {
+            return Ok(());
+        };
+        let mut warnings = Vec::new();
+        let r = query::fdw_xact_callback(c, event, level, &mut warnings);
+        for w in &warnings {
+            crate::session::log(w);
         }
         r
     }
@@ -906,6 +923,7 @@ impl Xact {
     /// [`Xact::cleanup_transaction`]. The session goes back to the
     /// committed catalogs.
     fn abort_transaction(&mut self, guc: &mut Guc) {
+        let _ = self.fdw_event(query::FdwXactEvent::Abort, 1);
         guc.end_nest_level(false, 1);
         self.inplace_done();
         if let Some((n, _, _)) = &self.notify {
@@ -1065,6 +1083,7 @@ impl Xact {
     fn commit_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(true, self.cur().guc_level);
         if let (Some(tx), true) = (&self.tx, self.cur().started) {
+            let _ = self.fdw_event(query::FdwXactEvent::SubPreCommit, tx.nest_level() + 1);
             self.stats_sub_end(true);
             self.notify_sub(Some(true));
             tx.commit_sub();
@@ -1088,6 +1107,9 @@ impl Xact {
         guc.end_nest_level(false, self.cur().guc_level);
         self.inplace_done();
         if self.cur().started {
+            if let Some(tx) = &self.tx {
+                let _ = self.fdw_event(query::FdwXactEvent::SubAbort, tx.nest_level() + 1);
+            }
             self.stats_sub_end(false);
             self.notify_sub(Some(false));
         }
