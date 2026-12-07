@@ -15,6 +15,7 @@
 //! "hashed SubPlan".
 
 mod deparse;
+mod overexplain;
 pub(crate) use deparse::member_rti;
 pub mod format;
 
@@ -51,6 +52,11 @@ pub struct Opts {
     pub serialize_binary: bool,
     pub io: bool,
     pub format: Format,
+    /// pg_overexplain's DEBUG and RANGE_TABLE.
+    pub debug: bool,
+    pub range_table: bool,
+    /// pg_plan_advice's PLAN_ADVICE.
+    pub plan_advice: bool,
 }
 
 /// define.c `defGetString`.
@@ -102,7 +108,7 @@ fn def_bool(d: &DefElem) -> Result<bool> {
 }
 
 /// `ParseExplainOptionList`.
-pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
+pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
     let pos = |e: errors::PgError, loc: i32| {
         if loc >= 0 {
             e.position(parser::char_position(sql, loc as usize))
@@ -125,6 +131,9 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
         serialize_binary: false,
         io: false,
         format: Format::Text,
+        debug: false,
+        range_table: false,
+        plan_advice: false,
     };
     let (mut timing, mut buffers, mut summary) = (None, None, None);
     for d in list {
@@ -171,6 +180,14 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
                     "yaml" => Format::Yaml,
                     p => return Err(bad_value(p)),
                 }
+            }
+            // ApplyExtensionExplainOption
+            "debug" if crate::modules::explain_option(g, "debug") => o.debug = def_bool(d)?,
+            "range_table" if crate::modules::explain_option(g, "range_table") => {
+                o.range_table = def_bool(d)?
+            }
+            "plan_advice" if crate::modules::explain_option(g, "plan_advice") => {
+                o.plan_advice = def_bool(d)?
             }
             _ => {
                 return Err(pos(
@@ -298,7 +315,7 @@ fn show_scan_io(out: &mut Out, (hits, reads): (i64, i64)) {
 
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    let opts = options(sql, &stmt.options)?;
+    let opts = options(sql, &stmt.options, &ctx.guc.guc())?;
     let start = std::time::Instant::now();
     let blocks = || {
         let l = ctx.session.stats.borrow();
@@ -407,6 +424,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    ex.result_relation = prepared.query.result_relation;
+    ex.no_rtable = prepared.query.rtable.is_empty();
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     let mut ser_blocks = (0i64, 0i64);
     // ExecutorStart checks permissions also for a plain EXPLAIN
@@ -525,13 +544,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             .show_opt("compute_query_id")
             .is_some_and(|v| v == "on")
     {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        // ponytail: hash of the statement text, not a jumble of its tree
-        // (queryjumblefuncs.c): same text same id, constants not ignored.
-        sql.hash(&mut h);
-        ex.out
-            .integer("Query Identifier", None, (h.finish() as i64) | 1);
+        let id = crate::stash_advice::query_id(sql);
+        ex.out.integer("Query Identifier", None, id);
     }
     // Planning: buffer and/or memory usage
     let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks);
@@ -605,6 +619,24 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         }
         ex.out.close_group("Serialization", true);
     }
+    // explain_per_plan_hook of the loaded modules, in load order
+    let libs = ctx.guc.guc().loaded_libraries().to_vec();
+    for lib in libs {
+        match lib.as_str() {
+            "pg_overexplain" => ex.overexplain_plan(&prepared, sql),
+            "pg_plan_advice" => {
+                let (fb, generated) =
+                    crate::plan_advice::explain(ctx, &prepared.plan, sql, opts.plan_advice);
+                if let Some(fb) = fb {
+                    text_multiline(&mut ex.out, "Supplied Plan Advice", &fb);
+                }
+                if let Some(g) = generated {
+                    text_multiline(&mut ex.out, "Generated Plan Advice", &g);
+                }
+            }
+            _ => {}
+        }
+    }
     if opts.summary && opts.analyze {
         ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
     }
@@ -628,6 +660,75 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         notices,
         rows: Some((vec![result_column(&opts)], rows)),
     })
+}
+
+/// pg_plan_advice_explain_text_multiline: each line of `value` indented
+/// below the label in text format (nothing if empty).
+fn text_multiline(out: &mut Out, label: &str, value: &str) {
+    if out.format != Format::Text {
+        out.text(label, value);
+        return;
+    }
+    if value.is_empty() {
+        return;
+    }
+    out.indent_text();
+    out.buf.push_str(&format!("{label}:\n"));
+    out.indent += 1;
+    for l in value.strip_suffix('\n').unwrap_or(value).split('\n') {
+        out.indent_text();
+        out.buf.push_str(l);
+        out.buf.push('\n');
+    }
+    out.indent -= 1;
+}
+
+/// auto_explain's plan text (explain_ExecutorEnd): the query text, then
+/// `ExplainPrintPlan` (with `stats` for ANALYZE), the triggers and the
+/// per-plan hooks, without the trailing newline.
+pub(crate) fn auto_explain_text(
+    ctx: &QueryCtx,
+    p: &Planned,
+    opts: &Opts,
+    ext: &[Option<types::Datum>],
+    stats: Option<Instrumentation>,
+    triggers: bool,
+) -> String {
+    let mut ex = Ex::with_params(ctx, p, opts, Params::from_guc(&ctx.guc.guc()), ext.to_vec());
+    ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    ex.stats = stats;
+    ex.out.begin();
+    // ExplainQueryText
+    let sql = ctx.session.debug_query_string.borrow().clone();
+    ex.out.text("Query Text", &sql);
+    let top = p.levels.len().saturating_sub(1);
+    let mut trivial = HashSet::new();
+    let root = shown_root(&p.plan);
+    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
+    ex.trivial = trivial;
+    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
+    if opts.settings {
+        let set = ctx.guc.guc().explain_options();
+        if opts.format != Format::Text {
+            ex.out.open_group("Settings", Some("Settings"), true);
+            for (n, v) in &set {
+                ex.out.text(n, v);
+            }
+            ex.out.close_group("Settings", true);
+        } else if !set.is_empty() {
+            let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
+            ex.out.text("Settings", &v.join(", "));
+        }
+    }
+    if triggers {
+        ex.triggers();
+    }
+    ex.out.end();
+    let mut s = std::mem::take(&mut ex.out.buf);
+    if s.ends_with('\n') {
+        s.pop();
+    }
+    s
 }
 
 /// The plan nodes below `p`, across query levels.
@@ -677,8 +778,8 @@ pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
 }
 
 /// `ExplainResultDesc` of a parsed EXPLAIN (for Describe).
-pub fn result_columns(sql: &str, stmt: &ExplainStmt) -> Result<Vec<Column>> {
-    Ok(vec![result_column(&options(sql, &stmt.options)?)])
+pub fn result_columns(sql: &str, stmt: &ExplainStmt, g: &guc::Guc) -> Result<Vec<Column>> {
+    Ok(vec![result_column(&options(sql, &stmt.options, g)?)])
 }
 
 /// `ExplainResultDesc`.
@@ -1492,6 +1593,11 @@ pub(crate) struct Ex<'a> {
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
     stats: Option<Instrumentation>,
+    /// pg_overexplain: the next `plan_node_id`; the statement's result
+    /// relation; and whether its range table is empty (an RTE_RESULT).
+    plan_node_id: std::cell::Cell<usize>,
+    result_relation: usize,
+    no_rtable: bool,
     /// Rescans of the node being shown (a nested loop's inner side).
     mult: f64,
     /// Values of the external Params (EXPLAIN EXECUTE of a generic plan).
@@ -1586,6 +1692,9 @@ impl<'a> Ex<'a> {
             windows: HashMap::new(),
             ctx,
             stats: None,
+            plan_node_id: Default::default(),
+            result_relation: 0,
+            no_rtable: false,
             mult: 1.0,
             ext_params,
         };
@@ -2760,6 +2869,20 @@ impl<'a> Ex<'a> {
             show_buffer_usage(&mut self.out, blocks, t);
         }
         self.show_workers(&sh);
+        // explain_per_node_hook
+        if self.opts.debug || self.opts.range_table {
+            self.overexplain_node(p, lvl);
+        }
+        // ExplainMissingMembers (after the hook, a property of the parent)
+        if let Plan::Append { .. } = p {
+            let removed = self
+                .pruned
+                .get(&(p as *const Plan))
+                .map_or(0, |k| k.iter().filter(|k| !**k).count());
+            if removed > 0 || self.out.format != Format::Text {
+                self.out.integer("Subplans Removed", None, removed as i64);
+            }
+        }
         if let Plan::NestLoop { params, outer, .. } = p {
             for (id, e) in params {
                 let s = self.referent(e, outer, lvl);
@@ -4310,13 +4433,6 @@ impl<'a> Ex<'a> {
                 if !merge.is_empty() {
                     let k = self.keys(p, lvl, merge.iter().map(|k| (k.col, Some(k))));
                     self.out.list("Sort Key", &k);
-                }
-                let removed = self
-                    .pruned
-                    .get(&(p as *const Plan))
-                    .map_or(0, |k| k.iter().filter(|k| !**k).count());
-                if removed > 0 || self.out.format != Format::Text {
-                    self.out.integer("Subplans Removed", None, removed as i64);
                 }
             }
             // show_modifytable_info: the target tables of an inherited

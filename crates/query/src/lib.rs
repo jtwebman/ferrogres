@@ -92,8 +92,11 @@ mod conversioncmds;
 mod crypt;
 mod extstats_build;
 mod locmds;
+pub mod modules;
 mod notify;
 mod passwordcheck;
+mod plan_advice;
+pub mod stash_advice;
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -303,6 +306,10 @@ pub struct Session {
     pub(crate) trigger_depth: Cell<u32>,
     /// contrib/passwordcheck is loaded (`check_password_hook` is set).
     pub password_check: Cell<bool>,
+    /// The text of the statement the client sent (`debug_query_string`).
+    pub debug_query_string: RefCell<std::rc::Rc<str>>,
+    /// pg_stash_advice's stashes; the server shares one among sessions.
+    pub advice_stashes: stash_advice::SharedStashes,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -1017,6 +1024,7 @@ pub(crate) fn prepare_full(
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.inh_pins = ctx.xact.inh_pins();
+    env.scan_advice = plan_advice::scan_advice(ctx, &queries);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
@@ -1412,9 +1420,16 @@ fn execute_params_ex(
             sink(out, n)?;
         }
     } else {
+        let ae = modules::auto_explain_start(ctx);
         let mut cx = exec_cx(p, ctx);
         cx.snapshot = &snap;
         cx.ext_params = ext.to_vec();
+        if let Some(a) = &ae
+            && a.analyze
+        {
+            cx.instr = Some(exec::instr::Instrumentation::new(a.timing));
+            cx.instrument_ctes()?;
+        }
         count = run_datums(&cx, p, early_rows, &mut |r| {
             let out = output_row(&cx.io, cols, r)?;
             let mut n = Vec::new();
@@ -1427,6 +1442,9 @@ fn execute_params_ex(
             sink(out, n)
         })?;
         pending.extend(cx.notices.take());
+        if let Some(a) = ae {
+            modules::auto_explain_end(ctx, p, a, cx.instr.take(), ext);
+        }
     }
     if p.query.command_type != CmdType::Select && p.query.returning_list.is_empty() {
         let io = io_cx(ctx);

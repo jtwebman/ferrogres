@@ -252,6 +252,7 @@ fn needs_executor(stmt: &Stmt) -> bool {
             | Stmt::VariableShow(_)
             | Stmt::Copy(_)
             | Stmt::Load(_)
+            | Stmt::AlterSystem(_)
     ) && !query::utility::handles_utility(stmt)
         && !crate::dbcommands::handles(stmt)
 }
@@ -590,8 +591,15 @@ impl Session {
                 if matches!(n.severity, Severity::Log | Severity::Warning) {
                     crate::session::log(&n);
                 }
-            } else if n.severity >= min || n.severity == Severity::Info {
-                B::from_error_in(&n, cat.as_deref()).encode(out);
+            } else {
+                // is_log_level_output (log_min_messages = warning): LOGs
+                // go to the server log too
+                if n.severity == Severity::Log {
+                    crate::session::log(&n);
+                }
+                if n.severity >= min || n.severity == Severity::Info {
+                    B::from_error_in(&n, cat.as_deref()).encode(out);
+                }
             }
         }
     }
@@ -723,6 +731,7 @@ impl Session {
         self.prepared.remove(&b""[..]);
         self.portals.remove(&b""[..]);
         let sql = utf8(q)?;
+        *self.query.debug_query_string.borrow_mut() = sql.into();
         let stmts = self.parse(sql)?;
         // Several statements run in one implicit transaction block.
         let implicit = stmts.len() > 1;
@@ -1447,13 +1456,7 @@ impl Session {
                         l.filename.as_str()
                     ));
                 }
-                if l.filename
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|f| f.split('.').next() == Some("plpgsql"))
-                {
-                    self.guc.mark_prefix_reserved("plpgsql");
-                }
+                query::modules::load(&mut self.guc, &l.filename);
                 // ponytail: passwordcheck's GUC stays a placeholder (no range check,
                 // prefix not reserved)
                 if l.filename
@@ -1464,6 +1467,16 @@ impl Session {
                     self.query.password_check.set(true);
                 }
                 Ok(Done::tag("LOAD"))
+            }
+            // standard_ProcessUtility T_AlterSystemStmt
+            Stmt::AlterSystem(a) => {
+                self.xact.prevent_in_block("ALTER SYSTEM")?;
+                let value = self.setting_value(&a.setstmt)?;
+                let name = (a.setstmt.kind != parser::ast::VariableSetKind::ResetAll)
+                    .then(|| a.setstmt.name.as_deref().unwrap_or(""));
+                self.guc
+                    .alter_system(name, value.as_deref(), self.superuser)?;
+                Ok(Done::tag("ALTER SYSTEM"))
             }
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
             s if query::utility::handles_utility(s) => self.run_utility(sql, s),
@@ -2003,7 +2016,7 @@ impl Session {
             } else if let Stmt::Fetch(f) = &raw.stmt {
                 result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
             } else if let Stmt::Explain(e) = &raw.stmt {
-                result = Some(query::explain::result_columns(sql, e)?);
+                result = Some(query::explain::result_columns(sql, e, &self.guc)?);
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
                 // (the first Bind uses this plan while it is good)
@@ -2254,6 +2267,7 @@ impl Session {
         let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
         let ext = portal.params.clone();
         let sql = portal.stmt.sql.clone();
+        *self.query.debug_query_string.borrow_mut() = sql.to_string().into();
         self.start_xact_command();
         if self.xact.is_aborted() && !is_exit(&raw.stmt) {
             return Err(aborted());

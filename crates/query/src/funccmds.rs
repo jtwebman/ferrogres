@@ -1815,6 +1815,10 @@ fn validate(
         C_LANGUAGE_ID => {
             let lib = p.probin.as_deref().unwrap_or_default();
             let module = library_stem(lib);
+            // fmgr_c_validator loads the library (its _PG_init)
+            if contrib::is_module(module) {
+                crate::modules::load(&mut ctx.guc.guc(), lib);
+            }
             let found = if is_regress_library(lib) {
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
             } else if contrib::is_module(module) {

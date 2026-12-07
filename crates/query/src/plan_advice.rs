@@ -1,0 +1,1090 @@
+//! contrib/pg_plan_advice: the plan advice mini-language (pgpa_scanner.l,
+//! pgpa_parser.y, pgpa_ast.c), the trove of supplied advice with its
+//! EXPLAIN feedback (pgpa_trove.c, pg_plan_advice.c), and advice generated
+//! from a finished plan (pgpa_walker.c, pgpa_output.c).
+//!
+//! ponytail: advice is reported, not enforced: the planner doesn't consult
+//! it, and an entry counts as matched when the plan has its relations
+//! (stock's planner sets the flag where it applies the advice); a matched
+//! entry the generated advice doesn't repeat is "failed".
+
+use crate::nodes::Plan;
+
+/// `pgpa_advice_tag_type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    BitmapHeapScan,
+    DoNotScan,
+    ForeignJoin,
+    Gather,
+    GatherMerge,
+    HashJoin,
+    IndexOnlyScan,
+    IndexScan,
+    JoinOrder,
+    MergeJoinMaterialize,
+    MergeJoinPlain,
+    NestedLoopMaterialize,
+    NestedLoopMemoize,
+    NestedLoopPlain,
+    NoGather,
+    Partitionwise,
+    SemijoinNonUnique,
+    SemijoinUnique,
+    SeqScan,
+    TidScan,
+}
+
+const TAGS: &[(&str, Tag)] = &[
+    ("BITMAP_HEAP_SCAN", Tag::BitmapHeapScan),
+    ("DO_NOT_SCAN", Tag::DoNotScan),
+    ("FOREIGN_JOIN", Tag::ForeignJoin),
+    ("GATHER", Tag::Gather),
+    ("GATHER_MERGE", Tag::GatherMerge),
+    ("HASH_JOIN", Tag::HashJoin),
+    ("INDEX_ONLY_SCAN", Tag::IndexOnlyScan),
+    ("INDEX_SCAN", Tag::IndexScan),
+    ("JOIN_ORDER", Tag::JoinOrder),
+    ("MERGE_JOIN_MATERIALIZE", Tag::MergeJoinMaterialize),
+    ("MERGE_JOIN_PLAIN", Tag::MergeJoinPlain),
+    ("NESTED_LOOP_MATERIALIZE", Tag::NestedLoopMaterialize),
+    ("NESTED_LOOP_MEMOIZE", Tag::NestedLoopMemoize),
+    ("NESTED_LOOP_PLAIN", Tag::NestedLoopPlain),
+    ("NO_GATHER", Tag::NoGather),
+    ("PARTITIONWISE", Tag::Partitionwise),
+    ("SEMIJOIN_NON_UNIQUE", Tag::SemijoinNonUnique),
+    ("SEMIJOIN_UNIQUE", Tag::SemijoinUnique),
+    ("SEQ_SCAN", Tag::SeqScan),
+    ("TID_SCAN", Tag::TidScan),
+];
+
+impl Tag {
+    /// `pgpa_cstring_advice_tag`.
+    pub fn name(self) -> &'static str {
+        TAGS.iter().find(|t| t.1 == self).unwrap().0
+    }
+
+    /// `pgpa_parse_advice_tag` (of a downcased name).
+    fn parse(s: &str) -> Option<Tag> {
+        TAGS.iter()
+            .find(|t| t.0.eq_ignore_ascii_case(s))
+            .map(|t| t.1)
+    }
+
+    fn is_scan(self) -> bool {
+        use Tag::*;
+        matches!(
+            self,
+            BitmapHeapScan | DoNotScan | IndexOnlyScan | IndexScan | SeqScan | TidScan
+        )
+    }
+
+    fn is_rel(self) -> bool {
+        matches!(
+            self,
+            Tag::Partitionwise | Tag::Gather | Tag::GatherMerge | Tag::NoGather
+        )
+    }
+}
+
+/// `pgpa_identifier`: alias#occurrence/partnsp.partrel@plan_name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rid {
+    pub alias: String,
+    pub occurrence: i32,
+    pub part: Option<(String, String)>,
+    pub plan: Option<String>,
+}
+
+impl std::fmt::Display for Rid {
+    /// `pgpa_identifier_string`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let q = |s: &str| guc::quote_identifier(s, false);
+        write!(f, "{}", q(&self.alias))?;
+        if self.occurrence > 1 {
+            write!(f, "#{}", self.occurrence)?;
+        }
+        if let Some((n, r)) = &self.part {
+            write!(f, "/{}.{}", q(n), q(r))?;
+        }
+        if let Some(p) = &self.plan {
+            write!(f, "@{}", q(p))?;
+        }
+        Ok(())
+    }
+}
+
+/// An index target: optional schema, name.
+pub type IndexName = (Option<String>, String);
+
+/// `pgpa_advice_target`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// A relation, with an index (`pgpa_index_target`: schema, name) for
+    /// INDEX_SCAN and INDEX_ONLY_SCAN.
+    Id(Rid, Option<IndexName>),
+    Ordered(Vec<Target>),
+    Unordered(Vec<Target>),
+}
+
+impl std::fmt::Display for Target {
+    /// `pgpa_format_advice_target` (+ `pgpa_format_index_target`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (open, close, kids) = match self {
+            Target::Id(r, idx) => {
+                write!(f, "{r}")?;
+                if let Some((nsp, name)) = idx {
+                    f.write_str(" ")?;
+                    if let Some(n) = nsp {
+                        write!(f, "{}.", guc::quote_identifier(n, false))?;
+                    }
+                    f.write_str(&guc::quote_identifier(name, false))?;
+                }
+                return Ok(());
+            }
+            Target::Ordered(k) => ('(', ')', k),
+            Target::Unordered(k) => ('{', '}', k),
+        };
+        write!(f, "{open}")?;
+        for (i, k) in kids.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{k}")?;
+        }
+        write!(f, "{close}")
+    }
+}
+
+impl Target {
+    fn rids<'a>(&'a self, out: &mut Vec<&'a Rid>) {
+        match self {
+            Target::Id(r, _) => out.push(r),
+            Target::Ordered(k) | Target::Unordered(k) => k.iter().for_each(|k| k.rids(out)),
+        }
+    }
+}
+
+/// `pgpa_advice_item`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub tag: Tag,
+    pub targets: Vec<Target>,
+}
+
+// --- scanner (pgpa_scanner.l) ---
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    /// A tag keyword (also usable as an identifier).
+    Tag(Tag, String),
+    Int(i32),
+    Char(u8),
+    Eof,
+}
+
+struct Parser<'s> {
+    s: &'s [u8],
+    i: usize,
+    /// The text of the token scanned last (flex's `yytext`).
+    text: String,
+    /// The first error (`pgpa_yyerror` reports only the first one).
+    err: Option<String>,
+    peeked: Option<Tok>,
+}
+
+fn ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
+}
+
+fn ident_cont(c: u8) -> bool {
+    ident_start(c) || c.is_ascii_digit() || c == b'$'
+}
+
+impl Parser<'_> {
+    /// `pgpa_yyerror`.
+    fn error(&mut self, msg: &str) {
+        if self.err.is_none() {
+            self.err = Some(if self.text.is_empty() {
+                format!("{msg} at end of input")
+            } else {
+                format!("{msg} at or near \"{}\"", self.text)
+            });
+        }
+    }
+
+    fn lex(&mut self) -> Tok {
+        let s = self.s;
+        loop {
+            while self.i < s.len() && b" \t\n\r\x0c\x0b".contains(&s[self.i]) {
+                self.i += 1;
+            }
+            let st = self.i;
+            let Some(&c) = s.get(st) else {
+                self.text.clear();
+                return Tok::Eof;
+            };
+            let text = |a: usize, b: usize| String::from_utf8_lossy(&s[a..b]).into_owned();
+            if s[st..].starts_with(b"/*") {
+                // xc: no nesting
+                match s[st + 2..].windows(2).position(|w| w == b"*/") {
+                    Some(p) => {
+                        self.i = st + 2 + p + 2;
+                        continue;
+                    }
+                    None => {
+                        self.i = s.len();
+                        self.text.clear();
+                        self.error("unterminated comment");
+                        continue;
+                    }
+                }
+            }
+            if c == b'"' {
+                let mut j = st + 1;
+                let mut lit = Vec::new();
+                loop {
+                    match s.get(j) {
+                        None => {
+                            self.i = s.len();
+                            self.text.clear();
+                            self.error("unterminated quoted identifier");
+                            return Tok::Eof;
+                        }
+                        Some(b'"') if s.get(j + 1) == Some(&b'"') => {
+                            lit.push(b'"');
+                            j += 2;
+                        }
+                        Some(b'"') => break,
+                        Some(&b) => {
+                            lit.push(b);
+                            j += 1;
+                        }
+                    }
+                }
+                self.i = j + 1;
+                self.text = "\"".into();
+                if lit.is_empty() {
+                    self.error("zero-length delimited identifier");
+                }
+                return Tok::Ident(String::from_utf8_lossy(&lit).into_owned());
+            }
+            if ident_start(c) {
+                let mut j = st;
+                while j < s.len() && ident_cont(s[j]) {
+                    j += 1;
+                }
+                self.i = j;
+                self.text = text(st, j);
+                let low = self.text.to_ascii_lowercase();
+                return match Tag::parse(&low) {
+                    Some(t) => Tok::Tag(t, low),
+                    None => Tok::Ident(low),
+                };
+            }
+            if c.is_ascii_digit() {
+                // decinteger: digit (_? digit)*
+                let mut j = st + 1;
+                while j < s.len()
+                    && (s[j].is_ascii_digit()
+                        || (s[j] == b'_' && s.get(j + 1).is_some_and(u8::is_ascii_digit)))
+                {
+                    j += 1;
+                }
+                if j < s.len() && ident_start(s[j]) {
+                    // integer_junk
+                    while j < s.len() && ident_cont(s[j]) {
+                        j += 1;
+                    }
+                    self.i = j;
+                    self.text = text(st, j);
+                    self.error("trailing junk after numeric literal");
+                    continue;
+                }
+                self.i = j;
+                self.text = text(st, j);
+                let digits: String = self.text.chars().filter(|&c| c != '_').collect();
+                let n = match digits.parse::<i32>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        self.error("integer out of range");
+                        0
+                    }
+                };
+                return Tok::Int(n);
+            }
+            let w = std::str::from_utf8(&s[st..])
+                .ok()
+                .and_then(|t| t.chars().next());
+            let n = w.map_or(1, char::len_utf8);
+            self.i = st + n;
+            self.text = text(st, st + n);
+            return Tok::Char(c);
+        }
+    }
+
+    fn peek(&mut self) -> &Tok {
+        if self.peeked.is_none() {
+            let t = self.lex();
+            self.peeked = Some(t);
+        }
+        self.peeked.as_ref().unwrap()
+    }
+
+    fn next(&mut self) -> Tok {
+        match self.peeked.take() {
+            Some(t) => t,
+            None => self.lex(),
+        }
+    }
+
+    /// Consume `c` or fail with a syntax error.
+    fn expect(&mut self, c: u8) -> Result<(), ()> {
+        match self.next() {
+            Tok::Char(x) if x == c => Ok(()),
+            _ => self.syntax(),
+        }
+    }
+
+    fn syntax<T>(&mut self) -> Result<T, ()> {
+        self.error("syntax error");
+        Err(())
+    }
+
+    fn at_identifier(&mut self) -> bool {
+        matches!(self.peek(), Tok::Ident(_) | Tok::Tag(..))
+    }
+
+    fn at(&mut self, c: u8) -> bool {
+        *self.peek() == Tok::Char(c)
+    }
+
+    fn identifier(&mut self) -> Result<String, ()> {
+        match self.next() {
+            Tok::Ident(s) | Tok::Tag(_, s) => Ok(s),
+            _ => self.syntax(),
+        }
+    }
+
+    fn relation_identifier(&mut self) -> Result<Rid, ()> {
+        let alias = self.identifier()?;
+        let mut occurrence = 1;
+        if self.at(b'#') {
+            self.next();
+            match self.next() {
+                Tok::Int(n) => {
+                    if n <= 0 {
+                        self.error("only positive occurrence numbers are permitted");
+                    }
+                    occurrence = n;
+                }
+                _ => return self.syntax(),
+            }
+        }
+        let mut part = None;
+        if self.at(b'/') {
+            self.next();
+            let nsp = self.identifier()?;
+            self.expect(b'.')?;
+            part = Some((nsp, self.identifier()?));
+        }
+        let mut plan = None;
+        if self.at(b'@') {
+            self.next();
+            plan = Some(self.identifier()?);
+        }
+        Ok(Rid {
+            alias,
+            occurrence,
+            part,
+            plan,
+        })
+    }
+
+    fn simple_list(&mut self) -> Result<Vec<Target>, ()> {
+        let mut out = Vec::new();
+        while self.at_identifier() {
+            out.push(Target::Id(self.relation_identifier()?, None));
+        }
+        Ok(out)
+    }
+
+    fn join_order_list(&mut self) -> Result<Vec<Target>, ()> {
+        let mut out = Vec::new();
+        loop {
+            if self.at_identifier() {
+                out.push(Target::Id(self.relation_identifier()?, None));
+            } else if self.at(b'(') {
+                self.next();
+                let k = self.join_order_list()?;
+                self.expect(b')')?;
+                if k.is_empty() {
+                    self.error("JOIN_ORDER targets must contain at least one relation identifier");
+                }
+                out.push(Target::Ordered(k));
+            } else if self.at(b'{') {
+                self.next();
+                let k = self.simple_list()?;
+                self.expect(b'}')?;
+                if k.is_empty() {
+                    self.error("JOIN_ORDER targets must contain at least one relation identifier");
+                }
+                out.push(Target::Unordered(k));
+            } else {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn item(&mut self) -> Result<Item, ()> {
+        let tag = match self.next() {
+            Tok::Tag(t, _) => t,
+            _ => return self.syntax(),
+        };
+        self.expect(b'(')?;
+        let targets = match tag {
+            Tag::JoinOrder => {
+                let t = self.join_order_list()?;
+                self.expect(b')')?;
+                if t.is_empty() {
+                    self.error("JOIN_ORDER must have at least one target");
+                }
+                t
+            }
+            Tag::IndexScan | Tag::IndexOnlyScan => {
+                let mut t = Vec::new();
+                while self.at_identifier() {
+                    let r = self.relation_identifier()?;
+                    let first = self.identifier()?;
+                    let idx = if self.at(b'.') {
+                        self.next();
+                        (Some(first), self.identifier()?)
+                    } else {
+                        (None, first)
+                    };
+                    t.push(Target::Id(r, Some(idx)));
+                }
+                self.expect(b')')?;
+                t
+            }
+            Tag::BitmapHeapScan | Tag::DoNotScan | Tag::NoGather | Tag::SeqScan | Tag::TidScan => {
+                let t = self.simple_list()?;
+                self.expect(b')')?;
+                t
+            }
+            _ => {
+                let mut t = Vec::new();
+                loop {
+                    if self.at_identifier() {
+                        t.push(Target::Id(self.relation_identifier()?, None));
+                    } else if self.at(b'(') {
+                        self.next();
+                        let k = self.simple_list()?;
+                        self.expect(b')')?;
+                        t.push(Target::Ordered(k));
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(b')')?;
+                if tag == Tag::ForeignJoin
+                    && t.iter()
+                        .any(|x| !matches!(x, Target::Ordered(k) if k.len() >= 2))
+                {
+                    self.error(
+                        "FOREIGN_JOIN targets must contain more than one relation identifier",
+                    );
+                }
+                t
+            }
+        };
+        Ok(Item { tag, targets })
+    }
+}
+
+/// `pgpa_parse`: the advice items, or the error text.
+pub fn parse(s: &str) -> Result<Vec<Item>, String> {
+    let mut p = Parser {
+        s: s.as_bytes(),
+        i: 0,
+        text: String::new(),
+        err: None,
+        peeked: None,
+    };
+    let mut items = Vec::new();
+    while *p.peek() != Tok::Eof {
+        match p.item() {
+            Ok(i) => items.push(i),
+            Err(()) => break,
+        }
+    }
+    match p.err {
+        Some(e) => Err(e),
+        None => Ok(items),
+    }
+}
+
+/// One entry of the trove (`pgpa_trove_entry`): a tag and one target.
+pub struct Entry {
+    pub tag: Tag,
+    pub target: Target,
+}
+
+impl std::fmt::Display for Entry {
+    /// `pgpa_cstring_trove_entry`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.tag == Tag::JoinOrder {
+            write!(f, "JOIN_ORDER{}", self.target)
+        } else {
+            write!(f, "{}({})", self.tag.name(), self.target)
+        }
+    }
+}
+
+/// `pgpa_build_trove`: the entries in its scan, join and rel slice order.
+pub fn trove(items: Vec<Item>) -> Vec<Entry> {
+    let (mut scan, mut join, mut rel) = (Vec::new(), Vec::new(), Vec::new());
+    for it in items {
+        if it.tag == Tag::JoinOrder {
+            join.push(Entry {
+                tag: it.tag,
+                target: Target::Ordered(it.targets),
+            });
+            continue;
+        }
+        let slice = if it.tag.is_scan() {
+            &mut scan
+        } else if it.tag.is_rel() {
+            &mut rel
+        } else {
+            &mut join
+        };
+        slice.extend(it.targets.into_iter().map(|target| Entry {
+            tag: it.tag,
+            target,
+        }));
+    }
+    scan.append(&mut join);
+    scan.append(&mut rel);
+    scan
+}
+
+/// The supplied advice in effect (`pg_plan_advice_get_supplied_query_advice`):
+/// pg_stash_advice's stash entry for the query, else `pg_plan_advice.advice`.
+pub(crate) fn supplied(ctx: &crate::QueryCtx, sql: &str) -> Option<String> {
+    let g = ctx.guc.guc();
+    if !g.is_loaded("pg_plan_advice") {
+        return None;
+    }
+    if let Some(s) = crate::stash_advice::advice_for(ctx, &g, sql) {
+        return Some(s);
+    }
+    g.get("pg_plan_advice.advice").filter(|s| !s.is_empty())
+}
+
+/// The supplied scan advice our planner can apply, by table
+/// (`pgpa_planner_apply_scan_advice`): top-level, non-partition targets
+/// matched to the queries' range table entries by alias and occurrence.
+// ponytail: scans only; join order, join method, semijoin, gather and
+// partitionwise advice are reported but not applied.
+pub(crate) fn scan_advice(
+    ctx: &crate::QueryCtx,
+    queries: &[crate::nodes::Query],
+) -> Vec<(storage::Oid, crate::plan::indxpath::ScanAdvice)> {
+    use crate::plan::indxpath::ScanAdvice as A;
+    let sql = ctx.session.debug_query_string.borrow().clone();
+    let Some(items) = supplied(ctx, &sql).and_then(|s| parse(&s).ok()) else {
+        return Vec::new();
+    };
+    let cat = ctx.catalog;
+    let mut out = Vec::new();
+    for it in items.iter().filter(|it| it.tag.is_scan()) {
+        for t in &it.targets {
+            let Target::Id(rid, index) = t else { continue };
+            if rid.part.is_some() || rid.plan.is_some() {
+                continue;
+            }
+            let rels = queries
+                .iter()
+                .flat_map(|q| &q.rtable)
+                .filter_map(|rte| match rte.kind {
+                    crate::nodes::RteKind::Relation { relid, .. }
+                        if rte.eref.aliasname == rid.alias =>
+                    {
+                        Some(relid)
+                    }
+                    _ => None,
+                });
+            let Some(relid) = rels.clone().nth(rid.occurrence.max(1) as usize - 1) else {
+                continue;
+            };
+            let idx = || {
+                let (nsp, name) = index.as_ref()?;
+                cat.indexes_of(relid).map(|i| i.indexrelid).find(|&o| {
+                    cat.rel(o).is_some_and(|c| {
+                        c.relname == *name
+                            && nsp
+                                .as_ref()
+                                .is_none_or(|n| *n == nspname(cat, c.relnamespace))
+                    })
+                })
+            };
+            let a = match it.tag {
+                Tag::SeqScan => A::Seq,
+                Tag::BitmapHeapScan => A::Bitmap,
+                Tag::TidScan => A::Tid,
+                Tag::DoNotScan => A::None,
+                // an index that isn't there: no path follows it
+                Tag::IndexScan => A::Index(idx().unwrap_or(0)),
+                Tag::IndexOnlyScan => A::IndexOnly(idx().unwrap_or(0)),
+                _ => continue,
+            };
+            out.push((relid, a));
+        }
+    }
+    out
+}
+
+/// The plan's relation identifiers, by query level and range table index.
+struct Ids {
+    /// (level, rti) -> identifier
+    rids: Vec<((usize, usize), Rid)>,
+}
+
+impl Ids {
+    /// `pgpa_create_identifiers_for_planned_stmt`, over our levels: alias
+    /// (`eref`), occurrence among the level's entries of that alias, the
+    /// partition for inheritance members, and the level's plan name.
+    // ponytail: a subquery level's plan name is its alias (stock uses the
+    // subroot's plan_name, e.g. "unnamed_subquery" for one without).
+    fn of(cat: &catalog::CatalogSnapshot, p: &crate::plan::Planned) -> Ids {
+        let mut rids = Vec::new();
+        let top = p.levels.len().saturating_sub(1);
+        let plan_names = level_names(p);
+        for (l, lev) in p.levels.iter().enumerate() {
+            let mut seen: Vec<(String, i32)> = Vec::new();
+            for (i, rte) in lev.rtes.iter().enumerate() {
+                let rti = i + 1;
+                let Some(name) = &rte.refname else { continue };
+                if rte.group {
+                    continue;
+                }
+                let (alias, part) = match lev.members.get(&rti) {
+                    Some((parent, _, _)) => {
+                        let pn = lev.rtes.get(parent - 1).and_then(|r| r.refname.clone());
+                        let part = cat
+                            .rel(rte.relid)
+                            .map(|c| (nspname(cat, c.relnamespace), c.relname.clone()));
+                        (pn.unwrap_or_else(|| name.clone()), part)
+                    }
+                    None => (name.clone(), None),
+                };
+                let occurrence = if part.is_some() {
+                    seen.iter().find(|(a, _)| *a == alias).map_or(1, |s| s.1)
+                } else {
+                    match seen.iter_mut().find(|(a, _)| *a == alias) {
+                        Some(s) => {
+                            s.1 += 1;
+                            s.1
+                        }
+                        None => {
+                            seen.push((alias.clone(), 1));
+                            1
+                        }
+                    }
+                };
+                rids.push((
+                    (l, rti),
+                    Rid {
+                        alias,
+                        occurrence,
+                        part,
+                        plan: (l != top).then(|| plan_names[l].clone()).flatten(),
+                    },
+                ));
+            }
+        }
+        Ids { rids }
+    }
+
+    fn get(&self, lvl: usize, rti: usize) -> Option<&Rid> {
+        self.rids
+            .iter()
+            .find(|(k, _)| *k == (lvl, rti))
+            .map(|(_, r)| r)
+    }
+
+    fn has(&self, r: &Rid) -> bool {
+        self.rids.iter().any(|(_, x)| x == r)
+    }
+}
+
+fn nspname(cat: &catalog::CatalogSnapshot, nsp: storage::Oid) -> String {
+    cat.namespace(nsp)
+        .map_or(String::new(), |n| n.nspname.clone())
+}
+
+/// Each level's plan name: the alias of the subquery entry that reads it.
+fn level_names(p: &crate::plan::Planned) -> Vec<Option<String>> {
+    let mut names = vec![None; p.levels.len()];
+    fn walk(p: &Plan, lvl: usize, names: &mut Vec<Option<String>>, planned: &crate::plan::Planned) {
+        if let Plan::SubqueryScan {
+            scanrelid,
+            level: Some(l),
+            ..
+        } = p
+            && let Some(r) = planned
+                .levels
+                .get(lvl)
+                .and_then(|lev| lev.rtes.get(scanrelid - 1))
+            && names.get(*l).is_some_and(Option::is_none)
+        {
+            names[*l] = r.refname.clone();
+        }
+        let kids = match p {
+            Plan::SubqueryScan { child, level, .. } => vec![(&**child, level.unwrap_or(lvl))],
+            _ => crate::explain::same_level_children(p)
+                .into_iter()
+                .map(|c| (c, lvl))
+                .collect(),
+        };
+        for (c, cl) in kids {
+            walk(c, cl, names, planned);
+        }
+    }
+    let top = p.levels.len().saturating_sub(1);
+    walk(&p.plan, top, &mut names, p);
+    names
+}
+
+/// What the generator found in the plan, per level.
+#[derive(Default)]
+struct Walk {
+    scans: Vec<(Tag, Rid, Option<IndexName>)>,
+    /// Per join problem: the JOIN_ORDER target.
+    orders: Vec<Target>,
+    /// Join method advice: tag and the inner side's target.
+    joins: Vec<(Tag, Target)>,
+    /// Relations not under a Gather.
+    no_gather: Vec<Rid>,
+}
+
+struct Gen<'a> {
+    cat: &'a catalog::CatalogSnapshot,
+    ids: &'a Ids,
+    w: Walk,
+}
+
+/// A join tree node seen by the generator: a base relation or a join.
+enum Jt {
+    Rel(Rid),
+    Join(Vec<Jt>),
+}
+
+impl Jt {
+    fn target(self) -> Target {
+        match self {
+            Jt::Rel(r) => Target::Id(r, None),
+            Jt::Join(k) => Target::Ordered(k.into_iter().map(Jt::target).collect()),
+        }
+    }
+}
+
+impl Gen<'_> {
+    fn scan_rid(&self, p: &Plan, lvl: usize) -> Option<Rid> {
+        let rti = match p {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. } => *scanrelid,
+            _ => return None,
+        };
+        self.ids.get(lvl, rti).cloned()
+    }
+
+    /// Walk below a join (or at a level's top), returning the join tree
+    /// of the relations it joins.
+    fn tree(&mut self, p: &Plan, lvl: usize, gathered: bool) -> Option<Jt> {
+        match p {
+            Plan::SeqScan { .. }
+            | Plan::IndexScan { .. }
+            | Plan::BitmapHeapScan { .. }
+            | Plan::TidScan { .. } => {
+                let r = self.scan_rid(p, lvl)?;
+                let (tag, idx) = match p {
+                    Plan::SeqScan { sample: None, .. } => (Some(Tag::SeqScan), None),
+                    Plan::IndexScan {
+                        index, index_only, ..
+                    } => {
+                        let idx = (self.cat.rel(index.indexid))
+                            .map(|c| (Some(nspname(self.cat, c.relnamespace)), c.relname.clone()));
+                        (
+                            Some(if *index_only {
+                                Tag::IndexOnlyScan
+                            } else {
+                                Tag::IndexScan
+                            }),
+                            idx,
+                        )
+                    }
+                    Plan::BitmapHeapScan { .. } => (Some(Tag::BitmapHeapScan), None),
+                    Plan::TidScan { .. } => (Some(Tag::TidScan), None),
+                    _ => (None, None),
+                };
+                if let Some(t) = tag {
+                    self.w.scans.push((t, r.clone(), idx));
+                }
+                if !gathered {
+                    self.w.no_gather.push(r.clone());
+                }
+                Some(Jt::Rel(r))
+            }
+            Plan::NestLoop { outer, inner, .. }
+            | Plan::HashJoin { outer, inner, .. }
+            | Plan::MergeJoin { outer, inner, .. } => {
+                let o = self.tree(outer, lvl, gathered);
+                let (tag, inner_plan) = self.join_method(p, inner);
+                let i = self.tree(inner_plan, lvl, gathered);
+                let (o, i) = (o?, i?);
+                let inner_target = match &i {
+                    Jt::Rel(r) => Target::Id(r.clone(), None),
+                    Jt::Join(_) => {
+                        let mut rs = Vec::new();
+                        flatten(&i, &mut rs);
+                        Target::Ordered(rs.into_iter().map(|r| Target::Id(r, None)).collect())
+                    }
+                };
+                self.w.joins.push((tag, inner_target));
+                let mut kids = match o {
+                    Jt::Join(k) => k,
+                    r => vec![r],
+                };
+                kids.push(i);
+                Some(Jt::Join(kids))
+            }
+            Plan::Gather { child, .. } => self.tree(child, lvl, true),
+            Plan::SubqueryScan { child, level, .. } => {
+                self.level(child, level.unwrap_or(lvl), gathered);
+                None
+            }
+            _ => {
+                let mut found = None;
+                for c in crate::explain::same_level_children(p) {
+                    let t = self.tree(c, lvl, gathered);
+                    if found.is_none() {
+                        found = t;
+                    }
+                }
+                found
+            }
+        }
+    }
+
+    /// A join's method tag and the plan of its inner relation (below any
+    /// Hash, Material or Memoize).
+    fn join_method<'p>(&self, j: &Plan, inner: &'p Plan) -> (Tag, &'p Plan) {
+        match (j, inner) {
+            (Plan::HashJoin { .. }, Plan::Hash { child, .. }) => (Tag::HashJoin, child),
+            (Plan::HashJoin { .. }, _) => (Tag::HashJoin, inner),
+            (Plan::MergeJoin { .. }, Plan::Material { child, .. }) => {
+                (Tag::MergeJoinMaterialize, child)
+            }
+            (Plan::MergeJoin { .. }, _) => (Tag::MergeJoinPlain, inner),
+            (_, Plan::Material { child, .. }) => (Tag::NestedLoopMaterialize, child),
+            (_, Plan::Memoize { child, .. }) => (Tag::NestedLoopMemoize, child),
+            _ => (Tag::NestedLoopPlain, inner),
+        }
+    }
+
+    fn level(&mut self, p: &Plan, lvl: usize, gathered: bool) {
+        if let Some(Jt::Join(k)) = self.tree(p, lvl, gathered) {
+            self.w.orders.push(Jt::Join(k).target());
+        }
+    }
+}
+
+fn flatten(t: &Jt, out: &mut Vec<Rid>) {
+    match t {
+        Jt::Rel(r) => out.push(r.clone()),
+        Jt::Join(k) => k.iter().for_each(|k| flatten(k, out)),
+    }
+}
+
+/// `pgpa_output_advice`: the advice a plan would generate, one item per
+/// line in stock's tag order.
+fn generate(w: &Walk) -> String {
+    let mut out = String::new();
+    let mut line = |tag: Tag, targets: Vec<String>| {
+        if !targets.is_empty() {
+            out.push_str(&format!("{}({})\n", tag.name(), targets.join(" ")));
+        }
+    };
+    for o in &w.orders {
+        let Target::Ordered(k) = o else { continue };
+        line(Tag::JoinOrder, k.iter().map(ToString::to_string).collect());
+    }
+    for tag in [
+        Tag::MergeJoinMaterialize,
+        Tag::MergeJoinPlain,
+        Tag::NestedLoopMaterialize,
+        Tag::NestedLoopMemoize,
+        Tag::NestedLoopPlain,
+        Tag::HashJoin,
+    ] {
+        line(
+            tag,
+            w.joins
+                .iter()
+                .filter(|j| j.0 == tag)
+                .map(|j| j.1.to_string())
+                .collect(),
+        );
+    }
+    for tag in [
+        Tag::SeqScan,
+        Tag::TidScan,
+        Tag::IndexScan,
+        Tag::IndexOnlyScan,
+        Tag::BitmapHeapScan,
+    ] {
+        line(
+            tag,
+            w.scans
+                .iter()
+                .filter(|s| s.0 == tag)
+                .map(|s| Target::Id(s.1.clone(), s.2.clone()).to_string())
+                .collect(),
+        );
+    }
+    line(
+        Tag::NoGather,
+        w.no_gather.iter().map(ToString::to_string).collect(),
+    );
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// What EXPLAIN shows for pg_plan_advice (pg_plan_advice_explain_per_plan_hook):
+/// the supplied advice's feedback, and with PLAN_ADVICE the generated advice.
+pub(crate) fn explain(
+    ctx: &crate::QueryCtx,
+    p: &crate::plan::Planned,
+    sql: &str,
+    plan_advice: bool,
+) -> (Option<String>, Option<String>) {
+    let g = ctx.guc.guc();
+    if !g.is_loaded("pg_plan_advice") {
+        return (None, None);
+    }
+    let always = g.bool("pg_plan_advice.always_explain_supplied_advice");
+    drop(g);
+    let ids = Ids::of(ctx.catalog, p);
+    let mut walker = Gen {
+        cat: ctx.catalog,
+        ids: &ids,
+        w: Walk::default(),
+    };
+    let top = p.levels.len().saturating_sub(1);
+    walker.level(&p.plan, top, false);
+    let generated = generate(&walker.w);
+    let mut feedback = None;
+    if let Some(s) = supplied(ctx, sql)
+        && (always || plan_advice)
+        && let Ok(items) = parse(&s)
+        && !items.is_empty()
+    {
+        let mut buf = String::new();
+        let lines: Vec<&str> = generated.lines().collect();
+        for e in trove(items) {
+            let mut rids = Vec::new();
+            e.target.rids(&mut rids);
+            let matched = !rids.is_empty() && rids.iter().all(|r| ids.has(r));
+            let mut flags = if matched { "matched" } else { "not matched" }.to_string();
+            if matched && !would_advise(&lines, &e) {
+                flags.push_str(", failed");
+            }
+            buf.push_str(&format!("{e} /* {flags} */\n"));
+        }
+        feedback = Some(buf);
+    }
+    (feedback, plan_advice.then_some(generated))
+}
+
+/// `pgpa_walker_would_advise`, approximated: the generated advice has an
+/// item with this tag naming this target.
+fn would_advise(lines: &[&str], e: &Entry) -> bool {
+    let t = e.target.to_string();
+    let tag = e.tag.name();
+    lines.iter().any(|l| {
+        l.strip_prefix(tag)
+            .and_then(|r| r.strip_prefix('('))
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|args| {
+                if e.tag == Tag::JoinOrder {
+                    format!("({args})") == t
+                } else {
+                    // an index named without schema matches any schema
+                    args.split(' ').any(|a| a == t)
+                        || args.contains(&t)
+                        || matches!(&e.target, Target::Id(r, Some((None, i)))
+                            if args.contains(&format!("{r} ")) && args.contains(&format!(".{i}")))
+                }
+            })
+    })
+}
+
+/// `pg_plan_advice.advice`'s check hook.
+pub(crate) fn check_advice(_: &guc::Guc, v: &mut guc::Val) -> Result<(), guc::HookErr> {
+    let guc::Val::Str(Some(s)) = v else {
+        return Ok(());
+    };
+    match parse(s) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(guc::HookErr::detail(errors::Msg {
+            id: "Could not parse advice: %s",
+            args: errors::args![e],
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_errors_and_round_trip() {
+        let p = |s: &str| {
+            parse(s).map(|i| trove(i).iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            p("SEQ_SCAN(\"x\"#2/\"y\".\"z\"@\"t\")").unwrap(),
+            ["SEQ_SCAN(x#2/y.z@t)"]
+        );
+        assert_eq!(p("SEQ_SCAN(x#1_0)").unwrap(), ["SEQ_SCAN(x#10)"]);
+        assert_eq!(p("join_order(f d1 d2)").unwrap(), ["JOIN_ORDER(f d1 d2)"]);
+        assert_eq!(
+            p("JOIN_ORDER()").unwrap_err(),
+            "JOIN_ORDER must have at least one target at or near \")\""
+        );
+        assert_eq!(
+            p("SEQ_SCAN(x#1_0_)").unwrap_err(),
+            "trailing junk after numeric literal at or near \"1_0_\""
+        );
+        assert_eq!(
+            p("SEQ_SCAN(\"").unwrap_err(),
+            "unterminated quoted identifier at end of input"
+        );
+        assert_eq!(
+            p("/*/* stuff */*/").unwrap_err(),
+            "syntax error at or near \"*\""
+        );
+        assert_eq!(
+            p("JOIN_ORDER(a ({}))").unwrap_err(),
+            "JOIN_ORDER targets must contain at least one relation identifier at or near \"}\""
+        );
+        assert!(p("/*/*/").unwrap().is_empty());
+    }
+}

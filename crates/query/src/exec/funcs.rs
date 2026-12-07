@@ -36,7 +36,7 @@ pub struct FnCx<'a, 'b> {
 }
 
 impl<'b> FnCx<'_, 'b> {
-    pub(super) fn env(&self) -> Result<Env<'b>> {
+    pub(crate) fn env(&self) -> Result<Env<'b>> {
         self.io.env.ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,
@@ -1993,6 +1993,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     }
     if super::super::funccmds::library_stem(lib) == "pgstattuple" {
         return super::pgstattuple::native(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "pg_stash_advice" {
+        return crate::stash_advice::native(&p.prosrc);
     }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
