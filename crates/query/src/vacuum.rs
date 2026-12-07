@@ -393,9 +393,16 @@ fn warning(msg: PgError, notices: &mut Vec<PgError>) {
 }
 
 /// SKIP_LOCKED's warning for `relname` (vacuum.c expand_vacuum_rel,
-/// vacuum_open_relation).
-fn lock_not_available(vacuum: bool, relname: &str) -> PgError {
-    if vacuum {
+/// vacuum_open_relation); in an autovacuum worker a LOG, and only when
+/// the table's log_auto*_min_duration is set.
+fn lock_not_available(ctx: &QueryCtx, vacuum: bool, relname: &str, notices: &mut Vec<PgError>) {
+    let (v, a) = ctx.session.autovacuum_log_ms.get();
+    let sev = match ctx.session.autovacuum {
+        false => errors::Severity::Warning,
+        true if (if vacuum { v } else { a }) >= 0 => errors::Severity::Log,
+        true => return,
+    };
+    let mut e = if vacuum {
         report!(
             Warning,
             sqlstate::LOCK_NOT_AVAILABLE,
@@ -409,7 +416,9 @@ fn lock_not_available(vacuum: bool, relname: &str) -> PgError {
             "skipping analyze of \"%s\" --- lock not available",
             relname
         )
-    }
+    };
+    e.severity = sev;
+    notices.push(e);
 }
 
 /// `vacuum`: refuses recursive calls, then [`exec_vacuum_inner`].
@@ -489,7 +498,7 @@ fn exec_vacuum_inner(
             if o.skip_locked
                 && !crate::lockcmds::try_lock_rel(ctx, relid, storage::lmgr::ACCESS_SHARE)?
             {
-                warning(lock_not_available(o.vacuum, &rv.relname), notices);
+                lock_not_available(ctx, o.vacuum, &rv.relname, notices);
                 continue;
             }
             let allowed = match permitted(cat, ctx, relid, o.vacuum) {
@@ -593,7 +602,7 @@ fn exec_vacuum_inner(
         } else if !crate::lockcmds::try_lock_rel(ctx, relid, mode)? {
             // vacuum_open_relation: no message for what expansion found
             if !child && !stmt.rels.is_empty() {
-                warning(lock_not_available(o.vacuum, &r.relname), notices);
+                lock_not_available(ctx, o.vacuum, &r.relname, notices);
             }
             continue;
         }
@@ -667,6 +676,11 @@ fn exec_vacuum_inner(
                     }
                     continue;
                 }
+                // vacuum_rel: PROC_IN_VACUUM for lazy VACUUM in its own
+                // transaction
+                if own_xacts {
+                    ctx.xact.set_in_vacuum(ctx.session.wraparound.get());
+                }
                 // The numbers VACUUM would write (a combined VACUUM ANALYZE
                 // writes ANALYZE's, which are the same ones here).
                 let mut todo = Vec::new();
@@ -718,6 +732,15 @@ fn exec_vacuum_inner(
             if o.vacuum && o.full {
                 continue;
             }
+            // vacuum(): ANALYZE after VACUUM runs in a transaction of its
+            // own, without PROC_IN_VACUUM
+            if o.vacuum && own_xacts && r.relkind != b'p' {
+                latest = Some(crate::indexcmds::commit_and_restart(ctx, cur.take())?);
+            }
+            let cat = latest.as_deref().unwrap_or(cx.cat);
+            let Some(r) = cat.rel(relid) else {
+                continue;
+            };
             if !matches!(r.relkind, b'r' | b'm' | b'p' | b'f') {
                 if !o.vacuum {
                     warning(
@@ -762,7 +785,17 @@ fn exec_vacuum_inner(
                 // former one) left them: there is no visibility map to count.
                 let base = cur.as_ref().unwrap_or(cat);
                 let start = crate::pgstat::now();
+                let usage = Usage::start();
                 let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, false)?;
+                if let Some(text) = usage.due(ctx, true) {
+                    let (db, nsp) = names_of(cat, r);
+                    let head = errors::Msg {
+                        id: "automatic analyze of table \"%s.%s.%s\"\n",
+                        args: args![db, nsp, r.relname.clone()],
+                    };
+                    let report = head.render() + &text;
+                    notices.push(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", report));
+                }
                 // pgstat_report_analyze
                 if let Some(h) = &ctx.session.stats_hub {
                     let (live, dead) = (ctx.session.stats.borrow()).analyze_counts(
@@ -873,6 +906,7 @@ fn lazy_vacuum_rel(
     o: &Opts,
 ) -> Result<(Vec<RelStats>, i64, i64)> {
     use storage::{gin::GIN_AM_OID, gist::GIST_AM_OID, hash::HASH_AM_OID, spgist::SPGIST_AM_OID};
+    let usage = Usage::start();
     let c = ctx.xact.cluster();
     let r = cat.rel(relid).unwrap();
     let loc = cat.locator(c, relid)?;
@@ -961,6 +995,8 @@ fn lazy_vacuum_rel(
     let out = {
         let mut bulk = |gone: &std::collections::HashSet<storage::Tid>| -> Result<()> {
             for (k, &(i, am)) in indexes.iter().enumerate() {
+                // vacuum_delay_point between index scans, outside the pool
+                ctx.xact.vacuum_delay_point(false)?;
                 let iloc = cat.locator(c, i)?;
                 istats[k] = match am {
                     BTREE_AM_OID => {
@@ -1009,6 +1045,7 @@ fn lazy_vacuum_rel(
             }
         };
         for (k, &(i, am)) in indexes.iter().enumerate() {
+            ctx.xact.vacuum_delay_point(false)?;
             let iloc = cat.locator(c, i)?;
             let s = match am {
                 BTREE_AM_OID => {
@@ -1020,6 +1057,9 @@ fn lazy_vacuum_rel(
                         heap_tuples,
                         estimated,
                     )?;
+                    if s.is_some() {
+                        btstats[k] = s;
+                    }
                     s.filter(|s| !s.estimated)
                         .map(|s| (s.num_pages, s.num_index_tuples))
                 }
@@ -1102,6 +1142,15 @@ fn lazy_vacuum_rel(
             Some((out.new_frozen_xid, out.new_min_mxid)),
         ),
     );
+    if let Some(text) = usage.due(ctx, false) {
+        let names: Vec<(String, storage::nbtree::vacuum::Stats)> = (indexes.iter())
+            .zip(&btstats)
+            .filter_map(|(&(i, _), s)| Some((cat.rel(i)?.relname.clone(), (*s)?)))
+            .collect();
+        let report = vacuum_report(ctx, cat, r, &out, pages, &names) + &text;
+        ctx.xact
+            .notice(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", report));
+    }
     // new_live_tuples and recently_dead_tuples (+ missed_dead_tuples)
     let live = out.new_live_tuples as i64;
     let dead = (out.new_rel_tuples - out.new_live_tuples.max(0.0)) as i64;
@@ -1439,4 +1488,226 @@ fn is_inside_data_dir(ctx: &QueryCtx, location: &str) -> bool {
     let dir = ctx.xact.cluster().smgr.root();
     let dir = dir.to_string_lossy();
     location == dir || location.starts_with(&format!("{dir}/"))
+}
+
+/// The buffer and WAL usage and the clock when an autovacuum VACUUM or
+/// ANALYZE of one table began, for its log report.
+struct Usage {
+    at: std::time::Instant,
+    buf: storage::bufmgr::BufferUsage,
+    wal: storage::xlog::WalUsage,
+}
+
+impl Usage {
+    fn start() -> Usage {
+        Usage {
+            at: std::time::Instant::now(),
+            buf: storage::bufmgr::buffer_usage(),
+            wal: storage::xlog::wal_usage(),
+        }
+    }
+
+    /// In an autovacuum worker that ran at least
+    /// `log_autovacuum_min_duration` (`log_autoanalyze_min_duration`; 0:
+    /// always; -1: never): the report's
+    /// closing lines (read/write rates, buffer and WAL usage).
+    // matches src/backend/access/heap/vacuumlazy.c heap_vacuum_rel and
+    // src/backend/commands/analyze.c do_analyze_rel
+    // ponytail: no "memory usage" (dead items aren't a TidStore here) or
+    // "system usage" (no per-thread rusage) lines.
+    fn due(&self, ctx: &QueryCtx, analyze: bool) -> Option<String> {
+        let (v, a) = ctx.session.autovacuum_log_ms.get();
+        let min = if analyze { a } else { v };
+        let secs = self.at.elapsed().as_secs_f64();
+        if !ctx.session.autovacuum || min < 0 || (min > 0 && secs * 1000.0 < f64::from(min)) {
+            return None;
+        }
+        let b = storage::bufmgr::buffer_usage();
+        let w = storage::xlog::wal_usage();
+        let (hits, reads, dirtied) = (
+            b.hits - self.buf.hits,
+            b.reads - self.buf.reads,
+            b.dirtied - self.buf.dirtied,
+        );
+        let mb = |n: u64| {
+            if secs > 0.0 {
+                (storage::BLCKSZ as u64 * n) as f64 / (1024.0 * 1024.0) / secs
+            } else {
+                0.0
+            }
+        };
+        let m = |id: &'static str, args: Vec<errors::Arg>| errors::Msg { id, args }.render();
+        Some(
+            m(
+                "avg read rate: %.3f MB/s, avg write rate: %.3f MB/s\n",
+                args![mb(reads), mb(dirtied)],
+            ) + &m(
+                "buffer usage: %lld hits, %lld reads, %lld dirtied\n",
+                args![hits, reads, dirtied],
+            ) + m(
+                "WAL usage: %lld records, %lld full page images, %llu bytes, %llu full page image bytes, %lld buffers full\n",
+                args![
+                    w.records - self.wal.records,
+                    w.fpi - self.wal.fpi,
+                    w.bytes - self.wal.bytes,
+                    w.fpi_bytes - self.wal.fpi_bytes,
+                    0u64
+                ],
+            )
+            // the "system usage" line would close it
+            .trim_end(),
+        )
+    }
+}
+
+/// The database and schema names of `r`.
+fn names_of(cat: &CatalogSnapshot, r: &catalog::PgClass) -> (String, String) {
+    let nsp = cat
+        .namespace(r.relnamespace)
+        .map_or("", |n| n.nspname.as_str());
+    let db = (cat.rows.database.iter())
+        .find(|d| d.oid == cat.db.oid)
+        .map_or("", |d| d.datname.as_str());
+    (db.to_string(), nsp.to_string())
+}
+
+/// `heap_vacuum_rel`'s log report up to the index lines (`pages`: the
+/// table's pages after truncation; `indexes`: the btree indexes' names
+/// and stats).
+// matches src/backend/access/heap/vacuumlazy.c heap_vacuum_rel
+// ponytail: only btree indexes get their "index ..." line.
+fn vacuum_report(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    r: &catalog::PgClass,
+    out: &storage::vacuumlazy::Outcome,
+    pages: u32,
+    indexes: &[(String, storage::nbtree::vacuum::Stats)],
+) -> String {
+    let m = |id: &'static str, args: Vec<errors::Arg>| errors::Msg { id, args }.render();
+    let (db, nsp) = names_of(cat, r);
+    let head = match (ctx.session.wraparound.get(), out.aggressive) {
+        (true, true) => {
+            "automatic aggressive vacuum to prevent wraparound of table \"%s.%s.%s\": index scans: %d\n"
+        }
+        (true, false) => {
+            "automatic vacuum to prevent wraparound of table \"%s.%s.%s\": index scans: %d\n"
+        }
+        (false, true) => "automatic aggressive vacuum of table \"%s.%s.%s\": index scans: %d\n",
+        (false, false) => "automatic vacuum of table \"%s.%s.%s\": index scans: %d\n",
+    };
+    let orig = out.rel_pages;
+    let pct = |n: u32| {
+        if orig == 0 {
+            100.0
+        } else {
+            100.0 * f64::from(n) / f64::from(orig)
+        }
+    };
+    let c = ctx.xact.cluster();
+    let mut t = m(
+        head,
+        args![db, nsp, r.relname.clone(), out.index_scans as i32],
+    );
+    t += &m(
+        "pages: %u removed, %u remain, %u scanned (%.2f%% of total), %u eagerly scanned\n",
+        args![
+            orig - pages.min(orig),
+            pages,
+            out.scanned_pages,
+            pct(out.scanned_pages),
+            0u32
+        ],
+    );
+    t += &m(
+        "tuples: %lld removed, %lld remain, %lld are dead but not yet removable\n",
+        args![
+            out.tuples_deleted as i64,
+            out.new_rel_tuples as i64,
+            out.recently_dead_tuples as i64
+        ],
+    );
+    let next = c.next_full_xid() as u32;
+    t += &m(
+        "removable cutoff: %u, which was %d XIDs old when operation ended\n",
+        args![out.oldest_xmin, next.wrapping_sub(out.oldest_xmin) as i32],
+    );
+    let ahead = |new: u32, old: u32| new.wrapping_sub(old) as i32;
+    if out.new_frozen_xid != 0 && ahead(out.new_frozen_xid, r.relfrozenxid) > 0 {
+        t += &m(
+            "new relfrozenxid: %u, which is %d XIDs ahead of previous value\n",
+            args![
+                out.new_frozen_xid,
+                ahead(out.new_frozen_xid, r.relfrozenxid)
+            ],
+        );
+    }
+    if out.new_min_mxid != 0 && ahead(out.new_min_mxid, r.relminmxid) > 0 {
+        t += &m(
+            "new relminmxid: %u, which is %d MXIDs ahead of previous value\n",
+            args![out.new_min_mxid, ahead(out.new_min_mxid, r.relminmxid)],
+        );
+    }
+    t += &m(
+        "frozen: %u pages from table (%.2f%% of total) had %lld tuples frozen\n",
+        args![
+            out.frozen_pages,
+            pct(out.frozen_pages),
+            out.tuples_frozen as i64
+        ],
+    );
+    t += &m(
+        "visibility map: %u pages set all-visible, %u pages set all-frozen (%u were all-visible)\n",
+        args![
+            out.vm_new_visible,
+            out.vm_new_visible_frozen + out.vm_new_frozen,
+            out.vm_new_frozen
+        ],
+    );
+    let lp = args![
+        out.lpdead_item_pages,
+        pct(out.lpdead_item_pages),
+        out.lpdead_items as i64
+    ];
+    if out.do_index_vacuuming {
+        t += &m(
+            if indexes.is_empty() && cat.indexes_of(r.oid).next().is_none() || out.index_scans == 0
+            {
+                "index scan not needed: "
+            } else {
+                "index scan needed: "
+            },
+            vec![],
+        );
+        t += &m(
+            "%u pages from table (%.2f%% of total) had %lld dead item identifiers removed\n",
+            lp,
+        );
+    } else {
+        t += &m(
+            if out.failsafe {
+                "index scan bypassed by failsafe: "
+            } else {
+                "index scan bypassed: "
+            },
+            vec![],
+        );
+        t += &m(
+            "%u pages from table (%.2f%% of total) have %lld dead item identifiers\n",
+            lp,
+        );
+    }
+    for (name, s) in indexes {
+        t += &m(
+            "index \"%s\": pages: %u in total, %u newly deleted, %u currently deleted, %u reusable\n",
+            args![
+                name.clone(),
+                s.num_pages,
+                s.pages_newly_deleted,
+                s.pages_deleted,
+                s.pages_free
+            ],
+        );
+    }
+    t
 }

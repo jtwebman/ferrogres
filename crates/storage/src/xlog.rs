@@ -259,6 +259,10 @@ pub fn assemble(rec: &Record, pages: &[&[u8]], redo: Lsn) -> Vec<u8> {
                 info |= BKPIMAGE_HAS_HOLE;
             }
             image = Some(((BLCKSZ - hole_len) as u16, hole_off as u16, info));
+            count_wal(|u| {
+                u.fpi += 1;
+                u.fpi_bytes += (BLCKSZ - hole_len) as u64;
+            });
         }
         if needs_data {
             fork_flags |= BKPBLOCK_HAS_DATA;
@@ -365,6 +369,36 @@ impl Default for WalSettings {
             recycle: true,
         }
     }
+}
+
+/// This thread's `pgWalUsage`: records, full page images, bytes, full
+/// page image bytes (for vacuum's log report).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct WalUsage {
+    pub records: u64,
+    pub fpi: u64,
+    pub bytes: u64,
+    pub fpi_bytes: u64,
+}
+
+thread_local! {
+    // ponytail: per thread like bufmgr's BufferUsage.
+    static WAL_USAGE: std::cell::Cell<WalUsage> = const {
+        std::cell::Cell::new(WalUsage { records: 0, fpi: 0, bytes: 0, fpi_bytes: 0 })
+    };
+}
+
+/// This thread's [`WalUsage`] so far.
+pub fn wal_usage() -> WalUsage {
+    WAL_USAGE.with(|u| u.get())
+}
+
+fn count_wal(f: impl FnOnce(&mut WalUsage)) {
+    WAL_USAGE.with(|u| {
+        let mut v = u.get();
+        f(&mut v);
+        u.set(v);
+    });
 }
 
 /// `WalUsage` and the WAL I/O counts.
@@ -571,6 +605,10 @@ impl Wal {
         let start = self.insert_lsn();
         self.stats.records += 1;
         self.stats.bytes += rec.len() as u64;
+        count_wal(|u| {
+            u.records += 1;
+            u.bytes += rec.len() as u64;
+        });
         rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
         let crc = record_crc(&rec);
         rec[20..24].copy_from_slice(&crc.to_le_bytes());
