@@ -1460,6 +1460,9 @@ pub struct Estimator<'a> {
     /// those quals the PlaceHolderVar is a variable of that relation
     /// without statistics (examine_variable).
     pub(crate) phv_params: HashMap<usize, usize>,
+    /// Join PlaceHolderVars over a plain column: that column (statistics
+    /// look through them, selfuncs.c examine_variable).
+    pub(crate) phv_vars: HashMap<(usize, i16), Var>,
 }
 
 impl<'a> Estimator<'a> {
@@ -1485,6 +1488,7 @@ impl<'a> Estimator<'a> {
             members_cur: None,
             expr_stats_denied: &[],
             phv_params: HashMap::new(),
+            phv_vars: HashMap::new(),
         }
     }
 }
@@ -5065,6 +5069,13 @@ impl<'a> Estimator<'a> {
         lvl: usize,
         v: &Var,
     ) -> Option<cost::ColStat> {
+        if let Some(pv) = self
+            .phv_vars
+            .get(&(v.varno, v.varattno))
+            .filter(|_| lvl == usize::MAX)
+        {
+            return self.col_stat(rels, lvl, pv);
+        }
         let r = rels.get(&(lvl, v.varno))?;
         if self.inh_rels.borrow().contains(&(lvl, v.varno)) {
             let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, false);

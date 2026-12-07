@@ -7266,6 +7266,15 @@ impl Planner<'_, '_> {
                     });
                 }
             }
+            // (PlaceHolderVars are transparent for statistics:
+            // examine_variable's strip_all_phvs_deep)
+            for p in &phvs {
+                if let Expr::Var(v) = cost::strip(&p.2)
+                    && v.varlevelsup == 0
+                {
+                    est.phv_vars.insert((p.0, p.1), v.clone());
+                }
+            }
             est.ctes = (g.ctes.iter().enumerate())
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
                 .collect();
@@ -8017,7 +8026,9 @@ fn index_made(
         // relation first)
         let plain = |r: usize| match q.rte(r).kind {
             RteKind::Relation {
-                relid, relkind: b'r', ..
+                relid,
+                relkind: b'r',
+                ..
             } if q.rte(r).tablesample.is_none() => Some(relid),
             _ => None,
         };
@@ -8310,6 +8321,23 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
+    /// `e` with the join PlaceHolderVars' expressions in place of them.
+    fn expand_phvs(&self, e: &mut Expr) {
+        crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+            let p = (self.phvs.iter()).find(|p| d == 0 && (p.0, p.1) == (v.varno, v.varattno))?;
+            let mut x = p.2.clone();
+            self.expand_phvs(&mut x);
+            Some(x)
+        });
+    }
+
+    /// Column `c` is needed above the join of `rels` (`build_joinrel_tlist`).
+    fn needed_above(&self, c: &(usize, i16), rels: &BTreeSet<usize>) -> bool {
+        !self.scan_only.contains(c)
+            && (self.attr_needed.get(c))
+                .is_none_or(|at| at.iter().any(|s| s.is_empty() || !s.is_subset(rels)))
+    }
+
     /// The Var of column `a` of relation `r` a join returns, typed (a
     /// table's column or a join PlaceHolderVar; else untyped).
     /// The columns of `rels`' base relations needed above their join
@@ -8322,10 +8350,7 @@ impl Builder<'_> {
                 continue;
             };
             for &a in cols {
-                let needed = !self.scan_only.contains(&(r, a))
-                    && (self.attr_needed.get(&(r, a)))
-                        .is_none_or(|at| at.iter().any(|s| s.is_empty() || !s.is_subset(rels)));
-                if needed {
+                if self.needed_above(&(r, a), rels) {
                     keys.push((r, a));
                 }
             }
@@ -8487,7 +8512,11 @@ impl Builder<'_> {
                 {
                     left_in_a = l > r;
                 } else if !ordered && let Some(&left) = self.ec_made.borrow().index.get(&c) {
-                    return if left { e.clone() } else { commute(self.cat, e) };
+                    return if left {
+                        e.clone()
+                    } else {
+                        commute(self.cat, e)
+                    };
                 }
                 let target_first = !ordered || outer_first;
                 if left_in_a == target_first {
@@ -8544,7 +8573,23 @@ impl Builder<'_> {
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
-        let layout = child.layout();
+        let (sk, exprs) = self.sort_keys(&child.layout(), keys, |_| true);
+        Plan::Sort {
+            keys: sk,
+            exprs,
+            presorted: 0,
+            child: Box::new(child),
+        }
+    }
+
+    /// The sort keys of `keys` over the columns `layout` (those `usable`),
+    /// and the expressions computed after them for the others.
+    fn sort_keys(
+        &self,
+        layout: &[(usize, i16)],
+        keys: &[Pk],
+        usable: impl Fn(&(usize, i16)) -> bool,
+    ) -> (Vec<SortKey>, Vec<Expr>) {
         let mut exprs: Vec<Expr> = Vec::new();
         let mut sk = Vec::new();
         for pk in keys {
@@ -8552,18 +8597,16 @@ impl Builder<'_> {
             // (prepare_sort_from_pathkeys: the first output column that
             // is a member)
             let found = layout.iter().enumerate().find_map(|(col, l)| {
-                let v = pk.vars.iter().find(
-                    |&&v| matches!(&ms[v].expr, Expr::Var(x) if (x.varno, x.varattno) == *l),
-                )?;
+                let v = pk.vars.iter().find(|&&v| {
+                    usable(l) && matches!(&ms[v].expr, Expr::Var(x) if (x.varno, x.varattno) == *l)
+                })?;
                 Some((col, *v))
             });
             let found = found.or_else(|| {
                 let v = *pk.vars.iter().find(|&&v| {
-                    ms[v]
-                        .expr
-                        .vars()
-                        .iter()
-                        .all(|x| layout.contains(&(x.varno, x.varattno)))
+                    ms[v].expr.vars().iter().all(|x| {
+                        layout.contains(&(x.varno, x.varattno)) && usable(&(x.varno, x.varattno))
+                    })
                 })?;
                 let k = match exprs.iter().position(|e| same_member(e, &ms[v].expr)) {
                     Some(k) => k,
@@ -8588,12 +8631,7 @@ impl Builder<'_> {
                 collation: Some(pk.coll),
             });
         }
-        Plan::Sort {
-            keys: sk,
-            exprs,
-            presorted: 0,
-            child: Box::new(child),
-        }
+        (sk, exprs)
     }
 
     fn build(&self, s: &Shape) -> Plan {
