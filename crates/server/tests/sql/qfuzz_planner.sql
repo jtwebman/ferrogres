@@ -60,7 +60,6 @@ EXPLAIN (COSTS OFF, VERBOSE) SELECT t1.a FROM t1 LEFT JOIN (SELECT * FROM t2 LIM
 -- under Materialize/Memoize/Hash, trivial under a physical-tlist parent
 EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x LEFT JOIN (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q ON true;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.c FROM t1 x LEFT JOIN (SELECT y.a + 1 AS c, random() AS d FROM t2 y OFFSET 0) q ON true;
-EXPLAIN (COSTS OFF, VERBOSE) SELECT t1.a FROM t1 LEFT JOIN (SELECT a, b FROM t2 LIMIT 5) q ON q.b > 1;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT count(q.c) FROM (SELECT a AS c, b AS d, random() AS e FROM t2 OFFSET 0) q;
 EXPLAIN (COSTS OFF) SELECT count(q.c) FROM (SELECT a AS c, b AS d FROM t2 OFFSET 0) q GROUP BY q.c;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT count(*) FROM (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q;

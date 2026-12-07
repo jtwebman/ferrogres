@@ -8330,9 +8330,11 @@ impl Planner<'_, '_> {
                         });
                     // (a reltarget short of its columns: trivial only
                     // under a parent taking a physical tlist, createplan.c
-                    // use_physical_tlist)
+                    // use_physical_tlist); a lone one's projection above
+                    // decides (mark_projecting_scan)
                     let ncols = sub.target_list.iter().filter(|t| !t.resjunk).count();
                     let short = self.g.env.is_some()
+                        && !lone
                         && (1..=ncols as i16)
                             .any(|a| !self.upper_needed.get(&rti).is_some_and(|s| s.contains(&a)));
                     let plan = Plan::SubqueryScan {
