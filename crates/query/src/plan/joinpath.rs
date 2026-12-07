@@ -40,9 +40,9 @@
 //! open (no parameterized join paths otherwise), no `have_join_order_restriction` for
 //! semi and anti joins (a clauseless join one needs is tried only when a
 //! level has no other join), no incremental sort, ORDER BY's order is used only without
-//! LIMIT, no GEQO (`geqo_threshold` is ignored), and problems of more
-//! than eight items (or with LATERAL references) keep the FROM order of
-//! nested loops.
+//! LIMIT, no GEQO (at `geqo_threshold` items a beam search stands in),
+//! and problems of more than 63 items keep the FROM order of nested
+//! loops.
 
 use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
@@ -62,10 +62,11 @@ mod eager;
 mod param;
 mod partwise;
 
-/// The most items a problem's join search takes (the item bitmasks'
-/// width; stock has no limit). ponytail: past it the FROM order of
-/// nested loops; u64 masks if anyone joins that many.
-const MAX_ITEMS: usize = 31;
+/// The most items a problem's join search takes ([`Mask`]'s width; stock
+/// has no limit). ponytail: past it the FROM order of nested loops (its
+/// quals all on top: slow on big joins); u128 masks if anyone joins that
+/// many.
+const MAX_ITEMS: usize = 63;
 /// The join relations per level that the search keeps past
 /// `geqo_threshold` ([`Solver::solve_in`]).
 const BEAM: usize = 16;
@@ -1305,10 +1306,13 @@ impl Flat<'_> {
     }
 }
 
+/// A set of a problem's items (bit k: item k).
+type Mask = u64;
+
 /// An [`Sj`] in items of its problem (bitmasks).
 struct SjMask {
-    min_l: u32,
-    min_r: u32,
+    min_l: Mask,
+    min_r: Mask,
     lhs_strict: bool,
 }
 
@@ -1317,8 +1321,8 @@ struct SjMask {
 /// LHS. (Semi and anti joins: see `make_join_rel`.)
 fn join_is_legal(
     ojs: &[SjMask],
-    m1: u32,
-    m2: u32,
+    m1: Mask,
+    m2: Mask,
 ) -> std::result::Result<Option<(usize, bool)>, ()> {
     let j = m1 | m2;
     let mut found = None;
@@ -1329,7 +1333,7 @@ fn join_is_legal(
         if sj.min_r & j == 0 || j & !sj.min_r == 0 {
             continue;
         }
-        let done = |m: u32| (sj.min_l | sj.min_r) & !m == 0;
+        let done = |m: Mask| (sj.min_l | sj.min_r) & !m == 0;
         if done(m1) || done(m2) {
             continue;
         }
@@ -1363,7 +1367,7 @@ fn join_is_legal(
 
 /// joinrels.c `has_join_restriction` (outer joins): `m` overlaps an outer
 /// join's sides without holding it.
-fn has_join_restriction(ojs: &[SjMask], m: u32) -> bool {
+fn has_join_restriction(ojs: &[SjMask], m: Mask) -> bool {
     ojs.iter()
         .any(|sj| (sj.min_l | sj.min_r) & !m != 0 && (sj.min_l & m != 0 || sj.min_r & m != 0))
 }
@@ -1371,9 +1375,9 @@ fn has_join_restriction(ojs: &[SjMask], m: u32) -> bool {
 /// joinrels.c `have_join_order_restriction` (outer joins; the caller
 /// checks `has_legal_joinclause`): the two do an outer join, or both
 /// hold part of its LHS or RHS.
-fn have_join_order_restriction(ojs: &[SjMask], a: u32, b: u32) -> bool {
+fn have_join_order_restriction(ojs: &[SjMask], a: Mask, b: Mask) -> bool {
     ojs.iter().any(|sj| {
-        let within = |x: u32, y: u32| sj.min_l & !x == 0 && sj.min_r & !y == 0;
+        let within = |x: Mask, y: Mask| sj.min_l & !x == 0 && sj.min_r & !y == 0;
         within(a, b)
             || within(b, a)
             || sj.min_r & a != 0 && sj.min_r & b != 0
@@ -1896,7 +1900,7 @@ fn cheapest_for_pathkeys<'p>(list: &'p [Path], keys: &[Pk], startup: bool) -> Op
 /// A join relation of a problem: its items (bitmask), relations, rows
 /// and paths.
 struct JoinRel {
-    mask: u32,
+    mask: Mask,
     relids: BTreeSet<usize>,
     rows: f64,
     paths: Vec<Path>,
@@ -4666,13 +4670,13 @@ impl<'a> Solver<'_, 'a> {
     /// `beam` cheapest join relations of each level.
     fn search(&self, p: &Problem, top: bool, beam: Option<usize>) -> Result<Vec<Path>> {
         let eager = self.eager.filter(|_| top);
-        let mut grouped: HashMap<u32, eager::Grouped> = HashMap::new();
+        let mut grouped: HashMap<Mask, eager::Grouped> = HashMap::new();
         // (an outer join item's partitioning comes with its paths)
         let base: Vec<_> = (p.items.iter())
             .map(|it| Ok((self.item(it)?, self.top_pw.take())))
             .collect::<Result<_>>()?;
         let mut rels: Vec<JoinRel> = Vec::new();
-        let mut by_mask: HashMap<u32, usize> = HashMap::new();
+        let mut by_mask: HashMap<Mask, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
         for (k, ((paths, partial, relids), opw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
@@ -4738,7 +4742,7 @@ impl<'a> Solver<'_, 'a> {
                 .filter(|&k| !rels[k].relids.is_disjoint(r))
                 .fold(0, |m, k| m | 1 << k)
         };
-        let masks: Vec<(usize, u32)> = p
+        let masks: Vec<(usize, Mask)> = p
             .clauses
             .iter()
             .map(|&c| (c, item_mask(&self.req_rels(c))))
@@ -4752,7 +4756,7 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         // the semi and anti joins: item, join, items of min_lefthand; their
         // quals count as join clauses for choosing pairs to join
-        let semis: Vec<(usize, &SemiJoin, u32)> = (p.items.iter().enumerate())
+        let semis: Vec<(usize, &SemiJoin, Mask)> = (p.items.iter().enumerate())
             .filter_map(|(k, it)| match it {
                 Item::Semi(sj) => Some((k, &**sj, item_mask(&sj.lhs))),
                 _ => None,
@@ -4812,7 +4816,7 @@ impl<'a> Solver<'_, 'a> {
         let n = rels.len();
         let item_rels: Vec<BTreeSet<usize>> = rels.iter().map(|r| r.relids.clone()).collect();
         let items: Vec<&BTreeSet<usize>> = item_rels.iter().collect();
-        let mask_rels = |m: u32| -> BTreeSet<usize> {
+        let mask_rels = |m: Mask| -> BTreeSet<usize> {
             (0..n)
                 .filter(|&k| m & 1 << k != 0)
                 .flat_map(|k| item_rels[k].iter().copied())
@@ -4820,7 +4824,7 @@ impl<'a> Solver<'_, 'a> {
         };
         // has_join_restriction's LATERAL test: a base relation reading or
         // read by another, a join still needing one (lateral_relids)
-        let lat_restricted = |m: u32| match p.items[m.trailing_zeros() as usize] {
+        let lat_restricted = |m: Mask| match p.items[m.trailing_zeros() as usize] {
             _ if self.lateral.is_empty() => false,
             Item::Rel(r) if m.count_ones() == 1 => {
                 self.lateral.contains_key(&r) || self.lateral.values().any(|v| v.contains(&r))
@@ -4829,21 +4833,21 @@ impl<'a> Solver<'_, 'a> {
         };
         // a join PlaceHolderVar's relations: has_join_restriction (part
         // of its ph_eval_at) and have_join_order_restriction (both in it)
-        let phv_restricted = |m: u32| {
+        let phv_restricted = |m: Mask| {
             let rs = mask_rels(m);
             (self.phvs.iter()).any(|p| rs.is_subset(&p.3) && rs != p.3)
         };
-        let phv_pair = |a: u32, b: u32| {
+        let phv_pair = |a: Mask, b: Mask| {
             let rs = mask_rels(a | b);
             (self.phvs.iter()).any(|p| rs.is_subset(&p.3))
         };
-        let joinclause = |a: u32, b: u32| {
+        let joinclause = |a: Mask, b: Mask| {
             pairing
                 .iter()
                 .any(|&(_, cm)| cm & a != 0 && cm & !a != 0 && cm & b != 0)
         };
         // has_legal_joinclause
-        let legal_joinclause = |m: u32| {
+        let legal_joinclause = |m: Mask| {
             (0..n).any(|k| {
                 m & 1 << k == 0
                     && joinclause(m, 1 << k)
@@ -4859,13 +4863,13 @@ impl<'a> Solver<'_, 'a> {
                     .is_some()
             })
         };
-        let has_joininfo = |m: u32| {
+        let has_joininfo = |m: Mask| {
             pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0)
                 || has_join_restriction(&ojs, m)
                 || lat_restricted(m)
                 || phv_restricted(m)
         };
-        let relevant = |a: u32, b: u32| {
+        let relevant = |a: Mask, b: Mask| {
             joinclause(a, b)
                 || lat_pairs.iter().any(|&pm| pm & a != 0 && pm & b != 0)
                 || phv_pair(a, b)
@@ -5034,7 +5038,7 @@ impl<'a> Solver<'_, 'a> {
                 levels[level].truncate(b);
             }
         }
-        let Some(&top) = by_mask.get(&((1u32 << n) - 1)) else {
+        let Some(&top) = by_mask.get(&(((1 as Mask) << n) - 1)) else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "failed to build any %d-way joins", n as i32
@@ -5130,10 +5134,10 @@ impl<'a> Solver<'_, 'a> {
         &self,
         a: &BTreeSet<usize>,
         b: &BTreeSet<usize>,
-        m: u32,
+        m: Mask,
         items: &[&BTreeSet<usize>],
         ojs: &[SjMask],
-        semis: &[(usize, &SemiJoin, u32)],
+        semis: &[(usize, &SemiJoin, Mask)],
     ) -> Option<(bool, bool)> {
         if self.lateral.is_empty() {
             return Some((false, false));
@@ -5160,7 +5164,7 @@ impl<'a> Solver<'_, 'a> {
         if open.is_empty() {
             return Some((fwd, rev));
         }
-        let rels_of = |mask: u32| -> BTreeSet<usize> {
+        let rels_of = |mask: Mask| -> BTreeSet<usize> {
             (items.iter().enumerate())
                 .filter(|&(k, _)| mask & 1 << k != 0)
                 .flat_map(|(_, r)| r.iter().copied())
@@ -5210,10 +5214,10 @@ impl<'a> Solver<'_, 'a> {
     fn make_join_rel(
         &self,
         rels: &mut Vec<JoinRel>,
-        by_mask: &mut HashMap<u32, usize>,
+        by_mask: &mut HashMap<Mask, usize>,
         level: &mut Vec<usize>,
-        masks: &[(usize, u32)],
-        semis: &[(usize, &SemiJoin, u32)],
+        masks: &[(usize, Mask)],
+        semis: &[(usize, &SemiJoin, Mask)],
         (sjs, ojs): (&[Sj], &[SjMask]),
         r1: usize,
         r2: usize,

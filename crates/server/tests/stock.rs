@@ -13331,6 +13331,33 @@ fn collapse_limit() {
     );
 }
 
+/// `sql/join_search.sql` (P1-338: the join search over 10 to 33 items:
+/// exhaustive below geqo_threshold, a beam search past it); and planning
+/// a 12-table star stays quick (it once took seconds).
+#[test]
+fn join_search() {
+    let text = include_str!("sql/join_search.sql");
+    difftest_file("join_search.sql", text, 20);
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let mut s = difftest::Session::connect(config(&ours)).unwrap();
+    let setup = text.split("-- end setup").next().unwrap();
+    assert!(s.run(setup, None, false, false).lost.is_none());
+    let fr: Vec<String> = (1..12).map(|i| format!("js_d{i}")).collect();
+    let quals: Vec<String> = (1..12).map(|i| format!("js_f.k{i} = js_d{i}.id")).collect();
+    let q = format!(
+        "explain select count(*) from js_f, {} where {}",
+        fr.join(", "),
+        quals.join(" and ")
+    );
+    let t = Instant::now();
+    assert!(s.run(&q, None, false, false).lost.is_none());
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(2), "planning took {took:?}");
+}
+
 /// `sql/param_join.sql` (P1-308: parameterized join paths: a LEFT join's
 /// nullable side or a star schema's fact table joined under a nested loop
 /// as a join needing the outer side's rows).

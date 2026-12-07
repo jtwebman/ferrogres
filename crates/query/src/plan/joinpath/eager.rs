@@ -351,7 +351,7 @@ impl Solver<'_, '_> {
         order: &[usize],
         rows: f64,
         ojs: &[Sj],
-        semis: &[(usize, &SemiJoin, u32)],
+        semis: &[(usize, &SemiJoin, Mask)],
     ) -> Option<AggInfo> {
         // (a child relation's: as its parent's)
         let prels: BTreeSet<usize> = match self.kid {
@@ -516,7 +516,7 @@ impl Solver<'_, '_> {
         r: usize,
         (paths, partial): (&[Path], &[Path]),
         ojs: &[Sj],
-        semis: &[(usize, &SemiJoin, u32)],
+        semis: &[(usize, &SemiJoin, Mask)],
     ) -> Option<Grouped> {
         if self.is_dummy(paths) {
             return None;
@@ -763,13 +763,13 @@ impl Solver<'_, '_> {
     pub(super) fn grouped_join(
         &self,
         st: &Setup,
-        grouped: &mut HashMap<u32, Grouped>,
+        grouped: &mut HashMap<Mask, Grouped>,
         rels: &[JoinRel],
         (j, r1, r2): (usize, usize, usize),
         restrict: &[usize],
         kind: &Kind,
         ojs: &[Sj],
-        semis: &[(usize, &SemiJoin, u32)],
+        semis: &[(usize, &SemiJoin, Mask)],
     ) {
         let g = |r: usize| {
             grouped
