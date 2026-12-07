@@ -84,6 +84,7 @@ impl Session {
         let mut query = query::Session::new(pid);
         query.proc_number = proc;
         query.hub = Some(shared.hub.clone());
+        query.advice_stashes = shared.advice_stashes.clone();
         query.stats_hub = Some(shared.stats.clone());
         let sh = shared.clone();
         query.signal = Some(Arc::new(move |pid, sig| {

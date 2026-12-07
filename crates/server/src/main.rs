@@ -75,6 +75,8 @@ pub struct Shared {
     pub shutting_down: AtomicBool,
     /// LISTEN/NOTIFY inboxes.
     pub hub: Arc<query::NotifyHub>,
+    /// pg_stash_advice's stashes (its dynamic shared memory).
+    pub advice_stashes: query::stash_advice::SharedStashes,
     /// The cumulative statistics and `pg_stat_activity`.
     pub stats: Arc<query::pgstat::StatsHub>,
     /// The running autovacuum workers (`AutoVacuumShmem->av_runningWorkers`).
@@ -403,6 +405,7 @@ fn start() -> Result<(), PgError> {
         checkpointing: Mutex::new(false),
         shutting_down: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
+        advice_stashes: Default::default(),
         stats: Arc::new(query::pgstat::StatsHub::default()),
         autovac: Mutex::new(Vec::new()),
     });

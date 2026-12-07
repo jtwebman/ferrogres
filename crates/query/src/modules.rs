@@ -204,6 +204,74 @@ static AUTO_EXPLAIN: &[CustomDef] = &[
     )),
 ];
 
+// matches contrib/pg_plan_advice/pg_plan_advice.c _PG_init
+static PLAN_ADVICE: &[CustomDef] = &[
+    CustomDef {
+        def: def(
+            "pg_plan_advice.advice",
+            "advice to apply during query planning",
+            Context::Userset,
+            0,
+            Kind::Str { boot: None },
+        ),
+        check: Some(crate::plan_advice::check_advice),
+    },
+    boolean(
+        "pg_plan_advice.always_explain_supplied_advice",
+        "EXPLAIN output includes supplied advice even without EXPLAIN (PLAN_ADVICE)",
+        true,
+        Context::Userset,
+    ),
+    custom(Def {
+        long_desc: Some("Use this option to see generated advice for prepared queries."),
+        ..def(
+            "pg_plan_advice.always_store_advice_details",
+            "Generate advice strings even when seemingly not required",
+            Context::Userset,
+            0,
+            Kind::Bool { boot: false },
+        )
+    }),
+    boolean(
+        "pg_plan_advice.feedback_warnings",
+        "Warn when supplied advice does not apply cleanly",
+        false,
+        Context::Userset,
+    ),
+    boolean(
+        "pg_plan_advice.trace_mask",
+        "Emit debugging messages showing the computed strategy mask for each relation",
+        false,
+        Context::Userset,
+    ),
+];
+
+// matches contrib/pg_stash_advice/pg_stash_advice.c _PG_init
+// (pg_stash_advice.persist exists only when preloaded; not here)
+static STASH_ADVICE: &[CustomDef] = &[
+    custom(def(
+        "pg_stash_advice.persist_interval",
+        "Interval between advice stash saves, in seconds.",
+        Context::Sighup,
+        guc::GUC_UNIT_S,
+        Kind::Int {
+            boot: 30,
+            min: 0,
+            max: 3600,
+        },
+    )),
+    CustomDef {
+        def: def(
+            "pg_stash_advice.stash_name",
+            "Name of the advice stash to be used in this session.",
+            Context::Userset,
+            0,
+            Kind::Str { boot: Some("") },
+        ),
+        check: Some(crate::stash_advice::check_name_guc),
+    },
+];
+
 /// Load library `file` into the session: `_PG_init` of the modules that
 /// have one.
 pub fn load(g: &mut Guc, file: &str) {
@@ -213,6 +281,12 @@ pub fn load(g: &mut Guc, file: &str) {
     }
     let (defs, prefix): (&'static [CustomDef], _) = match lib {
         "auto_explain" => (AUTO_EXPLAIN, lib),
+        "pg_plan_advice" => (PLAN_ADVICE, lib),
+        "pg_stash_advice" => {
+            // _PG_init's load_external_function("pg_plan_advice", ...)
+            load(g, "pg_plan_advice");
+            (STASH_ADVICE, lib)
+        }
         "plpgsql" => (&[], lib),
         _ => return,
     };

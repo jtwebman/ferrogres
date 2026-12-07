@@ -151,6 +151,21 @@ pub struct Env<'a> {
     /// Inheritance children lists kept from before a lock wait
     /// (`lockcmds::inh_members`).
     pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
+    /// pg_plan_advice scan advice, by table (`pgpa_planner_apply_scan_advice`).
+    pub scan_advice: Vec<(Oid, ScanAdvice)>,
+}
+
+/// The scan a pg_plan_advice scan tag asks for: other paths of the table
+/// get a disabled node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScanAdvice {
+    Seq,
+    Index(Oid),
+    IndexOnly(Oid),
+    Bitmap,
+    Tid,
+    /// DO_NOT_SCAN: every path is disabled.
+    None,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -222,6 +237,7 @@ impl<'a> Env<'a> {
             fold: None,
             temp_nsp: None,
             inh_pins: Default::default(),
+            scan_advice: Vec::new(),
         }
     }
 }
@@ -477,6 +493,8 @@ struct Rel<'a, 'q> {
     /// `ppi_clauses` are index conditions only).
     ec_clauses: Vec<(Expr, usize)>,
     par: Parallel,
+    /// The table's pg_plan_advice scan advice.
+    advice: Option<ScanAdvice>,
     /// Its expression index statistics are usable (`Env::expr_stats_denied`).
     expr_stats: bool,
     /// The partial index and bitmap heap paths `index_paths` made.
@@ -600,6 +618,7 @@ fn rel_paths_ex<T>(
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
         par: env.par,
+        advice: env.scan_advice.iter().find(|a| a.0 == r.relid).map(|a| a.1),
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
     };
@@ -1521,8 +1540,28 @@ impl Rel<'_, '_> {
         }
     }
 
-    fn add_path(&self, list: &mut Vec<Path>, p: Path) {
+    fn add_path(&self, list: &mut Vec<Path>, mut p: Path) {
+        if let Some(a) = self.advice
+            && !self.follows(&p.kind, a)
+        {
+            p.disabled += 1;
+        }
         add_path(list, p, self.consider_startup);
+    }
+
+    /// The path is the scan `a` asks for (pgpa_planner.c).
+    fn follows(&self, k: &Kind, a: ScanAdvice) -> bool {
+        match (k, a) {
+            (Kind::Gather(p) | Kind::GatherMerge(p), _) => self.follows(&p.kind, a),
+            (Kind::Seq, ScanAdvice::Seq)
+            | (Kind::Bitmap(_), ScanAdvice::Bitmap)
+            | (Kind::Tid(..), ScanAdvice::Tid) => true,
+            (Kind::Index(ip), ScanAdvice::Index(o)) => !ip.only && self.indexes[ip.index].oid == o,
+            (Kind::Index(ip), ScanAdvice::IndexOnly(o)) => {
+                ip.only && self.indexes[ip.index].oid == o
+            }
+            _ => false,
+        }
     }
 
     /// A join clause (a parameterized path's index condition).

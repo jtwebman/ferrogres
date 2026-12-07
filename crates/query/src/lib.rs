@@ -95,6 +95,8 @@ mod locmds;
 pub mod modules;
 mod notify;
 mod passwordcheck;
+mod plan_advice;
+pub mod stash_advice;
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -304,6 +306,8 @@ pub struct Session {
     pub password_check: Cell<bool>,
     /// The text of the statement the client sent (`debug_query_string`).
     pub debug_query_string: RefCell<std::rc::Rc<str>>,
+    /// pg_stash_advice's stashes; the server shares one among sessions.
+    pub advice_stashes: stash_advice::SharedStashes,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -1018,6 +1022,7 @@ pub(crate) fn prepare_full(
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.inh_pins = ctx.xact.inh_pins();
+    env.scan_advice = plan_advice::scan_advice(ctx, &queries);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);

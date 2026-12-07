@@ -678,6 +678,11 @@ impl Guc {
         true
     }
 
+    /// The libraries loaded into the session, in load order.
+    pub fn loaded_libraries(&self) -> &[String] {
+        &self.libraries
+    }
+
     /// Whether `lib` is loaded into the session.
     pub fn is_loaded(&self, lib: &str) -> bool {
         self.libraries.iter().any(|l| l == lib)
