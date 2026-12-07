@@ -14471,6 +14471,45 @@ fn copy_freeze() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P1-342: with another session's snapshot held, on-access pruning sets a
+/// temporary table's VM bits (its horizon is only ours) and
+/// `pg_check_visible` checks them against that same horizon, as stock;
+/// a plain table's bits stay unset.
+#[test]
+fn visibility_with_snapshot_held() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = "create extension pg_visibility;\n".to_string()
+        + &["t", "p"]
+            .map(|t| {
+                let temp = if t == "t" { "temp" } else { "" };
+                format!(
+                    "create {temp} table {t}(a int, b text) \
+                     with (fillfactor = 90, autovacuum_enabled = off);\n\
+                     insert into {t} select g, repeat('x', 99) from generate_series(1, 500) g;\n\
+                     update {t} set b = b where a % 20 = 0;\n\
+                     select count(*) from {t};\n\
+                     select pg_visibility_map_summary('{t}');\n\
+                     select count(*) from pg_check_visible('{t}');\n"
+                )
+            })
+            .concat();
+    let outs = [&stock, &ours].map(|s| {
+        let (mut w, mut r) = s.connect();
+        until_ready(&mut r);
+        F::Query("begin isolation level repeatable read; select 1".into())
+            .write(&mut w)
+            .unwrap();
+        until_ready(&mut r);
+        psql_sql(s, "vis342.sql", &sql)
+    });
+    assert!(outs[0].contains(" (9,0)\n"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in
