@@ -2166,7 +2166,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: groupingsets passes (sole FROM-less VALUES pulled up as a RESULT entry with PHV-wrapped outputs at the same level, GROUPING() argument sublinks numbered first); subselect's 3 parallel hunks (IN side made unique per worker: HashAggregate → Gather Merge → Unique; Gather Merge over a Sort for merge join inputs); nothing else worse.
 
 ### P1-315 parameterized paths for lateral PlaceHolderVar rels and LATERAL join problems
-- status: doing (p1-315)
+- status: done (lateral PHV rels get parameterized index paths, LATERAL inner sides consider all parameterized paths; join 93 -> 84, partition_join 11 -> 9 hunks; leftovers in P1-333)
 - deps: P1-310
 - owns: crates/query/src/plan/ (joinpath.rs lateral PHV exclusion, joinpath/param.rs LATERAL, partwise.rs pw_setup lateral_ok)
 - done when: tables computing lateral PHVs get parameterized index paths (the ponytail exclusion in joinpath.rs goes), LATERAL inner sides consider all parameterized paths not only the cheapest, param.rs builds parameterized join rels inside LATERAL problems, pw_setup allows PHV laterals; partition_join 445/578/611/2376/2484 and 781/939/878 (3-way partitionwise with parameterized prt4 scan through the COALESCE PHV), 834 (EC between s.a and x + 0); join's LATERAL/PHV hunks (nt 4167/5309, star 4437/4557); nothing else worse.
@@ -2219,7 +2219,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-320 data-type contrib modules: hstore, cube, earthdistance, seg, ltree, isn, intarray
-- status: doing (p1-320a done and merged: hstore, cube, earthdistance; p1-320b done, unmerged: seg 2/3, isn, intarray, ltree)
+- status: done (hstore, cube, earthdistance, seg 2/3, isn, intarray, ltree; seg/security waits on extension schema handling; amvalidate cross-type checks like hashvalidate/nbtvalidate)
 - deps: P0-8
 - owns: crates/contrib (one file per module)
 - do: hstore (2), cube (2) then earthdistance (1), seg (3), ltree (1), isn (1), intarray (1: query_int, @@, gist__int_ops/gin__int_ops). Split per module across agents.
@@ -2286,13 +2286,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) hashed EXISTS->ANY subplan returns NULL: add unknown_eq_false to SubPlan (subselect.c build_subplan; set for this and top-level ANY): `SELECT count(*) FROM p x21 WHERE (NOT EXISTS (SELECT 1 FROM t1 x23 JOIN t1 x24 ON x23.id=x24.a WHERE x23.a=x21.a)) IS NULL` stock 0 vs 56. (2) `SELECT count(*) FROM t1 x1, t3 x11 WHERE x1.ts IN (SELECT x11.ts FROM t3 x15 WHERE EXISTS (SELECT 1 FROM t4 x16 WHERE x15.d >= x1.d))` stock 23 vs 27 (d >= x1.d lost). (3) `SELECT count(*) FROM t4 a FULL JOIN (SELECT 1 FROM t4 b WHERE (SELECT true FROM e)) q ON true` stock 6 vs 36 (no One-Time Filter). (4) `SELECT length(1::text) FROM t4 WHERE false GROUP BY GROUPING SETS ((1::text), ())` stock NULL vs 1.
 
 ### P1-330 planner errors where stock succeeds: "variable not found in subplan target list", "Aggref found in non-Agg plan node"
-- status: doing (p1-330)
+- status: done (window step dropped when const-folding removes all window functions, partitioned Append returns columns a LATERAL subquery reads, Gather Merge refuses sort keys with aggregates/window/SRF (relation_can_be_sorted_early); stock test qfuzz_plans)
 - deps: P0-9
 - owns: crates/query/src/plan (setrefs, window folding, lateral DISTINCT on partitions, parallel agg)
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) most frequent fuzzer hit: `SELECT CASE WHEN true THEN 1 ELSE max(1) OVER (PARTITION BY x.id) END FROM t4 x`. (2) `SELECT 1 FROM p x1 JOIN LATERAL (SELECT DISTINCT x1.d FROM e) q ON true WHERE x1.d = DATE '2024-01-01'`. (3) Aggref in non-Agg node with parallel settings: repro on branch p0-9 build/qfuzz/10-307.sql (rerun `scripts/qfuzz.sh 10` to regenerate).
 
 ### P1-331 RowDescription typmods: set operations, NULLIF, COALESCE
-- status: doing (p1-331)
+- status: done (exprTypmod per nodeFuncs.c for NULLIF/CASE/COALESCE/GREATEST/ARRAY, COALESCE folding keeps the original typmod, set-op RowDescription typmods from the plan tlist (generate_append_tlist/generate_setop_tlist); stock test typmod_exprs)
 - deps: P0-9
 - owns: crates/query/src/analyze (select_common_typmod)
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). set ops report the left input's typmod (`SELECT n FROM t1 INTERSECT SELECT 1.00 FROM t1` -> numeric(10,2)); NULLIF keeps arg 1's typmod; `COALESCE(NULL::numeric, a::numeric(12,2))` is -1 in stock. Also stock picks SetOp (sorted) where we pick HashSetOp for constant keys.
@@ -2347,7 +2347,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P2-65 autovacuum follow-ups: PROC_IN_VACUUM, lock waiters cancel autovacuum, log_autovacuum_min_duration, cost model
-- status: doing (p2-65)
+- status: done (PROC_IN_VACUUM/PROC_VACUUM_FOR_WRAPAROUND, lock waiters cancel autovacuum after deadlock_timeout with stock log text, log_autovacuum/autoanalyze_min_duration reports, hit/miss/dirty cost accounting, server log DETAIL/HINT/CONTEXT lines; stock test autovacuum_cancel. Left: BRIN work items, orphan temp cleanup, config reload)
 - deps: P2-64
 - owns: crates/server/src/autovacuum.rs, crates/storage (procarray horizon), crates/query (vacuum cost, lock wait)
 - do: from P2-64: VACUUM's xmin holds back other vacuums/pruning (no PROC_IN_VACUUM); waiters don't cancel autovacuum after deadlock_timeout ("canceling autovacuum task"); no log_autovacuum_min_duration report, worker notices dropped; cost model charges page_miss for every page, no index-scan delay points. Not planned yet: BRIN work items, orphan temp table cleanup, config reload, launcher only on demand when autovacuum=off.
@@ -3180,6 +3180,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
