@@ -402,7 +402,12 @@ fn pgstattuple_approx(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     // ponytail: every page is read (no all-visible shortcut through the VM
     // and FSM), so the counts are exact and scanned_percent is 100.
     let c = r.cluster;
-    let oldest = c.oldest_nonremovable(None);
+    // GetOldestNonRemovableTransactionId(rel)
+    let top = cx.env()?.xact.top_xid_if_any().unwrap_or(0);
+    let oldest = (r.loc).map_or_else(
+        || c.oldest_nonremovable(None, None),
+        |l| c.removable_horizon(l, top),
+    );
     let mut st = Stat::default();
     let n = r.nblocks(Fork::Main)?;
     for blk in 0..n {

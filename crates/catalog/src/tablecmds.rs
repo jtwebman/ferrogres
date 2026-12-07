@@ -211,7 +211,7 @@ impl CatalogSnapshot {
         use storage::multixact::precedes as mxid_precedes;
         use storage::xact::xid_precedes;
         let c = x.cluster();
-        let mut new_xid = c.oldest_nonremovable(Some(x));
+        let mut new_xid = c.oldest_nonremovable(None, Some(x));
         let mut new_mxid = c.oldest_multixact();
         let last_sane_xid = c.next_full_xid() as u32;
         let last_sane_mxid = c.next_multixact();
