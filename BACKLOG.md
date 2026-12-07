@@ -2240,7 +2240,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-323 FDW infrastructure, file_fdw, postgres_fdw, dblink
-- status: doing (p1-323a: FDW API + file_fdw)
+- status: doing (p1-323a: FDW API + file_fdw [done, unmerged]; p1-323b: postgres_fdw, dblink)
 - deps: P0-8
 - owns: new crates (fdw, libpq-style client), crates/query (FDW API: ForeignScan/ModifyTable)
 - do: CREATE FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE plumbing + FdwRoutine in Rust, file_fdw (1), postgres_fdw (2), dblink (1) with a Rust protocol client.
