@@ -2,6 +2,9 @@ amcheck/check
 amcheck/check_btree
 amcheck/check_gin
 amcheck/check_heap
+auto_explain/alter_reset
+auto_explain/extension_options
+bloom/bloom
 btree_gin/bit
 btree_gin/bool
 btree_gin/bpchar
@@ -72,6 +75,7 @@ cube/cube_sci
 dict_int/dict_int
 dict_xsyn/dict_xsyn
 earthdistance/earthdistance
+file_fdw/file_fdw
 fuzzystrmatch/fuzzystrmatch
 fuzzystrmatch/fuzzystrmatch_utf8
 hstore/hstore
@@ -89,7 +93,10 @@ pageinspect/hash
 pageinspect/oldextversions
 pageinspect/page
 passwordcheck/passwordcheck
+pg_buffercache/pg_buffercache
 pg_buffercache/pg_buffercache_numa
+pg_prewarm/pg_prewarm
+pg_surgery/heap_surgery
 pg_trgm/pg_strict_word_trgm
 pg_trgm/pg_trgm
 pg_trgm/pg_utf8_trgm

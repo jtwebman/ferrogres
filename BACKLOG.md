@@ -2179,7 +2179,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a stock test drives named statements over the extended protocol through the P2-62 DDL scenarios (with and without lock wait) and matches stock, including `cached plan must not change result type`.
 
 ### P1-338 join search: exhaustive search fast enough for 12 items, GEQO-equivalent above; fallback planner duplicate filters
-- status: doing (p1-338)
+- status: done (clause selectivity and merge scan fractions cached per clause, u64 item masks (63 items before FROM-order fallback), beam search past geqo_threshold (DEVIATIONS); stock test join_search with 12-table star planning-time guard)
 - deps: P1-316
 - owns: crates/query/src/plan/joinpath.rs (join search / MAX_ITEMS / fallback)
 - do: from P1-316: problems over 8 items use a fixed-order fallback because our exhaustive search is too slow (11-table star join ~9 s to plan vs 23 ms for a chain; stock's standard_join_search handles 12 in ms). Find why (no have_relevant_joinclause pruning? recomputing paths per subset? clause lists rebuilt per pair?), make it join_search_one_level-shaped, raise to stock's limits (from/join_collapse_limit 8, geqo_threshold 12); above geqo_threshold an approximation (GEQO is random; pick something deterministic, note it in DEVIATIONS if plans differ). The fallback repeats scan filters ((a IS NOT NULL) AND (a IS NOT NULL) ...).
@@ -2233,21 +2233,21 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: seg's `security` test passes; citext 3/3.
 
 ### P1-322 introspection contrib modules: pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache, bloom
-- status: doing (p1-322a merged: pageinspect, amcheck (structural), pgstattuple, pg_visibility; p1-322b: pg_surgery, pg_prewarm, pg_buffercache, bloom)
+- status: done (pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache, bloom all pass; pg_surgery takes no cleanup lock (ponytail); pg_visibility flaked once in a full contrib run -> P1-342)
 - deps: P0-8
 - owns: crates/contrib, storage accessors
 - do: pageinspect (8), amcheck (4; core has some amcheck: reuse), pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache evict/mark_dirty, bloom (index AM).
 - done when: those modules pass in contrib-regress.
 
 ### P1-323 FDW infrastructure, file_fdw, postgres_fdw, dblink
-- status: doing (p1-323a: FDW API + file_fdw [done, unmerged]; p1-323b: postgres_fdw, dblink)
+- status: doing (p1-323a merged: FDW API + file_fdw; p1-323b: dblink passes, postgres_fdw scan + qual pushdown + connection cache, unmerged; rest of postgres_fdw -> P1-340)
 - deps: P0-8
 - owns: new crates (fdw, libpq-style client), crates/query (FDW API: ForeignScan/ModifyTable)
 - do: CREATE FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE plumbing + FdwRoutine in Rust, file_fdw (1), postgres_fdw (2), dblink (1) with a Rust protocol client.
 - done when: those modules pass in contrib-regress.
 
 ### P1-324 EXPLAIN extension options and hooks: pg_overexplain, auto_explain, pg_plan_advice
-- status: doing (p1-324)
+- status: done (loadable-module hooks, DefineCustom*Variable, extension EXPLAIN options, ALTER SYSTEM, auto_explain 2/2; pg_plan_advice 1/9, pg_stash_advice 1/2, pg_overexplain 0/1 -> P1-341)
 - deps: P0-8
 - owns: crates/query/src/explain, planner/executor hooks
 - do: EXPLAIN options range_table/debug, plan_advice, auto_explain (log on statement end), pg_stash_advice.
@@ -2304,7 +2304,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: found by qfuzz (P1-330 run, seed 2-149): `WITH w0 AS (SELECT min(1) OVER (PARTITION BY t1.a) c0 FROM t1) SELECT count(*) FROM w0 x7, (SELECT min(-100) OVER () FROM w0 x8 OFFSET 0) s WHERE x7.c0 > s.min` stock 3600, ferrogres 840 (qf schema).
 
 ### P1-335 planner plan-shape leftovers from qfuzz: constant window keys, LATERAL unused outputs, Subquery Scan removal
-- status: doing (p1-335)
+- status: done (constant window keys dropped, LATERAL unused outputs nulled, trivial subquery scan rules; leftovers in P1-339)
 - deps: P0-9
 - owns: crates/query/src/plan (window pathkeys, remove_unused_subquery_outputs, setrefs trivial SubqueryScan)
 - do: from P1-330: constant PARTITION BY/ORDER BY window keys are kept (extra Sort, key shown in parentheses); a LATERAL subquery's unused outputs are not nulled (ponytail in remove_unused_subquery_outputs); a Subquery Scan emitting nulled unused columns is kept where stock removes it.
@@ -2316,7 +2316,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-322a: COPY FREEZE neither freezes tuples nor sets the visibility map (pg_visibility_map('copyfreeze') shows f/f, stock t/t). Match heapam.c heap_multi_insert HEAP_INSERT_FROZEN (xmin frozen, PD_ALL_VISIBLE + VM bits set when the page was empty), copyfrom.c's eligibility checks and errors (table created/truncated in this subtransaction, no cursors/prior snapshots), WAL record flags.
 
 ### P1-336 amcheck: real checks (key order, heapallindexed, rootdescend, tuple headers, posting trees)
-- status: doing (p1-336)
+- status: done (verify_nbtree.c invariants incl. heapallindexed/rootdescend/checkunique, verify_heapam.c, verify_gin.c; btree/heap/GIN corruption stock tests; ferrogres amcheck run on its own indexes in oracle tests)
 - deps: P1-322
 - owns: crates/query/src/exec/amcheck.rs, storage read accessors
 - do: from P1-322a: bt_index_check/parent_check, verify_heapam and gin_index_check only check structure (meta, sibling links, line pointer bounds). Port verify_nbtree.c invariants (item order, high keys, downlinks, heapallindexed bloom check, rootdescend, posting lists), verify_heapam.c tuple header/xmin/xmax/toast checks, verify_gin.c. Then use amcheck in stress tests as a corruption detector.
@@ -2338,6 +2338,27 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P1-335, P1-333
 - owns: crates/query/src/plan (pullup of LATERAL subqueries, attr_needed, clause operand order), crates/query/src/explain
 - do: from P1-335: simple LATERAL subqueries with outer joins or PHVs are not pulled up where stock flattens them (join.out `v.k > s.x`, `s.a < s.c`, b2/i8b2 cases); join clause pushed onto a LATERAL subquery prints operands as written (`(q.a = x.a)` vs stock `(x.a = q.a)`); join Output lists unneeded columns (missing attr_needed entry treated as needed); Subquery Scan with Filter shows unread columns in Output (reltarget misses EC-derived columns; ponytail in explain).
+
+### P1-340 postgres_fdw: modify, pushdown, import, analyze
+- status: todo
+- deps: P1-323
+- owns: crates/query/src/fdw/postgres_fdw*, crates/query/src/fdw/mod.rs (FdwRoutine modify callbacks), executor ModifyTable/ForeignScan
+- do: from P1-323b (scan, qual pushdown, connection cache, column_name done; whole postgres_fdw.sql runs, ~10.3k diff lines): FdwRoutine modify callbacks + ModifyTable on foreign tables (~170 "cannot insert/update/delete" errors), IMPORT FOREIGN SCHEMA, ANALYZE, TRUNCATE; join/sort/limit/aggregate/upper-rel pushdown (deparse.c); use_remote_estimate; parameterized remote quals ($n); `extensions` option shippability; ALTER EXTENSION ADD OPERATOR CLASS/FAMILY; warnings at xact end go to the log not the client. Scratch runner: build/scratch/pf/run.sh. Slice it.
+- done when: postgres_fdw 2/2 in contrib-regress.
+
+### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
+- status: todo
+- deps: P1-324
+- owns: crates/contrib (plan advice modules), crates/query/src/explain
+- do: from P1-324: pg_plan_advice 1/9, pg_stash_advice 1/2, pg_overexplain 0/1 in contrib-regress; group diffs and fix.
+- done when: those modules pass.
+
+### P1-342 pg_visibility flake in full contrib run
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/pgvisibility.rs, xmin horizon (procarray) if that's the cause
+- do: batch-1207d's full contrib run had pg_check_visible('test_on_access_vm') return every row (VM all-visible but tuples not all-visible to the horizon); passes alone. Likely a snapshot/xmin held elsewhere (autovacuum? another backend?) widening pg_check_visible's OldestXmin, or on-access VM setting racing. Stock's test assumes no other backend holds a snapshot: find what holds the horizon back and whether we set VM bits when we shouldn't (correctness if so).
+- done when: cause found; pg_visibility passes 10/10 runs of the full contrib suite (or the reason it can't is fixed).
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
@@ -3194,6 +3215,7 @@ One line per finished task, newest first.
 
 - 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
 - 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
+- 2026-12-06 batch-1207d: P1-323a FDW API + file_fdw, P1-322b pg_surgery/pg_prewarm/pg_buffercache/bloom, P1-338 join search, P1-336 amcheck, P1-335 plan-shape, P1-324 EXPLAIN extensions/auto_explain. Contrib 114/165 (pg_visibility flaked, passes alone -> P1-342), regress 241/243, isolation 139/139, unit 350 ok.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
