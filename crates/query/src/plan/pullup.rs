@@ -345,9 +345,25 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return;
         }
         if restricted {
+            // (a join PlaceHolderVar's: the relations evaluating it,
+            // pull_varnos' ph_eval_at)
             let mut tl = BTreeSet::new();
             for t in &sub.target_list {
-                tl.extend(level_varnos(&t.expr, 1));
+                walk_expr(&t.expr, 0, &mut |e, d| {
+                    if let Expr::Var(v) = e
+                        && v.varlevelsup == d + 1
+                    {
+                        match (q.placeholders.iter()).find(|p| {
+                            (p.rti, p.attno) == (v.varno, v.varattno) && !p.eval_at.is_empty()
+                        }) {
+                            Some(p) => tl.extend(&p.eval_at),
+                            None => {
+                                tl.insert(v.varno);
+                            }
+                        }
+                    }
+                    true
+                });
             }
             if !tl.is_subset(&safe) {
                 return;
