@@ -531,6 +531,13 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         {
             return Ok((Impl::Builtin(f), p.proisstrict));
         }
+        if let Some(f) = p
+            .probin
+            .as_deref()
+            .and_then(|l| contrib::lookup_full(crate::funccmds::library_stem(l), &p.prosrc))
+        {
+            return Ok((Impl::Full(f), p.proisstrict));
+        }
         return match super::funcs::c_function(p) {
             Some(n) => Ok((Impl::Native(n), p.proisstrict)),
             None => Err(error!(
