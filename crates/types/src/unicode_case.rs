@@ -139,7 +139,7 @@ pub fn upper_simple(c: u32) -> u32 {
 }
 
 /// The next character of `s` at `i`: (code point, length), or `None` for invalid UTF8.
-fn next(s: &[u8], i: usize) -> Option<(u32, usize)> {
+pub(crate) fn next(s: &[u8], i: usize) -> Option<(u32, usize)> {
     let b = *s.get(i)?;
     let n = match b {
         0..=0x7f => 1,
@@ -160,7 +160,7 @@ fn next(s: &[u8], i: usize) -> Option<(u32, usize)> {
     Some((c, n))
 }
 
-fn push(out: &mut Vec<u8>, c: u32) {
+pub(crate) fn push(out: &mut Vec<u8>, c: u32) {
     // unicode_to_utf8
     match c {
         0..=0x7f => out.push(c as u8),

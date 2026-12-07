@@ -14,9 +14,9 @@ use types::Builtin;
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
 /// name of `probin` without directory and extension), if we have it.
-pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
+pub fn lookup(module: &str, symbol: &str, mode: types::CaseMode) -> Option<Builtin> {
     match module {
-        "citext" => citext::lookup(symbol),
+        "citext" => citext::lookup(symbol, mode),
         "pg_trgm" => pg_trgm::lookup(symbol),
         _ => None,
     }
@@ -34,6 +34,6 @@ pub fn library_stem(lib: &str) -> &str {
 }
 
 /// [`lookup`] by `pg_proc.probin` (`$libdir/citext`) and `prosrc`.
-pub fn lookup_probin(probin: &str, symbol: &str) -> Option<Builtin> {
-    lookup(library_stem(probin), symbol)
+pub fn lookup_probin(probin: &str, symbol: &str, mode: types::CaseMode) -> Option<Builtin> {
+    lookup(library_stem(probin), symbol, mode)
 }

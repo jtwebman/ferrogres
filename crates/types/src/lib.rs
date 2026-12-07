@@ -90,6 +90,10 @@ mod strfuncs;
 mod text;
 pub mod tid;
 pub mod tsearch;
+pub mod case_mode;
+#[rustfmt::skip]
+mod libc_ctype_tables;
+pub use case_mode::CaseMode;
 pub mod unicode_case;
 #[rustfmt::skip]
 mod unicode_case_tables;

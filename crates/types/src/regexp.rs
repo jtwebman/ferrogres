@@ -32,6 +32,22 @@ pub struct RegexCache {
 /// The regex ctype of a builtin-provider locale (`pg_locale_builtin.c`
 /// `wc_is*_builtin`, `wc_to*_builtin`); `posix` is `!casemap_full`
 /// (C.UTF-8) vs PG_UNICODE_FAST. Other collations get the C ctype.
+pub fn mode_ctype(mode: crate::CaseMode) -> Ctype {
+    use crate::CaseMode as M;
+    match mode {
+        M::C => Ctype::C,
+        M::Simple => builtin_ctype(Some("C.UTF-8")),
+        M::Full => builtin_ctype(Some("PG_UNICODE_FAST")),
+        // regc_pg_locale.c via pg_locale_libc.c wc_is*_libc_mb, towlower_l
+        M::Libc => Ctype {
+            is: crate::case_mode::libc::is,
+            upper: crate::case_mode::libc::towupper,
+            lower: crate::case_mode::libc::towlower,
+            c_locale: false,
+        },
+    }
+}
+
 pub fn builtin_ctype(locale: Option<&str>) -> Ctype {
     use crate::unicode_case as u;
     fn is(cls: usize, c: Chr, posix: bool) -> bool {

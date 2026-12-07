@@ -559,6 +559,15 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
     Ok(())
 }
 
+/// The case mapping of a database's default collation.
+fn db_case_mode(d: &PgDatabase) -> types::CaseMode {
+    match d.datlocprovider {
+        b'i' => types::CaseMode::Full,
+        b'b' => types::CaseMode::builtin(d.datlocale.as_deref()),
+        _ => types::CaseMode::libc(&d.datctype),
+    }
+}
+
 impl CatalogSnapshot {
     /// Load the catalogs of database `dbname` from a data folder.
     pub fn load(c: &Cluster, dbname: &str) -> Result<CatalogSnapshot> {
@@ -894,7 +903,9 @@ impl CatalogSnapshot {
                     types::builtin(&p.prosrc)?
                 } else if p.prolang == C_LANGUAGE_ID {
                     // a contrib extension's C symbol (crates/contrib)
-                    contrib::lookup_probin(p.probin.as_deref()?, &p.prosrc)?
+                    let mode = (r.database.iter().find(|d| d.oid == db.oid))
+                        .map_or(types::CaseMode::C, db_case_mode);
+                    contrib::lookup_probin(p.probin.as_deref()?, &p.prosrc, mode)?
                 } else {
                     return None;
                 };
@@ -1612,6 +1623,26 @@ impl CatalogSnapshot {
                 .is_some_and(|d| d.datlocprovider == b'i');
         }
         self.collation(coll).is_some_and(|c| c.collprovider == b'i')
+    }
+
+    /// The case mapping of collation `coll`'s ctype (the database's for the
+    /// default collation), as `pg_newlocale_from_collation` picks it: C/POSIX
+    /// ctype ASCII only, libc UTF-8 `towlower`, builtin and ICU Unicode.
+    pub fn case_mode(&self, coll: Oid) -> types::CaseMode {
+        if coll == 100 {
+            return self
+                .database(self.db.oid)
+                .map_or(types::CaseMode::C, db_case_mode);
+        }
+        let Some(c) = self.collation(coll) else {
+            return types::CaseMode::C;
+        };
+        match c.collprovider {
+            b'i' => types::CaseMode::Full,
+            b'b' => types::CaseMode::builtin(c.colllocale.as_deref()),
+            b'c' => types::CaseMode::libc(c.collctype.as_deref().unwrap_or("C")),
+            _ => types::CaseMode::C,
+        }
     }
 
     /// The ICU locale, rules and deterministic flag of collation `coll` (the

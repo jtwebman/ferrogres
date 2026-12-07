@@ -89,13 +89,7 @@ fn regex_ctype(cx: &FnCx) -> Result<types::regexp::Ctype> {
         }
         return Ok(types::regexp::builtin_ctype(Some("PG_UNICODE_FAST")));
     }
-    Ok(types::regexp::builtin_ctype(
-        cx.io
-            .cat
-            .collation(cx.collation)
-            .filter(|c| c.collprovider == b'b')
-            .and_then(|c| c.colllocale.as_deref()),
-    ))
+    Ok(types::regexp::mode_ctype(cx.io.cat.case_mode(cx.collation)))
 }
 
 /// Runs regexp.c function `name` against the session's regex cache.
@@ -2415,21 +2409,7 @@ fn map_case(cx: &FnCx, s: &[u8], kind: types::unicode_case::Kind) -> Vec<u8> {
         };
         return convert(pre.as_bytes(), kind, true);
     }
-    let locale = cx
-        .io
-        .cat
-        .collation(cx.collation)
-        .filter(|c| c.collprovider == b'b')
-        .and_then(|c| c.colllocale.as_deref());
-    match locale {
-        Some("C.UTF-8") => convert(s, kind, false),
-        Some("PG_UNICODE_FAST") => convert(s, kind, true),
-        _ => match kind {
-            Kind::Upper => types::upper(s),
-            Kind::Title => types::initcap(s),
-            _ => types::lower(s),
-        },
-    }
+    cx.io.cat.case_mode(cx.collation).convert(s, kind)
 }
 
 /// like.c Generic_Text_IC_like: both sides through the collation's `lower()`.

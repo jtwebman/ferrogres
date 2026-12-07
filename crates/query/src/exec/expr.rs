@@ -527,7 +527,10 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         if let Some(f) = p
             .probin
             .as_deref()
-            .and_then(|l| contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc))
+            .and_then(|l| {
+                let mode = cat.case_mode(100);
+                contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc, mode)
+            })
         {
             return Ok((Impl::Builtin(f), p.proisstrict));
         }
