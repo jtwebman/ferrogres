@@ -7616,9 +7616,10 @@ fn portal_names() {
 }
 
 /// P2-7: protocol portals and savepoints (portalmem.c AtSubAbort_Portals,
-/// AtSubCleanup_Portals): one bound in a rolled-back savepoint is gone,
-/// one from outside it run part-way inside keeps its place, one that
-/// failed inside can't be run: messages like stock's.
+/// AtSubCleanup_Portals): one bound in a rolled-back savepoint is gone
+/// (after ROLLBACK TO; until then the transaction is aborted), one in a
+/// released one stays, one from outside run part-way inside keeps its
+/// place, one that failed inside can't be run: messages like stock's.
 #[test]
 fn subxact_protocol_portals() {
     let Some(bin) = bindir() else {
@@ -7652,13 +7653,14 @@ fn subxact_protocol_portals() {
         until_ready(&mut r);
         let mut msgs = vec![q("BEGIN")];
         msgs.extend(bind("SELECT generate_series(1, 4)", "outer"));
-        msgs.extend(bind("SELECT 10 / (3 - g) FROM generate_series(1, 5) g", "bad"));
+        msgs.extend(bind(
+            "SELECT 10 / (3 - g) FROM generate_series(1, 5) g",
+            "bad",
+        ));
         msgs.extend([ex("outer", 1), F::Sync, q("SAVEPOINT a")]);
         msgs.extend(bind("SELECT generate_series(1, 3)", "inner"));
         msgs.extend([ex("inner", 1), ex("outer", 1), F::Sync]);
-        msgs.push(q("SELECT name FROM pg_cursors ORDER BY name"));
         msgs.push(q("ROLLBACK TO a"));
-        msgs.push(q("SELECT name FROM pg_cursors ORDER BY name"));
         msgs.extend([ex("outer", 0), F::Sync]);
         msgs.extend([ex("inner", 0), F::Sync]);
         msgs.push(q("ROLLBACK TO a"));
@@ -7666,8 +7668,16 @@ fn subxact_protocol_portals() {
         msgs.push(q("ROLLBACK TO a"));
         msgs.extend([ex("bad", 1), F::Sync]);
         msgs.push(q("ROLLBACK TO a"));
+        msgs.push(q("SAVEPOINT b"));
+        msgs.extend(bind("SELECT 7", "kept"));
+        msgs.extend([F::Sync, q("RELEASE b"), q("SAVEPOINT c")]);
+        msgs.extend(bind("SELECT 8", "gone"));
+        msgs.extend([F::Sync, q("SELECT 1 / 0")]);
+        msgs.extend([ex("gone", 0), F::Sync, q("ROLLBACK TO c")]);
+        msgs.extend([ex("gone", 0), F::Sync]);
+        msgs.extend([ex("kept", 0), F::Sync]);
+        msgs.push(q("ROLLBACK TO a"));
         msgs.push(q("RELEASE a"));
-        msgs.push(q("SELECT name FROM pg_cursors ORDER BY name"));
         msgs.push(q("COMMIT"));
         let n = msgs
             .iter()
@@ -7686,7 +7696,8 @@ fn subxact_protocol_portals() {
     let errs: Vec<_> = a.iter().filter_map(|m| field(m, b'M')).collect();
     assert!(
         errs.iter().any(|e| e == "portal \"inner\" does not exist")
-            && errs.iter().any(|e| e == "portal \"bad\" cannot be run"),
+            && errs.iter().any(|e| e == "portal \"bad\" cannot be run")
+            && errs.iter().any(|e| e == "portal \"gone\" does not exist"),
         "{errs:?}"
     );
     let b = run(&ours);

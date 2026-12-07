@@ -53,9 +53,14 @@ pub struct Portal {
     /// A SELECT run by Execute with a row limit: its executor, resumed
     /// by the next Execute.
     live: Option<query::portalcmds::Portal>,
+    /// Can't run again: a utility statement that ran, or a run that
+    /// failed (`PORTAL_FAILED`).
     done: bool,
     /// [`crate::xact::Xact::generation`] at creation.
     generation: u64,
+    /// The subtransaction it was made in (`createSubid`): it's gone once
+    /// that one is rolled back (AtSubCleanup_Portals).
+    subid: Option<storage::SubTransactionId>,
 }
 
 /// The client connection as COPY sees it: send what's queued, read the
@@ -1124,6 +1129,7 @@ impl Session {
             for p in self.portals.values_mut() {
                 if p.generation == old {
                     p.generation = self.xact.generation;
+                    p.subid = None;
                 }
             }
             if let Some(c) = self.xact.catalog()? {
@@ -1897,7 +1903,12 @@ impl Session {
     /// A live portal (one from an ended transaction is gone).
     fn portal(&mut self, name: &[u8]) -> Option<&mut Portal> {
         let g = self.xact.generation;
-        if self.portals.get(name).is_some_and(|p| p.generation != g) {
+        // a failed subtransaction's portals stay until ROLLBACK TO cleans up
+        let tx = self.xact.tx().ok().filter(|_| !self.xact.is_aborted());
+        let dead = |p: &Portal| {
+            p.generation != g || p.subid.zip(tx).is_some_and(|(id, tx)| !tx.subid_live(id))
+        };
+        if self.portals.get(name).is_some_and(dead) {
             self.portals.remove(name);
         }
         self.portals.get_mut(name)
@@ -2117,6 +2128,7 @@ impl Session {
             p.plan = Some(plan);
         }
         let generation = self.xact.generation;
+        let subid = self.xact.tx().ok().map(|t| t.subid());
         self.portals.insert(
             portal,
             Portal {
@@ -2127,6 +2139,7 @@ impl Session {
                 live: None,
                 done: false,
                 generation,
+                subid,
             },
         );
         B::BindComplete.encode(out);
@@ -2207,9 +2220,7 @@ impl Session {
             B::EmptyQueryResponse.encode(out);
             return Ok(());
         };
-        let (done, started) = (portal.done, portal.ran.is_some());
-        let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
-        let ext = portal.params.clone();
+        let done = portal.done;
         let sql = portal.stmt.sql.clone();
         *self.query.debug_query_string.borrow_mut() = sql.to_string().into();
         self.start_xact_command();
@@ -2223,7 +2234,34 @@ impl Session {
                 lossy(name)
             ));
         }
-        let live = self.portal(name).is_some_and(|p| p.live.is_some());
+        let r = self.run_portal(out, io, name, max_rows);
+        // PortalRun's PG_CATCH: MarkPortalFailed
+        if r.is_err()
+            && let Some(p) = self.portal(name)
+        {
+            p.done = true;
+        }
+        r
+    }
+
+    /// The running part of [`Self::execute_message`] (`PortalRun`).
+    fn run_portal(
+        &mut self,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+        name: &[u8],
+        max_rows: i32,
+    ) -> Result<(), PgError> {
+        let portal = self.portal(name).expect("checked by execute_message");
+        let raw = portal
+            .stmt
+            .stmt
+            .clone()
+            .expect("checked by execute_message");
+        let started = portal.ran.is_some();
+        let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
+        let (ext, sql) = (portal.params.clone(), portal.stmt.sql.clone());
+        let live = portal.live.is_some();
         if let Some(p) = &plan
             && !p.modifies()
             && !started

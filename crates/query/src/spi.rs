@@ -469,7 +469,9 @@ impl<'a> Spi<'a> {
         g.end_nest_level(true, sub.guc_level);
         // matches xact.c CommitSubTransaction: `XactReadOnly =
         // s->prevXactReadOnly`
-        if g.get("transaction_read_only").is_some_and(|v| v != sub.read_only) {
+        if g.get("transaction_read_only")
+            .is_some_and(|v| v != sub.read_only)
+        {
             let _ = g.set(
                 "transaction_read_only",
                 Some(&sub.read_only),
