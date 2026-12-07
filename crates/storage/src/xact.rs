@@ -399,7 +399,8 @@ impl Cluster {
     pub fn oldest_multixact(&self) -> u32 {
         let st = self.transam.lock();
         let mut oldest = self.multixact.counters().next;
-        let mine = (st.running.iter().map(|p| p.mxact)).chain(st.visible_mxacts.iter().map(|e| e.1));
+        let mine =
+            (st.running.iter().map(|p| p.mxact)).chain(st.visible_mxacts.iter().map(|e| e.1));
         for m in mine {
             if m != 0 && crate::multixact::precedes(m, oldest) {
                 oldest = m;

@@ -871,7 +871,7 @@ impl Drop for TupLock<'_> {
 
 /// `GetMultiXactIdHintBits`: the infomask and infomask2 xmax bits for
 /// multixact `multi`.
-fn multi_hint_bits(c: &Cluster, multi: MultiXactId) -> Result<(u16, u16)> {
+pub(crate) fn multi_hint_bits(c: &Cluster, multi: MultiXactId) -> Result<(u16, u16)> {
     let (mut bits2, mut has_update, mut strongest) = (0, false, LockMode::KeyShare);
     for (_, s) in c.multi_members(multi)? {
         strongest = strongest.max(LockMode::of(s));
@@ -950,7 +950,11 @@ fn compute_new_xmax(
         };
         if infomask & HEAP_XMAX_COMMITTED != 0 {
             // A committed updater stays the tuple's updater.
-            return with_multi(c.multi_create(add, vec![(xmax, old_update), (add, status)], &mut |w| x.notice(w))?);
+            return with_multi(c.multi_create(
+                add,
+                vec![(xmax, old_update), (add, status)],
+                &mut |w| x.notice(w),
+            )?);
         }
         if x.is_current(xmax) || c.xid_in_progress(xmax) {
             let old_status = if !locked_only {
@@ -974,10 +978,18 @@ fn compute_new_xmax(
                 infomask |= HEAP_XMAX_INVALID;
                 continue;
             }
-            return with_multi(c.multi_create(add, vec![(xmax, old_status), (add, status)], &mut |w| x.notice(w))?);
+            return with_multi(c.multi_create(
+                add,
+                vec![(xmax, old_status), (add, status)],
+                &mut |w| x.notice(w),
+            )?);
         }
         if !locked_only && c.xid_did_commit(xmax)? {
-            return with_multi(c.multi_create(add, vec![(xmax, old_update), (add, status)], &mut |w| x.notice(w))?);
+            return with_multi(c.multi_create(
+                add,
+                vec![(xmax, old_update), (add, status)],
+                &mut |w| x.notice(w),
+            )?);
         }
         // The locker or updater ended meanwhile (aborted, or only locked).
         infomask |= HEAP_XMAX_INVALID;

@@ -545,6 +545,10 @@ impl Session {
             })
         });
         out.append(&mut shadow.borrow_mut());
+        // (storage's: the xid wraparound WARNING)
+        if let Ok(t) = self.xact.tx() {
+            self.notices.extend(t.take_notices());
+        }
         let (tag, rest) = r?;
         self.notices.extend(rest);
         if desc && let Some(c) = &cols {
@@ -560,6 +564,9 @@ impl Session {
         let mut all = std::mem::take(&mut self.notices);
         all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
+        if let Ok(t) = self.xact.tx() {
+            all.extend(t.take_notices());
+        }
         all.append(&mut self.guc.take_messages());
         for n in all {
             if n.severity >= min || n.severity == Severity::Info {

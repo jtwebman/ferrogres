@@ -475,7 +475,11 @@ impl Cluster {
         let cur = g.1.next;
         let l = Limits::new(oldest, db, name);
         let warn = (!precedes(cur, l.warn)).then(|| l.warning(cur, true));
-        *self.multixact.limits.lock().unwrap_or_else(|e| e.into_inner()) = l;
+        *self
+            .multixact
+            .limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = l;
         warn
     }
 
@@ -598,7 +602,11 @@ impl Cluster {
         // matches src/backend/access/transam/multixact.c GetNewMultiXactId:
         // the limits first
         {
-            let l = self.multixact.limits.lock().unwrap_or_else(|e| e.into_inner());
+            let l = self
+                .multixact
+                .limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !precedes(c.next, l.vac) {
                 if !precedes(c.next, l.stop) {
                     return Err(l.stop_error());

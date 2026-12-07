@@ -246,7 +246,10 @@ impl Cluster {
         frozen: (TransactionId, Oid, Option<String>),
         min_multi: (u32, Oid, Option<String>),
     ) -> Result<Vec<PgError>> {
-        let _one = self.wrap_limits_vacuum.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self
+            .wrap_limits_vacuum
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.truncate_clog(frozen.0, frozen.1)?;
         self.truncate_multixact(min_multi.0, min_multi.1)?;
         let w1 = self.set_xid_limit(frozen.0, frozen.1, frozen.2);

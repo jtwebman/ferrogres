@@ -912,7 +912,7 @@ impl CatalogSnapshot {
         let xid = x.xid()?;
         let _ = xid; // assigned first so RecentXmin includes it
         let recent_xmin = x.snapshot().xmin;
-        let minmxid = c.control.next_multi;
+        let minmxid = c.oldest_multixact();
         let version = c.insert_lsn()?;
 
         // OIDs in stock's order: relation, array type, row type, defaults,

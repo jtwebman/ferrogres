@@ -10,20 +10,28 @@
 //! can then go ([`truncate`]). Records: `PRUNE_VACUUM_SCAN` /
 //! `PRUNE_VACUUM_CLEANUP` as stock.
 //!
-//! Not done (ponytail): freezing (no `heap_prepare_freeze_tuple`; pages
-//! with unfrozen tuples are never all-frozen, relfrozenxid is not
-//! advanced), the eager scan of all-visible pages, `lazy_scan_noprune`
-//! (we always get the cleanup lock), and btree page deletion (emptied
-//! leaf pages stay).
+//! Freezing (heapam.c `heap_prepare_freeze_tuple`, `FreezeMultiXactId`,
+//! `heap_tuple_should_freeze`) by the cutoffs of vacuum.c
+//! `vacuum_get_cutoffs`; an aggressive VACUUM (by table age, FREEZE or
+//! DISABLE_PAGE_SKIPPING) scans all-visible pages too, and the oldest xid
+//! and multixact left behind become the new `relfrozenxid` /
+//! `relminmxid` ([`Outcome::new_frozen_xid`]).
+//!
+//! Not done (ponytail): the eager scan of all-visible pages (stock's only
+//! starts at 8192 pages), `lazy_scan_noprune` (we always get the cleanup
+//! lock), `heap_pre_freeze_checks`' sanity checks, and the failsafe.
 
 use crate::heap::{
-    self, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_ONLY_TUPLE, HEAP_XMAX_BITS, HEAP_XMAX_INVALID,
-    HEAP_XMAX_IS_MULTI, HEAP_XMIN_FROZEN, HeapTuple, VacStatus,
+    self, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_ONLY_TUPLE, HEAP_XMAX_BITS,
+    HEAP_XMAX_COMMITTED, HEAP_XMAX_EXCL_LOCK, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI,
+    HEAP_XMAX_KEYSHR_LOCK, HEAP_XMAX_LOCK_ONLY, HEAP_XMIN_FROZEN, HeapTuple, VacStatus,
 };
+use crate::multixact::precedes as mxid_precedes;
 use crate::page::{self, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, PD_ALL_VISIBLE, PD_PAGE_FULL};
 use crate::xact::xid_precedes;
 use crate::xlog::{self, Put, Record};
 use crate::{BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, Transaction, TransactionId};
+use errors::{args, error, sqlstate};
 use std::collections::BTreeMap;
 
 const XLOG_HEAP2_PRUNE_VACUUM_SCAN: u8 = 0x20;
@@ -55,15 +63,109 @@ const REL_TRUNCATE_FRACTION: u32 = 16;
 pub struct Params {
     /// INDEX_CLEANUP: `None` is AUTO (the bypass optimization applies).
     pub index_cleanup: Option<bool>,
-    /// DISABLE_PAGE_SKIPPING (or FREEZE: aggressive).
-    pub aggressive: bool,
-    /// FREEZE: `FreezeLimit` is the horizon (else it is
-    /// `vacuum_freeze_min_age`, 50 million, before it).
-    pub freeze: bool,
+    /// DISABLE_PAGE_SKIPPING: aggressive, and not even all-frozen pages
+    /// are skipped.
+    pub disable_page_skipping: bool,
+    /// `freeze_min_age`, `freeze_table_age`, `multixact_freeze_min_age`,
+    /// `multixact_freeze_table_age` (0 for FREEZE, else the GUCs).
+    pub freeze_ages: [u32; 4],
+    /// `autovacuum_freeze_max_age`, `autovacuum_multixact_freeze_max_age`.
+    pub freeze_max_ages: [u32; 2],
+    /// `pg_class.relfrozenxid`, `relminmxid` before.
+    pub relfrozenxid: TransactionId,
+    pub relminmxid: u32,
     pub nindexes: usize,
     /// `pg_class.relpages`/`reltuples` before (`vac_estimate_reltuples`).
     pub old_rel_pages: u32,
     pub old_rel_tuples: f64,
+}
+
+impl Default for Params {
+    /// The GUCs' defaults, no options, a table never vacuumed.
+    fn default() -> Params {
+        Params {
+            index_cleanup: None,
+            disable_page_skipping: false,
+            freeze_ages: [50_000_000, 150_000_000, 5_000_000, 150_000_000],
+            freeze_max_ages: [200_000_000, 400_000_000],
+            relfrozenxid: 0,
+            relminmxid: 0,
+            nindexes: 0,
+            old_rel_pages: 0,
+            old_rel_tuples: -1.0,
+        }
+    }
+}
+
+/// `struct VacuumCutoffs`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cutoffs {
+    pub relfrozenxid: TransactionId,
+    pub relminmxid: u32,
+    pub oldest_xmin: TransactionId,
+    pub oldest_mxact: u32,
+    pub freeze_limit: TransactionId,
+    pub multixact_cutoff: u32,
+}
+
+/// vacuum.c `vacuum_get_cutoffs` with `OldestXmin` = `oldest_xmin`
+/// already found: the cutoffs, whether the VACUUM must be aggressive,
+/// and the WARNINGs for horizons held back too far.
+pub fn get_cutoffs(
+    c: &Cluster,
+    p: &Params,
+    oldest_xmin: TransactionId,
+) -> (Cutoffs, bool, Vec<errors::PgError>) {
+    let [mut min_age, mut table_age, mut mmin_age, mut mtable_age] = p.freeze_ages;
+    let [max_age, mmax_age] = p.freeze_max_ages;
+    let oldest_mxact = c.oldest_multixact();
+    let next_xid = c.next_full_xid() as TransactionId;
+    let next_mxid = c.next_multixact();
+    let eff_mmax = c.multixact_member_freeze_threshold(mmax_age);
+    let normal = |x: TransactionId| {
+        if is_normal(x) {
+            x
+        } else {
+            crate::clog::FIRST_NORMAL_XID
+        }
+    };
+    let valid = |m: u32| m.max(1);
+    let mut warnings = Vec::new();
+    if xid_precedes(oldest_xmin, normal(next_xid.wrapping_sub(max_age))) {
+        warnings.push(errors::report!(Warning, sqlstate::WARNING, "cutoff for removing and freezing tuples is far in the past")
+            .hint("Close open transactions soon to avoid wraparound problems.\nYou might also need to commit or roll back old prepared transactions, or drop stale replication slots.", args![]));
+    }
+    if mxid_precedes(oldest_mxact, valid(next_mxid.wrapping_sub(eff_mmax))) {
+        warnings.push(errors::report!(Warning, sqlstate::WARNING, "cutoff for freezing multixacts is far in the past")
+            .hint("Close open transactions soon to avoid wraparound problems.\nYou might also need to commit or roll back old prepared transactions.", args![]));
+    }
+    min_age = min_age.min(max_age / 2);
+    let mut freeze_limit = normal(next_xid.wrapping_sub(min_age));
+    if xid_precedes(oldest_xmin, freeze_limit) {
+        freeze_limit = oldest_xmin;
+    }
+    mmin_age = mmin_age.min(eff_mmax / 2);
+    let mut multixact_cutoff = valid(next_mxid.wrapping_sub(mmin_age));
+    if mxid_precedes(oldest_mxact, multixact_cutoff) {
+        multixact_cutoff = oldest_mxact;
+    }
+    let cutoffs = Cutoffs {
+        relfrozenxid: p.relfrozenxid,
+        relminmxid: p.relminmxid,
+        oldest_xmin,
+        oldest_mxact,
+        freeze_limit,
+        multixact_cutoff,
+    };
+    table_age = table_age.min((max_age as f64 * 0.95) as u32);
+    let aggressive_xid = normal(next_xid.wrapping_sub(table_age));
+    if !xid_precedes(aggressive_xid, p.relfrozenxid) {
+        return (cutoffs, true, warnings);
+    }
+    mtable_age = mtable_age.min((eff_mmax as f64 * 0.95) as u32);
+    let aggressive_mxid = valid(next_mxid.wrapping_sub(mtable_age));
+    let aggressive = !mxid_precedes(aggressive_mxid, p.relminmxid);
+    (cutoffs, aggressive, warnings)
 }
 
 /// `LVRelState`'s results.
@@ -81,6 +183,10 @@ pub struct Outcome {
     pub index_scans: u32,
     /// INDEX_CLEANUP not off: the caller runs the cleanup pass.
     pub do_index_cleanup: bool,
+    /// The new `relfrozenxid` / `relminmxid` (0: keep the old ones: a
+    /// range of all-visible pages was skipped).
+    pub new_frozen_xid: TransactionId,
+    pub new_min_mxid: u32,
 }
 
 /// `visibilitymap_get_status`.
@@ -183,53 +289,287 @@ struct Plan {
     newest_live_xid: TransactionId,
     new_prune_xid: TransactionId,
     latest_xid_removed: TransactionId,
-    /// `OldestXmin`, `FreezeLimit`.
-    cutoffs: (TransactionId, TransactionId),
+    /// `attempt_freeze` and the cutoffs (`HEAP_PAGE_PRUNE_FREEZE`).
+    attempt_freeze: bool,
+    cutoffs: Cutoffs,
     /// `frozen`: the freeze plans of tuples that stay.
     frozen: Vec<Freeze>,
     /// `pagefrz.freeze_required`, `pagefrz.FreezePageConflictXid`.
     freeze_required: bool,
     freeze_conflict: TransactionId,
+    /// `pagefrz`'s `FreezePageRelfrozenXid`/`FreezePageRelminMxid` (if the
+    /// page gets frozen) and `NoFreezePage...` (if not).
+    freeze_rel: (TransactionId, u32),
+    nofreeze_rel: (TransactionId, u32),
+}
+
+/// `HEAP_LOCKED_UPGRADED`: a pg_upgrade'd lock-only multixact.
+fn locked_upgraded(im: u16) -> bool {
+    im & HEAP_XMAX_IS_MULTI != 0
+        && im & HEAP_XMAX_LOCK_ONLY != 0
+        && im & (HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_KEYSHR_LOCK) == 0
+}
+
+/// What `FreezeMultiXactId` decided for a multixact xmax (its `FRM_*`).
+enum Frm {
+    Noop,
+    Invalidate,
+    /// The updater as a plain xmax (committed: `FRM_MARK_COMMITTED`).
+    Xid(TransactionId, bool),
+    Multi(u32),
+}
+
+/// heapam.c `FreezeMultiXactId`.
+fn freeze_multi(c: &Cluster, multi: u32, infomask: u16, st: &mut Plan) -> Result<Frm> {
+    let k = st.cutoffs;
+    let locked_only = heap::xmax_locked_only(infomask);
+    if multi == 0 || locked_upgraded(infomask) {
+        st.freeze_required = true;
+        return Ok(Frm::Invalidate);
+    }
+    if mxid_precedes(multi, k.relminmxid) {
+        return Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "found multixact %u from before relminmxid %u", multi, k.relminmxid
+        ));
+    }
+    if mxid_precedes(multi, k.oldest_mxact) {
+        if c.multi_is_running(multi)? {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "multixact %u from before multi freeze cutoff %u found to be still running",
+                multi,
+                k.oldest_mxact
+            ));
+        }
+        st.freeze_required = true;
+        if locked_only {
+            return Ok(Frm::Invalidate);
+        }
+        let upd = heap::multi_update_xid(c, multi)?;
+        if xid_precedes(upd, k.relfrozenxid) {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "multixact %u contains update XID %u from before relfrozenxid %u",
+                multi,
+                upd,
+                k.relfrozenxid
+            ));
+        }
+        if xid_precedes(upd, k.oldest_xmin) {
+            if c.xid_did_commit(upd)? {
+                return Err(error!(
+                    sqlstate::DATA_CORRUPTED,
+                    "multixact %u contains committed update XID %u from before removable cutoff %u",
+                    multi,
+                    upd,
+                    k.oldest_xmin
+                ));
+            }
+            return Ok(Frm::Invalidate);
+        }
+        return Ok(Frm::Xid(upd, false));
+    }
+    let members = c.multi_members(multi)?;
+    if members.is_empty() {
+        st.freeze_required = true;
+        return Ok(Frm::Invalidate);
+    }
+    let mut need_replace = false;
+    let mut fpr = st.freeze_rel.0;
+    for &(x, _) in &members {
+        if xid_precedes(x, k.freeze_limit) {
+            need_replace = true;
+            break;
+        }
+        if xid_precedes(x, fpr) {
+            fpr = x;
+        }
+    }
+    need_replace |= mxid_precedes(multi, k.multixact_cutoff);
+    if !need_replace {
+        st.freeze_rel.0 = fpr;
+        if mxid_precedes(multi, st.freeze_rel.1) {
+            st.freeze_rel.1 = multi;
+        }
+        return Ok(Frm::Noop);
+    }
+    // the second pass: which members stay
+    let (mut keep, mut has_lockers, mut update_xid, mut committed) = (Vec::new(), false, 0, false);
+    for (x, s) in members {
+        if !s.is_update() {
+            if c.xid_in_progress(x) {
+                if xid_precedes(x, k.oldest_xmin) {
+                    return Err(error!(
+                        sqlstate::DATA_CORRUPTED,
+                        "multixact %u contains running locker XID %u from before removable cutoff %u",
+                        multi,
+                        x,
+                        k.oldest_xmin
+                    ));
+                }
+                keep.push((x, s));
+                has_lockers = true;
+            }
+            continue;
+        }
+        if update_xid != 0 {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "multixact %u has two or more updating members", multi
+            )
+            .detail(
+                "First updater XID=%u second updater XID=%u.",
+                args![update_xid, x],
+            ));
+        }
+        if c.xid_in_progress(x) {
+            update_xid = x;
+        } else if c.xid_did_commit(x)? {
+            (update_xid, committed) = (x, true);
+        } else {
+            continue;
+        }
+        if xid_precedes(x, k.oldest_xmin) {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "multixact %u contains committed update XID %u from before removable cutoff %u",
+                multi,
+                x,
+                k.oldest_xmin
+            ));
+        }
+        keep.push((x, s));
+    }
+    st.freeze_required = true;
+    Ok(if keep.is_empty() {
+        Frm::Invalidate
+    } else if update_xid != 0 && !has_lockers {
+        Frm::Xid(update_xid, committed)
+    } else {
+        Frm::Multi(c.multi_create(0, keep, &mut |_| {})?)
+    })
+}
+
+/// heapam.c `heap_tuple_should_freeze`: whether an xid or multixact of
+/// `t` is before `FreezeLimit` / `MultiXactCutoff`; ratchets the "no
+/// freeze" trackers `nf` back to its oldest.
+fn should_freeze(
+    c: &Cluster,
+    t: &HeapTuple,
+    k: &Cutoffs,
+    nf: &mut (TransactionId, u32),
+) -> Result<bool> {
+    let xid = |x: TransactionId, nf: &mut (TransactionId, u32)| {
+        if is_normal(x) && xid_precedes(x, nf.0) {
+            nf.0 = x;
+        }
+        is_normal(x) && xid_precedes(x, k.freeze_limit)
+    };
+    let mut freeze = xid(xmin_of(t), nf);
+    let multi = t.infomask & HEAP_XMAX_IS_MULTI != 0;
+    if !multi {
+        freeze |= xid(t.xmax, nf);
+    } else if t.xmax != 0 {
+        let m = t.xmax;
+        if mxid_precedes(m, nf.1) {
+            nf.1 = m;
+        }
+        if locked_upgraded(t.infomask) || mxid_precedes(m, k.multixact_cutoff) {
+            freeze = true;
+        }
+        if !locked_upgraded(t.infomask) {
+            for (x, _) in c.multi_members(m)? {
+                freeze |= xid(x, nf);
+            }
+        }
+    }
+    Ok(freeze)
 }
 
 /// One tuple's `HeapTupleFreeze`: offset, xmax, `t_infomask2`,
 /// `t_infomask` (no `frzflags`: there are no xvac tuples).
 type Freeze = (u16, TransactionId, u16, u16);
 
-/// `heap_prepare_freeze_tuple` (and `heap_tuple_should_freeze`): adds
-/// `t`'s freeze plan to `st` if an xid of it is before `OldestXmin`;
-/// whether it's then totally frozen. ponytail: a multixact xmax stays
-/// (no `FreezeMultiXactId`): the tuple isn't totally frozen.
-fn prepare_freeze(t: &HeapTuple, st: &mut Plan) -> bool {
-    let (oldest, limit) = st.cutoffs;
+/// heapam.c `heap_prepare_freeze_tuple`: adds `t`'s freeze plan to `st`
+/// if an xid or multixact of it is before `OldestXmin` / `OldestMxact`;
+/// whether it's then totally frozen.
+fn prepare_freeze(c: &Cluster, t: &HeapTuple, st: &mut Plan) -> Result<bool> {
+    let k = st.cutoffs;
     let (mut xmax, mut im2, mut im) = (t.xmax, t.infomask2, t.infomask);
     let xmin = xmin_of(t);
-    let multi = t.infomask & HEAP_XMAX_IS_MULTI != 0;
     let xmin_done = !is_normal(xmin);
-    let xmax_done = !multi && t.xmax == 0;
-    let freeze_xmin = !xmin_done && xid_precedes(xmin, oldest);
-    if freeze_xmin {
-        im |= HEAP_XMIN_FROZEN;
-        if follows(xmin, st.freeze_conflict) {
+    let mut freeze_xmin = false;
+    if !xmin_done {
+        if xid_precedes(xmin, k.relfrozenxid) {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "found xmin %u from before relfrozenxid %u", xmin, k.relfrozenxid
+            ));
+        }
+        freeze_xmin = xid_precedes(xmin, k.oldest_xmin);
+        if freeze_xmin && follows(xmin, st.freeze_conflict) {
             st.freeze_conflict = xmin;
         }
     }
-    let freeze_xmax = !multi && is_normal(t.xmax) && xid_precedes(t.xmax, oldest);
+    let (mut freeze_xmax, mut replace_xmax, mut xmax_done) = (false, false, false);
+    if t.infomask & HEAP_XMAX_IS_MULTI != 0 {
+        match freeze_multi(c, t.xmax, t.infomask, st)? {
+            Frm::Noop => {}
+            Frm::Xid(x, committed) => {
+                im &= !HEAP_XMAX_BITS;
+                xmax = x;
+                if committed {
+                    im |= HEAP_XMAX_COMMITTED;
+                }
+                replace_xmax = true;
+            }
+            Frm::Multi(m) => {
+                im &= !HEAP_XMAX_BITS;
+                im2 &= !HEAP_KEYS_UPDATED;
+                let (b, b2) = crate::heapam::multi_hint_bits(c, m)?;
+                im |= b;
+                im2 |= b2;
+                xmax = m;
+                replace_xmax = true;
+            }
+            Frm::Invalidate => freeze_xmax = true,
+        }
+    } else if is_normal(t.xmax) {
+        if xid_precedes(t.xmax, k.relfrozenxid) {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "found xmax %u from before relfrozenxid %u", t.xmax, k.relfrozenxid
+            ));
+        }
+        freeze_xmax = xid_precedes(t.xmax, k.oldest_xmin);
+    } else if t.xmax == 0 {
+        xmax_done = true;
+    } else {
+        return Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "found raw xmax %u (infomask 0x%04x) not invalid and not multi",
+            t.xmax,
+            t.infomask as u32
+        ));
+    }
+    if freeze_xmin {
+        im |= HEAP_XMIN_FROZEN;
+    }
     if freeze_xmax {
         xmax = 0;
         im = im & !HEAP_XMAX_BITS | HEAP_XMAX_INVALID;
         im2 &= !(HEAP_HOT_UPDATED | HEAP_KEYS_UPDATED);
     }
-    if !(xmin_done && xmax_done)
-        && (!xmin_done && xid_precedes(xmin, limit)
-            || !multi && is_normal(t.xmax) && xid_precedes(t.xmax, limit))
-    {
-        st.freeze_required = true;
+    if !st.freeze_required && !(xmin_done && xmax_done) {
+        let mut nf = st.nofreeze_rel;
+        st.freeze_required = should_freeze(c, t, &k, &mut nf)?;
+        st.nofreeze_rel = nf;
     }
-    if freeze_xmin || freeze_xmax {
+    if freeze_xmin || replace_xmax || freeze_xmax {
         st.frozen.push((t.tid.1, xmax, im2, im));
     }
-    (freeze_xmin || xmin_done) && (freeze_xmax || xmax_done)
+    Ok((freeze_xmin || xmin_done) && (freeze_xmax || xmax_done))
 }
 
 /// `heap_page_prune_and_freeze`'s planning: what to do with each line
@@ -238,17 +578,21 @@ fn plan(
     c: &Cluster,
     p: &[u8],
     blk: u32,
-    cutoffs: (TransactionId, TransactionId),
+    oldest: TransactionId,
+    freeze: Option<(Cutoffs, (TransactionId, u32))>,
     mark_unused_now: bool,
 ) -> Result<Plan> {
-    let oldest = cutoffs.0;
     let maxoff = page::max_offset(p);
     let mut st = Plan {
         set_all_visible: true,
-        set_all_frozen: true,
-        cutoffs,
+        set_all_frozen: freeze.is_some(),
+        attempt_freeze: freeze.is_some(),
         ..Plan::default()
     };
+    if let Some((k, rel)) = freeze {
+        st.cutoffs = k;
+        (st.freeze_rel, st.nofreeze_rel) = (rel, rel);
+    }
     let n = maxoff as usize + 1;
     let mut processed = vec![false; n];
     let mut htsv: Vec<Option<VacStatus>> = vec![None; n];
@@ -379,7 +723,7 @@ fn unchanged_normal(
         }
         VacStatus::Dead => unreachable!("dead tuples are pruned"),
     }
-    if !prepare_freeze(t, st) {
+    if st.attempt_freeze && !prepare_freeze(c, t, st)? {
         st.set_all_frozen = false;
     }
     Ok(())
@@ -663,11 +1007,12 @@ fn log_prune(
 }
 
 /// `PruneFreezeParams`: the removal horizon (`vistest` / `OldestXmin`),
-/// `FreezeLimit` if freezing (`HEAP_PAGE_PRUNE_FREEZE`), the other
-/// options, the record (`PruneReason`) and our xid for it.
+/// the cutoffs and `NewRelfrozenXid`/`NewRelminMxid` if freezing
+/// (`HEAP_PAGE_PRUNE_FREEZE`), the other options, the record
+/// (`PruneReason`) and our xid for it.
 struct PruneParams {
     horizon: TransactionId,
-    freeze_limit: Option<TransactionId>,
+    freeze: Option<(Cutoffs, (TransactionId, u32))>,
     mark_unused_now: bool,
     set_vm: bool,
     reason: u8,
@@ -687,22 +1032,9 @@ fn prune_and_freeze(
     old_vmbits: u8,
 ) -> Result<Plan> {
     let hint_fpi = set_hints(pool, c, rel, blk)?;
-    let freeze_limit = pp.freeze_limit.unwrap_or(pp.horizon);
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    let mut st = plan(
-        c,
-        &p[..],
-        blk,
-        (pp.horizon, freeze_limit),
-        pp.mark_unused_now,
-    )?;
+    let mut st = plan(c, &p[..], blk, pp.horizon, pp.freeze, pp.mark_unused_now)?;
     st.set_all_visible &= pp.set_vm;
-    if pp.freeze_limit.is_none() {
-        // (prune_freeze_setup: set_all_frozen needs attempt_freeze)
-        st.set_all_frozen = false;
-        st.frozen.clear();
-        st.freeze_required = false;
-    }
     st.set_all_frozen &= st.set_all_visible;
     if st.set_all_visible
         && is_normal(st.newest_live_xid)
@@ -873,7 +1205,7 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
     }
     let pp = PruneParams {
         horizon,
-        freeze_limit: None,
+        freeze: None,
         mark_unused_now: false,
         set_vm: o.read_only,
         reason: XLOG_HEAP2_PRUNE_ON_ACCESS,
@@ -926,17 +1258,12 @@ pub fn vacuum_heap(
     } else {
         c.oldest_nonremovable(Some(x))
     };
-    // vacuum_get_cutoffs
-    let freeze_limit = if params.freeze {
-        oldest
-    } else {
-        oldest.wrapping_sub(50_000_000)
-    };
-    let freeze_limit = if is_normal(freeze_limit) {
-        freeze_limit
-    } else {
-        crate::clog::FIRST_NORMAL_XID
-    };
+    let (cutoffs, aggressive, warnings) = get_cutoffs(c, params, oldest);
+    warnings.into_iter().for_each(|w| x.notice(w));
+    let aggressive = aggressive || params.disable_page_skipping;
+    // NewRelfrozenXid / NewRelminMxid
+    let mut new_rel = (cutoffs.oldest_xmin, cutoffs.oldest_mxact);
+    let mut skippedallvis = false;
     let xid = x.xid_if_any().unwrap_or(0);
     let rel_pages = c.buffers.nblocks(&c.smgr, rel, Fork::Main)?;
     let mut out = Outcome {
@@ -949,7 +1276,7 @@ pub fn vacuum_heap(
         do_index_vacuuming = false;
         do_index_cleanup = false;
     }
-    let skipwithvm = !params.aggressive;
+    let skipwithvm = !params.disable_page_skipping;
     let mark_unused_now = params.nindexes == 0;
     let mut dead: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
     let (mut scanned_new, mut live, mut recently_dead) = (0u32, 0f64, 0f64);
@@ -960,6 +1287,7 @@ pub fn vacuum_heap(
         // heap_vac_scan_next_block / find_next_unskippable_block
         if next_unskippable.is_none_or(|n| blk > n) {
             let mut n = next_unskippable.map_or(0, |n| n + 1).max(blk);
+            let mut skipsallvis = false;
             {
                 let pool = c.buffers.share();
                 loop {
@@ -971,14 +1299,16 @@ pub fn vacuum_heap(
                         n += 1;
                         continue;
                     }
-                    if params.aggressive {
+                    if aggressive {
                         break;
                     }
+                    skipsallvis = true;
                     n += 1;
                 }
             }
             if n - blk >= SKIP_PAGES_THRESHOLD {
                 blk = n;
+                skippedallvis |= skipsallvis;
             }
             next_unskippable = Some(n);
         }
@@ -1056,7 +1386,7 @@ pub fn vacuum_heap(
                 blk,
                 &PruneParams {
                     horizon: oldest,
-                    freeze_limit: Some(freeze_limit),
+                    freeze: Some((cutoffs, new_rel)),
                     mark_unused_now,
                     set_vm: true,
                     reason: XLOG_HEAP2_PRUNE_VACUUM_SCAN,
@@ -1064,6 +1394,12 @@ pub fn vacuum_heap(
                 },
                 old_vmbits,
             )?;
+            // (prune_freeze's trackers: frozen or not)
+            new_rel = if st.frozen.is_empty() {
+                st.nofreeze_rel
+            } else {
+                st.freeze_rel
+            };
             out.tuples_deleted += st.ndeleted;
             out.lpdead_items += st.deadoffsets.len() as u64;
             live += st.live_tuples as f64;
@@ -1110,6 +1446,10 @@ pub fn vacuum_heap(
         crate::freespace::vacuum_range(&mut pool, c, rel, 0, rel_pages)?;
     }
     out.do_index_cleanup = params.nindexes > 0 && do_index_cleanup;
+    // (heap_vacuum_rel: a skipped all-visible range may hide older xids)
+    if !skippedallvis {
+        (out.new_frozen_xid, out.new_min_mxid) = new_rel;
+    }
     c.forget_target_block(rel);
     Ok(out)
 }
@@ -1215,8 +1555,14 @@ fn would_be_all_visible(
         if is_normal(xmin) && follows(xmin, newest) {
             newest = xmin;
         }
-        let frozen = !is_normal(xmin) && (t.infomask & HEAP_XMAX_INVALID != 0 || t.xmax == 0);
-        if !frozen {
+        // heap_tuple_needs_eventual_freeze
+        let needs = is_normal(xmin)
+            || if t.infomask & HEAP_XMAX_IS_MULTI != 0 {
+                t.xmax != 0
+            } else {
+                is_normal(t.xmax)
+            };
+        if needs {
             all_frozen = false;
         }
     }
