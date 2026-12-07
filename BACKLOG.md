@@ -2191,7 +2191,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-315: partition_join 445/2376 need lateral PlaceHolderVars evaluated at join level (an attempt gave wrong plans, reverted); partition_join 781/939/878, 834; join's PHV pullup hunks (nt, star); param.rs parameterized join rels inside LATERAL problems; EXPLAIN VERBOSE PHV shows the wrong child's column, row estimates with COSTS ON.
 
 ### P1-316 join_collapse_limit / from_collapse_limit
-- status: doing (p1-316)
+- status: done (sub-problem items via deconstruct_recurse, SET join_collapse_limit = 1 keeps written order; problems past MAX_ITEMS/geqo_threshold keep FROM order (join search speed in P1-338); stock test collapse_limit)
 - deps: P1-315, P1-312
 - owns: crates/query/src/plan/joinpath.rs (sub-problem item kind), pullup/deconstruct_jointree
 - do: from P1-312: both are hardcoded at 8; stock's deconstruct_jointree keeps sub-joinlists past the limits (and explicit JOIN syntax at join_collapse_limit = 1). Needs a sub-problem item kind across ~12 match sites in joinpath.rs. Causes join 9405 (x2), 6808, 6977, 10942, part of 4733.
@@ -2233,7 +2233,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: seg's `security` test passes; citext 3/3.
 
 ### P1-322 introspection contrib modules: pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache, bloom
-- status: doing (p1-322a: pageinspect, amcheck, pgstattuple, pg_visibility [done, unmerged]; p1-322b: pg_surgery, pg_prewarm, pg_buffercache, bloom)
+- status: doing (p1-322a merged: pageinspect, amcheck (structural), pgstattuple, pg_visibility; p1-322b: pg_surgery, pg_prewarm, pg_buffercache, bloom)
 - deps: P0-8
 - owns: crates/contrib, storage accessors
 - do: pageinspect (8), amcheck (4; core has some amcheck: reuse), pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache evict/mark_dirty, bloom (index AM).
@@ -2268,7 +2268,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-325: libc collations other than C/POSIX compare bytewise; stock uses strcoll/strxfrm (macOS en_US.UTF-8 orders äöü < Äöü < ÄÖÜ). Generate tables from the platform LC_COLLATE like P1-325's ctype tables, use them in ORDER BY, btree, text comparison operators and citext ordering; abbreviated keys must stay consistent.
 
 ### P1-327 ctype leftovers: pg_trgm word chars/lowercase, jsonpath .lower()/.upper(), single-byte encodings
-- status: doing (p1-327)
+- status: done (pg_trgm word chars/lowercasing by database ctype, jsonpath .lower()/.upper()/.initcap() by default collation's case mode; single-byte encodings -> P1-337)
 - deps: P1-325
 - owns: crates/contrib/src/pg_trgm*, crates/query jsonpath, crates/types/src/case_mode.rs
 - do: from P1-325: pg_trgm lowercases ASCII only and treats only ASCII as word chars (stock uses the database ctype); jsonpath .lower()/.upper() use ASCII instead of the default collation's mode; libc ctype in single-byte encodings is treated as the UTF-8 path.
@@ -2280,7 +2280,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) `SELECT 1.00 FROM (SELECT count(x1.s) OVER (ORDER BY x1.n RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t2 x1) q; SELECT 1;` sends ErrorResponse+ReadyForQuery then 2 stray rows that the next statement receives; nothing may follow a statement's ErrorResponse. (2) that query alone: "by-reference Datum used as by-value" (numeric RANGE ordering with NULLs). (3) `create temp table g as select (i%3)::text s from generate_series(1,10) i; insert into g values (null); create temp table m as select i::numeric(10,2) n from generate_series(1,4) i; analyze g; analyze m; WITH w AS MATERIALIZED (SELECT 1 FROM g GROUP BY s) SELECT count(m.n) FROM w, m;` stock 16, ferrogres 12 (NestLoop+Materialize loses by-ref values; a variant errors "by-value Datum used as by-reference").
 
 ### P1-329 planner: wrong results from subquery handling (hashed EXISTS-as-ANY unknownEqFalse, IN pullup losing a correlated qual, one-time filter under FULL JOIN, GROUPING SETS constant key)
-- status: doing (p1-329)
+- status: done (hashed EXISTS-as-ANY unknownEqFalse, LATERAL IN pullup quals, gating Result under FULL JOIN, grouping-set constant key PHV)
 - deps: P0-9
 - owns: crates/query/src/plan (subselect, pullup, setrefs/createplan gating quals, grouping sets)
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) hashed EXISTS->ANY subplan returns NULL: add unknown_eq_false to SubPlan (subselect.c build_subplan; set for this and top-level ANY): `SELECT count(*) FROM p x21 WHERE (NOT EXISTS (SELECT 1 FROM t1 x23 JOIN t1 x24 ON x23.id=x24.a WHERE x23.a=x21.a)) IS NULL` stock 0 vs 56. (2) `SELECT count(*) FROM t1 x1, t3 x11 WHERE x1.ts IN (SELECT x11.ts FROM t3 x15 WHERE EXISTS (SELECT 1 FROM t4 x16 WHERE x15.d >= x1.d))` stock 23 vs 27 (d >= x1.d lost). (3) `SELECT count(*) FROM t4 a FULL JOIN (SELECT 1 FROM t4 b WHERE (SELECT true FROM e)) q ON true` stock 6 vs 36 (no One-Time Filter). (4) `SELECT length(1::text) FROM t4 WHERE false GROUP BY GROUPING SETS ((1::text), ())` stock NULL vs 1.
@@ -2298,7 +2298,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). set ops report the left input's typmod (`SELECT n FROM t1 INTERSECT SELECT 1.00 FROM t1` -> numeric(10,2)); NULLIF keeps arg 1's typmod; `COALESCE(NULL::numeric, a::numeric(12,2))` is -1 in stock. Also stock picks SetOp (sorted) where we pick HashSetOp for constant keys.
 
 ### P1-334 executor: CTE read twice with a reader under a WindowAgg returns partial rows (wrong results)
-- status: doing (p1-334: already fixed by P1-328 CteScan trim; regression test on branch, unmerged)
+- status: done (fixed by P1-328's CteScan trim; stock repros for two/three CteScans, rescans, recursive)
 - deps: P0-9
 - owns: crates/query/src/exec (CteScan shared tuplestore read pointers, WindowAgg)
 - do: found by qfuzz (P1-330 run, seed 2-149): `WITH w0 AS (SELECT min(1) OVER (PARTITION BY t1.a) c0 FROM t1) SELECT count(*) FROM w0 x7, (SELECT min(-100) OVER () FROM w0 x8 OFFSET 0) s WHERE x7.c0 > s.min` stock 3600, ferrogres 840 (qf schema).
@@ -2310,7 +2310,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-330: constant PARTITION BY/ORDER BY window keys are kept (extra Sort, key shown in parentheses); a LATERAL subquery's unused outputs are not nulled (ponytail in remove_unused_subquery_outputs); a Subquery Scan emitting nulled unused columns is kept where stock removes it.
 
 ### P2-66 COPY FREEZE: freeze tuples and set all-visible/all-frozen in the VM
-- status: doing (p2-66)
+- status: done (COPY FREEZE freezes tuples and sets all-visible/all-frozen via MULTI_INSERT; stock test copy_freeze incl. VM bits after crash replay; crashtest case)
 - deps: P1-141
 - owns: crates/storage/src/heapam.rs (insert_multi frozen path), crates/query/src/copy*.rs
 - do: from P1-322a: COPY FREEZE neither freezes tuples nor sets the visibility map (pg_visibility_map('copyfreeze') shows f/f, stock t/t). Match heapam.c heap_multi_insert HEAP_INSERT_FROZEN (xmin frozen, PD_ALL_VISIBLE + VM bits set when the page was empty), copyfrom.c's eligibility checks and errors (table created/truncated in this subtransaction, no cursors/prior snapshots), WAL record flags.
@@ -2346,7 +2346,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: once the P0-9 findings are fixed, run qfuzz over seeds that are clean as a short check.sh step (fixed seeds, ~200 queries); keep a longer run for the lead's batch runs. Extend qgen with recursive CTEs, ntile, lag/lead.
 
 ### P1-332 tablefunc contrib (crosstab, crosstab_hash, connectby, normal_rand)
-- status: doing (p1-332)
+- status: done (normal_rand, crosstab, crosstab_hash, connectby; P1-319 leftovers (tsm random sampling, passwordcheck GUC, dictionary WARNINGs) still open)
 - deps: P0-8
 - owns: crates/contrib/src/tablefunc.rs, crates/query (SRF natives over SPI)
 - do: from P1-319: set-returning natives with caller-determined row types built on SPI; add to contrib::is_module. P1-319 leftovers: tsm_system_rows/time read blocks in physical order instead of random sampling, passwordcheck GUC is a placeholder without range check, dictionary rule-file WARNINGs not emitted.
@@ -3193,6 +3193,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 One line per finished task, newest first.
 
 - 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
+- 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
