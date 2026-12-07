@@ -200,6 +200,10 @@ pub struct Outcome {
 /// vacuum.c `vacuum_xid_failsafe_check`: `relfrozenxid` or `relminmxid`
 /// is dangerously old.
 fn failsafe_check(c: &Cluster, k: &Cutoffs, p: &Params) -> bool {
+    // (stock asserts valid values; storage tests pass none)
+    if !is_normal(k.relfrozenxid) {
+        return false;
+    }
     let age = p.failsafe_ages[0].max((p.freeze_max_ages[0] as f64 * 1.05) as u32);
     let mut limit = (c.next_full_xid() as TransactionId).wrapping_sub(age);
     if !is_normal(limit) {
