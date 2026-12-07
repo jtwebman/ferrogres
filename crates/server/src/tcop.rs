@@ -978,6 +978,7 @@ impl Session {
                 "on" | "true" | "yes" | "1" | "t" | "y"
             )
         });
+        dt.case_mode = self.catalog.case_mode(100);
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self
