@@ -7291,7 +7291,16 @@ impl Planner<'_, '_> {
             .collect();
         let next_param = Cell::new(nparams);
         let (pending, bpvars) = (RefCell::default(), RefCell::default());
+        let rels: HashMap<usize, (Oid, bool)> = (self.q.rtable.iter().enumerate())
+            .filter_map(|(i, rte)| match rte.kind {
+                RteKind::Relation { relid, inh, .. } => {
+                    Some((i + 1, (relid, inh && self.inh.contains_key(&(i + 1)))))
+                }
+                _ => None,
+            })
+            .collect();
         let b = Builder {
+            rels: &rels,
             next_param: &next_param,
             partial: &partial_idx,
             cat,
@@ -7736,6 +7745,9 @@ struct Builder<'b> {
     ec_made: &'b RefCell<EcMade>,
     /// The join relations' column orders.
     join_order: &'b super::JoinOrder,
+    /// The plain tables' range table entries: their table, and whether
+    /// it has inheritance children here (`rte->inh`).
+    rels: &'b HashMap<usize, (Oid, bool)>,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -8433,6 +8445,22 @@ impl Builder<'_> {
                         self.parameterize(e, req);
                     }
                 }
+                // matches src/backend/optimizer/plan/createplan.c
+                // create_hashjoin_plan: one clause whose outer side is a
+                // table column names the column for skew buckets
+                let skew = match &conds[..] {
+                    [Expr::Op(op)] => match op.args.first() {
+                        Some(Expr::Relabel(r)) => Some(&*r.arg),
+                        a => a,
+                    },
+                    _ => None,
+                }
+                .and_then(|e| match e {
+                    Expr::Var(v) if v.varlevelsup == 0 => {
+                        (self.rels.get(&v.varno)).map(|&(relid, inh)| (relid, v.varattno, inh))
+                    }
+                    _ => None,
+                });
                 let join = match method {
                     Method::Hash { parallel, size, .. } => Plan::HashJoin {
                         jointype: *jointype,
@@ -8443,6 +8471,7 @@ impl Builder<'_> {
                             rows: size.0,
                             width: size.1,
                             workers: size.2,
+                            skew,
                         }),
                         hashclauses: conds,
                         joinqual,

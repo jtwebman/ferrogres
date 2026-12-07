@@ -512,23 +512,24 @@ fn run<S: Read + Write>(
     });
     shared.stats.store().dbs.entry(db.oid).or_default().sessions += 1;
 
-    sess.send_notices(&mut c.out);
+    sess.send_notices_or_ascii(&mut c.out);
+    let conv = sess.conv();
     for (name, value) in sess.guc.begin_reporting() {
-        c.send(B::ParameterStatus {
+        c.send(conv.backend_or_ascii(B::ParameterStatus {
             name: name.into(),
             value: value.into(),
-        });
+        }));
     }
     c.send(B::BackendKeyData { pid: sess.pid, key });
     if let Err(mut e) = sess.login_event_triggers() {
         // an error before the first command ends the connection
         e.severity = Severity::Fatal;
-        sess.send_notices(&mut c.out);
-        c.send(B::from_error_in(&e, sess.client_catalog().as_deref()));
+        sess.send_notices_or_ascii(&mut c.out);
+        c.send(sess.conv().error(&e, sess.client_catalog().as_deref()));
         sess.end_session();
         return c.flush();
     }
-    sess.send_notices(&mut c.out);
+    sess.send_notices_or_ascii(&mut c.out);
     let r = command_loop(c, &mut sess);
     sess.end_session();
     // pgstat_shutdown_hook
@@ -708,12 +709,13 @@ fn deliver_notifies<S: Read + Write>(c: &mut Conn<S>, sess: &Session) {
     if sess.xact.status() != wire::TransactionStatus::Idle {
         return;
     }
+    let conv = sess.conv();
     for (pid, channel, payload) in sess.query.take_notifies() {
-        c.send(B::NotificationResponse {
+        c.send(conv.backend_or_ascii(B::NotificationResponse {
             pid,
             channel: channel.into_bytes(),
             payload: payload.into_bytes(),
-        });
+        }));
     }
 }
 
@@ -758,11 +760,12 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
     let mut ignore_till_sync = false;
     loop {
         if send_ready {
+            let conv = sess.conv();
             for (name, value) in sess.guc.take_reports() {
-                c.send(B::ParameterStatus {
+                c.send(conv.backend_or_ascii(B::ParameterStatus {
                     name: name.into(),
                     value: value.into(),
-                });
+                }));
             }
             // ProcessCompletedNotifies / ProcessNotifyInterrupt
             sess.xact.aborted = false;
@@ -812,6 +815,19 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         if ignore_till_sync && !matches!(msg, F::Sync | F::Terminate) {
             continue;
         }
+        let msg = match sess.conv().frontend(msg) {
+            Ok(m) => m,
+            Err(e) => {
+                sess.error(&mut c.out, e);
+                c.flush()?;
+                if extended {
+                    ignore_till_sync = true;
+                } else {
+                    send_ready = true;
+                }
+                continue;
+            }
+        };
         // ProcessNotifyInterrupt: what arrived while idle comes first.
         deliver_notifies(c, sess);
         let out = &mut c.out;

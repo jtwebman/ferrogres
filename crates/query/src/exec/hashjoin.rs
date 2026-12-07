@@ -16,9 +16,15 @@
 //! chunks as `ExecHashIncreaseNumBatches` does. So EXPLAIN's batch counts
 //! are the real ones and rows come out in stock's order.
 //!
-//! A Parallel Hash's table is the one its participants share ([`phj`]).
+//! A join in batches keeps the inner rows whose hash value is that of one
+//! of the outer key's most common values in skew buckets (up to
+//! `SKEW_HASH_MEM_PERCENT` of the memory) for the first batch, so those
+//! outer rows never go to a file (`ExecHashBuildSkewHash`).
 //!
-//! ponytail: no skew buckets (`ExecHashBuildSkewHash`), the hash operators
+//! A Parallel Hash's table is the one its participants share ([`phj`]);
+//! it has no skew buckets, as in stock.
+//!
+//! ponytail: the hash operators
 //! are taken to be strict (NULL keys never match). RIGHT/FULL joins return
 //! a batch's unmatched inner rows in stock's bucket order
 //! (`ExecScanHashTableForUnmatched`), those with a NULL key after the
@@ -93,6 +99,50 @@ struct Table {
     chains: HashMap<u32, Vec<usize>>,
     /// The chunks, the newest (`hashtable->chunks`) last.
     chunks: Vec<Chunk>,
+    skew: Skew,
+}
+
+/// Marks a row id as one of [`Skew::rows`].
+const SKEW_ID: usize = 1 << (usize::BITS - 1);
+/// `SKEW_BUCKET_OVERHEAD`, `SKEW_MIN_OUTER_FRACTION`.
+const SKEW_BUCKET_OVERHEAD: usize = 16;
+const SKEW_MIN_OUTER_FRACTION: f64 = 0.01;
+
+/// The skew hash table (`skewBucket`, `skewBucketNums`); no buckets:
+/// skew is off (`skewEnabled`).
+#[derive(Default)]
+struct Skew {
+    /// Open addressing by hash value (`skewBucketLen` slots): the
+    /// bucket in each, an index into `buckets`.
+    slots: Vec<Option<usize>>,
+    /// The buckets in the order made (most common value first): slot,
+    /// hash value, row ids (oldest first, each `| SKEW_ID`).
+    buckets: Vec<(usize, u32, Vec<usize>)>,
+    rows: Vec<Row>,
+    sizes: Vec<usize>,
+    matched: Vec<bool>,
+    /// `skewTuples`, `spaceUsedSkew`, `spaceAllowedSkew`.
+    tuples: usize,
+    used: usize,
+    allowed: usize,
+}
+
+impl Skew {
+    /// `ExecHashGetSkewBucket`.
+    fn bucket(&self, h: u32) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut s = h as usize & mask;
+        while let Some(b) = self.slots[s] {
+            if self.buckets[b].1 == h {
+                return Some(b);
+            }
+            s = (s + 1) & mask;
+        }
+        None
+    }
 }
 
 impl Table {
@@ -201,6 +251,58 @@ impl Table {
             c.ids.iter_mut().for_each(|i| *i = new_id[*i]);
         }
     }
+
+    /// `ExecHashBuildSkewHash`: a skew bucket for the hash value (by the
+    /// outer key's hash function `f`) of each of up to `mcvs` of the
+    /// column's most common values, if they cover enough outer rows.
+    // matches src/backend/executor/nodeHash.c ExecHashBuildSkewHash
+    fn build_skew(
+        &mut self,
+        cat: &CatalogSnapshot,
+        relid: Oid,
+        attno: i16,
+        inh: bool,
+        mcvs: usize,
+        f: &Support,
+    ) -> Result<()> {
+        if mcvs == 0 {
+            return Ok(());
+        }
+        let mcv = crate::analyzestats::STATISTIC_KIND_MCV;
+        let Some(sl) = crate::plan::selfuncs::slot(cat, relid, attno, inh, mcv) else {
+            return Ok(());
+        };
+        let mcvs = mcvs.min(sl.values.len());
+        let frac: f64 = sl.numbers.iter().take(mcvs).sum();
+        if frac < SKEW_MIN_OUTER_FRACTION {
+            return Ok(());
+        }
+        let nslots = (mcvs + 1).next_power_of_two() << 2;
+        let s = &mut self.skew;
+        s.slots = vec![None; nslots];
+        s.used += nslots * PTR + mcvs * 4;
+        self.space_used += nslots * PTR + mcvs * 4;
+        self.space_peak = self.space_peak.max(self.space_used);
+        for v in &sl.values[..mcvs] {
+            let h = f.call(std::slice::from_ref(v))?.as_i32() as u32;
+            let mut slot = h as usize & (nslots - 1);
+            while let Some(b) = s.slots[slot] {
+                if s.buckets[b].1 == h {
+                    break;
+                }
+                slot = (slot + 1) & (nslots - 1);
+            }
+            if s.slots[slot].is_some() {
+                continue;
+            }
+            s.slots[slot] = Some(s.buckets.len());
+            s.buckets.push((slot, h, Vec::new()));
+            s.used += SKEW_BUCKET_OVERHEAD;
+            self.space_used += SKEW_BUCKET_OVERHEAD;
+            self.space_peak = self.space_peak.max(self.space_used);
+        }
+        Ok(())
+    }
 }
 
 pub struct HashJoin {
@@ -219,6 +321,8 @@ pub struct HashJoin {
     inner_width: usize,
     /// The Hash node's estimate: parallel, rows, width, other workers.
     size: (bool, f64, i32, u32),
+    /// The planner named a column for skew buckets.
+    useskew: bool,
     t: Table,
     /// Inner rows with a NULL key, kept for RIGHT/FULL joins
     /// (`null_tuple_store`).
@@ -268,9 +372,14 @@ impl<'t> Tab<'t> {
         }
     }
 
+    /// The rows of hash value `h`: its skew bucket's if it has one
+    /// (`ExecScanHashBucket`).
     fn chain(&self, h: u32) -> &'t [usize] {
         let c = match self {
-            Tab::Own(t) => t.chains.get(&h),
+            Tab::Own(t) => match t.skew.bucket(h) {
+                Some(b) => return &t.skew.buckets[b].2,
+                None => t.chains.get(&h),
+            },
             Tab::Shared(t) => t.chains.get(&h),
         };
         c.map_or(&[], |c| c.as_slice())
@@ -278,6 +387,7 @@ impl<'t> Tab<'t> {
 
     fn row(&self, j: usize) -> &'t Row {
         match self {
+            Tab::Own(t) if j & SKEW_ID != 0 => &t.skew.rows[j ^ SKEW_ID],
             Tab::Own(t) => &t.rows[j],
             Tab::Shared(t) => &t.rows[j],
         }
@@ -285,6 +395,7 @@ impl<'t> Tab<'t> {
 
     fn matched(&self, j: usize) -> bool {
         match self {
+            Tab::Own(t) if j & SKEW_ID != 0 => t.skew.matched[j ^ SKEW_ID],
             Tab::Own(t) => t.matched[j],
             Tab::Shared(t) => t.matched[j].load(std::sync::atomic::Ordering::Relaxed),
         }
@@ -295,6 +406,7 @@ impl<'t> Tab<'t> {
 fn mark(t: &mut Table, par: &Option<phj::Part>, j: usize) -> bool {
     match par.as_ref().and_then(|p| p.table.as_deref()) {
         Some(s) => s.matched[j].swap(true, std::sync::atomic::Ordering::Relaxed),
+        None if j & SKEW_ID != 0 => std::mem::replace(&mut t.skew.matched[j ^ SKEW_ID], true),
         None => std::mem::replace(&mut t.matched[j], true),
     }
 }
@@ -362,15 +474,16 @@ impl<'a> HashJoin {
         };
         let cat = cx.io.cat;
         let hash_plan: &Plan = inner;
-        let (inner, size): (&Plan, _) = match &**inner {
+        let (inner, size, skew_col): (&Plan, _, _) = match &**inner {
             Plan::Hash {
                 child,
                 parallel,
                 rows,
                 width,
                 workers,
-            } => (child, (*parallel, *rows, *width, *workers)),
-            other => (other, (false, 0.0, 0, 0)),
+                skew,
+            } => (child, (*parallel, *rows, *width, *workers), *skew),
+            other => (other, (false, 0.0, 0, 0), None),
         };
         let (ol, il) = (layout_of(&outer.layout()), layout_of(&inner.layout()));
         let jl = layout_of(&plan.layout());
@@ -408,9 +521,40 @@ impl<'a> HashJoin {
         .map(|sh| phj::Part::new(sh, spill.take()));
         let cp =
             (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
-        let (nbuckets, mut nbatch, mut space_allowed) = cp.hash_table_dims(size.1, size.2, None);
+        let useskew = skew_col.is_some();
+        let (nbuckets, mut nbatch, mut space_allowed, skew_mcvs) =
+            cp.hash_table_dims(size.1, size.2, None, useskew);
         if spill.is_none() {
             (nbatch, space_allowed) = (1, usize::MAX / 2);
+        }
+        let mut t = Table {
+            nbuckets,
+            nbuckets_orig: nbuckets,
+            nbuckets_optimal: nbuckets,
+            nbatch,
+            nbatch_orig: nbatch,
+            space_used: 0,
+            space_allowed,
+            space_peak: 0,
+            grow_enabled: true,
+            total_tuples: 0,
+            rows: Vec::new(),
+            hashes: Vec::new(),
+            sizes: Vec::new(),
+            matched: Vec::new(),
+            chains: HashMap::new(),
+            chunks: Vec::new(),
+            skew: Skew {
+                allowed: space_allowed * 2 / 100,
+                ..Skew::default()
+            },
+        };
+        // (in a one-batch join there's no point in it)
+        if let Some((relid, attno, inh)) = skew_col
+            && nbatch > 1
+            && par.is_none()
+        {
+            t.build_skew(cat, relid, attno, inh, skew_mcvs, &outer_keys[0].1)?;
         }
         Ok(HashJoin {
             jointype: *jointype,
@@ -425,24 +569,8 @@ impl<'a> HashJoin {
             outer_width: outer.layout().len(),
             inner_width: inner.layout().len(),
             size,
-            t: Table {
-                nbuckets,
-                nbuckets_orig: nbuckets,
-                nbuckets_optimal: nbuckets,
-                nbatch,
-                nbatch_orig: nbatch,
-                space_used: 0,
-                space_allowed,
-                space_peak: 0,
-                grow_enabled: true,
-                total_tuples: 0,
-                rows: Vec::new(),
-                hashes: Vec::new(),
-                sizes: Vec::new(),
-                matched: Vec::new(),
-                chains: HashMap::new(),
-                chunks: Vec::new(),
-            },
+            useskew,
+            t,
             nulls: Vec::new(),
             spill,
             inner_files: (0..nbatch).map(|_| None).collect(),
@@ -487,13 +615,74 @@ impl<'a> HashJoin {
         let size = hash_tuple_size(&row);
         self.t.push(row, h, size);
         let t = &mut self.t;
-        if t.nbatch == 1 && t.total_tuples > t.nbuckets_optimal {
+        if t.nbatch == 1 && t.total_tuples - t.skew.tuples > t.nbuckets_optimal {
             t.nbuckets_optimal *= 2;
         }
         t.space_used += size;
         t.space_peak = t.space_peak.max(t.space_used);
         if t.space_used + t.nbuckets_optimal * PTR > t.space_allowed {
             self.increase_batches()?;
+        }
+        Ok(())
+    }
+
+    /// `ExecHashSkewTableInsert`: into skew bucket `b`, giving buckets up
+    /// (least common value first) while they take too much memory.
+    // matches src/backend/executor/nodeHash.c ExecHashSkewTableInsert
+    fn skew_insert(&mut self, row: Row, b: usize) -> Result<()> {
+        let size = hash_tuple_size(&row);
+        let t = &mut self.t;
+        let s = &mut t.skew;
+        s.buckets[b].2.push(s.rows.len() | SKEW_ID);
+        s.rows.push(row);
+        s.sizes.push(size);
+        s.matched.push(false);
+        s.tuples += 1;
+        s.used += size;
+        t.space_used += size;
+        t.space_peak = t.space_peak.max(t.space_used);
+        while self.t.skew.used > self.t.skew.allowed {
+            self.remove_next_skew_bucket()?;
+        }
+        if self.t.space_used > self.t.space_allowed {
+            self.increase_batches()?;
+        }
+        Ok(())
+    }
+
+    /// `ExecHashRemoveNextSkewBucket`: move the last skew bucket's rows
+    /// into the main table (or their batch's file).
+    // matches src/backend/executor/nodeHash.c ExecHashRemoveNextSkewBucket
+    fn remove_next_skew_bucket(&mut self) -> Result<()> {
+        let (slot, h, ids) = self.t.skew.buckets.pop().unwrap();
+        self.t.skew.slots[slot] = None;
+        let b = self.t.batch_of(h);
+        for id in ids.into_iter().rev() {
+            let s = &mut self.t.skew;
+            let (row, size) = (
+                std::mem::take(&mut s.rows[id ^ SKEW_ID]),
+                s.sizes[id ^ SKEW_ID],
+            );
+            s.used -= size;
+            s.tuples -= 1;
+            if b == self.curbatch {
+                self.t.push(row, h, size);
+            } else {
+                save(
+                    &mut self.inner_files[b],
+                    self.spill.as_ref().unwrap(),
+                    h,
+                    &row,
+                )?;
+                self.t.space_used -= size;
+            }
+        }
+        let t = &mut self.t;
+        t.space_used -= SKEW_BUCKET_OVERHEAD;
+        t.skew.used -= SKEW_BUCKET_OVERHEAD;
+        if t.skew.buckets.is_empty() {
+            t.space_used -= t.skew.used;
+            t.skew = Skew::default();
         }
         Ok(())
     }
@@ -549,7 +738,8 @@ impl<'a> HashJoin {
         let keep = self.fill_inner();
         if let Some(p) = &mut self.par {
             let (keys, nulls) = (&self.inner_keys, &mut self.nulls);
-            p.build(cx, (self.size.1, self.size.2, self.size.3), || {
+            let dims = (self.size.1, self.size.2, self.size.3);
+            p.build(cx, dims, self.useskew, || {
                 while let Some(r) = inner.next(cx)? {
                     cx.check_cancel()?;
                     match hash_value(keys, &r, cx)? {
@@ -569,7 +759,10 @@ impl<'a> HashJoin {
             cx.check_cancel()?;
             match hash_value(&self.inner_keys, &r, cx)? {
                 Some(h) => {
-                    self.insert(r, h)?;
+                    match self.t.skew.bucket(h) {
+                        Some(b) => self.skew_insert(r, b)?,
+                        None => self.insert(r, h)?,
+                    }
                     self.t.total_tuples += 1;
                 }
                 None if keep_nulls => self.nulls.push(r),
@@ -633,6 +826,9 @@ impl<'a> HashJoin {
         let nbatch = self.t.nbatch;
         if self.curbatch > 0 {
             self.outer_files[self.curbatch] = None;
+        } else {
+            // skew buckets are only for the first batch
+            self.t.skew = Skew::default();
         }
         let (fill_outer, fill_inner) = (self.fill_outer(), self.fill_inner());
         let mut b = self.curbatch + 1;
@@ -726,7 +922,9 @@ impl<'a> HashJoin {
         } else {
             0
         };
-        (bucket_order(&self.t.hashes, self.t.nbuckets).map(UnmatchedRef::Table))
+        let skew = (self.t.skew.buckets.iter()).flat_map(|b| b.2.iter().rev().copied());
+        (bucket_order(&self.t.hashes, self.t.nbuckets).chain(skew))
+            .map(UnmatchedRef::Table)
             .chain((0..nulls).map(UnmatchedRef::Null))
             .collect()
     }
@@ -811,8 +1009,9 @@ impl<'a> HashJoin {
                     }
                     continue;
                 };
+                // (the current batch includes the skew buckets)
                 let b = self.t.batch_of(h);
-                if self.par.is_none() && b != self.curbatch {
+                if self.par.is_none() && b != self.curbatch && self.t.skew.bucket(h).is_none() {
                     save(
                         &mut self.outer_files[b],
                         self.spill.as_ref().unwrap(),

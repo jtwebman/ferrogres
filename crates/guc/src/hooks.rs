@@ -346,6 +346,11 @@ fn client_encoding(s: &str) -> Option<String> {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let (_, canon) = crate::ENCODINGS.iter().find(|(a, _)| *a == clean)?;
+    // PrepareClientEncoding: no conversion between UTF8 and MULE_INTERNAL.
+    // ponytail: single-byte databases convert to MULE_INTERNAL (P1-346 b).
+    if *canon == "MULE_INTERNAL" {
+        return None;
+    }
     // Pre-9.1 JDBC drivers want "UNICODE" read back as sent.
     Some(if s == "UNICODE" {
         s.into()

@@ -17,8 +17,9 @@ create table big as
 create table big2 as
   select g * 2 as id, g % 700 as k, md5((g * 7)::text) as t from generate_series(1, 25000) g;
 -- no statistics for big.k: a hash join's skew buckets come from the outer
--- key's most common values, and stock's random ANALYZE sample sometimes
--- yields enough of them (>= 1% of the rows) to use skew, which we lack
+-- key's most common values, and big is bigger than ANALYZE's random
+-- sample, which sometimes yields enough of them (>= 1% of the rows) to use
+-- skew on one server and not the other (sql/hash_skew.sql tests skew)
 alter table big alter column k set statistics 0;
 analyze big;
 analyze big2;

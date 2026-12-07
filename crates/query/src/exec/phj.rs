@@ -218,8 +218,9 @@ impl State {
 
     /// `ExecHashTableCreate`'s shared state for the planner's `dims` (rows,
     /// width, workers): sized for the participants' combined hash_mem.
-    fn set_up(&mut self, cp: &Params, dims: (f64, i32, u32), can_spill: bool) {
-        let (nbuckets, nbatch, allowed) = cp.hash_table_dims(dims.0, dims.1, Some(dims.2));
+    fn set_up(&mut self, cp: &Params, dims: (f64, i32, u32), useskew: bool, can_spill: bool) {
+        let (nbuckets, nbatch, allowed, _) =
+            cp.hash_table_dims(dims.0, dims.1, Some(dims.2), useskew);
         self.init = true;
         self.build.phase = BUILD_HASH_INNER;
         self.nparticipants = dims.2 as usize + 1;
@@ -340,11 +341,13 @@ impl Part {
     /// `ExecHashTableCreate` and `MultiExecParallelHash`: attach to the
     /// build and, unless it's over, hash this participant's inner rows
     /// (`next`) with the others and wait for them. `dims`: the planner's
-    /// rows, width and workers.
+    /// rows, width and workers; `useskew`: as for `ExecChooseHashTableSize`
+    /// (a Parallel Hash makes no skew buckets).
     pub fn build(
         &mut self,
         cx: &ExecCx,
         dims: (f64, i32, u32),
+        useskew: bool,
         mut next: impl FnMut() -> Result<Option<(Row, u32)>>,
     ) -> Result<()> {
         let sh = self.sh.clone();
@@ -353,7 +356,7 @@ impl Part {
             // the first participant sets the table up
             let cp = (cx.io.env.as_ref())
                 .map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
-            st.set_up(&cp, dims, self.spill.is_some());
+            st.set_up(&cp, dims, useskew, self.spill.is_some());
         }
         let phase = st.build.attach();
         self.attached = true;
@@ -813,7 +816,7 @@ mod tests {
         let sh = Arc::new(SharedHash::default());
         let mut p = Part::new(sh.clone(), Some(spill));
         let mut st = sh.lock();
-        st.set_up(&cp, dims, true);
+        st.set_up(&cp, dims, true, true);
         for &(h, size) in tuples {
             let row = vec![Some(types::Datum::ByVal(h as u64))];
             p.insert(&mut st, row, h, size).unwrap();
