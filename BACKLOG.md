@@ -12,7 +12,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
   2. **p1-348** (on top of merged p1-347): join 50->44 hunks; needs cargo test -p query, a join_348 stock test, re-check of planner files, then resume the PHV group or merge as a partial.
 - Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
-- ~75 old agent worktrees exist under .claude/worktrees (merged; only their target/ dirs were removed).
+- Worktrees cleaned 2026-12-07: only agent-a219d0e2da5ac97f1 (p1-340e) and agent-a611ab49a5ad06d6d (p1-348) remain under .claude/worktrees. Merged task/batch branches still exist (refs only).
 
 ## Questions
 
