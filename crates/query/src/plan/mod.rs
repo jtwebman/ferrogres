@@ -2281,7 +2281,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             matches!(
                 q.rtable[m.rti - 1].kind,
                 RteKind::Relation {
-                    relkind: b'r' | b'p',
+                    relkind: b'r' | b'p' | b'f',
                     ..
                 }
             )
@@ -2297,6 +2297,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         };
         let tid = crate::exec::typeio::oid::TID;
         for (i, m) in q.row_marks.iter().enumerate() {
+            // a foreign table's is ROW_MARK_COPY (select_rowmark_type: no
+            // GetForeignRowMarkType): its whole row
+            if let RteKind::Relation {
+                relkind: b'f',
+                relid,
+                ..
+            } = q.rte(m.rti).kind
+            {
+                let row = foreign_copy_mark(cat, relid, m.rti);
+                q.target_list.push(TargetEntry {
+                    expr: row,
+                    resname: Some(format!("wholerow{}", i + 1)),
+                    ..junk(m.rti, -1, tid, String::new())
+                });
+                continue;
+            }
             q.target_list
                 .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
         }
@@ -6409,9 +6425,14 @@ impl Planner<'_, '_> {
                 };
                 plan = project_below_gather(cat, project_set(cat, proj)?);
             }
-            if !q.row_marks.is_empty() {
+            // postgres_fdw's add_foreign_final_paths: a foreign scan doing
+            // the whole query locks its rows itself (remotely)
+            if !q.row_marks.is_empty() && !crate::fdw::scans_all(&plan) {
                 // create_lockrows_path, under the LIMIT
                 let marks = (q.row_marks.iter().enumerate())
+                    .filter(|(_, m)| {
+                        !matches!(q.rte(m.rti).kind, RteKind::Relation { relkind: b'f', .. })
+                    })
                     .map(|(i, m)| {
                         let name = format!("ctid{}", i + 1);
                         LockMark {
@@ -9795,6 +9816,24 @@ impl Planner<'_, '_> {
 /// planner.c select_rowmark_type): a WITH query stock doesn't inline, a
 /// subquery it doesn't pull up, VALUES, functions, JSON_TABLE, a
 /// transition table. EvalPlanQual's scan of it returns the stored row.
+/// The whole-row junk of foreign table `relid` (`rti`), a `ROW_MARK_COPY`
+/// mark (`makeWholeRowVar`).
+fn foreign_copy_mark(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> Expr {
+    Expr::Row(RowExpr {
+        args: (cat.columns(relid).iter())
+            .map(|a| match a.attisdropped {
+                true => crate::analyze::null_const(types::typoid::INT4),
+                false => crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+            })
+            .collect(),
+        row_typeid: cat.rel(relid).map_or(0, |r| r.reltype),
+        row_format: parser::ast::CoercionForm::ImplicitCast,
+        colnames: Vec::new(),
+        wholerow: Syn(rti, 0, 0),
+        location: Loc(-1),
+    })
+}
+
 fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
     let rte = q.rte(r);
     // a function returning a named composite: the row as that type,

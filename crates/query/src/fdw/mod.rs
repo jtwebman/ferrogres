@@ -369,6 +369,22 @@ pub(crate) fn check_restricted(cx: &ExecCx, relid: Oid) -> Result<()> {
     Ok(())
 }
 
+/// Is `p` (under a projection) one foreign scan, the scan/join relation of
+/// the whole query level?
+pub(crate) fn scans_all(mut p: &crate::nodes::Plan) -> bool {
+    use crate::nodes::Plan;
+    if let Plan::Result {
+        qual,
+        child: Some(c),
+        ..
+    } = p
+        && qual.is_empty()
+    {
+        p = c;
+    }
+    matches!(p, Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_none())
+}
+
 /// Is `child`, the input of a ModifyTable, a direct modify scan?
 pub(crate) fn is_direct(child: &crate::nodes::Plan) -> bool {
     matches!(child, crate::nodes::Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_some())
