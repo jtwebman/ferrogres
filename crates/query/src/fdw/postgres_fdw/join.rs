@@ -501,6 +501,7 @@ pub(super) fn plan(
     let mut sql = String::new();
     out.select(&mut sql, info, &tlist);
     // deparseLockingClause
+    let lock_at = sql.len();
     let multiple = info.relids.len() > 1;
     for &(rti, lock) in &info.locks {
         if info.lower_subquery_rels.contains(&rti) {
@@ -511,6 +512,7 @@ pub(super) fn plan(
             sql.push_str(&format!(" OF r{rti}"));
         }
     }
+    let lock_len = sql.len() - lock_at;
     let marks: Vec<String> = out.marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
     let types: Vec<String> = (tlist.iter())
         .map(|e| format!("{}:{}", e.typ(), e.typmod()))
@@ -523,6 +525,12 @@ pub(super) fn plan(
         marks.join(","),
         info.name.clone(),
         types.join(","),
+        lock_len.to_string(),
+        if info.lower_subquery_rels.is_empty() {
+            String::new()
+        } else {
+            "sub".into()
+        },
     ];
     (info.local_conds.clone(), private, params)
 }

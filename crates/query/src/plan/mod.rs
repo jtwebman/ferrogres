@@ -4537,6 +4537,7 @@ fn foreign_direct_plan(
             exprs: f.exprs.clone(),
             operation: Some(q.command_type),
             remote: Vec::new(),
+            cost: None,
         })),
     }))
 }
@@ -4779,6 +4780,24 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
 /// The final target list over a sort-input target, and the sort input's
 /// columns as target entries (for the Sort and Unique keys).
 type SortInput = (Vec<Expr>, Vec<TargetEntry>);
+
+/// `p` with the foreign scan or join under its projections replaced by
+/// `f`'s.
+fn swap_foreign_leaf(p: &Plan, f: &mut dyn FnMut(&Plan) -> Option<Plan>) -> Option<Plan> {
+    match p {
+        Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } if qual.is_empty() => Some(Plan::Result {
+            tlist: tlist.clone(),
+            qual: Vec::new(),
+            child: Some(Box::new(swap_foreign_leaf(c, f)?)),
+        }),
+        Plan::SeqScan { fdw: Some(_), .. } | Plan::ForeignRel { .. } => f(p),
+        _ => None,
+    }
+}
 
 /// A parallel-safe projection right over a Gather (Merge) goes under it,
 /// so the workers compute it (a ProjectSet's input too).
@@ -6502,9 +6521,152 @@ impl Planner<'_, '_> {
                     child: Box::new(plan),
                 };
             }
+            if post.is_none() {
+                out.extend(self.foreign_final(&plan, &order));
+            }
             out.push(plan);
         }
         Ok(out)
+    }
+
+    /// `GetForeignUpperPaths` for `UPPERREL_ORDERED` and `UPPERREL_FINAL`:
+    /// `plan` with a foreign scan or join that does the whole query level
+    /// taking over its Sort (by `order`) and Limit too, where the wrapper
+    /// can.
+    // matches optimizer/plan/planner.c create_ordered_paths,
+    // create_final_paths (their FDW hooks)
+    fn foreign_final(&self, plan: &Plan, order: &[&SortGroupClause]) -> Vec<Plan> {
+        let q = self.q;
+        if q.set_operations.is_some()
+            || q.has_aggs
+            || !q.group_clause.is_empty()
+            || !q.grouping_sets.is_empty()
+            || q.having_qual.is_some()
+            || q.has_window_funcs
+            || !q.distinct_clause.is_empty()
+        {
+            return Vec::new();
+        }
+        let Some(est) = self.estimator() else {
+            return Vec::new();
+        };
+        let (limit, below) = match plan {
+            Plan::Limit {
+                offset,
+                count,
+                ties,
+                child,
+            } if ties.is_empty() => (Some((offset.as_ref(), count.as_ref())), &**child),
+            Plan::Limit { .. } => return Vec::new(),
+            p => (None, p),
+        };
+        let (sorted, input) = match below {
+            Plan::Sort {
+                presorted: 0,
+                exprs,
+                child,
+                ..
+            } if exprs.is_empty() => (true, &**child),
+            Plan::Sort { .. } => return Vec::new(),
+            p => (false, p),
+        };
+        if !sorted && (limit.is_none() || !order.is_empty()) {
+            return Vec::new();
+        }
+        let sort: Vec<crate::fdw::SortSpec> = (order.iter())
+            .filter(|_| sorted)
+            .map(|sc| crate::fdw::SortSpec {
+                expr: &q.target_list[sort_group_col(&q.target_list, sc)].expr,
+                sortop: sc.sortop,
+                nulls_first: sc.nulls_first,
+            })
+            .collect();
+        let la = cost::limit_args(limit.and_then(|l| l.0), limit.and_then(|l| l.1));
+        let arg = |a: Option<Option<f64>>| match a {
+            None => 0.0,
+            Some(None) => -1.0,
+            Some(Some(v)) => v,
+        };
+        let limit_est = (arg(la.0), arg(la.1));
+        // the foreign scan's replacement doing `limit` too (or not)
+        let push = |leaf: &Plan, limit| {
+            let (relid, rels, scan, local) = match leaf {
+                Plan::SeqScan {
+                    relid,
+                    qual,
+                    fdw: Some(f),
+                    ..
+                } if f.operation.is_none() => (*relid, Vec::new(), &**f, !qual.is_empty()),
+                Plan::ForeignRel {
+                    relid,
+                    relids,
+                    qual,
+                    fdw,
+                    ..
+                } => {
+                    let rels = (relids.iter())
+                        .map(|&r| match q.rte(r).kind {
+                            RteKind::Relation { relid, .. } => (r, relid),
+                            _ => (r, 0),
+                        })
+                        .collect();
+                    (*relid, rels, &**fdw, !qual.is_empty())
+                }
+                _ => return None,
+            };
+            let e = est.est(leaf, LVL);
+            let f = crate::fdw::FinalRel {
+                cat: self.cat,
+                cp: &est.cp,
+                relid,
+                rels: &rels,
+                scan,
+                cost: (e.startup, e.total, e.rows),
+                local,
+                sort: (sort.iter())
+                    .map(|s| crate::fdw::SortSpec { ..*s })
+                    .collect(),
+                limit,
+                limit_est,
+                ties: false,
+            };
+            let routine = crate::fdw::routine_by_relid(self.cat, relid).ok()?;
+            let (new, c) = routine.push_final(&f)?;
+            let mut leaf = leaf.clone();
+            match &mut leaf {
+                Plan::SeqScan { fdw: Some(f), .. } => **f = new,
+                Plan::ForeignRel { fdw, cost, .. } => {
+                    **fdw = new;
+                    *cost = c;
+                }
+                _ => unreachable!(),
+            }
+            Some(leaf)
+        };
+        let mut out = Vec::new();
+        // the ordered scan under the Limit
+        if sorted && let Some(p) = swap_foreign_leaf(input, &mut |l| push(l, None)) {
+            out.push(match plan {
+                Plan::Limit {
+                    offset,
+                    count,
+                    ties,
+                    ..
+                } => Plan::Limit {
+                    offset: offset.clone(),
+                    count: count.clone(),
+                    ties: ties.clone(),
+                    child: Box::new(p),
+                },
+                _ => p,
+            });
+        }
+        if limit.is_some()
+            && let Some(p) = swap_foreign_leaf(input, &mut |l| push(l, limit))
+        {
+            out.push(p);
+        }
+        out
     }
 
     /// `get_useful_pathkeys_for_distinct`: the DISTINCT order `by`, and

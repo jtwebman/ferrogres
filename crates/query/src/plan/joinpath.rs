@@ -5497,11 +5497,6 @@ impl<'a> Solver<'_, 'a> {
         (!split).then_some((fwd, rev))
     }
 
-    /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
-    /// join's RHS joins only relations having its `min_lefthand`, or, made
-    /// unique, any relation). `masks`: the items each clause reads (a semi
-    /// or anti join's quals with its RHS item).
-    #[allow(clippy::too_many_arguments)]
     /// `GetForeignRelSize`'s `fdw_private` of base relation `r` if it is
     /// a foreign table scan (`set_foreign_rel_properties`).
     fn base_fdw(&self, r: usize, rows: f64) -> Option<FdwRel> {
@@ -5615,6 +5610,11 @@ impl<'a> Solver<'_, 'a> {
         );
     }
 
+    /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
+    /// join's RHS joins only relations having its `min_lefthand`, or, made
+    /// unique, any relation). `masks`: the items each clause reads (a semi
+    /// or anti join's quals with its RHS item).
+    #[allow(clippy::too_many_arguments)]
     fn make_join_rel(
         &self,
         rels: &mut Vec<JoinRel>,
@@ -8181,6 +8181,7 @@ impl Builder<'_> {
                 exprs,
                 operation: None,
                 remote: Vec::new(),
+                cost: None,
             }),
             cost: (est.startup, est.total, est.rows),
         }

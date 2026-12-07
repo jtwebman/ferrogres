@@ -162,6 +162,36 @@ pub(crate) struct JoinRel<'a> {
     pub lvl: usize,
 }
 
+/// An ORDER BY key of the query (a `PathKey` of `sort_pathkeys`).
+pub(crate) struct SortSpec<'a> {
+    pub expr: &'a Expr,
+    pub sortop: Oid,
+    pub nulls_first: bool,
+}
+
+/// What `GetForeignUpperPaths` (`UPPERREL_ORDERED`, `UPPERREL_FINAL`) is
+/// given: a scan or join doing the whole query level, and the ORDER BY and
+/// LIMIT above it.
+pub(crate) struct FinalRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub cp: &'a Params,
+    /// One of its foreign tables, and a join's base relations (empty: a
+    /// scan of `relid`).
+    pub relid: Oid,
+    pub rels: &'a [(usize, Oid)],
+    pub scan: &'a ForeignScan,
+    /// Its estimates: startup and total cost, rows.
+    pub cost: (f64, f64, f64),
+    /// It has quals the executor checks (`local_conds`).
+    pub local: bool,
+    pub sort: Vec<SortSpec<'a>>,
+    /// OFFSET and LIMIT, and their estimates (`offset_est`, `count_est`).
+    pub limit: Option<(Option<&'a Expr>, Option<&'a Expr>)>,
+    pub limit_est: (f64, f64),
+    /// FETCH FIRST ... WITH TIES.
+    pub ties: bool,
+}
+
 /// `FdwRoutine`: a wrapper's callbacks.
 pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignRelSize`.
@@ -214,6 +244,12 @@ pub(crate) trait FdwRoutine: Sync {
     /// The `fdw_private` of a base relation's scan for join pushdown
     /// (`None`: it can't be joined remotely).
     fn base_private(&self, _b: &BaseRel) -> Option<RelPrivate> {
+        None
+    }
+
+    /// `GetForeignUpperPaths` of the ORDER BY and LIMIT stages: the scan
+    /// doing them too, and its estimates (startup and total cost, rows).
+    fn push_final(&self, _f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
         None
     }
 
@@ -425,6 +461,7 @@ pub(crate) fn scan_node(
             exprs,
             operation: None,
             remote,
+            cost: None,
         })),
     ))
 }

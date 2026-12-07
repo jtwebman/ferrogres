@@ -1586,6 +1586,9 @@ pub struct ForeignScan {
     pub operation: Option<CmdType>,
     /// The quals the wrapper checks itself (`fdw_recheck_quals`).
     pub remote: Vec<Expr>,
+    /// The wrapper's estimates (startup and total cost, rows) where it
+    /// took the ORDER BY or LIMIT above the scan too.
+    pub cost: Option<(f64, f64, f64)>,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).

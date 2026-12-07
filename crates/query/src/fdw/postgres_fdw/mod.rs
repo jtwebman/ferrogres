@@ -12,6 +12,7 @@ pub(crate) mod deparse;
 mod import;
 mod join;
 pub(crate) mod modify;
+mod upper;
 pub(crate) use modify::flush_pending;
 pub(crate) mod option;
 mod truncate;
@@ -159,7 +160,7 @@ impl FdwRoutine for PostgresFdw {
             })
             .collect();
         // a join's: its output columns' types
-        let types = scan.private.get(6).map(|t| {
+        let types = scan.private.get(6).filter(|t| !t.is_empty()).map(|t| {
             (t.split(',').filter(|s| !s.is_empty()))
                 .map(|c| {
                     let (t, m) = c.split_once(':').unwrap_or((c, "-1"));
@@ -186,6 +187,10 @@ impl FdwRoutine for PostgresFdw {
 
     fn base_private(&self, b: &super::BaseRel) -> Option<super::RelPrivate> {
         Some(join::base(b))
+    }
+
+    fn push_final(&self, f: &super::FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
+        upper::push_final(f)
     }
 
     /// `postgresGetForeignJoinPaths`.
@@ -368,7 +373,9 @@ impl FdwRoutine for PostgresFdw {
         names: &dyn Fn(usize) -> (Oid, String),
         out: &mut crate::explain::format::Out,
     ) {
-        if let Some(raw) = scan.private.get(5).filter(|_| scan.operation.is_none()) {
+        if let Some(raw) =
+            (scan.private.get(5)).filter(|r| scan.operation.is_none() && !r.is_empty())
+        {
             out.text("Relations", &join::relations(cat, raw, verbose, names));
         }
         if verbose && let Some(sql) = scan.private.first() {
@@ -473,12 +480,17 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
     buf.push_str(rel.lock);
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
     let marks: Vec<String> = marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
+    // (SQL, retrieved attnums, fetch_size, WHERE clause, `$n` marks, a
+    // join's relations and output types, the locking clause's length)
     let private = vec![
         buf,
         attrs.join(","),
         o.fetch_size.to_string(),
         where_sql,
         marks.join(","),
+        String::new(),
+        String::new(),
+        rel.lock.len().to_string(),
     ];
     Ok((private, local, params))
 }

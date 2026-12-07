@@ -5349,7 +5349,7 @@ impl<'a> Estimator<'a> {
                 relid,
                 cols,
                 qual,
-                fdw: Some(_),
+                fdw: Some(f),
                 ..
             } => {
                 // set_foreign_size, set_foreign_pathlist: the wrapper's
@@ -5380,6 +5380,15 @@ impl<'a> Estimator<'a> {
                 insert(rows);
                 let path =
                     routine.and_then(|r| r.get_paths(&rel, &size, qc, &cp).into_iter().next());
+                // (one doing the ORDER BY or LIMIT too)
+                if let Some((startup, total, rows)) = f.cost {
+                    return Est {
+                        startup,
+                        total,
+                        rows,
+                        width,
+                    };
+                }
                 Est {
                     startup: path.as_ref().map_or(0.0, |p| p.startup),
                     total: path.as_ref().map_or(0.0, |p| p.total),

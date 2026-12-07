@@ -827,7 +827,7 @@ impl Expr2Sql<'_, '_> {
     }
 
     /// `deparseOperatorName`.
-    fn operator_name(&mut self, opno: Oid) {
+    pub(crate) fn operator_name(&mut self, opno: Oid) {
         let cat = self.cx.cat;
         let Some(o) = cat.oper(opno) else {
             return;
