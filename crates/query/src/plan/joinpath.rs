@@ -40,8 +40,9 @@
 //! open (no parameterized join paths otherwise), no `have_join_order_restriction` for
 //! semi and anti joins (a clauseless join one needs is tried only when a
 //! level has no other join), no incremental sort, ORDER BY's order is used only without
-//! LIMIT, and problems of more than eight items (or `geqo_threshold`: no
-//! GEQO; or with LATERAL references) keep the FROM order of nested loops.
+//! LIMIT, no GEQO (`geqo_threshold` is ignored), and problems of more
+//! than eight items (or with LATERAL references) keep the FROM order of
+//! nested loops.
 
 use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
@@ -5905,15 +5906,11 @@ impl Planner<'_, '_> {
             gating: Vec::new(),
         };
         let top = f.problem(top);
-        // ponytail: no GEQO, and a slow exhaustive search: a problem of
-        // geqo_threshold items or more (or past MAX_ITEMS) keeps the FROM
-        // order of nested loops; a faster join search lifts MAX_ITEMS
-        let geqo = self.g.env?.enable.geqo_threshold;
-        let limit = match geqo {
-            0 => MAX_ITEMS + 1,
-            g => g.min(MAX_ITEMS + 1),
-        };
-        if max_items(&top) >= limit {
+        // ponytail: a slow exhaustive search: a problem past MAX_ITEMS
+        // keeps the FROM order of nested loops; a faster join search lifts
+        // it. No GEQO: past geqo_threshold the exhaustive search stands in
+        // (stock's GEQO mostly finds its plan on few items)
+        if max_items(&top) > MAX_ITEMS {
             return None;
         }
         for (x, c) in f.gating {
