@@ -2389,7 +2389,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_plan_advice 9/9, pg_overexplain 1/1.
 
 ### P1-345 join/partition_join leftovers from P1-343
-- status: doing (p1-345 done on branch, unmerged: parameterized Append under sub-partitioned partitions, scan PHVs without extra outputs (3e94a95c retried), EXISTS over GROUP BY simplified, reconsider_outer_join_clause for nullable = const, LATERAL subquery reading an outer join's nullable side pulled up; stock test join_pullup_345; join 62 -> 53, partition_join 9 -> 7; rest -> P1-347)
+- status: done (parameterized Append under sub-partitioned partitions, scan PHVs without extra outputs (3e94a95c retried), EXISTS over GROUP BY simplified, reconsider_outer_join_clause for nullable = const, LATERAL subquery reading an outer join's nullable side pulled up; stock test join_pullup_345; join 62 -> 53, partition_join 9 -> 7; rest -> P1-347)
 - deps: P1-343
 - owns: crates/query/src/plan/ (joinpath, param.rs, equivclass, setrefs/createplan)
 - do: from P1-343: (1) parameterized Append for partitioned partitions (partition_join 2376/2409); (2) scan PHVs make scans output extra columns that a Result projects away (attempt 3e94a95c reverted: extra Result in result_rtes and join 8421); (3) partition_join 834 Merge Append Sort Key shows `t1.a` where stock shows the PHV expr; 939 clause order (stock reuses derived EC clauses: `t3_1.a = t4_1.a`); (4) join 4258, 8626 join order; 1710, 3656/3672 (not PHV); join widths.
@@ -3290,6 +3290,7 @@ One line per finished task, newest first.
 - 2026-12-07 batch-1207f: P1-323b pgclient + dblink + postgres_fdw scan, P1-342 pg_check_visible temp-table horizon, P1-341 plan advice enforcement, P2-68 GIN posting page deletion. Contrib 118/165, regress 241/243, isolation 139/139, unit 355 ok.
 - 2026-12-07 batch-1207g: P1-340a/b postgres_fdw (modify + direct modify, $n quals, IMPORT FOREIGN SCHEMA, TRUNCATE, batch insert; diff 10.3k -> 7.3k lines, still 0/2), P1-343 PHVs read by quals (join 75 -> 62 hunks). Lead fix: CREATE FOREIGN TABLE (LIKE ... INCLUDING IDENTITY) copied identity (create_table_like regressed). work_mem_spill flaked once -> P0-11. Contrib 118/165, regress 241/243, isolation 139/139, unit 355 ok.
 - 2026-12-07 batch-1207h: P2-69 per-database xmin horizons (ComputeXidHorizons, oldest_nonremovable by relation kind), P1-337 single-byte libc case mapping (LATIN1/2/9). Contrib 118/165, regress 241/243, isolation 139/139, unit 357 ok.
+- 2026-12-07 P0-11 merged (work_mem_spill: no stats on big.k; skew buckets -> P2-71). batch-1207i: P1-345 join/partition_join (join 62 -> 53, partition_join 9 -> 7 hunks). Contrib 118/165, regress 241/243, isolation 139/139, unit 358 ok.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
