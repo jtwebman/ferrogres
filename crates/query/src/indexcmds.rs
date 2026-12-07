@@ -1277,10 +1277,20 @@ fn exclusion_op(
         return Ok(opid);
     }
     // gist_translate_cmptype_common: COMPARE_EQ = RTEqual, COMPARE_OVERLAP = RTOverlap
-    let (strat, cmptype, what) = if i + 1 == nkey {
-        (3, 7, "overlaps")
+    let (cmptype, what) = if i + 1 == nkey {
+        (7, "overlaps")
     } else {
-        (18, 3, "equality")
+        (3, "equality")
+    };
+    let strat = match crate::fkeys::gist_translate_cmptype(cat, fam, cmptype) {
+        0 if cat.amproc(fam, 2276, 2276, 12).is_none() => {
+            if cmptype == 7 {
+                3
+            } else {
+                18
+            }
+        }
+        s => s,
     };
     let t = oc.opcintype;
     let tname = cx.format_type(t);
