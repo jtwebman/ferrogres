@@ -330,7 +330,7 @@ pub fn bulk_delete(x: &Transaction, ix: &SpgIndex, dead: &HashSet<Tid>) -> Resul
         pending: Vec::new(),
         removed: 0.0,
         kept: 0.0,
-        horizon: c.oldest_nonremovable(Some(x)),
+        horizon: c.oldest_nonremovable(Some(ix.loc), Some(x)),
     };
     let mut blk = METAPAGE_BLKNO + 1;
     while blk < b.r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)? {

@@ -157,7 +157,11 @@ pub(crate) fn set_deleted(p: &mut [u8], xid: u64) {
 pub(crate) fn recyclable(c: &Cluster, p: &[u8]) -> bool {
     page::is_new(p)
         || (is_deleted(p)
-            && crate::nbtree::vacuum::removable(c, delete_xid(p), c.oldest_nonremovable(None)))
+            && crate::nbtree::vacuum::removable(
+                c,
+                delete_xid(p),
+                c.oldest_nonremovable(None, None),
+            ))
 }
 
 /// `gistinitpage`.

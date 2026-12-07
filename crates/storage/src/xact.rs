@@ -80,10 +80,11 @@ pub(crate) struct TransamState {
     /// Running transactions (the proc array).
     running: Vec<Proc>,
     /// `PGPROC.xmin` by transaction (lock owner): the xmin of the first
-    /// snapshot it took, until it ends.
+    /// snapshot it took, until it ends; with its serial and its database
+    /// (`PGPROC.databaseId`, 0: unknown, holds back every horizon).
     // ponytail: never advances within a transaction (stock's does as
     // snapshots are released); READ COMMITTED blocks keep more dead rows.
-    xmins: Vec<(u64, TransactionId, u64)>,
+    xmins: Vec<(u64, TransactionId, u64, Oid)>,
     /// The last serial given to an `xmins` entry: `(owner, serial)` names
     /// one transaction of the owner (a virtual xid, `VirtualTransactionId`).
     xmin_serial: u64,
@@ -218,6 +219,8 @@ struct Proc {
     /// `OldestMemberMXactId`: the next multixact when the xid was
     /// assigned (0: none); it is a member of none older.
     mxact: u32,
+    /// `PGPROC.databaseId` (0: unknown, holds back every horizon).
+    db: Oid,
 }
 
 impl TransamState {
@@ -415,37 +418,102 @@ impl Cluster {
         oldest
     }
 
-    /// `GetOldestNonRemovableTransactionId` (procarray.c
-    /// `ComputeXidHorizons`): the oldest xid any running transaction or
-    /// snapshot still sees as running, `latestCompletedXid + 1` at most.
-    /// `vacuum`'s own snapshot doesn't count (`PROC_IN_VACUUM`).
-    pub fn oldest_nonremovable(&self, vacuum: Option<&Transaction>) -> TransactionId {
-        self.horizon(vacuum, true)
+    /// `GetOldestNonRemovableTransactionId(rel)` (procarray.c
+    /// `ComputeXidHorizons`, `GlobalVisHorizonKindForRel`): the oldest xid
+    /// a running transaction or snapshot that may read `rel` still sees as
+    /// running, `latestCompletedXid + 1` at most. `rel` `None` or shared
+    /// (database 0): every database's count (`shared_oldest_nonremovable`);
+    /// temporary: only ours (`temp_oldest_nonremovable`); else only those
+    /// of `rel`'s database (`data_oldest_nonremovable`; the catalog
+    /// horizon is the same without logical slots). `vacuum`'s own snapshot
+    /// doesn't count (`PROC_IN_VACUUM`).
+    pub fn oldest_nonremovable(
+        &self,
+        rel: Option<RelFileLocator>,
+        vacuum: Option<&Transaction>,
+    ) -> TransactionId {
+        match rel {
+            None => self.horizon(None, vacuum, true),
+            Some(r) if r.db == 0 => self.horizon(None, vacuum, true),
+            Some(r) if r.backend.is_some() && vacuum.is_some() => {
+                self.temp_horizon(vacuum.and_then(|x| x.top_xid_if_any()).unwrap_or(0))
+            }
+            // (temporary without our xid at hand: the data horizon, which
+            // counts our xid too, is no newer)
+            Some(r) => self.horizon(Some(r.db), vacuum, true),
+        }
     }
 
     /// `GetOldestTransactionIdConsideredRunning`: like
-    /// [`Self::oldest_nonremovable`], VACUUMs counted.
+    /// [`Self::oldest_nonremovable`] for every database, VACUUMs counted.
     fn oldest_considered_running(&self) -> TransactionId {
-        self.horizon(None, false)
+        self.horizon(None, None, false)
     }
 
-    /// `ComputeXidHorizons`; `skip_vacuum`: leave out backends running
-    /// lazy VACUUM.
-    fn horizon(&self, vacuum: Option<&Transaction>, skip_vacuum: bool) -> TransactionId {
+    /// `ComputeXidHorizons`; `db`: count only transactions of that
+    /// database (and those of none known: never too new a horizon), `None`:
+    /// all; `skip_vacuum`: leave out backends running lazy VACUUM.
+    // matches src/backend/storage/ipc/procarray.c ComputeXidHorizons
+    // (no replication slots, no hot standby: no slot xmins, no
+    // KnownAssignedXids)
+    fn horizon(
+        &self,
+        db: Option<Oid>,
+        vacuum: Option<&Transaction>,
+        skip_vacuum: bool,
+    ) -> TransactionId {
         let st = self.transam.lock();
         let older = |a: TransactionId, b: TransactionId| if xid_precedes(b, a) { b } else { a };
+        let counts = |d: Oid| db.is_none_or(|db| d == db || d == 0);
         let mut h = st.latest_completed.wrapping_add(1);
         if h < FIRST_NORMAL_XID {
             h = FIRST_NORMAL_XID;
         }
-        for p in &st.running {
+        for p in st.running.iter().filter(|p| counts(p.db)) {
             h = older(h, p.xid);
         }
         let own = vacuum.map(|x| x.lock_owner);
         // ComputeXidHorizons skips backends running lazy VACUUM
-        for &(o, x, _) in &st.xmins {
-            if Some(o) != own && !(skip_vacuum && st.in_vacuum.iter().any(|v| v.0 == o)) {
+        for &(o, x, _, d) in &st.xmins {
+            if Some(o) != own
+                && counts(d)
+                && !(skip_vacuum && st.in_vacuum.iter().any(|v| v.0 == o))
+            {
                 h = older(h, x);
+            }
+        }
+        h
+    }
+
+    /// `temp_oldest_nonremovable`: a temporary relation is only ours to
+    /// see, so our top xid (`top_xid`, 0: none) or else
+    /// `latestCompletedXid + 1`.
+    fn temp_horizon(&self, top_xid: TransactionId) -> TransactionId {
+        if top_xid != 0 {
+            return top_xid;
+        }
+        let h = self.transam.lock().latest_completed.wrapping_add(1);
+        h.max(FIRST_NORMAL_XID)
+    }
+
+    /// pg_visibility.c `GetStrictOldestNonRemovableTransactionId`: the
+    /// oldest xid still running (`GetRunningTransactionData`'s
+    /// `oldestRunningXid`, or `oldestDatabaseRunningXid` for a relation
+    /// of one database; `nextXid` if none), snapshots not counted; for a
+    /// temporary relation [`Self::removable_horizon`].
+    pub fn strict_oldest_nonremovable(
+        &self,
+        rel: RelFileLocator,
+        top_xid: TransactionId,
+    ) -> TransactionId {
+        if rel.backend.is_some() {
+            return self.temp_horizon(top_xid);
+        }
+        let st = self.transam.lock();
+        let mut h = st.next_xid as u32;
+        for p in &st.running {
+            if (rel.db == 0 || p.db == rel.db || p.db == 0) && xid_precedes(p.xid, h) {
+                h = p.xid;
             }
         }
         h
@@ -457,38 +525,40 @@ impl Cluster {
         (self.transam.lock().in_vacuum.iter()).any(|&(o, w)| o == owner && w)
     }
 
-    /// `GetCurrentVirtualXIDs(limitXmin, excludeXmin0)`: the transactions
-    /// other than lock owner `except`'s whose snapshots' xmin is `limit`
-    /// or older, as `(owner, serial)`.
+    /// `GetCurrentVirtualXIDs(limitXmin, excludeXmin0, allDbs = false)`:
+    /// the transactions of database `db` (0: any) other than lock owner
+    /// `except`'s whose snapshots' xmin is `limit` or older, as
+    /// `(owner, serial)`.
     /// Backends running lazy VACUUM don't count (`PROC_IN_VACUUM`).
     // ponytail: no PROC_IN_SAFE_IC exclusion, and the xmin never advances
     // within a transaction: waits for more than stock.
-    pub(crate) fn snapshot_holders(&self, limit: TransactionId, except: u64) -> Vec<(u64, u64)> {
+    pub(crate) fn snapshot_holders(
+        &self,
+        limit: TransactionId,
+        except: u64,
+        db: Oid,
+    ) -> Vec<(u64, u64)> {
         let st = self.transam.lock();
         (st.xmins.iter())
             .filter(|e| e.0 != except && e.1 != 0 && !xid_precedes(limit, e.1))
+            .filter(|e| db == 0 || e.3 == db || e.3 == 0)
             .filter(|e| !st.in_vacuum.iter().any(|v| v.0 == e.0))
             .map(|e| (e.0, e.2))
             .collect()
     }
 
-    /// `GlobalVisTestFor(rel)`'s horizon: xids before it are removable.
-    /// A temporary relation is only ours to see: its horizon is our own
-    /// top xid (`top_xid`, 0: none) or else `latestCompletedXid + 1`
-    /// (`temp_oldest_nonremovable`).
+    /// `GlobalVisTestFor(rel)`'s horizon: xids before it are removable
+    /// ([`Self::oldest_nonremovable`]; for a temporary relation our top
+    /// xid `top_xid`, 0: none).
     pub fn removable_horizon(
         &self,
         rel: crate::RelFileLocator,
         top_xid: TransactionId,
     ) -> TransactionId {
-        if rel.backend.is_none() {
-            return self.oldest_nonremovable(None);
+        if rel.backend.is_some() {
+            return self.temp_horizon(top_xid);
         }
-        if top_xid != 0 {
-            return top_xid;
-        }
-        let h = self.transam.lock().latest_completed.wrapping_add(1);
-        h.max(FIRST_NORMAL_XID)
+        self.oldest_nonremovable(Some(rel), None)
     }
 
     /// `TransactionIdDidCommit` (bootstrap and frozen xids always did).
@@ -522,6 +592,7 @@ impl Cluster {
         owner: u64,
         subxids: &[TransactionId],
         oldest_member: Option<u32>,
+        db: Oid,
     ) {
         let mut st = self.transam.lock();
         for &x in std::iter::once(&xid).chain(subxids) {
@@ -534,6 +605,7 @@ impl Cluster {
             overflowed: false,
             prepared: true,
             mxact: oldest_member.unwrap_or(0),
+            db,
         });
     }
 
@@ -814,6 +886,8 @@ pub struct Transaction {
     /// A parallel worker's copy of its leader's transaction
     /// ([`Transaction::parallel_worker`]): it reads, never writes or ends.
     worker: bool,
+    /// `MyDatabaseId` (0: none set): recorded with our xid and xmin.
+    pub(crate) db: Cell<Oid>,
 }
 
 /// What a parallel worker's transaction copies of its leader's
@@ -826,6 +900,7 @@ pub struct ParallelXact {
     combos: Combos,
     start_time: i64,
     toast_compression: u8,
+    db: Oid,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -898,6 +973,7 @@ impl Transaction {
             notices: RefCell::default(),
             mxact_cache: RefCell::default(),
             worker: false,
+            db: Cell::new(0),
         }
     }
 
@@ -910,6 +986,7 @@ impl Transaction {
             combos: self.combos.borrow().clone(),
             start_time: self.start_time.get(),
             toast_compression: self.toast_compression.get(),
+            db: self.db.get(),
         }
     }
 
@@ -923,6 +1000,7 @@ impl Transaction {
         x.cid.set(p.cid);
         *x.combos.get_mut() = p.combos.clone();
         x.toast_compression.set(p.toast_compression);
+        x.db.set(p.db);
         x.worker = true;
         x
     }
@@ -969,6 +1047,13 @@ impl Transaction {
     /// Whether [`Self::note_temp_access`] was called.
     pub fn accessed_temp(&self) -> bool {
         self.accessed_temp.get()
+    }
+
+    /// `MyDatabaseId`: the database this transaction runs in, before its
+    /// first snapshot or xid. Its xid and xmin then hold back only that
+    /// database's horizons (and the shared one).
+    pub fn set_database(&self, db: Oid) {
+        self.db.set(db);
     }
 
     /// Set `default_toast_compression` (`p` or `l`) for this transaction's
@@ -1095,6 +1180,7 @@ impl Transaction {
                 overflowed: false,
                 prepared: false,
                 mxact: c.multixact.counters().next,
+                db: self.db.get(),
             }),
             Some(p) => {
                 c.subtrans.set_parent(xid, p);
@@ -1383,7 +1469,8 @@ impl Transaction {
         if register && !st.xmins.iter().any(|e| e.0 == self.lock_owner) {
             st.xmin_serial += 1;
             let serial = st.xmin_serial;
-            st.xmins.push((self.lock_owner, xmin, serial));
+            st.xmins
+                .push((self.lock_owner, xmin, serial, self.db.get()));
             // MultiXactIdSetOldestVisible (lock order: transam, multixact)
             let m = self.cluster.multixact.counters().next;
             st.visible_mxacts.push((self.lock_owner, m));

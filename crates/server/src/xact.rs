@@ -818,6 +818,7 @@ impl Xact {
             .map(|s| Transaction::start_at(&s.cluster, self.stmt_start));
         if let (Some(tx), Some(s)) = (&self.tx, &self.storage) {
             tx.set_pid(s.pid);
+            tx.set_database(s.db);
             // default_toast_compression: pglz or lz4 (the boot value)
             let lz4 = guc
                 .get("default_toast_compression")

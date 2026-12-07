@@ -6816,6 +6816,49 @@ fn case_mapping_locales() {
     }
 }
 
+/// P1-337: `sql/case_mapping_sb.sql` in LATIN1 / LATIN2 / LATIN9 databases with a
+/// single-byte libc ctype (strlower_libc_sb etc.): zero differences from stock.
+#[test]
+fn case_mapping_single_byte() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let dbs = [
+        ("case_l1", "LATIN1", "en_US.ISO8859-1"),
+        ("case_l2", "LATIN2", "cs_CZ.ISO8859-2"),
+        ("case_l9", "LATIN9", "en_US.ISO8859-15"),
+    ];
+    let create: String = dbs
+        .iter()
+        .map(|(n, e, l)| {
+            format!(
+                "CREATE DATABASE {n} TEMPLATE template0 ENCODING '{e}' LC_COLLATE '{l}' LC_CTYPE '{l}';\n"
+            )
+        })
+        .collect();
+    let create = difftest::split::split(&create);
+    let script = difftest::split::split(include_str!("sql/case_mapping_sb.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &create, "create", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    for (name, _, _) in dbs {
+        let (mut sc, mut oc) = (config(&stock), config(&ours));
+        sc.dbname = name.into();
+        oc.dbname = name.into();
+        let mut a = difftest::Session::connect(sc).unwrap();
+        let mut b = difftest::Session::connect(oc).unwrap();
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, name, &opts, &mut out).unwrap();
+        assert_eq!(sum.differ, 0, "{name}:\n{}", String::from_utf8_lossy(&out));
+        assert!(sum.statements > 30, "{name}: {sum:?}");
+    }
+}
+
 /// P1-326: `sql/collate_order.sql` (ORDER BY, comparison operators, min/max,
 /// btree scans, CLUSTER, citext over mixed-case and accented strings) in
 /// databases with a libc en_US.UTF-8 / de_DE.UTF-8 (strcoll) and C / C.UTF-8
@@ -14528,6 +14571,65 @@ fn visibility_with_snapshot_held() {
             .unwrap();
         until_ready(&mut r);
         psql_sql(s, "vis342.sql", &sql)
+    });
+    assert!(outs[0].contains(" (9,0)\n"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// P2-69: a snapshot held in another database holds back only the shared
+/// catalogs' horizon (on-access pruning sets a plain table's VM bits,
+/// VACUUM removes dead rows of plain tables and catalogs, not of a shared
+/// catalog); one held in the same database holds back all of them. What
+/// VACUUM left is counted by pgstattuple (we print no VACUUM VERBOSE).
+#[test]
+fn horizons_per_database() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let vacuum = |r: &str| {
+        format!("vacuum {r};\nselect tuple_count > 0, dead_tuple_count from pgstattuple('{r}');\n")
+    };
+    let script = |t: &str| {
+        format!(
+            "create table {t}(a int, b text) with (fillfactor = 90, autovacuum_enabled = off);\n\
+             insert into {t} select g, repeat('x', 99) from generate_series(1, 500) g;\n\
+             update {t} set b = b where a % 20 = 0;\n\
+             select count(*) from {t};\n\
+             select pg_visibility_map_summary('{t}');\n\
+             select count(*) from pg_check_visible('{t}');\n\
+             create table {t}v(a int) with (autovacuum_enabled = off);\n\
+             insert into {t}v select generate_series(1, 100);\n\
+             delete from {t}v where a % 2 = 0;\n"
+        ) + &vacuum(&format!("{t}v"))
+            + &format!(
+                "comment on table {t} is 'a';\n\
+                 comment on table {t} is 'b';\n\
+                 comment on table {t} is null;\n"
+            )
+            + &vacuum("pg_description")
+            + "comment on database other is 'a';\n\
+               comment on database other is 'b';\n\
+               comment on database other is null;\n"
+            + &vacuum("pg_shdescription")
+    };
+    let outs = [&stock, &ours].map(|s| {
+        let setup = "create extension pg_visibility;\ncreate extension pgstattuple;\n\
+                     create database other;\n";
+        psql_sql(s, "hz69a.sql", setup);
+        let mut out = String::new();
+        for (db, t) in [("other", "o"), ("postgres", "s")] {
+            let (mut w, mut r) = s.connect_to(db);
+            until_ready(&mut r);
+            F::Query("begin isolation level repeatable read; select 1".into())
+                .write(&mut w)
+                .unwrap();
+            until_ready(&mut r);
+            out += &psql_sql(s, "hz69.sql", &script(t));
+            drop(w);
+        }
+        out
     });
     assert!(outs[0].contains(" (9,0)\n"), "{}", outs[0]);
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));

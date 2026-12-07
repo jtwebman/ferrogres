@@ -125,11 +125,9 @@ fn corrupt_items(cx: &FnCx, a: &[Option<Datum>], visible: bool) -> Result<Rows> 
     use storage::heap::{HeapTuple, VacStatus};
     let r = open_table(cx, a)?;
     let c = r.cluster;
-    // GetStrictOldestNonRemovableTransactionId: a temporary relation's
-    // horizon is only ours (the one on-access pruning set the VM with)
     let loc = r.loc.unwrap();
     let top = cx.env()?.xact.top_xid_if_any().unwrap_or(0);
-    let horizon = || c.removable_horizon(loc, top);
+    let horizon = || c.strict_oldest_nonremovable(loc, top);
     let mut oldest = if visible { horizon() } else { 0 };
     let mut out = Vec::new();
     for blk in 0..r.nblocks(Fork::Main)? {

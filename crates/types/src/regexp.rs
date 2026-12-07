@@ -45,6 +45,20 @@ pub fn mode_ctype(mode: crate::CaseMode) -> Ctype {
             lower: crate::case_mode::libc::towlower,
             c_locale: false,
         },
+        // regc_pg_locale.c via pg_locale_libc.c wc_is*_libc_sb, toupper_libc_sb
+        M::Latin1 => sb_ctype::<0>(),
+        M::Latin2 => sb_ctype::<1>(),
+        M::Latin9 => sb_ctype::<2>(),
+    }
+}
+
+fn sb_ctype<const T: usize>() -> Ctype {
+    use crate::case_mode as cm;
+    Ctype {
+        is: cm::sb_is::<T>,
+        upper: cm::sb_towupper::<T>,
+        lower: cm::sb_towlower::<T>,
+        c_locale: false,
     }
 }
 

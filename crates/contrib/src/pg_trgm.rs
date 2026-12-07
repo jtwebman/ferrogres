@@ -23,7 +23,7 @@ const DEFAULT_STRICT_WORD_SIMILARITY: f64 = 0.5f32 as f64;
 
 /// `ISWORDCHR` (t_isalnum_with_len): is the character at the start of `s`
 /// alphanumeric in the database ctype.
-// ponytail: UTF-8 databases only (single-byte encodings take this path too).
+// ponytail: single-byte databases hold UTF-8 text here, so trigrams are over UTF-8 characters (show_trgm differs from stock for non-ASCII).
 fn is_word(m: CaseMode, s: &[u8]) -> bool {
     match s.first() {
         None => false,
@@ -366,6 +366,9 @@ pub fn lookup(symbol: &str, mode: CaseMode) -> Option<Builtin> {
         CaseMode::Libc => table!(symbol, 1),
         CaseMode::Simple => table!(symbol, 2),
         CaseMode::Full => table!(symbol, 3),
+        CaseMode::Latin1 => table!(symbol, 4),
+        CaseMode::Latin2 => table!(symbol, 5),
+        CaseMode::Latin9 => table!(symbol, 6),
     }
 }
 
@@ -380,6 +383,9 @@ pub fn guc_fn(symbol: &str, mode: CaseMode) -> Option<(&'static str, f64, Thresh
         CaseMode::Libc => guc_fn_m::<1>(symbol),
         CaseMode::Simple => guc_fn_m::<2>(symbol),
         CaseMode::Full => guc_fn_m::<3>(symbol),
+        CaseMode::Latin1 => guc_fn_m::<4>(symbol),
+        CaseMode::Latin2 => guc_fn_m::<5>(symbol),
+        CaseMode::Latin9 => guc_fn_m::<6>(symbol),
     }
 }
 

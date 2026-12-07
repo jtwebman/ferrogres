@@ -1020,7 +1020,7 @@ impl Rel<'_> {
             let mut p = new_page();
             p.copy_from_slice(&lp[..]);
             if !page::is_new(&p[..]) {
-                if !vacuum::recyclable(c, &p[..], c.oldest_nonremovable(None)) {
+                if !vacuum::recyclable(c, &p[..], c.oldest_nonremovable(Some(loc), None)) {
                     if !held {
                         self.unlock(blk)?;
                     }

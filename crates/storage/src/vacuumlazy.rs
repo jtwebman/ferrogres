@@ -1293,13 +1293,8 @@ pub fn vacuum_heap(
     bulk_delete: &mut dyn FnMut(&std::collections::HashSet<Tid>) -> Result<()>,
 ) -> Result<Outcome> {
     let c = x.cluster();
-    // vacuum_get_cutoffs: GetOldestNonRemovableTransactionId(rel), only
-    // ours for a temporary relation (temp_oldest_nonremovable)
-    let oldest = if rel.backend.is_some() {
-        c.removable_horizon(rel, x.top_xid_if_any().unwrap_or(0))
-    } else {
-        c.oldest_nonremovable(Some(x))
-    };
+    // vacuum_get_cutoffs: GetOldestNonRemovableTransactionId(rel)
+    let oldest = c.oldest_nonremovable(Some(rel), Some(x));
     let (cutoffs, aggressive, warnings) = get_cutoffs(c, params, oldest);
     warnings.into_iter().for_each(|w| x.notice(w));
     let aggressive = aggressive || params.disable_page_skipping;
