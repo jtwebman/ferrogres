@@ -5846,7 +5846,33 @@ fn gin_pending_reuse() {
     let want = psql_sql(&stock, "gin_fsm.sql", sql);
     let got = psql_sql(&ours, "gin_fsm.sql", sql);
     assert!(!want.contains("ERROR"), "{want}");
-    assert!(want == got, "{}\nWANT\n{want}\nGOT\n{got}", first_diff(&want, &got));
+    assert!(
+        want == got,
+        "{}\nWANT\n{want}\nGOT\n{got}",
+        first_diff(&want, &got)
+    );
+}
+
+/// P2-68: `sql/gin_delete.sql` (an int[] GIN index: deletes, reloads and
+/// update rounds with VACUUM between) leaves the same index size, page
+/// flags and links, and amcheck result on ferrogres as on stock: emptied
+/// posting tree pages are deleted, and reused only once recyclable.
+#[test]
+fn gin_posting_delete() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = include_str!("sql/gin_delete.sql");
+    let want = psql_sql(&stock, "gin_delete.sql", sql);
+    let got = psql_sql(&ours, "gin_delete.sql", sql);
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(
+        want == got,
+        "{}\nWANT\n{want}\nGOT\n{got}",
+        first_diff(&want, &got)
+    );
 }
 
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
@@ -8716,6 +8742,7 @@ fn stock_recovers_our_wal() {
         "desc: FPI ",
         "desc: LOG rel ",
         "desc: CREATE_ID ",
+        "desc: DELETE_PAGE",
     ] {
         assert!(dump.contains(rec), "no {rec} record in our WAL");
     }

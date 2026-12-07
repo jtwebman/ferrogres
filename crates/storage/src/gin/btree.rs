@@ -56,6 +56,19 @@ impl Tree<'_> {
 
 // --- data page items ---
 
+/// `GinPageDeletePostingItem`.
+pub(crate) fn delete_posting_item(p: &mut [u8], off: u16) {
+    let maxoff = opaque_maxoff(p);
+    if off == 0 || off > maxoff {
+        return;
+    }
+    let at = DATA_START + (off as usize - 1) * POSTING_ITEM;
+    let end = DATA_START + maxoff as usize * POSTING_ITEM;
+    p.copy_within(at + POSTING_ITEM..end, at);
+    set_opaque_maxoff(p, maxoff - 1);
+    set_data_size(p, (maxoff as usize - 1) * POSTING_ITEM);
+}
+
 /// `GinDataPageGetRightBound`.
 pub fn right_bound(p: &[u8]) -> Tid {
     read_tid(p, page::HEADER_SIZE)
@@ -790,6 +803,12 @@ impl Rel<'_> {
         // ginFindLeafPage(rootConflictCheck): scans lock a key by its
         // posting tree's root
         self.conflict_in(root)?;
+        // the root stays pinned (stock's insert stack keeps its pin): a
+        // VACUUM deleting pages of this tree waits for its cleanup lock
+        let c = self.c;
+        let _pin = c
+            .buffers
+            .pin_block(&c.smgr, self.ix.loc, Fork::Main, root)?;
         let mut payload = Payload::Leaf { items, cur: 0 };
         loop {
             let Payload::Leaf { cur, .. } = payload else {
