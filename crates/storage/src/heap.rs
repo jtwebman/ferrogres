@@ -423,7 +423,7 @@ pub fn update_xid(t: &HeapTuple, c: &Cluster) -> Result<TransactionId> {
 }
 
 /// `MultiXactIdGetUpdateXid`: the updating member of `multi`, 0 if none.
-pub(crate) fn multi_update_xid(c: &Cluster, multi: u32) -> Result<TransactionId> {
+pub fn multi_update_xid(c: &Cluster, multi: u32) -> Result<TransactionId> {
     Ok((c.multi_members(multi)?.into_iter())
         .find(|m| m.1.is_update())
         .map_or(INVALID_XID, |m| m.0))
@@ -850,7 +850,7 @@ pub fn root_offsets(p: &[u8]) -> Vec<u16> {
 
 /// `HeapTupleSatisfiesToast` (matches heapam_visibility.c): the inserter
 /// isn't known aborted; xmax is ignored.
-pub(crate) fn satisfies_toast(t: &HeapTuple) -> bool {
+pub fn satisfies_toast(t: &HeapTuple) -> bool {
     t.infomask & HEAP_XMIN_COMMITTED != 0
         || t.infomask & HEAP_XMIN_INVALID == 0 && t.xmin != INVALID_XID
 }

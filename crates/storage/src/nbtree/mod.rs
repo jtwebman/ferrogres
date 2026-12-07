@@ -324,7 +324,7 @@ pub fn is_posting(t: &[u8]) -> bool {
     t_info(t) & INDEX_ALT_TID_MASK != 0 && tid_off(t) & BT_IS_POSTING != 0
 }
 /// `BTreeTupleGetNAtts`.
-fn tuple_natts(t: &[u8], ix: &BtIndex) -> usize {
+pub fn tuple_natts(t: &[u8], ix: &BtIndex) -> usize {
     if is_pivot(t) {
         (tid_off(t) & BT_OFFSET_MASK) as usize
     } else {
@@ -617,7 +617,7 @@ pub(crate) fn truncate(ix: &BtIndex, lastleft: &[u8], firstright: &[u8]) -> Resu
 }
 
 /// `_bt_form_posting`: `base`'s key with `htids` (one TID: a plain tuple).
-pub(crate) fn form_posting(base: &[u8], htids: &[Tid]) -> Vec<u8> {
+pub fn form_posting(base: &[u8], htids: &[Tid]) -> Vec<u8> {
     let keysize = if is_posting(base) {
         posting_offset(base)
     } else {
@@ -650,7 +650,7 @@ pub(crate) fn form_posting(base: &[u8], htids: &[Tid]) -> Vec<u8> {
 // --- page items (bufpage.c, for index pages) ---
 
 /// The item at line pointer `off` (`PageGetItem`, `lp_len` bytes).
-pub(crate) fn item(p: &[u8], off: u16) -> &[u8] {
+pub fn item(p: &[u8], off: u16) -> &[u8] {
     let id = page::item_id(p, off);
     &p[id.off as usize..id.off as usize + id.len as usize]
 }
@@ -785,7 +785,7 @@ pub struct ScanInsert {
 }
 
 /// `_bt_mkscankey` for an index tuple.
-pub(crate) fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInsert> {
+pub fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInsert> {
     let n = ix.nkeyatts().min(tuple_natts(t, ix));
     let keys = deform(t, &ix.atts, n)?;
     let anynullkeys = keys.iter().any(Option::is_none) && !ix.nulls_not_distinct;
@@ -800,7 +800,7 @@ pub(crate) fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<S
 }
 
 /// `_bt_compare`: the key against the item at `off` (< 0, 0, > 0).
-pub(crate) fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32> {
+pub fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32> {
     if !is_leaf(p) && off == first_data_key(p) {
         return Ok(1); // minus infinity
     }
@@ -853,7 +853,7 @@ pub(crate) fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Res
 }
 
 /// `_bt_binsrch`.
-pub(crate) fn binsrch(ix: &BtIndex, key: &ScanInsert, p: &[u8]) -> Result<u16> {
+pub fn binsrch(ix: &BtIndex, key: &ScanInsert, p: &[u8]) -> Result<u16> {
     let mut low = first_data_key(p);
     let mut high = page::max_offset(p);
     if high < low {

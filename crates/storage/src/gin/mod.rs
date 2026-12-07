@@ -363,7 +363,7 @@ pub fn read_posting(ix: &GinIndex, t: &[u8]) -> Result<Vec<Tid>> {
 
 // --- page special space ---
 
-pub(crate) fn rightlink(p: &[u8]) -> u32 {
+pub fn rightlink(p: &[u8]) -> u32 {
     u32_at(p, SPECIAL)
 }
 pub(crate) fn set_rightlink(p: &mut [u8], v: u32) {
@@ -371,13 +371,13 @@ pub(crate) fn set_rightlink(p: &mut [u8], v: u32) {
 }
 /// `maxoff` of the special space (number of PostingItems on internal
 /// data pages).
-pub(crate) fn opaque_maxoff(p: &[u8]) -> u16 {
+pub fn opaque_maxoff(p: &[u8]) -> u16 {
     u16_at(p, SPECIAL + 4)
 }
 pub(crate) fn set_opaque_maxoff(p: &mut [u8], v: u16) {
     p[SPECIAL + 4..SPECIAL + 6].copy_from_slice(&v.to_le_bytes());
 }
-pub(crate) fn flags(p: &[u8]) -> u16 {
+pub fn flags(p: &[u8]) -> u16 {
     u16_at(p, SPECIAL + 6)
 }
 pub(crate) fn set_flags(p: &mut [u8], f: u16) {
