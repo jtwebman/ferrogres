@@ -834,7 +834,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     "operator class with OID %u does not exist", id
                 ));
             }
-            Ok(Some(Datum::from_bool(true)))
+            amvalidate_cross_type(cx, id).map(|ok| Some(Datum::from_bool(ok)))
         }),
         "drandom" => Scalar(|cx, _| Ok(Some(Datum::from_f64(prng(cx, |s| s.double())?)))),
         "drandom_normal" => Scalar(|cx, a| {
@@ -1962,6 +1962,12 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "hstore" {
         return super::hstorefuncs::native(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "ltree" {
+        return super::ltreefuncs::native(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "isn" {
+        return super::isnfuncs::native(&p.prosrc);
+    }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
     }
@@ -2545,6 +2551,58 @@ fn canonicalize_paths() {
     ] {
         assert_eq!(canonicalize_path(i), o, "{i}");
     }
+}
+
+/// `amvalidate` for the btree and hash opclasses created by extensions:
+/// only the last check of btvalidate/hashvalidate, that the opfamily has
+/// an operator group for every pair of its types ("missing cross-type
+/// operator(s)", an INFO). The built-in opclasses are taken as valid.
+// ponytail: the other checks (signatures, strategy numbers) aren't ported.
+fn amvalidate_cross_type(cx: &FnCx, id: Oid) -> Result<bool> {
+    use std::collections::HashSet;
+    let cat = cx.io.cat;
+    let o = cat.opclass(id).expect("checked by the caller");
+    if id < storage::xact::FIRST_NORMAL_OBJECT_ID || !matches!(o.opcmethod, 403 | 405) {
+        return Ok(true);
+    }
+    let btree = o.opcmethod == 403;
+    let mut groups: HashSet<(Oid, Oid)> = HashSet::new();
+    let mut ops = HashSet::new();
+    let mut hashable = HashSet::new();
+    for a in cat.family_amops(o.opcfamily) {
+        groups.insert((a.amoplefttype, a.amoprighttype));
+        ops.insert((a.amoplefttype, a.amoprighttype));
+    }
+    for p in cat.family_amprocs(o.opcfamily) {
+        // (btree's in_range-only groups don't count)
+        if btree && p.amprocnum == 3 && !ops.contains(&(p.amproclefttype, p.amprocrighttype)) {
+            continue;
+        }
+        groups.insert((p.amproclefttype, p.amprocrighttype));
+        if p.amprocnum == 1 && p.amproclefttype == p.amprocrighttype {
+            hashable.insert(p.amproclefttype);
+        }
+    }
+    let types: HashSet<Oid> = if btree {
+        groups.iter().flat_map(|&(l, r)| [l, r]).collect()
+    } else {
+        hashable
+    };
+    if groups.len() == types.len() * types.len() {
+        return Ok(true);
+    }
+    let fam = cat.opfamily(o.opcfamily).map_or("", |f| f.opfname.as_str());
+    cx.env()?
+        .session
+        .notices
+        .borrow_mut()
+        .push(errors::PgError::new(
+            errors::Severity::Info,
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "operator family \"%s\" of access method %s is missing cross-type operator(s)",
+            errors::args![fam, if btree { "btree" } else { "hash" }],
+        ));
+    Ok(false)
 }
 
 /// contrib/pg_trgm functions that read or set the threshold GUCs. A

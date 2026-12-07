@@ -131,6 +131,39 @@ pub(crate) fn column_opclass(
     if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
         return Ok(Arc::new(contrib::CubeGist));
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("_int") {
+        let opt = |name: &str| {
+            attoptions.iter().find_map(|o| {
+                o.strip_prefix(name)?
+                    .strip_prefix('=')?
+                    .parse::<usize>()
+                    .ok()
+            })
+        };
+        return Ok(if p.prosrc == "g_intbig_consistent" {
+            Arc::new(contrib::IntBigGist {
+                siglen: siglen.unwrap_or(contrib::INTBIG_SIGLEN_DEFAULT),
+            })
+        } else {
+            Arc::new(contrib::IntGist {
+                num_ranges: opt("numranges").unwrap_or(contrib::INT_NUMRANGES_DEFAULT),
+            })
+        });
+    }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("ltree") {
+        return Ok(if p.prosrc == "_ltree_consistent" {
+            Arc::new(contrib::ALtreeGist {
+                siglen: siglen.unwrap_or(contrib::LTREE_ASIGLEN_DEFAULT),
+            })
+        } else {
+            Arc::new(contrib::LtreeGist {
+                siglen: siglen.unwrap_or(contrib::LTREE_SIGLEN_DEFAULT),
+            })
+        });
+    }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("seg") {
+        return Ok(Arc::new(contrib::SegGist));
+    }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
             Arc::new(types::gist::TsvectorOps {

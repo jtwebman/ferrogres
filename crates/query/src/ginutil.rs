@@ -103,6 +103,11 @@ pub(crate) fn column_opclass(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let contrib_lib = p.probin.as_deref().map(contrib::library_stem);
+    // intarray's extractValue is the core ginarrayextract; its extractQuery is its own
+    let intarray = cat
+        .amproc(fam, t, t, 3)
+        .and_then(|q| cat.proc(q.amproc))
+        .is_some_and(|q| q.probin.as_deref().map(contrib::library_stem) == Some("_int"));
     let ops: Box<dyn GinOpclass> = if contrib_lib == Some("pg_trgm") {
         if p.prosrc != "gin_extract_value_trgm" {
             return Err(unsupported(&o.opcname));
@@ -110,6 +115,8 @@ pub(crate) fn column_opclass(
         Box::new(contrib::TrgmGin { limits })
     } else if contrib_lib == Some("btree_gin") {
         contrib::btree_gin(&p.prosrc).ok_or_else(|| unsupported(&o.opcname))?
+    } else if intarray {
+        Box::new(contrib::IntGin)
     } else if contrib_lib == Some("hstore") {
         Box::new(contrib::HstoreGin)
     } else {

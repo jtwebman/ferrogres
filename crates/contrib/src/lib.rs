@@ -12,16 +12,30 @@ mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
 pub mod hstore;
+pub mod intarray;
+pub mod isn;
+mod isn_tables;
+pub mod ltree;
 mod pg_trgm;
+mod seg;
 
 pub use btree_gin::opclass as btree_gin;
 pub use btree_gist::opclass as btree_gist;
 pub use cube::CubeGist;
 pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
+pub use intarray::{
+    IntBigGist, IntGin, IntGist, NUMRANGES_DEFAULT as INT_NUMRANGES_DEFAULT,
+    SIGLEN_DEFAULT as INTBIG_SIGLEN_DEFAULT,
+};
+pub use ltree::{
+    ALtreeGist, ASIGLEN_DEFAULT as LTREE_ASIGLEN_DEFAULT, LtreeGist,
+    SIGLEN_DEFAULT as LTREE_SIGLEN_DEFAULT,
+};
 pub use pg_trgm::{
     GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
     SET_LIMIT_GUC, ThresholdFn, TrgmGin, TrgmGist, guc_fn as trgm_guc_fn,
 };
+pub use seg::SegGist;
 
 use types::{Builtin, BuiltinFull};
 
@@ -40,6 +54,9 @@ pub fn lookup(
         "cube" => cube::lookup(symbol),
         "earthdistance" => earthdistance::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
+        "_int" => intarray::lookup(symbol),
+        "ltree" => ltree::lookup(symbol),
+        "isn" => isn::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
@@ -54,6 +71,7 @@ pub fn lookup(
         // sampling methods: crates/query/src/exec/sample.rs
         "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(template_stub),
         "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(template_stub),
+        "seg" => seg::lookup(symbol),
         _ => None,
     }
 }
@@ -89,6 +107,10 @@ pub fn is_module(module: &str) -> bool {
             | "unaccent"
             | "tsm_system_rows"
             | "tsm_system_time"
+            | "_int"
+            | "isn"
+            | "ltree"
+            | "seg"
     )
 }
 
