@@ -114,18 +114,20 @@ fn normal_rand(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let mut out = Vec::with_capacity(n as usize);
     while out.len() < n as usize {
         // get_normal_pair: Knuth's Algorithm P
-        let (x1, x2) = prng(cx, |p| loop {
-            let v1 = 2.0 * p.double() - 1.0;
-            let v2 = 2.0 * p.double() - 1.0;
-            let s = v1 * v1 + v2 * v2;
-            if s >= 1.0 {
-                continue;
+        let (x1, x2) = prng(cx, |p| {
+            loop {
+                let v1 = 2.0 * p.double() - 1.0;
+                let v2 = 2.0 * p.double() - 1.0;
+                let s = v1 * v1 + v2 * v2;
+                if s >= 1.0 {
+                    continue;
+                }
+                if s == 0.0 {
+                    break (0.0, 0.0);
+                }
+                let s = ((-2.0 * s.ln()) / s).sqrt();
+                break (v1 * s, v2 * s);
             }
-            if s == 0.0 {
-                break (0.0, 0.0);
-            }
-            let s = ((-2.0 * s.ln()) / s).sqrt();
-            break (v1 * s, v2 * s);
         })?;
         out.push(vec![Some(Datum::from_f64(mean + stddev * x1))]);
         if out.len() < n as usize {
@@ -238,6 +240,7 @@ fn key(s: &str) -> Vec<u8> {
     s.as_bytes()[..s.len().min(63)].to_vec()
 }
 
+#[allow(clippy::needless_range_loop)]
 fn crosstab_hash(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let (sql, cats_sql) = (arg(a, 0), arg(a, 1));
     let ret = result_desc(cx)?;
@@ -265,7 +268,10 @@ fn crosstab_hash(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
                 ));
             };
             if cats.insert(key(&name), i).is_some() {
-                return Err(error!(sqlstate::DUPLICATE_OBJECT, "duplicate category name"));
+                return Err(error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "duplicate category name"
+                ));
             }
         }
     }
