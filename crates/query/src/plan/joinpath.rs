@@ -6007,22 +6007,22 @@ impl Planner<'_, '_> {
                 RteKind::Function { functions, .. } => (functions.iter())
                     .flat_map(|f| f.funcexpr.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .flat_map(|v| var_rels(q, &v))
+                    .flat_map(|v| var_rels(q, v))
                     .collect(),
                 RteKind::TableFunc(tf) if tf.is_lateral() => (tf.exprs())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .flat_map(|v| var_rels(q, &v))
+                    .flat_map(|v| var_rels(q, v))
                     .collect(),
                 RteKind::Relation { .. } if let Some(ts) = &q.rte(r).tablesample => (ts.exprs())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .flat_map(|v| var_rels(q, &v))
+                    .flat_map(|v| var_rels(q, v))
                     .collect(),
                 RteKind::Values { lists, .. } => (lists.iter().flatten())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .flat_map(|v| var_rels(q, &v))
+                    .flat_map(|v| var_rels(q, v))
                     .collect(),
                 RteKind::Subquery(sq) => {
                     let mut refs = BTreeSet::new();
