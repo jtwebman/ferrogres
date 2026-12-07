@@ -122,6 +122,9 @@ struct OuterJoin {
     strict_rels: BTreeSet<usize>,
 }
 
+/// A child join's problem relations and outer joins over its partitions.
+type KidParam = (BTreeSet<usize>, Rc<Vec<Sj>>);
+
 /// A LEFT join whose sides are items of the problem (`SpecialJoinInfo`;
 /// a RIGHT join is turned around), see [`Flat`].
 struct Sj {
@@ -2079,7 +2082,7 @@ struct Solver<'s, 'a> {
     /// A child join's solver: the problem's relations (outside semi joins'
     /// RHSs) and outer joins over its partitions, for parameterized paths
     /// (set with `joininfo`).
-    kid_param: RefCell<Option<(BTreeSet<usize>, Rc<Vec<Sj>>)>>,
+    kid_param: RefCell<Option<KidParam>>,
 }
 
 /// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
