@@ -12,7 +12,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
   2. **p1-348** (on top of merged p1-347): join 50->44 hunks; needs cargo test -p query, a join_348 stock test, re-check of planner files, then resume the PHV group or merge as a partial.
 - Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
-- One stray stock `postgres` (PID 73705, data dir build/stock-5) from an old run is still up; the human hasn't OK'd killing it. ~75 old agent worktrees exist under .claude/worktrees (merged; only their target/ dirs were removed).
+- ~75 old agent worktrees exist under .claude/worktrees (merged; only their target/ dirs were removed).
 
 ## Questions
 
