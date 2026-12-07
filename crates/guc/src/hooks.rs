@@ -341,7 +341,7 @@ fn log_min_messages(s: &str) -> Result<String, HookErr> {
 /// `check_client_encoding`: Ok(canonical name), Err(None) for an unknown
 /// (or server-only) encoding, Err(Some(name)) for one without a conversion
 /// to and from `server`.
-fn client_encoding(s: &str, server: &str) -> Result<String, Option<&'static str>> {
+pub(crate) fn client_encoding(s: &str, server: &str) -> Result<String, Option<&'static str>> {
     let clean: String = s
         .chars()
         .filter(char::is_ascii_alphanumeric)
