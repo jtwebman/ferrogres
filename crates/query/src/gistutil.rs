@@ -123,6 +123,14 @@ pub(crate) fn column_opclass(
             contrib::btree_gist(&p.prosrc, natts, &order).ok_or_else(|| unsupported(&o.opcname))?,
         ));
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("hstore") {
+        return Ok(Arc::new(contrib::HstoreGist {
+            siglen: siglen.unwrap_or(contrib::HSTORE_SIGLEN_DEFAULT),
+        }));
+    }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
+        return Ok(Arc::new(contrib::CubeGist));
+    }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
             Arc::new(types::gist::TsvectorOps {

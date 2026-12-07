@@ -5,14 +5,19 @@
 mod btree_gin;
 mod btree_gist;
 mod citext;
+mod cube;
 mod daitch_mokotoff;
 mod daitch_mokotoff_tables;
 mod dmetaphone;
+mod earthdistance;
 mod fuzzystrmatch;
+pub mod hstore;
 mod pg_trgm;
 
 pub use btree_gin::opclass as btree_gin;
 pub use btree_gist::opclass as btree_gist;
+pub use cube::CubeGist;
+pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 pub use pg_trgm::{
     GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
     SET_LIMIT_GUC, ThresholdFn, TrgmGin, TrgmGist, guc_fn as trgm_guc_fn,
@@ -32,6 +37,9 @@ pub fn lookup(
         "btree_gin" => btree_gin::lookup(symbol),
         "btree_gist" => btree_gist::lookup(symbol),
         "citext" => citext::lookup(symbol, mode, libc_coll),
+        "cube" => cube::lookup(symbol),
+        "earthdistance" => earthdistance::lookup(symbol),
+        "hstore" => hstore::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
@@ -65,6 +73,9 @@ pub fn is_module(module: &str) -> bool {
             | "btree_gist"
             | "citext"
             | "pg_trgm"
+            | "cube"
+            | "earthdistance"
+            | "hstore"
             | "fuzzystrmatch"
             // trigger functions and others that run queries live in crates/query
             | "lo"

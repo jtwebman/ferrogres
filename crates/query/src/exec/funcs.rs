@@ -1433,7 +1433,14 @@ fn has_c_input(cat: &catalog::CatalogSnapshot, typ: Oid, depth: u8) -> bool {
     if cat.element_type(t.oid) != 0 {
         return has_c_input(cat, t.typelem, depth + 1);
     }
-    cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
+    // (contrib's, written here, report soft errors like the upstream ones do)
+    cat.proc(t.typinput).is_some_and(|p| {
+        p.prolang == 13
+            && !p
+                .probin
+                .as_deref()
+                .is_some_and(|l| contrib::is_module(contrib::library_stem(l)))
+    })
 }
 
 /// `typeio::input`, except that for a domain only the base type's input
@@ -1951,6 +1958,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     }
     if super::super::funccmds::library_stem(lib) == "unaccent" {
         return super::tsfuncs::unaccent_function(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "hstore" {
+        return super::hstorefuncs::native(&p.prosrc);
     }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
