@@ -4510,6 +4510,7 @@ fn foreign_direct_plan(
         sample: None,
         fdw: Some(Box::new(ForeignScan {
             private,
+            exprs: f.exprs.clone(),
             operation: Some(q.command_type),
         })),
     }))

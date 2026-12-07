@@ -344,6 +344,7 @@ pub(super) fn plan_direct(d: &crate::fdw::DirectRel) -> Option<Vec<String>> {
             cx: &cx,
             buf: std::mem::take(&mut buf),
             params: None,
+            marks: Vec::new(),
         };
         for (i, (a, e)) in d.set.iter().enumerate() {
             if i > 0 {
@@ -368,12 +369,17 @@ pub(super) fn plan_direct(d: &crate::fdw::DirectRel) -> Option<Vec<String>> {
 
 /// `postgresBeginDirectModify` and `postgresIterateDirectModify`: run the
 /// remote UPDATE or DELETE, and read what RETURNING sends back.
-pub(super) fn exec_direct(cx: &ExecCx, relid: Oid, private: &[String]) -> Result<(u64, Vec<Row>)> {
+pub(super) fn exec_direct(
+    cx: &ExecCx,
+    relid: Oid,
+    private: &[String],
+    values: &[Option<String>],
+) -> Result<(u64, Vec<Row>)> {
     let conn = connect(cx, relid, false)?;
     let sql = &private[0];
     let retrieved = parse_csv(&private[1]);
     let mut c = conn.borrow_mut();
-    if !c.send_query_params(sql, &[], &[]) {
+    if !c.send_query_params(sql, &[], values) {
         return Err(connection::report(&c, None, Some(sql)));
     }
     let want = if retrieved.is_empty() {

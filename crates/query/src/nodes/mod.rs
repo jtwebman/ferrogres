@@ -1578,6 +1578,9 @@ impl TableSampleClause {
 pub struct ForeignScan {
     /// `fdw_private`, from `GetForeignPlan`.
     pub private: Vec<String>,
+    /// `fdw_exprs`: expressions the wrapper evaluates when the scan
+    /// starts (postgres_fdw's `$n` parameters).
+    pub exprs: Vec<Expr>,
     /// UPDATE or DELETE: the scan modifies the table itself, remotely
     /// (`PlanDirectModify`; `fdw_private` is then the wrapper's own).
     pub operation: Option<CmdType>,

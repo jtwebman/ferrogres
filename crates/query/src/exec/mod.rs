@@ -681,6 +681,21 @@ pub enum Node {
     PAppend(Box<parallel::PAppend>),
 }
 
+/// The values of a foreign scan's `fdw_exprs` (`ExecInitExprList`, and
+/// evaluated by the wrapper's `BeginForeignScan`): each with its type.
+pub(crate) fn fdw_args(
+    cx: &ExecCx,
+    fdw: &crate::nodes::ForeignScan,
+) -> Result<Vec<(Oid, Option<Datum>)>> {
+    fdw.exprs
+        .iter()
+        .map(|e| {
+            let st = compile(cx.io.cat, e, &Layout::new())?;
+            Ok((e.typ(), st.eval(&[], cx, None)?))
+        })
+        .collect()
+}
+
 /// `ForeignScanState`: the wrapper's rows of `relid`, as `cols`.
 pub struct ForeignNode {
     state: Box<dyn crate::fdw::ForeignScanState>,
@@ -1208,8 +1223,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             // ExecInitForeignScan: BeginForeignScan
             crate::fdw::check_restricted(cx, *relid)?;
             let r = crate::fdw::routine_by_relid(cat, *relid)?;
+            let args = fdw_args(cx, fdw)?;
             Node::ForeignScan(Box::new(ForeignNode {
-                state: r.begin_scan(cx, *relid, cols, fdw)?,
+                state: r.begin_scan(cx, *relid, cols, fdw, &args)?,
                 relid: *relid,
                 cols: cols.clone(),
                 qual: quals(qual, &layout_of(&plan.layout()))?,

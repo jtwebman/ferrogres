@@ -135,8 +135,13 @@ pub(crate) trait FdwRoutine: Sync {
     ) -> Vec<ForeignPath>;
 
     /// `GetForeignPlan`: the quals the executor checks on the wrapper's
-    /// rows (the rest are the wrapper's), and its `fdw_private`.
-    fn get_plan(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>)>;
+    /// rows (the rest are the wrapper's), its `fdw_private` and `fdw_exprs`.
+    #[allow(clippy::type_complexity)]
+    fn get_plan(
+        &self,
+        rel: &ForeignRel,
+        quals: Vec<Expr>,
+    ) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)>;
 
     /// `BeginForeignScan` (never for EXPLAIN without ANALYZE).
     fn begin_scan(
@@ -145,6 +150,7 @@ pub(crate) trait FdwRoutine: Sync {
         relid: Oid,
         cols: &[i16],
         scan: &ForeignScan,
+        args: &[(Oid, Option<types::Datum>)],
     ) -> Result<Box<dyn ForeignScanState>>;
 
     /// `ExplainForeignScan`: its extra lines.
@@ -184,6 +190,7 @@ pub(crate) trait FdwRoutine: Sync {
         _cx: &ExecCx,
         _relid: Oid,
         _private: &[String],
+        _args: &[(Oid, Option<types::Datum>)],
     ) -> Result<(u64, Vec<Row>)> {
         unreachable!("plan_direct returned no plan")
     }
@@ -304,11 +311,12 @@ pub(crate) fn scan_node(
         width: 0,
         lock,
     };
-    let (qual, private) = r.get_plan(&rel, qual.clone())?;
+    let (qual, private, exprs) = r.get_plan(&rel, qual.clone())?;
     Ok((
         qual,
         Some(Box::new(ForeignScan {
             private,
+            exprs,
             operation: None,
         })),
     ))

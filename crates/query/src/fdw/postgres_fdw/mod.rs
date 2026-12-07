@@ -114,9 +114,13 @@ impl FdwRoutine for PostgresFdw {
     /// `postgresGetForeignPlan` of a base relation: the conditions that
     /// can run remotely go into the remote query; `fdw_private` is
     /// (SQL, retrieved attnums, fetch_size).
-    fn get_plan(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>)> {
-        let (private, local) = plan_scan(rel, quals)?;
-        Ok((local, private))
+    fn get_plan(
+        &self,
+        rel: &ForeignRel,
+        quals: Vec<Expr>,
+    ) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)> {
+        let (private, local, params) = plan_scan(rel, quals)?;
+        Ok((local, private, params))
     }
 
     /// `postgresBeginForeignScan`.
@@ -126,6 +130,7 @@ impl FdwRoutine for PostgresFdw {
         relid: Oid,
         _cols: &[i16],
         scan: &ForeignScan,
+        args: &[(Oid, Option<Datum>)],
     ) -> Result<Box<dyn ForeignScanState>> {
         let conn = connect(cx, relid, false)?;
         let env = cx.io.env.expect("connect checked it");
@@ -141,13 +146,22 @@ impl FdwRoutine for PostgresFdw {
             .get(2)
             .and_then(|s| s.parse().ok())
             .unwrap_or(100);
+        let marks = (scan.private.get(4).map(String::as_str).unwrap_or(""))
+            .split(',')
+            .filter_map(|m| {
+                let (o, n) = m.split_once(':')?;
+                Some((o.parse().ok()?, n.parse().ok()?))
+            })
+            .collect();
         Ok(Box::new(Scan {
+            marks,
             conn,
             relid,
             sql,
             retrieved,
             fetch_size,
             cursor,
+            values: process_query_params(cx, args),
             open: false,
             eof: false,
             rows: VecDeque::new(),
@@ -170,8 +184,14 @@ impl FdwRoutine for PostgresFdw {
     }
 
     /// `postgresBeginDirectModify`, `postgresIterateDirectModify`.
-    fn exec_direct(&self, cx: &ExecCx, relid: Oid, private: &[String]) -> Result<(u64, Vec<Row>)> {
-        modify::exec_direct(cx, relid, private)
+    fn exec_direct(
+        &self,
+        cx: &ExecCx,
+        relid: Oid,
+        private: &[String],
+        args: &[(Oid, Option<Datum>)],
+    ) -> Result<(u64, Vec<Row>)> {
+        modify::exec_direct(cx, relid, private, &process_query_params(cx, args))
     }
 
     /// `postgresBeginForeignModify`.
@@ -237,9 +257,17 @@ fn connect(cx: &ExecCx, relid: Oid, will_prep_stmt: bool) -> Result<PgConn> {
     connection::get_connection(&user, will_prep_stmt)
 }
 
+/// `process_query_params`: the parameters' text (the types' output, as the
+/// remote's `$n::type` casts read them).
+pub(super) fn process_query_params(cx: &ExecCx, args: &[(Oid, Option<Datum>)]) -> Vec<Option<String>> {
+    (args.iter())
+        .map(|(t, d)| d.as_ref().map(|d| deparse::output(cx.io.cat, *t, d)))
+        .collect()
+}
+
 /// The remote query of a base relation scan: (fdw_private, local quals,
 /// params).
-fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Expr>)> {
+fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Expr>, Vec<Expr>)> {
     let o = rel_options(rel.cat, rel.relid);
     let cx = deparse::Ctx {
         cat: rel.cat,
@@ -248,20 +276,20 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         exts: &o.extensions,
         qualify: 0,
     };
-    // ponytail: a condition that needs a `$n` parameter (Param, outer
-    // Var) stays local; the scan has no parameter list yet.
-    let needs_param = |q: &Expr| {
+    // (an outer Var that isn't a Param stays local)
+    let outer_var = |q: &Expr| {
         let mut found = false;
         crate::nodes::walk_expr(q, 0, &mut |e, depth| {
-            found |=
-                matches!(e, Expr::Param(_)) || matches!(e, Expr::Var(v) if v.varlevelsup > depth);
+            found |= matches!(e, Expr::Var(v) if v.varlevelsup > depth);
             !found
         });
         found
     };
     let (remote, local): (Vec<Expr>, Vec<Expr>) = quals
         .into_iter()
-        .partition(|q| !needs_param(q) && deparse::is_foreign_expr(&cx, q));
+        .partition(|q| !outer_var(q) && deparse::is_foreign_expr(&cx, q));
+    let mut params: Vec<Expr> = Vec::new();
+    let mut marks: Vec<(usize, usize)> = Vec::new();
     // attrs_used: the reltarget and the local conditions' columns
     let mut attrs: Vec<i16> = rel.cols.to_vec();
     for q in &local {
@@ -280,11 +308,13 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         let mut d = deparse::Expr2Sql {
             cx: &cx,
             buf: std::mem::take(&mut buf),
-            params: None,
+            params: Some(&mut params),
+            marks: Vec::new(),
         };
         d.buf.push_str(" WHERE ");
         d.conditions(&remote);
         buf = d.buf;
+        marks = d.marks;
     }
     let where_sql = match buf.find(" WHERE ") {
         Some(i) if !remote.is_empty() => buf[i..].to_string(),
@@ -292,8 +322,32 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
     };
     buf.push_str(rel.lock);
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
-    let private = vec![buf, attrs.join(","), o.fetch_size.to_string(), where_sql];
-    Ok((private, local))
+    let marks: Vec<String> = marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
+    let private = vec![
+        buf,
+        attrs.join(","),
+        o.fetch_size.to_string(),
+        where_sql,
+        marks.join(","),
+    ];
+    Ok((private, local, params))
+}
+
+/// A parameter value as an SQL literal (`deparseStringLiteral`).
+fn literal(v: Option<&str>) -> String {
+    let Some(v) = v else {
+        return "NULL".into();
+    };
+    let e = if v.contains('\\') { "E" } else { "" };
+    let mut s = format!("{e}'");
+    for c in v.chars() {
+        if c == '\'' || c == '\\' {
+            s.push(c);
+        }
+        s.push(c);
+    }
+    s.push('\'');
+    s
 }
 
 /// `PgFdwScanState`.
@@ -304,6 +358,9 @@ struct Scan {
     retrieved: Vec<i16>,
     fetch_size: usize,
     cursor: u32,
+    values: Vec<Option<String>>,
+    /// The `$n` in `sql`: (offset, n).
+    marks: Vec<(usize, usize)>,
     open: bool,
     eof: bool,
     rows: VecDeque<(Row, Option<Datum>)>,
@@ -313,10 +370,19 @@ struct Scan {
 impl Scan {
     /// `create_cursor`.
     fn create_cursor(&mut self, cx: &ExecCx) -> Result<()> {
-        let values: Vec<Option<String>> = Vec::new();
-        let sql = format!("DECLARE c{} CURSOR FOR\n{}", self.cursor, self.sql);
+        // ponytail: DECLARE can't take Bind parameters here, so the values
+        // go in as literals (the `$n::type` casts stay).
+        let mut body = String::new();
+        let mut at = 0;
+        for &(o, n) in &self.marks {
+            body.push_str(&self.sql[at..o]);
+            body.push_str(&literal(self.values[n - 1].as_deref()));
+            at = o + 1 + n.to_string().len();
+        }
+        body.push_str(&self.sql[at..]);
+        let sql = format!("DECLARE c{} CURSOR FOR\n{}", self.cursor, body);
         let mut conn = self.conn.borrow_mut();
-        if !conn.send_query_params(&sql, &[], &values) {
+        if !conn.send_query_params(&sql, &[], &[]) {
             return Err(connection::report(&conn, None, Some(&sql)));
         }
         let res = connection::get_result(&mut conn, Some(cx.cancel))?;

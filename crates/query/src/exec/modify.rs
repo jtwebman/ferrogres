@@ -1674,8 +1674,9 @@ fn start_rows<'c, 'p>(
         // ExecInitForeignScan, ExecForeignScan of a direct modify: the
         // wrapper changes the rows, RETURNING reads what it sends back
         crate::fdw::check_restricted(cx, *srel)?;
-        let (n, got) =
-            crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private)?;
+        let args = super::fdw_args(cx, f)?;
+        let (n, got) = crate::fdw::routine_by_relid(cat, *srel)?
+            .exec_direct(cx, *srel, &f.private, &args)?;
         let mut rows = Vec::new();
         for mut r in got {
             r.push(None);
