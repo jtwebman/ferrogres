@@ -2424,7 +2424,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a stock test with a skewed outer key (MCVs > 1%) gives the same unordered row order and EXPLAIN ANALYZE output as stock; work_mem_spill can drop its statistics 0 workaround.
 
 ### P1-347 join/partition_join leftovers from P1-345
-- status: doing (p1-347 finished: join 53->50, partition_join 7->1; merging after batch-1207l)
+- status: done (index join clauses keep the indexed column on the left, partitionwise Merge Append keys from needed columns only + PHV stats passthrough, mergejoinscansel empty ranges + get_actual_variable_range clamp, nestloop params resolved after lower loops; stock test join_347; join 53->50, partition_join 7->1; leftovers in P1-348)
 - deps: P1-345
 - owns: crates/query/src/plan/ (setrefs/createplan, equivclass, costsize)
 - do: from P1-345: partition_join 834 (Merge Append sort key shows the PHV expr: child joins must output only the final tlist), 939 (clause order: stock's ec_derives reuse; an attempt didn't match), 1710 (Sort over a non-projecting Append needs a Result), 3656/3672 (join order by cost); join 4258 (1 row vs stock 5 for {i81,i42} parameterized path), 6981 (indexed column first: `(t3.unique2 = t1.f1)`), plus PHV display, parallel plans, Memoize, SubPlan numbering, self-join elimination hunks. Group the 53 join hunks first.
@@ -3301,6 +3301,7 @@ One line per finished task, newest first.
 - 2026-12-07 batch-1207j: P1-346a client_encoding conversion at the wire (UTF-8 dbs), P2-71 hash join skew buckets + ANALYZE block/reservoir sampling with random seed. Contrib 118/165, regress 241/243, isolation 139/139, unit 360 ok.
 - 2026-12-07 batch-1207k: P1-340c/c2 postgres_fdw join, ORDER BY/LIMIT, FOR UPDATE, aggregate pushdown (diff 8.3k -> 4.5k lines, postgres_fdw 1/2), P2-70 VACUUM/ANALYZE VERBOSE. Contrib 119/165, regress 241/243, isolation 139/139, unit 361 ok.
 - 2026-12-07 batch-1207l: P1-346b single-byte server encodings (+ lead fix: pg_column_size on by-value Datums). Contrib 119/165, regress 241/243, isolation 139/139, unit 362 ok.
+- 2026-12-07 batch-1207m: P1-347 join/partition_join leftovers. Contrib 119/165, regress 241/243, isolation 139/139, unit 363 ok.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
