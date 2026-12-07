@@ -276,8 +276,10 @@ impl Fuzz {
         if let Ok(s) = Session::connect(self.b.config.clone()) {
             self.b = s;
         }
+        let Res::Err(c, m) = &r else { unreachable!() };
         Res::Lost(format!(
-            "protocol desync: after {r:?} the next statement got {probe:?}"
+            "protocol desync: leftover messages after ERROR {c} {m} (next statement got {} messages: {probe:?})",
+            o.msgs.len()
         ))
     }
 
