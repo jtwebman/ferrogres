@@ -12,3 +12,12 @@ explain (costs off) with c as not materialized (select * from wl) select * from 
 explain (costs off) with c as (select * from wl) select * from c x join c y using (a) where a = 2;
 explain (verbose, costs off) select * from (select a from wl for update) ss where a = 1;
 explain (verbose, costs off) with x as (select * from (select a from wl for update) ss) select * from x where a = 1;
+-- P1-328: a MATERIALIZED CTE whose plan has resjunk columns (GROUP BY, ORDER BY) joined to another relation
+create temp table g328 as select (i%3)::text s from generate_series(1,10) i;
+insert into g328 values (null);
+create temp table m328 as select i::numeric(10,2) n from generate_series(1,4) i;
+analyze g328; analyze m328;
+with w as materialized (select 1 from g328 group by s) select count(m328.n) from w, m328;
+with w as materialized (select 1 x from g328 group by s) select m328.n, w.x from w, m328 order by 1;
+with w as materialized (select s from g328 order by s desc, length(s)) select w.s, m328.n from w, m328 where m328.n < 2 order by 1;
+with recursive r as ((select 1 x from g328 group by s order by s limit 2) union all select x+1 from r where x < 3) select count(m328.n), sum(r.x) from r, m328;

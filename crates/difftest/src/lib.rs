@@ -15,6 +15,7 @@
 
 pub mod client;
 pub mod diff;
+pub mod qgen;
 pub mod split;
 
 use client::{Client, Config, Outcome};

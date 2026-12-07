@@ -591,6 +591,11 @@ impl Session {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
+        // Rows a statement produced before a panic are still in `shadow`
+        // (`stream_rows` didn't get to move them): they go before the
+        // ErrorResponse, never after it. matches pqcomm.c: printtup's rows
+        // and elog.c send_message_to_frontend share one output buffer.
+        out.append(&mut self.shadow.borrow_mut());
         self.send_notices(out);
         B::from_error_in(&e, self.client_catalog().as_deref()).encode(out);
         self.xact.abort_current(&mut self.guc);
