@@ -2,9 +2,11 @@
 //! by `CREATE FUNCTION ... AS 'MODULE_PATHNAME', 'symbol' LANGUAGE C` in
 //! an extension's script. One module per extension.
 
+mod btree_gin;
 mod citext;
 mod pg_trgm;
 
+pub use btree_gin::opclass as btree_gin;
 pub use pg_trgm::{
     GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
     SET_LIMIT_GUC, ThresholdFn, TrgmGin, TrgmGist, guc_fn as trgm_guc_fn,
@@ -16,6 +18,7 @@ use types::Builtin;
 /// name of `probin` without directory and extension), if we have it.
 pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
+        "btree_gin" => btree_gin::lookup(symbol),
         "citext" => citext::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol),
         _ => None,
@@ -24,7 +27,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 
 /// Whether `module` is a library we implement.
 pub fn is_module(module: &str) -> bool {
-    matches!(module, "citext" | "pg_trgm")
+    matches!(module, "btree_gin" | "citext" | "pg_trgm")
 }
 
 /// The library's file name without directory and extension.

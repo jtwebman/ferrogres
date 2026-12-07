@@ -54,6 +54,17 @@ pub trait GinOpclass: Send + Sync {
     fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>>;
     /// extractQuery for operator strategy `strategy`.
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery>;
+    /// [`extract_query`](Self::extract_query) for opclasses whose
+    /// conversions read the session's TimeZone (btree_gin).
+    fn extract_query_dt(
+        &self,
+        q: &Datum,
+        strategy: u16,
+        dt: &crate::DateTimeConfig,
+    ) -> Result<GinQuery> {
+        let _ = dt;
+        self.extract_query(q, strategy)
+    }
     /// consistent: may a row whose keys include exactly the entries with
     /// `check[i]` set match?
     fn consistent(&self, q: &GinQuery, strategy: u16, check: &[bool]) -> Result<bool>;
