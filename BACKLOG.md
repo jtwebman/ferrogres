@@ -2403,7 +2403,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a stock test compares VACUUM (VERBOSE) / ANALYZE VERBOSE output with stock after filtering timing/usage numbers.
 
 ### P0-11 stock test work_mem_spill flakes (row order of an unordered string_agg)
-- status: doing (p0-11)
+- status: done (cause: stock's random ANALYZE sample sometimes gives big.k enough MCVs for ExecHashBuildSkewHash's 1% rule, and skew buckets reorder the join output; we have no skew buckets (-> P2-71). Test sets statistics 0 on big.k; 20/20 runs under load)
 - deps: none
 - owns: crates/server/tests/sql/work_mem_spill.sql
 - do: batch-1207g full run: `select count(*), md5(string_agg(big.k || ':' || big2.id, ',')) from big join big2 on big.k = big2.k and big.id < 300` had the right count but a different md5 (row order); passes alone. Likely ANALYZE sampling (big has 40000 rows > 30000 sample, so estimates and the hash join's build side vary per run on either server) or autovacuum re-analyzing mid-test. Confirm with EXPLAIN over repeated runs; then make the plan deterministic (autovacuum_enabled = off on the tables, and either fewer rows than the sample or fixed join sides via settings) without losing what the test checks (spilled hash join output order equals stock's).
@@ -2415,6 +2415,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/wire / crates/server (client encoding conversion on input/output), crates/types (text storage encoding, chr/ascii/length/octet_length per server encoding), crates/catalog (pg_database encoding)
 - do: found by P1-337: the server stores all text as UTF-8 whatever the database encoding is, and does no client_encoding conversion: `SET client_encoding TO 'LATIN1'` still sends UTF-8, `chr(n)` returns code point n in a LATIN1 database (stock: byte n), octet_length counts UTF-8 bytes. Stock: text is stored in the server encoding (mbutils.c pg_server_to_client / pg_client_to_server, pg_do_encoding_conversion, conversion procs in conv/), so on-disk bytes, octet_length, and bytes sent to clients differ for any non-ASCII text in LATIN1/WIN1252/EUC_*/SJIS databases. Design first (text values are Rust Strings in many places; P1-213 ponytail: output drops invalid bytes): decide representation (bytes + encoding tag vs per-db encoding), then slice: (a) client_encoding conversion at the wire boundary for UTF-8 databases (affects every non-UTF-8 client: psql with LATIN1 locale, regress `conversion`/`encoding`?), (b) single-byte server encodings on disk, (c) multibyte non-UTF-8 server encodings.
 - done when: stock test with LATIN1 and EUC_JP databases and LATIN1/SJIS clients: bytes on the wire, on disk (pageinspect), chr/ascii/octet_length/convert_* match stock.
+
+### P2-71 hash join skew buckets (ExecHashBuildSkewHash)
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/hashjoin.rs (and hash table build)
+- do: from P0-11: we never build skew buckets, so when the outer key's MCVs cover >= SKEW_MIN_OUTER_FRACTION (1%) of outer rows stock's hash join output order (and batch/spill behaviour, EXPLAIN ANALYZE batch counts, work_mem accounting incl. SKEW_HASH_MEM_PERCENT) differs from ours. Port nodeHash.c ExecHashBuildSkewHash / ExecHashSkewTableInsert / ExecHashRemoveNextSkewBucket / ExecHashGetSkewBucket and nodeHashjoin.c's skew probe. Also seen: our ANALYZE produced exactly 6 MCVs for big.k every run where stock's random sample gives 1-9: check our sampling (analyze.c acquire_sample_rows + reservoir) is random like stock's.
+- done when: a stock test with a skewed outer key (MCVs > 1%) gives the same unordered row order and EXPLAIN ANALYZE output as stock; work_mem_spill can drop its statistics 0 workaround.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
