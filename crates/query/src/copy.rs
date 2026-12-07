@@ -2363,8 +2363,11 @@ fn copy_from(
                 modify::compute_generated(&ecx, l.rel, l.attrs, &l.gens, &mut lrow)?;
                 let rr = modify::to_root(&l.map, &lrow);
                 let shown = |e| modify::in_root(&ecx, e, attrs, &rr);
-                modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
-                modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow).map_err(shown)?;
+                if l.fdw.is_none() {
+                    modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
+                    modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow)
+                        .map_err(shown)?;
+                }
                 let tid = match &mut l.fdw {
                     Some(f) => {
                         if f.exec(&ecx, crate::nodes::CmdType::Insert, None, &lrow)?
@@ -2404,8 +2407,6 @@ fn copy_from(
                 continue;
             }
             modify::compute_generated(&ecx, rel, attrs, &gens, &mut row)?;
-            modify::check_not_null(&ecx, rel, attrs, &row)?;
-            modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
             if let Some(f) = &mut fdw {
                 // ExecForeignInsert
                 if f.exec(&ecx, crate::nodes::CmdType::Insert, None, &row)?
@@ -2420,6 +2421,8 @@ fn copy_from(
                 }
                 continue;
             }
+            modify::check_not_null(&ecx, rel, attrs, &row)?;
+            modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
             let loc = loc.unwrap();
             if let Some(c) = &own_check
                 && c.eval(&row, &ecx, None)?.is_some_and(|v| !v.as_bool())

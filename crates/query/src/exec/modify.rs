@@ -2694,9 +2694,13 @@ impl<'c> Mt<'c, '_> {
             if let Some(m) = &main.trigs {
                 self.after.capture(m, UPDATE, None, Some(&rr));
             }
-            check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
-            check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
-                .map_err(|e| in_root(cx, e, attrs, &rr))?;
+            // (a foreign table's constraints are the remote's)
+            if dt.rel.relkind != b'f' {
+                check_not_null(cx, dt.rel, dt.attrs, &lrow)
+                    .map_err(|e| in_root(cx, e, attrs, &rr))?;
+                check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
+                    .map_err(|e| in_root(cx, e, attrs, &rr))?;
+            }
             let ntid = if dt.rel.relkind == b'f' {
                 // ExecForeignInsert (BeginForeignInsert for the partition)
                 if !self.fdw.contains_key(&leaf) {
@@ -3076,13 +3080,9 @@ impl<'c> Mt<'c, '_> {
                 return Ok(None);
             }
         }
-        if operation != CmdType::Delete {
-            if t.attrs.iter().any(|a| a.attgenerated != 0) {
-                compute_stored(cx, t, &mut wrow)?;
-            }
-            let shown = |e| e;
-            check_not_null(cx, t.rel, t.attrs, &wrow).map_err(shown)?;
-            check_checks(cx, t.rel, t.attrs, &t.checks, &wrow).map_err(shown)?;
+        // (no constraint checks: a foreign table's are the remote's)
+        if operation != CmdType::Delete && t.attrs.iter().any(|a| a.attgenerated != 0) {
+            compute_stored(cx, t, &mut wrow)?;
         }
         if !self.fdw.contains_key(&toid) {
             // a partition rows were routed to (BeginForeignInsert)
