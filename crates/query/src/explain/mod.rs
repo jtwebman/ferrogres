@@ -3296,7 +3296,9 @@ impl<'a> Ex<'a> {
                 let keys = sh.p.layout();
                 // (a Sort's computed keys: references to its input's)
                 let extra = match sh.p {
-                    Plan::Sort { exprs, child, .. } if keys.len() == n && sort_computes_keys(child) => {
+                    Plan::Sort { exprs, child, .. }
+                        if keys.len() == n && sort_computes_keys(child) =>
+                    {
                         child.layout().len()..child.layout().len() + exprs.len()
                     }
                     _ => 0..0,
