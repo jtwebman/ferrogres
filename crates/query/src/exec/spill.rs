@@ -11,8 +11,8 @@ use super::expr::Row;
 use errors::{Result, report, sqlstate};
 use std::cell::Cell;
 use std::rc::Rc;
-use storage::Oid;
 use std::sync::Arc;
+use storage::Oid;
 use storage::buffile::{BufFile, SharedFile, TempFiles};
 use types::{Datum, Toasted};
 

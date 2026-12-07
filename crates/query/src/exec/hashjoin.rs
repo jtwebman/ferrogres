@@ -744,7 +744,8 @@ impl<'a> HashJoin {
                 return Ok(None);
             }
             if let Some(p) = &mut self.par {
-                let (keys, outer, nulls) = (&self.outer_keys, &mut self.outer, &mut self.outer_nulls);
+                let (keys, outer, nulls) =
+                    (&self.outer_keys, &mut self.outer, &mut self.outer_nulls);
                 p.partition_outer(cx, || {
                     while let Some(r) = outer.next(cx)? {
                         cx.check_cancel()?;

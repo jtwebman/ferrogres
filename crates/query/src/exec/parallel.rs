@@ -294,7 +294,10 @@ impl Drop for Run {
         let mut ignored = Vec::new();
         for q in &self.rxs {
             let held = std::mem::take(&mut *q.held.borrow_mut());
-            for (n, m) in held.into_iter().chain(std::iter::from_fn(|| q.rx.recv().ok())) {
+            for (n, m) in held
+                .into_iter()
+                .chain(std::iter::from_fn(|| q.rx.recv().ok()))
+            {
                 let _ = self.sink.take(n, m, &mut ignored);
             }
         }

@@ -762,7 +762,9 @@ impl Drop for Part {
 
 /// A new shared batch file.
 fn shared_file(spill: Option<&Spill>) -> Result<SharedFile> {
-    spill.expect("a spilling Parallel Hash has a session").shared_file()
+    spill
+        .expect("a spilling Parallel Hash has a session")
+        .shared_file()
 }
 
 /// `sts_puttuple`: append `row` with hash value `h` to a batch file, made
