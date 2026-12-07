@@ -23,13 +23,12 @@ const DEFAULT_STRICT_WORD_SIMILARITY: f64 = 0.5f32 as f64;
 
 /// `ISWORDCHR` (t_isalnum_with_len): is the character at the start of `s`
 /// alphanumeric in the database ctype.
+// ponytail: single-byte databases hold UTF-8 text here, so trigrams are over UTF-8 characters (show_trgm differs from stock for non-ASCII).
 fn is_word(m: CaseMode, s: &[u8]) -> bool {
     match s.first() {
         None => false,
-        // single-byte encodings: isalnum_l on the byte
-        Some(&b) if m.is_single_byte() => m.isalnum(b as u32),
         Some(b) if *b < 0x80 => b.is_ascii_alphanumeric(),
-        _ => std::str::from_utf8(&s[..mblen(m, s)])
+        _ => std::str::from_utf8(&s[..mblen(s)])
             .ok()
             .and_then(|c| c.chars().next())
             .is_some_and(|c| m.isalnum(c as u32)),
@@ -37,10 +36,7 @@ fn is_word(m: CaseMode, s: &[u8]) -> bool {
 }
 
 /// Byte length of the (UTF-8) character starting at `s[0]`, clipped.
-fn mblen(m: CaseMode, s: &[u8]) -> usize {
-    if m.is_single_byte() {
-        return 1.min(s.len());
-    }
+fn mblen(s: &[u8]) -> usize {
     let n = match s[0] {
         0xc0..=0xdf => 2,
         0xe0..=0xef => 3,
@@ -81,12 +77,12 @@ fn compact(s: &[u8]) -> Trgm {
 }
 
 /// `make_trigrams`: trigrams of the padded word.
-fn make_trigrams(m: CaseMode, dst: &mut Vec<Trgm>, s: &[u8]) {
+fn make_trigrams(dst: &mut Vec<Trgm>, s: &[u8]) {
     let mut starts = Vec::new();
     let mut i = 0;
     while i < s.len() {
         starts.push(i);
-        i += mblen(m, &s[i..]);
+        i += mblen(&s[i..]);
     }
     starts.push(s.len());
     for w in starts.windows(4) {
@@ -104,14 +100,14 @@ fn generate_only(m: CaseMode, s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
         // find_word
         let mut begin = pos;
         while begin < s.len() && !is_word(m, &s[begin..]) {
-            begin += mblen(m, &s[begin..]);
+            begin += mblen(&s[begin..]);
         }
         if begin >= s.len() {
             break;
         }
         let mut end = begin;
         while end < s.len() && is_word(m, &s[end..]) {
-            end += mblen(m, &s[end..]);
+            end += mblen(&s[end..]);
         }
         pos = end;
         let mut buf = vec![b' '; LPADDING];
@@ -119,7 +115,7 @@ fn generate_only(m: CaseMode, s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
         buf.extend(m.lower(&s[begin..end]));
         buf.push(b' '); // RPADDING 1
         let old = out.len();
-        make_trigrams(m, &mut out, &buf);
+        make_trigrams(&mut out, &buf);
         bounds.resize(out.len(), 0);
         bounds[old] |= BOUND_LEFT;
         bounds[out.len() - 1] |= BOUND_RIGHT;
@@ -450,7 +446,7 @@ fn wildcard_part(m: CaseMode, s: &[u8], start: usize) -> Option<(Vec<u8>, usize)
     let (mut leading, mut trailing, mut esc) = (false, false, false);
     let mut b = start;
     while b < s.len() {
-        let clen = mblen(m, &s[b..]);
+        let clen = mblen(&s[b..]);
         if esc {
             if is_word(m, &s[b..]) {
                 break;
@@ -477,7 +473,7 @@ fn wildcard_part(m: CaseMode, s: &[u8], start: usize) -> Option<(Vec<u8>, usize)
     }
     let mut e = b;
     while e < s.len() {
-        let clen = mblen(m, &s[e..]);
+        let clen = mblen(&s[e..]);
         if esc {
             if is_word(m, &s[e..]) {
                 buf.extend_from_slice(&s[e..e + clen]);
@@ -513,7 +509,7 @@ fn wildcard_trgm(m: CaseMode, s: &[u8]) -> Vec<Trgm> {
     }
     let mut at = 0;
     while let Some((word, next)) = wildcard_part(m, s, at) {
-        make_trigrams(m, &mut out, &m.lower(&word));
+        make_trigrams(&mut out, &m.lower(&word));
         at = next;
     }
     out.sort_unstable();

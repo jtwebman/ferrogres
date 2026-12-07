@@ -17,8 +17,10 @@ pub enum CaseMode {
     /// builtin PG_UNICODE_FAST and ICU: full case mapping.
     Full = 3,
     /// libc ctype of a single-byte encoding (pg_locale_libc.c strlower_libc_sb,
-    /// strtitle_libc_sb, strupper_libc_sb): `tolower`/`toupper` per byte from the
+    /// strtitle_libc_sb, strupper_libc_sb): `tolower`/`toupper` per character from the
     /// 256-entry tables of en_US.ISO8859-1, cs_CZ.ISO8859-2, en_US.ISO8859-15.
+    /// Text is UTF-8 internally (the server never stores the database encoding's
+    /// bytes), so a character is looked up by its Unicode code point.
     Latin1 = 4,
     Latin2 = 5,
     Latin9 = 6,
@@ -56,18 +58,13 @@ impl CaseMode {
     }
 
     /// The byte table of a single-byte mode.
-    fn sb(self) -> Option<&'static [(u8, u8, u16); 256]> {
+    fn sb(self) -> Option<&'static [(u8, u8, u16, u16); 256]> {
         match self {
             CaseMode::Latin1 => Some(&crate::libc_sb_tables::SB[0]),
             CaseMode::Latin2 => Some(&crate::libc_sb_tables::SB[1]),
             CaseMode::Latin9 => Some(&crate::libc_sb_tables::SB[2]),
             _ => None,
         }
-    }
-
-    /// Whether characters are single bytes (`pg_database_encoding_max_length() == 1`).
-    pub fn is_single_byte(self) -> bool {
-        self.sb().is_some()
     }
 
     /// The mode of a builtin-provider locale.
@@ -101,7 +98,10 @@ impl CaseMode {
             CaseMode::Libc => libc::iswalnum(c),
             CaseMode::Simple => u::isalnum(c, true),
             CaseMode::Full => u::isalnum(c, false),
-            _ => c < 256 && self.sb().unwrap()[c as usize].2 & 1 != 0,
+            _ => {
+                let t = self.sb().unwrap();
+                sb_byte(t, c).is_some_and(|b| t[b].2 & 1 != 0)
+            }
         }
     }
 
@@ -110,26 +110,25 @@ impl CaseMode {
     }
 }
 
-/// The `isw*` class `cls` of byte `c` in single-byte table `T` (`wc_is*_libc_sb`).
+/// The `isw*` class `cls` of code point `c` in single-byte table `T` (`wc_is*_libc_sb`).
 pub fn sb_is<const T: usize>(cls: usize, c: u32) -> bool {
     const BIT: [i8; 14] = [0, 1, -1, -1, -1, 2, 3, 4, 5, 6, 7, 8, -1, 0];
-    let Some(&(_, _, bits)) = crate::libc_sb_tables::SB[T].get(c as usize) else {
+    let t = &crate::libc_sb_tables::SB[T];
+    let Some(b) = sb_byte(t, c) else {
         return false;
     };
     match BIT.get(cls) {
-        Some(&b) if b >= 0 => bits >> b & 1 != 0 || (cls == 13 && c == b'_' as u32),
+        Some(&bit) if bit >= 0 => t[b].2 >> bit & 1 != 0 || (cls == 13 && c == b'_' as u32),
         _ => false,
     }
 }
 pub fn sb_towlower<const T: usize>(c: u32) -> u32 {
-    crate::libc_sb_tables::SB[T]
-        .get(c as usize)
-        .map_or(c, |e| e.0 as u32)
+    let t = &crate::libc_sb_tables::SB[T];
+    sb_byte(t, c).map_or(c, |b| t[t[b].0 as usize].3 as u32)
 }
 pub fn sb_towupper<const T: usize>(c: u32) -> u32 {
-    crate::libc_sb_tables::SB[T]
-        .get(c as usize)
-        .map_or(c, |e| e.1 as u32)
+    let t = &crate::libc_sb_tables::SB[T];
+    sb_byte(t, c).map_or(c, |b| t[t[b].1 as usize].3 as u32)
 }
 
 /// libc ctype of the machine the tables were dumped on (macOS en_US.UTF-8,
@@ -203,21 +202,40 @@ pub mod libc {
     }
 }
 
+/// The byte of the encoding whose character is code point `c`.
+fn sb_byte(t: &[(u8, u8, u16, u16); 256], c: u32) -> Option<usize> {
+    if c < 128 {
+        return Some(c as usize);
+    }
+    t.iter().position(|e| e.3 as u32 == c)
+}
+
 /// strlower_libc_sb, strupper_libc_sb, strtitle_libc_sb (default collation branch).
-fn sb_convert(t: &[(u8, u8, u16); 256], s: &[u8], kind: Kind) -> Vec<u8> {
-    let mut wasalnum = false;
-    s.iter()
-        .map(|&b| {
-            let (lo, up, _) = t[b as usize];
-            let m = match kind {
-                Kind::Upper => up,
-                Kind::Title if !wasalnum => up,
-                _ => lo,
-            };
-            wasalnum = t[m as usize].2 & 1 != 0;
-            m
-        })
-        .collect()
+fn sb_convert(t: &[(u8, u8, u16, u16); 256], s: &[u8], kind: Kind) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let (mut i, mut wasalnum) = (0, false);
+    while i < s.len() {
+        let Some((c, l)) = u::next(s, i) else {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        };
+        i += l;
+        let Some(b) = sb_byte(t, c) else {
+            u::push(&mut out, c);
+            wasalnum = false;
+            continue;
+        };
+        let e = t[b];
+        let m = match kind {
+            Kind::Upper => e.1,
+            Kind::Title if !wasalnum => e.1,
+            _ => e.0,
+        };
+        wasalnum = t[m as usize].2 & 1 != 0;
+        u::push(&mut out, t[m as usize].3 as u32);
+    }
+    out
 }
 
 fn libc_convert(s: &[u8], kind: Kind) -> Vec<u8> {
@@ -253,10 +271,15 @@ mod tests {
         assert_eq!(s(CaseMode::Libc, "straße", Kind::Upper), "STRAßE");
         assert_eq!(s(CaseMode::Libc, "élan vital", Kind::Title), "Élan Vital");
         assert_eq!(s(CaseMode::Libc, "İ", Kind::Lower), "i");
-        let l1 = |x: &[u8], k| CaseMode::libc("en_US.ISO8859-1").convert(x, k);
-        assert_eq!(l1(b"\xc4b\xdf", Kind::Lower), b"\xe4b\xdf");
-        assert_eq!(l1(b"\xe4b\xe9", Kind::Upper), b"\xc4B\xc9");
-        assert_eq!(l1(b"\xe9lan \xe9", Kind::Title), b"\xc9lan \xc9");
+        let l1 = |m: &str, x: &str, k| s(CaseMode::libc(m), x, k);
+        assert_eq!(
+            l1("en_US.ISO8859-1", "Äb\u{df}\u{178}", Kind::Lower),
+            "äbß\u{178}"
+        );
+        assert_eq!(l1("en_US.ISO8859-1", "äbé", Kind::Upper), "ÄBÉ");
+        assert_eq!(l1("en_US.ISO8859-1", "élan é", Kind::Title), "Élan É");
+        assert_eq!(l1("cs_CZ.ISO8859-2", "Řěš", Kind::Upper), "ŘĚŠ");
+        assert_eq!(l1("en_US.ISO8859-15", "Š€œ", Kind::Lower), "š€œ");
         assert!(CaseMode::Latin1.isalnum(0xe9) && !CaseMode::Latin1.isalnum(0xd7));
     }
 }
