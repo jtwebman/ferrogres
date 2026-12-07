@@ -2298,7 +2298,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: found by qfuzz (P1-330 run, seed 2-149): `WITH w0 AS (SELECT min(1) OVER (PARTITION BY t1.a) c0 FROM t1) SELECT count(*) FROM w0 x7, (SELECT min(-100) OVER () FROM w0 x8 OFFSET 0) s WHERE x7.c0 > s.min` stock 3600, ferrogres 840 (qf schema).
 
 ### P1-335 planner plan-shape leftovers from qfuzz: constant window keys, LATERAL unused outputs, Subquery Scan removal
-- status: todo
+- status: doing (p1-335)
 - deps: P0-9
 - owns: crates/query/src/plan (window pathkeys, remove_unused_subquery_outputs, setrefs trivial SubqueryScan)
 - do: from P1-330: constant PARTITION BY/ORDER BY window keys are kept (extra Sort, key shown in parentheses); a LATERAL subquery's unused outputs are not nulled (ponytail in remove_unused_subquery_outputs); a Subquery Scan emitting nulled unused columns is kept where stock removes it.
@@ -2310,7 +2310,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-322a: COPY FREEZE neither freezes tuples nor sets the visibility map (pg_visibility_map('copyfreeze') shows f/f, stock t/t). Match heapam.c heap_multi_insert HEAP_INSERT_FROZEN (xmin frozen, PD_ALL_VISIBLE + VM bits set when the page was empty), copyfrom.c's eligibility checks and errors (table created/truncated in this subtransaction, no cursors/prior snapshots), WAL record flags.
 
 ### P1-336 amcheck: real checks (key order, heapallindexed, rootdescend, tuple headers, posting trees)
-- status: todo
+- status: doing (p1-336)
 - deps: P1-322
 - owns: crates/query/src/exec/amcheck.rs, storage read accessors
 - do: from P1-322a: bt_index_check/parent_check, verify_heapam and gin_index_check only check structure (meta, sibling links, line pointer bounds). Port verify_nbtree.c invariants (item order, high keys, downlinks, heapallindexed bloom check, rootdescend, posting lists), verify_heapam.c tuple header/xmin/xmax/toast checks, verify_gin.c. Then use amcheck in stress tests as a corruption detector.
