@@ -2207,7 +2207,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-320 data-type contrib modules: hstore, cube, earthdistance, seg, ltree, isn, intarray
-- status: todo
+- status: doing (p1-320a: hstore, cube, earthdistance)
 - deps: P0-8
 - owns: crates/contrib (one file per module)
 - do: hstore (2), cube (2) then earthdistance (1), seg (3), ltree (1), isn (1), intarray (1: query_int, @@, gist__int_ops/gin__int_ops). Split per module across agents.
