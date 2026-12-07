@@ -12,8 +12,8 @@
 //! comes merged from the caller (the query crate's `MergeAttributes`).
 //! Partition keys and bounds are `crate::partition`'s. No ACLs, CHECK/UNIQUE/PK/FK constraints,
 //! tablespaces, or `IF NOT EXISTS`
-//! (check `rel_by_name` first). A same-named auto-generated array type is an
-//! error instead of being renamed (`moveArrayTypeName`).
+//! (check `rel_by_name` first). A same-named auto-generated array type is renamed
+//! (`moveArrayTypeName`).
 
 use crate::rows::make_array;
 use crate::{AclKind, CatalogSnapshot, PG_CATALOG_NAMESPACE, Row};
@@ -847,6 +847,14 @@ impl CatalogSnapshot {
                 sqlstate::TOO_MANY_COLUMNS,
                 "tables can have at most %d columns", MAX_HEAP_ATTRIBUTE_NUMBER
             ));
+        }
+        if let Some(t) = self.typ_by_name(relname, def.namespace)
+            && t.typisdefined
+            && let Some(moved) = self.move_array_type_name(x, t.oid, relname, def.namespace)?
+        {
+            // heap_create_with_catalog: an automatic array type of the name moves aside
+            x.command_counter_increment()?;
+            return moved.create_relation(x, def, kind);
         }
         if self.typ_by_name(relname, def.namespace).is_some() {
             return Err(error!(sqlstate::DUPLICATE_OBJECT, "type \"%s\" already exists", relname).hint(

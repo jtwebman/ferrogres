@@ -139,6 +139,17 @@ pub(crate) fn column_opclass(
             })
         });
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("ltree") {
+        return Ok(if p.prosrc == "_ltree_consistent" {
+            Arc::new(contrib::ALtreeGist {
+                siglen: siglen.unwrap_or(contrib::LTREE_ASIGLEN_DEFAULT),
+            })
+        } else {
+            Arc::new(contrib::LtreeGist {
+                siglen: siglen.unwrap_or(contrib::LTREE_SIGLEN_DEFAULT),
+            })
+        });
+    }
     if p.probin.as_deref().map(contrib::library_stem) == Some("seg") {
         return Ok(Arc::new(contrib::SegGist));
     }

@@ -880,7 +880,7 @@ impl GistOpclass for IntGist {
             len -= 2;
         }
         let lenr = internal_size(&dr[..len]);
-        if lenr < 0 || lenr > MAXNUMELTS {
+        if !(0..=MAXNUMELTS).contains(&lenr) {
             return Err(error!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "data is too sparse, recreate index using gist__intbig_ops opclass instead"
@@ -894,7 +894,7 @@ impl GistOpclass for IntGist {
             return Ok(k.clone());
         }
         let lenr = internal_size(&din);
-        if lenr < 0 || lenr > MAXNUMELTS {
+        if !(0..=MAXNUMELTS).contains(&lenr) {
             return Err(error!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "compressed array is too big, recreate index using gist__intbig_ops opclass instead"
@@ -923,7 +923,7 @@ impl GistOpclass for IntGist {
         Ok(ud.len() as f32 - o.len() as f32)
     }
     fn picksplit(&self, keys: &[Datum]) -> Result<Split> {
-        let k: Vec<Vec<i32>> = keys.iter().map(|d| ints(d)).collect::<Result<_>>()?;
+        let k: Vec<Vec<i32>> = keys.iter().map(ints).collect::<Result<_>>()?;
         let mut maxoff = k.len() - 1;
         let (mut seed_1, mut seed_2) = (0usize, 0usize);
         let mut firsttime = true;
@@ -1299,7 +1299,7 @@ impl GinOpclass for IntGin {
                     ));
                 }
             };
-            (v.into_iter().filter_map(|x| Some(key(x))).collect(), mode)
+            (v.into_iter().map(key).collect(), mode)
         };
         // the query's own tree is what consistent needs for `@@`
         let extra: Box<dyn std::any::Any + Send + Sync> = if strategy == BOOLEAN_SEARCH_STRATEGY {

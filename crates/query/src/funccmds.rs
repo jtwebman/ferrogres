@@ -1823,6 +1823,7 @@ fn validate(
                         && (p.prosrc == "set_limit" || contrib::trgm_guc_fn(&p.prosrc).is_some()))
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
                     || (module == "isn" && contrib::isn::is_native(&p.prosrc))
+                    || (module == "ltree" && contrib::ltree::is_native(&p.prosrc))
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

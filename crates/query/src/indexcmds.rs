@@ -1197,7 +1197,10 @@ fn opclass_options(
             |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0))
         }
         "g_int_options" => |n: &str| (n == "numranges").then_some((b'i', 1.0, 252.0)),
-        "g_intbig_options" => |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0)),
+        "g_intbig_options" | "_ltree_gist_options" => {
+            |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0))
+        }
+        "ltree_gist_options" => |n: &str| (n == "siglen").then_some((b'i', 4.0, 2024.0)),
         // brin_bloom_options, brin_minmax_multi_options
         "brin_bloom_options" => |n: &str| match n {
             "n_distinct_per_range" => Some((b'r', -1.0, i32::MAX as f64)),
@@ -1217,7 +1220,22 @@ fn opclass_options(
             ));
         }
     }
-    crate::utility::reloptions_for(&[], defs, false, kind)
+    let out = crate::utility::reloptions_for(&[], defs, false, kind)?;
+    if proc == "ltree_gist_options" {
+        // ltree_gist_relopts_validator
+        let bad = out.iter().any(|o| {
+            o.strip_prefix("siglen=")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .is_some_and(|v| (v.round_ties_even() as i64) % 4 != 0)
+        });
+        if bad {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "siglen value must be a multiple of %d", 4
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// ComputeIndexAttrs' exclusion operator of key column `i` (of `nkey`):
