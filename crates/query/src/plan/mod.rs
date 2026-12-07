@@ -10023,7 +10023,14 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        // make_window_input_target: in the final target list's order
+        // make_window_input_target: the GROUP BY items aren't flattened
+        // either; in the final target list's order
+        for sc in &q.group_clause {
+            let i = sort_group_col(&q.target_list, sc);
+            if !keys.contains(&i) {
+                keys.push(i);
+            }
+        }
         keys.sort_unstable();
         let mut input_tlist: Vec<Expr> = keys.iter().map(|&i| tlist[i].clone()).collect();
         let mut layout: Vec<(usize, i16)> =
