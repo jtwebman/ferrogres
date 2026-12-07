@@ -15069,6 +15069,14 @@ fn join_pullup_345() {
     );
 }
 
+/// `sql/join_347.sql` (P1-347: index-made EC join clauses keep the indexed
+/// member first, partitionwise Merge Append keys over PlaceHolderVars,
+/// loop parameters that read a lower loop's parameter).
+#[test]
+fn join_347() {
+    difftest_file("join_347.sql", include_str!("sql/join_347.sql"), 30);
+}
+
 /// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
 /// from_collapse_limit keep sub-joinlists, planned as sub-problems).
 #[test]
