@@ -420,7 +420,7 @@ impl Build<'_> {
         }
         let mut p = Problem::default();
         let mut own = Vec::new();
-        self.from_list(nodes, &mut p, &mut own);
+        self.fromlist(nodes, &mut p, &mut own);
         own.extend(pool);
         for c in own {
             self.distribute(&mut p, c);
@@ -730,7 +730,7 @@ impl Build<'_> {
     /// `from_collapse_limit` (always, for one of one item), else it is a
     /// sub-problem.
     // matches src/backend/optimizer/plan/initsplan.c deconstruct_recurse
-    fn from_list(&mut self, kids: &[&JoinNode], p: &mut Problem, pool: &mut Vec<Expr>) {
+    fn fromlist(&mut self, kids: &[&JoinNode], p: &mut Problem, pool: &mut Vec<Expr>) {
         let mut fp = Problem::default();
         for (k, n) in kids.iter().enumerate() {
             let mut sp = Problem::default();
@@ -849,7 +849,7 @@ impl Build<'_> {
                     } else {
                         kids.drain(..kids.len() - 1);
                     }
-                    self.from_list(&kids, p, pool);
+                    self.fromlist(&kids, p, pool);
                 } else {
                     let (mut lp, mut rp) = (Problem::default(), Problem::default());
                     if !empty(&j.larg) {
