@@ -256,6 +256,7 @@ pub(crate) fn analyze_rel(
     relid: Oid,
     va_cols: &[String],
     inh: bool,
+    verbose: bool,
 ) -> Result<Analyzed> {
     // do_analyze_rel: index expressions run as the owner in a
     // security-restricted operation
@@ -306,7 +307,7 @@ pub(crate) fn analyze_rel(
     let targrows = targrows.max(ext_rows);
     let mut fdw_notices = Vec::new();
     let (pages, rows, totalrows, deadrows) = if inh {
-        let (rows, total) = acquire_inherited_sample_rows(ctx, cat, relid, targrows)?;
+        let (rows, total) = acquire_inherited_sample_rows(ctx, cat, relid, targrows, verbose)?;
         (0, rows, total, 0.0)
     } else if cat.rel(relid).is_some_and(|r| r.relkind == b'f') {
         // the wrapper's AcquireSampleRowsFunc, and AnalyzeForeignTable's pages
@@ -320,7 +321,7 @@ pub(crate) fn analyze_rel(
         fdw_notices = cx.notices.take();
         (pages as i32, rows, total, 0.0)
     } else {
-        acquire_sample_rows(ctx, cat, relid, targrows)?
+        acquire_sample_rows(ctx, cat, relid, targrows, verbose)?
     };
     let mut stats = Vec::new();
     let mut ext = Vec::new();
@@ -463,6 +464,7 @@ fn acquire_sample_rows(
     cat: &CatalogSnapshot,
     relid: Oid,
     targrows: usize,
+    verbose: bool,
 ) -> Result<(i32, Rows, f64, f64)> {
     let c = ctx.xact.cluster();
     let loc = cat.locator(c, relid)?;
@@ -521,11 +523,34 @@ fn acquire_sample_rows(
         true => (n / m * pages as f64 + 0.5).floor(),
         false => 0.0,
     };
+    let (totalrows, totaldead) = (extrapolate(liverows), extrapolate(deadrows));
+    if verbose {
+        // matches analyze.c acquire_sample_rows (its ereport(elevel, ...))
+        let name = cat.rel(relid).map_or(String::new(), |r| r.relname.clone());
+        let m = errors::Msg {
+            id: "\"%s\": scanned %d of %u pages, containing %.0f live rows and %.0f dead rows; %d rows in sample, %.0f estimated total rows",
+            args: errors::args![
+                name,
+                blocks.len() as i32,
+                pages,
+                liverows,
+                deadrows,
+                rows.len() as i32,
+                totalrows
+            ],
+        };
+        ctx.xact.notice(errors::report!(
+            Info,
+            errors::sqlstate::SUCCESSFUL_COMPLETION,
+            "%s",
+            m.render()
+        ));
+    }
     Ok((
         pages as i32,
         rows.into_iter().map(|r| r.1).collect(),
-        extrapolate(liverows),
-        extrapolate(deadrows),
+        totalrows,
+        totaldead,
     ))
 }
 
@@ -650,6 +675,7 @@ fn acquire_inherited_sample_rows(
     cat: &CatalogSnapshot,
     relid: Oid,
     targrows: usize,
+    verbose: bool,
 ) -> Result<(Rows, f64)> {
     let pcols = cat.columns(relid);
     let mut rows: Rows = Vec::new();
@@ -659,7 +685,7 @@ fn acquire_inherited_sample_rows(
         if !matches!(cr.relkind, b'r' | b'm') || crate::tablecmds::others_temp(cat, ctx, child) {
             continue;
         }
-        let (_, crows, seen, _) = acquire_sample_rows(ctx, cat, child, targrows)?;
+        let (_, crows, seen, _) = acquire_sample_rows(ctx, cat, child, targrows, verbose)?;
         total += seen;
         // the child's columns by name, in the parent's positions
         let map: Vec<Option<usize>> = pcols
