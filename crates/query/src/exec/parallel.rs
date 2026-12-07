@@ -10,8 +10,8 @@
 //! positions, Parallel Bitmap Heap Scans' bitmaps, Parallel Appends'
 //! subplan choices and Parallel Hashes' tables ([`super::phj`]).
 //!
-//! ponytail: a Gather over other parallel-aware nodes (TID range scans,
-//! non-btree index scans) runs in the leader alone, which gives the same
+//! ponytail: a Gather over other parallel-aware nodes (non-btree index
+//! scans) runs in the leader alone, which gives the same
 //! rows.
 
 use super::instr::{self, Instr, Instrumentation};
@@ -118,7 +118,9 @@ fn aware_nodes(p: &Plan) -> Vec<&Plan> {
 /// can't share its work.
 fn new_shared(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Shared> {
     Some(match p {
-        Plan::SeqScan { sample: None, .. } => Shared::Blocks(Default::default()),
+        Plan::SeqScan { sample: None, .. } | Plan::TidScan { range: true, .. } => {
+            Shared::Blocks(Default::default())
+        }
         Plan::IndexScan { index, .. } if cat.rel_am(index.indexid) == BTREE_AM_OID => {
             Shared::Btree(Default::default())
         }

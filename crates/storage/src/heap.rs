@@ -904,11 +904,12 @@ pub struct HeapScan<'a> {
 }
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
-/// how many blocks it scans (the first participant's count) and how many
-/// are handed out. Shared by the leader and its workers.
+/// the blocks it scans (the first participant's first block and count:
+/// `phs_startblock`, `phs_numblock`) and how many are handed out. Shared by
+/// the leader and its workers.
 #[derive(Debug, Default)]
 pub struct ParallelBlocks {
-    nblocks: std::sync::OnceLock<u32>,
+    nblocks: std::sync::OnceLock<(u32, u32)>,
     nallocated: std::sync::atomic::AtomicU64,
 }
 
@@ -921,6 +922,7 @@ const PARALLEL_SEQSCAN_MAX_CHUNK_SIZE: u32 = 8192;
 /// (`ParallelBlockTableScanWorkerData`).
 struct ParallelChunk {
     shared: std::sync::Arc<ParallelBlocks>,
+    start: u32,
     chunk_size: u32,
     remaining: u32,
     nallocated: u64,
@@ -990,16 +992,22 @@ impl<'a> HeapScan<'a> {
     }
 
     /// Scan only this participant's share of a parallel scan's blocks
-    /// (`table_block_parallelscan_startblock_init`).
+    /// (`table_block_parallelscan_startblock_init`), of those in the
+    /// [`Self::set_block_range`] set first if any.
     // matches src/backend/access/table/tableam.c table_block_parallelscan_startblock_init
     pub fn set_parallel(&mut self, shared: std::sync::Arc<ParallelBlocks>) {
-        self.nblocks = *shared.nblocks.get_or_init(|| self.nblocks);
-        let chunk_size = (self.nblocks / PARALLEL_SEQSCAN_NCHUNKS)
+        let (start, count) = *(shared.nblocks).get_or_init(|| {
+            let start = self.next_block.min(self.nblocks);
+            (start, self.nblocks - start)
+        });
+        (self.next_block, self.nblocks) = (start, start + count);
+        let chunk_size = (count / PARALLEL_SEQSCAN_NCHUNKS)
             .max(1)
             .next_power_of_two()
             .min(PARALLEL_SEQSCAN_MAX_CHUNK_SIZE);
         self.parallel = Some(ParallelChunk {
             shared,
+            start,
             chunk_size,
             remaining: 0,
             nallocated: 0,
@@ -1099,7 +1107,7 @@ impl<'a> HeapScan<'a> {
         loop {
             if self.off >= self.max_off {
                 let next = match &mut self.parallel {
-                    Some(p) => p.next(self.nblocks),
+                    Some(p) => p.next(self.nblocks - p.start).map(|b| p.start + b),
                     None => (self.next_block < self.nblocks).then_some(self.next_block),
                 };
                 let Some(blk) = next else {
@@ -1185,6 +1193,7 @@ mod tests {
             let mut ps: Vec<ParallelChunk> = (0..3)
                 .map(|_| ParallelChunk {
                     shared: shared.clone(),
+                    start: 0,
                     chunk_size: size,
                     remaining: 0,
                     nallocated: 0,

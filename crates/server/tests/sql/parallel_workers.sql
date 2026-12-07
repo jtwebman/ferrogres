@@ -209,6 +209,14 @@ end $$;
 set debug_parallel_query = regress;
 select count(*) from pbig r join pk s on r.a = s.k where case when s.a % 1000 = 0 then pnote(s.a) else true end;
 reset debug_parallel_query;
+-- Parallel TID Range Scan: the participants share the blocks in range
+set enable_seqscan = off;
+explain (costs off) select count(*), sum(a) from pbig where ctid > '(100,0)' and ctid < '(600,5)';
+select count(*), sum(a) from pbig where ctid > '(100,0)' and ctid < '(600,5)';
+select * from pworkers('select count(*) from pbig where ctid > ''(100,0)'' and ctid < ''(600,5)''');
+select count(*), sum(a) from pbig where ctid >= '(0,1)';
+select count(*), sum(a) from pbig where ctid > '(100000,1)';
+reset enable_seqscan;
 reset enable_mergejoin;
 reset enable_nestloop;
 reset hash_mem_multiplier;
