@@ -516,16 +516,19 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         eval_at.push((a, r));
     }
     let top = s.path.steps.is_empty();
-    // ponytail: in a nested FromExpr a LATERAL WHERE wouldn't reduce the
-    // outer joins beside it; in the top WHERE it would
-    if top && let Some(w) = &sub.jointree.quals {
-        let mut nulls = BTreeSet::new();
-        for n in &q.jointree.fromlist {
-            super::nullable(n, &mut nulls);
-        }
-        if !level_varnos(w, 1).is_disjoint(&nulls) {
-            return keep_result(q, s, sub);
-        }
+    // a LATERAL WHERE reading an outer join's nullable side stays on the
+    // subquery's items (a nested FromExpr: it reduces no outer join
+    // beside it, as the top WHERE would)
+    let own_where = top
+        && sub.jointree.quals.as_ref().is_some_and(|w| {
+            let mut nulls = BTreeSet::new();
+            for n in &q.jointree.fromlist {
+                super::nullable(n, &mut nulls);
+            }
+            !level_varnos(w, 1).is_disjoint(&nulls)
+        });
+    if own_where && empty {
+        return keep_result(q, s, sub);
     }
     if empty {
         // the parent join's quals (and ours) move up a level
@@ -632,6 +635,31 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let mut wq = Vec::new();
     if let Some(w) = sub.jointree.quals.take() {
         super::conjuncts(w, &mut wq);
+    }
+    if own_where {
+        let at = s.path.top;
+        let n = match items.len() {
+            1 => {
+                // (an inner join with an empty RESULT entry, which the
+                // join search skips)
+                q.rtable.push(RangeTblEntry::new(
+                    RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
+                    None,
+                    Alias {
+                        aliasname: "*RESULT*".into(),
+                        colnames: Vec::new(),
+                    },
+                ));
+                from_node(vec![items.pop().unwrap(), JoinNode::Rel(q.rtable.len())])
+            }
+            _ => from_node(items),
+        };
+        let mut n = n;
+        if let JoinNode::Join(j) = &mut n {
+            j.quals = Some(and_of(wq));
+        }
+        q.jointree.fromlist[at] = n;
+        return;
     }
     if top {
         let at = s.path.top;
