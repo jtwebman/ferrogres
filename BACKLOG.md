@@ -2368,7 +2368,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join/partition_join hunks match.
 
 ### P2-68 GIN VACUUM: delete emptied posting-tree pages (index bloat)
-- status: doing (p2-68)
+- status: doing (p2-68 done on branch (includes p2-67), unmerged: ginScanToDelete/ginDeletePage with XLOG_GIN_DELETE_PAGE, root cleanup lock (inserts keep root pinned), GinPageIsRecyclable reuse; stock test gin_posting_delete page layouts equal; WAL oracle tests cover delete. Gap: other GIN vacuum page changes logged as FPIs not XLOG_GIN_VACUUM_PAGE/VACUUM_DATA_LEAF_PAGE)
 - deps: P2-67
 - owns: crates/storage/src/gin/vacuum.rs, crates/storage/src/gin/btree.rs
 - do: from P2-67: vacuum.rs never calls ginDeletePostingPage, so emptied posting-tree leaves stay (int[] GIN after delete+VACUUM+reload: stock 53 pages, ours 43; two update rounds with VACUUM between: stock 651, ours 1084). Port ginvacuum.c ginDeletePage (parent downlink removal, left sibling rightlink, deleteXid, XLOG_GIN_DELETE_PAGE) and GinPageIsRecyclable honouring the delete xid.
