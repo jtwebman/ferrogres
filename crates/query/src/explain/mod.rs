@@ -6389,9 +6389,12 @@ impl<'a> Estimator<'a> {
             e.width = self.width(&keys, lvl) + aw;
         }
         if let Some((tl, _, _)) = sh.proj {
-            let tc = self.qual_cost(tl.iter());
-            e.startup += tc.startup;
-            e.total += tc.startup + tc.per_tuple * e.rows;
+            // (a pushed grouping's target is in the scan's own cost)
+            if !matches!(p, Plan::ForeignRel { tlist, .. } if !tlist.is_empty()) {
+                let tc = self.qual_cost(tl.iter());
+                e.startup += tc.startup;
+                e.total += tc.startup + tc.per_tuple * e.rows;
+            }
             // a dummy scan has an empty reltarget (set_dummy_rel_pathlist),
             // kept unless a projection computes something
             if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1)
