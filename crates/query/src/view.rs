@@ -284,7 +284,12 @@ fn refs_query<'a>(
     }
     for rte in &q.rtable {
         match &rte.kind {
-            RteKind::Relation { relid, .. } => out.push((PG_CLASS, *relid, 0)),
+            RteKind::Relation { relid, .. } => {
+                out.push((PG_CLASS, *relid, 0));
+                if let Some(ts) = &rte.tablesample {
+                    out.push((PG_PROC, ts.tsmhandler, 0));
+                }
+            }
             RteKind::Subquery(sq) => refs_query(cat, sq, stack, out)?,
             _ => {}
         }

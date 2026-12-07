@@ -32,6 +32,9 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "unaccent" => {
             matches!(symbol, "unaccent_init" | "unaccent_lexize").then_some(template_stub)
         }
+        // sampling methods: crates/query/src/exec/sample.rs
+        "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(template_stub),
+        "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(template_stub),
         _ => None,
     }
 }
@@ -39,7 +42,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
     Err(errors::error!(
         errors::sqlstate::FEATURE_NOT_SUPPORTED,
-        "text search template functions can only be called by the dictionary"
+        "this function can only be called by the server"
     ))
 }
 
@@ -60,6 +63,8 @@ pub fn is_module(module: &str) -> bool {
             | "dict_int"
             | "dict_xsyn"
             | "unaccent"
+            | "tsm_system_rows"
+            | "tsm_system_time"
     )
 }
 

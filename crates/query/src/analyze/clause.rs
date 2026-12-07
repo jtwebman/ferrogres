@@ -184,12 +184,11 @@ impl ParseState<'_> {
                 rts.location,
             ));
         }
-        // GetTsmRoutine: only the built-in methods, which both take the
-        // percentage and support REPEATABLE.
-        if !crate::exec::sample::is_builtin_handler(handler) {
+        // GetTsmRoutine: the built-in methods and contrib's two
+        let Some(tsm) = crate::exec::sample::Method::of(self.cx.cat, handler) else {
             return Err(not_supported("this tablesample method"));
-        }
-        let param_types = [types::typoid::FLOAT4];
+        };
+        let param_types = [tsm.param_type()];
         if rts.args.len() != param_types.len() {
             return Err(self.pos(
                 error!(
@@ -208,6 +207,15 @@ impl ParseState<'_> {
             let mut e = self.cx.coerce_to_specific_type(e, t, "TABLESAMPLE")?;
             super::collate::assign_expr_collations(self.cx.cat, &mut e);
             args.push(e);
+        }
+        if rts.repeatable.is_some() && !tsm.repeatable() {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "tablesample method %s does not support REPEATABLE", &method
+                ),
+                rts.location,
+            ));
         }
         let repeatable = match &rts.repeatable {
             Some(r) => {
