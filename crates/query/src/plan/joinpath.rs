@@ -3069,7 +3069,11 @@ impl<'a> Solver<'_, 'a> {
                 ),
             };
         let found = match self.inh_rels.get(&r) {
-            Some(ir) => self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count),
+            // (a LATERAL parent's members' seq scans are parameterized too)
+            Some(ir) => {
+                let lat = self.lateral.get(&r).is_some_and(|l| req.is_subset(l));
+                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count, lat)
+            }
             // a LATERAL table's seq scan is parameterized too (by its
             // references alone: create_seqscan_path's required_outer), the
             // join clauses its filters
@@ -3142,6 +3146,7 @@ impl<'a> Solver<'_, 'a> {
         ppi: &[Expr],
         ecs: &[(Expr, usize)],
         loop_count: f64,
+        lateral: bool,
     ) -> Option<(Plan, [f64; 3], u32)> {
         // the plain Append, or the Parallel Append under a Gather when that
         // is cheaper (add_path dropped the plain one; its members are in
@@ -3218,7 +3223,7 @@ impl<'a> Solver<'_, 'a> {
                 _ => plan,
             });
         }
-        if !any_param {
+        if !any_param && !lateral {
             return None;
         }
         total += self.est.cp.cpu_tuple_cost * 0.5 * rows;
