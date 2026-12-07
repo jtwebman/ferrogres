@@ -5853,6 +5853,28 @@ fn gin_pending_reuse() {
     );
 }
 
+/// P2-68: `sql/gin_delete.sql` (an int[] GIN index: deletes, reloads and
+/// update rounds with VACUUM between) leaves the same index size, page
+/// flags and links, and amcheck result on ferrogres as on stock: emptied
+/// posting tree pages are deleted, and reused only once recyclable.
+#[test]
+fn gin_posting_delete() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = include_str!("sql/gin_delete.sql");
+    let want = psql_sql(&stock, "gin_delete.sql", sql);
+    let got = psql_sql(&ours, "gin_delete.sql", sql);
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(
+        want == got,
+        "{}\nWANT\n{want}\nGOT\n{got}",
+        first_diff(&want, &got)
+    );
+}
+
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
 /// loops and hash joins; plans with and without costs, and results)
 /// through `difftest`, simple protocol: zero differences.
@@ -8812,6 +8834,7 @@ fn stock_recovers_our_wal() {
         "desc: FPI ",
         "desc: LOG rel ",
         "desc: CREATE_ID ",
+        "desc: DELETE_PAGE",
     ] {
         assert!(dump.contains(rec), "no {rec} record in our WAL");
     }
@@ -14469,6 +14492,45 @@ fn copy_freeze() {
     let (want, got) = (stock.psql(&check), ours.psql(&check));
     assert!(!want.contains("ERROR") && want.contains("cf66b"), "{want}");
     assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P1-342: with another session's snapshot held, on-access pruning sets a
+/// temporary table's VM bits (its horizon is only ours) and
+/// `pg_check_visible` checks them against that same horizon, as stock;
+/// a plain table's bits stay unset.
+#[test]
+fn visibility_with_snapshot_held() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = "create extension pg_visibility;\n".to_string()
+        + &["t", "p"]
+            .map(|t| {
+                let temp = if t == "t" { "temp" } else { "" };
+                format!(
+                    "create {temp} table {t}(a int, b text) \
+                     with (fillfactor = 90, autovacuum_enabled = off);\n\
+                     insert into {t} select g, repeat('x', 99) from generate_series(1, 500) g;\n\
+                     update {t} set b = b where a % 20 = 0;\n\
+                     select count(*) from {t};\n\
+                     select pg_visibility_map_summary('{t}');\n\
+                     select count(*) from pg_check_visible('{t}');\n"
+                )
+            })
+            .concat();
+    let outs = [&stock, &ours].map(|s| {
+        let (mut w, mut r) = s.connect();
+        until_ready(&mut r);
+        F::Query("begin isolation level repeatable read; select 1".into())
+            .write(&mut w)
+            .unwrap();
+        until_ready(&mut r);
+        psql_sql(s, "vis342.sql", &sql)
+    });
+    assert!(outs[0].contains(" (9,0)\n"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,

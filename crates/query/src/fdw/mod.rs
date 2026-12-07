@@ -17,6 +17,7 @@
 //! re-initializes a rescanned node, so a rescan is a new `begin_scan`.
 
 pub(crate) mod file_fdw;
+pub(crate) mod postgres_fdw;
 
 use crate::exec::ExecCx;
 use crate::exec::expr::Row;
@@ -94,7 +95,9 @@ pub(crate) trait FdwRoutine: Sync {
         &self,
         cat: &CatalogSnapshot,
         relid: Oid,
+        scan: &ForeignScan,
         costs: bool,
+        verbose: bool,
         out: &mut crate::explain::format::Out,
     );
 
@@ -127,6 +130,15 @@ pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<&'static dy
         {
             Ok(&file_fdw::FileFdw)
         }
+        Some(p)
+            if p.prolang == 13
+                && p.probin
+                    .as_deref()
+                    .is_some_and(|l| contrib::library_stem(l) == "postgres_fdw")
+                && p.prosrc == "postgres_fdw_handler" =>
+        {
+            Ok(&postgres_fdw::PostgresFdw)
+        }
         _ => Err(crate::foreigncmds::call_handler(cat, handler)),
     }
 }
@@ -150,12 +162,19 @@ pub(crate) fn routine_by_relid(
     }
 }
 
-/// A validator: (catalogs, user, options, the catalog they are for).
-pub(crate) type Validator = fn(&CatalogSnapshot, Oid, &[String], Oid) -> Result<()>;
+/// A validator: (catalogs, user, session (for WARNINGs), options, the
+/// catalog they are for).
+pub(crate) type Validator =
+    fn(&CatalogSnapshot, Oid, &crate::Session, &[String], Oid) -> Result<()>;
 
 /// The validator function `prosrc` of a wrapper we implement, if it is one.
 pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
-    (prosrc == "file_fdw_validator").then_some(file_fdw::validator as _)
+    match prosrc {
+        "file_fdw_validator" => Some(file_fdw::validator as _),
+        "postgres_fdw_validator" => Some(postgres_fdw::option::validator as _),
+        "dblink_fdw_validator" => Some(crate::dblink::fdw_validator as _),
+        _ => None,
+    }
 }
 
 /// A scan of `relid` with quals `qual`: for a foreign table, its plan

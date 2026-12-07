@@ -77,6 +77,7 @@ pub fn lookup(
         "file_fdw" => {
             matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
         }
+        "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(template_stub),
         "seg" => seg::lookup(symbol),
         _ => None,
     }
@@ -124,6 +125,8 @@ pub fn is_module(module: &str) -> bool {
             | "tsm_system_rows"
             | "tsm_system_time"
             | "file_fdw"
+            | "dblink"
+            | "postgres_fdw"
             | "_int"
             | "isn"
             | "ltree"

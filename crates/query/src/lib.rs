@@ -90,6 +90,7 @@ mod constraints;
 mod contribtrig;
 mod conversioncmds;
 mod crypt;
+mod dblink;
 mod extstats_build;
 mod locmds;
 pub mod modules;
@@ -97,6 +98,9 @@ mod notify;
 mod passwordcheck;
 mod plan_advice;
 pub mod stash_advice;
+pub use fdw::postgres_fdw::connection::{
+    Cache as FdwConnCache, XactEvent as FdwXactEvent, xact_callback as fdw_xact_callback,
+};
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -415,6 +419,13 @@ pub struct Session {
     /// A parallel worker's session (`IsParallelWorker`): it starts no
     /// workers of its own.
     pub(crate) parallel_worker: bool,
+    /// contrib/dblink's connections.
+    pub(crate) dblink: RefCell<dblink::State>,
+    /// Environment variables the session set (regress.c `regress_setenv`):
+    /// what its libpq connections see.
+    pub(crate) env_vars: RefCell<std::collections::HashMap<String, String>>,
+    /// postgres_fdw's connection cache.
+    pub pgfdw: std::rc::Rc<RefCell<FdwConnCache>>,
 }
 
 /// What `pg_signal_backend` sends.
@@ -1025,6 +1036,7 @@ pub(crate) fn prepare_full(
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.inh_pins = ctx.xact.inh_pins();
     env.scan_advice = plan_advice::scan_advice(ctx, &queries);
+    env.join_advice = plan_advice::join_advice(ctx);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);

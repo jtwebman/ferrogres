@@ -625,8 +625,13 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         match lib.as_str() {
             "pg_overexplain" => ex.overexplain_plan(&prepared, sql),
             "pg_plan_advice" => {
-                let (fb, generated) =
-                    crate::plan_advice::explain(ctx, &prepared.plan, sql, opts.plan_advice);
+                let (fb, generated) = crate::plan_advice::explain(
+                    ctx,
+                    &prepared.plan,
+                    sql,
+                    opts.plan_advice,
+                    matches!(inner, parser::ast::Stmt::Execute(_)),
+                );
                 if let Some(fb) = fb {
                     text_multiline(&mut ex.out, "Supplied Plan Advice", &fb);
                 }
@@ -4053,12 +4058,19 @@ impl<'a> Ex<'a> {
                 // show_foreignscan_info: ExplainForeignScan
                 if let Plan::SeqScan {
                     relid,
-                    fdw: Some(_),
+                    fdw: Some(scan),
                     ..
                 } = p
                     && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
                 {
-                    r.explain_scan(self.cat, *relid, self.opts.costs, &mut self.out);
+                    r.explain_scan(
+                        self.cat,
+                        *relid,
+                        scan,
+                        self.opts.costs,
+                        self.opts.verbose,
+                        &mut self.out,
+                    );
                 }
                 if let Plan::CteScan { cte, .. } = p
                     && self.opts.analyze

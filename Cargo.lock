@@ -59,6 +59,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgclient"
+version = "0.1.0"
+dependencies = [
+ "types",
+ "wire",
+]
+
+[[package]]
 name = "plpgsql"
 version = "0.1.0"
 dependencies = [
@@ -80,6 +88,7 @@ dependencies = [
  "errors",
  "guc",
  "parser",
+ "pgclient",
  "storage",
  "types",
  "uca",

@@ -790,6 +790,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             qp: self.qp.clone(),
             unordered: self.unordered.clone(),
             en: self.en,
+            jadv: None,
             env: self.env,
             scanrels: self.scanrels,
             inh_rels: self.inh_rels,

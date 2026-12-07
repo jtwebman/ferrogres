@@ -450,6 +450,7 @@ impl<'a> Solver<'_, 'a> {
         req: &BTreeSet<usize>,
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
+        let disabled = disabled + self.advice_off(s, &method, i);
         let mut joinqual: Vec<usize> = (rest.iter().copied())
             .filter(|q| !used.contains(q))
             .collect();

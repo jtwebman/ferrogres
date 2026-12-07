@@ -139,6 +139,7 @@ impl Session {
         };
         sess.query.pl = Some(&plpgsql::HANDLER);
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
+        sess.xact.pgfdw = Some(sess.query.pgfdw.clone());
         sess.xact.notify = Some((
             sess.query.notify.clone(),
             shared.hub.clone(),

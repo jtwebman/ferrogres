@@ -11,6 +11,7 @@ contrib = { path = "../contrib" }
 errors = { path = "../errors" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
+pgclient = { path = "../pgclient" }
 storage = { path = "../storage" }
 types = { path = "../types" }
 uca = { path = "../uca" }
