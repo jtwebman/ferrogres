@@ -2247,7 +2247,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-324 EXPLAIN extension options and hooks: pg_overexplain, auto_explain, pg_plan_advice
-- status: todo
+- status: doing (p1-324)
 - deps: P0-8
 - owns: crates/query/src/explain, planner/executor hooks
 - do: EXPLAIN options range_table/debug, plan_advice, auto_explain (log on statement end), pg_stash_advice.
