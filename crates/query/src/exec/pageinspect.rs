@@ -16,11 +16,11 @@ const BYTEA: Oid = 17;
 const TID: Oid = 27;
 const INT8: Oid = 20;
 
-fn rows(v: Vec<Row>) -> Result<Rows> {
+pub(super) fn rows(v: Vec<Row>) -> Result<Rows> {
     Ok(Box::new(v.into_iter().map(Ok)))
 }
 
-fn su(cx: &FnCx, what: &str) -> Result<()> {
+pub(super) fn su(cx: &FnCx, what: &str) -> Result<()> {
     if !cx.env()?.superuser {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -30,42 +30,42 @@ fn su(cx: &FnCx, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn s(d: &Datum) -> String {
+pub(super) fn s(d: &Datum) -> String {
     String::from_utf8_lossy(d.as_bytes()).into_owned()
 }
 
-fn txt(v: impl AsRef<str>) -> Option<Datum> {
+pub(super) fn txt(v: impl AsRef<str>) -> Option<Datum> {
     Some(Datum::from_bytes(v.as_ref().as_bytes().to_vec()))
 }
 
-fn i16d(v: u16) -> Option<Datum> {
+pub(super) fn i16d(v: u16) -> Option<Datum> {
     Some(Datum::from_i16(v as i16))
 }
-fn i32d(v: i64) -> Option<Datum> {
+pub(super) fn i32d(v: i64) -> Option<Datum> {
     Some(Datum::from_i32(v as i32))
 }
-fn i64d(v: i64) -> Option<Datum> {
+pub(super) fn i64d(v: i64) -> Option<Datum> {
     Some(Datum::from_i64(v))
 }
-fn boold(v: bool) -> Option<Datum> {
+pub(super) fn boold(v: bool) -> Option<Datum> {
     Some(Datum::from_bool(v))
 }
-fn oidd(v: u32) -> Option<Datum> {
+pub(super) fn oidd(v: u32) -> Option<Datum> {
     Some(Datum::from_oid(v))
 }
 
-fn u16_at(p: &[u8], o: usize) -> u16 {
+pub(super) fn u16_at(p: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([p[o], p[o + 1]])
 }
-fn u32_at(p: &[u8], o: usize) -> u32 {
+pub(super) fn u32_at(p: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(p[o..o + 4].try_into().unwrap())
 }
-fn u64_at(p: &[u8], o: usize) -> u64 {
+pub(super) fn u64_at(p: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(p[o..o + 8].try_into().unwrap())
 }
 
 /// An `ItemPointerData` datum.
-fn tid(blk: u32, off: u16) -> Datum {
+pub(super) fn tid(blk: u32, off: u16) -> Datum {
     let mut b = [0u8; 6];
     b[0..2].copy_from_slice(&((blk >> 16) as u16).to_le_bytes());
     b[2..4].copy_from_slice(&(blk as u16).to_le_bytes());
@@ -74,7 +74,7 @@ fn tid(blk: u32, off: u16) -> Datum {
 }
 
 /// The tid stored at `p[o..]`.
-fn tid_at(p: &[u8], o: usize) -> Datum {
+pub(super) fn tid_at(p: &[u8], o: usize) -> Datum {
     Datum::from_bytes(p[o..o + 6].to_vec())
 }
 
@@ -110,11 +110,11 @@ fn raw(d: &Datum) -> Result<&[u8]> {
     Ok(b)
 }
 
-fn is_new(p: &[u8]) -> bool {
+pub(super) fn is_new(p: &[u8]) -> bool {
     page::is_new(p)
 }
 
-fn special_size(p: &[u8]) -> usize {
+pub(super) fn special_size(p: &[u8]) -> usize {
     BLCKSZ - u16_at(p, 16) as usize
 }
 
@@ -132,11 +132,11 @@ fn check_special(p: &[u8], what: &str, expect: usize) -> Result<()> {
     Ok(())
 }
 
-fn max_off(p: &[u8]) -> u16 {
+pub(super) fn max_off(p: &[u8]) -> u16 {
     page::max_offset(p)
 }
 
-fn item(p: &[u8], n: u16) -> Result<&[u8]> {
+pub(super) fn item(p: &[u8], n: u16) -> Result<&[u8]> {
     let id = page::item_id(p, n);
     if id.flags == page::LP_UNUSED {
         return Err(error!(sqlstate::INTERNAL_ERROR, "invalid ItemId"));
@@ -146,28 +146,29 @@ fn item(p: &[u8], n: u16) -> Result<&[u8]> {
         .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "invalid ItemId"))
 }
 
-fn is_dead(p: &[u8], n: u16) -> bool {
+pub(super) fn is_dead(p: &[u8], n: u16) -> bool {
     page::item_id(p, n).flags == page::LP_DEAD
 }
 
 /// `PageGetFreeSpace`.
-fn free_space(p: &[u8]) -> i64 {
+pub(super) fn free_space(p: &[u8]) -> i64 {
     let (lo, up) = (u16_at(p, 12) as i64, u16_at(p, 14) as i64);
     (up - lo - 4).max(0)
 }
 
 // ---- relation access ----
 
-struct Rel<'a> {
+pub(super) struct Rel<'a> {
     /// `None` for a relation without storage.
-    loc: Option<RelFileLocator>,
-    cluster: &'a storage::Cluster,
-    name: String,
-    relkind: u8,
-    relam: Oid,
+    pub(super) relid: Oid,
+    pub(super) loc: Option<RelFileLocator>,
+    pub(super) cluster: &'a storage::Cluster,
+    pub(super) name: String,
+    pub(super) relkind: u8,
+    pub(super) relam: Oid,
 }
 
-fn open<'a>(cx: &'a FnCx, relid: Oid) -> Result<Rel<'a>> {
+pub(super) fn open<'a>(cx: &'a FnCx, relid: Oid) -> Result<Rel<'a>> {
     let cat = cx.io.cat;
     let r = cat.rel(relid).ok_or_else(|| {
         error!(
@@ -177,6 +178,7 @@ fn open<'a>(cx: &'a FnCx, relid: Oid) -> Result<Rel<'a>> {
     })?;
     let c = cx.env()?.xact.cluster();
     Ok(Rel {
+        relid,
         loc: if matches!(r.relkind, b'r' | b'i' | b'S' | b't' | b'm') {
             Some(cat.locator(c, relid)?)
         } else {
@@ -189,19 +191,19 @@ fn open<'a>(cx: &'a FnCx, relid: Oid) -> Result<Rel<'a>> {
     })
 }
 
-fn open_name<'a>(cx: &'a FnCx, name: &Datum) -> Result<Rel<'a>> {
+pub(super) fn open_name<'a>(cx: &'a FnCx, name: &Datum) -> Result<Rel<'a>> {
     let id = super::regproc::input(cx.io, 2205, &s(name))?;
     open(cx, id)
 }
 
 impl Rel<'_> {
-    fn nblocks(&self, f: Fork) -> Result<u32> {
+    pub(super) fn nblocks(&self, f: Fork) -> Result<u32> {
         self.cluster.fork_nblocks(self.loc.unwrap(), f)
     }
-    fn page(&self, f: Fork, blk: u32) -> Result<Box<[u8; BLCKSZ]>> {
+    pub(super) fn page(&self, f: Fork, blk: u32) -> Result<Box<[u8; BLCKSZ]>> {
         self.cluster.read_page(self.loc.unwrap(), f, blk)
     }
-    fn must_be(&self, am: Oid, what: &str) -> Result<()> {
+    pub(super) fn must_be(&self, am: Oid, what: &str) -> Result<()> {
         if self.relkind != b'i' || self.relam != am {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -587,14 +589,14 @@ const BTP_HALF_DEAD: u16 = 16;
 const BTP_HAS_FULLXID: u16 = 256;
 const BTREE_AM_OID: Oid = 403;
 
-struct BtOpaque {
-    prev: u32,
-    next: u32,
-    level: u32,
-    flags: u16,
+pub(super) struct BtOpaque {
+    pub(super) prev: u32,
+    pub(super) next: u32,
+    pub(super) level: u32,
+    pub(super) flags: u16,
 }
 
-fn bt_opaque(p: &[u8]) -> BtOpaque {
+pub(super) fn bt_opaque(p: &[u8]) -> BtOpaque {
     let o = BLCKSZ - 16;
     BtOpaque {
         prev: u32_at(p, o),

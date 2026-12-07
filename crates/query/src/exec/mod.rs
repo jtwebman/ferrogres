@@ -22,6 +22,7 @@ mod mergejoin;
 pub mod modify;
 pub mod pageinspect;
 mod parallel;
+pub mod pgstattuple;
 mod phj;
 pub mod pubfuncs;
 pub mod rangefuncs;
