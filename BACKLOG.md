@@ -2114,7 +2114,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: top-level UNION ALL always flattens (flatten_simple_union_all) once the appendrel path has Parallel Append over leaves (partition_prune 4389, select_parallel 1199), LIMIT passed down to leaves (union 1731) and partition_prune runtime is back to ~4 s; CREATE INDEX with a custom btree operator class works (select_parallel 1416, int4_custom_ops); select_parallel 1261 (Result below Gather Merge, scan column order); EXPLAIN ANALYZE lists an index scan's own SubPlan under the scan (2095 gap).
 
 ### P1-310 partition_join leftovers (22): LATERAL via ph_lateral over partitions, single-case hunks, parent column widths
-- status: doing (p1-310)
+- status: done. partition_join 22 → 12 (with P1-311): semi/anti joins with parameterized inner index scans (+ Memoize when unique), OR join clauses as BitmapOr, partitionwise semi joins match stock (no semi-join row reduction in child index costs, JoinOrder::order shared with EXPLAIN), TABLESAMPLE over sub-partitions partitionwise, empty-rel LEFT JOIN constant-FALSE qual as the rel's filter, LATERAL-ness decided before nulling unused subquery outputs. Leftovers in P1-315 (LATERAL/PHV param paths) and: 2549/2566 Subquery Scan for DELETE row-mark whole-row, 3656/3672 cheaper plan than stock, 1710 Result under Sort display, parent column widths.
 - deps: P1-307, P1-308
 - owns: crates/query/src/plan/ (pullup.rs, partwise.rs)
 - done when: partition_join's LATERAL hunks (lateral refs carried through PHVs over partitioned rels; P1-300 did plain tables); 2549 (extra Materialize above a LATERAL subquery in DELETE), 1710 (Result under Sort), 1905 (outer-join reordering with an empty rel), 834 (Merge Append on a PHV expression), 781/939 (parameterized index scan through a PHV in a child join), 3656, multi-level TABLESAMPLE; partitioned parents' column widths as the children's weighted average (set_append_rel_size); parallel paths over partitionwise joins.
@@ -2138,7 +2138,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join's hunks not owned by P1-310 (PHV/LATERAL params, param.rs) or P1-311 (sublinks/pullup) are fixed or triaged into tasks: 6946 (cost tie, FP sum order), 7879 (unique-key counting), 7527/7543 (empty-rel size), join removal / outer-join reduction / costing hunks; join hunk count down, nothing else worse.
 
 ### P2-62 SPI / PL/pgSQL / SQL-function cached plans revalidate after concurrent DDL
-- status: doing (p2-62)
+- status: done. All 18 lock-wait cases differed from stock (stale plans read dropped files, corrupted line pointers, inserted past a new unique index; SQL functions / EXECUTE / SPI cursors took no locks). Spi::recheck (CheckCachedPlan: lock, compare against catalogs taken up via accept_invalidations, replan), SPI analysis locks before planning, SQL functions lock and replan per statement, EXECUTE locks generic plans (restart keeps the first snapshot like stock). Stock test cached_plan_revalidation (38 scenarios). Batch fix: parse/query trees moved not cloned (deep Clone overflowed the stack; stack_depth). Extended protocol → P2-63.
 - deps: P2-61, P2-42
 - owns: crates/query (spi.rs, plpgsql plan caching, sqlfunc.rs, plan cache revalidation)
 - do: from P2-61's gaps: SPI now locks a statement's relations each run (AcquireExecutorLocks) but a lock wait that sees committed DDL doesn't replan, so a PL/pgSQL statement whose plan was cached before ALTER TABLE / DROP INDEX / CREATE INDEX / column type change keeps the old plan (stock: plancache.c CheckCachedPlan → is_valid false → RevalidateCachedQuery re-analyzes and replans; also generic vs custom plan choice). Find the concrete wrong results / errors (dropped index scanned, dropped column read, added column missing from SELECT *), fix through one revalidation path shared with P2-42's accept_invalidations, and cover SQL functions and cursors (OPEN/FETCH) too.
@@ -2998,6 +2998,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-310: partition_join 22→12
+- P2-62: cached plans revalidate after DDL (data corruption fixes)
 - P1-311: memoize passes; views keep FOR UPDATE
 - P1-313: shared-catalog changes reach other databases
 - P1-144: no catalog-reload stalls on shared DDL
