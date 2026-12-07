@@ -1531,3 +1531,28 @@ fn compute_tsvector_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
         )],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small tables are read whole; big ones give `n` distinct blocks in
+    /// order, and the reservoir replaces about n ln(N/n) rows.
+    #[test]
+    fn samplers() {
+        let mut p = Prng::seed(1);
+        assert_eq!(sample_blocks(5, 10, &mut p), vec![0, 1, 2, 3, 4]);
+        let b = sample_blocks(1000, 30, &mut p);
+        assert_eq!(b.len(), 30);
+        assert!(b.windows(2).all(|w| w[0] < w[1]) && b[29] < 1000);
+        let (n, total) = (100, 100_000.0);
+        let mut rs = Reservoir::new(n);
+        let (mut t, mut picked) = (n as f64, 0);
+        while t < total {
+            t += rs.next_s(t, n) + 1.0;
+            picked += 1;
+        }
+        // expected 100 * ln(1000) ~ 690
+        assert!((500..900).contains(&picked), "{picked}");
+    }
+}
