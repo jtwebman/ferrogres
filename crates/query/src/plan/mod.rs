@@ -1391,9 +1391,26 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
             }
         }
     }
+    // (preprocess_expression's EXPRKIND_QUAL ones: WHERE, JOIN/ON, HAVING)
+    let quals: Vec<*const Expr> = {
+        fn join(n: &JoinNode, out: &mut Vec<*const Expr>) {
+            if let JoinNode::Join(j) = n {
+                join(&j.larg, out);
+                join(&j.rarg, out);
+                out.extend(j.quals.as_ref().map(|e| e as *const Expr));
+            }
+        }
+        let mut v: Vec<*const Expr> = (q.jointree.quals.iter().chain(&q.having_qual))
+            .map(|e| e as *const Expr)
+            .collect();
+        q.jointree.fromlist.iter().for_each(|n| join(n, &mut v));
+        v
+    };
+    let top = |e: &Expr| quals.contains(&(e as *const Expr));
     if g.phv_cols.len() == base {
         for e in q.exprs_mut() {
-            convert_sublinks(g, e)?;
+            let t = top(e);
+            convert_sublinks(g, e, t)?;
         }
         return Ok(());
     }
@@ -1418,11 +1435,12 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
             });
         }
         for mut h in hits {
-            convert_sublinks(g, &mut h)?;
+            convert_sublinks(g, &mut h, false)?;
             init_plans_shown(g, &h);
         }
         for e in &mut es[i..j] {
-            convert_sublinks(g, e)?;
+            let t = top(e);
+            convert_sublinks(g, e, t)?;
         }
         i = j;
     }
@@ -1456,8 +1474,10 @@ fn init_plans_shown(g: &mut Glob, e: &Expr) {
     });
 }
 
-/// Each SubLink in `e` becomes a SubPlan.
-fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
+/// Each SubLink in `e` becomes a SubPlan. `top`: `e` is a qual, whose
+/// AND/OR tree's sublinks need not tell FALSE from NULL
+/// (subselect.c process_sublinks_mutator `isTopQual`).
+fn convert_sublinks(g: &mut Glob, e: &mut Expr, top: bool) -> Result<()> {
     // a copy of a RESULT entry's PlaceHolderVar ([`convert_level_sublinks`])
     if let Expr::Var(v) = e
         && v.varlevelsup == 0
@@ -1465,19 +1485,20 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
             (g.phv_cols.iter()).position(|c| (c.0, c.1, c.2) == (g.level(), v.varno, v.varattno))
     {
         let mut c = g.phv_cols[i].3.clone();
-        convert_sublinks(g, &mut c)?;
+        convert_sublinks(g, &mut c, false)?;
         g.phv_cols[i].4.push(c);
         return Ok(());
     }
+    let child_top = top && matches!(e, Expr::Bool(b) if b.boolop != BoolExprType::Not);
     for c in e.children_mut() {
-        convert_sublinks(g, c)?;
+        convert_sublinks(g, c, child_top)?;
     }
-    make_subplan(g, e, None)
+    make_subplan(g, e, None, top)
 }
 
 /// `make_subplan` of SubLink `e` (`name`: its plan name's prefix, if not
 /// its type's).
-fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>) -> Result<()> {
+fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Result<()> {
     let Expr::SubLink(s) = e else {
         return Ok(());
     };
@@ -1537,12 +1558,13 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>) -> Result<()> {
     // (a PlaceHolderVar in them is the level's own, converted there)
     let phv_cols = std::mem::take(&mut g.phv_cols);
     for a in &mut args {
-        convert_sublinks(g, a)?;
+        convert_sublinks(g, a, false)?;
     }
     g.phv_cols = phv_cols;
+    let unknown_eq_false = top;
     let use_hash_table = s.sub_link_type == SubLinkType::Any
         && par_params.is_empty()
-        && subplan_is_hashable(g, &plan, level)
+        && subplan_is_hashable(g, &plan, level, unknown_eq_false)
         && testexpr
             .as_ref()
             .is_some_and(|t| testexpr_is_hashable(g.cat, t, &param_ids));
@@ -1563,6 +1585,7 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>) -> Result<()> {
     let mut sp = SubPlan {
         cost: Default::default(),
         use_hash_table,
+        unknown_eq_false,
         sub_link_type: s.sub_link_type,
         testexpr,
         param_ids,
@@ -1592,7 +1615,7 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>) -> Result<()> {
         && let Some(any) = sublinks::exists_to_any(g.cat, &sub)
     {
         let mut ae = Expr::SubLink(Box::new(any));
-        make_subplan(g, &mut ae, Some("exists_to_any"))?;
+        make_subplan(g, &mut ae, Some("exists_to_any"), true)?;
         if let Expr::SubPlan(a) = ae
             && a.use_hash_table
         {
@@ -1633,7 +1656,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
 /// (`EstimateSubplanHashTableSpace`).
 // ponytail: always sized with the second (NULL-keys) table, as for
 // unknownEqFalse = false; only matters right at the memory limit.
-fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
+fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize, unknown_eq_false: bool) -> bool {
     let Some(est) = glob_estimator(g) else {
         return false;
     };
@@ -1643,7 +1666,13 @@ fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
         buckets * 16.0 + n * (16.0 + ((e.width.max(0) as f64) / 8.0).ceil() * 8.0)
     };
     let n = e.rows;
-    let total = space(n) + space((n / 16.0).max(1.0));
+    // (EstimateSubplanHashTableSpace: no hashnulls table if unknownEqFalse)
+    let total = space(n)
+        + if unknown_eq_false {
+            0.0
+        } else {
+            space((n / 16.0).max(1.0))
+        };
     total < est.cp.work_mem * 1024.0 * est.cp.hash_mem_multiplier
 }
 
@@ -5173,9 +5202,19 @@ fn upper_expr(
     // Under grouping sets a variable-free group key read anywhere but as
     // its own output column is a separate PlaceHolderVar, never nulled by
     // the grouping step (matches optimizer/util/var.c
-    // mark_nullable_by_grouping: each one gets a new phid).
-    if let Some(i) = (groups.iter()).position(|g| *g == e && !(gsets && g.vars().is_empty())) {
-        return agg_var(i + 1, e);
+    // mark_nullable_by_grouping: each one gets a new phid). The input
+    // computes it, so a group with no input row reads NULL.
+    if let Some(i) = groups.iter().position(|g| *g == e) {
+        if !(gsets && e.vars().is_empty()) {
+            return agg_var(i + 1, e);
+        }
+        return crate::analyze::var(
+            GSET_PHV_VARNO,
+            (i + 1) as i16,
+            e.typ(),
+            e.typmod(),
+            e.collation(),
+        );
     }
     if let Expr::Aggref(a) = e {
         let j = aggs.iter().position(|x| x == &**a).unwrap_or_else(|| {
@@ -5530,9 +5569,12 @@ impl Planner<'_, '_> {
             pos[i] = c;
         }
         let groups: Vec<&Expr> = order.iter().map(|&i| gc_groups[i]).collect();
-        let upper: Vec<&Expr> = q
-            .target_list
-            .iter()
+        // (a grouped output column is its group key's column)
+        let upper: Vec<&Expr> = (q.target_list.iter())
+            .filter(|t| {
+                !(t.ressortgroupref > 0
+                    && gc.iter().any(|g| g.tle_sort_group_ref == t.ressortgroupref))
+            })
             .map(|t| &t.expr)
             .chain(&q.having_qual)
             .collect();
@@ -5579,7 +5621,10 @@ impl Planner<'_, '_> {
             }
         }
         let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
-        input_tlist.extend(vars.iter().map(|v| Expr::Var(v.clone())));
+        input_tlist.extend(vars.iter().map(|v| match v.varno {
+            GSET_PHV_VARNO => groups[v.varattno as usize - 1].clone(),
+            _ => Expr::Var(v.clone()),
+        }));
         let mut aggs = Vec::new();
         let mut gfs = Vec::new();
         let tlist: Vec<Expr> = q

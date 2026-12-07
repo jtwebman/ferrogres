@@ -696,7 +696,12 @@ impl Build<'_> {
                 rels_of(&j.rarg, &mut rrels);
                 let (mut rpool, mut onq) = (Vec::new(), Vec::new());
                 let mut lhs = BTreeSet::new();
+                // the ON conjuncts of the RHS's inner joins reading the LHS
+                // (a pulled-up IN subquery's LATERAL references) are the
+                // semi join's, before its WHERE (lower in the tree)
                 let mut qs = Vec::new();
+                let mut rarg = j.rarg.clone();
+                lateral_on_quals(&mut rarg, &rrels, &mut qs);
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut qs);
                 }
@@ -719,7 +724,7 @@ impl Build<'_> {
                 if lhs.is_empty() {
                     lhs = lrels;
                 }
-                let right = self.problem(&[&j.rarg], rpool, j.jointype != JoinType::Semi);
+                let right = self.problem(&[&rarg], rpool, j.jointype != JoinType::Semi);
                 // a semi join's quals join the equivalence classes (an
                 // anti join's are outer-join quals)
                 let (mut on, mut uniq) = (Vec::new(), Vec::new());
@@ -911,6 +916,25 @@ impl Build<'_> {
             }
             Item::Semi(sj) => self.place(&mut sj.right, c),
         }
+    }
+}
+
+/// Move the ON conjuncts of `n`'s inner joins that read relations
+/// outside `rels` to `out`.
+fn lateral_on_quals(n: &mut JoinNode, rels: &BTreeSet<usize>, out: &mut Vec<Expr>) {
+    let JoinNode::Join(j) = n else { return };
+    if j.jointype != JoinType::Inner {
+        return;
+    }
+    lateral_on_quals(&mut j.larg, rels, out);
+    lateral_on_quals(&mut j.rarg, rels, out);
+    if let Some(q) = j.quals.take() {
+        let mut cs = Vec::new();
+        conjuncts(q, &mut cs);
+        let (away, stay): (Vec<Expr>, Vec<Expr>) =
+            cs.into_iter().partition(|c| !varnos(c).is_subset(rels));
+        out.extend(away);
+        j.quals = (!stay.is_empty()).then(|| super::sublinks::and_of(stay));
     }
 }
 
@@ -4878,8 +4902,14 @@ impl<'a> Solver<'_, 'a> {
                         req: req.clone(),
                     });
                 }
-                if !gate.is_empty() {
-                    best.shape = Rc::new(Shape::Gate(best.shape.clone(), gate.clone()));
+                // (a single item: its volatile ones too, as it has no join
+                // quals to take them)
+                let mut g = gate.clone();
+                if !matches!(&*best.shape, Shape::Join { .. }) {
+                    g.extend(&vol);
+                }
+                if !g.is_empty() {
+                    best.shape = Rc::new(Shape::Gate(best.shape.clone(), g));
                 }
             }
         }

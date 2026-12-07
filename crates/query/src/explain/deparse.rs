@@ -395,6 +395,15 @@ impl<'a> Ex<'a> {
                     return Def::Aggref(ag, child, lvl);
                 }
             }
+        } else if varno == GSET_PHV_VARNO {
+            if let Some(Plan::Agg { layout, child, .. }) = find(
+                ctx,
+                &|p| matches!(p, Plan::Agg { layout, .. } if layout.contains(&(varno, attno))),
+            ) && let Some(i) = layout.iter().position(|&l| l == (varno, attno))
+                && let Some(c) = out_col(child, i, lvl)
+            {
+                return Def::Expr(c);
+            }
         } else if varno == PARTIAL_VARNO {
             if let Some(Plan::Agg { aggs, child, .. }) = find(ctx, &|p| {
                 matches!(p, Plan::Agg { split: AggSplit::Initial, layout, .. }
