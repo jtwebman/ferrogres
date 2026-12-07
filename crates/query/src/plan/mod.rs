@@ -4007,6 +4007,14 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
 /// The other relations the lateral PlaceHolderVars evaluated at `rti`'s
 /// scan read (placeholder.c `ph_lateral`; a join PlaceHolderVar's: the
 /// relations evaluating it).
+/// `rti` is in the `ph_eval_at` of a join PlaceHolderVar with LATERAL
+/// references (its `lateral_relids` has them: create_lateral_join_info).
+pub(super) fn join_phv_lateral(q: &Query, rti: usize) -> bool {
+    (q.placeholders.iter())
+        .filter(|p| p.eval_at.len() > 1 && p.eval_at.contains(&rti))
+        .any(|p| !sublinks::level_varnos(&p.expr, 0).is_subset(&p.eval_at))
+}
+
 pub(super) fn phv_lateral(q: &Query, rti: usize) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for p in q
@@ -8104,7 +8112,8 @@ impl Planner<'_, '_> {
                                     // a table computing lateral PlaceHolderVars:
                                     // its seq scan is parameterized too
                                     || (self.join_wants.contains_key(&rti)
-                                        && !self.phv_lateral(rti).is_empty())
+                                        && (!self.phv_lateral(rti).is_empty()
+                                            || join_phv_lateral(self.q, rti)))
                                     // a TID scan is a path too (parameterized
                                     // by a join clause on ctid: tidpath.c)
                                     || (self.join_wants.contains_key(&rti) && cols.contains(&-1))

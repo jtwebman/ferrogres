@@ -4747,7 +4747,7 @@ impl<'a> Solver<'_, 'a> {
             .filter(|(it, _)| !matches!(it, Item::Semi(_)))
             .flat_map(|(_, r)| r.relids.iter().copied())
             .collect();
-        *self.joininfo.borrow_mut() = (self.lateral.is_empty() && self.kid.is_none()).then(|| {
+        *self.joininfo.borrow_mut() = self.kid.is_none().then(|| {
             (p.clauses.iter().map(|&c| (c, None)))
                 .chain(
                     (p.ojs.iter().enumerate())

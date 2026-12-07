@@ -514,9 +514,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     _ if kept.is_some() && !lateral => Some(kept.map(|r| r + q.rtable.len())),
                     [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
                     // a join's, read only above the join search
-                    [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => {
-                        Some(None)
-                    }
+                    [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => Some(None),
                     _ => None,
                 }
             }
@@ -704,7 +702,21 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let mut pp = s.path.clone();
     let side = pp.steps.pop().unwrap();
     if !empty {
-        *node_at(q, &s.path) = from_node(items);
+        let mut n = from_node(items);
+        // (a variable-free conjunct stays the FROM list's gating qual:
+        // distribute_qual_to_rels' qualscope)
+        if let JoinNode::Join(j) = &mut n {
+            let (consts, rest): (Vec<Expr>, Vec<Expr>) = wq.into_iter().partition(|e| {
+                level_varnos(e, 0).is_empty()
+                    && !matches!(e, Expr::SubLink(_))
+                    && !super::cost::func_volatility(cat, e, b'v')
+            });
+            wq = rest;
+            if !consts.is_empty() {
+                j.quals = Some(and_of(consts));
+            }
+        }
+        *node_at(q, &s.path) = n;
         let JoinNode::Join(j) = node_at(q, &pp) else {
             unreachable!()
         };
