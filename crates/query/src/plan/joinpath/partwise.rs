@@ -1993,6 +1993,14 @@ impl Builder<'_> {
         // Append's keys are the first matching columns)
         let order = self.join_order.order(relids, &canon);
         canon = order.into_iter().map(|i| canon[i]).collect();
+        // a Merge Append's keys: the first members among the columns
+        // needed above, else expressions each child computes after them
+        // (prepare_sort_from_pathkeys over the child joins' targets)
+        let (sk, kexprs) = match merge {
+            Some(keys) => self.sort_keys(&canon, keys, |c| self.needed_above(c, relids)),
+            None => (Vec::new(), Vec::new()),
+        };
+        let computed = merge.is_some_and(|k| sk.len() == k.len());
         let mut out: Vec<Plan> = Vec::new();
         for (kd, p) in built {
             let tlist: Vec<Expr> = (canon.iter())
@@ -2017,6 +2025,24 @@ impl Builder<'_> {
                 out.extend(flat);
                 continue;
             }
+            let mut tlist = tlist;
+            if computed {
+                for e in &kexprs {
+                    let mut e = e.clone();
+                    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                        if d != 0 || v.varlevelsup != 0 {
+                            return None;
+                        }
+                        let (r, a) = kd.fwd(v.varno, v.varattno);
+                        Some(Expr::Var(Var {
+                            varno: r,
+                            varattno: a,
+                            ..v.clone()
+                        }))
+                    });
+                    tlist.push(e);
+                }
+            }
             out.push(Plan::Project {
                 tlist,
                 layout: canon.clone(),
@@ -2040,7 +2066,14 @@ impl Builder<'_> {
         };
         // (the merge keys over the parent join's columns; keys it can't
         // name sort the plain Append instead)
-        if let Some(keys) = merge {
+        if computed && let Plan::Append { merge, exprs, .. } = &mut append {
+            *merge = sk;
+            // (shown over the parent join: its PlaceHolderVars' expressions)
+            *exprs = kexprs;
+            for e in exprs.iter_mut() {
+                self.expand_phvs(e);
+            }
+        } else if let Some(keys) = merge {
             match self.sort(append.clone(), keys) {
                 Plan::Sort {
                     keys: sk, exprs, ..

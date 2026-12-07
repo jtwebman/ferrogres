@@ -294,9 +294,14 @@ fn ineq_histogram_selectivity(
         let nmatch = h.values.iter().filter(|x| call(f, x, cv)).count();
         return cutoff_clamp(nmatch as f64 / n as f64);
     }
+    // (a probe of the first or last entry: get_actual_variable_range's
+    // index end point, here taken to be the histogram's)
+    let end_ok = n > 2 && actual_range_index(cat, s, h.op);
+    let mut have_end = false;
     let (mut lo, mut hi) = (0, n);
     while lo < hi {
         let probe = (lo + hi) / 2;
+        have_end |= end_ok && (probe == 0 || probe == n - 1);
         let mut ltcmp = call(f, &h.values[probe], cv);
         if isgt {
             ltcmp = !ltcmp;
@@ -357,7 +362,29 @@ fn ineq_histogram_selectivity(
         }
         histfrac
     };
-    cutoff_clamp(if isgt { 1.0 - histfrac } else { histfrac })
+    let hist_selec = if isgt { 1.0 - histfrac } else { histfrac };
+    match have_end {
+        true => hist_selec.clamp(0.0, 1.0),
+        false => cutoff_clamp(hist_selec),
+    }
+}
+
+/// `get_actual_variable_range` can read the column's end points: a plain
+/// table's btree index leads with it, sorted by `sortop`'s family.
+// ponytail: the index's actual min/max are taken to be the histogram's
+fn actual_range_index(cat: &CatalogSnapshot, s: &ColStat, sortop: Oid) -> bool {
+    if s.inh || s.relid == 0 || s.attno <= 0 {
+        return false;
+    }
+    cat.indexes_of(s.relid).any(|ind| {
+        ind.indisvalid
+            && ind.indpred.is_none()
+            && ind.indkey.first() == Some(&s.attno)
+            && (ind.indclass.first().and_then(|&c| cat.opclass(c))).is_some_and(|o| {
+                cat.amops_of(sortop)
+                    .any(|a| a.amopmethod == 403 && a.amopfamily == o.opcfamily)
+            })
+    })
 }
 
 /// `convert_to_scalar`: the value and the bin's bounds on one scale.
@@ -971,6 +998,13 @@ pub(crate) fn mergejoinscansel(
             sel.2 = (sel.2 + nullfrac(rst)).clamp(0.0, 1.0);
             sel.3 = (sel.3 + nullfrac(rst)).clamp(0.0, 1.0);
         }
+    }
+    // (start >= end is disbelieved)
+    if sel.0 >= sel.1 {
+        (sel.0, sel.1) = (0.0, 1.0);
+    }
+    if sel.2 >= sel.3 {
+        (sel.2, sel.3) = (0.0, 1.0);
     }
     sel
 }

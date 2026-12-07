@@ -550,7 +550,7 @@ impl<'a> Solver<'_, 'a> {
     /// parameterized join made it before: the member of `required` first.
     fn made(&self, c: usize, required: &BTreeSet<usize>) {
         let mut m = self.ec_made.borrow_mut();
-        if !m.joins.contains(&c) && !m.first.contains_key(&c) {
+        if !m.joins.contains(&c) && !m.first.contains_key(&c) && !m.index.contains_key(&c) {
             m.first.insert(c, required.clone());
         }
     }
