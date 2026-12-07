@@ -521,7 +521,8 @@ pub(crate) fn scan_node(
             exprs,
             operation: None,
             remote,
-            cost: None, sorted: false,
+            cost: None,
+            sorted: false,
         })),
     ))
 }

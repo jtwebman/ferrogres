@@ -4550,7 +4550,8 @@ fn foreign_direct_plan(
             exprs: f.exprs.clone(),
             operation: Some(q.command_type),
             remote: Vec::new(),
-            cost: None, sorted: false,
+            cost: None,
+            sorted: false,
         })),
     }))
 }
@@ -5213,7 +5214,9 @@ fn has_pathkeys(mut p: &Plan) -> bool {
     loop {
         p = match p {
             Plan::Sort { .. } => return true,
-            Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. } => return f.sorted,
+            Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. } => {
+                return f.sorted;
+            }
             Plan::Agg { sets: Some(s), .. } => {
                 let r = &s.rollups;
                 return r.len() == 1 && r[0].hashed.is_none() && r[0].lens[0] > 0;
@@ -6640,7 +6643,7 @@ impl Planner<'_, '_> {
         // estimate_num_groups of processed_groupClause
         let gc = self.group_clause();
         let gexprs: Vec<&Expr> = (gc.iter())
-            .map(|g| &tl[sort_group_col(&tl, g)].expr)
+            .map(|g| &tl[sort_group_col(tl, g)].expr)
             .collect();
         let groups = if gexprs.is_empty() {
             1.0
@@ -6675,7 +6678,11 @@ impl Planner<'_, '_> {
             local: local || !top_quals.is_empty(),
             target,
             having,
-            group: q.group_clause.iter().map(|g| g.tle_sort_group_ref).collect(),
+            group: q
+                .group_clause
+                .iter()
+                .map(|g| g.tle_sort_group_ref)
+                .collect(),
             groups,
             ngroup_cols: gc.len(),
             trans,
@@ -6688,7 +6695,10 @@ impl Planner<'_, '_> {
         // setrefs.c fix_upper_expr over the scan's tlist (search_indexed_tlist_for_non_var)
         fn over(e: &Expr, tl: &[Expr]) -> Expr {
             // (search_indexed_tlist_for_non_var leaves a Const)
-            if let Some(i) = tl.iter().position(|t| t == e && !matches!(e, Expr::Const(_))) {
+            if let Some(i) = tl
+                .iter()
+                .position(|t| t == e && !matches!(e, Expr::Const(_)))
+            {
                 return crate::analyze::var(
                     FDW_VARNO,
                     i as i16 + 1,
@@ -6711,7 +6721,9 @@ impl Planner<'_, '_> {
             child: Some(Box::new(Plan::ForeignRel {
                 relid,
                 relids,
-                layout: (1..=gp.tlist.len() as i16).map(|a| (FDW_VARNO, a)).collect(),
+                layout: (1..=gp.tlist.len() as i16)
+                    .map(|a| (FDW_VARNO, a))
+                    .collect(),
                 tlist: gp.tlist,
                 qual,
                 fdw: Box::new(gp.scan),

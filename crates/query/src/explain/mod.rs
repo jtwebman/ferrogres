@@ -5385,8 +5385,9 @@ impl<'a> Estimator<'a> {
                     (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
                 };
                 insert(size.tuples);
-                let quals: Vec<&Expr> =
-                    (qual.iter().chain(&f.remote)).chain(merged.iter().copied()).collect();
+                let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))
+                    .chain(merged.iter().copied())
+                    .collect();
                 let qc = self.qual_cost(quals.iter().copied());
                 let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
                 insert(rows);

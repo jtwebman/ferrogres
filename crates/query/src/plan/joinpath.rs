@@ -8276,7 +8276,8 @@ impl Builder<'_> {
                 exprs,
                 operation: None,
                 remote: Vec::new(),
-                cost: None, sorted: false,
+                cost: None,
+                sorted: false,
             }),
             cost: (est.startup, est.total, est.rows),
         }

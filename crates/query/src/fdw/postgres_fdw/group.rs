@@ -175,7 +175,9 @@ pub(super) fn push_group(g: &GroupRel) -> Option<GroupPlan> {
     let private = vec![
         new_sql,
         String::new(),
-        p.get(2).cloned().unwrap_or_else(|| o.fetch_size.to_string()),
+        p.get(2)
+            .cloned()
+            .unwrap_or_else(|| o.fetch_size.to_string()),
         String::new(),
         (marks.iter())
             .map(|(o, n)| format!("{o}:{n}"))
@@ -195,7 +197,8 @@ pub(super) fn push_group(g: &GroupRel) -> Option<GroupPlan> {
             exprs: params,
             operation: None,
             remote: Vec::new(),
-            cost: None, sorted: false,
+            cost: None,
+            sorted: false,
         },
         tlist: tlist.into_iter().map(|(e, _)| e).collect(),
         local,

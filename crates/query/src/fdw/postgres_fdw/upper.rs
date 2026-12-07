@@ -93,7 +93,10 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
     let mut retrieved = rows;
     if f.group_sorted.is_some()
         && let Some(c) = p.get(9)
-        && let [s, t, r] = c.split(':').filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()[..]
+        && let [s, t, r] = c
+            .split(':')
+            .filter_map(|x| x.parse().ok())
+            .collect::<Vec<f64>>()[..]
     {
         (bare_startup, run, retrieved) = (s, t - s, r);
     }
