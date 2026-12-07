@@ -6423,7 +6423,6 @@ impl Planner<'_, '_> {
             }
             let pruning = env.enable.partition_pruning;
             let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
-                .filter(|(r, _)| !self.virt.contains_key(r))
                 .filter_map(|(&rti, (scans, quals))| {
                     let (relid, relkind) = match q.rte(rti).kind {
                         RteKind::Relation { relid, relkind, .. } => (relid, relkind),

@@ -7485,7 +7485,6 @@ impl Planner<'_, '_> {
         let mut pre = Vec::new();
         let mut phv_only: Vec<usize> = Vec::new();
         if matches!(self.q.rte(rti).kind, RteKind::Relation { .. })
-            && !self.inh.contains_key(&rti)
             && !self.phv_lateral(rti).is_empty()
             && let Some(qs) = self.pushed.get_mut(&rti)
         {
@@ -7593,7 +7592,13 @@ impl Planner<'_, '_> {
                 self.phv_keys.insert(rti, keys);
                 let mut exprs = Vec::new();
                 tlists(&mut plan, &mut exprs);
-                phv_params = lateral_params(self.g, exprs.into_iter(), rti);
+                // (an inheritance parent's members compute them over their
+                // own columns)
+                let own: BTreeSet<usize> = (self.inh.get(&rti).into_iter().flatten())
+                    .map(|c| c.rti)
+                    .chain([rti])
+                    .collect();
+                phv_params = lateral_params_of(self.g, exprs.into_iter(), |r| own.contains(&r));
             }
             // (the other paths' read the same parameters)
             if let Some(mut paths) = self.scan_paths.remove(&rti) {

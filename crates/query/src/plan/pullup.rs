@@ -259,19 +259,6 @@ pub(super) fn plain_table(rte: &RangeTblEntry) -> bool {
     )
 }
 
-/// An inheritance parent with members (or a partitioned table).
-fn has_children(cat: &CatalogSnapshot, rte: &RangeTblEntry) -> bool {
-    match rte.kind {
-        RteKind::Relation {
-            relid,
-            relkind,
-            inh,
-            ..
-        } => relkind == b'p' || inh && cat.rel(relid).is_some_and(|r| r.relhassubclass),
-        _ => false,
-    }
-}
-
 /// `jointree_contains_lateral_outer_refs` (level-1 references of `sub`'s
 /// join tree outside `safe`, where restricted).
 fn lateral_outer_refs(n: &JoinNode, restricted: bool, safe: &BTreeSet<usize>) -> bool {
@@ -525,10 +512,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 match at.iter().collect::<Vec<_>>().as_slice() {
                     // a constant: a column of a RESULT entry that stays
                     _ if kept.is_some() && !lateral => Some(kept.map(|r| r + q.rtable.len())),
-                    // (ponytail: a lateral one not at an inheritance parent,
-                    // whose members' scans would need the parameters)
-                    [r] if plain_table(sub.rte(**r))
-                        && (!lateral || !has_children(cat, sub.rte(**r))) =>
+                    [r] if plain_table(sub.rte(**r)) =>
                     {
                         Some(Some(**r + q.rtable.len()))
                     }
