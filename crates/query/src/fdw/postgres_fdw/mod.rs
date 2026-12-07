@@ -11,6 +11,7 @@ pub(crate) mod connection;
 pub(crate) mod deparse;
 mod import;
 pub(crate) mod modify;
+pub(crate) use modify::flush_pending;
 pub(crate) mod option;
 mod truncate;
 

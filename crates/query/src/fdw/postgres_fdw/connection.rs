@@ -47,6 +47,8 @@ pub struct Cache {
     read_only_level: usize,
     cursor_number: u32,
     prep_stmt_number: u32,
+    /// Insert batches with rows waiting (`es_insert_pending_result_relations`).
+    pub(super) pending: Vec<std::rc::Weak<RefCell<super::modify::Modify>>>,
 }
 
 /// The transaction events postgres_fdw handles.

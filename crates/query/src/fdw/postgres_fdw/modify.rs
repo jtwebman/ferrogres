@@ -1,9 +1,8 @@
 //! postgres_fdw's INSERT/UPDATE/DELETE of a foreign table
 //! (postgres_fdw.c `postgresPlanForeignModify` .. `execute_foreign_modify`,
 //! deparse.c `deparseInsertSql`/`UpdateSql`/`DeleteSql`): one prepared
-//! statement per result relation, run once per row.
-//!
-//! ponytail: no batching (`batch_size`), each row is its own round trip.
+//! statement per result relation, run once per row (or `batch_size` rows
+//! at a time for a plain INSERT: `rebuildInsertSql`).
 
 use super::{connect, connection, deparse};
 use crate::exec::ExecCx;
@@ -151,8 +150,7 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
             )
         }
     };
-    // postgresGetForeignModifyBatchSize (rows go one at a time here:
-    // ponytail, the batch size is only what EXPLAIN shows)
+    // postgresGetForeignModifyBatchSize
     let batch = if m.operation != CmdType::Insert {
         String::new()
     } else {
@@ -181,7 +179,7 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
 }
 
 /// `PgFdwModifyState`.
-struct Modify {
+pub(super) struct Modify {
     conn: PgConn,
     relid: Oid,
     query: String,
@@ -190,13 +188,21 @@ struct Modify {
     has_returning: bool,
     retrieved: Vec<i16>,
     p_name: Option<String>,
+    /// INSERT batching: rows per statement, the end of the first VALUES
+    /// tuple in `query`, every INSERT column (generated ones are DEFAULT),
+    /// the rows waiting, and how many rows `p_name` was prepared for.
+    batch: usize,
+    values_end: usize,
+    target: Vec<i16>,
+    pending: Vec<Vec<Option<String>>>,
+    prepared_rows: usize,
 }
 
 /// `postgresBeginForeignModify` / `create_foreign_modify`.
 pub(super) fn begin(
     cx: &ExecCx,
     relid: Oid,
-    _op: CmdType,
+    op: CmdType,
     private: &[String],
 ) -> Result<Box<dyn ForeignModifyState>> {
     let conn = connect(cx, relid, true)?;
@@ -205,7 +211,7 @@ pub(super) fn begin(
         .into_iter()
         .filter(|&a| attrs.iter().any(|c| c.attnum == a && c.attgenerated == 0))
         .collect();
-    Ok(Box::new(Modify {
+    Ok(Box::new(Shared(std::rc::Rc::new(std::cell::RefCell::new(Modify {
         conn,
         relid,
         query: private[0].clone(),
@@ -213,11 +219,100 @@ pub(super) fn begin(
         has_returning: private[3] == "true",
         retrieved: parse_csv(&private[4]),
         p_name: None,
-    }))
+        batch: if op == CmdType::Insert {
+            private.get(5).and_then(|b| b.parse().ok()).unwrap_or(1)
+        } else {
+            1
+        },
+        values_end: private[2].parse().unwrap_or(0),
+        target: parse_csv(&private[1]),
+        pending: Vec::new(),
+        prepared_rows: 1,
+    })))))
 }
 
-impl ForeignModifyState for Modify {
-    /// `execute_foreign_modify`.
+impl Modify {
+    /// `prepare_foreign_modify`: the statement for `rows` rows (the plan's
+    /// own for one; `rebuildInsertSql`'s otherwise).
+    fn prepare(&mut self, cx: &ExecCx, rows: usize) -> Result<()> {
+        if self.p_name.is_some() && self.prepared_rows == rows {
+            return Ok(());
+        }
+        let env = cx.io.env.expect("connected");
+        let attrs = cx.io.cat.columns(self.relid);
+        let mut query = self.query.clone();
+        if rows > 1 {
+            let mut buf = self.query[..self.values_end].to_string();
+            let mut pindex = self.params.len() + 1;
+            for _ in 1..rows {
+                let vals: Vec<String> = self
+                    .target
+                    .iter()
+                    .map(|&a| {
+                        if attrs.iter().any(|c| c.attnum == a && c.attgenerated != 0) {
+                            "DEFAULT".to_string()
+                        } else {
+                            pindex += 1;
+                            format!("${}", pindex - 1)
+                        }
+                    })
+                    .collect();
+                buf.push_str(&format!(", ({})", vals.join(", ")));
+            }
+            buf.push_str(&self.query[self.values_end..]);
+            query = buf;
+        }
+        let mut conn = self.conn.borrow_mut();
+        if let Some(old) = self.p_name.take() {
+            let sql = format!("DEALLOCATE {old}");
+            let res = connection::exec_query(&mut conn, &sql, Some(cx.cancel))?;
+            if res.status != Status::CommandOk {
+                return Err(connection::report(&conn, Some(&res), Some(&sql)));
+            }
+        }
+        let name = format!(
+            "pgsql_fdw_prep_{}",
+            connection::prep_stmt_number(&env.session.pgfdw)
+        );
+        if !conn.send_prepare(&name, &query, &[]) {
+            return Err(connection::report(&conn, None, Some(&query)));
+        }
+        let res = connection::get_result(&mut conn, Some(cx.cancel))?;
+        if res.as_ref().is_none_or(|r| r.status != Status::CommandOk) {
+            return Err(connection::report(&conn, res.as_ref(), Some(&query)));
+        }
+        self.p_name = Some(name);
+        self.prepared_rows = rows;
+        Ok(())
+    }
+
+    /// `execute_foreign_modify` of the waiting rows of a batch (they have
+    /// no RETURNING).
+    fn flush(&mut self, cx: &ExecCx) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.pending);
+        self.prepare(cx, rows.len())?;
+        let values: Vec<Option<String>> = rows.into_iter().flatten().collect();
+        let name = self.p_name.clone().unwrap();
+        let mut conn = self.conn.borrow_mut();
+        if !conn.send_query_prepared(&name, &values) {
+            return Err(connection::report(&conn, None, Some(&self.query)));
+        }
+        match connection::get_result(&mut conn, Some(cx.cancel))? {
+            Some(r) if r.status == Status::CommandOk => Ok(()),
+            r => Err(connection::report(&conn, r.as_ref(), Some(&self.query))),
+        }
+    }
+}
+
+/// The modify state as the executor holds it. A batch with rows waiting
+/// is also in the session's list, so a BEFORE ROW trigger can flush it
+/// ([`flush_pending`]).
+struct Shared(std::rc::Rc<std::cell::RefCell<Modify>>);
+
+impl ForeignModifyState for Shared {
     fn exec(
         &mut self,
         cx: &ExecCx,
@@ -225,25 +320,54 @@ impl ForeignModifyState for Modify {
         ctid: Option<&Datum>,
         row: &Row,
     ) -> Result<Option<Row>> {
-        let cat = cx.io.cat;
-        let env = cx.io.env.expect("connected");
-        let attrs = cat.columns(self.relid);
-        // prepare_foreign_modify
-        if self.p_name.is_none() {
-            let name = format!(
-                "pgsql_fdw_prep_{}",
-                connection::prep_stmt_number(&env.session.pgfdw)
-            );
-            let mut conn = self.conn.borrow_mut();
-            if !conn.send_prepare(&name, &self.query, &[]) {
-                return Err(connection::report(&conn, None, Some(&self.query)));
+        let r = self.0.borrow_mut().exec_row(cx, op, ctid, row)?;
+        let m = self.0.borrow();
+        if !m.pending.is_empty()
+            && let Some(env) = cx.io.env
+        {
+            let mut c = env.session.pgfdw.borrow_mut();
+            let me = std::rc::Rc::downgrade(&self.0);
+            if !c.pending.iter().any(|w| w.ptr_eq(&me)) {
+                c.pending.push(me);
             }
-            let res = connection::get_result(&mut conn, Some(cx.cancel))?;
-            if res.as_ref().is_none_or(|r| r.status != Status::CommandOk) {
-                return Err(connection::report(&conn, res.as_ref(), Some(&self.query)));
-            }
-            self.p_name = Some(name);
         }
+        Ok(r)
+    }
+
+    fn end(&mut self, cx: &ExecCx) -> Result<()> {
+        self.0.borrow_mut().finish(cx)
+    }
+}
+
+/// `ExecPendingInserts`: send the rows batches are holding, so a BEFORE
+/// ROW trigger sees them.
+pub(crate) fn flush_pending(cx: &ExecCx) -> Result<()> {
+    let Some(env) = cx.io.env else {
+        return Ok(());
+    };
+    let list = std::mem::take(&mut env.session.pgfdw.borrow_mut().pending);
+    for w in list {
+        if let Some(m) = w.upgrade()
+            && let Ok(mut m) = m.try_borrow_mut()
+        {
+            m.flush(cx)?;
+        }
+    }
+    Ok(())
+}
+
+impl Modify {
+    /// `execute_foreign_modify`.
+    fn exec_row(
+        &mut self,
+        cx: &ExecCx,
+        op: CmdType,
+        ctid: Option<&Datum>,
+        row: &Row,
+    ) -> Result<Option<Row>> {
+        let cat = cx.io.cat;
+        let attrs = cat.columns(self.relid);
+        self.prepare(cx, if op == CmdType::Insert { self.batch } else { 1 })?;
         // convert_prep_stmt_params
         let mut values: Vec<Option<String>> = Vec::new();
         if matches!(op, CmdType::Update | CmdType::Delete) {
@@ -263,6 +387,13 @@ impl ForeignModifyState for Modify {
                         .map(|d| deparse::output(cat, attrs[a as usize - 1].atttypid, d)),
                 );
             }
+        }
+        if op == CmdType::Insert && self.batch > 1 {
+            self.pending.push(values);
+            if self.pending.len() >= self.batch {
+                self.flush(cx)?;
+            }
+            return Ok(Some(row.clone()));
         }
         let name = self.p_name.clone().unwrap();
         let res = {
@@ -293,7 +424,8 @@ impl ForeignModifyState for Modify {
     }
 
     /// `finish_foreign_modify`.
-    fn end(&mut self, cx: &ExecCx) -> Result<()> {
+    fn finish(&mut self, cx: &ExecCx) -> Result<()> {
+        self.flush(cx)?;
         let Some(name) = self.p_name.take() else {
             return Ok(());
         };
