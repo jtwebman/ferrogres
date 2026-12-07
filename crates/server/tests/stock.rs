@@ -13866,6 +13866,17 @@ fn lateral_phv_param() {
     );
 }
 
+/// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
+/// from_collapse_limit keep sub-joinlists, planned as sub-problems).
+#[test]
+fn collapse_limit() {
+    difftest_file(
+        "collapse_limit.sql",
+        include_str!("sql/collapse_limit.sql"),
+        30,
+    );
+}
+
 /// `sql/param_join.sql` (P1-308: parameterized join paths: a LEFT join's
 /// nullable side or a star schema's fact table joined under a nested loop
 /// as a join needing the outer side's rows).
