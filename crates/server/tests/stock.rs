@@ -12779,6 +12779,14 @@ fn agg_window_plans() {
     );
 }
 
+/// `sql/qfuzz_plans.sql` (P1-330: fuzzer-found planner errors: window
+/// functions const-folded away, LATERAL references to a partitioned
+/// table's pushed-qual column, Gather Merge sorted on an aggregate).
+#[test]
+fn qfuzz_plans() {
+    difftest_file("qfuzz_plans.sql", include_str!("sql/qfuzz_plans.sql"), 25);
+}
+
 /// `sql/small_plans2.sql` (P1-301: sorted grouping order of a subquery,
 /// join-alias GROUP BY deparse, MIN/MAX costs, parallel UNION ALL
 /// aggregation, ICU ANALYZE, var = var estimates, COLLATE sort keys,
