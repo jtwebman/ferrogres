@@ -4,11 +4,13 @@ The source of truth for what's done and what's next. How to claim and finish a
 task: see `CLAUDE.md`. Status is one of `todo`, `doing (<who>)`, `done`, `blocked (<why>)`.
 Later phases are coarse on purpose; split them into tasks when we get there.
 
-## Resume here (lead handoff 2026-12-05)
+## Resume here (lead handoff 2026-12-07)
 
-- main: regress **241/243**, isolation **139/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
-- No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
-- Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
+- main (batch-1207m): regress **241/243** (join, partition_join), isolation **139/139**, contrib **119/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary 363 tests green. Batch check: `(scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
+- No agents in flight. Two paused, unmerged task branches (state in their entries):
+  1. **p1-340e** (P1-340 slice e, async Foreign Scan): finished; only needs a batch with the full stock binary run, then merge. Fixes a correctness bug (foreign-table inheritance children were skipped).
+  2. **p1-348** (on top of merged p1-347): join 50->44 hunks; needs cargo test -p query, a join_348 stock test, re-check of planner files, then resume the PHV group or merge as a partial.
+- Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
 - One stray stock `postgres` (PID 73705, data dir build/stock-5) from an old run is still up; the human hasn't OK'd killing it. ~75 old agent worktrees exist under .claude/worktrees (merged; only their target/ dirs were removed).
 
