@@ -2361,7 +2361,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: cause found; pg_visibility passes 10/10 runs of the full contrib suite (or the reason it can't is fixed).
 
 ### P1-343 PHVs read by quals, Materialize over parameterized inner paths
-- status: doing (p1-343)
+- status: doing (p1-343 done on branch (on p1-333), unmerged: quals reading join PHVs placed by ph_eval_at, EC members spanning rels, PHVs as nestloop params / computed in join filters and parameterized scans, get_join_index_paths clause order, eqsel DEFAULT_NUM_DISTINCT for multi-rel exprs; join 75 -> 62, partition_join 781/878 fixed, 9 hunks; Materialize item not needed (no hunk); rest -> P1-345)
 - deps: P1-333
 - owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, pullup.rs, equivclass, createplan Materialize)
 - do: from P1-333: pull-up refuses a lateral join PHV that a WHERE qual reads; join search must place clauses containing PHVs, keep PHV equivalence-class members (partition_join 834) and use PHV params in index conds (partition_join 781/939/878, 834; join 4167 nt, likely 4437/4557 star). Stock puts Materialize over a parameterized inner path, we never do. partition_join 2376's last position: parameterized Append only for top-level parents, not partitioned partitions. Join widths count every column (72 vs 24). Fallback planner (>31 items) with lateral join PHV errors "variable not found".
@@ -2387,6 +2387,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan_advice.rs, crates/query/src/plan (per-rel path masks, disabled_nodes on Plan), crates/query/src/explain
 - do: (1) per-rel PGS_GATHER/GATHER_MERGE/CONSIDER_NONPARTIAL masks so GATHER/NO_GATHER advice is enforced (gather 16 hunks); (2) PARTITIONWISE advice (13 hunks); (3) Plan carries disabled_nodes from Path so EXPLAIN prints "Disabled: true" for advice-disabled nodes (scan ~10, join_order ~4); (4) feedback flags inapplicable/conflicting; (5) @plan-name advice, unnamed_subquery naming, DO_NOT_SCAN for alternative subplans/MinMaxAgg; (6) all-joins-denied picks hash join where stock picks nested loop; (7) pg_overexplain: elided nodes + subquery/inheritance RTEs in the flat range table, Parallel Safe, extParam/allParam, Executor Parameter Types `0` not `none`, Merge Append vs Append, Gather Disabled Nodes 2 vs 0, alias column lists `v (id, name, genus)`.
 - done when: pg_plan_advice 9/9, pg_overexplain 1/1.
+
+### P1-345 join/partition_join leftovers from P1-343
+- status: todo
+- deps: P1-343
+- owns: crates/query/src/plan/ (joinpath, param.rs, equivclass, setrefs/createplan)
+- do: from P1-343: (1) parameterized Append for partitioned partitions (partition_join 2376/2409); (2) scan PHVs make scans output extra columns that a Result projects away (attempt 3e94a95c reverted: extra Result in result_rtes and join 8421); (3) partition_join 834 Merge Append Sort Key shows `t1.a` where stock shows the PHV expr; 939 clause order (stock reuses derived EC clauses: `t3_1.a = t4_1.a`); (4) join 4258, 8626 join order; 1710, 3656/3672 (not PHV); join widths.
+- done when: those hunks match.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
