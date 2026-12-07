@@ -16,7 +16,7 @@ mod hooks;
 mod value;
 
 pub use file::{ConfigItem, deescape_quoted_string, parse_config_file};
-pub use hooks::{split_guc_list, split_identifier_string};
+pub use hooks::{HookErr, split_guc_list, split_identifier_string};
 pub use value::{parse_int, parse_real, unit_name};
 
 use errors::{Msg, PgError, Severity, args, error, sqlstate};
@@ -189,6 +189,17 @@ static PLACEHOLDER: Def = Def {
     kind: Kind::Str { boot: None },
 };
 
+/// A loadable module's parameter (`DefineCustom*Variable`): its
+/// definition and check hook.
+#[derive(Debug)]
+pub struct CustomDef {
+    pub def: Def,
+    pub check: Option<CheckHook>,
+}
+
+/// A module parameter's check hook; may canonicalize the value.
+pub type CheckHook = fn(&Guc, &mut Val) -> Result<(), HookErr>;
+
 /// Obsolete names mapped to current ones (`map_old_guc_names`).
 const OLD_NAMES: &[(&str, &str)] = &[
     ("sort_mem", "work_mem"),
@@ -260,8 +271,13 @@ struct Var {
 #[derive(Clone, Debug)]
 pub struct Guc {
     vars: Vec<Var>,
-    /// Placeholders, indexed after `vars`.
-    custom: Vec<(String, Var)>,
+    /// Placeholders and module parameters (with their definition),
+    /// indexed after `vars`.
+    custom: Vec<(String, Var, Option<&'static CustomDef>)>,
+    /// The libraries loaded into the session (`LOAD`,
+    /// `*_preload_libraries`; dfmgr.c's `file_list`): their hooks and
+    /// EXPLAIN options are active.
+    libraries: Vec<String>,
     nest_level: u32,
     reserved_prefixes: Vec<String>,
     /// Variables to report, pushed in order; reported newest first.
@@ -318,7 +334,7 @@ fn new_var(val: Val) -> Var {
 }
 
 /// `valid_custom_variable_name`: two or more identifiers separated by dots.
-fn valid_custom_name(name: &str) -> bool {
+pub fn valid_custom_name(name: &str) -> bool {
     let mut saw_sep = false;
     let mut start = true;
     for c in name.bytes() {
@@ -381,6 +397,7 @@ impl Guc {
         let mut g = Guc {
             vars: DEFS.iter().map(|d| new_var(boot_val(d))).collect(),
             custom: Vec::new(),
+            libraries: Vec::new(),
             nest_level: 0,
             reserved_prefixes: Vec::new(),
             report_list: Vec::new(),
@@ -451,7 +468,11 @@ impl Guc {
     }
 
     fn def(&self, id: usize) -> &'static Def {
-        DEFS.get(id).unwrap_or(&PLACEHOLDER)
+        DEFS.get(id)
+            .unwrap_or_else(|| match self.custom[id - DEFS.len()].2 {
+                Some(c) => &c.def,
+                None => &PLACEHOLDER,
+            })
     }
 
     fn name(&self, id: usize) -> &str {
@@ -485,7 +506,7 @@ impl Guc {
         if let Some(i) = self
             .custom
             .iter()
-            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+            .position(|(n, ..)| n.eq_ignore_ascii_case(name))
         {
             return Some(DEFS.len() + i);
         }
@@ -566,7 +587,7 @@ impl Guc {
         if create_placeholders {
             if self.assignable_custom_name(name, skip_errors, elevel)? {
                 self.custom
-                    .push((name.to_string(), new_var(Val::Str(None))));
+                    .push((name.to_string(), new_var(Val::Str(None)), None));
                 return Ok(Some(DEFS.len() + self.custom.len() - 1));
             }
             return Ok(None);
@@ -585,8 +606,11 @@ impl Guc {
     /// WARNING each) and refuse new ones.
     pub fn mark_prefix_reserved(&mut self, prefix: &str) {
         let mut kept = Vec::new();
-        for (n, v) in std::mem::take(&mut self.custom) {
-            if n.len() > prefix.len() && n.starts_with(prefix) && n.as_bytes()[prefix.len()] == b'.'
+        for (n, v, d) in std::mem::take(&mut self.custom) {
+            if d.is_none()
+                && n.len() > prefix.len()
+                && n.starts_with(prefix)
+                && n.as_bytes()[prefix.len()] == b'.'
             {
                 self.messages.push(
                     errors::report!(
@@ -598,13 +622,65 @@ impl Guc {
                     .detail("\"%s\" is now a reserved prefix.", args![prefix]),
                 );
             } else {
-                kept.push((n, v));
+                kept.push((n, v, d));
             }
         }
         // Placeholder ids shift; nothing may hold one across this call.
         self.report_list.retain(|&i| i < DEFS.len());
         self.custom = kept;
         self.reserved_prefixes.push(prefix.to_string());
+    }
+
+    /// `DefineCustom*Variable` (`define_custom_variable`): a placeholder
+    /// of the same name gives the parameter its value, if valid (else a
+    /// WARNING and the boot value).
+    // ponytail: only the placeholder's current value is reapplied, not its
+    // reset value or SET LOCAL stack.
+    pub fn define_custom(&mut self, cd: &'static CustomDef) {
+        let name = cd.def.name;
+        let var = new_var(boot_val(&cd.def));
+        let Some(i) = self
+            .custom
+            .iter()
+            .position(|(n, ..)| n.eq_ignore_ascii_case(name))
+        else {
+            self.custom.push((name.to_string(), var, Some(cd)));
+            return;
+        };
+        if self.custom[i].2.is_some() {
+            return;
+        }
+        let (_, old, _) = std::mem::replace(&mut self.custom[i], (name.to_string(), var, Some(cd)));
+        if let (Val::Str(Some(v)), true) = (&old.val, old.source != Source::Default) {
+            let r = self.set_ext(
+                name,
+                Some(v),
+                old.scontext,
+                old.source,
+                Action::Set,
+                true,
+                Some(Severity::Warning),
+                false,
+            );
+            if let Err(e) = r {
+                self.messages.push(e);
+            }
+        }
+    }
+
+    /// Record `lib` as loaded (dfmgr.c `internal_load_library`); false if
+    /// it already was.
+    pub fn mark_loaded(&mut self, lib: &str) -> bool {
+        if self.is_loaded(lib) {
+            return false;
+        }
+        self.libraries.push(lib.to_string());
+        true
+    }
+
+    /// Whether `lib` is loaded into the session.
+    pub fn is_loaded(&self, lib: &str) -> bool {
+        self.libraries.iter().any(|l| l == lib)
     }
 
     /// `parse_and_validate_value`, including the check hook. `Ok(None)` means
@@ -737,7 +813,11 @@ impl Guc {
         elevel: Severity,
     ) -> Result<bool, PgError> {
         let name = self.name(id).to_string();
-        let Err(h) = hooks::check(self, &name, v, source) else {
+        let r = match self.custom.get(id.wrapping_sub(DEFS.len())) {
+            Some((_, _, Some(CustomDef { check: Some(f), .. }))) => f(self, v),
+            _ => hooks::check(self, &name, v, source),
+        };
+        let Err(h) = r else {
             return Ok(true);
         };
         let mut e = match h.msg {
@@ -1343,6 +1423,15 @@ impl Guc {
         DEFS.binary_search_by(|d| name_cmp(d.name, name))
             .ok()
             .map(|i| &DEFS[i])
+    }
+
+    /// Like [`Guc::definition`], also for the parameters loaded modules
+    /// defined.
+    pub fn def_of(&self, name: &str) -> Option<&'static Def> {
+        Guc::definition(name).or_else(|| {
+            let id = self.lookup(name)?;
+            self.custom[id - DEFS.len()].2.map(|c| &c.def)
+        })
     }
 
     /// Current value's source.

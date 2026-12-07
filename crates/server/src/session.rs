@@ -440,6 +440,16 @@ fn run<S: Read + Write>(
         return c.report(&e);
     }
     apply_settings(&mut guc, &catalog, db.oid, role.oid);
+    // process_shared_preload_libraries / process_session_preload_libraries
+    // ponytail: shared_preload_libraries are loaded per session, not in
+    // the postmaster (no module here needs shared memory set up first).
+    for p in ["shared_preload_libraries", "session_preload_libraries"] {
+        for lib in guc::split_guc_list(guc.str(p), b',').unwrap_or_default() {
+            if query::funccmds::library_loadable(&lib) {
+                query::modules::load(&mut guc, &lib);
+            }
+        }
+    }
     let flags = Arc::new(Flags::default());
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     // InitProcess

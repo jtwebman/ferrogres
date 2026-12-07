@@ -51,6 +51,11 @@ pub struct Opts {
     pub serialize_binary: bool,
     pub io: bool,
     pub format: Format,
+    /// pg_overexplain's DEBUG and RANGE_TABLE.
+    pub debug: bool,
+    pub range_table: bool,
+    /// pg_plan_advice's PLAN_ADVICE.
+    pub plan_advice: bool,
 }
 
 /// define.c `defGetString`.
@@ -102,7 +107,7 @@ fn def_bool(d: &DefElem) -> Result<bool> {
 }
 
 /// `ParseExplainOptionList`.
-pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
+pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
     let pos = |e: errors::PgError, loc: i32| {
         if loc >= 0 {
             e.position(parser::char_position(sql, loc as usize))
@@ -125,6 +130,9 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
         serialize_binary: false,
         io: false,
         format: Format::Text,
+        debug: false,
+        range_table: false,
+        plan_advice: false,
     };
     let (mut timing, mut buffers, mut summary) = (None, None, None);
     for d in list {
@@ -171,6 +179,14 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
                     "yaml" => Format::Yaml,
                     p => return Err(bad_value(p)),
                 }
+            }
+            // ApplyExtensionExplainOption
+            "debug" if crate::modules::explain_option(g, "debug") => o.debug = def_bool(d)?,
+            "range_table" if crate::modules::explain_option(g, "range_table") => {
+                o.range_table = def_bool(d)?
+            }
+            "plan_advice" if crate::modules::explain_option(g, "plan_advice") => {
+                o.plan_advice = def_bool(d)?
             }
             _ => {
                 return Err(pos(
@@ -298,7 +314,7 @@ fn show_scan_io(out: &mut Out, (hits, reads): (i64, i64)) {
 
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    let opts = options(sql, &stmt.options)?;
+    let opts = options(sql, &stmt.options, &ctx.guc.guc())?;
     let start = std::time::Instant::now();
     let blocks = || {
         let l = ctx.session.stats.borrow();
@@ -628,6 +644,54 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     })
 }
 
+/// auto_explain's plan text (explain_ExecutorEnd): the query text, then
+/// `ExplainPrintPlan` (with `stats` for ANALYZE), the triggers and the
+/// per-plan hooks, without the trailing newline.
+pub(crate) fn auto_explain_text(
+    ctx: &QueryCtx,
+    p: &Planned,
+    opts: &Opts,
+    ext: &[Option<types::Datum>],
+    stats: Option<Instrumentation>,
+    triggers: bool,
+) -> String {
+    let mut ex = Ex::with_params(ctx, p, opts, Params::from_guc(&ctx.guc.guc()), ext.to_vec());
+    ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    ex.stats = stats;
+    ex.out.begin();
+    // ExplainQueryText
+    let sql = ctx.session.debug_query_string.borrow().clone();
+    ex.out.text("Query Text", &sql);
+    let top = p.levels.len().saturating_sub(1);
+    let mut trivial = HashSet::new();
+    let root = shown_root(&p.plan);
+    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
+    ex.trivial = trivial;
+    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
+    if opts.settings {
+        let set = ctx.guc.guc().explain_options();
+        if opts.format != Format::Text {
+            ex.out.open_group("Settings", Some("Settings"), true);
+            for (n, v) in &set {
+                ex.out.text(n, v);
+            }
+            ex.out.close_group("Settings", true);
+        } else if !set.is_empty() {
+            let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
+            ex.out.text("Settings", &v.join(", "));
+        }
+    }
+    if triggers {
+        ex.triggers();
+    }
+    ex.out.end();
+    let mut s = std::mem::take(&mut ex.out.buf);
+    if s.ends_with('\n') {
+        s.pop();
+    }
+    s
+}
+
 /// The plan nodes below `p`, across query levels.
 /// `plan_is_disabled`: the node's own enable_* setting is off.
 pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> bool {
@@ -675,8 +739,8 @@ pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
 }
 
 /// `ExplainResultDesc` of a parsed EXPLAIN (for Describe).
-pub fn result_columns(sql: &str, stmt: &ExplainStmt) -> Result<Vec<Column>> {
-    Ok(vec![result_column(&options(sql, &stmt.options)?)])
+pub fn result_columns(sql: &str, stmt: &ExplainStmt, g: &guc::Guc) -> Result<Vec<Column>> {
+    Ok(vec![result_column(&options(sql, &stmt.options, g)?)])
 }
 
 /// `ExplainResultDesc`.

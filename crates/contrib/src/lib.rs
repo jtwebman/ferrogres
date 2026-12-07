@@ -117,6 +117,11 @@ pub fn is_module(module: &str) -> bool {
             | "isn"
             | "ltree"
             | "seg"
+            // EXPLAIN and planner hooks: crates/query/src/modules.rs
+            | "auto_explain"
+            | "pg_overexplain"
+            | "pg_plan_advice"
+            | "pg_stash_advice"
     )
 }
 
