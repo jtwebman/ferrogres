@@ -401,12 +401,6 @@ impl Planner<'_, '_> {
             let Some(bounds) = desc.bounds.clone() else {
                 continue;
             };
-            // ponytail: sub-partitioned partitions only without
-            // PlaceHolderVars
-            let multi = desc.is_leaf.iter().any(|l| !l);
-            if multi && !phvs.is_empty() {
-                continue;
-            }
             let keys = (key.cols.iter())
                 .map(|k| match &k.expr {
                     Some(e) => {

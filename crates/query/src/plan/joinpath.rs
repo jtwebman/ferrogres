@@ -3357,6 +3357,17 @@ impl<'a> Solver<'_, 'a> {
             // with the join clauses movable into it: no plain one then)
             let lat = self.req(s.irels);
             let plain = !pps.iter().any(|(_, req, _)| *req == lat);
+            // (a table's plain path stands for that parameterized one: its
+            // Memoize would have the movable join clauses' keys too)
+            let table = self.kid.is_some()
+                || (s.irels.iter())
+                    .all(|r| self.scanrels.contains_key(r) || self.inh_rels.contains_key(r));
+            let movable = table
+                && (s.quals.iter()).any(|&c| {
+                    let v = varnos(&self.clauses[c]);
+                    !v.is_disjoint(s.irels)
+                        && v.iter().all(|x| s.irels.contains(x) || lat.contains(x))
+                });
             for o in s.outer {
                 let e = cp.nestloop_ex(
                     o.est,
@@ -3385,6 +3396,7 @@ impl<'a> Solver<'_, 'a> {
                 // (a unique inner side needs a parameterized path with
                 // every join clause)
                 if plain
+                    && !movable
                     && (!s.unique || s.quals.is_empty() && s.filter.is_empty())
                     && let Some(mut mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
                 {
