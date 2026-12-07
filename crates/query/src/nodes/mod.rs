@@ -1578,6 +1578,12 @@ impl TableSampleClause {
 pub struct ForeignScan {
     /// `fdw_private`, from `GetForeignPlan`.
     pub private: Vec<String>,
+    /// `fdw_exprs`: expressions the wrapper evaluates when the scan
+    /// starts (postgres_fdw's `$n` parameters).
+    pub exprs: Vec<Expr>,
+    /// UPDATE or DELETE: the scan modifies the table itself, remotely
+    /// (`PlanDirectModify`; `fdw_private` is then the wrapper's own).
+    pub operation: Option<CmdType>,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
@@ -2738,6 +2744,8 @@ pub enum Plan {
         wcos: Vec<WithCheckOption>,
         /// What OLD and NEW are called in `returning` (EXPLAIN).
         returning_aliases: Box<[Option<String>; 2]>,
+        /// The foreign result relations' `fdw_private` (`PlanForeignModify`).
+        fdw_modify: Vec<(Oid, Vec<String>)>,
     },
 }
 
@@ -2827,6 +2835,8 @@ pub struct RowLayout {
     /// The target's ctid (a view with INSTEAD OF triggers: its old row,
     /// whole).
     pub rowid: usize,
+    /// A foreign table's old row (`wholerow`, for its row triggers).
+    pub wholerow: Option<usize>,
     /// An inheritance tree's member's `tableoid`.
     pub tableoid: Option<usize>,
     /// The first of the other relations' marks (`epq_marks` count from it).

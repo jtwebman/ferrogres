@@ -36,6 +36,58 @@ pub(crate) struct ForeignRel<'a> {
     pub cols: &'a [i16],
     /// `reltarget->width`.
     pub width: i32,
+    /// The locking clause of the remote query: `" FOR UPDATE"` for the
+    /// target of an UPDATE/DELETE (`deparseLockingClause`), or empty.
+    pub lock: &'static str,
+}
+
+/// What the planner knows of a foreign result relation
+/// (`PlanForeignModify`'s arguments).
+pub(crate) struct ModifyRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub relid: Oid,
+    pub operation: CmdType,
+    /// UPDATE: the columns SET, as this table's attnums.
+    pub updated: Vec<i16>,
+    /// The columns RETURNING and the check options read (0: the whole
+    /// row), as this table's attnums.
+    pub returning: Vec<i16>,
+    /// INSERT ... ON CONFLICT DO NOTHING.
+    pub do_nothing: bool,
+    /// No RETURNING and no check options (a batch of rows may go at once).
+    pub plain: bool,
+}
+
+/// What `PlanDirectModify` is given: an UPDATE or DELETE of one foreign
+/// table whose rows come from one scan of it.
+pub(crate) struct DirectRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub relid: Oid,
+    pub operation: CmdType,
+    /// UPDATE: the columns SET and their new values.
+    pub set: Vec<(i16, &'a Expr)>,
+    /// The columns RETURNING reads (0: the whole row).
+    pub returning: Vec<i16>,
+    /// The scan's `fdw_private` (from [`FdwRoutine::get_plan`]).
+    pub scan: &'a [String],
+}
+
+/// `ForeignModifyState`: a foreign result relation's wrapper state
+/// (`ri_FdwState`).
+pub(crate) trait ForeignModifyState {
+    /// `ExecForeignInsert`/`Update`/`Delete`: `ctid` is the old row's
+    /// (UPDATE, DELETE), `row` the new one (INSERT, UPDATE: every column
+    /// by attnum - 1, the ones not SET may be NULL). `None`: no row was
+    /// changed; else the row RETURNING reads (the remote's, or `row`).
+    fn exec(
+        &mut self,
+        cx: &ExecCx,
+        op: CmdType,
+        ctid: Option<&types::Datum>,
+        row: &Row,
+    ) -> Result<Option<Row>>;
+    /// `EndForeignModify`.
+    fn end(&mut self, cx: &ExecCx) -> Result<()>;
 }
 
 /// `GetForeignRelSize`'s estimates: the rows the scan reads before its
@@ -57,6 +109,11 @@ pub(crate) trait ForeignScanState {
     /// `IterateForeignScan`: the next row, every column of the table by
     /// attnum - 1; `None` at the end.
     fn iterate(&mut self, cx: &ExecCx) -> Result<Option<Row>>;
+    /// The `ctid` of the row [`Self::iterate`] returned last, if the
+    /// wrapper fetches it (`ForeignScan`'s `ctid` junk column).
+    fn ctid(&self) -> Option<types::Datum> {
+        None
+    }
     /// `EndForeignScan`, after the last row.
     fn end(&mut self, cx: &ExecCx) -> Result<()>;
 }
@@ -78,8 +135,13 @@ pub(crate) trait FdwRoutine: Sync {
     ) -> Vec<ForeignPath>;
 
     /// `GetForeignPlan`: the quals the executor checks on the wrapper's
-    /// rows (the rest are the wrapper's), and its `fdw_private`.
-    fn get_plan(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>)>;
+    /// rows (the rest are the wrapper's), its `fdw_private` and `fdw_exprs`.
+    #[allow(clippy::type_complexity)]
+    fn get_plan(
+        &self,
+        rel: &ForeignRel,
+        quals: Vec<Expr>,
+    ) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)>;
 
     /// `BeginForeignScan` (never for EXPLAIN without ANALYZE).
     fn begin_scan(
@@ -88,6 +150,7 @@ pub(crate) trait FdwRoutine: Sync {
         relid: Oid,
         cols: &[i16],
         scan: &ForeignScan,
+        args: &[(Oid, Option<types::Datum>)],
     ) -> Result<Box<dyn ForeignScanState>>;
 
     /// `ExplainForeignScan`: its extra lines.
@@ -100,6 +163,84 @@ pub(crate) trait FdwRoutine: Sync {
         verbose: bool,
         out: &mut crate::explain::format::Out,
     );
+
+    /// `ImportForeignSchema`: the CREATE FOREIGN TABLE commands for the
+    /// remote schema; `None` where the wrapper can't.
+    fn import_schema(
+        &self,
+        _cx: &ExecCx,
+        _stmt: &parser::ast::ImportForeignSchemaStmt,
+        _serverid: Oid,
+    ) -> Option<Result<Vec<String>>> {
+        None
+    }
+
+    /// Whether the wrapper has `ExecForeignTruncate`.
+    fn can_truncate(&self) -> bool {
+        false
+    }
+
+    /// `ExecForeignTruncate`: truncate `relids`, all of one server.
+    fn exec_truncate(
+        &self,
+        _cx: &ExecCx,
+        _relids: &[Oid],
+        _cascade: bool,
+        _restart_seqs: bool,
+    ) -> Result<()> {
+        unreachable!("can_truncate returned false")
+    }
+
+    /// `PlanForeignModify`: the `fdw_private` of a result relation of the
+    /// statement; `None` where the wrapper can't write (`CheckValidResultRel`
+    /// then refuses the statement).
+    fn plan_modify(&self, _m: &ModifyRel) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+
+    /// Whether the wrapper has `ExecForeignInsert`/`Update`/`Delete`.
+    fn can_modify(&self) -> bool {
+        false
+    }
+
+    /// `PlanDirectModify`: the `fdw_private` of a scan that does the
+    /// UPDATE or DELETE itself, or `None` if the wrapper can't.
+    fn plan_direct(&self, _d: &DirectRel) -> Option<Vec<String>> {
+        None
+    }
+
+    /// `BeginDirectModify`, `IterateDirectModify`: run the statement; the
+    /// rows changed and the rows RETURNING reads (every column by
+    /// attnum - 1; the ones not returned NULL).
+    fn exec_direct(
+        &self,
+        _cx: &ExecCx,
+        _relid: Oid,
+        _private: &[String],
+        _args: &[(Oid, Option<types::Datum>)],
+    ) -> Result<(u64, Vec<Row>)> {
+        unreachable!("plan_direct returned no plan")
+    }
+
+    /// `BeginForeignModify` (never for EXPLAIN without ANALYZE).
+    fn begin_modify(
+        &self,
+        _cx: &ExecCx,
+        _relid: Oid,
+        _op: CmdType,
+        _private: &[String],
+    ) -> Result<Box<dyn ForeignModifyState>> {
+        unreachable!("plan_modify returned no plan")
+    }
+
+    /// `ExplainForeignModify`.
+    fn explain_modify(
+        &self,
+        _private: &[String],
+        _verbose: bool,
+        _out: &mut crate::explain::format::Out,
+    ) {
+    }
 
     /// `AnalyzeForeignTable`: the table's pages if it can be analyzed.
     fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
@@ -184,6 +325,7 @@ pub(crate) fn scan_node(
     relid: Oid,
     cols: &[i16],
     qual: Vec<Expr>,
+    lock: &'static str,
 ) -> Result<(Vec<Expr>, Option<Box<ForeignScan>>)> {
     if cat.rel(relid).is_none_or(|r| r.relkind != b'f') {
         return Ok((qual, None));
@@ -194,9 +336,62 @@ pub(crate) fn scan_node(
         relid,
         cols,
         width: 0,
+        lock,
     };
-    let (qual, private) = r.get_plan(&rel, qual.clone())?;
-    Ok((qual, Some(Box::new(ForeignScan { private }))))
+    let (qual, private, exprs) = r.get_plan(&rel, qual.clone())?;
+    Ok((
+        qual,
+        Some(Box::new(ForeignScan {
+            private,
+            exprs,
+            operation: None,
+        })),
+    ))
+}
+
+/// plancat.c `get_relation_info`: access to non-system foreign tables is
+/// restricted by `restrict_nonsystem_relation_kind` (checked when the
+/// statement starts running, ponytail: not when it is planned).
+pub(crate) fn check_restricted(cx: &ExecCx, relid: Oid) -> Result<()> {
+    let restricted = cx.io.env.is_some_and(|e| {
+        e.guc
+            .guc()
+            .str("restrict_nonsystem_relation_kind")
+            .split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("foreign-table"))
+    });
+    if restricted && relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "access to non-system foreign table is restricted"
+        ));
+    }
+    Ok(())
+}
+
+/// Is `child`, the input of a ModifyTable, a direct modify scan?
+pub(crate) fn is_direct(child: &crate::nodes::Plan) -> bool {
+    matches!(child, crate::nodes::Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_some())
+}
+
+/// `BeginForeignInsert` (COPY and tuple routing): the wrapper's state for
+/// inserting into foreign table `relid`.
+pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignModifyState>> {
+    let cat = cx.io.cat;
+    let r = routine_by_relid(cat, relid)?;
+    let m = ModifyRel {
+        cat,
+        relid,
+        operation: CmdType::Insert,
+        updated: Vec::new(),
+        returning: Vec::new(),
+        do_nothing: false,
+        plain: true,
+    };
+    match r.plan_modify(&m)? {
+        Some(private) => r.begin_modify(cx, relid, CmdType::Insert, &private),
+        None => Err(result_rel_error(cat, relid, CmdType::Insert)),
+    }
 }
 
 /// `CheckValidResultRel` of foreign table `relid`: its error (no wrapper
@@ -231,18 +426,27 @@ pub(crate) fn check_result_rels(cat: &CatalogSnapshot, plan: &crate::nodes::Plan
         operation,
         relid,
         children,
+        fdw_modify,
         ..
     } = plan
     else {
         return Ok(());
     };
     let relids = std::iter::once(*relid).chain(children.iter().map(|c| c.relid));
-    match relids
-        .into_iter()
-        .find(|r| cat.rel(*r).is_some_and(|r| r.relkind == b'f'))
-    {
+    match relids.into_iter().find(|r| {
+        cat.rel(*r).is_some_and(|c| c.relkind == b'f') && !fdw_modify.iter().any(|f| f.0 == *r)
+    }) {
         Some(r) => Err(result_rel_error(cat, r, *operation)),
         None => Ok(()),
+    }
+}
+
+/// `truncate_check_rel` of a foreign table: its wrapper has
+/// `ExecForeignTruncate`.
+pub(crate) fn truncate_check(cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
+    match routine_by_relid(cat, relid) {
+        Ok(r) if r.can_truncate() => Ok(()),
+        _ => Err(truncate_error(cat, relid)),
     }
 }
 

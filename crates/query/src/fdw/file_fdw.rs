@@ -254,14 +254,18 @@ impl FdwRoutine for FileFdw {
 
     /// `fileGetForeignPlan`: every qual stays; `fdw_private` carries
     /// `convert_selectively` (fileGetForeignPaths').
-    fn get_plan(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>)> {
+    fn get_plan(
+        &self,
+        rel: &ForeignRel,
+        quals: Vec<Expr>,
+    ) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)> {
         let private = match selective_columns(rel.cat, rel.relid, rel.cols) {
             Some(names) => std::iter::once("convert_selectively".to_string())
                 .chain(names)
                 .collect(),
             None => Vec::new(),
         };
-        Ok((quals, private))
+        Ok((quals, private, Vec::new()))
     }
 
     /// `fileBeginForeignScan`.
@@ -271,6 +275,7 @@ impl FdwRoutine for FileFdw {
         relid: Oid,
         _cols: &[i16],
         scan: &ForeignScan,
+        _args: &[(Oid, Option<types::Datum>)],
     ) -> Result<Box<dyn ForeignScanState>> {
         let (name, is_program, mut options) = get_options(cx.io.cat, relid)?;
         options.extend(attribute_options(cx, relid)?);

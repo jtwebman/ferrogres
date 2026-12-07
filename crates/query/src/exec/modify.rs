@@ -617,6 +617,33 @@ fn target<'c>(
             part_check,
         });
     }
+    if rel.relkind == b'f' {
+        // A foreign table: its wrapper writes, there is no storage.
+        return Ok(Target {
+            rel,
+            attrs,
+            desc: attrs.iter().map(PgAttribute::attr).collect(),
+            loc: storage::RelFileLocator {
+                spc: 0,
+                db: 0,
+                rel: 0,
+                backend: None,
+            },
+            checks: match operation {
+                CmdType::Delete => Vec::new(),
+                _ => check_constraints(cx, rel, attrs)?,
+            },
+            gens: match operation {
+                CmdType::Delete => Vec::new(),
+                _ => stored_generated(cx, relid, attrs)?,
+            },
+            map,
+            indexes: Vec::new(),
+            unready: Vec::new(),
+            trigs: RelTriggers::load(cx, relid)?,
+            part_check,
+        });
+    }
     check_writable(rel)?;
     let loc = cat.locator(cx.cluster, relid)?;
     if rel.relisshared && catalog::is_reread_shared(relid) {
@@ -1165,6 +1192,13 @@ struct Mt<'c, 'p> {
     /// deleted the row (READ COMMITTED): MERGE runs its NOT MATCHED
     /// actions then.
     gone: bool,
+    /// RETURNING is not empty.
+    want_returning: bool,
+    /// The foreign result relations' wrapper state (`ri_FdwState`).
+    fdw: std::collections::HashMap<storage::Oid, Box<dyn crate::fdw::ForeignModifyState>>,
+    /// A foreign UPDATE/DELETE's old row: its remote ctid, and the whole
+    /// row where the statement reads it (row triggers).
+    fdw_old: Option<(Datum, Option<Row>)>,
 }
 
 /// `CheckValidResultRel`'s replica identity checks of the commands `relid`
@@ -1351,6 +1385,7 @@ fn start_rows<'c, 'p>(
         on_conflict,
         merge,
         wcos,
+        fdw_modify,
         ..
     } = plan
     else {
@@ -1419,7 +1454,7 @@ fn start_rows<'c, 'p>(
             .is_some_and(|m| (m.actions.iter()).any(|a| a.command == parser::ast::CmdType::Insert));
     let mut router = None;
     if partitioned && inserts {
-        router = Some(crate::partition::Router::new(cat, *relid)?);
+        router = Some(crate::partition::Router::for_insert(cat, *relid)?);
     }
     let attrs = main.attrs;
     let rls = {
@@ -1472,6 +1507,9 @@ fn start_rows<'c, 'p>(
             virtual_slot: false,
             epq_tid: None,
             gone: false,
+            fdw: Default::default(),
+            fdw_old: None,
+            want_returning: !returning.is_empty(),
         };
         let key = super::instr::key(plan);
         let (n, rows) = run_merge(
@@ -1612,7 +1650,50 @@ fn start_rows<'c, 'p>(
         virtual_slot: false,
         epq_tid: None,
         gone: false,
+        fdw: Default::default(),
+        fdw_old: None,
+        want_returning: !returning.is_empty(),
     };
+    let mut mt = mt;
+    // ExecInitModifyTable: BeginForeignModify of the foreign result relations
+    let direct = crate::fdw::is_direct(child);
+    for (oid, private) in fdw_modify.iter().filter(|_| !direct) {
+        crate::fdw::check_restricted(cx, *oid)?;
+        mt.fdw.insert(
+            *oid,
+            crate::fdw::routine_by_relid(cat, *oid)?.begin_modify(cx, *oid, *operation, private)?,
+        );
+    }
+    if let Plan::SeqScan {
+        fdw: Some(f),
+        relid: srel,
+        ..
+    } = &**child
+        && f.operation.is_some()
+    {
+        // ExecInitForeignScan, ExecForeignScan of a direct modify: the
+        // wrapper changes the rows, RETURNING reads what it sends back
+        crate::fdw::check_restricted(cx, *srel)?;
+        let args = super::fdw_args(cx, f)?;
+        let (n, got) =
+            crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private, &args)?;
+        let mut rows = Vec::new();
+        for mut r in got {
+            r.push(None);
+            r.push(Some(Datum::from_oid(*srel)));
+            r.extend(std::iter::repeat_n(None, 2 * attrs.len() + 6));
+            rows.push(
+                ret.iter()
+                    .map(|e| e.eval(&r, cx, None))
+                    .collect::<Result<Row>>()?,
+            );
+        }
+        if let Some(rt) = &mt.main.trigs {
+            let mut after = mt.after.clone();
+            after.add(cx, rt, 0, event, None, None, Some(&updated), (None, None))?;
+        }
+        return Ok(Rows::Done(n, rows.into_iter()));
+    }
     let node = init(cx, child)?;
     Ok(Rows::Plain(Box::new(Plain {
         plan,
@@ -1692,22 +1773,42 @@ impl<'c> Plain<'c, '_> {
                             Some(i) => row[i].as_ref().expect("tableoid").as_oid(),
                             None => *relid,
                         };
+                        let foreign = cat_foreign(cx, tableoid);
+                        let whole = match (foreign, rl.wholerow) {
+                            (true, Some(i)) => row[i].take(),
+                            _ => None,
+                        };
                         row.truncate(attnums.len());
                         let tid = tid_of(&ctid);
-                        // The old row, with the new values over it (UPDATE), or
-                        // for RETURNING (DELETE).
-                        let row = if *operation == CmdType::Update || !ret.is_empty() {
-                            let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
-                                continue 'rows;
+                        if foreign {
+                            // a foreign table's old row: the remote ctid, and
+                            // the whole row for its triggers
+                            let old = match whole {
+                                Some(w) => Some(super::record::deform_io(&cx.io, &w)?.vals),
+                                None => None,
                             };
+                            let mut new = old.clone().unwrap_or_else(|| vec![None; attrs.len()]);
                             for (v, &a) in row.into_iter().zip(attnums) {
-                                old[a as usize - 1] = v;
+                                new[a as usize - 1] = v;
                             }
-                            old
+                            mt.fdw_old = Some((ctid, old));
+                            (new, Some(tid), tableoid)
                         } else {
-                            row
-                        };
-                        (row, Some(tid), tableoid)
+                            // The old row, with the new values over it (UPDATE), or
+                            // for RETURNING (DELETE).
+                            let row = if *operation == CmdType::Update || !ret.is_empty() {
+                                let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
+                                    continue 'rows;
+                                };
+                                for (v, &a) in row.into_iter().zip(attnums) {
+                                    old[a as usize - 1] = v;
+                                }
+                                old
+                            } else {
+                                row
+                            };
+                            (row, Some(tid), tableoid)
+                        }
                     }
                 };
                 if let Some(w) = mt.write(cx, *operation, row, old, tableoid, assigned, updated)? {
@@ -1761,6 +1862,10 @@ impl<'c> Plain<'c, '_> {
             }
         }
         self.done = true;
+        // ExecEndModifyTable: EndForeignModify
+        for s in self.mt.fdw.values_mut() {
+            s.end(cx)?;
+        }
         // fireASTriggers, then AfterTriggerEndQuery
         let mt = &mut self.mt;
         let event = crate::trigger::event_of(*operation);
@@ -1782,6 +1887,11 @@ impl<'c> Plain<'c, '_> {
         }
         Ok(None)
     }
+}
+
+/// Is `relid` a foreign table?
+fn cat_foreign(cx: &ExecCx, relid: storage::Oid) -> bool {
+    cx.io.cat.rel(relid).is_some_and(|r| r.relkind == b'f')
 }
 
 /// `EvalPlanQual`: the first row of `plan` run again with the scans of the
@@ -2309,6 +2419,9 @@ impl<'c> Mt<'c, '_> {
             None => main.clone(),
         };
         let t: &Target = &tt;
+        if t.rel.relkind == b'f' {
+            return self.write_foreign(cx, &tt, operation, row, routed, upd);
+        }
         // ExecInsert (execPartition.c): a tuple needing no conversion stays in the
         // plan's virtual slot, which has no system columns.
         self.virtual_slot = routed.is_some() && needs_no_conversion(t);
@@ -2579,12 +2692,21 @@ impl<'c> Mt<'c, '_> {
                 )?;
             }
             if self.router.is_none() {
-                self.router = Some(crate::partition::Router::new(cat, relid)?);
+                self.router = Some(crate::partition::Router::for_insert(cat, relid)?);
             }
             if main.rel.relispartition && !part_ok(cx, &main, &root_row)? {
                 return Err(partition_error(cx, main.rel, attrs, &root_row)?);
             }
             let (leaf, mut lrow) = self.router.as_ref().unwrap().route(cx, &root_row)?;
+            // ExecCrossPartitionUpdate: not into a foreign table this UPDATE
+            // is changing itself
+            if cat_foreign(cx, leaf) && self.fdw.contains_key(&leaf) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot route tuples into foreign table to be updated \"%s\"",
+                    cat.rel(leaf).map_or("", |r| r.relname.as_str())
+                ));
+            }
             ensure_target(cx, &mut self.others, relid, leaf, operation)?;
             let dt = self.others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
             self.virtual_slot = needs_no_conversion(&dt);
@@ -2604,13 +2726,32 @@ impl<'c> Mt<'c, '_> {
             if let Some(m) = &main.trigs {
                 self.after.capture(m, UPDATE, None, Some(&rr));
             }
-            check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
-            check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
-                .map_err(|e| in_root(cx, e, attrs, &rr))?;
-            let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
-            cx.stat(|s, n| s.count_insert(dt.rel.oid, n, 1));
-            self.mine.insert((dt.rel.oid, ntid));
-            crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
+            // (a foreign table's constraints are the remote's)
+            if dt.rel.relkind != b'f' {
+                check_not_null(cx, dt.rel, dt.attrs, &lrow)
+                    .map_err(|e| in_root(cx, e, attrs, &rr))?;
+                check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
+                    .map_err(|e| in_root(cx, e, attrs, &rr))?;
+            }
+            let ntid = if dt.rel.relkind == b'f' {
+                // ExecForeignInsert (BeginForeignInsert for the partition)
+                let state = match self.fdw.entry(leaf) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(crate::fdw::begin_insert(cx, leaf)?)
+                    }
+                };
+                if state.exec(cx, CmdType::Insert, None, &lrow)?.is_none() {
+                    return Ok(None);
+                }
+                INVALID_TID
+            } else {
+                let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
+                cx.stat(|s, n| s.count_insert(dt.rel.oid, n, 1));
+                self.mine.insert((dt.rel.oid, ntid));
+                crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
+                ntid
+            };
             if let Some(rt) = &dt.trigs {
                 self.after.add(
                     cx,
@@ -2905,6 +3046,115 @@ impl<'c> Mt<'c, '_> {
             self.after.capture(m, event, old.as_ref(), new.as_ref());
         }
         Ok(Some((prow.unwrap_or(wrow), tid, tableoid)))
+    }
+}
+
+impl<'c> Mt<'c, '_> {
+    /// [`Mt::write`] for a foreign table: its wrapper does the writing
+    /// (nodeModifyTable.c ExecInsert/ExecUpdate/ExecDelete's foreign
+    /// branches). `row` is the new row (UPDATE: the old row, when read,
+    /// with the SET values over it) in the statement's table's columns,
+    /// `routed` the INSERT's row in this partition's.
+    /// ponytail: no row-level security checks on foreign tables.
+    fn write_foreign(
+        &mut self,
+        cx: &ExecCx<'c>,
+        t: &Rc<Target<'c>>,
+        operation: CmdType,
+        row: Row,
+        routed: Option<Row>,
+        upd: Option<&[bool]>,
+    ) -> Result<Option<(Row, Tid, storage::Oid)>> {
+        let cat = cx.io.cat;
+        let main = self.main.clone();
+        let event = crate::trigger::event_of(operation);
+        let toid = t.rel.oid;
+        let (ctid, old_whole) = match operation {
+            CmdType::Insert => (None, None),
+            _ => match self.fdw_old.take() {
+                Some((c, o)) => (Some(c), o),
+                None => (None, None),
+            },
+        };
+        let to_child = |r: &Row| -> Row {
+            match &t.map {
+                Some(map) => {
+                    let mut c = vec![None; t.attrs.len()];
+                    for (i, &m) in map.iter().enumerate() {
+                        if m > 0 {
+                            c[m as usize - 1] = r[i].clone();
+                        }
+                    }
+                    c
+                }
+                None => r.clone(),
+            }
+        };
+        let (mut wrow, mut oldrow) = match routed {
+            Some(leaf) => (leaf, None),
+            None if operation == CmdType::Insert => (row, None),
+            None => (to_child(&row), old_whole.as_ref().map(to_child)),
+        };
+        if self.want_old
+            && let Some(o) = &old_whole
+        {
+            self.old = Some((o.clone(), INVALID_TID, toid));
+        }
+        if let Some(rt) = t.trigs.as_ref() {
+            // BEFORE triggers see generated columns as NULL
+            if operation != CmdType::Delete {
+                for (v, a) in wrow.iter_mut().zip(t.attrs) {
+                    if a.attgenerated != 0 {
+                        *v = None;
+                    }
+                }
+            }
+            let new = (operation != CmdType::Delete).then_some(&mut wrow);
+            if !rt.before_row(cx, BEFORE, event, oldrow.as_ref(), new, upd)? {
+                return Ok(None);
+            }
+        }
+        // (no constraint checks: a foreign table's are the remote's)
+        if operation != CmdType::Delete && t.attrs.iter().any(|a| a.attgenerated != 0) {
+            compute_stored(cx, t, &mut wrow)?;
+        }
+        if !self.fdw.contains_key(&toid) {
+            // a partition rows were routed to (BeginForeignInsert)
+            let r = crate::fdw::routine_by_relid(cat, toid)?;
+            let m = crate::fdw::ModifyRel {
+                cat,
+                relid: toid,
+                operation,
+                updated: Vec::new(),
+                returning: if self.want_returning {
+                    vec![0]
+                } else {
+                    Vec::new()
+                },
+                do_nothing: self
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.plan.action == OnConflictKind::Nothing),
+                plain: !self.want_returning,
+            };
+            let Some(private) = r.plan_modify(&m)? else {
+                return Err(crate::fdw::result_rel_error(cat, toid, operation));
+            };
+            self.fdw
+                .insert(toid, r.begin_modify(cx, toid, operation, &private)?);
+        }
+        let state = self.fdw.get_mut(&toid).unwrap();
+        let Some(res) = state.exec(cx, operation, ctid.as_ref(), &wrow)? else {
+            return Ok(None);
+        };
+        if let Some(rt) = t.trigs.as_ref() {
+            let new = (operation != CmdType::Delete).then_some(&res);
+            self.after
+                .add(cx, rt, ROW, event, oldrow.as_ref(), new, upd, (None, None))?;
+        }
+        oldrow = None;
+        let _ = (oldrow, &main);
+        Ok(Some((in_main(t, &res), INVALID_TID, toid)))
     }
 }
 

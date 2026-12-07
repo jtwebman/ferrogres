@@ -1187,6 +1187,8 @@ pub(crate) fn create_serial_table(
     stmt: &ast::CreateStmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    kind: u8,
+    foreign: Option<&ast::CreateForeignTableStmt>,
 ) -> Result<Option<CatalogSnapshot>> {
     let rv = &stmt.relation;
     let mut made = None;
@@ -1195,7 +1197,7 @@ pub(crate) fn create_serial_table(
     let cat0 = made.as_ref().unwrap_or(cx.cat);
     let cx0 = sub_cx(cx, cat0);
     if stmt.if_not_exists && cat0.rel_by_name(&rv.relname, nsp).is_some() {
-        return crate::utility::create_relation(&cx0, stmt, ctx, notices, b'r');
+        return crate::utility::create_relation_ext(&cx0, stmt, ctx, notices, kind, foreign);
     }
     let nspname = cat0
         .namespace(nsp)
@@ -1280,7 +1282,8 @@ pub(crate) fn create_serial_table(
     let mut cur: Option<CatalogSnapshot> = made;
     create_col_sequences(cx, ctx, &mut cur, &items, None, notices)?;
     let c = cur.as_ref().unwrap_or(cx.cat);
-    if let Some(snap) = crate::utility::create_relation(&sub_cx(cx, c), &stmt2, ctx, notices, b'r')?
+    if let Some(snap) =
+        crate::utility::create_relation_ext(&sub_cx(cx, c), &stmt2, ctx, notices, kind, foreign)?
     {
         cur = Some(snap);
     }

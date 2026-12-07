@@ -1743,6 +1743,9 @@ pub(crate) struct Router {
     /// ([`crate::Session::accepted_catalog`]); with the default
     /// partitions' constraints compiled from them.
     fresh: std::cell::RefCell<Option<Fresh>>,
+    /// Rows may go to a foreign partition whose wrapper writes (INSERT,
+    /// not COPY).
+    foreign_ok: bool,
 }
 
 struct Fresh {
@@ -1757,8 +1760,17 @@ impl Router {
             root,
             opened: Default::default(),
             fresh: Default::default(),
+            foreign_ok: false,
         };
         r.add(cat, root)?;
+        Ok(r)
+    }
+
+    /// A router for INSERT: foreign partitions take rows through their
+    /// wrapper (`BeginForeignInsert`).
+    pub(crate) fn for_insert(cat: &CatalogSnapshot, root: Oid) -> Result<Router> {
+        let mut r = Router::new(cat, root)?;
+        r.foreign_ok = true;
         Ok(r)
     }
 
@@ -1900,7 +1912,11 @@ impl Router {
             let p = d.desc.oids[i];
             self.open(cx, p, d.desc.is_leaf[i])?;
             // ExecInitPartitionInfo: CheckValidResultRel(leaf, CMD_INSERT)
-            if d.desc.is_leaf[i] && cat.rel(p).is_some_and(|r| r.relkind == b'f') {
+            if d.desc.is_leaf[i]
+                && cat.rel(p).is_some_and(|r| r.relkind == b'f')
+                && !(self.foreign_ok
+                    && crate::fdw::routine_by_relid(cat, p).is_ok_and(|r| r.can_modify()))
+            {
                 return Err(crate::fdw::result_rel_error(
                     cat,
                     p,

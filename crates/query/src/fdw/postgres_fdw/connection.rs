@@ -46,6 +46,9 @@ pub struct Cache {
     /// Nesting level of the topmost read-only local transaction (0: none).
     read_only_level: usize,
     cursor_number: u32,
+    prep_stmt_number: u32,
+    /// Insert batches with rows waiting (`es_insert_pending_result_relations`).
+    pub(super) pending: Vec<std::rc::Weak<RefCell<super::modify::Modify>>>,
 }
 
 /// The transaction events postgres_fdw handles.
@@ -364,6 +367,13 @@ pub(crate) fn cursor_number(cache: &RefCell<Cache>) -> u32 {
     let mut c = cache.borrow_mut();
     c.cursor_number += 1;
     c.cursor_number
+}
+
+/// `GetPrepStmtNumber`.
+pub(crate) fn prep_stmt_number(cache: &RefCell<Cache>) -> u32 {
+    let mut c = cache.borrow_mut();
+    c.prep_stmt_number += 1;
+    c.prep_stmt_number
 }
 
 /// `pgfdw_get_result`: the last result of the query in progress, waiting
