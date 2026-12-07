@@ -1729,6 +1729,10 @@ pub struct Query {
     pub row_marks: Vec<RowMark>,
     /// The PlaceHolderVars of pulled-up subqueries (planner only).
     pub placeholders: Vec<PlaceHolder>,
+    /// The LATERAL references (Vars of the level above) of unused outputs
+    /// the planner nulled (planner only): still the subquery's
+    /// `lateral_relids` and Memoize keys, which stock computes first.
+    pub nulled_lateral: Vec<Var>,
     /// A rule action that is a utility statement (`CMD_UTILITY`, `utilityStmt`;
     /// only NOTIFY can be one). `command_type` is `Select` then, with
     /// nothing else set.

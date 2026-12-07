@@ -1805,13 +1805,16 @@ fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
 /// output columns nothing reads become NULL, so they aren't computed (and
 /// can't raise errors). Kept: sort/group columns, volatile or set-returning
 /// ones; nothing is done to set operations, DISTINCT and whole-row uses.
-fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
+/// `lateral`: LATERAL references are nulled too (the planner's pass, after
+/// the pull-ups), noted in `nulled_lateral`; before the pull-ups they stay
+/// (is_simple_subquery and friends see them in stock).
+fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query, lateral: bool) {
     // (the arms of a set operation are read whole)
     if q.set_operations.is_some() {
         return;
     }
     let mut used: Vec<Option<BTreeSet<i16>>> = vec![Some(BTreeSet::new()); q.rtable.len()];
-    let mut mark = |e: &Expr, depth: u32| {
+    fn mark(used: &mut [Option<BTreeSet<i16>>], e: &Expr, depth: u32) -> bool {
         if let Expr::Var(v) = e
             && v.varlevelsup == depth
             && let Some(u) = used.get_mut(v.varno.wrapping_sub(1))
@@ -1825,13 +1828,20 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
             }
         }
         true
-    };
-    walk_query(q, 0, &mut mark);
-    // join alias Vars and the like read their inputs whole
-    for rte in &q.rtable {
-        if let RteKind::Join { aliasvars, .. } = &rte.kind {
-            for e in aliasvars {
-                walk_expr(e, 0, &mut mark);
+    }
+    walk_query(q, 0, &mut |e, d| mark(&mut used, e, d));
+    // a join alias Var reads what it stands for (an outer join's entry
+    // comes after its inputs': feed them first)
+    for j in (0..q.rtable.len()).rev() {
+        if let RteKind::Join { aliasvars, .. } = &q.rtable[j].kind {
+            let cols: Vec<&Expr> = match &used[j] {
+                None => aliasvars.iter().collect(),
+                Some(s) => (s.iter())
+                    .filter_map(|&a| aliasvars.get((a as usize).wrapping_sub(1)))
+                    .collect(),
+            };
+            for e in cols {
+                walk_expr(e, 0, &mut |e, d| mark(&mut used, e, d));
             }
         }
     }
@@ -1848,33 +1858,46 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
         if sq.set_operations.is_some() || !sq.distinct_clause.is_empty() || sq.has_distinct_on {
             continue;
         }
+        let mut nulled = std::mem::take(&mut sq.nulled_lateral);
         for t in &mut sq.target_list {
             if t.resjunk || t.ressortgroupref != 0 || used.contains(&t.resno) {
                 continue;
             }
             let mut keep = has_srf(&t.expr) || cost::func_volatility(cat, &t.expr, b'v');
+            let mut refs = Vec::new();
             walk_expr(&t.expr, 0, &mut |e, depth| {
                 match e {
                     Expr::SubLink(s) => keep |= has_volatile(cat, &s.subselect),
-                    // ponytail: a LATERAL reference stays (stock nulls it
-                    // after create_lateral_join_info saw it, so the
-                    // subquery stays a nested loop's inner side)
-                    Expr::Var(v) if v.varlevelsup > depth => keep = true,
+                    Expr::Var(v) if v.varlevelsup > depth => {
+                        keep |= !lateral;
+                        if v.varlevelsup == depth + 1 {
+                            refs.push(Var {
+                                varlevelsup: 1,
+                                ..v.clone()
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 !keep
             });
             if !keep {
                 t.expr = crate::analyze::null_const(t.expr.typ());
+                for v in refs {
+                    if !nulled.contains(&v) {
+                        nulled.push(v);
+                    }
+                }
             }
         }
+        sq.nulled_lateral = nulled;
     }
 }
 
 /// [`remove_unused_subquery_outputs`] over `q` and the queries nested in
 /// it, before constant folding (an unused `1/0` must not raise an error).
 pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
-    remove_unused_subquery_outputs(cat, q);
+    remove_unused_subquery_outputs(cat, q, false);
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             prune_subquery_outputs(cat, sq);
@@ -2036,7 +2059,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
-    remove_unused_subquery_outputs(g.cat, &mut q);
+    remove_unused_subquery_outputs(g.cat, &mut q, true);
     if q.command_type == CmdType::Update {
         // read the MULTIEXPR sublinks' columns (setrefs.c)
         let junk: Vec<Expr> = (q.target_list.iter())
@@ -8229,9 +8252,19 @@ impl Planner<'_, '_> {
                     }
                     first.append(&mut pp);
                     let pp = first;
-                    if !pp.is_empty() {
+                    // (the references of outputs nulled as unused: still
+                    // its lateral_vars)
+                    let nulled: Vec<Expr> = (sub.nulled_lateral.iter())
+                        .map(|v| {
+                            Expr::Var(Var {
+                                varlevelsup: 0,
+                                ..v.clone()
+                            })
+                        })
+                        .collect();
+                    if !pp.is_empty() || !nulled.is_empty() {
                         let keys = jkeys.map_or(Vec::new(), |mut keys| {
-                            for (_, e) in &pp {
+                            for e in pp.iter().map(|(_, e)| e).chain(&nulled) {
                                 if !keys.contains(e) {
                                     keys.push(e.clone());
                                 }
