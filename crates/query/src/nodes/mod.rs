@@ -1593,6 +1593,9 @@ pub struct ForeignScan {
     pub cost: Option<(f64, f64, f64)>,
     /// The remote query has an ORDER BY (the scan's pathkeys).
     pub sorted: bool,
+    /// `Plan.async_capable`: an Append runs it asynchronously ("Async
+    /// Foreign Scan"; [`crate::fdw::mark_async_append`]).
+    pub async_capable: bool,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).

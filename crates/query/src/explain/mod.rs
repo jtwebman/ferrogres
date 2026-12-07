@@ -1010,6 +1010,36 @@ fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
     shown_junk(p, lvl, false, false)
 }
 
+/// The node EXPLAIN shows for `p` ([`shown`]), mutably.
+pub(crate) fn shown_mut(p: &mut Plan) -> &mut Plan {
+    let target: *const Plan = shown(p, 0).p;
+    let mut p = p;
+    while !std::ptr::eq(&*p, target) {
+        p = match p {
+            Plan::Result { child: Some(c), .. }
+            | Plan::SubqueryScan { child: c, .. }
+            | Plan::Project { child: c, .. } => c,
+            Plan::Append { children, .. } => &mut children[0],
+            _ => unreachable!("shown descends through single children"),
+        };
+    }
+    p
+}
+
+/// An Append child run asynchronously: the scan shown for it is marked
+/// async-capable.
+pub(crate) fn async_child(p: &Plan) -> bool {
+    foreign_scan(shown(p, 0).p).is_some_and(|f| f.async_capable)
+}
+
+/// A foreign scan's wrapper part (a base relation's or a join's).
+pub(crate) fn foreign_scan(p: &Plan) -> Option<&ForeignScan> {
+    match p {
+        Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. } => Some(f),
+        _ => None,
+    }
+}
+
 /// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
 /// target list is trivial though its subquery has resjunk columns
 /// (plancat.c build_physical_tlist keeps them; setrefs.c
@@ -2655,6 +2685,11 @@ impl<'a> Ex<'a> {
             }
             _ => pname,
         };
+        let async_capable = foreign_scan(p).is_some_and(|f| f.async_capable);
+        let pname = match async_capable && text {
+            true => format!("Async {pname}"),
+            false => pname,
+        };
         self.out
             .open_group("Plan", relationship.is_none().then_some("Plan"), true);
         let save_indent = self.out.indent;
@@ -2696,7 +2731,7 @@ impl<'a> Ex<'a> {
             }
             let aware = p.parallel_aware();
             self.out.boolean("Parallel Aware", aware);
-            self.out.boolean("Async Capable", false);
+            self.out.boolean("Async Capable", async_capable);
         }
         // ExplainIndexScanDetails
         let idx = match p {

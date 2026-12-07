@@ -183,6 +183,7 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
             remote: scan.remote.clone(),
             cost: Some((new_startup, new_total, out_rows)),
             sorted: scan.sorted || !f.sort.is_empty(),
+            async_capable: false,
         },
         (new_startup, new_total, out_rows),
     ))

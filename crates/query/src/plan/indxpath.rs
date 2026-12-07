@@ -68,6 +68,8 @@ pub struct Enable {
     pub partition_pruning: bool,
     /// `enable_partitionwise_join`.
     pub partitionwise_join: bool,
+    /// `enable_async_append`.
+    pub async_append: bool,
     /// `enable_partitionwise_aggregate`.
     pub partitionwise_aggregate: bool,
     /// `enable_eager_aggregate`, `min_eager_agg_group_size`.
@@ -114,6 +116,7 @@ impl Default for Enable {
             memoize: true,
             partition_pruning: true,
             partitionwise_join: false,
+            async_append: true,
             partitionwise_aggregate: false,
             eager_aggregate: true,
             min_eager_agg_group_size: 8.0,
@@ -212,6 +215,7 @@ impl<'a> Env<'a> {
                 memoize: g.bool("enable_memoize"),
                 partition_pruning: g.bool("enable_partition_pruning"),
                 partitionwise_join: g.bool("enable_partitionwise_join"),
+                async_append: g.bool("enable_async_append"),
                 partitionwise_aggregate: g.bool("enable_partitionwise_aggregate"),
                 eager_aggregate: g.bool("enable_eager_aggregate"),
                 min_eager_agg_group_size: g.real("min_eager_agg_group_size"),
