@@ -40,6 +40,7 @@ pub fn is_module(module: &str) -> bool {
             | "refint"
             | "moddatetime"
             | "insert_username"
+            | "passwordcheck"
     )
 }
 
