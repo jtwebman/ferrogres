@@ -2214,7 +2214,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each module passes in contrib-regress.
 
 ### P1-321 core gaps found by contrib: extension schema selection, citext leftovers
-- status: todo
+- status: doing (p1-321)
 - deps: P0-8
 - owns: crates/query/src/extension.rs, crates/contrib/src/citext.rs
 - do: seg's `no schema has been selected to create in` (a SQL-only extension script path; stock's extension.c search_path handling), citext create_index_acl (missing ERROR 42704), citext_utf8 (case folding returns f instead of t).
