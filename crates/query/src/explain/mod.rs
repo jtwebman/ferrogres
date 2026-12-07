@@ -1174,7 +1174,25 @@ fn projection_capable(p: &Plan) -> bool {
 fn sort_computes_keys(child: &Plan) -> bool {
     match child {
         Plan::Project { child, .. } => projection_capable(child),
-        c => projection_capable(c),
+        c => virtual_member(c).is_some() || projection_capable(c),
+    }
+}
+
+/// The Result computing a plain table's PlaceHolderVars over its scan
+/// (`virtual_scan`'s one-member Append): stock's scan computing them,
+/// which can project.
+fn virtual_member(p: &Plan) -> Option<&Plan> {
+    match p {
+        Plan::Append {
+            apprelid: 1..,
+            relid: 0,
+            children,
+            ..
+        } => match children.as_slice() {
+            [r @ Plan::Result { child: Some(c), .. }] if projection_capable(c) => Some(r),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -2074,10 +2092,28 @@ impl<'a> Ex<'a> {
                     return full;
                 };
                 let wrap = |s: String, yes: bool| if yes { format!("({s})") } else { s };
+                // (a key the scan computing PlaceHolderVars computes: its
+                // expression as that scan shows it)
+                let virt = |side: &'a Plan, arg: &Expr| {
+                    let side = match side {
+                        Plan::Material { child, .. } => child,
+                        s => s,
+                    };
+                    let Plan::Sort { exprs, child, .. } = side else {
+                        return None;
+                    };
+                    if virtual_member(child).is_none() && !matches!(**child, Plan::Project { .. }) {
+                        return None;
+                    }
+                    let k = exprs.iter().position(|e| e == cost::strip(arg))?;
+                    let c = deparse::out_col(side, child.layout().len() + k, lvl)?;
+                    Some(self.deparse_ref(&c, prefix, false))
+                };
+                let (va, vb) = (virt(sides[0], a), virt(sides[1], b));
                 format!(
                     "({}{mid}{})",
-                    wrap(da, computed(sides[0], a)),
-                    wrap(db, computed(sides[1], b))
+                    va.unwrap_or_else(|| wrap(da, computed(sides[0], a))),
+                    vb.unwrap_or_else(|| wrap(db, computed(sides[1], b)))
                 )
             })
             .collect();
@@ -2879,6 +2915,9 @@ impl<'a> Ex<'a> {
             && sort_computes_keys(child)
         {
             self.sort_inputs.insert(&**child as *const Plan, exprs);
+            if let Some(r) = virtual_member(child) {
+                self.sort_inputs.insert(r as *const Plan, exprs);
+            }
         }
         if let Some(keys) = self.hash_sps.remove(&(raw as *const Plan)) {
             sps.extend(keys);
