@@ -845,6 +845,13 @@ fn map_rtindexes(q: &mut Query, f: &dyn Fn(usize) -> Option<usize>) {
     for l in &mut q.lateral {
         *l = f(*l).unwrap_or(*l);
     }
+    // (rowMarks: OffsetVarNodes / ChangeVarNodes adjust them too)
+    for m in &mut q.row_marks {
+        m.rti = f(m.rti).unwrap_or(m.rti);
+    }
+    for l in &mut q.locked {
+        *l = f(*l).unwrap_or(*l);
+    }
     fn setop(c: &mut SetOpChild, f: &dyn Fn(usize) -> Option<usize>) {
         match c {
             SetOpChild::Leaf(r) => *r = f(*r).unwrap_or(*r),
