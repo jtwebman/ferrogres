@@ -1249,6 +1249,15 @@ pub(crate) fn explain(
     };
     let top = p.levels.len().saturating_sub(1);
     walker.level(&p.plan, top, false);
+    // (range table order)
+    let pos = |r: &Rid| {
+        (ids.rids.iter())
+            .find(|(_, x)| x == r)
+            .map_or((usize::MAX, 0), |((l, rti), _)| {
+                (if *l == top { 0 } else { l + 1 }, *rti)
+            })
+    };
+    walker.w.no_gather.sort_by_key(pos);
     let generated = generate(&walker.w);
     let mut feedback = None;
     if let Some(s) = supplied(ctx, sql)
@@ -1262,8 +1271,23 @@ pub(crate) fn explain(
             let mut rids = Vec::new();
             e.target.rids(&mut rids);
             let matched = !rids.is_empty() && rids.iter().all(|r| ids.has(r));
-            let mut flags = if matched { "matched" } else { "not matched" }.to_string();
-            if matched && !would_advise(&lines, &e) {
+            // (join advice overlapping the plan's relations is partly matched)
+            let partial = !e.tag.is_scan() && !e.tag.is_rel() && rids.iter().any(|r| ids.has(r));
+            let mut flags = match (matched, partial) {
+                (true, _) => "matched",
+                (_, true) => "partially matched",
+                _ => "not matched",
+            }
+            .to_string();
+            let would = if e.tag == Tag::JoinOrder {
+                let Target::Ordered(t) = &e.target else {
+                    unreachable!()
+                };
+                walker.w.orders.iter().any(|o| order_matches(o, t) > 0)
+            } else {
+                would_advise(&lines, &e)
+            };
+            if matched && !would {
                 flags.push_str(", failed");
             }
             buf.push_str(&format!("{e} /* {flags} */\n"));
@@ -1271,6 +1295,85 @@ pub(crate) fn explain(
         feedback = Some(buf);
     }
     (feedback, plan_advice.then_some(generated))
+}
+
+/// `pgpa_walker_join_order_matches` over a generated join order `uj`
+/// (outer first, then the inner members): the members `advice` accounts
+/// for, or 0 if it doesn't match.
+fn order_matches(uj: &Target, advice: &[Target]) -> usize {
+    let Target::Ordered(members) = uj else {
+        return 0;
+    };
+    let mut pos = 0;
+    for c in advice {
+        if pos >= members.len() || !members_match(members, &mut pos, c) {
+            return 0;
+        }
+    }
+    pos
+}
+
+fn member_rids(m: &Target) -> std::collections::BTreeSet<String> {
+    let mut v = Vec::new();
+    m.rids(&mut v);
+    v.into_iter().map(ToString::to_string).collect()
+}
+
+/// `pgpa_walker_join_order_matches_members`.
+fn members_match(members: &[Target], pos: &mut usize, mut t: &Target) -> bool {
+    let member = &members[*pos];
+    while let Target::Ordered(k) | Target::Unordered(k) = t
+        && k.len() == 1
+    {
+        t = &k[0];
+    }
+    match t {
+        Target::Ordered(k) => {
+            if *pos == 0 {
+                let n = order_matches(&Target::Ordered(members.to_vec()), k);
+                *pos += n;
+                return n > 0;
+            }
+            if let Target::Ordered(nested) = member
+                && order_matches(member, k) == nested.len()
+            {
+                *pos += 1;
+                return true;
+            }
+            false
+        }
+        Target::Unordered(k) => {
+            if !k.iter().all(|c| matches!(c, Target::Id(..))) {
+                return false;
+            }
+            let want = member_rids(t);
+            let mut acc = member_rids(member);
+            if acc == want {
+                *pos += 1;
+                return true;
+            }
+            if *pos != 0 {
+                return false;
+            }
+            let mut ninner = 0;
+            while acc.is_subset(&want) && acc != want && ninner + 1 < members.len() {
+                ninner += 1;
+                acc.extend(member_rids(&members[ninner]));
+            }
+            if acc == want {
+                *pos += 1 + ninner;
+                return true;
+            }
+            false
+        }
+        Target::Id(..) => {
+            if matches!(member, Target::Ordered(_)) || member_rids(member) != member_rids(t) {
+                return false;
+            }
+            *pos += 1;
+            true
+        }
+    }
 }
 
 /// `pgpa_walker_would_advise`, approximated: the generated advice has an
