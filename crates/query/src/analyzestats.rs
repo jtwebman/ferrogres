@@ -11,6 +11,7 @@
 //! 4-byte header as `heap_fill_tuple` would pick it.
 
 use crate::QueryCtx;
+use crate::exec::funcs::Prng;
 use crate::statsimport::{empty_statistic, float4_array, set_slot};
 use catalog::{CatalogSnapshot, PgAttribute, Tuple};
 use errors::{PgError, Result};
@@ -451,7 +452,9 @@ fn attopt_n_distinct(opts: &[String]) -> Option<f64> {
 }
 
 /// `acquire_sample_rows`: the relation's length, the sampled rows in
-/// physical order, the live rows in all, and the dead ones.
+/// physical order, the live and dead rows in all (extrapolated from the
+/// blocks read).
+// matches src/backend/commands/analyze.c acquire_sample_rows
 fn acquire_sample_rows(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
@@ -464,39 +467,174 @@ fn acquire_sample_rows(
     c.forget_target_block(loc); // the pg_class update's relcache invalidation
     let desc = cat.tuple_desc(relid);
     let snap = ctx.xact.snapshot();
-    let mut rows: Rows = Vec::new();
-    let mut seen = 0u64;
-    // reservoir sampling (Algorithm R) once the sample is full
-    let mut rng = (relid as u64) << 32 | (std::process::id() as u64) | 1;
-    let mut dead = 0u64;
-    for t in storage::HeapScan::shared(c.clone(), loc)? {
-        let t = t?;
-        if !storage::heap::satisfies_mvcc(&t, &snap, ctx.xact)? {
-            // heapam_scan_analyze_next_tuple: dead, recently dead, or
-            // deleted by us
-            use storage::heap::VacStatus as V;
-            match storage::heap::satisfies_vacuum(&t, c, snap.xmin)? {
-                V::Dead | V::RecentlyDead => dead += 1,
-                V::DeleteInProgress if ctx.xact.is_current(t.xmax) => dead += 1,
-                _ => {}
+    let blocks = sample_blocks(pages, targrows, &mut Prng::seed(global_seed()));
+    let mut rs = Reservoir::new(targrows);
+    let mut rows: Vec<((u32, u16), Tuple)> = Vec::new();
+    let (mut samplerows, mut liverows, mut deadrows, mut rowstoskip) = (0.0, 0.0, 0.0, -1.0);
+    // one scan per run of consecutive blocks
+    let mut i = 0;
+    while i < blocks.len() {
+        let mut j = i + 1;
+        while j < blocks.len() && blocks[j] == blocks[j - 1] + 1 {
+            j += 1;
+        }
+        let mut scan = storage::HeapScan::shared(c.clone(), loc)?;
+        scan.set_block_range(blocks[i], blocks[j - 1] + 1);
+        i = j;
+        for t in scan {
+            let t = t?;
+            if !storage::heap::satisfies_mvcc(&t, &snap, ctx.xact)? {
+                // heapam_scan_analyze_next_tuple: dead, recently dead, or
+                // deleted by us
+                use storage::heap::VacStatus as V;
+                match storage::heap::satisfies_vacuum(&t, c, snap.xmin)? {
+                    V::Dead | V::RecentlyDead => deadrows += 1.0,
+                    V::DeleteInProgress if ctx.xact.is_current(t.xmax) => deadrows += 1.0,
+                    _ => {}
+                }
+                continue;
             }
-            continue;
-        }
-        seen += 1;
-        if rows.len() < targrows {
-            rows.push(t.deform(c, &desc)?);
-            continue;
-        }
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        let k = (rng % seen) as usize;
-        if k < targrows {
-            // keeps physical order only approximately (stock sorts by TID)
-            rows[k] = t.deform(c, &desc)?;
+            liverows += 1.0;
+            if rows.len() < targrows {
+                rows.push((t.tid, t.deform(c, &desc)?));
+            } else {
+                if rowstoskip < 0.0 {
+                    rowstoskip = rs.next_s(samplerows, targrows);
+                }
+                if rowstoskip <= 0.0 {
+                    let k = (targrows as f64 * fract(&mut rs.rng)) as usize;
+                    rows[k] = (t.tid, t.deform(c, &desc)?);
+                }
+                rowstoskip -= 1.0;
+            }
+            samplerows += 1.0;
         }
     }
-    Ok((pages as i32, rows, seen as f64, dead as f64))
+    if rows.len() == targrows {
+        rows.sort_by_key(|r| r.0);
+    }
+    let m = blocks.len() as f64;
+    let extrapolate = |n: f64| match m > 0.0 {
+        true => (n / m * pages as f64 + 0.5).floor(),
+        false => 0.0,
+    };
+    Ok((
+        pages as i32,
+        rows.into_iter().map(|r| r.1).collect(),
+        extrapolate(liverows),
+        extrapolate(deadrows),
+    ))
+}
+
+/// A seed drawn from `pg_global_prng_state` (`pg_prng_uint32`): random.
+fn global_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let h = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    h >> 32
+}
+
+/// `sampler_random_fract`: (0, 1).
+fn fract(p: &mut Prng) -> f64 {
+    loop {
+        let r = p.double();
+        if r != 0.0 {
+            return r;
+        }
+    }
+}
+
+/// `BlockSampler_Init` + `BlockSampler_Next` (Knuth's Algorithm S): the
+/// `n` of `nblocks` blocks to read, in order.
+// matches src/backend/utils/misc/sampling.c BlockSampler_Next
+fn sample_blocks(nblocks: u32, n: usize, rng: &mut Prng) -> Vec<u32> {
+    let (big_n, n) = (nblocks as u64, n as u64);
+    let (mut t, mut m) = (0u64, 0u64);
+    let mut out = Vec::new();
+    while t < big_n && m < n {
+        let (mut kk, k) = (big_n - t, n - m);
+        if k < kk {
+            let v = fract(rng);
+            let mut p = 1.0 - k as f64 / kk as f64;
+            while v < p {
+                t += 1;
+                kk -= 1;
+                p *= 1.0 - k as f64 / kk as f64;
+            }
+        }
+        m += 1;
+        out.push(t as u32);
+        t += 1;
+    }
+    out
+}
+
+/// `ReservoirStateData`: Vitter's reservoir sampling.
+struct Reservoir {
+    rng: Prng,
+    w: f64,
+}
+
+impl Reservoir {
+    /// `reservoir_init_selection_state`.
+    fn new(n: usize) -> Reservoir {
+        let mut rng = Prng::seed(global_seed());
+        let w = (-fract(&mut rng).ln() / n as f64).exp();
+        Reservoir { rng, w }
+    }
+
+    /// `reservoir_get_next_S`: how many records to skip, `t` seen so far.
+    // matches src/backend/utils/misc/sampling.c reservoir_get_next_S
+    fn next_s(&mut self, mut t: f64, n: usize) -> f64 {
+        let nf = n as f64;
+        if t <= 22.0 * nf {
+            // Algorithm X
+            let v = fract(&mut self.rng);
+            let mut s = 0.0;
+            t += 1.0;
+            let mut quot = (t - nf) / t;
+            while quot > v {
+                s += 1.0;
+                t += 1.0;
+                quot *= (t - nf) / t;
+            }
+            return s;
+        }
+        // Algorithm Z
+        let mut w = self.w;
+        let term = t - nf + 1.0;
+        let s = loop {
+            let u = fract(&mut self.rng);
+            let x = t * (w - 1.0);
+            let s = x.floor();
+            let tmp = (t + 1.0) / term;
+            let lhs = ((((u * tmp * tmp) * (term + s)) / (t + x)).ln() / nf).exp();
+            let rhs = (((t + x) / (term + s)) * term) / t;
+            if lhs <= rhs {
+                w = rhs / lhs;
+                break s;
+            }
+            let mut y = (((u * (t + 1.0)) / term) * (t + s + 1.0)) / (t + x);
+            let (mut denom, numer_lim) = if nf < s {
+                (t, term + s)
+            } else {
+                (t - nf + s, t + 1.0)
+            };
+            let mut numer = t + s;
+            while numer >= numer_lim {
+                y *= numer / denom;
+                denom -= 1.0;
+                numer -= 1.0;
+            }
+            w = (-fract(&mut self.rng).ln() / nf).exp();
+            if (y.ln() / nf).exp() <= (t + x) / t {
+                break s;
+            }
+        };
+        self.w = w;
+        s
+    }
 }
 
 /// `acquire_inherited_sample_rows`: the sample of a table and its
@@ -539,13 +677,10 @@ fn acquire_inherited_sample_rows(
         }));
     }
     if rows.len() > targrows {
-        let mut rng = (relid as u64) << 32 | 1;
+        let mut rng = Prng::seed(global_seed());
         let n = rows.len();
         for i in 0..targrows {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rows.swap(i, i + (rng % (n - i) as u64) as usize);
+            rows.swap(i, rng.uint64_range(i as u64, n as u64 - 1) as usize);
         }
         rows.truncate(targrows);
     }
