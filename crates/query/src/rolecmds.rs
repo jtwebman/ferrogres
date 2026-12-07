@@ -73,6 +73,20 @@ impl St<'_, '_> {
     fn me(&self) -> Oid {
         self.ctx.role
     }
+    /// `check_password_hook` (contrib/passwordcheck, once loaded).
+    fn check_password(&self, role: &str, p: &str) -> Result<()> {
+        if !self.ctx.session.password_check.get() {
+            return Ok(());
+        }
+        let min = self
+            .ctx
+            .guc
+            .guc()
+            .get("passwordcheck.min_password_length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        crate::passwordcheck::check(role, p, min)
+    }
     /// user.c: `encrypt_password(Password_encryption, role, password)`.
     fn hash_password(&mut self, role: &str, p: &str) -> Result<String> {
         let g = self.ctx.guc.guc();
@@ -331,6 +345,9 @@ impl St<'_, '_> {
             Some(Node::String(v)) => Some(valid_until(&self.cx, v)?),
             _ => None,
         };
+        if let Some(p) = &password {
+            self.check_password(&s.role, p)?;
+        }
         let password = match password {
             Some(p) if p.is_empty() || verifies_empty(&s.role, &p) => {
                 self.notices.push(report!(
@@ -580,6 +597,9 @@ impl St<'_, '_> {
                 .authid(roleid)
                 .map(|a| a.rolname.clone())
                 .unwrap_or_default();
+            if let Some(Node::String(p)) = &d.arg {
+                self.check_password(&rolename, p)?;
+            }
             match &d.arg {
                 Some(Node::String(p)) if !p.is_empty() && !verifies_empty(&rolename, p) => {
                     let h = self.hash_password(&rolename, p)?;

@@ -719,14 +719,24 @@ pub(crate) fn process(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityR
     };
     let pre_set = (want_drops || want_cmds).then(|| all_objects(pre));
     let start_len = s.evt.borrow().frames.last().map_or(0, |f| f.cmds.len());
+    let sess_before = s.catalog.borrow().clone();
     let mut r = crate::utility::utility_inner(sql, stmt, ctx1)?;
+    // A command that put its catalogs on the session (CREATE SCHEMA, so its
+    // elements' procedural code sees the schema) returns none.
+    let sess_after = s.catalog.borrow().clone();
+    let sess_cat = sess_after.filter(|a| {
+        r.catalog.is_none()
+            && !sess_before
+                .as_ref()
+                .is_some_and(|b| std::sync::Arc::ptr_eq(a, b))
+    });
     // the command's notices come before the triggers' (and survive their errors)
     if have_frame && !sub {
         s.notices.borrow_mut().append(&mut r.notices);
     }
     // what the command did
     if have_frame {
-        let post: &CatalogSnapshot = r.catalog.as_ref().unwrap_or(pre);
+        let post: &CatalogSnapshot = r.catalog.as_ref().or(sess_cat.as_deref()).unwrap_or(pre);
         let post_set = pre_set.as_ref().map(|_| all_objects(post));
         let temp = s.temp.get().map(|t| t.nsp);
         if let (Some(a), Some(b)) = (&pre_set, &post_set) {

@@ -131,7 +131,25 @@ pub(crate) fn slru_truncate(
             dir
         ));
     }
-    let mut gone = Vec::new();
+    let gone = deletable_segments(smgr, dir, long, cutoff, precedes);
+    for (name, _) in &gone {
+        // SlruInternalDeleteSegment: an unlink failure is ignored
+        let _ = smgr.remove_file(&format!("{dir}/{name}"));
+    }
+    Ok(gone.into_iter().map(|g| g.1).collect())
+}
+
+/// The segment files of `dir` whose pages all precede `cutoff`
+/// (`SlruMayDeleteSegment`), as (file name, segment number).
+fn deletable_segments(
+    smgr: &Smgr,
+    dir: &str,
+    long: bool,
+    cutoff: u64,
+    precedes: &dyn Fn(u64, u64) -> bool,
+) -> Vec<(String, u64)> {
+    let per = SLRU_PAGES_PER_SEGMENT as u64;
+    let mut out = Vec::new();
     for (name, _) in smgr.list_dir(dir).unwrap_or_default() {
         // SlruCorrectSegmentFilenameLength
         let len_ok = if long {
@@ -145,15 +163,38 @@ pub(crate) fn slru_truncate(
         let Ok(segno) = u64::from_str_radix(&name, 16) else {
             continue;
         };
-        // SlruMayDeleteSegment
         let first = segno * per;
         if precedes(first, cutoff) && precedes(first + per - 1, cutoff) {
-            // SlruInternalDeleteSegment: an unlink failure is ignored
-            let _ = smgr.remove_file(&format!("{dir}/{name}"));
-            gone.push(segno);
+            out.push((name, segno));
         }
     }
-    Ok(gone)
+    out
+}
+
+impl crate::Cluster {
+    /// clog.c `TruncateCLOG`: if a `pg_xact` segment before `oldest`'s
+    /// (the oldest `datfrozenxid`, of database `db`) can go,
+    /// `CLOG_TRUNCATE` (flushed) and then the segments go.
+    pub(crate) fn truncate_clog(&self, oldest: TransactionId, db: u32) -> Result<()> {
+        let cutoff = page_no(oldest) as u64;
+        // SlruScanDirCbReportPresence
+        let cut = cutoff - cutoff % SLRU_PAGES_PER_SEGMENT as u64;
+        if deletable_segments(&self.smgr, "pg_xact", false, cut, &page_precedes).is_empty() {
+            return Ok(());
+        }
+        // WriteTruncateXlogRec: xl_clog_truncate {pageno int64,
+        // oldestXact, oldestXactDb}
+        let mut r = crate::xlog::Record::new(crate::xlog::RM_CLOG_ID, 0x10, 0);
+        {
+            use crate::xlog::Put;
+            r.main.u64(cutoff).u32(oldest).u32(db);
+        }
+        self.log(&r, true)?;
+        let latest = page_no(self.next_full_xid() as u32) as u64;
+        // (SimpleLruTruncate's LOG for an apparent wraparound: nothing goes)
+        let _ = self.clog.truncate(&self.smgr, cutoff, latest);
+        Ok(())
+    }
 }
 
 /// clog.c `CLOGPagePrecedes`.

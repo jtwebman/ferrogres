@@ -68,6 +68,85 @@ pub struct Session {
     pub shadow: Rc<RefCell<Vec<u8>>>,
 }
 
+impl Session {
+    /// `InitPostgres`' tail, once the login checks passed: the session of
+    /// `pid` (proc number `proc`) in the database of `catalog` as `user`,
+    /// with no client socket yet. Client backends and autovacuum workers.
+    pub fn new(
+        shared: &Arc<Shared>,
+        (pid, proc): (i32, u32),
+        (catalog, dbname): (Arc<CatalogSnapshot>, &str),
+        (user, superuser): (&str, bool),
+        guc: Guc,
+        flags: Arc<Flags>,
+    ) -> Session {
+        let db = catalog.db.oid;
+        let mut query = query::Session::new(pid);
+        query.proc_number = proc;
+        query.hub = Some(shared.hub.clone());
+        query.stats_hub = Some(shared.stats.clone());
+        let sh = shared.clone();
+        query.signal = Some(Arc::new(move |pid, sig| {
+            let s = sh.sessions.lock().unwrap();
+            let Some(h) = s.get(&pid) else { return false };
+            if sig != query::Sig::Exists {
+                if sig == query::Sig::Terminate {
+                    h.flags.terminate.store(true, Ordering::SeqCst);
+                }
+                h.flags.cancel.store(true, Ordering::SeqCst);
+                if sig == query::Sig::Terminate {
+                    (h.wake)();
+                }
+            }
+            true
+        }));
+        query.stats.borrow_mut().db = db;
+        query.xact_end = Some(std::rc::Rc::new(crate::EndHook {
+            catalogs: shared.catalogs.clone(),
+            db,
+            dbname: dbname.into(),
+        }));
+        let mut sess = Session {
+            pid,
+            superuser,
+            auth_user: user.into(),
+            catalog,
+            search_path: None,
+            guc,
+            xact: Xact::new(Some(crate::xact::Storage {
+                cluster: shared.cluster.clone(),
+                catalogs: shared.catalogs.clone(),
+                db,
+                dbname: dbname.into(),
+                pid,
+            })),
+            xact_started: false,
+            no_snapshot: false,
+            kept_snapshot: None,
+            prepared: HashMap::new(),
+            portals: HashMap::new(),
+            active_portal: None,
+            notices: Vec::new(),
+            flags,
+            query,
+            shared: shared.clone(),
+            timer: None,
+            abbrevs: None,
+            temp_buffers: 0,
+            sock: None,
+            shadow: Default::default(),
+        };
+        sess.query.pl = Some(&plpgsql::HANDLER);
+        sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
+        sess.xact.notify = Some((
+            sess.query.notify.clone(),
+            shared.hub.clone(),
+            sess.query.backend_pid,
+        ));
+        sess
+    }
+}
+
 struct Conn<S> {
     r: BufReader<S>,
     out: Vec<u8>,
@@ -230,7 +309,7 @@ impl Drop for Unlisten<'_> {
 }
 
 /// Removes the session from the shared map however its thread ends.
-struct Registered<'a>(&'a Shared, i32);
+pub(crate) struct Registered<'a>(pub &'a Shared, pub i32);
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
@@ -358,32 +437,7 @@ fn run<S: Read + Write>(
         ));
     };
     let _proc = ProcSlot(shared, proc);
-    let mut query = query::Session::new(pid);
-    query.proc_number = proc;
-    query.hub = Some(shared.hub.clone());
-    query.stats_hub = Some(shared.stats.clone());
-    let sh = shared.clone();
-    query.signal = Some(Arc::new(move |pid, sig| {
-        let s = sh.sessions.lock().unwrap();
-        let Some(h) = s.get(&pid) else { return false };
-        if sig != query::Sig::Exists {
-            if sig == query::Sig::Terminate {
-                h.flags.terminate.store(true, Ordering::SeqCst);
-            }
-            h.flags.cancel.store(true, Ordering::SeqCst);
-            if sig == query::Sig::Terminate {
-                (h.wake)();
-            }
-        }
-        true
-    }));
-    query.stats.borrow_mut().db = db.oid;
     let _listener = Unlisten(shared, pid);
-    query.xact_end = Some(std::rc::Rc::new(crate::EndHook {
-        catalogs: shared.catalogs.clone(),
-        db: db.oid,
-        dbname: database.clone(),
-    }));
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
     shared.sessions.lock().unwrap().insert(
@@ -395,6 +449,7 @@ fn run<S: Read + Write>(
             db: db.oid,
             user: user.clone(),
             superuser,
+            autovacuum: false,
         },
     );
     // Before `sess`, so dropped after it: a shutdown waiting for the map
@@ -409,43 +464,15 @@ fn run<S: Read + Write>(
             "the database system is shutting down"
         ));
     }
-    let mut sess = Session {
-        pid,
-        superuser,
-        auth_user: user.clone(),
-        catalog,
-        search_path: None,
+    let mut sess = Session::new(
+        shared,
+        (pid, proc),
+        (catalog, &database),
+        (&user, superuser),
         guc,
-        xact: Xact::new(Some(crate::xact::Storage {
-            cluster: shared.cluster.clone(),
-            catalogs: shared.catalogs.clone(),
-            db: db.oid,
-            dbname: database.clone(),
-            pid,
-        })),
-        xact_started: false,
-        no_snapshot: false,
-        kept_snapshot: None,
-        prepared: HashMap::new(),
-        portals: HashMap::new(),
-        active_portal: None,
-        notices: Vec::new(),
         flags,
-        query,
-        shared: shared.clone(),
-        timer: None,
-        abbrevs: None,
-        temp_buffers: 0,
-        sock: c.sock.clone(),
-        shadow: Default::default(),
-    };
-    sess.query.pl = Some(&plpgsql::HANDLER);
-    sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
-    sess.xact.notify = Some((
-        sess.query.notify.clone(),
-        shared.hub.clone(),
-        sess.query.backend_pid,
-    ));
+    );
+    sess.sock = c.sock.clone();
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
     shared.stats.set_backend(sess.pid, |b| {
@@ -590,7 +617,7 @@ fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: 
 
 /// `pg_database.encoding` as a name (common/encnames.c `pg_enc2name_tbl`,
 /// server encodings only).
-fn encoding_name(enc: i32) -> &'static str {
+pub(crate) fn encoding_name(enc: i32) -> &'static str {
     const NAMES: [&str; 35] = [
         "SQL_ASCII",
         "EUC_JP",
@@ -860,7 +887,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
 }
 
 /// A caught panic as the ERROR a failed `elog(ERROR, ...)` would send.
-fn panic_error(p: &(dyn std::any::Any + Send)) -> PgError {
+pub(crate) fn panic_error(p: &(dyn std::any::Any + Send)) -> PgError {
     // `check_stack_depth_unwind`
     if let Some(e) = p.downcast_ref::<PgError>() {
         return e.clone();

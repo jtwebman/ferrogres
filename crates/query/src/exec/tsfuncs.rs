@@ -102,6 +102,35 @@ macro_rules! ts_fns {
     };
 }
 
+/// contrib/unaccent `unaccent_dict`: `unaccent([dictionary,] text)`.
+pub(crate) fn unaccent_function(symbol: &str) -> Option<Native> {
+    (symbol == "unaccent_dict").then_some(Native::Scalar(|cx, a| {
+        let c = cache(cx);
+        let (oid, arg) = match a.len() {
+            // ponytail: the "unaccent" dictionary on the search path, not the one in
+            // the function's own schema
+            1 => (
+                c.data.dict_oid("unaccent").ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "text search dictionary \"%s.%s\" does not exist", "public", "unaccent"
+                    )
+                })?,
+                &a[0],
+            ),
+            _ => (a[0].as_ref().unwrap().as_oid(), &a[1]),
+        };
+        let d = c.dictionary(oid)?;
+        Ok(Some(match d.lexize(bytes(arg), None)? {
+            None => arg.clone().unwrap(),
+            Some(r) => match r.first() {
+                Some(l) => Datum::from_bytes(l.lexeme.clone()),
+                None => Datum::from_bytes(Vec::new()),
+            },
+        }))
+    }))
+}
+
 /// `ts_lexize(regdictionary, text)`.
 fn ts_lexize(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let d = cache(cx).dictionary(a[0].as_ref().unwrap().as_oid())?;

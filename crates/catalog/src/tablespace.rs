@@ -308,11 +308,14 @@ impl CatalogSnapshot {
     }
     /// `vac_update_relstats` for the numbers VACUUM/ANALYZE know:
     /// `pg_class.relpages`, `reltuples` and, if given, `relallvisible` and
-    /// `relallfrozen`, written only if one changed. Returns the new
-    /// snapshot, or `None` if nothing changed. The caller increments the
-    /// command counter before the next call for the same relation.
-    /// `inplace`: VACUUM/ANALYZE's in-place update, else a new row version
-    /// (CLUSTER's `copy_table_data`).
+    /// `relallfrozen`, and VACUUM's new `relfrozenxid` / `relminmxid`
+    /// (`frozen`; 0 for one it can't advance), written only if one
+    /// changed. Returns the new snapshot, or `None` if nothing changed.
+    /// The caller increments the command counter before the next call for
+    /// the same relation. `inplace`: VACUUM/ANALYZE's in-place update,
+    /// else a new row version (CLUSTER's `copy_table_data`).
+    // matches src/backend/commands/vacuum.c vac_update_relstats
+    #[allow(clippy::too_many_arguments)]
     pub fn set_rel_stats(
         &self,
         x: &Transaction,
@@ -320,11 +323,32 @@ impl CatalogSnapshot {
         pages: i32,
         tuples: f32,
         visible: Option<(i32, i32)>,
+        frozen: Option<(u32, u32)>,
         inplace: bool,
     ) -> Result<Option<CatalogSnapshot>> {
+        use storage::multixact::precedes as mxid_precedes;
+        use storage::xact::xid_precedes;
         let r = self.rel_row(relid)?;
         let (av, af) = visible.unwrap_or((r.relallvisible, r.relallfrozen));
-        if (r.relpages, r.reltuples, r.relallvisible, r.relallfrozen) == (pages, tuples, av, af) {
+        let (mut fx, mut mm) = (r.relfrozenxid, r.relminmxid);
+        if let Some((nfx, nmm)) = frozen {
+            let c = x.cluster();
+            if nfx >= 3 && nfx != fx {
+                let future = xid_precedes(c.next_full_xid() as u32, fx);
+                if xid_precedes(fx, nfx) || future {
+                    fx = nfx;
+                }
+            }
+            if nmm != 0 && nmm != mm {
+                let future = mxid_precedes(c.next_multixact(), mm);
+                if mxid_precedes(mm, nmm) || future {
+                    mm = nmm;
+                }
+            }
+        }
+        if (r.relpages, r.reltuples, r.relallvisible, r.relallfrozen) == (pages, tuples, av, af)
+            && (r.relfrozenxid, r.relminmxid) == (fx, mm)
+        {
             return Ok(None);
         }
         let mut rows = self.rows.clone();
@@ -333,6 +357,8 @@ impl CatalogSnapshot {
             e.set("reltuples", Some(Datum::from_f32(tuples)));
             e.set("relallvisible", int4(av));
             e.set("relallfrozen", int4(af));
+            e.set("relfrozenxid", Some(Datum::from_oid(fx)));
+            e.set("relminmxid", Some(Datum::from_oid(mm)));
         };
         if inplace {
             self.update_class_inplace(x, &mut rows, relid, edit)?;

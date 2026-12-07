@@ -89,13 +89,7 @@ fn regex_ctype(cx: &FnCx) -> Result<types::regexp::Ctype> {
         }
         return Ok(types::regexp::builtin_ctype(Some("PG_UNICODE_FAST")));
     }
-    Ok(types::regexp::builtin_ctype(
-        cx.io
-            .cat
-            .collation(cx.collation)
-            .filter(|c| c.collprovider == b'b')
-            .and_then(|c| c.colllocale.as_deref()),
-    ))
+    Ok(types::regexp::mode_ctype(cx.io.cat.case_mode(cx.collation)))
 }
 
 /// Runs regexp.c function `name` against the session's regex cache.
@@ -1439,7 +1433,14 @@ fn has_c_input(cat: &catalog::CatalogSnapshot, typ: Oid, depth: u8) -> bool {
     if cat.element_type(t.oid) != 0 {
         return has_c_input(cat, t.typelem, depth + 1);
     }
-    cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
+    // (contrib's, written here, report soft errors like the upstream ones do)
+    cat.proc(t.typinput).is_some_and(|p| {
+        p.prolang == 13
+            && !p
+                .probin
+                .as_deref()
+                .is_some_and(|l| contrib::is_module(contrib::library_stem(l)))
+    })
 }
 
 /// `typeio::input`, except that for a domain only the base type's input
@@ -1955,6 +1956,12 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pg_trgm" {
         return trgm_function(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "unaccent" {
+        return super::tsfuncs::unaccent_function(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "hstore" {
+        return super::hstorefuncs::native(&p.prosrc);
+    }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
     }
@@ -2415,21 +2422,7 @@ fn map_case(cx: &FnCx, s: &[u8], kind: types::unicode_case::Kind) -> Vec<u8> {
         };
         return convert(pre.as_bytes(), kind, true);
     }
-    let locale = cx
-        .io
-        .cat
-        .collation(cx.collation)
-        .filter(|c| c.collprovider == b'b')
-        .and_then(|c| c.colllocale.as_deref());
-    match locale {
-        Some("C.UTF-8") => convert(s, kind, false),
-        Some("PG_UNICODE_FAST") => convert(s, kind, true),
-        _ => match kind {
-            Kind::Upper => types::upper(s),
-            Kind::Title => types::initcap(s),
-            _ => types::lower(s),
-        },
-    }
+    cx.io.cat.case_mode(cx.collation).convert(s, kind)
 }
 
 /// like.c Generic_Text_IC_like: both sides through the collation's `lower()`.

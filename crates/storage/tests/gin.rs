@@ -611,11 +611,10 @@ fn concurrent_writers() {
         let x = Transaction::start(c);
         let params = storage::vacuumlazy::Params {
             index_cleanup: Some(true),
-            aggressive: false,
-            freeze: false,
             nindexes: ixs.len(),
             old_rel_pages: 0,
             old_rel_tuples: 0.0,
+            ..Default::default()
         };
         let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
             for ix in ixs {

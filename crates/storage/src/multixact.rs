@@ -6,12 +6,13 @@
 //! (`GetMultiXactIdMembers`), replay (`multixact_redo`) and the
 //! next-multi/offset counters checkpoints carry.
 //!
+//! Wraparound limits (`SetMultiXactIdLimit`: past `multiStopLimit` no
+//! multixact is made) and truncation of what precedes the oldest
+//! `datminmxid` (`TruncateMultiXact`), both moved on by VACUUM.
+//!
 //! ponytail: one lock, no eviction (pages read stay cached); no
 //! per-backend member cache (`mXactCache`: a set of members already made
-//! into a multixact by this backend gets a new one); no wraparound limits
-//! (`multiVacLimit` and friends need `datminmxid` and VACUUM), no
-//! truncation or freezing of multixacts (VACUUM); redo of stock's
-//! truncation records removes the old segments.
+//! into a multixact by this backend gets a new one).
 
 use crate::xlog::{self, Put, Record};
 use crate::xlogreader::Rec;
@@ -239,10 +240,108 @@ impl Counters {
     }
 }
 
+/// `autovacuum_multixact_freeze_max_age`'s default (`multiVacLimit`).
+pub const AUTOVACUUM_MULTIXACT_FREEZE_MAX_AGE: u32 = 400_000_000;
+
+/// `MultiXactState`'s limits (`SetMultiXactIdLimit`) and the name of the
+/// database that sets them (looked up by whoever sets them).
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    pub oldest_db: u32,
+    pub db_name: Option<String>,
+    pub vac: u32,
+    pub warn: u32,
+    pub stop: u32,
+    pub wrap: u32,
+}
+
+impl Limits {
+    /// `SetMultiXactIdLimit`'s arithmetic.
+    pub fn new(oldest: u32, oldest_db: u32, db_name: Option<String>) -> Limits {
+        let mut wrap = oldest.wrapping_add(u32::MAX >> 1);
+        if wrap < 1 {
+            wrap += 1;
+        }
+        let back = |by: u32| {
+            let mut l = wrap.wrapping_sub(by);
+            if l < 1 {
+                l = l.wrapping_sub(1);
+            }
+            l
+        };
+        let mut vac = oldest.wrapping_add(AUTOVACUUM_MULTIXACT_FREEZE_MAX_AGE);
+        if vac < 1 {
+            vac += 1;
+        }
+        Limits {
+            oldest_db,
+            db_name,
+            vac,
+            warn: back(100_000_000),
+            stop: back(3_000_000),
+            wrap,
+        }
+    }
+
+    /// The WARNING past `multiWarnLimit` for the next multixact `cur`;
+    /// `setting`: `SetMultiXactIdLimit`'s hint, else
+    /// `GetNewMultiXactId`'s. (Always the plural form: there are 3
+    /// million left at least.)
+    pub fn warning(&self, cur: u32, setting: bool) -> errors::PgError {
+        let left = self.wrap.wrapping_sub(cur);
+        let pct = left as f64 / (u32::MAX / 2) as f64 * 100.0;
+        let e = match &self.db_name {
+            Some(n) => errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "database \"%s\" must be vacuumed before %u more MultiXactIds are used",
+                n,
+                left
+            ),
+            None => errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "database with OID %u must be vacuumed before %u more MultiXactIds are used",
+                self.oldest_db,
+                left
+            ),
+        };
+        let e = e.detail(
+            "Approximately %.2f%% of MultiXactId space remains before wraparound.",
+            errors::args![pct],
+        );
+        if setting {
+            e.hint("To avoid MultiXactId assignment failures, execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions.", errors::args![])
+        } else {
+            e.hint("Execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions.", errors::args![])
+        }
+    }
+
+    fn stop_error(&self) -> errors::PgError {
+        let e = match &self.db_name {
+            Some(n) => error!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "database is not accepting commands that assign new MultiXactIds to avoid wraparound data loss in database \"%s\"",
+                n
+            ),
+            None => error!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "database is not accepting commands that assign new MultiXactIds to avoid wraparound data loss in database with OID %u",
+                self.oldest_db
+            ),
+        };
+        e.hint(
+            "Execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions.",
+            errors::args![],
+        )
+    }
+}
+
 /// The shared multixact state (`MultiXactState` and the two SLRUs).
-/// Lock order: the page pool, this, the WAL.
+/// Lock order: the page pool, this, its limits, the WAL.
 pub(crate) struct MultiXact {
     inner: Mutex<(Pages, Counters)>,
+    limits: Mutex<Limits>,
 }
 
 impl std::fmt::Debug for MultiXact {
@@ -261,6 +360,7 @@ impl MultiXact {
         };
         MultiXact {
             inner: Mutex::new((Pages::default(), c)),
+            limits: Mutex::new(Limits::new(c.oldest, c.oldest_db, None)),
         }
     }
 
@@ -276,6 +376,138 @@ impl MultiXact {
     /// `CheckPointMultiXact`.
     pub fn flush(&self, smgr: &Smgr) -> Result<()> {
         self.lock().0.flush(smgr)
+    }
+}
+
+/// `find_multixact_start`: the first member offset of `m` (0: not known).
+fn offset_of(smgr: &Smgr, pages: &mut Pages, m: u32) -> u64 {
+    let m = m as u64;
+    let p = pages.page(smgr, offsets_page(m / OFFSETS_PER_PAGE));
+    u64_at(&p[..], (m % OFFSETS_PER_PAGE) as usize * 8)
+}
+
+/// `PerformMembersTruncation` + `PerformOffsetsTruncation`: the segments
+/// before `oldest_offset`'s and `c.oldest`'s go (their failures to `log`).
+fn perform_truncation(
+    smgr: &Smgr,
+    pages: &mut Pages,
+    c: &Counters,
+    oldest_offset: u64,
+    log: &mut dyn FnMut(errors::PgError),
+) {
+    let mut cut = |dir: &str, long, cutoff, latest, precedes: &dyn Fn(u64, u64) -> bool| {
+        match crate::clog::slru_truncate(smgr, dir, long, cutoff, latest, precedes) {
+            Ok(gone) => pages.forget(dir, long, &gone),
+            Err(e) => log(e),
+        }
+    };
+    if oldest_offset > 1 {
+        let cutoff = (oldest_offset - 1) / MEMBERS_PER_PAGE;
+        let latest = c.next_offset / MEMBERS_PER_PAGE;
+        cut("pg_multixact/members", true, cutoff, latest, &|a, b| a < b);
+    }
+    // PreviousMultiXactId
+    let prev = if c.oldest <= 1 {
+        u32::MAX
+    } else {
+        c.oldest - 1
+    };
+    let page = |m: u32| m as u64 / OFFSETS_PER_PAGE;
+    cut(
+        "pg_multixact/offsets",
+        false,
+        page(prev),
+        page(c.next),
+        &offset_page_precedes,
+    );
+}
+
+/// `MULTIXACT_MEMBER_LOW_THRESHOLD`, `MULTIXACT_MEMBER_HIGH_THRESHOLD`.
+const MEMBER_LOW_THRESHOLD: u64 = 2_000_000_000;
+const MEMBER_HIGH_THRESHOLD: u64 = 4_000_000_000;
+
+impl Cluster {
+    /// `ReadNextMultiXactId`.
+    pub fn next_multixact(&self) -> u32 {
+        self.multixact.counters().next
+    }
+
+    /// `MultiXactMemberFreezeThreshold`: `max_age`
+    /// (`autovacuum_multixact_freeze_max_age`), less if the members take
+    /// a lot of room.
+    pub fn multixact_member_freeze_threshold(&self, max_age: u32) -> u32 {
+        let mut g = self.multixact.lock();
+        let (pages, c) = &mut *g;
+        let oldest_offset = if c.oldest == c.next {
+            c.next_offset
+        } else {
+            offset_of(&self.smgr, pages, c.oldest)
+        };
+        if oldest_offset == 0 {
+            return max_age;
+        }
+        let members = c.next_offset.saturating_sub(oldest_offset);
+        if members <= MEMBER_LOW_THRESHOLD {
+            return max_age;
+        }
+        let fraction = (members - MEMBER_LOW_THRESHOLD) as f64
+            / (MEMBER_HIGH_THRESHOLD - MEMBER_LOW_THRESHOLD) as f64;
+        if fraction >= 1.0 {
+            return 0;
+        }
+        let multixacts = c.next.wrapping_sub(c.oldest);
+        let victims = (multixacts as f64 * fraction) as u32;
+        (multixacts - victims).min(max_age)
+    }
+
+    /// `SetMultiXactIdLimit`: the oldest multixact still in use
+    /// (`datminmxid` of database `db` named `name`) and its limits; the
+    /// WARNING if the next multixact is past the new warn limit already.
+    pub fn set_multixact_limit(
+        &self,
+        oldest: u32,
+        db: u32,
+        name: Option<String>,
+    ) -> Option<errors::PgError> {
+        let mut g = self.multixact.lock();
+        g.1.oldest = oldest;
+        g.1.oldest_db = db;
+        let cur = g.1.next;
+        let l = Limits::new(oldest, db, name);
+        let warn = (!precedes(cur, l.warn)).then(|| l.warning(cur, true));
+        *self
+            .multixact
+            .limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = l;
+        warn
+    }
+
+    /// multixact.c `TruncateMultiXact`: the multixacts before `oldest`
+    /// (the oldest `datminmxid`, of database `db`) and their members go,
+    /// WAL-logged (`XLOG_MULTIXACT_TRUNCATE_ID`). ponytail: stock's LOG
+    /// messages for an offset it can't find skip the truncation silently.
+    pub(crate) fn truncate_multixact(&self, oldest: u32, db: u32) -> Result<()> {
+        let mut g = self.multixact.lock();
+        let (pages, c) = &mut *g;
+        if !precedes(c.oldest, oldest) {
+            return Ok(());
+        }
+        let oldest_offset = if oldest == c.next {
+            c.next_offset
+        } else {
+            offset_of(&self.smgr, pages, oldest)
+        };
+        if oldest_offset == 0 {
+            return Ok(());
+        }
+        let mut r = Record::new(xlog::RM_MULTIXACT_ID, TRUNCATE_ID, 0);
+        r.main.u32(db).u32(oldest).u64(oldest_offset);
+        self.log(&r, true)?;
+        c.oldest = oldest;
+        c.oldest_db = db;
+        perform_truncation(&self.smgr, pages, c, oldest_offset, &mut |_| {});
+        Ok(())
     }
 }
 
@@ -344,15 +576,27 @@ impl Cluster {
             .any(|&(x, _)| self.xid_in_progress(x)))
     }
 
-    /// `MultiXactIdCreateFromMembers`: a new multixact of `members`
-    /// (sorted like stock's `mXactCacheGetBySet` does), WAL-logged as
-    /// transaction `xid`.
+    /// `MultiXactIdCreateFromMembers`: a new multixact of `members`,
+    /// WAL-logged as transaction `xid`; the one `x` already created of
+    /// the same members if any (`mXactCacheGetBySet`), and the wraparound
+    /// warning goes to `x`'s notices.
     pub(crate) fn multi_create(
         &self,
         xid: TransactionId,
         mut members: Vec<Member>,
+        x: Option<&crate::xact::Transaction>,
     ) -> Result<MultiXactId> {
         members.sort();
+        // matches src/backend/access/transam/multixact.c mXactCacheGetBySet
+        if let Some(x) = x {
+            let mut cache = x.mxact_cache.borrow_mut();
+            if let Some(i) = cache.iter().position(|e| e.0 == members) {
+                let e = cache.remove(i).unwrap();
+                let multi = e.1;
+                cache.push_front(e);
+                return Ok(multi);
+            }
+        }
         if members.iter().filter(|m| m.1.is_update()).count() > 1 {
             // mxid_to_string(InvalidMultiXactId, ...)
             let list: Vec<String> = (members.iter())
@@ -366,6 +610,23 @@ impl Cluster {
         }
         let mut g = self.multixact.lock();
         let (pages, c) = &mut *g;
+        // matches src/backend/access/transam/multixact.c GetNewMultiXactId:
+        // the limits first
+        {
+            let l = self
+                .multixact
+                .limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !precedes(c.next, l.vac) {
+                if !precedes(c.next, l.stop) {
+                    return Err(l.stop_error());
+                }
+                if let Some(x) = x.filter(|_| !precedes(c.next, l.warn)) {
+                    x.notice(l.warning(c.next, false));
+                }
+            }
+        }
         // GetNewMultiXactId: room for the next multi's offset (recording
         // this one sets it, ExtendMultiXactOffset) and for the members
         // (ExtendMultiXactMember), each new page zeroed and logged.
@@ -406,6 +667,12 @@ impl Cluster {
         // between the record and the change (stock's DELAY_CHKPT_START).
         self.log(&r, false)?;
         pages.record(&self.smgr, multi, offset, &raw);
+        // mXactCachePut (MAX_CACHE_ENTRIES 256)
+        if let Some(x) = x {
+            let mut cache = x.mxact_cache.borrow_mut();
+            cache.push_front((members, multi));
+            cache.truncate(256);
+        }
         Ok(multi)
     }
 
@@ -417,6 +684,7 @@ impl Cluster {
         multi: MultiXactId,
         xid: TransactionId,
         status: Status,
+        x: &crate::xact::Transaction,
     ) -> Result<MultiXactId> {
         let old = self.multi_members(multi)?;
         if old.contains(&(xid, status)) {
@@ -429,7 +697,7 @@ impl Cluster {
             }
         }
         keep.push((xid, status));
-        self.multi_create(xid, keep)
+        self.multi_create(xid, keep, Some(x))
     }
 }
 
@@ -465,32 +733,7 @@ pub fn redo(
             // PerformMembersTruncation and PerformOffsetsTruncation.
             c.oldest_db = u32_at(m, 0);
             c.oldest = u32_at(m, 4);
-            let oldest_offset = u64_at(m, 8);
-            let mut cut = |dir: &str, long, cutoff, latest, precedes: &dyn Fn(u64, u64) -> bool| {
-                match crate::clog::slru_truncate(smgr, dir, long, cutoff, latest, precedes) {
-                    Ok(gone) => pages.forget(dir, long, &gone),
-                    Err(e) => log(e),
-                }
-            };
-            if oldest_offset > 1 {
-                let cutoff = (oldest_offset - 1) / MEMBERS_PER_PAGE;
-                let latest = c.next_offset / MEMBERS_PER_PAGE;
-                cut("pg_multixact/members", true, cutoff, latest, &|a, b| a < b);
-            }
-            // PreviousMultiXactId
-            let prev = if c.oldest <= 1 {
-                u32::MAX
-            } else {
-                c.oldest - 1
-            };
-            let page = |m: u32| m as u64 / OFFSETS_PER_PAGE;
-            cut(
-                "pg_multixact/offsets",
-                false,
-                page(prev),
-                page(c.next),
-                &offset_page_precedes,
-            );
+            perform_truncation(smgr, pages, c, u64_at(m, 8), log);
         }
         _ => return Ok(false),
     }

@@ -128,11 +128,17 @@ fn busy_detail(e: PgError, n: usize) -> PgError {
 }
 
 /// `CountOtherDBBackends`: sessions other than `me` connected to `db`,
-/// after waiting up to 5 s for them to go.
+/// after waiting up to 5 s for them to go. Autovacuum workers in `db` are
+/// told to end.
 fn other_sessions(shared: &Shared, me: i32, db: Oid) -> usize {
     let count = || {
         let s = shared.sessions.lock().unwrap();
-        s.iter().filter(|(p, h)| **p != me && h.db == db).count()
+        let others = s.values().filter(|h| h.db == db);
+        for h in others.clone().filter(|h| h.autovacuum) {
+            h.flags.terminate.store(true, Ordering::SeqCst);
+            h.flags.cancel.store(true, Ordering::SeqCst);
+        }
+        others.count() - usize::from(s.get(&me).is_some_and(|h| h.db == db))
     };
     for _ in 0..50 {
         if count() == 0 {
@@ -148,7 +154,7 @@ fn other_sessions(shared: &Shared, me: i32, db: Oid) -> usize {
 fn terminate_others(shared: &Shared, me: i32, db: Oid, user: &str, superuser: bool) -> Result<()> {
     let s = shared.sessions.lock().unwrap();
     let others: Vec<_> = s.iter().filter(|(p, h)| **p != me && h.db == db).collect();
-    for (_, h) in &others {
+    for (_, h) in others.iter().filter(|(_, h)| !h.autovacuum) {
         if h.superuser && !superuser {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,

@@ -324,6 +324,31 @@ impl CatalogSnapshot {
             family: true,
             refobj: family,
         };
+        // gistadjustmembers / ginadjustmembers: operators are always loose;
+        // the required support functions are hard (on the opclass, or on
+        // the whole family in ALTER OPERATOR FAMILY), the optional ones loose.
+        if am == 783 || am == 2742 {
+            let required: &[i32] = if am == 783 { &[1, 2, 5, 6, 7] } else { &[2, 3] };
+            return members
+                .iter()
+                .map(|m| {
+                    if !m.is_func || !required.contains(&m.number) {
+                        loose
+                    } else if opclass != 0 {
+                        MemberRef {
+                            hard: true,
+                            family: false,
+                            refobj: opclass,
+                        }
+                    } else {
+                        MemberRef {
+                            hard: true,
+                            ..loose
+                        }
+                    }
+                })
+                .collect();
+        }
         members
             .iter()
             .map(|m| {

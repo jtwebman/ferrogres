@@ -465,7 +465,15 @@ fn rebuild_relation(
     crate::tablecmds::note_created(ctx, relid)?;
     // copy_table_data's statistics
     let pages = x.cluster().nblocks(st.new)? as i32;
-    if let Some(n) = cur.set_rel_stats(x, relid, pages, rows.len() as f32, Some((0, 0)), false)? {
+    if let Some(n) = cur.set_rel_stats(
+        x,
+        relid,
+        pages,
+        rows.len() as f32,
+        Some((0, 0)),
+        None,
+        false,
+    )? {
         cur = n;
         x.command_counter_increment()?;
     }

@@ -534,10 +534,13 @@ fn exec_vacuum_inner(
                      relid: Oid,
                      pages: i32,
                      tuples: f32,
-                     visible: Option<(i32, i32)>|
+                     visible: Option<(i32, i32)>,
+                     frozen: Option<(u32, u32)>|
      -> Result<()> {
         let base = cur.as_ref().unwrap_or(cat);
-        if let Some(n) = base.set_rel_stats(ctx.xact, relid, pages, tuples, visible, true)? {
+        if let Some(n) =
+            base.set_rel_stats(ctx.xact, relid, pages, tuples, visible, frozen, true)?
+        {
             *cur = Some(n);
             ctx.xact.command_counter_increment()?;
         }
@@ -694,12 +697,16 @@ fn exec_vacuum_inner(
                     }
                     let start = crate::pgstat::now();
                     let (stats, live, dead) = lazy_vacuum_rel(ctx, base, rel, &o)?;
+                    ctx.xact
+                        .take_notices()
+                        .into_iter()
+                        .for_each(|w| warning(w, notices));
                     // pgstat_report_vacuum
                     if let Some(h) = &ctx.session.stats_hub {
-                        h.report_vacuum(cat.db.oid, rel, live, dead, start);
+                        h.report_vacuum(cat.db.oid, rel, live, dead, start, ctx.session.autovacuum);
                     }
-                    for (id, pages, tuples, vis) in stats {
-                        set_stats(cat, &mut cur, id, pages, tuples, Some(vis))?;
+                    for (id, pages, tuples, vis, frozen) in stats {
+                        set_stats(cat, &mut cur, id, pages, tuples, Some(vis), frozen)?;
                     }
                 }
                 if o.process_main {
@@ -763,11 +770,19 @@ fn exec_vacuum_inner(
                         a.totalrows as i64,
                         a.deadrows as i64,
                     );
-                    h.report_analyze(cat.db.oid, relid, live, dead, va_cols.is_empty(), start);
+                    h.report_analyze(
+                        cat.db.oid,
+                        relid,
+                        live,
+                        dead,
+                        va_cols.is_empty(),
+                        start,
+                        ctx.session.autovacuum,
+                    );
                 }
                 let (pages, totalrows) = (a.pages, a.totalrows);
                 store_analyzed(ctx, cat, &mut cur, a, notices)?;
-                set_stats(cat, &mut cur, relid, pages, totalrows as f32, None)?;
+                set_stats(cat, &mut cur, relid, pages, totalrows as f32, None, None)?;
             }
             // do_analyze_rel's second pass over an inheritance tree
             if had_children {
@@ -778,17 +793,25 @@ fn exec_vacuum_inner(
                 if r.relkind == b'p' {
                     // vac_update_relstats(-1, totalrows, 0, 0): the live
                     // rows of the partitions
-                    set_stats(cat, &mut cur, relid, -1, total as f32, Some((0, 0)))?;
+                    set_stats(cat, &mut cur, relid, -1, total as f32, Some((0, 0)), None)?;
                 }
             } else if r.relkind == b'p' && r.relhassubclass {
                 // no partitions left: do_analyze_rel still stores 0 rows
-                set_stats(cat, &mut cur, relid, -1, 0.0, Some((0, 0)))?;
+                set_stats(cat, &mut cur, relid, -1, 0.0, Some((0, 0)), None)?;
             }
             if r.relkind == b'p'
                 && let Some(h) = &ctx.session.stats_hub
             {
                 let start = crate::pgstat::now();
-                h.report_analyze(cat.db.oid, relid, 0, 0, va_cols.is_empty(), start);
+                h.report_analyze(
+                    cat.db.oid,
+                    relid,
+                    0,
+                    0,
+                    va_cols.is_empty(),
+                    start,
+                    ctx.session.autovacuum,
+                );
             }
         }
     }
@@ -798,9 +821,11 @@ fn exec_vacuum_inner(
         latest = Some(crate::indexcmds::commit_and_restart(ctx, cur.take())?);
     }
     if o.vacuum && !o.skip_database_stats {
-        cur.as_ref()
+        let w = cur
+            .as_ref()
             .unwrap_or(latest.as_deref().unwrap_or(cat))
             .vac_update_datfrozenxid(ctx.xact)?;
+        w.into_iter().for_each(|w| warning(w, notices));
     }
     Ok(cur)
 }
@@ -832,8 +857,8 @@ const BTREE_AM_OID: Oid = 403;
 const BRIN_AM_OID: Oid = 3580;
 
 /// One relation's `vac_update_relstats` values: relpages, reltuples,
-/// (relallvisible, relallfrozen).
-type RelStats = (Oid, i32, f32, (i32, i32));
+/// (relallvisible, relallfrozen), (relfrozenxid, relminmxid).
+type RelStats = (Oid, i32, f32, (i32, i32), Option<(u32, u32)>);
 
 /// `vacuum_rel` → `heap_vacuum_rel` for one table (or TOAST table): both
 /// heap passes with every index's bulk delete between them
@@ -890,10 +915,32 @@ fn lazy_vacuum_rel(
     if indexes.iter().any(|(_, am)| !known.contains(am)) {
         index_cleanup = Some(false);
     }
+    // vacuum(): FREEZE is all ages 0, else the GUCs
+    let age = |n: &str| ctx.guc.guc().int(n).max(0) as u32;
+    let freeze_ages = if o.freeze {
+        [0; 4]
+    } else {
+        [
+            age("vacuum_freeze_min_age"),
+            age("vacuum_freeze_table_age"),
+            age("vacuum_multixact_freeze_min_age"),
+            age("vacuum_multixact_freeze_table_age"),
+        ]
+    };
     let params = storage::vacuumlazy::Params {
         index_cleanup,
-        aggressive: o.freeze || o.disable_page_skipping,
-        freeze: o.freeze,
+        disable_page_skipping: o.disable_page_skipping,
+        freeze_ages,
+        freeze_max_ages: [
+            age("autovacuum_freeze_max_age"),
+            age("autovacuum_multixact_freeze_max_age"),
+        ],
+        failsafe_ages: [
+            age("vacuum_failsafe_age"),
+            age("vacuum_multixact_failsafe_age"),
+        ],
+        relfrozenxid: r.relfrozenxid,
+        relminmxid: r.relminmxid,
         nindexes: indexes.len(),
         old_rel_pages: r.relpages.max(0) as u32,
         old_rel_tuples: r.reltuples as f64,
@@ -1005,13 +1052,35 @@ fn lazy_vacuum_rel(
                 _ => None,
             };
             if let Some((p, n)) = s {
-                updates.push((i, p as i32, n as f32, (0, 0)));
+                updates.push((i, p as i32, n as f32, (0, 0), None));
             }
         }
     }
     // lazy_truncate_heap: only if AccessExclusiveLock is free right now
     let mut pages = out.rel_pages;
-    if truncate && storage::vacuumlazy::should_truncate(&out) {
+    if out.failsafe {
+        // lazy_check_wraparound_failsafe
+        let nsp = cat
+            .namespace(r.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
+        let db = (cat.rows.database.iter())
+            .find(|d| d.oid == cat.db.oid)
+            .map_or("", |d| d.datname.as_str());
+        ctx.xact.notice(
+            report!(
+                Warning,
+                sqlstate::WARNING,
+                "bypassing nonessential maintenance of table \"%s.%s.%s\" as a failsafe after %d index scans",
+                db,
+                nsp,
+                &r.relname,
+                out.index_scans as i32
+            )
+            .detail("The table's relfrozenxid or relminmxid is too far in the past.", args![])
+            .hint("Consider increasing configuration parameter \"maintenance_work_mem\" or \"autovacuum_work_mem\".\nYou might also need to consider other ways for VACUUM to keep up with the allocation of transaction IDs.", args![]),
+        );
+    }
+    if truncate && !out.failsafe && storage::vacuumlazy::should_truncate(&out) {
         let db = if r.relisshared { 0 } else { cat.db.oid };
         let got = ctx
             .xact
@@ -1030,6 +1099,7 @@ fn lazy_vacuum_rel(
             pages as i32,
             out.new_live_tuples as f32,
             (vis as i32, frozen as i32),
+            Some((out.new_frozen_xid, out.new_min_mxid)),
         ),
     );
     // new_live_tuples and recently_dead_tuples (+ missed_dead_tuples)

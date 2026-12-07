@@ -446,8 +446,17 @@ impl StatsHub {
         e.temp_bytes += size as Counter;
     }
 
-    /// `pgstat_report_vacuum`: `live` < 0 if unknown.
-    pub fn report_vacuum(&self, db: Oid, rel: Oid, live: Counter, dead: Counter, start: i64) {
+    /// `pgstat_report_vacuum`: `live` < 0 if unknown; `auto`: run by an
+    /// autovacuum worker.
+    pub fn report_vacuum(
+        &self,
+        db: Oid,
+        rel: Oid,
+        live: Counter,
+        dead: Counter,
+        start: i64,
+        auto: bool,
+    ) {
         let ts = now();
         let mut s = self.store();
         let e = s.tabs.entry((stat_db(db, rel), rel)).or_default();
@@ -456,13 +465,21 @@ impl StatsHub {
         }
         e.dead_tuples = dead;
         e.ins_since_vacuum = 0;
-        e.last_vacuum_time = ts;
-        e.vacuum_count += 1;
-        e.total_vacuum_time += (ts - start).max(0) / 1000;
+        let ms = (ts - start).max(0) / 1000;
+        if auto {
+            e.last_autovacuum_time = ts;
+            e.autovacuum_count += 1;
+            e.total_autovacuum_time += ms;
+        } else {
+            e.last_vacuum_time = ts;
+            e.vacuum_count += 1;
+            e.total_vacuum_time += ms;
+        }
     }
 
     /// `pgstat_report_analyze`, with `live`/`dead` already corrected for
     /// the running transaction ([`Local::analyze_counts`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn report_analyze(
         &self,
         db: Oid,
@@ -471,6 +488,7 @@ impl StatsHub {
         dead: Counter,
         reset: bool,
         start: i64,
+        auto: bool,
     ) {
         let ts = now();
         let mut s = self.store();
@@ -480,9 +498,16 @@ impl StatsHub {
         if reset {
             e.mod_since_analyze = 0;
         }
-        e.last_analyze_time = ts;
-        e.analyze_count += 1;
-        e.total_analyze_time += (ts - start).max(0) / 1000;
+        let ms = (ts - start).max(0) / 1000;
+        if auto {
+            e.last_autoanalyze_time = ts;
+            e.autoanalyze_count += 1;
+            e.total_autoanalyze_time += ms;
+        } else {
+            e.last_analyze_time = ts;
+            e.analyze_count += 1;
+            e.total_analyze_time += ms;
+        }
     }
 
     /// `pg_stat_reset_shared`: kind `kind` (None: all) of fixed-amount

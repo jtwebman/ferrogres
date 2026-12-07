@@ -198,44 +198,150 @@ impl CatalogSnapshot {
     }
 
     /// `vac_update_datfrozenxid`: advance this database's
-    /// `pg_database.datfrozenxid` in place to the oldest `relfrozenxid`
-    /// of its tables (never backwards, unless it's in the future).
-    /// The row is written even if unchanged, so a GRANT updating it is
-    /// waited for as stock's `systable_inplace_update_begin`.
+    /// `pg_database.datfrozenxid` / `datminmxid` in place to the oldest
+    /// `relfrozenxid` / `relminmxid` of its tables (never backwards,
+    /// unless in the future), written only if one changed (a GRANT
+    /// updating the row is waited for all the same, as stock's
+    /// `systable_inplace_update_begin`); then, if it changed,
+    /// [`Self::vac_truncate_clog`]. The WARNINGs to send.
     // matches src/backend/commands/vacuum.c vac_update_datfrozenxid
-    // ponytail: datminmxid is left alone, no LockDatabaseFrozenIds, no
-    // pg_xact truncation; rewriting an unchanged row costs a WAL record
-    // (stock cancels).
-    pub fn vac_update_datfrozenxid(&self, x: &Transaction) -> Result<()> {
+    // ponytail: no LockDatabaseFrozenIds (two VACUUMs of one database
+    // only race to the same values).
+    pub fn vac_update_datfrozenxid(&self, x: &Transaction) -> Result<Vec<errors::PgError>> {
+        use storage::multixact::precedes as mxid_precedes;
         use storage::xact::xid_precedes;
         let c = x.cluster();
-        let mut new = c.oldest_nonremovable(Some(x));
-        let last_sane = c.next_full_xid() as u32;
-        for r in &self.rows.class {
-            let f = r.relfrozenxid;
-            if !matches!(r.relkind, b'r' | b'm' | b't') || f < 3 {
+        let mut new_xid = c.oldest_nonremovable(Some(x));
+        let mut new_mxid = c.oldest_multixact();
+        let last_sane_xid = c.next_full_xid() as u32;
+        let last_sane_mxid = c.next_multixact();
+        // (a fresh scan: a table committed since our snapshot counts)
+        for (_, r, _) in self.scan_rows::<PgClass>(x)? {
+            if !matches!(r.relkind, b'r' | b'm' | b't') {
                 continue;
             }
-            if xid_precedes(last_sane, f) {
-                return Ok(());
+            let (f, m) = (r.relfrozenxid, r.relminmxid);
+            if f >= 3 {
+                if xid_precedes(last_sane_xid, f) {
+                    return Ok(Vec::new());
+                }
+                if xid_precedes(f, new_xid) {
+                    new_xid = f;
+                }
             }
-            if xid_precedes(f, new) {
-                new = f;
+            if m != 0 {
+                if mxid_precedes(last_sane_mxid, m) {
+                    return Ok(Vec::new());
+                }
+                if mxid_precedes(m, new_mxid) {
+                    new_mxid = m;
+                }
             }
         }
         let db = self.db.oid;
+        let (mut dirty, mut fx, mut mm) = (false, new_xid, new_mxid);
         self.update_with::<crate::PgDatabase>(
             x,
             |d| d.oid == db,
             |d, e| {
+                (dirty, fx, mm) = (false, new_xid, new_mxid);
                 let old = d.datfrozenxid;
-                if old != new && (xid_precedes(old, new) || xid_precedes(last_sane, old)) {
-                    e.set("datfrozenxid", oid(new));
+                if old != new_xid
+                    && (xid_precedes(old, new_xid) || xid_precedes(last_sane_xid, old))
+                {
+                    e.set("datfrozenxid", oid(new_xid));
+                    dirty = true;
+                } else {
+                    fx = old;
+                }
+                let old = d.datminmxid;
+                if old != new_mxid
+                    && (mxid_precedes(old, new_mxid) || mxid_precedes(last_sane_mxid, old))
+                {
+                    e.set("datminmxid", oid(new_mxid));
+                    dirty = true;
+                } else {
+                    mm = old;
                 }
             },
             true,
         )?;
-        Ok(())
+        // ForceTransactionIdLimitUpdate
+        let l = c.xid_limits();
+        let force = l.oldest < 3
+            || storage::xact::xid_follows_or_equals(last_sane_xid, l.vac)
+            || !self.rows.database.iter().any(|d| d.oid == l.oldest_db);
+        if dirty || force {
+            return self.vac_truncate_clog(x, fx, mm, last_sane_xid, last_sane_mxid);
+        }
+        Ok(Vec::new())
+    }
+
+    /// vacuum.c `vac_truncate_clog`: the oldest `datfrozenxid` and
+    /// `datminmxid` of all databases (ours just set to `frozen_xid` /
+    /// `min_mxid`) bound what `pg_xact` and the multixact SLRUs keep and
+    /// where the wraparound limits go ([`storage::Cluster::vac_truncate`]).
+    /// Nothing if a value is in the future (WARNING if a database seems
+    /// wrapped already). The WARNINGs to send.
+    pub fn vac_truncate_clog(
+        &self,
+        x: &Transaction,
+        mut frozen_xid: u32,
+        mut min_mxid: u32,
+        last_sane_xid: u32,
+        last_sane_mxid: u32,
+    ) -> Result<Vec<errors::PgError>> {
+        use storage::multixact::precedes as mxid_precedes;
+        use storage::xact::xid_precedes;
+        let c = x.cluster();
+        let next_xid = c.next_full_xid() as u32;
+        let me = (self.rows.database.iter())
+            .find(|d| d.oid == self.db.oid)
+            .map_or_else(String::new, |d| d.datname.clone());
+        let me = (self.db.oid, me);
+        let (mut xid_db, mut mxid_db) = (me.clone(), me);
+        let (mut bogus, mut wrapped) = (false, false);
+        for (_, d, _) in self.scan_rows::<crate::PgDatabase>(x)? {
+            // database_is_invalid_form
+            if d.datconnlimit == -2 {
+                continue;
+            }
+            if xid_precedes(last_sane_xid, d.datfrozenxid)
+                || mxid_precedes(last_sane_mxid, d.datminmxid)
+            {
+                bogus = true;
+            }
+            if xid_precedes(next_xid, d.datfrozenxid) {
+                wrapped = true;
+            } else if xid_precedes(d.datfrozenxid, frozen_xid) {
+                frozen_xid = d.datfrozenxid;
+                xid_db = (d.oid, d.datname.clone());
+            }
+            if mxid_precedes(d.datminmxid, min_mxid) {
+                min_mxid = d.datminmxid;
+                mxid_db = (d.oid, d.datname.clone());
+            }
+        }
+        if wrapped {
+            return Ok(vec![
+                errors::report!(
+                    Warning,
+                    errors::sqlstate::WARNING,
+                    "some databases have not been vacuumed in over 2 billion transactions"
+                )
+                .detail(
+                    "You might have already suffered transaction-wraparound data loss.",
+                    errors::args![],
+                ),
+            ]);
+        }
+        if bogus {
+            return Ok(Vec::new());
+        }
+        c.vac_truncate(
+            (frozen_xid, xid_db.0, Some(xid_db.1)),
+            (min_mxid, mxid_db.0, Some(mxid_db.1)),
+        )
     }
 
     /// `SetRelationHasSubclass(parent, true)`, if not set yet.
@@ -1522,7 +1628,7 @@ impl CatalogSnapshot {
         let (xmin, mxid) = if index {
             (0, 0)
         } else {
-            (x.snapshot().xmin, x.cluster().control.next_multi)
+            (x.snapshot().xmin, x.cluster().oldest_multixact())
         };
         // A mapped relation's new file goes in the relation map instead.
         let mapped = rel.relfilenode == 0;
@@ -1682,7 +1788,7 @@ impl CatalogSnapshot {
             cur = cur.drop_toast(x, rel.reltoastrelid)?;
         }
         let mut rows = cur.rows.clone();
-        let (xmin, mxid) = (x.snapshot().xmin, x.cluster().control.next_multi);
+        let (xmin, mxid) = (x.snapshot().xmin, x.cluster().oldest_multixact());
         if let Some((t, i)) = toast {
             let nt = NewToast {
                 oid: t,
@@ -1747,7 +1853,7 @@ impl CatalogSnapshot {
             self.map_relation(x, &mut rows, rel, st.new.rel)?;
         }
         if rel.oid != PG_CLASS {
-            let (xmin, mxid) = (x.snapshot().xmin, x.cluster().control.next_multi);
+            let (xmin, mxid) = (x.snapshot().xmin, x.cluster().oldest_multixact());
             self.update_class(x, &mut rows, rel.oid, |_, e| {
                 if !mapped {
                     e.set("relfilenode", oid(st.new.rel));
@@ -1796,7 +1902,7 @@ impl CatalogSnapshot {
             owner: rel.relowner,
             persistence: rel.relpersistence,
             frozenxid: x.snapshot().xmin,
-            minmxid: x.cluster().control.next_multi,
+            minmxid: x.cluster().oldest_multixact(),
             options: Vec::new(),
             tablespace: rel.reltablespace,
         };

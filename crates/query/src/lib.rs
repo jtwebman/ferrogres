@@ -87,11 +87,13 @@ mod cluster;
 mod collationcmds;
 mod comment;
 mod constraints;
+mod contribtrig;
 mod conversioncmds;
 mod crypt;
 mod extstats_build;
 mod locmds;
 mod notify;
+mod passwordcheck;
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -297,6 +299,8 @@ pub struct Session {
     pub(crate) sql_fns: RefCell<exec::sqlfunc::FnCache>,
     /// How many trigger functions are running (`pg_trigger_depth()`).
     pub(crate) trigger_depth: Cell<u32>,
+    /// contrib/passwordcheck is loaded (`check_password_hook` is set).
+    pub password_check: Cell<bool>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -304,6 +308,9 @@ pub struct Session {
     pub(crate) temp: Cell<Option<TempNamespace>>,
     /// vacuum.c `in_vacuum`: inside VACUUM or ANALYZE (no recursive calls).
     pub(crate) in_vacuum: Cell<bool>,
+    /// `AmAutoVacuumWorkerProcess()`: VACUUM and ANALYZE count as
+    /// autovacuum's in the statistics.
+    pub autovacuum: bool,
     /// `on_commits`: ON COMMIT DELETE ROWS / DROP tables, each with the
     /// transaction that created it.
     pub(crate) on_commit: RefCell<Vec<OnCommit>>,
@@ -503,7 +510,7 @@ impl Drop for SecRestricted<'_> {
             .sec_restricted
             .set(self.session.sec_restricted.get() - 1);
         if let Some((g, level)) = self.guc {
-            g.guc().end_nest_level(true, level);
+            g.guc().end_nest_level(false, level);
         }
     }
 }
@@ -540,7 +547,7 @@ impl<'a> QueryCtx<'a> {
                     ctx.search_path = self.session.intern_search_path(sp);
                 }
             }
-            Err(level) => self.guc.guc().end_nest_level(true, level),
+            Err(level) => self.guc.guc().end_nest_level(false, level),
         }
         (ctx, guard)
     }

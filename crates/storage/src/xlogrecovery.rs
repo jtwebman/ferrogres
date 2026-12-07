@@ -49,6 +49,8 @@ pub struct Redo<'a> {
     pub next_oid: u32,
     mxact: crate::multixact::Pages,
     multi: crate::multixact::Counters,
+    /// `oldestXid`, `oldestXidDB` (from checkpoint records).
+    oldest_xid: (u32, u32),
     /// Blocks of the current record restored from their image, and the
     /// pages handed out for it (their LSN is set after the record).
     restored: Vec<u8>,
@@ -81,6 +83,7 @@ impl<'a> Redo<'a> {
                 oldest: control.oldest_multi,
                 oldest_db: control.oldest_multi_db,
             },
+            oldest_xid: (control.oldest_xid, control.oldest_xid_db),
             restored: Vec::new(),
             handed: Vec::new(),
             twophase: Vec::new(),
@@ -351,6 +354,8 @@ impl<'a> Redo<'a> {
                 let m = &r.main;
                 self.next_xid = u64_at(m, 32);
                 self.next_oid = u32_at(m, 40);
+                // SetTransactionIdLimit(checkPoint.oldestXid, ...)
+                self.oldest_xid = (u32_at(m, 56), u32_at(m, 60));
                 self.multi = crate::multixact::Counters {
                     next: u32_at(m, 44),
                     next_offset: u64_at(m, 48),
@@ -366,6 +371,9 @@ impl<'a> Redo<'a> {
                     self.next_xid = x;
                 }
                 self.multi.advance(u32_at(m, 44), u64_at(m, 48));
+                if crate::xact::xid_precedes(self.oldest_xid.0, u32_at(m, 56)) {
+                    self.oldest_xid = (u32_at(m, 56), u32_at(m, 60));
+                }
                 // MultiXactAdvanceOldest
                 let oldest = u32_at(m, 64);
                 if (self.multi.oldest.wrapping_sub(oldest) as i32) < 0 {
@@ -878,6 +886,7 @@ pub fn recover(
     }
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
+    wal.set_oldest_xid(redo.oldest_xid.0, redo.oldest_xid.1);
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
     Ok(Some(redo.pool))
 }

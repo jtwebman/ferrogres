@@ -717,6 +717,13 @@ impl Wal {
         Ok(self.redo)
     }
 
+    /// The `oldestXid` and `oldestXidDB` the next checkpoint carries.
+    pub(crate) fn set_oldest_xid(&mut self, xid: u32, db: u32) {
+        let cp = &mut self.checkpoint;
+        cp[56..60].copy_from_slice(&xid.to_le_bytes());
+        cp[60..64].copy_from_slice(&db.to_le_bytes());
+    }
+
     /// The multixact counters the next checkpoint carries (replayed ones).
     pub(crate) fn set_multi(&mut self, c: crate::multixact::Counters) {
         let cp = &mut self.checkpoint;

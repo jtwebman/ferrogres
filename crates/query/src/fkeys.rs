@@ -177,13 +177,32 @@ fn translate_cmptype(cat: &CatalogSnapshot, am: Oid, fam: Oid, cmptype: i16) -> 
     match (am, cmptype) {
         (BTREE_AM, 3) => 3,
         (HASH_AM, 3) => 1,
-        // gist_translate_cmptype_common (support function 12)
-        (GIST_AM, _) if cat.amproc(fam, 2276, 2276, 12).is_some() => match cmptype {
-            3 => 18,
-            7 => 3,
-            8 => 8,
+        (GIST_AM, _) => gist_translate_cmptype(cat, fam, cmptype),
+        _ => 0,
+    }
+}
+
+/// GiST support function 12 of opfamily `fam`: `gist_translate_cmptype_common`
+/// (the geometric strategies) or contrib/btree_gist's
+/// `gist_translate_cmptype_btree` (btree strategies); 0 if it has none.
+pub(crate) fn gist_translate_cmptype(cat: &CatalogSnapshot, fam: Oid, cmptype: i16) -> i16 {
+    let Some(p) = cat
+        .amproc(fam, 2276, 2276, 12)
+        .and_then(|p| cat.proc(p.amproc))
+    else {
+        return 0;
+    };
+    if p.prosrc == "gist_translate_cmptype_btree" {
+        // COMPARE_LT 1, LE 2, EQ 3, GE 4, GT 5
+        return match cmptype {
+            1..=5 => cmptype,
             _ => 0,
-        },
+        };
+    }
+    match cmptype {
+        3 => 18,
+        7 => 3,
+        8 => 8,
         _ => 0,
     }
 }

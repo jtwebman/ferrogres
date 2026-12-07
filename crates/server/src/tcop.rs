@@ -559,6 +559,10 @@ impl Session {
             })
         });
         out.append(&mut shadow.borrow_mut());
+        // (storage's: the xid wraparound WARNING)
+        if let Ok(t) = self.xact.tx() {
+            self.notices.extend(t.take_notices());
+        }
         let (tag, rest) = r?;
         self.notices.extend(rest);
         if desc && let Some(c) = &cols {
@@ -575,6 +579,9 @@ impl Session {
         let mut all = std::mem::take(&mut self.notices);
         all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
+        if let Ok(t) = self.xact.tx() {
+            all.extend(t.take_notices());
+        }
         all.append(&mut self.guc.take_messages());
         for n in all {
             if n.severity >= min || n.severity == Severity::Info {
@@ -591,6 +598,11 @@ impl Session {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
+        // Rows a statement produced before a panic are still in `shadow`
+        // (`stream_rows` didn't get to move them): they go before the
+        // ErrorResponse, never after it. matches pqcomm.c: printtup's rows
+        // and elog.c send_message_to_frontend share one output buffer.
+        out.append(&mut self.shadow.borrow_mut());
         self.send_notices(out);
         B::from_error_in(&e, self.client_catalog().as_deref()).encode(out);
         self.xact.abort_current(&mut self.guc);
@@ -1029,6 +1041,14 @@ impl Session {
                 }) as Rc<dyn Fn()>
             }),
             accept_invalidations: self.query.accept_invalidations(self.catalog.clone()),
+            // vacuum.c VacuumUpdateCosts (an autovacuum worker sets these
+            // GUCs per table)
+            vacuum_cost: Some(storage::lmgr::VacuumCost {
+                delay_ms: self.guc.real("vacuum_cost_delay"),
+                limit: self.guc.int("vacuum_cost_limit").max(1) as u32,
+                page: self.guc.int("vacuum_cost_page_miss").max(0) as u32,
+                balance: Default::default(),
+            }),
         });
         // after the lock wait settings: a DEFERRABLE one may wait
         let snapshot = match self.no_snapshot {
@@ -1398,6 +1418,15 @@ impl Session {
                     .is_some_and(|f| f.split('.').next() == Some("plpgsql"))
                 {
                     self.guc.mark_prefix_reserved("plpgsql");
+                }
+                // ponytail: passwordcheck's GUC stays a placeholder (no range check,
+                // prefix not reserved)
+                if l.filename
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.split('.').next() == Some("passwordcheck"))
+                {
+                    self.query.password_check.set(true);
                 }
                 Ok(Done::tag("LOAD"))
             }

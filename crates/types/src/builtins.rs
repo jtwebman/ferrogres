@@ -208,7 +208,7 @@ pub fn icu_builtin(
     coll: std::sync::Arc<uca::Collator>,
     deterministic: bool,
 ) -> Option<Support> {
-    use crate::text::{bpchartruelen, name_str};
+    use crate::text::bpchartruelen;
     type Part = fn(&[u8]) -> &[u8];
     fn tx(a: &[u8]) -> &[u8] {
         a
@@ -216,7 +216,6 @@ pub fn icu_builtin(
     fn bp(a: &[u8]) -> &[u8] {
         &a[..bpchartruelen(a)]
     }
-    let nm: Part = name_str;
     // hashtext/hashbpchar under a nondeterministic collation hash the sort key
     let hash: Option<Part> = match prosrc {
         "hashtext" | "hashtextextended" => Some(tx),
@@ -335,6 +334,38 @@ pub fn icu_builtin(
             }
         }));
     }
+    cmp_support(prosrc, deterministic, move |a, b| {
+        if deterministic {
+            coll.compare_bytes(a, b)
+        } else {
+            coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+        }
+    })
+}
+
+/// The string comparisons of `prosrc` under a libc collation with a non-C
+/// LC_COLLATE (varstr_cmp: `strcoll`, ties bytewise; the collation is
+/// deterministic, so equality stays bytewise). `None` for other functions.
+pub fn libc_builtin(prosrc: &str) -> Option<Support> {
+    cmp_support(prosrc, true, crate::libc_collate::compare_bytes)
+}
+
+/// The comparison operators and support functions of the string types, given
+/// `raw`, the collation's comparison of two (unpadded) values.
+fn cmp_support(
+    prosrc: &str,
+    deterministic: bool,
+    raw: impl Fn(&[u8], &[u8]) -> Ordering + Send + Sync + 'static,
+) -> Option<Support> {
+    use crate::text::{bpchartruelen, name_str};
+    type Part = fn(&[u8]) -> &[u8];
+    fn tx(a: &[u8]) -> &[u8] {
+        a
+    }
+    fn bp(a: &[u8]) -> &[u8] {
+        &a[..bpchartruelen(a)]
+    }
+    let nm: Part = name_str;
     #[derive(Clone, Copy)]
     enum Op {
         Lt,
@@ -410,14 +441,7 @@ pub fn icu_builtin(
         _ => None,
     })?;
     let tie_first = prosrc.starts_with("bpchar");
-    let cmp = move |a: &[u8], b: &[u8]| {
-        let (a, b) = (l(a), r(b));
-        if deterministic {
-            coll.compare_bytes(a, b)
-        } else {
-            coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
-        }
-    };
+    let cmp = move |a: &[u8], b: &[u8]| raw(l(a), r(b));
     Some(Support::new(move |d: &[Datum]| {
         let (x, y): (&[u8], &[u8]) = (Arg::get(&d[0]), Arg::get(&d[1]));
         let o = cmp(x, y);
@@ -1034,7 +1058,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "int4inc" => f1!(int4inc), "int8inc" => f1!(int8inc), "int8dec" => f1!(int8dec),
         // int8.c: regr_count's transition (the inputs only matter as non-NULLs)
         "int8inc_float8_float8" => f3!(|n: i64, _: f64, _: f64| int8inc(n)),
-        "int8dec_any" => f2!(|n: i64, _: u64| int8dec(n)),
+        // matches int8.c int8dec_any (the input only matters as non-NULL)
+        "int8dec_any" => (|a: &[Datum]| int8dec(a[0].as_i64()).map(Datum::from_i64)) as Builtin,
         // misc.c: the state (the first non-NULL input) stays
         "any_value_transfn" => (|a: &[Datum]| Ok(a[0].clone())) as Builtin,
         // float.c aggregate support over float8[] states

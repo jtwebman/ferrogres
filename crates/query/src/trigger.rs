@@ -1200,6 +1200,38 @@ impl RelTriggers {
             return Ok(Some(full));
         }
         let session = cx.io.env.map(|e| e.session);
+        if p.prolang == catalog::C_LANGUAGE_ID
+            && let Some(f) = p.probin.as_deref().and_then(|l| {
+                crate::contribtrig::lookup(crate::funccmds::library_stem(l), &p.prosrc)
+            })
+        {
+            // a contrib module's trigger function (lo_manage, autoinc, ...)
+            let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
+            let call = TriggerCall {
+                trigger: &t.row,
+                args: &t.args,
+                event,
+                rel: &self.rel,
+                cols: &self.cols,
+                old: old.map(pick),
+                new: new.map(pick),
+            };
+            let depth = session.map(|s| &s.trigger_depth);
+            if let Some(d) = depth {
+                d.set(d.get() + 1);
+            }
+            let out = f(cx, &call);
+            if let Some(d) = depth {
+                d.set(d.get() - 1);
+            }
+            return Ok(out?.map(|v| {
+                let mut full = vec![None; self.natts];
+                for (k, &i) in self.keep.iter().enumerate() {
+                    full[i] = v.get(k).cloned().flatten();
+                }
+                full
+            }));
+        }
         let Some(pl) = crate::spi::language_handler(cat, session, p.prolang) else {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

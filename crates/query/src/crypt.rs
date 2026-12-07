@@ -51,17 +51,25 @@ fn parse_scram_secret(secret: &str) -> Option<(i32, Vec<u8>, Vec<u8>)> {
         .then(|| (iters.trim_start().parse().unwrap_or(0), salt, stored))
 }
 
-/// `plain_crypt_verify(role, secret, "")` (crypt.c): does the stored secret
-/// match the empty password?
-pub fn verifies_empty(role: &str, secret: &str) -> bool {
+/// `plain_crypt_verify(role, secret, password)` (crypt.c): does the stored
+/// secret match `password`?
+pub fn verifies(role: &str, secret: &str, password: &str) -> bool {
     match get_password_type(secret) {
-        PasswordType::Md5 => secret == format!("md5{}", hex(&md5(role.as_bytes()))),
+        PasswordType::Md5 => {
+            secret == format!("md5{}", hex(&md5(format!("{password}{role}").as_bytes())))
+        }
         PasswordType::Scram => parse_scram_secret(secret).is_some_and(|(it, salt, stored)| {
-            let salted = pbkdf2_sha256(b"", &salt, it.max(1) as u32);
+            let salted = pbkdf2_sha256(password.as_bytes(), &salt, it.max(1) as u32);
             sha256(&hmac_sha256(&salted, b"Client Key")) == stored
         }),
-        PasswordType::Plaintext => secret.is_empty(),
+        PasswordType::Plaintext => secret == password,
     }
+}
+
+/// `plain_crypt_verify(role, secret, "")`: does the stored secret match the
+/// empty password?
+pub fn verifies_empty(role: &str, secret: &str) -> bool {
+    verifies(role, secret, "")
 }
 
 /// matches crypt.c get_password_type

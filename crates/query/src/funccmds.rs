@@ -1818,9 +1818,13 @@ fn validate(
             let found = if is_regress_library(lib) {
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
             } else if contrib::is_module(module) {
-                contrib::lookup(module, &p.prosrc).is_some()
+                contrib::lookup(module, &p.prosrc, types::CaseMode::C, false).is_some()
+                    || contrib::lookup_full(module, &p.prosrc).is_some()
+                    || crate::contribtrig::lookup(module, &p.prosrc).is_some()
+                    || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || (module == "pg_trgm"
                         && (p.prosrc == "set_limit" || contrib::trgm_guc_fn(&p.prosrc).is_some()))
+                    || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,
