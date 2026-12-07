@@ -16,9 +16,11 @@
 //!   is converted); fastpath text arguments; CopyFail's message. COPY data is
 //!   transcoded by `query::copy` (its ENCODING option, else client_encoding),
 //!   as copyfromparse.c / copyto.c do.
-//! - Out: RowDescription column names, DataRow values in text format (not
-//!   binary), ErrorResponse/NoticeResponse fields, ParameterStatus,
-//!   NotificationResponse. CommandComplete is sent as is (stock too).
+//! - Out: RowDescription column names, DataRow values in text format (and
+//!   binary values whose send function uses `pq_sendtext`: text, varchar,
+//!   name, json, jsonb, enums; see `tcop::to_binary`), ErrorResponse /
+//!   NoticeResponse fields, ParameterStatus, NotificationResponse.
+//!   CommandComplete is sent as is (stock too).
 //!
 //! [`Conv`] is the client encoding when it differs from the server's text
 //! (`None` for UTF8 and SQL_ASCII clients and SQL_ASCII databases, where
@@ -44,9 +46,12 @@
 //! - or keep text Datums in the database encoding: then [`Conv::new`]'s
 //!   server side becomes that encoding and the `to_utf8` / `from_utf8` calls
 //!   become `types::mb::convert(client, server)` and back.
+//!
 //! Today a non-UTF8 database already gets client-encoding bytes on the wire
 //! (its UTF8 text converted to, e.g., LATIN1), but input is not checked
-//! against the database encoding.
+//! against the database encoding, and `SET client_encoding` allows what
+//! UTF8 allows (stock: what has a pg_conversion to the database encoding;
+//! MULE_INTERNAL is refused here, single-byte databases accept it).
 
 use errors::PgError;
 use std::borrow::Cow;
