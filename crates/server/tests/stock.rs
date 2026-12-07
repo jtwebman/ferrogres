@@ -1773,6 +1773,69 @@ fn vacuum() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// P2-70: VACUUM (VERBOSE) and ANALYZE VERBOSE INFO reports match stock's
+/// (plain, FREEZE, INDEX_CLEANUP off/on, ANALYZE, VACUUM ANALYZE) once the
+/// timing, rate, usage and XID-age numbers are masked: page, tuple and
+/// index counts stay.
+#[test]
+fn vacuum_verbose() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&mut stock, &mut ours] {
+        let mut out = String::new();
+        for sql in [
+            "create table vv (a int primary key, b text) with (autovacuum_enabled = off)",
+            "create index vv_b on vv (b)",
+            "insert into vv select i, 'x' || i from generate_series(1, 2000) i",
+            "delete from vv where a % 3 = 0",
+            "vacuum (verbose) vv",
+            "delete from vv where a % 5 = 0",
+            "vacuum (verbose, freeze) vv",
+            "delete from vv where a % 7 = 0",
+            "vacuum (verbose, index_cleanup off) vv",
+            "vacuum (verbose, index_cleanup on) vv",
+            "analyze verbose vv",
+            "vacuum (verbose, analyze) vv",
+        ] {
+            for l in s.psql(&["-c", sql]).lines() {
+                let drop = [
+                    "avg read rate",
+                    "buffer usage",
+                    "WAL usage",
+                    "system usage",
+                    "memory usage",
+                ];
+                if drop.iter().any(|p| l.starts_with(p)) {
+                    continue;
+                }
+                let mut l = l.to_string();
+                if l.starts_with("removable cutoff")
+                    || l.starts_with("new relfrozenxid")
+                    || l.starts_with("new relminmxid")
+                {
+                    l.truncate(l.find(':').unwrap());
+                }
+                if let Some(i) = l.find("pg_toast_") {
+                    let end = l[i + 9..]
+                        .find(|c: char| !c.is_ascii_digit())
+                        .map_or(l.len(), |e| i + 9 + e);
+                    l.replace_range(i + 9..end, "N");
+                }
+                out += &l;
+                out += "\n";
+            }
+        }
+        outs.push(out);
+    }
+    assert!(outs[0].contains("index scans: 1"), "{}", outs[0]);
+    assert!(outs[0].contains("finished analyzing table"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P2-14: `sql/prune_on_access.sql` (scans prune pages and set them
 /// all-visible, HOT updates; row placement, sizes, HOT counts) through
 /// `difftest`: zero differences.
