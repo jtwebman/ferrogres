@@ -14734,6 +14734,18 @@ fn lateral_join_phv() {
     );
 }
 
+/// `sql/join_pullup_345.sql` (P1-345: EXISTS over GROUP BY, RESULT rtes
+/// over LEFT joins, top-level 'nullable expr = constant', LATERAL WHERE
+/// over a nullable rel, parameterized sub-partitioned Appends).
+#[test]
+fn join_pullup_345() {
+    difftest_file(
+        "join_pullup_345.sql",
+        include_str!("sql/join_pullup_345.sql"),
+        30,
+    );
+}
+
 /// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
 /// from_collapse_limit keep sub-joinlists, planned as sub-problems).
 #[test]

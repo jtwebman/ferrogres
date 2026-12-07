@@ -7689,8 +7689,14 @@ impl Planner<'_, '_> {
         let mut out = out.clone();
         // (a PlaceHolderVar only the scan's own quals read isn't returned:
         // add_placeholders_to_base_rels, ph_needed within ph_eval_at)
+        let mut kept = out.clone();
+        kept.retain(|&a| a < PHV_ATTNO || !self.scan_only.contains(&(rti, a)));
+        // (none returned: the plain scan, its quals computing them)
+        if !kept.iter().any(|a| exprs.iter().any(|e| e.0 == *a)) {
+            return scan;
+        }
         if out.len() > 1 {
-            out.retain(|&a| a < PHV_ATTNO || !self.scan_only.contains(&(rti, a)));
+            out = kept;
         }
         if let Some(up) = self.upper_needed.get(&rti) {
             out.sort_by_key(|a| {

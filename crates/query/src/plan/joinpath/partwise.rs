@@ -75,6 +75,10 @@ pub(in crate::plan) struct Base {
     pub kids: Vec<Option<InhChild>>,
     /// A table of the join search (not a sub-partitioned partition).
     top: bool,
+    /// A sub-partitioned partition's: its scan's Append's children's
+    /// leaves (over its columns), for its parameterized Appends; None if
+    /// an Append child isn't one.
+    pub leaves: Option<Vec<InhChild>>,
 }
 
 /// One partition position: the join search's clauses and equivalence
@@ -502,6 +506,7 @@ impl Planner<'_, '_> {
                 keys,
                 kids,
                 top: true,
+                leaves: None,
             };
             rels.insert(r, b);
         }
@@ -664,10 +669,17 @@ impl Planner<'_, '_> {
             .map(|(_, a)| back(picked[0].0, a))
             .collect();
         let disabled = picked.iter().map(|p| p.2).sum();
+        // (the Append children's leaves, over this table's columns)
+        let mut leaves = Some(Vec::new());
         let children = (picked.into_iter())
             .flat_map(|(k, p, _)| {
                 let want: Vec<(usize, i16)> =
                     cols.iter().map(|&a| (k.rti, child_attno(k, a))).collect();
+                let sub = rels.get(&k.rti).map(|b| b.leaves.clone());
+                let mut add = |l: Option<Vec<InhChild>>| match (&mut leaves, l) {
+                    (Some(v), Some(l)) => v.extend(l),
+                    _ => leaves = None,
+                };
                 if p.layout() == want {
                     // a sub-partitioned partition's Append: its children
                     // (accumulate_append_subpath)
@@ -679,10 +691,25 @@ impl Planner<'_, '_> {
                             parallel: 0,
                             prune,
                             ..
-                        } if merge.is_empty() && prune.is_empty() => children,
-                        p => vec![p],
+                        } if merge.is_empty() && prune.is_empty() => {
+                            add(sub.flatten().and_then(|l| {
+                                (l.into_iter())
+                                    .map(|x| {
+                                        let t = crate::plan::inherit::translation;
+                                        let attmap = t(cat, c.relid, x.relid).ok()?;
+                                        Some(InhChild { attmap, ..x })
+                                    })
+                                    .collect()
+                            }));
+                            children
+                        }
+                        p => {
+                            add(sub.map_or(Some(vec![k.clone()]), |_| None));
+                            vec![p]
+                        }
                     };
                 }
+                add(sub.map_or(Some(vec![k.clone()]), |_| None));
                 let tlist = (want.iter())
                     .map(|&(r, a)| {
                         let att = cat.attribute(k.relid, a);
@@ -734,6 +761,7 @@ impl Planner<'_, '_> {
                 keys,
                 kids,
                 top: false,
+                leaves,
             },
         );
         Ok(true)
@@ -1328,7 +1356,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             let kp = kid.kid_param.borrow().clone();
             if let (Some((prels, sjs)), [r]) =
                 (kp, &c.relids.iter().copied().collect::<Vec<_>>()[..])
-                && kid.scanrels.contains_key(r)
+                && (kid.scanrels.contains_key(r) || kid.inh_rels.contains_key(r))
                 && !kid.is_dummy(&c.paths)
             {
                 c.param.paths = kid.base_ppaths(*r, &prels, &sjs, &c.paths);
