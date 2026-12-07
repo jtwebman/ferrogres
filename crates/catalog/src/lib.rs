@@ -1708,9 +1708,15 @@ impl CatalogSnapshot {
         }
         let p = self.proc(proc)?;
         let Some((c, det)) = self.icu_collator(coll) else {
-            return self
-                .libc_collate(coll)
-                .and_then(|_| types::libc_builtin(&p.prosrc));
+            if self.libc_collate(coll).is_some() {
+                return types::libc_builtin(&p.prosrc);
+            }
+            // bytewise, in the encoding text is stored in (UTF8 and LATIN1
+            // order like their code points)
+            let enc = self.encoding();
+            return (types::mb::stored_differently(enc) && enc != "LATIN1")
+                .then(|| types::encoded_builtin(&p.prosrc, enc))
+                .flatten();
         };
         types::icu_builtin(&p.prosrc, c, det)
     }

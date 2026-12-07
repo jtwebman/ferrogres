@@ -753,6 +753,17 @@ impl Session {
                 self.guc.str("client_encoding"),
                 "SJIS" | "BIG5" | "GBK" | "UHC" | "GB18030"
             ),
+            server_encoding: {
+                let name = catalog::encoding_name(catalog::encoding_by_name(
+                    self.guc.str("server_encoding"),
+                ));
+                types::mb::stored_differently(name).then_some(parser::ServerEncoding {
+                    name,
+                    single_byte: types::mb::encoding_mblen(name, &[0xff]) == 1,
+                    to_utf8: types::mb::to_utf8,
+                    from_utf8: types::mb::from_utf8,
+                })
+            },
         }
     }
 

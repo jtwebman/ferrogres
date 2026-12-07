@@ -11,9 +11,9 @@ use crate::{Attr, Cluster, Oid, Result};
 use std::borrow::Cow;
 use types::Datum;
 
-/// name, json, xml, pg_node_tree, text, bpchar, varchar.
+/// name, text, json, xml, pg_node_tree, bpchar, varchar, cstring (name_ops index keys).
 fn is_text(typid: Oid) -> bool {
-    matches!(typid, 19 | 25 | 114 | 142 | 194 | 1042 | 1043)
+    matches!(typid, 19 | 25 | 114 | 142 | 194 | 1042 | 1043 | 2275)
 }
 
 fn needs(a: &Attr, v: &Option<Datum>) -> bool {
@@ -42,6 +42,9 @@ fn convert(
             v.resize(len, 0);
         }
         v
+    } else if a.len == -2 {
+        // cstring index keys of name_ops get the heap's NUL-padded name
+        f(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])?
     } else {
         f(b)?
     };

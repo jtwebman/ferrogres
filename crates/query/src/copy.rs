@@ -85,6 +85,8 @@ struct Opts {
     encoding: Option<String>,
     /// The file's encoding when it is transcoded (not UTF8 or SQL_ASCII).
     conv: Option<&'static str>,
+    /// The database encoding COPY FROM data must exist in ([`db_check`]).
+    db: Option<&'static str>,
     force_array: bool,
     on_error: OnError,
     /// 0 = silent, 1 = default, 2 = verbose
@@ -189,6 +191,7 @@ fn process_options(cx: Option<&Cx>, is_from: bool, options: &[DefElem]) -> Resul
         convert_select: ColSel::None,
         encoding: None,
         conv: None,
+        db: None,
         force_array: false,
         on_error: OnError::Stop,
         log_verbosity: 1,
@@ -1280,6 +1283,15 @@ fn attrs_csv(line: &[u8], o: &Opts, ncols: usize) -> Result<Vec<Field>> {
     Ok(out)
 }
 
+/// The database encoding COPY FROM data in encoding `file` must exist in,
+/// when text is stored in another encoding than the data's (P1-346b; stock
+/// converts the data to it, `pg_any_to_server`).
+fn db_check(server: &str, file: &str) -> Option<&'static str> {
+    let db = catalog::encoding_name(catalog::encoding_by_name(server));
+    let file = catalog::encoding_name(catalog::encoding_by_name(file));
+    (types::mb::stored_differently(db) && file != db && file != "SQL_ASCII").then_some(db)
+}
+
 /// `CopyLimitPrintoutLength`.
 fn limit_len(s: &str) -> String {
     if s.len() <= 100 {
@@ -1666,6 +1678,9 @@ impl<'a> CopyReader<'a> {
         }
         let done = !binary && self.inp.read_line(csv, &self.o)?;
         self.wh.lineno = self.inp.lineno;
+        if let Some(db) = self.o.db.filter(|_| !binary && !self.inp.line.is_ascii()) {
+            types::mb::to_server(db, &self.inp.line)?;
+        }
         if !binary {
             self.wh.line = Some(String::from_utf8_lossy(&self.inp.line).into_owned());
         }
@@ -1959,6 +1974,12 @@ pub(crate) fn begin_copy_from(
         opened: Default::default(),
     };
     let mut o = process_options(None, true, options)?;
+    if let Some(env) = &ecx.io.env {
+        o.db = {
+            let g = env.guc.guc();
+            db_check(g.str("server_encoding"), o.encoding.as_deref().unwrap_or(g.str("client_encoding")))
+        };
+    }
     if o.encoding.is_none()
         && let Some(env) = &ecx.io.env
     {
@@ -3348,6 +3369,10 @@ pub fn run(
     };
     check_file_privs(stmt, ctx)?;
     let mut o = process_options(Some(&cx), stmt.is_from, &stmt.options)?;
+    o.db = {
+        let g = ctx.guc.guc();
+        db_check(g.str("server_encoding"), o.encoding.as_deref().unwrap_or(g.str("client_encoding")))
+    };
     if o.encoding.is_none() {
         // the file is in the client encoding
         let e = catalog::encoding_by_name(ctx.guc.guc().str("client_encoding"));

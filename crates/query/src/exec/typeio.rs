@@ -126,6 +126,25 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         super::expr::domain_check(cx, typ, Some(d.clone()))?;
         return Ok(d);
     }
+    // byteain / charin take the bytes of the database encoding (P1-346b)
+    if matches!(typ, types::typoid::BYTEA | types::typoid::CHAR)
+        && !s.is_ascii()
+        && types::mb::stored_differently(cx.cat.encoding())
+    {
+        let b = types::mb::to_server(cx.cat.encoding(), s.as_bytes())?;
+        if typ == types::typoid::CHAR {
+            return Ok(Datum::from_char(b[0]));
+        }
+        if !s.starts_with("\\x") {
+            let esc: String = (b.iter())
+                .map(|&c| match c {
+                    0x80.. => format!("\\{c:03o}"),
+                    _ => (c as char).to_string(),
+                })
+                .collect();
+            return types::byteain(&esc).map(Datum::from_bytes);
+        }
+    }
     if let Some(io) = cx.cat.type_io(typ) {
         return io.input_with(s, typmod, cx.dt);
     }
