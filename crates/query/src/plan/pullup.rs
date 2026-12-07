@@ -1152,7 +1152,8 @@ fn rehomable(cat: &CatalogSnapshot, q: &Query, r: usize, at: &JoinNode, nulled: 
     let (Some(read), RteKind::Subquery(sub)) = (reads_of(q, r), &q.rte(r).kind) else {
         return false;
     };
-    // a join's is read only above the join search
+    // a join's is read by no other placeholder or LATERAL item
+    // (find_dependent_phvs_in_jointree)
     let join = !matches!(at, JoinNode::Rel(t) if plain_table(q.rte(*t)));
     read.iter().all(|&a| {
         result_output(sub, a).is_some_and(|e| level_varnos(&e, 0).is_subset(&rels))
@@ -1193,9 +1194,12 @@ fn removable(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, p: Path) -> Option<
     // each row of the other side joins exactly one row, null-extended or
     // not; only its PlaceHolderVars could tell (`find_dependent_phvs`)
     let unread = |r: usize| j.quals.is_none() || reads_of(q, r).is_some_and(|s| s.is_empty());
+    // (a RESULT on an outer join's nullable side: its columns were
+    // PlaceHolderVars, evaluated where the other side is)
     let nl = nulled(q, &p);
-    let l = result_rel(cat, q, &j.larg).filter(|&l| rehomable(cat, q, l, &j.rarg, nl));
-    let r = result_rel(cat, q, &j.rarg).filter(|&r| rehomable(cat, q, r, &j.larg, nl));
+    let (nl_l, nl_r) = (nl || j.jointype == JoinType::Right, nl || j.jointype == JoinType::Left);
+    let l = result_rel(cat, q, &j.larg).filter(|&l| rehomable(cat, q, l, &j.rarg, nl_l));
+    let r = result_rel(cat, q, &j.rarg).filter(|&r| rehomable(cat, q, r, &j.larg, nl_r));
     let side = match j.jointype {
         JoinType::Inner if !quals_ok() => None,
         JoinType::Inner => match (l, r) {
@@ -1389,7 +1393,8 @@ fn remove_from_join(q: &mut Query, p: &Path, side: bool) {
         }
         None => unreachable!("removable checked the quals' home"),
     }
-    let nl = nulled(q, p);
+    let nl = nulled(q, p)
+        || matches!((j.jointype, side), (JoinType::Left, true) | (JoinType::Right, false));
     remove_result_refs(q, r, &keep, nl);
 }
 
