@@ -1788,12 +1788,6 @@ impl<'a> Ex<'a> {
     /// nodes above the loop, through a LATERAL subquery's outputs).
     fn nestloop_params(&self, p: &'a Plan, lvl: usize) {
         let sh = shown(p, lvl);
-        if let Plan::NestLoop { params, outer, .. } = sh.p {
-            for (id, e) in params {
-                let s = self.referent(e, outer, sh.lvl);
-                self.params.borrow_mut().insert(*id, s);
-            }
-        }
         let mut sps = Vec::new();
         for e in self.node_exprs(&sh) {
             subplans(e.0, &mut sps);
@@ -1804,6 +1798,13 @@ impl<'a> Ex<'a> {
         }
         for (c, l, _) in self.children(&sh) {
             self.nestloop_params(c, l);
+        }
+        // (after the children: a referent can read a lower loop's parameter)
+        if let Plan::NestLoop { params, outer, .. } = sh.p {
+            for (id, e) in params {
+                let s = self.referent(e, outer, sh.lvl);
+                self.params.borrow_mut().insert(*id, s);
+            }
         }
     }
 
