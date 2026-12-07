@@ -71,6 +71,7 @@ pub mod mac;
 pub mod mb;
 #[rustfmt::skip]
 mod mb_tables;
+pub mod case_mode;
 pub mod multirange;
 pub mod network;
 mod numeric;
@@ -90,7 +91,6 @@ mod strfuncs;
 mod text;
 pub mod tid;
 pub mod tsearch;
-pub mod case_mode;
 #[rustfmt::skip]
 mod libc_ctype_tables;
 pub use case_mode::CaseMode;

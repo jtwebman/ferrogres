@@ -5857,11 +5857,23 @@ fn case_mapping_locales() {
         return;
     };
     let dbs = [
-        ("case_lib", "LOCALE_PROVIDER libc LC_COLLATE 'en_US.UTF-8' LC_CTYPE 'en_US.UTF-8'"),
+        (
+            "case_lib",
+            "LOCALE_PROVIDER libc LC_COLLATE 'en_US.UTF-8' LC_CTYPE 'en_US.UTF-8'",
+        ),
         ("case_c", "LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C'"),
-        ("case_cu", "LOCALE_PROVIDER libc LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"),
-        ("case_bu", "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"),
-        ("case_bf", "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'PG_UNICODE_FAST'"),
+        (
+            "case_cu",
+            "LOCALE_PROVIDER libc LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'",
+        ),
+        (
+            "case_bu",
+            "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'",
+        ),
+        (
+            "case_bf",
+            "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'PG_UNICODE_FAST'",
+        ),
     ];
     let create: String = dbs
         .iter()

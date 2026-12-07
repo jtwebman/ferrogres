@@ -71,7 +71,8 @@ pub mod libc {
     use crate::libc_ctype_tables as t;
 
     fn map(tab: &[(u32, u32)], c: u32) -> u32 {
-        tab.binary_search_by_key(&c, |e| e.0).map_or(c, |i| tab[i].1)
+        tab.binary_search_by_key(&c, |e| e.0)
+            .map_or(c, |i| tab[i].1)
     }
     pub fn towlower(c: u32) -> u32 {
         if c < 128 {
