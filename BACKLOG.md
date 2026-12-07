@@ -2240,7 +2240,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-323 FDW infrastructure, file_fdw, postgres_fdw, dblink
-- status: doing (p1-323a merged: FDW API + file_fdw; p1-323b: dblink passes, postgres_fdw scan + qual pushdown + connection cache, rebased on main (7a02c993), unmerged; rest of postgres_fdw -> P1-340)
+- status: done (FDW API + file_fdw, pgclient, dblink, postgres_fdw scan + qual pushdown + connection cache; rest of postgres_fdw -> P1-340)
 - deps: P0-8
 - owns: new crates (fdw, libpq-style client), crates/query (FDW API: ForeignScan/ModifyTable)
 - do: CREATE FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE plumbing + FdwRoutine in Rust, file_fdw (1), postgres_fdw (2), dblink (1) with a Rust protocol client.
@@ -2347,14 +2347,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: postgres_fdw 2/2 in contrib-regress.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
-- status: doing (p1-341 done on branch, unmerged: join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
+- status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
 - owns: crates/contrib (plan advice modules), crates/query/src/explain
 - do: from P1-324: pg_plan_advice 1/9, pg_stash_advice 1/2, pg_overexplain 0/1 in contrib-regress; group diffs and fix.
 - done when: those modules pass.
 
 ### P1-342 pg_visibility flake in full contrib run
-- status: doing (p1-342 done on branch, unmerged: not a VM bug; pg_check_visible used the global horizon for temp tables where stock uses the backend's own (GetStrictOldestNonRemovableTransactionId); stock test visibility_with_snapshot_held; per-database horizons -> P2-69)
+- status: done (not a VM bug; pg_check_visible used the global horizon for temp tables where stock uses the backend's own (GetStrictOldestNonRemovableTransactionId); stock test visibility_with_snapshot_held; per-database horizons -> P2-69)
 - deps: none
 - owns: crates/query/src/exec/pgvisibility.rs, xmin horizon (procarray) if that's the cause
 - do: batch-1207d's full contrib run had pg_check_visible('test_on_access_vm') return every row (VM all-visible but tuples not all-visible to the horizon); passes alone. Likely a snapshot/xmin held elsewhere (autovacuum? another backend?) widening pg_check_visible's OldestXmin, or on-access VM setting racing. Stock's test assumes no other backend holds a snapshot: find what holds the horizon back and whether we set VM bits when we shouldn't (correctness if so).
@@ -2368,7 +2368,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join/partition_join hunks match.
 
 ### P2-68 GIN VACUUM: delete emptied posting-tree pages (index bloat)
-- status: doing (p2-68 done on branch (includes p2-67), unmerged: ginScanToDelete/ginDeletePage with XLOG_GIN_DELETE_PAGE, root cleanup lock (inserts keep root pinned), GinPageIsRecyclable reuse; stock test gin_posting_delete page layouts equal; WAL oracle tests cover delete. Gap: other GIN vacuum page changes logged as FPIs not XLOG_GIN_VACUUM_PAGE/VACUUM_DATA_LEAF_PAGE)
+- status: done (ginScanToDelete/ginDeletePage with XLOG_GIN_DELETE_PAGE, root cleanup lock (inserts keep root pinned), GinPageIsRecyclable reuse; stock test gin_posting_delete page layouts equal; WAL oracle tests cover delete. Gap: other GIN vacuum page changes logged as FPIs not XLOG_GIN_VACUUM_PAGE/VACUUM_DATA_LEAF_PAGE)
 - deps: P2-67
 - owns: crates/storage/src/gin/vacuum.rs, crates/storage/src/gin/btree.rs
 - do: from P2-67: vacuum.rs never calls ginDeletePostingPage, so emptied posting-tree leaves stay (int[] GIN after delete+VACUUM+reload: stock 53 pages, ours 43; two update rounds with VACUUM between: stock 651, ours 1084). Port ginvacuum.c ginDeletePage (parent downlink removal, left sibling rightlink, deleteXid, XLOG_GIN_DELETE_PAGE) and GinPageIsRecyclable honouring the delete xid.
@@ -3245,6 +3245,7 @@ One line per finished task, newest first.
 - 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
 - 2026-12-06 batch-1207d: P1-323a FDW API + file_fdw, P1-322b pg_surgery/pg_prewarm/pg_buffercache/bloom, P1-338 join search, P1-336 amcheck, P1-335 plan-shape, P1-324 EXPLAIN extensions/auto_explain. Contrib 114/165 (pg_visibility flaked, passes alone -> P1-342), regress 241/243, isolation 139/139, unit 350 ok.
 - 2026-12-07 batch-1207e: P1-333 lateral join PHVs (partition_join 445, join 77 -> 75 hunks), P2-7b subxact portals / read-only restore / pg_subtrans truncation, P2-67 GIN pending-list reuse test. Contrib 115/165, regress 241/243, isolation 139/139, unit 353 ok.
+- 2026-12-07 batch-1207f: P1-323b pgclient + dblink + postgres_fdw scan, P1-342 pg_check_visible temp-table horizon, P1-341 plan advice enforcement, P2-68 GIN posting page deletion. Contrib 118/165, regress 241/243, isolation 139/139, unit 355 ok.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
