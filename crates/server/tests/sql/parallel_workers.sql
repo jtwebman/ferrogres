@@ -163,6 +163,63 @@ select count(*), sum(s.a) from pbig r join pbig s using (a);
 select count(*) from pbig r join pbig s using (a) where 1 / (s.a - 7000) > 0;
 select count(*) from ppart where 1 / (a - 70000) > 0;
 reset parallel_leader_participation;
+-- one shared Parallel Hash table: batches spilled to shared files, outer
+-- rows partitioned, match flags shared by RIGHT and FULL joins; NULL and
+-- skewed keys
+create table pk as select g as a,
+  case when g % 7 = 0 then null when g % 3 = 0 then 42 else g * 3 end as k
+  from generate_series(1, 40000) g;
+alter table pk set (parallel_workers = 2);
+analyze pk;
+create function pbatches(q text) returns setof text language sql as $$
+  select regexp_replace(ln, '.*(Batches: \d+).*', '\1') from pexplain(q) ln
+    where ln ~ 'Batches' $$;
+set enable_mergejoin = off;
+set enable_nestloop = off;
+set work_mem = '64kB';
+set hash_mem_multiplier = 1;
+explain (costs off) select count(*) from pbig r full join pk s on r.a = s.k;
+select count(*), sum(r.a), sum(s.a), count(r.a), count(s.a) from pbig r full join pk s on r.a = s.k;
+select * from pworkers('select count(*) from pbig r full join pk s on r.a = s.k');
+select * from pbatches('select count(*) from pbig r full join pk s on r.a = s.k');
+explain (costs off) select count(*) from pbig r right join pk s on r.a = s.k;
+select count(*), sum(r.a), sum(s.a), count(r.a) from pbig r right join pk s on r.a = s.k;
+select * from pworkers('select count(*) from pbig r right join pk s on r.a = s.k');
+select count(*), sum(r.a), sum(s.a) from pk s left join pbig r on r.a = s.k;
+select count(*), sum(s.a) from pk s where not exists (select 1 from pbig r where r.a = s.k);
+select count(*), sum(r.b) from pbig r full join pk s on r.b = s.k where r.b is null or s.k is null;
+select count(*) from (select * from pbig r full join pk s on r.a = s.k limit 9) x;
+select count(*), sum(r.a) from pbig r full join (select * from pk where a < 0) s on r.a = s.k;
+select count(*), sum(s.a) from (select * from pbig where a < 0) r full join pk s on r.a = s.k;
+set parallel_leader_participation = off;
+select count(*), sum(r.a), sum(s.a), count(r.a), count(s.a) from pbig r full join pk s on r.a = s.k;
+reset parallel_leader_participation;
+set max_parallel_workers = 0;
+select count(*), sum(r.a), sum(s.a), count(r.a), count(s.a) from pbig r full join pk s on r.a = s.k;
+reset max_parallel_workers;
+reset work_mem;
+select count(*), sum(r.a), sum(s.a), count(r.a), count(s.a) from pbig r full join pk s on r.a = s.k;
+select * from pbatches('select count(*) from pbig r full join pk s on r.a = s.k');
+-- notices from workers while the leader waits for them to finish hashing
+create function pnote(int) returns bool language plpgsql parallel safe as $$
+begin
+  raise notice 'hashing';
+  return true;
+end $$;
+set debug_parallel_query = regress;
+select count(*) from pbig r join pk s on r.a = s.k where case when s.a % 1000 = 0 then pnote(s.a) else true end;
+reset debug_parallel_query;
+-- Parallel TID Range Scan: the participants share the blocks in range
+set enable_seqscan = off;
+explain (costs off) select count(*), sum(a) from pbig where ctid > '(100,0)' and ctid < '(600,5)';
+select count(*), sum(a) from pbig where ctid > '(100,0)' and ctid < '(600,5)';
+select * from pworkers('select count(*) from pbig where ctid > ''(100,0)'' and ctid < ''(600,5)''');
+select count(*), sum(a) from pbig where ctid >= '(0,1)';
+select count(*), sum(a) from pbig where ctid > '(100000,1)';
+reset enable_seqscan;
+reset enable_mergejoin;
+reset enable_nestloop;
+reset hash_mem_multiplier;
 reset min_parallel_table_scan_size;
 reset min_parallel_index_scan_size;
 -- workers counted in pg_stat_database

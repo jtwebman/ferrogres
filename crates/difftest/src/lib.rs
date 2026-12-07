@@ -60,6 +60,17 @@ impl Session {
         }
         o
     }
+
+    /// [`Client::run_msgs`] on the session's connection.
+    pub fn run_msgs(&mut self, msgs: &[wire::FrontendMessage]) -> Outcome {
+        match &mut self.client {
+            Some(c) => c.run_msgs(msgs),
+            None => Outcome {
+                msgs: vec![],
+                lost: Some("not connected".into()),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

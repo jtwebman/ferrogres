@@ -170,6 +170,35 @@ impl Client {
         o
     }
 
+    /// Sends `msgs` and a Sync, and collects the reply up to ReadyForQuery
+    /// (e.g. a named statement's Parse, or a Bind/Execute of one).
+    pub fn run_msgs(&mut self, msgs: &[F]) -> Outcome {
+        let mut o = Outcome::default();
+        let mut out = Vec::new();
+        for m in msgs.iter().chain([&F::Sync]) {
+            m.encode(&mut out);
+        }
+        if let Err(e) = self.send(&out) {
+            o.lost = Some(e.to_string());
+            return o;
+        }
+        loop {
+            match wire::read_backend(&mut self.r) {
+                Ok(m) => {
+                    let end = matches!(m, B::ReadyForQuery(_));
+                    o.msgs.push(m);
+                    if end {
+                        return o;
+                    }
+                }
+                Err(e) => {
+                    o.lost = Some(to_err(e));
+                    return o;
+                }
+            }
+        }
+    }
+
     fn exchange(
         &mut self,
         sql: &str,

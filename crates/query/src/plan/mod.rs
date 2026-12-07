@@ -6437,8 +6437,11 @@ impl Planner<'_, '_> {
                 })
             {
                 uses.push(((r.wholerow.0, 0), true));
-                // (not its columns: a subquery scan returns them all)
-                if matches!(q.rte(r.wholerow.0).kind, RteKind::Subquery(_)) {
+                // (not its columns: a subquery scan returns them all;
+                // a flattened view's row reads its tables' columns)
+                if matches!(q.rte(r.wholerow.0).kind, RteKind::Subquery(_))
+                    && e.vars().iter().all(|v| v.varno == r.wholerow.0)
+                {
                     return;
                 }
             }

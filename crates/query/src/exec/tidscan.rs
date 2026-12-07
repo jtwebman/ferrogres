@@ -1,8 +1,8 @@
 //! TID scans: executor/nodeTidscan.c (`ctid = X`, `ctid = ANY (array)`, OR'ed)
 //! and nodeTidrangescan.c (`ctid > X AND ctid <= Y`).
 //!
-//! ponytail: a range scan reads the whole heap and skips the tuples outside
-//! the range (stock starts at the first block); same rows, same order.
+//! A range scan reads the blocks in range (shared by the participants of
+//! a Parallel TID Range Scan) and skips the tuples outside it.
 
 use super::expr::{ExprState, Row, compile, layout_of, qual};
 use super::indexscan::HeapCols;
@@ -51,6 +51,8 @@ pub struct TidNode {
     started: bool,
     relid: storage::Oid,
     last: Option<Tid>,
+    /// A Parallel TID Range Scan's shared block allocator.
+    pscan: Option<std::sync::Arc<storage::ParallelBlocks>>,
 }
 
 impl TidNode {
@@ -125,6 +127,10 @@ impl TidNode {
             started: false,
             relid: *relid,
             last: None,
+            pscan: match cx.shared(plan) {
+                Some(super::parallel::Shared::Blocks(b)) => Some(b),
+                _ => None,
+            },
         })
     }
 
@@ -171,6 +177,11 @@ impl TidNode {
                 let lo = self.lo.map_or(0, |(t, _)| t.0);
                 let hi = self.hi.map_or(u32::MAX, |(t, _)| t.0.saturating_add(1));
                 scan.set_block_range(lo, hi);
+                // nodeTidrangescan.c table_beginscan_parallel_tidrange:
+                // participants share the blocks in range
+                if let Some(b) = self.pscan.clone() {
+                    scan.set_parallel(b);
+                }
                 // ponytail: SSI locks the whole relation (stock takes no
                 // SIREAD lock for a TID range scan at all)
                 storage::predicate::lock_relation(cx.xact, &loc);

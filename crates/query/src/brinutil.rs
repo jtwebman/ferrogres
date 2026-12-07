@@ -1034,6 +1034,7 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         epq: Default::default(),
         crosscheck: None,
         pscans: Default::default(),
+        queues: Default::default(),
         cte_plans: &[],
         cte_params: &[],
         ctes: Vec::new(),

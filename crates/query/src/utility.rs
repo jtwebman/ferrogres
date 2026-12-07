@@ -131,7 +131,8 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
 }
 
 /// Parse analysis of a utility statement (`transformStmt`): CREATE TABLE
-/// AS and SELECT INTO analyze their query; the others wait for execution.
+/// AS and SELECT INTO analyze their query, locking what it reads; the
+/// others wait for execution.
 pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
     let cx = Cx {
         cat: ctx.catalog,
@@ -142,7 +143,10 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
         warnings: Default::default(),
         opened: Default::default(),
     };
-    tablecmds::analyze_ctas(&cx, stmt)
+    match tablecmds::analyze_ctas(&cx, stmt)? {
+        Some(q) => crate::lockcmds::lock_query(ctx, &q, Some(&cx)),
+        None => Ok(()),
+    }
 }
 
 /// Whether `stmt` writes shared catalogs (roles, ACLs of databases), so
