@@ -1,12 +1,22 @@
 //! contrib/citext/citext.c. All the functions are STRICT and compare the
-//! lower-cased text (`str_tolower` with the default collation, which is
-//! the C locale here: ASCII only).
+//! lower-cased text (`str_tolower` with the default collation).
 
 use std::cmp::Ordering;
 use types::{Builtin, Datum, Result, hashfn, text_cmp};
 
+// ponytail: a builtin can't see the database ctype, so valid UTF-8 gets
+// Unicode simple lowercasing (what a UTF-8 locale's towlower does); a UTF-8
+// database with C ctype would lower only ASCII in stock. Pass the ctype in
+// if that ever matters.
 fn lc(d: &Datum) -> Vec<u8> {
-    types::lower(d.as_bytes())
+    match std::str::from_utf8(d.as_bytes()) {
+        Ok(s) if !s.is_ascii() => s
+            .chars()
+            .map(|c| char::from_u32(types::unicode_case::lower_simple(c as u32)).unwrap_or(c))
+            .collect::<String>()
+            .into_bytes(),
+        _ => types::lower(d.as_bytes()),
+    }
 }
 
 /// `citextcmp`
