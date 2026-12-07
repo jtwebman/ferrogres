@@ -95,7 +95,9 @@ pageinspect/page
 passwordcheck/passwordcheck
 pg_buffercache/pg_buffercache
 pg_buffercache/pg_buffercache_numa
+pg_plan_advice/syntax
 pg_prewarm/pg_prewarm
+pg_stash_advice/pg_stash_advice_utf8
 pg_surgery/heap_surgery
 pg_trgm/pg_strict_word_trgm
 pg_trgm/pg_trgm
