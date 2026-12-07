@@ -1454,7 +1454,7 @@ fn start_rows<'c, 'p>(
             .is_some_and(|m| (m.actions.iter()).any(|a| a.command == parser::ast::CmdType::Insert));
     let mut router = None;
     if partitioned && inserts {
-        router = Some(crate::partition::Router::new(cat, *relid)?);
+        router = Some(crate::partition::Router::for_insert(cat, *relid)?);
     }
     let attrs = main.attrs;
     let rls = {

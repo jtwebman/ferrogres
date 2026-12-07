@@ -149,6 +149,11 @@ pub(crate) trait FdwRoutine: Sync {
         Ok(None)
     }
 
+    /// Whether the wrapper has `ExecForeignInsert`/`Update`/`Delete`.
+    fn can_modify(&self) -> bool {
+        false
+    }
+
     /// `BeginForeignModify` (never for EXPLAIN without ANALYZE).
     fn begin_modify(
         &self,

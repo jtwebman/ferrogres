@@ -152,6 +152,10 @@ impl FdwRoutine for PostgresFdw {
         }))
     }
 
+    fn can_modify(&self) -> bool {
+        true
+    }
+
     /// `postgresPlanForeignModify`.
     fn plan_modify(&self, m: &super::ModifyRel) -> Result<Option<Vec<String>>> {
         Ok(Some(modify::plan(m)))
