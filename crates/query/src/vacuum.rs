@@ -919,6 +919,10 @@ fn lazy_vacuum_rel(
             age("autovacuum_freeze_max_age"),
             age("autovacuum_multixact_freeze_max_age"),
         ],
+        failsafe_ages: [
+            age("vacuum_failsafe_age"),
+            age("vacuum_multixact_failsafe_age"),
+        ],
         relfrozenxid: r.relfrozenxid,
         relminmxid: r.relminmxid,
         nindexes: indexes.len(),
@@ -1038,7 +1042,29 @@ fn lazy_vacuum_rel(
     }
     // lazy_truncate_heap: only if AccessExclusiveLock is free right now
     let mut pages = out.rel_pages;
-    if truncate && storage::vacuumlazy::should_truncate(&out) {
+    if out.failsafe {
+        // lazy_check_wraparound_failsafe
+        let nsp = cat
+            .namespace(r.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
+        let db = (cat.rows.database.iter())
+            .find(|d| d.oid == cat.db.oid)
+            .map_or("", |d| d.datname.as_str());
+        ctx.xact.notice(
+            report!(
+                Warning,
+                sqlstate::WARNING,
+                "bypassing nonessential maintenance of table \"%s.%s.%s\" as a failsafe after %d index scans",
+                db,
+                nsp,
+                &r.relname,
+                out.index_scans as i32
+            )
+            .detail("The table's relfrozenxid or relminmxid is too far in the past.", args![])
+            .hint("Consider increasing configuration parameter \"maintenance_work_mem\" or \"autovacuum_work_mem\".\nYou might also need to consider other ways for VACUUM to keep up with the allocation of transaction IDs.", args![]),
+        );
+    }
+    if truncate && !out.failsafe && storage::vacuumlazy::should_truncate(&out) {
         let db = if r.relisshared { 0 } else { cat.db.oid };
         let got = ctx
             .xact

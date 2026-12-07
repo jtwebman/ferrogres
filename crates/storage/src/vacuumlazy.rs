@@ -19,7 +19,9 @@
 //!
 //! Not done (ponytail): the eager scan of all-visible pages (stock's only
 //! starts at 8192 pages), `lazy_scan_noprune` (we always get the cleanup
-//! lock), `heap_pre_freeze_checks`' sanity checks, and the failsafe.
+//! lock), `heap_pre_freeze_checks`' sanity checks. The failsafe is
+//! checked once, at the start (stock checks again every 4 GB and between
+//! index passes).
 
 use crate::heap::{
     self, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_ONLY_TUPLE, HEAP_XMAX_BITS,
@@ -71,6 +73,8 @@ pub struct Params {
     pub freeze_ages: [u32; 4],
     /// `autovacuum_freeze_max_age`, `autovacuum_multixact_freeze_max_age`.
     pub freeze_max_ages: [u32; 2],
+    /// `vacuum_failsafe_age`, `vacuum_multixact_failsafe_age`.
+    pub failsafe_ages: [u32; 2],
     /// `pg_class.relfrozenxid`, `relminmxid` before.
     pub relfrozenxid: TransactionId,
     pub relminmxid: u32,
@@ -88,6 +92,7 @@ impl Default for Params {
             disable_page_skipping: false,
             freeze_ages: [50_000_000, 150_000_000, 5_000_000, 150_000_000],
             freeze_max_ages: [200_000_000, 400_000_000],
+            failsafe_ages: [1_600_000_000, 1_600_000_000],
             relfrozenxid: 0,
             relminmxid: 0,
             nindexes: 0,
@@ -187,6 +192,25 @@ pub struct Outcome {
     /// range of all-visible pages was skipped).
     pub new_frozen_xid: TransactionId,
     pub new_min_mxid: u32,
+    /// The wraparound failsafe kicked in (`VacuumFailsafeActive`): no
+    /// index vacuuming or cleanup, no truncation; the caller warns.
+    pub failsafe: bool,
+}
+
+/// vacuum.c `vacuum_xid_failsafe_check`: `relfrozenxid` or `relminmxid`
+/// is dangerously old.
+fn failsafe_check(c: &Cluster, k: &Cutoffs, p: &Params) -> bool {
+    let age = p.failsafe_ages[0].max((p.freeze_max_ages[0] as f64 * 1.05) as u32);
+    let mut limit = (c.next_full_xid() as TransactionId).wrapping_sub(age);
+    if !is_normal(limit) {
+        limit = crate::clog::FIRST_NORMAL_XID;
+    }
+    if xid_precedes(k.relfrozenxid, limit) {
+        return true;
+    }
+    let age = p.failsafe_ages[1].max((p.freeze_max_ages[1] as f64 * 1.05) as u32);
+    let limit = c.next_multixact().wrapping_sub(age).max(1);
+    mxid_precedes(k.relminmxid, limit)
 }
 
 /// `visibilitymap_get_status`.
@@ -1273,6 +1297,12 @@ pub fn vacuum_heap(
     let (mut do_index_vacuuming, mut do_index_cleanup) = (true, true);
     let consider_bypass = params.index_cleanup.is_none();
     if params.index_cleanup == Some(false) {
+        do_index_vacuuming = false;
+        do_index_cleanup = false;
+    }
+    // lazy_check_wraparound_failsafe
+    out.failsafe = failsafe_check(c, &cutoffs, params);
+    if out.failsafe {
         do_index_vacuuming = false;
         do_index_cleanup = false;
     }
