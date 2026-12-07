@@ -621,13 +621,9 @@ impl Build<'_> {
         let q = self.q;
         let cat = self.cat;
         let e = self.clauses[c].clone();
-        let Some(families) = equivclass::candidate(cat, &e) else {
-            return None;
-        };
+        let families = equivclass::candidate(cat, &e)?;
         let Expr::Op(o) = &e else { return None };
-        let Some(op) = cat.oper(o.opno) else {
-            return None;
-        };
+        let op = cat.oper(o.opno)?;
         let (outer, inner, inner_typ) = if outer_left {
             (&o.args[0], &o.args[1], op.oprright)
         } else {

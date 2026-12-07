@@ -1225,7 +1225,10 @@ fn removable(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, p: Path) -> Option<
     // (a RESULT on an outer join's nullable side: its columns were
     // PlaceHolderVars, evaluated where the other side is)
     let nl = nulled(q, &p);
-    let (nl_l, nl_r) = (nl || j.jointype == JoinType::Right, nl || j.jointype == JoinType::Left);
+    let (nl_l, nl_r) = (
+        nl || j.jointype == JoinType::Right,
+        nl || j.jointype == JoinType::Left,
+    );
     let l = result_rel(cat, q, &j.larg).filter(|&l| rehomable(cat, q, l, &j.rarg, nl_l));
     let r = result_rel(cat, q, &j.rarg).filter(|&r| rehomable(cat, q, r, &j.larg, nl_r));
     let side = match j.jointype {
@@ -1422,7 +1425,10 @@ fn remove_from_join(q: &mut Query, p: &Path, side: bool) {
         None => unreachable!("removable checked the quals' home"),
     }
     let nl = nulled(q, p)
-        || matches!((j.jointype, side), (JoinType::Left, true) | (JoinType::Right, false));
+        || matches!(
+            (j.jointype, side),
+            (JoinType::Left, true) | (JoinType::Right, false)
+        );
     remove_result_refs(q, r, &keep, nl);
 }
 

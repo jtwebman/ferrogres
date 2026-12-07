@@ -263,9 +263,8 @@ pub(super) fn simplify_exists(q: &mut Query) -> bool {
     // the GROUP entry goes (a RESULT-like entry outside the join tree
     // keeps the range table's numbering)
     if let Some((rti, _)) = q.group_rte() {
-        q.rtable[rti - 1].kind = RteKind::Subquery(Box::new(crate::analyze::empty_query(
-            CmdType::Select,
-        )));
+        q.rtable[rti - 1].kind =
+            RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select)));
     }
     true
 }
