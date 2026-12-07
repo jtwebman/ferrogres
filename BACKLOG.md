@@ -2291,6 +2291,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/analyze (select_common_typmod)
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). set ops report the left input's typmod (`SELECT n FROM t1 INTERSECT SELECT 1.00 FROM t1` -> numeric(10,2)); NULLIF keeps arg 1's typmod; `COALESCE(NULL::numeric, a::numeric(12,2))` is -1 in stock. Also stock picks SetOp (sorted) where we pick HashSetOp for constant keys.
 
+### P1-334 executor: CTE read twice with a reader under a WindowAgg returns partial rows (wrong results)
+- status: doing (p1-334)
+- deps: P0-9
+- owns: crates/query/src/exec (CteScan shared tuplestore read pointers, WindowAgg)
+- do: found by qfuzz (P1-330 run, seed 2-149): `WITH w0 AS (SELECT min(1) OVER (PARTITION BY t1.a) c0 FROM t1) SELECT count(*) FROM w0 x7, (SELECT min(-100) OVER () FROM w0 x8 OFFSET 0) s WHERE x7.c0 > s.min` stock 3600, ferrogres 840 (qf schema).
+
+### P1-335 planner plan-shape leftovers from qfuzz: constant window keys, LATERAL unused outputs, Subquery Scan removal
+- status: todo
+- deps: P0-9
+- owns: crates/query/src/plan (window pathkeys, remove_unused_subquery_outputs, setrefs trivial SubqueryScan)
+- do: from P1-330: constant PARTITION BY/ORDER BY window keys are kept (extra Sort, key shown in parentheses); a LATERAL subquery's unused outputs are not nulled (ponytail in remove_unused_subquery_outputs); a Subquery Scan emitting nulled unused columns is kept where stock removes it.
+
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
 - deps: P1-328, P1-329, P1-330, P1-331
@@ -2298,7 +2310,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: once the P0-9 findings are fixed, run qfuzz over seeds that are clean as a short check.sh step (fixed seeds, ~200 queries); keep a longer run for the lead's batch runs. Extend qgen with recursive CTEs, ntile, lag/lead.
 
 ### P1-332 tablefunc contrib (crosstab, crosstab_hash, connectby, normal_rand)
-- status: todo
+- status: doing (p1-332)
 - deps: P0-8
 - owns: crates/contrib/src/tablefunc.rs, crates/query (SRF natives over SPI)
 - do: from P1-319: set-returning natives with caller-determined row types built on SPI; add to contrib::is_module. P1-319 leftovers: tsm_system_rows/time read blocks in physical order instead of random sampling, passwordcheck GUC is a placeholder without range check, dictionary rule-file WARNINGs not emitted.
