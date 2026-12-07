@@ -28,6 +28,8 @@ struct Entry {
     xact_depth: usize,
     have_prep_stmt: bool,
     have_error: bool,
+    /// The remote (sub)transaction is read-only.
+    xact_read_only: bool,
     changing_xact_state: bool,
     invalidated: bool,
     keep_connections: bool,
@@ -41,6 +43,8 @@ struct Entry {
 pub struct Cache {
     entries: BTreeMap<Oid, Entry>,
     got_connection: bool,
+    /// Nesting level of the topmost read-only local transaction (0: none).
+    read_only_level: usize,
     cursor_number: u32,
     prep_stmt_number: u32,
 }
@@ -107,6 +111,7 @@ pub(crate) fn get_connection(u: &User, will_prep_stmt: bool) -> Result<PgConn> {
             xact_depth: 0,
             have_prep_stmt: false,
             have_error: false,
+            xact_read_only: false,
             changing_xact_state: false,
             invalidated: false,
             keep_connections: true,
@@ -263,27 +268,56 @@ fn connect_pg_server(u: &User) -> Result<Conn> {
 /// `begin_remote_xact`.
 fn begin_remote_xact(u: &User) -> Result<()> {
     let curlevel = u.env.xact.nest_level() + 1;
-    let serializable = u.env.guc.guc().get("transaction_isolation").as_deref() == Some("serializable");
+    let guc = u.env.guc.guc();
+    let serializable = guc.get("transaction_isolation").as_deref() == Some("serializable");
+    let deferrable = guc.get("transaction_deferrable").as_deref() == Some("on");
     let mut c = u.env.session.pgfdw.borrow_mut();
+    // ponytail: the topmost read-only local level isn't tracked by the
+    // transaction code; the level where the first read-only use happens
+    // stands for it (differs only for a read-only mode set in an
+    // enclosing level after the remote transaction started).
+    if u.env.read_only && c.read_only_level == 0 {
+        c.read_only_level = if u.env.xact.nest_level() == 0 { 1 } else { curlevel };
+    }
+    let read_only_level = c.read_only_level;
     let e = c.entries.get_mut(&u.um.oid).unwrap();
     let conn = e.conn.clone().unwrap();
     let mut conn = conn.borrow_mut();
     if e.xact_depth == 0 {
-        let sql = if serializable {
-            "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"
-        } else {
-            "START TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-        };
+        let ro = read_only_level == 1;
+        let mut sql = format!(
+            "START TRANSACTION ISOLATION LEVEL {}",
+            if serializable { "SERIALIZABLE" } else { "REPEATABLE READ" }
+        );
+        if ro {
+            sql.push_str(" READ ONLY");
+        }
+        if deferrable {
+            sql.push_str(" DEFERRABLE");
+        }
         e.changing_xact_state = true;
-        do_sql_command(&mut conn, sql, None)?;
+        do_sql_command(&mut conn, &sql, None)?;
         e.xact_depth = 1;
+        e.xact_read_only = ro;
+        e.changing_xact_state = false;
+    } else if !e.xact_read_only && e.xact_depth == read_only_level {
+        e.changing_xact_state = true;
+        do_sql_command(&mut conn, "SET TRANSACTION READ ONLY", None)?;
+        e.xact_read_only = true;
         e.changing_xact_state = false;
     }
     while e.xact_depth < curlevel {
-        let sql = format!("SAVEPOINT s{}", e.xact_depth + 1);
+        let ro = e.xact_depth + 1 == read_only_level;
+        let mut sql = format!("SAVEPOINT s{}", e.xact_depth + 1);
+        if ro {
+            sql.push_str("; SET TRANSACTION READ ONLY");
+        }
         e.changing_xact_state = true;
         do_sql_command(&mut conn, &sql, None)?;
         e.xact_depth += 1;
+        if ro {
+            e.xact_read_only = true;
+        }
         e.changing_xact_state = false;
     }
     Ok(())
@@ -410,6 +444,7 @@ pub fn xact_callback(
         return Ok(());
     }
     let sub = matches!(event, XactEvent::SubPreCommit | XactEvent::SubAbort);
+    let read_only_level = c.read_only_level;
     let mut result = Ok(());
     for e in c.entries.values_mut() {
         let Some(conn) = e.conn.clone() else {
@@ -432,6 +467,8 @@ pub fn xact_callback(
                     }
                     let sql = if sub {
                         format!("RELEASE SAVEPOINT s{curlevel}")
+                    } else if read_only_level > 0 && !e.xact_read_only {
+                        "SET TRANSACTION READ ONLY; COMMIT TRANSACTION".to_string()
                     } else {
                         "COMMIT TRANSACTION".to_string()
                     };
@@ -476,6 +513,12 @@ pub fn xact_callback(
                 drop(conn);
                 e.conn = None;
             }
+        }
+    }
+    if !sub || read_only_level == curlevel {
+        c.read_only_level = 0;
+        for e in c.entries.values_mut() {
+            e.xact_read_only = false;
         }
     }
     if !sub && result.is_ok() {

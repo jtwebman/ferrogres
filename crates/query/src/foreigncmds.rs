@@ -1094,7 +1094,7 @@ pub(crate) fn alter_column_fdw_options(
     relid: Oid,
     col: &str,
     defs: &[DefElem],
-) -> Result<()> {
+) -> Result<CatalogSnapshot> {
     let relname = cat.rel(relid).map_or("", |r| r.relname.as_str());
     let ft = cat.foreign_table(relid);
     let fdw = ft
@@ -1125,7 +1125,7 @@ pub(crate) fn alter_column_fdw_options(
         defs,
         fdw.map_or(0, |f| f.fdwvalidator),
     )?;
-    cat.set_att_text_array(ctx.xact, relid, att.attnum, "attfdwoptions", &options)
+    cat.set_attfdwoptions(ctx.xact, relid, att.attnum, &options)
 }
 
 // --- IMPORT FOREIGN SCHEMA -------------------------------------------------------------

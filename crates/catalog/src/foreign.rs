@@ -359,6 +359,24 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `ATExecAlterColumnGenericOptions`: the column's `attfdwoptions`.
+    pub fn set_attfdwoptions(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        options: &[String],
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attnum == attnum,
+            |_, e| e.set("attfdwoptions", opts(options)),
+        )?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// `AlterForeignDataWrapperOwner_internal` /
     /// `AlterForeignServerOwner_internal`: the owner, its ACL
     /// (`aclnewowner`) and the owner dependency.

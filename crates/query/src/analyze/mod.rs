@@ -1114,6 +1114,7 @@ fn pl_assign_target(ps: &mut ParseState, tl: &mut [TargetEntry], a: Assign) -> R
             attoptions: None,
             attmissingval: None,
             attstattarget: None,
+            attfdwoptions: None,
         };
         let tloc = a.target.location();
         ps.transform_assigned_target(e, &a.stmt.name, &att, a.indirection, a.target, tloc)?

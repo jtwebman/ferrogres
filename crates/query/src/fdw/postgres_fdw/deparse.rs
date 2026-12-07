@@ -352,12 +352,18 @@ pub(crate) fn output(cat: &CatalogSnapshot, typ: Oid, d: &types::Datum) -> Strin
 
 /// The remote name of column `attnum` of `relid` (`column_name` option).
 pub(crate) fn column_name(cx: &Ctx, relid: Oid, attnum: i16) -> String {
-    if let Some(x) = cx.xact
-        && let Ok(items) = cx.cat.attribute_options(x, relid, attnum, "attfdwoptions")
-        && let Some(v) = items
-            .iter()
-            .map(|i| crate::fdw::untransform(i))
-            .find(|(k, _)| k == "column_name")
+    if let Some(v) = cx
+        .cat
+        .columns(relid)
+        .iter()
+        .find(|a| a.attnum == attnum)
+        .and_then(|a| a.attfdwoptions.as_ref())
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|i| crate::fdw::untransform(i))
+                .find(|(k, _)| k == "column_name")
+        })
     {
         return v.1;
     }
