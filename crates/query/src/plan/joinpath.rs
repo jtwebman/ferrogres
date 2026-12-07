@@ -6707,7 +6707,9 @@ impl Planner<'_, '_> {
             let part = |r: usize| matches!(q.rte(r).kind, RteKind::Relation { relkind: b'p', .. });
             let lateral_ok = (lateral.iter()).all(|(&r, refs)| {
                 part(r)
-                    && (q.rte(r).tablesample.is_some() || !self.phv_lateral(r).is_empty())
+                    && (q.rte(r).tablesample.is_some()
+                        || !self.phv_lateral(r).is_empty()
+                        || super::join_phv_lateral(q, r))
                     && refs.iter().all(|&x| part(x))
             });
             let pw = match env.enable.partitionwise_join && lateral_ok {
