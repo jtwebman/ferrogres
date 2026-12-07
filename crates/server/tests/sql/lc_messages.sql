@@ -1,0 +1,11 @@
+select 1/0;
+set lc_messages = 'de_DE.UTF-8';
+select 1/0;
+select 'x'::int;
+select * from nosuchtable;
+set client_lc_messages = 'fr';
+select 1/0;
+set client_lc_messages = '';
+select 1/0;
+set lc_messages = 'C';
+select 1/0;
