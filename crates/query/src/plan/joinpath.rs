@@ -4092,7 +4092,7 @@ impl<'a> Solver<'_, 'a> {
             .take_while(|pk| {
                 pk.vars.iter().any(|&v| {
                     ms[v].relids.is_subset(&rel.relids)
-                        && super::parallel::safe(self.est.cat, [&ms[v].expr])
+                        && super::parallel::sortable_early(self.est.cat, &ms[v].expr)
                 })
             })
             .count();
