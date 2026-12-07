@@ -1641,6 +1641,13 @@ impl CatalogSnapshot {
         self.collation(coll).is_some_and(|c| c.collprovider == b'i')
     }
 
+    /// `GetDatabaseEncodingName()`: the encoding text of this database is
+    /// stored in (P1-346b, `storage::dbenc`).
+    pub fn encoding(&self) -> &'static str {
+        self.database(self.db.oid)
+            .map_or("UTF8", |d| types::mb::encoding_name(d.encoding))
+    }
+
     /// The case mapping of collation `coll`'s ctype (the database's for the
     /// default collation), as `pg_newlocale_from_collation` picks it: C/POSIX
     /// ctype ASCII only, libc UTF-8 `towlower`, builtin and ICU Unicode.

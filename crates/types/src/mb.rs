@@ -79,6 +79,28 @@ pub fn stored_differently(enc: &str) -> bool {
     !matches!(enc, "UTF8" | "SQL_ASCII" | "")
 }
 
+/// Whether pg_conversion.dat has a default conversion from `a` to `b`
+/// (`FindDefaultConversionProc`): every encoding to and from UTF8, plus
+/// these pairs both ways. Not SQL_ASCII, which needs none.
+pub fn has_conversion(a: &str, b: &str) -> bool {
+    const PAIRS: &[(&str, &str)] = &[
+        ("KOI8R", "WIN1251"),
+        ("KOI8R", "WIN866"),
+        ("WIN866", "WIN1251"),
+        ("ISO_8859_5", "KOI8R"),
+        ("ISO_8859_5", "WIN1251"),
+        ("ISO_8859_5", "WIN866"),
+        ("EUC_JP", "SJIS"),
+        ("EUC_TW", "BIG5"),
+        ("LATIN2", "WIN1250"),
+        ("EUC_JIS_2004", "SHIFT_JIS_2004"),
+    ];
+    a != b
+        && a != "SQL_ASCII"
+        && b != "SQL_ASCII"
+        && (a == "UTF8" || b == "UTF8" || PAIRS.contains(&(a, b)) || PAIRS.contains(&(b, a)))
+}
+
 /// Text of the database encoding `enc` from its UTF8 in-memory form.
 pub fn to_server(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
     if !stored_differently(enc) || s.is_ascii() {

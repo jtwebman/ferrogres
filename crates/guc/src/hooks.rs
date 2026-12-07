@@ -352,24 +352,10 @@ fn client_encoding(s: &str, server: &str) -> Result<String, Option<&'static str>
         return Err(None);
     }
     // PrepareClientEncoding: FindDefaultConversionProc both ways
-    // (pg_conversion.dat: everything to and from UTF8, plus these pairs).
-    const PAIRS: &[(&str, &str)] = &[
-        ("KOI8R", "WIN1251"),
-        ("KOI8R", "WIN866"),
-        ("WIN866", "WIN1251"),
-        ("ISO_8859_5", "KOI8R"),
-        ("ISO_8859_5", "WIN1251"),
-        ("ISO_8859_5", "WIN866"),
-        ("EUC_JP", "SJIS"),
-        ("EUC_TW", "BIG5"),
-        ("LATIN2", "WIN1250"),
-        ("EUC_JIS_2004", "SHIFT_JIS_2004"),
-    ];
     let ok = server.is_empty()
-        || [*canon, server].iter().any(|e| matches!(*e, "UTF8" | "SQL_ASCII"))
         || *canon == server
-        || PAIRS.contains(&(canon, server))
-        || PAIRS.contains(&(server, canon));
+        || [*canon, server].contains(&"SQL_ASCII")
+        || types::mb::has_conversion(canon, server);
     if !ok {
         return Err(Some(canon));
     }
