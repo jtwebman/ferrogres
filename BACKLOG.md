@@ -2185,7 +2185,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-316: problems over 8 items use a fixed-order fallback because our exhaustive search is too slow (11-table star join ~9 s to plan vs 23 ms for a chain; stock's standard_join_search handles 12 in ms). Find why (no have_relevant_joinclause pruning? recomputing paths per subset? clause lists rebuilt per pair?), make it join_search_one_level-shaped, raise to stock's limits (from/join_collapse_limit 8, geqo_threshold 12); above geqo_threshold an approximation (GEQO is random; pick something deterministic, note it in DEVIATIONS if plans differ). The fallback repeats scan filters ((a IS NOT NULL) AND (a IS NOT NULL) ...).
 
 ### P1-333 lateral PHV leftovers from P1-315
-- status: todo
+- status: doing (p1-333)
 - deps: P1-315
 - owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, partwise.rs, placeholder handling)
 - do: from P1-315: partition_join 445/2376 need lateral PlaceHolderVars evaluated at join level (an attempt gave wrong plans, reverted); partition_join 781/939/878, 834; join's PHV pullup hunks (nt, star); param.rs parameterized join rels inside LATERAL problems; EXPLAIN VERBOSE PHV shows the wrong child's column, row estimates with COSTS ON.
