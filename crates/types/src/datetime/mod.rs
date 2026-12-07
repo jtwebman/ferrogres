@@ -289,6 +289,9 @@ pub struct DateTimeConfig {
     /// nest (not a date/time setting; this is the session struct the
     /// session-aware built-ins get).
     pub max_stack_depth_kb: i32,
+    /// contrib/isn's `isn.weak` GUC (the input functions see only this
+    /// struct while a statement is analyzed).
+    pub isn_weak: bool,
     /// WARNINGs raised by functions that only see this config (jsonpath
     /// datetime precision); the executor moves them to the session's notices.
     pub warnings: Arc<std::sync::Mutex<Vec<errors::PgError>>>,
@@ -310,6 +313,7 @@ impl Default for DateTimeConfig {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
+            isn_weak: false,
             warnings: Default::default(),
         }
     }
@@ -502,6 +506,7 @@ impl DateTimeConfig {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
+            isn_weak: false,
             warnings: Default::default(),
         }
     }

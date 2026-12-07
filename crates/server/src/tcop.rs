@@ -939,6 +939,12 @@ impl Session {
             self.guc.str("TimeZone"),
         );
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
+        dt.isn_weak = self.guc.get("isn.weak").is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "on" | "true" | "yes" | "1" | "t" | "y"
+            )
+        });
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self

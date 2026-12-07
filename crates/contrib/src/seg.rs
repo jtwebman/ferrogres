@@ -54,7 +54,12 @@ enum Tok<'a> {
 
 /// `{float}` at the start of `s`: the match length (0 for none).
 fn scan_float(s: &[u8]) -> usize {
-    let digits = |p: usize| s[p.min(s.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let digits = |p: usize| {
+        s[p.min(s.len())..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count()
+    };
     let p = usize::from(matches!(s.first(), Some(b'+' | b'-')));
     let n = digits(p);
     if n == 0 {
@@ -332,7 +337,10 @@ fn restore(val: f32, n: i32) -> String {
         dp = i;
     }
     let cstr = |from: usize, buf: &[u8; 25]| {
-        let end = buf[from..].iter().position(|&c| c == 0).map_or(25, |p| from + p);
+        let end = buf[from..]
+            .iter()
+            .position(|&c| c == 0)
+            .map_or(25, |p| from + p);
         String::from_utf8_lossy(&buf[from..end]).into_owned()
     };
     let put = |buf: &mut [u8; 25], at: usize, s: &str| {
@@ -470,10 +478,7 @@ fn rt_size(a: &Seg) -> f32 {
 fn bogus(what: &str, a: u8, b: u8) -> errors::PgError {
     error!(
         sqlstate::INTERNAL_ERROR,
-        "bogus %s boundary types %d %d",
-        what,
-        a as i32,
-        b as i32
+        "bogus %s boundary types %d %d", what, a as i32, b as i32
     )
 }
 
@@ -596,7 +601,9 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         "seg_out" => |a| Ok(Datum::from_bytes(out(&Seg::read(&a[0])).into_bytes())),
         "seg_center" => |a| {
             let s = Seg::read(&a[0]);
-            Ok(Datum::from_f32(((s.lower as f64 + s.upper as f64) / 2.0) as f32))
+            Ok(Datum::from_f32(
+                ((s.lower as f64 + s.upper as f64) / 2.0) as f32,
+            ))
         },
         "seg_lower" => |a| Ok(Datum::from_f32(Seg::read(&a[0]).lower)),
         "seg_upper" => |a| Ok(Datum::from_f32(Seg::read(&a[0]).upper)),

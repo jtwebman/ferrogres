@@ -641,6 +641,19 @@ impl CatalogSnapshot {
         self.rows.amproc.iter().find(|a| a.oid == id)
     }
 
+    /// The `pg_amop` entries of a family.
+    pub fn family_amops(&self, family: Oid) -> impl Iterator<Item = &PgAmop> {
+        self.rows.amop.iter().filter(move |a| a.amopfamily == family)
+    }
+
+    /// The `pg_amproc` entries of a family.
+    pub fn family_amprocs(&self, family: Oid) -> impl Iterator<Item = &PgAmproc> {
+        self.rows
+            .amproc
+            .iter()
+            .filter(move |a| a.amprocfamily == family)
+    }
+
     /// The operator classes of a family.
     pub fn family_opclasses(&self, family: Oid) -> impl Iterator<Item = &PgOpclass> {
         self.rows
