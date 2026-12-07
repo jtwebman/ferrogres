@@ -347,6 +347,7 @@ fn is_valid_option(kw: &str, context: Oid) -> bool {
 pub(crate) fn fdw_validator(
     cat: &catalog::CatalogSnapshot,
     _user: Oid,
+    _session: &crate::Session,
     options: &[String],
     context: Oid,
 ) -> Result<()> {

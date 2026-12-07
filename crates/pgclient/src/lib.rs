@@ -62,8 +62,8 @@ impl PgResult {
         }
     }
 
-    /// A client-side failure (`pqInternalNotice`-style): message only.
-    fn client_error(msg: &str) -> PgResult {
+    /// A client-side failure (`PGRES_FATAL_ERROR` with message `msg`).
+    pub fn client_error(msg: &str) -> PgResult {
         PgResult::error(vec![
             (b'S', b"ERROR".to_vec()),
             (b'M', msg.trim_end().as_bytes().to_vec()),
@@ -720,6 +720,48 @@ impl Conn {
             self.lost(LOST);
         }
         ok
+    }
+
+    /// Wait up to `timeout` for input and take it (`WaitLatchOrSocket` +
+    /// `PQconsumeInput`); false if the connection broke.
+    pub fn wait(&mut self, timeout: std::time::Duration) -> bool {
+        if self.broken {
+            return false;
+        }
+        let set = |s: &Stream, t| match s {
+            Stream::Tcp(s) => s.set_read_timeout(t),
+            Stream::Unix(s) => s.set_read_timeout(t),
+        };
+        let _ = set(&self.stream, Some(timeout));
+        let mut b = [0u8; 8192];
+        let r = self.stream.read(&mut b);
+        let _ = set(&self.stream, None);
+        match r {
+            Ok(0) => {
+                self.lost(LOST);
+                return false;
+            }
+            Ok(n) => self.buf.extend_from_slice(&b[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => {
+                self.lost(&io_text(&e));
+                return false;
+            }
+        }
+        while let Some(m) = self.buffered() {
+            match m {
+                Ok(m) => self.handle(m),
+                Err(e) => {
+                    self.lost(&e);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// `PQisBusy`: would [`Conn::get_result`] wait?

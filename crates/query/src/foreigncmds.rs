@@ -222,6 +222,7 @@ pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Resu
 fn call_validator(
     cat: &CatalogSnapshot,
     role: Oid,
+    session: &crate::Session,
     validator: Oid,
     options: &[String],
     class: Oid,
@@ -235,7 +236,7 @@ fn call_validator(
     if p.prolang == 13
         && let Some(v) = crate::fdw::validator(&p.prosrc)
     {
-        return v(cat, role, options, class);
+        return v(cat, role, session, options, class);
     }
     // ponytail: only the built-in validator can run; others are not called
     // (C and PL validators need the fmgr, which DDL has no access to).
@@ -248,6 +249,7 @@ fn call_validator(
 pub(crate) fn transform_generic_options(
     cat: &CatalogSnapshot,
     role: Oid,
+    session: &crate::Session,
     class: Oid,
     old: Option<&[String]>,
     options: &[DefElem],
@@ -291,7 +293,7 @@ pub(crate) fn transform_generic_options(
         items.push(format!("{n}={}", v.as_deref().unwrap_or("")));
     }
     if validator != 0 {
-        call_validator(cat, role, validator, &items, class)?;
+        call_validator(cat, role, session, validator, &items, class)?;
     }
     Ok(items)
 }
@@ -498,6 +500,7 @@ fn create_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateFdwStmt) -> Result<Catalog
     let options = transform_generic_options(
         cat,
         ctx.role,
+        ctx.session,
         PG_FOREIGN_DATA_WRAPPER,
         None,
         &s.options,
@@ -560,6 +563,7 @@ fn alter_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::AlterFdwStmt) -> Result<CatalogSn
         alter.options = Some(transform_generic_options(
             cat,
             ctx.role,
+            ctx.session,
             PG_FOREIGN_DATA_WRAPPER,
             fdw.fdwoptions.as_deref(),
             &s.options,
@@ -604,6 +608,7 @@ fn create_server(
     let options = transform_generic_options(
         cat,
         ctx.role,
+        ctx.session,
         PG_FOREIGN_SERVER,
         None,
         &s.options,
@@ -645,6 +650,7 @@ fn alter_server(
         Some(transform_generic_options(
             cat,
             ctx.role,
+            ctx.session,
             PG_FOREIGN_SERVER,
             srv.srvoptions.as_deref(),
             &s.options,
@@ -711,6 +717,7 @@ fn create_user_mapping(
     let options = transform_generic_options(
         cat,
         ctx.role,
+        ctx.session,
         PG_USER_MAPPING,
         None,
         &s.options,
@@ -745,6 +752,7 @@ fn alter_user_mapping(
     let options = transform_generic_options(
         cat,
         ctx.role,
+        ctx.session,
         PG_USER_MAPPING,
         um.umoptions.as_deref(),
         &s.options,
@@ -1031,6 +1039,7 @@ pub(crate) fn create_foreign_table(
     let options = transform_generic_options(
         &snap,
         ctx.role,
+        ctx.session,
         catalog::PG_FOREIGN_TABLE,
         None,
         &ft.options,
@@ -1069,6 +1078,7 @@ pub(crate) fn alter_foreign_table_options(
     let options = transform_generic_options(
         cat,
         ctx.role,
+        ctx.session,
         catalog::PG_FOREIGN_TABLE,
         ft.ftoptions.as_deref(),
         defs,
@@ -1109,6 +1119,7 @@ pub(crate) fn alter_column_fdw_options(
     let options = transform_generic_options(
         cat,
         ctx.role,
+        ctx.session,
         1249,
         Some(&old),
         defs,

@@ -17,6 +17,7 @@
 //! re-initializes a rescanned node, so a rescan is a new `begin_scan`.
 
 pub(crate) mod file_fdw;
+pub(crate) mod postgres_fdw;
 
 use crate::exec::ExecCx;
 use crate::exec::expr::Row;
@@ -150,14 +151,17 @@ pub(crate) fn routine_by_relid(
     }
 }
 
-/// A validator: (catalogs, user, options, the catalog they are for).
-pub(crate) type Validator = fn(&CatalogSnapshot, Oid, &[String], Oid) -> Result<()>;
+/// A validator: (catalogs, user, session (for WARNINGs), options, the
+/// catalog they are for).
+pub(crate) type Validator =
+    fn(&CatalogSnapshot, Oid, &crate::Session, &[String], Oid) -> Result<()>;
 
 /// The validator function `prosrc` of a wrapper we implement, if it is one.
 pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
     match prosrc {
         "file_fdw_validator" => Some(file_fdw::validator as _),
         "dblink_fdw_validator" => Some(crate::dblink::fdw_validator as _),
+        "postgres_fdw_validator" => Some(postgres_fdw::option::validator as _),
         _ => None,
     }
 }

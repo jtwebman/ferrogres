@@ -51,6 +51,7 @@ fn def(name: &str, arg: Node) -> DefElem {
 pub(crate) fn validator(
     cat: &CatalogSnapshot,
     role: Oid,
+    _session: &crate::Session,
     options: &[String],
     catalog: Oid,
 ) -> Result<()> {
