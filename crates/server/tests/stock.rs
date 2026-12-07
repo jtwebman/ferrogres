@@ -13356,7 +13356,8 @@ fn parallel_workers() {
 }
 
 /// P4-6: sessions running parallel plans at once (seq, index and bitmap
-/// heap scans, Parallel Append, Parallel Hash; more workers wanted than
+/// heap scans, Parallel Append, Parallel Hash incl. spilling right/full
+/// joins; more workers wanted than
 /// max_parallel_workers allows) each get the rows the plan gives without
 /// workers.
 #[test]
@@ -13381,7 +13382,9 @@ fn parallel_workers_concurrent() {
         let o = s.run(sql, None, false, false);
         assert!(o.lost.is_none(), "{sql}: {o:?}");
     }
-    let queries: [(&str, &str); 5] = [
+    let spill = "set work_mem = '64kB'; set hash_mem_multiplier = 1; \
+                 set enable_mergejoin = off; set enable_nestloop = off;";
+    let queries: [(&str, &str); 7] = [
         ("", "select count(*), sum(b) from cbig where b < 50"),
         (
             "set enable_seqscan = off; set enable_bitmapscan = off;",
@@ -13395,6 +13398,16 @@ fn parallel_workers_concurrent() {
         (
             "",
             "select count(*), sum(r.b) from cbig r join cbig t using (a) where t.b < 90",
+        ),
+        (
+            spill,
+            "select count(*), sum(r.a), sum(t.a), count(r.a), count(t.a) \
+             from cbig r full join (select * from cbig where b < 60) t on r.a = t.b * 700",
+        ),
+        (
+            spill,
+            "select count(*), sum(r.a), sum(t.a) \
+             from cbig r full join (select * from cbig where b < 25) t on r.a = t.a * 2 + t.b",
         ),
     ];
     let render = |s: &mut difftest::Session, sql: &str| {
@@ -13420,6 +13433,18 @@ fn parallel_workers_concurrent() {
         s.run(&format!("{par} {set}"), None, false, false);
         let plan = render(&mut s, &format!("explain (costs off) {q}")).join("\n");
         assert!(plan.contains("Gather"), "{q}: {plan}");
+        if *set == spill {
+            // workers share the spilled Parallel Hash
+            let a = "explain (analyze, costs off, timing off, summary off, buffers off)";
+            let plan = render(&mut s, &format!("{a} {q}")).join("\n");
+            assert!(
+                plan.contains("Parallel Hash Right Join")
+                    || plan.contains("Parallel Hash Full Join"),
+                "{q}: {plan}"
+            );
+            assert!(!plan.contains("Workers Launched: 0"), "{q}: {plan}");
+            assert!(!plan.contains("Batches: 1 "), "{q}: {plan}");
+        }
         s.run("reset all", None, false, false);
     }
     std::thread::scope(|sc| {
@@ -13433,7 +13458,9 @@ fn parallel_workers_concurrent() {
                         let i = (k + t + round) % queries.len();
                         let (set, q) = queries[i];
                         let reset = "reset enable_seqscan; reset enable_indexscan; \
-                                     reset enable_bitmapscan;";
+                                     reset enable_bitmapscan; reset work_mem; \
+                                     reset hash_mem_multiplier; reset enable_mergejoin; \
+                                     reset enable_nestloop;";
                         s.run(&format!("{reset} {set}"), None, false, false);
                         assert_eq!(render(&mut s, q), want[i], "session {t}: {q}");
                     }

@@ -8,11 +8,11 @@
 //! Workers share the state of the parallel-aware nodes ([`Shared`]):
 //! Parallel Seq Scans' block allocators, Parallel Index Scans' btree
 //! positions, Parallel Bitmap Heap Scans' bitmaps, Parallel Appends'
-//! subplan choices and Parallel Hashes' inner rows.
+//! subplan choices and Parallel Hashes' tables ([`super::phj`]).
 //!
-//! ponytail: a Gather over other parallel-aware nodes (TID range scans,
-//! non-btree index scans, Parallel Hash Right/Full joins) runs in the
-//! leader alone, which gives the same rows.
+//! ponytail: a Gather over other parallel-aware nodes (non-btree index
+//! scans) runs in the leader alone, which gives the same
+//! rows.
 
 use super::instr::{self, Instr, Instrumentation};
 use super::typeio::{Env, IoCx};
@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, atomic::AtomicU32};
+use std::sync::{Arc, Mutex, atomic::AtomicU32};
 use std::thread::JoinHandle;
 use storage::nbtree::scan::BtParallel;
 use storage::{Cluster, Oid, ParallelBlocks, Snapshot, Transaction};
@@ -100,7 +100,7 @@ pub(crate) enum Shared {
     Btree(Arc<BtParallel>),
     Bitmap(Arc<SharedBitmap>),
     Append(Arc<Mutex<PaState>>),
-    Hash(Arc<SharedHash>),
+    Hash(Arc<super::phj::SharedHash>),
 }
 
 const BTREE_AM_OID: Oid = 403;
@@ -118,7 +118,9 @@ fn aware_nodes(p: &Plan) -> Vec<&Plan> {
 /// can't share its work.
 fn new_shared(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Shared> {
     Some(match p {
-        Plan::SeqScan { sample: None, .. } => Shared::Blocks(Default::default()),
+        Plan::SeqScan { sample: None, .. } | Plan::TidScan { range: true, .. } => {
+            Shared::Blocks(Default::default())
+        }
         Plan::IndexScan { index, .. } if cat.rel_am(index.indexid) == BTREE_AM_OID => {
             Shared::Btree(Default::default())
         }
@@ -130,19 +132,8 @@ fn new_shared(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Shared> {
 }
 
 /// The shared state of the nodes under `p` ([`aware_nodes`]), if workers
-/// can run it: every one of them can share its work, and no Parallel Hash
-/// join needs its inner rows' match flags shared (RIGHT, FULL).
+/// can run it: every one of them can share its work.
 fn shared_states(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Vec<Shared>> {
-    let mut all = Vec::new();
-    preorder(p, &mut all);
-    let fills_inner = all.iter().any(|n| {
-        matches!(n, Plan::HashJoin { inner, jointype, .. } if inner.parallel_aware()
-            && matches!(jointype, parser::ast::JoinType::Right | parser::ast::JoinType::Full
-                | parser::ast::JoinType::RightSemi | parser::ast::JoinType::RightAnti))
-    });
-    if fills_inner {
-        return None;
-    }
     aware_nodes(p)
         .into_iter()
         .map(|n| new_shared(cat, n))
@@ -169,22 +160,6 @@ pub(crate) struct PaState {
     next_plan: Option<usize>,
     finished: Vec<bool>,
     init: bool,
-}
-
-/// A Parallel Hash's shared state (`ParallelHashJoinState`'s build
-/// barrier): the participants still building, whether the build is over,
-/// and the inner rows hashed so far with their hash values.
-#[derive(Default)]
-pub(crate) struct SharedHash {
-    st: Mutex<HashBuild>,
-    cv: Condvar,
-}
-
-#[derive(Default)]
-struct HashBuild {
-    attached: usize,
-    done: bool,
-    rows: Vec<(Row, u32)>,
 }
 
 /// `GatherState` / `GatherMergeState`.
@@ -215,7 +190,7 @@ pub struct Gather {
 struct Run {
     /// Gather: every worker's queue; Gather Merge: each worker's, which
     /// its [`Stream`] reads.
-    rxs: Vec<Rc<Receiver<(usize, Msg)>>>,
+    rxs: Vec<Rc<Queue>>,
     threads: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     /// Gather: workers not ended yet, and rows they sent not returned yet.
@@ -226,6 +201,49 @@ struct Run {
     need_local: bool,
     local_started: bool,
     sink: Rc<Sink>,
+}
+
+/// A worker's queue as the leader reads it: messages taken off it while
+/// the leader waited elsewhere come first.
+pub(crate) struct Queue {
+    rx: Receiver<(usize, Msg)>,
+    held: RefCell<VecDeque<(usize, Msg)>>,
+}
+
+impl Queue {
+    fn new(rx: Receiver<(usize, Msg)>) -> Rc<Queue> {
+        Rc::new(Queue {
+            rx,
+            held: Default::default(),
+        })
+    }
+
+    fn try_recv(&self) -> std::result::Result<(usize, Msg), TryRecvError> {
+        match self.held.borrow_mut().pop_front() {
+            Some(m) => Ok(m),
+            None => self.rx.try_recv(),
+        }
+    }
+
+    fn recv_timeout(
+        &self,
+        d: std::time::Duration,
+    ) -> std::result::Result<(usize, Msg), RecvTimeoutError> {
+        match self.held.borrow_mut().pop_front() {
+            Some(m) => Ok(m),
+            None => self.rx.recv_timeout(d),
+        }
+    }
+
+    /// Take what the workers sent so far, so none waits on a full queue
+    /// while the leader waits for it at a Parallel Hash barrier (stock's
+    /// leader reads its workers' error queues in `CHECK_FOR_INTERRUPTS`).
+    pub(crate) fn pump(&self) {
+        let mut held = self.held.borrow_mut();
+        while let Ok(m) = self.rx.try_recv() {
+            held.push_back(m);
+        }
+    }
 }
 
 /// Where the leader puts what its workers report.
@@ -276,8 +294,12 @@ impl Drop for Run {
         // wait for them (ExecParallelFinish, DestroyParallelContext)
         self.stop.store(true, Ordering::Relaxed);
         let mut ignored = Vec::new();
-        for rx in &self.rxs {
-            while let Ok((n, m)) = rx.recv() {
+        for q in &self.rxs {
+            let held = std::mem::take(&mut *q.held.borrow_mut());
+            for (n, m) in held
+                .into_iter()
+                .chain(std::iter::from_fn(|| q.rx.recv().ok()))
+            {
                 let _ = self.sink.take(n, m, &mut ignored);
             }
         }
@@ -423,7 +445,7 @@ impl Gather {
             let tx = match self.merge {
                 Some(_) => {
                     let (tx, rx) = sync_channel(QUEUE_BATCHES);
-                    let rx = Rc::new(rx);
+                    let rx = Queue::new(rx);
                     rxs.push(rx.clone());
                     streams.push(Node::Stream(Box::new(Stream {
                         rx: Some(rx),
@@ -481,8 +503,9 @@ impl Gather {
             });
         }
         if self.merge.is_none() {
-            rxs.push(Rc::new(shared_rx));
+            rxs.push(Queue::new(shared_rx));
         }
+        (cx.queues.borrow_mut()).extend(rxs.iter().map(Rc::downgrade));
         self.run = Some(Run {
             rxs,
             threads,
@@ -550,11 +573,11 @@ impl Run {
 }
 
 /// How long the leader waits for a worker before it checks for a cancel.
-const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+pub(super) const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// One worker's rows, read in order (a Gather Merge's input).
 pub struct Stream {
-    rx: Option<Rc<Receiver<(usize, Msg)>>>,
+    rx: Option<Rc<Queue>>,
     rows: VecDeque<Row>,
     sink: Rc<Sink>,
 }
@@ -935,61 +958,4 @@ fn choose_for_worker(
         st.finished[next] = true;
     }
     Some(next)
-}
-
-impl SharedHash {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashBuild> {
-        self.st.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// All the inner rows of a Parallel Hash with their hash values:
-    /// unless the build is over, this participant hashes its share
-    /// (`mine`) with the others and waits for the last of them (the build
-    /// barrier); one that comes later only reads them.
-    // matches src/backend/executor/nodeHash.c MultiExecParallelHash,
-    // nodeHashjoin.c ExecHashJoinImpl's PHJ_BUILD_* phases
-    pub(crate) fn build(
-        &self,
-        cx: &ExecCx,
-        mine: impl FnOnce() -> Result<Vec<(Row, u32)>>,
-    ) -> Result<Vec<(Row, u32)>> {
-        /// Leaves the barrier, also when the build fails.
-        struct Arrive<'s>(&'s SharedHash);
-        impl Drop for Arrive<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.lock();
-                st.attached -= 1;
-                if st.attached == 0 {
-                    st.done = true;
-                    self.0.cv.notify_all();
-                }
-            }
-        }
-        // ponytail: the leader doesn't read its queues while it waits
-        // here, so a worker still building that fills its queue with
-        // notices holds the build up until a cancel.
-        let attach = {
-            let mut st = self.lock();
-            st.attached += usize::from(!st.done);
-            !st.done
-        };
-        if attach {
-            let arrive = Arrive(self);
-            let rows = mine()?;
-            self.lock().rows.extend(rows);
-            drop(arrive);
-        }
-        loop {
-            let st = self.lock();
-            if st.done {
-                return Ok(st.rows.clone());
-            }
-            let (st, _) = (self.cv.wait_timeout(st, WAIT)).unwrap_or_else(|e| e.into_inner());
-            let done = st.done;
-            drop(st);
-            if !done {
-                cx.check_cancel()?;
-            }
-        }
-    }
 }
