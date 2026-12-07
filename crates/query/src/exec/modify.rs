@@ -1106,6 +1106,7 @@ pub fn run_with(
     plan: &Plan,
     emit: &mut dyn FnMut(&[Row]) -> Result<()>,
 ) -> Result<(u64, Vec<Row>)> {
+    crate::fdw::check_result_rels(cx.io.cat, plan)?;
     // matches execMain.c standard_ExecutorStart: a data-modifying command
     // claims its command id even when it writes no rows
     cx.xact.command_id(true);

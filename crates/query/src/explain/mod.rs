@@ -411,6 +411,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let mut ser_blocks = (0i64, 0i64);
     // ExecutorStart checks permissions also for a plain EXPLAIN
     crate::aclchk::check(ctx, &prepared.perms)?;
+    crate::fdw::check_result_rels(ctx.catalog, &prepared.plan.plan)?;
     if opts.analyze {
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
@@ -455,6 +456,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ser_ms = ser.as_secs_f64() * 1000.0;
         }
         ex.stats = cx.instr.take();
+        // (the executor's: e.g. file_fdw's skipped rows)
+        notices.extend(cx.notices.take());
         exec_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
     ex.out.begin();
@@ -2361,7 +2364,7 @@ impl<'a> Ex<'a> {
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
                 Plan::SeqScan { fdw: Some(_), .. } => {
-                    ("Foreign Scan".into(), "Foreign Scan", None, None)
+                    ("Foreign Scan".into(), "Foreign Scan", None, Some("Select"))
                 }
                 Plan::SeqScan {
                     sample: Some(_), ..

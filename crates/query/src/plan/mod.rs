@@ -2727,8 +2727,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         let RteKind::Relation { relid, relkind, .. } = q.rte(q.result_relation).kind else {
             unreachable!()
         };
+        // make_modifytable: GetFdwRoutineByRelId (CheckValidResultRel's
+        // errors come at executor start, `fdw::check_result_rels`)
         if relkind == b'f' {
-            return Err(crate::fdw::result_rel_error(cat, relid, q.command_type));
+            crate::fdw::routine_by_relid(cat, relid)?;
         }
         let mut children = p.inh.remove(&q.result_relation).unwrap_or_default();
         let nx = crate::analyze::returning_extras(
@@ -2771,20 +2773,21 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 }
             }
         }
-        // CheckValidResultRel of the members (ExecInitModifyTable), and
-        // make_modifytable's refusal of MERGE on a foreign one
-        if let Some(c) =
-            (children.iter()).find(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'))
+        // make_modifytable: the foreign members' routines, and its refusal
+        // of MERGE on one
+        for c in children
+            .iter()
+            .filter(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'))
         {
-            return Err(match q.command_type {
-                CmdType::Merge => error!(
+            crate::fdw::routine_by_relid(cat, c.relid)?;
+            if q.command_type == CmdType::Merge {
+                return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "cannot execute MERGE on relation \"%s\"",
                     cat.rel(c.relid).map_or("", |r| r.relname.as_str())
                 )
-                .detail(crate::tablecmds::relkind_detail(b'f'), vec![]),
-                op => crate::fdw::result_rel_error(cat, c.relid, op),
-            });
+                .detail(crate::tablecmds::relkind_detail(b'f'), vec![]));
+            }
         }
         plan = Plan::ModifyTable {
             operation: q.command_type,

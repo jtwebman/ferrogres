@@ -202,6 +202,30 @@ pub(crate) fn result_rel_error(cat: &CatalogSnapshot, relid: Oid, op: CmdType) -
     }
 }
 
+/// `CheckValidResultRel` of a ModifyTable's foreign result relations, at
+/// executor start (`ExecInitModifyTable`; the planner already looked up
+/// their routines, so a missing handler fails at plan time as in stock).
+// matches src/backend/executor/execMain.c CheckValidResultRel
+pub(crate) fn check_result_rels(cat: &CatalogSnapshot, plan: &crate::nodes::Plan) -> Result<()> {
+    let crate::nodes::Plan::ModifyTable {
+        operation,
+        relid,
+        children,
+        ..
+    } = plan
+    else {
+        return Ok(());
+    };
+    let relids = std::iter::once(*relid).chain(children.iter().map(|c| c.relid));
+    match relids
+        .into_iter()
+        .find(|r| cat.rel(*r).is_some_and(|r| r.relkind == b'f'))
+    {
+        Some(r) => Err(result_rel_error(cat, r, *operation)),
+        None => Ok(()),
+    }
+}
+
 /// `ExecuteTruncateGuts`' check of a foreign table: no `ExecForeignTruncate`.
 pub(crate) fn truncate_error(cat: &CatalogSnapshot, relid: Oid) -> PgError {
     match routine_by_relid(cat, relid) {
