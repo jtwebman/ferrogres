@@ -60,6 +60,16 @@ impl CaseMode {
         }
     }
 
+    /// `t_isalnum`: the ctype's alphanumeric test (pg_locale `isw*`).
+    pub fn isalnum(self, c: u32) -> bool {
+        match self {
+            CaseMode::C => c < 128 && (c as u8).is_ascii_alphanumeric(),
+            CaseMode::Libc => libc::iswalnum(c),
+            CaseMode::Simple => u::isalnum(c, true),
+            CaseMode::Full => u::isalnum(c, false),
+        }
+    }
+
     pub fn lower(self, s: &[u8]) -> Vec<u8> {
         self.convert(s, Kind::Lower)
     }
