@@ -7034,6 +7034,266 @@ fn encoding_case() {
     assert!(a == b, "encoding_case.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-346a: client_encoding conversion at the wire boundary in a UTF8 database,
+/// raw protocol messages for LATIN1, WIN1252, EUC_JP and SJIS clients (startup
+/// parameter, SET/RESET): rows, column names, notices, errors (untranslatable
+/// output, invalid input bytes), NOTIFY, COPY TO/FROM (text, CSV, ENCODING) and
+/// extended protocol names and Bind text params. Same messages as stock.
+#[test]
+fn client_encoding_wire() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    // (client encoding, non-ASCII sample, bytes invalid in it, names: column,
+    // statement, portal, missing statement)
+    let cases: [(&str, &str, &[u8], [&str; 4]); 4] = [
+        (
+            "LATIN1",
+            "café Ünïcødé",
+            b"",
+            ["çolümn", "stmté", "pörtal", "nö"],
+        ),
+        (
+            "WIN1252",
+            "€uro – „quotes“ é",
+            b"\x81",
+            ["€col", "š", "ž", "Ÿ"],
+        ),
+        (
+            "EUC_JP",
+            "日本語テキスト ｶﾅ",
+            b"\xc6'",
+            ["列名", "文", "門", "無い"],
+        ),
+        (
+            "SJIS",
+            "表示 日本語 ｶﾅ",
+            b"\x81 ",
+            ["列名表", "文", "門", "無い"],
+        ),
+    ];
+    let fields = |m: B| match m {
+        B::ErrorResponse(f) => B::ErrorResponse(
+            f.into_iter()
+                .filter(|(c, _)| b"SVCMDHPW".contains(c))
+                .collect(),
+        ),
+        B::NoticeResponse(f) => B::NoticeResponse(
+            f.into_iter()
+                .filter(|(c, _)| b"SVCMDHPW".contains(c))
+                .collect(),
+        ),
+        B::NotificationResponse {
+            channel, payload, ..
+        } => B::NotificationResponse {
+            pid: 0,
+            channel,
+            payload,
+        },
+        m => m,
+    };
+    let cat = |parts: &[&[u8]]| parts.concat();
+    for (enc, sample, bad, [col, stmt, portal, missing]) in cases {
+        let e = |s: &str| types::mb::from_utf8(enc, s.as_bytes()).unwrap();
+        let t = e(sample);
+        let lit = cat(&[b"'", &t, b"'"]);
+        let run = |srv: &Server| {
+            let mut st = UnixStream::connect(srv.socket()).unwrap();
+            st.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            Startup::Message {
+                version: wire::PROTOCOL_3_0,
+                params: vec![
+                    (b"user".to_vec(), b"postgres".to_vec()),
+                    (b"database".to_vec(), b"postgres".to_vec()),
+                    (b"client_encoding".to_vec(), enc.as_bytes().to_vec()),
+                ],
+            }
+            .write(&mut st)
+            .unwrap();
+            let mut out: Vec<B> = until_ready(&mut r)
+                .into_iter()
+                .filter(
+                    |m| matches!(m, B::ParameterStatus { name, .. } if name == b"client_encoding"),
+                )
+                .collect();
+            // a query, then what it gets; COPY FROM STDIN is sent `copy_in`
+            let mut q = |sql: Vec<u8>, copy_in: &[u8]| {
+                F::Query(sql).write(&mut st).unwrap();
+                loop {
+                    let m = wire::read_backend(&mut r).unwrap();
+                    if matches!(m, B::CopyInResponse(_)) {
+                        F::CopyData(copy_in.to_vec()).write(&mut st).unwrap();
+                        F::CopyDone.write(&mut st).unwrap();
+                    }
+                    let done = matches!(m, B::ReadyForQuery(_));
+                    out.push(fields(m));
+                    if done {
+                        break;
+                    }
+                }
+            };
+            let col = e(col);
+            q(
+                cat(&[
+                    b"SELECT ",
+                    &lit,
+                    b" AS \"",
+                    &col,
+                    b"\", length(",
+                    &lit,
+                    b"), octet_length(",
+                    &lit,
+                    b")",
+                ]),
+                b"",
+            );
+            q(
+                b"SELECT 'a' AS x UNION ALL SELECT U&'\\0E01' UNION ALL SELECT 'b'".to_vec(),
+                b"",
+            );
+            q(b"SELECT 1 AS U&\"\\0E01\"".to_vec(), b"");
+            q(
+                cat(&[b"DO $$ BEGIN RAISE NOTICE '%', ", &lit, b"; END $$"]),
+                b"",
+            );
+            q(
+                b"BEGIN; DO $$ BEGIN RAISE NOTICE 'one'; RAISE NOTICE '%', U&'\\0E01'; END $$; SELECT 1"
+                    .to_vec(),
+                b"",
+            );
+            q(b"ROLLBACK".to_vec(), b"");
+            q(cat(&[b"SELECT ", &lit, b"::int"]), b"");
+            q(b"SELECT U&'\\0E01'::int".to_vec(), b"");
+            q(cat(&[b"SELECT '", &t, bad, b"x'"]), b"");
+            q(b"SET client_encoding = 'UTF8'".to_vec(), b"");
+            q(cat(&[b"SELECT '", sample.as_bytes(), b"' AS v"]), b"");
+            q(b"RESET client_encoding".to_vec(), b"");
+            q(cat(&[b"SELECT ", &lit, b" AS v"]), b"");
+            q(b"SET client_encoding = 'SQL_ASCII'".to_vec(), b"");
+            q(
+                cat(&[b"SELECT '", sample.as_bytes(), b"' AS v, U&'\\0E01'"]),
+                b"",
+            );
+            q(b"SELECT '\xff'".to_vec(), b"");
+            q(
+                cat(&[b"SET client_encoding = '", enc.as_bytes(), b"'"]),
+                b"",
+            );
+            q(b"SET client_encoding = 'MULE_INTERNAL'".to_vec(), b"");
+            q(cat(&[b"LISTEN c; NOTIFY c, ", &lit]), b"");
+            q(
+                cat(&[b"COPY (SELECT ", &lit, b" AS a, 2 AS b) TO STDOUT"]),
+                b"",
+            );
+            q(
+                cat(&[
+                    b"COPY (SELECT ",
+                    &lit,
+                    b" AS a, 2 AS b) TO STDOUT (FORMAT csv, HEADER)",
+                ]),
+                b"",
+            );
+            q(
+                cat(&[
+                    b"COPY (SELECT ",
+                    &lit,
+                    b" AS a) TO STDOUT (ENCODING 'UTF8')",
+                ]),
+                b"",
+            );
+            q(b"COPY (SELECT U&'\\0E01' AS a) TO STDOUT".to_vec(), b"");
+            q(b"CREATE TEMP TABLE ce (x text)".to_vec(), b"");
+            q(b"COPY ce FROM STDIN".to_vec(), &cat(&[&t, b"\n"]));
+            q(
+                b"COPY ce FROM STDIN (FORMAT csv)".to_vec(),
+                &cat(&[b"\"", &t, b"\"\n"]),
+            );
+            q(b"COPY ce FROM STDIN".to_vec(), &cat(&[&t, bad, b"\n"]));
+            q(
+                b"SELECT x, length(x), octet_length(x) FROM ce".to_vec(),
+                b"",
+            );
+            // extended protocol: names, query text and text params
+            let msgs = vec![
+                F::Parse {
+                    name: e(stmt),
+                    query: cat(&[b"SELECT $1::text || ", &lit, b" AS \"", &col, b"\""]),
+                    param_types: vec![],
+                },
+                F::Bind {
+                    portal: e(portal),
+                    statement: e(stmt),
+                    param_formats: vec![],
+                    params: vec![Some(t.clone())],
+                    result_formats: vec![],
+                },
+                F::Describe(wire::Target::Portal, e(portal)),
+                F::Execute {
+                    portal: e(portal),
+                    max_rows: 0,
+                },
+                F::Sync,
+                // binary text values are converted too (textsend's pq_sendtext)
+                F::Bind {
+                    portal: vec![],
+                    statement: e(stmt),
+                    param_formats: vec![],
+                    params: vec![Some(t.clone())],
+                    result_formats: vec![1],
+                },
+                F::Execute {
+                    portal: vec![],
+                    max_rows: 0,
+                },
+                F::Sync,
+                F::Bind {
+                    portal: e(portal),
+                    statement: e(stmt),
+                    param_formats: vec![],
+                    params: vec![Some(cat(&[&t, bad]))],
+                    result_formats: vec![],
+                },
+                F::Sync,
+                F::Describe(wire::Target::Statement, e(missing)),
+                F::Sync,
+                F::Parse {
+                    name: vec![],
+                    query: b"SELECT U&'\\0E01' AS a, 'x' AS b".to_vec(),
+                    param_types: vec![],
+                },
+                F::Bind {
+                    portal: vec![],
+                    statement: vec![],
+                    param_formats: vec![],
+                    params: vec![],
+                    result_formats: vec![1, 0],
+                },
+                F::Execute {
+                    portal: vec![],
+                    max_rows: 0,
+                },
+                F::Sync,
+            ];
+            for m in msgs {
+                let sync = matches!(m, F::Sync);
+                m.write(&mut st).unwrap();
+                if sync {
+                    out.extend(until_ready(&mut r).into_iter().map(fields));
+                }
+            }
+            out
+        };
+        let (a, b) = (run(&stock), run(&ours));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x, y, "{enc}: message {i}");
+        }
+        assert_eq!(a.len(), b.len(), "{enc}: message count");
+    }
+}
+
 /// P1-215: `sql/regex_locale.sql` (regex character classes and case-insensitive
 /// matching per builtin-provider collation): identical to stock.
 #[test]

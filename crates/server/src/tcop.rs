@@ -15,6 +15,7 @@
 //! are parsed and run inside the transaction machinery, then fail with
 //! [`not_implemented`].
 
+use crate::clientenc::Conv;
 use crate::session::Session;
 use errors::{PgError, Severity, error, report, sqlstate};
 use guc::{Action, Context, SetArg, Source};
@@ -108,6 +109,7 @@ struct CopyFe<'a> {
     min: Severity,
     /// The client's message language.
     cat: Option<Arc<errors::Catalog>>,
+    conv: Conv,
 }
 
 impl CopyFe<'_> {
@@ -124,7 +126,7 @@ impl CopyFe<'_> {
 impl query::copy::Frontend for CopyFe<'_> {
     fn notice(&mut self, e: &PgError) {
         if e.severity >= self.min || e.severity == Severity::Info {
-            B::from_error_in(e, self.cat.as_deref()).encode(self.out);
+            (self.conv.notice_or_ascii(e, self.cat.as_deref())).encode(self.out);
         }
     }
     fn copy_in_start(&mut self, binary: bool, natts: usize) -> Result<(), PgError> {
@@ -154,7 +156,7 @@ impl query::copy::Frontend for CopyFe<'_> {
                 F::CopyFail(msg) => Err(error!(
                     sqlstate::QUERY_CANCELED,
                     "COPY from stdin failed: %s",
-                    String::from_utf8_lossy(&msg).into_owned()
+                    lossy(&self.conv.to_server(&msg)?)
                 )),
                 F::Flush | F::Sync => continue,
                 F::Terminate => Err(error!(
@@ -283,8 +285,8 @@ fn format(formats: &[i16], i: usize) -> i16 {
     }
 }
 
-fn row_description(cols: &[Column], formats: &[i16]) -> B {
-    B::RowDescription(
+fn row_description(conv: Conv, cols: &[Column], formats: &[i16]) -> Result<B, PgError> {
+    conv.backend(B::RowDescription(
         cols.iter()
             .enumerate()
             .map(|(i, c)| FieldDescription {
@@ -297,7 +299,7 @@ fn row_description(cols: &[Column], formats: &[i16]) -> B {
                 format: format(formats, i),
             })
             .collect(),
-    )
+    ))
 }
 
 /// A text-format value in binary format: through the type's input and send
@@ -308,6 +310,7 @@ fn to_binary(
     dt: &types::DateTimeConfig,
     typ: u32,
     text: &[u8],
+    conv: Conv,
 ) -> Result<Vec<u8>, PgError> {
     // voidsend sends nothing (pg_proc.dat void_send).
     if typ == 2278 {
@@ -320,11 +323,27 @@ fn to_binary(
             "no binary output function available for type %s", name
         ));
     };
-    Ok((io.send)(&io.input_with(
-        &String::from_utf8_lossy(text),
-        -1,
-        dt,
-    )?))
+    let mut b = (io.send)(&io.input_with(&String::from_utf8_lossy(text), -1, dt)?);
+    // the send functions that use pq_sendtext (after jsonb's and jsonpath's
+    // version byte) send the client encoding
+    // ponytail: not for arrays, composites, tsvector, xml (their elements).
+    if !conv.is_none() {
+        let skip = match cat.typ(typ).and_then(|t| cat.proc(t.typsend)) {
+            Some(p) => match p.proname.as_str() {
+                "textsend" | "unknownsend" | "namesend" | "bpcharsend" | "varcharsend"
+                | "json_send" | "enum_send" => Some(0),
+                "jsonb_send" | "jsonpath_send" => Some(1),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(k) = skip.filter(|&k| b.len() >= k) {
+            let mut t = b.split_off(k);
+            conv.to_client(&mut t)?;
+            b.append(&mut t);
+        }
+    }
+    Ok(b)
 }
 
 /// [`to_binary`], with the OID alias types (regclass...) sent by
@@ -333,15 +352,15 @@ fn to_binary_ctx(
     ctx: &query::QueryCtx,
     cat: &catalog::CatalogSnapshot,
     dt: &types::DateTimeConfig,
-    typ: u32,
-    text: &[u8],
+    (typ, text): (u32, &[u8]),
+    conv: Conv,
 ) -> Result<Vec<u8>, PgError> {
     if query::is_alias_type(typ)
         && let Some(b) = query::alias_send(ctx, typ, &String::from_utf8_lossy(text))?
     {
         return Ok(b);
     }
-    to_binary(cat, dt, typ, text)
+    to_binary(cat, dt, typ, text, conv)
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -419,6 +438,14 @@ pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
 impl Session {
     /// The catalog for messages sent to the client: `client_lc_messages`
     /// (ferrogres-only, any user), else `lc_messages`; `None` is English.
+    /// The client encoding conversion in effect.
+    pub fn conv(&self) -> Conv {
+        Conv::new(
+            self.guc.str("client_encoding"),
+            self.guc.str("server_encoding"),
+        )
+    }
+
     pub fn client_catalog(&self) -> Option<Arc<errors::Catalog>> {
         let own = self.guc.str("client_lc_messages");
         errors::catalog_for(if own.is_empty() {
@@ -498,7 +525,7 @@ impl Session {
             query::portalcmds::Sink,
         ) -> Result<(String, Vec<PgError>), PgError>,
     ) -> Result<(Done, usize), PgError> {
-        self.send_notices(out);
+        self.send_notices(out)?;
         // Rows go through `shadow` so a notice sent from a lock wait
         // follows what was produced before it; what's in `out` goes first.
         let shadow = self.shadow.clone();
@@ -510,17 +537,19 @@ impl Session {
         let mut desc = desc;
         let mut count = 0;
         let lang = self.client_catalog();
+        let conv = self.conv();
         let r = self.with_query_ctx(|ctx| {
             run(ctx, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
-                        B::from_error_in(&n, lang.as_deref()).encode(&mut shadow.borrow_mut());
+                        conv.notice(&n, lang.as_deref())?
+                            .encode(&mut shadow.borrow_mut());
                     }
                 }
                 if desc {
                     if let Some(c) = &cols {
-                        row_description(c, formats).encode(&mut shadow.borrow_mut());
+                        row_description(conv, c, formats)?.encode(&mut shadow.borrow_mut());
                     }
                     desc = false;
                 }
@@ -530,11 +559,17 @@ impl Session {
                 let mut row: Row = row.into_iter().map(|v| v.map(String::into_bytes)).collect();
                 if formats.contains(&1) {
                     for (i, (v, c)) in row.iter_mut().zip(cols.iter().flatten()).enumerate() {
-                        if let Some(t) = v
-                            && format(formats, i) == 1
-                        {
-                            *t = to_binary_ctx(ctx, &cat, &dt, c.type_oid, t)?;
+                        if let Some(t) = v {
+                            if format(formats, i) == 1 {
+                                *t = to_binary_ctx(ctx, &cat, &dt, (c.type_oid, t), conv)?;
+                            } else {
+                                conv.to_client(t)?;
+                            }
                         }
+                    }
+                } else if !conv.is_none() {
+                    for t in row.iter_mut().flatten() {
+                        conv.to_client(t)?;
                     }
                 }
                 B::DataRow(row).encode(&mut shadow.borrow_mut());
@@ -559,16 +594,18 @@ impl Session {
         let (tag, rest) = r?;
         self.notices.extend(rest);
         if desc && let Some(c) = &cols {
-            row_description(c, formats).encode(out);
+            row_description(conv, c, formats)?.encode(out);
         }
         Ok((Done::tag(&tag), count))
     }
 
     /// Sends the queued NOTICEs and WARNINGs that `client_min_messages`
-    /// lets through.
-    pub fn send_notices(&mut self, out: &mut Vec<u8>) {
+    /// lets through. Err: one has no equivalent in the client encoding (the
+    /// rest are dropped, as the statement fails).
+    pub fn send_notices(&mut self, out: &mut Vec<u8>) -> Result<(), PgError> {
         let min = self.min_messages();
         let cat = self.client_catalog();
+        let conv = self.conv();
         let mut all = std::mem::take(&mut self.notices);
         all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
@@ -590,10 +627,11 @@ impl Session {
                     crate::session::log(&n);
                 }
                 if n.severity >= min || n.severity == Severity::Info {
-                    B::from_error_in(&n, cat.as_deref()).encode(out);
+                    conv.notice(&n, cat.as_deref())?.encode(out);
                 }
             }
         }
+        Ok(())
     }
 
     /// The error path of `PostgresMain`: report, then abort the current
@@ -609,11 +647,24 @@ impl Session {
         // ErrorResponse, never after it. matches pqcomm.c: printtup's rows
         // and elog.c send_message_to_frontend share one output buffer.
         out.append(&mut self.shadow.borrow_mut());
-        self.send_notices(out);
-        B::from_error_in(&e, self.client_catalog().as_deref()).encode(out);
+        // a notice that can't be sent fails the statement before `e` would
+        if let Err(e2) = self.send_notices(out) {
+            e = e2;
+        }
+        (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
         self.xact_started = false;
-        self.send_notices(out);
+        self.send_notices_or_ascii(out);
+    }
+
+    /// [`Self::send_notices`] where nothing can fail: what can't be
+    /// converted goes out with `?` for non-ASCII bytes.
+    pub fn send_notices_or_ascii(&mut self, out: &mut Vec<u8>) {
+        while let Err(e) = self.send_notices(out) {
+            self.conv()
+                .notice_or_ascii(&e, self.client_catalog().as_deref())
+                .encode(out);
+        }
     }
 
     /// `enable_statement_timeout`: cancel the running statement after
@@ -744,11 +795,11 @@ impl Session {
                     let p = self.with_query_ctx_retry(|ctx| query::prepare(sql, raw, ctx))?;
                     self.notices.extend(p.take_notices());
                     self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
-                    self.send_notices(out);
+                    self.send_notices(out)?;
                     if let Some(cols) = p.columns()
                         && !p.modifies()
                     {
-                        row_description(cols, &[]).encode(out);
+                        row_description(self.conv(), cols, &[])?.encode(out);
                         described = true;
                     }
                     if let Some((d, _)) =
@@ -773,20 +824,25 @@ impl Session {
                                 Ok(query::portalcmds::fetch_columns(f, ctx))
                             })?
                         {
-                            row_description(&cols, &[]).encode(out);
+                            row_description(self.conv(), &cols, &[])?.encode(out);
                         }
                         return Err(e);
                     }
                 }
             };
-            self.send_notices(out);
+            self.send_notices(out)?;
             if let Some((cols, rows)) = done.rows {
                 if !described {
                     let binary: &[i16] = if done.binary { &[1] } else { &[] };
-                    row_description(&cols, binary).encode(out);
+                    row_description(self.conv(), &cols, binary)?.encode(out);
                 }
+                let conv = if done.binary {
+                    Conv::default()
+                } else {
+                    self.conv()
+                };
                 for r in rows {
-                    B::DataRow(r).encode(out);
+                    conv.backend(B::DataRow(r))?.encode(out);
                 }
             }
             if i + 1 == stmts.len() {
@@ -795,10 +851,10 @@ impl Session {
                 }
                 self.finish_xact_command()?;
                 // raised by deferred triggers at commit
-                self.send_notices(out);
+                self.send_notices(out)?;
             } else if matches!(raw.stmt, Stmt::Transaction(_)) {
                 self.finish_xact_command()?;
-                self.send_notices(out);
+                self.send_notices(out)?;
             } else {
                 self.xact.command_counter_increment()?;
                 // Each statement of the string gets its own timeout.
@@ -870,7 +926,7 @@ impl Session {
                     }
                     _ => quote(&String::from_utf8_lossy(b)),
                 },
-                Some(b) => quote(&String::from_utf8_lossy(b)),
+                Some(b) => quote(&lossy(&self.conv().to_server(b)?)),
             };
             lits.push(format!("{lit}::pg_catalog.{tn}"));
         }
@@ -1031,18 +1087,19 @@ impl Session {
             lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
             deadlock_timeout: self.guc.int("deadlock_timeout").max(0) as u32,
             before_wait: self.sock.clone().map(|sock| {
-                let (shadow, notices, min, cat) = (
+                let (shadow, notices, min, cat, conv) = (
                     self.shadow.clone(),
                     self.query.notices.clone(),
                     self.min_messages(),
                     self.client_catalog(),
+                    self.conv(),
                 );
                 Rc::new(move || {
                     let mut b = shadow.borrow_mut();
                     let had = b.len();
                     for n in notices.take() {
                         if n.severity >= min || n.severity == Severity::Info {
-                            B::from_error_in(&n, cat.as_deref()).encode(&mut b);
+                            conv.notice_or_ascii(&n, cat.as_deref()).encode(&mut b);
                         }
                     }
                     // like pq_flush after a notice: only then does the
@@ -1340,7 +1397,7 @@ impl Session {
         out: &mut Vec<u8>,
         io: &mut dyn ClientIo,
     ) -> Result<Done, PgError> {
-        self.send_notices(out);
+        self.send_notices(out)?;
         let r = {
             let min = self.min_messages();
             let mut fe = CopyFe {
@@ -1348,6 +1405,7 @@ impl Session {
                 io,
                 min,
                 cat: self.client_catalog(),
+                conv: self.conv(),
             };
             self.with_query_ctx(|ctx| query::copy::run(sql, c, ctx, &mut fe))?
         };
@@ -1484,6 +1542,7 @@ impl Session {
         self.notices.extend(r.notices);
         let dt = self.datetime_config();
         let cat = self.catalog.clone();
+        let conv = self.conv();
         let mut rows = None;
         if let Some((cols, text)) = r.rows {
             let out = self.with_query_ctx(|ctx| {
@@ -1492,9 +1551,13 @@ impl Session {
                     let mut o: Row = Vec::with_capacity(row.len());
                     for (v, c) in row.into_iter().zip(&cols) {
                         o.push(match v {
-                            Some(t) if binary => {
-                                Some(to_binary_ctx(ctx, &cat, &dt, c.type_oid, t.as_bytes())?)
-                            }
+                            Some(t) if binary => Some(to_binary_ctx(
+                                ctx,
+                                &cat,
+                                &dt,
+                                (c.type_oid, t.as_bytes()),
+                                conv,
+                            )?),
                             v => v.map(String::into_bytes),
                         });
                     }
@@ -2009,7 +2072,7 @@ impl Session {
             entry.prepare_time = self.xact.stmt_start;
             map.insert(key, entry);
         }
-        self.send_notices(out);
+        self.send_notices(out)?;
         B::ParseComplete.encode(out);
         Ok(())
     }
@@ -2078,6 +2141,7 @@ impl Session {
         }
         // ponytail: text-format parameters only
         let mut params = Vec::new();
+        let conv = self.conv();
         for (i, v) in values.iter().enumerate() {
             if format(param_formats, i) != 0 {
                 return Err(error!(
@@ -2090,22 +2154,36 @@ impl Session {
                 Some(b) => {
                     let t = p.param_types.get(i).copied().unwrap_or(0);
                     // BindParamCbData: the value stays hidden by default
-                    // (log_parameter_max_length_on_error = 0)
-                    let at = |mut e: PgError| {
-                        e.context = Some(if portal.is_empty() {
-                            errors::Msg {
-                                id: "unnamed portal parameter $%d = %s",
-                                args: errors::args![(i + 1) as i32, "'...'"],
-                            }
-                        } else {
-                            errors::Msg {
-                                id: "portal \"%s\" parameter $%d = %s",
-                                args: errors::args![lossy(&portal), (i + 1) as i32, "'...'"],
-                            }
-                        });
-                        e
+                    // (log_parameter_max_length_on_error = 0); none yet
+                    // while it's converted
+                    let portal = &portal;
+                    let at = |converted: bool| {
+                        move |mut e: PgError| {
+                            let n = (i + 1) as i32;
+                            e.context = Some(match (portal.is_empty(), converted) {
+                                (true, true) => errors::Msg {
+                                    id: "unnamed portal parameter $%d = %s",
+                                    args: errors::args![n, "'...'"],
+                                },
+                                (true, false) => errors::Msg {
+                                    id: "unnamed portal parameter $%d",
+                                    args: errors::args![n],
+                                },
+                                (false, true) => errors::Msg {
+                                    id: "portal \"%s\" parameter $%d = %s",
+                                    args: errors::args![lossy(portal), n, "'...'"],
+                                },
+                                (false, false) => errors::Msg {
+                                    id: "portal \"%s\" parameter $%d",
+                                    args: errors::args![lossy(portal), n],
+                                },
+                            });
+                            e
+                        }
                     };
-                    let s = utf8(b).map_err(at)?;
+                    let b = conv.to_server(b).map_err(at(false))?;
+                    let s = utf8(&b).map_err(at(false))?;
+                    let at = at(true);
                     Some(
                         self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
                             .map_err(at)?,
@@ -2195,7 +2273,7 @@ impl Session {
             _ => p.result.clone(),
         };
         match &result {
-            Some(cols) => row_description(cols, &formats).encode(out),
+            Some(cols) => row_description(self.conv(), cols, &formats)?.encode(out),
             None => B::NoData.encode(out),
         }
         Ok(())
@@ -2306,7 +2384,7 @@ impl Session {
                     }
                 },
             };
-            self.send_notices(out);
+            self.send_notices(out)?;
             let mut rows: VecDeque<Row> = d.rows.map_or_else(VecDeque::new, |(_, r)| r.into());
             if streamed.is_none()
                 && let Some(cols) = plan.as_ref().and_then(|p| p.columns())
@@ -2314,13 +2392,14 @@ impl Session {
             {
                 let dt = self.datetime_config();
                 let cat = self.catalog.clone();
+                let conv = self.conv();
                 self.with_query_ctx(|ctx| {
                     for r in &mut rows {
                         for (i, (v, c)) in r.iter_mut().zip(cols).enumerate() {
                             if let Some(t) = v
                                 && format(&formats, i) == 1
                             {
-                                *t = to_binary_ctx(ctx, &cat, &dt, c.type_oid, t)?;
+                                *t = to_binary_ctx(ctx, &cat, &dt, (c.type_oid, t), conv)?;
                             }
                         }
                     }
@@ -2331,6 +2410,7 @@ impl Session {
                 p.ran = Some((d.tag, rows));
             }
         }
+        let conv = self.conv();
         let (tag, suspended) = match self.portal(name) {
             Some(p) => {
                 let (tag, rows) = p.ran.as_mut().unwrap();
@@ -2342,7 +2422,14 @@ impl Session {
                     rows.len().min(max_rows as usize)
                 };
                 if streamed.is_none() {
-                    for r in rows.drain(..n) {
+                    for mut r in rows.drain(..n) {
+                        for (i, v) in r.iter_mut().enumerate() {
+                            if let Some(t) = v
+                                && format(&p.formats, i) == 0
+                            {
+                                conv.to_client(t)?;
+                            }
+                        }
                         B::DataRow(r).encode(out);
                     }
                 }
@@ -2369,7 +2456,7 @@ impl Session {
         }
         if matches!(raw.stmt, Stmt::Transaction(_)) {
             self.finish_xact_command()?;
-            self.send_notices(out);
+            self.send_notices(out)?;
         } else {
             self.xact.command_counter_increment()?;
             self.xact.pipelining = true;
@@ -2419,7 +2506,7 @@ impl Session {
             po.live = Some(live);
         }
         let (done, _) = r?;
-        self.send_notices(out);
+        self.send_notices(out)?;
         self.xact.pipelining = true;
         if !at_end {
             B::PortalSuspended.encode(out);
