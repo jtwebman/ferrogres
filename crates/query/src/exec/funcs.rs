@@ -2579,7 +2579,8 @@ fn amvalidate_cross_type(cx: &FnCx, id: Oid) -> Result<bool> {
             continue;
         }
         groups.insert((p.amproclefttype, p.amprocrighttype));
-        if p.amprocnum == 1 && p.amproclefttype == p.amprocrighttype {
+        // hashvalidate: types with a hash (or extended hash) function, by amproclefttype
+        if !btree && matches!(p.amprocnum, 1 | 2) {
             hashable.insert(p.amproclefttype);
         }
     }
