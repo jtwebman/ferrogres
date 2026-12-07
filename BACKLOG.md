@@ -2185,7 +2185,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-316: problems over 8 items use a fixed-order fallback because our exhaustive search is too slow (11-table star join ~9 s to plan vs 23 ms for a chain; stock's standard_join_search handles 12 in ms). Find why (no have_relevant_joinclause pruning? recomputing paths per subset? clause lists rebuilt per pair?), make it join_search_one_level-shaped, raise to stock's limits (from/join_collapse_limit 8, geqo_threshold 12); above geqo_threshold an approximation (GEQO is random; pick something deterministic, note it in DEVIATIONS if plans differ). The fallback repeats scan filters ((a IS NOT NULL) AND (a IS NOT NULL) ...).
 
 ### P1-333 lateral PHV leftovers from P1-315
-- status: doing (p1-333)
+- status: doing (p1-333: done on branch, unmerged: lateral join PHVs pulled up and computed at joins (NestLoop param), param.rs on inside LATERAL problems, parameterized partitionwise child joins, constant WHERE of a pulled-up FROM list kept on its own join; stock test lateral_join_phv; partition_join 445 fixed, join 77 -> 75 hunks; leftovers -> P1-343)
 - deps: P1-315
 - owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, partwise.rs, placeholder handling)
 - do: from P1-315: partition_join 445/2376 need lateral PlaceHolderVars evaluated at join level (an attempt gave wrong plans, reverted); partition_join 781/939/878, 834; join's PHV pullup hunks (nt, star); param.rs parameterized join rels inside LATERAL problems; EXPLAIN VERBOSE PHV shows the wrong child's column, row estimates with COSTS ON.
@@ -2359,6 +2359,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/exec/pgvisibility.rs, xmin horizon (procarray) if that's the cause
 - do: batch-1207d's full contrib run had pg_check_visible('test_on_access_vm') return every row (VM all-visible but tuples not all-visible to the horizon); passes alone. Likely a snapshot/xmin held elsewhere (autovacuum? another backend?) widening pg_check_visible's OldestXmin, or on-access VM setting racing. Stock's test assumes no other backend holds a snapshot: find what holds the horizon back and whether we set VM bits when we shouldn't (correctness if so).
 - done when: cause found; pg_visibility passes 10/10 runs of the full contrib suite (or the reason it can't is fixed).
+
+### P1-343 PHVs read by quals, Materialize over parameterized inner paths
+- status: todo
+- deps: P1-333
+- owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, pullup.rs, equivclass, createplan Materialize)
+- do: from P1-333: pull-up refuses a lateral join PHV that a WHERE qual reads; join search must place clauses containing PHVs, keep PHV equivalence-class members (partition_join 834) and use PHV params in index conds (partition_join 781/939/878, 834; join 4167 nt, likely 4437/4557 star). Stock puts Materialize over a parameterized inner path, we never do. partition_join 2376's last position: parameterized Append only for top-level parents, not partitioned partitions. Join widths count every column (72 vs 24). Fallback planner (>31 items) with lateral join PHV errors "variable not found".
+- done when: those join/partition_join hunks match.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
