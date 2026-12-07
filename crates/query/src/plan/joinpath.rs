@@ -6779,6 +6779,32 @@ impl Planner<'_, '_> {
                 add(c, &at);
             }
         }
+        // a subquery's output nothing reads (remove_unused_subquery_outputs
+        // nulled it) has an empty attr_needed: needed at no join
+        let mut read = BTreeSet::new();
+        walk_query(q, 0, &mut |e, d| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == d
+            {
+                read.insert((v.varno, v.varattno));
+            }
+            true
+        });
+        for (i, rte) in q.rtable.iter().enumerate() {
+            let RteKind::Subquery(sq) = &rte.kind else {
+                continue;
+            };
+            if read.contains(&(i + 1, 0)) {
+                continue;
+            }
+            for t in sq.target_list.iter().filter(|t| !t.resjunk) {
+                if !read.contains(&(i + 1, t.resno)) {
+                    need.entry((i + 1, t.resno))
+                        .or_default()
+                        .push(BTreeSet::from([i + 1]));
+                }
+            }
+        }
         need
     }
 
