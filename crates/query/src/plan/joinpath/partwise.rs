@@ -136,6 +136,9 @@ impl Kid {
             e
         };
         let rel = |r: usize| map.iter().find(|m| m.0 == r).map_or(r, |m| m.1.rti);
+        let phvs: Vec<JoinPhv> = (lat.4.iter())
+            .map(|(r, a, e, at)| (*r, *a, tr(e), at.iter().map(|&x| rel(x)).collect()))
+            .collect();
         let mut kid = Kid {
             clauses: clauses.iter().map(tr).collect(),
             members: Members(
@@ -143,7 +146,7 @@ impl Kid {
                     .map(|m| {
                         let expr = tr(&m.expr);
                         Member {
-                            relids: varnos(&expr),
+                            relids: phv_varnos(&expr, &phvs),
                             expr,
                             typ: m.typ,
                         }
@@ -168,9 +171,7 @@ impl Kid {
             const_ecs: (lat.3.iter())
                 .map(|rs| rs.iter().map(|&r| rel(r)).collect())
                 .collect(),
-            phvs: (lat.4.iter())
-                .map(|(r, a, e, at)| (*r, *a, tr(e), at.iter().map(|&x| rel(x)).collect()))
-                .collect(),
+            phvs,
             lat_quals: lat.5.iter().map(tr).collect(),
             map,
             sub: Vec::new(),

@@ -235,6 +235,23 @@ pub(super) fn varnos(e: &Expr) -> BTreeSet<usize> {
     e.vars().iter().map(|v| v.varno).collect()
 }
 
+/// [`varnos`] of a clause, its join PlaceHolderVars' Vars standing for
+/// their `ph_eval_at` (var.c pull_varnos of a PlaceHolderVar).
+pub(super) fn clause_varnos(q: &Query, e: &Expr) -> BTreeSet<usize> {
+    e.vars().iter().flat_map(|v| var_rels(q, v)).collect()
+}
+
+/// The relations Var `v` stands for: a join PlaceHolderVar's
+/// `ph_eval_at`, else its own.
+fn var_rels(q: &Query, v: &Var) -> BTreeSet<usize> {
+    match (q.placeholders.iter())
+        .find(|p| !p.eval_at.is_empty() && (p.rti, p.attno) == (v.varno, v.varattno))
+    {
+        Some(p) => p.eval_at.clone(),
+        None => BTreeSet::from([v.varno]),
+    }
+}
+
 /// [`varnos`] with the Vars of join PlaceHolderVars standing for the
 /// relations they are evaluated at.
 pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
@@ -582,6 +599,7 @@ impl Build<'_> {
 
     /// equivclass.c `reconsider_outer_join_clause`.
     fn reconsider_left(&mut self, c: usize, outer_left: bool, domain: usize) -> bool {
+        let q = self.q;
         let cat = self.cat;
         let e = self.clauses[c].clone();
         let Some(families) = equivclass::candidate(cat, &e) else {
@@ -619,7 +637,10 @@ impl Build<'_> {
             .collect();
         let mut matched = false;
         for e in made {
-            matched |= self.ecs.process(cat, e, domain).is_ok();
+            matched |= self
+                .ecs
+                .process_with(cat, e, domain, &|e| clause_varnos(q, e))
+                .is_ok();
         }
         matched
     }
@@ -630,6 +651,7 @@ impl Build<'_> {
     /// sides get `leftvar = constant` and `rightvar = constant`; the qual
     /// (stock drops the COALESCE member) and the clause go.
     fn reconsider_full(&mut self, q: &Expr) -> bool {
+        let qq = self.q;
         let cat = self.cat;
         let Some(families) = equivclass::candidate(cat, q) else {
             return false;
@@ -676,7 +698,9 @@ impl Build<'_> {
                 // the restriction filters that join, as stock's nulled
                 // member's would)
                 if native {
-                    self.ecs.process(cat, e, domain).is_ok()
+                    self.ecs
+                        .process_with(cat, e, domain, &|e| clause_varnos(qq, e))
+                        .is_ok()
                 } else {
                     later.push((domain, e));
                     true
@@ -808,13 +832,18 @@ impl Build<'_> {
                 // a semi join's quals join the equivalence classes (an
                 // anti join's are outer-join quals)
                 let (mut on, mut uniq) = (Vec::new(), Vec::new());
+                let sq = self.q;
                 for c in onq {
                     let ok = j.jointype == JoinType::Semi
                         && self.secure(&c)
                         && Self::ec_ok(&level0(&c), &lp)
                         && Self::ec_ok(&level0(&c), &right);
                     let c = if ok {
-                        match self.ecs.process(self.cat, c.clone(), self.domain) {
+                        match self
+                            .ecs
+                            .process_with(self.cat, c.clone(), self.domain, &|e| {
+                                clause_varnos(sq, e)
+                            }) {
                             Ok(()) => {
                                 uniq.push(self.add(c));
                                 continue;
@@ -989,8 +1018,12 @@ impl Build<'_> {
                 return;
             }
         }
-        let c = if Self::ec_ok(&level0(&c), p) && self.secure(&c) {
-            match self.ecs.process(self.cat, c, self.domain) {
+        let c = if Self::ec_ok(&clause_varnos(self.q, &c), p) && self.secure(&c) {
+            let q = self.q;
+            match self
+                .ecs
+                .process_with(self.cat, c, self.domain, &|e| clause_varnos(q, e))
+            {
                 Ok(()) => return,
                 Err(c) => c,
             }
@@ -1002,7 +1035,7 @@ impl Build<'_> {
 
     /// The scan, join or outer-join filter a conjunct goes to.
     fn place(&mut self, p: &mut Problem, c: Expr) {
-        let r = varnos(&c);
+        let r = clause_varnos(self.q, &c);
         let holder = p.items.iter().position(|it| {
             let mut s = BTreeSet::new();
             item_rels(it, &mut s);
@@ -1113,6 +1146,7 @@ fn inner_rels(p: &Problem) -> BTreeSet<usize> {
 /// ponytail: no nullingrels: quals keep their place by the relations they
 /// need (PG15's `required_relids`), not by Vars marked as nulled.
 struct Flat<'a> {
+    q: &'a Query,
     clauses: &'a [Expr],
     /// `join_collapse_limit`.
     join_limit: usize,
@@ -1168,7 +1202,7 @@ impl Flat<'_> {
     /// with an upper one.
     fn delay(&mut self, c: usize, ojs: &mut [Sj], pushed: bool) {
         let read = varnos(&self.clauses[c]);
-        let mut rels = read.clone();
+        let mut rels = clause_varnos(self.q, &self.clauses[c]);
         loop {
             let mut more = false;
             for sj in ojs.iter_mut() {
@@ -1449,6 +1483,13 @@ impl Members {
             typ,
         });
         self.0.len() - 1
+    }
+
+    /// The members reading join PlaceHolderVars read their `ph_eval_at`.
+    fn phv_relids(&mut self, phvs: &[JoinPhv]) {
+        for m in &mut self.0 {
+            m.relids = phv_varnos(&m.expr, phvs);
+        }
     }
 }
 
@@ -3275,6 +3316,12 @@ impl<'a> Solver<'_, 'a> {
 
     /// `replace_nestloop_params`: `e` with the Vars of `req` as the
     /// nested loop's parameters (one per Var).
+    /// `v` is a join PlaceHolderVar computed within `req`: a parameter
+    /// (replace_nestloop_param_placeholdervar).
+    fn phv_param(&self, v: &Var, req: &BTreeSet<usize>) -> bool {
+        (self.phvs.iter()).any(|p| (p.0, p.1) == (v.varno, v.varattno) && p.3.is_subset(req))
+    }
+
     fn parameterize(
         &self,
         e: &Expr,
@@ -3283,7 +3330,10 @@ impl<'a> Solver<'_, 'a> {
     ) -> Expr {
         let mut e = e.clone();
         crate::nodes::read::map_vars(&mut e, 0, &mut |v, depth| {
-            if v.varlevelsup != 0 || depth != 0 || !req.contains(&v.varno) {
+            if v.varlevelsup != 0
+                || depth != 0
+                || !req.contains(&v.varno) && !self.phv_param(v, req)
+            {
                 return None;
             }
             let mut pv = self.pvars.borrow_mut();
@@ -5583,8 +5633,18 @@ impl<'a> Solver<'_, 'a> {
         };
         // populate_joinrel_with_paths: SEMI / RIGHT SEMI, then the
         // unique-ified RHS inner joined both ways; ANTI / RIGHT ANTI
-        let quals = self.exprs(&restrict);
         let rhs = &rels[b].relids;
+        // (a qual from above reading a join PlaceHolderVar computed with
+        // the RHS filters the join's result: RINFO_IS_PUSHED_DOWN)
+        let (filter, on): (Vec<usize>, Vec<usize>) = restrict.iter().partition(|&&c| {
+            !sj.on.contains(&c)
+                && !sj.uniq.contains(&c)
+                && (self.clauses[c].vars().iter()).any(|v| {
+                    (self.phvs.iter())
+                        .any(|p| (p.0, p.1) == (v.varno, v.varattno) && !p.3.is_disjoint(rhs))
+                })
+        });
+        let quals = self.exprs(&on);
         let rhs_rows = rels[b].rows;
         let right = match sj.jointype {
             JoinType::Semi => JoinType::RightSemi,
@@ -5624,8 +5684,8 @@ impl<'a> Solver<'_, 'a> {
                 inner,
                 irels,
                 jrels: &rels[j].relids,
-                quals: &restrict,
-                filter: &[],
+                quals: &on,
+                filter: &filter,
                 rows,
                 factors,
                 unique: false,
@@ -5921,22 +5981,22 @@ impl Planner<'_, '_> {
                 RteKind::Function { functions, .. } => (functions.iter())
                     .flat_map(|f| f.funcexpr.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .map(|v| v.varno)
+                    .flat_map(|v| var_rels(q, &v))
                     .collect(),
                 RteKind::TableFunc(tf) if tf.is_lateral() => (tf.exprs())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .map(|v| v.varno)
+                    .flat_map(|v| var_rels(q, &v))
                     .collect(),
                 RteKind::Relation { .. } if let Some(ts) = &q.rte(r).tablesample => (ts.exprs())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .map(|v| v.varno)
+                    .flat_map(|v| var_rels(q, &v))
                     .collect(),
                 RteKind::Values { lists, .. } => (lists.iter().flatten())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
-                    .map(|v| v.varno)
+                    .flat_map(|v| var_rels(q, &v))
                     .collect(),
                 RteKind::Subquery(sq) => {
                     let mut refs = BTreeSet::new();
@@ -6038,6 +6098,7 @@ impl Planner<'_, '_> {
         let mut rels = Vec::new();
         collect_rels(&top, &mut rels);
         let mut f = Flat {
+            q,
             clauses: &b.clauses,
             join_limit: b.limits.0,
             lateral: &lateral,
@@ -6559,6 +6620,7 @@ impl Planner<'_, '_> {
             &srels,
             !phvs.is_empty() || !lateral.is_empty(),
         );
+        members.phv_relids(&phvs);
         for &r in &srels {
             // query_pathkeys: a grouped or DISTINCT query's
             // (standard_qp_callback)
@@ -7752,9 +7814,18 @@ impl Builder<'_> {
     /// `replace_nestloop_params` of a parameterized join's clause `e`: the
     /// Vars of `req` become parameters (one per Var) an upper nested loop
     /// sets.
+    /// `v` is a join PlaceHolderVar computed within `req`: a parameter
+    /// (replace_nestloop_param_placeholdervar).
+    fn phv_param(&self, v: &Var, req: &BTreeSet<usize>) -> bool {
+        (self.phvs.iter()).any(|p| (p.0, p.1) == (v.varno, v.varattno) && p.3.is_subset(req))
+    }
+
     fn parameterize(&self, e: &mut Expr, req: &BTreeSet<usize>) {
         crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
-            if v.varlevelsup != 0 || depth != 0 || !req.contains(&v.varno) {
+            if v.varlevelsup != 0
+                || depth != 0
+                || !req.contains(&v.varno) && !self.phv_param(v, req)
+            {
                 return None;
             }
             let mut pv = self.pvars.borrow_mut();
@@ -7835,6 +7906,29 @@ impl Builder<'_> {
             .collect()
     }
 
+    /// `e` with the join PlaceHolderVars first computable at the join of
+    /// `o` and `i` (so in neither input) replaced by their expressions.
+    fn inline_phvs(&self, e: &mut Expr, o: &BTreeSet<usize>, i: &BTreeSet<usize>) {
+        let rels = o | i;
+        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
+            if v.varlevelsup != 0 || depth != 0 {
+                return None;
+            }
+            let p = (self.phvs.iter()).find(|p| (p.0, p.1) == (v.varno, v.varattno))?;
+            if !p.3.is_subset(&rels) || p.3.is_subset(o) || p.3.is_subset(i) {
+                return None;
+            }
+            let mut x = p.2.clone();
+            self.inline_phvs(&mut x, o, i);
+            // (its LATERAL references: the upper nested loop's parameters)
+            let outside = &phv_varnos(&x, self.phvs) - &rels;
+            if !outside.is_empty() {
+                self.parameterize(&mut x, &outside);
+            }
+            Some(x)
+        });
+    }
+
     /// `join` of `o` and `i` computing the PlaceHolderVars first computable
     /// there (placeholder.c `add_placeholders_to_joinrel`; above it
     /// setrefs.c `fix_join_expr` matches them as Vars), without the columns
@@ -7847,7 +7941,7 @@ impl Builder<'_> {
         if let Plan::Project { tlist, .. } = &mut p {
             let rels = o | i;
             for e in tlist {
-                let outside: BTreeSet<usize> = &level0(e) - &rels;
+                let outside: BTreeSet<usize> = &phv_varnos(e, self.phvs) - &rels;
                 if !outside.is_empty() {
                     self.parameterize(e, &outside);
                 }
@@ -8137,6 +8231,12 @@ impl Builder<'_> {
                     joinqual = self.joined(joinqual_ids, &o, &i, false);
                     qual = self.joined(qual_ids, &o, &i, false);
                 }
+                // (a join PlaceHolderVar this join computes: its
+                // expression, setrefs.c fix_join_expr)
+                let (o, i) = (shape_rels(so), shape_rels(si));
+                for e in conds.iter_mut().chain(&mut joinqual).chain(&mut qual) {
+                    self.inline_phvs(e, &o, &i);
+                }
                 // a parameterized join's clauses read the upper nested
                 // loop's parameters (replace_nestloop_params)
                 if !req.is_empty() {
@@ -8220,17 +8320,38 @@ impl Builder<'_> {
                         // the outer side supplies
                         let mut pending = self.pending.borrow_mut();
                         let mut k = 0;
+                        // (a join PlaceHolderVar partly from the outer side,
+                        // the rest from this join's own parameters: its
+                        // expression, computed here)
+                        let mut phv_here = Vec::new();
                         while k < pending.len() {
-                            if phv_varnos(&pending[k].1, self.phvs).is_subset(&o) {
+                            let rels = phv_varnos(&pending[k].1, self.phvs);
+                            if rels.is_subset(&o) {
                                 let p = pending.remove(k);
                                 if !params.iter().any(|(id, _)| *id == p.0) {
                                     params.push(p);
                                 }
+                            } else if let Expr::Var(v) = &pending[k].1
+                                && let Some(ph) = self
+                                    .phvs
+                                    .iter()
+                                    .find(|p| (p.0, p.1) == (v.varno, v.varattno))
+                                && !rels.is_disjoint(&o)
+                                && rels.is_subset(&(&o | req))
+                            {
+                                let (id, _) = pending.remove(k);
+                                phv_here.push((id, ph.2.clone(), &rels - &o));
                             } else {
                                 k += 1;
                             }
                         }
                         drop(pending);
+                        for (id, mut e, outside) in phv_here {
+                            self.parameterize(&mut e, &outside);
+                            if !params.iter().any(|(i, _)| *i == id) {
+                                params.push((id, e));
+                            }
+                        }
                         let mut inner = inner;
                         if *method == Method::Nest
                             && let Shape::Rel(r, _) = &**si
