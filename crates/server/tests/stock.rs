@@ -5161,7 +5161,10 @@ fn composite_files() {
 /// gives the same reports; then the relations of `sql/amcheck_corrupt.sql`
 /// pass every check on both servers (ferrogres' own btrees verified by its
 /// amcheck), get one page damaged each while the servers are stopped, and
-/// `sql/amcheck_corrupt_check.sql` reports the same on both.
+/// `sql/amcheck_corrupt_check.sql` reports the same on both. Likewise the
+/// table of `sql/amcheck_heap.sql`, whose tuples and TOAST chunks are
+/// damaged as src/bin/pg_amcheck/t/004_verify_heapam.pl does, and
+/// `sql/amcheck_heap_check.sql` (numbers masked: xids and OIDs differ).
 #[test]
 fn amcheck_corruption() {
     let Some(bin) = bindir() else {
@@ -5180,7 +5183,25 @@ fn amcheck_corruption() {
     for s in [&stock, &ours] {
         let out = s.psql(&["-q", "-f", "amcheck_corrupt.sql"]);
         assert!(!out.contains("ERROR"), "{out}");
+        let out = s.psql(&["-q", "-f", "amcheck_heap.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
     }
+    let heap_check = |s: &Server| -> String {
+        let out = s.psql(&["-q", "-f", "amcheck_heap_check.sql"]);
+        let mut masked = String::new();
+        for c in out.chars() {
+            if !c.is_ascii_digit() {
+                masked.push(c);
+            } else if !masked.ends_with('N') {
+                masked.push('N');
+            }
+        }
+        masked
+    };
+    let want = heap_check(&stock);
+    assert!(want.matches("(N rows)").count() == 6, "{want}");
+    let got = heap_check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
     // (page LSNs in the details differ)
     let check = |s: &Server| -> String {
         let out = s.psql(&["-q", "-f", "amcheck_corrupt_check.sql"]);
@@ -5196,17 +5217,27 @@ fn amcheck_corruption() {
     assert!(want == got, "{}", first_diff(&want, &got));
     let paths = |s: &Server| -> Vec<(String, PathBuf)> {
         let q = "select relname, pg_relation_filepath(oid) from pg_class \
-                 where relname like 'ac\\_%' and relkind in ('r', 'i')";
+                 where relname like 'ac\\_%' and relkind in ('r', 'i') or relname = 'ah_t' \
+                 union all select 'ah_toast', pg_relation_filepath(reltoastrelid) \
+                 from pg_class where relname = 'ah_t'";
         (s.psql(&["-Atc", q]).lines())
             .filter_map(|l| l.split_once('|'))
             .map(|(n, p)| (n.to_string(), s.dir.join("data").join(p)))
             .collect()
     };
+    let frozen = |s: &Server| -> u32 {
+        let q = "select relfrozenxid from pg_class where relname = 'ah_t'";
+        s.psql(&["-Atc", q]).trim().parse().unwrap()
+    };
     let (sp, op) = (paths(&stock), paths(&ours));
+    let (sf, of) = (frozen(&stock), frozen(&ours));
     stop(&bin, &mut stock);
     stop(&bin, &mut ours);
-    for (rel, path) in sp.iter().chain(&op) {
-        amcheck_damage(rel, path);
+    for (rel, path) in &sp {
+        amcheck_damage(rel, path, sf);
+    }
+    for (rel, path) in &op {
+        amcheck_damage(rel, path, of);
     }
     restart(&bin, &mut stock, true);
     restart(&bin, &mut ours, false);
@@ -5221,11 +5252,141 @@ fn amcheck_corruption() {
     }
     let got = check(&ours);
     assert!(want == got, "{}", first_diff(&want, &got));
+    let want = heap_check(&stock);
+    for m in [
+        "precedes relation freeze threshold",
+        "redirected line pointer points to another redirected line pointer",
+        "tuple points to new version at offset N, but offset N also points there",
+        "index scan returned chunk N when expecting chunk N",
+        "not found in toast table",
+    ] {
+        assert!(want.contains(m), "{m}\n{want}");
+    }
+    let got = heap_check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// The tuples of `sql/amcheck_heap.sql`'s table on heap page `p`, each
+/// damaged its own way (src/bin/pg_amcheck/t/004_verify_heapam.pl, with
+/// HOT chains made by hand: ferrogres doesn't update HOT).
+fn amcheck_damage_heap(p: &mut [u8], relfrozenxid: u32) {
+    const XMIN_COMMITTED: u16 = 0x0100;
+    const XMIN_INVALID: u16 = 0x0200;
+    const XMAX_COMMITTED: u16 = 0x0400;
+    const XMAX_INVALID: u16 = 0x0800;
+    const XMAX_IS_MULTI: u16 = 0x1000;
+    const UPDATED: u16 = 0x2000;
+    const HASNULL: u16 = 0x0001;
+    const HOT_UPDATED: u16 = 0x4000;
+    const ONLY_TUPLE: u16 = 0x8000;
+    let lp_at = |n: usize| 24 + (n - 1) * 4;
+    let lp_word =
+        |p: &[u8], n: usize| u32::from_le_bytes(p[lp_at(n)..lp_at(n) + 4].try_into().unwrap());
+    let set_lp = |p: &mut [u8], n: usize, w: u32| {
+        p[lp_at(n)..lp_at(n) + 4].copy_from_slice(&w.to_le_bytes())
+    };
+    let redirect = |to: u32| to | (2 << 15);
+    let tup = |p: &[u8], n: usize| (lp_word(p, n) & 0x7FFF) as usize;
+    let get16 = |p: &[u8], o: usize| u16::from_le_bytes([p[o], p[o + 1]]);
+    let set16 = |p: &mut [u8], o: usize, v: u16| p[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let set32 = |p: &mut [u8], o: usize, v: u32| p[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let mask = |p: &mut [u8], t: usize, set: u16, clear: u16| {
+        let m = get16(p, t + 20);
+        set16(p, t + 20, (m | set) & !clear);
+    };
+    let mask2 = |p: &mut [u8], t: usize, set: u16, clear: u16| {
+        let m = get16(p, t + 18);
+        set16(p, t + 18, (m | set) & !clear);
+    };
+    // an update to `to` on this page by the frozen xid (= next's xmin)
+    let updated_to = |p: &mut [u8], t: usize, to: u16| {
+        set32(p, t + 4, 2);
+        mask(p, t, 0, XMAX_INVALID);
+        set16(p, t + 12, 0);
+        set16(p, t + 14, 0);
+        set16(p, t + 16, to);
+    };
+    for n in 1..=40 {
+        let t = tup(p, n);
+        match n {
+            1 | 2 | 3 | 16 => {
+                let xmin = match n {
+                    1 => relfrozenxid - 1,
+                    2 => 3,
+                    3 => 4026531839,
+                    _ => 123456,
+                };
+                set32(p, t, xmin);
+                mask(p, t, 0, XMIN_COMMITTED | XMIN_INVALID);
+            }
+            4 => {
+                set32(p, t + 4, 4026531839);
+                mask(p, t, 0, XMAX_INVALID);
+            }
+            5 => p[t + 22] += 128,
+            6 => p[t + 22] += 3,
+            7 => p[t + 22] -= 8,
+            8 => p[t + 22] -= 3,
+            9 => mask2(p, t, 0x7FF, 0),
+            10 => {
+                mask(p, t, HASNULL, 0);
+                mask2(p, t, 0x7FF, 0);
+                p[t + 23] = 0xAA;
+            }
+            11 => {
+                mask(p, t, HASNULL, 0);
+                mask2(p, t, 0x40, 0);
+                p[t + 23] = 0xAA;
+                p[t + 22] = 32;
+            }
+            12 => {
+                p[t + 32] = 0xFC;
+                p[t + 33..t + 36].fill(0xFF);
+            }
+            13 => set32(p, t + 50, 0xFFFF_FFFF),
+            14 | 15 => {
+                mask(p, t, XMAX_COMMITTED | XMAX_IS_MULTI, 0);
+                set32(p, t + 4, if n == 14 { 4 } else { 4_000_000_000 });
+            }
+            17 => set_lp(p, 17, redirect(18)),
+            19 => set_lp(p, 19, redirect(17)),
+            20 => set_lp(p, 20, redirect(0)),
+            21 => set_lp(p, 21, redirect(200)),
+            22 => {
+                set_lp(p, 22, 0);
+                set_lp(p, 23, redirect(22));
+            }
+            24 => {
+                set_lp(p, 24, 3 << 15);
+                set_lp(p, 25, redirect(24));
+            }
+            26 => {
+                updated_to(p, t, 27);
+                mask2(p, t, HOT_UPDATED, 0);
+            }
+            28 => {
+                updated_to(p, t, 29);
+                let t2 = tup(p, 29);
+                mask2(p, t2, ONLY_TUPLE, 0);
+                mask(p, t2, UPDATED, 0);
+            }
+            30 => {
+                mask2(p, t, ONLY_TUPLE, 0);
+                mask(p, t, UPDATED, 0);
+            }
+            31 => mask2(p, t, ONLY_TUPLE, 0),
+            32 | 33 => updated_to(p, t, 34),
+            35 => set_lp(p, 35, lp_word(p, 35) + 4),
+            36 => set_lp(p, 36, (lp_word(p, 36) & 0x1FFFF) | (10 << 17)),
+            37 => set_lp(p, 37, (lp_word(p, 37) & !0x7FFF) | 8176),
+            _ => {}
+        }
+    }
 }
 
 /// Damage one page of relation file `path` the way the relation `rel` of
 /// `sql/amcheck_corrupt.sql` is meant to be.
-fn amcheck_damage(rel: &str, path: &Path) {
+fn amcheck_damage(rel: &str, path: &Path, relfrozenxid: u32) {
     const BLCKSZ: usize = 8192;
     let mut f = std::fs::read(path).unwrap();
     let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
@@ -5290,6 +5451,32 @@ fn amcheck_damage(rel: &str, path: &Path) {
             let post = (u16_at(&f, t) as usize) << 16 | u16_at(&f, t + 2) as usize;
             for i in 0..6 {
                 f.swap(t + post + i, t + post + 6 + i);
+            }
+        }
+        "ah_t" => amcheck_damage_heap(&mut f[..BLCKSZ], relfrozenxid),
+        "ah_toast" => {
+            // the TOAST values of rows 38 and 39: chunk 2 of the first
+            // gone (line pointer unused), chunk 3 of the second 100 bytes
+            let mut chunks = Vec::new();
+            for (blk, p) in f.chunks(BLCKSZ).enumerate() {
+                for n in 1..=maxoff(p, 0) {
+                    let (at, off, len) = lp(p, 0, n);
+                    if len >= 32 {
+                        chunks.push((u32_at(p, off + 24), u32_at(p, off + 28), blk * BLCKSZ + at));
+                    }
+                }
+            }
+            let mut ids: Vec<u32> = chunks.iter().map(|c| c.0).collect();
+            ids.sort();
+            ids.dedup();
+            for &(id, seq, at) in &chunks {
+                if id == ids[37] && seq == 2 {
+                    f[at..at + 4].fill(0);
+                } else if id == ids[38] && seq == 3 {
+                    let w = u32_at(&f, at);
+                    let off = (at / BLCKSZ) * BLCKSZ + (w & 0x7FFF) as usize + 32;
+                    f[off..off + 4].copy_from_slice(&(104u32 << 2).to_le_bytes());
+                }
             }
         }
         _ => return,
