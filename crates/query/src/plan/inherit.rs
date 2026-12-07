@@ -807,7 +807,32 @@ impl Planner<'_, '_> {
         };
         let whr = self.q.jointree.quals.as_ref();
         let sec = &self.q.rte(rti).security_quals;
-        for e in self.q.exprs() {
+        // (find_lateral_references, after the target list: a LATERAL
+        // subquery's references are nestloop parameters, needed above the
+        // Append even when a pushed qual reads them too)
+        let head = self.q.target_list.len()
+            + (self.q.with_check_options.iter())
+                .map(|w| w.qual.iter().count())
+                .sum::<usize>()
+            + self.q.returning_list.len();
+        for (i, e) in self.q.exprs().into_iter().enumerate() {
+            if i == head {
+                for r in &self.q.rtable {
+                    if let RteKind::Subquery(sq) = &r.kind {
+                        walk_query(sq, 1, &mut |x, d| {
+                            if let Expr::Var(v) = x
+                                && v.varlevelsup == d
+                            {
+                                add(&Expr::Var(Var {
+                                    varlevelsup: 0,
+                                    ..v.clone()
+                                }));
+                            }
+                            true
+                        });
+                    }
+                }
+            }
             if sec.iter().any(|s| std::ptr::eq(s, e)) {
                 continue;
             }

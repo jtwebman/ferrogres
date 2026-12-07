@@ -195,6 +195,20 @@ pub struct Outcome {
     /// The wraparound failsafe kicked in (`VacuumFailsafeActive`): no
     /// index vacuuming or cleanup, no truncation; the caller warns.
     pub failsafe: bool,
+    /// For the log report: `recently_dead_tuples`, `cutoffs.OldestXmin`,
+    /// `aggressive`, `new_frozen_tuple_pages`, `tuples_frozen`,
+    /// `new_all_visible_pages`, `new_all_visible_all_frozen_pages`,
+    /// `new_all_frozen_pages`, `lpdead_item_pages`, `do_index_vacuuming`.
+    pub recently_dead_tuples: u64,
+    pub oldest_xmin: TransactionId,
+    pub aggressive: bool,
+    pub frozen_pages: u32,
+    pub tuples_frozen: u64,
+    pub vm_new_visible: u32,
+    pub vm_new_visible_frozen: u32,
+    pub vm_new_frozen: u32,
+    pub lpdead_item_pages: u32,
+    pub do_index_vacuuming: bool,
 }
 
 /// vacuum.c `vacuum_xid_failsafe_check`: `relfrozenxid` or `relminmxid`
@@ -1318,7 +1332,7 @@ pub fn vacuum_heap(
     let mut next_unskippable: Option<u32> = None;
     let mut blk = 0u32;
     while blk < rel_pages {
-        x.vacuum_delay_point()?;
+        x.vacuum_delay_point(true)?;
         // heap_vac_scan_next_block / find_next_unskippable_block
         if next_unskippable.is_none_or(|n| blk > n) {
             let mut n = next_unskippable.map_or(0, |n| n + 1).max(blk);
@@ -1385,6 +1399,8 @@ pub fn vacuum_heap(
                     &[],
                     xid,
                 )?;
+                out.vm_new_visible += 1;
+                out.vm_new_visible_frozen += 1;
             }
             let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
             let free = page::heap_free_space(&p[..]);
@@ -1437,6 +1453,19 @@ pub fn vacuum_heap(
             };
             out.tuples_deleted += st.ndeleted;
             out.lpdead_items += st.deadoffsets.len() as u64;
+            if !st.frozen.is_empty() {
+                out.frozen_pages += 1;
+                out.tuples_frozen += st.frozen.len() as u64;
+            }
+            if st.set_all_visible {
+                out.vm_new_visible += 1;
+                out.vm_new_visible_frozen += u32::from(st.set_all_frozen);
+            } else if st.set_all_frozen
+                && old_vmbits & VM_ALL_VISIBLE != 0
+                && old_vmbits & VM_ALL_FROZEN == 0
+            {
+                out.vm_new_frozen += 1;
+            }
             live += st.live_tuples as f64;
             recently_dead += st.recently_dead as f64;
             if st.hastup {
@@ -1473,7 +1502,9 @@ pub fn vacuum_heap(
                 .collect();
             bulk_delete(&tids)?;
             out.index_scans += 1;
-            vacuum_heap_pass2(c, rel, &dead, oldest, xid)?;
+            let (v, f) = vacuum_heap_pass2(c, rel, &dead, oldest, xid)?;
+            out.vm_new_visible += v;
+            out.vm_new_visible_frozen += f;
         }
     }
     {
@@ -1481,6 +1512,11 @@ pub fn vacuum_heap(
         crate::freespace::vacuum_range(&mut pool, c, rel, 0, rel_pages)?;
     }
     out.do_index_cleanup = params.nindexes > 0 && do_index_cleanup;
+    out.recently_dead_tuples = recently_dead as u64;
+    out.oldest_xmin = cutoffs.oldest_xmin;
+    out.aggressive = aggressive;
+    out.lpdead_item_pages = lpdead_item_pages;
+    out.do_index_vacuuming = do_index_vacuuming;
     // (heap_vacuum_rel: a skipped all-visible range may hide older xids)
     if !skippedallvis {
         (out.new_frozen_xid, out.new_min_mxid) = new_rel;
@@ -1511,13 +1547,15 @@ fn estimate_reltuples(p: &Params, total: u32, scanned: u32, scanned_new: u32, tu
 
 /// `lazy_vacuum_heap_rel` / `lazy_vacuum_heap_page`: the dead items
 /// become unused, the page maybe all-visible, its free space recorded.
+/// Returns how many pages became all-visible (and all-frozen).
 fn vacuum_heap_pass2(
     c: &Cluster,
     rel: RelFileLocator,
     dead: &BTreeMap<u32, Vec<u16>>,
     oldest: TransactionId,
     xid: TransactionId,
-) -> Result<()> {
+) -> Result<(u32, u32)> {
+    let mut set = (0, 0);
     for (&blk, offs) in dead {
         let mut pool = c.buffers.write();
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
@@ -1536,6 +1574,8 @@ fn vacuum_heap_pass2(
             p[20..24].fill(0);
             vm = Some(vm_set(&mut pool, c, rel, blk, vmflags)?);
             conflict = newest;
+            set.0 += 1;
+            set.1 += u32::from(all_frozen);
         }
         log_prune(
             &mut pool,
@@ -1557,7 +1597,7 @@ fn vacuum_heap_pass2(
         let free = page::heap_free_space(&p[..]);
         crate::freespace::record(&mut pool, c, rel, blk, free)?;
     }
-    Ok(())
+    Ok(set)
 }
 
 /// `heap_page_would_be_all_visible`: all-visible (and all-frozen) once

@@ -1816,12 +1816,7 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
         let (RteKind::Subquery(sq), Some(used)) = (&mut rte.kind, &used[i]) else {
             continue;
         };
-        if sq.set_operations.is_some()
-            || !sq.distinct_clause.is_empty()
-            || sq.has_distinct_on
-            // ponytail: window functions are kept whole
-            || sq.has_window_funcs
-        {
+        if sq.set_operations.is_some() || !sq.distinct_clause.is_empty() || sq.has_distinct_on {
             continue;
         }
         for t in &mut sq.target_list {
@@ -1999,6 +1994,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         f(&mut q)?;
     }
     refresh_returning_extras(&mut q, extras);
+    // matches planner.c grouping_planner: const-folding may have removed
+    // every window function call (the window clauses then go unused)
+    if q.has_window_funcs {
+        let mut funcs = Vec::new();
+        q.target_list
+            .iter()
+            .for_each(|t| window_funcs(&t.expr, &mut funcs));
+        q.has_window_funcs = !funcs.is_empty();
+    }
     wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
@@ -3967,6 +3971,35 @@ fn lateral_params_of<'e>(
         });
     }
     params
+}
+
+/// Exec parameters in `e` become Vars of `rti` with no statistics (a
+/// lateral PlaceHolderVar for selectivity: examine_variable).
+pub(super) fn phv_params_as_rel_vars(e: &mut Expr, rti: usize) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+    {
+        *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
+        return;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| phv_params_as_rel_vars(c, rti));
+}
+
+/// The exec parameters of `params` (parameter → relation) in `e` become
+/// Vars of their relations with no statistics.
+pub(crate) fn phv_params_as_vars(e: &mut Expr, params: &HashMap<usize, usize>) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+        && let Some(&rti) = params.get(&p.paramid)
+    {
+        *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
+        return;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| phv_params_as_vars(c, params));
 }
 
 /// Exec parameter `from` in `e` becomes `to`.
@@ -7462,7 +7495,6 @@ impl Planner<'_, '_> {
         let mut pre = Vec::new();
         let mut phv_only: Vec<usize> = Vec::new();
         if matches!(self.q.rte(rti).kind, RteKind::Relation { .. })
-            && !self.inh.contains_key(&rti)
             && !self.phv_lateral(rti).is_empty()
             && let Some(qs) = self.pushed.get_mut(&rti)
         {
@@ -7570,7 +7602,13 @@ impl Planner<'_, '_> {
                 self.phv_keys.insert(rti, keys);
                 let mut exprs = Vec::new();
                 tlists(&mut plan, &mut exprs);
-                phv_params = lateral_params(self.g, exprs.into_iter(), rti);
+                // (an inheritance parent's members compute them over their
+                // own columns)
+                let own: BTreeSet<usize> = (self.inh.get(&rti).into_iter().flatten())
+                    .map(|c| c.rti)
+                    .chain([rti])
+                    .collect();
+                phv_params = lateral_params_of(self.g, exprs.into_iter(), |r| own.contains(&r));
             }
             // (the other paths' read the same parameters)
             if let Some(mut paths) = self.scan_paths.remove(&rti) {
@@ -7944,6 +7982,10 @@ impl Planner<'_, '_> {
                             if self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
+                                    // a table computing lateral PlaceHolderVars:
+                                    // its seq scan is parameterized too
+                                    || (self.join_wants.contains_key(&rti)
+                                        && !self.phv_lateral(rti).is_empty())
                                     // a TID scan is a path too (parameterized
                                     // by a join clause on ctid: tidpath.c)
                                     || (self.join_wants.contains_key(&rti) && cols.contains(&-1))
@@ -9594,4 +9636,36 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
         Plan::Gather { child, .. } => attach_prune(child, rti, members, pr),
         _ => {}
     }
+}
+
+/// The typmods of a set operation's planned output columns: a UNION's
+/// (`generate_append_tlist`) are those its inputs agree on, else -1; the
+/// others' (`generate_setop_tlist`) are the left input's.
+pub(crate) fn setop_plan_typmods(op: &SetOperationStmt) -> Vec<i32> {
+    let child = |c: &SetOpChild, tl: &[Expr]| -> Vec<i32> {
+        match c {
+            SetOpChild::Leaf(_) => tl.iter().map(Expr::typmod).collect(),
+            SetOpChild::Op(o) => {
+                let tm = setop_plan_typmods(o);
+                (0..tm.len())
+                    .map(|i| {
+                        if o.col_types[i] == op.col_types[i] {
+                            tm[i]
+                        } else {
+                            -1
+                        }
+                    })
+                    .collect()
+            }
+        }
+    };
+    let l = child(&op.larg, &op.larg_tlist);
+    if op.op != SetOpKind::Union {
+        return l;
+    }
+    let r = child(&op.rarg, &op.rarg_tlist);
+    l.iter()
+        .zip(r)
+        .map(|(&a, b)| if a == b { a } else { -1 })
+        .collect()
 }

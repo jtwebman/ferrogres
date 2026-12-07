@@ -286,6 +286,7 @@ fn random_against_stock() {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
+            isn_weak: false,
             warnings: Default::default(),
         };
         for _ in 0..n {

@@ -4670,14 +4670,36 @@ fn xid_wraparound() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
-/// Appends `conf` to `s`'s postgresql.conf and restarts it.
-fn reconfigure(bin: &Path, s: &mut Server, stock: bool, conf: &str) {
+/// Appends `conf` to `s`'s postgresql.conf and restarts it with its server
+/// log kept; the log file.
+fn reconfigure_logged(bin: &Path, s: &mut Server, stock: bool, conf: &str) -> PathBuf {
     stop(bin, s);
     let path = s.dir.join("data/postgresql.conf");
-    let mut c = std::fs::read_to_string(&path).unwrap();
-    c += conf;
+    let c = std::fs::read_to_string(&path).unwrap() + conf;
     std::fs::write(&path, c).unwrap();
-    restart(bin, s, stock);
+    if stock {
+        restart(bin, s, true);
+        return s.dir.join("log");
+    }
+    s.child = Some(spawn_ours(s));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.dir.join("ferro.log")
+}
+
+/// Reads `log` until it contains `want`, for at most `secs` seconds.
+fn wait_log(log: &Path, want: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let t = std::fs::read_to_string(log).unwrap_or_default();
+        if t.contains(want) || Instant::now() > deadline {
+            return t;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Runs `sql` on `s` until its output contains `want`, for at most
@@ -4696,7 +4718,8 @@ fn poll(s: &Server, sql: &str, want: &str, secs: u64) -> String {
 /// P2-64: autovacuum (autovacuum_naptime = 1s), on stock and ours: after
 /// a DELETE the table is vacuumed (no dead tuples left, last_autovacuum
 /// set) and analyzed (reltuples = the live rows), and pg_stat_activity
-/// shows the launcher.
+/// shows the launcher. The table's log_autovacuum_min_duration and
+/// log_autoanalyze_min_duration = 0 log both reports (P2-65).
 #[test]
 fn autovacuum_cleans() {
     let Some(bin) = bindir() else {
@@ -4706,10 +4729,11 @@ fn autovacuum_cleans() {
     let (mut stock, mut ours) = both(&bin);
     let mut outs = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
-        reconfigure(&bin, s, is_stock, "autovacuum_naptime = 1\n");
+        let log = reconfigure_logged(&bin, s, is_stock, "autovacuum_naptime = 1\n");
         let out = s.psql(&[
             "-c",
-            "create table av (a int, b text)",
+            "create table av (a int, b text) with \
+             (log_autovacuum_min_duration = 0, log_autoanalyze_min_duration = 0)",
             "-c",
             "insert into av select g, md5(g::text) from generate_series(1, 2000) g",
             "-c",
@@ -4725,9 +4749,22 @@ fn autovacuum_cleans() {
             "-c",
             "select backend_type from pg_stat_activity where backend_type = 'autovacuum launcher'",
         ]);
+        let vac = "LOG:  automatic vacuum of table \"postgres.public.av\": index scans: 0\n";
+        let ana = "LOG:  automatic analyze of table \"postgres.public.av\"\n";
+        wait_log(&log, vac, 20);
+        let text = wait_log(&log, ana, 20);
+        for want in [vac, ana, "\n\tbuffer usage: "] {
+            out += &format!("{}: {}\n", want.trim(), text.contains(want));
+        }
         outs.push(out);
     }
-    assert_eq!(outs[0], "t|t|0|1000|t|1000\nautovacuum launcher\n");
+    assert_eq!(
+        outs[0],
+        "t|t|0|1000|t|1000\nautovacuum launcher\n\
+         LOG:  automatic vacuum of table \"postgres.public.av\": index scans: 0: true\n\
+         LOG:  automatic analyze of table \"postgres.public.av\": true\n\
+         buffer usage:: true\n"
+    );
     assert_eq!(outs[0], outs[1]);
 }
 
@@ -4780,6 +4817,73 @@ fn autovacuum_wraparound() {
         outs.push(out);
     }
     assert_eq!(outs[0], "t|t\n100\n");
+    assert_eq!(outs[0], outs[1]);
+}
+
+/// P2-65: a slow autovacuum worker (cost delay 100 ms, limit 1) on a big
+/// table, on stock and ours. Meanwhile its VACUUM's snapshot holds back
+/// no one (`PROC_IN_VACUUM`): a VACUUM of another table removes rows
+/// deleted after the worker began (the table truncates to 0 pages). Then
+/// ALTER TABLE on the big table waits deadlock_timeout and cancels the
+/// worker, which logs "canceling autovacuum task" with its context.
+#[test]
+fn autovacuum_cancel() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let conf = "autovacuum_naptime = 1\nautovacuum_vacuum_cost_delay = 100\n\
+                    autovacuum_vacuum_cost_limit = 1\n";
+        let log = reconfigure_logged(&bin, s, is_stock, conf);
+        let out = s.psql(&[
+            "-c",
+            "create table small (a int) with (autovacuum_enabled = off)",
+            "-c",
+            "create table big (a int, b text)",
+            "-c",
+            "insert into big select g, repeat('x', 100) from generate_series(1, 50000) g",
+            "-c",
+            "delete from big where a % 2 = 0",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let busy = poll(
+            s,
+            "select query from pg_stat_activity where backend_type = 'autovacuum worker'",
+            "autovacuum: VACUUM ANALYZE public.big",
+            60,
+        );
+        assert!(busy.contains("public.big"), "{busy}");
+        let mut out = s.psql(&[
+            "-At",
+            "-c",
+            "insert into small select generate_series(1, 100)",
+            "-c",
+            "delete from small",
+            "-c",
+            "vacuum small",
+            "-c",
+            "select relpages from pg_class where relname = 'small'",
+            "-c",
+            "alter table big add column c int",
+        ]);
+        let text = wait_log(&log, "canceling autovacuum task", 20);
+        for want in [
+            "ERROR:  canceling autovacuum task",
+            "automatic vacuum of table \"postgres.public.big\"",
+        ] {
+            out += &format!("{want}: {}\n", text.contains(want));
+        }
+        outs.push(out);
+    }
+    assert_eq!(
+        outs[0],
+        "INSERT 0 100\nDELETE 100\nVACUUM\n0\nALTER TABLE\n\
+         ERROR:  canceling autovacuum task: true\n\
+         automatic vacuum of table \"postgres.public.big\": true\n"
+    );
     assert_eq!(outs[0], outs[1]);
 }
 
@@ -13488,6 +13592,14 @@ fn agg_window_plans() {
     );
 }
 
+/// `sql/qfuzz_plans.sql` (P1-330: fuzzer-found planner errors: window
+/// functions const-folded away, LATERAL references to a partitioned
+/// table's pushed-qual column, Gather Merge sorted on an aggregate).
+#[test]
+fn qfuzz_plans() {
+    difftest_file("qfuzz_plans.sql", include_str!("sql/qfuzz_plans.sql"), 25);
+}
+
 /// `sql/small_plans2.sql` (P1-301: sorted grouping order of a subquery,
 /// join-alias GROUP BY deparse, MIN/MAX costs, parallel UNION ALL
 /// aggregation, ICU ANALYZE, var = var estimates, COLLATE sort keys,
@@ -13727,6 +13839,18 @@ fn lateral_partial() {
     difftest_file(
         "lateral_partial.sql",
         include_str!("sql/lateral_partial.sql"),
+        30,
+    );
+}
+
+/// `sql/lateral_phv_param.sql` (P1-315: a table computing lateral
+/// PlaceHolderVars gets parameterized paths, partitioned and
+/// partitionwise too).
+#[test]
+fn lateral_phv_param() {
+    difftest_file(
+        "lateral_phv_param.sql",
+        include_str!("sql/lateral_phv_param.sql"),
         30,
     );
 }
@@ -14028,6 +14152,13 @@ fn agg_zero_keys() {
         include_str!("sql/agg_zero_keys.sql"),
         40,
     );
+}
+
+/// `sql/typmod_exprs.sql` (P1-331: RowDescription typmods of set operations,
+/// NULLIF, COALESCE, CASE, GREATEST/LEAST, ARRAY); both protocols.
+#[test]
+fn typmod_exprs() {
+    difftest_file("typmod_exprs.sql", include_str!("sql/typmod_exprs.sql"), 20);
 }
 
 /// `sql/setop_plans.sql` (P1-177: quals pushed into set-operation leaves,

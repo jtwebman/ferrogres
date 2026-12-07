@@ -584,7 +584,13 @@ impl Session {
         }
         all.append(&mut self.guc.take_messages());
         for n in all {
-            if n.severity >= min || n.severity == Severity::Info {
+            // an autovacuum worker has no client: its WARNINGs and LOGs
+            // (log_min_messages' default) go to the server log
+            if self.query.autovacuum {
+                if matches!(n.severity, Severity::Log | Severity::Warning) {
+                    crate::session::log(&n);
+                }
+            } else if n.severity >= min || n.severity == Severity::Info {
                 B::from_error_in(&n, cat.as_deref()).encode(out);
             }
         }
@@ -966,6 +972,12 @@ impl Session {
             self.guc.str("TimeZone"),
         );
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
+        dt.isn_weak = self.guc.get("isn.weak").is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "on" | "true" | "yes" | "1" | "t" | "y"
+            )
+        });
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self
@@ -1046,9 +1058,22 @@ impl Session {
             vacuum_cost: Some(storage::lmgr::VacuumCost {
                 delay_ms: self.guc.real("vacuum_cost_delay"),
                 limit: self.guc.int("vacuum_cost_limit").max(1) as u32,
-                page: self.guc.int("vacuum_cost_page_miss").max(0) as u32,
-                balance: Default::default(),
+                page_hit: self.guc.int("vacuum_cost_page_hit").max(0) as u32,
+                page_miss: self.guc.int("vacuum_cost_page_miss").max(0) as u32,
+                page_dirty: self.guc.int("vacuum_cost_page_dirty").max(0) as u32,
+                balance: Rc::new(std::cell::Cell::new((0, storage::bufmgr::buffer_usage()))),
             }),
+            cancel_autovacuum: {
+                let shared = self.shared.clone();
+                Some(Rc::new(move |pid| {
+                    let s = shared.sessions.lock().unwrap();
+                    let worker = s.get(&pid).filter(|h| h.autovacuum);
+                    if let Some(h) = worker {
+                        h.flags.cancel.store(true, Ordering::SeqCst);
+                    }
+                    worker.is_some()
+                }))
+            },
         });
         // after the lock wait settings: a DEFERRABLE one may wait
         let snapshot = match self.no_snapshot {

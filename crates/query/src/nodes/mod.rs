@@ -912,21 +912,51 @@ impl Expr {
                 let t = c.defresult.typmod();
                 if c.defresult.typ() == c.casetype
                     && t >= 0
-                    && c.args.iter().all(|w| w.result.typmod() == t)
+                    && c.args
+                        .iter()
+                        .all(|w| w.result.typ() == c.casetype && w.result.typmod() == t)
                 {
                     t
                 } else {
                     -1
                 }
             }
-            Expr::Coalesce(CoalesceExpr { args, .. }) | Expr::MinMax(MinMaxExpr { args, .. }) => {
-                let t = args[0].typmod();
-                if t >= 0 && args.iter().all(|a| a.typmod() == t) {
+            Expr::Array(a) => {
+                let t = a.elements.first().map_or(-1, Expr::typmod);
+                let common = if a.multidims {
+                    a.array_typeid
+                } else {
+                    a.element_typeid
+                };
+                if t >= 0
+                    && a.elements
+                        .iter()
+                        .all(|e| e.typ() == common && e.typmod() == t)
+                {
                     t
                 } else {
                     -1
                 }
             }
+            Expr::Coalesce(CoalesceExpr {
+                args,
+                coalescetype: ty,
+                ..
+            })
+            | Expr::MinMax(MinMaxExpr {
+                args,
+                minmaxtype: ty,
+                ..
+            }) => {
+                let t = args[0].typmod();
+                if t >= 0 && args.iter().all(|a| a.typ() == *ty && a.typmod() == t) {
+                    t
+                } else {
+                    -1
+                }
+            }
+            // Result is the first argument or NULL.
+            Expr::Op(o) if o.kind == OpKind::NullIf => o.args[0].typmod(),
             Expr::CoerceToDomain(c) => c.resulttypmod,
             Expr::CoerceToDomainValue(c) => c.type_mod,
             Expr::SqlValueFunction(f) => f.typmod,

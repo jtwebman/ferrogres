@@ -311,6 +311,13 @@ pub struct Session {
     /// `AmAutoVacuumWorkerProcess()`: VACUUM and ANALYZE count as
     /// autovacuum's in the statistics.
     pub autovacuum: bool,
+    /// The autovacuum worker's VACUUM is for wraparound
+    /// (`PROC_VACUUM_FOR_WRAPAROUND`): lock waiters don't cancel it.
+    pub wraparound: Cell<bool>,
+    /// The autovacuum worker's `log_autovacuum_min_duration` and
+    /// `log_autoanalyze_min_duration` for the running table (ms; -1: no
+    /// report).
+    pub autovacuum_log_ms: Cell<(i32, i32)>,
     /// `on_commits`: ON COMMIT DELETE ROWS / DROP tables, each with the
     /// transaction that created it.
     pub(crate) on_commit: RefCell<Vec<OnCommit>>,
@@ -1089,14 +1096,21 @@ pub(crate) fn prepare_full(
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
         _ => rule_tl(),
     };
+    // A set operation's columns have the planner's typmods, not the parser's.
+    let setop_tms = match (&query.set_operations, query.command_type) {
+        (Some(op), CmdType::Select) if !none => plan::setop_plan_typmods(op),
+        _ => Vec::new(),
+    };
     let columns = tl.map(|tl| {
         tl.iter()
             .filter(|t| !t.resjunk)
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
                 // RowDescription gives a domain's base type and typmod
-                let (typ, typmod) = ctx
-                    .catalog
-                    .base_type_and_typmod(t.expr.typ(), t.expr.typmod());
+                let (typ, typmod) = ctx.catalog.base_type_and_typmod(
+                    t.expr.typ(),
+                    setop_tms.get(i).copied().unwrap_or_else(|| t.expr.typmod()),
+                );
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
                     // (a rule's rows have no column origins)

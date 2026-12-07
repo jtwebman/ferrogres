@@ -479,16 +479,22 @@ pub struct LockWait {
     pub accept_invalidations: Option<AcceptInvalidations>,
     /// Cost-based vacuum delay, if on ([`Transaction::vacuum_delay_point`]).
     pub vacuum_cost: Option<VacuumCost>,
+    /// Cancels backend `pid` if it is an autovacuum worker; whether it
+    /// was one (proc.c ProcSleep's `DS_BLOCKED_BY_AUTOVACUUM` case).
+    pub cancel_autovacuum: Option<std::rc::Rc<dyn Fn(i32) -> bool>>,
 }
 
-/// `VacuumCostDelay` (ms), `VacuumCostLimit`, the cost of one heap page,
-/// and `VacuumCostBalance`.
+/// `VacuumCostDelay` (ms), `VacuumCostLimit`, `VacuumCostPageHit`,
+/// `_Miss`, `_Dirty`, and `VacuumCostBalance` with the thread's buffer
+/// usage it was last brought up to date at.
 #[derive(Clone, Default)]
 pub struct VacuumCost {
     pub delay_ms: f64,
     pub limit: u32,
-    pub page: u32,
-    pub balance: std::rc::Rc<std::cell::Cell<u32>>,
+    pub page_hit: u32,
+    pub page_miss: u32,
+    pub page_dirty: u32,
+    pub balance: std::rc::Rc<std::cell::Cell<(u64, crate::bufmgr::BufferUsage)>>,
 }
 
 /// [`LockWait::accept_invalidations`]: (relation, waited) -> relation changed.
@@ -656,12 +662,14 @@ impl Transaction {
     }
 
     /// vacuum.c `vacuum_delay_point`: a cancel ends VACUUM here; with a
-    /// cost delay on, sleep once the balance reaches the limit
-    /// (`compute_vacuum_delay`).
-    // ponytail: each heap page costs `VacuumCost::page`
-    // (vacuum_cost_page_miss); stock charges hits, misses and dirtied
-    // buffers as they happen, and index scans too.
-    pub fn vacuum_delay_point(&self) -> Result<()> {
+    /// cost delay on, the buffers hit, read and dirtied since the last
+    /// call are charged, and once the balance reaches the limit we sleep
+    /// (`compute_vacuum_delay`; `capped`: at most 4 x the delay, as stock
+    /// sleeps at every page; else the whole balance at once).
+    // ponytail: index scans hold the buffer pool's writer lock across the
+    // scan, so their delay point comes after each index (uncapped), not
+    // at every page.
+    pub fn vacuum_delay_point(&self, capped: bool) -> Result<()> {
         let (cancel, cost) = {
             let w = self.lock_wait.borrow();
             (w.cancel.clone(), w.vacuum_cost.clone())
@@ -675,15 +683,55 @@ impl Transaction {
         let Some(v) = cost.filter(|v| v.delay_ms > 0.0 && v.limit > 0) else {
             return Ok(());
         };
-        let b = v.balance.get() + v.page;
-        if b < v.limit {
-            v.balance.set(b);
+        let (bal, last) = v.balance.get();
+        let now = crate::bufmgr::buffer_usage();
+        let b = bal
+            + (now.hits - last.hits) * u64::from(v.page_hit)
+            + (now.reads - last.reads) * u64::from(v.page_miss)
+            + (now.dirtied - last.dirtied) * u64::from(v.page_dirty);
+        if b < u64::from(v.limit) {
+            v.balance.set((b, now));
             return Ok(());
         }
-        v.balance.set(0);
-        let ms = (v.delay_ms * f64::from(b) / f64::from(v.limit)).min(v.delay_ms * 4.0);
+        v.balance.set((0, now));
+        let mut ms = v.delay_ms * b as f64 / f64::from(v.limit);
+        if capped {
+            ms = ms.min(v.delay_ms * 4.0);
+        }
         std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
         Ok(())
+    }
+
+    /// proc.c ProcSleep after a deadlock check that found none: an
+    /// autovacuum worker holding a lock that blocks ours is cancelled,
+    /// unless its VACUUM is for wraparound
+    /// (`GetBlockingAutoVacuumPgproc`, `PROC_VACUUM_FOR_WRAPAROUND`).
+    fn cancel_blocking_autovacuum(
+        &self,
+        tag: RelTag,
+        mode: i32,
+        own: &[u64],
+        f: &dyn Fn(i32) -> bool,
+    ) {
+        let c = self.cluster();
+        let lt = &c.locks;
+        let holders: Vec<u64> = (lt.lock().get(&tag))
+            .map(|e| {
+                (e.granted.iter())
+                    .filter(|(o, m)| !own.contains(o) && m & CONFLICTS[mode as usize] != 0)
+                    .map(|g| g.0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let procs = lt.procs().clone();
+        for o in holders {
+            if let Some(&(pid, _)) = procs.get(&o)
+                && !c.vacuum_for_wraparound(o)
+                && f(pid)
+            {
+                return;
+            }
+        }
     }
 
     /// Set what lock waits honour from now on.
@@ -855,6 +903,11 @@ impl Transaction {
                     // this queue
                     drop(m);
                     let r = self.cluster().check_deadlock(owner);
+                    if r.is_ok()
+                        && let Some(f) = &w.cancel_autovacuum
+                    {
+                        self.cancel_blocking_autovacuum(tag, mode, &own, &**f);
+                    }
                     m = lt.lock();
                     r.err()
                 } else {

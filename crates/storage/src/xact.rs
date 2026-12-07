@@ -90,6 +90,10 @@ pub(crate) struct TransamState {
     /// `OldestVisibleMXactId` by lock owner: the next multixact when it
     /// took its first snapshot; the multixacts it may read are no older.
     visible_mxacts: Vec<(u64, u32)>,
+    /// Lock owners running lazy VACUUM (`PROC_IN_VACUUM`), with whether
+    /// for wraparound (`PROC_VACUUM_FOR_WRAPAROUND`), until their snapshot
+    /// goes: their xmin holds back no other's horizon.
+    in_vacuum: Vec<(u64, bool)>,
     /// `oldestXid` and the limits derived from it.
     pub limits: XidLimits,
 }
@@ -221,6 +225,7 @@ impl TransamState {
     fn forget_xmin(&mut self, owner: u64) {
         self.xmins.retain(|e| e.0 != owner);
         self.visible_mxacts.retain(|e| e.0 != owner);
+        self.in_vacuum.retain(|e| e.0 != owner);
     }
 }
 
@@ -236,6 +241,7 @@ impl Transam {
                 xmins: Vec::new(),
                 xmin_serial: 0,
                 visible_mxacts: Vec::new(),
+                in_vacuum: Vec::new(),
                 limits,
             }),
             ended: Condvar::new(),
@@ -424,23 +430,32 @@ impl Cluster {
             h = older(h, p.xid);
         }
         let own = vacuum.map(|x| x.lock_owner);
+        // ComputeXidHorizons skips backends running lazy VACUUM
         for &(o, x, _) in &st.xmins {
-            if Some(o) != own {
+            if Some(o) != own && !st.in_vacuum.iter().any(|v| v.0 == o) {
                 h = older(h, x);
             }
         }
         h
     }
 
+    /// Whether lock owner `owner` runs a VACUUM for wraparound
+    /// (`PROC_VACUUM_FOR_WRAPAROUND`), which lock waiters don't cancel.
+    pub fn vacuum_for_wraparound(&self, owner: u64) -> bool {
+        (self.transam.lock().in_vacuum.iter()).any(|&(o, w)| o == owner && w)
+    }
+
     /// `GetCurrentVirtualXIDs(limitXmin, excludeXmin0)`: the transactions
     /// other than lock owner `except`'s whose snapshots' xmin is `limit`
     /// or older, as `(owner, serial)`.
-    // ponytail: no PROC_IN_VACUUM / PROC_IN_SAFE_IC exclusions, and the
-    // xmin never advances within a transaction: waits for more than stock.
+    /// Backends running lazy VACUUM don't count (`PROC_IN_VACUUM`).
+    // ponytail: no PROC_IN_SAFE_IC exclusion, and the xmin never advances
+    // within a transaction: waits for more than stock.
     pub(crate) fn snapshot_holders(&self, limit: TransactionId, except: u64) -> Vec<(u64, u64)> {
         let st = self.transam.lock();
         (st.xmins.iter())
             .filter(|e| e.0 != except && e.1 != 0 && !xid_precedes(limit, e.1))
+            .filter(|e| !st.in_vacuum.iter().any(|v| v.0 == e.0))
             .map(|e| (e.0, e.2))
             .collect()
     }
@@ -1298,6 +1313,15 @@ impl Transaction {
     /// the transaction holds back no horizon and no WaitForOlderSnapshots.
     pub fn reset_xmin(&self) {
         self.cluster.transam.lock().forget_xmin(self.lock_owner);
+    }
+
+    /// vacuum.c `vacuum_rel`'s `PROC_IN_VACUUM` (and, `wraparound`,
+    /// `PROC_VACUUM_FOR_WRAPAROUND`) for lazy VACUUM, until the
+    /// transaction ends: other vacuums and pruning ignore its xmin.
+    pub fn set_in_vacuum(&self, wraparound: bool) {
+        let mut st = self.cluster.transam.lock();
+        st.in_vacuum.retain(|e| e.0 != self.lock_owner);
+        st.in_vacuum.push((self.lock_owner, wraparound));
     }
 
     /// `GetSnapshotData` (`GetTransactionSnapshot` / `GetLatestSnapshot`):

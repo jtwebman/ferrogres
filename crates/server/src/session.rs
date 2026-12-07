@@ -179,9 +179,23 @@ impl<S: Read + Write> Conn<S> {
     }
 }
 
+/// elog.c `send_message_to_server_log`: the message, then its DETAIL,
+/// HINT and CONTEXT lines.
 pub fn log(e: &PgError) {
     // ponytail: plain stderr, English, no log_line_prefix; a real logger later.
-    eprintln!("{e}");
+    // append_with_tabs: a tab after each newline in a message
+    let tabs = |s: String| s.replace('\n', "\n\t");
+    let mut out = tabs(e.to_string());
+    for (label, m) in [
+        ("DETAIL", &e.detail),
+        ("HINT", &e.hint),
+        ("CONTEXT", &e.context),
+    ] {
+        if let Some(m) = m {
+            out += &format!("\n{label}:  {}", tabs(m.render()));
+        }
+    }
+    eprintln!("{out}");
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
