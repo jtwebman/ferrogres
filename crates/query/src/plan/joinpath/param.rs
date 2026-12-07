@@ -37,13 +37,15 @@ impl<'a> Solver<'_, 'a> {
     ) -> bool {
         let e = &self.clauses[c];
         let req = self.req_rels(c);
-        // (a join PlaceHolderVar isn't computed in a scan)
-        if varnos(e).is_disjoint(x)
+        // (a join PlaceHolderVar: a parameter, or computed in the scan
+        // (setrefs.c fix_scan_expr), or within the join)
+        if phv_varnos(e, self.phvs).is_disjoint(x)
             || !req.iter().all(|r| x.contains(r) || o.contains(r))
             || e.vars().iter().any(|v| {
-                self.phvs
-                    .iter()
-                    .any(|p| (p.0, p.1) == (v.varno, v.varattno))
+                self.phvs.iter().any(|p| {
+                    (p.0, p.1) == (v.varno, v.varattno)
+                        && !(p.3.is_subset(o) || p.3.is_subset(x) || x.len() == 1)
+                })
             })
         {
             return false;
@@ -84,7 +86,8 @@ impl<'a> Solver<'_, 'a> {
             }
         };
         for &(c, on) in ji.iter() {
-            if self.ec.of.contains_key(&c) || !varnos(&self.clauses[c]).contains(&r) {
+            if self.ec.of.contains_key(&c) || !phv_varnos(&self.clauses[c], self.phvs).contains(&r)
+            {
                 continue;
             }
             let mut o = self.req_rels(c);

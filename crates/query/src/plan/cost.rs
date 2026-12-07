@@ -2285,6 +2285,9 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                         };
                         numdistinct(&fake, col(o).map(ColStat::expr))
                     }
+                    // (of several relations: no relation to size it by,
+                    // get_variable_numdistinct's default)
+                    Some(_) => DEFAULT_NUM_DISTINCT,
                     _ => 0.0,
                 };
                 let st = col(v);
