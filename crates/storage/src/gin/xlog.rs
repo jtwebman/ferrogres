@@ -1,8 +1,12 @@
 //! GIN replay (src/backend/access/gin/ginxlog.c `gin_redo`) of the
 //! records stock writes (ginxlog.h, read at their C offsets). We write
-//! none of these ourselves: our GIN pages go as full-page images.
+//! none of these ourselves: our GIN pages go as full-page images,
+//! except a posting tree page's deletion (`XLOG_GIN_DELETE_PAGE`,
+//! [`super::vacuum`]).
 
-use super::btree::{add_posting_item, leaf_items, leaf_segments, set_data_size};
+use super::btree::{
+    add_posting_item, delete_posting_item, leaf_items, leaf_segments, set_data_size,
+};
 use super::postinglist::{self, HEADER, seg_size};
 use super::*;
 use crate::xlogreader::Rec;
@@ -170,19 +174,6 @@ fn recompress(p: &mut [u8], d: &[u8]) -> Result<()> {
     p[DATA_START..DATA_START + out.len()].copy_from_slice(&out);
     set_data_size(p, out.len());
     Ok(())
-}
-
-/// `GinPageDeletePostingItem`.
-fn delete_posting_item(p: &mut [u8], off: u16) {
-    let maxoff = opaque_maxoff(p);
-    if off == 0 || off > maxoff {
-        return;
-    }
-    let at = DATA_START + (off as usize - 1) * POSTING_ITEM;
-    let end = DATA_START + maxoff as usize * POSTING_ITEM;
-    p.copy_within(at + POSTING_ITEM..end, at);
-    set_opaque_maxoff(p, maxoff - 1);
-    set_data_size(p, (maxoff as usize - 1) * POSTING_ITEM);
 }
 
 /// Append `n` index tuples from `d` at the end of the page (the pending

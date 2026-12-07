@@ -10,10 +10,11 @@ select relname from pg_class where relname in ('t', 'gone', 'ab', 'ul') order by
 select datname from pg_database order by 1;
 select * from mx order by id;
 select * from mx where id = 2 for update;
+select count(*), sum(id) from gd;
 create extension amcheck;
 select bt_index_check('t_pkey', true), bt_index_check('t_b', true),
   bt_index_check('big_pkey', true), bt_index_check('pop_b', true);
-select gin_index_check('t_arr');
+select gin_index_check('t_arr'), gin_index_check('gd_a');
 set enable_seqscan = off;
 set enable_bitmapscan = off;
 select count(*) from t where a between 100 and 200;
@@ -26,5 +27,7 @@ select count(*) from hw where a = 9;
 select a from hw where b = md5('4321');
 set enable_bitmapscan = on;
 select count(*) from t where arr @> '{3}';
+select count(*), sum(id) from gd where a @> '{0}';
+select count(*), sum(id) from gd where a @> '{2}';
 \c waldb
 select count(*), sum(x) from indb;

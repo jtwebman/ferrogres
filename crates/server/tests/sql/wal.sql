@@ -80,6 +80,14 @@ insert into mx values (1, 'a'), (2, 'b'), (3, 'c');
 begin; select * from mx where id = 1 for key share; savepoint s; update mx set v = 'a1' where id = 1; release s; commit;
 begin; select * from mx where id = 2 for share; savepoint s; select * from mx where id = 2 for update; commit;
 begin; select * from mx where id = 3 for key share; savepoint s; delete from mx where id = 3; commit;
+-- P2-68: VACUUM empties posting tree pages (key 0) and deletes them
+-- (Gin DELETE_PAGE), then more rows go in
+create table gd (id int, a int[]) with (autovacuum_enabled = off);
+insert into gd select i, array[0, i % 2 + 1] from generate_series(1, 40000) i;
+create index gd_a on gd using gin (a) with (fastupdate = off);
+delete from gd where id between 5000 and 35000;
+vacuum gd;
+insert into gd select i, array[0, i % 2 + 1] from generate_series(40001, 40100) i;
 -- the last commits: only nextval's own (its xid) makes the record durable
 create sequence s6;
 select nextval('s6');

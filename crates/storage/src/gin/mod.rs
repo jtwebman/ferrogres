@@ -28,12 +28,15 @@
 //! split locks each parent while holding the child (child before
 //! parent, left before right), finishing the incomplete splits it meets
 //! (`ginFinishOldSplit`, [`btree`]). Scans read page copies
-//! ([`crate::bufmgr::Buffers::share`]) and follow rightlinks: entry and
-//! posting tree pages are never deleted, so a copy's links stay good.
+//! ([`crate::bufmgr::Buffers::share`]) and follow rightlinks: entry tree
+//! pages are never deleted, and a deleted posting tree page keeps its
+//! rightlink and isn't reused while a scan that may have read a link to
+//! it runs (its delete xid, [`vacuum`]); an insert into a posting tree
+//! keeps its root pinned, which keeps VACUUM's page deletion out.
 //! The pending list's protocol is in [`fast`].
 //!
-//! Not done (ponytail): GIN's own WAL records, posting tree page deletion
-//! and compression of large keys.
+//! Not done (ponytail): GIN's own WAL records (but for posting tree page
+//! deletion) and compression of large keys.
 
 pub mod btree;
 pub mod build;
@@ -562,7 +565,7 @@ impl Rel<'_> {
             }
             let mut p = new_page();
             (self.pool).get(&c.smgr, c.checksums(), loc, Fork::Main, blk, &mut p)?;
-            if recyclable(&p[..]) {
+            if recyclable(c, &p[..]) {
                 return Ok(blk);
             }
             self.unlock(blk)?;
@@ -574,9 +577,19 @@ impl Rel<'_> {
     }
 }
 
-/// `GinPageIsRecyclable` (pages we delete carry no delete xid).
-pub(crate) fn recyclable(p: &[u8]) -> bool {
-    page::is_new(p) || (flags(p) & GIN_DELETED != 0 && page::header(p).prune_xid == 0)
+/// `GinPageIsRecyclable`: new, or deleted with no delete xid (pending
+/// list pages) or one no running transaction or snapshot may still see
+/// as running (`GlobalVisCheckRemovableXid(NULL, ...)`): every scan that
+/// could have read a link to the page is over.
+pub(crate) fn recyclable(c: &Cluster, p: &[u8]) -> bool {
+    if page::is_new(p) {
+        return true;
+    }
+    if flags(p) & GIN_DELETED == 0 {
+        return false;
+    }
+    let xid = page::header(p).prune_xid;
+    xid == 0 || crate::xact::xid_precedes(xid, c.oldest_nonremovable(None))
 }
 
 /// `PageIndexTupleDelete`.
