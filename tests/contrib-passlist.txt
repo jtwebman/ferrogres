@@ -108,6 +108,7 @@ pg_trgm/pg_utf8_trgm
 pg_trgm/pg_word_trgm
 pg_visibility/pg_visibility
 pgstattuple/pgstattuple
+postgres_fdw/query_cancel
 seg/partition
 seg/seg
 spi/autoinc
