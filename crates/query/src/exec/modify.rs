@@ -3096,6 +3096,7 @@ impl<'c> Mt<'c, '_> {
                 do_nothing: self.conflict.as_ref().is_some_and(|c| {
                     c.plan.action == OnConflictKind::Nothing
                 }),
+                plain: !self.want_returning,
             };
             let Some(private) = r.plan_modify(&m)? else {
                 return Err(crate::fdw::result_rel_error(cat, toid, operation));

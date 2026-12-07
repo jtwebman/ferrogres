@@ -2127,7 +2127,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Insert
         && let RteKind::Relation {
             relid,
-            relkind: b'r' | b'p',
+            relkind: b'r' | b'p' | b'f',
             ..
         } = q.rte(q.result_relation).kind
     {
@@ -2159,7 +2159,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         && matches!(
             q.rte(q.result_relation).kind,
             RteKind::Relation {
-                relkind: b'r' | b'p' | b'v',
+                relkind: b'r' | b'p' | b'v' | b'f',
                 ..
             }
         )
@@ -4397,6 +4397,7 @@ fn foreign_modify_plans(
                 .on_conflict
                 .as_ref()
                 .is_some_and(|oc| oc.action == OnConflictKind::Nothing),
+            plain: q.returning_list.is_empty() && q.with_check_options.is_empty(),
         };
         if let Some(p) = crate::fdw::routine_by_relid(cat, oid)?.plan_modify(&m)? {
             out.push((oid, p));

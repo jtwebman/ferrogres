@@ -34,20 +34,22 @@ const DEFAULT_FDW_TUPLE_COST: f64 = 0.2;
 
 /// The options of a foreign table's server and the table itself
 /// (`apply_server_options`, `apply_table_options`).
-struct RelOptions {
+pub(super) struct RelOptions {
     fdw_startup_cost: f64,
     fdw_tuple_cost: f64,
     fetch_size: usize,
+    pub(super) batch_size: usize,
     extensions: Vec<Oid>,
 }
 
-fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
+pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
     let ft = cat.foreign_table(relid);
     let srv = ft.and_then(|f| cat.server_by_oid(f.ftserver));
     let mut o = RelOptions {
         fdw_startup_cost: DEFAULT_FDW_STARTUP_COST,
         fdw_tuple_cost: DEFAULT_FDW_TUPLE_COST,
         fetch_size: 100,
+        batch_size: 1,
         extensions: Vec::new(),
     };
     let lists = [
@@ -60,6 +62,7 @@ fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
             "fdw_startup_cost" => o.fdw_startup_cost = v.parse().unwrap_or(o.fdw_startup_cost),
             "fdw_tuple_cost" => o.fdw_tuple_cost = v.parse().unwrap_or(o.fdw_tuple_cost),
             "fetch_size" => o.fetch_size = v.parse().unwrap_or(o.fetch_size),
+            "batch_size" => o.batch_size = v.parse().unwrap_or(o.batch_size),
             "extensions" => {
                 o.extensions = option::extension_list(cat, &v).map_or_else(|_| Vec::new(), |x| x.0)
             }
@@ -181,6 +184,10 @@ impl FdwRoutine for PostgresFdw {
     ) {
         if verbose && let Some(sql) = private.first() {
             out.text("Remote SQL", sql);
+            // (not for UPDATE and DELETE, which don't batch)
+            if let Some(b) = private.get(5).and_then(|b| b.parse().ok()) {
+                out.integer("Batch Size", None, b);
+            }
         }
     }
 

@@ -54,6 +54,8 @@ pub(crate) struct ModifyRel<'a> {
     pub returning: Vec<i16>,
     /// INSERT ... ON CONFLICT DO NOTHING.
     pub do_nothing: bool,
+    /// No RETURNING and no check options (a batch of rows may go at once).
+    pub plain: bool,
 }
 
 /// `ForeignModifyState`: a foreign result relation's wrapper state
@@ -286,6 +288,7 @@ pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignMod
         updated: Vec::new(),
         returning: Vec::new(),
         do_nothing: false,
+        plain: true,
     };
     match r.plan_modify(&m)? {
         Some(private) => r.begin_modify(cx, relid, CmdType::Insert, &private),

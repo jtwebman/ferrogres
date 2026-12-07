@@ -149,12 +149,30 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
             );
         }
     }
+    // postgresGetForeignModifyBatchSize (rows go one at a time here:
+    // ponytail, the batch size is only what EXPLAIN shows)
+    let batch = if m.operation != CmdType::Insert {
+        String::new()
+    } else {
+        let p_nums = target.iter().filter(|&&a| !generated(a)).count().max(1);
+        let one = !m.plain
+            || target.is_empty()
+            || has_row_trigger(cat, relid, true, INSERT)
+            || has_row_trigger(cat, relid, false, INSERT);
+        let n = if one {
+            1
+        } else {
+            super::rel_options(cat, relid).batch_size.min(65535 / p_nums)
+        };
+        n.to_string()
+    };
     vec![
         buf,
         csv(&target),
         values_end.to_string(),
         (!retrieved.is_empty()).to_string(),
         csv(&retrieved),
+        batch,
     ]
 }
 
