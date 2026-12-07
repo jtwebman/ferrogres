@@ -2328,7 +2328,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-327: stock uses strlower_libc_sb when pg_database_encoding_max_length() == 1; we take the UTF-8 path. CaseMode needs the encoding plus 256-entry tables per single-byte ctype (en_US.ISO8859-1 exists on macOS for a dump). Affects lower/upper/initcap, pg_trgm, jsonpath (ponytail notes at CaseMode::libc and pg_trgm is_word).
 
 ### P2-67 GIN fastupdate: deleted pending-list pages never reused (index bloat)
-- status: doing (p2-67)
+- status: doing (p2-67 done on branch, unmerged: reuse already matched stock (shiftList RecordFreeIndexPage, IndexFreeSpaceMapVacuum, GinNewBuffer GetFreeIndexPage); stock test gin_pending_reuse, page counts equal; the P1-336 bloat is posting-tree pages never deleted -> P2-68)
 - deps: none
 - owns: crates/storage (gin fast/pending list, FSM for indexes)
 - do: from P1-336: a fastupdate trigram GIN index had 2380 pages vs stock's 1228; pending-list pages deleted when the list is cleaned aren't recorded in the index FSM (ginfast.c shiftList / ginInsertCleanup -> RecordFreeIndexPage, IndexFreeSpaceMapVacuum) and new pages always extend. Match stock's page reuse (GinNewBuffer -> GetFreeIndexPage) so page counts and layout match.
@@ -2366,6 +2366,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, pullup.rs, equivclass, createplan Materialize)
 - do: from P1-333: pull-up refuses a lateral join PHV that a WHERE qual reads; join search must place clauses containing PHVs, keep PHV equivalence-class members (partition_join 834) and use PHV params in index conds (partition_join 781/939/878, 834; join 4167 nt, likely 4437/4557 star). Stock puts Materialize over a parameterized inner path, we never do. partition_join 2376's last position: parameterized Append only for top-level parents, not partitioned partitions. Join widths count every column (72 vs 24). Fallback planner (>31 items) with lateral join PHV errors "variable not found".
 - done when: those join/partition_join hunks match.
+
+### P2-68 GIN VACUUM: delete emptied posting-tree pages (index bloat)
+- status: todo
+- deps: P2-67
+- owns: crates/storage/src/gin/vacuum.rs, crates/storage/src/gin/btree.rs
+- do: from P2-67: vacuum.rs never calls ginDeletePostingPage, so emptied posting-tree leaves stay (int[] GIN after delete+VACUUM+reload: stock 53 pages, ours 43; two update rounds with VACUUM between: stock 651, ours 1084). Port ginvacuum.c ginDeletePage (parent downlink removal, left sibling rightlink, deleteXid, XLOG_GIN_DELETE_PAGE) and GinPageIsRecyclable honouring the delete xid.
+- done when: those two cases (dropped from gin_pending_reuse) match stock page counts and page types; gin_index_check clean.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
