@@ -2333,6 +2333,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage (gin fast/pending list, FSM for indexes)
 - do: from P1-336: a fastupdate trigram GIN index had 2380 pages vs stock's 1228; pending-list pages deleted when the list is cleaned aren't recorded in the index FSM (ginfast.c shiftList / ginInsertCleanup -> RecordFreeIndexPage, IndexFreeSpaceMapVacuum) and new pages always extend. Match stock's page reuse (GinNewBuffer -> GetFreeIndexPage) so page counts and layout match.
 
+### P1-339 planner plan-shape leftovers from P1-335
+- status: todo
+- deps: P1-335, P1-333
+- owns: crates/query/src/plan (pullup of LATERAL subqueries, attr_needed, clause operand order), crates/query/src/explain
+- do: from P1-335: simple LATERAL subqueries with outer joins or PHVs are not pulled up where stock flattens them (join.out `v.k > s.x`, `s.a < s.c`, b2/i8b2 cases); join clause pushed onto a LATERAL subquery prints operands as written (`(q.a = x.a)` vs stock `(x.a = q.a)`); join Output lists unneeded columns (missing attr_needed entry treated as needed); Subquery Scan with Filter shows unread columns in Output (reltarget misses EC-derived columns; ponytail in explain).
+
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
 - deps: P1-328, P1-329, P1-330, P1-331
@@ -3156,7 +3162,7 @@ Test for the phase: data folders swap both ways with stock.
 
 - (old note) P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
 ### P2-7 subtransactions, slice 1
-- status: todo (slice 1 done; left: cursors closed/failed on subxact abort (needs P1-88), PL/pgSQL cursors in failed blocks, transaction_read_only save/restore in exception blocks, pg_subtrans truncation at checkpoint, record-field-of-PL-call "SQL functions returning rows outside FROM")
+- status: doing (p2-7b: cursors closed/failed on subxact abort, PL/pgSQL cursors in failed blocks, transaction_read_only save/restore, pg_subtrans truncation at checkpoint; slice 1 done)
 - deps: P1-24, P1-55
 - owns: crates/storage (xact: subxids, pg_subtrans, snapshots), crates/server (xact.rs SAVEPOINT hooks), crates/query (SPI/PL exception-block hooks, catalog snapshot rollback), crates/plpgsql (exception blocks)
 - do: subtransactions like stock (`access/transam/xact.c` StartSubTransaction/CommitSubTransaction/AbortSubTransaction, `subtrans.c`, subxids in snapshots/`XidInMVCCSnapshot`, pg_subtrans pages identical, `pg_xact` sub-committed status, subxid overflow at 64): SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog changes (session catalog snapshot back to the savepoint) and GUC SET LOCAL/temp-table/ON COMMIT state; PL/pgSQL exception blocks run in a subtransaction (drop P1-55's "cannot catch an error after the block made changes"); deferred trigger events and SET CONSTRAINTS state queued after a savepoint dropped on ROLLBACK TO; stock reads our pg_xact/pg_subtrans after shutdown.
