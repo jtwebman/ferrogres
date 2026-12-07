@@ -3266,6 +3266,10 @@ impl<'a> Solver<'_, 'a> {
         let (mut startup, mut total, mut rows, mut disabled) = (0.0, 0.0, 0.0, 0);
         let mut any_param = false;
         for (i, (child, (ic, sr))) in children.iter().zip(&ir.members).enumerate() {
+            // (a member computing PlaceHolderVars: not rebuilt here)
+            if matches!(child, Plan::Project { .. }) {
+                return None;
+            }
             let tr = |e: &Expr| {
                 let mut e = e.clone();
                 super::inherit::translate(&mut e, r, ic);
@@ -6942,6 +6946,33 @@ impl Planner<'_, '_> {
                     Some((rti, ir))
                 })
                 .collect();
+            // a sub-partitioned partition's parameterized Appends
+            // (add_paths_to_append_rel of a partitioned child rel): its
+            // leaves' scans
+            let mut inh_rels = inh_rels;
+            for (&rti, b) in pw.iter().flat_map(|s| &s.rels) {
+                let Some(leaves) = &b.leaves else { continue };
+                let members: Option<Vec<_>> = (leaves.iter())
+                    .map(|l| {
+                        let m = (param_inh.values())
+                            .flat_map(|(scans, _)| scans)
+                            .find(|m| m.c.rti == l.rti)?;
+                        Some((l.clone(), m.scanrel(self)))
+                    })
+                    .collect();
+                let RteKind::Relation { relid, .. } = q.rte(rti).kind else {
+                    continue;
+                };
+                if let Some(members) = members {
+                    let ir = InhRel {
+                        members,
+                        quals: &[],
+                        relid,
+                        pruning: false,
+                    };
+                    inh_rels.insert(rti, ir);
+                }
+            }
             let mut est = Estimator::new(cat, env.cluster, env.cp);
             est.expr_stats_denied = &env.expr_stats_denied;
             for (&r, qs) in &self.phv_quals {
