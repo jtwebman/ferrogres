@@ -2738,6 +2738,8 @@ pub enum Plan {
         wcos: Vec<WithCheckOption>,
         /// What OLD and NEW are called in `returning` (EXPLAIN).
         returning_aliases: Box<[Option<String>; 2]>,
+        /// The foreign result relations' `fdw_private` (`PlanForeignModify`).
+        fdw_modify: Vec<(Oid, Vec<String>)>,
     },
 }
 
@@ -2827,6 +2829,8 @@ pub struct RowLayout {
     /// The target's ctid (a view with INSTEAD OF triggers: its old row,
     /// whole).
     pub rowid: usize,
+    /// A foreign table's old row (`wholerow`, for its row triggers).
+    pub wholerow: Option<usize>,
     /// An inheritance tree's member's `tableoid`.
     pub tableoid: Option<usize>,
     /// The first of the other relations' marks (`epq_marks` count from it).

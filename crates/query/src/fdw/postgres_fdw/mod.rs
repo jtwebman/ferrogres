@@ -9,6 +9,7 @@
 
 pub(crate) mod connection;
 pub(crate) mod deparse;
+pub(crate) mod modify;
 pub(crate) mod option;
 
 use super::{FdwRoutine, ForeignPath, ForeignRel, ForeignScanState, RelSize};
@@ -16,7 +17,7 @@ use crate::exec::ExecCx;
 use crate::exec::expr::Row;
 use crate::exec::funcs::{FnCx, Native, Rows};
 use crate::exec::typeio;
-use crate::nodes::{Expr, ForeignScan};
+use crate::nodes::{CmdType, Expr, ForeignScan};
 use crate::plan::cost::{Params, QualCost, clamp_row_est};
 use catalog::CatalogSnapshot;
 use connection::PgConn;
@@ -123,23 +124,8 @@ impl FdwRoutine for PostgresFdw {
         _cols: &[i16],
         scan: &ForeignScan,
     ) -> Result<Box<dyn ForeignScanState>> {
-        let cat = cx.io.cat;
-        let env = cx.io.env.ok_or_else(|| {
-            error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "postgres_fdw needs a session"
-            )
-        })?;
-        let ft = cat.foreign_table(relid);
-        let serverid = ft.map_or(0, |f| f.ftserver);
-        let um = connection::user_mapping(cat, env.role, serverid)?;
-        let user = connection::User {
-            cat,
-            env,
-            um,
-            userid: env.role,
-        };
-        let conn = connection::get_connection(&user, false)?;
+        let conn = connect(cx, relid, false)?;
+        let env = cx.io.env.expect("connect checked it");
         let cursor = connection::cursor_number(&env.session.pgfdw);
         let sql = scan.private.first().cloned().unwrap_or_default();
         let retrieved = scan
@@ -166,6 +152,34 @@ impl FdwRoutine for PostgresFdw {
         }))
     }
 
+    /// `postgresPlanForeignModify`.
+    fn plan_modify(&self, m: &super::ModifyRel) -> Result<Option<Vec<String>>> {
+        Ok(Some(modify::plan(m)))
+    }
+
+    /// `postgresBeginForeignModify`.
+    fn begin_modify(
+        &self,
+        cx: &ExecCx,
+        relid: Oid,
+        op: CmdType,
+        private: &[String],
+    ) -> Result<Box<dyn super::ForeignModifyState>> {
+        modify::begin(cx, relid, op, private)
+    }
+
+    /// `postgresExplainForeignModify`.
+    fn explain_modify(
+        &self,
+        private: &[String],
+        verbose: bool,
+        out: &mut crate::explain::format::Out,
+    ) {
+        if verbose && let Some(sql) = private.first() {
+            out.text("Remote SQL", sql);
+        }
+    }
+
     /// `postgresExplainForeignScan`.
     fn explain_scan(
         &self,
@@ -180,6 +194,26 @@ impl FdwRoutine for PostgresFdw {
             out.text("Remote SQL", sql);
         }
     }
+}
+
+/// `GetConnection` of foreign table `relid`'s server for the current user.
+fn connect(cx: &ExecCx, relid: Oid, will_prep_stmt: bool) -> Result<PgConn> {
+    let cat = cx.io.cat;
+    let env = cx.io.env.ok_or_else(|| {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "postgres_fdw needs a session"
+        )
+    })?;
+    let serverid = cat.foreign_table(relid).map_or(0, |f| f.ftserver);
+    let um = connection::user_mapping(cat, env.role, serverid)?;
+    let user = connection::User {
+        cat,
+        env,
+        um,
+        userid: env.role,
+    };
+    connection::get_connection(&user, will_prep_stmt)
 }
 
 /// The remote query of a base relation scan: (fdw_private, local quals,
@@ -231,6 +265,7 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         d.conditions(&remote);
         buf = d.buf;
     }
+    buf.push_str(rel.lock);
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
     let private = vec![buf, attrs.join(","), o.fetch_size.to_string()];
     Ok((private, local))
@@ -368,6 +403,10 @@ impl ForeignScanState for Scan {
             self.ctid = ctid;
             row
         }))
+    }
+
+    fn ctid(&self) -> Option<Datum> {
+        self.ctid.clone()
     }
 
     /// `postgresEndForeignScan`.

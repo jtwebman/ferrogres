@@ -1461,7 +1461,9 @@ impl Planner<'_, '_> {
                         union_member_quals(self.cat, self.q, rti, c, &qual).unwrap_or_default()
                     }
                 };
-                let (qual0, fdw) = super::super::fdw::scan_node(self.cat, c.relid, &cols0, qual0)?;
+                let lock = self.lock_clause(rti);
+                let (qual0, fdw) =
+                    super::super::fdw::scan_node(self.cat, c.relid, &cols0, qual0, lock)?;
                 let seq = Plan::SeqScan {
                     parallel: 0,
                     scanrelid: c.rti,

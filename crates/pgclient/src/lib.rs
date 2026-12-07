@@ -232,6 +232,8 @@ pub struct Conn {
     copy_out: VecDeque<Vec<u8>>,
     /// A query is out and its ReadyForQuery hasn't come.
     busy: bool,
+    /// The query out is a `PQsendPrepare`: its ParseComplete is the result.
+    prepare_only: bool,
     broken: bool,
     /// The connection options in effect (`PQconninfo`), user and dbname
     /// resolved.
@@ -318,6 +320,7 @@ impl Conn {
             cur: None,
             copy_out: VecDeque::new(),
             busy: false,
+            prepare_only: false,
             broken: false,
             options: Vec::new(),
         };
@@ -507,6 +510,9 @@ impl Conn {
                     self.done.push_back(r);
                 }
             }
+            B::ParseComplete if self.prepare_only => {
+                self.done.push_back(PgResult::new(Status::CommandOk))
+            }
             B::EmptyQueryResponse => self.done.push_back(PgResult::new(Status::EmptyQuery)),
             B::ErrorResponse(f) => {
                 self.cur = None;
@@ -562,6 +568,7 @@ impl Conn {
         self.error.clear();
         self.done.clear();
         self.busy = true;
+        self.prepare_only = false;
         true
     }
 
@@ -597,8 +604,9 @@ impl Conn {
 
     /// `PQsendPrepare`.
     pub fn send_prepare(&mut self, name: &str, sql: &str, types: &[u32]) -> bool {
-        self.start()
-            && self.send_all(&[
+        let ok = self.start();
+        self.prepare_only = ok;
+        ok && self.send_all(&[
                 F::Parse {
                     name: name.as_bytes().to_vec(),
                     query: sql.as_bytes().to_vec(),

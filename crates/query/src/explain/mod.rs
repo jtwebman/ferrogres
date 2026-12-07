@@ -3946,6 +3946,18 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// `ExplainForeignModify` of result relation `relid` of ModifyTable `p`.
+    fn fdw_modify_info(&mut self, p: &Plan, relid: storage::Oid) {
+        let Plan::ModifyTable { fdw_modify, .. } = p else {
+            return;
+        };
+        if let Some((_, private)) = fdw_modify.iter().find(|f| f.0 == relid)
+            && let Ok(r) = crate::fdw::routine_by_relid(self.cat, relid)
+        {
+            r.explain_modify(private, self.opts.verbose, &mut self.out);
+        }
+    }
+
     fn show_details(&mut self, sh: &Shown<'a>) {
         let (p, lvl) = (sh.p, sh.lvl);
         let upper = self.rtable_size > 1 || self.opts.verbose;
@@ -4467,8 +4479,12 @@ impl<'a> Ex<'a> {
                 for c in kept {
                     self.out.open_group("Target Table", None, true);
                     let text = self.out.format == Format::Text;
+                    let foreign = self.cat.rel(c.relid).is_some_and(|r| r.relkind == b'f');
                     if text {
                         self.out.indent_text();
+                        if foreign {
+                            self.out.buf.push_str("Foreign ");
+                        }
                         self.out.buf.push_str(op);
                     }
                     let target = Plan::SeqScan {
@@ -4483,11 +4499,18 @@ impl<'a> Ex<'a> {
                     self.target_rel(&target, lvl);
                     if text {
                         self.out.buf.push('\n');
+                        self.out.indent += 1;
+                    }
+                    self.fdw_modify_info(p, c.relid);
+                    if text {
+                        self.out.indent -= 1;
                     }
                     self.out.close_group("Target Table", true);
                 }
                 self.out.close_group("Target Tables", false);
             }
+            // ExplainForeignModify of the one (unlabeled) target
+            Plan::ModifyTable { relid, .. } => self.fdw_modify_info(p, *relid),
             Plan::Dummy {
                 relids,
                 upper: setop,
@@ -5284,6 +5307,7 @@ impl<'a> Estimator<'a> {
                     relid: *relid,
                     cols,
                     width,
+                    lock: "",
                 };
                 let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
                 let size = routine.map_or(

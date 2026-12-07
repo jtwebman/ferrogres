@@ -707,7 +707,11 @@ impl ForeignNode {
             let row: Row = (self.cols.iter())
                 .map(|&a| match a {
                     a if a > 0 => Ok(full.get(a as usize - 1).cloned().flatten()),
-                    -1 => Ok(Some(modify::tid_datum((u32::MAX, 0)))),
+                    -1 => Ok(Some(
+                        self.state
+                            .ctid()
+                            .unwrap_or_else(|| modify::tid_datum((u32::MAX, 0))),
+                    )),
                     -6 => Ok(Some(Datum::from_oid(self.relid))),
                     _ => Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,

@@ -36,6 +36,42 @@ pub(crate) struct ForeignRel<'a> {
     pub cols: &'a [i16],
     /// `reltarget->width`.
     pub width: i32,
+    /// The locking clause of the remote query: `" FOR UPDATE"` for the
+    /// target of an UPDATE/DELETE (`deparseLockingClause`), or empty.
+    pub lock: &'static str,
+}
+
+/// What the planner knows of a foreign result relation
+/// (`PlanForeignModify`'s arguments).
+pub(crate) struct ModifyRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub relid: Oid,
+    pub operation: CmdType,
+    /// UPDATE: the columns SET, as this table's attnums.
+    pub updated: Vec<i16>,
+    /// The columns RETURNING and the check options read (0: the whole
+    /// row), as this table's attnums.
+    pub returning: Vec<i16>,
+    /// INSERT ... ON CONFLICT DO NOTHING.
+    pub do_nothing: bool,
+}
+
+/// `ForeignModifyState`: a foreign result relation's wrapper state
+/// (`ri_FdwState`).
+pub(crate) trait ForeignModifyState {
+    /// `ExecForeignInsert`/`Update`/`Delete`: `ctid` is the old row's
+    /// (UPDATE, DELETE), `row` the new one (INSERT, UPDATE: every column
+    /// by attnum - 1, the ones not SET may be NULL). `None`: no row was
+    /// changed; else the row RETURNING reads (the remote's, or `row`).
+    fn exec(
+        &mut self,
+        cx: &ExecCx,
+        op: CmdType,
+        ctid: Option<&types::Datum>,
+        row: &Row,
+    ) -> Result<Option<Row>>;
+    /// `EndForeignModify`.
+    fn end(&mut self, cx: &ExecCx) -> Result<()>;
 }
 
 /// `GetForeignRelSize`'s estimates: the rows the scan reads before its
@@ -57,6 +93,11 @@ pub(crate) trait ForeignScanState {
     /// `IterateForeignScan`: the next row, every column of the table by
     /// attnum - 1; `None` at the end.
     fn iterate(&mut self, cx: &ExecCx) -> Result<Option<Row>>;
+    /// The `ctid` of the row [`Self::iterate`] returned last, if the
+    /// wrapper fetches it (`ForeignScan`'s `ctid` junk column).
+    fn ctid(&self) -> Option<types::Datum> {
+        None
+    }
     /// `EndForeignScan`, after the last row.
     fn end(&mut self, cx: &ExecCx) -> Result<()>;
 }
@@ -100,6 +141,33 @@ pub(crate) trait FdwRoutine: Sync {
         verbose: bool,
         out: &mut crate::explain::format::Out,
     );
+
+    /// `PlanForeignModify`: the `fdw_private` of a result relation of the
+    /// statement; `None` where the wrapper can't write (`CheckValidResultRel`
+    /// then refuses the statement).
+    fn plan_modify(&self, _m: &ModifyRel) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+
+    /// `BeginForeignModify` (never for EXPLAIN without ANALYZE).
+    fn begin_modify(
+        &self,
+        _cx: &ExecCx,
+        _relid: Oid,
+        _op: CmdType,
+        _private: &[String],
+    ) -> Result<Box<dyn ForeignModifyState>> {
+        unreachable!("plan_modify returned no plan")
+    }
+
+    /// `ExplainForeignModify`.
+    fn explain_modify(
+        &self,
+        _private: &[String],
+        _verbose: bool,
+        _out: &mut crate::explain::format::Out,
+    ) {
+    }
 
     /// `AnalyzeForeignTable`: the table's pages if it can be analyzed.
     fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
@@ -184,6 +252,7 @@ pub(crate) fn scan_node(
     relid: Oid,
     cols: &[i16],
     qual: Vec<Expr>,
+    lock: &'static str,
 ) -> Result<(Vec<Expr>, Option<Box<ForeignScan>>)> {
     if cat.rel(relid).is_none_or(|r| r.relkind != b'f') {
         return Ok((qual, None));
@@ -194,6 +263,7 @@ pub(crate) fn scan_node(
         relid,
         cols,
         width: 0,
+        lock,
     };
     let (qual, private) = r.get_plan(&rel, qual.clone())?;
     Ok((qual, Some(Box::new(ForeignScan { private }))))
@@ -231,16 +301,16 @@ pub(crate) fn check_result_rels(cat: &CatalogSnapshot, plan: &crate::nodes::Plan
         operation,
         relid,
         children,
+        fdw_modify,
         ..
     } = plan
     else {
         return Ok(());
     };
     let relids = std::iter::once(*relid).chain(children.iter().map(|c| c.relid));
-    match relids
-        .into_iter()
-        .find(|r| cat.rel(*r).is_some_and(|r| r.relkind == b'f'))
-    {
+    match relids.into_iter().find(|r| {
+        cat.rel(*r).is_some_and(|c| c.relkind == b'f') && !fdw_modify.iter().any(|f| f.0 == *r)
+    }) {
         Some(r) => Err(result_rel_error(cat, r, *operation)),
         None => Ok(()),
     }
