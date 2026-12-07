@@ -118,7 +118,7 @@ pub fn set_prunable(page: &mut [u8], xid: u32) {
     }
 }
 
-fn set_item_id(page: &mut [u8], n: u16, id: ItemId) {
+pub fn set_item_id(page: &mut [u8], n: u16, id: ItemId) {
     let w = id.off as u32 & 0x7FFF | (id.flags as u32 & 3) << 15 | (id.len as u32) << 17;
     let at = HEADER_SIZE + (n as usize - 1) * 4;
     page[at..at + 4].copy_from_slice(&w.to_le_bytes());

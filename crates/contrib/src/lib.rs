@@ -82,6 +82,9 @@ pub fn is_module(module: &str) -> bool {
             | "amcheck"
             | "pgstattuple"
             | "pg_visibility"
+            | "pg_surgery"
+            | "pg_prewarm"
+            | "pg_buffercache"
             // trigger functions and others that run queries live in crates/query
             | "lo"
             | "autoinc"

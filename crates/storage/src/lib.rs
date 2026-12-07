@@ -506,6 +506,11 @@ impl Cluster {
         Ok(buf)
     }
 
+    /// The shared buffer pool (pg_buffercache reads its descriptors).
+    pub fn buffers(&self) -> &bufmgr::Buffers {
+        &self.buffers
+    }
+
     /// `smgrnblocks` of any fork (0 if it doesn't exist).
     pub fn fork_nblocks(&self, rel: RelFileLocator, fork: Fork) -> Result<u32> {
         self.buffers.nblocks(&self.smgr, rel, fork)

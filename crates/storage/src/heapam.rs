@@ -1983,3 +1983,117 @@ pub fn visibilitymap_count(c: &Cluster, rel: RelFileLocator) -> Result<(u32, u32
     }
     Ok((visible, frozen))
 }
+
+/// contrib/pg_surgery `heap_force_kill` (`kill`) / `heap_force_freeze`: the
+/// pages changed are logged as full-page images when the pool guard drops
+/// (`XLOG_FPI`, the record stock writes too, VM page included).
+// matches contrib/pg_surgery/heap_surgery.c heap_force_common
+// ponytail: no cleanup lock on the heap page (LockBufferForCleanup).
+pub fn force_surgery(
+    x: &Transaction,
+    rel: RelFileLocator,
+    relname: &str,
+    kill: bool,
+    mut tids: Vec<Tid>,
+) -> Result<()> {
+    use crate::heap::{HEAP_KEYS_UPDATED, HEAP_MOVED, HEAP_XMAX_INVALID, HEAP_XMIN_FROZEN};
+    let c = x.cluster();
+    tids.sort();
+    let mut pool = c.buffers.write();
+    let nblocks = pool.nblocks(&c.smgr, rel, Fork::Main)?;
+    let notice = |m: &'static str, a: Vec<errors::Arg>| {
+        x.notice(errors::PgError::new(
+            errors::Severity::Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            m,
+            a,
+        ))
+    };
+    let mut i = 0;
+    while i < tids.len() {
+        let blk = tids[i].0;
+        let j = i + tids[i..].iter().take_while(|t| t.0 == blk).count();
+        let group = &tids[i..j];
+        i = j;
+        if blk >= nblocks {
+            notice(
+                "skipping block %u for relation \"%s\" because the block number is out of range",
+                errors::args![blk, relname],
+            );
+            continue;
+        }
+        let snapshot = c.read_page(rel, Fork::Main, blk)?;
+        let maxoff = page::max_offset(&snapshot[..]);
+        let mut offs = Vec::new();
+        for &(_, off) in group {
+            let a = || errors::args![blk, off as u32, relname];
+            if off == 0 || off > maxoff {
+                notice(
+                    "skipping tid (%u, %u) for relation \"%s\" because the item number is out of range",
+                    a(),
+                );
+                continue;
+            }
+            let id = page::item_id(&snapshot[..], off);
+            match id.flags {
+                page::LP_REDIRECT => notice(
+                    "skipping tid (%u, %u) for relation \"%s\" because it redirects to item %u",
+                    errors::args![blk, off as u32, relname, id.off as u32],
+                ),
+                page::LP_DEAD => notice(
+                    "skipping tid (%u, %u) for relation \"%s\" because it is marked dead",
+                    a(),
+                ),
+                page::LP_UNUSED => notice(
+                    "skipping tid (%u, %u) for relation \"%s\" because it is marked unused",
+                    a(),
+                ),
+                _ => offs.push(off),
+            }
+        }
+        offs.dedup();
+        if offs.is_empty() {
+            continue;
+        }
+        let mut was_visible = false;
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        for off in offs {
+            let id = page::item_id(&p[..], off);
+            if kill {
+                let flags = page::header(&p[..]).flags;
+                page::set_item_id(
+                    &mut p[..],
+                    off,
+                    page::ItemId {
+                        flags: page::LP_DEAD,
+                        ..id
+                    },
+                );
+                if flags & PD_ALL_VISIBLE != 0 {
+                    page::set_flags(&mut p[..], flags & !PD_ALL_VISIBLE);
+                    was_visible = true;
+                }
+                continue;
+            }
+            let at = id.off as usize;
+            put_ctid(&mut p[at..], (blk, off));
+            let m = u16::from_le_bytes([p[at + 20], p[at + 21]]);
+            p[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+            p[at + 4..at + 8].copy_from_slice(&0u32.to_le_bytes());
+            if m & HEAP_MOVED != 0 {
+                // HEAP_MOVED_OFF: xvac invalid, else frozen
+                let xvac: u32 = if m & 0x4000 != 0 { 0 } else { 2 };
+                p[at + 8..at + 12].copy_from_slice(&xvac.to_le_bytes());
+            }
+            let m = (m & !0xFFF0) | HEAP_XMIN_FROZEN | HEAP_XMAX_INVALID;
+            p[at + 20..at + 22].copy_from_slice(&m.to_le_bytes());
+            let m2 = u16::from_le_bytes([p[at + 18], p[at + 19]]);
+            let m2 = m2 & !HEAP_HOT_UPDATED & !HEAP_KEYS_UPDATED;
+            p[at + 18..at + 20].copy_from_slice(&m2.to_le_bytes());
+        }
+        if was_visible {
+            vm_clear(&mut pool, c, rel, blk, 3)?;
+        }
+    }
+    Ok(())
+}
