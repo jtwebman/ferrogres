@@ -21,3 +21,21 @@ with w as materialized (select 1 from g328 group by s) select count(m328.n) from
 with w as materialized (select 1 x from g328 group by s) select m328.n, w.x from w, m328 order by 1;
 with w as materialized (select s from g328 order by s desc, length(s)) select w.s, m328.n from w, m328 where m328.n < 2 order by 1;
 with recursive r as ((select 1 x from g328 group by s order by s limit 2) union all select x+1 from r where x < 3) select count(m328.n), sum(r.x) from r, m328;
+-- P1-334: a CTE whose WindowAgg keeps a resjunk PARTITION BY column, read by two or three CteScans
+create temp table t334 as select i id, (i * 7) % 13 - 3 a, i % 3 = 0 f, (array['a', 'b', 'ab', ''])[i % 4 + 1] s from generate_series(1, 60) i;
+create temp table u334 as select i id, i % 5 - 1 a from generate_series(1, 6) i;
+analyze t334; analyze u334;
+with w0 as (select min(1) over (partition by t334.a) c0 from t334) select count(*) from w0 x7, (select min(-100) over () from w0 x8 offset 0) s where x7.c0 > s.min;
+with w0 as (select min(1) over (partition by t334.a) c0 from t334) select count(*) from (select min(-100) over () from w0 x8 offset 0) s, w0 x7 where x7.c0 > s.min;
+with w0 as (select a, sum(id) over (partition by f order by id) c0 from t334) select x.a, x.c0, y.a, y.c0 from w0 x join w0 y on x.c0 = y.c0 and x.a < y.a order by 1, 2, 3, 4 limit 8;
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+set enable_material = off;
+with w0 as (select id, rank() over (partition by a order by s) c0 from t334) select u334.id, count(*), sum(w0.c0) from u334 join w0 on w0.id > u334.a group by 1 order by 1;
+with w0 as (select id, rank() over (partition by a order by s) c0 from t334) select count(*) from w0 x, w0 y, u334 where x.c0 = y.c0 and u334.a < x.id;
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset enable_material;
+with w0 as materialized (select a c0, count(*) over (partition by s order by id) c1 from t334) select (select count(*) from w0), (select sum(c1) from w0 where c0 > 0), count(*) from w0 x, w0 y where x.c1 = y.c1;
+with w0 as materialized (select a c0 from t334 order by f, s) select x.c0, y.c0, z.c0 from w0 x, w0 y, w0 z where x.c0 = y.c0 + 1 and y.c0 = z.c0 + 1 order by 1, 2, 3 limit 5;
+with recursive r(n, k) as (select 1, count(*) over (partition by a) from u334 union all select n + 1, k from r where n < 3) select n, sum(k), count(*) from r group by n order by n;
