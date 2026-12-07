@@ -562,6 +562,36 @@ impl<'a> Spi<'a> {
         format_type_be(cat, self.sp(), t)
     }
 
+    /// `CheckCachedPlan` for `plan`, made or last found good with catalogs
+    /// `then`: if it looks good with the session's catalogs, lock the
+    /// relations it uses (a lock not held yet takes up the catalogs
+    /// committed meanwhile, [`crate::Session::accept_invalidations`]) and
+    /// look again. The catalogs it is good with, or `None`: plan it again.
+    // matches src/backend/utils/cache/plancache.c CheckCachedPlan
+    pub fn recheck(
+        &self,
+        plan: &SpiPlan,
+        then: &Arc<CatalogSnapshot>,
+    ) -> Result<Option<Arc<CatalogSnapshot>>> {
+        let now = self.catalog()?;
+        if !plan.catalog_valid(then, &now) {
+            return Ok(None);
+        }
+        for s in &plan.stmts {
+            if let SpiStmt::Planned { query, .. } = s {
+                self.lock_query(query)?;
+            }
+        }
+        let after = self.catalog()?;
+        Ok(plan.catalog_valid(&now, &after).then_some(after))
+    }
+
+    /// `AcquireExecutorLocks` for one query: its relations, in the modes
+    /// parse analysis takes.
+    pub(crate) fn lock_query(&self, query: &Query) -> Result<()> {
+        self.with_ctx_nosnap(|ctx| crate::lockcmds::lock_query(ctx, query, None))
+    }
+
     /// `SPI_prepare_extended`: parse `sql` in `mode` and analyze and plan
     /// it with `hooks` resolving names. Error positions are within `sql`.
     pub fn prepare(
@@ -570,19 +600,35 @@ impl<'a> Spi<'a> {
         mode: RawParseMode,
         hooks: Option<&dyn ParamHooks>,
     ) -> Result<SpiPlan> {
-        let cat = self.catalog()?;
         let mut notices = Vec::new();
         let raws = parser::raw_parser_mode(sql, mode, Default::default(), &mut notices);
         self.session().notices.borrow_mut().extend(notices);
-        let mut stmts = Vec::new();
-        for raw in raws? {
-            stmts.push(self.prepare_one(&cat, sql, raw, hooks)?);
+        self.prepare_raws(sql, &raws?, hooks)
+    }
+
+    /// Analyze and plan `raws` on the session's catalogs. Analysis locks
+    /// the relations a statement uses; a lock that took up committed
+    /// catalog changes ([`crate::Session::accept_invalidations`]) has them
+    /// all analyzed again on those (stock's relcache is current at once).
+    fn prepare_raws(
+        &self,
+        sql: &str,
+        raws: &[RawStmt],
+        hooks: Option<&dyn ParamHooks>,
+    ) -> Result<SpiPlan> {
+        loop {
+            let cat = self.catalog()?;
+            let stmts = (raws.iter())
+                .map(|raw| self.prepare_one(&cat, sql, raw.clone(), hooks))
+                .collect::<Result<Vec<_>>>()?;
+            if self.session().accepted_catalog(&cat).is_none() {
+                return Ok(SpiPlan {
+                    catalog: cat,
+                    sql: sql.into(),
+                    stmts,
+                });
+            }
         }
-        Ok(SpiPlan {
-            catalog: cat,
-            sql: sql.into(),
-            stmts,
-        })
     }
 
     /// `_SPI_prepare_oneshot_plan` + `_SPI_execute_plan` over the raw parse
@@ -604,14 +650,8 @@ impl<'a> Spi<'a> {
         let raws = raws?;
         let n = raws.len();
         let mut last = None;
-        for (i, raw) in raws.into_iter().enumerate() {
-            let cat = self.catalog()?;
-            let st = self.prepare_one(&cat, sql, raw, hooks)?;
-            let plan = SpiPlan {
-                catalog: cat,
-                sql: sql.into(),
-                stmts: vec![st],
-            };
+        for (i, raw) in raws.iter().enumerate() {
+            let plan = self.prepare_raws(sql, std::slice::from_ref(raw), hooks)?;
             check(&plan, i + 1 == n)?;
             last = Some(self.execute(&plan, params, limit)?);
         }
@@ -670,6 +710,8 @@ impl<'a> Spi<'a> {
         crate::aclchk::mark(cat, &mut query, Some(&raw.stmt));
         let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
         crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
+        // parserOpenTable, AcquireRewriteLocks
+        self.lock_query(&query)?;
         let perms = crate::aclchk::perms_of(&query);
         // pg_plan_queries: costed with the session's planner settings
         let mut env =
@@ -785,7 +827,7 @@ impl<'a> Spi<'a> {
         // AcquireExecutorLocks: the plan's relations, at each run; a lock
         // not held yet takes up committed catalog changes
         // (matches src/backend/utils/cache/plancache.c AcquireExecutorLocks)
-        self.with_ctx_nosnap(|ctx| crate::lockcmds::lock_query(ctx, query, None))?;
+        self.lock_query(query)?;
         let snap = self.next_snapshot()?;
         let mut cx = ExecCx::new(
             self.xact.cluster(),
@@ -916,6 +958,8 @@ impl<'a> Spi<'a> {
                 "%s is not allowed in a non-volatile function", what
             ));
         }
+        // SPI_cursor_open's GetCachedPlan: AcquireExecutorLocks
+        self.lock_query(query)?;
         let cat = &plan.catalog;
         let tl = match query.command_type {
             CmdType::Select => &query.target_list,

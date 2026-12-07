@@ -1019,7 +1019,17 @@ impl Session {
             // LOCK first in a REPEATABLE READ transaction doesn't fix its
             // snapshot, and holds back no WaitForOlderSnapshots
             true => self.xact.tx()?.unregistered_snapshot(),
-            false => self.xact.statement_snapshot(xact_snapshot, serializable)?,
+            false => match &self.kept_snapshot {
+                Some(Some(s)) => s.clone(),
+                kept => {
+                    let keep = kept.is_some();
+                    let s = self.xact.statement_snapshot(xact_snapshot, serializable)?;
+                    if keep {
+                        self.kept_snapshot = Some(Some(s.clone()));
+                    }
+                    s
+                }
+            },
         };
         // a DETACH CONCURRENTLY the snapshot sees: the partition is gone
         let catalog = (self.catalog).for_snapshot(self.xact.tx()?.cluster(), &snapshot);
@@ -1133,7 +1143,11 @@ impl Session {
                 | Stmt::CheckPoint(_)
                 | Stmt::Wait(_)
         );
+        // EXECUTE's snapshot comes before GetCachedPlan's locks
+        // (PortalRunUtility): its restart after a lock wait keeps it
+        self.kept_snapshot = matches!(stmt, Stmt::Execute(_)).then_some(None);
         let r = self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx));
+        self.kept_snapshot = None;
         self.no_snapshot = false;
         self.query.nonatomic.set(false);
         let r = r?;

@@ -260,6 +260,8 @@ enum Source {
 /// One planned query of a statement.
 struct Step {
     planned: crate::plan::Planned,
+    /// What it was planned from (its relations are locked at each run).
+    query: Query,
     /// Checked at each run (`ExecCheckPermissions`).
     perms: crate::aclchk::Perms,
     command: CmdType,
@@ -489,6 +491,7 @@ impl Body {
             has_rls |= q.has_row_security;
             steps.push(Step {
                 planned: crate::plan::plan(cat, q)?,
+                query: q.clone(),
                 perms: crate::aclchk::perms_of(q),
                 command: q.command_type,
             });
@@ -1012,23 +1015,59 @@ impl SqlFnCall {
     }
 
     fn run_inner(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
-        let body = self.body(&cx.io)?;
+        let session = cx.io.env.map(|e| e.session);
+        // The catalogs after a utility statement (later statements see
+        // them), or the committed ones a lock wait of this statement took
+        // up (Session::accept_invalidations).
+        let mut newcat = session.and_then(|s| s.accepted_catalog(cx.io.cat));
+        macro_rules! io_at {
+            ($cat:expr) => {
+                IoCx {
+                    cat: $cat,
+                    sp: cx.io.sp,
+                    cfg: cx.io.cfg,
+                    dt: cx.io.dt,
+                    env: cx.io.env,
+                }
+            };
+        }
+        let body = self.body(&io_at!(newcat.as_deref().unwrap_or(cx.io.cat)))?;
         let n = body.len();
         let mut snap = cx.snapshot.clone();
         let mut fresh = false;
         let mut out = (Vec::new(), false);
-        // The catalogs after a utility statement (later statements see them).
-        let mut newcat: Option<std::sync::Arc<CatalogSnapshot>> = None;
         for i in 0..n {
             let ctx = |e| add_context(e, body.statement_context(i));
-            let io = IoCx {
-                cat: newcat.as_deref().unwrap_or(cx.io.cat),
-                sp: cx.io.sp,
-                cfg: cx.io.cfg,
-                dt: cx.io.dt,
-                env: cx.io.env,
-            };
-            let p = body.prepare(i, &io).map_err(ctx)?;
+            let mut io = io_at!(newcat.as_deref().unwrap_or(cx.io.cat));
+            let mut p = body.prepare(i, &io).map_err(ctx)?;
+            // GetCachedPlan: lock what the plan uses; DDL committed
+            // meanwhile that changes it plans this statement and the rest
+            // again on the catalogs the locks took up
+            // (matches src/backend/utils/cache/plancache.c CheckCachedPlan)
+            if p.special.is_none()
+                && let Some(s) = session
+                && let Some(spi) = crate::spi::Spi::from_exec(cx, body.readonly)
+            {
+                let before = s.catalog.borrow().clone();
+                for st in &p.steps {
+                    spi.lock_query(&st.query).map_err(ctx)?;
+                }
+                let took_up = |now: &std::sync::Arc<CatalogSnapshot>| {
+                    !before
+                        .as_ref()
+                        .is_some_and(|b| std::sync::Arc::ptr_eq(b, now))
+                };
+                if let Some(now) = s.accepted_catalog(io.cat).filter(took_up) {
+                    let rels: Vec<Oid> = p.steps.iter().flat_map(|s| s.perms.relids()).collect();
+                    let stale = !io.cat.plan_still_valid(&now, &rels);
+                    newcat = Some(now);
+                    io = io_at!(newcat.as_deref().unwrap());
+                    if stale {
+                        body.stmts.borrow_mut().truncate(i);
+                        p = body.prepare(i, &io).map_err(ctx)?;
+                    }
+                }
+            }
             if let Some(special) = &p.special {
                 let sql = match &body.src {
                     Source::Text(t, _) => t.as_str(),
