@@ -9311,7 +9311,7 @@ impl Planner<'_, '_> {
         mark_projecting_scan(&mut plan, false);
         let nactive = active.len();
         let mut top_qual = Vec::new();
-        // make_pathkeys_for_window: keys a WHERE clause equates to a
+        // make_pathkeys_for_window: constant keys and keys a WHERE clause equates to a
         // constant or to an earlier key are redundant (PARTITION BY drops
         // them; ORDER BY keeps them for peers and RANGE offsets, the sort
         // doesn't need them).
@@ -9324,8 +9324,9 @@ impl Planner<'_, '_> {
         }
         let redundant = |sc: &SortGroupClause, before: &[SortGroupClause]| {
             let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
-            indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(sc), &where_quals)
-                .is_some_and(|k| k.is_empty())
+            const_sort_key(cat, q, sc)
+                || indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(sc), &where_quals)
+                    .is_some_and(|k| k.is_empty())
                 || before.iter().any(|b| {
                     let be = &q.target_list[sort_group_col(&q.target_list, b)].expr;
                     b.tle_sort_group_ref == sc.tle_sort_group_ref

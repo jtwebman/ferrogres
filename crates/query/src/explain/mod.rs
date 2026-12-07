@@ -2083,10 +2083,12 @@ impl<'a> Ex<'a> {
                 }
                 // a constant sort column of the child's tlist is shown as
                 // it is (ruleutils.c: a Const needs no parentheses; under
-                // grouping sets it is a nullable grouped column)
+                // grouping sets it is a nullable grouped column); a window
+                // key too (show_window_keys), not over a WindowAgg (its
+                // tlist references its input's)
                 Some(c)
-                    if sk.is_some()
-                        && matches!(*c.expr, Expr::Const(_))
+                    if (sk.is_some() || !group && !matches!(child, Plan::WindowAgg { .. }))
+                        && let Some(c) = self.winkey_const(&c)
                         && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets) =>
                 {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
@@ -3343,7 +3345,8 @@ impl<'a> Ex<'a> {
                         | Plan::Unique { child, .. }
                         | Plan::Limit { child, .. }
                         | Plan::LockRows { child, .. }
-                        | Plan::Gather { child, .. } => source(child),
+                        | Plan::Gather { child, .. }
+                        | Plan::WindowAgg { child, .. } => source(child),
                         Plan::SetOp { left, .. } => source(left),
                         Plan::Result { .. } => Some(p),
                         _ => None,
@@ -3351,10 +3354,15 @@ impl<'a> Ex<'a> {
                 }
                 // (in a grouping sets query a grouped constant is a
                 // PlaceHolderVar, flatten_group_exprs: a reference)
-                let own_const = matches!(&*c.expr, Expr::Const(_))
-                    && !matches!(sh.p, Plan::Result { .. })
+                // (a WindowAgg's own key columns are references to its input)
+                let own_const = !matches!(sh.p, Plan::Result { .. } | Plan::WindowAgg { .. })
                     && source(sh.p).is_some()
                     && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets);
+                let c = match own_const {
+                    true => self.winkey_const(&c).unwrap_or(c),
+                    false => c,
+                };
+                let own_const = own_const && matches!(&*c.expr, Expr::Const(_));
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
                 } else if own_const {

@@ -39,3 +39,11 @@ SELECT a, 2 + 1 AS k, (2 + 1) * 10 FROM t4 GROUP BY CUBE (a, 2 + 1) ORDER BY 1, 
 -- (3b) the gating Result passes its child's columns (a PlaceHolderVar) through
 SELECT x9.a, q19.* FROM (p AS x9 FULL JOIN (SELECT true AS c0, x15.a FROM t4 AS x15 WHERE (SELECT (DATE '2024-01-01' = max(DATE '2024-01-01')) AS c0 FROM p AS x16)) AS q19 ON (x9.a = q19.a)) ORDER BY 1, 2, 3;
 SELECT count(x9.f) FROM (p AS x9 FULL JOIN (SELECT true AS c0 FROM e AS x15 WHERE (SELECT (DATE '2024-01-01' <> max(DATE '2024-01-01')) AS c0 FROM p AS x16)) AS q19 ON (x9.f = q19.c0));
+-- P1-335: plan shapes found by qfuzz.
+-- (1) constant window keys: dropped from PARTITION BY, kept but not sorted on in ORDER BY
+EXPLAIN (COSTS OFF) SELECT sum(a) OVER (PARTITION BY 'a' ORDER BY DATE '2024-01-01' DESC) FROM t1;
+EXPLAIN (COSTS OFF) SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1) FROM t1;
+EXPLAIN (COSTS OFF) SELECT rank() OVER (ORDER BY 1), a FROM t1 ORDER BY a;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1), rank() OVER (ORDER BY 'x'::text, a) FROM t1;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT sum(a) OVER (ORDER BY 1), count(*) OVER (PARTITION BY b ORDER BY 1) FROM t1 ORDER BY 1;
+SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1), rank() OVER (ORDER BY 'x'::text, a) FROM t1 ORDER BY 1, 2;
