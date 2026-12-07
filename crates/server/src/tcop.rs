@@ -310,6 +310,7 @@ fn to_binary(
     dt: &types::DateTimeConfig,
     typ: u32,
     text: &[u8],
+    conv: Conv,
 ) -> Result<Vec<u8>, PgError> {
     // voidsend sends nothing (pg_proc.dat void_send).
     if typ == 2278 {
@@ -322,11 +323,27 @@ fn to_binary(
             "no binary output function available for type %s", name
         ));
     };
-    Ok((io.send)(&io.input_with(
-        &String::from_utf8_lossy(text),
-        -1,
-        dt,
-    )?))
+    let mut b = (io.send)(&io.input_with(&String::from_utf8_lossy(text), -1, dt)?);
+    // the send functions that use pq_sendtext (after jsonb's and jsonpath's
+    // version byte) send the client encoding
+    // ponytail: not for arrays, composites, tsvector, xml (their elements).
+    if !conv.is_none() {
+        let skip = match cat.typ(typ).and_then(|t| cat.proc(t.typsend)) {
+            Some(p) => match p.proname.as_str() {
+                "textsend" | "unknownsend" | "namesend" | "bpcharsend" | "varcharsend"
+                | "json_send" | "enum_send" => Some(0),
+                "jsonb_send" | "jsonpath_send" => Some(1),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(k) = skip.filter(|&k| b.len() >= k) {
+            let mut t = b.split_off(k);
+            conv.to_client(&mut t)?;
+            b.append(&mut t);
+        }
+    }
+    Ok(b)
 }
 
 /// [`to_binary`], with the OID alias types (regclass...) sent by
@@ -335,15 +352,15 @@ fn to_binary_ctx(
     ctx: &query::QueryCtx,
     cat: &catalog::CatalogSnapshot,
     dt: &types::DateTimeConfig,
-    typ: u32,
-    text: &[u8],
+    (typ, text): (u32, &[u8]),
+    conv: Conv,
 ) -> Result<Vec<u8>, PgError> {
     if query::is_alias_type(typ)
         && let Some(b) = query::alias_send(ctx, typ, &String::from_utf8_lossy(text))?
     {
         return Ok(b);
     }
-    to_binary(cat, dt, typ, text)
+    to_binary(cat, dt, typ, text, conv)
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -544,7 +561,7 @@ impl Session {
                     for (i, (v, c)) in row.iter_mut().zip(cols.iter().flatten()).enumerate() {
                         if let Some(t) = v {
                             if format(formats, i) == 1 {
-                                *t = to_binary_ctx(ctx, &cat, &dt, c.type_oid, t)?;
+                                *t = to_binary_ctx(ctx, &cat, &dt, (c.type_oid, t), conv)?;
                             } else {
                                 conv.to_client(t)?;
                             }
@@ -1525,6 +1542,7 @@ impl Session {
         self.notices.extend(r.notices);
         let dt = self.datetime_config();
         let cat = self.catalog.clone();
+        let conv = self.conv();
         let mut rows = None;
         if let Some((cols, text)) = r.rows {
             let out = self.with_query_ctx(|ctx| {
@@ -1533,9 +1551,13 @@ impl Session {
                     let mut o: Row = Vec::with_capacity(row.len());
                     for (v, c) in row.into_iter().zip(&cols) {
                         o.push(match v {
-                            Some(t) if binary => {
-                                Some(to_binary_ctx(ctx, &cat, &dt, c.type_oid, t.as_bytes())?)
-                            }
+                            Some(t) if binary => Some(to_binary_ctx(
+                                ctx,
+                                &cat,
+                                &dt,
+                                (c.type_oid, t.as_bytes()),
+                                conv,
+                            )?),
                             v => v.map(String::into_bytes),
                         });
                     }
@@ -2370,13 +2392,14 @@ impl Session {
             {
                 let dt = self.datetime_config();
                 let cat = self.catalog.clone();
+                let conv = self.conv();
                 self.with_query_ctx(|ctx| {
                     for r in &mut rows {
                         for (i, (v, c)) in r.iter_mut().zip(cols).enumerate() {
                             if let Some(t) = v
                                 && format(&formats, i) == 1
                             {
-                                *t = to_binary_ctx(ctx, &cat, &dt, c.type_oid, t)?;
+                                *t = to_binary_ctx(ctx, &cat, &dt, (c.type_oid, t), conv)?;
                             }
                         }
                     }
