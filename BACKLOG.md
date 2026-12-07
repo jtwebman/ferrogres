@@ -2260,6 +2260,36 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P1-325
 - owns: crates/contrib/src/pg_trgm*, crates/query jsonpath, crates/types/src/case_mode.rs
 - do: from P1-325: pg_trgm lowercases ASCII only and treats only ASCII as word chars (stock uses the database ctype); jsonpath .lower()/.upper() use ASCII instead of the default collation's mode; libc ctype in single-byte encodings is treated as the UTF-8 path.
+
+### P1-328 wire: rows of a failed statement sent after ErrorResponse (protocol desync) + by-ref Datum errors in RANGE windows/Materialize
+- status: doing (p1-328)
+- deps: P0-9
+- owns: crates/server (simple-query error path), crates/query/src/exec (window RANGE frame, Materialize/CTE scan slot values)
+- do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) `SELECT 1.00 FROM (SELECT count(x1.s) OVER (ORDER BY x1.n RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t2 x1) q; SELECT 1;` sends ErrorResponse+ReadyForQuery then 2 stray rows that the next statement receives; nothing may follow a statement's ErrorResponse. (2) that query alone: "by-reference Datum used as by-value" (numeric RANGE ordering with NULLs). (3) `create temp table g as select (i%3)::text s from generate_series(1,10) i; insert into g values (null); create temp table m as select i::numeric(10,2) n from generate_series(1,4) i; analyze g; analyze m; WITH w AS MATERIALIZED (SELECT 1 FROM g GROUP BY s) SELECT count(m.n) FROM w, m;` stock 16, ferrogres 12 (NestLoop+Materialize loses by-ref values; a variant errors "by-value Datum used as by-reference").
+
+### P1-329 planner: wrong results from subquery handling (hashed EXISTS-as-ANY unknownEqFalse, IN pullup losing a correlated qual, one-time filter under FULL JOIN, GROUPING SETS constant key)
+- status: todo
+- deps: P0-9
+- owns: crates/query/src/plan (subselect, pullup, setrefs/createplan gating quals, grouping sets)
+- do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) hashed EXISTS->ANY subplan returns NULL: add unknown_eq_false to SubPlan (subselect.c build_subplan; set for this and top-level ANY): `SELECT count(*) FROM p x21 WHERE (NOT EXISTS (SELECT 1 FROM t1 x23 JOIN t1 x24 ON x23.id=x24.a WHERE x23.a=x21.a)) IS NULL` stock 0 vs 56. (2) `SELECT count(*) FROM t1 x1, t3 x11 WHERE x1.ts IN (SELECT x11.ts FROM t3 x15 WHERE EXISTS (SELECT 1 FROM t4 x16 WHERE x15.d >= x1.d))` stock 23 vs 27 (d >= x1.d lost). (3) `SELECT count(*) FROM t4 a FULL JOIN (SELECT 1 FROM t4 b WHERE (SELECT true FROM e)) q ON true` stock 6 vs 36 (no One-Time Filter). (4) `SELECT length(1::text) FROM t4 WHERE false GROUP BY GROUPING SETS ((1::text), ())` stock NULL vs 1.
+
+### P1-330 planner errors where stock succeeds: "variable not found in subplan target list", "Aggref found in non-Agg plan node"
+- status: todo
+- deps: P0-9
+- owns: crates/query/src/plan (setrefs, window folding, lateral DISTINCT on partitions, parallel agg)
+- do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) most frequent fuzzer hit: `SELECT CASE WHEN true THEN 1 ELSE max(1) OVER (PARTITION BY x.id) END FROM t4 x`. (2) `SELECT 1 FROM p x1 JOIN LATERAL (SELECT DISTINCT x1.d FROM e) q ON true WHERE x1.d = DATE '2024-01-01'`. (3) Aggref in non-Agg node with parallel settings: repro on branch p0-9 build/qfuzz/10-307.sql (rerun `scripts/qfuzz.sh 10` to regenerate).
+
+### P1-331 RowDescription typmods: set operations, NULLIF, COALESCE
+- status: todo
+- deps: P0-9
+- owns: crates/query/src/analyze (select_common_typmod)
+- do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). set ops report the left input's typmod (`SELECT n FROM t1 INTERSECT SELECT 1.00 FROM t1` -> numeric(10,2)); NULLIF keeps arg 1's typmod; `COALESCE(NULL::numeric, a::numeric(12,2))` is -1 in stock. Also stock picks SetOp (sorted) where we pick HashSetOp for constant keys.
+
+### P0-10 qfuzz in check.sh once clean
+- status: todo
+- deps: P1-328, P1-329, P1-330, P1-331
+- owns: scripts/check.sh, scripts/qfuzz.sh
+- do: once the P0-9 findings are fixed, run qfuzz over seeds that are clean as a short check.sh step (fixed seeds, ~200 queries); keep a longer run for the lead's batch runs. Extend qgen with recursive CTEs, ntile, lag/lead.
 ### P2-64 autovacuum: launcher and workers (threads), thresholds, anti-wraparound
 - status: doing (p2-64)
 - deps: P1-141
