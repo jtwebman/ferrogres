@@ -2427,6 +2427,12 @@ impl Rel<'_, '_> {
                 set.clone()
             };
             if self.nppi > 0 {
+                // get_join_index_paths: a column's join clauses before its
+                // restriction clauses
+                let mut plain = plain;
+                for cs in &mut plain {
+                    cs.sort_by_key(|c| !self.is_join(c));
+                }
                 // get_index_paths of the restriction clauses alone (plain
                 // paths for the bitmap scans), then with the join clauses
                 let rset: Vec<Vec<IClause>> = (plain.iter())
