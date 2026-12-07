@@ -496,9 +496,8 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         // claim it unless another worker is on it
         {
             let mut ws = shared.autovac.lock().unwrap();
-            if ws.iter().any(|w| {
-                w.pid != pid && (w.shared_rel || w.db == db) && w.table == relid && relid != 0
-            }) {
+            if (ws.iter()).any(|w| w.pid != pid && (w.shared_rel || w.db == db) && w.table == relid)
+            {
                 concurrent = true;
                 continue;
             }
