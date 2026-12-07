@@ -112,6 +112,9 @@ pub(crate) fn column_opclass(
             siglen: siglen.unwrap_or(contrib::TRGM_GIST_SIGLEN_DEFAULT),
         }));
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
+        return Ok(Arc::new(contrib::CubeGist));
+    }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
             Arc::new(types::gist::TsvectorOps {
