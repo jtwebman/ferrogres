@@ -1,16 +1,14 @@
 //! contrib/amcheck (verify_common.c, verify_nbtree.c, verify_gin.c, verify_heapam.c).
 //!
-//! ponytail: structural checks only (page and line pointer sanity, btree
-//! sibling/level links); no key-order, heapallindexed, rootdescend, posting
-//! tree or tuple-header/visibility checks. Valid relations pass like stock;
-//! upgrade by porting the invariants from the C files.
+//! ponytail: no heavyweight locks (a check sees whatever pages are on disk at
+//! each read); heapallindexed fingerprints in a HashSet, not a Bloom filter.
 
 use super::funcs::{FnCx, Native, Rows};
 use super::pageinspect::{BtOpaque, Rel, bt_opaque, i32d, i64d, max_off, open, rows, s, txt};
 use errors::{PgError, Result, args, error, sqlstate};
 use std::collections::HashSet;
 use storage::nbtree::{self, BtIndex, ScanInsert};
-use storage::{BLCKSZ, Fork, RelFileLocator, Snapshot, Tid, heap, page};
+use storage::{BLCKSZ, Fork, RelFileLocator, Snapshot, Tid, gin, heap, page};
 use types::Datum;
 
 const BTREE_AM_OID: u32 = 403;
@@ -68,25 +66,6 @@ fn open_index<'a>(cx: &'a FnCx, a: &[Option<Datum>], am: u32) -> Result<Rel<'a>>
         .detail("Index is not valid.", vec![]));
     }
     Ok(r)
-}
-
-/// Line pointers must stay inside the page (`PageGetItemIdCareful`).
-fn check_items(r: &Rel, p: &[u8], blk: u32) -> Result<()> {
-    for n in 1..=max_off(p) {
-        let id = page::item_id(p, n);
-        if id.off as usize + id.len as usize > BLCKSZ {
-            return Err(error!(
-                sqlstate::INDEX_CORRUPTED,
-                "line pointer points past end of tuple space in index \"%s\"",
-                r.name.as_str()
-            )
-            .detail(
-                "Index tid=(%u,%u) lp_off=%u, lp_len=%u lp_flags=%u.",
-                args![blk, n as u32, id.off as u32, id.len as u32, id.flags as u32],
-            ));
-        }
-    }
-    Ok(())
 }
 
 // ---- verify_nbtree.c ----
@@ -1459,19 +1438,339 @@ impl BtCheck<'_> {
     }
 }
 
-fn gin_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let r = open_index(cx, a, GIN_AM_OID)?;
-    for blk in 1..r.nblocks(Fork::Main)? {
-        let p = r.page(Fork::Main, blk)?;
-        if page::is_new(&p[..]) {
+/// `GinScanItem` / `GinPostingTreeScanItem`.
+struct GinItem<K> {
+    depth: i32,
+    parent: Option<K>,
+    parentblk: u32,
+    blkno: u32,
+}
+
+/// `PageGetItemIdCareful` (verify_gin.c): the item's bytes.
+fn gin_item<'p>(r: &Rel, blk: u32, p: &'p [u8], off: u16) -> Result<&'p [u8]> {
+    let id = page::item_id(p, off);
+    let bad = |msg: &'static str| {
+        PgError::new(
+            errors::Severity::Error,
+            sqlstate::INDEX_CORRUPTED,
+            msg,
+            args![r.name.as_str()],
+        )
+        .detail(
+            "Index tid=(%u,%u) lp_off=%u, lp_len=%u lp_flags=%u.",
+            args![
+                blk,
+                off as u32,
+                id.off as u32,
+                id.len as u32,
+                id.flags as u32
+            ],
+        )
+    };
+    if id.off as usize + id.len as usize > BLCKSZ - 8 {
+        return Err(bad(
+            "line pointer points past end of tuple space in index \"%s\"",
+        ));
+    }
+    if id.flags != page::LP_NORMAL || id.len == 0 {
+        return Err(bad("invalid line pointer storage in index \"%s\""));
+    }
+    Ok(&p[id.off as usize..id.off as usize + id.len as usize])
+}
+
+/// `check_index_page`.
+fn gin_check_page(r: &Rel, p: &[u8], blk: u32) -> Result<()> {
+    let err = |msg: &'static str| {
+        PgError::new(
+            errors::Severity::Error,
+            sqlstate::INDEX_CORRUPTED,
+            msg,
+            args![r.name.as_str(), blk],
+        )
+    };
+    let corrupt = |msg| Err(err(msg).hint("Please REINDEX it.", vec![]));
+    if page::is_new(p) {
+        return corrupt("index \"%s\" contains unexpected zero page at block %u");
+    }
+    if page::header(p).special as usize != BLCKSZ - 8 {
+        return corrupt("index \"%s\" contains corrupted page at block %u");
+    }
+    let flags = gin::flags(p);
+    let msg = if flags & gin::GIN_DELETED != 0 {
+        if flags & gin::GIN_LEAF == 0 {
+            Some("index \"%s\" has deleted internal page %u")
+        } else if max_off(p) > 0 {
+            Some("index \"%s\" has deleted page %u with tuples")
+        } else {
+            None
+        }
+    } else if max_off(p) > MAX_INDEX_TUPLES_PER_PAGE {
+        Some("index \"%s\" has page %u with exceeding count of tuples")
+    } else {
+        None
+    };
+    match msg {
+        Some(m) => Err(err(m)),
+        None => Ok(()),
+    }
+}
+
+/// `gin_check_posting_tree_parent_keys_consistency`.
+fn gin_check_posting_tree(r: &Rel, root: u32) -> Result<()> {
+    let name = r.name.as_str();
+    let mut leafdepth = -1;
+    let mut stack = vec![GinItem::<Tid> {
+        depth: 0,
+        parent: None,
+        parentblk: INVALID_BLOCK,
+        blkno: root,
+    }];
+    while let Some(it) = stack.pop() {
+        let p = r.page(Fork::Main, it.blkno)?;
+        let p = &p[..];
+        // ItemPointerIsValid: the rightmost downlink's key is (0, 0)
+        let parentkey = it.parent.filter(|k| k.1 != 0);
+        if gin::flags(p) & gin::GIN_LEAF != 0 {
+            if leafdepth == -1 {
+                leafdepth = it.depth;
+            } else if it.depth != leafdepth {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\": internal pages traversal encountered leaf page unexpectedly on block %u",
+                    name,
+                    it.blkno
+                ));
+            }
+            let list = gin::btree::leaf_items(p);
+            if let (Some(k), Some(last)) = (parentkey, list.last())
+                && k < *last
+            {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\": tid exceeds parent's high key in postingTree leaf on block %u",
+                    name,
+                    it.blkno
+                ));
+            }
+            continue;
+        }
+        let maxoff = gin::opaque_maxoff(p);
+        let rightlink = gin::rightlink(p);
+        let pd_lower = page::header(p).lower;
+        // the C divides in size_t, so a short pd_lower wraps around
+        let lowersize = pd_lower as i64 - page::HEADER_SIZE as i64;
+        if (lowersize - 8) as u64 / 10 != maxoff as u64 {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
-                "index \"%s\" contains unexpected zero page at block %u",
-                r.name.as_str(),
-                blk
+                "index \"%s\" has unexpected pd_lower %u in posting tree block %u with maxoff %u)",
+                name,
+                pd_lower as u32,
+                it.blkno,
+                maxoff as u32
             ));
         }
-        check_items(&r, &p[..], blk)?;
+        let bound = gin::btree::right_bound(p);
+        if let Some(k) = parentkey
+            && rightlink != INVALID_BLOCK
+            && k != bound
+        {
+            return Err(error!(
+                sqlstate::INDEX_CORRUPTED,
+                "index \"%s\": posting tree page's high key (%u, %u) doesn't match the downlink on block %u (parent blk %u, key (%u, %u))",
+                name,
+                bound.0,
+                bound.1 as u32,
+                it.blkno,
+                it.parentblk,
+                k.0,
+                k.1 as u32
+            ));
+        }
+        for i in 1..=maxoff {
+            let (child, key) = gin::btree::posting_item(p, i);
+            if i == maxoff && rightlink == INVALID_BLOCK {
+                if key != (0, 0) {
+                    return Err(error!(
+                        sqlstate::INDEX_CORRUPTED,
+                        "index \"%s\": rightmost posting tree page (blk %u) has unexpected last key (%u, %u)",
+                        name,
+                        it.blkno,
+                        key.0,
+                        key.1 as u32
+                    ));
+                }
+            } else if i != 1 && key < gin::btree::posting_item(p, i - 1).1 {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\" has wrong tuple order in posting tree, block %u, offset %u",
+                    name,
+                    it.blkno,
+                    i as u32
+                ));
+            }
+            if i == maxoff
+                && let Some(k) = parentkey
+                && k < key
+            {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\": posting item exceeds parent's high key in postingTree internal page on block %u offset %u",
+                    name,
+                    it.blkno,
+                    i as u32
+                ));
+            }
+            stack.push(GinItem {
+                depth: it.depth + 1,
+                parent: Some(key),
+                parentblk: it.blkno,
+                blkno: child,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `gin_refind_parent`.
+fn gin_refind_parent(r: &Rel, parentblk: u32, child: u32) -> Result<Option<Vec<u8>>> {
+    let p = r.page(Fork::Main, parentblk)?;
+    if gin::flags(&p[..]) & gin::GIN_LEAF != 0 {
+        return Ok(None);
+    }
+    for o in 1..=max_off(&p[..]) {
+        let t = gin_item(r, parentblk, &p[..], o)?;
+        if gin::tuple_block(t) == child {
+            return Ok(Some(t.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+/// `gin_index_check` (`gin_check_parent_keys_consistency`). The stack is a
+/// Vec popped from the end, which visits pages in the C's order.
+fn gin_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let r = open_index(cx, a, GIN_AM_OID)?;
+    let name = r.name.as_str();
+    let g = crate::ginutil::gin_info(
+        cx.io.cat,
+        r.cluster,
+        r.relid,
+        crate::ginutil::trgm_limits(None),
+    )?;
+    let ix = &g.ix;
+    let mut leafdepth = -1;
+    let mut stack = vec![GinItem::<Vec<u8>> {
+        depth: 0,
+        parent: None,
+        parentblk: INVALID_BLOCK,
+        blkno: gin::GIN_ROOT_BLKNO,
+    }];
+    while let Some(mut it) = stack.pop() {
+        let p = r.page(Fork::Main, it.blkno)?;
+        let p = &p[..];
+        let maxoff = max_off(p);
+        let rightlink = gin::rightlink(p);
+        let leaf = gin::flags(p) & gin::GIN_LEAF != 0;
+        gin_check_page(&r, p, it.blkno)?;
+        // the page split since we read the parent: visit the right sibling too
+        if let Some(pt) = &it.parent {
+            let pk = gin::tuple_key(ix, pt)?;
+            let mk = gin::tuple_key(ix, gin_item(&r, it.blkno, p, maxoff)?)?;
+            if rightlink != INVALID_BLOCK && gin::compare_att_entries(ix, &mk, &pk)? < 0 {
+                stack.push(GinItem {
+                    depth: it.depth,
+                    parent: it.parent.clone(),
+                    parentblk: it.parentblk,
+                    blkno: rightlink,
+                });
+            }
+        }
+        if leaf {
+            if leafdepth == -1 {
+                leafdepth = it.depth;
+            } else if it.depth != leafdepth {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\": internal pages traversal encountered leaf page unexpectedly on block %u",
+                    name,
+                    it.blkno
+                ));
+            }
+        }
+        let mut prev: Option<gin::Key> = None;
+        for i in 1..=maxoff {
+            let id = page::item_id(p, i);
+            let t = gin_item(&r, it.blkno, p, i)?;
+            if (id.len as usize).next_multiple_of(8) != gin::tuple_size(t).next_multiple_of(8) {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\" has inconsistent tuple sizes, block %u, offset %u",
+                    name,
+                    it.blkno,
+                    i as u32
+                ));
+            }
+            let cur = gin::tuple_key(ix, t)?;
+            if let Some(pk) = &prev
+                && !(i == maxoff && rightlink == INVALID_BLOCK && !leaf)
+                && gin::compare_att_entries(ix, pk, &cur)? >= 0
+            {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\" has wrong tuple order on entry tree page, block %u, offset %u, rightlink %u",
+                    name,
+                    it.blkno,
+                    i as u32,
+                    rightlink
+                ));
+            }
+            if i == maxoff
+                && let Some(pt) = &it.parent
+                && gin::compare_att_entries(ix, &cur, &gin::tuple_key(ix, pt)?)? > 0
+            {
+                // maybe a concurrent split: re-read the parent's downlink
+                it.parent = gin_refind_parent(&r, it.parentblk, it.blkno)?;
+                match &it.parent {
+                    None => cx.env()?.session.notices.borrow_mut().push(errors::report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "Unable to find parent tuple for block %u on block %u due to concurrent split",
+                        it.blkno,
+                        it.parentblk
+                    )),
+                    Some(pt) => {
+                        if gin::compare_att_entries(ix, &cur, &gin::tuple_key(ix, pt)?)? > 0 {
+                            return Err(error!(
+                                sqlstate::INDEX_CORRUPTED,
+                                "index \"%s\" has inconsistent records on page %u offset %u",
+                                name,
+                                it.blkno,
+                                i as u32
+                            ));
+                        }
+                    }
+                }
+            }
+            if !leaf {
+                stack.push(GinItem {
+                    depth: it.depth + 1,
+                    // the last tuple of a level has no high key
+                    parent: (i != maxoff || rightlink != INVALID_BLOCK).then(|| t.to_vec()),
+                    parentblk: it.blkno,
+                    blkno: gin::tuple_block(t),
+                });
+            } else if gin::is_posting_tree(t) {
+                gin_check_posting_tree(&r, gin::tuple_block(t))?;
+            } else if gin::read_posting(ix, t)?.iter().any(|tid| tid.1 == 0) {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "index \"%s\": posting list contains invalid heap pointer on block %u",
+                    name,
+                    it.blkno
+                ));
+            }
+            prev = Some(cur);
+        }
     }
     Ok(Some(Datum::ByVal(0)))
 }

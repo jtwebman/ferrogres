@@ -5185,7 +5185,14 @@ fn amcheck_corruption() {
         assert!(!out.contains("ERROR"), "{out}");
         let out = s.psql(&["-q", "-f", "amcheck_heap.sql"]);
         assert!(!out.contains("ERROR"), "{out}");
+        let out = s.psql(&["-q", "-f", "amcheck_gin.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
     }
+    let gin_check = |s: &Server| s.psql(&["-q", "-f", "amcheck_gin_check.sql"]);
+    let want = gin_check(&stock);
+    assert!(want.matches("(1 row)").count() == 11, "{want}");
+    let got = gin_check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
     let heap_check = |s: &Server| -> String {
         let out = s.psql(&["-q", "-f", "amcheck_heap_check.sql"]);
         let mut masked = String::new();
@@ -5218,6 +5225,7 @@ fn amcheck_corruption() {
     let paths = |s: &Server| -> Vec<(String, PathBuf)> {
         let q = "select relname, pg_relation_filepath(oid) from pg_class \
                  where relname like 'ac\\_%' and relkind in ('r', 'i') or relname = 'ah_t' \
+                 or relname like 'ag\\_%' and relkind = 'i' \
                  union all select 'ah_toast', pg_relation_filepath(reltoastrelid) \
                  from pg_class where relname = 'ah_t'";
         (s.psql(&["-Atc", q]).lines())
@@ -5263,6 +5271,24 @@ fn amcheck_corruption() {
         assert!(want.contains(m), "{m}\n{want}");
     }
     let got = heap_check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let want = gin_check(&stock);
+    for m in [
+        "index \"ag_leaf\" has wrong tuple order on entry tree page, block 1, offset 2",
+        "index \"ag_inner\" has wrong tuple order on entry tree page, block 1, offset 2",
+        "index \"ag_cols\" has wrong tuple order on entry tree page, block 1, offset 2",
+        "index \"ag_pkey\" has inconsistent records on page 3 offset 3",
+        "index \"ag_ckey\" has inconsistent records on page 3 offset 3",
+        "index \"ag_post\": tid exceeds parent's high key in postingTree leaf on block 4",
+        "index \"ag_zero\" contains unexpected zero page at block 2",
+        "index \"ag_size\" has inconsistent tuple sizes, block 1, offset 1",
+        "index \"ag_tid\": posting list contains invalid heap pointer on block 1",
+        "index \"ag_pdl\" has unexpected pd_lower",
+        "index \"ag_del\" has deleted internal page 1",
+    ] {
+        assert!(want.contains(m), "{m}\n{want}");
+    }
+    let got = gin_check(&ours);
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
@@ -5479,6 +5505,42 @@ fn amcheck_damage(rel: &str, path: &Path, relfrozenxid: u32) {
                 }
             }
         }
+        // GIN: 006_verify_gin.pl's string_replace_block
+        "ag_leaf" => gin_subst(&mut f, 1, b"aaaaa", b"ccccc"),
+        "ag_inner" => gin_subst(&mut f, 1, b"rrrrrrrrrr", b"zzzzzzzzzz"),
+        "ag_cols" => {
+            // root items (1, aaa), (2, bbb) become (2, aaa), (1, bbb)
+            gin_subst(&mut f, 1, b"\x01\x00?aaa", b"\x02\x00?aaa");
+            gin_subst(&mut f, 1, b"\x02\x00?bbb", b"\x01\x00?bbb");
+        }
+        "ag_pkey" => gin_subst(&mut f, 1, b"nnnnnnnnnn", b"aaaaaaaaaa"),
+        "ag_ckey" => gin_subst(&mut f, 3, b"nnnnnnnnnn", b"pppppppppp"),
+        // the posting tree root's downlink to leaf 4 gets high key (1,1)
+        "ag_post" => gin_subst(
+            &mut f,
+            2,
+            b"\0\0\x04\0\0\0????",
+            b"\0\0\x04\0\0\0\x01\0\x01\0",
+        ),
+        "ag_zero" => f[2 * BLCKSZ..3 * BLCKSZ].fill(0),
+        "ag_size" => {
+            let (at, _, _) = lp(&f, pg1, 1);
+            let w = u32_at(&f, at) - (8 << 17);
+            f[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        "ag_tid" => {
+            // the offset of the first TID of item 1's posting list becomes 0
+            let (_, off, _) = lp(&f, pg1, 1);
+            let t = pg1 + off;
+            let post = (u16_at(&f, t) as usize & 0x7FFF) << 16 | u16_at(&f, t + 2) as usize;
+            f[t + post + 4..t + post + 6].fill(0);
+        }
+        "ag_pdl" => {
+            let at = 2 * BLCKSZ + 12;
+            let lower = u16_at(&f, at) + 10;
+            f[at..at + 2].copy_from_slice(&lower.to_le_bytes());
+        }
+        "ag_del" => f[pg1 + BLCKSZ - 2] |= 4,
         _ => return,
     }
     // (stock's initdb turns data checksums on)
@@ -5488,6 +5550,25 @@ fn amcheck_damage(rel: &str, path: &Path, relfrozenxid: u32) {
         }
     }
     std::fs::write(path, f).unwrap();
+}
+
+/// Replace every `find` in block `blk` with `repl` (same length; `?` in
+/// `find` matches any byte, in `repl` keeps it).
+fn gin_subst(f: &mut [u8], blk: usize, find: &[u8], repl: &[u8]) {
+    let p = &mut f[blk * 8192..(blk + 1) * 8192];
+    let mut i = 0;
+    while i + find.len() <= p.len() {
+        if find.iter().zip(&p[i..]).all(|(&c, &b)| c == b'?' || c == b) {
+            for (j, &c) in repl.iter().enumerate() {
+                if c != b'?' {
+                    p[i + j] = c;
+                }
+            }
+            i += find.len();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
@@ -9696,15 +9777,19 @@ fn brin_wal_recovery() {
     }
 }
 
-/// `sql/wal_check.sql` without its amcheck part (stock only).
-fn wal_check_ours() -> String {
+/// `sql/wal_check.sql` without its amcheck part (which creates the
+/// extension), and that part followed by `drop extension amcheck`.
+fn wal_check_ours() -> (String, String) {
     let all = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql/wal_check.sql"),
     )
     .unwrap();
     let from = all.find("create extension amcheck;").unwrap();
     let to = all.find("set enable_seqscan").unwrap();
-    format!("{}{}", &all[..from], &all[to..])
+    (
+        format!("{}{}", &all[..from], &all[to..]),
+        format!("{}drop extension amcheck;\n", &all[from..to]),
+    )
 }
 
 /// psql `-f` of `sql` (written next to `s`'s data folder).
@@ -9732,11 +9817,17 @@ fn we_recover_our_wal() {
     child.kill().unwrap();
     child.wait().unwrap();
     restart(&bin, &mut ours, false);
-    let sql = wal_check_ours();
+    let (sql, amcheck) = wal_check_ours();
     let want = psql_sql(&stock, "c.sql", &sql);
     let got = psql_sql(&ours, "c.sql", &sql);
     assert!(!got.contains("ERROR"), "{got}");
     assert!(want == got, "{}", first_diff(&want, &got));
+    // our own amcheck of the indexes we replayed
+    let got = psql_sql(&ours, "a.sql", &amcheck);
+    assert!(
+        !got.contains("ERROR") && got.contains("gin_index_check"),
+        "{got}"
+    );
     stop(&bin, &mut ours);
     start_stock_on(&bin, &ours);
     let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
