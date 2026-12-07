@@ -1671,10 +1671,7 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
         let (RteKind::Subquery(sq), Some(used)) = (&mut rte.kind, &used[i]) else {
             continue;
         };
-        if sq.set_operations.is_some()
-            || !sq.distinct_clause.is_empty()
-            || sq.has_distinct_on
-        {
+        if sq.set_operations.is_some() || !sq.distinct_clause.is_empty() || sq.has_distinct_on {
             continue;
         }
         for t in &mut sq.target_list {

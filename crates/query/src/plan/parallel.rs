@@ -96,8 +96,10 @@ pub(crate) fn sortable_early(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let mut ok = safe(cat, [e]);
     walk_expr(e, 0, &mut |x, d| {
         ok &= d > 0
-            || !matches!(x, Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::GroupingFunc(_))
-                && !matches!(x, Expr::Func(f) if f.funcretset)
+            || !matches!(
+                x,
+                Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::GroupingFunc(_)
+            ) && !matches!(x, Expr::Func(f) if f.funcretset)
                 && !matches!(x, Expr::Op(o) if o.opretset);
         ok
     });
