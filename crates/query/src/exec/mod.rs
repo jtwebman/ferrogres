@@ -628,6 +628,8 @@ pub enum Node {
     CteScan {
         cte: usize,
         pos: usize,
+        /// The WITH query's columns; its plan may add resjunk ones after.
+        ncols: usize,
         qual: Vec<ExprState>,
     },
     WorkTableScan {
@@ -1695,9 +1697,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             right: init(cx, right)?,
             out: None,
         })),
-        Plan::CteScan { cte, qual, .. } => Node::CteScan {
+        Plan::CteScan {
+            cte, qual, ncols, ..
+        } => Node::CteScan {
             cte: *cte,
             pos: 0,
+            ncols: *ncols,
             qual: quals(qual, &layout_of(&plan.layout()))?,
         },
         Plan::WorkTableScan { wt, qual, .. } => Node::WorkTableScan {
@@ -2166,11 +2171,20 @@ impl<'a> Node {
             },
             Node::MergeAppend(m) => m.next(cx),
             Node::SetOp(s) => s.next(cx),
-            Node::CteScan { cte, pos, qual: q } => loop {
-                let Some(r) = cx.cte_row(*cte, *pos)? else {
+            Node::CteScan {
+                cte,
+                pos,
+                ncols,
+                qual: q,
+            } => loop {
+                let Some(mut r) = cx.cte_row(*cte, *pos)? else {
                     return Ok(None);
                 };
                 *pos += 1;
+                // (as Node::Subquery: a join above places the next
+                // relation's columns right after ours; nodeCtescan.c
+                // projects the scan tuple to the scan's own columns)
+                r.truncate(*ncols);
                 if qual(q, &r, cx)? {
                     return Ok(Some(r));
                 }
