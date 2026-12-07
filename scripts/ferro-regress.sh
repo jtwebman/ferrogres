@@ -6,6 +6,14 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 # Default port is derived from the checkout path so parallel worktrees don't collide.
 mode=${1:-}; port=${2:-$((55000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900))}
+# default port: the worktree's, or the next free one (worktrees share build/,
+# so two runs on one port wipe each other); the lock dir is removed on exit
+lock=
+if [ -z "${2:-}" ]; then
+  mkdir -p "$build"
+  until mkdir "$build/flock-$port" 2>/dev/null; do port=$((port + 1)); done
+  lock="$build/flock-$port"
+fi
 cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
 data="$build/ferro-$port"; sock="$build/fsock-$port"
 # A stock initdb data folder: ferrogres reads its postgresql.conf (and later its catalogs).
@@ -13,7 +21,7 @@ rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"
 "$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions > "$data.initdb.log" 2>&1 || { cat "$data.initdb.log"; exit 1; }
 "$root/target/release/ferrogres" -D "$data" -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
 pid=$!
-trap 'kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
+trap 'kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null; [ -n "$lock" ] && rmdir "$lock"; true' EXIT
 i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; cat "$data.log"; exit 1; }; sleep 0.1; done
 # Optional per-statement timeout (off by default: psql_pipeline SHOWs statement_timeout;
 # the watchdog below catches hangs). pg_regress appends its own -c options.
@@ -33,5 +41,5 @@ limit=${FERRO_TEST_TIMEOUT:-120}
     sleep 10
   done ) &
 watchdog=$!
-trap 'kill $watchdog 2>/dev/null; kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
+trap 'kill $watchdog 2>/dev/null; kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null; [ -n "$lock" ] && rmdir "$lock"; true' EXIT
 "$root/scripts/regress.sh" $mode "$port" "$sock"

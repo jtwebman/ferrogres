@@ -14,12 +14,19 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 mode=
 case "${1:-}" in --check|--save) mode=$1; shift ;; esac
-port=${1:-$((56000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900))}
+# default port: the worktree's, or the next free one (the socket dir is the
+# lock: worktrees share build/, so two runs on one port wipe each other)
+if [ -n "${1:-}" ]; then
+  port=$1; rm -rf "$build/isock-$port"; mkdir -p "$build/isock-$port"
+else
+  port=$((56000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900)); mkdir -p "$build"
+  until mkdir "$build/isock-$port" 2>/dev/null; do port=$((port + 1)); done
+fi
 iso="$root/upstream/src/test/isolation"
 out="$build/isolation/$port"
 rm -rf "$out" && mkdir -p "$out/expected"
 data="$build/iso-$port"; sock="$build/isock-$port"
-rm -rf "$data" "$sock" && mkdir -p "$sock"
+rm -rf "$data"
 "$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions -E UTF8 --locale=C > "$out/initdb.log" 2>&1 || { cat "$out/initdb.log"; exit 1; }
 # Upstream runs prepared-transactions{,-cic} (check-prepared-txns) with a temp config enabling 2PC; its CI
 # appends src/tools/ci/pg_ci_base.conf (max_prepared_transactions = 10) to every test cluster. Do the same.
