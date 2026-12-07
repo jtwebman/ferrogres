@@ -401,8 +401,8 @@ fn outer_sides(n: &JoinNode, scope: &BTreeSet<usize>, eval: &mut BTreeSet<usize>
     }
 }
 
-/// Placeholder `i`'s Var `(rti, attno)` is read by a qual, a LATERAL
-/// item other than a subquery or another placeholder (not only above the
+/// Placeholder `i`'s Var `(rti, attno)` is read by a LATERAL item other
+/// than a subquery or another placeholder (not only by quals, above the
 /// join search or as a parameter of a LATERAL subquery).
 pub(super) fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
     let mut found = false;
@@ -414,14 +414,6 @@ pub(super) fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
         }
         !found
     };
-    let mut quals = Vec::new();
-    for n in &q.jointree.fromlist {
-        join_quals(n, &mut quals);
-    }
-    quals.extend(&q.jointree.quals);
-    for e in quals {
-        walk_expr(e, 0, &mut f);
-    }
     for (k, p) in q.placeholders.iter().enumerate() {
         if k != i {
             walk_expr(&p.expr, 0, &mut f);
@@ -447,14 +439,6 @@ pub(super) fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
         }
     }
     found
-}
-
-fn join_quals<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
-    if let JoinNode::Join(j) = n {
-        join_quals(&j.larg, out);
-        join_quals(&j.rarg, out);
-        out.extend(&j.quals);
-    }
 }
 
 /// Every Var `(rti, attno)` of `q` (any depth) replaced by `e`.
