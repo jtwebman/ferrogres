@@ -5832,6 +5832,23 @@ fn gin_pending() {
     assert!(sum.statements > 50, "{sum:?}");
 }
 
+/// P2-67: `sql/gin_fsm.sql` (a fastupdate GIN index: inserts, cleanups,
+/// VACUUM) leaves the same index size, page types and amcheck result on
+/// ferrogres as on stock: deleted pending-list pages are reused.
+#[test]
+fn gin_pending_reuse() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = include_str!("sql/gin_fsm.sql");
+    let want = psql_sql(&stock, "gin_fsm.sql", sql);
+    let got = psql_sql(&ours, "gin_fsm.sql", sql);
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(want == got, "{}\nWANT\n{want}\nGOT\n{got}", first_diff(&want, &got));
+}
+
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
 /// loops and hash joins; plans with and without costs, and results)
 /// through `difftest`, simple protocol: zero differences.
