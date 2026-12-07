@@ -51,6 +51,7 @@
 //! stock's. [`Cluster::open`] alone never recovers, and refuses to write to
 //! a folder that wasn't shut down cleanly.
 
+pub mod bloom;
 pub mod bootstrap;
 pub mod brin;
 pub mod buffile;

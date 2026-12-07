@@ -2888,6 +2888,7 @@ fn exec_cmd<'a>(
                                 crate::indexcmds::hash_option
                             }
                             brin::BRIN_AM_OID => crate::indexcmds::brin_option,
+                            catalog::BLOOM_AM_KIND => crate::indexcmds::bloom_option,
                             _ => crate::indexcmds::btree_option,
                         },
                     )?

@@ -101,6 +101,7 @@ pub mod copy;
 pub mod domaincmds;
 mod evtrig;
 pub use evtrig::on_login as on_login_event_triggers;
+mod bloomutil;
 mod evtrig_tags;
 pub mod exec;
 pub mod explain;
