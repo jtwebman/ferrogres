@@ -757,11 +757,19 @@ impl Session {
                 let name = catalog::encoding_name(catalog::encoding_by_name(
                     self.guc.str("server_encoding"),
                 ));
-                types::mb::stored_differently(name).then_some(parser::ServerEncoding {
+                // pg_unicode_to_server: no UTF8 to SQL_ASCII conversion
+                fn none(enc: &str, _: &[u8]) -> Result<Vec<u8>, PgError> {
+                    Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "conversion between %s and %s is not supported", "UTF8", enc
+                    ))
+                }
+                let ascii = name == "SQL_ASCII";
+                (types::mb::stored_differently(name) || ascii).then_some(parser::ServerEncoding {
                     name,
-                    single_byte: types::mb::encoding_mblen(name, &[0xff]) == 1,
+                    single_byte: !ascii && types::mb::encoding_mblen(name, &[0xff]) == 1,
                     to_utf8: types::mb::to_utf8,
-                    from_utf8: types::mb::from_utf8,
+                    from_utf8: if ascii { none } else { types::mb::from_utf8 },
                 })
             },
         }
