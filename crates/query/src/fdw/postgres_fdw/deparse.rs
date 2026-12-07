@@ -23,9 +23,38 @@ pub(crate) struct Ctx<'a> {
     pub exts: &'a [Oid],
     /// Qualify columns with `r<n>` (joins); 0: no qualifier.
     pub qualify: usize,
+    /// A join's base relations (range table index, table): a Var of one
+    /// is `r<n>.col`, of another relation a parameter. Empty: a scan of
+    /// `relid`.
+    pub rels: &'a [(usize, Oid)],
+    /// The relations deparsed as subqueries (`lower_subquery_rels`): their
+    /// alias index and output columns (a Var of one is `s<n>.c<k>`).
+    pub subqs: &'a [Subq],
+    /// A grouping's: aggregates may run remotely (`IS_UPPER_REL`).
+    pub upper: bool,
+}
+
+/// A relation deparsed as a subquery: its base relations, alias index
+/// (`relation_index`) and the columns it returns.
+pub(crate) struct Subq {
+    pub relids: Vec<usize>,
+    pub index: usize,
+    pub cols: Vec<(usize, i16)>,
 }
 
 impl Ctx<'_> {
+    /// A Var's table and the qualifier of its columns (`None`: another
+    /// relation's).
+    fn var_rel(&self, varno: usize) -> Option<(Oid, usize)> {
+        if self.rels.is_empty() {
+            return Some((self.relid, self.qualify));
+        }
+        self.rels
+            .iter()
+            .find(|r| r.0 == varno)
+            .map(|&(rti, relid)| (relid, rti))
+    }
+
     /// `is_shippable`.
     // matches contrib/postgres_fdw/shippable.c is_shippable
     fn shippable(&self, oid: Oid, class: Oid) -> bool {
@@ -125,7 +154,7 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
     let (collation, state) = match e {
         Expr::Var(v) => {
             if v.varlevelsup == 0 {
-                if v.varattno < 0 && v.varattno != -1 {
+                if v.varattno < 0 && v.varattno != -1 || cx.var_rel(v.varno).is_none() {
                     return false;
                 }
                 let c = v.varcollid;
@@ -276,6 +305,33 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
             }
             (a.array_collid, derived(a.array_collid, &inner))
         }
+        Expr::Aggref(a) => {
+            // only in a grouping, and a non-split one (ours always are)
+            if !cx.upper || a.agglevelsup != 0 || !cx.shippable(a.aggfnoid, PG_PROC) {
+                return false;
+            }
+            let args = (a.aggdirectargs.iter()).chain(a.args.iter().map(|t| &t.expr));
+            if !walk_all(cx, args, &mut inner, case) {
+                return false;
+            }
+            // a non-default sort operator must be shippable
+            for sc in &a.aggorder {
+                let e = &a.args[crate::plan::sort_group_col(&a.args, sc)].expr;
+                let (lt, _, gt) = default_sort_ops(cx.cat, e.typ());
+                if sc.sortop != lt && sc.sortop != gt && !cx.shippable(sc.sortop, PG_OPERATOR) {
+                    return false;
+                }
+            }
+            if let Some(f) = &a.aggfilter
+                && !walker(cx, f, &mut inner, case)
+            {
+                return false;
+            }
+            if !input_collation_ok(a.inputcollid, &inner) {
+                return false;
+            }
+            (a.aggcollid, derived(a.aggcollid, &inner))
+        }
         _ => return false,
     };
     if !cx.shippable(e.typ(), PG_TYPE) {
@@ -291,6 +347,24 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
         }
     }
     true
+}
+
+/// A type's default btree `<` and `>` (`lookup_type_cache`'s
+/// `lt_opr`, `gt_opr`; 0 without a default opclass).
+pub(crate) fn default_sort_ops(cat: &CatalogSnapshot, typ: Oid) -> (Oid, Oid, Oid) {
+    crate::analyze::sort_group_ops(cat, cat.base_type(typ)).unwrap_or((0, 0, 0))
+}
+
+/// `is_foreign_param`: `e` would be sent as a parameter (another
+/// relation's Var, a Param).
+// matches contrib/postgres_fdw/deparse.c is_foreign_param
+pub(crate) fn is_foreign_param(cx: &Ctx, e: &Expr) -> bool {
+    match e {
+        Expr::Var(v) => v.varlevelsup > 0 || cx.var_rel(v.varno).is_none(),
+        Expr::Param(_) => true,
+        Expr::SubPlan(sp) => is_initplan(sp),
+        _ => false,
+    }
 }
 
 /// `quote_identifier`.
@@ -404,6 +478,20 @@ pub(crate) fn relation(cat: &CatalogSnapshot, relid: Oid) -> String {
 
 /// `deparseColumnRef` of a column of the scanned table.
 fn column_ref(cx: &Ctx, buf: &mut String, attnum: i16) {
+    column_ref_of(cx, buf, cx.relid, cx.qualify, attnum)
+}
+
+/// `deparseColumnRef` of column `attnum` of `relid`, qualified with
+/// `r<qualify>` if not 0.
+fn column_ref_of(cx: &Ctx, buf: &mut String, relid: Oid, qualify: usize, attnum: i16) {
+    let cx = &Ctx {
+        relid,
+        qualify,
+        rels: &[],
+        subqs: &[],
+        upper: false,
+        ..*cx
+    };
     let q = |buf: &mut String| {
         if cx.qualify > 0 {
             buf.push_str(&format!("r{}.", cx.qualify));
@@ -534,7 +622,17 @@ impl Expr2Sql<'_, '_> {
     /// `deparseExpr`.
     pub(crate) fn expr(&mut self, e: &Expr) {
         match e {
-            Expr::Var(v) if v.varlevelsup == 0 => column_ref(self.cx, &mut self.buf, v.varattno),
+            Expr::Var(v) if v.varlevelsup == 0 && self.cx.var_rel(v.varno).is_some() => {
+                // deparseVar: a column of a lower subquery is its alias
+                if let Some(sq) = self.cx.subqs.iter().find(|q| q.relids.contains(&v.varno)) {
+                    let k = sq.cols.iter().position(|c| *c == (v.varno, v.varattno));
+                    self.buf
+                        .push_str(&format!("s{}.c{}", sq.index, k.map_or(0, |k| k + 1)));
+                    return;
+                }
+                let (relid, q) = self.cx.var_rel(v.varno).expect("checked");
+                column_ref_of(self.cx, &mut self.buf, relid, q, v.varattno)
+            }
             Expr::Var(v) => self.param(e, v.vartype, v.vartypmod),
             Expr::Const(c) => self.constant(c, 0),
             Expr::Param(p) => self.param(e, p.paramtype, p.paramtypmod),
@@ -666,8 +764,92 @@ impl Expr2Sql<'_, '_> {
                     self.buf.push_str(&format!("::{t}"));
                 }
             }
+            Expr::Aggref(a) => self.aggref(a),
             _ => self.buf.push_str("NULL"),
         }
+    }
+
+    /// `deparseAggref`.
+    // matches contrib/postgres_fdw/deparse.c deparseAggref
+    fn aggref(&mut self, a: &Aggref) {
+        self.function_name(a.aggfnoid);
+        self.buf.push('(');
+        if !a.aggdistinct.is_empty() {
+            self.buf.push_str("DISTINCT ");
+        }
+        if a.aggkind != b'n' {
+            for (i, d) in a.aggdirectargs.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.expr(d);
+            }
+            self.buf.push_str(") WITHIN GROUP (ORDER BY ");
+            self.agg_order_by(&a.aggorder, &a.args);
+        } else {
+            if a.aggstar {
+                self.buf.push('*');
+            } else {
+                let nargs = a.args.iter().filter(|t| !t.resjunk).count();
+                for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    if a.aggvariadic && i + 1 == nargs {
+                        self.buf.push_str("VARIADIC ");
+                    }
+                    self.expr(&t.expr);
+                }
+            }
+            if !a.aggorder.is_empty() {
+                self.buf.push_str(" ORDER BY ");
+                self.agg_order_by(&a.aggorder, &a.args);
+            }
+        }
+        if let Some(f) = &a.aggfilter {
+            self.buf.push_str(") FILTER (WHERE ");
+            self.expr(f);
+        }
+        self.buf.push(')');
+    }
+
+    /// `appendAggOrderBy`.
+    fn agg_order_by(&mut self, order: &[SortGroupClause], args: &[TargetEntry]) {
+        for (i, sc) in order.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            let e = &args[crate::plan::sort_group_col(args, sc)].expr;
+            // deparseSortGroupClause
+            match e {
+                Expr::Const(c) => self.constant(c, 1),
+                Expr::Var(_) => self.expr(e),
+                _ => {
+                    self.buf.push('(');
+                    self.expr(e);
+                    self.buf.push(')');
+                }
+            }
+            self.order_suffix(sc.sortop, e.typ(), sc.nulls_first);
+        }
+    }
+
+    /// `appendOrderBySuffix`.
+    pub(crate) fn order_suffix(&mut self, sortop: Oid, typ: Oid, nulls_first: bool) {
+        let (lt, _, gt) = default_sort_ops(self.cx.cat, typ);
+        if sortop == lt {
+            self.buf.push_str(" ASC");
+        } else if sortop == gt {
+            self.buf.push_str(" DESC");
+        } else {
+            self.buf.push_str(" USING ");
+            self.operator_name(sortop);
+        }
+        self.buf.push_str(if nulls_first {
+            " NULLS FIRST"
+        } else {
+            " NULLS LAST"
+        });
     }
 
     /// `deparseConst`: `showtype` -1 never labels, -2 labels only
@@ -777,7 +959,7 @@ impl Expr2Sql<'_, '_> {
     }
 
     /// `deparseOperatorName`.
-    fn operator_name(&mut self, opno: Oid) {
+    pub(crate) fn operator_name(&mut self, opno: Oid) {
         let cat = self.cx.cat;
         let Some(o) = cat.oper(opno) else {
             return;

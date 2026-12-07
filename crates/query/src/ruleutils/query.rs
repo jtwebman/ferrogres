@@ -1639,6 +1639,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         } else if a.aggstar {
             self.buf.push('*');
         } else {
+            let nargs = a.args.iter().filter(|t| !t.resjunk).count();
             for (i, tle) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
                 if i > 0 {
                     if is_json_objectagg {
@@ -1649,6 +1650,9 @@ impl<'a, 'b> Dp<'a, 'b> {
                     } else {
                         self.buf.push_str(", ");
                     }
+                }
+                if a.aggvariadic && i + 1 == nargs {
+                    self.buf.push_str("VARIADIC ");
                 }
                 self.expr(&tle.expr, true);
             }

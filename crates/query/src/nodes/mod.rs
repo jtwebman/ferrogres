@@ -637,6 +637,8 @@ pub struct Aggref {
     /// FILTER (WHERE ...): rows where it isn't true are skipped.
     pub aggfilter: Option<Expr>,
     pub aggstar: bool,
+    /// The last argument was given as `VARIADIC` (or collected into one).
+    pub aggvariadic: bool,
     pub aggkind: u8,
     /// The planner sorted the input already (`aggpresorted`).
     pub aggpresorted: bool,
@@ -1584,6 +1586,13 @@ pub struct ForeignScan {
     /// UPDATE or DELETE: the scan modifies the table itself, remotely
     /// (`PlanDirectModify`; `fdw_private` is then the wrapper's own).
     pub operation: Option<CmdType>,
+    /// The quals the wrapper checks itself (`fdw_recheck_quals`).
+    pub remote: Vec<Expr>,
+    /// The wrapper's estimates (startup and total cost, rows) where it
+    /// took the ORDER BY or LIMIT above the scan too.
+    pub cost: Option<(f64, f64, f64)>,
+    /// The remote query has an ORDER BY (the scan's pathkeys).
+    pub sorted: bool,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
@@ -2300,6 +2309,11 @@ pub const WINDOW_VARNO: usize = usize::MAX / 2 + 2;
 /// (`make_sort_input_target`).
 pub const RESULT_VARNO: usize = usize::MAX / 2 - 1;
 
+/// `varno` of the columns of a [`Plan::ForeignRel`] of an upper relation
+/// (attno 1..): its `tlist` entries (setrefs.c's `INDEX_VAR` into
+/// `fdw_scan_tlist`).
+pub const FDW_VARNO: usize = usize::MAX / 2 - 3;
+
 /// A plan tree (plannodes.h). Scans and joins output rows laid out as the
 /// concatenation of their range table entries' needed columns
 /// ([`Plan::layout`]); `Result` and everything above it output the target
@@ -2334,6 +2348,23 @@ pub enum Plan {
         /// A Parallel Seq Scan (a partial path's): the workers it was
         /// costed for; 0 if not parallel.
         parallel: u32,
+    },
+    /// A Foreign Scan of a join or upper relation (`scanrelid` 0: the
+    /// wrapper does the join, grouping, sort or limit remotely): rows laid
+    /// out as `layout` that pass `qual`. `relid` is one of its foreign
+    /// tables (the wrapper's routine), `relids` the relations it reads
+    /// (`fs_base_relids`). An upper relation's (grouping) rows are its
+    /// `tlist` (`fdw_scan_tlist`, over the base relations' columns), laid
+    /// out as `(FDW_VARNO, 1..)`.
+    ForeignRel {
+        relid: Oid,
+        relids: Vec<usize>,
+        layout: Vec<(usize, i16)>,
+        tlist: Vec<Expr>,
+        qual: Vec<Expr>,
+        fdw: Box<ForeignScan>,
+        /// The wrapper's estimates: startup and total cost, rows.
+        cost: (f64, f64, f64),
     },
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
@@ -2914,6 +2945,7 @@ impl Plan {
             | Plan::WorkTableScan {
                 scanrelid, ncols, ..
             } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
+            Plan::ForeignRel { layout, .. } => layout.clone(),
             Plan::NestLoop { outer, inner, .. }
             | Plan::HashJoin { outer, inner, .. }
             | Plan::MergeJoin { outer, inner, .. } => {
