@@ -2402,6 +2402,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P2-69: VERBOSE is accepted but prints nothing. Match vacuumlazy.c heap_vacuum_rel / lazy_vacuum's INFO report (pages, tuples removed/remain/dead not yet removable, removable cutoff, frozen, index scan stats, buffer usage, WAL usage, system usage line), index vacuum INFOs, and analyze.c do_analyze_rel's INFO lines; exact upstream msgids.
 - done when: a stock test compares VACUUM (VERBOSE) / ANALYZE VERBOSE output with stock after filtering timing/usage numbers.
 
+### P0-11 stock test work_mem_spill flakes (row order of an unordered string_agg)
+- status: todo
+- deps: none
+- owns: crates/server/tests/sql/work_mem_spill.sql
+- do: batch-1207g full run: `select count(*), md5(string_agg(big.k || ':' || big2.id, ',')) from big join big2 on big.k = big2.k and big.id < 300` had the right count but a different md5 (row order); passes alone. Likely ANALYZE sampling (big has 40000 rows > 30000 sample, so estimates and the hash join's build side vary per run on either server) or autovacuum re-analyzing mid-test. Confirm with EXPLAIN over repeated runs; then make the plan deterministic (autovacuum_enabled = off on the tables, and either fewer rows than the sample or fixed join sides via settings) without losing what the test checks (spilled hash join output order equals stock's).
+- done when: 20 runs of `cargo test -p server --test stock work_mem_spill` under load pass.
+
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
 - deps: P1-328, P1-329, P1-330, P1-331
