@@ -359,7 +359,7 @@ fn uses_outside(q: &Query, rti: usize, own: &Option<Expr>) -> bool {
         if i + 1 != rti
             && let RteKind::Subquery(sq) = &rte.kind
         {
-            walk_query(sq, 1, &mut |e, depth| {
+            super::walk_lateral(sq, &mut |e, depth| {
                 if let Expr::Var(v) = e
                     && v.varno == rti
                     && v.varlevelsup == depth

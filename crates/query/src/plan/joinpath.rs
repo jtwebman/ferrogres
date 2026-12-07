@@ -5670,9 +5670,7 @@ impl Planner<'_, '_> {
                     .collect(),
                 RteKind::Subquery(sq) => {
                     let mut refs = BTreeSet::new();
-                    // (with the references of the outputs nulled as unused)
-                    let nulled = sq.nulled_lateral.iter().map(|v| (Expr::Var(v.clone()), 1));
-                    let mut f = |e: &Expr, depth: u32| {
+                    super::walk_lateral(sq, &mut |e, depth| {
                         if let Expr::Var(v) = e
                             && v.varlevelsup == depth
                         {
@@ -5687,10 +5685,6 @@ impl Planner<'_, '_> {
                             }
                         }
                         true
-                    };
-                    walk_query(sq, 1, &mut f);
-                    nulled.for_each(|(e, d)| {
-                        f(&e, d);
                     });
                     refs
                 }
@@ -6002,7 +5996,7 @@ impl Planner<'_, '_> {
                 }
                 RteKind::Values { lists, .. } => lists.iter().flatten().for_each(|e| add(e, &here)),
                 RteKind::TableFunc(tf) => tf.exprs().for_each(|e| add(e, &here)),
-                RteKind::Subquery(sq) => walk_query(sq, 1, &mut |e, depth| {
+                RteKind::Subquery(sq) => super::walk_lateral(sq, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {

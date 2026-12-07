@@ -1902,6 +1902,16 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query, lateral:
     }
 }
 
+/// `walk_query(sq, 1, f)` over FROM subquery `sq`, then over the LATERAL
+/// references of its outputs nulled as unused (`nulled_lateral`): what
+/// stock's find_lateral_references saw before remove_unused_subquery_outputs.
+pub(crate) fn walk_lateral(sq: &Query, f: &mut dyn FnMut(&Expr, u32) -> bool) {
+    walk_query(sq, 1, &mut *f);
+    for v in &sq.nulled_lateral {
+        f(&Expr::Var(v.clone()), 1);
+    }
+}
+
 /// [`remove_unused_subquery_outputs`] over `q` and the queries nested in
 /// it, before constant folding (an unused `1/0` must not raise an error).
 pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
@@ -6728,7 +6738,7 @@ impl Planner<'_, '_> {
         for rte in &q.rtable {
             let from = lat.len();
             match &rte.kind {
-                RteKind::Subquery(sq) => walk_query(sq, 1, &mut |e, depth| {
+                RteKind::Subquery(sq) => walk_lateral(sq, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {
@@ -7278,7 +7288,7 @@ impl Planner<'_, '_> {
         // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {
             if let RteKind::Subquery(sq) = &rte.kind {
-                walk_query(sq, 1, &mut |e, depth| {
+                walk_lateral(sq, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {

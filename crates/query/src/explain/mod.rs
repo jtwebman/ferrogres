@@ -460,12 +460,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
-    let mut trivial = HashSet::new();
-    let root = shown_root(&prepared.plan.plan);
-    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-    ex.trivial = trivial;
     let node_start = ex.out.buf.len();
-    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
+    ex.node(shown_root(&prepared.plan.plan), top, None, None, true, CP_EXACT_TLIST);
     if opts.format == Format::Text && !opts.analyze {
         // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
         // (a blank line) between them.
@@ -478,11 +474,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 x.enable = ex.enable;
                 x.out.begin();
                 let top = p.levels.len().saturating_sub(1);
-                let mut trivial = HashSet::new();
-                let root = shown_root(&p.plan);
-                x.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-                x.trivial = trivial;
-                x.node(root, top, None, None, true, CP_EXACT_TLIST);
+                x.node(shown_root(&p.plan), top, None, None, true, CP_EXACT_TLIST);
                 x.out.end();
                 std::mem::take(&mut x.out.buf)
             };
@@ -1594,9 +1586,13 @@ impl<'a> Ex<'a> {
             ex.roots.insert(&**child as *const Plan);
         }
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
-        // ExplainPreScanNode: the entries scans read.
+        // ExplainPreScanNode: the entries scans read (not those of
+        // subquery scans setrefs.c removes).
         let mut used = HashSet::new();
         let top = p.levels.len().saturating_sub(1);
+        let mut trivial = HashSet::new();
+        ex.junk_trivial(shown_root(&p.plan), top, true, CP_EXACT_TLIST, &mut trivial);
+        ex.trivial = trivial;
         ex.prescan(&p.plan, top, &mut used);
         for sp in p.levels.iter().flat_map(|l| &l.dead_init) {
             ex.prescan(&sp.plan, sp.level, &mut used);
@@ -1681,7 +1677,7 @@ impl<'a> Ex<'a> {
     }
 
     fn prescan(&mut self, p: &Plan, lvl: usize, used: &mut HashSet<(usize, usize)>) {
-        let sh = shown(p, lvl);
+        let sh = shown_junk(p, lvl, self.trivial.contains(&(p as *const Plan)), false);
         if let Some(t) = sh.top {
             self.roots.insert(t as *const Plan);
         }
@@ -3336,13 +3332,16 @@ impl<'a> Ex<'a> {
                 _ => out_col(sh.p, i, sh.lvl),
             })
             // (a scan also returns the columns only its own quals read)
-            // (a subquery scan nothing reads a column of returns none)
+            // (a qual-less subquery scan nothing reads a column of returns
+            // none; ponytail: with quals, an equivalence class's columns
+            // can be missing from the reltarget, so all)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
                 (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
                     match r.get(&v.varno) {
                         Some(s) => s.contains(&v.varattno),
                         None => !matches!(pass_through_scan(sh.p),
-                            Plan::SubqueryScan { scanrelid, .. } if *scanrelid == v.varno),
+                            Plan::SubqueryScan { scanrelid, qual, .. }
+                                if *scanrelid == v.varno && qual.is_empty()),
                     }
                 }
                 _ => true,
