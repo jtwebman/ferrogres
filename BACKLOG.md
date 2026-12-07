@@ -2410,7 +2410,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: 20 runs of `cargo test -p server --test stock work_mem_spill` under load pass.
 
 ### P1-346 non-UTF-8 database encodings and client_encoding conversion
-- status: todo
+- status: doing (p1-346a: design note + client_encoding conversion at the wire boundary for UTF-8 databases)
 - deps: none
 - owns: crates/wire / crates/server (client encoding conversion on input/output), crates/types (text storage encoding, chr/ascii/length/octet_length per server encoding), crates/catalog (pg_database encoding)
 - do: found by P1-337: the server stores all text as UTF-8 whatever the database encoding is, and does no client_encoding conversion: `SET client_encoding TO 'LATIN1'` still sends UTF-8, `chr(n)` returns code point n in a LATIN1 database (stock: byte n), octet_length counts UTF-8 bytes. Stock: text is stored in the server encoding (mbutils.c pg_server_to_client / pg_client_to_server, pg_do_encoding_conversion, conversion procs in conv/), so on-disk bytes, octet_length, and bytes sent to clients differ for any non-ASCII text in LATIN1/WIN1252/EUC_*/SJIS databases. Design first (text values are Rust Strings in many places; P1-213 ponytail: output drops invalid bytes): decide representation (bytes + encoding tag vs per-db encoding), then slice: (a) client_encoding conversion at the wire boundary for UTF-8 databases (affects every non-UTF-8 client: psql with LATIN1 locale, regress `conversion`/`encoding`?), (b) single-byte server encodings on disk, (c) multibyte non-UTF-8 server encodings.
