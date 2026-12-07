@@ -2660,12 +2660,21 @@ impl<'c> Mt<'c, '_> {
                 )?;
             }
             if self.router.is_none() {
-                self.router = Some(crate::partition::Router::new(cat, relid)?);
+                self.router = Some(crate::partition::Router::for_insert(cat, relid)?);
             }
             if main.rel.relispartition && !part_ok(cx, &main, &root_row)? {
                 return Err(partition_error(cx, main.rel, attrs, &root_row)?);
             }
             let (leaf, mut lrow) = self.router.as_ref().unwrap().route(cx, &root_row)?;
+            // ExecCrossPartitionUpdate: not into a foreign table this UPDATE
+            // is changing itself
+            if cat_foreign(cx, leaf) && self.fdw.contains_key(&leaf) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot route tuples into foreign table to be updated \"%s\"",
+                    cat.rel(leaf).map_or("", |r| r.relname.as_str())
+                ));
+            }
             ensure_target(cx, &mut self.others, relid, leaf, operation)?;
             let dt = self.others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
             self.virtual_slot = needs_no_conversion(&dt);
@@ -2688,10 +2697,23 @@ impl<'c> Mt<'c, '_> {
             check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
             check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
                 .map_err(|e| in_root(cx, e, attrs, &rr))?;
-            let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
-            cx.stat(|s, n| s.count_insert(dt.rel.oid, n, 1));
-            self.mine.insert((dt.rel.oid, ntid));
-            crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
+            let ntid = if dt.rel.relkind == b'f' {
+                // ExecForeignInsert (BeginForeignInsert for the partition)
+                if !self.fdw.contains_key(&leaf) {
+                    self.fdw.insert(leaf, crate::fdw::begin_insert(cx, leaf)?);
+                }
+                let state = self.fdw.get_mut(&leaf).unwrap();
+                if state.exec(cx, CmdType::Insert, None, &lrow)?.is_none() {
+                    return Ok(None);
+                }
+                INVALID_TID
+            } else {
+                let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
+                cx.stat(|s, n| s.count_insert(dt.rel.oid, n, 1));
+                self.mine.insert((dt.rel.oid, ntid));
+                crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
+                ntid
+            };
             if let Some(rt) = &dt.trigs {
                 self.after.add(
                     cx,

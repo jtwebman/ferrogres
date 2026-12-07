@@ -1470,7 +1470,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
 fn relation_check_from(rel: &PgClass, instead: bool) -> Result<()> {
     let name = &rel.relname;
     match rel.relkind {
-        b'r' | b'p' => Ok(()),
+        b'r' | b'p' | b'f' => Ok(()),
         b'v' if instead => Ok(()),
         b'v' => Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
