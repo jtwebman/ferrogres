@@ -1291,6 +1291,15 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
     q.having_qual = and(having);
 }
 
+/// A foreign scan or join a grouping can be pushed onto.
+fn is_foreign_leaf(p: &Plan) -> bool {
+    match p {
+        Plan::SeqScan { fdw: Some(f), .. } => f.operation.is_none(),
+        Plan::ForeignRel { tlist, .. } => tlist.is_empty(),
+        _ => false,
+    }
+}
+
 /// Replace references to outer query levels in `e` by parameters (not
 /// inside sublink subqueries: those are planned on their own).
 fn replace_correlation(g: &mut Glob, e: &mut Expr) {
@@ -6547,17 +6556,26 @@ impl Planner<'_, '_> {
         inputs: &[(Option<Plan>, Vec<indxpath::PathKey>)],
         top_quals: &[Expr],
     ) -> Option<Plan> {
+        let leaf = (inputs.iter().filter_map(|(c, _)| c.as_ref())).chain(&self.fdw_input);
+        let leaf = leaf.clone().find(|c| is_foreign_leaf(c))?;
+        let q = self.q;
+        self.foreign_group_of(leaf, &q.target_list, q.having_qual.as_ref(), top_quals)
+    }
+
+    /// [`Self::foreign_group`] over the foreign scan or join `leaf`, the
+    /// query's target list and HAVING in `leaf`'s terms (`tl`, `having`:
+    /// a partition's, partitionwise).
+    pub(super) fn foreign_group_of(
+        &self,
+        leaf: &Plan,
+        tl: &[TargetEntry],
+        having_qual: Option<&Expr>,
+        top_quals: &[Expr],
+    ) -> Option<Plan> {
         let q = self.q;
         if !q.grouping_sets.is_empty() || q.command_type != CmdType::Select {
             return None;
         }
-        let leaf = (inputs.iter().filter_map(|(c, _)| c.as_ref()))
-            .chain(&self.fdw_input)
-            .find(|c| match c {
-                Plan::SeqScan { fdw: Some(f), .. } => f.operation.is_none(),
-                Plan::ForeignRel { tlist, .. } => tlist.is_empty(),
-                _ => false,
-            })?;
         let (relid, relids, rels, scan, local) = match leaf {
             Plan::SeqScan {
                 scanrelid,
@@ -6587,12 +6605,12 @@ impl Planner<'_, '_> {
                     .collect();
                 (*relid, relids.clone(), rels, &**fdw, !qual.is_empty())
             }
-            _ => unreachable!(),
+            _ => return None,
         };
         let est = self.estimator()?;
         let e = est.est(leaf, LVL);
         let in_group = |r: u32| r > 0 && q.group_clause.iter().any(|g| g.tle_sort_group_ref == r);
-        let mut target: Vec<(&Expr, u32)> = (q.target_list.iter())
+        let mut target: Vec<(&Expr, u32)> = (tl.iter())
             .filter(|t| !q.has_window_funcs || t.ressortgroupref > 0)
             .map(|t| (&t.expr, t.ressortgroupref))
             .map(|(e, r)| (e, if in_group(r) { r } else { 0 }))
@@ -6611,18 +6629,18 @@ impl Planner<'_, '_> {
                     out.push((e, 0));
                 }
             }
-            for t in q.target_list.iter().filter(|t| t.ressortgroupref == 0) {
+            for t in tl.iter().filter(|t| t.ressortgroupref == 0) {
                 flat(&t.expr, &mut target);
             }
         }
         let mut having = Vec::new();
-        if let Some(h) = &q.having_qual {
+        if let Some(h) = having_qual {
             conjuncts(h.clone(), &mut having);
         }
         // estimate_num_groups of processed_groupClause
         let gc = self.group_clause();
         let gexprs: Vec<&Expr> = (gc.iter())
-            .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
+            .map(|g| &tl[sort_group_col(&tl, g)].expr)
             .collect();
         let groups = if gexprs.is_empty() {
             1.0
@@ -6641,7 +6659,7 @@ impl Planner<'_, '_> {
             }
         }
         let mut aggs: Vec<&Aggref> = Vec::new();
-        for x in (q.target_list.iter().map(|t| &t.expr)).chain(&q.having_qual) {
+        for x in (tl.iter().map(|t| &t.expr)).chain(having_qual) {
             aggrefs(x, &mut aggs);
         }
         let (trans, fin) = est.agg_costs(aggs, AggSplit::Simple);
@@ -6663,7 +6681,7 @@ impl Planner<'_, '_> {
             trans,
             fin,
             input_target: est.qual_cost(gexprs.iter().copied()),
-            target_cost: est.qual_cost(q.target_list.iter().map(|t| &t.expr)),
+            target_cost: est.qual_cost(tl.iter().map(|t| &t.expr)),
         };
         let routine = crate::fdw::routine_by_relid(self.cat, relid).ok()?;
         let gp = routine.push_group(&g)?;
@@ -6685,7 +6703,7 @@ impl Planner<'_, '_> {
             }
             out
         }
-        let tlist = (q.target_list.iter()).map(|t| over(&t.expr, &gp.tlist)).collect();
+        let tlist = (tl.iter()).map(|t| over(&t.expr, &gp.tlist)).collect();
         let qual = gp.local.iter().map(|c| over(c, &gp.tlist)).collect();
         Some(Plan::Result {
             tlist,
