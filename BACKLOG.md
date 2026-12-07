@@ -2234,7 +2234,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-323 FDW infrastructure, file_fdw, postgres_fdw, dblink
-- status: todo
+- status: doing (p1-323a: FDW API + file_fdw)
 - deps: P0-8
 - owns: new crates (fdw, libpq-style client), crates/query (FDW API: ForeignScan/ModifyTable)
 - do: CREATE FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE plumbing + FdwRoutine in Rust, file_fdw (1), postgres_fdw (2), dblink (1) with a Rust protocol client.
@@ -2292,7 +2292,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). set ops report the left input's typmod (`SELECT n FROM t1 INTERSECT SELECT 1.00 FROM t1` -> numeric(10,2)); NULLIF keeps arg 1's typmod; `COALESCE(NULL::numeric, a::numeric(12,2))` is -1 in stock. Also stock picks SetOp (sorted) where we pick HashSetOp for constant keys.
 
 ### P1-334 executor: CTE read twice with a reader under a WindowAgg returns partial rows (wrong results)
-- status: doing (p1-334)
+- status: doing (p1-334: already fixed by P1-328 CteScan trim; regression test on branch, unmerged)
 - deps: P0-9
 - owns: crates/query/src/exec (CteScan shared tuplestore read pointers, WindowAgg)
 - do: found by qfuzz (P1-330 run, seed 2-149): `WITH w0 AS (SELECT min(1) OVER (PARTITION BY t1.a) c0 FROM t1) SELECT count(*) FROM w0 x7, (SELECT min(-100) OVER () FROM w0 x8 OFFSET 0) s WHERE x7.c0 > s.min` stock 3600, ferrogres 840 (qf schema).
