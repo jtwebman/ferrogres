@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **237/243**, isolation **139/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **241/243**, isolation **139/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -41,7 +41,7 @@ Answered:
 - done when: `baseline/check-world.md` lists counts, time taken, and any test that fails on stock (those are our known-bad list).
 
 ### P0-8 contrib regression metric (installcheck per contrib module against ferrogres)
-- status: doing (p0-8)
+- status: done (scripts/contrib-regress.sh per-module contrib installcheck (--stock, --save, FERRO_CONTRIB_ONLY); baseline 6/165 in tests/contrib-pass*)
 - deps: P0-2
 - owns: scripts/contrib-regress.sh, tests/contrib-passlist.txt, tests/contrib-passcount.txt
 - do: the main regress suite is at 237/243; the next check-world signal is contrib. Script that starts ferrogres (like ferro-regress.sh, with the port lock), and for each upstream contrib module with a REGRESS list (meson.build `regress` tests / Makefile REGRESS) runs pg_regress --use-existing with that module's tests, input/expected dirs and REGRESS_OPTS (e.g. --load-extension), after the stock build installed the module's SQL/control files into build/pg-install. Modules whose C library ferrogres can't load fail with CREATE EXTENSION errors: that's the signal. Print passed/total per module and overall; --check / --save like ferro-regress.sh. First run against stock (scripts/stock-server.sh) to confirm all pass there.
@@ -190,7 +190,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: runs a file of queries against two stock servers with zero diffs and flags an injected difference.
 
 ### P1-12 i18n — message catalog
-- status: doing (p1-12)
+- status: done (.po translations (plural forms, positional args), lc_messages + client_lc_messages (hidden from SHOW ALL), stable message id field I in every Error/NoticeResponse (DEVIATIONS.md; difftest ignores I))
 - deps: —
 - owns: crates/errors
 - do: load upstream `.po` files (`src/backend/po/*.po`), look up msgid → msgstr (incl. plural forms), render per language; separate client vs. log language; stable message ID (hash of msgid, document it) sent as an extra ErrorResponse field (pick an unused field code, note it in `DEVIATIONS.md`).
@@ -2141,7 +2141,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: eval-plan-qual (LockRows over a LEFT JOIN of VALUES/Result entries: stock pulls them up; ours hashes them), eval-plan-qual-dropped-column (Subquery Scan on s over unnamed_subquery), eval-plan-qual-resjunk (Subquery Scan on v over a view with ORDER BY), rowtypes-alter (`row type of datum tuple was altered after the datum's creation`) pass under ISOLATION_SPECS=... scripts/isolation.sh; P2-48's EPQ recheck results unchanged (stock test).
 
 ### P1-312 join leftovers (94) outside PHV/LATERAL/sublink pull-up
-- status: doing (p1-312)
+- status: done (join 94 -> 85 hunks: gating Result, FK join selectivity, outer-join commute, degenerate GROUP BY (), semi-join unique key pruning; one Sort-computed-keys EXPLAIN mechanism; collapse limits left in P1-316)
 - deps: P1-308
 - owns: crates/query/src/plan/ (joinpath.rs, costsize/selectivity, analyzejoins, joinrels), crates/query/src/explain
 - done when: join's hunks not owned by P1-310 (PHV/LATERAL params, param.rs) or P1-311 (sublinks/pullup) are fixed or triaged into tasks: 6946 (cost tie, FP sum order), 7879 (unique-key counting), 7527/7543 (empty-rel size), join removal / outer-join reduction / costing hunks; join hunk count down, nothing else worse.
@@ -2160,7 +2160,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a CREATE ROLE / ALTER ROLE committed by COMMIT inside a procedure, GRANT/REVOKE ON TABLESPACE, and superuser DML on shared catalogs (UPDATE pg_authid ...) are seen by sessions in other databases right after commit (stock test, two databases); optionally the commit WAL fsync moved out from under the Catalogs map lock (hook between WAL flush and commit visibility) if that keeps the ordering guarantee.
 
 ### P1-314 RESULT-entry pull-up with PHVs (groupingsets 2396); parallel unique-per-worker semi joins (subselect 3)
-- status: doing (p1-314)
+- status: done (groupingsets and subselect pass: FROM-less subquery RESULT entry with PHVs under grouping sets, parallel unique-per-worker semi joins, Gather Merge over Sort)
 - deps: P1-311
 - owns: crates/query/src/plan/ (pullup.rs FROM-less subquery → RTE_RESULT with PlaceHolderVars, preprocess_subquery_phvs order; parallel.rs / joinpath unique paths under Gather Merge)
 - done when: groupingsets passes (sole FROM-less VALUES pulled up as a RESULT entry with PHV-wrapped outputs at the same level, GROUPING() argument sublinks numbered first); subselect's 3 parallel hunks (IN side made unique per worker: HashAggregate → Gather Merge → Unique; Gather Merge over a Sort for merge join inputs); nothing else worse.
@@ -3138,6 +3138,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
 - P2-63: named prepared statements revalidate at Bind
 - rules/returning regressions fixed (P1-311b, P2-61b)
