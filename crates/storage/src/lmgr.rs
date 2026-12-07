@@ -477,6 +477,18 @@ pub struct LockWait {
     /// committed meanwhile. Returns whether the relation itself changed
     /// since the statement read its catalogs.
     pub accept_invalidations: Option<AcceptInvalidations>,
+    /// Cost-based vacuum delay, if on ([`Transaction::vacuum_delay_point`]).
+    pub vacuum_cost: Option<VacuumCost>,
+}
+
+/// `VacuumCostDelay` (ms), `VacuumCostLimit`, the cost of one heap page,
+/// and `VacuumCostBalance`.
+#[derive(Clone, Default)]
+pub struct VacuumCost {
+    pub delay_ms: f64,
+    pub limit: u32,
+    pub page: u32,
+    pub balance: std::rc::Rc<std::cell::Cell<u32>>,
 }
 
 /// [`LockWait::accept_invalidations`]: (relation, waited) -> relation changed.
@@ -641,6 +653,37 @@ impl Transaction {
     /// `pg_locks` and `pg_blocking_pids`.
     pub fn set_pid(&self, pid: i32) {
         self.cluster().locks.set_pid(self.lock_owner, pid);
+    }
+
+    /// vacuum.c `vacuum_delay_point`: a cancel ends VACUUM here; with a
+    /// cost delay on, sleep once the balance reaches the limit
+    /// (`compute_vacuum_delay`).
+    // ponytail: each heap page costs `VacuumCost::page`
+    // (vacuum_cost_page_miss); stock charges hits, misses and dirtied
+    // buffers as they happen, and index scans too.
+    pub fn vacuum_delay_point(&self) -> Result<()> {
+        let (cancel, cost) = {
+            let w = self.lock_wait.borrow();
+            (w.cancel.clone(), w.vacuum_cost.clone())
+        };
+        if cancel.is_some_and(|c| c()) {
+            return Err(error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            ));
+        }
+        let Some(v) = cost.filter(|v| v.delay_ms > 0.0 && v.limit > 0) else {
+            return Ok(());
+        };
+        let b = v.balance.get() + v.page;
+        if b < v.limit {
+            v.balance.set(b);
+            return Ok(());
+        }
+        v.balance.set(0);
+        let ms = (v.delay_ms * f64::from(b) / f64::from(v.limit)).min(v.delay_ms * 4.0);
+        std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
+        Ok(())
     }
 
     /// Set what lock waits honour from now on.

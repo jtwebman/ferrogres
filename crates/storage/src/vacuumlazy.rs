@@ -1318,6 +1318,7 @@ pub fn vacuum_heap(
     let mut next_unskippable: Option<u32> = None;
     let mut blk = 0u32;
     while blk < rel_pages {
+        x.vacuum_delay_point()?;
         // heap_vac_scan_next_block / find_next_unskippable_block
         if next_unskippable.is_none_or(|n| blk > n) {
             let mut n = next_unskippable.map_or(0, |n| n + 1).max(blk);

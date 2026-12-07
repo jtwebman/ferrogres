@@ -703,7 +703,7 @@ fn exec_vacuum_inner(
                         .for_each(|w| warning(w, notices));
                     // pgstat_report_vacuum
                     if let Some(h) = &ctx.session.stats_hub {
-                        h.report_vacuum(cat.db.oid, rel, live, dead, start);
+                        h.report_vacuum(cat.db.oid, rel, live, dead, start, ctx.session.autovacuum);
                     }
                     for (id, pages, tuples, vis, frozen) in stats {
                         set_stats(cat, &mut cur, id, pages, tuples, Some(vis), frozen)?;
@@ -770,7 +770,15 @@ fn exec_vacuum_inner(
                         a.totalrows as i64,
                         a.deadrows as i64,
                     );
-                    h.report_analyze(cat.db.oid, relid, live, dead, va_cols.is_empty(), start);
+                    h.report_analyze(
+                        cat.db.oid,
+                        relid,
+                        live,
+                        dead,
+                        va_cols.is_empty(),
+                        start,
+                        ctx.session.autovacuum,
+                    );
                 }
                 let (pages, totalrows) = (a.pages, a.totalrows);
                 store_analyzed(ctx, cat, &mut cur, a, notices)?;
@@ -795,7 +803,15 @@ fn exec_vacuum_inner(
                 && let Some(h) = &ctx.session.stats_hub
             {
                 let start = crate::pgstat::now();
-                h.report_analyze(cat.db.oid, relid, 0, 0, va_cols.is_empty(), start);
+                h.report_analyze(
+                    cat.db.oid,
+                    relid,
+                    0,
+                    0,
+                    va_cols.is_empty(),
+                    start,
+                    ctx.session.autovacuum,
+                );
             }
         }
     }

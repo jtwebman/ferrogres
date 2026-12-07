@@ -304,6 +304,9 @@ pub struct Session {
     pub(crate) temp: Cell<Option<TempNamespace>>,
     /// vacuum.c `in_vacuum`: inside VACUUM or ANALYZE (no recursive calls).
     pub(crate) in_vacuum: Cell<bool>,
+    /// `AmAutoVacuumWorkerProcess()`: VACUUM and ANALYZE count as
+    /// autovacuum's in the statistics.
+    pub autovacuum: bool,
     /// `on_commits`: ON COMMIT DELETE ROWS / DROP tables, each with the
     /// transaction that created it.
     pub(crate) on_commit: RefCell<Vec<OnCommit>>,
