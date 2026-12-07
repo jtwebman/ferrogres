@@ -461,7 +461,14 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
     let node_start = ex.out.buf.len();
-    ex.node(shown_root(&prepared.plan.plan), top, None, None, true, CP_EXACT_TLIST);
+    ex.node(
+        shown_root(&prepared.plan.plan),
+        top,
+        None,
+        None,
+        true,
+        CP_EXACT_TLIST,
+    );
     if opts.format == Format::Text && !opts.analyze {
         // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
         // (a blank line) between them.
@@ -1002,8 +1009,9 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
 /// return a physical tlist instead: use_physical_tlist).
 fn vars_of(proj: Option<(&[Expr], &Plan, usize)>, rti: usize) -> bool {
     proj.is_some_and(|(t, _, _)| {
-        t.iter()
-            .all(|e| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 && v.varattno > 0))
+        t.iter().all(
+            |e| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 && v.varattno > 0),
+        )
     })
 }
 
@@ -1046,7 +1054,9 @@ fn pass_through_scan(mut p: &Plan) -> &Plan {
     loop {
         p = match p {
             Plan::Sort { child, exprs, .. } if exprs.is_empty() => child,
-            Plan::Material { child, .. } | Plan::Memoize { child, .. } | Plan::Hash { child, .. } => child,
+            Plan::Material { child, .. }
+            | Plan::Memoize { child, .. }
+            | Plan::Hash { child, .. } => child,
             _ => return p,
         }
     }

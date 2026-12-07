@@ -8333,9 +8333,8 @@ impl Planner<'_, '_> {
                     // use_physical_tlist)
                     let ncols = sub.target_list.iter().filter(|t| !t.resjunk).count();
                     let short = self.g.env.is_some()
-                        && (1..=ncols as i16).any(|a| {
-                        !self.upper_needed.get(&rti).is_some_and(|s| s.contains(&a))
-                    });
+                        && (1..=ncols as i16)
+                            .any(|a| !self.upper_needed.get(&rti).is_some_and(|s| s.contains(&a)));
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols,
@@ -9398,8 +9397,13 @@ impl Planner<'_, '_> {
         let redundant = |sc: &SortGroupClause, before: &[SortGroupClause]| {
             let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
             const_sort_key(cat, q, sc)
-                || indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(sc), &where_quals)
-                    .is_some_and(|k| k.is_empty())
+                || indxpath::sort_pathkeys(
+                    cat,
+                    &q.target_list,
+                    std::slice::from_ref(sc),
+                    &where_quals,
+                )
+                .is_some_and(|k| k.is_empty())
                 || before.iter().any(|b| {
                     let be = &q.target_list[sort_group_col(&q.target_list, b)].expr;
                     b.tle_sort_group_ref == sc.tle_sort_group_ref
