@@ -319,9 +319,18 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         }) {
             return;
         }
+        // (get_relids_in_jointree with its joins' relids too)
+        fn relids(n: &JoinNode, out: &mut BTreeSet<usize>) {
+            rels_of(n, out);
+            if let JoinNode::Join(j) = n {
+                out.insert(j.rtindex);
+                relids(&j.larg, out);
+                relids(&j.rarg, out);
+            }
+        }
         let mut safe = BTreeSet::new();
         if let Some(p) = &s.outer {
-            rels_of(node_at(q, p), &mut safe);
+            relids(node_at(q, p), &mut safe);
         }
         let restricted = s.outer.is_some();
         if sub
