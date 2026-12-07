@@ -2361,7 +2361,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: cause found; pg_visibility passes 10/10 runs of the full contrib suite (or the reason it can't is fixed).
 
 ### P1-343 PHVs read by quals, Materialize over parameterized inner paths
-- status: todo
+- status: doing (p1-343)
 - deps: P1-333
 - owns: crates/query/src/plan/ (joinpath.rs, joinpath/param.rs, pullup.rs, equivclass, createplan Materialize)
 - do: from P1-333: pull-up refuses a lateral join PHV that a WHERE qual reads; join search must place clauses containing PHVs, keep PHV equivalence-class members (partition_join 834) and use PHV params in index conds (partition_join 781/939/878, 834; join 4167 nt, likely 4437/4557 star). Stock puts Materialize over a parameterized inner path, we never do. partition_join 2376's last position: parameterized Append only for top-level parents, not partitioned partitions. Join widths count every column (72 vs 24). Fallback planner (>31 items) with lateral join PHV errors "variable not found".
