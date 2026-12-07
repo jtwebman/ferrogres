@@ -3755,6 +3755,19 @@ fn qual_pushdown_safe(
         return Pushdown::Unsafe;
     }
     let lateral_ok = subquery_pushdown_safe(sub);
+    // a join clause over outputs that are outer references only (an IN
+    // subquery's correlated output, pulled up): pushed, it would read no
+    // relation of the subquery's and gate it; stock keeps it as the scan's
+    // Filter (qual_is_pushdown_safe punts on lateral references)
+    let vars = c.vars();
+    if vars.iter().any(|v| v.varno != rti)
+        && vars.iter().filter(|v| v.varno == rti).all(|v| {
+            (sub.target_list.get((v.varattno as usize).wrapping_sub(1)))
+                .is_some_and(|t| sublinks::level_varnos(&t.expr, 0).is_empty())
+        })
+    {
+        return Pushdown::Unsafe;
+    }
     let mut safe = Pushdown::Safe;
     for v in c.vars() {
         if v.varlevelsup != 0 || (v.varno != rti && !lateral_ok) {

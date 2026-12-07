@@ -381,10 +381,15 @@ impl Build<'_> {
                     // (else a Filter on its scan, with parameters)
                     && match sub {
                         None => true,
+                        // (one it can't take: a Filter on its scan too,
+                        // the parameterized path's clause)
                         Some(sub) if super::subquery_pushdown_safe(sub) => {
                             super::pushdown_safety(self.cat, sub).is_some_and(|s| {
-                                super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
-                                    == super::wincond::Pushdown::Safe
+                                match super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false) {
+                                    super::wincond::Pushdown::Safe => true,
+                                    super::wincond::Pushdown::Unsafe => sub.set_operations.is_none(),
+                                    _ => false,
+                                }
                             })
                         }
                         Some(sub) => sub.set_operations.is_none(),

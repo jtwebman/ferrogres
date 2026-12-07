@@ -47,3 +47,23 @@ EXPLAIN (COSTS OFF) SELECT rank() OVER (ORDER BY 1), a FROM t1 ORDER BY a;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1), rank() OVER (ORDER BY 'x'::text, a) FROM t1;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT sum(a) OVER (ORDER BY 1), count(*) OVER (PARTITION BY b ORDER BY 1) FROM t1 ORDER BY 1;
 SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1), rank() OVER (ORDER BY 'x'::text, a) FROM t1 ORDER BY 1, 2;
+-- (2) a LATERAL subquery's unused outputs are nulled, its lateral
+-- references still its Memoize keys; explicit joins' alias columns don't
+-- count as reads; NULLs keep the column's typmod and collation
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x, LATERAL (SELECT x.b AS c, y.a AS d FROM t2 y OFFSET 0) q;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x LEFT JOIN LATERAL (SELECT x.b + y.a AS c, y.a AS d FROM t2 y WHERE y.id = x.id OFFSET 0) q ON true;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.d FROM t1 x, LATERAL (SELECT x.b AS c, y.a AS d FROM t2 y OFFSET 0) q;
+SELECT count(*), sum(x.a) FROM t1 x, LATERAL (SELECT x.b / 0 AS c, y.a AS d FROM t2 y OFFSET 0) q;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.c FROM t1 x JOIN (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q ON x.a = q.c;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT t1.a FROM t1 LEFT JOIN (SELECT * FROM t2 LIMIT 3) q ON true;
+-- (3) a subquery scan returning fewer columns than its subquery: kept
+-- under Materialize/Memoize/Hash, trivial under a physical-tlist parent
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x LEFT JOIN (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q ON true;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.c FROM t1 x LEFT JOIN (SELECT y.a + 1 AS c, random() AS d FROM t2 y OFFSET 0) q ON true;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT t1.a FROM t1 LEFT JOIN (SELECT a, b FROM t2 LIMIT 5) q ON q.b > 1;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT count(q.c) FROM (SELECT a AS c, b AS d, random() AS e FROM t2 OFFSET 0) q;
+EXPLAIN (COSTS OFF) SELECT count(q.c) FROM (SELECT a AS c, b AS d FROM t2 OFFSET 0) q GROUP BY q.c;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT count(*) FROM (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q;
+-- (4) a pulled-up IN's join clause over its correlated output: the subquery
+-- scan's Filter, not pushed in as a one-time filter
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 x1, t3 x11 WHERE x1.ts IN (SELECT x11.ts FROM t3 x15 WHERE EXISTS (SELECT 1 FROM t4 x16 WHERE x15.d >= x1.d));

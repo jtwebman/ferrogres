@@ -1520,7 +1520,6 @@ impl<'a> Ex<'a> {
         cp: Params,
         ext_params: Vec<Option<types::Datum>>,
     ) -> Ex<'a> {
-        if std::env::var_os("FERRO_DUMP_PLAN").is_some() { eprintln!("PLANDUMP {:#?}", p.plan); }
         let mut e = Estimator::new(ctx.catalog, ctx.xact.cluster(), cp);
         e.ctes = p
             .ctes
