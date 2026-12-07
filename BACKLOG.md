@@ -2334,7 +2334,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-336: a fastupdate trigram GIN index had 2380 pages vs stock's 1228; pending-list pages deleted when the list is cleaned aren't recorded in the index FSM (ginfast.c shiftList / ginInsertCleanup -> RecordFreeIndexPage, IndexFreeSpaceMapVacuum) and new pages always extend. Match stock's page reuse (GinNewBuffer -> GetFreeIndexPage) so page counts and layout match.
 
 ### P1-339 planner plan-shape leftovers from P1-335
-- status: todo
+- status: todo (lateral pull-up item folded into P1-348)
 - deps: P1-335, P1-333
 - owns: crates/query/src/plan (pullup of LATERAL subqueries, attr_needed, clause operand order), crates/query/src/explain
 - do: from P1-335: simple LATERAL subqueries with outer joins or PHVs are not pulled up where stock flattens them (join.out `v.k > s.x`, `s.a < s.c`, b2/i8b2 cases); join clause pushed onto a LATERAL subquery prints operands as written (`(q.a = x.a)` vs stock `(x.a = q.a)`); join Output lists unneeded columns (missing attr_needed entry treated as needed); Subquery Scan with Filter shows unread columns in Output (reltarget misses EC-derived columns; ponytail in explain).
@@ -2424,11 +2424,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a stock test with a skewed outer key (MCVs > 1%) gives the same unordered row order and EXPLAIN ANALYZE output as stock; work_mem_spill can drop its statistics 0 workaround.
 
 ### P1-347 join/partition_join leftovers from P1-345
-- status: doing (p1-347)
+- status: doing (p1-347 finished: join 53->50, partition_join 7->1; merging after batch-1207l)
 - deps: P1-345
 - owns: crates/query/src/plan/ (setrefs/createplan, equivclass, costsize)
 - do: from P1-345: partition_join 834 (Merge Append sort key shows the PHV expr: child joins must output only the final tlist), 939 (clause order: stock's ec_derives reuse; an attempt didn't match), 1710 (Sort over a non-projecting Append needs a Result), 3656/3672 (join order by cost); join 4258 (1 row vs stock 5 for {i81,i42} parameterized path), 6981 (indexed column first: `(t3.unique2 = t1.f1)`), plus PHV display, parallel plans, Memoize, SubPlan numbering, self-join elimination hunks. Group the 53 join hunks first.
 - done when: those hunks match.
+
+### P1-348 join leftovers from P1-347 (PHV / lateral pull-up display)
+- status: doing (p1-348, branched from p1-347)
+- deps: P1-347
+- owns: crates/query/src/plan (prepjointree pull-up of LATERAL subqueries, PHV wrapping, setrefs), crates/query/src/explain
+- do: from P1-347 (join 50 hunks, partition_join 1): biggest group is PHV/lateral pull-up display (19 hunks: `(1)` vs `'1'::bigint`, Result RTE not removed, extra NULL outputs, Subquery Scan not pulled up): join 3859, 3894, 3927, 4491, 4655, 4715, 4733, 4802, 4836, 4860, 4892, 4935, 6059, 10236, 10268, 10361, 10393, 11576, 11617; overlaps P1-339's lateral pull-up item. Other groups: join order/cost 4258 (never forms {i41}+{i81,i42}), 6175, 6241, 6877, 7799, 5655; SubPlan/InitPlan numbering of sublinks copied with PHVs 7588, 7611, 7703, 7730; Memoize 7527, 10452; join removal over grouping-set subqueries 7879, 7911; self-join elimination 9867, 9881; parallel 3094; backward index scan for eager partial agg 2840; outer-join WHERE quals as EC members 5685; whole-row column_udt_usage.* 5029; function-scan PHV order 9541; lateral UNION ALL quals pushed into members 10845, 10879; partition_join 1710 (Result between Sort and non-projecting Append, EXPLAIN text only). GEQO variant of partition_join 939 picks another order when run alone.
+- done when: the PHV/lateral group matches; join hunks < 35.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
