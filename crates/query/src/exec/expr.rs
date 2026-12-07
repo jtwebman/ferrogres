@@ -526,7 +526,8 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         // a contrib extension's C symbol (crates/contrib)
         if let Some(f) = p.probin.as_deref().and_then(|l| {
             let mode = cat.case_mode(100);
-            contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc, mode)
+            let lc = cat.libc_collate(100).is_some();
+            contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc, mode, lc)
         }) {
             return Ok((Impl::Builtin(f), p.proisstrict));
         }

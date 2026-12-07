@@ -1,18 +1,23 @@
 //! contrib/citext/citext.c. All the functions are STRICT and compare the
 //! lower-cased text (`str_tolower` with the default collation). A built-in
 //! can't see the database, so every function is instantiated per
-//! [`CaseMode`] (const generic `M`) and `lookup` picks the database's.
+//! [`CaseMode`] (const generic `M`: case mode in bits 0-1, bit 2 libc `strcoll`) and `lookup` picks the database's.
 
 use std::cmp::Ordering;
 use types::{Builtin, CaseMode, Datum, Result, hashfn, text_cmp};
 
 fn lc<const M: u8>(d: &Datum) -> Vec<u8> {
-    CaseMode::from_u8(M).lower(d.as_bytes())
+    CaseMode::from_u8(M & 3).lower(d.as_bytes())
 }
 
 /// `citextcmp`
 fn cmp<const M: u8>(a: &Datum, b: &Datum) -> Ordering {
-    text_cmp(&lc::<M>(a), &lc::<M>(b))
+    let (x, y) = (lc::<M>(a), lc::<M>(b));
+    if M & 4 != 0 {
+        types::libc_collate::compare_bytes(&x, &y)
+    } else {
+        text_cmp(&x, &y)
+    }
 }
 
 /// `internal_citext_pattern_cmp`: memcmp, then length.
@@ -99,12 +104,17 @@ macro_rules! table {
     };
 }
 
-pub fn lookup(symbol: &str, mode: CaseMode) -> Option<Builtin> {
-    match mode {
-        CaseMode::C => table!(symbol, 0),
-        CaseMode::Libc => table!(symbol, 1),
-        CaseMode::Simple => table!(symbol, 2),
-        CaseMode::Full => table!(symbol, 3),
+/// `libc_coll`: the database's collation is a libc one with `strcoll` tables.
+pub fn lookup(symbol: &str, mode: CaseMode, libc_coll: bool) -> Option<Builtin> {
+    match (mode, libc_coll) {
+        (CaseMode::C, false) => table!(symbol, 0),
+        (CaseMode::Libc, false) => table!(symbol, 1),
+        (CaseMode::Simple, false) => table!(symbol, 2),
+        (CaseMode::Full, false) => table!(symbol, 3),
+        (CaseMode::C, true) => table!(symbol, 4),
+        (CaseMode::Libc, true) => table!(symbol, 5),
+        (CaseMode::Simple, true) => table!(symbol, 6),
+        (CaseMode::Full, true) => table!(symbol, 7),
     }
 }
 

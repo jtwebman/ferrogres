@@ -94,6 +94,9 @@ pub mod tsearch;
 #[rustfmt::skip]
 mod libc_ctype_tables;
 pub use case_mode::CaseMode;
+pub mod libc_collate;
+#[rustfmt::skip]
+mod libc_collate_tables;
 pub mod unicode_case;
 #[rustfmt::skip]
 mod unicode_case_tables;
@@ -107,7 +110,8 @@ pub mod xid;
 
 pub use boolean::*;
 pub use builtins::{
-    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, icu_builtin, regexp_call,
+    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, icu_builtin, libc_builtin,
+    regexp_call,
 };
 pub use bytea::*;
 pub use datetime::DateTimeConfig;

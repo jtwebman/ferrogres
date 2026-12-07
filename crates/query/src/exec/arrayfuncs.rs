@@ -29,9 +29,10 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
     ) -> Result<Option<Datum>> {
         let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
         let t = arr::elemtype(x.as_bytes());
-        // elements of a collatable type compare under the call's ICU
+        // elements of a collatable type compare under the call's ICU or libc strcoll
         // collation (array_eq / array_cmp pass it to the element functions)
-        let icu = cx.io.cat.icu_locale(cx.collation).is_some()
+        let icu = (cx.io.cat.icu_locale(cx.collation).is_some()
+            || cx.io.cat.libc_collate(cx.collation).is_some())
             && cx.io.cat.typ(t).is_some_and(|ty| ty.typcollation != 0)
             && t == arr::elemtype(y.as_bytes());
         if icu && contain.is_none() {

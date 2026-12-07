@@ -905,7 +905,12 @@ impl CatalogSnapshot {
                     // a contrib extension's C symbol (crates/contrib)
                     let mode = (r.database.iter().find(|d| d.oid == db.oid))
                         .map_or(types::CaseMode::C, db_case_mode);
-                    contrib::lookup_probin(p.probin.as_deref()?, &p.prosrc, mode)?
+                    let libc_coll =
+                        (r.database.iter().find(|d| d.oid == db.oid)).is_some_and(|d| {
+                            d.datlocprovider == b'c'
+                                && types::libc_collate::has_collate(&d.datcollate)
+                        });
+                    contrib::lookup_probin(p.probin.as_deref()?, &p.prosrc, mode, libc_coll)?
                 } else {
                     return None;
                 };
@@ -1684,8 +1689,25 @@ impl CatalogSnapshot {
             return None;
         }
         let p = self.proc(proc)?;
-        let (c, det) = self.icu_collator(coll)?;
+        let Some((c, det)) = self.icu_collator(coll) else {
+            return self
+                .libc_collate(coll)
+                .and_then(|_| types::libc_builtin(&p.prosrc));
+        };
         types::icu_builtin(&p.prosrc, c, det)
+    }
+
+    /// The LC_COLLATE of collation `coll` (the database's for the default
+    /// collation) when it is a libc collation we have `strcoll` tables for.
+    pub fn libc_collate(&self, coll: Oid) -> Option<String> {
+        let name = if coll == 100 {
+            let d = self.database(self.db.oid)?;
+            (d.datlocprovider == b'c').then(|| d.datcollate.clone())?
+        } else {
+            let c = self.collation(coll).filter(|c| c.collprovider == b'c')?;
+            c.collcollate.clone()?
+        };
+        types::libc_collate::has_collate(&name).then_some(name)
     }
 
     /// A type's I/O functions, if `types::type_io` implements the
