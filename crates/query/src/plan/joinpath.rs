@@ -3694,7 +3694,9 @@ impl<'a> Solver<'_, 'a> {
         match s {
             Shape::Rel(r, k) => crate::explain::partial_workers(self.plan_of(*r, *k)),
             Shape::Join { outer, .. } => self.workers(outer),
-            Shape::PartialAgg { child, .. } | Shape::Gate(child, _) => self.workers(child),
+            Shape::PartialAgg { child, .. }
+            | Shape::Gate(child, _)
+            | Shape::Unique { child, .. } => self.workers(child),
             _ => 0,
         }
     }
@@ -3947,25 +3949,24 @@ impl<'a> Solver<'_, 'a> {
     /// the query's pathkeys (the leading ones the relation can compute,
     /// parallel safe: `get_useful_pathkeys_for_relation`).
     /// ponytail: no Incremental Sort below a Gather Merge.
-    fn gather_paths(&self, rel: &mut JoinRel) {
+    /// `override_rows`: each Gather's rows are its input's
+    /// (`compute_gather_rows`), not the relation's.
+    fn gather_paths(&self, rel: &mut JoinRel, override_rows: bool) {
         let Some(cheapest) = rel.partial.first().cloned() else {
             return;
         };
         let cp = self.est.cp;
+        let rows = (!override_rows).then_some(rel.rows);
         let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
             let w = self.workers(&p.shape);
             let (est, disabled, keys) = match &merge {
-                None => (cp.gather(p.est, w, Some(rel.rows)), p.disabled, Vec::new()),
-                Some((k, false)) => (
-                    cp.gather_merge(p.est, w, Some(rel.rows)),
-                    p.disabled,
-                    k.clone(),
-                ),
+                None => (cp.gather(p.est, w, rows), p.disabled, Vec::new()),
+                Some((k, false)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
                 Some((k, true)) => (
                     cp.gather_merge(
                         cp.sort(p.est, None),
                         w,
-                        Some(cp.sorted_gather_rows(p.est.rows, w, rel.rows)),
+                        rows.map(|r| cp.sorted_gather_rows(p.est.rows, w, r)),
                     ),
                     p.disabled + !self.en.sort as u32,
                     k.clone(),
@@ -4647,7 +4648,7 @@ impl<'a> Solver<'_, 'a> {
                     },
                 );
                 self.partitionwise_paths(&mut rel);
-                self.gather_paths(&mut rel);
+                self.gather_paths(&mut rel, false);
                 // (add_path: an unparameterized path may beat a
                 // parameterized one; an empty relation has none)
                 let pp = std::mem::take(&mut rel.param.paths);
@@ -5362,53 +5363,55 @@ impl<'a> Solver<'_, 'a> {
             rows: e.rows,
             width: e.width + width,
         };
-        let ci = cheapest_of(&x.paths, false);
-        let mut list = Vec::new();
-        let mut rows = 0.0;
-        if all_btree {
-            // (relabeled: none, the Unique's own keys are sorted on)
-            let sort_pks: Vec<Pk> = keys
-                .iter()
-                .filter(|_| !relabeled)
-                .map(|(v, f, _, c)| {
-                    let family = f.expect("btree");
-                    let m = self.members.find(v);
-                    Pk {
-                        vars: m.map_or(Vec::new(), |m| {
-                            self.closure(&[m], Some(&x.relids), family, *c)
-                        }),
-                        opfamily: family,
-                        coll: *c,
-                        reverse: false,
-                        nulls_first: false,
-                    }
-                })
-                .collect();
-            if relabeled || sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
-                let fams: Vec<(Expr, Oid, Oid)> = keys
+        // create_final_unique_paths of `input`, each path to `add`; the
+        // unique relation's rows
+        let unique = |input: &[Path], add: &mut dyn FnMut(Path)| -> f64 {
+            let ci = cheapest_of(input, false);
+            let mut rows = 0.0;
+            if all_btree {
+                // (relabeled: none, the Unique's own keys are sorted on)
+                let sort_pks: Vec<Pk> = keys
                     .iter()
-                    .map(|(v, f, _, c)| (v.clone(), f.expect("btree"), *c))
+                    .filter(|_| !relabeled)
+                    .map(|(v, f, _, c)| {
+                        let family = f.expect("btree");
+                        let m = self.members.find(v);
+                        Pk {
+                            vars: m.map_or(Vec::new(), |m| {
+                                self.closure(&[m], Some(&x.relids), family, *c)
+                            }),
+                            opfamily: family,
+                            coll: *c,
+                            reverse: false,
+                            nulls_first: false,
+                        }
+                    })
                     .collect();
-                for (k, p) in x.paths.iter().enumerate() {
-                    let sorted = !relabeled && contained_in(&sort_pks, &p.pathkeys);
-                    if !sorted && k != ci {
-                        continue;
-                    }
-                    let (input, disabled, pathkeys) = if sorted {
-                        (proj(p.est), p.disabled, p.pathkeys.clone())
-                    } else {
-                        (
-                            self.est.cp.sort(proj(p.est), None),
-                            p.disabled + !self.en.sort as u32,
-                            sort_pks.clone(),
-                        )
-                    };
-                    let est = self.est.unique_est(input, &key_refs, false, LVL);
-                    rows = est.rows;
-                    self.add_path(
-                        &mut list,
-                        Path {
-                            par_unsafe: false,
+                if relabeled || sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
+                    let fams: Vec<(Expr, Oid, Oid)> = keys
+                        .iter()
+                        .map(|(v, f, _, c)| (v.clone(), f.expect("btree"), *c))
+                        .collect();
+                    for (k, p) in input.iter().enumerate() {
+                        let sorted = !relabeled
+                            && sort_pks.len() <= p.pathkeys.len()
+                            && sort_pks.iter().zip(&p.pathkeys).all(|(a, b)| same_ec(a, b));
+                        if !sorted && k != ci {
+                            continue;
+                        }
+                        let (input, disabled, pathkeys) = if sorted {
+                            (proj(p.est), p.disabled, p.pathkeys.clone())
+                        } else {
+                            (
+                                self.est.cp.sort(proj(p.est), None),
+                                p.disabled + !self.en.sort as u32,
+                                sort_pks.clone(),
+                            )
+                        };
+                        let est = self.est.unique_est(input, &key_refs, false, LVL);
+                        rows = est.rows;
+                        add(Path {
+                            par_unsafe: p.par_unsafe,
                             disabled,
                             est,
                             pathkeys,
@@ -5418,32 +5421,29 @@ impl<'a> Solver<'_, 'a> {
                                 sort: (!sorted).then(|| sort_pks.clone()),
                                 hash: None,
                             }),
-                        },
-                    );
+                        });
+                    }
                 }
             }
-        }
-        if all_hash {
-            let p = &x.paths[ci];
-            let est = self.est.unique_est(proj(p.est), &key_refs, true, LVL);
-            let est = Est {
-                width: p.est.width,
-                ..est
-            };
-            rows = est.rows;
-            let cp = self.est.cp;
-            let entry = self.est.hash_entry_size(&[], p.est.width);
-            let hash = AggHash {
-                procs: keys.iter().map(|k| k.2.expect("hashable")).collect(),
-                nbuckets: cp.hashagg_buckets(entry, est.rows, 0),
-                partitions: cp.hash_agg_set_limits(entry, est.rows).2,
-                groups: est.rows,
-                entry,
-            };
-            self.add_path(
-                &mut list,
-                Path {
-                    par_unsafe: false,
+            if all_hash {
+                let p = &input[ci];
+                let est = self.est.unique_est(proj(p.est), &key_refs, true, LVL);
+                let est = Est {
+                    width: p.est.width,
+                    ..est
+                };
+                rows = est.rows;
+                let cp = self.est.cp;
+                let entry = self.est.hash_entry_size(&[], p.est.width);
+                let hash = AggHash {
+                    procs: keys.iter().map(|k| k.2.expect("hashable")).collect(),
+                    nbuckets: cp.hashagg_buckets(entry, est.rows, 0),
+                    partitions: cp.hash_agg_set_limits(entry, est.rows).2,
+                    groups: est.rows,
+                    entry,
+                };
+                add(Path {
+                    par_unsafe: p.par_unsafe,
                     disabled: p.disabled,
                     est,
                     pathkeys: Vec::new(),
@@ -5456,8 +5456,37 @@ impl<'a> Solver<'_, 'a> {
                         sort: None,
                         hash: Some(hash),
                     }),
-                },
-            );
+                });
+            }
+            rows
+        };
+        let mut list = Vec::new();
+        let mut rows = unique(&x.paths, &mut |p| self.add_path(&mut list, p));
+        // matches planner.c create_partial_unique_paths: unique per worker
+        // (the cheapest partial path hashed, or a sorted one), gathered
+        // (generate_useful_gather_paths), then unique-ified again
+        // (a semi join item's `consider_parallel`: its relations')
+        if (x.safe || x.relids.iter().all(|&r| self.rel_safe(r)))
+            && !x.partial.is_empty()
+            && super::parallel::safe(cat, key_refs.iter().copied())
+        {
+            let mut partial = Vec::new();
+            let prows = unique(&x.partial, &mut |p| add_path(&mut partial, p, false));
+            if !partial.is_empty() {
+                let mut pu = JoinRel {
+                    mask: x.mask,
+                    relids: x.relids.clone(),
+                    rows: prows,
+                    paths: Vec::new(),
+                    partial,
+                    safe: true,
+                    pw: None,
+                    grouped: None,
+                    param: ParamRel::default(),
+                };
+                self.gather_paths(&mut pu, true);
+                rows = unique(&pu.paths, &mut |p| self.add_path(&mut list, p));
+            }
         }
         if !list.is_empty() {
             (self.semi_unique.borrow_mut()).push((x.relids.clone(), rows));
@@ -6116,17 +6145,38 @@ impl Planner<'_, '_> {
             !phvs.is_empty() || !lateral.is_empty(),
         );
         for &r in &srels {
+            // query_pathkeys: a grouped or DISTINCT query's
+            // (standard_qp_callback)
+            let pathkeys = if order.is_empty() {
+                upper_qp.clone()
+            } else {
+                order.clone()
+            };
+            // matches allpaths.c get_useful_pathkeys_for_relation: the
+            // leading ones with a class member of this relation alone,
+            // parallel safe (find_em_expr_usable_for_sorting_rel)
+            let rel = BTreeSet::from([r]);
+            let gather = (pathkeys.iter())
+                .map_while(|pk| {
+                    let m = members.find(&pk.expr)?;
+                    let e = (info.closure(&members, &[m], Some(&rel), pk.opfamily, pk.collation))
+                        .into_iter()
+                        .map(|k| &members.0[k])
+                        .find(|k| k.relids == rel)?
+                        .expr
+                        .clone();
+                    super::parallel::safe(cat, [&e]).then(|| super::indxpath::PathKey {
+                        expr: e,
+                        ..pk.clone()
+                    })
+                })
+                .collect();
             self.join_wants.insert(
                 r,
                 super::indxpath::Want {
-                    // query_pathkeys: a grouped or DISTINCT query's
-                    // (standard_qp_callback)
-                    pathkeys: if order.is_empty() {
-                        upper_qp.clone()
-                    } else {
-                        order.clone()
-                    },
+                    pathkeys,
                     unordered: upper.clone(),
+                    gather: Some(gather),
                     ..Default::default()
                 },
             );

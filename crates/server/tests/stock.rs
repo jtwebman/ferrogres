@@ -5171,6 +5171,18 @@ fn gsets_plans() {
     difftest_file("gsets_plans.sql", include_str!("sql/gsets_plans.sql"), 15);
 }
 
+/// `sql/gsets_result_phv.sql` (P1-314: a FROM-less subquery under grouping
+/// sets as a RESULT entry with PlaceHolderVar outputs, their InitPlans;
+/// semi join RHS unique per worker under a Gather Merge).
+#[test]
+fn gsets_result_phv() {
+    difftest_file(
+        "gsets_result_phv.sql",
+        include_str!("sql/gsets_result_phv.sql"),
+        20,
+    );
+}
+
 /// P1-68: `sql/explainanalyze.sql` (EXPLAIN ANALYZE across node types and
 /// formats, memory sizes masked) through `difftest`, simple protocol: zero
 /// differences.
