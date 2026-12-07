@@ -819,7 +819,7 @@ impl Planner<'_, '_> {
             if i == head {
                 for r in &self.q.rtable {
                     if let RteKind::Subquery(sq) = &r.kind {
-                        walk_query(sq, 1, &mut |x, d| {
+                        super::walk_lateral(sq, &mut |x, d| {
                             if let Expr::Var(v) = x
                                 && v.varlevelsup == d
                             {

@@ -463,12 +463,15 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
-    let mut trivial = HashSet::new();
-    let root = shown_root(&prepared.plan.plan);
-    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-    ex.trivial = trivial;
     let node_start = ex.out.buf.len();
-    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
+    ex.node(
+        shown_root(&prepared.plan.plan),
+        top,
+        None,
+        None,
+        true,
+        CP_EXACT_TLIST,
+    );
     if opts.format == Format::Text && !opts.analyze {
         // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
         // (a blank line) between them.
@@ -481,11 +484,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 x.enable = ex.enable;
                 x.out.begin();
                 let top = p.levels.len().saturating_sub(1);
-                let mut trivial = HashSet::new();
-                let root = shown_root(&p.plan);
-                x.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-                x.trivial = trivial;
-                x.node(root, top, None, None, true, CP_EXACT_TLIST);
+                x.node(shown_root(&p.plan), top, None, None, true, CP_EXACT_TLIST);
                 x.out.end();
                 std::mem::take(&mut x.out.buf)
             };
@@ -941,7 +940,12 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 level,
                 projects,
                 wholerow,
-            } if qual.is_empty() && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) => {
+            } if qual.is_empty()
+                && (!projects
+                    || (junk
+                        && !wholerow
+                        && (std::ptr::eq(p, raw) || vars_of(proj, *scanrelid)))) =>
+            {
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
@@ -1004,6 +1008,16 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
     }
 }
 
+/// A projection of plain columns of relation `rti` (stock's scan would
+/// return a physical tlist instead: use_physical_tlist).
+fn vars_of(proj: Option<(&[Expr], &Plan, usize)>, rti: usize) -> bool {
+    proj.is_some_and(|(t, _, _)| {
+        t.iter().all(
+            |e| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 && v.varattno > 0),
+        )
+    })
+}
+
 /// createplan.c `is_projection_capable_plan`, of the nodes a Sort's
 /// input can be here: joins and scans.
 fn projection_capable(p: &Plan) -> bool {
@@ -1043,7 +1057,9 @@ fn pass_through_scan(mut p: &Plan) -> &Plan {
     loop {
         p = match p {
             Plan::Sort { child, exprs, .. } if exprs.is_empty() => child,
-            Plan::Material { child, .. } | Plan::Hash { child, .. } => child,
+            Plan::Material { child, .. }
+            | Plan::Memoize { child, .. }
+            | Plan::Hash { child, .. } => child,
             _ => return p,
         }
     }
@@ -1583,9 +1599,13 @@ impl<'a> Ex<'a> {
             ex.roots.insert(&**child as *const Plan);
         }
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
-        // ExplainPreScanNode: the entries scans read.
+        // ExplainPreScanNode: the entries scans read (not those of
+        // subquery scans setrefs.c removes).
         let mut used = HashSet::new();
         let top = p.levels.len().saturating_sub(1);
+        let mut trivial = HashSet::new();
+        ex.junk_trivial(shown_root(&p.plan), top, true, CP_EXACT_TLIST, &mut trivial);
+        ex.trivial = trivial;
         ex.prescan(&p.plan, top, &mut used);
         for sp in p.levels.iter().flat_map(|l| &l.dead_init) {
             ex.prescan(&sp.plan, sp.level, &mut used);
@@ -1670,7 +1690,7 @@ impl<'a> Ex<'a> {
     }
 
     fn prescan(&mut self, p: &Plan, lvl: usize, used: &mut HashSet<(usize, usize)>) {
-        let sh = shown(p, lvl);
+        let sh = shown_junk(p, lvl, self.trivial.contains(&(p as *const Plan)), false);
         if let Some(t) = sh.top {
             self.roots.insert(t as *const Plan);
         }
@@ -2086,10 +2106,12 @@ impl<'a> Ex<'a> {
                 }
                 // a constant sort column of the child's tlist is shown as
                 // it is (ruleutils.c: a Const needs no parentheses; under
-                // grouping sets it is a nullable grouped column)
+                // grouping sets it is a nullable grouped column); a window
+                // key too (show_window_keys), not over a WindowAgg (its
+                // tlist references its input's)
                 Some(c)
-                    if sk.is_some()
-                        && matches!(*c.expr, Expr::Const(_))
+                    if (sk.is_some() || !group && !matches!(child, Plan::WindowAgg { .. }))
+                        && let Some(c) = self.winkey_const(&c)
                         && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets) =>
                 {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
@@ -2852,8 +2874,11 @@ impl<'a> Ex<'a> {
     ) {
         let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
         let sh = shown_junk(raw, lvl, junk, junk);
-        if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
+        if let Some((scan @ Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
             out.insert(raw);
+            // (under a projection of its columns: the scan's Vars resolve
+            // through it too)
+            out.insert(*scan as *const Plan);
         }
         let top = top || sh.lvl != lvl;
         let flags = if top || sh.exact.is_some() {
@@ -3323,9 +3348,17 @@ impl<'a> Ex<'a> {
                 _ => out_col(sh.p, i, sh.lvl),
             })
             // (a scan also returns the columns only its own quals read)
+            // (a qual-less subquery scan nothing reads a column of returns
+            // none; ponytail: with quals, an equivalence class's columns
+            // can be missing from the reltarget, so all)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
                 (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
-                    r.get(&v.varno).is_none_or(|s| s.contains(&v.varattno))
+                    match r.get(&v.varno) {
+                        Some(s) => s.contains(&v.varattno),
+                        None => !matches!(pass_through_scan(sh.p),
+                            Plan::SubqueryScan { scanrelid, qual, .. }
+                                if *scanrelid == v.varno && qual.is_empty()),
+                    }
                 }
                 _ => true,
             })
@@ -3349,7 +3382,8 @@ impl<'a> Ex<'a> {
                         | Plan::Unique { child, .. }
                         | Plan::Limit { child, .. }
                         | Plan::LockRows { child, .. }
-                        | Plan::Gather { child, .. } => source(child),
+                        | Plan::Gather { child, .. }
+                        | Plan::WindowAgg { child, .. } => source(child),
                         Plan::SetOp { left, .. } => source(left),
                         Plan::Result { .. } => Some(p),
                         _ => None,
@@ -3357,10 +3391,15 @@ impl<'a> Ex<'a> {
                 }
                 // (in a grouping sets query a grouped constant is a
                 // PlaceHolderVar, flatten_group_exprs: a reference)
-                let own_const = matches!(&*c.expr, Expr::Const(_))
-                    && !matches!(sh.p, Plan::Result { .. })
+                // (a WindowAgg's own key columns are references to its input)
+                let own_const = !matches!(sh.p, Plan::Result { .. } | Plan::WindowAgg { .. })
                     && source(sh.p).is_some()
                     && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets);
+                let c = match own_const {
+                    true => self.winkey_const(&c).unwrap_or(c),
+                    false => c,
+                };
+                let own_const = own_const && matches!(&*c.expr, Expr::Const(_));
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
                 } else if own_const {

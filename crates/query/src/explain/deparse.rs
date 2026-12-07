@@ -623,6 +623,29 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// The Const a window key column `c` passes up from the projection
+    /// below the windows (a WindowAgg's input tlist holds the Const itself,
+    /// which setrefs.c set_dummy_tlist_references keeps above it).
+    pub(super) fn winkey_const(&self, c: &Col<'a>) -> Option<Col<'a>> {
+        let mut c = Col {
+            expr: c.expr.clone(),
+            ctx: c.ctx,
+            lvl: c.lvl,
+        };
+        loop {
+            match &*c.expr {
+                Expr::Const(_) => return Some(c),
+                Expr::Var(v) if v.varno == WINKEY_VARNO => {
+                    match self.resolve(v.varno, v.varattno, c.ctx, c.lvl) {
+                        Def::Expr(k) => c = k,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// The expression a Var output column `c` resolves to when the shown
     /// node `at` evaluates it (its Vars are those of a node folded into `at`).
     pub(super) fn computed_at(&self, c: &Col<'a>, at: &Plan) -> Option<Col<'a>> {
