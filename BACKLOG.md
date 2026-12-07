@@ -2221,7 +2221,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: seg's `security` test passes; citext 3/3.
 
 ### P1-322 introspection contrib modules: pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache, bloom
-- status: todo
+- status: doing (p1-322a: pageinspect, amcheck, pgstattuple, pg_visibility)
 - deps: P0-8
 - owns: crates/contrib, storage accessors
 - do: pageinspect (8), amcheck (4; core has some amcheck: reuse), pgstattuple, pg_visibility, pg_surgery, pg_prewarm, pg_buffercache evict/mark_dirty, bloom (index AM).
