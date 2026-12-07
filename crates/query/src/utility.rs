@@ -425,7 +425,7 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     let n = &mut notices;
     let (tag, catalog) = match stmt {
         Stmt::Create(c) => (tag.to_string(), create_table(&cx, c, ctx, n)?),
-        Stmt::CreateForeignTable(c) if crate::seqcmds::has_serial(&c.base) => (
+        Stmt::CreateForeignTable(c) if crate::seqcmds::has_serial(&c.base, true) => (
             tag.to_string(),
             crate::seqcmds::create_serial_table(&cx, &c.base, ctx, n, b'f', Some(c))?,
         ),
@@ -1107,7 +1107,7 @@ fn create_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
-    if crate::seqcmds::has_serial(stmt) {
+    if crate::seqcmds::has_serial(stmt, false) {
         return crate::seqcmds::create_serial_table(cx, stmt, ctx, notices, b'r', None);
     }
     create_relation(cx, stmt, ctx, notices, b'r')

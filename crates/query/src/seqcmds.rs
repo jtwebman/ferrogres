@@ -810,11 +810,13 @@ fn is_identity_or_serial(c: &ast::ColumnDef) -> bool {
             .any(|k| k.contype == ast::ConstrType::Identity)
 }
 
-/// Whether CREATE TABLE `stmt` has serial or identity columns.
-pub(crate) fn has_serial(stmt: &ast::CreateStmt) -> bool {
+/// Whether CREATE TABLE `stmt` has serial or identity columns. A foreign
+/// table's LIKE never copies identity.
+// matches src/backend/parser/parse_utilcmd.c transformTableLikeClause (!cxt->isforeign)
+pub(crate) fn has_serial(stmt: &ast::CreateStmt, foreign: bool) -> bool {
     stmt.table_elts.iter().any(|e| match e {
         ast::TableElt::ColumnDef(c) => is_identity_or_serial(c),
-        ast::TableElt::TableLikeClause(l) => crate::likeclause::wants_identity(l),
+        ast::TableElt::TableLikeClause(l) => !foreign && crate::likeclause::wants_identity(l),
         _ => false,
     })
 }
@@ -1264,7 +1266,9 @@ pub(crate) fn create_serial_table(
                 }
             }
             // LIKE ... INCLUDING IDENTITY: new sequences with the same options
-            ast::TableElt::TableLikeClause(l) if crate::likeclause::wants_identity(l) => {
+            ast::TableElt::TableLikeClause(l)
+                if kind != b'f' && crate::likeclause::wants_identity(l) =>
+            {
                 for (column, typid, opts, identity) in
                     crate::likeclause::identity_columns(&cx0, ctx, l)?
                 {
