@@ -110,3 +110,45 @@ pub fn from_disk(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn att(typid: Oid, len: i16) -> Attr {
+        Attr {
+            name: "a".into(),
+            typid,
+            len,
+            byval: false,
+            align: b'c',
+            storage: b'x',
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let desc = [att(25, -1), att(19, 64), att(2275, -2), att(17, -1)];
+        let mut name = "naïve".as_bytes().to_vec();
+        name.resize(64, 0);
+        let vals = [
+            Some(Datum::from_bytes("€uro é".as_bytes())),
+            Some(Datum::from_bytes(name.clone())),
+            Some(Datum::from_bytes(name.clone())),
+            Some(Datum::from_bytes(&b"\xc3\xa9"[..])),
+        ];
+        let disk = to_disk(|| "WIN1252", &desc, &vals).unwrap().into_owned();
+        assert_eq!(disk[0].as_ref().unwrap().as_bytes(), b"\x80uro \xe9");
+        let n = disk[1].as_ref().unwrap().as_bytes();
+        assert_eq!((n.len(), &n[..6]), (64, &b"na\xefve\0"[..]));
+        assert_eq!(disk[2].as_ref().unwrap().as_bytes(), b"na\xefve");
+        assert_eq!(disk[3], vals[3], "bytea is not text");
+        let mut back = disk.clone();
+        from_disk(|| "WIN1252", &desc, &mut back).unwrap();
+        assert_eq!(back[..2], vals[..2]);
+        assert!(to_disk(|| "LATIN1", &desc, &vals).is_err(), "€ is not LATIN1");
+        let ascii = [Some(Datum::from_bytes(&b"abc"[..]))];
+        let r = to_disk(|| panic!("ASCII needs no encoding"), &desc[..1], &ascii);
+        assert!(matches!(r, Ok(Cow::Borrowed(_))));
+    }
+}
