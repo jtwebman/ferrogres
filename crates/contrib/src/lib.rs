@@ -68,9 +68,15 @@ pub fn lookup(
         "unaccent" => {
             matches!(symbol, "unaccent_init" | "unaccent_lexize").then_some(template_stub)
         }
+        // index AM handler: crates/query/src/bloomutil.rs
+        "bloom" => (symbol == "blhandler").then_some(template_stub),
         // sampling methods: crates/query/src/exec/sample.rs
         "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(template_stub),
         "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(template_stub),
+        // foreign-data wrappers: crates/query/src/fdw
+        "file_fdw" => {
+            matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
+        }
         "seg" => seg::lookup(symbol),
         _ => None,
     }
@@ -101,6 +107,10 @@ pub fn is_module(module: &str) -> bool {
             | "amcheck"
             | "pgstattuple"
             | "pg_visibility"
+            | "pg_surgery"
+            | "bloom"
+            | "pg_prewarm"
+            | "pg_buffercache"
             // trigger functions and others that run queries live in crates/query
             | "lo"
             | "autoinc"
@@ -113,10 +123,16 @@ pub fn is_module(module: &str) -> bool {
             | "unaccent"
             | "tsm_system_rows"
             | "tsm_system_time"
+            | "file_fdw"
             | "_int"
             | "isn"
             | "ltree"
             | "seg"
+            // EXPLAIN and planner hooks: crates/query/src/modules.rs
+            | "auto_explain"
+            | "pg_overexplain"
+            | "pg_plan_advice"
+            | "pg_stash_advice"
     )
 }
 

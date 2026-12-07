@@ -15,6 +15,7 @@
 //! "hashed SubPlan".
 
 mod deparse;
+mod overexplain;
 pub(crate) use deparse::member_rti;
 pub mod format;
 
@@ -51,6 +52,11 @@ pub struct Opts {
     pub serialize_binary: bool,
     pub io: bool,
     pub format: Format,
+    /// pg_overexplain's DEBUG and RANGE_TABLE.
+    pub debug: bool,
+    pub range_table: bool,
+    /// pg_plan_advice's PLAN_ADVICE.
+    pub plan_advice: bool,
 }
 
 /// define.c `defGetString`.
@@ -102,7 +108,7 @@ fn def_bool(d: &DefElem) -> Result<bool> {
 }
 
 /// `ParseExplainOptionList`.
-pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
+pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
     let pos = |e: errors::PgError, loc: i32| {
         if loc >= 0 {
             e.position(parser::char_position(sql, loc as usize))
@@ -125,6 +131,9 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
         serialize_binary: false,
         io: false,
         format: Format::Text,
+        debug: false,
+        range_table: false,
+        plan_advice: false,
     };
     let (mut timing, mut buffers, mut summary) = (None, None, None);
     for d in list {
@@ -171,6 +180,14 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
                     "yaml" => Format::Yaml,
                     p => return Err(bad_value(p)),
                 }
+            }
+            // ApplyExtensionExplainOption
+            "debug" if crate::modules::explain_option(g, "debug") => o.debug = def_bool(d)?,
+            "range_table" if crate::modules::explain_option(g, "range_table") => {
+                o.range_table = def_bool(d)?
+            }
+            "plan_advice" if crate::modules::explain_option(g, "plan_advice") => {
+                o.plan_advice = def_bool(d)?
             }
             _ => {
                 return Err(pos(
@@ -298,7 +315,7 @@ fn show_scan_io(out: &mut Out, (hits, reads): (i64, i64)) {
 
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    let opts = options(sql, &stmt.options)?;
+    let opts = options(sql, &stmt.options, &ctx.guc.guc())?;
     let start = std::time::Instant::now();
     let blocks = || {
         let l = ctx.session.stats.borrow();
@@ -407,10 +424,13 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    ex.result_relation = prepared.query.result_relation;
+    ex.no_rtable = prepared.query.rtable.is_empty();
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     let mut ser_blocks = (0i64, 0i64);
     // ExecutorStart checks permissions also for a plain EXPLAIN
     crate::aclchk::check(ctx, &prepared.perms)?;
+    crate::fdw::check_result_rels(ctx.catalog, &prepared.plan.plan)?;
     if opts.analyze {
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
@@ -455,17 +475,22 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ser_ms = ser.as_secs_f64() * 1000.0;
         }
         ex.stats = cx.instr.take();
+        // (the executor's: e.g. file_fdw's skipped rows)
+        notices.extend(cx.notices.take());
         exec_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
-    let mut trivial = HashSet::new();
-    let root = shown_root(&prepared.plan.plan);
-    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-    ex.trivial = trivial;
     let node_start = ex.out.buf.len();
-    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
+    ex.node(
+        shown_root(&prepared.plan.plan),
+        top,
+        None,
+        None,
+        true,
+        CP_EXACT_TLIST,
+    );
     if opts.format == Format::Text && !opts.analyze {
         // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
         // (a blank line) between them.
@@ -478,11 +503,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 x.enable = ex.enable;
                 x.out.begin();
                 let top = p.levels.len().saturating_sub(1);
-                let mut trivial = HashSet::new();
-                let root = shown_root(&p.plan);
-                x.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-                x.trivial = trivial;
-                x.node(root, top, None, None, true, CP_EXACT_TLIST);
+                x.node(shown_root(&p.plan), top, None, None, true, CP_EXACT_TLIST);
                 x.out.end();
                 std::mem::take(&mut x.out.buf)
             };
@@ -523,13 +544,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             .show_opt("compute_query_id")
             .is_some_and(|v| v == "on")
     {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        // ponytail: hash of the statement text, not a jumble of its tree
-        // (queryjumblefuncs.c): same text same id, constants not ignored.
-        sql.hash(&mut h);
-        ex.out
-            .integer("Query Identifier", None, (h.finish() as i64) | 1);
+        let id = crate::stash_advice::query_id(sql);
+        ex.out.integer("Query Identifier", None, id);
     }
     // Planning: buffer and/or memory usage
     let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks);
@@ -603,6 +619,24 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         }
         ex.out.close_group("Serialization", true);
     }
+    // explain_per_plan_hook of the loaded modules, in load order
+    let libs = ctx.guc.guc().loaded_libraries().to_vec();
+    for lib in libs {
+        match lib.as_str() {
+            "pg_overexplain" => ex.overexplain_plan(&prepared, sql),
+            "pg_plan_advice" => {
+                let (fb, generated) =
+                    crate::plan_advice::explain(ctx, &prepared.plan, sql, opts.plan_advice);
+                if let Some(fb) = fb {
+                    text_multiline(&mut ex.out, "Supplied Plan Advice", &fb);
+                }
+                if let Some(g) = generated {
+                    text_multiline(&mut ex.out, "Generated Plan Advice", &g);
+                }
+            }
+            _ => {}
+        }
+    }
     if opts.summary && opts.analyze {
         ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
     }
@@ -628,11 +662,80 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     })
 }
 
+/// pg_plan_advice_explain_text_multiline: each line of `value` indented
+/// below the label in text format (nothing if empty).
+fn text_multiline(out: &mut Out, label: &str, value: &str) {
+    if out.format != Format::Text {
+        out.text(label, value);
+        return;
+    }
+    if value.is_empty() {
+        return;
+    }
+    out.indent_text();
+    out.buf.push_str(&format!("{label}:\n"));
+    out.indent += 1;
+    for l in value.strip_suffix('\n').unwrap_or(value).split('\n') {
+        out.indent_text();
+        out.buf.push_str(l);
+        out.buf.push('\n');
+    }
+    out.indent -= 1;
+}
+
+/// auto_explain's plan text (explain_ExecutorEnd): the query text, then
+/// `ExplainPrintPlan` (with `stats` for ANALYZE), the triggers and the
+/// per-plan hooks, without the trailing newline.
+pub(crate) fn auto_explain_text(
+    ctx: &QueryCtx,
+    p: &Planned,
+    opts: &Opts,
+    ext: &[Option<types::Datum>],
+    stats: Option<Instrumentation>,
+    triggers: bool,
+) -> String {
+    let mut ex = Ex::with_params(ctx, p, opts, Params::from_guc(&ctx.guc.guc()), ext.to_vec());
+    ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    ex.stats = stats;
+    ex.out.begin();
+    // ExplainQueryText
+    let sql = ctx.session.debug_query_string.borrow().clone();
+    ex.out.text("Query Text", &sql);
+    let top = p.levels.len().saturating_sub(1);
+    let mut trivial = HashSet::new();
+    let root = shown_root(&p.plan);
+    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
+    ex.trivial = trivial;
+    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
+    if opts.settings {
+        let set = ctx.guc.guc().explain_options();
+        if opts.format != Format::Text {
+            ex.out.open_group("Settings", Some("Settings"), true);
+            for (n, v) in &set {
+                ex.out.text(n, v);
+            }
+            ex.out.close_group("Settings", true);
+        } else if !set.is_empty() {
+            let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
+            ex.out.text("Settings", &v.join(", "));
+        }
+    }
+    if triggers {
+        ex.triggers();
+    }
+    ex.out.end();
+    let mut s = std::mem::take(&mut ex.out.buf);
+    if s.ends_with('\n') {
+        s.pop();
+    }
+    s
+}
+
 /// The plan nodes below `p`, across query levels.
 /// `plan_is_disabled`: the node's own enable_* setting is off.
 pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> bool {
     match p {
-        Plan::SeqScan { .. } => !en.seqscan,
+        Plan::SeqScan { fdw, .. } => fdw.is_none() && !en.seqscan,
         Plan::IndexScan { .. } => !en.indexscan,
         Plan::BitmapHeapScan { .. } => !en.bitmapscan,
         Plan::TidScan { .. } => !en.tidscan,
@@ -675,8 +778,8 @@ pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
 }
 
 /// `ExplainResultDesc` of a parsed EXPLAIN (for Describe).
-pub fn result_columns(sql: &str, stmt: &ExplainStmt) -> Result<Vec<Column>> {
-    Ok(vec![result_column(&options(sql, &stmt.options)?)])
+pub fn result_columns(sql: &str, stmt: &ExplainStmt, g: &guc::Guc) -> Result<Vec<Column>> {
+    Ok(vec![result_column(&options(sql, &stmt.options, g)?)])
 }
 
 /// `ExplainResultDesc`.
@@ -938,7 +1041,12 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 level,
                 projects,
                 wholerow,
-            } if qual.is_empty() && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) => {
+            } if qual.is_empty()
+                && (!projects
+                    || (junk
+                        && !wholerow
+                        && (std::ptr::eq(p, raw) || vars_of(proj, *scanrelid)))) =>
+            {
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
@@ -1001,6 +1109,16 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
     }
 }
 
+/// A projection of plain columns of relation `rti` (stock's scan would
+/// return a physical tlist instead: use_physical_tlist).
+fn vars_of(proj: Option<(&[Expr], &Plan, usize)>, rti: usize) -> bool {
+    proj.is_some_and(|(t, _, _)| {
+        t.iter().all(
+            |e| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 && v.varattno > 0),
+        )
+    })
+}
+
 /// createplan.c `is_projection_capable_plan`, of the nodes a Sort's
 /// input can be here: joins and scans.
 fn projection_capable(p: &Plan) -> bool {
@@ -1040,7 +1158,9 @@ fn pass_through_scan(mut p: &Plan) -> &Plan {
     loop {
         p = match p {
             Plan::Sort { child, exprs, .. } if exprs.is_empty() => child,
-            Plan::Material { child, .. } | Plan::Hash { child, .. } => child,
+            Plan::Material { child, .. }
+            | Plan::Memoize { child, .. }
+            | Plan::Hash { child, .. } => child,
             _ => return p,
         }
     }
@@ -1473,6 +1593,11 @@ pub(crate) struct Ex<'a> {
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
     stats: Option<Instrumentation>,
+    /// pg_overexplain: the next `plan_node_id`; the statement's result
+    /// relation; and whether its range table is empty (an RTE_RESULT).
+    plan_node_id: std::cell::Cell<usize>,
+    result_relation: usize,
+    no_rtable: bool,
     /// Rescans of the node being shown (a nested loop's inner side).
     mult: f64,
     /// Values of the external Params (EXPLAIN EXECUTE of a generic plan).
@@ -1567,6 +1692,9 @@ impl<'a> Ex<'a> {
             windows: HashMap::new(),
             ctx,
             stats: None,
+            plan_node_id: Default::default(),
+            result_relation: 0,
+            no_rtable: false,
             mult: 1.0,
             ext_params,
         };
@@ -1580,9 +1708,13 @@ impl<'a> Ex<'a> {
             ex.roots.insert(&**child as *const Plan);
         }
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
-        // ExplainPreScanNode: the entries scans read.
+        // ExplainPreScanNode: the entries scans read (not those of
+        // subquery scans setrefs.c removes).
         let mut used = HashSet::new();
         let top = p.levels.len().saturating_sub(1);
+        let mut trivial = HashSet::new();
+        ex.junk_trivial(shown_root(&p.plan), top, true, CP_EXACT_TLIST, &mut trivial);
+        ex.trivial = trivial;
         ex.prescan(&p.plan, top, &mut used);
         for sp in p.levels.iter().flat_map(|l| &l.dead_init) {
             ex.prescan(&sp.plan, sp.level, &mut used);
@@ -1667,7 +1799,7 @@ impl<'a> Ex<'a> {
     }
 
     fn prescan(&mut self, p: &Plan, lvl: usize, used: &mut HashSet<(usize, usize)>) {
-        let sh = shown(p, lvl);
+        let sh = shown_junk(p, lvl, self.trivial.contains(&(p as *const Plan)), false);
         if let Some(t) = sh.top {
             self.roots.insert(t as *const Plan);
         }
@@ -2083,10 +2215,12 @@ impl<'a> Ex<'a> {
                 }
                 // a constant sort column of the child's tlist is shown as
                 // it is (ruleutils.c: a Const needs no parentheses; under
-                // grouping sets it is a nullable grouped column)
+                // grouping sets it is a nullable grouped column); a window
+                // key too (show_window_keys), not over a WindowAgg (its
+                // tlist references its input's)
                 Some(c)
-                    if sk.is_some()
-                        && matches!(*c.expr, Expr::Const(_))
+                    if (sk.is_some() || !group && !matches!(child, Plan::WindowAgg { .. }))
+                        && let Some(c) = self.winkey_const(&c)
                         && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets) =>
                 {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
@@ -2360,6 +2494,9 @@ impl<'a> Ex<'a> {
                     ("Result".into(), "Result", None, None)
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
+                Plan::SeqScan { fdw: Some(_), .. } => {
+                    ("Foreign Scan".into(), "Foreign Scan", None, Some("Select"))
+                }
                 Plan::SeqScan {
                     sample: Some(_), ..
                 } => ("Sample Scan".into(), "Sample Scan", None, None),
@@ -2732,6 +2869,20 @@ impl<'a> Ex<'a> {
             show_buffer_usage(&mut self.out, blocks, t);
         }
         self.show_workers(&sh);
+        // explain_per_node_hook
+        if self.opts.debug || self.opts.range_table {
+            self.overexplain_node(p, lvl);
+        }
+        // ExplainMissingMembers (after the hook, a property of the parent)
+        if let Plan::Append { .. } = p {
+            let removed = self
+                .pruned
+                .get(&(p as *const Plan))
+                .map_or(0, |k| k.iter().filter(|k| !**k).count());
+            if removed > 0 || self.out.format != Format::Text {
+                self.out.integer("Subplans Removed", None, removed as i64);
+            }
+        }
         if let Plan::NestLoop { params, outer, .. } = p {
             for (id, e) in params {
                 let s = self.referent(e, outer, lvl);
@@ -2846,8 +2997,11 @@ impl<'a> Ex<'a> {
     ) {
         let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
         let sh = shown_junk(raw, lvl, junk, junk);
-        if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
+        if let Some((scan @ Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
             out.insert(raw);
+            // (under a projection of its columns: the scan's Vars resolve
+            // through it too)
+            out.insert(*scan as *const Plan);
         }
         let top = top || sh.lvl != lvl;
         let flags = if top || sh.exact.is_some() {
@@ -3317,9 +3471,17 @@ impl<'a> Ex<'a> {
                 _ => out_col(sh.p, i, sh.lvl),
             })
             // (a scan also returns the columns only its own quals read)
+            // (a qual-less subquery scan nothing reads a column of returns
+            // none; ponytail: with quals, an equivalence class's columns
+            // can be missing from the reltarget, so all)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
                 (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
-                    r.get(&v.varno).is_none_or(|s| s.contains(&v.varattno))
+                    match r.get(&v.varno) {
+                        Some(s) => s.contains(&v.varattno),
+                        None => !matches!(pass_through_scan(sh.p),
+                            Plan::SubqueryScan { scanrelid, qual, .. }
+                                if *scanrelid == v.varno && qual.is_empty()),
+                    }
                 }
                 _ => true,
             })
@@ -3343,7 +3505,8 @@ impl<'a> Ex<'a> {
                         | Plan::Unique { child, .. }
                         | Plan::Limit { child, .. }
                         | Plan::LockRows { child, .. }
-                        | Plan::Gather { child, .. } => source(child),
+                        | Plan::Gather { child, .. }
+                        | Plan::WindowAgg { child, .. } => source(child),
                         Plan::SetOp { left, .. } => source(left),
                         Plan::Result { .. } => Some(p),
                         _ => None,
@@ -3351,10 +3514,15 @@ impl<'a> Ex<'a> {
                 }
                 // (in a grouping sets query a grouped constant is a
                 // PlaceHolderVar, flatten_group_exprs: a reference)
-                let own_const = matches!(&*c.expr, Expr::Const(_))
-                    && !matches!(sh.p, Plan::Result { .. })
+                // (a WindowAgg's own key columns are references to its input)
+                let own_const = !matches!(sh.p, Plan::Result { .. } | Plan::WindowAgg { .. })
                     && source(sh.p).is_some()
                     && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets);
+                let c = match own_const {
+                    true => self.winkey_const(&c).unwrap_or(c),
+                    false => c,
+                };
+                let own_const = own_const && matches!(&*c.expr, Expr::Const(_));
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
                 } else if own_const {
@@ -3882,6 +4050,16 @@ impl<'a> Ex<'a> {
                 if !q.is_empty() {
                     self.show_count("Rows Removed by Filter", 1, sh);
                 }
+                // show_foreignscan_info: ExplainForeignScan
+                if let Plan::SeqScan {
+                    relid,
+                    fdw: Some(_),
+                    ..
+                } = p
+                    && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
+                {
+                    r.explain_scan(self.cat, *relid, self.opts.costs, &mut self.out);
+                }
                 if let Plan::CteScan { cte, .. } = p
                     && self.opts.analyze
                     && let Some((disk, bytes)) =
@@ -4256,13 +4434,6 @@ impl<'a> Ex<'a> {
                     let k = self.keys(p, lvl, merge.iter().map(|k| (k.col, Some(k))));
                     self.out.list("Sort Key", &k);
                 }
-                let removed = self
-                    .pruned
-                    .get(&(p as *const Plan))
-                    .map_or(0, |k| k.iter().filter(|k| !**k).count());
-                if removed > 0 || self.out.format != Format::Text {
-                    self.out.integer("Subplans Removed", None, removed as i64);
-                }
             }
             // show_modifytable_info: the target tables of an inherited
             // UPDATE/DELETE, those initial pruning left (labeltargets;
@@ -4300,6 +4471,7 @@ impl<'a> Ex<'a> {
                         cols: Vec::new(),
                         qual: Vec::new(),
                         sample: None,
+                        fdw: None,
                     };
                     self.target_rel(&target, lvl);
                     if text {
@@ -4729,6 +4901,14 @@ impl<'a> Estimator<'a> {
         self.cp.qual_cost(self.cat, es, &|s| self.subplan_cost(s))
     }
 
+    /// approx_tuple_count's product of each clause's selectivity.
+    pub(crate) fn clause_sels(&self, clauses: &[&Expr], lvl: usize) -> f64 {
+        clauses
+            .iter()
+            .map(|c| self.selectivity(&[c], lvl))
+            .product()
+    }
+
     pub(crate) fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
         let owned: Vec<Expr>;
         let quals = match self.phv_params.is_empty() {
@@ -5086,7 +5266,50 @@ impl<'a> Estimator<'a> {
                 relid,
                 cols,
                 qual,
+                fdw: Some(_),
+                ..
+            } => {
+                // set_foreign_size, set_foreign_pathlist: the wrapper's
+                // estimates (its first path)
+                let width = self.cols_width(lvl, *scanrelid, *relid, cols);
+                let rel = crate::fdw::ForeignRel {
+                    cat: self.cat,
+                    relid: *relid,
+                    cols,
+                    width,
+                };
+                let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
+                let size = routine.map_or(
+                    crate::fdw::RelSize {
+                        tuples: 0.0,
+                        pages: 0.0,
+                    },
+                    |r| r.get_rel_size(&rel),
+                );
+                let insert = |rows| {
+                    (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
+                };
+                insert(size.tuples);
+                let quals: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let qc = self.qual_cost(quals.iter().copied());
+                let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
+                insert(rows);
+                let path =
+                    routine.and_then(|r| r.get_paths(&rel, &size, qc, &cp).into_iter().next());
+                Est {
+                    startup: path.as_ref().map_or(0.0, |p| p.startup),
+                    total: path.as_ref().map_or(0.0, |p| p.total),
+                    rows,
+                    width,
+                }
+            }
+            Plan::SeqScan {
+                scanrelid,
+                relid,
+                cols,
+                qual,
                 sample,
+                fdw: None,
                 parallel,
             } => {
                 let cur = self
@@ -5358,7 +5581,8 @@ impl<'a> Estimator<'a> {
                     ),
                     parallel,
                 };
-                self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, lvl)
+                let sel = self.clause_sels(&hc, lvl);
+                self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, sel, lvl)
                     .0
             }
             Plan::Hash { child, .. } => {
@@ -5459,8 +5683,9 @@ impl<'a> Estimator<'a> {
                 let strategy = strategies.first().copied().unwrap_or_default();
                 let scansel =
                     self.merge_scansel(mc.first().copied(), true, strategy, *jointype, lvl);
+                let sel = self.clause_sels(&mc, lvl);
                 let (bare, m, _) =
-                    self.mergejoin_est(o, i, &mc, &others, rows, no_rescan, scansel, lvl);
+                    self.mergejoin_est(o, i, &mc, &others, rows, no_rescan, scansel, sel);
                 if mat { m } else { bare }
             }
             Plan::Material {
@@ -6294,15 +6519,12 @@ impl<'a> Estimator<'a> {
         keys: &[&Expr],
         rows: f64,
         sc: cost::SemiCost,
+        sel: f64,
         lvl: usize,
     ) -> (Est, f64) {
         let hqc = self.qual_cost(hashclauses.iter().copied());
         let oqc = self.qual_cost(others.iter().copied());
-        // approx_tuple_count
-        let sel: f64 = hashclauses
-            .iter()
-            .map(|c| self.selectivity(&[c], lvl))
-            .product();
+        // approx_tuple_count (`sel`: [`Self::clause_sels`] of the hash clauses)
         let tuples = clamp_row_est(sel * o.rows * i.rows);
         let (mv_bucket, other) = cost::multivariate_bucketsize(self.cat, keys, &|varno| {
             let r = self.rels.borrow().get(&(lvl, varno))?.2;
@@ -6335,12 +6557,8 @@ impl<'a> Estimator<'a> {
         rows: f64,
         no_rescan: bool,
         scansel: (f64, f64, f64, f64),
-        lvl: usize,
+        sel: f64,
     ) -> (Est, Est, bool) {
-        let sel: f64 = mergeclauses
-            .iter()
-            .map(|c| self.selectivity(&[c], lvl))
-            .product();
         let tuples = clamp_row_est(sel * o.rows * i.rows);
         self.cp.mergejoin_ex(
             o,
@@ -6423,9 +6641,9 @@ impl<'a> Estimator<'a> {
                 let st = self.col_stat(&rels, lvl, v);
                 if let Some(s) = st.filter(|s| s.stats.is_some()) {
                     use crate::analyzestats::{STATISTIC_KIND_HISTOGRAM, STATISTIC_KIND_MCV};
-                    use crate::plan::selfuncs::slot;
+                    use crate::plan::selfuncs::slot_numbers as slot;
                     if let Some(m) = slot(self.cat, s.relid, s.attno, s.inh, STATISTIC_KIND_MCV) {
-                        mcv_freq = m.numbers.first().copied().unwrap_or(0.0);
+                        mcv_freq = m.first().copied().unwrap_or(0.0);
                     } else if slot(self.cat, s.relid, s.attno, s.inh, STATISTIC_KIND_HISTOGRAM)
                         .is_some()
                         && let Some(r) = rel.filter(|r| r.0 > 0.0)

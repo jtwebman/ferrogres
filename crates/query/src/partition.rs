@@ -1899,6 +1899,14 @@ impl Router {
             };
             let p = d.desc.oids[i];
             self.open(cx, p, d.desc.is_leaf[i])?;
+            // ExecInitPartitionInfo: CheckValidResultRel(leaf, CMD_INSERT)
+            if d.desc.is_leaf[i] && cat.rel(p).is_some_and(|r| r.relkind == b'f') {
+                return Err(crate::fdw::result_rel_error(
+                    cat,
+                    p,
+                    crate::nodes::CmdType::Insert,
+                ));
+            }
             let natts = cat.columns(p).len();
             let mut out: Row = vec![None; natts];
             for (j, &m) in d.maps[i].iter().enumerate() {

@@ -819,7 +819,7 @@ impl Planner<'_, '_> {
             if i == head {
                 for r in &self.q.rtable {
                     if let RteKind::Subquery(sq) = &r.kind {
-                        walk_query(sq, 1, &mut |x, d| {
+                        super::walk_lateral(sq, &mut |x, d| {
                             if let Expr::Var(v) = x
                                 && v.varlevelsup == d
                             {
@@ -1447,25 +1447,29 @@ impl Planner<'_, '_> {
                         .and_then(|(p, _)| super::parallel::ungather(self.cat, p));
                     return Ok((paths, partial));
                 }
+                let cols0 = child_attnos(c, &read);
+                let qual0 = match c.exprs.is_empty() {
+                    true => (qual.iter())
+                        .filter(|q| member_qual_const(self.cat, rti, c, q) != Some(true))
+                        .map(|q| {
+                            let mut q = q.clone();
+                            translate(&mut q, rti, c);
+                            q
+                        })
+                        .collect(),
+                    false => {
+                        union_member_quals(self.cat, self.q, rti, c, &qual).unwrap_or_default()
+                    }
+                };
+                let (qual0, fdw) = super::super::fdw::scan_node(self.cat, c.relid, &cols0, qual0)?;
                 let seq = Plan::SeqScan {
                     parallel: 0,
                     scanrelid: c.rti,
                     relid: c.relid,
-                    cols: child_attnos(c, &read),
-                    qual: match c.exprs.is_empty() {
-                        true => (qual.iter())
-                            .filter(|q| member_qual_const(self.cat, rti, c, q) != Some(true))
-                            .map(|q| {
-                                let mut q = q.clone();
-                                translate(&mut q, rti, c);
-                                q
-                            })
-                            .collect(),
-                        false => {
-                            union_member_quals(self.cat, self.q, rti, c, &qual).unwrap_or_default()
-                        }
-                    },
+                    cols: cols0,
+                    qual: qual0,
                     sample: sample.clone(),
+                    fdw,
                 };
                 if let (
                     Some(out),
@@ -1473,6 +1477,7 @@ impl Planner<'_, '_> {
                         cols,
                         qual,
                         sample: None,
+                        fdw: None,
                         ..
                     },
                 ) = (scans.as_deref_mut(), &seq)
@@ -1820,6 +1825,7 @@ impl Planner<'_, '_> {
                 cols,
                 qual,
                 sample: None,
+                fdw: None,
                 ..
             },
         ) = (self.g.env, seq)
@@ -2082,6 +2088,7 @@ impl Planner<'_, '_> {
             cols,
             qual,
             sample: None,
+            fdw: None,
             ..
         } = &seq
         else {

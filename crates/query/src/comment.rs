@@ -421,6 +421,22 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             not_owner(ctx, l.lanowner, O::Language, n)?;
             Ok((PG_LANGUAGE, l.oid, 0))
         }
+        O::AccessMethod => {
+            let Node::String(n) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let a = cat.am_by_name(n).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "access method \"%s\" does not exist",
+                    n.as_str()
+                )
+            })?;
+            if !ctx.superuser {
+                return Err(crate::aclchk::not_owner_error(O::AccessMethod, n));
+            }
+            Ok((catalog::PG_AM, a.oid, 0))
+        }
         O::Function | O::Procedure | O::Routine | O::Aggregate => {
             let Node::ObjectWithArgs(f) = &c.object else {
                 return Err(not_supported("this COMMENT target"));

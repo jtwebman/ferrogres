@@ -568,6 +568,10 @@ fn db_case_mode(d: &PgDatabase) -> types::CaseMode {
     }
 }
 
+/// Stands for contrib/bloom's access method in [`CatalogSnapshot::am_kind`]
+/// (it has no built-in OID).
+pub const BLOOM_AM_KIND: Oid = 9990;
+
 impl CatalogSnapshot {
     /// Load the catalogs of database `dbname` from a data folder.
     pub fn load(c: &Cluster, dbname: &str) -> Result<CatalogSnapshot> {
@@ -1565,6 +1569,13 @@ impl CatalogSnapshot {
         let Some(a) = self.am(am).filter(|a| a.oid >= 16384) else {
             return am;
         };
+        // contrib/bloom's handler (a C function in the module)
+        if self
+            .proc(a.amhandler)
+            .is_some_and(|p| p.prosrc == "blhandler")
+        {
+            return BLOOM_AM_KIND;
+        }
         (self.rows.am.iter())
             .find(|b| b.oid < 16384 && b.amhandler == a.amhandler)
             .map_or(am, |b| b.oid)

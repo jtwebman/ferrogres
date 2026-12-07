@@ -79,6 +79,8 @@ pub struct Enable {
     /// `join_collapse_limit`, `from_collapse_limit`.
     pub join_collapse_limit: usize,
     pub from_collapse_limit: usize,
+    /// `geqo_threshold` when `geqo` is on (else 0).
+    pub geqo_threshold: usize,
 }
 
 /// `constraint_exclusion`.
@@ -119,6 +121,7 @@ impl Default for Enable {
             ignore_system_indexes: false,
             join_collapse_limit: 8,
             from_collapse_limit: 8,
+            geqo_threshold: 12,
         }
     }
 }
@@ -151,6 +154,21 @@ pub struct Env<'a> {
     /// Inheritance children lists kept from before a lock wait
     /// (`lockcmds::inh_members`).
     pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
+    /// pg_plan_advice scan advice, by table (`pgpa_planner_apply_scan_advice`).
+    pub scan_advice: Vec<(Oid, ScanAdvice)>,
+}
+
+/// The scan a pg_plan_advice scan tag asks for: other paths of the table
+/// get a disabled node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScanAdvice {
+    Seq,
+    Index(Oid),
+    IndexOnly(Oid),
+    Bitmap,
+    Tid,
+    /// DO_NOT_SCAN: every path is disabled.
+    None,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -203,6 +221,10 @@ impl<'a> Env<'a> {
                 ignore_system_indexes: g.bool("ignore_system_indexes"),
                 join_collapse_limit: g.int("join_collapse_limit").max(1) as usize,
                 from_collapse_limit: g.int("from_collapse_limit").max(1) as usize,
+                geqo_threshold: match g.bool("geqo") {
+                    true => g.int("geqo_threshold").max(2) as usize,
+                    false => 0,
+                },
             },
             par: Parallel {
                 max_workers_per_gather: g.int("max_parallel_workers_per_gather").max(0) as u32,
@@ -222,6 +244,7 @@ impl<'a> Env<'a> {
             fold: None,
             temp_nsp: None,
             inh_pins: Default::default(),
+            scan_advice: Vec::new(),
         }
     }
 }
@@ -343,6 +366,8 @@ struct IndexOpt {
     spgist: bool,
     /// A hash index (`=` only, unordered, no `amoptionalkey`).
     hash: bool,
+    /// A contrib/bloom index (bitmap scans only, unordered, `=` only).
+    bloom: bool,
     /// A BRIN index (bitmap scans only, unordered): its pages per range
     /// and revmap pages (`brinGetStats`).
     brin: Option<(f64, f64)>,
@@ -477,6 +502,8 @@ struct Rel<'a, 'q> {
     /// `ppi_clauses` are index conditions only).
     ec_clauses: Vec<(Expr, usize)>,
     par: Parallel,
+    /// The table's pg_plan_advice scan advice.
+    advice: Option<ScanAdvice>,
     /// Its expression index statistics are usable (`Env::expr_stats_denied`).
     expr_stats: bool,
     /// The partial index and bitmap heap paths `index_paths` made.
@@ -519,6 +546,7 @@ pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) 
         cols: r.cols.clone(),
         qual: super::order_qual_clauses(cat, r.quals.clone(), r.security, r.qual_level),
         sample: None,
+        fdw: None,
     }
 }
 
@@ -600,6 +628,7 @@ fn rel_paths_ex<T>(
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
         par: env.par,
+        advice: env.scan_advice.iter().find(|a| a.0 == r.relid).map(|a| a.1),
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
     };
@@ -1139,9 +1168,15 @@ impl Rel<'_, '_> {
             let is_gist = is_spgist || cat.rel_am(id) == crate::gistutil::GIST_AM_OID;
             let is_hash = cat.rel_am(id) == storage::hash::HASH_AM_OID;
             let is_brin = cat.rel_am(id) == crate::brinutil::BRIN_AM_OID;
+            let is_bloom = cat.rel_am(id) == catalog::BLOOM_AM_KIND;
             if !ind.indisvalid
                 || cat.rel(id).is_none_or(|_| {
-                    cat.rel_am(id) != BTREE_AM_OID && !is_gin && !is_gist && !is_hash && !is_brin
+                    cat.rel_am(id) != BTREE_AM_OID
+                        && !is_gin
+                        && !is_gist
+                        && !is_hash
+                        && !is_brin
+                        && !is_bloom
                 })
             {
                 continue;
@@ -1162,7 +1197,7 @@ impl Rel<'_, '_> {
             } else if is_gist && crate::gistutil::gist_index(cat, env.cluster, id).is_err() {
                 continue;
             }
-            let bt = if is_gin || is_gist || is_hash || is_brin {
+            let bt = if is_gin || is_gist || is_hash || is_brin || is_bloom {
                 None
             } else {
                 let Ok(bt) = crate::partsupport::btree(cat, env.cluster, id) else {
@@ -1286,6 +1321,7 @@ impl Rel<'_, '_> {
                 gist: is_gist,
                 spgist: is_spgist,
                 hash: is_hash,
+                bloom: is_bloom,
                 brin,
                 canreturn: (0..ind.indnatts as usize)
                     .map(|i| {
@@ -1294,6 +1330,7 @@ impl Rel<'_, '_> {
                         } else {
                             !is_hash
                                 && !is_brin
+                                && !is_bloom
                                 && (!is_gist || crate::gistutil::can_return(cat, id, i))
                         }
                     })
@@ -1521,8 +1558,28 @@ impl Rel<'_, '_> {
         }
     }
 
-    fn add_path(&self, list: &mut Vec<Path>, p: Path) {
+    fn add_path(&self, list: &mut Vec<Path>, mut p: Path) {
+        if let Some(a) = self.advice
+            && !self.follows(&p.kind, a)
+        {
+            p.disabled += 1;
+        }
         add_path(list, p, self.consider_startup);
+    }
+
+    /// The path is the scan `a` asks for (pgpa_planner.c).
+    fn follows(&self, k: &Kind, a: ScanAdvice) -> bool {
+        match (k, a) {
+            (Kind::Gather(p) | Kind::GatherMerge(p), _) => self.follows(&p.kind, a),
+            (Kind::Seq, ScanAdvice::Seq)
+            | (Kind::Bitmap(_), ScanAdvice::Bitmap)
+            | (Kind::Tid(..), ScanAdvice::Tid) => true,
+            (Kind::Index(ip), ScanAdvice::Index(o)) => !ip.only && self.indexes[ip.index].oid == o,
+            (Kind::Index(ip), ScanAdvice::IndexOnly(o)) => {
+                ip.only && self.indexes[ip.index].oid == o
+            }
+            _ => false,
+        }
     }
 
     /// A join clause (a parameterized path's index condition).
@@ -1858,6 +1915,10 @@ impl Rel<'_, '_> {
         if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_) | Expr::Func(_)) {
             return None;
         }
+        // bloom: operators only (no amsearcharray, amsearchnulls)
+        if ix.bloom && !matches!(clause, Expr::Op(_)) {
+            return None;
+        }
         // BRIN: operators and NULL tests only
         if ix.brin.is_some() && !matches!(clause, Expr::Op(_) | Expr::NullTest(_)) {
             return None;
@@ -2186,7 +2247,7 @@ impl Rel<'_, '_> {
     /// `build_index_pathkeys`.
     fn index_pathkeys(&self, ix: &IndexOpt, backward: bool) -> Vec<PathKey> {
         let mut out: Vec<PathKey> = Vec::new();
-        if ix.gin.is_some() || ix.gist || ix.hash || ix.brin.is_some() {
+        if ix.gin.is_some() || ix.gist || ix.hash || ix.bloom || ix.brin.is_some() {
             return out;
         }
         for col in 0..ix.nkeycolumns {
@@ -2251,7 +2312,7 @@ impl Rel<'_, '_> {
 
     /// `check_index_only`.
     fn check_index_only(&self, ix: &IndexOpt) -> bool {
-        if !self.en.indexonlyscan || ix.gin.is_some() || ix.brin.is_some() {
+        if !self.en.indexonlyscan || ix.gin.is_some() || ix.bloom || ix.brin.is_some() {
             return false;
         }
         let mut used: BTreeSet<i16> = self.r.reltarget.iter().copied().collect();
@@ -2329,7 +2390,7 @@ impl Rel<'_, '_> {
             if !ix.pred.is_empty() && !ix.pred_ok {
                 continue;
             }
-            let plain_ok = !(ix.gin.is_some() || ix.brin.is_some() || ix.gist);
+            let plain_ok = !(ix.gin.is_some() || ix.brin.is_some() || ix.gist || ix.bloom);
             let mut set = vec![Vec::new(); ix.nkeycolumns];
             let mut restrict: Vec<&Expr> =
                 ix.restrict.iter().filter(|q| self.promotable(q)).collect();
@@ -2406,7 +2467,7 @@ impl Rel<'_, '_> {
                     bitindexpaths.push(Bitmap::Index(ip.clone()));
                 }
                 // amhasgettuple
-                if ix.gin.is_some() || ix.brin.is_some() {
+                if ix.gin.is_some() || ix.brin.is_some() || ix.bloom {
                     continue;
                 }
                 self.add_path(
@@ -2673,6 +2734,8 @@ impl Rel<'_, '_> {
             self.gistcostestimate(ix, &clauses, &orderbys)
         } else if ix.hash {
             self.hashcostestimate(ix, &clauses)
+        } else if ix.bloom {
+            self.bloomcostestimate(ix, &clauses)
         } else {
             let (s, t, sel, pages) = self.btcostestimate(ix, &clauses);
             index_pages = pages;
@@ -2719,7 +2782,7 @@ impl Rel<'_, '_> {
             };
             (max_io, min_io)
         };
-        let is_btree = ix.gin.is_none() && ix.brin.is_none() && !ix.gist && !ix.hash;
+        let is_btree = ix.gin.is_none() && ix.brin.is_none() && !ix.gist && !ix.hash && !ix.bloom;
         let corr = if is_btree {
             self.bt_correlation(ix)
         } else {
@@ -3124,6 +3187,45 @@ impl Rel<'_, '_> {
         }
         let op_cost = cp.cpu_operator_cost * quals.len() as f64;
         let total = io + arg_cost + nit * num_sa_scans * (cp.cpu_index_tuple_cost + op_cost);
+        (arg_cost, total, isel)
+    }
+
+    /// contrib/bloom blcost.c `blcostestimate`: genericcostestimate with
+    /// every index tuple visited and the metapage as the non-leaf page.
+    fn bloomcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
+        let cp = &self.cp;
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let mut sel_quals = self.pred_extra(ix, &quals);
+        sel_quals.extend(quals.iter().copied());
+        let isel = self.selectivity(&sel_quals);
+        let nit = ix.tuples;
+        let num_pages = if ix.pages > 1.0 && ix.tuples > 0.0 {
+            (nit * ix.pages / ix.tuples).ceil()
+        } else {
+            1.0
+        };
+        let lc = self.param_of(clauses).0;
+        let io = if lc > 1.0 {
+            let fetched = index_pages_fetched(
+                num_pages * lc,
+                ix.pages,
+                ix.pages,
+                self.r.total_table_pages,
+                cp.effective_cache_size,
+            );
+            fetched * cp.random_page_cost / lc
+        } else {
+            num_pages * cp.random_page_cost
+        };
+        let mut arg_cost = 0.0;
+        for q in &quals {
+            if let Expr::Op(o) = q {
+                let c = self.qual_cost([&o.args[1]]);
+                arg_cost += c.startup + c.per_tuple;
+            }
+        }
+        let op_cost = cp.cpu_operator_cost * quals.len() as f64;
+        let total = io + arg_cost + nit * (cp.cpu_index_tuple_cost + op_cost);
         (arg_cost, total, isel)
     }
 

@@ -39,3 +39,30 @@ SELECT a, 2 + 1 AS k, (2 + 1) * 10 FROM t4 GROUP BY CUBE (a, 2 + 1) ORDER BY 1, 
 -- (3b) the gating Result passes its child's columns (a PlaceHolderVar) through
 SELECT x9.a, q19.* FROM (p AS x9 FULL JOIN (SELECT true AS c0, x15.a FROM t4 AS x15 WHERE (SELECT (DATE '2024-01-01' = max(DATE '2024-01-01')) AS c0 FROM p AS x16)) AS q19 ON (x9.a = q19.a)) ORDER BY 1, 2, 3;
 SELECT count(x9.f) FROM (p AS x9 FULL JOIN (SELECT true AS c0 FROM e AS x15 WHERE (SELECT (DATE '2024-01-01' <> max(DATE '2024-01-01')) AS c0 FROM p AS x16)) AS q19 ON (x9.f = q19.c0));
+-- P1-335: plan shapes found by qfuzz.
+-- (1) constant window keys: dropped from PARTITION BY, kept but not sorted on in ORDER BY
+EXPLAIN (COSTS OFF) SELECT sum(a) OVER (PARTITION BY 'a' ORDER BY DATE '2024-01-01' DESC) FROM t1;
+EXPLAIN (COSTS OFF) SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1) FROM t1;
+EXPLAIN (COSTS OFF) SELECT rank() OVER (ORDER BY 1), a FROM t1 ORDER BY a;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1), rank() OVER (ORDER BY 'x'::text, a) FROM t1;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT sum(a) OVER (ORDER BY 1), count(*) OVER (PARTITION BY b ORDER BY 1) FROM t1 ORDER BY 1;
+SELECT sum(a) OVER (PARTITION BY 'a', b ORDER BY d, 1), rank() OVER (ORDER BY 'x'::text, a) FROM t1 ORDER BY 1, 2;
+-- (2) a LATERAL subquery's unused outputs are nulled, its lateral
+-- references still its Memoize keys; explicit joins' alias columns don't
+-- count as reads; NULLs keep the column's typmod and collation
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x, LATERAL (SELECT x.b AS c, y.a AS d FROM t2 y OFFSET 0) q;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x LEFT JOIN LATERAL (SELECT x.b + y.a AS c, y.a AS d FROM t2 y WHERE y.id = x.id OFFSET 0) q ON true;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.d FROM t1 x, LATERAL (SELECT x.b AS c, y.a AS d FROM t2 y OFFSET 0) q;
+SELECT count(*), sum(x.a) FROM t1 x, LATERAL (SELECT x.b / 0 AS c, y.a AS d FROM t2 y OFFSET 0) q;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.c FROM t1 x JOIN (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q ON x.a = q.c;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT t1.a FROM t1 LEFT JOIN (SELECT * FROM t2 LIMIT 3) q ON true;
+-- (3) a subquery scan returning fewer columns than its subquery: kept
+-- under Materialize/Memoize/Hash, trivial under a physical-tlist parent
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a FROM t1 x LEFT JOIN (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q ON true;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT x.a, q.c FROM t1 x LEFT JOIN (SELECT y.a + 1 AS c, random() AS d FROM t2 y OFFSET 0) q ON true;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT count(q.c) FROM (SELECT a AS c, b AS d, random() AS e FROM t2 OFFSET 0) q;
+EXPLAIN (COSTS OFF) SELECT count(q.c) FROM (SELECT a AS c, b AS d FROM t2 OFFSET 0) q GROUP BY q.c;
+EXPLAIN (COSTS OFF, VERBOSE) SELECT count(*) FROM (SELECT y.a + 1 AS c, y.b AS d FROM t2 y OFFSET 0) q;
+-- (4) a pulled-up IN's join clause over its correlated output: the subquery
+-- scan's Filter, not pushed in as a one-time filter
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t1 x1, t3 x11 WHERE x1.ts IN (SELECT x11.ts FROM t3 x15 WHERE EXISTS (SELECT 1 FROM t4 x16 WHERE x15.d >= x1.d));

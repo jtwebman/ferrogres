@@ -219,11 +219,13 @@ fn validate_item(
         )
         .map(drop)
     };
-    match Guc::definition(name) {
+    match guc.def_of(name) {
         // Unknown: a valid custom name becomes a placeholder, which only a
-        // superuser may store; anything else is an error.
+        // superuser may store; anything else is an error. Removing one is
+        // allowed also under a reserved prefix (`reset_custom`).
         None => {
-            if !skip_no_perm {
+            let reset_custom = value.is_none() && guc::valid_custom_name(name);
+            if !skip_no_perm && !reset_custom {
                 test(guc)?;
             }
             if superuser {
@@ -624,7 +626,7 @@ impl Session {
 
     /// `ExtractSetVariableArgs`: the value to store, `None` for the RESET
     /// forms.
-    fn setting_value(&mut self, s: &VariableSetStmt) -> Result<Option<String>> {
+    pub(crate) fn setting_value(&mut self, s: &VariableSetStmt) -> Result<Option<String>> {
         let name = s.name.as_deref().unwrap_or("");
         match s.kind {
             V::Value => {

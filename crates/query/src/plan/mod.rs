@@ -75,6 +75,7 @@ mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
 mod wholerow;
+pub(crate) use parallel::plan_safe as parallel_plan_safe;
 pub(crate) use wholerow::null_whole_rows;
 mod wincond;
 
@@ -1805,13 +1806,16 @@ fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
 /// output columns nothing reads become NULL, so they aren't computed (and
 /// can't raise errors). Kept: sort/group columns, volatile or set-returning
 /// ones; nothing is done to set operations, DISTINCT and whole-row uses.
-fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
+/// `lateral`: LATERAL references are nulled too (the planner's pass, after
+/// the pull-ups), noted in `nulled_lateral`; before the pull-ups they stay
+/// (is_simple_subquery and friends see them in stock).
+fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query, lateral: bool) {
     // (the arms of a set operation are read whole)
     if q.set_operations.is_some() {
         return;
     }
     let mut used: Vec<Option<BTreeSet<i16>>> = vec![Some(BTreeSet::new()); q.rtable.len()];
-    let mut mark = |e: &Expr, depth: u32| {
+    fn mark(used: &mut [Option<BTreeSet<i16>>], e: &Expr, depth: u32) -> bool {
         if let Expr::Var(v) = e
             && v.varlevelsup == depth
             && let Some(u) = used.get_mut(v.varno.wrapping_sub(1))
@@ -1825,13 +1829,20 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
             }
         }
         true
-    };
-    walk_query(q, 0, &mut mark);
-    // join alias Vars and the like read their inputs whole
-    for rte in &q.rtable {
-        if let RteKind::Join { aliasvars, .. } = &rte.kind {
-            for e in aliasvars {
-                walk_expr(e, 0, &mut mark);
+    }
+    walk_query(q, 0, &mut |e, d| mark(&mut used, e, d));
+    // a join alias Var reads what it stands for (an outer join's entry
+    // comes after its inputs': feed them first)
+    for j in (0..q.rtable.len()).rev() {
+        if let RteKind::Join { aliasvars, .. } = &q.rtable[j].kind {
+            let cols: Vec<&Expr> = match &used[j] {
+                None => aliasvars.iter().collect(),
+                Some(s) => (s.iter())
+                    .filter_map(|&a| aliasvars.get((a as usize).wrapping_sub(1)))
+                    .collect(),
+            };
+            for e in cols {
+                walk_expr(e, 0, &mut |e, d| mark(&mut used, e, d));
             }
         }
     }
@@ -1848,33 +1859,64 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
         if sq.set_operations.is_some() || !sq.distinct_clause.is_empty() || sq.has_distinct_on {
             continue;
         }
+        let mut nulled = std::mem::take(&mut sq.nulled_lateral);
         for t in &mut sq.target_list {
             if t.resjunk || t.ressortgroupref != 0 || used.contains(&t.resno) {
                 continue;
             }
             let mut keep = has_srf(&t.expr) || cost::func_volatility(cat, &t.expr, b'v');
+            let mut refs = Vec::new();
             walk_expr(&t.expr, 0, &mut |e, depth| {
                 match e {
                     Expr::SubLink(s) => keep |= has_volatile(cat, &s.subselect),
-                    // ponytail: a LATERAL reference stays (stock nulls it
-                    // after create_lateral_join_info saw it, so the
-                    // subquery stays a nested loop's inner side)
-                    Expr::Var(v) if v.varlevelsup > depth => keep = true,
+                    Expr::Var(v) if v.varlevelsup > depth => {
+                        keep |= !lateral;
+                        if v.varlevelsup == depth + 1 {
+                            refs.push(Var {
+                                varlevelsup: 1,
+                                ..v.clone()
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 !keep
             });
             if !keep {
-                t.expr = crate::analyze::null_const(t.expr.typ());
+                // (makeNullConst of its type, typmod and collation)
+                t.expr = Expr::Const(Const {
+                    consttypmod: t.expr.typmod(),
+                    constcollid: t.expr.collation(),
+                    ..match crate::analyze::null_const(t.expr.typ()) {
+                        Expr::Const(c) => c,
+                        _ => unreachable!(),
+                    }
+                });
+                for v in refs {
+                    if !nulled.contains(&v) {
+                        nulled.push(v);
+                    }
+                }
             }
         }
+        sq.nulled_lateral = nulled;
+    }
+}
+
+/// `walk_query(sq, 1, f)` over FROM subquery `sq`, then over the LATERAL
+/// references of its outputs nulled as unused (`nulled_lateral`): what
+/// stock's find_lateral_references saw before remove_unused_subquery_outputs.
+pub(crate) fn walk_lateral(sq: &Query, f: &mut dyn FnMut(&Expr, u32) -> bool) {
+    walk_query(sq, 1, &mut *f);
+    for v in &sq.nulled_lateral {
+        f(&Expr::Var(v.clone()), 1);
     }
 }
 
 /// [`remove_unused_subquery_outputs`] over `q` and the queries nested in
 /// it, before constant folding (an unused `1/0` must not raise an error).
 pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
-    remove_unused_subquery_outputs(cat, q);
+    remove_unused_subquery_outputs(cat, q, false);
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             prune_subquery_outputs(cat, sq);
@@ -2036,7 +2078,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
-    remove_unused_subquery_outputs(g.cat, &mut q);
+    remove_unused_subquery_outputs(g.cat, &mut q, true);
     if q.command_type == CmdType::Update {
         // read the MULTIEXPR sublinks' columns (setrefs.c)
         let junk: Vec<Expr> = (q.target_list.iter())
@@ -2756,8 +2798,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         let RteKind::Relation { relid, relkind, .. } = q.rte(q.result_relation).kind else {
             unreachable!()
         };
+        // make_modifytable: GetFdwRoutineByRelId (CheckValidResultRel's
+        // errors come at executor start, `fdw::check_result_rels`)
         if relkind == b'f' {
-            return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+            crate::fdw::routine_by_relid(cat, relid)?;
         }
         let mut children = p.inh.remove(&q.result_relation).unwrap_or_default();
         let nx = crate::analyze::returning_extras(
@@ -2767,7 +2811,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         .len();
         let mut row = modify_row_layout(&q.target_list, nx);
         if !children.is_empty()
-            && matches!(q.command_type, CmdType::Update | CmdType::Delete)
+            && matches!(
+                q.command_type,
+                CmdType::Update | CmdType::Delete | CmdType::Merge
+            )
             && let Plan::Result {
                 tlist,
                 child: Some(c),
@@ -2795,6 +2842,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     tlist[oid] = crate::analyze::null_const(26);
                     tlist[ctid] = crate::analyze::null_const(27);
                 }
+            }
+        }
+        // make_modifytable: the foreign members' routines, and its refusal
+        // of MERGE on one
+        for c in children
+            .iter()
+            .filter(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'))
+        {
+            crate::fdw::routine_by_relid(cat, c.relid)?;
+            if q.command_type == CmdType::Merge {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot execute MERGE on relation \"%s\"",
+                    cat.rel(c.relid).map_or("", |r| r.relname.as_str())
+                )
+                .detail(crate::tablecmds::relkind_detail(b'f'), vec![]));
             }
         }
         plan = Plan::ModifyTable {
@@ -3724,6 +3787,19 @@ fn qual_pushdown_safe(
         return Pushdown::Unsafe;
     }
     let lateral_ok = subquery_pushdown_safe(sub);
+    // a join clause over outputs that are outer references only (an IN
+    // subquery's correlated output, pulled up): pushed, it would read no
+    // relation of the subquery's and gate it; stock keeps it as the scan's
+    // Filter (qual_is_pushdown_safe punts on lateral references)
+    let vars = c.vars();
+    if vars.iter().any(|v| v.varno != rti)
+        && vars.iter().filter(|v| v.varno == rti).all(|v| {
+            (sub.target_list.get((v.varattno as usize).wrapping_sub(1)))
+                .is_some_and(|t| sublinks::level_varnos(&t.expr, 0).is_empty())
+        })
+    {
+        return Pushdown::Unsafe;
+    }
     let mut safe = Pushdown::Safe;
     for v in c.vars() {
         if v.varlevelsup != 0 || (v.varno != rti && !lateral_ok) {
@@ -6684,7 +6760,7 @@ impl Planner<'_, '_> {
         for rte in &q.rtable {
             let from = lat.len();
             match &rte.kind {
-                RteKind::Subquery(sq) => walk_query(sq, 1, &mut |e, depth| {
+                RteKind::Subquery(sq) => walk_lateral(sq, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {
@@ -7234,7 +7310,7 @@ impl Planner<'_, '_> {
         // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {
             if let RteKind::Subquery(sq) = &rte.kind {
-                walk_query(sq, 1, &mut |e, depth| {
+                walk_lateral(sq, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {
@@ -7857,6 +7933,7 @@ impl Planner<'_, '_> {
                     cols: self.scan_cols(rti),
                     qual: Vec::new(),
                     sample: None,
+                    fdw: None,
                 }
             };
             return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
@@ -7946,12 +8023,6 @@ impl Planner<'_, '_> {
         }
         Ok((
             match &self.q.rte(rti).kind {
-                // GetFdwRoutineForRelation (get_relation_info)
-                RteKind::Relation {
-                    relid,
-                    relkind: b'f',
-                    ..
-                } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
                     self.inh_scan(rti, qual)?
                 }
@@ -8016,15 +8087,18 @@ impl Planner<'_, '_> {
                         cols,
                         qual: Vec::new(),
                         sample: None,
+                        fdw: None,
                     };
                     dummy(&scan, BTreeSet::from([rti]))
                 }
-                RteKind::Relation { relid, .. } => {
+                RteKind::Relation { relid, relkind, .. } => {
                     let cols = self.scan_cols(rti);
                     let (consider, workers) = self.partial_workers(rti, *relid, &qual);
                     match self.g.env {
+                        // (a foreign table has its wrapper's one path)
                         Some(env)
-                            if self.q.rte(rti).tablesample.is_none()
+                            if *relkind != b'f'
+                                && self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
                                     // a table computing lateral PlaceHolderVars:
@@ -8123,6 +8197,7 @@ impl Planner<'_, '_> {
                                 }
                                 self.q.jointree.fromlist.iter().map(leaves).sum::<usize>() != 1
                             });
+                            let (qual, fdw) = crate::fdw::scan_node(self.cat, *relid, &cols, qual)?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,
@@ -8130,6 +8205,7 @@ impl Planner<'_, '_> {
                                 cols,
                                 qual,
                                 sample,
+                                fdw,
                             };
                             if rescans {
                                 plan = Plan::Material {
@@ -8229,9 +8305,19 @@ impl Planner<'_, '_> {
                     }
                     first.append(&mut pp);
                     let pp = first;
-                    if !pp.is_empty() {
+                    // (the references of outputs nulled as unused: still
+                    // its lateral_vars)
+                    let nulled: Vec<Expr> = (sub.nulled_lateral.iter())
+                        .map(|v| {
+                            Expr::Var(Var {
+                                varlevelsup: 0,
+                                ..v.clone()
+                            })
+                        })
+                        .collect();
+                    if !pp.is_empty() || !nulled.is_empty() {
                         let keys = jkeys.map_or(Vec::new(), |mut keys| {
-                            for (_, e) in &pp {
+                            for e in pp.iter().map(|(_, e)| e).chain(&nulled) {
                                 if !keys.contains(e) {
                                     keys.push(e.clone());
                                 }
@@ -8264,13 +8350,23 @@ impl Planner<'_, '_> {
                                 && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
                                 && t.expr.vars().iter().any(|v| v.varno == rti)
                         });
+                    // (a reltarget short of its columns: trivial only
+                    // under a parent taking a physical tlist, createplan.c
+                    // use_physical_tlist); a lone one's projection above
+                    // decides (mark_projecting_scan)
+                    let ncols = sub.target_list.iter().filter(|t| !t.resjunk).count();
+                    let short = self.g.env.is_some()
+                        && !lone
+                        && (1..=ncols as i16)
+                            .any(|a| !self.upper_needed.get(&rti).is_some_and(|s| s.contains(&a)));
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
-                        ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
+                        ncols,
                         child: Box::new(child),
                         qual,
                         level: Some(level),
                         projects: wholerow
+                            || short
                             || sub.target_list.iter().any(|t| t.resjunk)
                             || !sub.row_marks.is_empty(),
                         wholerow,
@@ -9311,7 +9407,7 @@ impl Planner<'_, '_> {
         mark_projecting_scan(&mut plan, false);
         let nactive = active.len();
         let mut top_qual = Vec::new();
-        // make_pathkeys_for_window: keys a WHERE clause equates to a
+        // make_pathkeys_for_window: constant keys and keys a WHERE clause equates to a
         // constant or to an earlier key are redundant (PARTITION BY drops
         // them; ORDER BY keeps them for peers and RANGE offsets, the sort
         // doesn't need them).
@@ -9324,7 +9420,13 @@ impl Planner<'_, '_> {
         }
         let redundant = |sc: &SortGroupClause, before: &[SortGroupClause]| {
             let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
-            indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(sc), &where_quals)
+            const_sort_key(cat, q, sc)
+                || indxpath::sort_pathkeys(
+                    cat,
+                    &q.target_list,
+                    std::slice::from_ref(sc),
+                    &where_quals,
+                )
                 .is_some_and(|k| k.is_empty())
                 || before.iter().any(|b| {
                     let be = &q.target_list[sort_group_col(&q.target_list, b)].expr;

@@ -40,9 +40,9 @@
 //! open (no parameterized join paths otherwise), no `have_join_order_restriction` for
 //! semi and anti joins (a clauseless join one needs is tried only when a
 //! level has no other join), no incremental sort, ORDER BY's order is used only without
-//! LIMIT, no GEQO (`geqo_threshold` is ignored), and problems of more
-//! than eight items (or with LATERAL references) keep the FROM order of
-//! nested loops.
+//! LIMIT, no GEQO (at `geqo_threshold` items a beam search stands in),
+//! and problems of more than 63 items keep the FROM order of nested
+//! loops.
 
 use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
@@ -62,10 +62,14 @@ mod eager;
 mod param;
 mod partwise;
 
-/// The most items a problem's join search takes (the collapse limits'
-/// defaults): beyond it, stock's exhaustive search of star-shaped joins
-/// is slow here (eleven items: seconds).
-const MAX_ITEMS: usize = 8;
+/// The most items a problem's join search takes ([`Mask`]'s width; stock
+/// has no limit). ponytail: past it the FROM order of nested loops (its
+/// quals all on top: slow on big joins); u128 masks if anyone joins that
+/// many.
+const MAX_ITEMS: usize = 63;
+/// The join relations per level that the search keeps past
+/// `geqo_threshold` ([`Solver::solve_in`]).
+const BEAM: usize = 16;
 /// Equality operators whose hashability depends on the input type
 /// (`op_hashjoinable`'s typcache cases, see `type_hashable`).
 pub(super) const POLYMORPHIC_EQ: [storage::Oid; 4] = [1070, 2988, 3882, 2860];
@@ -395,10 +399,15 @@ impl Build<'_> {
                     // (else a Filter on its scan, with parameters)
                     && match sub {
                         None => true,
+                        // (one it can't take: a Filter on its scan too,
+                        // the parameterized path's clause)
                         Some(sub) if super::subquery_pushdown_safe(sub) => {
                             super::pushdown_safety(self.cat, sub).is_some_and(|s| {
-                                super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
-                                    == super::wincond::Pushdown::Safe
+                                match super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false) {
+                                    super::wincond::Pushdown::Safe => true,
+                                    super::wincond::Pushdown::Unsafe => sub.set_operations.is_none(),
+                                    _ => false,
+                                }
                             })
                         }
                         Some(sub) => sub.set_operations.is_none(),
@@ -1326,10 +1335,13 @@ impl Flat<'_> {
     }
 }
 
+/// A set of a problem's items (bit k: item k).
+type Mask = u64;
+
 /// An [`Sj`] in items of its problem (bitmasks).
 struct SjMask {
-    min_l: u32,
-    min_r: u32,
+    min_l: Mask,
+    min_r: Mask,
     lhs_strict: bool,
 }
 
@@ -1338,8 +1350,8 @@ struct SjMask {
 /// LHS. (Semi and anti joins: see `make_join_rel`.)
 fn join_is_legal(
     ojs: &[SjMask],
-    m1: u32,
-    m2: u32,
+    m1: Mask,
+    m2: Mask,
 ) -> std::result::Result<Option<(usize, bool)>, ()> {
     let j = m1 | m2;
     let mut found = None;
@@ -1350,7 +1362,7 @@ fn join_is_legal(
         if sj.min_r & j == 0 || j & !sj.min_r == 0 {
             continue;
         }
-        let done = |m: u32| (sj.min_l | sj.min_r) & !m == 0;
+        let done = |m: Mask| (sj.min_l | sj.min_r) & !m == 0;
         if done(m1) || done(m2) {
             continue;
         }
@@ -1384,7 +1396,7 @@ fn join_is_legal(
 
 /// joinrels.c `has_join_restriction` (outer joins): `m` overlaps an outer
 /// join's sides without holding it.
-fn has_join_restriction(ojs: &[SjMask], m: u32) -> bool {
+fn has_join_restriction(ojs: &[SjMask], m: Mask) -> bool {
     ojs.iter()
         .any(|sj| (sj.min_l | sj.min_r) & !m != 0 && (sj.min_l & m != 0 || sj.min_r & m != 0))
 }
@@ -1392,9 +1404,9 @@ fn has_join_restriction(ojs: &[SjMask], m: u32) -> bool {
 /// joinrels.c `have_join_order_restriction` (outer joins; the caller
 /// checks `has_legal_joinclause`): the two do an outer join, or both
 /// hold part of its LHS or RHS.
-fn have_join_order_restriction(ojs: &[SjMask], a: u32, b: u32) -> bool {
+fn have_join_order_restriction(ojs: &[SjMask], a: Mask, b: Mask) -> bool {
     ojs.iter().any(|sj| {
-        let within = |x: u32, y: u32| sj.min_l & !x == 0 && sj.min_r & !y == 0;
+        let within = |x: Mask, y: Mask| sj.min_l & !x == 0 && sj.min_r & !y == 0;
         within(a, b)
             || within(b, a)
             || sj.min_r & a != 0 && sj.min_r & b != 0
@@ -1917,7 +1929,7 @@ fn cheapest_for_pathkeys<'p>(list: &'p [Path], keys: &[Pk], startup: bool) -> Op
 /// A join relation of a problem: its items (bitmask), relations, rows
 /// and paths.
 struct JoinRel {
-    mask: u32,
+    mask: Mask,
     relids: BTreeSet<usize>,
     rows: f64,
     paths: Vec<Path>,
@@ -2057,12 +2069,48 @@ struct Solver<'s, 'a> {
     joininfo: RefCell<Option<param::JoinInfo>>,
     /// [`EcMade`].
     ec_made: &'s RefCell<EcMade>,
+    /// Per clause list: its selectivity (one clause: RestrictInfo's `norm_selec`),
+    /// and its merge scan fractions by first pathkey's strategy
+    /// (`scansel_cache`): computed once, not per join pair.
+    sel_cache: RefCell<HashMap<Vec<usize>, f64>>,
+    scansel_cache: ScanselCache,
+    /// [`super::type_hashable`] by type (the typcache's).
+    hashable: RefCell<HashMap<Oid, bool>>,
 }
+
+/// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
+/// descending, nulls first, join type) to the fractions.
+type ScanselCache = RefCell<HashMap<(usize, bool, (Oid, bool, bool), u8), (f64, f64, f64, f64)>>;
 
 impl<'a> Solver<'_, 'a> {
     /// [`add_path`] into a relation's (not partial) path list.
     fn add_path(&self, list: &mut Vec<Path>, new: Path) {
         add_path(list, new, self.limit.is_some())
+    }
+
+    /// approx_tuple_count's product of the clauses' selectivities, each
+    /// cached.
+    fn clause_sels(&self, ids: impl IntoIterator<Item = usize>) -> f64 {
+        ids.into_iter().map(|c| self.sel(&[c])).product()
+    }
+
+    /// The selectivity of the clauses `ids` together, cached.
+    fn sel(&self, ids: &[usize]) -> f64 {
+        if let Some(&v) = self.sel_cache.borrow().get(ids) {
+            return v;
+        }
+        let v = self.est.selectivity(&self.exprs(ids), LVL);
+        self.sel_cache.borrow_mut().insert(ids.to_vec(), v);
+        v
+    }
+
+    fn type_hashable(&self, t: Oid) -> bool {
+        let cached = self.hashable.borrow().get(&t).copied();
+        cached.unwrap_or_else(|| {
+            let v = super::type_hashable(self.est.cat, t);
+            self.hashable.borrow_mut().insert(t, v);
+            v
+        })
     }
 
     /// The relations outside `rels` that LATERAL references in them read
@@ -2238,12 +2286,6 @@ impl<'a> Solver<'_, 'a> {
         self.ec.closure(self.members, seed, rels, family, coll)
     }
 
-    /// The relations a merge clause reads.
-    fn rels(&self, m: &MClause) -> BTreeSet<usize> {
-        let ms = &self.members.0;
-        ms[m.l].relids.union(&ms[m.r].relids).copied().collect()
-    }
-
     fn member_rels(&self, v: VarKey) -> &BTreeSet<usize> {
         &self.members.0[v].relids
     }
@@ -2282,10 +2324,11 @@ impl<'a> Solver<'_, 'a> {
                 self.right_merge_direction(pk)
                     && self.joinclauses.iter().any(|&c| {
                         self.mclause[c].is_some_and(|m| {
+                            let (l, r) = (self.member_rels(m.l), self.member_rels(m.r));
                             m.family == pk.opfamily
                                 && (pk.vars.contains(&m.l) || pk.vars.contains(&m.r))
-                                && !self.rels(&m).is_disjoint(rels)
-                                && !self.rels(&m).is_subset(rels)
+                                && !(l.is_disjoint(rels) && r.is_disjoint(rels))
+                                && !(l.is_subset(rels) && r.is_subset(rels))
                         })
                     })
             })
@@ -2650,7 +2693,7 @@ impl<'a> Solver<'_, 'a> {
                     // eqjoinsel goes by the SpecialJoinInfo's join type:
                     // a plain join's selectivity, not a semi join's
                     JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
-                        let sel = self.est.selectivity(&quals, LVL);
+                        let sel = self.sel(s.quals);
                         let count = if sel > 0.0 { inner_rows.max(1.0) } else { 1.0 };
                         (sel, count)
                     }
@@ -2774,7 +2817,7 @@ impl<'a> Solver<'_, 'a> {
         }
         // paraminfo_get_equal_hashops: the key types need a hash function
         // (lookup_type_cache TYPECACHE_HASH_PROC: never plain RECORD)
-        if !keys.iter().all(|k| super::type_hashable(cat, k.typ())) {
+        if !keys.iter().all(|k| self.type_hashable(k.typ())) {
             return None;
         }
         // paraminfo_get_equal_hashops: an outer query level's Param buried
@@ -3357,17 +3400,29 @@ impl<'a> Solver<'_, 'a> {
                 (pk.opfamily, pk.reverse, pk.nulls_first)
             });
             let first = mcs.first();
-            self.est.merge_scansel(
-                first.map(|m| &self.clauses[m.0]),
+            let key = (
+                first.map_or(NO_CLAUSE, |m| m.0),
                 first.is_some_and(|m| m.1),
                 strategy,
-                s.jointype,
-                LVL,
-            )
+                s.jointype as u8,
+            );
+            let cached = self.scansel_cache.borrow().get(&key).copied();
+            cached.unwrap_or_else(|| {
+                let v = self.est.merge_scansel(
+                    first.map(|m| &self.clauses[m.0]),
+                    key.1,
+                    strategy,
+                    s.jointype,
+                    LVL,
+                );
+                self.scansel_cache.borrow_mut().insert(key, v);
+                v
+            })
         };
+        let sel = self.clause_sels(mcs.iter().map(|m| m.0));
         let (bare, matest, mat_cheaper) = self
             .est
-            .mergejoin_est(oe, ie, &mc, &others, s.rows, no_rescan, scansel, LVL);
+            .mergejoin_est(oe, ie, &mc, &others, s.rows, no_rescan, scansel, sel);
         // final_cost_mergejoin's choices (PGS_MERGEJOIN_PLAIN/_MATERIALIZE)
         let plain_ok = self.en.mergejoin;
         let mat_ok = self.en.mergejoin && self.en.material;
@@ -3938,9 +3993,10 @@ impl<'a> Solver<'_, 'a> {
             sc.parallel = Some((size.0, ow));
         }
         let rows = self.partial_rows(s.rows, ow);
+        let sel = self.clause_sels(hash.iter().map(|h| h.0));
         let (e, batches) = self
             .est
-            .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, LVL);
+            .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, sel, LVL);
         self.join_path(
             s,
             Method::Hash {
@@ -4624,16 +4680,32 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// The paths of problem `p`; `top`: the query level's problem (it
-    /// alone gets grouped relations, eager aggregation).
+    /// alone gets grouped relations, eager aggregation). At
+    /// `geqo_threshold` items or more the search keeps [`BEAM`] join
+    /// relations per level (stock's GEQO stand-in); if they lead nowhere,
+    /// the exhaustive search.
     fn solve_in(&self, p: &Problem, top: bool) -> Result<Vec<Path>> {
+        let geqo = self.en.geqo_threshold;
+        if geqo > 0
+            && p.items.len() >= geqo
+            && let Ok(paths) = self.search(p, top, Some(BEAM))
+        {
+            return Ok(paths);
+        }
+        self.search(p, top, None)
+    }
+
+    /// [`Self::solve_in`]'s search (`standard_join_search`), keeping the
+    /// `beam` cheapest join relations of each level.
+    fn search(&self, p: &Problem, top: bool, beam: Option<usize>) -> Result<Vec<Path>> {
         let eager = self.eager.filter(|_| top);
-        let mut grouped: HashMap<u32, eager::Grouped> = HashMap::new();
+        let mut grouped: HashMap<Mask, eager::Grouped> = HashMap::new();
         // (an outer join item's partitioning comes with its paths)
         let base: Vec<_> = (p.items.iter())
             .map(|it| Ok((self.item(it)?, self.top_pw.take())))
             .collect::<Result<_>>()?;
         let mut rels: Vec<JoinRel> = Vec::new();
-        let mut by_mask: HashMap<u32, usize> = HashMap::new();
+        let mut by_mask: HashMap<Mask, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
         for (k, ((paths, partial, relids), opw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
@@ -4699,7 +4771,7 @@ impl<'a> Solver<'_, 'a> {
                 .filter(|&k| !rels[k].relids.is_disjoint(r))
                 .fold(0, |m, k| m | 1 << k)
         };
-        let masks: Vec<(usize, u32)> = p
+        let masks: Vec<(usize, Mask)> = p
             .clauses
             .iter()
             .map(|&c| (c, item_mask(&self.req_rels(c))))
@@ -4713,7 +4785,7 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         // the semi and anti joins: item, join, items of min_lefthand; their
         // quals count as join clauses for choosing pairs to join
-        let semis: Vec<(usize, &SemiJoin, u32)> = (p.items.iter().enumerate())
+        let semis: Vec<(usize, &SemiJoin, Mask)> = (p.items.iter().enumerate())
             .filter_map(|(k, it)| match it {
                 Item::Semi(sj) => Some((k, &**sj, item_mask(&sj.lhs))),
                 _ => None,
@@ -4773,7 +4845,7 @@ impl<'a> Solver<'_, 'a> {
         let n = rels.len();
         let item_rels: Vec<BTreeSet<usize>> = rels.iter().map(|r| r.relids.clone()).collect();
         let items: Vec<&BTreeSet<usize>> = item_rels.iter().collect();
-        let mask_rels = |m: u32| -> BTreeSet<usize> {
+        let mask_rels = |m: Mask| -> BTreeSet<usize> {
             (0..n)
                 .filter(|&k| m & 1 << k != 0)
                 .flat_map(|k| item_rels[k].iter().copied())
@@ -4781,7 +4853,7 @@ impl<'a> Solver<'_, 'a> {
         };
         // has_join_restriction's LATERAL test: a base relation reading or
         // read by another, a join still needing one (lateral_relids)
-        let lat_restricted = |m: u32| match p.items[m.trailing_zeros() as usize] {
+        let lat_restricted = |m: Mask| match p.items[m.trailing_zeros() as usize] {
             _ if self.lateral.is_empty() => false,
             Item::Rel(r) if m.count_ones() == 1 => {
                 self.lateral.contains_key(&r) || self.lateral.values().any(|v| v.contains(&r))
@@ -4790,21 +4862,21 @@ impl<'a> Solver<'_, 'a> {
         };
         // a join PlaceHolderVar's relations: has_join_restriction (part
         // of its ph_eval_at) and have_join_order_restriction (both in it)
-        let phv_restricted = |m: u32| {
+        let phv_restricted = |m: Mask| {
             let rs = mask_rels(m);
             (self.phvs.iter()).any(|p| rs.is_subset(&p.3) && rs != p.3)
         };
-        let phv_pair = |a: u32, b: u32| {
+        let phv_pair = |a: Mask, b: Mask| {
             let rs = mask_rels(a | b);
             (self.phvs.iter()).any(|p| rs.is_subset(&p.3))
         };
-        let joinclause = |a: u32, b: u32| {
+        let joinclause = |a: Mask, b: Mask| {
             pairing
                 .iter()
                 .any(|&(_, cm)| cm & a != 0 && cm & !a != 0 && cm & b != 0)
         };
         // has_legal_joinclause
-        let legal_joinclause = |m: u32| {
+        let legal_joinclause = |m: Mask| {
             (0..n).any(|k| {
                 m & 1 << k == 0
                     && joinclause(m, 1 << k)
@@ -4820,13 +4892,13 @@ impl<'a> Solver<'_, 'a> {
                     .is_some()
             })
         };
-        let has_joininfo = |m: u32| {
+        let has_joininfo = |m: Mask| {
             pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0)
                 || has_join_restriction(&ojs, m)
                 || lat_restricted(m)
                 || phv_restricted(m)
         };
-        let relevant = |a: u32, b: u32| {
+        let relevant = |a: Mask, b: Mask| {
             joinclause(a, b)
                 || lat_pairs.iter().any(|&pm| pm & a != 0 && pm & b != 0)
                 || phv_pair(a, b)
@@ -4976,8 +5048,26 @@ impl<'a> Solver<'_, 'a> {
                     }
                 }
             }
+            // ponytail: GEQO's stand-in, a beam search: the level's
+            // cheapest join relations go on (stock's GEQO is a seeded
+            // genetic search over join orders; plans may differ, see
+            // DEVIATIONS.md)
+            if let Some(b) = beam.filter(|&b| level < n && levels[level].len() > b) {
+                let cost = |j: &usize| match rels[*j].paths.is_empty() {
+                    true => (u32::MAX, f64::INFINITY),
+                    false => {
+                        let c = cheapest(&rels[*j].paths);
+                        (c.disabled, c.est.total)
+                    }
+                };
+                levels[level].sort_by(|a, b| {
+                    let (a, b) = (cost(a), cost(b));
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+                });
+                levels[level].truncate(b);
+            }
         }
-        let Some(&top) = by_mask.get(&((1u32 << n) - 1)) else {
+        let Some(&top) = by_mask.get(&(((1 as Mask) << n) - 1)) else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "failed to build any %d-way joins", n as i32
@@ -5079,10 +5169,10 @@ impl<'a> Solver<'_, 'a> {
         &self,
         a: &BTreeSet<usize>,
         b: &BTreeSet<usize>,
-        m: u32,
+        m: Mask,
         items: &[&BTreeSet<usize>],
         ojs: &[SjMask],
-        semis: &[(usize, &SemiJoin, u32)],
+        semis: &[(usize, &SemiJoin, Mask)],
     ) -> Option<(bool, bool)> {
         if self.lateral.is_empty() {
             return Some((false, false));
@@ -5109,7 +5199,7 @@ impl<'a> Solver<'_, 'a> {
         if open.is_empty() {
             return Some((fwd, rev));
         }
-        let rels_of = |mask: u32| -> BTreeSet<usize> {
+        let rels_of = |mask: Mask| -> BTreeSet<usize> {
             (items.iter().enumerate())
                 .filter(|&(k, _)| mask & 1 << k != 0)
                 .flat_map(|(_, r)| r.iter().copied())
@@ -5159,10 +5249,10 @@ impl<'a> Solver<'_, 'a> {
     fn make_join_rel(
         &self,
         rels: &mut Vec<JoinRel>,
-        by_mask: &mut HashMap<u32, usize>,
+        by_mask: &mut HashMap<Mask, usize>,
         level: &mut Vec<usize>,
-        masks: &[(usize, u32)],
-        semis: &[(usize, &SemiJoin, u32)],
+        masks: &[(usize, Mask)],
+        semis: &[(usize, &SemiJoin, Mask)],
         (sjs, ojs): (&[Sj], &[SjMask]),
         r1: usize,
         r2: usize,
@@ -5820,7 +5910,7 @@ impl Planner<'_, '_> {
                     .collect(),
                 RteKind::Subquery(sq) => {
                     let mut refs = BTreeSet::new();
-                    walk_query(sq, 1, &mut |e, depth| {
+                    super::walk_lateral(sq, &mut |e, depth| {
                         if let Expr::Var(v) = e
                             && v.varlevelsup == depth
                         {
@@ -5896,7 +5986,7 @@ impl Planner<'_, '_> {
         // the top domain's classes with a constant, which base_clauses
         // turns into restrictions: GROUP BY / ORDER BY keys in them are
         // redundant (pathkey_is_redundant)
-        self.group_ecs = (b.ecs.0.iter())
+        let group_ecs = (b.ecs.0.iter())
             .filter(|ec| ec.domain == 1 && ec.has_const())
             .map(|ec| {
                 let es = ec.members.iter().map(|m| m.expr.clone()).collect();
@@ -5915,10 +6005,6 @@ impl Planner<'_, '_> {
             .filter(|r: &BTreeSet<usize>| r.len() > 1)
             .collect();
         b.base_clauses(&mut top);
-        for (r, qs) in b.pushed {
-            self.pushed.entry(r).or_default().extend(qs);
-        }
-        top_quals.extend(consts);
         let mut rels = Vec::new();
         collect_rels(&top, &mut rels);
         let mut f = Flat {
@@ -5936,13 +6022,16 @@ impl Planner<'_, '_> {
             gating: Vec::new(),
         };
         let top = f.problem(top);
-        // ponytail: a slow exhaustive search: a problem past MAX_ITEMS
-        // keeps the FROM order of nested loops; a faster join search lifts
-        // it. No GEQO: past geqo_threshold the exhaustive search stands in
-        // (stock's GEQO mostly finds its plan on few items)
+        // (before the quals are taken: the FROM-order planner takes them
+        // all itself)
         if max_items(&top) > MAX_ITEMS {
             return None;
         }
+        self.group_ecs = group_ecs;
+        for (r, qs) in b.pushed {
+            self.pushed.entry(r).or_default().extend(qs);
+        }
+        top_quals.extend(consts);
         for (x, c) in f.gating {
             self.pushed.entry(x).or_default().push(b.clauses[c].clone());
         }
@@ -6154,7 +6243,7 @@ impl Planner<'_, '_> {
                 }
                 RteKind::Values { lists, .. } => lists.iter().flatten().for_each(|e| add(e, &here)),
                 RteKind::TableFunc(tf) => tf.exprs().for_each(|e| add(e, &here)),
-                RteKind::Subquery(sq) => walk_query(sq, 1, &mut |e, depth| {
+                RteKind::Subquery(sq) => super::walk_lateral(sq, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {
@@ -6743,6 +6832,9 @@ impl Planner<'_, '_> {
                     pairs: &pairs,
                     joininfo: RefCell::default(),
                     ec_made: &ec_made,
+                    sel_cache: RefCell::default(),
+                    scansel_cache: RefCell::default(),
+                    hashable: RefCell::default(),
                 };
                 solver.query = (order.iter())
                     .map(|pk| {

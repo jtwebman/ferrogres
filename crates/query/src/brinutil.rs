@@ -830,7 +830,7 @@ impl BrinDesc {
             } else {
                 if rows.is_none() {
                     let mut m: HashMap<u32, Vec<_>> = HashMap::new();
-                    for (tid, v) in crate::indexcmds::index_rows(cx, self.index)? {
+                    for (tid, v) in crate::indexcmds::index_rows(cx, self.index, None)? {
                         m.entry(tid.0 / ppr * ppr).or_default().push(v);
                     }
                     rows = Some(m);
@@ -1009,7 +1009,7 @@ pub(crate) fn vacuum_cleanup(
 }
 
 /// An `ExecCx` for a SQL-callable function's own work.
-fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
+pub(crate) fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
     let env = cx.io.env.ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,

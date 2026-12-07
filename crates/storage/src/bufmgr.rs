@@ -119,6 +119,14 @@ pub struct LocalPin {
 }
 pub(crate) type Tag = (RelFileLocator, Fork, u32);
 
+/// One frame as pg_buffercache sees it ([`Buffers::buffer_infos`]).
+pub struct BufInfo {
+    pub tag: Option<(RelFileLocator, Fork, u32)>,
+    pub dirty: bool,
+    pub usage: u32,
+    pub pins: u32,
+}
+
 type SharedWal = Arc<Mutex<Option<Wal>>>;
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2332,6 +2340,70 @@ impl Buffers {
         let sh = self.shared();
         sh.mapped(&(rel, fork, blk))
             .is_some_and(|i| refcount(sh.state[i].load(Ordering::Acquire)) > 0)
+    }
+
+    /// `NBuffers`.
+    pub fn nbuffers(&self) -> usize {
+        self.shared().nbuffers()
+    }
+
+    /// A snapshot of every frame's descriptor (pg_buffercache): the block
+    /// it holds if any, dirty flag, usage count, pins.
+    pub fn buffer_infos(&self) -> Vec<BufInfo> {
+        let sh = self.shared();
+        (0..sh.nbuffers())
+            .map(|i| {
+                let s = sh.state[i].load(Ordering::Acquire);
+                BufInfo {
+                    tag: rd(&sh.slots[i]).tag,
+                    dirty: s & BM_DIRTY != 0,
+                    usage: usage(s),
+                    pins: refcount(s),
+                }
+            })
+            .collect()
+    }
+
+    /// `EvictUnpinnedBufferInternal` of frame `i` (0-based): `None` if it
+    /// holds no block, else (evicted, flushed).
+    // matches src/backend/storage/buffer/bufmgr.c EvictUnpinnedBufferInternal
+    pub fn evict_buffer(&self, smgr: &Smgr, i: usize) -> Result<Option<(bool, bool)>> {
+        let sh = self.shared();
+        if rd(&sh.slots[i]).tag.is_none() {
+            return Ok(None);
+        }
+        if refcount(sh.state[i].load(Ordering::Acquire)) > 0 {
+            return Ok(Some((false, false)));
+        }
+        sh.pin_raw(i);
+        Ok(Some(match sh.evict(smgr, i)? {
+            None => (false, false),
+            Some(r) => {
+                if r.is_some() {
+                    sh.state[i].fetch_and(!USAGE_MASK, Ordering::Release);
+                }
+                sh.unpin(i);
+                (r.is_some(), r == Some(true))
+            }
+        }))
+    }
+
+    /// `MarkDirtyUnpinnedBufferInternal` of frame `i` (0-based): `None` if
+    /// it holds no block, else (dirtied, already dirty); neither: skipped
+    /// (pinned or out for change). No WAL: the page is unchanged.
+    pub fn mark_dirty_buffer(&self, i: usize) -> Option<(bool, bool)> {
+        let sh = self.shared();
+        let s = rd(&sh.slots[i]);
+        s.tag?;
+        let st = sh.state[i].load(Ordering::Acquire);
+        if refcount(st) > 0 || s.held {
+            return Some((false, false));
+        }
+        if st & BM_DIRTY != 0 {
+            return Some((false, true));
+        }
+        sh.state[i].fetch_or(BM_DIRTY, Ordering::Release);
+        Some((true, false))
     }
 
     /// Write every dirty page (checksum set first), WAL flushed first, and

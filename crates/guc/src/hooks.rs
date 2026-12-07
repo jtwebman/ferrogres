@@ -17,12 +17,25 @@
 use crate::{Guc, Msg, Source, Val, msg};
 use errors::{SqlState, args, sqlstate};
 
-pub(crate) struct HookErr {
+/// A check hook's failure (`GUC_check_errmsg` / `errdetail` / `errhint`).
+pub struct HookErr {
     pub code: SqlState,
     /// Replaces the default "invalid value for parameter" message.
     pub msg: Option<Msg>,
     pub detail: Option<Msg>,
     pub hint: Option<Msg>,
+}
+
+impl HookErr {
+    /// `GUC_check_errdetail`.
+    pub fn detail(m: Msg) -> HookErr {
+        detail(m)
+    }
+
+    /// `GUC_check_errmsg`.
+    pub fn msg(m: Msg) -> HookErr {
+        errmsg(sqlstate::INVALID_PARAMETER_VALUE, m)
+    }
 }
 
 fn detail(m: Msg) -> HookErr {

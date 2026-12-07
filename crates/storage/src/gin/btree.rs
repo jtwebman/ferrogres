@@ -57,14 +57,14 @@ impl Tree<'_> {
 // --- data page items ---
 
 /// `GinDataPageGetRightBound`.
-pub(crate) fn right_bound(p: &[u8]) -> Tid {
+pub fn right_bound(p: &[u8]) -> Tid {
     read_tid(p, page::HEADER_SIZE)
 }
 fn set_right_bound(p: &mut [u8], t: Tid) {
     write_tid(p, page::HEADER_SIZE, t);
 }
 /// `GinDataPageGetPostingItem(page, i)`: (child block, key).
-pub(crate) fn posting_item(p: &[u8], i: u16) -> (u32, Tid) {
+pub fn posting_item(p: &[u8], i: u16) -> (u32, Tid) {
     let at = DATA_START + (i as usize - 1) * POSTING_ITEM;
     (read_tid(p, at).0, read_tid(p, at + 4))
 }
@@ -101,7 +101,7 @@ pub(crate) fn leaf_segments(p: &[u8]) -> &[u8] {
     &p[DATA_START..lower]
 }
 /// `GinDataLeafPageGetItems`: all TIDs of a leaf data page.
-pub(crate) fn leaf_items(p: &[u8]) -> Vec<Tid> {
+pub fn leaf_items(p: &[u8]) -> Vec<Tid> {
     if flags(p) & GIN_COMPRESSED != 0 {
         decode_all(leaf_segments(p))
     } else {

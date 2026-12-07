@@ -992,6 +992,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         pushed_lock: None,
         row_marks: Vec::new(),
         placeholders: Vec::new(),
+        nulled_lateral: Vec::new(),
         utility: None,
     }
 }

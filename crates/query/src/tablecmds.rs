@@ -253,6 +253,7 @@ pub(crate) fn scan_table(
         cols,
         qual: Vec::new(),
         sample: None,
+        fdw: None,
     };
     run_plan(
         cat,
@@ -2888,6 +2889,7 @@ fn exec_cmd<'a>(
                                 crate::indexcmds::hash_option
                             }
                             brin::BRIN_AM_OID => crate::indexcmds::brin_option,
+                            catalog::BLOOM_AM_KIND => crate::indexcmds::bloom_option,
                             _ => crate::indexcmds::btree_option,
                         },
                     )?
@@ -3919,8 +3921,8 @@ pub(crate) fn truncate(
             .detail(relkind_detail(rel.relkind), vec![]));
         }
         if rel.relkind == b'f' {
-            // GetFdwRoutineByServerId: no wrapper supports TRUNCATE
-            return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+            // ExecuteTruncateGuts: no wrapper here has ExecForeignTruncate
+            return Err(crate::fdw::truncate_error(cat, relid));
         }
         if perms {
             crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;

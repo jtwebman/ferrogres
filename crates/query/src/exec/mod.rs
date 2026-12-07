@@ -25,7 +25,10 @@ mod mergejoin;
 pub mod modify;
 pub mod pageinspect;
 mod parallel;
+pub mod pgbuffercache;
+pub mod pgprewarm;
 pub mod pgstattuple;
+pub mod pgsurgery;
 pub mod pgvisibility;
 mod phj;
 pub mod pubfuncs;
@@ -579,6 +582,8 @@ pub enum Node {
         counted: bool,
     },
     IndexScan(Box<indexscan::IndexScanNode>),
+    /// A Foreign Scan (nodeForeignscan.c).
+    ForeignScan(Box<ForeignNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
     TidScan(Box<tidscan::TidNode>),
     Values {
@@ -674,6 +679,47 @@ pub enum Node {
     Stream(Box<parallel::Stream>),
     /// A Parallel Append run by workers.
     PAppend(Box<parallel::PAppend>),
+}
+
+/// `ForeignScanState`: the wrapper's rows of `relid`, as `cols`.
+pub struct ForeignNode {
+    state: Box<dyn crate::fdw::ForeignScanState>,
+    relid: Oid,
+    cols: Vec<i16>,
+    qual: Vec<ExprState>,
+    ended: bool,
+}
+
+impl ForeignNode {
+    /// `ForeignNext`, `ExecScan`'s qual.
+    fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        loop {
+            cx.check_cancel()?;
+            let Some(full) = self.state.iterate(cx)? else {
+                if !self.ended {
+                    self.ended = true;
+                    self.state.end(cx)?;
+                }
+                return Ok(None);
+            };
+            // a virtual slot: tableoid set, ctid invalid, no other
+            // system columns (slot_getsysattr)
+            let row: Row = (self.cols.iter())
+                .map(|&a| match a {
+                    a if a > 0 => Ok(full.get(a as usize - 1).cloned().flatten()),
+                    -1 => Ok(Some(modify::tid_datum((u32::MAX, 0)))),
+                    -6 => Ok(Some(Datum::from_oid(self.relid))),
+                    _ => Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot retrieve a system column in this context"
+                    )),
+                })
+                .collect::<Result<_>>()?;
+            if qual(&self.qual, &row, cx)? {
+                return Ok(Some(row));
+            }
+        }
+    }
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
@@ -1147,6 +1193,23 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .map(Box::new),
                 done: false,
             }
+        }
+        Plan::SeqScan {
+            relid,
+            cols,
+            qual,
+            fdw: Some(fdw),
+            ..
+        } => {
+            // ExecInitForeignScan: BeginForeignScan
+            let r = crate::fdw::routine_by_relid(cat, *relid)?;
+            Node::ForeignScan(Box::new(ForeignNode {
+                state: r.begin_scan(cx, *relid, cols, fdw)?,
+                relid: *relid,
+                cols: cols.clone(),
+                qual: quals(qual, &layout_of(&plan.layout()))?,
+                ended: false,
+            }))
         }
         Plan::SeqScan {
             relid,
@@ -2019,6 +2082,7 @@ impl<'a> Node {
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
             Node::TidScan(n) => n.next(cx),
+            Node::ForeignScan(n) => n.next(cx),
             Node::Values {
                 rows,
                 next,
@@ -2281,6 +2345,14 @@ impl<'a> Node {
                                 return Err(error!(sqlstate::INTERNAL_ERROR, "tableoid is NULL"));
                             };
                             let r = d.as_oid();
+                            // a foreign member's mark is ROW_MARK_COPY
+                            // (select_rowmark_type): nothing to lock
+                            if cx.io.cat.rel(r).is_some_and(|c| c.relkind == b'f') {
+                                let tid = row[m.col].as_ref().map(|d| d.as_bytes());
+                                let tid = tid.map_or((u32::MAX, 0), types::tid::tid_parts);
+                                locked.push((m.relid, r, tid));
+                                continue;
+                            }
                             member = cx.io.cat.rel(r).map(|c| c.relname.clone());
                             let n = member.as_deref().unwrap_or_default();
                             (r, cx.io.cat.locator(cx.cluster, r)?, n)

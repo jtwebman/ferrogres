@@ -761,9 +761,22 @@ fn exec_vacuum_inner(
             if !va_cols.is_empty() {
                 validate_va_cols(cat, relid, &r.relname, va_cols)?;
             }
-            if r.relkind == b'f' {
-                // analyze_rel: the wrapper's AnalyzeForeignTable hook
-                return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+            if r.relkind == b'f'
+                && crate::fdw::routine_by_relid(cat, relid)?
+                    .analyze_table(cat, relid)?
+                    .is_none()
+            {
+                // analyze_rel: the wrapper's AnalyzeForeignTable
+                warning(
+                    report!(
+                        Warning,
+                        sqlstate::WARNING,
+                        "skipping \"%s\" --- cannot analyze this foreign table",
+                        &r.relname
+                    ),
+                    notices,
+                );
+                continue;
             }
             // acquire_inherited_sample_rows: find_all_inheritors(...,
             // AccessShareLock) waits even under SKIP_LOCKED
@@ -780,7 +793,7 @@ fn exec_vacuum_inner(
                 }
             }
             let had_children = r.relhassubclass && !cat.inheritance_children(relid).is_empty();
-            if matches!(r.relkind, b'r' | b'm') {
+            if matches!(r.relkind, b'r' | b'm' | b'f') {
                 // ponytail: relallvisible/relallfrozen as VACUUM (or a
                 // former one) left them: there is no visibility map to count.
                 let base = cur.as_ref().unwrap_or(cat);
@@ -945,6 +958,7 @@ fn lazy_vacuum_rel(
         GIN_AM_OID,
         SPGIST_AM_OID,
         BRIN_AM_OID,
+        catalog::BLOOM_AM_KIND,
     ];
     if indexes.iter().any(|(_, am)| !known.contains(am)) {
         index_cleanup = Some(false);
@@ -1026,6 +1040,11 @@ fn lazy_vacuum_rel(
                         let s = storage::gist::vacuum::vacuum_scan(c, &g, Some(gone))?;
                         Some((s.num_pages, s.num_index_tuples))
                     }
+                    catalog::BLOOM_AM_KIND => {
+                        let b = crate::bloomutil::bloom_index(cat, c, i)?;
+                        storage::bloom::bulkdelete(ctx.xact, &b.ix, &mut |t| gone.contains(&t))?;
+                        None
+                    }
                     _ => None,
                 };
             }
@@ -1088,6 +1107,12 @@ fn lazy_vacuum_rel(
                     });
                     let s = storage::gist::vacuum::cleanup(c, &g, prior, heap_tuples, estimated)?;
                     Some((s.num_pages, s.num_index_tuples))
+                }
+                catalog::BLOOM_AM_KIND => {
+                    // blvacuumcleanup
+                    let b = crate::bloomutil::bloom_index(cat, c, i)?;
+                    let (p, _, n) = storage::bloom::vacuumcleanup(ctx.xact, &b.ix)?;
+                    Some((p, n as f64))
                 }
                 _ => None,
             };
