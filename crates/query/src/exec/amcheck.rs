@@ -317,7 +317,7 @@ fn bt_check(
             }
         }
     }
-    Ok(None)
+    Ok(Some(Datum::ByVal(0))) // PG_RETURN_VOID, not NULL
 }
 
 /// Index expressions and predicates run as the table's owner in a
@@ -366,7 +366,14 @@ fn fingerprint(atts: &[storage::Attr], tid: Tid, values: &[Option<Datum>]) -> u6
                 let mask = if bits == 64 { !0 } else { (1u64 << bits) - 1 };
                 (1u8, x & mask).hash(&mut h)
             }
-            Some(d) => (2u8, d.as_bytes()).hash(&mut h),
+            Some(d) => {
+                let mut b = d.as_bytes();
+                if a.len == -2 {
+                    // a cstring key (name_ops) is the name up to its NUL
+                    b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+                }
+                (2u8, b).hash(&mut h)
+            }
         }
     }
     h.finish()
@@ -1342,12 +1349,22 @@ impl BtCheck<'_> {
         if off > max_off(&p[..]) || nbtree::compare(&self.ix, &key, &p[..], off)? != 0 {
             return Ok(false);
         }
-        // _bt_binsrch_posting: postingoff > 0 means scantid falls inside a
-        // posting list without being one of its TIDs
+        // _bt_binsrch_posting: found only as the posting list's first TID
         let it = nbtree::item(&p[..], off);
-        Ok(!nbtree::is_posting(it)
-            || page::item_id(&p[..], off).flags == page::LP_DEAD
-            || nbtree::heap_tids(it).contains(&key.scantid.unwrap()))
+        if !nbtree::is_posting(it) || page::item_id(&p[..], off).flags == page::LP_DEAD {
+            return Ok(true);
+        }
+        let (scantid, tids) = (key.scantid.unwrap(), nbtree::heap_tids(it));
+        let (mut low, mut high) = (0, tids.len());
+        while high > low {
+            let mid = low + (high - low) / 2;
+            match scantid.cmp(&tids[mid]) {
+                std::cmp::Ordering::Greater => low = mid + 1,
+                std::cmp::Ordering::Less => high = mid,
+                std::cmp::Ordering::Equal => return Ok(mid == 0),
+            }
+        }
+        Ok(low == 0)
     }
 
     /// `heap_entry_is_visible`.
@@ -1456,7 +1473,7 @@ fn gin_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         }
         check_items(&r, &p[..], blk)?;
     }
-    Ok(None)
+    Ok(Some(Datum::ByVal(0)))
 }
 
 fn verify_heapam(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {

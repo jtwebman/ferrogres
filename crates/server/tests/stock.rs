@@ -3350,6 +3350,19 @@ fn catalog_indexes() {
     let check = ["-q", "-f", "catalog_indexes_check.sql"];
     let want = stock.psql(&check);
     assert!(want.contains(" checked \n---------\n t\n"), "{want}");
+    // ferrogres' amcheck on its own catalog indexes (the check file's first query)
+    let got = ours.psql(&[
+        "-q",
+        "-c",
+        "create extension amcheck",
+        "-c",
+        "select count(*) > 100 as checked from pg_class c where c.relkind = 'i' \
+         and c.relam = 403 and c.relnamespace in ('pg_catalog'::regnamespace, \
+         'pg_toast'::regnamespace) and bt_index_check(oid, true)::text = ''",
+        "-c",
+        "drop extension amcheck",
+    ]);
+    assert!(got == " checked \n---------\n t\n(1 row)\n\n", "{got}");
     stock_on_our_folder(&bin, &mut ours);
     let got = ours.psql(&check);
     assert!(
@@ -4992,19 +5005,25 @@ fn alter_rewrite_files() {
         let out = s.psql(&["-q", "-f", "alter_rewrite_oracle.sql"]);
         assert!(out.trim().is_empty(), "{out}");
     }
-    let mut child = ours.child.take().unwrap();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    start_stock_on(&bin, &ours);
-    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
-    assert!(log.contains("redo starts at"), "{log}");
     let check = |s: &Server| -> String {
         (s.psql(&["-f", "alter_rewrite_check.sql"]).lines())
             .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
             .map(|l| format!("{l}\n"))
             .collect()
     };
-    let (want, got) = (check(&stock), check(&ours));
+    // ferrogres' amcheck on its own indexes first
+    let want = check(&stock);
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    // (second runs: the extension exists)
+    let want = check(&stock);
+    let got = check(&ours);
     assert!(
         !got.contains("ERROR") && got.contains("bt_index_check"),
         "{got}"
@@ -5049,6 +5068,12 @@ fn opclass_index_files() {
     let before = check(&ours);
     assert!(want == before, "{}", first_diff(&want, &before));
     // stock on our folder
+    // ferrogres' amcheck on its own indexes, then stock's
+    let amcheck = ours.psql(&["-q", "-f", "opclass_oracle_amcheck.sql"]);
+    assert!(
+        amcheck.contains("bt_index_parent_check") && !amcheck.contains("ERROR"),
+        "{amcheck}"
+    );
     stock_on_our_folder(&bin, &mut ours);
     let amcheck = ours.psql(&["-q", "-f", "opclass_oracle_amcheck.sql"]);
     assert!(
@@ -5102,6 +5127,12 @@ fn composite_files() {
     );
     let before = check(&ours);
     assert!(want == before, "{}", first_diff(&want, &before));
+    // ferrogres' amcheck on its own indexes, then stock's
+    let amcheck = ours.psql(&["-q", "-f", "composite_oracle_amcheck.sql"]);
+    assert!(
+        amcheck.contains("bt_index_parent_check") && !amcheck.contains("ERROR"),
+        "{amcheck}"
+    );
     stock_on_our_folder(&bin, &mut ours);
     let amcheck = ours.psql(&["-q", "-f", "composite_oracle_amcheck.sql"]);
     assert!(
@@ -5122,6 +5153,154 @@ fn composite_files() {
     }
     let got = check(&stock);
     assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P1-336: amcheck finds what stock's finds. `sql/amcheck_unique.sql`
+/// (contrib/amcheck/t/004_verify_nbtree_unique.pl: opclasses whose support
+/// function is swapped for one breaking the order or hiding a duplicate)
+/// gives the same reports; then the relations of `sql/amcheck_corrupt.sql`
+/// pass every check on both servers (ferrogres' own btrees verified by its
+/// amcheck), get one page damaged each while the servers are stopped, and
+/// `sql/amcheck_corrupt_check.sql` reports the same on both.
+#[test]
+fn amcheck_corruption() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let unique = |s: &Server| s.psql(&["-q", "-f", "amcheck_unique.sql"]);
+    let want = unique(&stock);
+    assert!(
+        want.contains("index uniqueness is violated for index \"bttest_unique_idx3\""),
+        "{want}"
+    );
+    let got = unique(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "amcheck_corrupt.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    // (page LSNs in the details differ)
+    let check = |s: &Server| -> String {
+        let out = s.psql(&["-q", "-f", "amcheck_corrupt_check.sql"]);
+        let mut v: Vec<&str> = out.split("lsn=").collect();
+        for part in v.iter_mut().skip(1) {
+            *part = &part[part.find(['.', ' ']).unwrap_or(0)..];
+        }
+        v.join("lsn=X")
+    };
+    let want = check(&stock);
+    assert!(!want.contains("ERROR"), "{want}");
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let paths = |s: &Server| -> Vec<(String, PathBuf)> {
+        let q = "select relname, pg_relation_filepath(oid) from pg_class \
+                 where relname like 'ac\\_%' and relkind in ('r', 'i')";
+        (s.psql(&["-Atc", q]).lines())
+            .filter_map(|l| l.split_once('|'))
+            .map(|(n, p)| (n.to_string(), s.dir.join("data").join(p)))
+            .collect()
+    };
+    let (sp, op) = (paths(&stock), paths(&ours));
+    stop(&bin, &mut stock);
+    stop(&bin, &mut ours);
+    for (rel, path) in sp.iter().chain(&op) {
+        amcheck_damage(rel, path);
+    }
+    restart(&bin, &mut stock, true);
+    restart(&bin, &mut ours, false);
+    let want = check(&stock);
+    for m in [
+        "item order invariant violated for index \"ac_order\"",
+        "contains unexpected zero page at block 2",
+        "lacks matching index tuple within index \"ac_dead\"",
+        "posting list contains misplaced TID in index \"ac_post\"",
+    ] {
+        assert!(want.contains(m), "{m}\n{want}");
+    }
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// Damage one page of relation file `path` the way the relation `rel` of
+/// `sql/amcheck_corrupt.sql` is meant to be.
+fn amcheck_damage(rel: &str, path: &Path) {
+    const BLCKSZ: usize = 8192;
+    let mut f = std::fs::read(path).unwrap();
+    let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    // line pointer n of the page at `pg`: (lp word offset, lp_off, lp_len)
+    let lp = |b: &[u8], pg: usize, n: usize| {
+        let at = pg + 24 + (n - 1) * 4;
+        let w = u32_at(b, at);
+        (at, (w & 0x7FFF) as usize, (w >> 17) as usize)
+    };
+    let swap_lp = |b: &mut [u8], pg: usize, x: usize, y: usize| {
+        let (a, _, _) = lp(b, pg, x);
+        let (c, _, _) = lp(b, pg, y);
+        for i in 0..4 {
+            b.swap(a + i, c + i);
+        }
+    };
+    let pg1 = BLCKSZ;
+    let special = |pg: usize| pg + BLCKSZ - 16;
+    let maxoff = |b: &[u8], pg: usize| (u16_at(b, pg + 12) as usize - 24) / 4;
+    match rel {
+        "ac_order" => swap_lp(&mut f, pg1, 3, 4),
+        "ac_hikey" => {
+            let m = maxoff(&f, pg1);
+            swap_lp(&mut f, pg1, 1, m)
+        }
+        "ac_lplen" => {
+            let (at, _, _) = lp(&f, pg1, 5);
+            let w = u32_at(&f, at) + (8 << 17);
+            f[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        "ac_zero" => f[2 * BLCKSZ..3 * BLCKSZ].fill(0),
+        "ac_sib" => {
+            let at = special(2 * BLCKSZ);
+            f[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        }
+        "ac_dead" => {
+            let (at, _, _) = lp(&f, pg1, 10);
+            let w = u32_at(&f, at) | (3 << 15);
+            f[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        "ac_down" => {
+            // the root's 3rd and 4th downlinks trade places
+            let root = u32_at(&f, 24 + 8) as usize * BLCKSZ;
+            let (_, a, _) = lp(&f, root, 3);
+            let (_, c, _) = lp(&f, root, 4);
+            for i in 0..4 {
+                f.swap(root + a + i, root + c + i);
+            }
+        }
+        "ac_level" => {
+            let at = special(pg1) + 8;
+            f[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        "ac_text" => {
+            let (_, off, _) = lp(&f, pg1, 5);
+            f[pg1 + off + 9] = b'z';
+        }
+        "ac_post" => {
+            let (_, off, _) = lp(&f, pg1, 2);
+            let t = pg1 + off;
+            let post = (u16_at(&f, t) as usize) << 16 | u16_at(&f, t + 2) as usize;
+            for i in 0..6 {
+                f.swap(t + post + i, t + post + 6 + i);
+            }
+        }
+        _ => return,
+    }
+    // (stock's initdb turns data checksums on)
+    for (blk, p) in f.chunks_mut(BLCKSZ).enumerate() {
+        if p.iter().any(|&b| b != 0) {
+            storage::page::set_checksum(p, blk as u32);
+        }
+    }
+    std::fs::write(path, f).unwrap();
 }
 
 /// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
