@@ -2340,14 +2340,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-335: simple LATERAL subqueries with outer joins or PHVs are not pulled up where stock flattens them (join.out `v.k > s.x`, `s.a < s.c`, b2/i8b2 cases); join clause pushed onto a LATERAL subquery prints operands as written (`(q.a = x.a)` vs stock `(x.a = q.a)`); join Output lists unneeded columns (missing attr_needed entry treated as needed); Subquery Scan with Filter shows unread columns in Output (reltarget misses EC-derived columns; ponytail in explain).
 
 ### P1-340 postgres_fdw: modify, pushdown, import, analyze
-- status: todo
+- status: doing (p1-340a: FdwRoutine modify callbacks, INSERT/UPDATE/DELETE on foreign tables)
 - deps: P1-323
 - owns: crates/query/src/fdw/postgres_fdw*, crates/query/src/fdw/mod.rs (FdwRoutine modify callbacks), executor ModifyTable/ForeignScan
 - do: from P1-323b (scan, qual pushdown, connection cache, column_name done; whole postgres_fdw.sql runs, ~10.3k diff lines): FdwRoutine modify callbacks + ModifyTable on foreign tables (~170 "cannot insert/update/delete" errors), IMPORT FOREIGN SCHEMA, ANALYZE, TRUNCATE; join/sort/limit/aggregate/upper-rel pushdown (deparse.c); use_remote_estimate; parameterized remote quals ($n); `extensions` option shippability; ALTER EXTENSION ADD OPERATOR CLASS/FAMILY; warnings at xact end go to the log not the client. Scratch runner: build/scratch/pf/run.sh. Slice it.
 - done when: postgres_fdw 2/2 in contrib-regress.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
-- status: doing (p1-341)
+- status: doing (p1-341 done on branch, unmerged: join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
 - owns: crates/contrib (plan advice modules), crates/query/src/explain
 - do: from P1-324: pg_plan_advice 1/9, pg_stash_advice 1/2, pg_overexplain 0/1 in contrib-regress; group diffs and fix.
@@ -2380,6 +2380,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage/src/xact.rs (procarray: snapshot/xact database), horizon callers (pruning, vacuum, pg_visibility)
 - do: from P1-342: our horizons ignore which database a snapshot/xact belongs to, so a snapshot held in another database blocks pruning/VM setting of plain tables (stock: summary (9,0), ours (0,0)). Record the database per running xact/snapshot like PGPROC databaseId and compute procarray.c ComputeXidHorizons' data/catalog/shared horizons; pg_check_visible for plain tables then uses stock's current-database rule. Conservative today (no wrong results), but VACUUM output and regress/isolation results that count removable tuples can differ.
 - done when: stock test with a snapshot held in another database shows the same VM bits, VACUUM VERBOSE removable counts and pg_check_visible output as stock.
+
+### P1-344 plan advice / overexplain leftovers from P1-341
+- status: todo
+- deps: P1-341
+- owns: crates/query/src/plan_advice.rs, crates/query/src/plan (per-rel path masks, disabled_nodes on Plan), crates/query/src/explain
+- do: (1) per-rel PGS_GATHER/GATHER_MERGE/CONSIDER_NONPARTIAL masks so GATHER/NO_GATHER advice is enforced (gather 16 hunks); (2) PARTITIONWISE advice (13 hunks); (3) Plan carries disabled_nodes from Path so EXPLAIN prints "Disabled: true" for advice-disabled nodes (scan ~10, join_order ~4); (4) feedback flags inapplicable/conflicting; (5) @plan-name advice, unnamed_subquery naming, DO_NOT_SCAN for alternative subplans/MinMaxAgg; (6) all-joins-denied picks hash join where stock picks nested loop; (7) pg_overexplain: elided nodes + subquery/inheritance RTEs in the flat range table, Parallel Safe, extParam/allParam, Executor Parameter Types `0` not `none`, Merge Append vs Append, Gather Disabled Nodes 2 vs 0, alias column lists `v (id, name, genus)`.
+- done when: pg_plan_advice 9/9, pg_overexplain 1/1.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
