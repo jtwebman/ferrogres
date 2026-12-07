@@ -14445,6 +14445,18 @@ fn lateral_phv_param() {
     );
 }
 
+/// `sql/lateral_join_phv.sql` (P1-333: lateral PlaceHolderVars evaluated
+/// at joins, parameterized join rels inside LATERAL problems and child
+/// joins).
+#[test]
+fn lateral_join_phv() {
+    difftest_file(
+        "lateral_join_phv.sql",
+        include_str!("sql/lateral_join_phv.sql"),
+        30,
+    );
+}
+
 /// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
 /// from_collapse_limit keep sub-joinlists, planned as sub-problems).
 #[test]

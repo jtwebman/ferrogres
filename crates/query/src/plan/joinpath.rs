@@ -122,6 +122,9 @@ struct OuterJoin {
     strict_rels: BTreeSet<usize>,
 }
 
+/// A child join's problem relations and outer joins over its partitions.
+type KidParam = (BTreeSet<usize>, Rc<Vec<Sj>>);
+
 /// A LEFT join whose sides are items of the problem (`SpecialJoinInfo`;
 /// a RIGHT join is turned around), see [`Flat`].
 struct Sj {
@@ -2076,6 +2079,10 @@ struct Solver<'s, 'a> {
     scansel_cache: ScanselCache,
     /// [`super::type_hashable`] by type (the typcache's).
     hashable: RefCell<HashMap<Oid, bool>>,
+    /// A child join's solver: the problem's relations (outside semi joins'
+    /// RHSs) and outer joins over its partitions, for parameterized paths
+    /// (set with `joininfo`).
+    kid_param: RefCell<Option<KidParam>>,
 }
 
 /// [`Solver::scansel_cache`]: (clause, outer side is left, btree family,
@@ -3069,7 +3076,11 @@ impl<'a> Solver<'_, 'a> {
                 ),
             };
         let found = match self.inh_rels.get(&r) {
-            Some(ir) => self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count),
+            // (a LATERAL parent's members' seq scans are parameterized too)
+            Some(ir) => {
+                let lat = self.lateral.get(&r).is_some_and(|l| req.is_subset(l));
+                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count, lat)
+            }
             // a LATERAL table's seq scan is parameterized too (by its
             // references alone: create_seqscan_path's required_outer), the
             // join clauses its filters
@@ -3142,6 +3153,7 @@ impl<'a> Solver<'_, 'a> {
         ppi: &[Expr],
         ecs: &[(Expr, usize)],
         loop_count: f64,
+        lateral: bool,
     ) -> Option<(Plan, [f64; 3], u32)> {
         // the plain Append, or the Parallel Append under a Gather when that
         // is cheaper (add_path dropped the plain one; its members are in
@@ -3218,7 +3230,7 @@ impl<'a> Solver<'_, 'a> {
                 _ => plan,
             });
         }
-        if !any_param {
+        if !any_param && !lateral {
             return None;
         }
         total += self.est.cp.cpu_tuple_cost * 0.5 * rows;
@@ -4747,7 +4759,7 @@ impl<'a> Solver<'_, 'a> {
             .filter(|(it, _)| !matches!(it, Item::Semi(_)))
             .flat_map(|(_, r)| r.relids.iter().copied())
             .collect();
-        *self.joininfo.borrow_mut() = (self.lateral.is_empty() && self.kid.is_none()).then(|| {
+        *self.joininfo.borrow_mut() = self.kid.is_none().then(|| {
             (p.clauses.iter().map(|&c| (c, None)))
                 .chain(
                     (p.ojs.iter().enumerate())
@@ -4762,6 +4774,13 @@ impl<'a> Solver<'_, 'a> {
                     && !self.is_dummy(&rels[k].paths)
                 {
                     rels[k].param.paths = self.base_ppaths(*r, &prels, &p.ojs, &rels[k].paths);
+                }
+            }
+            // (and the partitions' in their child joins' solvers)
+            self.set_kid_params(&prels, &p.ojs);
+            for (k, it) in p.items.iter().enumerate() {
+                if let Item::Rel(_) = it {
+                    self.set_kids_param(&mut rels[k]);
                 }
             }
         }
@@ -5183,10 +5202,15 @@ impl<'a> Solver<'_, 'a> {
             return None;
         }
         // (an indirect reference only: join what it goes through first)
+        // (a join PlaceHolderVar's references are direct once `y` has all
+        // its relations: add_placeholders_to_joinrel)
         let direct = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
             (y.iter())
                 .filter_map(|r| self.direct.get(r))
                 .any(|d| !d.is_disjoint(x))
+                || (self.phvs.iter())
+                    .filter(|p| p.3.len() > 1 && p.3.is_subset(y))
+                    .any(|p| !varnos(&p.2).is_disjoint(x))
         };
         if fwd && !direct(a, b) || rev && !direct(b, a) {
             return None;
@@ -5265,11 +5289,17 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         let (fwd, rev) =
             self.lateral_legal(&rels[r1].relids, &rels[r2].relids, m, &items, ojs, semis)?;
-        // (the problem's relations outside semi joins' RHSs)
-        let prels: BTreeSet<usize> = (items.iter().enumerate())
-            .filter(|(k, _)| !semis.iter().any(|s| s.0 == *k))
-            .flat_map(|(_, r)| r.iter().copied())
-            .collect();
+        // (the problem's relations outside semi joins' RHSs; a child
+        // join's: over its partitions)
+        let kp = self.kid_param.borrow().clone();
+        let prels: BTreeSet<usize> = match &kp {
+            Some((p, _)) => p.clone(),
+            None => (items.iter().enumerate())
+                .filter(|(k, _)| !semis.iter().any(|s| s.0 == *k))
+                .flat_map(|(_, r)| r.iter().copied())
+                .collect(),
+        };
+        let psjs: &[Sj] = kp.as_ref().map_or(sjs, |(_, s)| &s[..]);
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
         for &(k, sj, lhs) in semis {
@@ -5490,7 +5520,7 @@ impl<'a> Solver<'_, 'a> {
             };
             let mut plist = std::mem::take(&mut rels[j].partial);
             let mut pr = std::mem::take(&mut rels[j].param);
-            let src = self.param_source(&rels[j].relids, &prels, sjs);
+            let src = self.param_source(&rels[j].relids, &prels, psjs);
             let bpp = match self.const_false(&sj.on) {
                 true => &[],
                 false => &rels[b].param.paths[..],
@@ -5503,7 +5533,7 @@ impl<'a> Solver<'_, 'a> {
                 &sj.on,
                 &restrict,
                 rows,
-                Some((&mut pr, &rels[a].param.paths, bpp, &src, sjs)),
+                Some((&mut pr, &rels[a].param.paths, bpp, &src, psjs)),
             );
             rels[j].paths = list;
             rels[j].partial = plist;
@@ -5517,7 +5547,7 @@ impl<'a> Solver<'_, 'a> {
         let Some((a, b, sj, full)) = special else {
             let mut plist = std::mem::take(&mut rels[j].partial);
             let mut pr = std::mem::take(&mut rels[j].param);
-            let src = self.param_source(&rels[j].relids, &prels, sjs);
+            let src = self.param_source(&rels[j].relids, &prels, psjs);
             for (a, b) in [(r1, r2), (r2, r1)] {
                 let s = JoinSides {
                     jointype: JoinType::Inner,
@@ -5540,7 +5570,7 @@ impl<'a> Solver<'_, 'a> {
                 self.add_paths(&mut list, &s);
                 if self.joininfo.borrow().is_some() {
                     let (op, ip) = (&rels[a].param.paths, &rels[b].param.paths);
-                    self.param_join_paths(&mut pr, &mut list, &s, op, ip, &src, sjs);
+                    self.param_join_paths(&mut pr, &mut list, &s, op, ip, &src, psjs);
                 }
                 if rels[j].safe {
                     self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
@@ -6702,7 +6732,9 @@ impl Planner<'_, '_> {
             let part = |r: usize| matches!(q.rte(r).kind, RteKind::Relation { relkind: b'p', .. });
             let lateral_ok = (lateral.iter()).all(|(&r, refs)| {
                 part(r)
-                    && (q.rte(r).tablesample.is_some() || !self.phv_lateral(r).is_empty())
+                    && (q.rte(r).tablesample.is_some()
+                        || !self.phv_lateral(r).is_empty()
+                        || super::join_phv_lateral(q, r))
                     && refs.iter().all(|&x| part(x))
             });
             let pw = match env.enable.partitionwise_join && lateral_ok {
@@ -6835,6 +6867,7 @@ impl Planner<'_, '_> {
                     sel_cache: RefCell::default(),
                     scansel_cache: RefCell::default(),
                     hashable: RefCell::default(),
+                    kid_param: RefCell::default(),
                 };
                 solver.query = (order.iter())
                     .map(|pk| {
@@ -7808,7 +7841,19 @@ impl Builder<'_> {
     /// only PlaceHolderVars computed at or below it read
     /// (`build_joinrel_tlist`).
     fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
-        with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only)
+        let mut p = with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only);
+        // (a lateral PlaceHolderVar's references: parameters the nested
+        // loop above supplies, replace_nestloop_params)
+        if let Plan::Project { tlist, .. } = &mut p {
+            let rels = o | i;
+            for e in tlist {
+                let outside: BTreeSet<usize> = &level0(e) - &rels;
+                if !outside.is_empty() {
+                    self.parameterize(e, &outside);
+                }
+            }
+        }
+        p
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {

@@ -246,6 +246,30 @@ impl Kid {
     }
 
     /// A partition's relation as its parent's.
+    /// Relations `s` (parents) as this position's partitions.
+    pub(super) fn child_rels(&self, s: &BTreeSet<usize>) -> BTreeSet<usize> {
+        (s.iter())
+            .map(|r| self.map.iter().find(|m| m.0 == *r).map_or(*r, |m| m.1.rti))
+            .collect()
+    }
+
+    /// Outer joins `sjs` over this position's partitions.
+    pub(super) fn child_sjs(&self, sjs: &[Sj]) -> Vec<Sj> {
+        (sjs.iter())
+            .map(|sj| Sj {
+                syn_l: self.child_rels(&sj.syn_l),
+                syn_r: self.child_rels(&sj.syn_r),
+                min_l: self.child_rels(&sj.min_l),
+                min_r: self.child_rels(&sj.min_r),
+                lhs_strict: sj.lhs_strict,
+                delay_upper: sj.delay_upper,
+                on: sj.on.clone(),
+                commute_below: self.child_rels(&sj.commute_below),
+                pairs: sj.pairs,
+            })
+            .collect()
+    }
+
     pub(super) fn to_parent_rel(&self, r: usize) -> usize {
         self.back(r, 0).0
     }
@@ -800,6 +824,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             sel_cache: RefCell::default(),
             scansel_cache: RefCell::default(),
             hashable: RefCell::default(),
+            kid_param: RefCell::default(),
         };
         // (its sub-partitioned partitions' positions)
         let sub = kd.sub.iter().map(|k| s.kid(k)).collect();
@@ -1272,6 +1297,41 @@ impl<'s, 'a> Solver<'s, 'a> {
             rels[p1].pw.as_mut().unwrap().kids[x1] = c1;
             rels[p2].pw.as_mut().unwrap().kids[x2] = c2;
             rels[j].pw.as_mut().unwrap().kids[i] = cj;
+        }
+    }
+
+    /// Its positions' solvers' `joininfo` and `kid_param` (and their
+    /// sub-positions'), for a problem with relations `prels` and outer
+    /// joins `sjs`.
+    pub(super) fn set_kid_params(&self, prels: &BTreeSet<usize>, sjs: &[Sj]) {
+        for kid in &self.kids {
+            let Some(kd) = kid.kid else { continue };
+            let (kp, ks) = (kd.child_rels(prels), kd.child_sjs(sjs));
+            *kid.joininfo.borrow_mut() = self.joininfo.borrow().clone();
+            kid.set_kid_params(&kp, &ks);
+            *kid.kid_param.borrow_mut() = Some((kp, Rc::new(ks)));
+        }
+    }
+
+    /// The parameterized paths of a base relation's partitions, in their
+    /// positions' solvers (`kid_param` set), sub-partitions' too.
+    pub(super) fn set_kids_param(&self, rel: &mut JoinRel) {
+        let Some(pw) = rel.pw.as_deref_mut() else {
+            return;
+        };
+        for (i, c) in pw.kids.iter_mut().enumerate() {
+            let (Some(c), Some(kid)) = (c, self.kids.get(pw.pos[i].2)) else {
+                continue;
+            };
+            let kp = kid.kid_param.borrow().clone();
+            if let (Some((prels, sjs)), [r]) =
+                (kp, &c.relids.iter().copied().collect::<Vec<_>>()[..])
+                && kid.scanrels.contains_key(r)
+                && !kid.is_dummy(&c.paths)
+            {
+                c.param.paths = kid.base_ppaths(*r, &prels, &sjs, &c.paths);
+            }
+            kid.set_kids_param(c);
         }
     }
 
