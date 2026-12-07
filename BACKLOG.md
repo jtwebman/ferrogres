@@ -2280,7 +2280,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) most frequent fuzzer hit: `SELECT CASE WHEN true THEN 1 ELSE max(1) OVER (PARTITION BY x.id) END FROM t4 x`. (2) `SELECT 1 FROM p x1 JOIN LATERAL (SELECT DISTINCT x1.d FROM e) q ON true WHERE x1.d = DATE '2024-01-01'`. (3) Aggref in non-Agg node with parallel settings: repro on branch p0-9 build/qfuzz/10-307.sql (rerun `scripts/qfuzz.sh 10` to regenerate).
 
 ### P1-331 RowDescription typmods: set operations, NULLIF, COALESCE
-- status: todo
+- status: doing (p1-331)
 - deps: P0-9
 - owns: crates/query/src/analyze (select_common_typmod)
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). set ops report the left input's typmod (`SELECT n FROM t1 INTERSECT SELECT 1.00 FROM t1` -> numeric(10,2)); NULLIF keeps arg 1's typmod; `COALESCE(NULL::numeric, a::numeric(12,2))` is -1 in stock. Also stock picks SetOp (sorted) where we pick HashSetOp for constant keys.
