@@ -1823,6 +1823,9 @@ type LeftParam<'x> = (
 struct EcMade {
     joins: std::collections::HashSet<usize>,
     first: HashMap<usize, BTreeSet<usize>>,
+    /// Made before any join: by an index's paths, that table's member
+    /// first ([`index_made`]: whether that is the clause's left side).
+    index: HashMap<usize, bool>,
 }
 
 /// Parameterized paths by (relation, required outer relations).
@@ -6928,6 +6931,7 @@ impl Planner<'_, '_> {
             info.keys.push(keys);
             info.ecs.push(ec);
         }
+        let index_made = index_made(cat, self.q, &info, &clauses, &lateral);
         // the foreign keys' classes
         for fk in fks {
             let cols: Option<Vec<FkCol<usize>>> = (fk.cols.into_iter())
@@ -7138,7 +7142,10 @@ impl Planner<'_, '_> {
         };
         // (the orientation of class-made clauses a parameterized join
         // made first: create_join_clause's, kept in ec_derives)
-        let ec_made: RefCell<EcMade> = RefCell::default();
+        let ec_made = RefCell::new(EcMade {
+            index: index_made.clone(),
+            ..EcMade::default()
+        });
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let mut scanrels: HashMap<usize, ScanRel> = (param_scans.iter())
@@ -7389,7 +7396,10 @@ impl Planner<'_, '_> {
                         ))
                     }));
                     pvars.borrow_mut().clear();
-                    *ec_made.borrow_mut() = EcMade::default();
+                    *ec_made.borrow_mut() = EcMade {
+                        index: index_made.clone(),
+                        ..EcMade::default()
+                    };
                     pairs.borrow_mut().clear();
                     next_param.set(g.nparams);
                     continue;
@@ -7963,6 +7973,76 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     }
 }
 
+/// The class-made clauses an index's paths make before any join
+/// (`generate_implied_equalities_for_column` from
+/// `match_eclass_clauses_to_index`, tables in range table order): the
+/// clause's table whose index column is its member, first.
+// matches src/backend/optimizer/path/equivclass.c generate_implied_equalities_for_column
+fn index_made(
+    cat: &catalog::CatalogSnapshot,
+    q: &Query,
+    info: &EcInfo,
+    clauses: &[Expr],
+    lateral: &HashMap<usize, BTreeSet<usize>>,
+) -> HashMap<usize, bool> {
+    let col = |e: &Expr| match cost::strip(e) {
+        Expr::Var(v) if v.varlevelsup == 0 && v.varattno > 0 => Some((v.varno, v.varattno)),
+        _ => None,
+    };
+    let indexed = |(r, a): (usize, i16), ec: &equivclass::Ec| {
+        let RteKind::Relation { relid, .. } = q.rte(r).kind else {
+            return false;
+        };
+        cat.indexes_of(relid).any(|ind| {
+            ind.indisvalid
+                && ind.indpred.is_none()
+                && (0..ind.indnkeyatts as usize).any(|i| {
+                    ind.indkey.get(i) == Some(&a)
+                        && (cat.opclass(ind.indclass[i]))
+                            .is_some_and(|o| ec.families.contains(&o.opcfamily))
+                        && (ind.indcollation.get(i)).is_none_or(|&c| c == 0 || c == ec.coll)
+                })
+        })
+    };
+    // (an index's table makes no clause to a relation reading it laterally)
+    let reads = |x: usize, y: usize| lateral.get(&x).is_some_and(|l| l.contains(&y));
+    let mut out = HashMap::new();
+    for (&c, &k) in &info.of {
+        let Expr::Op(op) = &clauses[c] else { continue };
+        let (Some(l), Some(r)) = (col(&op.args[0]), col(&op.args[1])) else {
+            continue;
+        };
+        let (x, y) = if l.0 <= r.0 { (l, r) } else { (r, l) };
+        // (a self-join's: remove_self_joins_one_group made it first, lower
+        // relation first)
+        let plain = |r: usize| match q.rte(r).kind {
+            RteKind::Relation {
+                relid, relkind: b'r', ..
+            } if q.rte(r).tablesample.is_none() => Some(relid),
+            _ => None,
+        };
+        // (or check_index_predicates', of a table with a partial index)
+        let partial = |r: usize| match q.rte(r).kind {
+            RteKind::Relation { relid, .. } => cat.indexes_of(relid).any(|i| i.indpred.is_some()),
+            _ => false,
+        };
+        if x.0 == y.0
+            || plain(x.0).is_some() && plain(x.0) == plain(y.0)
+            || partial(x.0)
+            || partial(y.0)
+        {
+            continue;
+        }
+        let ec = &info.ecs[k];
+        if indexed(x, ec) && !reads(y.0, x.0) {
+            out.insert(c, x == l);
+        } else if indexed(y, ec) && !reads(x.0, y.0) {
+            out.insert(c, y == l);
+        }
+    }
+    out
+}
+
 /// Plans of join paths (`create_join_plan`).
 struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
@@ -8406,6 +8486,8 @@ impl Builder<'_> {
                     && self.partial.contains(l.min(r))
                 {
                     left_in_a = l > r;
+                } else if !ordered && let Some(&left) = self.ec_made.borrow().index.get(&c) {
+                    return if left { e.clone() } else { commute(self.cat, e) };
                 }
                 let target_first = !ordered || outer_first;
                 if left_in_a == target_first {
