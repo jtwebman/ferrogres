@@ -5183,10 +5183,15 @@ impl<'a> Solver<'_, 'a> {
             return None;
         }
         // (an indirect reference only: join what it goes through first)
+        // (a join PlaceHolderVar's references are direct once `y` has all
+        // its relations: add_placeholders_to_joinrel)
         let direct = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
             (y.iter())
                 .filter_map(|r| self.direct.get(r))
                 .any(|d| !d.is_disjoint(x))
+                || (self.phvs.iter())
+                    .filter(|p| p.3.len() > 1 && p.3.is_subset(y))
+                    .any(|p| !varnos(&p.2).is_disjoint(x))
         };
         if fwd && !direct(a, b) || rev && !direct(b, a) {
             return None;
@@ -7808,7 +7813,19 @@ impl Builder<'_> {
     /// only PlaceHolderVars computed at or below it read
     /// (`build_joinrel_tlist`).
     fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
-        with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only)
+        let mut p = with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only);
+        // (a lateral PlaceHolderVar's references: parameters the nested
+        // loop above supplies, replace_nestloop_params)
+        if let Plan::Project { tlist, .. } = &mut p {
+            let rels = o | i;
+            for e in tlist {
+                let outside: BTreeSet<usize> = &level0(e) - &rels;
+                if !outside.is_empty() {
+                    self.parameterize(e, &outside);
+                }
+            }
+        }
+        p
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
