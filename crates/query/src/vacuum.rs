@@ -958,6 +958,7 @@ fn lazy_vacuum_rel(
         GIN_AM_OID,
         SPGIST_AM_OID,
         BRIN_AM_OID,
+        catalog::BLOOM_AM_KIND,
     ];
     if indexes.iter().any(|(_, am)| !known.contains(am)) {
         index_cleanup = Some(false);
@@ -1039,6 +1040,11 @@ fn lazy_vacuum_rel(
                         let s = storage::gist::vacuum::vacuum_scan(c, &g, Some(gone))?;
                         Some((s.num_pages, s.num_index_tuples))
                     }
+                    catalog::BLOOM_AM_KIND => {
+                        let b = crate::bloomutil::bloom_index(cat, c, i)?;
+                        storage::bloom::bulkdelete(ctx.xact, &b.ix, &mut |t| gone.contains(&t))?;
+                        None
+                    }
                     _ => None,
                 };
             }
@@ -1101,6 +1107,12 @@ fn lazy_vacuum_rel(
                     });
                     let s = storage::gist::vacuum::cleanup(c, &g, prior, heap_tuples, estimated)?;
                     Some((s.num_pages, s.num_index_tuples))
+                }
+                catalog::BLOOM_AM_KIND => {
+                    // blvacuumcleanup
+                    let b = crate::bloomutil::bloom_index(cat, c, i)?;
+                    let (p, _, n) = storage::bloom::vacuumcleanup(ctx.xact, &b.ix)?;
+                    Some((p, n as f64))
                 }
                 _ => None,
             };

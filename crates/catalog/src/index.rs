@@ -411,6 +411,8 @@ impl CatalogSnapshot {
         } else if heap.relpersistence == b'u' && am == storage::brin::BRIN_AM_OID {
             let ppr = snap.brin_pages_per_range(ioid);
             storage::brin::build_empty(x.cluster(), loc, storage::Fork::Init, ppr)?;
+        } else if heap.relpersistence == b'u' && am == crate::BLOOM_AM_KIND {
+            snap.bloom_build_empty(x, ioid, loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' && am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' {
@@ -787,6 +789,26 @@ impl CatalogSnapshot {
     }
 
     /// A BRIN index's `pages_per_range` reloption.
+    /// `blbuildempty`: the metapage, with the index's reloptions.
+    pub fn bloom_build_empty(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        loc: RelFileLocator,
+        fork: storage::Fork,
+    ) -> Result<()> {
+        let opts = storage::bloom::Opts::from_reloptions(
+            self.rel(index)
+                .and_then(|r| r.reloptions.as_deref())
+                .unwrap_or(&[]),
+        );
+        let ix = storage::bloom::BloomIndex {
+            loc,
+            name: String::new(),
+        };
+        storage::bloom::init_metapage(x.cluster(), &ix, fork, &opts)
+    }
+
     pub fn brin_pages_per_range(&self, index: Oid) -> u32 {
         (self
             .rel(index)

@@ -51,6 +51,7 @@
 //! stock's. [`Cluster::open`] alone never recovers, and refuses to write to
 //! a folder that wasn't shut down cleanly.
 
+pub mod bloom;
 pub mod bootstrap;
 pub mod brin;
 pub mod buffile;
@@ -504,6 +505,11 @@ impl Cluster {
         let mut buf = Box::new([0u8; BLCKSZ]);
         self.buffers.read(&self.smgr, rel, fork, blk, &mut buf)?;
         Ok(buf)
+    }
+
+    /// The shared buffer pool (pg_buffercache reads its descriptors).
+    pub fn buffers(&self) -> &bufmgr::Buffers {
+        &self.buffers
     }
 
     /// `smgrnblocks` of any fork (0 if it doesn't exist).
