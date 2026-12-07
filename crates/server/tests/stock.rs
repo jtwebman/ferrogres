@@ -6785,6 +6785,67 @@ fn returning() {
     }
 }
 
+/// Copy marks and the columns scans return (P2-61): the old row of a view
+/// with an INSTEAD OF trigger, flattened over a join, reads its tables'
+/// columns (returning.sql); FOR UPDATE plan shapes of the eval-plan-qual
+/// isolation specs (FROM-less subqueries pulled up, unlocked tables'
+/// ctids, subquery scans returning their whole row). Zero differences.
+#[test]
+fn copy_mark_scan_columns() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(
+        "create table foo (f1 int, f2 text, f3 int, f4 bigint);
+insert into foo values (3, 'zoo2', 58, 99);
+create table joinme (f2j text, other int);
+insert into joinme values ('zoo2', 54321);
+create view joinview as select foo.*, other from foo join joinme on (f2 = f2j);
+create function joinview_upd_trig_fn() returns trigger language plpgsql as
+$$ begin
+  update foo set f1 = new.f1, f3 = new.f3, f4 = new.f4 * 10
+    from joinme where f2 = f2j and f2 = old.f2
+    returning with (new as n) new.f1, n.f4 into new.f1, new.f4;
+  return new;
+end $$;
+create trigger joinview_upd_trig instead of update on joinview
+  for each row execute function joinview_upd_trig_fn();
+explain (verbose, costs off)
+update joinview set f3 = f3 + 1, f4 = 7 where f3 = 58
+  returning old.*, new.*, *, new.f3 - old.f3 as delta_f3;
+update joinview set f3 = f3 + 1, f4 = 7 where f3 = 58
+  returning old.*, new.*, *, new.f3 - old.f3 as delta_f3;
+create table table_a (id integer, value text);
+insert into table_a values (1, 'tableAValue');
+create table jointest as select generate_series(1, 10) as id, 0 as data;
+explain (verbose, costs off)
+select * from (select 1 as x) ss1 join (select 7 as y) ss2 on true
+  left join table_a a on a.id = x, jointest jt
+  where jt.id = y for update of jt, ss1, ss2;
+select * from (select 1 as x) ss1 join (select 7 as y) ss2 on true
+  left join table_a a on a.id = x, jointest jt
+  where jt.id = y for update of jt, ss1, ss2;
+create table rj_lock (id int primary key, n int);
+insert into rj_lock values (1, 0);
+create table rj_data (id int, t text);
+insert into rj_data values (1, 'x');
+create view rj_view as select id from rj_data order by t;
+explain (verbose, costs off)
+select l.id, l.n from rj_lock l join rj_view v on v.id = l.id for update of l;
+select l.id, l.n from rj_lock l join rj_view v on v.id = l.id for update of l;
+",
+    );
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "copy_marks", &opts, &mut out).unwrap();
+    assert!(sum.statements > 20, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/returning_from.sql` (upstream's returning.sql, with RETURNING of
 /// the FROM/USING tables' columns, rules over joins and UPDATE/DELETE
 /// through an inheritance parent) through `difftest`, simple and extended
