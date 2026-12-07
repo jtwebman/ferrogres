@@ -7972,6 +7972,10 @@ impl Planner<'_, '_> {
                             if self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
+                                    // a table computing lateral PlaceHolderVars:
+                                    // its seq scan is parameterized too
+                                    || (self.join_wants.contains_key(&rti)
+                                        && !self.phv_lateral(rti).is_empty())
                                     // a TID scan is a path too (parameterized
                                     // by a join clause on ctid: tidpath.c)
                                     || (self.join_wants.contains_key(&rti) && cols.contains(&-1))

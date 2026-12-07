@@ -2850,17 +2850,20 @@ impl<'a> Solver<'_, 'a> {
         let found = match self.inh_rels.get(&r) {
             Some(ir) => self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count),
             // a LATERAL table's seq scan is parameterized too (by its
-            // references), the join clauses its filters
-            None if self.lateral.contains_key(&r) => super::indxpath::child_param_path(
-                self.est.cat,
-                self.env,
-                &self.scanrels[&r],
-                &ppi,
-                &ec_clauses,
-                loop_count,
-            )
-            .ok()
-            .map(|(plan, cost, disabled, _)| ((self.virt)(r, plan), cost, disabled)),
+            // references alone: create_seqscan_path's required_outer), the
+            // join clauses its filters
+            None if self.lateral.get(&r).is_some_and(|l| req.is_subset(l)) => {
+                super::indxpath::child_param_path(
+                    self.est.cat,
+                    self.env,
+                    &self.scanrels[&r],
+                    &ppi,
+                    &ec_clauses,
+                    loop_count,
+                )
+                .ok()
+                .map(|(plan, cost, disabled, _)| ((self.virt)(r, plan), cost, disabled))
+            }
             None => super::indxpath::param_path(
                 self.est.cat,
                 self.env,
