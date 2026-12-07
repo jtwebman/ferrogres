@@ -59,8 +59,10 @@ mod eager;
 mod param;
 mod partwise;
 
-/// `join_collapse_limit` / `from_collapse_limit` (their defaults).
-const COLLAPSE_LIMIT: usize = 8;
+/// The most items a problem's join search takes (the collapse limits'
+/// defaults): beyond it, stock's exhaustive search of star-shaped joins
+/// is slow here (eleven items: seconds).
+const MAX_ITEMS: usize = 8;
 /// Equality operators whose hashability depends on the input type
 /// (`op_hashjoinable`'s typcache cases, see `type_hashable`).
 pub(super) const POLYMORPHIC_EQ: [storage::Oid; 4] = [1070, 2988, 3882, 2860];
@@ -5901,10 +5903,15 @@ impl Planner<'_, '_> {
             gating: Vec::new(),
         };
         let top = f.problem(top);
-        // ponytail: no GEQO: a problem of geqo_threshold items or more
-        // keeps the FROM order of nested loops
+        // ponytail: no GEQO, and a slow exhaustive search: a problem of
+        // geqo_threshold items or more (or past MAX_ITEMS) keeps the FROM
+        // order of nested loops; a faster join search lifts MAX_ITEMS
         let geqo = self.g.env?.enable.geqo_threshold;
-        if geqo > 0 && max_items(&top) >= geqo.min(COLLAPSE_LIMIT + 1) {
+        let limit = match geqo {
+            0 => MAX_ITEMS + 1,
+            g => g.min(MAX_ITEMS + 1),
+        };
+        if max_items(&top) >= limit {
             return None;
         }
         for (x, c) in f.gating {
