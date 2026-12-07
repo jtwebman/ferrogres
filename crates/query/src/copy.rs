@@ -2831,7 +2831,8 @@ fn copy_to(
                 if let Some(c) = foreign {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
-                        "cannot copy from foreign table \"%s\"", c.relname.clone()
+                        "cannot copy from foreign table \"%s\"",
+                        c.relname.clone()
                     )
                     .detail(
                         "Partition \"%s\" is a foreign table in partitioned table \"%s\".",

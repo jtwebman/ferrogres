@@ -1462,8 +1462,18 @@ impl Planner<'_, '_> {
                     }
                 };
                 let lock = self.lock_clause(rti);
-                let (qual0, fdw) =
-                    super::super::fdw::scan_node(self.cat, c.relid, &cols0, qual0, lock)?;
+                // (a foreign member's reltarget: not the columns only its
+                // quals read)
+                let target: Vec<i16> = (read.iter().copied())
+                    .filter(|&a| !self.scan_only.contains(&(rti, a)))
+                    .collect();
+                let (qual0, fdw) = super::super::fdw::scan_node(
+                    self.cat,
+                    c.relid,
+                    &child_attnos(c, &target),
+                    qual0,
+                    lock,
+                )?;
                 let seq = Plan::SeqScan {
                     parallel: 0,
                     scanrelid: c.rti,
