@@ -45,6 +45,13 @@ Answered:
 - do: the main regress suite is at 237/243; the next check-world signal is contrib. Script that starts ferrogres (like ferro-regress.sh, with the port lock), and for each upstream contrib module with a REGRESS list (meson.build `regress` tests / Makefile REGRESS) runs pg_regress --use-existing with that module's tests, input/expected dirs and REGRESS_OPTS (e.g. --load-extension), after the stock build installed the module's SQL/control files into build/pg-install. Modules whose C library ferrogres can't load fail with CREATE EXTENSION errors: that's the signal. Print passed/total per module and overall; --check / --save like ferro-regress.sh. First run against stock (scripts/stock-server.sh) to confirm all pass there.
 - done when: tests/contrib-passcount.txt holds the ferrogres baseline, and failing modules are grouped by cause into new backlog tasks (needs C-extension loading vs ported in Rust vs SQL-only extension gaps), ordered by modules fixed.
 
+### P0-9 random-query differential fuzzer (wrong-answer hunting, sqlsmith/SQLancer style)
+- status: doing (p0-9)
+- deps: P1-11
+- owns: crates/difftest (new `qgen` module + binary mode), scripts/qfuzz.sh
+- do: plan.md "Our own tests": generate random but valid queries (joins incl. outer/semi/anti/lateral, subqueries, aggregates/grouping sets, window functions, set ops, CTEs, ORDER BY/LIMIT, NULL-heavy predicates, casts) over a fixed seeded schema loaded into both stock and ferrogres, run each on both through difftest's client, compare results (unordered unless ORDER BY covers all columns), SQLSTATE on errors; plus SQLancer-style TLP/NoREC oracles on ferrogres alone (WHERE p vs NOT p vs p IS NULL partitions). Seeded and reproducible; minimize a failing query (delta-reduce) and write it to build/qfuzz/. No external deps.
+- done when: scripts/qfuzz.sh [seed] [n] runs N queries against both servers, reports mismatches with minimized repros; a first run's distinct wrong-answer bugs are filed as backlog tasks (or fixed if tiny) and the fuzzer runs clean for a fixed seed set that check.sh can later include.
+
 ### P0-3 Local checks (no GitHub CI, see Q1)
 - status: done
 - owns: scripts/check.sh, scripts/check-unsafe-fuzz.sh
