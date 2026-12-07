@@ -797,6 +797,9 @@ impl<'s, 'a> Solver<'s, 'a> {
             pairs: self.pairs,
             joininfo: RefCell::default(),
             ec_made: self.ec_made,
+            sel_cache: RefCell::default(),
+            scansel_cache: RefCell::default(),
+            hashable: RefCell::default(),
         };
         // (its sub-partitioned partitions' positions)
         let sub = kd.sub.iter().map(|k| s.kid(k)).collect();

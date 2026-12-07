@@ -278,8 +278,9 @@ impl<'a> Solver<'_, 'a> {
                     let hc: Vec<&'a Expr> = hash.iter().map(|h| &self.clauses[h.0]).collect();
                     let others: Vec<&'a Expr> =
                         others.iter().copied().chain(self.exprs(&pcl)).collect();
-                    let (e, batches) =
-                        (self.est).hashjoin_est(o.est, i.est, &hc, &others, keys, rows, *sc, LVL);
+                    let sel = self.clause_sels(hash.iter().map(|h| h.0));
+                    let (e, batches) = (self.est)
+                        .hashjoin_est(o.est, i.est, &hc, &others, keys, rows, *sc, sel, LVL);
                     let used: Vec<usize> = hash.iter().map(|h| h.0).collect();
                     let rest: Vec<usize> = (s.quals.iter().copied())
                         .filter(|q| !used.contains(q))

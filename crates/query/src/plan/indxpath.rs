@@ -79,6 +79,8 @@ pub struct Enable {
     /// `join_collapse_limit`, `from_collapse_limit`.
     pub join_collapse_limit: usize,
     pub from_collapse_limit: usize,
+    /// `geqo_threshold` when `geqo` is on (else 0).
+    pub geqo_threshold: usize,
 }
 
 /// `constraint_exclusion`.
@@ -119,6 +121,7 @@ impl Default for Enable {
             ignore_system_indexes: false,
             join_collapse_limit: 8,
             from_collapse_limit: 8,
+            geqo_threshold: 12,
         }
     }
 }
@@ -203,6 +206,10 @@ impl<'a> Env<'a> {
                 ignore_system_indexes: g.bool("ignore_system_indexes"),
                 join_collapse_limit: g.int("join_collapse_limit").max(1) as usize,
                 from_collapse_limit: g.int("from_collapse_limit").max(1) as usize,
+                geqo_threshold: match g.bool("geqo") {
+                    true => g.int("geqo_threshold").max(2) as usize,
+                    false => 0,
+                },
             },
             par: Parallel {
                 max_workers_per_gather: g.int("max_parallel_workers_per_gather").max(0) as u32,

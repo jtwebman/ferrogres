@@ -4729,6 +4729,14 @@ impl<'a> Estimator<'a> {
         self.cp.qual_cost(self.cat, es, &|s| self.subplan_cost(s))
     }
 
+    /// approx_tuple_count's product of each clause's selectivity.
+    pub(crate) fn clause_sels(&self, clauses: &[&Expr], lvl: usize) -> f64 {
+        clauses
+            .iter()
+            .map(|c| self.selectivity(&[c], lvl))
+            .product()
+    }
+
     pub(crate) fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
         let owned: Vec<Expr>;
         let quals = match self.phv_params.is_empty() {
@@ -5358,7 +5366,8 @@ impl<'a> Estimator<'a> {
                     ),
                     parallel,
                 };
-                self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, lvl)
+                let sel = self.clause_sels(&hc, lvl);
+                self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, sel, lvl)
                     .0
             }
             Plan::Hash { child, .. } => {
@@ -5459,8 +5468,9 @@ impl<'a> Estimator<'a> {
                 let strategy = strategies.first().copied().unwrap_or_default();
                 let scansel =
                     self.merge_scansel(mc.first().copied(), true, strategy, *jointype, lvl);
+                let sel = self.clause_sels(&mc, lvl);
                 let (bare, m, _) =
-                    self.mergejoin_est(o, i, &mc, &others, rows, no_rescan, scansel, lvl);
+                    self.mergejoin_est(o, i, &mc, &others, rows, no_rescan, scansel, sel);
                 if mat { m } else { bare }
             }
             Plan::Material {
@@ -6294,15 +6304,12 @@ impl<'a> Estimator<'a> {
         keys: &[&Expr],
         rows: f64,
         sc: cost::SemiCost,
+        sel: f64,
         lvl: usize,
     ) -> (Est, f64) {
         let hqc = self.qual_cost(hashclauses.iter().copied());
         let oqc = self.qual_cost(others.iter().copied());
-        // approx_tuple_count
-        let sel: f64 = hashclauses
-            .iter()
-            .map(|c| self.selectivity(&[c], lvl))
-            .product();
+        // approx_tuple_count (`sel`: [`Self::clause_sels`] of the hash clauses)
         let tuples = clamp_row_est(sel * o.rows * i.rows);
         let (mv_bucket, other) = cost::multivariate_bucketsize(self.cat, keys, &|varno| {
             let r = self.rels.borrow().get(&(lvl, varno))?.2;
@@ -6335,12 +6342,8 @@ impl<'a> Estimator<'a> {
         rows: f64,
         no_rescan: bool,
         scansel: (f64, f64, f64, f64),
-        lvl: usize,
+        sel: f64,
     ) -> (Est, Est, bool) {
-        let sel: f64 = mergeclauses
-            .iter()
-            .map(|c| self.selectivity(&[c], lvl))
-            .product();
         let tuples = clamp_row_est(sel * o.rows * i.rows);
         self.cp.mergejoin_ex(
             o,
@@ -6423,9 +6426,9 @@ impl<'a> Estimator<'a> {
                 let st = self.col_stat(&rels, lvl, v);
                 if let Some(s) = st.filter(|s| s.stats.is_some()) {
                     use crate::analyzestats::{STATISTIC_KIND_HISTOGRAM, STATISTIC_KIND_MCV};
-                    use crate::plan::selfuncs::slot;
+                    use crate::plan::selfuncs::slot_numbers as slot;
                     if let Some(m) = slot(self.cat, s.relid, s.attno, s.inh, STATISTIC_KIND_MCV) {
-                        mcv_freq = m.numbers.first().copied().unwrap_or(0.0);
+                        mcv_freq = m.first().copied().unwrap_or(0.0);
                     } else if slot(self.cat, s.relid, s.attno, s.inh, STATISTIC_KIND_HISTOGRAM)
                         .is_some()
                         && let Some(r) = rel.filter(|r| r.0 > 0.0)
