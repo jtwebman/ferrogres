@@ -3112,46 +3112,10 @@ impl<'a> Ex<'a> {
     /// whichever path is chosen. A stable sort of the outer-then-inner
     /// columns by the side each is on, down through the pairs.
     fn join_order(&self, lvl: usize, j: &BTreeSet<usize>, keys: &[(usize, i16)]) -> Vec<usize> {
-        let mut idx: Vec<usize> = (0..keys.len()).collect();
-        let Some(jo) = self.p.levels.get(lvl).map(|l| &l.join_order) else {
-            return idx;
-        };
-        type Pair = (BTreeSet<usize>, BTreeSet<usize>);
-        let size = |p: &&Pair| p.0.len() + p.1.len();
-        let top = (jo.pairs.iter())
-            .filter(|p| j.iter().all(|r| p.0.contains(r) || p.1.contains(r)))
-            .min_by_key(size);
-        let Some(top) = top else {
-            return idx;
-        };
-        let exact = |s: &BTreeSet<usize>| {
-            (jo.pairs.iter()).find(|p| p.0.len() + p.1.len() == s.len() && p.0.union(&p.1).eq(s))
-        };
-        let path = |k: &(usize, i16)| {
-            let at = jo
-                .phv_at
-                .get(k)
-                .cloned()
-                .unwrap_or_else(|| BTreeSet::from([k.0]));
-            let mut out = Vec::new();
-            let mut cur = Some(top);
-            while let Some((a, b)) = cur {
-                if at.is_subset(a) {
-                    out.push(0);
-                    cur = exact(a);
-                } else if at.is_subset(b) {
-                    out.push(1);
-                    cur = exact(b);
-                } else {
-                    out.push(2);
-                    break;
-                }
-            }
-            out
-        };
-        let paths: Vec<Vec<u8>> = keys.iter().map(path).collect();
-        idx.sort_by(|&x, &y| paths[x].cmp(&paths[y]));
-        idx
+        match self.p.levels.get(lvl) {
+            Some(l) => l.join_order.order(j, keys),
+            None => (0..keys.len()).collect(),
+        }
     }
 
     /// `show_plan_tlist`.

@@ -1500,8 +1500,26 @@ impl Rel<'_, '_> {
 
     /// A join clause (a parameterized path's index condition).
     fn is_join(&self, c: &IClause) -> bool {
+        let join = &self.r.quals[self.r.quals.len() - self.nppi..];
         self.ec_class(&c.rinfo).is_some()
-            || self.r.quals[self.r.quals.len() - self.nppi..].contains(&c.rinfo)
+            || join.contains(&c.rinfo)
+            // (an arm of a join clause's OR: build_paths_for_OR's
+            // outer_relids are its clauses' own)
+            || (join.iter().any(|j| is_or(j).is_some()) && {
+                fn ids(e: &Expr, out: &mut Vec<usize>) {
+                    if let Expr::Param(p) = e {
+                        out.push(p.paramid);
+                    }
+                    e.children().into_iter().for_each(|c| ids(c, out));
+                }
+                let (mut own, mut base) = (Vec::new(), Vec::new());
+                ids(&c.rinfo, &mut own);
+                join.iter().for_each(|j| ids(j, &mut base));
+                let mut plain = Vec::new();
+                (self.r.quals[..self.r.quals.len() - self.nppi].iter())
+                    .for_each(|q| ids(q, &mut plain));
+                own.iter().any(|i| base.contains(i) && !plain.contains(i))
+            })
     }
 
     /// The loop count and rows of an index path on `clauses`:
