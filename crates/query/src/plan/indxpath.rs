@@ -276,6 +276,10 @@ pub(crate) struct Want {
     /// `compute_parallel_worker`).
     pub parallel: bool,
     pub member: bool,
+    /// A join member's `get_useful_pathkeys_for_relation`: the leading
+    /// query pathkeys it can sort on, as its own equivalence class
+    /// members (`generate_useful_gather_paths`); `None`: `pathkeys`.
+    pub gather: Option<Vec<PathKey>>,
 }
 
 /// The table to scan (a `RelOptInfo`'s inputs).
@@ -1429,7 +1433,7 @@ impl Rel<'_, '_> {
         for p in partial.iter().filter(|p| !p.pathkeys.is_empty()) {
             self.add_path(paths, gather(p, p.pathkeys.clone(), None));
         }
-        let keys = &self.want.pathkeys;
+        let keys = self.want.gather.as_ref().unwrap_or(&self.want.pathkeys);
         let rti = self.r.rti;
         let ok = keys.iter().all(|k| {
             let vs = k.expr.vars();

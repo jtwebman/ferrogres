@@ -471,7 +471,7 @@ fn run<S: Read + Write>(
         // an error before the first command ends the connection
         e.severity = Severity::Fatal;
         sess.send_notices(&mut c.out);
-        c.send(B::from_error(&e));
+        c.send(B::from_error_in(&e, sess.client_catalog().as_deref()));
         sess.end_session();
         return c.flush();
     }

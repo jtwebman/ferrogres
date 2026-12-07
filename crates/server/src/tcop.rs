@@ -101,6 +101,8 @@ struct CopyFe<'a> {
     io: &'a mut dyn ClientIo,
     /// `client_min_messages`.
     min: Severity,
+    /// The client's message language.
+    cat: Option<Arc<errors::Catalog>>,
 }
 
 impl CopyFe<'_> {
@@ -117,7 +119,7 @@ impl CopyFe<'_> {
 impl query::copy::Frontend for CopyFe<'_> {
     fn notice(&mut self, e: &PgError) {
         if e.severity >= self.min || e.severity == Severity::Info {
-            B::from_error(e).encode(self.out);
+            B::from_error_in(e, self.cat.as_deref()).encode(self.out);
         }
     }
     fn copy_in_start(&mut self, binary: bool, natts: usize) -> Result<(), PgError> {
@@ -422,6 +424,17 @@ pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
 }
 
 impl Session {
+    /// The catalog for messages sent to the client: `client_lc_messages`
+    /// (ferrogres-only, any user), else `lc_messages`; `None` is English.
+    pub fn client_catalog(&self) -> Option<Arc<errors::Catalog>> {
+        let own = self.guc.str("client_lc_messages");
+        errors::catalog_for(if own.is_empty() {
+            self.guc.str("lc_messages")
+        } else {
+            own
+        })
+    }
+
     /// `client_min_messages` as a severity.
     fn min_messages(&self) -> Severity {
         match self.guc.enum_str("client_min_messages") {
@@ -503,12 +516,13 @@ impl Session {
         let cols = p.columns().map(<[Column]>::to_vec);
         let mut desc = desc;
         let mut count = 0;
+        let lang = self.client_catalog();
         let r = self.with_query_ctx(|ctx| {
             run(ctx, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
-                        B::from_error(&n).encode(&mut shadow.borrow_mut());
+                        B::from_error_in(&n, lang.as_deref()).encode(&mut shadow.borrow_mut());
                     }
                 }
                 if desc {
@@ -557,13 +571,14 @@ impl Session {
     /// lets through.
     pub fn send_notices(&mut self, out: &mut Vec<u8>) {
         let min = self.min_messages();
+        let cat = self.client_catalog();
         let mut all = std::mem::take(&mut self.notices);
         all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
         all.append(&mut self.guc.take_messages());
         for n in all {
             if n.severity >= min || n.severity == Severity::Info {
-                B::from_error(&n).encode(out);
+                B::from_error_in(&n, cat.as_deref()).encode(out);
             }
         }
     }
@@ -577,7 +592,7 @@ impl Session {
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
         self.send_notices(out);
-        B::from_error(&e).encode(out);
+        B::from_error_in(&e, self.client_catalog().as_deref()).encode(out);
         self.xact.abort_current(&mut self.guc);
         self.xact_started = false;
         self.send_notices(out);
@@ -990,17 +1005,18 @@ impl Session {
             lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
             deadlock_timeout: self.guc.int("deadlock_timeout").max(0) as u32,
             before_wait: self.sock.clone().map(|sock| {
-                let (shadow, notices, min) = (
+                let (shadow, notices, min, cat) = (
                     self.shadow.clone(),
                     self.query.notices.clone(),
                     self.min_messages(),
+                    self.client_catalog(),
                 );
                 Rc::new(move || {
                     let mut b = shadow.borrow_mut();
                     let had = b.len();
                     for n in notices.take() {
                         if n.severity >= min || n.severity == Severity::Info {
-                            B::from_error(&n).encode(&mut b);
+                            B::from_error_in(&n, cat.as_deref()).encode(&mut b);
                         }
                     }
                     // like pq_flush after a notice: only then does the
@@ -1274,6 +1290,7 @@ impl Session {
                 out: &mut *out,
                 io,
                 min,
+                cat: self.client_catalog(),
             };
             self.with_query_ctx(|ctx| query::copy::run(sql, c, ctx, &mut fe))?
         };

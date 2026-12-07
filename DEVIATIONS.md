@@ -40,3 +40,25 @@ update` (40001) instead of writing with outdated catalogs. Stock picks up the
 new catalogs mid-statement and succeeds.
 
 No expected-file overrides.
+
+## Message catalog: `client_lc_messages` and error field `I`
+
+Messages are translated with upstream's `.po` files (`src/backend/po`,
+`src/pl/plpgsql/src/po`), read from the source tree at run time. Default is
+English, so every regress test is unaffected.
+
+- **`lc_messages`** behaves as in stock (superuser-settable) and picks the
+  language for the client, and for the server log once there is a logger. An
+  unknown or non-`.po` language falls back to English (stock would reject a
+  locale the OS lacks; we do no `setlocale` check).
+- **`client_lc_messages`** (new, any user, default `''`): the client's
+  language only. Empty means follow `lc_messages`. Hidden from SHOW ALL and
+  `pg_settings` (flags `GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE`) so those outputs
+  stay identical to stock; `SHOW client_lc_messages` works.
+- **Field `I`** in every ErrorResponse/NoticeResponse: the stable message ID,
+  the 64-bit FNV-1a hash of the English msgid (the singular for plural
+  messages) as 16 lower-case hex digits. Stock uses no `I`; libpq ignores
+  unknown fields, so psql and pg_regress output do not change.
+- Field `S` (localized severity) is translated too, `V` stays English.
+
+No expected-file overrides.

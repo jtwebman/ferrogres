@@ -535,13 +535,18 @@ fn error_response_fields() {
         ('n', "t_pkey"),
         ('P', "8"),
     ];
-    assert_eq!(f, want.map(|(k, v)| (k, v.to_string())));
+    let mut want: Vec<(char, String)> = want.map(|(k, v)| (k, v.to_string())).to_vec();
+    // the stable message ID (ferrogres extension, see DEVIATIONS.md)
+    want.push(('I', errors::message_id(e.message.id)));
+    assert_eq!(f, want);
 
     let n = report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "hello");
     let m = BackendMessage::from_error(&n);
     let mut buf = Vec::new();
     m.encode(&mut buf);
-    assert_eq!(buf, b"N\0\0\0\x23SNOTICE\0VNOTICE\0C00000\0Mhello\0\0");
+    let id = errors::message_id("hello");
+    let want = format!("N\0\0\0\x35SNOTICE\0VNOTICE\0C00000\0Mhello\0I{id}\0\0");
+    assert_eq!(buf, want.as_bytes());
     assert!(matches!(
         BackendMessage::from_error(&report!(Fatal, sqlstate::ADMIN_SHUTDOWN, "x")),
         BackendMessage::ErrorResponse(_)

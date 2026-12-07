@@ -5171,6 +5171,18 @@ fn gsets_plans() {
     difftest_file("gsets_plans.sql", include_str!("sql/gsets_plans.sql"), 15);
 }
 
+/// `sql/gsets_result_phv.sql` (P1-314: a FROM-less subquery under grouping
+/// sets as a RESULT entry with PlaceHolderVar outputs, their InitPlans;
+/// semi join RHS unique per worker under a Gather Merge).
+#[test]
+fn gsets_result_phv() {
+    difftest_file(
+        "gsets_result_phv.sql",
+        include_str!("sql/gsets_result_phv.sql"),
+        20,
+    );
+}
+
 /// P1-68: `sql/explainanalyze.sql` (EXPLAIN ANALYZE across node types and
 /// formats, memory sizes masked) through `difftest`, simple protocol: zero
 /// differences.
@@ -5990,6 +6002,55 @@ fn regex_locale() {
     });
     assert!(a.contains("posix"), "stock:\n{a}");
     assert!(a == b, "regex_locale.sql: {}", first_diff(&a, &b));
+}
+
+/// P1-12: `lc_messages` translates errors with upstream's `.po` files and
+/// `client_lc_messages` (ferrogres-only) overrides it for the client. Stock is
+/// built without NLS, so it stays English with the same SETs; the default
+/// (English) output, with the extra message-ID field, is identical to stock.
+#[test]
+fn lc_messages_translation() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let plain = [
+        "-c",
+        "select 1/0",
+        "-c",
+        "select * from nosuchtable",
+        "-c",
+        "do $$ begin raise notice 'n %', 1; end $$",
+    ];
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&plain));
+        let b = s.spawn(|| ours.psql(&plain));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("division by zero"), "stock:\n{a}");
+    assert!(a == b, "default messages: {}", first_diff(&a, &b));
+
+    let a = stock.psql(&["-f", "lc_messages.sql"]);
+    assert!(!a.contains("FEHLER"), "stock has no NLS:\n{a}");
+    let b = ours.psql(&["-f", "lc_messages.sql"]);
+    let lines: Vec<&str> = b
+        .lines()
+        .filter(|l| ["ERROR", "FEHLER", "ERREUR"].iter().any(|w| l.contains(w)))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "psql:lc_messages.sql:1: ERROR:  division by zero",
+            "psql:lc_messages.sql:3: FEHLER:  Division durch Null",
+            "psql:lc_messages.sql:4: FEHLER:  ungültige Eingabesyntax für Typ integer: »x«",
+            "psql:lc_messages.sql:5: FEHLER:  Relation »nosuchtable« existiert nicht",
+            "psql:lc_messages.sql:7: ERREUR:  division par zéro",
+            "psql:lc_messages.sql:9: FEHLER:  Division durch Null",
+            "psql:lc_messages.sql:11: ERROR:  division by zero",
+        ],
+        "{b}"
+    );
 }
 
 /// P1-218: `sql/collate_conflict.sql` (implicit collation conflicts, ILIKE per
@@ -13253,6 +13314,18 @@ fn lateral_partial() {
 #[test]
 fn param_join() {
     difftest_file("param_join.sql", include_str!("sql/param_join.sql"), 20);
+}
+
+/// `sql/join_leftovers.sql` (P1-312: gating Result for variable-free quals
+/// of a nested join problem, foreign key join selectivity, outer join
+/// commuting, GROUP BY () without aggregates, semi join unique-ification).
+#[test]
+fn join_leftovers() {
+    difftest_file(
+        "join_leftovers.sql",
+        include_str!("sql/join_leftovers.sql"),
+        20,
+    );
 }
 
 /// `sql/modify_row_layout.sql` (P1-296: UPDATE/DELETE junk columns in

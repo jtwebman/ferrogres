@@ -61,7 +61,7 @@ fn text(b: &[u8]) -> String {
 }
 
 /// Error/notice fields in a fixed order. Skips `S` (localized, `V` has the
-/// same) and `F`/`L`/`R` (source file, line and function differ by design).
+/// same), `F`/`L`/`R` (source file, line and function differ by design) and `I`.
 fn fields(kind: &str, f: &[(u8, Vec<u8>)], ig: &Ignore, out: &mut Vec<String>) {
     const NAMES: &[(u8, &str)] = &[
         (b'D', "detail"),
@@ -107,7 +107,8 @@ fn fields(kind: &str, f: &[(u8, Vec<u8>)], ig: &Ignore, out: &mut Vec<String>) {
             .iter()
             .filter_map(|&(c, n)| Some(format!("  {n}: {}", get(c)?))),
     );
-    let known = |c: u8| b"SVCMFLR".contains(&c) || NAMES.iter().any(|n| n.0 == c);
+    // `I`: ferrogres' stable message id (DEVIATIONS.md), stock sends none.
+    let known = |c: u8| b"SVCMFLRI".contains(&c) || NAMES.iter().any(|n| n.0 == c);
     out.extend(
         f.iter()
             .filter(|x| !known(x.0))

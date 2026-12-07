@@ -7,7 +7,9 @@
 
 use std::fmt;
 
+pub mod catalog;
 pub mod stack;
+pub use catalog::{Catalog, catalog_for, message_id};
 pub use stack::{check_stack_depth, check_stack_depth_unwind};
 
 /// A five-character SQLSTATE code.
@@ -79,6 +81,8 @@ pub enum Arg {
     /// A nested message, itself a msgid (e.g. scan.l's `"%s at or near \"%s\""`
     /// takes `"syntax error"`). Rendered with `%s`.
     Msg(Msg),
+    /// Last argument of a plural [`Msg`]: (plural msgid, count). Never printed.
+    Plural(&'static str, u64),
 }
 
 macro_rules! arg_from {
@@ -130,12 +134,43 @@ impl Msg {
             args: Vec::new(),
         }
     }
+    /// A plural message, `ngettext(singular, plural, n)`: `id` is the singular
+    /// and `n` selects the form. The plural msgid rides as a trailing
+    /// [`Arg::Plural`] (not a field, so `Msg { id, args }` literals elsewhere
+    /// keep compiling); `args` are the printf arguments, as usual.
+    pub fn plural(id: &'static str, plural: &'static str, n: u64, mut args: Vec<Arg>) -> Msg {
+        args.push(Arg::Plural(plural, n));
+        Msg { id, args }
+    }
+    fn plural_form(&self) -> Option<(&'static str, u64)> {
+        match self.args.last() {
+            Some(Arg::Plural(p, n)) => Some((*p, *n)),
+            _ => None,
+        }
+    }
     /// Render with a translated format string (or `self.id` for English).
     pub fn render_with(&self, fmt: &str) -> String {
         printf(fmt, &self.args)
     }
     pub fn render(&self) -> String {
-        self.render_with(self.id)
+        self.render_in(None)
+    }
+    /// Translate the msgid in `cat` (English when `None` or untranslated),
+    /// then format with the arguments.
+    pub fn render_in(&self, cat: Option<&Catalog>) -> String {
+        let fmt = match (cat, self.plural_form()) {
+            (Some(c), Some((p, n))) => c.ngettext(self.id, p, n),
+            (Some(c), None) => c.gettext(self.id),
+            (None, Some((p, n))) => {
+                if n == 1 {
+                    self.id
+                } else {
+                    p
+                }
+            }
+            (None, None) => self.id,
+        };
+        printf_in(fmt, &self.args, cat)
     }
 }
 
@@ -232,6 +267,11 @@ macro_rules! args {
 /// conversions `s d i u ld lld zu x X o c f g e`. `%m` (strerror) takes its text
 /// as the next argument, like `%s`.
 pub fn printf(fmt: &str, args: &[Arg]) -> String {
+    printf_in(fmt, args, None)
+}
+
+/// [`printf`], rendering nested `Arg::Msg` messages in `cat`.
+pub fn printf_in(fmt: &str, args: &[Arg], cat: Option<&Catalog>) -> String {
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut next = 0usize;
     let mut take = |pos: Option<usize>| -> Option<&Arg> {
@@ -327,7 +367,7 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
                 Some(Arg::UInt(v)) => *v as i128,
                 Some(Arg::Float(v)) => *v as i128,
                 Some(Arg::Str(s)) => s.parse().unwrap_or(0),
-                Some(Arg::Msg(_)) | None => 0,
+                Some(Arg::Msg(_) | Arg::Plural(..)) | None => 0,
             }
         };
         let mut s = match conv {
@@ -337,7 +377,8 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
                     Some(Arg::Int(v)) => v.to_string(),
                     Some(Arg::UInt(v)) => v.to_string(),
                     Some(Arg::Float(v)) => v.to_string(),
-                    Some(Arg::Msg(m)) => m.render(),
+                    Some(Arg::Msg(m)) => m.render_in(cat),
+                    Some(Arg::Plural(..)) => String::new(),
                     None => "(null)".into(),
                 };
                 if let Some(p) = prec {
@@ -470,6 +511,80 @@ mod tests {
             printf("%s at end of input", &a(args![Msg::new("syntax error")])),
             "syntax error at end of input"
         );
+    }
+
+    #[test]
+    fn german_and_english_from_one_error() {
+        let de = catalog_for("de_DE.UTF-8").expect("de.po");
+        let e = error!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"%s\" does not exist", "t"
+        )
+        .detail(
+            "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
+            args!["integer", "text", "c", 4],
+        );
+        assert_eq!(e.message.render(), "relation \"t\" does not exist");
+        assert_eq!(
+            e.message.render_in(Some(&de)),
+            "Relation »t« existiert nicht"
+        );
+        // translation reorders arguments with %N$
+        let d = e.detail.as_ref().unwrap();
+        assert_eq!(
+            d.render_in(Some(&de)),
+            "Zurückgegebener Typ integer stimmt in Spalte »c« (Position 4) nicht mit erwartetem Typ text überein."
+        );
+        assert!(d.render().ends_with("(position 4)."));
+        // nested messages are translated too
+        let n = Msg {
+            id: "%s at or near \"%s\"",
+            args: args![Msg::new("syntax error"), "x"],
+        };
+        assert_eq!(n.render_in(Some(&de)), "Syntaxfehler bei »x«");
+        assert_eq!(catalog_for("C").map(|_| ()), None);
+        assert_eq!(catalog_for("xx_XX").map(|_| ()), None);
+        assert_eq!(message_id("a"), "af63dc4c8601ec8c");
+    }
+
+    #[test]
+    fn plural_forms() {
+        let one = "database \"%s\" must be vacuumed before %u more MultiXactId is used";
+        let many = "database \"%s\" must be vacuumed before %u more MultiXactIds are used";
+        let m = |n| Msg::plural(one, many, n, args!["d", n]);
+        let de = catalog_for("de").unwrap();
+        assert_eq!(m(1).render(), one.replace("%s", "d").replace("%u", "1"));
+        assert_eq!(m(2).render(), many.replace("%s", "d").replace("%u", "2"));
+        assert!(
+            m(1).render_in(Some(&de))
+                .ends_with("weitere MultiXactId aufgebraucht ist")
+        );
+        assert!(
+            m(5).render_in(Some(&de))
+                .ends_with("weitere MultiXactIds aufgebraucht sind")
+        );
+        // Polish: three forms, n%10 rules
+        let pl = Catalog::parse(
+            "msgid \"\"\nmsgstr \"\"\n\"Plural-Forms: nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\\n\"\n\n\
+             msgid \"%d file\"\nmsgid_plural \"%d files\"\nmsgstr[0] \"a\"\nmsgstr[1] \"b\"\nmsgstr[2] \"c\"\n",
+        );
+        let f = |n| pl.ngettext("%d file", "%d files", n);
+        assert_eq!((f(1), f(2), f(5), f(22), f(12)), ("a", "b", "c", "b", "c"));
+    }
+
+    #[test]
+    fn po_parser() {
+        let c = Catalog::parse(
+            "#, fuzzy\nmsgid \"skipped\"\nmsgstr \"x\"\n\n\
+             msgid \"empty\"\nmsgstr \"\"\n\n\
+             msgctxt \"ctx\"\nmsgid \"m\"\nmsgstr \"ctx-m\"\n\n\
+             #, c-format\nmsgid \"multi\"\nmsgstr \"\"\n\"a\\n\"\n\"b \\\"q\\\"\"\n",
+        );
+        assert_eq!(c.gettext("skipped"), "skipped");
+        assert_eq!(c.gettext("empty"), "empty");
+        assert_eq!(c.gettext("m"), "m");
+        assert_eq!(c.pgettext("ctx", "m"), "ctx-m");
+        assert_eq!(c.gettext("multi"), "a\nb \"q\"");
     }
 
     #[test]

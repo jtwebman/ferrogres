@@ -101,10 +101,14 @@ pub enum BackendMessage {
 impl BackendMessage {
     /// ErrorResponse for severity ERROR and up, NoticeResponse below.
     pub fn from_error(e: &PgError) -> BackendMessage {
+        Self::from_error_in(e, None)
+    }
+    /// [`BackendMessage::from_error`] translated in `cat`.
+    pub fn from_error_in(e: &PgError, cat: Option<&errors::Catalog>) -> BackendMessage {
         if e.severity >= Severity::Error {
-            BackendMessage::ErrorResponse(error_fields(e))
+            BackendMessage::ErrorResponse(error_fields_in(e, cat))
         } else {
-            BackendMessage::NoticeResponse(error_fields(e))
+            BackendMessage::NoticeResponse(error_fields_in(e, cat))
         }
     }
 
@@ -355,17 +359,23 @@ fn put_fields(out: &mut Vec<u8>, tag: u8, fields: &[(u8, Vec<u8>)]) {
 // ponytail: PgError has no internal position/query (p, q) or source
 // location (F, L, R) yet; add them here when it does.
 pub fn error_fields(e: &PgError) -> Vec<(u8, Vec<u8>)> {
+    error_fields_in(e, None)
+}
+
+/// [`error_fields`] with text translated in `cat` (`S`, `M`, `D`, `H`, `W`).
+/// Adds the stable message ID as field `I` (see DEVIATIONS.md).
+pub fn error_fields_in(e: &PgError, cat: Option<&errors::Catalog>) -> Vec<(u8, Vec<u8>)> {
     let sev = e.severity.name();
     let mut f = vec![
-        (b'S', sev.into()), // localized severity
+        (b'S', cat.map_or(sev, |c| c.gettext(sev)).into()), // localized severity
         (b'V', sev.into()),
         (b'C', e.code.as_str().into()),
-        (b'M', e.message.render().into()),
+        (b'M', e.message.render_in(cat).into()),
     ];
     let msgs = [(b'D', &e.detail), (b'H', &e.hint), (b'W', &e.context)];
     f.extend(
         msgs.into_iter()
-            .filter_map(|(k, m)| Some((k, m.as_ref()?.render().into()))),
+            .filter_map(|(k, m)| Some((k, m.as_ref()?.render_in(cat).into()))),
     );
     let names = [
         (b's', &e.schema),
@@ -388,5 +398,6 @@ pub fn error_fields(e: &PgError) -> Vec<(u8, Vec<u8>)> {
     if let Some(q) = &e.internal_query {
         f.push((b'q', q.as_str().into()));
     }
+    f.push((b'I', errors::message_id(e.message.id).into()));
     f
 }
