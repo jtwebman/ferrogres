@@ -241,6 +241,7 @@ impl FdwRoutine for FileFdw {
         _rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        _retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath> {
         let startup = restrict.startup;
@@ -259,7 +260,14 @@ impl FdwRoutine for FileFdw {
         rel: &ForeignRel,
         quals: Vec<Expr>,
     ) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)> {
-        let private = match selective_columns(rel.cat, rel.relid, rel.cols) {
+        // the reltarget's columns and the quals' (attrs_used)
+        let mut cols = rel.cols.to_vec();
+        for v in quals.iter().flat_map(|q| q.vars()) {
+            if v.varlevelsup == 0 && !cols.contains(&v.varattno) {
+                cols.push(v.varattno);
+            }
+        }
+        let private = match selective_columns(rel.cat, rel.relid, &cols) {
             Some(names) => std::iter::once("convert_selectively".to_string())
                 .chain(names)
                 .collect(),
@@ -295,6 +303,7 @@ impl FdwRoutine for FileFdw {
         _scan: &crate::nodes::ForeignScan,
         costs: bool,
         _verbose: bool,
+        _names: &dyn Fn(usize) -> (Oid, String),
         out: &mut crate::explain::format::Out,
     ) {
         let Ok((name, is_program, _)) = get_options(cat, relid) else {

@@ -433,6 +433,19 @@ impl<'a> Ex<'a> {
             if let Some(c) = result_col(ctx, attno, lvl) {
                 return Def::Expr(c);
             }
+        } else if varno == FDW_VARNO {
+            // a foreign upper relation's fdw_scan_tlist entry
+            if let Some(fr @ Plan::ForeignRel { tlist, .. }) = find(
+                ctx,
+                &|p| matches!(p, Plan::ForeignRel { tlist, .. } if !tlist.is_empty()),
+            ) && let Some(e) = tlist.get(a.wrapping_sub(1))
+            {
+                return Def::Expr(Col {
+                    expr: Cow::Borrowed(e),
+                    ctx: fr,
+                    lvl,
+                });
+            }
         } else if attno >= PHV_ATTNO
             && let Some(p @ Plan::Project { layout, .. }) = find(
                 ctx,
@@ -1089,6 +1102,7 @@ impl<'a> Ex<'a> {
         } else if a.aggstar {
             buf.push('*');
         } else {
+            let nargs = a.args.iter().filter(|t| !t.resjunk).count();
             for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
                 if i > 0 {
                     if is_json_objectagg {
@@ -1099,6 +1113,9 @@ impl<'a> Ex<'a> {
                     } else {
                         buf.push_str(", ");
                     }
+                }
+                if a.aggvariadic && i + 1 == nargs {
+                    buf.push_str("VARIADIC ");
                 }
                 self.expr(buf, &t.expr, ctx, lvl, prefix, true);
             }

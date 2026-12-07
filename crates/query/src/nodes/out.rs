@@ -738,11 +738,11 @@ fn node(s: &mut Out, e: &Expr) {
             list(s, &a.aggdistinct, sort_clause);
             s.push_str(" :aggfilter ");
             opt(s, a.aggfilter.as_ref());
-            // ponytail: aggvariadic (VARIADIC in the call) isn't kept.
             w!(
-                " :aggstar {} :aggvariadic false :aggkind {} :aggpresorted false :agglevelsup {} \
+                " :aggstar {} :aggvariadic {} :aggkind {} :aggpresorted false :agglevelsup {} \
                  :aggsplit 0 :aggno -1 :aggtransno -1 :location -1}}",
                 b(a.aggstar),
+                b(a.aggvariadic),
                 a.aggkind as char,
                 a.agglevelsup
             );

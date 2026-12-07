@@ -118,6 +118,132 @@ pub(crate) trait ForeignScanState {
     fn end(&mut self, cx: &ExecCx) -> Result<()>;
 }
 
+/// A relation's `fdw_private` for join and upper relation pushdown: the
+/// wrapper's state of a base or join relation it may push down.
+pub(crate) type RelPrivate = std::rc::Rc<dyn std::any::Any>;
+
+/// A base relation's scan as join pushdown sees it (`GetForeignRelSize`'s
+/// `fdw_private`).
+pub(crate) struct BaseRel<'a> {
+    pub rel: ForeignRel<'a>,
+    pub rti: usize,
+    /// The scan's quals the wrapper checks, and the ones left to the
+    /// executor (`remote_conds`, `local_conds`).
+    pub remote: &'a [Expr],
+    pub local: &'a [Expr],
+    /// The scan's plan node part.
+    pub scan: &'a ForeignScan,
+    /// The scan's rows (after all its quals), and its quals' cost.
+    pub rows: f64,
+    pub restrict: QualCost,
+    pub cp: &'a Params,
+}
+
+/// What `GetForeignJoinPaths` is given: one join relation, from its first
+/// pair of input relations.
+pub(crate) struct JoinRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub est: &'a crate::explain::Estimator<'a>,
+    pub cp: &'a Params,
+    pub jointype: parser::ast::JoinType,
+    pub outer: &'a RelPrivate,
+    pub inner: &'a RelPrivate,
+    /// The join's restriction clauses, each with whether it is pushed
+    /// down to the join (`RINFO_IS_PUSHED_DOWN`: not an outer join's ON
+    /// clause).
+    pub restrict: Vec<(&'a Expr, bool)>,
+    /// The join relation's rows.
+    pub rows: f64,
+    /// A PlaceHolderVar is evaluated inside the join (not at its top).
+    pub phv_inside: bool,
+    /// `relation_index` (subquery aliases).
+    pub index: usize,
+    /// The query level for `est`.
+    pub lvl: usize,
+}
+
+/// An ORDER BY key of the query (a `PathKey` of `sort_pathkeys`).
+pub(crate) struct SortSpec<'a> {
+    pub expr: &'a Expr,
+    pub sortop: Oid,
+    pub nulls_first: bool,
+}
+
+/// What `GetForeignUpperPaths` (`UPPERREL_ORDERED`, `UPPERREL_FINAL`) is
+/// given: a scan or join doing the whole query level, and the ORDER BY and
+/// LIMIT above it.
+pub(crate) struct FinalRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub cp: &'a Params,
+    /// One of its foreign tables, and a join's base relations (empty: a
+    /// scan of `relid`).
+    pub relid: Oid,
+    pub rels: &'a [(usize, Oid)],
+    pub scan: &'a ForeignScan,
+    /// Its estimates: startup and total cost, rows; its width.
+    pub cost: (f64, f64, f64),
+    pub width: i32,
+    /// A grouping's ([`FdwRoutine::push_group`]'s scan): whether it is
+    /// sortable by GROUP BY with the ORDER BY a prefix of its keys.
+    pub group_sorted: Option<bool>,
+    /// It has quals the executor checks (`local_conds`).
+    pub local: bool,
+    pub sort: Vec<SortSpec<'a>>,
+    /// OFFSET and LIMIT, and their estimates (`offset_est`, `count_est`).
+    pub limit: Option<(Option<&'a Expr>, Option<&'a Expr>)>,
+    pub limit_est: (f64, f64),
+    /// FETCH FIRST ... WITH TIES.
+    pub ties: bool,
+}
+
+/// What `GetForeignUpperPaths` (`UPPERREL_GROUP_AGG`) is given: a scan or
+/// join doing the whole FROM list, and the grouping above it.
+pub(crate) struct GroupRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub est: &'a crate::explain::Estimator<'a>,
+    pub cp: &'a Params,
+    /// The query level for `est`.
+    pub lvl: usize,
+    /// One of its foreign tables, and a join's base relations (empty: a
+    /// scan of `relid`).
+    pub relid: Oid,
+    pub rels: &'a [(usize, Oid)],
+    pub scan: &'a ForeignScan,
+    /// Its estimates: startup and total cost, rows.
+    pub cost: (f64, f64, f64),
+    /// It has quals the executor checks (`local_conds`).
+    pub local: bool,
+    /// The grouping target's expressions, each with its GROUP BY item's
+    /// `ressortgroupref` (0: not one).
+    pub target: Vec<(&'a Expr, u32)>,
+    /// HAVING, as a list of conditions.
+    pub having: Vec<Expr>,
+    /// The GROUP BY items as written (`groupClause`), by ref.
+    pub group: Vec<u32>,
+    /// The groups estimated (`estimate_num_groups` of the processed GROUP
+    /// BY), how many keys that is, and the aggregates' transition and
+    /// final costs (`get_agg_clause_costs`).
+    pub groups: f64,
+    pub ngroup_cols: usize,
+    pub trans: QualCost,
+    pub fin: QualCost,
+    /// The eval costs of the grouping's input target (its GROUP BY
+    /// expressions) and of its own target (`reltarget->cost`).
+    pub input_target: QualCost,
+    pub target_cost: QualCost,
+}
+
+/// The wrapper's scan of a grouping ([`FdwRoutine::push_group`]).
+pub(crate) struct GroupPlan {
+    pub scan: ForeignScan,
+    /// `fdw_scan_tlist`: what each output column is.
+    pub tlist: Vec<Expr>,
+    /// The HAVING conditions the executor checks.
+    pub local: Vec<Expr>,
+    /// Startup and total cost, rows.
+    pub cost: (f64, f64, f64),
+}
+
 /// `FdwRoutine`: a wrapper's callbacks.
 pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignRelSize`.
@@ -126,11 +252,13 @@ pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignPaths`: the scan's paths, `rows` its rows after the
     /// quals, `restrict` their cost. ponytail: the planner takes the
     /// first (the wrappers have one, unparameterized and unsorted).
+    /// `retrieved`: the rows it fetches (before the local quals).
     fn get_paths(
         &self,
         rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath>;
 
@@ -153,7 +281,9 @@ pub(crate) trait FdwRoutine: Sync {
         args: &[(Oid, Option<types::Datum>)],
     ) -> Result<Box<dyn ForeignScanState>>;
 
-    /// `ExplainForeignScan`: its extra lines.
+    /// `ExplainForeignScan`: its extra lines; `names` gives a range table
+    /// index's table and EXPLAIN's name for it (a join's `Relations`).
+    #[allow(clippy::too_many_arguments)]
     fn explain_scan(
         &self,
         cat: &CatalogSnapshot,
@@ -161,8 +291,46 @@ pub(crate) trait FdwRoutine: Sync {
         scan: &ForeignScan,
         costs: bool,
         verbose: bool,
+        names: &dyn Fn(usize) -> (Oid, String),
         out: &mut crate::explain::format::Out,
     );
+
+    /// The `fdw_private` of a base relation's scan for join pushdown
+    /// (`None`: it can't be joined remotely).
+    fn base_private(&self, _b: &BaseRel) -> Option<RelPrivate> {
+        None
+    }
+
+    /// `GetForeignUpperPaths` of the ORDER BY and LIMIT stages: the scan
+    /// doing them too, and its estimates (startup and total cost, rows).
+    fn push_final(&self, _f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
+        None
+    }
+
+    /// `GetForeignUpperPaths` of the grouping stage: the scan doing the
+    /// grouping and aggregation too.
+    fn push_group(&self, _g: &GroupRel) -> Option<GroupPlan> {
+        None
+    }
+
+    /// `GetForeignJoinPaths`: the join relation's `fdw_private` and its
+    /// path, if the wrapper can do the join.
+    fn get_join_paths(&self, _j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
+        None
+    }
+
+    /// `GetForeignPlan` of a join relation: its quals the executor checks,
+    /// `fdw_private` and `fdw_exprs`; `target` gives the columns a
+    /// relation (by its base relations) returns, the join's first.
+    #[allow(clippy::type_complexity)]
+    fn get_join_plan(
+        &self,
+        _cat: &CatalogSnapshot,
+        _private: &RelPrivate,
+        _target: &dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
+    ) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
+        unreachable!("get_join_paths returned no path")
+    }
 
     /// `ImportForeignSchema`: the CREATE FOREIGN TABLE commands for the
     /// remote schema; `None` where the wrapper can't.
@@ -244,6 +412,12 @@ pub(crate) trait FdwRoutine: Sync {
 
     /// `AnalyzeForeignTable`: the table's pages if it can be analyzed.
     fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    /// The table's pages where [`FdwRoutine::analyze_table`] can't tell
+    /// without a session (postgres_fdw asks the remote server).
+    fn analyze_pages(&self, _cx: &ExecCx, _relid: Oid) -> Result<Option<u32>> {
         Ok(None)
     }
 
@@ -338,13 +512,17 @@ pub(crate) fn scan_node(
         width: 0,
         lock,
     };
-    let (qual, private, exprs) = r.get_plan(&rel, qual.clone())?;
+    let (local, private, exprs) = r.get_plan(&rel, qual.clone())?;
+    let remote = qual.into_iter().filter(|q| !local.contains(q)).collect();
     Ok((
-        qual,
+        local,
         Some(Box::new(ForeignScan {
             private,
             exprs,
             operation: None,
+            remote,
+            cost: None,
+            sorted: false,
         })),
     ))
 }
@@ -367,6 +545,22 @@ pub(crate) fn check_restricted(cx: &ExecCx, relid: Oid) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Is `p` (under a projection) one foreign scan, the scan/join relation of
+/// the whole query level?
+pub(crate) fn scans_all(mut p: &crate::nodes::Plan) -> bool {
+    use crate::nodes::Plan;
+    if let Plan::Result {
+        qual,
+        child: Some(c),
+        ..
+    } = p
+        && qual.is_empty()
+    {
+        p = c;
+    }
+    matches!(p, Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_none())
 }
 
 /// Is `child`, the input of a ModifyTable, a direct modify scan?

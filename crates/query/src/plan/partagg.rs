@@ -229,6 +229,24 @@ impl super::Planner<'_, '_> {
             for (p, _) in &mut cands {
                 translate_plan(p, &[(rti, c.clone())]);
             }
+            // the partition's grouping done by its foreign server
+            // (GetForeignUpperPaths of the child grouped rel)
+            if full && super::is_foreign_leaf(child) {
+                let tr = |e: &Expr| {
+                    let mut e = e.clone();
+                    translate(&mut e, rti, c);
+                    e
+                };
+                let tl: Vec<TargetEntry> = (q.target_list.iter())
+                    .map(|t| TargetEntry {
+                        expr: tr(&t.expr),
+                        ..t.clone()
+                    })
+                    .collect();
+                let having = q.having_qual.as_ref().map(tr);
+                let p = self.foreign_group_of(child, &tl, having.as_ref(), top_quals);
+                cands.extend(p.map(|p| (p, None)));
+            }
             Ok(cands)
         };
         // per partition: its candidate groupings

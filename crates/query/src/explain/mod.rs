@@ -1869,6 +1869,10 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Dummy { relids, .. } => used.extend(relids.iter().map(|&r| (lvl, r))),
+            Plan::ForeignRel { relids, .. } => {
+                used.extend(relids.iter().map(|&r| (lvl, r)));
+                self.scanned.extend(relids.iter().map(|&r| (lvl, r)));
+            }
             // a partitionwise join's Append: its parents
             Plan::Append {
                 apprelid: 0,
@@ -2499,6 +2503,9 @@ impl<'a> Ex<'a> {
                     ("Result".into(), "Result", None, None)
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
+                Plan::ForeignRel { .. } => {
+                    ("Foreign Scan".into(), "Foreign Scan", None, Some("Select"))
+                }
                 Plan::SeqScan { fdw: Some(f), .. } => match f.operation {
                     Some(CmdType::Update) => (
                         "Foreign Update".into(),
@@ -4020,6 +4027,7 @@ impl<'a> Ex<'a> {
         }
         match p {
             Plan::SeqScan { qual, .. }
+            | Plan::ForeignRel { qual, .. }
             | Plan::ValuesScan { qual, .. }
             | Plan::CteScan { qual, .. }
             | Plan::WorkTableScan { qual, .. }
@@ -4090,15 +4098,26 @@ impl<'a> Ex<'a> {
                     relid,
                     fdw: Some(scan),
                     ..
+                }
+                | Plan::ForeignRel {
+                    relid, fdw: scan, ..
                 } = p
                     && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
                 {
+                    let names = |rti: usize| {
+                        let rte = self.p.levels[lvl].rtes.get(rti.wrapping_sub(1));
+                        let refname = (self.names.get(&(lvl, rti)).cloned())
+                            .or_else(|| rte.and_then(|r| r.refname.clone()))
+                            .unwrap_or_default();
+                        (rte.map_or(0, |r| r.relid), refname)
+                    };
                     r.explain_scan(
                         self.cat,
                         *relid,
                         scan,
                         self.opts.costs,
                         self.opts.verbose,
+                        &names,
                         &mut self.out,
                     );
                 }
@@ -5314,12 +5333,34 @@ impl<'a> Estimator<'a> {
                 rows: 0.0,
                 width: 0,
             },
+            Plan::ForeignRel {
+                layout,
+                tlist,
+                cost,
+                ..
+            } if !tlist.is_empty() => Est {
+                startup: cost.0,
+                total: cost.1,
+                rows: cost.2,
+                width: self.width(tlist, lvl),
+            },
+            Plan::ForeignRel { layout, cost, .. } => Est {
+                startup: cost.0,
+                total: cost.1,
+                rows: cost.2,
+                width: (layout.iter())
+                    .map(|&(r, a)| {
+                        let relid = self.rels.borrow().get(&(lvl, r)).map_or(0, |x| x.2);
+                        self.cols_width(lvl, r, relid, &[a])
+                    })
+                    .sum(),
+            },
             Plan::SeqScan {
                 scanrelid,
                 relid,
                 cols,
                 qual,
-                fdw: Some(_),
+                fdw: Some(f),
                 ..
             } => {
                 // set_foreign_size, set_foreign_pathlist: the wrapper's
@@ -5344,12 +5385,27 @@ impl<'a> Estimator<'a> {
                     (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
                 };
                 insert(size.tuples);
-                let quals: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))
+                    .chain(merged.iter().copied())
+                    .collect();
                 let qc = self.qual_cost(quals.iter().copied());
                 let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
                 insert(rows);
-                let path =
-                    routine.and_then(|r| r.get_paths(&rel, &size, qc, &cp).into_iter().next());
+                // retrieved_rows: before the local conditions
+                let local: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let retrieved = rows / self.selectivity(&local, lvl);
+                let path = routine.and_then(|r| {
+                    (r.get_paths(&rel, &size, qc, retrieved, &cp).into_iter()).next()
+                });
+                // (one doing the ORDER BY or LIMIT too)
+                if let Some((startup, total, rows)) = f.cost {
+                    return Est {
+                        startup,
+                        total,
+                        rows,
+                        width,
+                    };
+                }
                 Est {
                     startup: path.as_ref().map_or(0.0, |p| p.startup),
                     total: path.as_ref().map_or(0.0, |p| p.total),
@@ -5820,40 +5876,7 @@ impl<'a> Estimator<'a> {
                 child,
             } => {
                 let input = self.est(child, lvl);
-                let mut trans = QualCost::default();
-                let mut fin = QualCost::default();
-                // get_agg_clause_costs by aggsplit
-                for a in aggs {
-                    if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
-                        let f = |f: storage::Oid| {
-                            if f != 0 {
-                                cp.function_cost(self.cat, f)
-                            } else {
-                                0.0
-                            }
-                        };
-                        match split {
-                            AggSplit::Final => {
-                                trans.per_tuple += f(ag.aggcombinefn) + f(ag.aggdeserialfn)
-                            }
-                            _ => trans.per_tuple += f(ag.aggtransfn),
-                        }
-                        match split {
-                            AggSplit::Initial => fin.per_tuple += f(ag.aggserialfn),
-                            _ => fin.per_tuple += f(ag.aggfinalfn),
-                        }
-                    }
-                    if *split == AggSplit::Final {
-                        continue;
-                    }
-                    let ac = self.qual_cost(
-                        (a.aggdirectargs.iter())
-                            .chain(a.args.iter().map(|t| &t.expr))
-                            .chain(&a.aggfilter),
-                    );
-                    trans.startup += ac.startup;
-                    trans.per_tuple += ac.per_tuple;
-                }
+                let (trans, fin) = self.agg_costs(aggs, *split);
                 if let Some(s) = sets {
                     // create_groupingsets_path: cost_agg per rollup, each
                     // with the HAVING quals.
@@ -6367,9 +6390,42 @@ impl<'a> Estimator<'a> {
             e.width = self.width(&keys, lvl) + aw;
         }
         if let Some((tl, _, _)) = sh.proj {
-            let tc = self.qual_cost(tl.iter());
-            e.startup += tc.startup;
-            e.total += tc.startup + tc.per_tuple * e.rows;
+            // (a pushed grouping's target is in the scan's own cost)
+            if !matches!(p, Plan::ForeignRel { tlist, .. } if !tlist.is_empty()) {
+                // create_agg_path: the grouping target's expressions cost
+                // what they compute, a grouping expression included
+                let grouped: Vec<Expr>;
+                let tl = match p {
+                    Plan::Agg { group, child, .. } => {
+                        fn deep(e: &Expr, f: &dyn Fn(&Var) -> Option<Expr>) -> Expr {
+                            if let Expr::Var(v) = e
+                                && let Some(x) = f(v)
+                            {
+                                return x;
+                            }
+                            let mut out = e.clone();
+                            for c in out.children_mut() {
+                                *c = deep(c, f);
+                            }
+                            out
+                        }
+                        let f = |v: &Var| {
+                            (v.varno == AGG_VARNO
+                                && v.varattno > 0
+                                && v.varattno as usize <= group.len())
+                            .then(|| group_col(child, v.varattno as usize - 1, lvl))
+                            .flatten()
+                            .map(|c| c.expr.into_owned())
+                        };
+                        grouped = tl.iter().map(|t| deep(t, &f)).collect();
+                        &grouped[..]
+                    }
+                    _ => tl,
+                };
+                let tc = self.qual_cost(tl.iter());
+                e.startup += tc.startup;
+                e.total += tc.startup + tc.per_tuple * e.rows;
+            }
             // a dummy scan has an empty reltarget (set_dummy_rel_pathlist),
             // kept unless a projection computes something
             if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1)
@@ -6832,6 +6888,48 @@ impl<'a> Estimator<'a> {
             rows: ng,
             width: input.width,
         }
+    }
+
+    /// `get_agg_clause_costs` of `aggs` by `split`: their transition and
+    /// final costs.
+    pub(crate) fn agg_costs(
+        &self,
+        aggs: impl IntoIterator<Item = &'a Aggref>,
+        split: AggSplit,
+    ) -> (QualCost, QualCost) {
+        let cp = &self.cp;
+        let mut trans = QualCost::default();
+        let mut fin = QualCost::default();
+        for a in aggs {
+            if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
+                let f = |f: storage::Oid| {
+                    if f != 0 {
+                        cp.function_cost(self.cat, f)
+                    } else {
+                        0.0
+                    }
+                };
+                match split {
+                    AggSplit::Final => trans.per_tuple += f(ag.aggcombinefn) + f(ag.aggdeserialfn),
+                    _ => trans.per_tuple += f(ag.aggtransfn),
+                }
+                match split {
+                    AggSplit::Initial => fin.per_tuple += f(ag.aggserialfn),
+                    _ => fin.per_tuple += f(ag.aggfinalfn),
+                }
+            }
+            if split == AggSplit::Final {
+                continue;
+            }
+            let ac = self.qual_cost(a.args.iter().map(|t| &t.expr).chain(&a.aggfilter));
+            trans.startup += ac.startup;
+            trans.per_tuple += ac.per_tuple;
+            // direct arguments: like the final function's
+            let dc = self.qual_cost(&a.aggdirectargs);
+            fin.startup += dc.startup;
+            fin.per_tuple += dc.per_tuple;
+        }
+        (trans, fin)
     }
 
     /// `estimate_num_groups` of `exprs` over `input_rows`, and whether a

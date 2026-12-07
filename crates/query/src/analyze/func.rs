@@ -1313,6 +1313,7 @@ impl Cx<'_> {
                 aggdistinct: Vec::new(),
                 aggfilter: None,
                 aggstar: fc.agg_star,
+                aggvariadic: func_variadic,
                 aggkind,
                 aggpresorted: false,
                 agglevelsup: 0,

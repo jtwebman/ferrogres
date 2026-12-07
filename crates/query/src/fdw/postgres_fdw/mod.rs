@@ -9,8 +9,11 @@
 
 pub(crate) mod connection;
 pub(crate) mod deparse;
+mod group;
 mod import;
+mod join;
 pub(crate) mod modify;
+mod upper;
 pub(crate) use modify::flush_pending;
 pub(crate) mod option;
 mod truncate;
@@ -37,12 +40,13 @@ const DEFAULT_FDW_TUPLE_COST: f64 = 0.2;
 
 /// The options of a foreign table's server and the table itself
 /// (`apply_server_options`, `apply_table_options`).
+#[derive(Clone)]
 pub(super) struct RelOptions {
-    fdw_startup_cost: f64,
-    fdw_tuple_cost: f64,
-    fetch_size: usize,
+    pub(super) fdw_startup_cost: f64,
+    pub(super) fdw_tuple_cost: f64,
+    pub(super) fetch_size: usize,
     pub(super) batch_size: usize,
-    extensions: Vec<Oid>,
+    pub(super) extensions: Vec<Oid>,
 }
 
 pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
@@ -94,17 +98,17 @@ impl FdwRoutine for PostgresFdw {
     }
 
     /// `postgresGetForeignPaths`, `estimate_path_cost_size` of a base
-    /// relation. ponytail: the rows retrieved are taken to be all the
-    /// table's (the local conditions' selectivity isn't known here).
+    /// relation.
     fn get_paths(
         &self,
         rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath> {
         let o = rel_options(rel.cat, rel.relid);
-        let retrieved = clamp_row_est(size.tuples);
+        let retrieved = clamp_row_est(retrieved).min(size.tuples.max(1.0));
         let mut startup = restrict.startup;
         let run =
             cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + restrict.per_tuple) * size.tuples;
@@ -156,7 +160,17 @@ impl FdwRoutine for PostgresFdw {
                 Some((o.parse().ok()?, n.parse().ok()?))
             })
             .collect();
+        // a join's: its output columns' types
+        let types = scan.private.get(6).filter(|t| !t.is_empty()).map(|t| {
+            (t.split(',').filter(|s| !s.is_empty()))
+                .map(|c| {
+                    let (t, m) = c.split_once(':').unwrap_or((c, "-1"));
+                    (t.parse().unwrap_or(0), m.parse().unwrap_or(-1))
+                })
+                .collect()
+        });
         Ok(Box::new(Scan {
+            types,
             marks,
             conn,
             relid,
@@ -170,6 +184,112 @@ impl FdwRoutine for PostgresFdw {
             rows: VecDeque::new(),
             ctid: None,
         }))
+    }
+
+    fn base_private(&self, b: &super::BaseRel) -> Option<super::RelPrivate> {
+        Some(join::base(b))
+    }
+
+    fn push_final(&self, f: &super::FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
+        upper::push_final(f)
+    }
+
+    fn push_group(&self, g: &super::GroupRel) -> Option<super::GroupPlan> {
+        group::push_group(g)
+    }
+
+    /// `postgresGetForeignJoinPaths`.
+    fn get_join_paths(&self, j: &super::JoinRel) -> Option<(super::RelPrivate, ForeignPath)> {
+        join::join_paths(j)
+    }
+
+    fn get_join_plan(
+        &self,
+        cat: &CatalogSnapshot,
+        private: &super::RelPrivate,
+        target: &dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
+    ) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
+        join::plan(cat, private, target)
+    }
+
+    /// `postgresAnalyzeForeignTable` (the pages: [`Self::analyze_pages`]).
+    fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
+        Ok(Some(0))
+    }
+
+    /// `postgresAnalyzeForeignTable`'s `deparseAnalyzeSizeSql` query.
+    fn analyze_pages(&self, cx: &ExecCx, relid: Oid) -> Result<Option<u32>> {
+        let conn = connect(cx, relid, false)?;
+        let mut lit = String::new();
+        deparse::string_literal(&mut lit, &deparse::relation(cx.io.cat, relid));
+        let sql = format!(
+            "SELECT pg_catalog.pg_relation_size({lit}::pg_catalog.regclass) / {}",
+            storage::BLCKSZ
+        );
+        let mut c = conn.borrow_mut();
+        let res = connection::exec_query(&mut c, &sql, Some(cx.cancel))?;
+        if res.status != Status::TuplesOk {
+            return Err(connection::report(&c, Some(&res), Some(&sql)));
+        }
+        Ok(Some(
+            res.value(0, 0).and_then(|v| v.parse().ok()).unwrap_or(0),
+        ))
+    }
+
+    /// `postgresAcquireSampleRowsFunc` (`analyze_sampling` off: every row
+    /// is fetched, the sample taken locally).
+    fn acquire_sample_rows(
+        &self,
+        cx: &ExecCx,
+        relid: Oid,
+        targrows: usize,
+    ) -> Result<(Vec<Row>, f64)> {
+        let cat = cx.io.cat;
+        let conn = connect(cx, relid, false)?;
+        let o = rel_options(cat, relid);
+        let dcx = deparse::Ctx {
+            cat,
+            xact: None,
+            relid,
+            exts: &o.extensions,
+            qualify: 0,
+            rels: &[],
+            subqs: &[],
+            upper: false,
+        };
+        let mut sql = String::from("SELECT ");
+        let retrieved =
+            deparse::target_list(&dcx, &mut sql, &deparse::live_columns(cat, relid), false);
+        sql.push_str(" FROM ");
+        sql.push_str(&deparse::relation(cat, relid));
+        let res = {
+            let mut c = conn.borrow_mut();
+            let res = connection::exec_query(&mut c, &sql, Some(cx.cancel))?;
+            if res.status != Status::TuplesOk {
+                return Err(connection::report(&c, Some(&res), Some(&sql)));
+            }
+            res
+        };
+        // reservoir sampling (Algorithm R, as file_fdw's)
+        let mut rows = Vec::new();
+        let mut rng = (relid as u64) << 32 | (std::process::id() as u64) | 1;
+        for r in 0..res.rows.len() {
+            cx.check_cancel()?;
+            let row = make_row(cx, relid, &retrieved, &res, r)?.0;
+            let total = r as u64 + 1;
+            if rows.len() < targrows {
+                rows.push(row);
+                continue;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let k = (rng % total) as usize;
+            if k < targrows {
+                rows[k] = row;
+            }
+        }
+        Ok((rows, res.rows.len() as f64))
     }
 
     fn import_schema(
@@ -251,13 +371,19 @@ impl FdwRoutine for PostgresFdw {
     /// `postgresExplainForeignScan`.
     fn explain_scan(
         &self,
-        _cat: &CatalogSnapshot,
+        cat: &CatalogSnapshot,
         _relid: Oid,
         scan: &ForeignScan,
         _costs: bool,
         verbose: bool,
+        names: &dyn Fn(usize) -> (Oid, String),
         out: &mut crate::explain::format::Out,
     ) {
+        if let Some(raw) =
+            (scan.private.get(5)).filter(|r| scan.operation.is_none() && !r.is_empty())
+        {
+            out.text("Relations", &join::relations(cat, raw, verbose, names));
+        }
         if verbose && let Some(sql) = scan.private.first() {
             out.text("Remote SQL", sql);
         }
@@ -310,6 +436,9 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         relid: rel.relid,
         exts: &o.extensions,
         qualify: 0,
+        rels: &[],
+        subqs: &[],
+        upper: false,
     };
     // (an outer Var that isn't a Param stays local)
     let outer_var = |q: &Expr| {
@@ -358,12 +487,17 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
     buf.push_str(rel.lock);
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
     let marks: Vec<String> = marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
+    // (SQL, retrieved attnums, fetch_size, WHERE clause, `$n` marks, a
+    // join's relations and output types, the locking clause's length)
     let private = vec![
         buf,
         attrs.join(","),
         o.fetch_size.to_string(),
         where_sql,
         marks.join(","),
+        String::new(),
+        String::new(),
+        rel.lock.len().to_string(),
     ];
     Ok((private, local, params))
 }
@@ -396,6 +530,9 @@ struct Scan {
     values: Vec<Option<String>>,
     /// The `$n` in `sql`: (offset, n).
     marks: Vec<(usize, usize)>,
+    /// A join's (or upper relation's) output columns' types and typmods:
+    /// its rows are those columns, not the table's.
+    types: Option<Vec<(Oid, i32)>>,
     open: bool,
     eof: bool,
     rows: VecDeque<(Row, Option<Datum>)>,
@@ -441,8 +578,18 @@ impl Scan {
         };
         let n = res.rows.len();
         for r in 0..n {
-            self.rows
-                .push_back(make_row(cx, self.relid, &self.retrieved, &res, r)?);
+            let row = match &self.types {
+                Some(types) => (types.iter().enumerate())
+                    .map(|(j, &(t, m))| {
+                        res.value(r, j)
+                            .map(|s| typeio::input(&cx.io, t, s, m))
+                            .transpose()
+                    })
+                    .collect::<Result<Row>>()
+                    .map(|row| (row, None))?,
+                None => make_row(cx, self.relid, &self.retrieved, &res, r)?,
+            };
+            self.rows.push_back(row);
         }
         self.eof = n < self.fetch_size;
         Ok(())
