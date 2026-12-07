@@ -15292,6 +15292,14 @@ fn work_mem_spill() {
     );
 }
 
+/// `sql/hash_skew.sql` (P2-71: a hash join in batches keeps the outer
+/// key's most common values' inner rows in skew buckets: row order and
+/// EXPLAIN ANALYZE, in memory and spilled); both protocols.
+#[test]
+fn hash_skew() {
+    difftest_file("hash_skew.sql", include_str!("sql/hash_skew.sql"), 20);
+}
+
 /// `sql/work_mem_spill_store.sql` (P2-57: tuplestores and hash aggregates
 /// past work_mem spill: Material, CTEs, windows, recursive CTEs, scroll
 /// cursors, hashed grouping; EXPLAIN ANALYZE storage and batch lines);
