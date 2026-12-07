@@ -9,6 +9,7 @@
 
 pub(crate) mod connection;
 pub(crate) mod deparse;
+mod import;
 pub(crate) mod modify;
 pub(crate) mod option;
 
@@ -169,6 +170,15 @@ impl FdwRoutine for PostgresFdw {
         }))
     }
 
+    fn import_schema(
+        &self,
+        cx: &ExecCx,
+        stmt: &parser::ast::ImportForeignSchemaStmt,
+        serverid: Oid,
+    ) -> Option<Result<Vec<String>>> {
+        Some(import::import_schema(cx, stmt, serverid))
+    }
+
     fn can_modify(&self) -> bool {
         true
     }
@@ -239,6 +249,12 @@ impl FdwRoutine for PostgresFdw {
 
 /// `GetConnection` of foreign table `relid`'s server for the current user.
 fn connect(cx: &ExecCx, relid: Oid, will_prep_stmt: bool) -> Result<PgConn> {
+    let serverid = cx.io.cat.foreign_table(relid).map_or(0, |f| f.ftserver);
+    connect_server(cx, serverid, will_prep_stmt)
+}
+
+/// `GetConnection` of server `serverid` for the current user.
+fn connect_server(cx: &ExecCx, serverid: Oid, will_prep_stmt: bool) -> Result<PgConn> {
     let cat = cx.io.cat;
     let env = cx.io.env.ok_or_else(|| {
         error!(
@@ -246,7 +262,6 @@ fn connect(cx: &ExecCx, relid: Oid, will_prep_stmt: bool) -> Result<PgConn> {
             "postgres_fdw needs a session"
         )
     })?;
-    let serverid = cat.foreign_table(relid).map_or(0, |f| f.ftserver);
     let um = connection::user_mapping(cat, env.role, serverid)?;
     let user = connection::User {
         cat,

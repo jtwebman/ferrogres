@@ -164,6 +164,17 @@ pub(crate) trait FdwRoutine: Sync {
         out: &mut crate::explain::format::Out,
     );
 
+    /// `ImportForeignSchema`: the CREATE FOREIGN TABLE commands for the
+    /// remote schema; `None` where the wrapper can't.
+    fn import_schema(
+        &self,
+        _cx: &ExecCx,
+        _stmt: &parser::ast::ImportForeignSchemaStmt,
+        _serverid: Oid,
+    ) -> Option<Result<Vec<String>>> {
+        None
+    }
+
     /// `PlanForeignModify`: the `fdw_private` of a result relation of the
     /// statement; `None` where the wrapper can't write (`CheckValidResultRel`
     /// then refuses the statement).
