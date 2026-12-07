@@ -1330,6 +1330,11 @@ pub struct Estimator<'a> {
     pub(crate) members_cur: Option<&'a crate::plan::InhMembers>,
     /// The planner's `Env::expr_stats_denied`.
     pub(crate) expr_stats_denied: &'a [storage::Oid],
+    /// The nested loop parameters of lateral PlaceHolderVars computed in
+    /// a scan's quals, by the scanned relation: in the selectivity of
+    /// those quals the PlaceHolderVar is a variable of that relation
+    /// without statistics (examine_variable).
+    pub(crate) phv_params: HashMap<usize, usize>,
 }
 
 impl<'a> Estimator<'a> {
@@ -1354,6 +1359,7 @@ impl<'a> Estimator<'a> {
             members: Vec::new(),
             members_cur: None,
             expr_stats_denied: &[],
+            phv_params: HashMap::new(),
         }
     }
 }
@@ -4724,6 +4730,20 @@ impl<'a> Estimator<'a> {
     }
 
     pub(crate) fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
+        let owned: Vec<Expr>;
+        let quals = match self.phv_params.is_empty() {
+            true => quals,
+            false => {
+                owned = (quals.iter())
+                    .map(|&q| {
+                        let mut q = q.clone();
+                        crate::plan::phv_params_as_vars(&mut q, &self.phv_params);
+                        q
+                    })
+                    .collect();
+                &owned.iter().collect::<Vec<_>>()
+            }
+        };
         let rels = self.rels.borrow();
         let col = |v: &Var| {
             self.col_stat(&rels, lvl, v).map(|st| cost::ColStat {

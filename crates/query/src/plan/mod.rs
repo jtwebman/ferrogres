@@ -3969,6 +3969,35 @@ fn lateral_params_of<'e>(
     params
 }
 
+/// Exec parameters in `e` become Vars of `rti` with no statistics (a
+/// lateral PlaceHolderVar for selectivity: examine_variable).
+pub(super) fn phv_params_as_rel_vars(e: &mut Expr, rti: usize) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+    {
+        *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
+        return;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| phv_params_as_rel_vars(c, rti));
+}
+
+/// The exec parameters of `params` (parameter → relation) in `e` become
+/// Vars of their relations with no statistics.
+pub(crate) fn phv_params_as_vars(e: &mut Expr, params: &HashMap<usize, usize>) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+        && let Some(&rti) = params.get(&p.paramid)
+    {
+        *e = crate::analyze::var(rti, PHV_ATTNO, p.paramtype, p.paramtypmod, p.paramcollid);
+        return;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| phv_params_as_vars(c, params));
+}
+
 /// Exec parameter `from` in `e` becomes `to`.
 fn renumber_param(e: &mut Expr, from: usize, to: usize) {
     if let Expr::Param(p) = e

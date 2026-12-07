@@ -1082,6 +1082,22 @@ impl Rel<'_, '_> {
 
     fn selectivity(&self, quals: &[&Expr]) -> f64 {
         let (rti, rel) = (self.r.rti, (self.r.relid, self.tuples, !self.expr_stats));
+        // a qual computing a lateral PlaceHolderVar (its outer Vars nested
+        // loop parameters by now) reads the PlaceHolderVar, a variable of
+        // this relation without statistics (examine_variable)
+        let phv: Vec<Expr> = (quals.iter())
+            .filter(|q| self.r.phv_quals.contains(q))
+            .map(|q| {
+                let mut q = (*q).clone();
+                super::phv_params_as_rel_vars(&mut q, rti);
+                q
+            })
+            .collect();
+        let quals: Vec<&Expr> = (quals.iter().copied())
+            .filter(|q| !self.r.phv_quals.contains(q))
+            .chain(&phv)
+            .collect();
+        let quals = &quals[..];
         cost::selectivity_with_index_exprs(
             self.cat,
             quals,
