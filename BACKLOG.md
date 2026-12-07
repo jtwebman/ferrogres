@@ -48,7 +48,7 @@ Answered:
 - done when: tests/contrib-passcount.txt holds the ferrogres baseline, and failing modules are grouped by cause into new backlog tasks (needs C-extension loading vs ported in Rust vs SQL-only extension gaps), ordered by modules fixed.
 
 ### P0-9 random-query differential fuzzer (wrong-answer hunting, sqlsmith/SQLancer style)
-- status: doing (p0-9)
+- status: done (crates/difftest qgen + bin qfuzz, scripts/qfuzz.sh: differential vs stock with random planner GUCs, TLP/NoREC oracles, delta reduction; stock-vs-stock 0 false positives; findings -> P1-328..P1-331, P1-334, P1-335; check.sh step in P0-10)
 - deps: P1-11
 - owns: crates/difftest (new `qgen` module + binary mode), scripts/qfuzz.sh
 - do: plan.md "Our own tests": generate random but valid queries (joins incl. outer/semi/anti/lateral, subqueries, aggregates/grouping sets, window functions, set ops, CTEs, ORDER BY/LIMIT, NULL-heavy predicates, casts) over a fixed seeded schema loaded into both stock and ferrogres, run each on both through difftest's client, compare results (unordered unless ORDER BY covers all columns), SQLSTATE on errors; plus SQLancer-style TLP/NoREC oracles on ferrogres alone (WHERE p vs NOT p vs p IS NULL partitions). Seeded and reproducible; minimize a failing query (delta-reduce) and write it to build/qfuzz/. No external deps.
@@ -2192,7 +2192,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join hunks match; SET join_collapse_limit = 1 forces the written join order like stock.
 
 ### P1-317 btree_gist and btree_gin opclasses (contrib, 62 tests)
-- status: doing (p1-317)
+- status: done (btree_gin 30/30, btree_gist 32/32; partitions inherit exclusion constraints; gaps: btree_gist text/numeric keys bytewise (collation ignored), btree_gin enums by OID)
 - deps: P0-8
 - owns: crates/contrib (btree_gist.rs, btree_gin.rs), crates/query gistutil/ginutil hooks as needed
 - do: from P0-8 (contrib 6/165): bind btree_gist / btree_gin's C symbols to Rust impls: gist consistent/union/compress/decompress/penalty/picksplit/same/distance/fetch/sortsupport for every type the tests cover (int2/4/8, float4/8, numeric, text/bpchar/bytea, date/time/timetz/timestamp/tz/interval, oid, cash, macaddr/8, inet/cidr, uuid, bit/varbit, enum, bool), gin extractValue/extractQuery/consistent/comparePartial; register in contrib's lookup/is_module like citext/pg_trgm.
@@ -2206,21 +2206,21 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pgcrypto 25/25 in contrib-regress.
 
 ### P1-319 small function-only contrib modules (~14 tests)
-- status: doing (p1-319)
+- status: done (fuzzystrmatch, lo, tsm_system_rows/time, dict_int, dict_xsyn, unaccent, spi modules, passwordcheck; tablefunc -> P1-332)
 - deps: P0-8
 - owns: crates/contrib
 - do: fuzzystrmatch (2), unaccent + rules file (1), dict_int (1), dict_xsyn (1), tablefunc (1), lo (1), tsm_system_rows (1), tsm_system_time (1), spi autoinc/refint/moddatetime/insert_username (2), passwordcheck (1).
 - done when: those modules pass in contrib-regress.
 
 ### P1-320 data-type contrib modules: hstore, cube, earthdistance, seg, ltree, isn, intarray
-- status: doing (p1-320a: hstore, cube, earthdistance [done, unmerged]; p1-320b: seg, ltree, isn, intarray)
+- status: doing (p1-320a done and merged: hstore, cube, earthdistance; p1-320b done, unmerged: seg 2/3, isn, intarray, ltree)
 - deps: P0-8
 - owns: crates/contrib (one file per module)
 - do: hstore (2), cube (2) then earthdistance (1), seg (3), ltree (1), isn (1), intarray (1: query_int, @@, gist__int_ops/gin__int_ops). Split per module across agents.
 - done when: each module passes in contrib-regress.
 
 ### P1-321 core gaps found by contrib: extension schema selection, citext leftovers
-- status: doing (p1-321)
+- status: done (extension schema selection, citext leftovers; CREATE SCHEMA puts its catalogs on the session while elements run, evtrig reads them for ddl_command_end)
 - deps: P0-8
 - owns: crates/query/src/extension.rs, crates/contrib/src/citext.rs
 - do: seg's `no schema has been selected to create in` (a SQL-only extension script path; stock's extension.c search_path handling), citext create_index_acl (missing ERROR 42704), citext_utf8 (case folding returns f instead of t).
@@ -2248,7 +2248,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass in contrib-regress.
 
 ### P1-325 lower/upper/initcap and case-insensitive ops: non-ASCII case mapping for libc UTF-8 locales (wrong results)
-- status: doing (p1-325)
+- status: done (libc UTF-8 case mapping via generated macOS ctype tables, types::CaseMode from collation/datlocprovider, regex/ILIKE/citext follow it; stock test case_mapping_locales)
 - deps: P1-321
 - owns: crates/types (string case functions, pg_locale), crates/contrib/src/citext.rs (use the core path), ILIKE / regex case folding if affected
 - do: from P1-321: core lower()/upper()/initcap() are ASCII-only for libc locales, so lower('Ä') = 'Ä' in a UTF-8 database with LC_CTYPE en_US.UTF-8 (stock: 'ä'). Match pg_locale.c / formatting.c str_tolower/str_toupper/str_initcap: libc provider with a UTF-8 ctype → per-character towlower/towupper semantics (macOS libc behaviour to compare against stock on this machine), C/POSIX ctype → ASCII only, builtin provider (PG17 C.UTF-8 / PG_UNICODE_FAST) and ICU per their rules; the database's datctype and COLLATE clauses pick the path. citext then uses it (drop its own ponytail lowering). Check ILIKE, regex (?i), and upper/lower in indexes / expression index consistency.
@@ -2256,7 +2256,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-326 libc collation ordering (strcoll) for non-C locales
-- status: doing (p1-326)
+- status: done (libc strcoll via generated macOS LC_COLLATE tables for en_US-family locales, catalog::libc_collate hook covers sort/btree/operators/min-max/arrays/citext; stock test libc_collation_order. Gaps: other locales (da_DK, sv_SE, tr_TR...) and glibc ordering still bytewise)
 - deps: P1-325
 - owns: crates/types (collation tables/compare), scripts/gen-unicode-tables.py, crates/catalog (collation -> comparator selection)
 - do: from P1-325: libc collations other than C/POSIX compare bytewise; stock uses strcoll/strxfrm (macOS en_US.UTF-8 orders äöü < Äöü < ÄÖÜ). Generate tables from the platform LC_COLLATE like P1-325's ctype tables, use them in ORDER BY, btree, text comparison operators and citext ordering; abbreviated keys must stay consistent.
@@ -2268,7 +2268,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-325: pg_trgm lowercases ASCII only and treats only ASCII as word chars (stock uses the database ctype); jsonpath .lower()/.upper() use ASCII instead of the default collation's mode; libc ctype in single-byte encodings is treated as the UTF-8 path.
 
 ### P1-328 wire: rows of a failed statement sent after ErrorResponse (protocol desync) + by-ref Datum errors in RANGE windows/Materialize
-- status: doing (p1-328)
+- status: done (real causes: desync = a panic skipped flushing the session's shadow row buffer, rows now go out before ErrorResponse; Datum error = int8dec_any read its arg by value (any count(x) moving frame); CTE 12 vs 16 = CteScan returned the CTE plan's resjunk columns, now trimmed like SubqueryScan)
 - deps: P0-9
 - owns: crates/server (simple-query error path), crates/query/src/exec (window RANGE frame, Materialize/CTE scan slot values)
 - do: Found by P0-9 qfuzz (crates/difftest qgen/qfuzz, scripts/qfuzz.sh); repros use its `qf` schema (`qfuzz --load`). (1) `SELECT 1.00 FROM (SELECT count(x1.s) OVER (ORDER BY x1.n RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t2 x1) q; SELECT 1;` sends ErrorResponse+ReadyForQuery then 2 stray rows that the next statement receives; nothing may follow a statement's ErrorResponse. (2) that query alone: "by-reference Datum used as by-value" (numeric RANGE ordering with NULLs). (3) `create temp table g as select (i%3)::text s from generate_series(1,10) i; insert into g values (null); create temp table m as select i::numeric(10,2) n from generate_series(1,4) i; analyze g; analyze m; WITH w AS MATERIALIZED (SELECT 1 FROM g GROUP BY s) SELECT count(m.n) FROM w, m;` stock 16, ferrogres 12 (NestLoop+Materialize loses by-ref values; a variant errors "by-value Datum used as by-reference").
@@ -2315,7 +2315,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/contrib/src/tablefunc.rs, crates/query (SRF natives over SPI)
 - do: from P1-319: set-returning natives with caller-determined row types built on SPI; add to contrib::is_module. P1-319 leftovers: tsm_system_rows/time read blocks in physical order instead of random sampling, passwordcheck GUC is a placeholder without range check, dictionary rule-file WARNINGs not emitted.
 ### P2-64 autovacuum: launcher and workers (threads), thresholds, anti-wraparound
-- status: doing (p2-64)
+- status: done (launcher + worker threads, relation_needs_vacanalyze thresholds, anti-wraparound even with autovacuum=off, reloptions, cost delay, SKIP_LOCKED, pg_stat_activity entries, last_auto* stats, DROP DATABASE ends workers; stock tests autovacuum_cleans, autovacuum_wraparound; follow-ups in P2-65)
 - deps: P1-141
 - owns: crates/server (autovacuum launcher/worker threads), crates/query (vacuum/analyze entry points, pgstat counters it reads), guc autovacuum_*
 - do: from P1-141: no autovacuum exists, so dead tuples accumulate and nothing protects against wraparound without manual VACUUM. Match autovacuum.c: launcher thread waking every autovacuum_naptime, per-database scheduling, up to autovacuum_max_workers worker threads; per table: vacuum threshold (autovacuum_vacuum_threshold + scale_factor * reltuples, insert threshold/scale_factor, PG18 max_threshold), analyze threshold from n_mod_since_analyze, anti-wraparound when relfrozenxid/relminmxid age > autovacuum_freeze_max_age / multixact_freeze_max_age (forced even with autovacuum=off), per-table reloptions (autovacuum_enabled, ...), cost-based delay (vacuum_cost_*/autovacuum_vacuum_cost_*), skip tables locked (ConditionalLockRelationOid), pg_stat_*_tables last_autovacuum/autoanalyze/autovacuum_count; log_autovacuum_min_duration; workers visible in pg_stat_activity as `autovacuum worker`. Tests must not become flaky: regress/isolation expected files assume stock's autovacuum behaviour (stock runs with autovacuum on; check what pg_regress sets).
@@ -2834,7 +2834,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each fixed file matches expected run individually through psql (or its remaining diff is noted here); stock test covering the fixes 0 diffs; regress count ≥ 60.
 
 ### P1-141 VACUUM/heap leftovers from P1-137
-- status: doing (p1-141, slice 1: XID wraparound safety: freezing, relfrozenxid/relminmxid/datfrozenxid advancement, multixact freezing, freeze GUCs, wraparound limits)
+- status: todo (slice 1 done: freezing, relfrozenxid/relminmxid/datfrozenxid advancement, multixact freezing, freeze GUCs, wraparound limits; the rest of the list below remains)
 - deps: P1-137
 - owns: crates/storage (heapam, pruneheap/vacuumlazy, nbtree vacuum), crates/query (COPY/rewrite fillfactor wiring)
 - do: heap_page_prune_opt + visibility map setting during ordinary reads (pruneheap.c; read-only pages after VACUUM differ from stock until then); hint bits set by index build like stock; relfrozenxid/relminmxid/datfrozenxid advancement, multixact xmax freezing, vacuum_freeze_min_age/table_age GUCs; fillfactor in COPY, CLUSTER/VACUUM FULL/ALTER TABLE rewrites, matviews, CTAS; per-session insert target block; btree: finish incomplete splits, isCatalogRel in recycle check, parent page item layout byte-identical; index tuple compression honouring column COMPRESSION/default_toast_compression; GIN/GiST VACUUM with stock's record types.
@@ -3156,6 +3156,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
 - P2-63: named prepared statements revalidate at Bind
