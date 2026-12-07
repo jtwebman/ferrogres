@@ -2354,7 +2354,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those modules pass.
 
 ### P1-342 pg_visibility flake in full contrib run
-- status: todo
+- status: doing (p1-342)
 - deps: none
 - owns: crates/query/src/exec/pgvisibility.rs, xmin horizon (procarray) if that's the cause
 - do: batch-1207d's full contrib run had pg_check_visible('test_on_access_vm') return every row (VM all-visible but tuples not all-visible to the horizon); passes alone. Likely a snapshot/xmin held elsewhere (autovacuum? another backend?) widening pg_check_visible's OldestXmin, or on-access VM setting racing. Stock's test assumes no other backend holds a snapshot: find what holds the horizon back and whether we set VM bits when we shouldn't (correctness if so).
@@ -3190,7 +3190,7 @@ Test for the phase: data folders swap both ways with stock.
 
 - (old note) P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
 ### P2-7 subtransactions, slice 1
-- status: doing (p2-7b: cursors closed/failed on subxact abort, PL/pgSQL cursors in failed blocks, transaction_read_only save/restore, pg_subtrans truncation at checkpoint; slice 1 done)
+- status: doing (p2-7b done on branch, unmerged: protocol portals dropped/failed per AtSubAbort_Portals, transaction_read_only restored at subxact release, SET TRANSACTION DEFERRABLE after a query errors, pg_subtrans truncated at checkpoints (TruncateSUBTRANS, running VACUUMs count); gap: pg_cursors doesn't list named protocol portals; slice 1 done)
 - deps: P1-24, P1-55
 - owns: crates/storage (xact: subxids, pg_subtrans, snapshots), crates/server (xact.rs SAVEPOINT hooks), crates/query (SPI/PL exception-block hooks, catalog snapshot rollback), crates/plpgsql (exception blocks)
 - do: subtransactions like stock (`access/transam/xact.c` StartSubTransaction/CommitSubTransaction/AbortSubTransaction, `subtrans.c`, subxids in snapshots/`XidInMVCCSnapshot`, pg_subtrans pages identical, `pg_xact` sub-committed status, subxid overflow at 64): SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog changes (session catalog snapshot back to the savepoint) and GUC SET LOCAL/temp-table/ON COMMIT state; PL/pgSQL exception blocks run in a subtransaction (drop P1-55's "cannot catch an error after the block made changes"); deferred trigger events and SET CONSTRAINTS state queued after a savepoint dropped on ROLLBACK TO; stock reads our pg_xact/pg_subtrans after shutdown.
