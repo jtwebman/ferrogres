@@ -5333,6 +5333,17 @@ impl<'a> Estimator<'a> {
                 rows: 0.0,
                 width: 0,
             },
+            Plan::ForeignRel {
+                layout,
+                tlist,
+                cost,
+                ..
+            } if !tlist.is_empty() => Est {
+                startup: cost.0,
+                total: cost.1,
+                rows: cost.2,
+                width: self.width(tlist, lvl),
+            },
             Plan::ForeignRel { layout, cost, .. } => Est {
                 startup: cost.0,
                 total: cost.1,
@@ -5859,40 +5870,7 @@ impl<'a> Estimator<'a> {
                 child,
             } => {
                 let input = self.est(child, lvl);
-                let mut trans = QualCost::default();
-                let mut fin = QualCost::default();
-                // get_agg_clause_costs by aggsplit
-                for a in aggs {
-                    if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
-                        let f = |f: storage::Oid| {
-                            if f != 0 {
-                                cp.function_cost(self.cat, f)
-                            } else {
-                                0.0
-                            }
-                        };
-                        match split {
-                            AggSplit::Final => {
-                                trans.per_tuple += f(ag.aggcombinefn) + f(ag.aggdeserialfn)
-                            }
-                            _ => trans.per_tuple += f(ag.aggtransfn),
-                        }
-                        match split {
-                            AggSplit::Initial => fin.per_tuple += f(ag.aggserialfn),
-                            _ => fin.per_tuple += f(ag.aggfinalfn),
-                        }
-                    }
-                    if *split == AggSplit::Final {
-                        continue;
-                    }
-                    let ac = self.qual_cost(
-                        (a.aggdirectargs.iter())
-                            .chain(a.args.iter().map(|t| &t.expr))
-                            .chain(&a.aggfilter),
-                    );
-                    trans.startup += ac.startup;
-                    trans.per_tuple += ac.per_tuple;
-                }
+                let (trans, fin) = self.agg_costs(aggs, *split);
                 if let Some(s) = sets {
                     // create_groupingsets_path: cost_agg per rollup, each
                     // with the HAVING quals.
@@ -6871,6 +6849,48 @@ impl<'a> Estimator<'a> {
             rows: ng,
             width: input.width,
         }
+    }
+
+    /// `get_agg_clause_costs` of `aggs` by `split`: their transition and
+    /// final costs.
+    pub(crate) fn agg_costs(
+        &self,
+        aggs: impl IntoIterator<Item = &'a Aggref>,
+        split: AggSplit,
+    ) -> (QualCost, QualCost) {
+        let cp = &self.cp;
+        let mut trans = QualCost::default();
+        let mut fin = QualCost::default();
+        for a in aggs {
+            if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
+                let f = |f: storage::Oid| {
+                    if f != 0 {
+                        cp.function_cost(self.cat, f)
+                    } else {
+                        0.0
+                    }
+                };
+                match split {
+                    AggSplit::Final => trans.per_tuple += f(ag.aggcombinefn) + f(ag.aggdeserialfn),
+                    _ => trans.per_tuple += f(ag.aggtransfn),
+                }
+                match split {
+                    AggSplit::Initial => fin.per_tuple += f(ag.aggserialfn),
+                    _ => fin.per_tuple += f(ag.aggfinalfn),
+                }
+            }
+            if split == AggSplit::Final {
+                continue;
+            }
+            let ac = self.qual_cost(
+                (a.aggdirectargs.iter())
+                    .chain(a.args.iter().map(|t| &t.expr))
+                    .chain(&a.aggfilter),
+            );
+            trans.startup += ac.startup;
+            trans.per_tuple += ac.per_tuple;
+        }
+        (trans, fin)
     }
 
     /// `estimate_num_groups` of `exprs` over `input_rows`, and whether a

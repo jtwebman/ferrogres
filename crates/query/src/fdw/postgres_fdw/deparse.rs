@@ -30,6 +30,8 @@ pub(crate) struct Ctx<'a> {
     /// The relations deparsed as subqueries (`lower_subquery_rels`): their
     /// alias index and output columns (a Var of one is `s<n>.c<k>`).
     pub subqs: &'a [Subq],
+    /// A grouping's: aggregates may run remotely (`IS_UPPER_REL`).
+    pub upper: bool,
 }
 
 /// A relation deparsed as a subquery: its base relations, alias index
@@ -303,6 +305,33 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
             }
             (a.array_collid, derived(a.array_collid, &inner))
         }
+        Expr::Aggref(a) => {
+            // only in a grouping, and a non-split one (ours always are)
+            if !cx.upper || a.agglevelsup != 0 || !cx.shippable(a.aggfnoid, PG_PROC) {
+                return false;
+            }
+            let args = (a.aggdirectargs.iter()).chain(a.args.iter().map(|t| &t.expr));
+            if !walk_all(cx, args, &mut inner, case) {
+                return false;
+            }
+            // a non-default sort operator must be shippable
+            for sc in &a.aggorder {
+                let e = &a.args[crate::plan::sort_group_col(&a.args, sc)].expr;
+                let (lt, _, gt) = default_sort_ops(cx.cat, e.typ());
+                if sc.sortop != lt && sc.sortop != gt && !cx.shippable(sc.sortop, PG_OPERATOR) {
+                    return false;
+                }
+            }
+            if let Some(f) = &a.aggfilter
+                && !walker(cx, f, &mut inner, case)
+            {
+                return false;
+            }
+            if !input_collation_ok(a.inputcollid, &inner) {
+                return false;
+            }
+            (a.aggcollid, derived(a.aggcollid, &inner))
+        }
         _ => return false,
     };
     if !cx.shippable(e.typ(), PG_TYPE) {
@@ -318,6 +347,24 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
         }
     }
     true
+}
+
+/// A type's default btree `<` and `>` (`lookup_type_cache`'s
+/// `lt_opr`, `gt_opr`; 0 without a default opclass).
+pub(crate) fn default_sort_ops(cat: &CatalogSnapshot, typ: Oid) -> (Oid, Oid, Oid) {
+    crate::analyze::sort_group_ops(cat, cat.base_type(typ)).unwrap_or((0, 0, 0))
+}
+
+/// `is_foreign_param`: `e` would be sent as a parameter (another
+/// relation's Var, a Param).
+// matches contrib/postgres_fdw/deparse.c is_foreign_param
+pub(crate) fn is_foreign_param(cx: &Ctx, e: &Expr) -> bool {
+    match e {
+        Expr::Var(v) => v.varlevelsup > 0 || cx.var_rel(v.varno).is_none(),
+        Expr::Param(_) => true,
+        Expr::SubPlan(sp) => is_initplan(sp),
+        _ => false,
+    }
 }
 
 /// `quote_identifier`.
@@ -442,6 +489,7 @@ fn column_ref_of(cx: &Ctx, buf: &mut String, relid: Oid, qualify: usize, attnum:
         qualify,
         rels: &[],
         subqs: &[],
+        upper: false,
         ..*cx
     };
     let q = |buf: &mut String| {
@@ -716,8 +764,88 @@ impl Expr2Sql<'_, '_> {
                     self.buf.push_str(&format!("::{t}"));
                 }
             }
+            Expr::Aggref(a) => self.aggref(a),
             _ => self.buf.push_str("NULL"),
         }
+    }
+
+    /// `deparseAggref`. ponytail: no `VARIADIC` (we keep no aggvariadic).
+    // matches contrib/postgres_fdw/deparse.c deparseAggref
+    fn aggref(&mut self, a: &Aggref) {
+        self.function_name(a.aggfnoid);
+        self.buf.push('(');
+        if !a.aggdistinct.is_empty() {
+            self.buf.push_str("DISTINCT ");
+        }
+        if a.aggkind != b'n' {
+            for (i, d) in a.aggdirectargs.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.expr(d);
+            }
+            self.buf.push_str(") WITHIN GROUP (ORDER BY ");
+            self.agg_order_by(&a.aggorder, &a.args);
+        } else {
+            if a.aggstar {
+                self.buf.push('*');
+            } else {
+                for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.expr(&t.expr);
+                }
+            }
+            if !a.aggorder.is_empty() {
+                self.buf.push_str(" ORDER BY ");
+                self.agg_order_by(&a.aggorder, &a.args);
+            }
+        }
+        if let Some(f) = &a.aggfilter {
+            self.buf.push_str(") FILTER (WHERE ");
+            self.expr(f);
+        }
+        self.buf.push(')');
+    }
+
+    /// `appendAggOrderBy`.
+    fn agg_order_by(&mut self, order: &[SortGroupClause], args: &[TargetEntry]) {
+        for (i, sc) in order.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            let e = &args[crate::plan::sort_group_col(args, sc)].expr;
+            // deparseSortGroupClause
+            match e {
+                Expr::Const(c) => self.constant(c, 1),
+                Expr::Var(_) => self.expr(e),
+                _ => {
+                    self.buf.push('(');
+                    self.expr(e);
+                    self.buf.push(')');
+                }
+            }
+            self.order_suffix(sc.sortop, e.typ(), sc.nulls_first);
+        }
+    }
+
+    /// `appendOrderBySuffix`.
+    pub(crate) fn order_suffix(&mut self, sortop: Oid, typ: Oid, nulls_first: bool) {
+        let (lt, _, gt) = default_sort_ops(self.cx.cat, typ);
+        if sortop == lt {
+            self.buf.push_str(" ASC");
+        } else if sortop == gt {
+            self.buf.push_str(" DESC");
+        } else {
+            self.buf.push_str(" USING ");
+            self.operator_name(sortop);
+        }
+        self.buf.push_str(if nulls_first {
+            " NULLS FIRST"
+        } else {
+            " NULLS LAST"
+        });
     }
 
     /// `deparseConst`: `showtype` -1 never labels, -2 labels only

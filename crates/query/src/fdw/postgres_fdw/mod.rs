@@ -9,6 +9,7 @@
 
 pub(crate) mod connection;
 pub(crate) mod deparse;
+mod group;
 mod import;
 mod join;
 pub(crate) mod modify;
@@ -193,6 +194,10 @@ impl FdwRoutine for PostgresFdw {
         upper::push_final(f)
     }
 
+    fn push_group(&self, g: &super::GroupRel) -> Option<super::GroupPlan> {
+        group::push_group(g)
+    }
+
     /// `postgresGetForeignJoinPaths`.
     fn get_join_paths(&self, j: &super::JoinRel) -> Option<(super::RelPrivate, ForeignPath)> {
         join::join_paths(j)
@@ -250,6 +255,7 @@ impl FdwRoutine for PostgresFdw {
             qualify: 0,
             rels: &[],
             subqs: &[],
+            upper: false,
         };
         let mut sql = String::from("SELECT ");
         let retrieved =
@@ -432,6 +438,7 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         qualify: 0,
         rels: &[],
         subqs: &[],
+        upper: false,
     };
     // (an outer Var that isn't a Param stays local)
     let outer_var = |q: &Expr| {

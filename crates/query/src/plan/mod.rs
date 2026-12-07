@@ -2484,6 +2484,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         limit_hint: limit_hint.or(exists.then_some((None, Some(Some(1.0))))),
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
+        fdw_input: None,
         partial_paths: Vec::new(),
         group_ecs: Vec::new(),
         lone_quals: Vec::new(),
@@ -3259,6 +3260,9 @@ struct Planner<'a, 'g> {
     /// A join search's final paths for a grouped or DISTINCT query,
     /// cheapest total first, with their pathkeys as the upper query's.
     join_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
+    /// The join search's top relation's foreign join (its wrapper's
+    /// Foreign Scan), whether or not it is one of `join_inputs`.
+    fdw_input: Option<Plan>,
     /// The lone table's partial paths with their pathkeys, cheapest
     /// first (its `partial_pathlist`, for partial aggregation).
     partial_paths: Vec<(Plan, Vec<indxpath::PathKey>)>,
@@ -4537,7 +4541,7 @@ fn foreign_direct_plan(
             exprs: f.exprs.clone(),
             operation: Some(q.command_type),
             remote: Vec::new(),
-            cost: None,
+            cost: None, sorted: false,
         })),
     }))
 }
@@ -5200,6 +5204,7 @@ fn has_pathkeys(mut p: &Plan) -> bool {
     loop {
         p = match p {
             Plan::Sort { .. } => return true,
+            Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. } => return f.sorted,
             Plan::Agg { sets: Some(s), .. } => {
                 let r = &s.rollups;
                 return r.len() == 1 && r[0].hashed.is_none() && r[0].lens[0] > 0;
@@ -5718,6 +5723,8 @@ impl Planner<'_, '_> {
             out.extend(self.eager_finalize(inputs[0].0.as_ref(), eager)?);
         }
         out.extend(pw);
+        // (the wrapper's path comes after the local ones)
+        out.extend(self.foreign_group(&inputs, &top_quals).map(|p| (p, None)));
         out = self.prune_grouped(out);
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
@@ -6523,15 +6530,154 @@ impl Planner<'_, '_> {
             }
             // (the wrapper's paths come after the local ones: add_path
             // keeps the first of equal costs)
-            let pushed = if post.is_none() {
-                self.foreign_final(&plan, &order)
-            } else {
-                Vec::new()
-            };
+            let pushed = self.foreign_final(&plan, &order, post.is_some());
             out.push(plan);
             out.extend(pushed);
         }
         Ok(out)
+    }
+
+    /// `GetForeignUpperPaths` for `UPPERREL_GROUP_AGG`: the grouping done
+    /// by the wrapper of a foreign scan or join that is the whole FROM
+    /// list (one of `inputs`), as a projection over its Foreign Scan.
+    // matches optimizer/plan/planner.c create_ordinary_grouping_paths
+    // (its FDW hook)
+    fn foreign_group(
+        &self,
+        inputs: &[(Option<Plan>, Vec<indxpath::PathKey>)],
+        top_quals: &[Expr],
+    ) -> Option<Plan> {
+        let q = self.q;
+        // ponytail: window functions over a pushed grouping (their input
+        // target) aren't pushed.
+        if !q.grouping_sets.is_empty() || q.has_window_funcs || q.command_type != CmdType::Select
+        {
+            return None;
+        }
+        let leaf = (inputs.iter().filter_map(|(c, _)| c.as_ref()))
+            .chain(&self.fdw_input)
+            .find(|c| match c {
+                Plan::SeqScan { fdw: Some(f), .. } => f.operation.is_none(),
+                Plan::ForeignRel { tlist, .. } => tlist.is_empty(),
+                _ => false,
+            })?;
+        let (relid, relids, rels, scan, local) = match leaf {
+            Plan::SeqScan {
+                scanrelid,
+                relid,
+                qual,
+                fdw: Some(f),
+                ..
+            } => (
+                *relid,
+                vec![*scanrelid],
+                vec![(*scanrelid, *relid)],
+                &**f,
+                !qual.is_empty(),
+            ),
+            Plan::ForeignRel {
+                relid,
+                relids,
+                qual,
+                fdw,
+                ..
+            } => {
+                let rels = (relids.iter())
+                    .map(|&r| match q.rte(r).kind {
+                        RteKind::Relation { relid, .. } => (r, relid),
+                        _ => (r, 0),
+                    })
+                    .collect();
+                (*relid, relids.clone(), rels, &**fdw, !qual.is_empty())
+            }
+            _ => unreachable!(),
+        };
+        let est = self.estimator()?;
+        let e = est.est(leaf, LVL);
+        let in_group = |r: u32| r > 0 && q.group_clause.iter().any(|g| g.tle_sort_group_ref == r);
+        let target: Vec<(&Expr, u32)> = (q.target_list.iter())
+            .map(|t| (&t.expr, t.ressortgroupref))
+            .map(|(e, r)| (e, if in_group(r) { r } else { 0 }))
+            .collect();
+        let mut having = Vec::new();
+        if let Some(h) = &q.having_qual {
+            conjuncts(h.clone(), &mut having);
+        }
+        // estimate_num_groups of processed_groupClause
+        let gc = self.group_clause();
+        let gexprs: Vec<&Expr> = (gc.iter())
+            .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
+            .collect();
+        let groups = if gexprs.is_empty() {
+            1.0
+        } else {
+            est.num_groups(&gexprs, e.rows, LVL).0
+        };
+        fn aggrefs<'e>(e: &'e Expr, out: &mut Vec<&'e Aggref>) {
+            match e {
+                Expr::Aggref(a) if a.agglevelsup == 0 => out.push(a),
+                _ => e.children().into_iter().for_each(|c| aggrefs(c, out)),
+            }
+        }
+        let mut aggs: Vec<&Aggref> = Vec::new();
+        for x in (q.target_list.iter().map(|t| &t.expr)).chain(&q.having_qual) {
+            aggrefs(x, &mut aggs);
+        }
+        let (trans, fin) = est.agg_costs(aggs, AggSplit::Simple);
+        let g = crate::fdw::GroupRel {
+            cat: self.cat,
+            est: &est,
+            cp: &est.cp,
+            lvl: LVL,
+            relid,
+            rels: &rels,
+            scan,
+            cost: (e.startup, e.total, e.rows),
+            local: local || !top_quals.is_empty(),
+            target,
+            having,
+            group: q.group_clause.iter().map(|g| g.tle_sort_group_ref).collect(),
+            groups,
+            ngroup_cols: gc.len(),
+            trans,
+            fin,
+            input_target: est.qual_cost(gexprs.iter().copied()),
+            target_cost: est.qual_cost(q.target_list.iter().map(|t| &t.expr)),
+        };
+        let routine = crate::fdw::routine_by_relid(self.cat, relid).ok()?;
+        let gp = routine.push_group(&g)?;
+        // setrefs.c fix_upper_expr over the scan's tlist (search_indexed_tlist_for_non_var)
+        fn over(e: &Expr, tl: &[Expr]) -> Expr {
+            if let Some(i) = tl.iter().position(|t| t == e) {
+                return crate::analyze::var(
+                    FDW_VARNO,
+                    i as i16 + 1,
+                    e.typ(),
+                    e.typmod(),
+                    e.collation(),
+                );
+            }
+            let mut out = e.clone();
+            for c in out.children_mut() {
+                *c = over(c, tl);
+            }
+            out
+        }
+        let tlist = (q.target_list.iter()).map(|t| over(&t.expr, &gp.tlist)).collect();
+        let qual = gp.local.iter().map(|c| over(c, &gp.tlist)).collect();
+        Some(Plan::Result {
+            tlist,
+            qual: Vec::new(),
+            child: Some(Box::new(Plan::ForeignRel {
+                relid,
+                relids,
+                layout: (1..=gp.tlist.len() as i16).map(|a| (FDW_VARNO, a)).collect(),
+                tlist: gp.tlist,
+                qual,
+                fdw: Box::new(gp.scan),
+                cost: gp.cost,
+            })),
+        })
     }
 
     /// `GetForeignUpperPaths` for `UPPERREL_ORDERED` and `UPPERREL_FINAL`:
@@ -6540,14 +6686,13 @@ impl Planner<'_, '_> {
     /// can.
     // matches optimizer/plan/planner.c create_ordered_paths,
     // create_final_paths (their FDW hooks)
-    fn foreign_final(&self, plan: &Plan, order: &[&SortGroupClause]) -> Vec<Plan> {
+    fn foreign_final(&self, plan: &Plan, order: &[&SortGroupClause], post: bool) -> Vec<Plan> {
         let q = self.q;
+        // (a grouping's: only over its foreign upper relation)
+        let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
         if q.command_type != CmdType::Select
             || q.set_operations.is_some()
-            || q.has_aggs
-            || !q.group_clause.is_empty()
             || !q.grouping_sets.is_empty()
-            || q.having_qual.is_some()
             || q.has_window_funcs
             || !q.distinct_clause.is_empty()
             // (ORDER BY keys all redundant: postgres_fdw's ordered
@@ -6568,6 +6713,16 @@ impl Planner<'_, '_> {
             } if ties.is_empty() => (Some((offset.as_ref(), count.as_ref())), &**child),
             // (WITH TIES isn't shipped, the ORDER BY is)
             Plan::Limit { child, .. } => (None, &**child),
+            p => (None, p),
+        };
+        // the final target over the sort-input target, above the Sort
+        let (post, below) = match below {
+            Plan::Result {
+                tlist,
+                qual,
+                child: Some(c),
+            } if post && qual.is_empty() => (Some(tlist), &**c),
+            _ if post => return Vec::new(),
             p => (None, p),
         };
         let (sorted, input) = match below {
@@ -6598,6 +6753,19 @@ impl Planner<'_, '_> {
             Some(Some(v)) => v,
         };
         let limit_est = (arg(la.0), arg(la.1));
+        // adjust_foreign_grouping_path_cost: a grouping sortable on GROUP
+        // BY, the ORDER BY a prefix of group_pathkeys
+        let group_sorted = grouped && {
+            let gpk = self.group_pathkeys().0;
+            let keys: Option<Vec<_>> = (order.iter())
+                .map(|sc| {
+                    let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+                    keyed(self.cat, &q.target_list, sc, e).map(|k| k.0)
+                })
+                .collect();
+            q.group_clause.iter().all(|g| g.sortop != 0)
+                && keys.is_some_and(|k| k.len() <= gpk.len() && k[..] == gpk[..k.len()])
+        };
         // the foreign scan's replacement doing `limit` too (or not)
         let push = |leaf: &Plan, limit| {
             let (relid, rels, scan, local) = match leaf {
@@ -6606,15 +6774,20 @@ impl Planner<'_, '_> {
                     qual,
                     fdw: Some(f),
                     ..
-                } if f.operation.is_none() => (*relid, Vec::new(), &**f, !qual.is_empty()),
+                } if f.operation.is_none() && !grouped => {
+                    (*relid, Vec::new(), &**f, !qual.is_empty())
+                }
                 Plan::ForeignRel {
                     relid,
                     relids,
+                    tlist,
                     qual,
                     fdw,
                     ..
-                } => {
+                } if grouped != tlist.is_empty() => {
+                    // (a grouping of one table: its columns unqualified)
                     let rels = (relids.iter())
+                        .filter(|_| relids.len() > 1 || tlist.is_empty())
                         .map(|&r| match q.rte(r).kind {
                             RteKind::Relation { relid, .. } => (r, relid),
                             _ => (r, 0),
@@ -6632,6 +6805,8 @@ impl Planner<'_, '_> {
                 rels: &rels,
                 scan,
                 cost: (e.startup, e.total, e.rows),
+                width: e.width,
+                group_sorted: grouped.then_some(group_sorted),
                 local,
                 sort: (sort.iter())
                     .map(|s| crate::fdw::SortSpec { ..*s })
@@ -6654,8 +6829,17 @@ impl Planner<'_, '_> {
             Some(leaf)
         };
         let mut out = Vec::new();
+        let post = |p: Plan| match post {
+            Some(t) => Plan::Result {
+                tlist: t.clone(),
+                qual: Vec::new(),
+                child: Some(Box::new(p)),
+            },
+            None => p,
+        };
         // the ordered scan under the Limit
         if sorted && let Some(p) = swap_foreign_leaf(input, &mut |l| push(l, None)) {
+            let p = post(p);
             out.push(match plan {
                 Plan::Limit {
                     offset,
@@ -6674,7 +6858,7 @@ impl Planner<'_, '_> {
         if limit.is_some()
             && let Some(p) = swap_foreign_leaf(input, &mut |l| push(l, limit))
         {
-            out.push(p);
+            out.push(post(p));
         }
         out
     }

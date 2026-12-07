@@ -27,6 +27,7 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
         qualify: 0,
         rels: f.rels,
         subqs: &subqs,
+        upper: f.group_sorted.is_some(),
     };
     // is_foreign_pathkey: the sort expressions and operators can run remotely
     for s in &f.sort {
@@ -66,22 +67,7 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
     for (k, s) in f.sort.iter().enumerate() {
         d.buf.push_str(if k == 0 { " ORDER BY " } else { ", " });
         d.expr(s.expr);
-        // appendOrderBySuffix
-        let (lt, _, gt) =
-            crate::analyze::sort_group_ops(f.cat, f.cat.base_type(s.expr.typ())).ok()?;
-        if s.sortop == lt {
-            d.buf.push_str(" ASC");
-        } else if s.sortop == gt {
-            d.buf.push_str(" DESC");
-        } else {
-            d.buf.push_str(" USING ");
-            d.operator_name(s.sortop);
-        }
-        d.buf.push_str(if s.nulls_first {
-            " NULLS FIRST"
-        } else {
-            " NULLS LAST"
-        });
+        d.order_suffix(s.sortop, s.expr.typ(), s.nulls_first);
     }
     // appendLimitClause
     if let Some((off, count)) = limit {
@@ -103,9 +89,40 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
     let per_row = o.fdw_tuple_cost + cp.cpu_tuple_cost;
     let mut bare_startup = startup - o.fdw_startup_cost;
     let mut run = total - o.fdw_startup_cost - per_row * rows - bare_startup;
-    if !f.sort.is_empty() {
-        bare_startup *= SORT_MULTIPLIER;
-        run *= SORT_MULTIPLIER;
+    // a grouping's cached costs and rows retrieved (group.rs)
+    let mut retrieved = rows;
+    if f.group_sorted.is_some()
+        && let Some(c) = p.get(9)
+        && let [s, t, r] = c.split(':').filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()[..]
+    {
+        (bare_startup, run, retrieved) = (s, t - s, r);
+    }
+    match f.group_sorted {
+        _ if f.sort.is_empty() => {}
+        // adjust_foreign_grouping_path_cost
+        Some(false) => {
+            let limit_tuples = f.limit_est.1 + f.limit_est.0.max(0.0);
+            let bound = (limit.is_some() && f.limit_est.1 > 0.0).then_some(limit_tuples);
+            let e = cp.sort(
+                crate::plan::cost::Est {
+                    startup: 0.0,
+                    total: bare_startup + run,
+                    rows: retrieved,
+                    width: f.width,
+                },
+                bound,
+            );
+            (bare_startup, run) = (e.startup, e.total - e.startup);
+        }
+        Some(true) => {
+            let m = 1.0 + (SORT_MULTIPLIER - 1.0) * 0.25;
+            bare_startup *= m;
+            run *= m;
+        }
+        None => {
+            bare_startup *= SORT_MULTIPLIER;
+            run *= SORT_MULTIPLIER;
+        }
     }
     let mut bare_total = bare_startup + run;
     let mut out_rows = rows;
@@ -137,9 +154,10 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
             }
             out_rows = count_rows;
         }
+        retrieved = out_rows;
     }
     let new_startup = bare_startup + o.fdw_startup_cost;
-    let mut new_total = bare_total + o.fdw_startup_cost + per_row * out_rows;
+    let mut new_total = bare_total + o.fdw_startup_cost + per_row * retrieved;
     // (prefer the remote LIMIT: the local one doesn't count the rows
     // fetched in vain)
     let limit_tuples = f.limit_est.1 + f.limit_est.0.max(0.0);
@@ -161,6 +179,7 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
             operation: None,
             remote: scan.remote.clone(),
             cost: Some((new_startup, new_total, out_rows)),
+            sorted: scan.sorted || !f.sort.is_empty(),
         },
         (new_startup, new_total, out_rows),
     ))

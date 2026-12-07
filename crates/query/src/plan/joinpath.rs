@@ -2058,6 +2058,8 @@ struct FdwRel {
     relid: Oid,
     server: Oid,
     private: crate::fdw::RelPrivate,
+    /// A join's: its foreign path's estimates.
+    est: Option<Est>,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -5576,6 +5578,7 @@ impl<'a> Solver<'_, 'a> {
             relid: *relid,
             server: cat.foreign_table(*relid)?.ftserver,
             private,
+            est: None,
         })
     }
 
@@ -5643,16 +5646,17 @@ impl<'a> Solver<'_, 'a> {
             lvl: LVL,
         };
         let (private, fp) = routine.get_join_paths(&jin)?;
-        let fr = FdwRel {
-            relid: o.relid,
-            server: o.server,
-            private,
-        };
         let est = Est {
             startup: fp.startup,
             total: fp.total,
             rows,
             width,
+        };
+        let fr = FdwRel {
+            relid: o.relid,
+            server: o.server,
+            private,
+            est: Some(est),
         };
         let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
         let path = Path {
@@ -7096,6 +7100,7 @@ impl Planner<'_, '_> {
         let mut eager_alts: Vec<Alt> = Vec::new();
         let partial;
         let pw_top;
+        let fdw_top;
         // (each child join's grouped paths, as eager_alts)
         let mut pw_eager: Vec<(Vec<usize>, Vec<Alt>)> = Vec::new();
         let mut kids: Vec<partwise::Kid> = Vec::new();
@@ -7390,6 +7395,10 @@ impl Planner<'_, '_> {
                     continue;
                 }
                 partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
+                // the top join's foreign path, even where it isn't kept
+                // (the grouping's GetForeignUpperPaths reads the join
+                // relation's fdw_private)
+                fdw_top = solver.top_fdw.take();
                 pw_top = solver.pw_input();
                 // window functions with no window ORDER BY / PARTITION BY:
                 // every path goes up (create_window_paths, as
@@ -7553,6 +7562,8 @@ impl Planner<'_, '_> {
             .collect();
         // the cheapest partial path, for partial aggregation
         self.partial = partial.map(|s| b.build(&s));
+        self.fdw_input = (fdw_top.and_then(|f| Some((f.est?, f))))
+            .map(|(e, f)| b.build(&Shape::Foreign(Rc::new(f), top_rels.clone(), e)));
         self.pw_input = pw_top.map(|(s, keys, colls, _)| {
             let eager = (pw_eager.iter())
                 .map(|(i, alts)| {
@@ -8258,13 +8269,14 @@ impl Builder<'_> {
             relid: fr.relid,
             relids: relids.iter().copied().collect(),
             layout,
+            tlist: Vec::new(),
             qual,
             fdw: Box::new(ForeignScan {
                 private,
                 exprs,
                 operation: None,
                 remote: Vec::new(),
-                cost: None,
+                cost: None, sorted: false,
             }),
             cost: (est.startup, est.total, est.rows),
         }

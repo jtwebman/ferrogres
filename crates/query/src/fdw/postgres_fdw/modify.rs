@@ -66,6 +66,7 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
         qualify: 0,
         rels: &[],
         subqs: &[],
+        upper: false,
     };
     let attrs = cat.columns(relid);
     let target: Vec<i16> = match m.operation {
@@ -456,6 +457,7 @@ pub(super) fn plan_direct(d: &crate::fdw::DirectRel) -> Option<Vec<String>> {
         qualify: 0,
         rels: &[],
         subqs: &[],
+        upper: false,
     };
     // a `$n` needs the remote parameter list (ponytail: not pushed down)
     let needs_param = |q: &crate::nodes::Expr| {

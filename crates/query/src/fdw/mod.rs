@@ -180,8 +180,12 @@ pub(crate) struct FinalRel<'a> {
     pub relid: Oid,
     pub rels: &'a [(usize, Oid)],
     pub scan: &'a ForeignScan,
-    /// Its estimates: startup and total cost, rows.
+    /// Its estimates: startup and total cost, rows; its width.
     pub cost: (f64, f64, f64),
+    pub width: i32,
+    /// A grouping's ([`FdwRoutine::push_group`]'s scan): whether it is
+    /// sortable by GROUP BY with the ORDER BY a prefix of its keys.
+    pub group_sorted: Option<bool>,
     /// It has quals the executor checks (`local_conds`).
     pub local: bool,
     pub sort: Vec<SortSpec<'a>>,
@@ -190,6 +194,54 @@ pub(crate) struct FinalRel<'a> {
     pub limit_est: (f64, f64),
     /// FETCH FIRST ... WITH TIES.
     pub ties: bool,
+}
+
+/// What `GetForeignUpperPaths` (`UPPERREL_GROUP_AGG`) is given: a scan or
+/// join doing the whole FROM list, and the grouping above it.
+pub(crate) struct GroupRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub est: &'a crate::explain::Estimator<'a>,
+    pub cp: &'a Params,
+    /// The query level for `est`.
+    pub lvl: usize,
+    /// One of its foreign tables, and a join's base relations (empty: a
+    /// scan of `relid`).
+    pub relid: Oid,
+    pub rels: &'a [(usize, Oid)],
+    pub scan: &'a ForeignScan,
+    /// Its estimates: startup and total cost, rows.
+    pub cost: (f64, f64, f64),
+    /// It has quals the executor checks (`local_conds`).
+    pub local: bool,
+    /// The grouping target's expressions, each with its GROUP BY item's
+    /// `ressortgroupref` (0: not one).
+    pub target: Vec<(&'a Expr, u32)>,
+    /// HAVING, as a list of conditions.
+    pub having: Vec<Expr>,
+    /// The GROUP BY items as written (`groupClause`), by ref.
+    pub group: Vec<u32>,
+    /// The groups estimated (`estimate_num_groups` of the processed GROUP
+    /// BY), how many keys that is, and the aggregates' transition and
+    /// final costs (`get_agg_clause_costs`).
+    pub groups: f64,
+    pub ngroup_cols: usize,
+    pub trans: QualCost,
+    pub fin: QualCost,
+    /// The eval costs of the grouping's input target (its GROUP BY
+    /// expressions) and of its own target (`reltarget->cost`).
+    pub input_target: QualCost,
+    pub target_cost: QualCost,
+}
+
+/// The wrapper's scan of a grouping ([`FdwRoutine::push_group`]).
+pub(crate) struct GroupPlan {
+    pub scan: ForeignScan,
+    /// `fdw_scan_tlist`: what each output column is.
+    pub tlist: Vec<Expr>,
+    /// The HAVING conditions the executor checks.
+    pub local: Vec<Expr>,
+    /// Startup and total cost, rows.
+    pub cost: (f64, f64, f64),
 }
 
 /// `FdwRoutine`: a wrapper's callbacks.
@@ -250,6 +302,12 @@ pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignUpperPaths` of the ORDER BY and LIMIT stages: the scan
     /// doing them too, and its estimates (startup and total cost, rows).
     fn push_final(&self, _f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
+        None
+    }
+
+    /// `GetForeignUpperPaths` of the grouping stage: the scan doing the
+    /// grouping and aggregation too.
+    fn push_group(&self, _g: &GroupRel) -> Option<GroupPlan> {
         None
     }
 
@@ -461,7 +519,7 @@ pub(crate) fn scan_node(
             exprs,
             operation: None,
             remote,
-            cost: None,
+            cost: None, sorted: false,
         })),
     ))
 }

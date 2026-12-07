@@ -145,6 +145,7 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         qualify: 0,
         rels: &rels,
         subqs: &[],
+        upper: false,
     };
     let outer_join = matches!(jt, JoinType::Left | JoinType::Right | JoinType::Full);
     let mut joinclauses = Vec::new();
@@ -337,6 +338,7 @@ impl Out<'_> {
             qualify: 0,
             rels: if single { &[] } else { &rels },
             subqs: &subqs,
+            upper: false,
         };
         let mut d = Expr2Sql {
             cx: &cx,
