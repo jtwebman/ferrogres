@@ -2396,7 +2396,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks match.
 
 ### P2-70 VACUUM VERBOSE / ANALYZE VERBOSE output
-- status: todo
+- status: doing (p2-70)
 - deps: P2-69
 - owns: crates/query/src/vacuum.rs, crates/query/src/analyze* (INFO messages)
 - do: from P2-69: VERBOSE is accepted but prints nothing. Match vacuumlazy.c heap_vacuum_rel / lazy_vacuum's INFO report (pages, tuples removed/remain/dead not yet removable, removable cutoff, frozen, index scan stats, buffer usage, WAL usage, system usage line), index vacuum INFOs, and analyze.c do_analyze_rel's INFO lines; exact upstream msgids.
