@@ -1438,13 +1438,9 @@ fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
                 s.target_list.push(TargetEntry { resno, ..t.clone() });
                 crate::analyze::var(*o, resno, e.typ(), e.typmod(), e.collation())
             }
-            // not nulled, moving to a join: the expression itself
-            // (ponytail: stock keeps the PlaceHolderVar, shown in
-            // parentheses above where it's computed; a join's gives join
-            // 8421 an extra Result)
-            _ if !nulled && !matches!(at, JoinNode::Rel(o) if plain_table(q.rte(*o))) => {
-                result_output(&sub, t.resno).unwrap()
-            }
+            // not nulled: the expression itself (ponytail: stock keeps the
+            // PlaceHolderVar, shown in parentheses above where it's computed)
+            _ if !nulled => result_output(&sub, t.resno).unwrap(),
             // the table's scan's
             JoinNode::Rel(o) if plain_table(q.rte(*o)) => {
                 let attno = PHV_ATTNO
