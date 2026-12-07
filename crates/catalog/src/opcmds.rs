@@ -643,7 +643,10 @@ impl CatalogSnapshot {
 
     /// The `pg_amop` entries of a family.
     pub fn family_amops(&self, family: Oid) -> impl Iterator<Item = &PgAmop> {
-        self.rows.amop.iter().filter(move |a| a.amopfamily == family)
+        self.rows
+            .amop
+            .iter()
+            .filter(move |a| a.amopfamily == family)
     }
 
     /// The `pg_amproc` entries of a family.

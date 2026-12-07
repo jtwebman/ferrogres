@@ -1196,6 +1196,8 @@ fn opclass_options(
         "gtsvector_options" | "gtrgm_options" | "ghstore_options" => {
             |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0))
         }
+        "g_int_options" => |n: &str| (n == "numranges").then_some((b'i', 1.0, 252.0)),
+        "g_intbig_options" => |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0)),
         // brin_bloom_options, brin_minmax_multi_options
         "brin_bloom_options" => |n: &str| match n {
             "n_distinct_per_range" => Some((b'r', -1.0, i32::MAX as f64)),

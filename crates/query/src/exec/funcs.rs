@@ -2606,12 +2606,16 @@ fn amvalidate_cross_type(cx: &FnCx, id: Oid) -> Result<bool> {
         return Ok(true);
     }
     let fam = cat.opfamily(o.opcfamily).map_or("", |f| f.opfname.as_str());
-    cx.env()?.session.notices.borrow_mut().push(errors::PgError::new(
-        errors::Severity::Info,
-        sqlstate::INVALID_OBJECT_DEFINITION,
-        "operator family \"%s\" of access method %s is missing cross-type operator(s)",
-        errors::args![fam, if btree { "btree" } else { "hash" }],
-    ));
+    cx.env()?
+        .session
+        .notices
+        .borrow_mut()
+        .push(errors::PgError::new(
+            errors::Severity::Info,
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "operator family \"%s\" of access method %s is missing cross-type operator(s)",
+            errors::args![fam, if btree { "btree" } else { "hash" }],
+        ));
     Ok(false)
 }
 

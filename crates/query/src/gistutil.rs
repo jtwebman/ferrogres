@@ -120,6 +120,25 @@ pub(crate) fn column_opclass(
     if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
         return Ok(Arc::new(contrib::CubeGist));
     }
+    if p.probin.as_deref().map(contrib::library_stem) == Some("_int") {
+        let opt = |name: &str| {
+            attoptions.iter().find_map(|o| {
+                o.strip_prefix(name)?
+                    .strip_prefix('=')?
+                    .parse::<usize>()
+                    .ok()
+            })
+        };
+        return Ok(if p.prosrc == "g_intbig_consistent" {
+            Arc::new(contrib::IntBigGist {
+                siglen: siglen.unwrap_or(contrib::INTBIG_SIGLEN_DEFAULT),
+            })
+        } else {
+            Arc::new(contrib::IntGist {
+                num_ranges: opt("numranges").unwrap_or(contrib::INT_NUMRANGES_DEFAULT),
+            })
+        });
+    }
     if p.probin.as_deref().map(contrib::library_stem) == Some("seg") {
         return Ok(Arc::new(contrib::SegGist));
     }
