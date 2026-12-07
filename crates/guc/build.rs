@@ -32,7 +32,29 @@ fn main() {
         .expect("version in meson.build");
 
     let dat = read("src/backend/utils/misc/guc_parameters.dat");
-    let entries = parse_dat(&dat);
+    let mut entries = parse_dat(&dat);
+    // Ferrogres-only (DEVIATIONS.md): the client's message language, apart
+    // from the server log's `lc_messages`. Empty = follow lc_messages.
+    {
+        let e: HashMap<String, String> = [
+            ("name", "client_lc_messages"),
+            ("type", "string"),
+            ("context", "PGC_USERSET"),
+            ("group", "CLIENT_CONN_LOCALE"),
+            (
+                "short_desc",
+                "Sets the language in which messages are sent to the client.",
+            ),
+            ("long_desc", "An empty string means use lc_messages."),
+            ("boot_val", "\"\""),
+            ("flags", "GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let at = entries.partition_point(|x| x["name"].as_str() < "client_lc_messages");
+        entries.insert(at, e);
+    }
     let csrc: String = [
         "src/backend/utils/misc/guc_tables.c",
         "src/backend/access/transam/xlogrecovery.c",

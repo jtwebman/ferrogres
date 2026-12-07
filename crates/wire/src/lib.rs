@@ -434,14 +434,24 @@ pub fn check_protocol_version(version: u32) -> Result<(), PgError> {
 /// or older (elog.c `send_message_to_frontend`): type byte, then
 /// `"SEVERITY:  message\n"` NUL-terminated, no length word.
 pub fn encode_error_v2(e: &PgError, out: &mut Vec<u8>) {
+    encode_error_v2_in(e, out, None)
+}
+
+/// [`encode_error_v2`] translated in `cat`.
+pub fn encode_error_v2_in(e: &PgError, out: &mut Vec<u8>, cat: Option<&errors::Catalog>) {
     out.push(if e.severity >= Severity::Error {
         b'E'
     } else {
         b'N'
     });
-    // Severity is the localized name; English until translations land.
+    let sev = e.severity.name();
     put_cstr(
         out,
-        format!("{}:  {}\n", e.severity.name(), e.message.render()).as_bytes(),
+        format!(
+            "{}:  {}\n",
+            cat.map_or(sev, |c| c.gettext(sev)),
+            e.message.render_in(cat)
+        )
+        .as_bytes(),
     );
 }
