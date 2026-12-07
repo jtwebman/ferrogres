@@ -46,7 +46,6 @@ pub struct Cache {
     /// Nesting level of the topmost read-only local transaction (0: none).
     read_only_level: usize,
     cursor_number: u32,
-    prep_stmt_number: u32,
 }
 
 /// The transaction events postgres_fdw handles.
@@ -69,7 +68,11 @@ pub(crate) struct User<'a> {
 }
 
 /// `GetUserMapping`.
-pub(crate) fn user_mapping(cat: &CatalogSnapshot, userid: Oid, serverid: Oid) -> Result<&PgUserMapping> {
+pub(crate) fn user_mapping(
+    cat: &CatalogSnapshot,
+    userid: Oid,
+    serverid: Oid,
+) -> Result<&PgUserMapping> {
     cat.user_mapping(userid, serverid)
         .or_else(|| cat.user_mapping(0, serverid))
         .ok_or_else(|| {
@@ -77,12 +80,13 @@ pub(crate) fn user_mapping(cat: &CatalogSnapshot, userid: Oid, serverid: Oid) ->
                 sqlstate::UNDEFINED_OBJECT,
                 "user mapping not found for user \"%s\", server \"%s\"",
                 crate::foreigncmds::mapping_user_name(cat, userid),
-                cat.server_by_oid(serverid).map_or("", |s| s.srvname.as_str())
+                cat.server_by_oid(serverid)
+                    .map_or("", |s| s.srvname.as_str())
             )
         })
 }
 
-fn opt<'a>(list: &'a Option<Vec<String>>, name: &str) -> Option<String> {
+fn opt(list: &Option<Vec<String>>, name: &str) -> Option<String> {
     list.iter()
         .flatten()
         .map(|o| crate::fdw::untransform(o))
@@ -119,8 +123,7 @@ pub(crate) fn get_connection(u: &User, will_prep_stmt: bool) -> Result<PgConn> {
             mapping: None,
         });
         reject_incomplete(u.cat, e)?;
-        if e.conn.is_some() && (e.server.as_ref() != server || e.mapping.as_ref() != Some(u.um))
-        {
+        if e.conn.is_some() && (e.server.as_ref() != server || e.mapping.as_ref() != Some(u.um)) {
             e.invalidated = true;
         }
         if e.conn.is_some() && e.invalidated && e.xact_depth == 0 {
@@ -180,7 +183,10 @@ fn connect_pg_server(u: &User) -> Result<Conn> {
     let srvname = server.map_or("", |s| s.srvname.as_str());
     // construct_connection_params
     let mut opts: Vec<(String, String)> = Vec::new();
-    for list in [server.and_then(|s| s.srvoptions.as_ref()), u.um.umoptions.as_ref()] {
+    for list in [
+        server.and_then(|s| s.srvoptions.as_ref()),
+        u.um.umoptions.as_ref(),
+    ] {
         for o in list.into_iter().flatten() {
             let (k, v) = crate::fdw::untransform(o);
             if super::option::is_libpq_option(&k) {
@@ -188,13 +194,22 @@ fn connect_pg_server(u: &User) -> Result<Conn> {
             }
         }
     }
-    let guc_app = u.env.guc.guc().get("postgres_fdw.application_name").filter(|s| !s.is_empty());
+    let guc_app = u
+        .env
+        .guc
+        .guc()
+        .get("postgres_fdw.application_name")
+        .filter(|s| !s.is_empty());
     if let Some(a) = guc_app {
         opts.push(("application_name".into(), a));
     }
     if let Some(i) = opts.iter().rposition(|(k, _)| k == "application_name") {
         let app = u.env.guc.guc().get("application_name").unwrap_or_default();
-        let db = u.cat.database(u.cat.db.oid).map(|d| d.datname.clone()).unwrap_or_default();
+        let db = u
+            .cat
+            .database(u.cat.db.oid)
+            .map(|d| d.datname.clone())
+            .unwrap_or_default();
         let user = u.cat.role_name(u.env.role);
         let pid = u.env.session.backend_pid;
         let v = super::option::process_appname(&opts[i].1, &app, pid, &db, &user);
@@ -277,7 +292,11 @@ fn begin_remote_xact(u: &User) -> Result<()> {
     // stands for it (differs only for a read-only mode set in an
     // enclosing level after the remote transaction started).
     if u.env.read_only && c.read_only_level == 0 {
-        c.read_only_level = if u.env.xact.nest_level() == 0 { 1 } else { curlevel };
+        c.read_only_level = if u.env.xact.nest_level() == 0 {
+            1
+        } else {
+            curlevel
+        };
     }
     let read_only_level = c.read_only_level;
     let e = c.entries.get_mut(&u.um.oid).unwrap();
@@ -287,7 +306,11 @@ fn begin_remote_xact(u: &User) -> Result<()> {
         let ro = read_only_level == 1;
         let mut sql = format!(
             "START TRANSACTION ISOLATION LEVEL {}",
-            if serializable { "SERIALIZABLE" } else { "REPEATABLE READ" }
+            if serializable {
+                "SERIALIZABLE"
+            } else {
+                "REPEATABLE READ"
+            }
         );
         if ro {
             sql.push_str(" READ ONLY");
@@ -331,7 +354,8 @@ fn reject_incomplete(cat: &CatalogSnapshot, e: &Entry) -> Result<()> {
     Err(error!(
         sqlstate::CONNECTION_EXCEPTION,
         "connection to server \"%s\" cannot be used due to abort cleanup failure",
-        cat.server_by_oid(e.serverid).map_or("", |s| s.srvname.as_str())
+        cat.server_by_oid(e.serverid)
+            .map_or("", |s| s.srvname.as_str())
     ))
 }
 
@@ -340,13 +364,6 @@ pub(crate) fn cursor_number(cache: &RefCell<Cache>) -> u32 {
     let mut c = cache.borrow_mut();
     c.cursor_number += 1;
     c.cursor_number
-}
-
-/// `GetPrepStmtNumber`.
-pub(crate) fn prep_stmt_number(cache: &RefCell<Cache>) -> u32 {
-    let mut c = cache.borrow_mut();
-    c.prep_stmt_number += 1;
-    c.prep_stmt_number
 }
 
 /// `pgfdw_get_result`: the last result of the query in progress, waiting
@@ -377,7 +394,11 @@ pub(crate) fn get_result(conn: &mut Conn, cancel: Option<&AtomicBool>) -> Result
 }
 
 /// `pgfdw_exec_query`.
-pub(crate) fn exec_query(conn: &mut Conn, sql: &str, cancel: Option<&AtomicBool>) -> Result<PgResult> {
+pub(crate) fn exec_query(
+    conn: &mut Conn,
+    sql: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<PgResult> {
     if !conn.send_query(sql) {
         return Ok(PgResult::client_error(conn.error_message()));
     }
@@ -385,7 +406,11 @@ pub(crate) fn exec_query(conn: &mut Conn, sql: &str, cancel: Option<&AtomicBool>
 }
 
 /// `do_sql_command`.
-pub(crate) fn do_sql_command(conn: &mut Conn, sql: &str, cancel: Option<&AtomicBool>) -> Result<()> {
+pub(crate) fn do_sql_command(
+    conn: &mut Conn,
+    sql: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     if !conn.send_query(sql) {
         return Err(report(conn, None, Some(sql)));
     }
@@ -550,7 +575,10 @@ fn abort_cleanup(e: &mut Entry, conn: &mut Conn, toplevel: bool, warnings: &mut 
         return;
     }
     if toplevel {
-        if e.have_prep_stmt && e.have_error && !exec_cleanup_query(conn, "DEALLOCATE ALL", true, warnings) {
+        if e.have_prep_stmt
+            && e.have_error
+            && !exec_cleanup_query(conn, "DEALLOCATE ALL", true, warnings)
+        {
             return;
         }
         e.have_prep_stmt = false;
@@ -589,7 +617,12 @@ fn drain(conn: &mut Conn) -> bool {
 }
 
 /// `pgfdw_exec_cleanup_query`.
-fn exec_cleanup_query(conn: &mut Conn, sql: &str, ignore_errors: bool, warnings: &mut Vec<PgError>) -> bool {
+fn exec_cleanup_query(
+    conn: &mut Conn,
+    sql: &str,
+    ignore_errors: bool,
+    warnings: &mut Vec<PgError>,
+) -> bool {
     if !conn.send_query(sql) {
         let mut w = report(conn, None, Some(sql));
         w.severity = Severity::Warning;
@@ -622,22 +655,12 @@ fn exec_cleanup_query(conn: &mut Conn, sql: &str, ignore_errors: bool, warnings:
     }
 }
 
-/// `pgfdw_report_error` with `have_error` set, for the scan and modify
-/// code: mark the entry of `conn`.
-pub(crate) fn mark_error(cache: &RefCell<Cache>, conn: &PgConn) {
-    for e in cache.borrow_mut().entries.values_mut() {
-        if e.conn.as_ref().is_some_and(|c| Rc::ptr_eq(c, conn)) {
-            e.have_error = true;
-        }
-    }
-}
+/// (server name, user name, valid, used in xact, remote pid)
+pub(crate) type ConnInfo = (Option<String>, Option<String>, bool, bool, i32);
 
 /// `postgres_fdw_get_connections(_1_2)`: (server name, user name, valid,
 /// used in xact, closed, remote pid) of each open connection.
-pub(crate) fn connections(
-    cat: &CatalogSnapshot,
-    cache: &RefCell<Cache>,
-) -> Vec<(Option<String>, Option<String>, bool, bool, i32)> {
+pub(crate) fn connections(cat: &CatalogSnapshot, cache: &RefCell<Cache>) -> Vec<ConnInfo> {
     let mut c = cache.borrow_mut();
     let mut out = Vec::new();
     for (umid, e) in c.entries.iter_mut() {

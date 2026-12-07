@@ -274,10 +274,7 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
     }
     if state > outer.state {
         *outer = Loc { collation, state };
-    } else if state == outer.state
-        && state == Collate::Safe
-        && collation != outer.collation
-    {
+    } else if state == outer.state && state == Collate::Safe && collation != outer.collation {
         if outer.collation == DEFAULT_COLLATION {
             outer.collation = collation;
         } else if collation != DEFAULT_COLLATION {
@@ -391,7 +388,8 @@ pub(crate) fn relation(cat: &CatalogSnapshot, relid: Oid) -> String {
         rel.and_then(|r| cat.namespace(r.relnamespace))
             .map_or_else(String::new, |n| n.nspname.clone())
     });
-    let name = get("table_name").unwrap_or_else(|| rel.map_or_else(String::new, |r| r.relname.clone()));
+    let name =
+        get("table_name").unwrap_or_else(|| rel.map_or_else(String::new, |r| r.relname.clone()));
     format!("{}.{}", quote_ident(&nsp), quote_ident(&name))
 }
 
@@ -421,7 +419,10 @@ fn column_ref(cx: &Ctx, buf: &mut String, attnum: i16) {
         0 => {
             let all: Vec<i16> = live_columns(cx.cat, cx.relid);
             if cx.qualify > 0 {
-                buf.push_str(&format!("CASE WHEN (r{}.*)::text IS NOT NULL THEN ", cx.qualify));
+                buf.push_str(&format!(
+                    "CASE WHEN (r{}.*)::text IS NOT NULL THEN ",
+                    cx.qualify
+                ));
             }
             buf.push_str("ROW(");
             target_list(cx, buf, &all, false);
@@ -672,8 +673,13 @@ impl Expr2Sql<'_, '_> {
         let ext = output(cat, c.consttype, d);
         let (mut isfloat, mut isstring) = (false, false);
         match c.consttype {
-            typoid::INT2 | typoid::INT4 | typoid::INT8 | typoid::OID | typoid::FLOAT4
-            | typoid::FLOAT8 | 1700 => {
+            typoid::INT2
+            | typoid::INT4
+            | typoid::INT8
+            | typoid::OID
+            | typoid::FLOAT4
+            | typoid::FLOAT8
+            | 1700 => {
                 if ext.chars().all(|ch| "0123456789+-eE.".contains(ch)) {
                     if ext.starts_with('+') || ext.starts_with('-') {
                         self.buf.push_str(&format!("({ext})"));
@@ -749,7 +755,9 @@ impl Expr2Sql<'_, '_> {
             return;
         };
         if p.pronamespace != PG_CATALOG {
-            let n = cat.namespace(p.pronamespace).map_or("", |n| n.nspname.as_str());
+            let n = cat
+                .namespace(p.pronamespace)
+                .map_or("", |n| n.nspname.as_str());
             self.buf.push_str(&format!("{}.", quote_ident(n)));
         }
         self.buf.push_str(&quote_ident(&p.proname));
@@ -762,7 +770,9 @@ impl Expr2Sql<'_, '_> {
             return;
         };
         if o.oprnamespace != PG_CATALOG {
-            let n = cat.namespace(o.oprnamespace).map_or("", |n| n.nspname.as_str());
+            let n = cat
+                .namespace(o.oprnamespace)
+                .map_or("", |n| n.nspname.as_str());
             self.buf
                 .push_str(&format!("OPERATOR({}.{})", quote_ident(n), o.oprname));
         } else {

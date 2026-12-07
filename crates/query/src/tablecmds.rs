@@ -2835,7 +2835,8 @@ fn exec_cmd<'a>(
             tab.cur = crate::foreigncmds::alter_foreign_table_options(&tab.cur, ctx, relid, &defs)?;
         }
         Work::ColumnFdwOptions(col, defs) => {
-            tab.cur = crate::foreigncmds::alter_column_fdw_options(&tab.cur, ctx, relid, col, &defs)?;
+            tab.cur =
+                crate::foreigncmds::alter_column_fdw_options(&tab.cur, ctx, relid, col, &defs)?;
         }
         Work::Owner(owner) => {
             let r = tab.cur.rel(relid).unwrap();

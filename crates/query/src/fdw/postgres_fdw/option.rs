@@ -80,10 +80,7 @@ pub(crate) fn validator(
     for o in opts {
         let (name, value) = crate::fdw::untransform(o);
         if !options().any(|(k, c, _)| c == catalog && k == name) {
-            let valid: Vec<&str> = options()
-                .filter(|o| o.1 == catalog)
-                .map(|o| o.0)
-                .collect();
+            let valid: Vec<&str> = options().filter(|o| o.1 == catalog).map(|o| o.0).collect();
             return Err(crate::foreigncmds::invalid_option(
                 sqlstate::FDW_INVALID_OPTION_NAME,
                 &name,
@@ -91,8 +88,14 @@ pub(crate) fn validator(
             ));
         }
         match name.as_str() {
-            "use_remote_estimate" | "updatable" | "truncatable" | "async_capable"
-            | "parallel_commit" | "parallel_abort" | "keep_connections" | "import_stats"
+            "use_remote_estimate"
+            | "updatable"
+            | "truncatable"
+            | "async_capable"
+            | "parallel_commit"
+            | "parallel_abort"
+            | "keep_connections"
+            | "import_stats"
             | "use_scram_passthrough" => {
                 crate::dblink::def_get_boolean(&name, &value)?;
             }

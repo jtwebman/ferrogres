@@ -99,7 +99,8 @@ impl FdwRoutine for PostgresFdw {
         let o = rel_options(rel.cat, rel.relid);
         let retrieved = clamp_row_est(size.tuples);
         let mut startup = restrict.startup;
-        let run = cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + restrict.per_tuple) * size.tuples;
+        let run =
+            cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + restrict.per_tuple) * size.tuples;
         let mut total = startup + run;
         startup += o.fdw_startup_cost;
         total += o.fdw_startup_cost + o.fdw_tuple_cost * retrieved + cp.cpu_tuple_cost * retrieved;
@@ -146,7 +147,11 @@ impl FdwRoutine for PostgresFdw {
             .get(1)
             .map(|s| s.split(',').filter_map(|a| a.parse().ok()).collect())
             .unwrap_or_default();
-        let fetch_size = scan.private.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+        let fetch_size = scan
+            .private
+            .get(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100);
         Ok(Box::new(Scan {
             conn,
             relid,
@@ -193,7 +198,8 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
     let needs_param = |q: &Expr| {
         let mut found = false;
         crate::nodes::walk_expr(q, 0, &mut |e, depth| {
-            found |= matches!(e, Expr::Param(_)) || matches!(e, Expr::Var(v) if v.varlevelsup as u32 > depth);
+            found |=
+                matches!(e, Expr::Param(_)) || matches!(e, Expr::Var(v) if v.varlevelsup > depth);
             !found
         });
         found
@@ -274,7 +280,8 @@ impl Scan {
         };
         let n = res.rows.len();
         for r in 0..n {
-            self.rows.push_back(make_row(cx, self.relid, &self.retrieved, &res, r)?);
+            self.rows
+                .push_back(make_row(cx, self.relid, &self.retrieved, &res, r)?);
         }
         self.eof = n < self.fetch_size;
         Ok(())
@@ -321,7 +328,10 @@ pub(crate) fn make_row(
         };
         let v = typeio::input(&cx.io, typ, s, typmod).map_err(|mut e| {
             if e.context.is_none() {
-                let relname = cat.rel(relid).map_or("", |r| r.relname.as_str()).to_string();
+                let relname = cat
+                    .rel(relid)
+                    .map_or("", |r| r.relname.as_str())
+                    .to_string();
                 let ctx = match a {
                     -1 => format!("column \"ctid\" of foreign table \"{relname}\""),
                     a => format!(
@@ -364,7 +374,6 @@ impl ForeignScanState for Scan {
     fn end(&mut self, _cx: &ExecCx) -> Result<()> {
         self.close()
     }
-
 }
 
 impl Drop for Scan {
@@ -395,20 +404,12 @@ pub(crate) fn native(prosrc: &str) -> Option<Native> {
 
 /// Whether `prosrc` is a postgres_fdw symbol (`CREATE FUNCTION`'s check).
 pub(crate) fn is_symbol(prosrc: &str) -> bool {
-    native(prosrc).is_some()
-        || matches!(prosrc, "postgres_fdw_handler" | "postgres_fdw_validator")
+    native(prosrc).is_some() || matches!(prosrc, "postgres_fdw_handler" | "postgres_fdw_validator")
 }
 
 /// `postgres_fdw_get_connections_internal`.
 fn get_connections(cx: &FnCx, v12: bool) -> Result<Rows> {
     let env = cx.env()?;
-    let ncols = cx.coldefs.len();
-    if ncols != if v12 { 6 } else { 2 } {
-        return Err(error!(
-            sqlstate::INTERNAL_ERROR,
-            "incorrect number of output arguments"
-        ));
-    }
     let text = |s: Option<String>| s.map(|s| Datum::from_bytes(s.as_bytes()));
     let rows: Vec<Result<Row>> = connection::connections(cx.io.cat, &env.session.pgfdw)
         .into_iter()
@@ -464,7 +465,10 @@ fn fdw_connection(cx: &FnCx, args: &[Option<Datum>]) -> Result<Option<Datum>> {
     let um = connection::user_mapping(cat, userid, serverid)?;
     let srv = cat.server_by_oid(serverid);
     let mut buf = String::new();
-    for list in [srv.and_then(|s| s.srvoptions.as_ref()), um.umoptions.as_ref()] {
+    for list in [
+        srv.and_then(|s| s.srvoptions.as_ref()),
+        um.umoptions.as_ref(),
+    ] {
         for o in list.into_iter().flatten() {
             let (k, v) = super::untransform(o);
             if option::is_libpq_option(&k) {
