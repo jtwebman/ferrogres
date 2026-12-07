@@ -12,8 +12,7 @@
 //! for that at every heap page.
 //!
 //! ponytail: no work items (BRIN summarize), no orphaned temp table
-//! cleanup, no log_autovacuum_min_duration report, no cancel of a worker
-//! blocking someone's lock, and the configuration is read once at start
+//! cleanup, and the configuration is read once at start
 //! (there is no reload).
 
 use crate::session::{Registered, Session, encoding_name, log, panic_error};
@@ -544,6 +543,8 @@ struct Job {
     /// autovacuum_vacuum_cost_delay / _limit reloptions (-1 / 0: unset).
     cost_delay: f64,
     cost_limit: i32,
+    /// log_autovacuum_min_duration, log_autoanalyze_min_duration.
+    log_ms: (i32, i32),
 }
 
 fn recheck(
@@ -576,6 +577,15 @@ fn recheck(
         freeze,
         cost_delay: relopt(opts, "autovacuum_vacuum_cost_delay").unwrap_or(-1.0),
         cost_limit: relopt(opts, "autovacuum_vacuum_cost_limit").unwrap_or(0),
+        // -1 in the reloption: the GUC's
+        log_ms: (
+            relopt(opts, "log_autovacuum_min_duration")
+                .filter(|v| *v >= 0)
+                .unwrap_or(shared.guc.int("log_autovacuum_min_duration")),
+            relopt(opts, "log_autoanalyze_min_duration")
+                .filter(|v| *v >= 0)
+                .unwrap_or(shared.guc.int("log_autoanalyze_min_duration")),
+        ),
     })
 }
 
@@ -679,6 +689,7 @@ fn run_table(
         format!("ANALYZE (SKIP_LOCKED) {name}")
     };
     sess.query.wraparound.set(need.vacuum && need.wraparound);
+    sess.query.autovacuum_log_ms.set(job.log_ms);
     if let Err(mut e) = run(sess, out, io, &sql) {
         if sess.flags.terminate.load(Ordering::SeqCst) {
             return;
@@ -703,9 +714,9 @@ fn run_table(
     }
 }
 
-/// Runs one statement as a simple query (its output and notices go
-/// nowhere). An error aborts the transaction and is returned.
-// ponytail: stock logs some notices (a lock not available) at LOG.
+/// Runs one statement as a simple query (its output goes nowhere, its
+/// notices to the server log). An error aborts the transaction and is
+/// returned.
 fn run(sess: &mut Session, out: &mut Vec<u8>, io: &mut NoClient, sql: &str) -> Result<(), PgError> {
     sess.flags.cancel.store(false, Ordering::SeqCst);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

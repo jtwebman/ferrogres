@@ -179,10 +179,16 @@ impl<S: Read + Write> Conn<S> {
 /// HINT and CONTEXT lines.
 pub fn log(e: &PgError) {
     // ponytail: plain stderr, English, no log_line_prefix; a real logger later.
-    let mut out = e.to_string();
-    for (label, m) in [("DETAIL", &e.detail), ("HINT", &e.hint), ("CONTEXT", &e.context)] {
+    // append_with_tabs: a tab after each newline in a message
+    let tabs = |s: String| s.replace('\n', "\n\t");
+    let mut out = tabs(e.to_string());
+    for (label, m) in [
+        ("DETAIL", &e.detail),
+        ("HINT", &e.hint),
+        ("CONTEXT", &e.context),
+    ] {
         if let Some(m) = m {
-            out += &format!("\n{label}:  {}", m.render());
+            out += &format!("\n{label}:  {}", tabs(m.render()));
         }
     }
     eprintln!("{out}");

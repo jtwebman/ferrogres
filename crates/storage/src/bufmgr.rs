@@ -269,6 +269,36 @@ thread_local! {
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
 }
 
+/// This thread's shared buffer hits, reads and buffers dirtied
+/// (`pgBufferUsage`'s `shared_blks_hit`, `_read`, `_dirtied`), what
+/// vacuum's cost balance and report count.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct BufferUsage {
+    pub hits: u64,
+    pub reads: u64,
+    pub dirtied: u64,
+}
+
+thread_local! {
+    // ponytail: per thread like RING; local buffers aren't counted.
+    static USAGE: std::cell::Cell<BufferUsage> = const {
+        std::cell::Cell::new(BufferUsage { hits: 0, reads: 0, dirtied: 0 })
+    };
+}
+
+/// This thread's [`BufferUsage`] so far.
+pub fn buffer_usage() -> BufferUsage {
+    USAGE.with(|u| u.get())
+}
+
+fn count_usage(f: impl FnOnce(&mut BufferUsage)) {
+    USAGE.with(|u| {
+        let mut v = u.get();
+        f(&mut v);
+        u.set(v);
+    });
+}
+
 fn ring_ctx() -> Option<usize> {
     RING.with(|r| r.borrow().as_ref().map(|r| r.ctx))
 }
@@ -494,6 +524,7 @@ impl Shared {
         let part = rd(&self.parts[partition(tag)]);
         let &i = part.get(tag)?;
         self.pin(i, ring);
+        count_usage(|u| u.hits += 1);
         Some(i)
     }
 
@@ -554,8 +585,8 @@ impl Shared {
             let mut s = wr(&self.slots[i]);
             s.page = Some(page);
             s.held = false;
-            if dirty {
-                self.state[i].fetch_or(BM_DIRTY, Ordering::Release);
+            if dirty && self.state[i].fetch_or(BM_DIRTY, Ordering::Release) & BM_DIRTY == 0 {
+                count_usage(|u| u.dirtied += 1);
             }
         }
         self.wake();
@@ -866,6 +897,7 @@ impl Shared {
         if let Some(c) = ring_ctx() {
             lk(&self.counters).ctx[c].reads += 1;
         }
+        count_usage(|u| u.reads += 1);
         let (rel, fork, blk) = tag;
         if let Err(e) = smgr.read_block(&rel, fork, blk, &mut page) {
             match idx {

@@ -4670,14 +4670,36 @@ fn xid_wraparound() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
-/// Appends `conf` to `s`'s postgresql.conf and restarts it.
-fn reconfigure(bin: &Path, s: &mut Server, stock: bool, conf: &str) {
+/// Appends `conf` to `s`'s postgresql.conf and restarts it with its server
+/// log kept; the log file.
+fn reconfigure_logged(bin: &Path, s: &mut Server, stock: bool, conf: &str) -> PathBuf {
     stop(bin, s);
     let path = s.dir.join("data/postgresql.conf");
-    let mut c = std::fs::read_to_string(&path).unwrap();
-    c += conf;
+    let c = std::fs::read_to_string(&path).unwrap() + conf;
     std::fs::write(&path, c).unwrap();
-    restart(bin, s, stock);
+    if stock {
+        restart(bin, s, true);
+        return s.dir.join("log");
+    }
+    s.child = Some(spawn_ours(s));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.dir.join("ferro.log")
+}
+
+/// Reads `log` until it contains `want`, for at most `secs` seconds.
+fn wait_log(log: &Path, want: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let t = std::fs::read_to_string(log).unwrap_or_default();
+        if t.contains(want) || Instant::now() > deadline {
+            return t;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Runs `sql` on `s` until its output contains `want`, for at most
@@ -4696,7 +4718,8 @@ fn poll(s: &Server, sql: &str, want: &str, secs: u64) -> String {
 /// P2-64: autovacuum (autovacuum_naptime = 1s), on stock and ours: after
 /// a DELETE the table is vacuumed (no dead tuples left, last_autovacuum
 /// set) and analyzed (reltuples = the live rows), and pg_stat_activity
-/// shows the launcher.
+/// shows the launcher. The table's log_autovacuum_min_duration and
+/// log_autoanalyze_min_duration = 0 log both reports (P2-65).
 #[test]
 fn autovacuum_cleans() {
     let Some(bin) = bindir() else {
@@ -4706,10 +4729,11 @@ fn autovacuum_cleans() {
     let (mut stock, mut ours) = both(&bin);
     let mut outs = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
-        reconfigure(&bin, s, is_stock, "autovacuum_naptime = 1\n");
+        let log = reconfigure_logged(&bin, s, is_stock, "autovacuum_naptime = 1\n");
         let out = s.psql(&[
             "-c",
-            "create table av (a int, b text)",
+            "create table av (a int, b text) with \
+             (log_autovacuum_min_duration = 0, log_autoanalyze_min_duration = 0)",
             "-c",
             "insert into av select g, md5(g::text) from generate_series(1, 2000) g",
             "-c",
@@ -4725,9 +4749,22 @@ fn autovacuum_cleans() {
             "-c",
             "select backend_type from pg_stat_activity where backend_type = 'autovacuum launcher'",
         ]);
+        let vac = "LOG:  automatic vacuum of table \"postgres.public.av\": index scans: 0\n";
+        let ana = "LOG:  automatic analyze of table \"postgres.public.av\"\n";
+        wait_log(&log, vac, 20);
+        let text = wait_log(&log, ana, 20);
+        for want in [vac, ana, "\n\tbuffer usage: "] {
+            out += &format!("{}: {}\n", want.trim(), text.contains(want));
+        }
         outs.push(out);
     }
-    assert_eq!(outs[0], "t|t|0|1000|t|1000\nautovacuum launcher\n");
+    assert_eq!(
+        outs[0],
+        "t|t|0|1000|t|1000\nautovacuum launcher\n\
+         LOG:  automatic vacuum of table \"postgres.public.av\": index scans: 0: true\n\
+         LOG:  automatic analyze of table \"postgres.public.av\": true\n\
+         buffer usage:: true\n"
+    );
     assert_eq!(outs[0], outs[1]);
 }
 
@@ -4798,23 +4835,9 @@ fn autovacuum_cancel() {
     let (mut stock, mut ours) = both(&bin);
     let mut outs = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
-        stop(&bin, s);
-        let path = s.dir.join("data/postgresql.conf");
-        let conf = std::fs::read_to_string(&path).unwrap()
-            + "autovacuum_naptime = 1\nautovacuum_vacuum_cost_delay = 100\nautovacuum_vacuum_cost_limit = 1\n";
-        std::fs::write(&path, conf).unwrap();
-        let log = if is_stock {
-            restart(&bin, s, true);
-            s.dir.join("log")
-        } else {
-            s.child = Some(spawn_ours(s));
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !s.socket().exists() {
-                assert!(Instant::now() < deadline, "ferrogres did not start");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            s.dir.join("ferro.log")
-        };
+        let conf = "autovacuum_naptime = 1\nautovacuum_vacuum_cost_delay = 100\n\
+                    autovacuum_vacuum_cost_limit = 1\n";
+        let log = reconfigure_logged(&bin, s, is_stock, conf);
         let out = s.psql(&[
             "-c",
             "create table small (a int) with (autovacuum_enabled = off)",
@@ -4846,14 +4869,7 @@ fn autovacuum_cancel() {
             "-c",
             "alter table big add column c int",
         ]);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let text = loop {
-            let t = std::fs::read_to_string(&log).unwrap_or_default();
-            if t.contains("canceling autovacuum task") || Instant::now() > deadline {
-                break t;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        let text = wait_log(&log, "canceling autovacuum task", 20);
         for want in [
             "ERROR:  canceling autovacuum task",
             "automatic vacuum of table \"postgres.public.big\"",

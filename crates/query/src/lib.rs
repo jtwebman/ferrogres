@@ -310,6 +310,10 @@ pub struct Session {
     /// The autovacuum worker's VACUUM is for wraparound
     /// (`PROC_VACUUM_FOR_WRAPAROUND`): lock waiters don't cancel it.
     pub wraparound: Cell<bool>,
+    /// The autovacuum worker's `log_autovacuum_min_duration` and
+    /// `log_autoanalyze_min_duration` for the running table (ms; -1: no
+    /// report).
+    pub autovacuum_log_ms: Cell<(i32, i32)>,
     /// `on_commits`: ON COMMIT DELETE ROWS / DROP tables, each with the
     /// transaction that created it.
     pub(crate) on_commit: RefCell<Vec<OnCommit>>,
