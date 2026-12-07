@@ -16,6 +16,10 @@ create table big as
   select g as id, g % 1000 as k, md5(g::text) as t from generate_series(1, 40000) g;
 create table big2 as
   select g * 2 as id, g % 700 as k, md5((g * 7)::text) as t from generate_series(1, 25000) g;
+-- no statistics for big.k: a hash join's skew buckets come from the outer
+-- key's most common values, and stock's random ANALYZE sample sometimes
+-- yields enough of them (>= 1% of the rows) to use skew, which we lack
+alter table big alter column k set statistics 0;
 analyze big;
 analyze big2;
 set max_parallel_workers_per_gather = 0;
