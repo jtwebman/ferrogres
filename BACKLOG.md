@@ -2417,7 +2417,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test with LATIN1 and EUC_JP databases and LATIN1/SJIS clients: bytes on the wire, on disk (pageinspect), chr/ascii/octet_length/convert_* match stock.
 
 ### P2-71 hash join skew buckets (ExecHashBuildSkewHash)
-- status: doing (p2-71)
+- status: doing (p2-71 done on branch, unmerged: skew buckets (build/probe/remove, not for parallel-aware hash, skew column recorded by the planner for single-clause plain-column outer keys); ANALYZE sampling now acquire_sample_rows (block sampler + reservoir, random seed per call) instead of a deterministic OID/PID-seeded scan; stock test hash_skew. work_mem_spill keeps statistics 0: both servers now sample randomly (stock tests that ANALYZE tables > 30000 rows and depend on stats can flake). Gaps: skew matched flags on rescan; inherited ANALYZE samples children in full)
 - deps: none
 - owns: crates/query/src/exec/hashjoin.rs (and hash table build)
 - do: from P0-11: we never build skew buckets, so when the outer key's MCVs cover >= SKEW_MIN_OUTER_FRACTION (1%) of outer rows stock's hash join output order (and batch/spill behaviour, EXPLAIN ANALYZE batch counts, work_mem accounting incl. SKEW_HASH_MEM_PERCENT) differs from ours. Port nodeHash.c ExecHashBuildSkewHash / ExecHashSkewTableInsert / ExecHashRemoveNextSkewBucket / ExecHashGetSkewBucket and nodeHashjoin.c's skew probe. Also seen: our ANALYZE produced exactly 6 MCVs for big.k every run where stock's random sample gives 1-9: check our sampling (analyze.c acquire_sample_rows + reservoir) is random like stock's.
