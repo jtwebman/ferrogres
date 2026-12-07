@@ -916,6 +916,9 @@ struct Flat<'a> {
     req: HashMap<usize, BTreeSet<usize>>,
     /// The PlaceHolderVars' `ph_eval_at`.
     phvs: Vec<BTreeSet<usize>>,
+    /// The constant FALSE quals of a flattened nullable side of one table:
+    /// that table's restrictions (process_implied_equality's qualscope).
+    gating: Vec<(usize, usize)>,
 }
 
 impl Flat<'_> {
@@ -1009,9 +1012,19 @@ impl Flat<'_> {
         problem_rels(&l, &mut syn_l);
         problem_rels(&r, &mut syn_r);
         let size = l.items.len() + r.items.len();
+        // (a nullable side of one table proven empty: its relation's)
+        let one = match &r.items[..] {
+            [Item::Rel(x)]
+                if r.ojs.is_empty()
+                    && r.consts.iter().all(|&c| is_const_false(&self.clauses[c])) =>
+            {
+                Some(*x)
+            }
+            _ => None,
+        };
         let flat = jointype == JoinType::Left
             && l.consts.is_empty()
-            && r.consts.is_empty()
+            && (r.consts.is_empty() || one.is_some())
             && size <= COLLAPSE_LIMIT
             && *n + size - 1 <= COLLAPSE_LIMIT
             // (a LATERAL reference out of the nullable side only into the
@@ -1035,6 +1048,9 @@ impl Flat<'_> {
                 strict_rels,
             })));
             return;
+        }
+        if let Some(x) = one {
+            self.gating.extend(r.consts.iter().map(|&c| (x, c)));
         }
         *n += size - 1;
         // make_outerjoininfo
@@ -2444,8 +2460,7 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
-    /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail:
-    /// never for semi or anti joins (no parameterized paths for them).
+    /// `o`, caching by `keys` (`binary`: compared bytewise).
     fn memoize_path(
         &self,
         s: &JoinSides,
@@ -2625,8 +2640,10 @@ impl<'a> Solver<'_, 'a> {
                     *x
                 };
                 let rows = self.est.est(self.plan_of(top, 0), LVL).rows;
+                // (adjust_rowcount_for_semijoins: a child relation is in
+                // no semi join's syn_lefthand)
                 (self.semi_unique.borrow().iter())
-                    .filter(|(rhs, _)| rhs.contains(x) && !rhs.contains(&r))
+                    .filter(|(rhs, _)| self.kid.is_none() && rhs.contains(x) && !rhs.contains(&r))
                     .fold(rows, |n, u| n.min(u.1))
             })
             .fold(f64::INFINITY, f64::min);
@@ -3335,7 +3352,11 @@ impl<'a> Solver<'_, 'a> {
             let pps = if !s.grouped_inner
                 && matches!(
                     s.jointype,
-                    JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::UniqueOuter
+                        | JoinType::Semi
+                        | JoinType::Anti
                 ) {
                 self.param_paths(s)
             } else {
@@ -5439,8 +5460,12 @@ impl Planner<'_, '_> {
                     false => p.eval_at.clone(),
                 })
                 .collect(),
+            gating: Vec::new(),
         };
         let top = f.problem(top);
+        for (x, c) in f.gating {
+            self.pushed.entry(x).or_default().push(b.clauses[c].clone());
+        }
         let req = f.req;
         // create_lateral_join_info: a join PlaceHolderVar's LATERAL
         // references count (indirectly) for each of its relations; then
@@ -5945,7 +5970,14 @@ impl Planner<'_, '_> {
                 true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
                 false => None,
             };
-            let lat = (&lateral, &lparams, &direct, &const_ecs[..], &phvs[..]);
+            let lat = (
+                &lateral,
+                &lparams,
+                &direct,
+                &const_ecs[..],
+                &phvs[..],
+                &lat_quals[..],
+            );
             // (eager aggregation's setup over each position's partitions)
             let with_eager = |mut k: partwise::Kid| {
                 k.set_eager(eager_setup.as_ref());
@@ -6236,6 +6268,7 @@ impl Planner<'_, '_> {
             pending: &pending,
             pvars: &bpvars,
             ec_made: &ec_made,
+            join_order: &self.join_order,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -6638,6 +6671,8 @@ struct Builder<'b> {
     pvars: &'b RefCell<Vec<(Var, usize)>>,
     /// [`EcMade`].
     ec_made: &'b RefCell<EcMade>,
+    /// The join relations' column orders.
+    join_order: &'b super::JoinOrder,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -7158,7 +7193,13 @@ impl Builder<'_> {
                     })
                     .collect();
                 let (mut joinqual, mut qual) = (self.exprs(joinqual), self.exprs(qual));
-                if *jointype == JoinType::Inner {
+                if matches!(
+                    jointype,
+                    JoinType::Inner
+                        | JoinType::UniqueOuter
+                        | JoinType::UniqueInner
+                        | JoinType::UniqueInnerPartial
+                ) {
                     let (o, i) = (shape_rels(so), shape_rels(si));
                     let ids: Vec<usize> = cond_ids.iter().map(|c| c.0).collect();
                     let derived = self.joined(&ids, &o, &i, true);

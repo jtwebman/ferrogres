@@ -45,14 +45,15 @@ pub(in crate::plan) struct Setup {
 
 /// The join search's LATERAL references and the parameters supplying them
 /// (`lateral_relids`, the scans' nested loop parameters,
-/// `direct_lateral_relids`, and the constant classes' relations), and its
-/// join PlaceHolderVars.
+/// `direct_lateral_relids`, and the constant classes' relations), its
+/// join PlaceHolderVars and the join clauses LATERAL scans enforce.
 pub(in crate::plan) type Lat<'x> = (
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x HashMap<usize, Vec<(usize, Expr)>>,
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x [BTreeSet<usize>],
     &'x [JoinPhv],
+    &'x [Expr],
 );
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
@@ -90,6 +91,8 @@ pub(in crate::plan) struct Kid {
     /// The join PlaceHolderVars over its partitions (their Vars the
     /// parents', `adjust_appendrel_attrs` of the expressions).
     pub phvs: Vec<JoinPhv>,
+    /// The join clauses its LATERAL scans enforce.
+    pub lat_quals: Vec<Expr>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
     /// Its sub-partitioned partitions' positions (their child joins'
@@ -168,6 +171,7 @@ impl Kid {
             phvs: (lat.4.iter())
                 .map(|(r, a, e, at)| (*r, *a, tr(e), at.iter().map(|&x| rel(x)).collect()))
                 .collect(),
+            lat_quals: lat.5.iter().map(tr).collect(),
             map,
             sub: Vec::new(),
             eager: None,
@@ -190,6 +194,7 @@ impl Kid {
                     &kid.direct,
                     &kid.const_ecs[..],
                     &kid.phvs[..],
+                    &kid.lat_quals[..],
                 );
                 Kid::with_map(setup, m, &kid.clauses, &kid.members, &kid.req, lat)
             })
@@ -394,9 +399,9 @@ impl Planner<'_, '_> {
                 continue;
             };
             // ponytail: sub-partitioned partitions only without
-            // PlaceHolderVars or TABLESAMPLE
+            // PlaceHolderVars
             let multi = desc.is_leaf.iter().any(|l| !l);
-            if multi && (sampled || !phvs.is_empty()) {
+            if multi && !phvs.is_empty() {
                 continue;
             }
             let keys = (key.cols.iter())
@@ -767,7 +772,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             const_ecs: &kd.const_ecs,
             lparams: &kd.lparams,
             lkeys: self.lkeys,
-            lat_quals: self.lat_quals,
+            lat_quals: &kd.lat_quals,
             phvs: &kd.phvs,
             placeholders: self.placeholders,
             virt: self.virt,
@@ -1871,9 +1876,13 @@ impl Builder<'_> {
                 (kd, p)
             })
             .collect();
-        let canon: Vec<(usize, i16)> = (built[0].1.layout().into_iter())
+        let mut canon: Vec<(usize, i16)> = (built[0].1.layout().into_iter())
             .map(|(r, a)| built[0].0.back(r, a))
             .collect();
+        // (in the parent join's build_joinrel_tlist order: a Merge
+        // Append's keys are the first matching columns)
+        let order = self.join_order.order(relids, &canon);
+        canon = order.into_iter().map(|i| canon[i]).collect();
         let mut out: Vec<Plan> = Vec::new();
         for (kd, p) in built {
             let tlist: Vec<Expr> = (canon.iter())
