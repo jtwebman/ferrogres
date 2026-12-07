@@ -1882,7 +1882,15 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query, lateral:
                 !keep
             });
             if !keep {
-                t.expr = crate::analyze::null_const(t.expr.typ());
+                // (makeNullConst of its type, typmod and collation)
+                t.expr = Expr::Const(Const {
+                    consttypmod: t.expr.typmod(),
+                    constcollid: t.expr.collation(),
+                    ..match crate::analyze::null_const(t.expr.typ()) {
+                        Expr::Const(c) => c,
+                        _ => unreachable!(),
+                    }
+                });
                 for v in refs {
                     if !nulled.contains(&v) {
                         nulled.push(v);
@@ -8297,13 +8305,22 @@ impl Planner<'_, '_> {
                                 && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
                                 && t.expr.vars().iter().any(|v| v.varno == rti)
                         });
+                    // (a reltarget short of its columns: trivial only
+                    // under a parent taking a physical tlist, createplan.c
+                    // use_physical_tlist)
+                    let ncols = sub.target_list.iter().filter(|t| !t.resjunk).count();
+                    let short = self.g.env.is_some()
+                        && (1..=ncols as i16).any(|a| {
+                        !self.upper_needed.get(&rti).is_some_and(|s| s.contains(&a))
+                    });
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
-                        ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
+                        ncols,
                         child: Box::new(child),
                         qual,
                         level: Some(level),
                         projects: wholerow
+                            || short
                             || sub.target_list.iter().any(|t| t.resjunk)
                             || !sub.row_marks.is_empty(),
                         wholerow,

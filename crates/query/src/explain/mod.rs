@@ -938,7 +938,12 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 level,
                 projects,
                 wholerow,
-            } if qual.is_empty() && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) => {
+            } if qual.is_empty()
+                && (!projects
+                    || (junk
+                        && !wholerow
+                        && (std::ptr::eq(p, raw) || vars_of(proj, *scanrelid)))) =>
+            {
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
@@ -1001,6 +1006,15 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
     }
 }
 
+/// A projection of plain columns of relation `rti` (stock's scan would
+/// return a physical tlist instead: use_physical_tlist).
+fn vars_of(proj: Option<(&[Expr], &Plan, usize)>, rti: usize) -> bool {
+    proj.is_some_and(|(t, _, _)| {
+        t.iter()
+            .all(|e| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 && v.varattno > 0))
+    })
+}
+
 /// createplan.c `is_projection_capable_plan`, of the nodes a Sort's
 /// input can be here: joins and scans.
 fn projection_capable(p: &Plan) -> bool {
@@ -1040,7 +1054,7 @@ fn pass_through_scan(mut p: &Plan) -> &Plan {
     loop {
         p = match p {
             Plan::Sort { child, exprs, .. } if exprs.is_empty() => child,
-            Plan::Material { child, .. } | Plan::Hash { child, .. } => child,
+            Plan::Material { child, .. } | Plan::Memoize { child, .. } | Plan::Hash { child, .. } => child,
             _ => return p,
         }
     }
@@ -1506,6 +1520,7 @@ impl<'a> Ex<'a> {
         cp: Params,
         ext_params: Vec<Option<types::Datum>>,
     ) -> Ex<'a> {
+        if std::env::var_os("FERRO_DUMP_PLAN").is_some() { eprintln!("PLANDUMP {:#?}", p.plan); }
         let mut e = Estimator::new(ctx.catalog, ctx.xact.cluster(), cp);
         e.ctes = p
             .ctes
@@ -2848,8 +2863,11 @@ impl<'a> Ex<'a> {
     ) {
         let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
         let sh = shown_junk(raw, lvl, junk, junk);
-        if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
+        if let Some((scan @ Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
             out.insert(raw);
+            // (under a projection of its columns: the scan's Vars resolve
+            // through it too)
+            out.insert(*scan as *const Plan);
         }
         let top = top || sh.lvl != lvl;
         let flags = if top || sh.exact.is_some() {
@@ -3319,9 +3337,14 @@ impl<'a> Ex<'a> {
                 _ => out_col(sh.p, i, sh.lvl),
             })
             // (a scan also returns the columns only its own quals read)
+            // (a subquery scan nothing reads a column of returns none)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
                 (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
-                    r.get(&v.varno).is_none_or(|s| s.contains(&v.varattno))
+                    match r.get(&v.varno) {
+                        Some(s) => s.contains(&v.varattno),
+                        None => !matches!(pass_through_scan(sh.p),
+                            Plan::SubqueryScan { scanrelid, .. } if *scanrelid == v.varno),
+                    }
                 }
                 _ => true,
             })
