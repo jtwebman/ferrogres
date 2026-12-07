@@ -4378,6 +4378,9 @@ fn foreign_modify_plans(
                 let set: Vec<i16> = (q.target_list.iter())
                     .filter(|t| {
                         !t.resjunk
+                            && !(cat.columns(relid))
+                                .get(t.resno as usize - 1)
+                                .is_some_and(|a| a.attisdropped)
                             && !matches!(&t.expr, Expr::Var(v) if v.varno == rti
                                 && v.varlevelsup == 0
                                 && v.varattno == t.resno
