@@ -147,7 +147,7 @@ impl BtIndex {
     }
 
     /// [`deform`], text back in UTF8.
-    pub(crate) fn deform(&self, t: &[u8], n: usize) -> Result<Vec<Option<Datum>>> {
+    pub fn deform(&self, t: &[u8], n: usize) -> Result<Vec<Option<Datum>>> {
         let mut v = deform(t, &self.atts, n)?;
         crate::dbenc::from_disk(|| self.enc, &self.atts, &mut v)?;
         Ok(v)

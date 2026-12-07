@@ -888,7 +888,7 @@ impl BtCheck<'_> {
             }
             // Fingerprint leaf page tuples (those that point to the heap).
             if self.heapallindexed && is_leaf(&o) && id.flags != page::LP_DEAD {
-                let vals = nbtree::deform(t, &self.ix.atts, self.ix.atts.len())?;
+                let vals = self.ix.deform(t, self.ix.atts.len())?;
                 for tid in nbtree::heap_tids(t) {
                     self.filter.insert(fingerprint(&self.ix.atts, tid, &vals));
                 }
