@@ -589,7 +589,7 @@ pub(crate) fn recyclable(c: &Cluster, p: &[u8]) -> bool {
         return false;
     }
     let xid = page::header(p).prune_xid;
-    xid == 0 || crate::xact::xid_precedes(xid, c.oldest_nonremovable(None))
+    xid == 0 || crate::xact::xid_precedes(xid, c.oldest_nonremovable(None, None))
 }
 
 /// `PageIndexTupleDelete`.

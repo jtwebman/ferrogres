@@ -1050,7 +1050,7 @@ impl Transaction {
     // the deadlock check.
     pub fn wait_for_older_snapshots(&self, limit: TransactionId) -> Result<()> {
         let c = self.cluster();
-        let mut left = c.snapshot_holders(limit, self.lock_owner);
+        let mut left = c.snapshot_holders(limit, self.lock_owner, self.db.get());
         if left.is_empty() {
             return Ok(());
         }
@@ -1071,7 +1071,7 @@ impl Transaction {
         let deadline = (w.lock_timeout > 0)
             .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
         loop {
-            let now = c.snapshot_holders(limit, self.lock_owner);
+            let now = c.snapshot_holders(limit, self.lock_owner, self.db.get());
             left.retain(|v| now.contains(v));
             if left.is_empty() {
                 return Ok(());

@@ -198,7 +198,7 @@ fn vacuum_scan(
             ..prior
         },
         pending: Vec::new(),
-        oldest: c.oldest_nonremovable(Some(x)),
+        oldest: c.oldest_nonremovable(Some(ix.loc), Some(x)),
     };
     let mut blk = BTREE_METAPAGE + 1;
     let mut num_pages;
@@ -217,7 +217,7 @@ fn vacuum_scan(
     let mut r = rel(x, &mut pool, ix);
     v.stats.num_pages = num_pages;
     // _bt_pendingfsm_finalize
-    let oldest = c.oldest_nonremovable(Some(x));
+    let oldest = c.oldest_nonremovable(Some(ix.loc), Some(x));
     for &(target, safexid) in &v.pending {
         if !removable(c, safexid, oldest) {
             break;
