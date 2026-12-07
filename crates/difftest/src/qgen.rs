@@ -1017,10 +1017,12 @@ impl Gen {
         let (mut froms, mut cols) = (Vec::new(), Vec::new());
         for _ in 0..if self.rng.chance(15) { 2 } else { 1 } {
             let (mut f, mut fc) = self.from_item(outer, sub);
+            // fewer joins below the top level keeps queries cheap
             let joins = match self.rng.below(10) {
                 0..=3 => 0,
                 4..=7 => 1,
-                _ => 2,
+                _ if sub >= 2 => 2,
+                _ => 0,
             };
             for _ in 0..joins {
                 let mut kind = self.rng.pick(&[

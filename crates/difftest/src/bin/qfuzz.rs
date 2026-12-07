@@ -337,9 +337,10 @@ fn reduce<T: Clone>(
     mut fails: impl FnMut(&T) -> bool,
 ) -> T {
     let mut budget = 3000;
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
     'outer: loop {
         for v in variants(&cur) {
-            if budget == 0 {
+            if budget == 0 || std::time::Instant::now() > deadline {
                 break 'outer;
             }
             budget -= 1;
@@ -414,7 +415,7 @@ fn run() -> Result<bool, String> {
             params: vec![
                 ("application_name".into(), "qfuzz".into()),
                 ("search_path".into(), "qf".into()),
-                ("statement_timeout".into(), "5s".into()),
+                ("statement_timeout".into(), "3s".into()),
             ],
             timeout: Some(Duration::from_secs(60)),
         }
@@ -449,6 +450,9 @@ fn run() -> Result<bool, String> {
     let mut groups: BTreeMap<(Kind, String), (usize, String)> = BTreeMap::new();
     let (mut mismatches, mut reduced_wrong, mut oracle_checks) = (0, 0, 0);
     for i in 0..count {
+        if i > 0 && i % 250 == 0 {
+            eprintln!("qfuzz: seed {seed}: {i} queries, {mismatches} mismatches");
+        }
         let qseed = seed.wrapping_mul(1_000_003).wrapping_add(i as u64);
         let mut g = Gen::new(qseed);
         f.log_invalid = true;
