@@ -38,6 +38,13 @@ Answered:
 - do: script that runs check-world on the stock build and prints pass/fail counts per suite (regress, isolation, TAP, contrib).
 - done when: `baseline/check-world.md` lists counts, time taken, and any test that fails on stock (those are our known-bad list).
 
+### P0-8 contrib regression metric (installcheck per contrib module against ferrogres)
+- status: doing (p0-8)
+- deps: P0-2
+- owns: scripts/contrib-regress.sh, tests/contrib-passlist.txt, tests/contrib-passcount.txt
+- do: the main regress suite is at 237/243; the next check-world signal is contrib. Script that starts ferrogres (like ferro-regress.sh, with the port lock), and for each upstream contrib module with a REGRESS list (meson.build `regress` tests / Makefile REGRESS) runs pg_regress --use-existing with that module's tests, input/expected dirs and REGRESS_OPTS (e.g. --load-extension), after the stock build installed the module's SQL/control files into build/pg-install. Modules whose C library ferrogres can't load fail with CREATE EXTENSION errors: that's the signal. Print passed/total per module and overall; --check / --save like ferro-regress.sh. First run against stock (scripts/stock-server.sh) to confirm all pass there.
+- done when: tests/contrib-passcount.txt holds the ferrogres baseline, and failing modules are grouped by cause into new backlog tasks (needs C-extension loading vs ported in Rust vs SQL-only extension gaps), ordered by modules fixed.
+
 ### P0-3 Local checks (no GitHub CI, see Q1)
 - status: done
 - owns: scripts/check.sh, scripts/check-unsafe-fuzz.sh
