@@ -16,6 +16,12 @@ pub enum CaseMode {
     Simple = 2,
     /// builtin PG_UNICODE_FAST and ICU: full case mapping.
     Full = 3,
+    /// libc ctype of a single-byte encoding (pg_locale_libc.c strlower_libc_sb,
+    /// strtitle_libc_sb, strupper_libc_sb): `tolower`/`toupper` per byte from the
+    /// 256-entry tables of en_US.ISO8859-1, cs_CZ.ISO8859-2, en_US.ISO8859-15.
+    Latin1 = 4,
+    Latin2 = 5,
+    Latin9 = 6,
 }
 
 impl CaseMode {
@@ -24,21 +30,44 @@ impl CaseMode {
             1 => CaseMode::Libc,
             2 => CaseMode::Simple,
             3 => CaseMode::Full,
+            4 => CaseMode::Latin1,
+            5 => CaseMode::Latin2,
+            6 => CaseMode::Latin9,
             _ => CaseMode::C,
         }
     }
 
-    /// The mode of a libc ctype name (`C`/`POSIX` are `ctype_is_c`).
-    // ponytail: pg_database_encoding_max_length() == 1 (e.g. LATIN1 with en_US.ISO8859-1) should use
-    // strlower_libc_sb (tolower/toupper per byte, pg_locale_libc.c); that needs a CaseMode that knows the
-    // encoding and 256-entry tables per single-byte ctype, so those databases get the UTF-8 path.
-    // Same for pg_trgm's is_word and jsonpath .lower().
+    /// The mode of a libc ctype name (`C`/`POSIX` are `ctype_is_c`). A single-byte
+    /// encoding's ctype (the locale name's `.ISO8859-N` suffix; PostgreSQL rejects
+    /// any other ctype for it) gets the byte tables.
+    // ponytail: only ISO8859-1/-2/-15 have tables; other ISO8859-N ctypes take the UTF-8 path.
     pub fn libc(ctype: &str) -> CaseMode {
         if matches!(ctype, "C" | "POSIX") {
             CaseMode::C
+        } else if ctype.ends_with(".ISO8859-1") {
+            CaseMode::Latin1
+        } else if ctype.ends_with(".ISO8859-2") {
+            CaseMode::Latin2
+        } else if ctype.ends_with(".ISO8859-15") {
+            CaseMode::Latin9
         } else {
             CaseMode::Libc
         }
+    }
+
+    /// The byte table of a single-byte mode.
+    fn sb(self) -> Option<&'static [(u8, u8, u16); 256]> {
+        match self {
+            CaseMode::Latin1 => Some(&crate::libc_sb_tables::SB[0]),
+            CaseMode::Latin2 => Some(&crate::libc_sb_tables::SB[1]),
+            CaseMode::Latin9 => Some(&crate::libc_sb_tables::SB[2]),
+            _ => None,
+        }
+    }
+
+    /// Whether characters are single bytes (`pg_database_encoding_max_length() == 1`).
+    pub fn is_single_byte(self) -> bool {
+        self.sb().is_some()
     }
 
     /// The mode of a builtin-provider locale.
@@ -61,6 +90,7 @@ impl CaseMode {
             CaseMode::Libc => libc_convert(s, kind),
             CaseMode::Simple => u::convert(s, kind, false),
             CaseMode::Full => u::convert(s, kind, true),
+            _ => sb_convert(self.sb().unwrap(), s, kind),
         }
     }
 
@@ -71,12 +101,35 @@ impl CaseMode {
             CaseMode::Libc => libc::iswalnum(c),
             CaseMode::Simple => u::isalnum(c, true),
             CaseMode::Full => u::isalnum(c, false),
+            _ => c < 256 && self.sb().unwrap()[c as usize].2 & 1 != 0,
         }
     }
 
     pub fn lower(self, s: &[u8]) -> Vec<u8> {
         self.convert(s, Kind::Lower)
     }
+}
+
+/// The `isw*` class `cls` of byte `c` in single-byte table `T` (`wc_is*_libc_sb`).
+pub fn sb_is<const T: usize>(cls: usize, c: u32) -> bool {
+    const BIT: [i8; 14] = [0, 1, -1, -1, -1, 2, 3, 4, 5, 6, 7, 8, -1, 0];
+    let Some(&(_, _, bits)) = crate::libc_sb_tables::SB[T].get(c as usize) else {
+        return false;
+    };
+    match BIT.get(cls) {
+        Some(&b) if b >= 0 => bits >> b & 1 != 0 || (cls == 13 && c == b'_' as u32),
+        _ => false,
+    }
+}
+pub fn sb_towlower<const T: usize>(c: u32) -> u32 {
+    crate::libc_sb_tables::SB[T]
+        .get(c as usize)
+        .map_or(c, |e| e.0 as u32)
+}
+pub fn sb_towupper<const T: usize>(c: u32) -> u32 {
+    crate::libc_sb_tables::SB[T]
+        .get(c as usize)
+        .map_or(c, |e| e.1 as u32)
 }
 
 /// libc ctype of the machine the tables were dumped on (macOS en_US.UTF-8,
@@ -150,6 +203,23 @@ pub mod libc {
     }
 }
 
+/// strlower_libc_sb, strupper_libc_sb, strtitle_libc_sb (default collation branch).
+fn sb_convert(t: &[(u8, u8, u16); 256], s: &[u8], kind: Kind) -> Vec<u8> {
+    let mut wasalnum = false;
+    s.iter()
+        .map(|&b| {
+            let (lo, up, _) = t[b as usize];
+            let m = match kind {
+                Kind::Upper => up,
+                Kind::Title if !wasalnum => up,
+                _ => lo,
+            };
+            wasalnum = t[m as usize].2 & 1 != 0;
+            m
+        })
+        .collect()
+}
+
 fn libc_convert(s: &[u8], kind: Kind) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let (mut i, mut wasalnum) = (0, false);
@@ -183,5 +253,10 @@ mod tests {
         assert_eq!(s(CaseMode::Libc, "straße", Kind::Upper), "STRAßE");
         assert_eq!(s(CaseMode::Libc, "élan vital", Kind::Title), "Élan Vital");
         assert_eq!(s(CaseMode::Libc, "İ", Kind::Lower), "i");
+        let l1 = |x: &[u8], k| CaseMode::libc("en_US.ISO8859-1").convert(x, k);
+        assert_eq!(l1(b"\xc4b\xdf", Kind::Lower), b"\xe4b\xdf");
+        assert_eq!(l1(b"\xe4b\xe9", Kind::Upper), b"\xc4B\xc9");
+        assert_eq!(l1(b"\xe9lan \xe9", Kind::Title), b"\xc9lan \xc9");
+        assert!(CaseMode::Latin1.isalnum(0xe9) && !CaseMode::Latin1.isalnum(0xd7));
     }
 }
