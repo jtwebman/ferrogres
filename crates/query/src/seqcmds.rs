@@ -810,11 +810,13 @@ fn is_identity_or_serial(c: &ast::ColumnDef) -> bool {
             .any(|k| k.contype == ast::ConstrType::Identity)
 }
 
-/// Whether CREATE TABLE `stmt` has serial or identity columns.
-pub(crate) fn has_serial(stmt: &ast::CreateStmt) -> bool {
+/// Whether CREATE TABLE `stmt` has serial or identity columns. A foreign
+/// table's LIKE never copies identity.
+// matches src/backend/parser/parse_utilcmd.c transformTableLikeClause (!cxt->isforeign)
+pub(crate) fn has_serial(stmt: &ast::CreateStmt, foreign: bool) -> bool {
     stmt.table_elts.iter().any(|e| match e {
         ast::TableElt::ColumnDef(c) => is_identity_or_serial(c),
-        ast::TableElt::TableLikeClause(l) => crate::likeclause::wants_identity(l),
+        ast::TableElt::TableLikeClause(l) => !foreign && crate::likeclause::wants_identity(l),
         _ => false,
     })
 }
@@ -1187,6 +1189,8 @@ pub(crate) fn create_serial_table(
     stmt: &ast::CreateStmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    kind: u8,
+    foreign: Option<&ast::CreateForeignTableStmt>,
 ) -> Result<Option<CatalogSnapshot>> {
     let rv = &stmt.relation;
     let mut made = None;
@@ -1195,7 +1199,7 @@ pub(crate) fn create_serial_table(
     let cat0 = made.as_ref().unwrap_or(cx.cat);
     let cx0 = sub_cx(cx, cat0);
     if stmt.if_not_exists && cat0.rel_by_name(&rv.relname, nsp).is_some() {
-        return crate::utility::create_relation(&cx0, stmt, ctx, notices, b'r');
+        return crate::utility::create_relation_ext(&cx0, stmt, ctx, notices, kind, foreign);
     }
     let nspname = cat0
         .namespace(nsp)
@@ -1262,7 +1266,9 @@ pub(crate) fn create_serial_table(
                 }
             }
             // LIKE ... INCLUDING IDENTITY: new sequences with the same options
-            ast::TableElt::TableLikeClause(l) if crate::likeclause::wants_identity(l) => {
+            ast::TableElt::TableLikeClause(l)
+                if kind != b'f' && crate::likeclause::wants_identity(l) =>
+            {
                 for (column, typid, opts, identity) in
                     crate::likeclause::identity_columns(&cx0, ctx, l)?
                 {
@@ -1280,7 +1286,8 @@ pub(crate) fn create_serial_table(
     let mut cur: Option<CatalogSnapshot> = made;
     create_col_sequences(cx, ctx, &mut cur, &items, None, notices)?;
     let c = cur.as_ref().unwrap_or(cx.cat);
-    if let Some(snap) = crate::utility::create_relation(&sub_cx(cx, c), &stmt2, ctx, notices, b'r')?
+    if let Some(snap) =
+        crate::utility::create_relation_ext(&sub_cx(cx, c), &stmt2, ctx, notices, kind, foreign)?
     {
         cur = Some(snap);
     }

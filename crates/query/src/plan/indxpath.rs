@@ -2318,7 +2318,14 @@ impl Rel<'_, '_> {
         if !self.en.indexonlyscan || ix.gin.is_some() || ix.bloom || ix.brin.is_some() {
             return false;
         }
-        let mut used: BTreeSet<i16> = self.r.reltarget.iter().copied().collect();
+        // (a PlaceHolderVar the scan computes: the columns it reads, among
+        // the scan's)
+        let mut used: BTreeSet<i16> = (self.r.reltarget.iter().copied())
+            .filter(|&a| a < PHV_ATTNO)
+            .collect();
+        if self.r.reltarget.iter().any(|&a| a >= PHV_ATTNO) {
+            used.extend(self.r.cols.iter().filter(|&&a| a < PHV_ATTNO));
+        }
         for q in &ix.restrict {
             for v in q.vars() {
                 if v.varno == self.r.rti && v.varlevelsup == 0 {
@@ -2430,6 +2437,12 @@ impl Rel<'_, '_> {
                 set.clone()
             };
             if self.nppi > 0 {
+                // get_join_index_paths: a column's join clauses before its
+                // restriction clauses
+                let mut plain = plain;
+                for cs in &mut plain {
+                    cs.sort_by_key(|c| !self.is_join(c));
+                }
                 // get_index_paths of the restriction clauses alone (plain
                 // paths for the bitmap scans), then with the join clauses
                 let rset: Vec<Vec<IClause>> = (plain.iter())

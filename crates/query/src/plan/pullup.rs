@@ -213,17 +213,6 @@ pub(super) fn expand_placeholders(q: &Query, rti: usize, e: &mut Expr) {
     });
 }
 
-/// Output `a` of subquery `s` is read above the outer join nulling it by
-/// a qual, a LATERAL item other than a subquery or a placeholder (a join
-/// PlaceHolderVar can't be, [`super::wholerow::place_join_placeholders`]).
-fn reads_below(q: &mut Query, s: &Slot, a: i16) -> bool {
-    let Some(n) = &s.nulling else { return false };
-    let inside = std::mem::replace(node_at(q, n), JoinNode::Rel(usize::MAX));
-    let r = super::wholerow::reads_below(q, usize::MAX, s.rti, a);
-    *node_at(q, n) = inside;
-    r
-}
-
 /// The quals of the FULL JOINs at and under `n`.
 fn full_join_quals(n: &mut JoinNode) -> Vec<&mut Expr> {
     let JoinNode::Join(j) = n else {
@@ -514,7 +503,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     _ if kept.is_some() && !lateral => Some(kept.map(|r| r + q.rtable.len())),
                     [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
                     // a join's, read only above the join search
-                    [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => Some(None),
+                    [_, _, ..] if !full.contains(&a) => Some(None),
                     _ => None,
                 }
             }

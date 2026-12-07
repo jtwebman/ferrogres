@@ -336,9 +336,7 @@ pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
         {
             continue;
         }
-        let keep = joins
-            && !reads_below(q, i, rti, attno)
-            && (eval.len() > 1 || plain_table(q.rte(*eval.first().unwrap())));
+        let keep = joins && (eval.len() > 1 || plain_table(q.rte(*eval.first().unwrap())));
         if keep && eval.len() == 1 {
             // the scan's
             let r = *eval.first().unwrap();

@@ -19,6 +19,7 @@ use errors::{Arg, Msg, PgError, Result, args, error, report, sqlstate};
 use parser::ast::{
     self, DefElem, DefElemAction, DropBehavior, Node, ObjectType, RoleSpec, RoleSpecType, Stmt,
 };
+use std::sync::Arc;
 use storage::Oid;
 
 const TEXTARRAY: Oid = 1009;
@@ -95,10 +96,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::CreateUserMapping(s) => create_user_mapping(&cx, ctx, s, &mut notices)?,
         Stmt::AlterUserMapping(s) => Some(alter_user_mapping(&cx, ctx, s)?),
         Stmt::DropUserMapping(s) => drop_user_mapping(&cx, ctx, s, &mut notices)?,
-        Stmt::ImportForeignSchema(s) => {
-            import_foreign_schema(&cx, ctx, s)?;
-            None
-        }
+        Stmt::ImportForeignSchema(s) => import_foreign_schema(&cx, ctx, s, &mut notices)?,
         Stmt::Drop(d) => drop_objects(&cx, ctx, d, &mut notices)?,
         Stmt::Rename(r) => Some(rename(&cx, ctx, r)?),
         Stmt::AlterOwner(a) => alter_owner(&cx, ctx, a)?,
@@ -1153,7 +1151,12 @@ pub(crate) fn call_handler(cat: &CatalogSnapshot, handler: Oid) -> PgError {
     }
 }
 
-fn import_foreign_schema(cx: &Cx, ctx: &QueryCtx, s: &ast::ImportForeignSchemaStmt) -> Result<()> {
+fn import_foreign_schema(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::ImportForeignSchemaStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let Some(srv) = cat.server_by_name(&s.server_name) else {
         return Err(server_missing(&s.server_name));
@@ -1182,12 +1185,79 @@ fn import_foreign_schema(cx: &Cx, ctx: &QueryCtx, s: &ast::ImportForeignSchemaSt
     if fdw.fdwhandler == 0 {
         return Err(no_handler_error(&fdw.fdwname));
     }
-    // no wrapper here has ImportForeignSchema
-    crate::fdw::routine(cat, fdw.fdwhandler)?;
-    Err(error!(
-        sqlstate::FDW_NO_SCHEMAS,
-        "foreign-data wrapper \"%s\" does not support IMPORT FOREIGN SCHEMA", &fdw.fdwname
-    ))
+    let routine = crate::fdw::routine(cat, fdw.fdwhandler)?;
+    let bx = crate::copy::bare_cx(ctx);
+    let Some(cmds) = routine.import_schema(&bx, s, srv.oid) else {
+        return Err(error!(
+            sqlstate::FDW_NO_SCHEMAS,
+            "foreign-data wrapper \"%s\" does not support IMPORT FOREIGN SCHEMA", &fdw.fdwname
+        ));
+    };
+    let cmds = cmds?;
+    let importable = |name: &str| match s.list_type {
+        ast::ImportForeignSchemaType::All => true,
+        ast::ImportForeignSchemaType::LimitTo => s.table_list.iter().any(|r| r.relname == name),
+        ast::ImportForeignSchemaType::Except => !s.table_list.iter().any(|r| r.relname == name),
+    };
+    let mut snap: Option<Arc<CatalogSnapshot>> = None;
+    let mut parse_notices = Vec::new();
+    for cmd in &cmds {
+        let stmts = parser::raw_parser_mode(
+            cmd,
+            parser::RawParseMode::Default,
+            Default::default(),
+            &mut parse_notices,
+        )
+        .map_err(|mut e| {
+            // import_error_callback: a syntax error shows the command
+            if let Some(p) = e.position.take() {
+                e.internal_position = Some(p);
+                e.internal_query = Some(cmd.clone());
+            }
+            e
+        })?;
+        for raw in stmts {
+            let Stmt::CreateForeignTable(mut c) = raw.stmt else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "foreign-data wrapper \"%s\" returned incorrect statement type %d",
+                    fdw.fdwname.as_str(),
+                    0
+                ));
+            };
+            if !importable(&c.base.relation.relname) {
+                continue;
+            }
+            let table = c.base.relation.relname.clone();
+            c.base.relation.schemaname = Some(s.local_schema.clone());
+            let stmt = Stmt::CreateForeignTable(c);
+            let cat = snap.as_deref().unwrap_or(cat);
+            let sub = QueryCtx {
+                catalog: cat,
+                ..*ctx
+            };
+            let was = crate::evtrig::set_subcommand(ctx.session, true);
+            let r = crate::utility::utility(cmd, &stmt, &sub);
+            crate::evtrig::set_subcommand(ctx.session, was);
+            let r = r.map_err(|mut e| {
+                if e.context.is_none() {
+                    e.context = Some(Msg {
+                        id: "importing foreign table \"%s\"",
+                        args: args![table.as_str()],
+                    });
+                }
+                e
+            })?;
+            notices.extend(r.notices);
+            if let Some(c) = r.catalog {
+                let c = Arc::new(c);
+                ctx.session.set_catalog(c.clone());
+                snap = Some(c);
+            }
+            ctx.xact.command_counter_increment()?;
+        }
+    }
+    Ok(None)
 }
 
 // --- descriptions ---------------------------------------------------------------------

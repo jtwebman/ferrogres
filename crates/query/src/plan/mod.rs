@@ -2127,7 +2127,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Insert
         && let RteKind::Relation {
             relid,
-            relkind: b'r' | b'p',
+            relkind: b'r' | b'p' | b'f',
             ..
         } = q.rte(q.result_relation).kind
     {
@@ -2159,7 +2159,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         && matches!(
             q.rte(q.result_relation).kind,
             RteKind::Relation {
-                relkind: b'r' | b'p' | b'v',
+                relkind: b'r' | b'p' | b'v' | b'f',
                 ..
             }
         )
@@ -2860,17 +2860,23 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 .detail(crate::tablecmds::relkind_detail(b'f'), vec![]));
             }
         }
+        let attnums: Vec<i16> = match q.command_type {
+            CmdType::Merge => Vec::new(),
+            _ => (q.target_list.iter())
+                .filter(|t| !t.resjunk || q.command_type == CmdType::Insert)
+                .map(|t| t.resno)
+                .collect(),
+        };
+        let fdw_modify = foreign_modify_plans(cat, q, relid, &children)?;
+        if let Some(direct) = foreign_direct_plan(cat, q, relid, &children, &plan)? {
+            plan = direct;
+        }
         plan = Plan::ModifyTable {
             operation: q.command_type,
             relid,
             rti: q.result_relation,
-            attnums: match q.command_type {
-                CmdType::Merge => Vec::new(),
-                _ => (q.target_list.iter())
-                    .filter(|t| !t.resjunk || q.command_type == CmdType::Insert)
-                    .map(|t| t.resno)
-                    .collect(),
-            },
+            attnums,
+            fdw_modify,
             row,
             epq_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
@@ -4312,6 +4318,7 @@ fn modify_row_layout(tl: &[TargetEntry], nx: usize) -> crate::nodes::RowLayout {
         .collect();
     crate::nodes::RowLayout {
         rowid: named(&|n| n == "ctid" || n == "wholerow").unwrap_or(0),
+        wholerow: named(&|n| n == "wholerow"),
         tableoid: named(&|n| n == "tableoid"),
         marks: named(&|n| numbered(n, "ctid") || numbered(n, "wholerow")).unwrap_or(0),
         extras: unnamed
@@ -4323,7 +4330,201 @@ fn modify_row_layout(tl: &[TargetEntry], nx: usize) -> crate::nodes::RowLayout {
     }
 }
 
-pub(super) fn renumber_junk(tl: &mut [TargetEntry]) {
+/// `PlanForeignModify` of each foreign result relation (`make_modifytable`):
+/// the table itself and the members of its inheritance tree.
+fn foreign_modify_plans(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    relid: Oid,
+    children: &[crate::nodes::InhChild],
+) -> Result<Vec<(Oid, Vec<String>)>> {
+    if q.command_type == CmdType::Merge {
+        return Ok(Vec::new());
+    }
+    let rti = q.result_relation;
+    // the columns RETURNING and the check options read
+    let mut used: Vec<i16> = Vec::new();
+    let exprs = (q.returning_list.iter().map(|t| &t.expr))
+        .chain(q.with_check_options.iter().filter_map(|w| w.qual.as_ref()));
+    for e in exprs {
+        crate::nodes::walk_expr(e, 0, &mut |e, depth| {
+            match e {
+                Expr::Var(v) if v.varno == rti && v.varlevelsup == depth => used.push(v.varattno),
+                Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == depth => used.push(0),
+                _ => {}
+            }
+            true
+        });
+    }
+    let mut rels: Vec<(Oid, Option<&[i16]>)> = Vec::new();
+    if !children.iter().any(|c| c.relid == relid) {
+        rels.push((relid, None));
+    }
+    rels.extend(children.iter().map(|c| (c.relid, Some(&c.attmap[..]))));
+    let mut out = Vec::new();
+    for (oid, map) in rels {
+        if cat.rel(oid).is_none_or(|r| r.relkind != b'f') {
+            continue;
+        }
+        let tr = |a: &i16| match (map, *a) {
+            (Some(m), a) if a > 0 => m.get(a as usize - 1).copied().unwrap_or(0),
+            (_, a) => a,
+        };
+        let translate = |v: &[i16]| -> Vec<i16> {
+            let mut r: Vec<i16> = v
+                .iter()
+                .filter(|&&a| a == 0 || tr(&a) > 0)
+                .map(|a| if *a == 0 { 0 } else { tr(a) })
+                .collect();
+            r.sort_unstable();
+            r.dedup();
+            r
+        };
+        let m = crate::fdw::ModifyRel {
+            cat,
+            relid: oid,
+            operation: q.command_type,
+            updated: if q.command_type == CmdType::Update {
+                // (the analyzer filled the other columns in as plain copies)
+                let set: Vec<i16> = (q.target_list.iter())
+                    .filter(|t| {
+                        !t.resjunk
+                            && !(cat.columns(relid))
+                                .get(t.resno as usize - 1)
+                                .is_some_and(|a| a.attisdropped)
+                            && !matches!(&t.expr, Expr::Var(v) if v.varno == rti
+                                && v.varlevelsup == 0
+                                && v.varattno == t.resno
+                                && v.location.0 < 0)
+                    })
+                    .map(|t| t.resno)
+                    .collect();
+                translate(&set)
+            } else {
+                Vec::new()
+            },
+            returning: translate(&used),
+            do_nothing: q
+                .on_conflict
+                .as_ref()
+                .is_some_and(|oc| oc.action == OnConflictKind::Nothing),
+            plain: q.returning_list.is_empty() && q.with_check_options.is_empty(),
+        };
+        if let Some(p) = crate::fdw::routine_by_relid(cat, oid)?.plan_modify(&m)? {
+            out.push((oid, p));
+        }
+    }
+    Ok(out)
+}
+
+/// `PlanDirectModify` (createplan.c make_modifytable): an UPDATE or DELETE
+/// of a foreign table that its wrapper can run remotely replaces the
+/// scan of the table. `plan` is the ModifyTable's input.
+fn foreign_direct_plan(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    relid: Oid,
+    children: &[crate::nodes::InhChild],
+    plan: &Plan,
+) -> Result<Option<Plan>> {
+    use parser::ast::{TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
+    let rti = q.result_relation;
+    let ev = crate::trigger::event_of(q.command_type);
+    if !matches!(q.command_type, CmdType::Update | CmdType::Delete)
+        || !children.is_empty()
+        || cat.rel(relid).is_none_or(|r| r.relkind != b'f')
+        || !q.with_check_options.is_empty()
+        // has_row_triggers
+        || (cat.triggers(relid).iter())
+            .any(|t| t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_ROW | ev)
+        // has_stored_generated_columns
+        || (cat.columns(relid).iter()).any(|a| a.attgenerated == b's')
+    {
+        return Ok(None);
+    }
+    let _ = TRIGGER_TYPE_BEFORE;
+    let mut p = plan;
+    while let Plan::Result {
+        child: Some(c),
+        qual,
+        ..
+    } = p
+        && qual.is_empty()
+    {
+        p = c;
+    }
+    let Plan::SeqScan {
+        scanrelid,
+        relid: srel,
+        qual,
+        sample: None,
+        fdw: Some(f),
+        ..
+    } = p
+    else {
+        return Ok(None);
+    };
+    if *scanrelid != rti || *srel != relid || !qual.is_empty() || f.operation.is_some() {
+        return Ok(None);
+    }
+    let attrs = cat.columns(relid);
+    let set: Vec<(i16, &Expr)> = if q.command_type == CmdType::Update {
+        (q.target_list.iter())
+            .filter(|t| {
+                !t.resjunk
+                    && !attrs
+                        .get(t.resno as usize - 1)
+                        .is_some_and(|a| a.attisdropped)
+                    && !matches!(&t.expr, Expr::Var(v) if v.varno == rti
+                        && v.varlevelsup == 0
+                        && v.varattno == t.resno
+                        && v.location.0 < 0)
+            })
+            .map(|t| (t.resno, &t.expr))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut used: Vec<i16> = Vec::new();
+    for e in q.returning_list.iter().map(|t| &t.expr) {
+        crate::nodes::walk_expr(e, 0, &mut |e, depth| {
+            match e {
+                Expr::Var(v) if v.varno == rti && v.varlevelsup == depth => used.push(v.varattno),
+                Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == depth => used.push(0),
+                _ => {}
+            }
+            true
+        });
+    }
+    used.sort_unstable();
+    used.dedup();
+    let d = crate::fdw::DirectRel {
+        cat,
+        relid,
+        operation: q.command_type,
+        set,
+        returning: used,
+        scan: &f.private,
+    };
+    let Some(private) = crate::fdw::routine_by_relid(cat, relid)?.plan_direct(&d) else {
+        return Ok(None);
+    };
+    Ok(Some(Plan::SeqScan {
+        parallel: 0,
+        scanrelid: rti,
+        relid,
+        cols: Vec::new(),
+        qual: Vec::new(),
+        sample: None,
+        fdw: Some(Box::new(ForeignScan {
+            private,
+            exprs: f.exprs.clone(),
+            operation: Some(q.command_type),
+        })),
+    }))
+}
+
+pub(crate) fn renumber_junk(tl: &mut [TargetEntry]) {
     let mut next = (tl.iter().filter(|t| !t.resjunk).map(|t| t.resno)).fold(0, i16::max);
     for t in tl.iter_mut().filter(|t| t.resjunk) {
         next += 1;
@@ -7411,6 +7612,21 @@ impl Planner<'_, '_> {
         phv_lateral(self.q, rti)
     }
 
+    /// `deparseLockingClause` of a foreign scan of `rti`.
+    fn lock_clause(&self, rti: usize) -> &'static str {
+        use parser::ast::LockClauseStrength as L;
+        if rti == self.q.result_relation
+            && matches!(self.q.command_type, CmdType::Update | CmdType::Delete)
+        {
+            return " FOR UPDATE";
+        }
+        match self.q.row_marks.iter().find(|m| m.rti == rti) {
+            Some(m) if matches!(m.strength, L::ForShare | L::ForKeyShare) => " FOR SHARE",
+            Some(m) if matches!(m.strength, L::ForUpdate | L::ForNoKeyUpdate) => " FOR UPDATE",
+            _ => "",
+        }
+    }
+
     /// A scan of `rti` that also computes the VIRTUAL columns read above
     /// it (`self.virt`): an Append of one projection over the scan, which
     /// EXPLAIN shows as the scan with those expressions in its output.
@@ -8206,7 +8422,9 @@ impl Planner<'_, '_> {
                                 }
                                 self.q.jointree.fromlist.iter().map(leaves).sum::<usize>() != 1
                             });
-                            let (qual, fdw) = crate::fdw::scan_node(self.cat, *relid, &cols, qual)?;
+                            let lock = self.lock_clause(rti);
+                            let (qual, fdw) =
+                                crate::fdw::scan_node(self.cat, *relid, &cols, qual, lock)?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,

@@ -102,6 +102,13 @@ fn plain_collation(c: Oid) -> Collate {
     }
 }
 
+/// An uncorrelated expression sublink (set up as an initplan by stock).
+pub(crate) fn is_initplan(sp: &crate::nodes::SubPlan) -> bool {
+    sp.sub_link_type == crate::nodes::SubLinkType::Expr
+        && sp.par_params.is_empty()
+        && sp.args.is_empty()
+}
+
 fn walk_all<'e>(
     cx: &Ctx,
     es: impl IntoIterator<Item = &'e Expr>,
@@ -151,6 +158,8 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
             (c.constcollid, plain_collation(c.constcollid))
         }
         Expr::Param(p) => (p.paramcollid, plain_collation(p.paramcollid)),
+        // an initplan's output is a PARAM_EXEC to postgres_fdw
+        Expr::SubPlan(sp) if is_initplan(sp) => (sp.collid, plain_collation(sp.collid)),
         Expr::SubscriptingRef(sr) => {
             if sr.refassgnexpr.is_some() {
                 return false;
@@ -485,6 +494,8 @@ pub(crate) struct Expr2Sql<'a, 'b> {
     pub cx: &'a Ctx<'a>,
     pub buf: String,
     pub params: Option<&'b mut Vec<Expr>>,
+    /// Where each `$n` in `buf` is: (byte offset, n).
+    pub marks: Vec<(usize, usize)>,
 }
 
 impl Expr2Sql<'_, '_> {
@@ -511,6 +522,7 @@ impl Expr2Sql<'_, '_> {
                         list.len()
                     }
                 };
+                self.marks.push((self.buf.len(), i));
                 self.buf.push_str(&format!("${i}::{name}"));
             }
             None => self
@@ -526,6 +538,7 @@ impl Expr2Sql<'_, '_> {
             Expr::Var(v) => self.param(e, v.vartype, v.vartypmod),
             Expr::Const(c) => self.constant(c, 0),
             Expr::Param(p) => self.param(e, p.paramtype, p.paramtypmod),
+            Expr::SubPlan(sp) => self.param(e, sp.typ, sp.typmod),
             Expr::SubscriptingRef(sr) => {
                 self.buf.push('(');
                 if matches!(sr.refexpr, Expr::Var(_)) {

@@ -615,6 +615,55 @@ pub(crate) fn whole_row_junk(
     tl
 }
 
+/// An UPDATE/DELETE of a foreign table with row triggers reads the old row
+/// whole (`wholerow`, after the FDW's `ctid`: `add_row_identity_columns`).
+fn foreign_wholerow(
+    cat: &catalog::CatalogSnapshot,
+    relid: storage::Oid,
+    rti: usize,
+    cmd: CmdType,
+    tl: &mut Vec<TargetEntry>,
+) {
+    use parser::ast::{TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
+    let ev = crate::trigger::event_of(cmd);
+    if cat.rel(relid).is_none_or(|r| r.relkind != b'f')
+        || !cat.triggers(relid).iter().any(|t| {
+            t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_ROW | ev
+        })
+    {
+        return;
+    }
+    let Some(at) = tl
+        .iter()
+        .position(|t| t.resjunk && t.resname.as_deref() == Some("ctid"))
+    else {
+        return;
+    };
+    let row = Expr::Row(RowExpr {
+        args: (cat.columns(relid).iter())
+            .map(|a| var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
+            .collect(),
+        row_typeid: cat.rel(relid).map_or(0, |r| r.reltype),
+        row_format: parser::ast::CoercionForm::ImplicitCast,
+        colnames: Vec::new(),
+        wholerow: Syn(rti, 0, 0),
+        location: Loc(-1),
+    });
+    tl.insert(
+        at + 1,
+        TargetEntry {
+            expr: row,
+            resno: 0,
+            resname: Some("wholerow".into()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        },
+    );
+    crate::plan::renumber_junk(tl);
+}
+
 /// The Vars RETURNING reads from tables other than the target `rti` (the
 /// FROM/USING tables), first use first.
 pub(crate) fn returning_extras<'a>(
@@ -1072,6 +1121,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
     } else {
         whole_row_junk(rti, &attrs, set, junk, &q.returning_list)
     };
+    foreign_wholerow(cx.cat, relid, rti, q.command_type, &mut q.target_list);
     q.result_relation = rti;
     q.cte_list = ps.take_cte_list();
     q.lateral = ps.lateral;
@@ -1107,6 +1157,7 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     if !ps.rule_action {
         q.target_list = whole_row(rti, &attrs, Vec::new(), &q.returning_list);
     }
+    foreign_wholerow(cx.cat, relid, rti, q.command_type, &mut q.target_list);
     q.result_relation = rti;
     q.cte_list = ps.take_cte_list();
     q.lateral = ps.lateral;
