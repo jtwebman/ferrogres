@@ -301,6 +301,18 @@ pub fn vacuum_ring(limit_kb: i32, nbuffers: usize) -> Option<RingGuard> {
     Some(RingGuard)
 }
 
+/// `GetAccessStrategy(BAS_BULKREAD)`: a 256kB ring (verify_heapam, large scans).
+pub fn bulkread_ring() -> RingGuard {
+    RING.with(|r| {
+        *r.borrow_mut() = Some(Ring {
+            ctx: 0,
+            slots: vec![None; 256 * 1024 / BLCKSZ],
+            cur: 0,
+        })
+    });
+    RingGuard
+}
+
 fn copy_page(p: &[u8; BLCKSZ]) -> Page {
     Box::new(*p)
 }

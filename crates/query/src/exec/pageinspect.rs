@@ -752,7 +752,7 @@ fn bt_print_tuples(
         } else if pivot && heap_tid_of(t).is_some() {
             dlen -= 8;
         }
-        if dlen < 0 || dlen > 0x1FFF {
+        if !(0..=0x1FFF).contains(&dlen) {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "invalid tuple length %d for tuple at offset number %u", dlen as i32, off as u32
