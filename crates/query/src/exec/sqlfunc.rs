@@ -481,7 +481,7 @@ impl Body {
         let (queries, tag) = crate::rewrite::query_rewrite(cat, io.sp, io.dt, rls, query)?;
         let mut steps = Vec::new();
         let mut has_rls = false;
-        for q in &queries {
+        for q in queries {
             if q.utility.is_some() {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -489,11 +489,13 @@ impl Body {
                 ));
             }
             has_rls |= q.has_row_security;
+            // (moved, not cloned: a derived Clone of a deeply nested
+            // query has no stack depth check)
             steps.push(Step {
-                planned: crate::plan::plan(cat, q)?,
-                query: q.clone(),
-                perms: crate::aclchk::perms_of(q),
+                planned: crate::plan::plan(cat, &q)?,
+                perms: crate::aclchk::perms_of(&q),
                 command: q.command_type,
+                query: q,
             });
         }
         let p = Rc::new(Prepared {

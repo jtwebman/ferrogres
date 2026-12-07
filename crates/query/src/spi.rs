@@ -603,7 +603,7 @@ impl<'a> Spi<'a> {
         let mut notices = Vec::new();
         let raws = parser::raw_parser_mode(sql, mode, Default::default(), &mut notices);
         self.session().notices.borrow_mut().extend(notices);
-        self.prepare_raws(sql, &raws?, hooks)
+        self.prepare_raws(sql, raws?, hooks)
     }
 
     /// Analyze and plan `raws` on the session's catalogs. Analysis locks
@@ -613,15 +613,20 @@ impl<'a> Spi<'a> {
     fn prepare_raws(
         &self,
         sql: &str,
-        raws: &[RawStmt],
+        raws: Vec<RawStmt>,
         hooks: Option<&dyn ParamHooks>,
     ) -> Result<SpiPlan> {
         loop {
             let cat = self.catalog()?;
             let stmts = (raws.iter())
-                .map(|raw| self.prepare_one(&cat, sql, raw.clone(), hooks))
+                .map(|raw| self.prepare_one(&cat, sql, raw, hooks))
                 .collect::<Result<Vec<_>>>()?;
             if self.session().accepted_catalog(&cat).is_none() {
+                // (moved, not cloned: a derived Clone of a deeply nested
+                // parse tree has no stack depth check)
+                let stmts = (stmts.into_iter().zip(raws))
+                    .map(|(st, raw)| st.unwrap_or(SpiStmt::Utility(raw)))
+                    .collect();
                 return Ok(SpiPlan {
                     catalog: cat,
                     sql: sql.into(),
@@ -650,8 +655,8 @@ impl<'a> Spi<'a> {
         let raws = raws?;
         let n = raws.len();
         let mut last = None;
-        for (i, raw) in raws.iter().enumerate() {
-            let plan = self.prepare_raws(sql, std::slice::from_ref(raw), hooks)?;
+        for (i, raw) in raws.into_iter().enumerate() {
+            let plan = self.prepare_raws(sql, vec![raw], hooks)?;
             check(&plan, i + 1 == n)?;
             last = Some(self.execute(&plan, params, limit)?);
         }
@@ -668,9 +673,9 @@ impl<'a> Spi<'a> {
         &self,
         cat: &CatalogSnapshot,
         sql: &str,
-        raw: RawStmt,
+        raw: &RawStmt,
         hooks: Option<&dyn ParamHooks>,
-    ) -> Result<SpiStmt> {
+    ) -> Result<Option<SpiStmt>> {
         let cx = Cx {
             cat,
             sp: self.sp(),
@@ -691,14 +696,15 @@ impl<'a> Spi<'a> {
                     })
                     .collect()
             });
-            return Ok(SpiStmt::Call {
+            return Ok(Some(SpiStmt::Call {
                 func: Box::new(func),
                 columns,
                 outargs,
-            });
+            }));
         }
         if !crate::handles(&raw.stmt) && !matches!(raw.stmt, Stmt::PLAssign(_)) {
-            return Ok(SpiStmt::Utility(raw));
+            // (the caller moves `raw` in)
+            return Ok(None);
         }
         let analyzed = crate::analyze::analyze(&cx, &raw.stmt);
         self.session()
@@ -720,12 +726,12 @@ impl<'a> Spi<'a> {
         env.temp_nsp = self.session().temp_namespace(self.xact);
         let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
         let columns = columns_of(&query);
-        Ok(SpiStmt::Planned {
+        Ok(Some(SpiStmt::Planned {
             perms,
             query: Box::new(query),
             planned: Box::new(planned),
             columns,
-        })
+        }))
     }
 
     /// The snapshot for the next statement: CommandCounterIncrement, then
