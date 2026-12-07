@@ -164,8 +164,7 @@ impl Conv {
         })
     }
 
-    /// A RowDescription, DataRow (all values text), ParameterStatus or
-    /// NotificationResponse in the client encoding.
+    /// A RowDescription or DataRow (all values text) in the client encoding.
     pub fn backend(self, m: B) -> Result<B, PgError> {
         if self.is_none() {
             return Ok(m);
@@ -183,6 +182,14 @@ impl Conv {
                 }
                 B::DataRow(row)
             }
+            m => m,
+        })
+    }
+
+    /// A ParameterStatus or NotificationResponse in the client encoding,
+    /// `?` for non-ASCII bytes of a string that can't be converted.
+    pub fn backend_or_ascii(self, m: B) -> B {
+        match m {
             B::ParameterStatus {
                 mut name,
                 mut value,
@@ -205,7 +212,7 @@ impl Conv {
                 }
             }
             m => m,
-        })
+        }
     }
 
     /// The NoticeResponse (or ErrorResponse) for `e`; Err if a field has no
