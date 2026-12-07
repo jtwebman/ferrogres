@@ -276,6 +276,8 @@ pub struct BulkInsert {
     last_free: u32,
     already_extended_by: u32,
     skip_fsm: bool,
+    /// a frozen insert extended the visibility map (see `insert_multi`)
+    vm_extended: bool,
 }
 
 impl BulkInsert {
@@ -288,6 +290,7 @@ impl BulkInsert {
             last_free: 0,
             already_extended_by: 0,
             skip_fsm,
+            vm_extended: false,
         }
     }
 }
@@ -701,13 +704,14 @@ fn log_multi_insert_frozen(
     on_page: &[(u16, usize)],
     tups: &[Vec<u8>],
     xid: TransactionId,
-) -> Result<()> {
+) -> Result<bool> {
     const XLOG_HEAP2_MULTI_INSERT: u8 = 0x50;
     const XLH_INSERT_ALL_FROZEN_SET: u8 = 1 << 5;
     let starting_empty = on_page[0].0 == 1;
     let init = starting_empty && pool.nblocks(&c.smgr, rel, Fork::Main)? == blk + 1;
-    let mut vm = None;
+    let (mut vm, mut vm_extended) = (None, false);
     if starting_empty {
+        vm_extended = pool.nblocks(&c.smgr, rel, Fork::Vm)? <= blk / crate::vacuumlazy::VM_PER_PAGE;
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         let f = page::header(&p[..]).flags;
         page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
@@ -748,7 +752,8 @@ fn log_multi_insert_frozen(
     if let Some(vm) = vm {
         r.block(1, rel, Fork::Vm, vm, 0);
     }
-    c.buffers.log(pool, &r).map(drop)
+    c.buffers.log(pool, &r)?;
+    Ok(vm_extended)
 }
 
 /// `heap_multi_insert`: several rows at once (COPY's buffer). The page
@@ -825,12 +830,18 @@ pub fn insert_multi(
             i += 1;
         }
         if frozen {
-            log_multi_insert_frozen(&mut pool, c, rel, blk, &on_page, &tups, xid)?;
+            bi.vm_extended |=
+                log_multi_insert_frozen(&mut pool, c, rel, blk, &on_page, &tups, xid)?;
         }
         // the page is full: let it (and its map page) go
         pool.log_touched()?;
     }
     crate::predicate::check_conflict_in(x, &rel, None, None)?;
+    if bi.vm_extended {
+        // vm_extend's CacheInvalidateSmgr: the smgr entry (and its target
+        // block) is closed at the next command counter increment
+        c.forget_target_block(rel);
+    }
     Ok(out)
 }
 
