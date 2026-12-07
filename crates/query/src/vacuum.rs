@@ -189,6 +189,7 @@ struct Opts {
     /// INDEX_CLEANUP: unset, AUTO (`Some(None)`), ON or OFF.
     index_cleanup: Option<Option<bool>>,
     truncate: Option<bool>,
+    verbose: bool,
     /// ONLY_DATABASE_STATS: no relation is processed.
     only_database_stats: bool,
     skip_database_stats: bool,
@@ -285,6 +286,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         analyze: analyze || !stmt.is_vacuumcmd,
         freeze,
         full,
+        verbose,
         skip_locked,
         process_main,
         process_toast,
@@ -347,7 +349,6 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
             ));
         }
     }
-    let _ = verbose;
     Ok(o)
 }
 
@@ -799,16 +800,16 @@ fn exec_vacuum_inner(
                 let base = cur.as_ref().unwrap_or(cat);
                 let start = crate::pgstat::now();
                 let usage = Usage::start();
-                let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, false)?;
-                if let Some(text) = usage.due(ctx, true) {
-                    let (db, nsp) = names_of(cat, r);
-                    let head = errors::Msg {
-                        id: "automatic analyze of table \"%s.%s.%s\"\n",
-                        args: args![db, nsp, r.relname.clone()],
-                    };
-                    let report = head.render() + &text;
-                    notices.push(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", report));
+                if o.verbose {
+                    analyzing(cat, r, false, notices);
                 }
+                let a =
+                    crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, false, o.verbose)?;
+                ctx.xact
+                    .take_notices()
+                    .into_iter()
+                    .for_each(|w| warning(w, notices));
+                analyze_report(ctx, cat, r, &usage, o.verbose, notices);
                 // pgstat_report_analyze
                 if let Some(h) = &ctx.session.stats_hub {
                     let (live, dead) = (ctx.session.stats.borrow()).analyze_counts(
@@ -833,7 +834,17 @@ fn exec_vacuum_inner(
             // do_analyze_rel's second pass over an inheritance tree
             if had_children {
                 let base = cur.as_ref().unwrap_or(cat);
-                let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, true)?;
+                let usage = Usage::start();
+                if o.verbose {
+                    analyzing(cat, r, true, notices);
+                }
+                let a =
+                    crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, true, o.verbose)?;
+                ctx.xact
+                    .take_notices()
+                    .into_iter()
+                    .for_each(|w| warning(w, notices));
+                analyze_report(ctx, cat, r, &usage, o.verbose, notices);
                 let total = a.totalrows;
                 store_analyzed(ctx, cat, &mut cur, a, notices)?;
                 if r.relkind == b'p' {
@@ -843,6 +854,11 @@ fn exec_vacuum_inner(
                 }
             } else if r.relkind == b'p' && r.relhassubclass {
                 // no partitions left: do_analyze_rel still stores 0 rows
+                if o.verbose {
+                    let usage = Usage::start();
+                    analyzing(cat, r, true, notices);
+                    analyze_report(ctx, cat, r, &usage, true, notices);
+                }
                 set_stats(cat, &mut cur, relid, -1, 0.0, Some((0, 0)), None)?;
             }
             if r.relkind == b'p'
@@ -1167,14 +1183,56 @@ fn lazy_vacuum_rel(
             Some((out.new_frozen_xid, out.new_min_mxid)),
         ),
     );
-    if let Some(text) = usage.due(ctx, false) {
+    if o.verbose {
+        // heap_vacuum_rel's `if (verbose)` start message (shown after the
+        // pass: aggressiveness is only known by then)
+        let (db, nsp) = names_of(cat, r);
+        let m = errors::Msg {
+            id: if out.aggressive {
+                "aggressively vacuuming \"%s.%s.%s\""
+            } else {
+                "vacuuming \"%s.%s.%s\""
+            },
+            args: args![db, nsp, r.relname.clone()],
+        };
+        ctx.xact.notice(report!(
+            Info,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%s",
+            m.render()
+        ));
+    }
+    // ponytail: the dead-item store's size is estimated (stock's is a
+    // TidStore's allocation); one reset per index scan, or one for dead
+    // items left in the heap.
+    let resets = out.index_scans.max(u32::from(out.lpdead_items > 0));
+    let used = if out.lpdead_items > 0 {
+        21_000.0 + 1_800.0 * f64::from(out.lpdead_item_pages)
+    } else {
+        21_000.0
+    };
+    let mem = errors::Msg {
+        id: if resets == 1 {
+            "memory usage: dead item storage %.2f MB accumulated across %d reset (limit %.2f MB each)\n"
+        } else {
+            "memory usage: dead item storage %.2f MB accumulated across %d resets (limit %.2f MB each)\n"
+        },
+        args: args![used / (1024.0 * 1024.0), resets as i32, mwm as f64 / 1024.0],
+    }
+    .render();
+    if let Some(text) = usage.due(ctx, false, o.verbose, &mem) {
         let names: Vec<(String, storage::nbtree::vacuum::Stats)> = (indexes.iter())
             .zip(&btstats)
             .filter_map(|(&(i, _), s)| Some((cat.rel(i)?.relname.clone(), (*s)?)))
             .collect();
-        let report = vacuum_report(ctx, cat, r, &out, pages, &names) + &text;
-        ctx.xact
-            .notice(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", report));
+        let report = vacuum_report(ctx, cat, r, &out, pages, &names, o.verbose) + &text;
+        if o.verbose {
+            ctx.xact
+                .notice(report!(Info, sqlstate::SUCCESSFUL_COMPLETION, "%s", report));
+        } else {
+            ctx.xact
+                .notice(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", report));
+        }
     }
     // new_live_tuples and recently_dead_tuples (+ missed_dead_tuples)
     let live = out.new_live_tuples as i64;
@@ -1538,13 +1596,14 @@ impl Usage {
     /// closing lines (read/write rates, buffer and WAL usage).
     // matches src/backend/access/heap/vacuumlazy.c heap_vacuum_rel and
     // src/backend/commands/analyze.c do_analyze_rel
-    // ponytail: no "memory usage" (dead items aren't a TidStore here) or
-    // "system usage" (no per-thread rusage) lines.
-    fn due(&self, ctx: &QueryCtx, analyze: bool) -> Option<String> {
+    // ponytail: "system usage" has no CPU times (no per-thread rusage).
+    fn due(&self, ctx: &QueryCtx, analyze: bool, verbose: bool, extra: &str) -> Option<String> {
         let (v, a) = ctx.session.autovacuum_log_ms.get();
         let min = if analyze { a } else { v };
         let secs = self.at.elapsed().as_secs_f64();
-        if !ctx.session.autovacuum || min < 0 || (min > 0 && secs * 1000.0 < f64::from(min)) {
+        if !verbose
+            && (!ctx.session.autovacuum || min < 0 || (min > 0 && secs * 1000.0 < f64::from(min)))
+        {
             return None;
         }
         let b = storage::bufmgr::buffer_usage();
@@ -1569,7 +1628,7 @@ impl Usage {
             ) + &m(
                 "buffer usage: %lld hits, %lld reads, %lld dirtied\n",
                 args![hits, reads, dirtied],
-            ) + m(
+            ) + &m(
                 "WAL usage: %lld records, %lld full page images, %llu bytes, %llu full page image bytes, %lld buffers full\n",
                 args![
                     w.records - self.wal.records,
@@ -1579,10 +1638,66 @@ impl Usage {
                     0u64
                 ],
             )
-            // the "system usage" line would close it
-            .trim_end(),
+            + extra
+            // pg_rusage_show: no per-thread CPU times here
+            + &format!(
+                "system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: {:.2} s",
+                secs
+            ),
         )
     }
+}
+
+/// do_analyze_rel's `analyzing "%s.%s"` INFO.
+fn analyzing(cat: &CatalogSnapshot, r: &catalog::PgClass, inh: bool, notices: &mut Vec<PgError>) {
+    let nsp = cat
+        .namespace(r.relnamespace)
+        .map_or("", |n| n.nspname.as_str());
+    let id = if inh {
+        "analyzing \"%s.%s\" inheritance tree"
+    } else {
+        "analyzing \"%s.%s\""
+    };
+    let m = errors::Msg {
+        id,
+        args: args![nsp.to_string(), r.relname.clone()],
+    };
+    notices.push(report!(
+        Info,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "%s",
+        m.render()
+    ));
+}
+
+/// do_analyze_rel's closing report: INFO for VERBOSE, else a LOG from an
+/// autovacuum worker when it ran long enough.
+fn analyze_report(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    r: &catalog::PgClass,
+    usage: &Usage,
+    verbose: bool,
+    notices: &mut Vec<PgError>,
+) {
+    let Some(text) = usage.due(ctx, true, verbose, "") else {
+        return;
+    };
+    let (db, nsp) = names_of(cat, r);
+    let head = errors::Msg {
+        id: if ctx.session.autovacuum {
+            "automatic analyze of table \"%s.%s.%s\"\n"
+        } else {
+            "finished analyzing table \"%s.%s.%s\"\n"
+        },
+        args: args![db, nsp, r.relname.clone()],
+    };
+    let report = head.render() + &text;
+    notices.push(if verbose {
+        report!(Info, sqlstate::SUCCESSFUL_COMPLETION, "%s", report)
+    } else {
+        report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", report)
+    });
 }
 
 /// The database and schema names of `r`.
@@ -1608,10 +1723,12 @@ fn vacuum_report(
     out: &storage::vacuumlazy::Outcome,
     pages: u32,
     indexes: &[(String, storage::nbtree::vacuum::Stats)],
+    verbose: bool,
 ) -> String {
     let m = |id: &'static str, args: Vec<errors::Arg>| errors::Msg { id, args }.render();
     let (db, nsp) = names_of(cat, r);
     let head = match (ctx.session.wraparound.get(), out.aggressive) {
+        _ if verbose => "finished vacuuming \"%s.%s.%s\": index scans: %d\n",
         (true, true) => {
             "automatic aggressive vacuum to prevent wraparound of table \"%s.%s.%s\": index scans: %d\n"
         }
