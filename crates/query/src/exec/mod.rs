@@ -23,6 +23,7 @@ pub mod modify;
 pub mod pageinspect;
 mod parallel;
 pub mod pgstattuple;
+pub mod pgvisibility;
 mod phj;
 pub mod pubfuncs;
 pub mod rangefuncs;

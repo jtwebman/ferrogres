@@ -172,7 +172,7 @@ pub(super) fn open<'a>(cx: &'a FnCx, relid: Oid) -> Result<Rel<'a>> {
     let cat = cx.io.cat;
     let r = cat.rel(relid).ok_or_else(|| {
         error!(
-            sqlstate::UNDEFINED_TABLE,
+            sqlstate::INTERNAL_ERROR,
             "could not open relation with OID %u", relid
         )
     })?;
@@ -429,7 +429,7 @@ fn tuple_data_split(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let cat = cx.io.cat;
     let rel = cat.rel(relid).ok_or_else(|| {
         error!(
-            sqlstate::UNDEFINED_TABLE,
+            sqlstate::INTERNAL_ERROR,
             "could not open relation with OID %u", relid
         )
     })?;

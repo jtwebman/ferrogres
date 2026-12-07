@@ -1965,6 +1965,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pageinspect" {
         return super::pageinspect::native(p);
     }
+    if super::super::funccmds::library_stem(lib) == "pg_visibility" {
+        return super::pgvisibility::native(&p.prosrc);
+    }
     if super::super::funccmds::library_stem(lib) == "pgstattuple" {
         return super::pgstattuple::native(&p.prosrc);
     }
