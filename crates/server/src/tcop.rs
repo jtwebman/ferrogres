@@ -1028,6 +1028,17 @@ impl Session {
                 page: self.guc.int("vacuum_cost_page_miss").max(0) as u32,
                 balance: Default::default(),
             }),
+            cancel_autovacuum: {
+                let shared = self.shared.clone();
+                Some(Rc::new(move |pid| {
+                    let s = shared.sessions.lock().unwrap();
+                    let worker = s.get(&pid).filter(|h| h.autovacuum);
+                    if let Some(h) = worker {
+                        h.flags.cancel.store(true, Ordering::SeqCst);
+                    }
+                    worker.is_some()
+                }))
+            },
         });
         // after the lock wait settings: a DEFERRABLE one may wait
         let snapshot = match self.no_snapshot {

@@ -307,6 +307,9 @@ pub struct Session {
     /// `AmAutoVacuumWorkerProcess()`: VACUUM and ANALYZE count as
     /// autovacuum's in the statistics.
     pub autovacuum: bool,
+    /// The autovacuum worker's VACUUM is for wraparound
+    /// (`PROC_VACUUM_FOR_WRAPAROUND`): lock waiters don't cancel it.
+    pub wraparound: Cell<bool>,
     /// `on_commits`: ON COMMIT DELETE ROWS / DROP tables, each with the
     /// transaction that created it.
     pub(crate) on_commit: RefCell<Vec<OnCommit>>,

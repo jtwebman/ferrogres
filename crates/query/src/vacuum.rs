@@ -667,6 +667,11 @@ fn exec_vacuum_inner(
                     }
                     continue;
                 }
+                // vacuum_rel: PROC_IN_VACUUM for lazy VACUUM in its own
+                // transaction
+                if own_xacts {
+                    ctx.xact.set_in_vacuum(ctx.session.wraparound.get());
+                }
                 // The numbers VACUUM would write (a combined VACUUM ANALYZE
                 // writes ANALYZE's, which are the same ones here).
                 let mut todo = Vec::new();
@@ -718,6 +723,15 @@ fn exec_vacuum_inner(
             if o.vacuum && o.full {
                 continue;
             }
+            // vacuum(): ANALYZE after VACUUM runs in a transaction of its
+            // own, without PROC_IN_VACUUM
+            if o.vacuum && own_xacts && r.relkind != b'p' {
+                latest = Some(crate::indexcmds::commit_and_restart(ctx, cur.take())?);
+            }
+            let cat = latest.as_deref().unwrap_or(cx.cat);
+            let Some(r) = cat.rel(relid) else {
+                continue;
+            };
             if !matches!(r.relkind, b'r' | b'm' | b'p' | b'f') {
                 if !o.vacuum {
                     warning(

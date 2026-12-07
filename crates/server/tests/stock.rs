@@ -4783,6 +4783,94 @@ fn autovacuum_wraparound() {
     assert_eq!(outs[0], outs[1]);
 }
 
+/// P2-65: a slow autovacuum worker (cost delay 100 ms, limit 1) on a big
+/// table, on stock and ours. Meanwhile its VACUUM's snapshot holds back
+/// no one (`PROC_IN_VACUUM`): a VACUUM of another table removes rows
+/// deleted after the worker began (the table truncates to 0 pages). Then
+/// ALTER TABLE on the big table waits deadlock_timeout and cancels the
+/// worker, which logs "canceling autovacuum task" with its context.
+#[test]
+fn autovacuum_cancel() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let path = s.dir.join("data/postgresql.conf");
+        let conf = std::fs::read_to_string(&path).unwrap()
+            + "autovacuum_naptime = 1\nautovacuum_vacuum_cost_delay = 100\nautovacuum_vacuum_cost_limit = 1\n";
+        std::fs::write(&path, conf).unwrap();
+        let log = if is_stock {
+            restart(&bin, s, true);
+            s.dir.join("log")
+        } else {
+            s.child = Some(spawn_ours(s));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !s.socket().exists() {
+                assert!(Instant::now() < deadline, "ferrogres did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            s.dir.join("ferro.log")
+        };
+        let out = s.psql(&[
+            "-c",
+            "create table small (a int) with (autovacuum_enabled = off)",
+            "-c",
+            "create table big (a int, b text)",
+            "-c",
+            "insert into big select g, repeat('x', 100) from generate_series(1, 50000) g",
+            "-c",
+            "delete from big where a % 2 = 0",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let busy = poll(
+            s,
+            "select query from pg_stat_activity where backend_type = 'autovacuum worker'",
+            "autovacuum: VACUUM ANALYZE public.big",
+            60,
+        );
+        assert!(busy.contains("public.big"), "{busy}");
+        let mut out = s.psql(&[
+            "-At",
+            "-c",
+            "insert into small select generate_series(1, 100)",
+            "-c",
+            "delete from small",
+            "-c",
+            "vacuum small",
+            "-c",
+            "select relpages from pg_class where relname = 'small'",
+            "-c",
+            "alter table big add column c int",
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let text = loop {
+            let t = std::fs::read_to_string(&log).unwrap_or_default();
+            if t.contains("canceling autovacuum task") || Instant::now() > deadline {
+                break t;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        for want in [
+            "ERROR:  canceling autovacuum task",
+            "automatic vacuum of table \"postgres.public.big\"",
+        ] {
+            out += &format!("{want}: {}\n", text.contains(want));
+        }
+        outs.push(out);
+    }
+    assert_eq!(
+        outs[0],
+        "INSERT 0 100\nDELETE 100\nVACUUM\n0\nALTER TABLE\n\
+         ERROR:  canceling autovacuum task: true\n\
+         automatic vacuum of table \"postgres.public.big\": true\n"
+    );
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// P4-3: hash index files are stock's. `sql/hash_oracle.sql` (builds,
 /// splits, overflow pages, VACUUM) on stock and on ferrogres; stock opens
 /// our folder and sees the same index pages (`pageinspect`: all bytes but

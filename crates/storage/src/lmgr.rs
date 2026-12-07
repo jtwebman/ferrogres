@@ -479,6 +479,9 @@ pub struct LockWait {
     pub accept_invalidations: Option<AcceptInvalidations>,
     /// Cost-based vacuum delay, if on ([`Transaction::vacuum_delay_point`]).
     pub vacuum_cost: Option<VacuumCost>,
+    /// Cancels backend `pid` if it is an autovacuum worker; whether it
+    /// was one (proc.c ProcSleep's `DS_BLOCKED_BY_AUTOVACUUM` case).
+    pub cancel_autovacuum: Option<std::rc::Rc<dyn Fn(i32) -> bool>>,
 }
 
 /// `VacuumCostDelay` (ms), `VacuumCostLimit`, the cost of one heap page,
@@ -686,6 +689,32 @@ impl Transaction {
         Ok(())
     }
 
+    /// proc.c ProcSleep after a deadlock check that found none: an
+    /// autovacuum worker holding a lock that blocks ours is cancelled,
+    /// unless its VACUUM is for wraparound
+    /// (`GetBlockingAutoVacuumPgproc`, `PROC_VACUUM_FOR_WRAPAROUND`).
+    fn cancel_blocking_autovacuum(&self, tag: RelTag, mode: i32, own: &[u64], f: &dyn Fn(i32) -> bool) {
+        let c = self.cluster();
+        let lt = &c.locks;
+        let holders: Vec<u64> = (lt.lock().get(&tag))
+            .map(|e| {
+                (e.granted.iter())
+                    .filter(|(o, m)| !own.contains(o) && m & CONFLICTS[mode as usize] != 0)
+                    .map(|g| g.0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let procs = lt.procs().clone();
+        for o in holders {
+            if let Some(&(pid, _)) = procs.get(&o)
+                && !c.vacuum_for_wraparound(o)
+                && f(pid)
+            {
+                return;
+            }
+        }
+    }
+
     /// Set what lock waits honour from now on.
     pub fn set_lock_wait(&self, w: LockWait) {
         *self.lock_wait.borrow_mut() = w;
@@ -855,6 +884,11 @@ impl Transaction {
                     // this queue
                     drop(m);
                     let r = self.cluster().check_deadlock(owner);
+                    if r.is_ok()
+                        && let Some(f) = &w.cancel_autovacuum
+                    {
+                        self.cancel_blocking_autovacuum(tag, mode, &own, &**f);
+                    }
                     m = lt.lock();
                     r.err()
                 } else {

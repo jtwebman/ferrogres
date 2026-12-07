@@ -678,9 +678,15 @@ fn run_table(
     } else {
         format!("ANALYZE (SKIP_LOCKED) {name}")
     };
+    sess.query.wraparound.set(need.vacuum && need.wraparound);
     if let Err(mut e) = run(sess, out, io, &sql) {
         if sess.flags.terminate.load(Ordering::SeqCst) {
             return;
+        }
+        // ProcessInterrupts: a lock waiter cancelled us
+        if e.code == errors::sqlstate::QUERY_CANCELED {
+            e.message = Msg::new("canceling autovacuum task");
+            e.context = None;
         }
         if e.context.is_none() {
             let id = match need.vacuum {
