@@ -242,6 +242,7 @@ pub struct NativeCall {
 /// FunctionScan run these.
 pub struct SetCall {
     pub f: SetImpl,
+    pub funcid: Oid,
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
@@ -337,6 +338,7 @@ impl SetCall {
                 let cx = FnCx {
                     io,
                     argtypes: &self.argtypes,
+                    funcid: self.funcid,
                     rettype: self.rettype,
                     variadic: self.variadic,
                     collation: self.collation,
@@ -754,6 +756,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
             );
             return Ok(SetCall {
                 f: SetImpl::Sql(Box::new(call)),
+                funcid: f.funcid,
                 strict: false,
                 args: Vec::new(),
                 argtypes,
@@ -776,6 +779,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
     };
     Ok(SetCall {
         f: set,
+        funcid: f.funcid,
         strict,
         args,
         argtypes,
@@ -1814,6 +1818,7 @@ impl ExprState {
                 let cx = FnCx {
                     io,
                     argtypes: &n.argtypes,
+                    funcid: 0,
                     rettype: n.rettype,
                     variadic: n.variadic,
                     collation: n.collation,

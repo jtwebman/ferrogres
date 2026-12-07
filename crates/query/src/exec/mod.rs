@@ -12,6 +12,7 @@ pub mod funcs;
 pub mod genfile;
 pub(crate) mod hashjoin;
 pub mod hstorefuncs;
+pub mod tablefuncs;
 mod incsort;
 mod indexscan;
 pub mod instr;

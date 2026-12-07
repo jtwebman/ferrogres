@@ -30,6 +30,8 @@ pub struct FnCx<'a, 'b> {
     /// the function returns `record`.
     pub coldefs: &'a [(String, Oid, i32)],
     /// A record-returning function called outside FROM: one composite value.
+    /// The called function (0 where not known).
+    pub funcid: Oid,
     pub scalar: bool,
 }
 
@@ -1958,6 +1960,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     }
     if super::super::funccmds::library_stem(lib) == "unaccent" {
         return super::tsfuncs::unaccent_function(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "tablefunc" {
+        return super::tablefuncs::native(&p.prosrc);
     }
     if super::super::funccmds::library_stem(lib) == "hstore" {
         return super::hstorefuncs::native(&p.prosrc);
