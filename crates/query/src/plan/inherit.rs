@@ -45,7 +45,7 @@ pub(super) fn expand_inherited_tables(
     for rti in 1..=q.rtable.len() {
         let RteKind::Relation {
             relid,
-            relkind: relkind @ (b'r' | b'p'),
+            relkind: relkind @ (b'r' | b'p' | b'f'),
             inh: true,
         } = q.rte(rti).kind
         else {
@@ -83,7 +83,7 @@ pub(super) fn expand_inherited_tables(
         // only member)
         let target =
             rti == q.result_relation && matches!(q.command_type, CmdType::Update | CmdType::Delete);
-        if relkind == b'r' && members.len() == 1 && !target {
+        if relkind != b'p' && members.len() == 1 && !target {
             // No children left: stock's single-member Append is removed
             // (setrefs.c), so this is a plain scan; the unused member
             // entry is kept for EXPLAIN (it qualifies column names when
