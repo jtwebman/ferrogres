@@ -2410,14 +2410,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: 20 runs of `cargo test -p server --test stock work_mem_spill` under load pass.
 
 ### P1-346 non-UTF-8 database encodings and client_encoding conversion
-- status: doing (p1-346a: design note + client_encoding conversion at the wire boundary for UTF-8 databases)
+- status: doing (p1-346a done on branch, unmerged: design note in crates/server/src/clientenc.rs; text stays UTF-8 inside, Conv converts at pg_client_to_server/pg_server_to_client points (query text, names, Bind text params, fastpath, CopyFail, RowDescription, DataRow incl. binary text-like types, errors/notices, ParameterStatus, NOTIFY); guc refuses MULE_INTERNAL in UTF8 dbs; stock test client_encoding_wire. Next: (b) single-byte server encodings (input validation, SET client_encoding allowed set, SQL_ASCII db bytes, chr/ascii/octet_length), (c) multibyte non-UTF-8; binary output inside arrays/composites/tsvector/xml unconverted; binary Bind params unsupported)
 - deps: none
 - owns: crates/wire / crates/server (client encoding conversion on input/output), crates/types (text storage encoding, chr/ascii/length/octet_length per server encoding), crates/catalog (pg_database encoding)
 - do: found by P1-337: the server stores all text as UTF-8 whatever the database encoding is, and does no client_encoding conversion: `SET client_encoding TO 'LATIN1'` still sends UTF-8, `chr(n)` returns code point n in a LATIN1 database (stock: byte n), octet_length counts UTF-8 bytes. Stock: text is stored in the server encoding (mbutils.c pg_server_to_client / pg_client_to_server, pg_do_encoding_conversion, conversion procs in conv/), so on-disk bytes, octet_length, and bytes sent to clients differ for any non-ASCII text in LATIN1/WIN1252/EUC_*/SJIS databases. Design first (text values are Rust Strings in many places; P1-213 ponytail: output drops invalid bytes): decide representation (bytes + encoding tag vs per-db encoding), then slice: (a) client_encoding conversion at the wire boundary for UTF-8 databases (affects every non-UTF-8 client: psql with LATIN1 locale, regress `conversion`/`encoding`?), (b) single-byte server encodings on disk, (c) multibyte non-UTF-8 server encodings.
 - done when: stock test with LATIN1 and EUC_JP databases and LATIN1/SJIS clients: bytes on the wire, on disk (pageinspect), chr/ascii/octet_length/convert_* match stock.
 
 ### P2-71 hash join skew buckets (ExecHashBuildSkewHash)
-- status: todo
+- status: doing (p2-71)
 - deps: none
 - owns: crates/query/src/exec/hashjoin.rs (and hash table build)
 - do: from P0-11: we never build skew buckets, so when the outer key's MCVs cover >= SKEW_MIN_OUTER_FRACTION (1%) of outer rows stock's hash join output order (and batch/spill behaviour, EXPLAIN ANALYZE batch counts, work_mem accounting incl. SKEW_HASH_MEM_PERCENT) differs from ours. Port nodeHash.c ExecHashBuildSkewHash / ExecHashSkewTableInsert / ExecHashRemoveNextSkewBucket / ExecHashGetSkewBucket and nodeHashjoin.c's skew probe. Also seen: our ANALYZE produced exactly 6 MCVs for big.k every run where stock's random sample gives 1-9: check our sampling (analyze.c acquire_sample_rows + reservoir) is random like stock's.
