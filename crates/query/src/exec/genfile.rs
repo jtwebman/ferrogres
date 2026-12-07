@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use types::Datum;
 
 /// `ROLE_PG_READ_SERVER_FILES`
-const ROLE_PG_READ_SERVER_FILES: u32 = 4570;
+const ROLE_PG_READ_SERVER_FILES: u32 = 4569; // pg_authid.dat
 
 fn s(a: &Option<Datum>) -> String {
     String::from_utf8_lossy(a.as_ref().unwrap().as_bytes()).into_owned()
