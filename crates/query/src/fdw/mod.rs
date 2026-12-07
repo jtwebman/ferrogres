@@ -1,0 +1,247 @@
+//! The foreign-data wrapper API (src/include/foreign/fdwapi.h,
+//! foreign/foreign.c `GetFdwRoutine*`): what the planner, the executor,
+//! EXPLAIN and ANALYZE call to scan a foreign table.
+//!
+//! A wrapper's handler function (`LANGUAGE C`, bound by its contrib
+//! module's script) maps to a static [`FdwRoutine`] ([`routine`]). A scan
+//! of a foreign table is a [`Plan::SeqScan`](crate::nodes::Plan::SeqScan)
+//! with [`ForeignScan`] set: the Estimator costs it with
+//! [`FdwRoutine::get_rel_size`] and [`FdwRoutine::get_paths`], the planner
+//! makes it with [`FdwRoutine::get_plan`], the executor reads its rows
+//! from [`FdwRoutine::begin_scan`]'s state.
+//!
+//! The scan subset only: the update, join and upper-relation pushdown
+//! callbacks (postgres_fdw's) are methods to add with default bodies;
+//! without them a foreign table can't be a result relation
+//! ([`check_valid_result_rel`]). `ReScanForeignScan`: the executor
+//! re-initializes a rescanned node, so a rescan is a new `begin_scan`.
+
+pub(crate) mod file_fdw;
+
+use crate::exec::ExecCx;
+use crate::exec::expr::Row;
+use crate::nodes::{CmdType, Expr, ForeignScan};
+use crate::plan::cost::{Params, QualCost};
+use catalog::CatalogSnapshot;
+use errors::{PgError, Result, error, sqlstate};
+use storage::Oid;
+
+/// What the planner knows of a foreign table scan (a `RelOptInfo` of it).
+pub(crate) struct ForeignRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub relid: Oid,
+    /// The columns the scan returns ([`crate::nodes::Plan::SeqScan`]'s
+    /// `cols`: those used above it and by its quals).
+    pub cols: &'a [i16],
+    /// `reltarget->width`.
+    pub width: i32,
+}
+
+/// `GetForeignRelSize`'s estimates: the rows the scan reads before its
+/// quals (the planner applies their selectivity) and what the wrapper
+/// keeps for costing its paths.
+pub(crate) struct RelSize {
+    pub tuples: f64,
+    pub pages: f64,
+}
+
+/// A `ForeignPath`'s costs.
+pub(crate) struct ForeignPath {
+    pub startup: f64,
+    pub total: f64,
+}
+
+/// `ForeignScanState`'s wrapper part (`fdw_state`).
+pub(crate) trait ForeignScanState {
+    /// `IterateForeignScan`: the next row, every column of the table by
+    /// attnum - 1; `None` at the end.
+    fn iterate(&mut self, cx: &ExecCx) -> Result<Option<Row>>;
+    /// `EndForeignScan`, after the last row.
+    fn end(&mut self, cx: &ExecCx) -> Result<()>;
+}
+
+/// `FdwRoutine`: a wrapper's callbacks.
+pub(crate) trait FdwRoutine: Sync {
+    /// `GetForeignRelSize`.
+    fn get_rel_size(&self, rel: &ForeignRel) -> RelSize;
+
+    /// `GetForeignPaths`: the scan's paths, `rows` its rows after the
+    /// quals, `restrict` their cost. ponytail: the planner takes the
+    /// first (the wrappers have one, unparameterized and unsorted).
+    fn get_paths(
+        &self,
+        rel: &ForeignRel,
+        size: &RelSize,
+        restrict: QualCost,
+        cp: &Params,
+    ) -> Vec<ForeignPath>;
+
+    /// `GetForeignPlan`: the quals the executor checks on the wrapper's
+    /// rows (the rest are the wrapper's), and its `fdw_private`.
+    fn get_plan(&self, rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<Expr>, Vec<String>)>;
+
+    /// `BeginForeignScan` (never for EXPLAIN without ANALYZE).
+    fn begin_scan(
+        &self,
+        cx: &ExecCx,
+        relid: Oid,
+        cols: &[i16],
+        scan: &ForeignScan,
+    ) -> Result<Box<dyn ForeignScanState>>;
+
+    /// `ExplainForeignScan`: its extra lines.
+    fn explain_scan(
+        &self,
+        cat: &CatalogSnapshot,
+        relid: Oid,
+        costs: bool,
+        out: &mut crate::explain::format::Out,
+    );
+
+    /// `AnalyzeForeignTable`: the table's pages if it can be analyzed.
+    fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    /// The `AcquireSampleRowsFunc` [`FdwRoutine::analyze_table`] stands
+    /// for: up to `targrows` rows at random, and the table's rows.
+    fn acquire_sample_rows(
+        &self,
+        _cx: &ExecCx,
+        _relid: Oid,
+        _targrows: usize,
+    ) -> Result<(Vec<Row>, f64)> {
+        Ok((Vec::new(), 0.0))
+    }
+}
+
+/// `GetFdwRoutine`: the routine of handler function `handler`.
+pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<&'static dyn FdwRoutine> {
+    match cat.proc(handler) {
+        Some(p)
+            if p.prolang == 13
+                && p.probin
+                    .as_deref()
+                    .is_some_and(|l| contrib::library_stem(l) == "file_fdw")
+                && p.prosrc == "file_fdw_handler" =>
+        {
+            Ok(&file_fdw::FileFdw)
+        }
+        _ => Err(crate::foreigncmds::call_handler(cat, handler)),
+    }
+}
+
+/// `GetFdwRoutineByRelId`.
+pub(crate) fn routine_by_relid(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+) -> Result<&'static dyn FdwRoutine> {
+    let fdw = cat
+        .foreign_table(relid)
+        .and_then(|f| cat.server_by_oid(f.ftserver))
+        .and_then(|s| cat.fdw_by_oid(s.srvfdw));
+    match fdw {
+        Some(f) if f.fdwhandler == 0 => Err(crate::foreigncmds::no_handler_error(&f.fdwname)),
+        Some(f) => routine(cat, f.fdwhandler),
+        None => Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for foreign table %u", relid
+        )),
+    }
+}
+
+/// The validator function `prosrc` of a wrapper we implement, if it is one.
+pub(crate) fn validator(
+    prosrc: &str,
+) -> Option<fn(&CatalogSnapshot, Oid, &[String], Oid) -> Result<()>> {
+    (prosrc == "file_fdw_validator").then_some(file_fdw::validator as _)
+}
+
+/// A scan of `relid` with quals `qual`: for a foreign table, its plan
+/// node's quals and [`ForeignScan`] (`create_foreignscan_plan`).
+pub(crate) fn scan_node(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    cols: &[i16],
+    qual: Vec<Expr>,
+) -> Result<(Vec<Expr>, Option<Box<ForeignScan>>)> {
+    if cat.rel(relid).is_none_or(|r| r.relkind != b'f') {
+        return Ok((qual, None));
+    }
+    let r = routine_by_relid(cat, relid)?;
+    let rel = ForeignRel {
+        cat,
+        relid,
+        cols,
+        width: 0,
+    };
+    let (qual, private) = r.get_plan(&rel, qual.clone())?;
+    Ok((qual, Some(Box::new(ForeignScan { private }))))
+}
+
+/// `CheckValidResultRel` of foreign table `relid`: its error (no wrapper
+/// here has `ExecForeignInsert`/`Update`/`Delete`).
+pub(crate) fn result_rel_error(cat: &CatalogSnapshot, relid: Oid, op: CmdType) -> PgError {
+    if let Err(e) = routine_by_relid(cat, relid) {
+        return e;
+    }
+    let name = cat.rel(relid).map_or("", |r| r.relname.as_str());
+    match op {
+        CmdType::Insert => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot insert into foreign table \"%s\"", name
+        ),
+        CmdType::Update => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot update foreign table \"%s\"", name
+        ),
+        _ => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot delete from foreign table \"%s\"", name
+        ),
+    }
+}
+
+/// `ExecuteTruncateGuts`' check of a foreign table: no `ExecForeignTruncate`.
+pub(crate) fn truncate_error(cat: &CatalogSnapshot, relid: Oid) -> PgError {
+    match routine_by_relid(cat, relid) {
+        Err(e) => e,
+        Ok(_) => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot truncate foreign table \"%s\"",
+            cat.rel(relid).map_or("", |r| r.relname.as_str())
+        ),
+    }
+}
+
+/// The options of foreign table `relid`, its server's and its wrapper's
+/// (`GetForeignTable`, `GetForeignServer`, `GetForeignDataWrapper`),
+/// wrapper's first, as (name, value).
+pub(crate) fn table_options(cat: &CatalogSnapshot, relid: Oid) -> Vec<(String, String)> {
+    let ft = cat.foreign_table(relid);
+    let srv = ft.and_then(|f| cat.server_by_oid(f.ftserver));
+    let fdw = srv.and_then(|s| cat.fdw_by_oid(s.srvfdw));
+    let items = (fdw
+        .and_then(|f| f.fdwoptions.as_deref())
+        .into_iter()
+        .flatten())
+    .chain(
+        srv.and_then(|s| s.srvoptions.as_deref())
+            .into_iter()
+            .flatten(),
+    )
+    .chain(
+        ft.and_then(|f| f.ftoptions.as_deref())
+            .into_iter()
+            .flatten(),
+    );
+    items.map(|s| untransform(s)).collect()
+}
+
+/// One `name=value` option item (`untransformRelOptions`).
+pub(crate) fn untransform(s: &str) -> (String, String) {
+    match s.split_once('=') {
+        Some((n, v)) => (n.to_string(), v.to_string()),
+        None => (s.to_string(), String::new()),
+    }
+}

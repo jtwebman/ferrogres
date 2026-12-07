@@ -152,8 +152,11 @@ fn is_set(c: &ColSel) -> bool {
 }
 
 /// `ProcessCopyOptions`.
-fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> {
-    let pos = |e: PgError, d: &DefElem| cx.pos(e, d.location);
+fn process_options(cx: Option<&Cx>, is_from: bool, options: &[DefElem]) -> Result<Opts> {
+    let pos = |e: PgError, d: &DefElem| match cx {
+        Some(cx) => cx.pos(e, d.location),
+        None => e,
+    };
     let conflicting = |d: &DefElem| {
         pos(
             error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
@@ -598,6 +601,11 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
         o.escape = escape.as_bytes()[0];
     }
     Ok(o)
+}
+
+/// `ProcessCopyOptions(NULL, NULL, true, options)`: file_fdw's validator.
+pub(crate) fn check_copy_from_options(options: &[DefElem]) -> Result<()> {
+    process_options(None, true, options).map(|_| ())
 }
 
 /// `defGetCopyHeaderOption`.
@@ -1373,10 +1381,15 @@ impl Where {
 }
 
 fn open_input<'a>(stmt: &CopyStmt, fe: &'a mut dyn Frontend) -> Result<Src<'a>> {
-    let Some(name) = &stmt.filename else {
-        return Ok(Src::Fe(fe));
-    };
-    if stmt.is_program {
+    match &stmt.filename {
+        None => Ok(Src::Fe(fe)),
+        Some(name) => open_source(name, stmt.is_program),
+    }
+}
+
+/// `BeginCopyFrom`'s opening of a file or a program to read.
+fn open_source<'a>(name: &str, is_program: bool) -> Result<Src<'a>> {
+    if is_program {
         return Ok(Src::Prog(spawn_program(name, false)?));
     }
     let f = std::fs::File::open(name).map_err(|e| {
@@ -1830,6 +1843,19 @@ impl<'a> CopyReader<'a> {
         self.wh.context()
     }
 
+    /// `EndCopyFrom` after file_fdw's scan or sample: the NOTICE of skipped
+    /// rows (fileEndForeignScan: ON_ERROR IGNORE only), and the error of a
+    /// program `cmd` that failed.
+    pub(crate) fn end(&mut self, cmd: &str) -> Result<Option<PgError>> {
+        if let Some(st) = self.wait_program() {
+            return Err(program_failed(cmd, st));
+        }
+        Ok(match self.o.on_error {
+            OnError::Ignore => skipped_notice(&self.o, self.num_errors),
+            _ => None,
+        })
+    }
+
     /// `ClosePipeFromProgram`'s wait: a program that failed.
     fn wait_program(&mut self) -> Option<std::process::ExitStatus> {
         match &mut self.inp.src {
@@ -1882,6 +1908,93 @@ fn default_exprs(
     Ok((defexprs, volatile_defexprs))
 }
 
+/// BeginCopyFrom's per-column flags: FORCE_NOT_NULL, FORCE_NULL and the
+/// columns to convert (`convert_selectively`, `None`: all).
+type ColFlags = (Vec<bool>, Vec<bool>, Option<Vec<bool>>);
+
+fn col_flags(o: &Opts, attrs: &[PgAttribute], attnums: &[usize]) -> Result<ColFlags> {
+    let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, attnums)?;
+    let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, attnums)?;
+    let convert: Option<Vec<bool>> = match &o.convert_select {
+        ColSel::None => None,
+        sel => {
+            let mut f = vec![false; attrs.len()];
+            if let ColSel::List(l) = sel {
+                for name in l {
+                    match attnums.iter().find(|&&i| attrs[i].attname == *name) {
+                        Some(&i) => f[i] = true,
+                        None => {
+                            return Err(error!(
+                                sqlstate::INVALID_COLUMN_REFERENCE,
+                                "selected column \"%s\" not referenced by COPY", name
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(f)
+        }
+    };
+    Ok((force_notnull, force_null, convert))
+}
+
+/// `BeginCopyFrom(NULL, rel, NULL, filename, is_program, NULL, NIL,
+/// options)` as file_fdw calls it: every column of `relid` (but generated
+/// ones), the COPY options (`ProcessCopyOptions` without a parse state).
+pub(crate) fn begin_copy_from(
+    ecx: &ExecCx,
+    relid: storage::Oid,
+    filename: &str,
+    is_program: bool,
+    options: &[DefElem],
+) -> Result<CopyReader<'static>> {
+    let cat = ecx.io.cat;
+    let cx = Cx {
+        cat,
+        sp: ecx.io.sp,
+        dt: ecx.io.dt,
+        sql: "",
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let mut o = process_options(None, true, options)?;
+    if o.encoding.is_none()
+        && let Some(env) = &ecx.io.env
+    {
+        let e = catalog::encoding_by_name(env.guc.guc().str("client_encoding"));
+        if e > 0 && e != 6 && types::mb::supported(catalog::encoding_name(e)) {
+            o.conv = Some(catalog::encoding_name(e));
+        }
+    }
+    let rel = cat.rel(relid).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for relation %u", relid
+        )
+    })?;
+    let attrs = cat.columns(relid);
+    let attnums = get_attnums(attrs, &rel.relname, &[])?;
+    if o.format == Fmt::Binary {
+        for &i in &attnums {
+            bin_support(cat, attrs[i].atttypid, false)?;
+        }
+    }
+    let (force_notnull, force_null, convert) = col_flags(&o, attrs, &attnums)?;
+    let (defexprs, _) = default_exprs(&cx, ecx, attrs, &attnums, &o)?;
+    CopyReader::new(
+        open_source(filename, is_program)?,
+        o,
+        &rel.relname,
+        attrs.to_vec(),
+        attnums,
+        force_notnull,
+        force_null,
+        convert,
+        defexprs,
+    )
+}
+
 fn copy_from(
     cx: &Cx,
     ctx: &QueryCtx,
@@ -1926,7 +2039,11 @@ fn copy_from(
             ));
         }
         // CheckValidResultRel: the wrapper's routine
-        return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+        return Err(crate::fdw::result_rel_error(
+            cat,
+            relid,
+            crate::nodes::CmdType::Insert,
+        ));
     }
     relation_check_from(rel, instead)?;
     let partitioned = rel.relkind == b'p';
@@ -1966,28 +2083,7 @@ fn copy_from(
             bin_support(cat, attrs[i].atttypid, false)?;
         }
     }
-    let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, &attnums)?;
-    let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, &attnums)?;
-    let convert: Option<Vec<bool>> = match &o.convert_select {
-        ColSel::None => None,
-        sel => {
-            let mut f = vec![false; attrs.len()];
-            if let ColSel::List(l) = sel {
-                for name in l {
-                    match attnums.iter().find(|&&i| attrs[i].attname == *name) {
-                        Some(&i) => f[i] = true,
-                        None => {
-                            return Err(error!(
-                                sqlstate::INVALID_COLUMN_REFERENCE,
-                                "selected column \"%s\" not referenced by COPY", name
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(f)
-        }
-    };
+    let (force_notnull, force_null, convert) = col_flags(&o, attrs, &attnums)?;
     // WHERE
     let layout: Layout = attrs
         .iter()
@@ -3172,7 +3268,7 @@ pub fn run(
         opened: Default::default(),
     };
     check_file_privs(stmt, ctx)?;
-    let mut o = process_options(&cx, stmt.is_from, &stmt.options)?;
+    let mut o = process_options(Some(&cx), stmt.is_from, &stmt.options)?;
     if o.encoding.is_none() {
         // the file is in the client encoding
         let e = catalog::encoding_by_name(ctx.guc.guc().str("client_encoding"));

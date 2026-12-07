@@ -163,6 +163,28 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// The "invalid option" error of a validator, with the hint of the
+/// closest of the `valid` options (initClosestMatch(.., 4),
+/// updateClosestMatch, getClosestMatch).
+pub(crate) fn invalid_option(code: errors::SqlState, name: &str, valid: &[&str]) -> PgError {
+    let mut best: Option<(usize, &str)> = None;
+    for &cand in valid {
+        if name.is_empty() || name.len() > 255 {
+            continue;
+        }
+        let d = levenshtein(name, cand);
+        if d <= 4 && d <= name.len() / 2 && best.is_none_or(|b| d < b.0) {
+            best = Some((d, cand));
+        }
+    }
+    let e = error!(code, "invalid option \"%s\"", name);
+    match (valid.is_empty(), best) {
+        (false, Some((_, m))) => e.hint("Perhaps you meant the option \"%s\".", args![m]),
+        (false, None) => e,
+        (true, _) => e.hint("There are no valid options in this context.", vec![]),
+    }
+}
+
 /// `postgresql_fdw_validator`: `catalog` is the class the options are for.
 /// (matches src/backend/foreign/foreign.c)
 pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Result<()> {
@@ -188,30 +210,10 @@ pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Resu
         if OPTIONS.iter().any(|&(n, c)| c == catalog && n == name) {
             continue;
         }
-        // initClosestMatch(.., 4), updateClosestMatch
-        let mut has_valid = false;
-        let mut best: Option<(usize, &str)> = None;
-        for &(cand, c) in OPTIONS.iter().filter(|o| o.1 == catalog) {
-            has_valid = true;
-            if name.is_empty() || name.len() > 255 {
-                continue;
-            }
-            let d = levenshtein(&name, cand);
-            if d <= 4 && d <= name.len() / 2 && best.is_none_or(|b| d < b.0) {
-                best = Some((d, cand));
-            }
-            let _ = c;
-        }
-        let e = error!(
-            sqlstate::SYNTAX_ERROR,
-            "invalid option \"%s\"",
-            name.as_str()
-        );
-        return Err(match (has_valid, best) {
-            (true, Some((_, m))) => e.hint("Perhaps you meant the option \"%s\".", args![m]),
-            (true, None) => e,
-            (false, _) => e.hint("There are no valid options in this context.", vec![]),
-        });
+        let valid: Vec<&str> = (OPTIONS.iter().filter(|o| o.1 == catalog))
+            .map(|o| o.0)
+            .collect();
+        return Err(invalid_option(sqlstate::SYNTAX_ERROR, &name, &valid));
     }
     Ok(())
 }
@@ -219,6 +221,7 @@ pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Resu
 /// Call a validator function (`OidFunctionCall2(fdwvalidator, options, catalog)`).
 fn call_validator(
     cat: &CatalogSnapshot,
+    role: Oid,
     validator: Oid,
     options: &[String],
     class: Oid,
@@ -228,6 +231,11 @@ fn call_validator(
     };
     if p.prosrc == "postgresql_fdw_validator" {
         return postgresql_fdw_validator(options, class);
+    }
+    if p.prolang == 13
+        && let Some(v) = crate::fdw::validator(&p.prosrc)
+    {
+        return v(cat, role, options, class);
     }
     // ponytail: only the built-in validator can run; others are not called
     // (C and PL validators need the fmgr, which DDL has no access to).
@@ -239,6 +247,7 @@ fn call_validator(
 /// `validator` and return the new `name=value` items.
 pub(crate) fn transform_generic_options(
     cat: &CatalogSnapshot,
+    role: Oid,
     class: Oid,
     old: Option<&[String]>,
     options: &[DefElem],
@@ -282,7 +291,7 @@ pub(crate) fn transform_generic_options(
         items.push(format!("{n}={}", v.as_deref().unwrap_or("")));
     }
     if validator != 0 {
-        call_validator(cat, validator, &items, class)?;
+        call_validator(cat, role, validator, &items, class)?;
     }
     Ok(items)
 }
@@ -486,8 +495,14 @@ fn create_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateFdwStmt) -> Result<Catalog
     }
     let f = parse_func_options(cx, &s.func_options)?;
     let validator = f.validator.unwrap_or(0);
-    let options =
-        transform_generic_options(cat, PG_FOREIGN_DATA_WRAPPER, None, &s.options, validator)?;
+    let options = transform_generic_options(
+        cat,
+        ctx.role,
+        PG_FOREIGN_DATA_WRAPPER,
+        None,
+        &s.options,
+        validator,
+    )?;
     let funcs = [f.handler.unwrap_or(0), validator, f.connection.unwrap_or(0)];
     Ok(cat
         .fdw_insert(ctx.xact, &s.fdwname, ctx.role, funcs, &options)?
@@ -544,6 +559,7 @@ fn alter_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::AlterFdwStmt) -> Result<CatalogSn
         let validator = f.validator.unwrap_or(fdw.fdwvalidator);
         alter.options = Some(transform_generic_options(
             cat,
+            ctx.role,
             PG_FOREIGN_DATA_WRAPPER,
             fdw.fdwoptions.as_deref(),
             &s.options,
@@ -585,8 +601,14 @@ fn create_server(
     if !fdw_usage(ctx, fdw.oid, ctx.role) {
         return Err(crate::aclchk::aclcheck_error(ObjectType::Fdw, &fdw.fdwname));
     }
-    let options =
-        transform_generic_options(cat, PG_FOREIGN_SERVER, None, &s.options, fdw.fdwvalidator)?;
+    let options = transform_generic_options(
+        cat,
+        ctx.role,
+        PG_FOREIGN_SERVER,
+        None,
+        &s.options,
+        fdw.fdwvalidator,
+    )?;
     Ok(Some(
         cat.server_insert(
             ctx.xact,
@@ -622,6 +644,7 @@ fn alter_server(
         let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
         Some(transform_generic_options(
             cat,
+            ctx.role,
             PG_FOREIGN_SERVER,
             srv.srvoptions.as_deref(),
             &s.options,
@@ -685,8 +708,14 @@ fn create_user_mapping(
         ));
     }
     let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
-    let options =
-        transform_generic_options(cat, PG_USER_MAPPING, None, &s.options, fdw.fdwvalidator)?;
+    let options = transform_generic_options(
+        cat,
+        ctx.role,
+        PG_USER_MAPPING,
+        None,
+        &s.options,
+        fdw.fdwvalidator,
+    )?;
     Ok(Some(
         cat.user_mapping_insert(ctx.xact, user, srv.oid, &options)?
             .1,
@@ -715,6 +744,7 @@ fn alter_user_mapping(
     let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
         cat,
+        ctx.role,
         PG_USER_MAPPING,
         um.umoptions.as_deref(),
         &s.options,
@@ -1000,6 +1030,7 @@ pub(crate) fn create_foreign_table(
     let fdw = snap.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
         &snap,
+        ctx.role,
         catalog::PG_FOREIGN_TABLE,
         None,
         &ft.options,
@@ -1037,6 +1068,7 @@ pub(crate) fn alter_foreign_table_options(
     let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
         cat,
+        ctx.role,
         catalog::PG_FOREIGN_TABLE,
         ft.ftoptions.as_deref(),
         defs,
@@ -1076,6 +1108,7 @@ pub(crate) fn alter_column_fdw_options(
     let old = cat.attribute_options(ctx.xact, relid, att.attnum, "attfdwoptions")?;
     let options = transform_generic_options(
         cat,
+        ctx.role,
         1249,
         Some(&old),
         defs,
@@ -1095,8 +1128,8 @@ pub(crate) fn no_handler_error(fdwname: &str) -> PgError {
     )
 }
 
-/// What calling `handler` does here: no wrapper implements the FDW
-/// routine API, and the regression library's handler errors out.
+/// What calling `handler` does when it isn't a wrapper we implement
+/// ([`crate::fdw::routine`]): the regression library's handler errors out.
 pub(crate) fn call_handler(cat: &CatalogSnapshot, handler: Oid) -> PgError {
     match cat.proc(handler) {
         Some(p) if p.prosrc == "test_fdw_handler" => {
@@ -1106,23 +1139,6 @@ pub(crate) fn call_handler(cat: &CatalogSnapshot, handler: Oid) -> PgError {
             )
         }
         _ => not_supported("foreign-data wrapper handlers"),
-    }
-}
-
-/// `GetFdwRoutineByRelId`: what planning a foreign table does here, an
-/// error from the missing handler (or from calling it).
-pub(crate) fn fdw_routine_error(cat: &CatalogSnapshot, relid: Oid) -> PgError {
-    let fdw = cat
-        .foreign_table(relid)
-        .and_then(|f| cat.server_by_oid(f.ftserver))
-        .and_then(|s| cat.fdw_by_oid(s.srvfdw));
-    match fdw {
-        Some(f) if f.fdwhandler == 0 => no_handler_error(&f.fdwname),
-        Some(f) => call_handler(cat, f.fdwhandler),
-        None => error!(
-            sqlstate::INTERNAL_ERROR,
-            "cache lookup failed for foreign table %u", relid
-        ),
     }
 }
 
@@ -1155,7 +1171,12 @@ fn import_foreign_schema(cx: &Cx, ctx: &QueryCtx, s: &ast::ImportForeignSchemaSt
     if fdw.fdwhandler == 0 {
         return Err(no_handler_error(&fdw.fdwname));
     }
-    Err(call_handler(cat, fdw.fdwhandler))
+    // no wrapper here has ImportForeignSchema
+    crate::fdw::routine(cat, fdw.fdwhandler)?;
+    Err(error!(
+        sqlstate::FDW_NO_SCHEMAS,
+        "foreign-data wrapper \"%s\" does not support IMPORT FOREIGN SCHEMA", &fdw.fdwname
+    ))
 }
 
 // --- descriptions ---------------------------------------------------------------------

@@ -303,15 +303,24 @@ pub(crate) fn analyze_rel(
     let (ext_entries, ext_rows) =
         crate::extstats_build::entries(cat, relid, &cols, default_target)?;
     let targrows = targrows.max(ext_rows);
+    let mut fdw_notices = Vec::new();
     let (pages, rows, totalrows, deadrows) = if inh {
         let (rows, total) = acquire_inherited_sample_rows(ctx, cat, relid, targrows)?;
         (0, rows, total, 0.0)
+    } else if cat.rel(relid).is_some_and(|r| r.relkind == b'f') {
+        // the wrapper's AcquireSampleRowsFunc, and AnalyzeForeignTable's pages
+        let r = crate::fdw::routine_by_relid(cat, relid)?;
+        let pages = r.analyze_table(cat, relid)?.unwrap_or(0);
+        let cx = crate::copy::bare_cx(ctx);
+        let (rows, total) = r.acquire_sample_rows(&cx, relid, targrows)?;
+        fdw_notices = cx.notices.take();
+        (pages as i32, rows, total, 0.0)
     } else {
         acquire_sample_rows(ctx, cat, relid, targrows)?
     };
     let mut stats = Vec::new();
     let mut ext = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings = fdw_notices;
     if !rows.is_empty() {
         for c in &cols {
             let i = (c.att.attnum - 1) as usize;

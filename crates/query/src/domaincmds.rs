@@ -603,6 +603,7 @@ pub(crate) fn validate_domain(
                 cols,
                 qual: Vec::new(),
                 sample: None,
+                fdw: None,
             })),
         };
         let relname = cat

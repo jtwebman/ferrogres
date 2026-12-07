@@ -1569,6 +1569,14 @@ impl TableSampleClause {
     }
 }
 
+/// `ForeignScan`'s wrapper part: a [`Plan::SeqScan`] with one reads the
+/// foreign table's rows through its wrapper ([`crate::fdw`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignScan {
+    /// `fdw_private`, from `GetForeignPlan`.
+    pub private: Vec<String>,
+}
+
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinNode {
@@ -2303,6 +2311,8 @@ pub enum Plan {
         qual: Vec<Expr>,
         /// `TABLESAMPLE`: a Sample Scan (nodeSamplescan.c).
         sample: Option<Box<TableSampleClause>>,
+        /// A foreign table's: a Foreign Scan (nodeForeignscan.c).
+        fdw: Option<Box<ForeignScan>>,
         /// A Parallel Seq Scan (a partial path's): the workers it was
         /// costed for; 0 if not parallel.
         parallel: u32,

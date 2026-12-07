@@ -632,7 +632,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
 /// `plan_is_disabled`: the node's own enable_* setting is off.
 pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> bool {
     match p {
-        Plan::SeqScan { .. } => !en.seqscan,
+        Plan::SeqScan { fdw, .. } => fdw.is_none() && !en.seqscan,
         Plan::IndexScan { .. } => !en.indexscan,
         Plan::BitmapHeapScan { .. } => !en.bitmapscan,
         Plan::TidScan { .. } => !en.tidscan,
@@ -2360,6 +2360,9 @@ impl<'a> Ex<'a> {
                     ("Result".into(), "Result", None, None)
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
+                Plan::SeqScan { fdw: Some(_), .. } => {
+                    ("Foreign Scan".into(), "Foreign Scan", None, None)
+                }
                 Plan::SeqScan {
                     sample: Some(_), ..
                 } => ("Sample Scan".into(), "Sample Scan", None, None),
@@ -3882,6 +3885,16 @@ impl<'a> Ex<'a> {
                 if !q.is_empty() {
                     self.show_count("Rows Removed by Filter", 1, sh);
                 }
+                // show_foreignscan_info: ExplainForeignScan
+                if let Plan::SeqScan {
+                    relid,
+                    fdw: Some(_),
+                    ..
+                } = p
+                    && let Ok(r) = crate::fdw::routine_by_relid(self.cat, *relid)
+                {
+                    r.explain_scan(self.cat, *relid, self.opts.costs, &mut self.out);
+                }
                 if let Plan::CteScan { cte, .. } = p
                     && self.opts.analyze
                     && let Some((disk, bytes)) =
@@ -4300,6 +4313,7 @@ impl<'a> Ex<'a> {
                         cols: Vec::new(),
                         qual: Vec::new(),
                         sample: None,
+                        fdw: None,
                     };
                     self.target_rel(&target, lvl);
                     if text {
@@ -5086,7 +5100,50 @@ impl<'a> Estimator<'a> {
                 relid,
                 cols,
                 qual,
+                fdw: Some(_),
+                ..
+            } => {
+                // set_foreign_size, set_foreign_pathlist: the wrapper's
+                // estimates (its first path)
+                let width = self.cols_width(lvl, *scanrelid, *relid, cols);
+                let rel = crate::fdw::ForeignRel {
+                    cat: self.cat,
+                    relid: *relid,
+                    cols,
+                    width,
+                };
+                let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
+                let size = routine.map_or(
+                    crate::fdw::RelSize {
+                        tuples: 0.0,
+                        pages: 0.0,
+                    },
+                    |r| r.get_rel_size(&rel),
+                );
+                let insert = |rows| {
+                    (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
+                };
+                insert(size.tuples);
+                let quals: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let qc = self.qual_cost(quals.iter().copied());
+                let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
+                insert(rows);
+                let path =
+                    routine.and_then(|r| r.get_paths(&rel, &size, qc, &cp).into_iter().next());
+                Est {
+                    startup: path.as_ref().map_or(0.0, |p| p.startup),
+                    total: path.as_ref().map_or(0.0, |p| p.total),
+                    rows,
+                    width,
+                }
+            }
+            Plan::SeqScan {
+                scanrelid,
+                relid,
+                cols,
+                qual,
                 sample,
+                fdw: None,
                 parallel,
             } => {
                 let cur = self

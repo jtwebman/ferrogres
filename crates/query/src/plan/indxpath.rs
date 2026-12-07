@@ -512,6 +512,7 @@ pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) 
         cols: r.cols.clone(),
         qual: super::order_qual_clauses(cat, r.quals.clone(), r.security, r.qual_level),
         sample: None,
+        fdw: None,
     }
 }
 

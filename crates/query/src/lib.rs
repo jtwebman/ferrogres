@@ -105,6 +105,7 @@ mod evtrig_tags;
 pub mod exec;
 pub mod explain;
 mod extension;
+pub(crate) mod fdw;
 mod fkeys;
 mod foreigncmds;
 pub mod funccmds;

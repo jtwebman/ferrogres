@@ -574,6 +574,8 @@ pub enum Node {
         counted: bool,
     },
     IndexScan(Box<indexscan::IndexScanNode>),
+    /// A Foreign Scan (nodeForeignscan.c).
+    ForeignScan(Box<ForeignNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
     TidScan(Box<tidscan::TidNode>),
     Values {
@@ -669,6 +671,47 @@ pub enum Node {
     Stream(Box<parallel::Stream>),
     /// A Parallel Append run by workers.
     PAppend(Box<parallel::PAppend>),
+}
+
+/// `ForeignScanState`: the wrapper's rows of `relid`, as `cols`.
+pub struct ForeignNode {
+    state: Box<dyn crate::fdw::ForeignScanState>,
+    relid: Oid,
+    cols: Vec<i16>,
+    qual: Vec<ExprState>,
+    ended: bool,
+}
+
+impl ForeignNode {
+    /// `ForeignNext`, `ExecScan`'s qual.
+    fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        loop {
+            cx.check_cancel()?;
+            let Some(full) = self.state.iterate(cx)? else {
+                if !self.ended {
+                    self.ended = true;
+                    self.state.end(cx)?;
+                }
+                return Ok(None);
+            };
+            // a virtual slot: tableoid set, ctid invalid, no other
+            // system columns (slot_getsysattr)
+            let row: Row = (self.cols.iter())
+                .map(|&a| match a {
+                    a if a > 0 => Ok(full.get(a as usize - 1).cloned().flatten()),
+                    -1 => Ok(Some(modify::tid_datum((u32::MAX, 0)))),
+                    -6 => Ok(Some(Datum::from_oid(self.relid))),
+                    _ => Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot retrieve a system column in this context"
+                    )),
+                })
+                .collect::<Result<_>>()?;
+            if qual(&self.qual, &row, cx)? {
+                return Ok(Some(row));
+            }
+        }
+    }
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
@@ -1142,6 +1185,23 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .map(Box::new),
                 done: false,
             }
+        }
+        Plan::SeqScan {
+            relid,
+            cols,
+            qual,
+            fdw: Some(fdw),
+            ..
+        } => {
+            // ExecInitForeignScan: BeginForeignScan
+            let r = crate::fdw::routine_by_relid(cat, *relid)?;
+            Node::ForeignScan(Box::new(ForeignNode {
+                state: r.begin_scan(cx, *relid, cols, fdw)?,
+                relid: *relid,
+                cols: cols.clone(),
+                qual: quals(qual, &layout_of(&plan.layout()))?,
+                ended: false,
+            }))
         }
         Plan::SeqScan {
             relid,
@@ -2014,6 +2074,7 @@ impl<'a> Node {
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
             Node::TidScan(n) => n.next(cx),
+            Node::ForeignScan(n) => n.next(cx),
             Node::Values {
                 rows,
                 next,

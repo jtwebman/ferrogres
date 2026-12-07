@@ -71,6 +71,10 @@ pub fn lookup(
         // sampling methods: crates/query/src/exec/sample.rs
         "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(template_stub),
         "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(template_stub),
+        // foreign-data wrappers: crates/query/src/fdw
+        "file_fdw" => {
+            matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
+        }
         "seg" => seg::lookup(symbol),
         _ => None,
     }
@@ -107,6 +111,7 @@ pub fn is_module(module: &str) -> bool {
             | "unaccent"
             | "tsm_system_rows"
             | "tsm_system_time"
+            | "file_fdw"
             | "_int"
             | "isn"
             | "ltree"
