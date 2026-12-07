@@ -164,6 +164,21 @@ impl FdwRoutine for PostgresFdw {
         Ok(Some(modify::plan(m)))
     }
 
+    /// `postgresPlanDirectModify`.
+    fn plan_direct(&self, d: &super::DirectRel) -> Option<Vec<String>> {
+        modify::plan_direct(d)
+    }
+
+    /// `postgresBeginDirectModify`, `postgresIterateDirectModify`.
+    fn exec_direct(
+        &self,
+        cx: &ExecCx,
+        relid: Oid,
+        private: &[String],
+    ) -> Result<(u64, Vec<Row>)> {
+        modify::exec_direct(cx, relid, private)
+    }
+
     /// `postgresBeginForeignModify`.
     fn begin_modify(
         &self,
@@ -276,9 +291,13 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         d.conditions(&remote);
         buf = d.buf;
     }
+    let where_sql = match buf.find(" WHERE ") {
+        Some(i) if !remote.is_empty() => buf[i..].to_string(),
+        _ => String::new(),
+    };
     buf.push_str(rel.lock);
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
-    let private = vec![buf, attrs.join(","), o.fetch_size.to_string()];
+    let private = vec![buf, attrs.join(","), o.fetch_size.to_string(), where_sql];
     Ok((private, local))
 }
 

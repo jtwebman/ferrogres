@@ -2868,6 +2868,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 .collect(),
         };
         let fdw_modify = foreign_modify_plans(cat, q, relid, &children)?;
+        if let Some(direct) = foreign_direct_plan(cat, q, relid, &children, &plan)? {
+            plan = direct;
+        }
         plan = Plan::ModifyTable {
             operation: q.command_type,
             relid,
@@ -4404,6 +4407,112 @@ fn foreign_modify_plans(
         }
     }
     Ok(out)
+}
+
+/// `PlanDirectModify` (createplan.c make_modifytable): an UPDATE or DELETE
+/// of a foreign table that its wrapper can run remotely replaces the
+/// scan of the table. `plan` is the ModifyTable's input.
+fn foreign_direct_plan(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    relid: Oid,
+    children: &[crate::nodes::InhChild],
+    plan: &Plan,
+) -> Result<Option<Plan>> {
+    use parser::ast::{TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
+    let rti = q.result_relation;
+    let ev = crate::trigger::event_of(q.command_type);
+    if !matches!(q.command_type, CmdType::Update | CmdType::Delete)
+        || !children.is_empty()
+        || cat.rel(relid).is_none_or(|r| r.relkind != b'f')
+        || !q.with_check_options.is_empty()
+        // has_row_triggers
+        || (cat.triggers(relid).iter())
+            .any(|t| t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_ROW | ev)
+        // has_stored_generated_columns
+        || (cat.columns(relid).iter()).any(|a| a.attgenerated == b's')
+    {
+        return Ok(None);
+    }
+    let _ = TRIGGER_TYPE_BEFORE;
+    let mut p = plan;
+    while let Plan::Result {
+        child: Some(c),
+        qual,
+        ..
+    } = p
+        && qual.is_empty()
+    {
+        p = c;
+    }
+    let Plan::SeqScan {
+        scanrelid,
+        relid: srel,
+        qual,
+        sample: None,
+        fdw: Some(f),
+        ..
+    } = p
+    else {
+        return Ok(None);
+    };
+    if *scanrelid != rti || *srel != relid || !qual.is_empty() || f.operation.is_some() {
+        return Ok(None);
+    }
+    let attrs = cat.columns(relid);
+    let set: Vec<(i16, &Expr)> = if q.command_type == CmdType::Update {
+        (q.target_list.iter())
+            .filter(|t| {
+                !t.resjunk
+                    && !attrs
+                        .get(t.resno as usize - 1)
+                        .is_some_and(|a| a.attisdropped)
+                    && !matches!(&t.expr, Expr::Var(v) if v.varno == rti
+                        && v.varlevelsup == 0
+                        && v.varattno == t.resno
+                        && v.location.0 < 0)
+            })
+            .map(|t| (t.resno, &t.expr))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut used: Vec<i16> = Vec::new();
+    for e in q.returning_list.iter().map(|t| &t.expr) {
+        crate::nodes::walk_expr(e, 0, &mut |e, depth| {
+            match e {
+                Expr::Var(v) if v.varno == rti && v.varlevelsup == depth => used.push(v.varattno),
+                Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == depth => used.push(0),
+                _ => {}
+            }
+            true
+        });
+    }
+    used.sort_unstable();
+    used.dedup();
+    let d = crate::fdw::DirectRel {
+        cat,
+        relid,
+        operation: q.command_type,
+        set,
+        returning: used,
+        scan: &f.private,
+    };
+    let Some(private) = crate::fdw::routine_by_relid(cat, relid)?.plan_direct(&d) else {
+        return Ok(None);
+    };
+    Ok(Some(Plan::SeqScan {
+        parallel: 0,
+        scanrelid: rti,
+        relid,
+        cols: Vec::new(),
+        qual: Vec::new(),
+        sample: None,
+        fdw: Some(Box::new(ForeignScan {
+            private,
+            operation: Some(q.command_type),
+        })),
+    }))
 }
 
 pub(crate) fn renumber_junk(tl: &mut [TargetEntry]) {

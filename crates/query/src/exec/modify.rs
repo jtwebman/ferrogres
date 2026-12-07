@@ -1656,12 +1656,41 @@ fn start_rows<'c, 'p>(
     };
     let mut mt = mt;
     // ExecInitModifyTable: BeginForeignModify of the foreign result relations
-    for (oid, private) in fdw_modify {
+    let direct = crate::fdw::is_direct(child);
+    for (oid, private) in fdw_modify.iter().filter(|_| !direct) {
         crate::fdw::check_restricted(cx, *oid)?;
         mt.fdw.insert(
             *oid,
             crate::fdw::routine_by_relid(cat, *oid)?.begin_modify(cx, *oid, *operation, private)?,
         );
+    }
+    if let Plan::SeqScan {
+        fdw: Some(f),
+        relid: srel,
+        ..
+    } = &**child
+        && f.operation.is_some()
+    {
+        // ExecInitForeignScan, ExecForeignScan of a direct modify: the
+        // wrapper changes the rows, RETURNING reads what it sends back
+        crate::fdw::check_restricted(cx, *srel)?;
+        let (n, got) = crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private)?;
+        let mut rows = Vec::new();
+        for mut r in got {
+            r.push(None);
+            r.push(Some(Datum::from_oid(*srel)));
+            r.extend(std::iter::repeat_n(None, 2 * attrs.len() + 6));
+            rows.push(
+                ret.iter()
+                    .map(|e| e.eval(&r, cx, None))
+                    .collect::<Result<Row>>()?,
+            );
+        }
+        if let Some(rt) = &mt.main.trigs {
+            let mut after = mt.after.clone();
+            after.add(cx, rt, 0, event, None, None, Some(&updated), (None, None))?;
+        }
+        return Ok(Rows::Done(n, rows.into_iter()));
     }
     let node = init(cx, child)?;
     Ok(Rows::Plain(Box::new(Plain {

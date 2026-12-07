@@ -300,3 +300,94 @@ impl ForeignModifyState for Modify {
         Ok(())
     }
 }
+
+/// `postgresPlanDirectModify` of a base relation: `fdw_private` is (SQL,
+/// retrieved attnums). The WHERE clause is the scan's own.
+pub(super) fn plan_direct(d: &crate::fdw::DirectRel) -> Option<Vec<String>> {
+    let cat = d.cat;
+    let o = super::rel_options(cat, d.relid);
+    let cx = deparse::Ctx {
+        cat,
+        xact: None,
+        relid: d.relid,
+        exts: &o.extensions,
+        qualify: 0,
+    };
+    // a `$n` needs the remote parameter list (ponytail: not pushed down)
+    let needs_param = |q: &crate::nodes::Expr| {
+        let mut found = false;
+        crate::nodes::walk_expr(q, 0, &mut |e, depth| {
+            found |= matches!(e, crate::nodes::Expr::Param(_))
+                || matches!(e, crate::nodes::Expr::Var(v) if v.varlevelsup > depth);
+            !found
+        });
+        found
+    };
+    if d.set
+        .iter()
+        .any(|(_, e)| needs_param(e) || !deparse::is_foreign_expr(&cx, e))
+    {
+        return None;
+    }
+    let mut buf = String::new();
+    if d.operation == CmdType::Update {
+        buf.push_str("UPDATE ");
+        buf.push_str(&deparse::relation(cat, d.relid));
+        buf.push_str(" SET ");
+        let mut e2s = deparse::Expr2Sql {
+            cx: &cx,
+            buf: std::mem::take(&mut buf),
+            params: None,
+        };
+        for (i, (a, e)) in d.set.iter().enumerate() {
+            if i > 0 {
+                e2s.buf.push_str(", ");
+            }
+            e2s.buf
+                .push_str(&deparse::quote_ident(&deparse::column_name(&cx, d.relid, *a)));
+            e2s.buf.push_str(" = ");
+            e2s.expr(e);
+        }
+        buf = e2s.buf;
+    } else {
+        buf.push_str("DELETE FROM ");
+        buf.push_str(&deparse::relation(cat, d.relid));
+    }
+    buf.push_str(d.scan.get(3).map_or("", String::as_str));
+    let retrieved = returning(&cx, &mut buf, &d.returning, false);
+    Some(vec![buf, csv(&retrieved)])
+}
+
+/// `postgresBeginDirectModify` and `postgresIterateDirectModify`: run the
+/// remote UPDATE or DELETE, and read what RETURNING sends back.
+pub(super) fn exec_direct(
+    cx: &ExecCx,
+    relid: Oid,
+    private: &[String],
+) -> Result<(u64, Vec<Row>)> {
+    let conn = connect(cx, relid, false)?;
+    let sql = &private[0];
+    let retrieved = parse_csv(&private[1]);
+    let mut c = conn.borrow_mut();
+    if !c.send_query_params(sql, &[], &[]) {
+        return Err(connection::report(&c, None, Some(sql)));
+    }
+    let want = if retrieved.is_empty() {
+        Status::CommandOk
+    } else {
+        Status::TuplesOk
+    };
+    let res = match connection::get_result(&mut c, Some(cx.cancel))? {
+        Some(r) if r.status == want => r,
+        r => return Err(connection::report(&c, r.as_ref(), Some(sql))),
+    };
+    drop(c);
+    if retrieved.is_empty() {
+        return Ok((res.cmd_tuples(), Vec::new()));
+    }
+    let mut rows = Vec::new();
+    for r in 0..res.rows.len() {
+        rows.push(super::make_row(cx, relid, &retrieved, &res, r)?.0);
+    }
+    Ok((rows.len() as u64, rows))
+}

@@ -2494,9 +2494,15 @@ impl<'a> Ex<'a> {
                     ("Result".into(), "Result", None, None)
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
-                Plan::SeqScan { fdw: Some(_), .. } => {
-                    ("Foreign Scan".into(), "Foreign Scan", None, Some("Select"))
-                }
+                Plan::SeqScan { fdw: Some(f), .. } => match f.operation {
+                    Some(CmdType::Update) => {
+                        ("Foreign Update".into(), "Foreign Scan", None, Some("Update"))
+                    }
+                    Some(CmdType::Delete) => {
+                        ("Foreign Delete".into(), "Foreign Scan", None, Some("Delete"))
+                    }
+                    _ => ("Foreign Scan".into(), "Foreign Scan", None, Some("Select")),
+                },
                 Plan::SeqScan {
                     sample: Some(_), ..
                 } => ("Sample Scan".into(), "Sample Scan", None, None),
@@ -3948,9 +3954,15 @@ impl<'a> Ex<'a> {
 
     /// `ExplainForeignModify` of result relation `relid` of ModifyTable `p`.
     fn fdw_modify_info(&mut self, p: &Plan, relid: storage::Oid) {
-        let Plan::ModifyTable { fdw_modify, .. } = p else {
+        let Plan::ModifyTable {
+            fdw_modify, child, ..
+        } = p
+        else {
             return;
         };
+        if crate::fdw::is_direct(child) {
+            return;
+        }
         if let Some((_, private)) = fdw_modify.iter().find(|f| f.0 == relid)
             && let Ok(r) = crate::fdw::routine_by_relid(self.cat, relid)
         {

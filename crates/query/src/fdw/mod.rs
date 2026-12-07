@@ -58,6 +58,20 @@ pub(crate) struct ModifyRel<'a> {
     pub plain: bool,
 }
 
+/// What `PlanDirectModify` is given: an UPDATE or DELETE of one foreign
+/// table whose rows come from one scan of it.
+pub(crate) struct DirectRel<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub relid: Oid,
+    pub operation: CmdType,
+    /// UPDATE: the columns SET and their new values.
+    pub set: Vec<(i16, &'a Expr)>,
+    /// The columns RETURNING reads (0: the whole row).
+    pub returning: Vec<i16>,
+    /// The scan's `fdw_private` (from [`FdwRoutine::get_plan`]).
+    pub scan: &'a [String],
+}
+
 /// `ForeignModifyState`: a foreign result relation's wrapper state
 /// (`ri_FdwState`).
 pub(crate) trait ForeignModifyState {
@@ -154,6 +168,24 @@ pub(crate) trait FdwRoutine: Sync {
     /// Whether the wrapper has `ExecForeignInsert`/`Update`/`Delete`.
     fn can_modify(&self) -> bool {
         false
+    }
+
+    /// `PlanDirectModify`: the `fdw_private` of a scan that does the
+    /// UPDATE or DELETE itself, or `None` if the wrapper can't.
+    fn plan_direct(&self, _d: &DirectRel) -> Option<Vec<String>> {
+        None
+    }
+
+    /// `BeginDirectModify`, `IterateDirectModify`: run the statement; the
+    /// rows changed and the rows RETURNING reads (every column by
+    /// attnum - 1; the ones not returned NULL).
+    fn exec_direct(
+        &self,
+        _cx: &ExecCx,
+        _relid: Oid,
+        _private: &[String],
+    ) -> Result<(u64, Vec<Row>)> {
+        unreachable!("plan_direct returned no plan")
     }
 
     /// `BeginForeignModify` (never for EXPLAIN without ANALYZE).
@@ -273,7 +305,10 @@ pub(crate) fn scan_node(
         lock,
     };
     let (qual, private) = r.get_plan(&rel, qual.clone())?;
-    Ok((qual, Some(Box::new(ForeignScan { private }))))
+    Ok((qual, Some(Box::new(ForeignScan {
+        private,
+        operation: None,
+    }))))
 }
 
 /// plancat.c `get_relation_info`: access to non-system foreign tables is
@@ -294,6 +329,11 @@ pub(crate) fn check_restricted(cx: &ExecCx, relid: Oid) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Is `child`, the input of a ModifyTable, a direct modify scan?
+pub(crate) fn is_direct(child: &crate::nodes::Plan) -> bool {
+    matches!(child, crate::nodes::Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_some())
 }
 
 /// `BeginForeignInsert` (COPY and tuple routing): the wrapper's state for

@@ -1578,6 +1578,9 @@ impl TableSampleClause {
 pub struct ForeignScan {
     /// `fdw_private`, from `GetForeignPlan`.
     pub private: Vec<String>,
+    /// UPDATE or DELETE: the scan modifies the table itself, remotely
+    /// (`PlanDirectModify`; `fdw_private` is then the wrapper's own).
+    pub operation: Option<CmdType>,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
