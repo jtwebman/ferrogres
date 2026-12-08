@@ -2794,11 +2794,49 @@ fn pgcrypto_function(symbol: &str) -> Option<Native> {
             )),
         }
     }
-    Some(Native::Scalar(match symbol {
-        "pg_crypt" => crypt,
-        "pg_gen_salt" | "pg_gen_salt_rounds" => gen_salt,
-        _ => return None,
-    }))
+    /// The pgp_* functions: strict, and their debug / `expect-*` NOTICEs
+    /// reach the session even when the call fails.
+    fn pgp(cx: &FnCx, a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
+        let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let mut notices = Vec::new();
+        let r = contrib::pgcrypto::pgp::call(symbol, &args, &mut notices).expect("pgcrypto symbol");
+        cx.env()?.session.notices.borrow_mut().extend(notices);
+        r.map(Some)
+    }
+    fn armor_headers(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+        let Some(d) = &a[0] else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        let hdrs = contrib::pgcrypto::pgp::armor_headers(d.as_bytes())?;
+        Ok(Box::new(hdrs.into_iter().map(|(k, v)| {
+            Ok(vec![Some(Datum::from_bytes(k)), Some(Datum::from_bytes(v))])
+        })))
+    }
+    macro_rules! pgp_fn {
+        ($($sym:literal)|+) => {
+            match symbol {
+                $($sym => Native::Scalar(|cx, a| pgp(cx, a, $sym)),)+
+                _ => return None,
+            }
+        };
+    }
+    Some(match symbol {
+        "pg_crypt" => Native::Scalar(crypt),
+        "pg_gen_salt" | "pg_gen_salt_rounds" => Native::Scalar(gen_salt),
+        "pgp_armor_headers" => Native::Set(armor_headers),
+        _ => pgp_fn!(
+            "pgp_sym_encrypt_text"
+                | "pgp_sym_encrypt_bytea"
+                | "pgp_sym_decrypt_text"
+                | "pgp_sym_decrypt_bytea"
+                | "pgp_pub_encrypt_text"
+                | "pgp_pub_encrypt_bytea"
+                | "pgp_pub_decrypt_text"
+                | "pgp_pub_decrypt_bytea"
+        ),
+    })
 }
 
 /// contrib/pg_trgm functions that read or set the threshold GUCs. A

@@ -7042,7 +7042,7 @@ fn extension_pg_trgm() {
 }
 
 /// `sql/pgcrypto.sql` (P1-318a): contrib/pgcrypto's digest, hmac, encrypt,
-/// crypt and gen_salt (no PGP) through `difftest`: zero differences.
+/// crypt, gen_salt and PGP round trips through `difftest`: zero differences.
 #[test]
 fn extension_pgcrypto() {
     let Some(bin) = bindir() else {

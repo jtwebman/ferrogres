@@ -11,6 +11,8 @@ errors = { path = "../errors" }
 aes = "0.8"
 des = "0.8"
 sha1 = "0.10"
+num-bigint = "0.4"
+miniz_oxide = "0.8"
 
 [lints]
 workspace = true
