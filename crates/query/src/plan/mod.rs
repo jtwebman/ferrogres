@@ -2042,6 +2042,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         let n0 = q.rtable.len();
         pullup::pull_up_subqueries(g.cat, &mut q);
+        pullup::alias_placeholders(&mut q);
         if recursive.is_none() {
             pullup::flatten_simple_union_all(g.cat, &mut q);
         }

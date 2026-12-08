@@ -398,6 +398,15 @@ pub(super) fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
         })
     });
     super::wholerow::offset_rows(sub, 0, off);
+    // (the join columns' markers, which [`super::pullup`] reads)
+    crate::nodes::read::map_query_exprs(sub, 0, &mut |e, d| {
+        match e {
+            Expr::Coalesce(c) if c.syn.0 > 0 && c.syn.2 == d => c.syn.0 += off,
+            Expr::Func(f) if f.syn.0 > 0 && f.syn.2 == d => f.syn.0 += off,
+            _ => {}
+        }
+        true
+    });
     for n in &mut sub.jointree.fromlist {
         offset_node(n, off);
     }
