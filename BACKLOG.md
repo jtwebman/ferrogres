@@ -18,11 +18,9 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 Decisions that need a human. Agents: add here, then work on something else.
 
-- Q4. zstd page images in WAL (P2-3b). Stock is built with `-Dzstd=enabled`, so a stock server with `wal_compression = zstd` writes full-page images we can't decompress: our crash recovery of its WAL stops with stock's "could not restore image ... compressed with zstd not supported by build" (an error, never a silent skip). pglz and lz4 are done without dependencies (types crate). Options: (a) the `zstd` crate (C libzstd via `cc`/pkg-config: fast, complete, a native build dependency, not WASM-friendly); (b) `ruzstd` (pure Rust decoder only, ~small, WASM-friendly; enough for redo, and for `pg_basebackup`/`COPY` decompression later); (c) write our own zstd frame decoder in the types crate (~1500 lines: FSE/Huffman tables, sequences; no dependency, the most work); (d) leave it unsupported (users who set `wal_compression = zstd` on stock can't have us recover that WAL). Recommendation: (b), or (c) if no new dependencies at all is the rule.
-
-- Q5. pgcrypto (25 contrib tests, P1-318): needs md5/sha1/sha2, HMAC, crypt (md5, blowfish/bcrypt, DES, xDES), AES and Blowfish ciphers, and OpenPGP (pgp_sym_*, pgp_pub_* incl. RSA/ElGamal, zlib compression, S2K). Options: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, rsa, flate2/miniz_oxide): fast to do, ~10 small pure-Rust deps, WASM-friendly; (b) hand-write it all (several thousand lines, risky for crypto); (c) leave pgcrypto for later. Recommend (a). Core already has md5/sha2 for SCRAM: check what's reusable either way.
-
 Answered:
+- Q5. pgcrypto: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, cast5, rsa, miniz_oxide etc.), small pure-Rust deps. Task P1-318.
+- Q4. zstd FPIs in WAL: (b) `ruzstd` (pure-Rust decoder). Task P2-3b.
 - Q3. ICU collations: (b) implement the Unicode Collation Algorithm in Rust with generated CLDR root tables (no ICU dependency, WASM-friendly), root first, then attributes/tailorings. Tasks P1-244, P1-245.
 - Q1. Push finished tasks straight to `main`. No GitHub Actions CI until a beta (CPU credits); all checks run locally via `scripts/check.sh`.
 - Q2. Use official TPC-H `dbgen` locally; never commit it.
@@ -2207,7 +2205,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: FERRO_CONTRIB_ONLY='btree_gist|btree_gin' scripts/contrib-regress.sh passes both modules; contrib count up by 62.
 
 ### P1-318 pgcrypto (contrib, 25 tests)
-- status: todo (blocked on Q5)
+- status: doing (p1-318a: hashes, hmac, ciphers, crypt/gen_salt; slice b = pgp-* tests)
 - deps: P0-8
 - owns: crates/contrib/src/pgcrypto.rs
 - do: digest, hmac, crypt/gen_salt (md5, bf, des, xdes), encrypt/decrypt (aes, bf), pgp_sym_*, pgp_pub_*, armor/dearmor, gen_random_bytes/uuid.
@@ -2433,7 +2431,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks match.
 
 ### P1-348 join leftovers from P1-347 (PHV / lateral pull-up display)
-- status: todo (paused, unmerged branch p1-348 (on p1-347), 4 commits: join 50->44, partition_join 1. Before merge: cargo test -p query, full stock binary, a join_348 stock test next to join_347, re-run planner files (equivclass/subselect/inherit/partition_prune/memoize/union/join_hash/partition_join/select_parallel/with 0, aggregates 6) after commits 3-4. Left in PHV group: whole-row join read above outer join wrapped per column not as one PHV (3894, 3927); merged-column coercion wraps bare 1 (3859); grouping sets keep VALUES RESULT (4715, 10393); constant PHV eval level, see paramassign.c ~572/669 (4836, 4860); PHV evaluated too high (10236, 10268, 6059); Subquery Scan/InitPlan shape (4491, 4802, 4892, 4935). Scratch: worktree agent-a611ab49a5ad06d6d build/scratch/mini.sh)
+- status: doing (p1-348, resumed 2026-12-08; was paused, unmerged branch p1-348 (on p1-347), 4 commits: join 50->44, partition_join 1. Before merge: cargo test -p query, full stock binary, a join_348 stock test next to join_347, re-run planner files (equivclass/subselect/inherit/partition_prune/memoize/union/join_hash/partition_join/select_parallel/with 0, aggregates 6) after commits 3-4. Left in PHV group: whole-row join read above outer join wrapped per column not as one PHV (3894, 3927); merged-column coercion wraps bare 1 (3859); grouping sets keep VALUES RESULT (4715, 10393); constant PHV eval level, see paramassign.c ~572/669 (4836, 4860); PHV evaluated too high (10236, 10268, 6059); Subquery Scan/InitPlan shape (4491, 4802, 4892, 4935). Scratch: worktree agent-a611ab49a5ad06d6d build/scratch/mini.sh)
 - deps: P1-347
 - owns: crates/query/src/plan (prepjointree pull-up of LATERAL subqueries, PHV wrapping, setrefs), crates/query/src/explain
 - do: from P1-347 (join 50 hunks, partition_join 1): biggest group is PHV/lateral pull-up display (19 hunks: `(1)` vs `'1'::bigint`, Result RTE not removed, extra NULL outputs, Subquery Scan not pulled up): join 3859, 3894, 3927, 4491, 4655, 4715, 4733, 4802, 4836, 4860, 4892, 4935, 6059, 10236, 10268, 10361, 10393, 11576, 11617; overlaps P1-339's lateral pull-up item. Other groups: join order/cost 4258 (never forms {i41}+{i81,i42}), 6175, 6241, 6877, 7799, 5655; SubPlan/InitPlan numbering of sublinks copied with PHVs 7588, 7611, 7703, 7730; Memoize 7527, 10452; join removal over grouping-set subqueries 7879, 7911; self-join elimination 9867, 9881; parallel 3094; backward index scan for eager partial agg 2840; outer-join WHERE quals as EC members 5685; whole-row column_udt_usage.* 5029; function-scan PHV order 9541; lateral UNION ALL quals pushed into members 10845, 10879; partition_join 1710 (Result between Sort and non-projecting Append, EXPLAIN text only). GEQO variant of partition_join 939 picks another order when run alone.
@@ -3192,7 +3190,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: todo (slices 2-5 done; left: zstd FPIs (Q4))
+- status: todo (slices 2-5 done; left: zstd FPIs, use the ruzstd crate (Q4 answered))
 - note (slice 5): GiST insert descent finishes F_FOLLOW_RIGHT splits (gistfixsplit/gistformdownlink) instead of erroring; GIN inserts stop at GIN_INCOMPLETE_SPLIT pages (was ignored: could fail with 'failed to re-find parent key' or leave a page without downlink), finish them and re-descend from the root (ginFinishOldSplit). Searches already followed rightlinks. Stock test gin_gist_incomplete_split (stock WAL cut after a leaf split record; fails on old code). Gaps: internal-page incomplete splits untested; GIN parent-not-found still errors where stock calls ginFindParents.
 - note (slice 4): two-phase commit: PREPARE/COMMIT/ROLLBACK PREPARED, pg_prepared_xacts, stock-format records and pg_twophase files (checkpoint/shutdown), restore at startup and in recovery with locks held; PREPARE refuses temp objects/LISTEN/relmap changes. Data-loss bugs fixed: prepare record lacked multixact info (stock let an UPDATE overwrite rows our prepared xact held FOR SHARE), commit/abort file lists padded as one block (stock would delete wrong files at ROLLBACK PREPARED). SLRU truncate redo removes pg_xact/pg_multixact segments, PARAMETER_CHANGE writes pg_control, FSM updated in heap redo. ON COMMIT DELETE ROWS truncates only if temp objects were used. Stock tests twophase_wal_recovery, we_recover_slru_truncation, fsm_redo_matches_stock. prepared_xacts regress passes.
 - note (slice 3): redo for all 14 stock Gin/Gist record types (storage gin/xlog.rs, gist/xlog.rs; Redo::restored/page_or_restored). Our GIN/GiST writes were already WAL-logged as XLOG_FPI (8 KB per change: WAL volume is a Phase 5 item). Torn tail: reader validates the record header before reserving continuation pages; storage test recovery_stops_at_a_torn_record. Invalid-page bookkeeping not needed: crash recovery never reaches consistency checks in stock either (documented in xlogrecovery.rs). Stock test gin_gist_wal_recovery (~22 MB WAL our side).
