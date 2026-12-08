@@ -2115,12 +2115,35 @@ impl JoinAdvice {
         entries: &[crate::plan_advice::Entry],
         q: &Query,
         plan: Option<&str>,
+        inh: &HashMap<usize, Vec<InhChild>>,
     ) -> JoinAdvice {
-        let rids = crate::plan_advice::level_rids(q, plan);
+        let mut rids = crate::plan_advice::level_rids(q, plan);
+        // a partition (child joins join them): its table's identifier
+        // with the partition's name (`pgpa_compute_identifier_by_rti`)
+        for (parent, kids) in inh {
+            let Some(pr) = rids.get(parent).cloned() else { continue };
+            if !matches!(q.rte(*parent).kind, RteKind::Relation { .. }) {
+                continue;
+            }
+            for c in kids {
+                let Some(rel) = cat.rel(c.relid) else { continue };
+                let nsp = cat.namespace(rel.relnamespace).map(|n| n.nspname.clone());
+                rids.insert(
+                    c.rti,
+                    crate::plan_advice::Rid {
+                        part: Some((nsp.unwrap_or_default(), rel.relname.clone())),
+                        ..pr.clone()
+                    },
+                );
+            }
+        }
         let mut entries = entries.to_vec();
         // PARTITIONWISE advice naming a relation that is no inheritance
         // parent isn't enforced (inapplicable)
         for (&rti, rid) in &rids {
+            if rid.part.is_some() {
+                continue;
+            }
             let parent = match q.rte(rti).kind {
                 RteKind::Relation { relid, inh, .. } => {
                     inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)
@@ -3549,7 +3572,7 @@ impl<'a> Solver<'_, 'a> {
     /// relation of `relids` and its partitionwise outcome
     /// (`pgpa_planner_apply_joinrel_advice`).
     fn rel_advice(&self, relids: &BTreeSet<usize>) -> (u8, i8) {
-        let Some(a) = self.jadv.filter(|_| self.kid.is_none()) else {
+        let Some(a) = self.jadv else {
             return (0, 0);
         };
         let rids: Vec<_> = relids
@@ -3566,7 +3589,7 @@ impl<'a> Solver<'_, 'a> {
     /// method, semijoin, and a non-partial path where the relation must
     /// be gathered).
     fn advice_off(&self, s: &JoinSides, method: &Method, o: &Path, i: &Path) -> u32 {
-        if self.jadv.is_none() || self.kid.is_some() {
+        if self.jadv.is_none() {
             return 0;
         }
         let (gdeny, pw) = self.rel_advice(s.jrels);
@@ -3596,7 +3619,7 @@ impl<'a> Solver<'_, 'a> {
     /// What the supplied join advice does to joins of `s`
     /// (`pgpa_planner_apply_join_path_advice`).
     fn join_eff(&self, s: &JoinSides) -> Option<crate::plan_advice::Effect> {
-        let a = self.jadv.filter(|_| self.kid.is_none())?;
+        let a = self.jadv?;
         let ids = |r: &BTreeSet<usize>| {
             (r.iter())
                 .map(|x| a.rids.get(x).cloned())
@@ -7385,7 +7408,9 @@ impl Planner<'_, '_> {
                 .cloned()
                 .collect();
             let jadv = (!env.join_advice.is_empty())
-                .then(|| JoinAdvice::new(self.cat, &env.join_advice, q, self.g.plan_name()));
+                .then(|| {
+                    JoinAdvice::new(self.cat, &env.join_advice, q, self.g.plan_name(), &self.inh)
+                });
             let mut pass = 0;
             loop {
                 let mut solver = Solver {

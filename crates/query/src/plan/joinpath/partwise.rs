@@ -819,7 +819,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             qp: self.qp.clone(),
             unordered: self.unordered.clone(),
             en: self.en,
-            jadv: None,
+            // (child joins of partitions: the advice by their identifiers)
+            jadv: self.jadv,
             env: self.env,
             scanrels: self.scanrels,
             inh_rels: self.inh_rels,

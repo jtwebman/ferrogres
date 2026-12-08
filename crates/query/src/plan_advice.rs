@@ -1159,6 +1159,59 @@ pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8, Vec<(usi
     )
 }
 
+/// The parent of entry `r` that is a table (a UNION ALL member's
+/// relations are their own), through sub-partitioned partitions.
+fn table_step(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: usize) -> Option<usize> {
+    let rte = |r: usize| lev.rtes.get(r - 1);
+    // a sub-partitioned partition: its table's nearest entry before it
+    // (expanded depth first, after its parent)
+    if rte(r)?.mid {
+        let mut relid = rte(r)?.relid;
+        while let Some(up) = cat.partition_parent(relid) {
+            if let Some(t) = (1..r).rev().find(|&t| rte(t).is_some_and(|x| x.relid == up)) {
+                return Some(t);
+            }
+            relid = up;
+        }
+        return None;
+    }
+    let (parent, _, _) = lev.members.get(&r)?;
+    // (a member's direct parent, if a sub-partitioned partition scanned)
+    let up = cat.partition_parent(rte(r)?.relid);
+    let direct = (*parent + 1..r)
+        .rev()
+        .find(|&t| rte(t).is_some_and(|x| x.mid && Some(x.relid) == up));
+    let p = direct.unwrap_or(*parent);
+    rte(p).is_some_and(|x| x.relid != 0).then_some(p)
+}
+
+/// Entry `rti`'s parents that are tables, from the topmost down (none
+/// at or above `upto`).
+fn table_chain(
+    cat: &catalog::CatalogSnapshot,
+    lev: &crate::plan::Level,
+    rti: usize,
+    upto: usize,
+) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut r = rti;
+    while let Some(p) = table_step(cat, lev, r) {
+        if p == upto {
+            break;
+        }
+        chain.push(p);
+        r = p;
+    }
+    chain.reverse();
+    chain
+}
+
+/// The topmost parent of entry `rti` that is a table; `rti` itself if
+/// none.
+fn table_top(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, rti: usize) -> usize {
+    table_chain(cat, lev, rti, 0).first().copied().unwrap_or(rti)
+}
+
 /// The plan's relation identifiers, by query level and range table index.
 struct Ids {
     /// (level, rti) -> identifier
@@ -1183,14 +1236,7 @@ impl Ids {
                 if rte.group {
                     continue;
                 }
-                // (the topmost parent that is a table: a UNION ALL
-                // member's relations are its own)
-                let mut top_rti = rti;
-                while let Some((parent, _, _)) = lev.members.get(&top_rti)
-                    && lev.rtes.get(parent - 1).is_some_and(|r| r.relid != 0)
-                {
-                    top_rti = *parent;
-                }
+                let top_rti = table_top(cat, lev, rti);
                 let (alias, part) = match (top_rti != rti).then_some(top_rti) {
                     Some(parent) => {
                         let pn = lev.rtes.get(parent - 1).and_then(|r| r.refname.clone());
@@ -1385,6 +1431,7 @@ impl Gen<'_> {
                     && self.append != Some(lvl)
                     && let Some(pr) = self.ids.get(lvl, parent).cloned()
                 {
+                    self.merged_appends(std::slice::from_ref(p), lvl, parent);
                     self.w.partitionwise.push(vec![pr.clone()]);
                     if !gathered {
                         self.w.no_gather.push(pr.clone());
@@ -1512,6 +1559,9 @@ impl Gen<'_> {
                     || (self.levels.get(lvl))
                         .and_then(|l| l.rtes.get(apprelid - 1))
                         .is_some_and(|r| r.relid != 0);
+                if *apprelid > 0 {
+                    self.merged_appends(children, lvl, *apprelid);
+                }
                 if table && !rs.is_empty() {
                     self.w.partitionwise.push(rs.clone());
                 }
@@ -1594,6 +1644,33 @@ impl Gen<'_> {
         }
     }
 
+    /// The appendrels below `upto` whose Appends were merged into its
+    /// (`child_append_relid_sets`): its members' parents that are
+    /// tables, each a partitionwise scan.
+    fn merged_appends(&mut self, children: &[Plan], lvl: usize, upto: usize) {
+        let Some(lev) = self.levels.get(lvl) else { return };
+        let mut seen = Vec::new();
+        for c in children {
+            let rti = match c {
+                Plan::SeqScan { scanrelid, .. }
+                | Plan::IndexScan { scanrelid, .. }
+                | Plan::BitmapHeapScan { scanrelid, .. }
+                | Plan::TidScan { scanrelid, .. } => *scanrelid,
+                _ => continue,
+            };
+            for t in table_chain(self.cat, lev, rti, upto) {
+                if !seen.contains(&t) {
+                    seen.push(t);
+                }
+            }
+        }
+        for t in seen {
+            if let Some(r) = self.ids.get(lvl, t) {
+                self.w.partitionwise.push(vec![r.clone()]);
+            }
+        }
+    }
+
     /// A partition's (or inheritance child's) topmost parent that is a
     /// table, for a scan.
     fn table_parent(&self, p: &Plan, lvl: usize) -> Option<usize> {
@@ -1604,13 +1681,7 @@ impl Gen<'_> {
             | Plan::TidScan { scanrelid, .. } => *scanrelid,
             _ => return None,
         };
-        let lev = self.levels.get(lvl)?;
-        let mut top = rti;
-        while let Some((parent, _, _)) = lev.members.get(&top)
-            && lev.rtes.get(parent - 1).is_some_and(|r| r.relid != 0)
-        {
-            top = *parent;
-        }
+        let top = table_top(self.cat, self.levels.get(lvl)?, rti);
         (top != rti).then_some(top)
     }
 }
@@ -1936,8 +2007,8 @@ struct Off<'a> {
     ids: &'a Ids,
     entries: &'a [Entry],
     out: &'a mut std::collections::HashSet<*const Plan>,
-    /// Below a partitionwise join's Append: its child joins are planned
-    /// without join advice.
+    /// Below a partitionwise join's Append: its child joins join
+    /// partitions.
     kid: bool,
 }
 
@@ -1988,7 +2059,7 @@ impl Off<'_> {
                 let (m, ip) = join_tag(p, inner);
                 let i = self.walk(ip, lvl, gathered);
                 let all: Vec<Rid> = o.iter().chain(&i).cloned().collect();
-                if !o.is_empty() && !i.is_empty() && !self.kid {
+                if !o.is_empty() && !i.is_empty() {
                     let e = join_effect(self.entries, &o, &i, *jointype);
                     let (gdeny, pw, _) = joinrel_deny(self.entries, &all);
                     let nonpartial = !gathered && gdeny & PGS_NONPARTIAL != 0;
@@ -2102,9 +2173,10 @@ impl Off<'_> {
                 self.out.insert(p);
             }
         }
-        // the identifier joins and gathers know it by: the parent's
+        // the identifier joins and gathers know it by: the parent's (a
+        // child join's: its own)
         let rid = Rid {
-            part: None,
+            part: if self.kid { rid.part.clone() } else { None },
             ..rid.clone()
         };
         if !partial && scan_gather_deny(self.entries, &rid).0 & PGS_NONPARTIAL != 0 {
