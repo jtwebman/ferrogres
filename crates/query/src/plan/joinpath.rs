@@ -8395,6 +8395,7 @@ impl Builder<'_> {
                 remote: Vec::new(),
                 cost: None,
                 sorted: false,
+                async_capable: false,
             }),
             cost: (est.startup, est.total, est.rows),
         }

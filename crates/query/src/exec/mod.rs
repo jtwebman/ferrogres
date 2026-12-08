@@ -649,9 +649,12 @@ pub enum Node {
         keys: Vec<(SortKey, Support)>,
         prev: Option<Row>,
     },
+    /// `begin`: the async children not yet requested
+    /// (`ExecAppendAsyncBegin`).
     Append {
         children: Vec<Node>,
         cur: usize,
+        begin: Vec<usize>,
     },
     MergeAppend(Box<MergeAppend>),
     SetOp(Box<SetOp>),
@@ -1750,6 +1753,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Dummy { .. } => Node::Append {
             children: Vec::new(),
             cur: 0,
+            begin: Vec::new(),
         },
         Plan::Append {
             children,
@@ -1767,11 +1771,25 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 Some(f) => keep[..*f].iter().filter(|k| **k).count(),
                 None => 0,
             };
-            let children = children
-                .iter()
-                .zip(keep)
+            let mut kept: Vec<&Plan> = (children.iter().zip(keep))
                 .filter(|(_, k)| *k)
-                .map(|(c, _)| init(cx, c))
+                .map(|(c, _)| c)
+                .collect();
+            // matches src/backend/executor/nodeAppend.c ExecAppend: the
+            // async subplans are requested first, but the sync ones run
+            // while those are pending; the async results come after.
+            // ponytail: no remote work overlaps (a request starts its
+            // scan when its turn comes); to overlap, send the remote
+            // FETCH at the request and poll the connections.
+            kept.sort_by_key(|c| crate::explain::async_child(c));
+            let nsync = kept.len()
+                - kept
+                    .iter()
+                    .filter(|c| crate::explain::async_child(c))
+                    .count();
+            let begin = (nsync..kept.len()).collect();
+            let children = (kept.into_iter())
+                .map(|c| init(cx, c))
                 .collect::<Result<Vec<_>>>()?;
             if let Some(parallel::Shared::Append(st)) = cx.shared(plan) {
                 Node::PAppend(Box::new(parallel::PAppend::new(
@@ -1781,7 +1799,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     first_partial,
                 )))
             } else if merge.is_empty() {
-                Node::Append { children, cur: 0 }
+                Node::Append {
+                    children,
+                    cur: 0,
+                    begin,
+                }
             } else {
                 Node::MergeAppend(Box::new(MergeAppend {
                     slots: vec![None; children.len()],
@@ -2004,7 +2026,7 @@ impl<'a> Node {
             Node::Limit { child, .. }
             | Node::LockRows { child, .. }
             | Node::Subquery { child, .. } => child.current_tid(),
-            Node::Append { children, cur } => children.get(*cur)?.current_tid(),
+            Node::Append { children, cur, .. } => children.get(*cur)?.current_tid(),
             Node::Instr(i) => i.inner.current_tid(),
             Node::Gather(g) => g.local()?.current_tid(),
             _ => None,
@@ -2290,7 +2312,18 @@ impl<'a> Node {
                 *prev = Some(r.clone());
                 return Ok(Some(r));
             },
-            Node::Append { children, cur } => loop {
+            Node::Append {
+                children,
+                cur,
+                begin,
+            } => loop {
+                // ExecAsyncRequest's instrumentation of a request still
+                // pending
+                for i in begin.drain(..) {
+                    if let Node::Instr(n) = &mut children[i] {
+                        n.start(cx);
+                    }
+                }
                 let Some(c) = children.get_mut(*cur) else {
                     return Ok(None);
                 };

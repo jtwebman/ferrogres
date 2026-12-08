@@ -199,6 +199,7 @@ pub(super) fn push_group(g: &GroupRel) -> Option<GroupPlan> {
             remote: Vec::new(),
             cost: None,
             sorted: false,
+            async_capable: false,
         },
         tlist: tlist.into_iter().map(|(e, _)| e).collect(),
         local,

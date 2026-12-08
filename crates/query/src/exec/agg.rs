@@ -1882,6 +1882,7 @@ impl<'a> AggNode {
             Node::Append {
                 children: Vec::new(),
                 cur: 0,
+                begin: Vec::new(),
             },
         );
         let r = self.hash_groups(

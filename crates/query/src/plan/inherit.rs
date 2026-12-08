@@ -45,7 +45,7 @@ pub(super) fn expand_inherited_tables(
     for rti in 1..=q.rtable.len() {
         let RteKind::Relation {
             relid,
-            relkind: relkind @ (b'r' | b'p'),
+            relkind: relkind @ (b'r' | b'p' | b'f'),
             inh: true,
         } = q.rte(rti).kind
         else {
@@ -83,7 +83,7 @@ pub(super) fn expand_inherited_tables(
         // only member)
         let target =
             rti == q.result_relation && matches!(q.command_type, CmdType::Update | CmdType::Delete);
-        if relkind == b'r' && members.len() == 1 && !target {
+        if relkind != b'p' && members.len() == 1 && !target {
             // No children left: stock's single-member Append is removed
             // (setrefs.c), so this is a plain scan; the unused member
             // entry is kept for EXPLAIN (it qualifies column names when
@@ -1462,8 +1462,18 @@ impl Planner<'_, '_> {
                     }
                 };
                 let lock = self.lock_clause(rti);
-                let (qual0, fdw) =
-                    super::super::fdw::scan_node(self.cat, c.relid, &cols0, qual0, lock)?;
+                // (a foreign member's reltarget: not the columns only its
+                // quals read)
+                let target: Vec<i16> = (read.iter().copied())
+                    .filter(|&a| !self.scan_only.contains(&(rti, a)))
+                    .collect();
+                let (qual0, fdw) = super::super::fdw::scan_node(
+                    self.cat,
+                    c.relid,
+                    &child_attnos(c, &target),
+                    qual0,
+                    lock,
+                )?;
                 let seq = Plan::SeqScan {
                     parallel: 0,
                     scanrelid: c.rti,

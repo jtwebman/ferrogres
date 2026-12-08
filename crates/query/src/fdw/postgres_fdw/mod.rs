@@ -3,9 +3,7 @@
 //!
 //! Scans push down the conditions [`deparse::is_foreign_expr`] accepts
 //! and read the rows through a cursor, `fetch_size` at a time.
-//! ponytail: no join, aggregate, sort or limit pushdown (upper rels),
-//! no `use_remote_estimate` (the local estimates are used), no async
-//! execution.
+//! ponytail: no `use_remote_estimate` (the local estimates are used).
 
 pub(crate) mod connection;
 pub(crate) mod deparse;
@@ -47,6 +45,7 @@ pub(super) struct RelOptions {
     pub(super) fetch_size: usize,
     pub(super) batch_size: usize,
     pub(super) extensions: Vec<Oid>,
+    pub(super) async_capable: bool,
 }
 
 pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
@@ -58,6 +57,7 @@ pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
         fetch_size: 100,
         batch_size: 1,
         extensions: Vec::new(),
+        async_capable: false,
     };
     let lists = [
         srv.and_then(|s| s.srvoptions.as_ref()),
@@ -70,6 +70,9 @@ pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
             "fdw_tuple_cost" => o.fdw_tuple_cost = v.parse().unwrap_or(o.fdw_tuple_cost),
             "fetch_size" => o.fetch_size = v.parse().unwrap_or(o.fetch_size),
             "batch_size" => o.batch_size = v.parse().unwrap_or(o.batch_size),
+            "async_capable" => {
+                o.async_capable = crate::dblink::def_get_boolean(&k, &v).unwrap_or(false)
+            }
             "extensions" => {
                 o.extensions = option::extension_list(cat, &v).map_or_else(|_| Vec::new(), |x| x.0)
             }
@@ -184,6 +187,13 @@ impl FdwRoutine for PostgresFdw {
             rows: VecDeque::new(),
             ctid: None,
         }))
+    }
+
+    /// `postgresIsForeignPathAsyncCapable`. ponytail: a join's or upper
+    /// relation's is its first table's (stock: any of its tables', which
+    /// differs only where their table-level `async_capable` options do).
+    fn is_async_capable(&self, cat: &CatalogSnapshot, relid: Oid) -> bool {
+        rel_options(cat, relid).async_capable
     }
 
     fn base_private(&self, b: &super::BaseRel) -> Option<super::RelPrivate> {

@@ -2822,7 +2822,25 @@ fn copy_to(
         let rel = cat.rel(relid).unwrap();
         let name = &rel.relname;
         match rel.relkind {
-            b'r' | b'p' => {}
+            b'r' => {}
+            b'p' => {
+                // matches src/backend/commands/copyto.c BeginCopyTo
+                let foreign = (cat.find_all_inheritors(relid).into_iter())
+                    .filter_map(|c| cat.rel(c))
+                    .find(|c| c.relkind == b'f');
+                if let Some(c) = foreign {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot copy from foreign table \"%s\"",
+                        c.relname.clone()
+                    )
+                    .detail(
+                        "Partition \"%s\" is a foreign table in partitioned table \"%s\".",
+                        errors::args![c.relname.clone(), name.clone()],
+                    )
+                    .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
+                }
+            }
             b'v' => {
                 return Err(error!(
                     sqlstate::WRONG_OBJECT_TYPE,

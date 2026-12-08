@@ -322,6 +322,16 @@ impl<'a> InstrNode {
         }
     }
 
+    /// Count the node's loop without running it (an async request that
+    /// returns no row yet).
+    pub(super) fn start(&mut self, cx: &ExecCx<'a>) {
+        if let Some(ins) = &cx.instr
+            && !std::mem::replace(&mut self.started, true)
+        {
+            ins.with(self.key, |i| i.nloops += 1.0);
+        }
+    }
+
     pub(super) fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let Some(ins) = &cx.instr else {
             return self.inner.next(cx);

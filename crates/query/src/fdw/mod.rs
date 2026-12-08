@@ -21,7 +21,7 @@ pub(crate) mod postgres_fdw;
 
 use crate::exec::ExecCx;
 use crate::exec::expr::Row;
-use crate::nodes::{CmdType, Expr, ForeignScan};
+use crate::nodes::{CmdType, Expr, ForeignScan, Plan};
 use crate::plan::cost::{Params, QualCost};
 use catalog::CatalogSnapshot;
 use errors::{PgError, Result, error, sqlstate};
@@ -332,6 +332,12 @@ pub(crate) trait FdwRoutine: Sync {
         unreachable!("get_join_paths returned no path")
     }
 
+    /// `IsForeignPathAsyncCapable` of a scan of `relid` (or a join or
+    /// upper relation over it).
+    fn is_async_capable(&self, _cat: &CatalogSnapshot, _relid: Oid) -> bool {
+        false
+    }
+
     /// `ImportForeignSchema`: the CREATE FOREIGN TABLE commands for the
     /// remote schema; `None` where the wrapper can't.
     fn import_schema(
@@ -458,6 +464,79 @@ pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<&'static dy
     }
 }
 
+/// createplan.c create_append_plan's async part, over the plan of one
+/// query level: each child of a plain Append (no pathkeys, more than one
+/// child) that is a foreign scan its wrapper can run asynchronously is
+/// marked async-capable (`mark_async_capable_plan`; a gating Result or a
+/// projection Result over the scan stops it, a trivial subquery scan
+/// doesn't). Stock also requires the Append not parallel-safe: a wrapper
+/// with async scans (postgres_fdw) has no parallel-safe ones, so an
+/// Append over one never is.
+pub(crate) fn mark_async_append(cat: &CatalogSnapshot, p: &mut Plan) {
+    if let Plan::Append {
+        children,
+        merge,
+        ordered: false,
+        ..
+    } = p
+        && merge.is_empty()
+        && children.len() > 1
+    {
+        for c in children.iter_mut() {
+            let (relid, f) = match crate::explain::shown_mut(c) {
+                Plan::SeqScan {
+                    relid,
+                    fdw: Some(f),
+                    ..
+                } => (*relid, f),
+                Plan::ForeignRel { relid, fdw, .. } => (*relid, fdw),
+                _ => continue,
+            };
+            // postgresPlanDirectModify unsets it for a direct modify
+            f.async_capable = f.operation.is_none()
+                && routine_by_relid(cat, relid).is_ok_and(|r| r.is_async_capable(cat, relid));
+        }
+    }
+    for c in same_level_children_mut(p) {
+        mark_async_append(cat, c);
+    }
+}
+
+/// [`crate::explain::same_level_children`], mutably.
+fn same_level_children_mut(p: &mut Plan) -> Vec<&mut Plan> {
+    match p {
+        Plan::Result { child, .. }
+        | Plan::ProjectSet { child, .. }
+        | Plan::FunctionScan { child, .. }
+        | Plan::TableFuncScan { child, .. } => child.iter_mut().map(|c| &mut **c).collect(),
+        Plan::Project { child, .. }
+        | Plan::Hash { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Gather { child, .. }
+        | Plan::Unique { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Limit { child, .. }
+        | Plan::LockRows { child, .. }
+        | Plan::Agg { child, .. }
+        | Plan::WindowAgg { child, .. }
+        | Plan::ModifyTable { child, .. }
+        | Plan::SubqueryScan {
+            child, level: None, ..
+        } => vec![&mut **child],
+        Plan::NestLoop { outer, inner, .. }
+        | Plan::HashJoin { outer, inner, .. }
+        | Plan::MergeJoin { outer, inner, .. } => vec![&mut **outer, &mut **inner],
+        Plan::Append { children, .. }
+        | Plan::BitmapAnd { children, .. }
+        | Plan::BitmapOr { children, .. } => children.iter_mut().collect(),
+        Plan::BitmapHeapScan { bitmap, .. } => vec![&mut **bitmap],
+        Plan::SetOp { left, right, .. } => vec![&mut **left, &mut **right],
+        Plan::RecursiveUnion { nonrec, rec, .. } => vec![&mut **nonrec, &mut **rec],
+        _ => Vec::new(),
+    }
+}
+
 /// `GetFdwRoutineByRelId`.
 pub(crate) fn routine_by_relid(
     cat: &CatalogSnapshot,
@@ -523,6 +602,7 @@ pub(crate) fn scan_node(
             remote,
             cost: None,
             sorted: false,
+            async_capable: false,
         })),
     ))
 }

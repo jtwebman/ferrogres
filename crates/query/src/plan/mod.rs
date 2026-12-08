@@ -702,6 +702,9 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     if let Some(est) = glob_estimator(g) {
         choose_alternatives(&est, &mut plan, level);
     }
+    if g.env.is_none_or(|e| e.enable.async_append) {
+        crate::fdw::mark_async_append(g.cat, &mut plan);
+    }
     Ok((plan, level))
 }
 
@@ -4552,6 +4555,7 @@ fn foreign_direct_plan(
             remote: Vec::new(),
             cost: None,
             sorted: false,
+            async_capable: false,
         })),
     }))
 }
