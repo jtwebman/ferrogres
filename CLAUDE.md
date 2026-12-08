@@ -91,7 +91,8 @@ The lead session coordinates; agents do the tasks in git worktrees.
   into hour-sized pieces when writing the brief (no time-box instruction to the agent).
 - **Agent briefs:** read upstream C in targeted ranges (grep first, then `sed -n`), not
   whole files; at the end run only clippy on the changed crates, their tests and the
-  task's own stock test, in the **foreground** — never `check.sh` or the suites, never
+  task's own stock test, in the **foreground**; a whole-stock-binary run uses `-- --test-threads=4`
+  (macOS allows 32 SysV shm segments machine-wide; two default-parallel runs exhaust it) — never `check.sh` or the suites, never
   background runs with sleep/Monitor polling loops (they wake the agent and the lead every
   few seconds); commit after each working piece; reply with a short summary (branch, what
   landed, metrics, gaps).
