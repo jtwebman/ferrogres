@@ -15330,6 +15330,14 @@ fn join_347() {
     difftest_file("join_347.sql", include_str!("sql/join_347.sql"), 30);
 }
 
+/// `sql/join_348.sql` (P1-348: LATERAL subquery pull-up with PlaceHolderVars:
+/// sort keys over PHVs computed below, lateral whole-row join references,
+/// lateral references to join PHVs).
+#[test]
+fn join_348() {
+    difftest_file("join_348.sql", include_str!("sql/join_348.sql"), 12);
+}
+
 /// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
 /// from_collapse_limit keep sub-joinlists, planned as sub-problems).
 #[test]
