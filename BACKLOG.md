@@ -3295,14 +3295,14 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 Rust extension API; compatibility layer for simple function-only C extensions (fmgr V1); then popular third-party extensions, each in its own GitHub repo (`ferrogres-ext-<name>`) on the extension API, pulled in behind default-on Cargo features, same SQL surface as the original (pgvector first, then PostGIS — the owner uses both daily — then TimescaleDB, Citus, others by demand; citext and pg_trgm are contrib → P1-85/P1-86). Permissive originals ported directly; copyleft/source-available ones via the two-context clean-room in plan.md. If an original team ships a Rust-API version, switch to theirs. `CREATE EXTENSION` for SQL extensions belongs in Phase 3, contrib in Phase 4.
 
 ### P8-1 Rust extension API: design + first cut on two contrib modules
-- status: doing (p8-1)
+- status: done (crates/ext: design note in lib.rs (registration via Library{name, register}, Registry per database, Function::{Strict, WithCx, Gin, Gist}, trait Cx = GUC read/set only, documented re-exports incl. types::Datum: wrap internal types before publishing the API to third parties); citext + pg_trgm use only ext; catalog/query/validator/LOAD try ext first, then contrib::lookup; pg_trgm thresholds via Impl::Ext; opclass GUC plumbing is &dyn ext::Cx. Per-module API needs listed in the note. ponytail: ext::lookup re-registers a library per lookup)
 - deps: none
 - owns: crates/ext (new API crate), crates/contrib/src/{citext,pg_trgm}.rs, crates/query/src/funccmds.rs (lookup glue)
 - do: decision 2026-12-08 (plan.md Extensions): contrib and third-party extensions use one public Rust API. Design note in crates/ext/src/lib.rs: how an extension registers (static linking behind Cargo features, `fn register(&mut Registry)` keyed by library name, replacing contrib::lookup's match), the function call interface (args/result datums, strict, SRF, notices/errors via the errors crate, session access without exposing the session struct), types (in/out/send/recv/typmod), opclass support functions (GIN/GiST/SP-GiST/btree), GUCs, and where hooks/FDW/unstable internals go later. Survey what crates/contrib and the contrib code inside query (exec/funcs.rs pgcrypto/pgp glue, exec/amcheck.rs, fdw/, plan advice, explain hooks) use today. Port citext and pg_trgm onto it as proof; crates/contrib's Cargo.toml must not depend on query/storage/catalog for them. Opus.
 - done when: citext and pg_trgm contrib tests still pass through the API; design note lists the API surface each remaining module needs (input for P8-2..P8-4).
 
 ### P8-2 port the rest of crates/contrib onto the extension API
-- status: todo
+- status: doing (p8-2a: SRFs, notices, GUC defs in ext; fuzzystrmatch, isn, cube, seg, earthdistance, intarray, ltree, pgcrypto)
 - deps: P8-1
 - owns: crates/contrib, crates/ext
 - do: btree_gin/gist, cube, seg, hstore, intarray, ltree, isn, earthdistance, fuzzystrmatch, pgcrypto (incl. its natives in query exec/funcs.rs), tablefunc, etc. Slice by module. Drop crates/contrib's dependency on internal crates.
