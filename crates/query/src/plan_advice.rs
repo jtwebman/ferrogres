@@ -584,11 +584,46 @@ pub(crate) fn supplied(ctx: &crate::QueryCtx, sql: &str) -> Option<String> {
     g.get("pg_plan_advice.advice").filter(|s| !s.is_empty())
 }
 
+/// `pgpa_planner_apply_scan_advice`'s scan type for `rid` among the scan
+/// entries: the tag and index target, `None` when there is none or they
+/// conflict (different tags, or index targets not exactly equal).
+fn scan_choice<'e>(entries: &'e [Entry], rid: &Rid) -> Option<(Tag, Option<&'e IndexName>)> {
+    let mut found: Option<(Tag, Option<&IndexName>)> = None;
+    for e in entries.iter().filter(|e| e.tag.is_scan()) {
+        let Target::Id(r, idx) = &e.target else { continue };
+        if r != rid {
+            continue;
+        }
+        if let Some((t, i)) = found
+            && (t != e.tag || (i.is_some() && idx.is_some() && i != idx.as_ref()))
+        {
+            return None;
+        }
+        found = Some((e.tag, idx.as_ref()));
+    }
+    found
+}
+
+/// The index of `relid` an index target names.
+fn find_index(
+    cat: &catalog::CatalogSnapshot,
+    relid: storage::Oid,
+    (nsp, name): &IndexName,
+) -> Option<storage::Oid> {
+    cat.indexes_of(relid).map(|i| i.indexrelid).find(|&o| {
+        cat.rel(o).is_some_and(|c| {
+            c.relname == *name
+                && nsp
+                    .as_ref()
+                    .is_none_or(|n| *n == nspname(cat, c.relnamespace))
+        })
+    })
+}
+
 /// The supplied scan advice our planner can apply, by table
 /// (`pgpa_planner_apply_scan_advice`): top-level, non-partition targets
-/// matched to the queries' range table entries by alias and occurrence.
-// ponytail: scans only; join order, join method, semijoin, gather and
-// partitionwise advice are reported but not applied.
+/// matched to the queries' range table entries by alias and occurrence;
+/// conflicting advice and advice naming a missing index are not applied.
 pub(crate) fn scan_advice(
     ctx: &crate::QueryCtx,
     queries: &[crate::nodes::Query],
@@ -598,51 +633,49 @@ pub(crate) fn scan_advice(
     let Some(items) = supplied(ctx, &sql).and_then(|s| parse(&s).ok()) else {
         return Vec::new();
     };
+    let entries = trove(items);
     let cat = ctx.catalog;
     let mut out = Vec::new();
-    for it in items.iter().filter(|it| it.tag.is_scan()) {
-        for t in &it.targets {
-            let Target::Id(rid, index) = t else { continue };
-            if rid.part.is_some() || rid.plan.is_some() {
-                continue;
-            }
-            let rels = queries
-                .iter()
-                .flat_map(|q| &q.rtable)
-                .filter_map(|rte| match rte.kind {
-                    crate::nodes::RteKind::Relation { relid, .. }
-                        if rte.eref.aliasname == rid.alias =>
-                    {
-                        Some(relid)
-                    }
-                    _ => None,
-                });
-            let Some(relid) = rels.clone().nth(rid.occurrence.max(1) as usize - 1) else {
-                continue;
-            };
-            let idx = || {
-                let (nsp, name) = index.as_ref()?;
-                cat.indexes_of(relid).map(|i| i.indexrelid).find(|&o| {
-                    cat.rel(o).is_some_and(|c| {
-                        c.relname == *name
-                            && nsp
-                                .as_ref()
-                                .is_none_or(|n| *n == nspname(cat, c.relnamespace))
-                    })
-                })
-            };
-            let a = match it.tag {
-                Tag::SeqScan => A::Seq,
-                Tag::BitmapHeapScan => A::Bitmap,
-                Tag::TidScan => A::Tid,
-                Tag::DoNotScan => A::None,
-                // an index that isn't there: no path follows it
-                Tag::IndexScan => A::Index(idx().unwrap_or(0)),
-                Tag::IndexOnlyScan => A::IndexOnly(idx().unwrap_or(0)),
-                _ => continue,
-            };
-            out.push((relid, a));
+    let mut done: Vec<&Rid> = Vec::new();
+    for e in entries.iter().filter(|e| e.tag.is_scan()) {
+        let Target::Id(rid, _) = &e.target else { continue };
+        if rid.part.is_some() || rid.plan.is_some() || done.contains(&rid) {
+            continue;
         }
+        done.push(rid);
+        let Some((tag, index)) = scan_choice(&entries, rid) else {
+            continue;
+        };
+        let rels = queries
+            .iter()
+            .flat_map(|q| &q.rtable)
+            .filter_map(|rte| match rte.kind {
+                crate::nodes::RteKind::Relation { relid, .. } if rte.eref.aliasname == rid.alias => {
+                    Some(relid)
+                }
+                _ => None,
+            });
+        let Some(relid) = rels.clone().nth(rid.occurrence.max(1) as usize - 1) else {
+            continue;
+        };
+        let idx = || index.and_then(|i| find_index(cat, relid, i));
+        let a = match tag {
+            Tag::SeqScan => A::Seq,
+            Tag::BitmapHeapScan => A::Bitmap,
+            Tag::TidScan => A::Tid,
+            Tag::DoNotScan => A::None,
+            // an index that isn't there: inapplicable, not enforced
+            Tag::IndexScan => match idx() {
+                Some(o) => A::Index(o),
+                None => continue,
+            },
+            Tag::IndexOnlyScan => match idx() {
+                Some(o) => A::IndexOnly(o),
+                None => continue,
+            },
+            _ => continue,
+        };
+        out.push((relid, a));
     }
     out
 }
@@ -1142,12 +1175,14 @@ struct Walk {
     /// Per join problem: the JOIN_ORDER target.
     orders: Vec<Target>,
     /// Join method advice: tag and the inner side's target.
-    joins: Vec<(Tag, Target)>,
+    joins: Vec<(Tag, Vec<Rid>)>,
     /// Relations not under a Gather.
     no_gather: Vec<Rid>,
     /// Gather and Gather Merge nodes: whether it merges, and the
     /// relations beneath.
     gathers: Vec<(bool, Vec<Rid>)>,
+    /// SEMIJOIN_UNIQUE / SEMIJOIN_NON_UNIQUE: the relations of the side.
+    features: Vec<(Tag, Vec<Rid>)>,
 }
 
 struct Gen<'a> {
@@ -1177,7 +1212,12 @@ impl Gen<'_> {
             Plan::SeqScan { scanrelid, .. }
             | Plan::IndexScan { scanrelid, .. }
             | Plan::BitmapHeapScan { scanrelid, .. }
-            | Plan::TidScan { scanrelid, .. } => *scanrelid,
+            | Plan::TidScan { scanrelid, .. }
+            | Plan::ValuesScan { scanrelid, .. }
+            | Plan::FunctionScan { scanrelid, .. }
+            | Plan::TableFuncScan { scanrelid, .. }
+            | Plan::CteScan { scanrelid, .. }
+            | Plan::WorkTableScan { scanrelid, .. } => *scanrelid,
             _ => return None,
         };
         self.ids.get(lvl, rti).cloned()
@@ -1190,7 +1230,12 @@ impl Gen<'_> {
             Plan::SeqScan { .. }
             | Plan::IndexScan { .. }
             | Plan::BitmapHeapScan { .. }
-            | Plan::TidScan { .. } => {
+            | Plan::TidScan { .. }
+            | Plan::ValuesScan { .. }
+            | Plan::FunctionScan { .. }
+            | Plan::TableFuncScan { .. }
+            | Plan::CteScan { .. }
+            | Plan::WorkTableScan { .. } => {
                 let r = self.scan_rid(p, lvl)?;
                 let (tag, idx) = match p {
                     Plan::SeqScan { sample: None, .. } => (Some(Tag::SeqScan), None),
@@ -1220,22 +1265,55 @@ impl Gen<'_> {
                 }
                 Some(Jt::Rel(r))
             }
-            Plan::NestLoop { outer, inner, .. }
-            | Plan::HashJoin { outer, inner, .. }
-            | Plan::MergeJoin { outer, inner, .. } => {
-                let o = self.tree(outer, lvl, gathered);
+            Plan::NestLoop {
+                outer,
+                inner,
+                jointype,
+                ..
+            }
+            | Plan::HashJoin {
+                outer,
+                inner,
+                jointype,
+                ..
+            }
+            | Plan::MergeJoin {
+                outer,
+                inner,
+                jointype,
+                ..
+            } => {
+                use parser::ast::JoinType as J;
                 let (tag, inner_plan) = self.join_method(p, inner);
-                let i = self.tree(inner_plan, lvl, gathered);
-                let (o, i) = (o?, i?);
-                let inner_target = match &i {
-                    Jt::Rel(r) => Target::Id(r.clone(), None),
-                    Jt::Join(_) => {
-                        let mut rs = Vec::new();
-                        flatten(&i, &mut rs);
-                        Target::Ordered(rs.into_iter().map(|r| Target::Id(r, None)).collect())
-                    }
+                // pgpa_decompose_join: a semijoin made an inner join by
+                // making one side unique, or done as a semijoin
+                let feature = |unique: bool, semi: bool| match (unique, semi) {
+                    (true, _) => Some(Tag::SemijoinUnique),
+                    (_, true) => Some(Tag::SemijoinNonUnique),
+                    _ => None,
                 };
-                self.w.joins.push((tag, inner_target));
+                let o = self.tree(outer, lvl, gathered);
+                if let (Some(t), Some(o)) = (
+                    feature(sj_unique(outer), *jointype == J::RightSemi),
+                    &o,
+                ) {
+                    let mut rs = Vec::new();
+                    flatten(o, &mut rs);
+                    self.w.features.push((t, rs));
+                }
+                let i = self.tree(inner_plan, lvl, gathered);
+                if let (Some(t), Some(i)) = (
+                    feature(sj_unique(inner_plan), *jointype == J::Semi),
+                    &i,
+                ) {
+                    let mut rs = Vec::new();
+                    flatten(i, &mut rs);
+                    self.w.features.push((t, rs));
+                }
+                let (o, i) = (o?, i?);
+                let mut inner_rels = Vec::new();
+                flatten(&i, &mut inner_rels);
+                self.w.joins.push((tag, inner_rels));
                 let mut kids = match o {
                     Jt::Join(k) => k,
                     r => vec![r],
@@ -1258,9 +1336,35 @@ impl Gen<'_> {
                 }
                 t
             }
-            Plan::SubqueryScan { child, level, .. } => {
+            // a Result replacing a scan or join (no rows)
+            Plan::Dummy {
+                relids,
+                upper: false,
+                ..
+            } => {
+                let rs: Vec<Rid> = (relids.iter())
+                    .filter_map(|&r| self.ids.get(lvl, r).cloned())
+                    .collect();
+                if !gathered {
+                    self.w.no_gather.extend(rs.iter().cloned());
+                }
+                match &rs[..] {
+                    [r] => Some(Jt::Rel(r.clone())),
+                    _ => None,
+                }
+            }
+            Plan::SubqueryScan {
+                child,
+                level,
+                scanrelid,
+                ..
+            } => {
                 self.level(child, level.unwrap_or(lvl), gathered);
-                None
+                let r = self.ids.get(lvl, *scanrelid)?.clone();
+                if !gathered {
+                    self.w.no_gather.push(r.clone());
+                }
+                Some(Jt::Rel(r))
             }
             _ => {
                 let mut found = None;
@@ -1298,6 +1402,19 @@ impl Gen<'_> {
     }
 }
 
+/// `pgpa_descend_any_unique` (through a merge join's Sort or a Gather):
+/// the side is made unique for a semijoin.
+fn sj_unique(mut p: &Plan) -> bool {
+    loop {
+        p = match p {
+            Plan::Sort { child, .. } | Plan::Gather { child, .. } => child,
+            Plan::Unique { .. } => return true,
+            Plan::Agg { split, .. } => return *split == crate::nodes::AggSplit::Simple,
+            _ => return false,
+        }
+    }
+}
+
 fn flatten(t: &Jt, out: &mut Vec<Rid>) {
     match t {
         Jt::Rel(r) => out.push(r.clone()),
@@ -1318,12 +1435,22 @@ fn generate(w: &Walk) -> String {
         let Target::Ordered(k) = o else { continue };
         line(Tag::JoinOrder, k.iter().map(ToString::to_string).collect());
     }
+    let rels = |rs: &[Rid]| match rs {
+        [r] => r.to_string(),
+        rs => format!(
+            "({})",
+            rs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    };
     for tag in [
-        Tag::MergeJoinMaterialize,
         Tag::MergeJoinPlain,
+        Tag::MergeJoinMaterialize,
+        Tag::NestedLoopPlain,
         Tag::NestedLoopMaterialize,
         Tag::NestedLoopMemoize,
-        Tag::NestedLoopPlain,
         Tag::HashJoin,
     ] {
         line(
@@ -1331,16 +1458,16 @@ fn generate(w: &Walk) -> String {
             w.joins
                 .iter()
                 .filter(|j| j.0 == tag)
-                .map(|j| j.1.to_string())
+                .map(|j| rels(&j.1))
                 .collect(),
         );
     }
     for tag in [
         Tag::SeqScan,
-        Tag::TidScan,
+        Tag::BitmapHeapScan,
         Tag::IndexScan,
         Tag::IndexOnlyScan,
-        Tag::BitmapHeapScan,
+        Tag::TidScan,
     ] {
         line(
             tag,
@@ -1356,16 +1483,16 @@ fn generate(w: &Walk) -> String {
             tag,
             (w.gathers.iter())
                 .filter(|g| g.0 == merge)
-                .map(|g| match &g.1[..] {
-                    [r] => r.to_string(),
-                    rs => format!(
-                        "({})",
-                        rs.iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ),
-                })
+                .map(|g| rels(&g.1))
+                .collect(),
+        );
+    }
+    for tag in [Tag::SemijoinNonUnique, Tag::SemijoinUnique] {
+        line(
+            tag,
+            (w.features.iter())
+                .filter(|f| f.0 == tag)
+                .map(|f| rels(&f.1))
                 .collect(),
         );
     }
@@ -1421,6 +1548,8 @@ pub(crate) fn explain(
         .gathers
         .iter_mut()
         .for_each(|g| g.1.sort_by_key(pos));
+    (walker.w.features.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
+    (walker.w.joins.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
     let generated = generate(&walker.w);
     let mut feedback = None;
     if let Some(s) = supplied(ctx, sql)
@@ -1458,6 +1587,217 @@ pub(crate) fn explain(
         feedback = Some(buf);
     }
     (feedback, plan_advice.then_some(generated))
+}
+
+/// The plan nodes the supplied advice disabled (their path's own
+/// `disabled_nodes`, for EXPLAIN's "Disabled: true"), found again from
+/// the finished plan with the planner's own tests: a scan not of the
+/// advised type, a join its order/method/semijoin advice denies, a
+/// Gather or Gather Merge the relation's gather advice forbids, and a
+/// non-partial scan or join of a relation that must be gathered.
+/// ponytail: recomputed, not carried on `Plan` (no per-node field);
+/// join and gather advice only at the top level, as the planner applies it.
+pub(crate) fn disabled_nodes(
+    ctx: &crate::QueryCtx,
+    p: &crate::plan::Planned,
+    sql: &str,
+) -> std::collections::HashSet<*const Plan> {
+    let mut out = std::collections::HashSet::new();
+    if !ctx.guc.guc().is_loaded("pg_plan_advice") {
+        return out;
+    }
+    let Some(items) = supplied(ctx, sql).and_then(|s| parse(&s).ok()) else {
+        return out;
+    };
+    let entries = trove(items);
+    let ids = Ids::of(ctx.catalog, p);
+    let top = p.levels.len().saturating_sub(1);
+    let mut w = Off {
+        cat: ctx.catalog,
+        ids: &ids,
+        entries: &entries,
+        top,
+        out: &mut out,
+    };
+    w.walk(&p.plan, top, false);
+    out
+}
+
+struct Off<'a> {
+    cat: &'a catalog::CatalogSnapshot,
+    ids: &'a Ids,
+    entries: &'a [Entry],
+    top: usize,
+    out: &'a mut std::collections::HashSet<*const Plan>,
+}
+
+impl Off<'_> {
+    /// The relations below `p` at its level (inheritance members as
+    /// their parent), marking the disabled nodes.
+    fn walk(&mut self, p: &Plan, lvl: usize, gathered: bool) -> Vec<Rid> {
+        let top = lvl == self.top;
+        match p {
+            Plan::SeqScan {
+                scanrelid,
+                parallel,
+                ..
+            }
+            | Plan::TidScan {
+                scanrelid,
+                parallel,
+                ..
+            } => self.scan(p, lvl, *scanrelid, *parallel > 0),
+            Plan::IndexScan { scanrelid, .. } | Plan::BitmapHeapScan { scanrelid, .. } => {
+                self.scan(p, lvl, *scanrelid, gathered)
+            }
+            Plan::ValuesScan { scanrelid, .. }
+            | Plan::FunctionScan { scanrelid, .. }
+            | Plan::TableFuncScan { scanrelid, .. }
+            | Plan::CteScan { scanrelid, .. }
+            | Plan::WorkTableScan { scanrelid, .. } => {
+                self.ids.get(lvl, *scanrelid).cloned().into_iter().collect()
+            }
+            Plan::NestLoop {
+                outer,
+                inner,
+                jointype,
+                ..
+            }
+            | Plan::HashJoin {
+                outer,
+                inner,
+                jointype,
+                ..
+            }
+            | Plan::MergeJoin {
+                outer,
+                inner,
+                jointype,
+                ..
+            } => {
+                let o = self.walk(outer, lvl, gathered);
+                let (m, ip) = join_tag(p, inner);
+                let i = self.walk(ip, lvl, gathered);
+                let all: Vec<Rid> = o.iter().chain(&i).cloned().collect();
+                if top && !o.is_empty() && !i.is_empty() {
+                    let e = join_effect(self.entries, &o, &i, *jointype);
+                    let nonpartial =
+                        !gathered && joinrel_deny(self.entries, &all).0 & PGS_NONPARTIAL != 0;
+                    if e.deny || e.only.is_some_and(|j| j != m) || nonpartial {
+                        self.out.insert(p);
+                    }
+                }
+                all
+            }
+            Plan::Gather {
+                child,
+                merge,
+                single_copy,
+                ..
+            } => {
+                let rs = self.walk(child, lvl, true);
+                if top && !single_copy && !rs.is_empty() {
+                    let deny = match &rs[..] {
+                        [r] => scan_gather_deny(self.entries, r).0,
+                        _ => joinrel_deny(self.entries, &rs).0,
+                    };
+                    let bit = if merge.is_empty() {
+                        PGS_GATHER
+                    } else {
+                        PGS_GATHER_MERGE
+                    };
+                    if deny & bit != 0 {
+                        self.out.insert(p);
+                    }
+                }
+                rs
+            }
+            Plan::SubqueryScan {
+                child,
+                level,
+                scanrelid,
+                ..
+            } => {
+                self.walk(child, level.unwrap_or(lvl), false);
+                self.ids.get(lvl, *scanrelid).cloned().into_iter().collect()
+            }
+            _ => {
+                let mut rs: Vec<Rid> = Vec::new();
+                for c in crate::explain::same_level_children(p) {
+                    for r in self.walk(c, lvl, gathered) {
+                        if !rs.contains(&r) {
+                            rs.push(r);
+                        }
+                    }
+                }
+                rs
+            }
+        }
+    }
+
+    fn scan(&mut self, p: &Plan, lvl: usize, rti: usize, partial: bool) -> Vec<Rid> {
+        let Some(rid) = self.ids.get(lvl, rti) else {
+            return Vec::new();
+        };
+        if let Some((tag, index)) = scan_choice(self.entries, rid) {
+            let relid = match p {
+                Plan::SeqScan { relid, .. }
+                | Plan::IndexScan { relid, .. }
+                | Plan::BitmapHeapScan { relid, .. }
+                | Plan::TidScan { relid, .. } => *relid,
+                _ => 0,
+            };
+            let follows = match (tag, p) {
+                (Tag::SeqScan, Plan::SeqScan { .. })
+                | (Tag::BitmapHeapScan, Plan::BitmapHeapScan { .. })
+                | (Tag::TidScan, Plan::TidScan { .. }) => true,
+                (
+                    Tag::IndexScan | Tag::IndexOnlyScan,
+                    Plan::IndexScan {
+                        index: spec,
+                        index_only,
+                        ..
+                    },
+                ) => {
+                    *index_only == (tag == Tag::IndexOnlyScan)
+                        && index.and_then(|i| find_index(self.cat, relid, i)) == Some(spec.indexid)
+                }
+                _ => false,
+            };
+            // (a missing index: inapplicable, not enforced)
+            let applies = !matches!(tag, Tag::IndexScan | Tag::IndexOnlyScan)
+                || index.is_some_and(|i| find_index(self.cat, relid, i).is_some());
+            if applies && !follows {
+                self.out.insert(p);
+            }
+        }
+        // the identifier joins and gathers know it by: the parent's
+        let rid = Rid {
+            part: None,
+            ..rid.clone()
+        };
+        if lvl == self.top
+            && !partial
+            && scan_gather_deny(self.entries, &rid).0 & PGS_NONPARTIAL != 0
+        {
+            self.out.insert(p);
+        }
+        vec![rid]
+    }
+}
+
+/// A join's method and the plan of its inner relation (below any Hash,
+/// Material or Memoize).
+fn join_tag<'p>(j: &Plan, inner: &'p Plan) -> (Jm, &'p Plan) {
+    match (j, inner) {
+        (Plan::HashJoin { .. }, Plan::Hash { child, .. }) => (Jm::Hash, child),
+        (Plan::HashJoin { .. }, _) => (Jm::Hash, inner),
+        (Plan::MergeJoin { .. }, Plan::Material { child, .. }) => (Jm::MergeMat, child),
+        (Plan::MergeJoin { .. }, _) => (Jm::Merge, inner),
+        (_, Plan::Material { child, .. }) => (Jm::NestMat, child),
+        (_, Plan::Memoize { child, .. }) => (Jm::NestMemoize, child),
+        _ => (Jm::Nest, inner),
+    }
 }
 
 /// `pgpa_walker_join_order_matches` over a generated join order `uj`

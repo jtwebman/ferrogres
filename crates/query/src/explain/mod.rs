@@ -424,6 +424,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    ex.advice_off = crate::plan_advice::disabled_nodes(ctx, &prepared.plan, sql);
     ex.result_relation = prepared.query.result_relation;
     ex.no_rtable = prepared.query.rtable.is_empty();
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
@@ -1643,6 +1644,9 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
+    /// The nodes pg_plan_advice's supplied advice disabled
+    /// (`plan_advice::disabled_nodes`).
+    advice_off: HashSet<*const Plan>,
     /// The outer sides of the nested loops whose inner side is being
     /// shown, innermost last (`find_param_referent`'s ancestors).
     nl_outer: RefCell<Vec<(&'a Plan, usize)>>,
@@ -1745,6 +1749,7 @@ impl<'a> Ex<'a> {
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
+            advice_off: HashSet::new(),
             nl_outer: RefCell::default(),
             windows: HashMap::new(),
             ctx,
@@ -2857,7 +2862,8 @@ impl<'a> Ex<'a> {
         if self.opts.analyze {
             self.show_actual(&sh);
         }
-        let disabled = node_disabled(p, &self.enable);
+        let disabled =
+            node_disabled(p, &self.enable) || self.advice_off.contains(&(p as *const Plan));
         if text {
             self.out.buf.push('\n');
             if disabled {
