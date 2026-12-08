@@ -49,7 +49,9 @@
 //! function 2 (extractValue); [`Function::Gist`] builds a
 //! [`gist::GistOpclass`] under support function 1 (consistent), with the
 //! column's opclass options (`siglen=…`). The builders get a [`Cx`] (no
-//! session during VACUUM/index builds: GUCs read as unset). Plain btree
+//! session during VACUUM/index builds: GUCs read as unset). Those symbols
+//! (and the other support symbols, which an extension may register as a
+//! `Strict` stub) are not SQL-callable functions. Plain btree
 //! and hash support functions (comparisons, hashes) are just
 //! [`Function::Strict`]. Planned: SP-GiST and BRIN builders the same way
 //! when an extension needs them (none of ours does yet).
@@ -89,7 +91,8 @@
 //! - hstore: `Strict`, Gin/Gist builders, `WithCx` for NULL-returning
 //!   functions, SRFs (`each`, `skeys`, `svals`), records (`populate_record`,
 //!   `hstore(record)`: row descriptor of a composite type), jsonb/json
-//!   helpers, array decode.
+//!   helpers, array decode, a subscripting handler (`h['key']`, today
+//!   special-cased in query's expr.rs).
 //! - intarray, ltree: `Strict`, Gin/Gist builders, `WithCx` for NULL
 //!   results (ltree `lca`), array decode, `pg_qsort`, unicode case.
 //! - isn: `Strict`, a GUC (`isn.weak`) read and set.
