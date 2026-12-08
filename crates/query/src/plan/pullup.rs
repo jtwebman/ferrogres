@@ -290,6 +290,35 @@ fn reads_outside(q: &mut Query, rti: usize, skip: Option<&Path>) -> Option<BTree
     out
 }
 
+/// `f` run on `q` without its join PlaceHolderVars evaluated within
+/// `side` (the nulled side holding the subquery): their reads of the
+/// subquery's outputs are below the nulling outer join (stock's join alias
+/// Vars inside them carry no nullingrels; `pullup_replace_vars_callback`).
+fn without_inner_phvs<T>(
+    q: &mut Query,
+    side: &BTreeSet<usize>,
+    f: impl FnOnce(&mut Query) -> T,
+) -> T {
+    let all = std::mem::take(&mut q.placeholders);
+    let (inner, outer): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .enumerate()
+        .partition(|(_, p)| !p.eval_at.is_empty() && p.eval_at.is_subset(side));
+    let n = inner.len() + outer.len();
+    q.placeholders = outer.into_iter().map(|x| x.1).collect();
+    let r = f(q);
+    let mut outer = std::mem::take(&mut q.placeholders).into_iter();
+    let mut inner = inner.into_iter().peekable();
+    for i in 0..n {
+        let p = match inner.next_if(|x| x.0 == i) {
+            Some(x) => x.1,
+            None => outer.next().expect("placeholder"),
+        };
+        q.placeholders.push(p);
+    }
+    r
+}
+
 fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usize) {
     let rte = q.rte(s.rti);
     let RteKind::Subquery(sub) = &rte.kind else {
@@ -399,8 +428,17 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     // PlaceHolderVars
     let mut phv_cols = Vec::new();
     let mut full = BTreeSet::new();
+    // the relations under the same lowest nulling outer join
+    let mut same = BTreeSet::new();
     if let Some(nulling) = &s.nulling {
-        let Some(outside) = reads_outside(q, s.rti, Some(nulling)) else {
+        let mut side = nulling.clone();
+        side.steps.push(s.path.steps[nulling.steps.len()]);
+        rels_of(node_at(q, &side), &mut same);
+    }
+    if let Some(nulling) = &s.nulling {
+        let Some(outside) =
+            without_inner_phvs(q, &same, |q| reads_outside(q, s.rti, Some(nulling)))
+        else {
             return;
         };
         // and in FULL JOIN quals below it (`REPLACE_WRAP_VARFREE`)
@@ -415,11 +453,6 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 true
             });
         }
-        // the relations under the same lowest nulling outer join
-        let mut side = nulling.clone();
-        side.steps.push(s.path.steps[nulling.steps.len()]);
-        let mut same = BTreeSet::new();
-        rels_of(node_at(q, &side), &mut same);
         // (a join PlaceHolderVar's: the relations evaluating it)
         let lateral: Vec<(usize, i16, BTreeSet<usize>)> = (q.placeholders.iter())
             .filter(|p| !p.eval_at.is_empty())
@@ -625,12 +658,16 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     }
     if let Some(n) = s.nulling.as_ref().filter(|_| !phvs.is_empty()) {
         let inside = std::mem::replace(node_at(q, n), JoinNode::Rel(usize::MAX));
-        map_query_vars(q, 0, &mut |v, d| {
-            if v.varno != rti || v.varlevelsup != d {
-                return None;
-            }
-            let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
-            Some(level_copy(p, d))
+        same.remove(&rti);
+        same.extend(subrels.iter().map(|r| r + off));
+        without_inner_phvs(q, &same, |q| {
+            map_query_vars(q, 0, &mut |v, d| {
+                if v.varno != rti || v.varlevelsup != d {
+                    return None;
+                }
+                let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
+                Some(level_copy(p, d))
+            })
         });
         *node_at(q, n) = inside;
         for e in full_join_quals(node_at(q, n)) {
