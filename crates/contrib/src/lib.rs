@@ -17,7 +17,7 @@ mod isn;
 mod isn_tables;
 mod ltree;
 mod pg_trgm;
-pub mod pgcrypto;
+mod pgcrypto;
 mod seg;
 
 pub use btree_gin::opclass as btree_gin;
@@ -36,6 +36,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     isn::LIBRARY,
     ltree::LIBRARY,
     pg_trgm::LIBRARY,
+    pgcrypto::LIBRARY,
     seg::LIBRARY,
 ];
 
@@ -46,7 +47,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "btree_gin" => btree_gin::lookup(symbol),
         "btree_gist" => btree_gist::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
-        "pgcrypto" => pgcrypto::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
         "dict_int" => {
@@ -83,7 +83,6 @@ pub fn is_module(module: &str) -> bool {
         module,
         "btree_gin"
             | "btree_gist"
-            | "pgcrypto"
             | "hstore"
             | "tablefunc"
             // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs

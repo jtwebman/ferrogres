@@ -157,6 +157,12 @@ impl ext::Cx for ExtCx<'_, '_> {
         Ok(self.session_guc()?.and_then(|g| g.get(name)))
     }
 
+    fn notice(&self, notice: errors::PgError) {
+        if let Some(env) = self.0.and_then(|io| io.env) {
+            env.session.notices.borrow_mut().push(notice);
+        }
+    }
+
     fn set_guc(&self, name: &str, value: &str) -> Result<()> {
         let Some(mut g) = self.session_guc()? else {
             return Err(error!(

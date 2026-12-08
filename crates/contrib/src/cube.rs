@@ -1050,8 +1050,15 @@ mod tests {
     fn ops() {
         let a = cube_in(&[t("(0,0),(2,2)")]).unwrap();
         let b = cube_in(&[t("(1,1)")]).unwrap();
-        let contains = lookup("cube_contains").unwrap();
-        assert!(contains(&[a.clone(), b.clone()]).unwrap().as_bool());
-        assert_eq!(lookup("cube_cmp").unwrap()(&[a, b]).unwrap().as_i32(), -1);
+        let lookup = |sym| match ext::lookup(&[LIBRARY], ext::Database::default(), "cube", sym) {
+            Some(Function::Strict(f)) => f,
+            _ => panic!("{sym}"),
+        };
+        assert!(
+            lookup("cube_contains")(&[a.clone(), b.clone()])
+                .unwrap()
+                .as_bool()
+        );
+        assert_eq!(lookup("cube_cmp")(&[a, b]).unwrap().as_i32(), -1);
     }
 }

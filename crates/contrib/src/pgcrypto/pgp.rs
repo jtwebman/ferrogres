@@ -13,12 +13,13 @@
 // unicode-mode does no recoding (the database is assumed UTF8).
 
 use super::{Block, new_block};
-use errors::{PgError, error, report, sqlstate};
+use ext::errors::report;
+use ext::{Datum, Result, digest};
+use ext::{PgError, error, sqlstate};
 use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib};
 use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
 use num_bigint::BigUint;
 use sha1::Digest as _;
-use types::{Datum, Result, digest};
 
 type R<T> = std::result::Result<T, PgError>;
 
@@ -55,7 +56,7 @@ fn no_random() -> PgError {
     )
 }
 fn random(buf: &mut [u8]) -> R<()> {
-    types::uuid::strong_random(buf).map_err(|_| no_random())
+    ext::uuid::strong_random(buf).map_err(|_| no_random())
 }
 
 // ---- debug notices (px_debug) ----
@@ -2082,7 +2083,7 @@ fn decrypt_internal(
     r?;
     if need_text {
         // pg_verifymbstr; ponytail: the database encoding is assumed UTF8
-        types::mb::verify("UTF8", &out)?;
+        ext::mb::verify("UTF8", &out)?;
     }
     Ok(Datum::from_bytes(out))
 }
@@ -2091,7 +2092,7 @@ fn decrypt_internal(
 type Headers = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 fn key_value_arrays(k: &Datum, v: &Datum) -> R<Headers> {
-    use types::array::Array;
+    use ext::array::Array;
     let (ka, va) = (
         Array::decode(k.as_bytes(), &crate::hstore::TEXT)?,
         Array::decode(v.as_bytes(), &crate::hstore::TEXT)?,

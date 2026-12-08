@@ -122,13 +122,23 @@ use std::sync::Arc;
 
 pub use errors::{self, PgError, Result, args, error, sqlstate};
 pub use types::{
-    CaseMode, Datum, Oid, float4in, float8in_internal, float8out, geo, typoid, unicode_case,
-    verify_utf8,
+    CaseMode, Datum, Oid, digest, float4in, float8in_internal, float8out, geo, typoid,
+    unicode_case, verify_utf8,
 };
 
 /// Array values (`types::array`): decode and encode.
 pub mod array {
     pub use types::array::{Array, Elem};
+}
+
+/// Strong random bytes and random UUIDs (`types::uuid`).
+pub mod uuid {
+    pub use types::uuid::{gen_random_uuid, strong_random};
+}
+
+/// Encoding checks (`types::mb`).
+pub mod mb {
+    pub use types::mb::verify;
 }
 
 /// GIN operator classes (`types::gin`).
@@ -187,9 +197,18 @@ pub trait Cx {
     fn guc(&self, name: &str) -> Result<Option<String>>;
     /// `SET name = value` for the session (`SetConfigOption`, user context).
     fn set_guc(&self, name: &str, value: &str) -> Result<()>;
+    /// Queue a NOTICE/WARNING for the client (`ereport(NOTICE, ...)`);
+    /// dropped when there is no session.
+    fn notice(&self, notice: PgError);
 }
 
+/// The rows a set-returning function produces (one `Vec` per row, a datum
+/// per result column): `funcapi.h`'s value-per-call protocol as an iterator.
+pub type Rows = Box<dyn Iterator<Item = Result<Vec<Option<Datum>>>>>;
+
 pub type StrictFn = fn(&[Datum]) -> Result<Datum>;
+/// A set-returning function: rows of its result columns.
+pub type CxSetFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Rows>;
 pub type CxFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Option<Datum>>;
 pub type GinFn = fn(&dyn Cx) -> Result<Box<dyn gin::GinOpclass>>;
 /// With the column's opclass options (`name=value`).
@@ -200,6 +219,8 @@ pub type GistFn = fn(&dyn Cx, &[String]) -> Result<Arc<dyn gist::GistOpclass>>;
 pub enum Function {
     Strict(StrictFn),
     WithCx(CxFn),
+    /// Like `WithCx`, returning rows (`proretset`, or OUT parameters).
+    WithCxSet(CxSetFn),
     /// A GIN opclass, under its extractValue (support 2) symbol.
     Gin(GinFn),
     /// A GiST opclass, under its consistent (support 1) symbol.
