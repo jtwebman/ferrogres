@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 errors = { path = "../errors" }
 types = { path = "../types" }
+ruzstd = "0.9"
 
 [lints]
 workspace = true

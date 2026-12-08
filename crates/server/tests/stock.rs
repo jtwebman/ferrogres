@@ -10836,6 +10836,54 @@ fn we_recover_stock_rmgrs() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P2-3b: full-page images a stock server compressed with
+/// `wal_compression = zstd` (updates right after a checkpoint) are restored
+/// by crash recovery.
+#[test]
+fn we_recover_stock_zstd_fpi() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let work = [
+        "-c",
+        "alter system set wal_compression = zstd",
+        "-c",
+        "select pg_reload_conf()",
+        "-c",
+        "create table t (a int primary key, b text)",
+        "-c",
+        "insert into t select g, 'v' || g from generate_series(1, 2000) g",
+        "-c",
+        "checkpoint",
+        "-c",
+        "update t set b = b || 'x' where a % 3 = 0",
+        "-c",
+        "delete from t where a % 7 = 0",
+    ];
+    for s in [&crashed, &clean] {
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut crashed, false);
+    let check = ["-c", "select count(*), sum(a), sum(length(b)) from t"];
+    let (want, got) = (clean.psql(&check), crashed.psql(&check));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// Turn on prepared transactions (`max_prepared_transactions = 10`):
 /// configure, then restart.
 fn enable_2pc(bin: &Path, s: &mut Server, stock: bool) {
