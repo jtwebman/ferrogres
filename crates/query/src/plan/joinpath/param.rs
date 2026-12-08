@@ -208,7 +208,7 @@ impl<'a> Solver<'_, 'a> {
                 && self.en.material
                 && self.adv_allows(s, crate::plan_advice::Jm::NestMat)
                 && !self.materializes(&ci))
-                .then(|| cp.material(ci.est));
+            .then(|| cp.material(ci.est));
             let outers: Vec<Cand> = (s.outer.iter().map(|o| (o, &none, &none)))
                 .chain(op.iter().map(|p| (&p.path, &p.req, &*p.serials)))
                 .collect();

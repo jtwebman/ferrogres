@@ -656,6 +656,7 @@ impl MemberScan {
             security: &p.q.rte(self.c.rti).security_quals,
             qual_level: super::qual_level(&p.q.rtable),
             phv_quals: self.phv_quals.clone(),
+            advice: None,
         }
     }
 }

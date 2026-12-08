@@ -50,8 +50,8 @@ use super::equivclass::{self, Ec, Ecs};
 use super::indxpath::{Enable, Env, ScanPaths, ScanRel};
 use super::{Planner, conjuncts, dummy, is_const_false, rels_of};
 use crate::explain::Estimator;
-use crate::plan_advice::Jm;
 use crate::nodes::*;
+use crate::plan_advice::Jm;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
 use std::cell::{Cell, RefCell};
@@ -2110,10 +2110,10 @@ struct JoinAdvice {
 }
 
 impl JoinAdvice {
-    fn new(entries: &[crate::plan_advice::Entry], q: &Query) -> JoinAdvice {
+    fn new(entries: &[crate::plan_advice::Entry], q: &Query, plan: Option<&str>) -> JoinAdvice {
         JoinAdvice {
             entries: entries.to_vec(),
-            rids: crate::plan_advice::level_rids(q),
+            rids: crate::plan_advice::level_rids(q, plan),
         }
     }
 }
@@ -3533,7 +3533,10 @@ impl<'a> Solver<'_, 'a> {
         let Some(a) = self.jadv.filter(|_| self.kid.is_none()) else {
             return (0, 0);
         };
-        let rids: Vec<_> = relids.iter().filter_map(|x| a.rids.get(x).cloned()).collect();
+        let rids: Vec<_> = relids
+            .iter()
+            .filter_map(|x| a.rids.get(x).cloned())
+            .collect();
         let (g, p, flags) = crate::plan_advice::joinrel_deny(&a.entries, &rids);
         self.env.note_advice(&flags);
         (g, p)
@@ -3966,13 +3969,12 @@ impl<'a> Solver<'_, 'a> {
                 .chain(self.exprs(s.filter))
                 .collect();
             let qc = self.est.qual_cost(all.iter().copied());
-            let matpath =
-                (nest_ok
-                    && self.en.nestloop
-                    && self.en.material
-                    && self.adv_allows(s, Jm::NestMat)
-                    && !self.materializes(&ci))
-                .then(|| cp.material(ci.est));
+            let matpath = (nest_ok
+                && self.en.nestloop
+                && self.en.material
+                && self.adv_allows(s, Jm::NestMat)
+                && !self.materializes(&ci))
+            .then(|| cp.material(ci.est));
             let pps = if !s.grouped_inner
                 && matches!(
                     s.jointype,
@@ -4385,7 +4387,7 @@ impl<'a> Solver<'_, 'a> {
                 && self.adv_allows(s, Jm::NestMat)
                 && ci_safe
                 && !self.materializes(&ci))
-                .then(|| cp.material(ci.est));
+            .then(|| cp.material(ci.est));
             let pps = if s.irels.iter().all(|&r| self.rel_safe(r))
                 && matches!(
                     s.jointype,
@@ -7233,6 +7235,7 @@ impl Planner<'_, '_> {
                         security: &q.rte(rti).security_quals,
                         qual_level: super::qual_level(&q.rtable),
                         phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
+                        advice: self.scan_advice(rti, *relid),
                     };
                     (rti, sr)
                 })
@@ -7361,8 +7364,8 @@ impl Planner<'_, '_> {
                 .filter(|(ms, _, _)| ms.iter().any(|m| m.vars().is_empty()))
                 .cloned()
                 .collect();
-            let jadv = (!env.join_advice.is_empty() && self.g.level() == 0)
-                .then(|| JoinAdvice::new(&env.join_advice, q));
+            let jadv = (!env.join_advice.is_empty())
+                .then(|| JoinAdvice::new(&env.join_advice, q, self.g.plan_name()));
             let mut pass = 0;
             loop {
                 let mut solver = Solver {

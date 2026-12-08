@@ -157,8 +157,8 @@ pub struct Env<'a> {
     /// Inheritance children lists kept from before a lock wait
     /// (`lockcmds::inh_members`).
     pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
-    /// pg_plan_advice scan advice, by table (`pgpa_planner_apply_scan_advice`).
-    pub scan_advice: Vec<(Oid, ScanAdvice)>,
+    /// pg_plan_advice scan advice (`pgpa_planner_apply_scan_advice`).
+    pub scan_entries: Vec<crate::plan_advice::Entry>,
     /// pg_plan_advice join order, join method, semijoin, gather and
     /// partitionwise advice.
     pub join_advice: Vec<crate::plan_advice::Entry>,
@@ -268,7 +268,7 @@ impl<'a> Env<'a> {
             fold: None,
             temp_nsp: None,
             inh_pins: Default::default(),
-            scan_advice: Vec::new(),
+            scan_entries: Vec::new(),
             join_advice: Vec::new(),
             advice_fb: Default::default(),
         }
@@ -359,6 +359,8 @@ pub(crate) struct ScanRel<'q> {
     /// the security level of the query's own quals.
     pub security: &'q [Expr],
     pub qual_level: usize,
+    /// Its pg_plan_advice scan advice.
+    pub advice: Option<ScanAdvice>,
     /// The quals that compute this relation's PlaceHolderVars (see
     /// `Planner::phv_quals`): no index or TID conditions.
     pub phv_quals: Vec<Expr>,
@@ -657,7 +659,7 @@ fn rel_paths_ex<T>(
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
         par: env.par,
-        advice: env.scan_advice.iter().find(|a| a.0 == r.relid).map(|a| a.1),
+        advice: r.advice,
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
     };
@@ -711,6 +713,7 @@ pub(crate) fn param_path(
         security: r.security,
         qual_level: r.qual_level,
         phv_quals: r.phv_quals.clone(),
+        advice: r.advice,
     };
     let want = Want::default();
     rel_paths_ex(
@@ -756,6 +759,7 @@ pub(crate) fn child_param_path(
         security: r.security,
         qual_level: r.qual_level,
         phv_quals: r.phv_quals.clone(),
+        advice: r.advice,
     };
     let want = Want::default();
     rel_paths_ex(

@@ -259,6 +259,9 @@ pub struct Level {
     /// `remove_useless_groupby_columns`): selfuncs.c examine_simple_variable
     /// takes a subquery's column as unique only if it is the one.
     pub group_keys: usize,
+    /// The level's `plan_name` (`choose_plan_name`; `None`: the
+    /// statement's own level).
+    pub plan_name: Option<String>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -282,6 +285,8 @@ pub struct RteName {
     /// A sub-partitioned partition (an appendrel parent that is itself a
     /// child): its Append's columns show as its first member's.
     pub mid: bool,
+    /// The RTE_RESULT `replace_empty_jointree` added (no FROM).
+    pub result: bool,
 }
 
 impl RteName {
@@ -324,6 +329,7 @@ impl RteName {
                     ..
                 }
             ),
+            result: false,
         }
     }
 }
@@ -373,6 +379,14 @@ struct Glob<'a> {
     level_ctes: Vec<Vec<usize>>,
     /// `subplanNames`.
     subplan_names: Vec<String>,
+    /// The name [`Glob::choose_plan_name`] chose last, for the next
+    /// query level planned (its `plan_name`), and per level being
+    /// planned its name (`None`: the statement's own level).
+    next_plan_name: Option<String>,
+    plan_names: Vec<Option<String>>,
+    /// The plan name of the set operation leaf planned last: its sorted
+    /// variant is the same subquery (`build_setop_child_paths`).
+    setop_leaf: Option<String>,
     /// Subplans made so far (orders InitPlans).
     nsubplans: usize,
     /// The level of the MERGE being planned (its subqueries read
@@ -456,7 +470,14 @@ impl Glob<'_> {
             chosen = format!("{name}_{n}");
         }
         self.subplan_names.push(chosen.clone());
+        self.next_plan_name = Some(chosen.clone());
         chosen
+    }
+
+    /// The `plan_name` of the query level being planned (`None`: the
+    /// statement's own).
+    pub(crate) fn plan_name(&self) -> Option<&str> {
+        self.plan_names.last()?.as_deref()
     }
 
     fn new_param(&mut self) -> usize {
@@ -544,6 +565,9 @@ fn plan_inner<'a>(
         done_levels: Vec::new(),
         level_ctes: Vec::new(),
         subplan_names: Vec::new(),
+        next_plan_name: None,
+        plan_names: Vec::new(),
+        setop_leaf: None,
         nsubplans: 0,
         merge_level: None,
         multiexpr: HashMap::new(),
@@ -621,7 +645,10 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.level_ctes.push(Vec::new());
     g.level_dead.push(Vec::new());
     g.level_subs.push(Vec::new());
+    let plan_name = g.next_plan_name.take();
+    g.plan_names.push(plan_name.clone());
     let r = plan_level(g, q);
+    g.plan_names.pop();
     let dead_init = g.level_dead.pop().unwrap_or_default();
     let subs = g.level_subs.pop().unwrap_or_default();
     g.cte_levels.pop();
@@ -680,6 +707,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             security_quals: Vec::new(),
             member: 0,
             mid: false,
+            result: true,
         });
     }
     g.done_levels.push(Level {
@@ -696,6 +724,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         grouping_sets: !q.grouping_sets.is_empty(),
         members,
         pruned,
+        plan_name,
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
@@ -8802,20 +8831,24 @@ impl Planner<'_, '_> {
                                 security: &self.q.rte(rti).security_quals,
                                 qual_level: qual_level(&self.q.rtable),
                                 phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
+                                advice: self.scan_advice(rti, *relid),
                             };
-                            // pg_plan_advice's gather advice (top level,
-                            // like its join advice); NO_GATHER discards
-                            // the partial paths
-                            let (deny, discard) = (self.g.level() == 0
-                                && !env.join_advice.is_empty())
-                            .then(|| crate::plan_advice::level_rids(self.q).remove(&rti))
-                            .flatten()
-                            .map_or((0, false), |rid| {
-                                let (d, discard, flags) =
-                                    crate::plan_advice::scan_gather_deny(&env.join_advice, &rid);
-                                env.note_advice(&flags);
-                                (d, discard)
-                            });
+                            // pg_plan_advice's gather advice; NO_GATHER
+                            // discards the partial paths
+                            let (deny, discard) = (!env.join_advice.is_empty())
+                                .then(|| {
+                                    crate::plan_advice::level_rids(self.q, self.g.plan_name())
+                                        .remove(&rti)
+                                })
+                                .flatten()
+                                .map_or((0, false), |rid| {
+                                    let (d, discard, flags) = crate::plan_advice::scan_gather_deny(
+                                        &env.join_advice,
+                                        &rid,
+                                    );
+                                    env.note_advice(&flags);
+                                    (d, discard)
+                                });
                             let consider = consider && !discard;
                             let mut w = want.clone().unwrap_or_default();
                             w.partial_workers = workers;
@@ -9213,7 +9246,7 @@ impl Planner<'_, '_> {
                 let RteKind::Subquery(sq) = &self.q.rte(*rti).kind else {
                     unreachable!("set operation leaf is not a subquery")
                 };
-                self.set_op_leaf(sq, tlist)
+                self.set_op_leaf(sq, tlist, false)
             }
             SetOpChild::Op(o) => {
                 let p = self.set_op(o)?;
@@ -9222,8 +9255,13 @@ impl Planner<'_, '_> {
         }
     }
 
-    fn set_op_leaf(&mut self, sq: &Query, tlist: &[Expr]) -> Result<Plan> {
-        self.g.choose_plan_name("setop", true);
+    /// `again`: the sorted variant of the leaf just planned (its name).
+    fn set_op_leaf(&mut self, sq: &Query, tlist: &[Expr], again: bool) -> Result<Plan> {
+        if again {
+            self.g.next_plan_name = self.g.setop_leaf.clone();
+        } else {
+            self.g.setop_leaf = Some(self.g.choose_plan_name("setop", true));
+        }
         // a UNION ALL flattened into an appendrel (flatten_simple_union_all)
         // under a LIMIT and nothing else passes its tuple_fraction to the
         // members (set_subquery_pathlist; add_paths_to_append_rel's
@@ -9329,7 +9367,7 @@ impl Planner<'_, '_> {
                 let mut presorted = 0;
                 if n > 0 && self.incremental_sort() {
                     sq.sort_clause = clauses;
-                    let p = self.set_op_leaf(&sq, tlist)?;
+                    let p = self.set_op_leaf(&sq, tlist, true)?;
                     // (only when it is the cheapest path anyway)
                     let cands = [p, cheap.clone()];
                     if !sorted_on_top(&cands[0]) && self.cheapest_index(&cands, tree_disabled) == 0
@@ -9350,7 +9388,7 @@ impl Planner<'_, '_> {
             }
             if member && simple_setop_leaf(&sq) {
                 sq.sort_clause = clauses;
-                return Ok(Some(self.set_op_leaf(&sq, tlist)?));
+                return Ok(Some(self.set_op_leaf(&sq, tlist, true)?));
             }
         }
         Ok(Some(Plan::Sort {
@@ -10532,4 +10570,17 @@ pub(crate) fn setop_plan_typmods(op: &SetOperationStmt) -> Vec<i32> {
         .zip(r)
         .map(|(&a, b)| if a == b { a } else { -1 })
         .collect()
+}
+
+impl Planner<'_, '_> {
+    /// pg_plan_advice's scan advice for base relation `rti` (table
+    /// `relid`) of this level.
+    pub(super) fn scan_advice(&self, rti: usize, relid: Oid) -> Option<indxpath::ScanAdvice> {
+        let env = self.g.env?;
+        if env.scan_entries.is_empty() {
+            return None;
+        }
+        let rid = crate::plan_advice::level_rids(self.q, self.g.plan_name()).remove(&rti)?;
+        crate::plan_advice::scan_advice_for(self.cat, &env.scan_entries, &rid, relid)
+    }
 }
