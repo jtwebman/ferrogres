@@ -26,19 +26,23 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         "pg_encrypt_iv" => |a| cipher_fn(a, true, true),
         "pg_decrypt_iv" => |a| cipher_fn(a, false, true),
         "pg_random_bytes" => pg_random_bytes,
-        "pg_random_uuid" => |_| {
-            Ok(Datum::from_bytes(
-                types::uuid::gen_random_uuid()?.to_vec(),
-            ))
-        },
+        "pg_random_uuid" => |_| Ok(Datum::from_bytes(types::uuid::gen_random_uuid()?.to_vec())),
         // CheckFIPSMode: OpenSSL is not in FIPS mode
         "pg_check_fipsmode" => |_| Ok(Datum::from_bool(false)),
         // ponytail: the PGP functions are P1-318 slice b; the script needs
         // their symbols to exist
-        "pgp_sym_encrypt_text" | "pgp_sym_encrypt_bytea" | "pgp_sym_decrypt_text"
-        | "pgp_sym_decrypt_bytea" | "pgp_pub_encrypt_text" | "pgp_pub_encrypt_bytea"
-        | "pgp_pub_decrypt_text" | "pgp_pub_decrypt_bytea" | "pgp_key_id_w" | "pg_armor"
-        | "pg_dearmor" | "pgp_armor_headers" => |_| {
+        "pgp_sym_encrypt_text"
+        | "pgp_sym_encrypt_bytea"
+        | "pgp_sym_decrypt_text"
+        | "pgp_sym_decrypt_bytea"
+        | "pgp_pub_encrypt_text"
+        | "pgp_pub_encrypt_bytea"
+        | "pgp_pub_decrypt_text"
+        | "pgp_pub_decrypt_bytea"
+        | "pgp_key_id_w"
+        | "pg_armor"
+        | "pg_dearmor"
+        | "pgp_armor_headers" => |_| {
             Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "pgcrypto PGP functions are not implemented"
@@ -70,14 +74,16 @@ fn cannot_use(name: &str, why: &str) -> errors::PgError {
 
 // ---- digests ----
 
+type HashFn = fn(&[u8]) -> Vec<u8>;
+
 struct Hash {
-    f: fn(&[u8]) -> Vec<u8>,
+    f: HashFn,
     block: usize,
 }
 
 /// `px_find_digest` (the OpenSSL names we know).
 fn find_digest(name: &str) -> Option<Hash> {
-    let (f, block): (fn(&[u8]) -> Vec<u8>, usize) = match name {
+    let (f, block): (HashFn, usize) = match name {
         "md5" => (|m| digest::md5(m).to_vec(), 64),
         "sha1" => (|m| sha1::Sha1::digest(m).to_vec(), 64),
         "sha224" => (digest::sha224, 64),
@@ -308,7 +314,7 @@ fn run_cipher(
         if padding {
             let n = bs - buf.len() % bs;
             buf.resize(buf.len() + n, n as u8);
-        } else if buf.len() % bs != 0 {
+        } else if !buf.len().is_multiple_of(bs) {
             return Err(fail);
         }
         let mut prev = ivb;
@@ -321,7 +327,7 @@ fn run_cipher(
         }
         Ok(buf)
     } else {
-        if buf.len() % bs != 0 || (padding && buf.is_empty()) {
+        if !buf.len().is_multiple_of(bs) || (padding && buf.is_empty()) {
             return Err(fail);
         }
         let mut prev = ivb;
@@ -363,7 +369,15 @@ mod tests {
 
     #[test]
     fn aes_roundtrip() {
-        let e = run_cipher(Algo::Aes(Mode::Cbc), true, true, b"foo", b"0123456", b"abcd").unwrap();
+        let e = run_cipher(
+            Algo::Aes(Mode::Cbc),
+            true,
+            true,
+            b"foo",
+            b"0123456",
+            b"abcd",
+        )
+        .unwrap();
         assert_eq!(e.len(), 16);
         let d = run_cipher(Algo::Aes(Mode::Cbc), true, false, &e, b"0123456", b"abcd").unwrap();
         assert_eq!(d, b"foo");

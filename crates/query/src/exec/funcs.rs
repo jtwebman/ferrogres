@@ -2758,7 +2758,10 @@ fn pgcrypto_function(symbol: &str) -> Option<Native> {
     fn check_mode(cx: &FnCx) -> Result<()> {
         let g = cx.env()?.guc.guc();
         let v = g.get("pgcrypto.builtin_crypto_enabled").unwrap_or_default();
-        if matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0") {
+        if matches!(
+            v.to_ascii_lowercase().as_str(),
+            "off" | "false" | "no" | "0"
+        ) {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "use of built-in crypto functions is disabled"

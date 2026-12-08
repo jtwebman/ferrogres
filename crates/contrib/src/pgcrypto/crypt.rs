@@ -428,7 +428,12 @@ fn bf_encode(out: &mut Vec<u8>, src: &[u8], size: usize) {
 
 /// `BF_decode` of 16 bytes (22 characters); `None` on a bad character.
 fn bf_decode(src: &[u8]) -> Option<[u8; 16]> {
-    let a = |c: Option<&u8>| BF_ITOA64.iter().position(|&x| Some(&x) == c).map(|p| p as u8);
+    let a = |c: Option<&u8>| {
+        BF_ITOA64
+            .iter()
+            .position(|&x| Some(&x) == c)
+            .map(|p| p as u8)
+    };
     let mut dst = [0u8; 16];
     let (mut d, mut s) = (0, 0);
     loop {
@@ -530,7 +535,7 @@ fn blowfish(key: &[u8], st: &[u8]) -> Result<Vec<u8>> {
         p: [0; 18],
     };
     let mut pos = 0usize;
-    for i in 0..18 {
+    for (i, ex) in expanded.iter_mut().enumerate() {
         let mut tmp = 0u32;
         for _ in 0..4 {
             let c = key.get(pos).copied().unwrap_or(0);
@@ -542,7 +547,7 @@ fn blowfish(key: &[u8], st: &[u8]) -> Result<Vec<u8>> {
             };
             pos = if pos >= key.len() { 0 } else { pos + 1 };
         }
-        expanded[i] = tmp;
+        *ex = tmp;
         bf.p[i] = bf_tables::P[i] ^ tmp;
     }
     let (mut l, mut r) = (0u32, 0u32);
@@ -568,8 +573,8 @@ fn blowfish(key: &[u8], st: &[u8]) -> Result<Vec<u8>> {
         }
     }
     loop {
-        for i in 0..18 {
-            bf.p[i] ^= expanded[i];
+        for (p, e) in bf.p.iter_mut().zip(&expanded) {
+            *p ^= e;
         }
         bf.body();
         for i in 0..18 {
@@ -620,8 +625,8 @@ const KEY_PERM: [u8; 56] = [
 ];
 const KEY_SHIFTS: [u8; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
 const COMP_PERM: [u8; 48] = [
-    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41,
-    52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52,
+    31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
 ];
 const PBOX: [u8; 32] = [
     16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19,
@@ -646,7 +651,7 @@ const SBOX: [u8; 512] = [
     7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12, 13, 2,
     8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14,
     9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12,
-    9, 0, 3, 5, 6, 11
+    9, 0, 3, 5, 6, 11,
 ];
 
 /// Bits `table` (1-based from the MSB of an `in_bits`-bit value) of `x`.
