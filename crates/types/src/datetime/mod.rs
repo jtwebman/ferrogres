@@ -289,9 +289,9 @@ pub struct DateTimeConfig {
     /// nest (not a date/time setting; this is the session struct the
     /// session-aware built-ins get).
     pub max_stack_depth_kb: i32,
-    /// contrib/isn's `isn.weak` GUC (the input functions see only this
-    /// struct while a statement is analyzed).
-    pub isn_weak: bool,
+    /// The session's custom (`prefix.name`) GUCs, for extension functions
+    /// called while a statement is analyzed (no session yet): `ext::Cx::guc`.
+    pub custom_gucs: Vec<(String, String)>,
     /// The default collation's case mapping (jsonpath `.lower()`/`.upper()`/`.initcap()`).
     pub case_mode: crate::CaseMode,
     /// WARNINGs raised by functions that only see this config (jsonpath
@@ -315,7 +315,7 @@ impl Default for DateTimeConfig {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
-            isn_weak: false,
+            custom_gucs: Vec::new(),
             case_mode: crate::CaseMode::C,
             warnings: Default::default(),
         }
@@ -509,7 +509,7 @@ impl DateTimeConfig {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
-            isn_weak: false,
+            custom_gucs: Vec::new(),
             case_mode: crate::CaseMode::C,
             warnings: Default::default(),
         }

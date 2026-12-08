@@ -73,6 +73,8 @@ pub type SetFn = fn(&FnCx, &[Option<Datum>]) -> Result<Rows>;
 #[derive(Clone, Copy)]
 pub enum Native {
     Scalar(ScalarFn),
+    /// A set-returning function of an extension ([`ext::Function::WithCxSet`]).
+    ExtSet(ext::CxSetFn),
     /// Rows of the function's result columns: set-returning functions,
     /// and functions returning a record (one row).
     Set(SetFn),
@@ -2031,9 +2033,6 @@ fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 /// the regression suite's `regress.so` symbols we have (regress.c).
 pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     let lib = p.probin.as_deref()?;
-    if super::super::funccmds::library_stem(lib) == "pgcrypto" {
-        return pgcrypto_function(&p.prosrc);
-    }
     if super::super::funccmds::library_stem(lib) == "unaccent" {
         return super::tsfuncs::unaccent_function(&p.prosrc);
     }
@@ -2042,12 +2041,6 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     }
     if super::super::funccmds::library_stem(lib) == "hstore" {
         return super::hstorefuncs::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "ltree" {
-        return super::ltreefuncs::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "isn" {
-        return super::isnfuncs::native(&p.prosrc);
     }
     if super::super::funccmds::library_stem(lib) == "amcheck" {
         return super::amcheck::native(&p.prosrc);
@@ -2745,95 +2738,6 @@ fn amvalidate_cross_type(cx: &FnCx, id: Oid) -> Result<bool> {
             errors::args![fam, if btree { "btree" } else { "hash" }],
         ));
     Ok(false)
-}
-
-/// contrib/pgcrypto `crypt` and `gen_salt`: they read
-/// `pgcrypto.builtin_crypto_enabled` (CheckBuiltinCryptoMode) and `crypt`
-/// raises NOTICEs. A placeholder GUC holds the text; unset means `on`.
-// ponytail: `fips` is treated as `on` (OpenSSL is never in FIPS mode here).
-fn pgcrypto_function(symbol: &str) -> Option<Native> {
-    fn check_mode(cx: &FnCx) -> Result<()> {
-        let g = cx.env()?.guc.guc();
-        let v = g.get("pgcrypto.builtin_crypto_enabled").unwrap_or_default();
-        if matches!(
-            v.to_ascii_lowercase().as_str(),
-            "off" | "false" | "no" | "0"
-        ) {
-            return Err(error!(
-                sqlstate::INTERNAL_ERROR,
-                "use of built-in crypto functions is disabled"
-            ));
-        }
-        Ok(())
-    }
-    fn gen_salt(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-        check_mode(cx)?;
-        let (Some(t), rounds) = (&a[0], a.get(1).and_then(|r| r.as_ref())) else {
-            return Ok(None);
-        };
-        let t = String::from_utf8_lossy(bytes(&Some(t.clone()))).into_owned();
-        let s = contrib::pgcrypto::crypt::gen_salt(&t, rounds.map_or(0, |r| r.as_i32()))?;
-        Ok(Some(Datum::from_bytes(s.into_bytes())))
-    }
-    fn crypt(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-        check_mode(cx)?;
-        let (Some(pw), Some(salt)) = (&a[0], &a[1]) else {
-            return Ok(None);
-        };
-        let mut notices = Vec::new();
-        let r = contrib::pgcrypto::crypt::crypt(pw.as_bytes(), salt.as_bytes(), &mut notices);
-        cx.env()?.session.notices.borrow_mut().extend(notices);
-        match r? {
-            Some(v) => Ok(Some(Datum::from_bytes(v))),
-            None => Err(error!(
-                sqlstate::EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
-                "crypt(3) returned NULL"
-            )),
-        }
-    }
-    /// The pgp_* functions: strict, and their debug / `expect-*` NOTICEs
-    /// reach the session even when the call fails.
-    fn pgp(cx: &FnCx, a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
-        let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
-            return Ok(None);
-        };
-        let mut notices = Vec::new();
-        let r = contrib::pgcrypto::pgp::call(symbol, &args, &mut notices).expect("pgcrypto symbol");
-        cx.env()?.session.notices.borrow_mut().extend(notices);
-        r.map(Some)
-    }
-    fn armor_headers(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
-        let Some(d) = &a[0] else {
-            return Ok(Box::new(std::iter::empty()));
-        };
-        let hdrs = contrib::pgcrypto::pgp::armor_headers(d.as_bytes())?;
-        Ok(Box::new(hdrs.into_iter().map(|(k, v)| {
-            Ok(vec![Some(Datum::from_bytes(k)), Some(Datum::from_bytes(v))])
-        })))
-    }
-    macro_rules! pgp_fn {
-        ($($sym:literal)|+) => {
-            match symbol {
-                $($sym => Native::Scalar(|cx, a| pgp(cx, a, $sym)),)+
-                _ => return None,
-            }
-        };
-    }
-    Some(match symbol {
-        "pg_crypt" => Native::Scalar(crypt),
-        "pg_gen_salt" | "pg_gen_salt_rounds" => Native::Scalar(gen_salt),
-        "pgp_armor_headers" => Native::Set(armor_headers),
-        _ => pgp_fn!(
-            "pgp_sym_encrypt_text"
-                | "pgp_sym_encrypt_bytea"
-                | "pgp_sym_decrypt_text"
-                | "pgp_sym_decrypt_bytea"
-                | "pgp_pub_encrypt_text"
-                | "pgp_pub_encrypt_bytea"
-                | "pgp_pub_decrypt_text"
-                | "pgp_pub_decrypt_bytea"
-        ),
-    })
 }
 
 #[cfg(test)]

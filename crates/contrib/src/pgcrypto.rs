@@ -7,36 +7,146 @@
 //! crates/query.
 
 mod bf_tables;
-pub mod crypt;
-pub mod pgp;
+mod crypt;
+mod pgp;
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use des::TdesEde3;
-use errors::{error, sqlstate};
+use ext::{Cx, Datum, Function, Library, Registry, Result, digest, error, errors, sqlstate};
 use sha1::Digest as _;
-use types::{Builtin, Datum, Result, digest};
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "pg_digest" => pg_digest,
-        "pg_hmac" => pg_hmac,
-        "pg_encrypt" => |a| cipher_fn(a, true, false),
-        "pg_decrypt" => |a| cipher_fn(a, false, false),
-        "pg_encrypt_iv" => |a| cipher_fn(a, true, true),
-        "pg_decrypt_iv" => |a| cipher_fn(a, false, true),
-        "pg_random_bytes" => pg_random_bytes,
-        "pg_random_uuid" => |_| Ok(Datum::from_bytes(types::uuid::gen_random_uuid()?.to_vec())),
+pub const LIBRARY: Library = Library {
+    name: "pgcrypto",
+    register,
+};
+
+/// `CheckBuiltinCryptoMode`: the `pgcrypto.builtin_crypto_enabled`
+/// placeholder GUC; unset means `on`.
+// ponytail: `fips` is treated as `on` (OpenSSL is never in FIPS mode here).
+fn check_mode(cx: &dyn Cx) -> Result<()> {
+    let v = cx
+        .guc("pgcrypto.builtin_crypto_enabled")?
+        .unwrap_or_default();
+    if matches!(
+        v.to_ascii_lowercase().as_str(),
+        "off" | "false" | "no" | "0"
+    ) {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "use of built-in crypto functions is disabled"
+        ));
+    }
+    Ok(())
+}
+
+fn gen_salt(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    check_mode(cx)?;
+    let (Some(t), rounds) = (&a[0], a.get(1).and_then(|r| r.as_ref())) else {
+        return Ok(None);
+    };
+    let t = String::from_utf8_lossy(t.as_bytes()).into_owned();
+    let s = crypt::gen_salt(&t, rounds.map_or(0, |r| r.as_i32()))?;
+    Ok(Some(Datum::from_bytes(s.into_bytes())))
+}
+
+/// `pg_crypt`: raises NOTICEs.
+fn pg_crypt(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    check_mode(cx)?;
+    let (Some(pw), Some(salt)) = (&a[0], &a[1]) else {
+        return Ok(None);
+    };
+    let mut notices = Vec::new();
+    let r = crypt::crypt(pw.as_bytes(), salt.as_bytes(), &mut notices);
+    notices.into_iter().for_each(|n| cx.notice(n));
+    match r? {
+        Some(v) => Ok(Some(Datum::from_bytes(v))),
+        None => Err(error!(
+            sqlstate::EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "crypt(3) returned NULL"
+        )),
+    }
+}
+
+/// The pgp_* functions: strict, and their debug / `expect-*` NOTICEs reach
+/// the session even when the call fails.
+fn pgp(cx: &dyn Cx, a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
+    let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let mut notices = Vec::new();
+    let r = pgp::call(symbol, &args, &mut notices).expect("pgcrypto symbol");
+    notices.into_iter().for_each(|n| cx.notice(n));
+    r.map(Some)
+}
+
+fn armor_headers(_: &dyn Cx, a: &[Option<Datum>]) -> Result<ext::Rows> {
+    let Some(d) = &a[0] else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let hdrs = pgp::armor_headers(d.as_bytes())?;
+    Ok(Box::new(hdrs.into_iter().map(|(k, v)| {
+        Ok(vec![Some(Datum::from_bytes(k)), Some(Datum::from_bytes(v))])
+    })))
+}
+
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("pg_digest", pg_digest),
+        ("pg_hmac", pg_hmac),
+        ("pg_encrypt", |a| cipher_fn(a, true, false)),
+        ("pg_decrypt", |a| cipher_fn(a, false, false)),
+        ("pg_encrypt_iv", |a| cipher_fn(a, true, true)),
+        ("pg_decrypt_iv", |a| cipher_fn(a, false, true)),
+        ("pg_random_bytes", pg_random_bytes),
+        ("pg_random_uuid", |_| {
+            Ok(Datum::from_bytes(ext::uuid::gen_random_uuid()?.to_vec()))
+        }),
         // CheckFIPSMode: OpenSSL is not in FIPS mode
-        "pg_check_fipsmode" => |_| Ok(Datum::from_bool(false)),
-        "pg_armor" => |a| pgp::call("pg_armor", a, &mut vec![]).unwrap(),
-        "pg_dearmor" => |a| pgp::call("pg_dearmor", a, &mut vec![]).unwrap(),
-        "pgp_key_id_w" => |a| pgp::call("pgp_key_id_w", a, &mut vec![]).unwrap(),
+        ("pg_check_fipsmode", |_| Ok(Datum::from_bool(false))),
+        ("pg_armor", |a| {
+            pgp::call("pg_armor", a, &mut vec![]).unwrap()
+        }),
+        ("pg_dearmor", |a| {
+            pgp::call("pg_dearmor", a, &mut vec![]).unwrap()
+        }),
+        ("pgp_key_id_w", |a| {
+            pgp::call("pgp_key_id_w", a, &mut vec![]).unwrap()
+        }),
         // the others raise NOTICEs (or return sets): crates/query/src/exec/funcs.rs
         // calls [`pgp::call`] and [`pgp::armor_headers`]
-        _ => return None,
-    })
+    ]);
+    r.with_cx(&[
+        ("pg_crypt", pg_crypt),
+        ("pg_gen_salt", gen_salt),
+        ("pg_gen_salt_rounds", gen_salt),
+        ("pgp_sym_encrypt_text", |cx, a| {
+            pgp(cx, a, "pgp_sym_encrypt_text")
+        }),
+        ("pgp_sym_encrypt_bytea", |cx, a| {
+            pgp(cx, a, "pgp_sym_encrypt_bytea")
+        }),
+        ("pgp_sym_decrypt_text", |cx, a| {
+            pgp(cx, a, "pgp_sym_decrypt_text")
+        }),
+        ("pgp_sym_decrypt_bytea", |cx, a| {
+            pgp(cx, a, "pgp_sym_decrypt_bytea")
+        }),
+        ("pgp_pub_encrypt_text", |cx, a| {
+            pgp(cx, a, "pgp_pub_encrypt_text")
+        }),
+        ("pgp_pub_encrypt_bytea", |cx, a| {
+            pgp(cx, a, "pgp_pub_encrypt_bytea")
+        }),
+        ("pgp_pub_decrypt_text", |cx, a| {
+            pgp(cx, a, "pgp_pub_decrypt_text")
+        }),
+        ("pgp_pub_decrypt_bytea", |cx, a| {
+            pgp(cx, a, "pgp_pub_decrypt_bytea")
+        }),
+    ]);
+    r.add("pgp_armor_headers", Function::WithCxSet(armor_headers));
 }
 
 /// `find_provider`: the name downcased and cut to NAMEDATALEN - 1.
@@ -112,7 +222,7 @@ fn pg_random_bytes(a: &[Datum]) -> Result<Datum> {
         ));
     }
     let mut b = vec![0u8; len as usize];
-    types::uuid::strong_random(&mut b)?;
+    ext::uuid::strong_random(&mut b)?;
     Ok(Datum::from_bytes(b))
 }
 

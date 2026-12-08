@@ -9,12 +9,17 @@
 //! compressed key holds ranges), a `gist__intbig_ops` key is `GISTTYPE`:
 //! `int32 flag`, then the signature unless ALLISTRUE.
 
-use errors::{error, sqlstate};
-use types::gin::{
+use ext::gin::{
     GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT, SEARCH_MODE_INCLUDE_EMPTY,
 };
-use types::gist::{GistOpclass, Split};
-use types::{Builtin, Datum, Oid, Result};
+use ext::gist::{GistOpclass, Split, int_option};
+use ext::{Datum, Function, Library, Oid, Registry, Result, error, errors, sqlstate};
+use std::sync::Arc;
+
+pub const LIBRARY: Library = Library {
+    name: "_int",
+    register,
+};
 
 // --- int4 arrays (the ARRPTR/CHECKARRVALID/new_intArrayType macros) ---
 
@@ -684,21 +689,21 @@ fn unsupported(_: &[Datum]) -> Result<Datum> {
     ))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "bqarr_in" => bqarr_in,
-        "bqarr_out" => bqarr_out,
-        "querytree" => |_| {
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("bqarr_in", bqarr_in),
+        ("bqarr_out", bqarr_out),
+        ("querytree", |_| {
             Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "querytree is no longer implemented"
             ))
-        },
-        "boolop" => |a| boolop(&a[0], &a[1]),
-        "rboolop" => |a| boolop(&a[1], &a[0]),
-        "_int_contains" => |a| contains(&a[0], &a[1]),
-        "_int_contained" => |a| contains(&a[1], &a[0]),
-        "_int_overlap" => |a| {
+        }),
+        ("boolop", |a| boolop(&a[0], &a[1])),
+        ("rboolop", |a| boolop(&a[1], &a[0])),
+        ("_int_contains", |a| contains(&a[0], &a[1])),
+        ("_int_contained", |a| contains(&a[1], &a[0])),
+        ("_int_overlap", |a| {
             let (mut x, mut y) = two(a)?;
             if x.is_empty() || y.is_empty() {
                 return Ok(Datum::from_bool(false));
@@ -706,85 +711,104 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
             x.sort_unstable();
             y.sort_unstable();
             Ok(Datum::from_bool(inner_overlap(&x, &y)))
-        },
-        "_int_same" => |a| Ok(Datum::from_bool(same(&a[0], &a[1])?)),
-        "_int_different" => |a| Ok(Datum::from_bool(!same(&a[0], &a[1])?)),
-        "_int_union" => |a| {
+        }),
+        ("_int_same", |a| Ok(Datum::from_bool(same(&a[0], &a[1])?))),
+        ("_int_different", |a| {
+            Ok(Datum::from_bool(!same(&a[0], &a[1])?))
+        }),
+        ("_int_union", |a| {
             let (mut x, mut y) = two(a)?;
             x.sort_unstable();
             y.sort_unstable();
             Ok(mk(&inner_union(&x, &y)))
-        },
-        "_int_inter" => |a| {
+        }),
+        ("_int_inter", |a| {
             let (mut x, mut y) = two(a)?;
             x.sort_unstable();
             y.sort_unstable();
             Ok(mk(&inner_inter(&x, &y)))
-        },
-        "intset" => |a| Ok(mk(&[a[0].as_i32()])),
-        "icount" => |a| Ok(Datum::from_i32(elems(&a[0]).len() as i32)),
-        "sort" => sort,
-        "sort_asc" => |a| sorted_dir(&a[0], true),
-        "sort_desc" => |a| sorted_dir(&a[0], false),
-        "uniq" => uniq,
-        "idx" => idx,
-        "subarray" => subarray,
-        "intarray_push_elem" => |a| {
+        }),
+        ("intset", |a| Ok(mk(&[a[0].as_i32()]))),
+        ("icount", |a| Ok(Datum::from_i32(elems(&a[0]).len() as i32))),
+        ("sort", sort),
+        ("sort_asc", |a| sorted_dir(&a[0], true)),
+        ("sort_desc", |a| sorted_dir(&a[0], false)),
+        ("uniq", uniq),
+        ("idx", idx),
+        ("subarray", subarray),
+        ("intarray_push_elem", |a| {
             let mut v = ints(&a[0])?;
             v.push(a[1].as_i32());
             Ok(mk(&v))
-        },
-        "intset_union_elem" => |a| {
+        }),
+        ("intset_union_elem", |a| {
             let mut v = ints(&a[0])?;
             v.push(a[1].as_i32());
             Ok(mk(&prepare(v)))
-        },
-        "intarray_push_array" => |a| {
+        }),
+        ("intarray_push_array", |a| {
             let (mut x, y) = two(a)?;
             x.extend(y);
             Ok(mk(&x))
-        },
-        "intarray_del_elem" => del_elem,
-        "intset_subtract" => subtract,
-        "_int_matchsel"
-        | "_int_overlap_sel"
-        | "_int_contains_sel"
-        | "_int_contained_sel"
-        | "_int_overlap_joinsel"
-        | "_int_contains_joinsel"
-        | "_int_contained_joinsel"
-        | "g_int_consistent"
-        | "g_int_compress"
-        | "g_int_decompress"
-        | "g_int_penalty"
-        | "g_int_picksplit"
-        | "g_int_union"
-        | "g_int_same"
-        | "g_int_options"
-        | "g_intbig_consistent"
-        | "g_intbig_compress"
-        | "g_intbig_decompress"
-        | "g_intbig_penalty"
-        | "g_intbig_picksplit"
-        | "g_intbig_union"
-        | "g_intbig_same"
-        | "g_intbig_options"
-        | "ginint4_queryextract"
-        | "ginint4_consistent" => unsupported,
-        "_intbig_in" => |_| {
+        }),
+        ("intarray_del_elem", del_elem),
+        ("intset_subtract", subtract),
+        ("_int_matchsel", unsupported),
+        ("_int_overlap_sel", unsupported),
+        ("_int_contains_sel", unsupported),
+        ("_int_contained_sel", unsupported),
+        ("_int_overlap_joinsel", unsupported),
+        ("_int_contains_joinsel", unsupported),
+        ("_int_contained_joinsel", unsupported),
+        ("g_int_compress", unsupported),
+        ("g_int_decompress", unsupported),
+        ("g_int_penalty", unsupported),
+        ("g_int_picksplit", unsupported),
+        ("g_int_union", unsupported),
+        ("g_int_same", unsupported),
+        ("g_int_options", unsupported),
+        ("g_intbig_compress", unsupported),
+        ("g_intbig_decompress", unsupported),
+        ("g_intbig_penalty", unsupported),
+        ("g_intbig_picksplit", unsupported),
+        ("g_intbig_union", unsupported),
+        ("g_intbig_same", unsupported),
+        ("g_intbig_options", unsupported),
+        ("ginint4_consistent", unsupported),
+        ("_intbig_in", |_| {
             Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot accept a value of type %s", "intbig_gkey"
             ))
-        },
-        "_intbig_out" => |_| {
+        }),
+        ("_intbig_out", |_| {
             Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot display a value of type %s", "intbig_gkey"
             ))
-        },
-        _ => return None,
-    })
+        }),
+    ]);
+    r.add(
+        "g_int_consistent",
+        Function::Gist(|_, o| {
+            Ok(Arc::new(IntGist {
+                num_ranges: int_option(o, "numranges").unwrap_or(NUMRANGES_DEFAULT),
+            }))
+        }),
+    );
+    r.add(
+        "g_intbig_consistent",
+        Function::Gist(|_, o| {
+            Ok(Arc::new(IntBigGist {
+                siglen: int_option(o, "siglen").unwrap_or(SIGLEN_DEFAULT),
+            }))
+        }),
+    );
+    // the extractValue (support 2) is core's ginarrayextract: registered under extractQuery
+    r.add(
+        "ginint4_queryextract",
+        Function::Gin(|_| Ok(Box::new(IntGin))),
+    );
 }
 
 // --- gist__int_ops (_int_gist.c) ---
@@ -957,7 +981,7 @@ impl GistOpclass for IntGist {
                 (i, ((a - size_l) - (b - size_r)).abs())
             })
             .collect();
-        types::tsearch::pg_qsort(&mut cost, &mut |a, b| {
+        ext::util::pg_qsort(&mut cost, &mut |a, b| {
             if a.1 == b.1 {
                 0
             } else if a.1 > b.1 {
@@ -1167,7 +1191,7 @@ impl GistOpclass for IntBigGist {
                 (j, (a - b).abs())
             })
             .collect();
-        types::tsearch::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
+        ext::util::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for (j, _) in cost {
             if j == seed_1 {

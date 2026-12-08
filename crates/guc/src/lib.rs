@@ -1416,6 +1416,17 @@ impl Guc {
         Some(raw_string(self.def(id), &self.var(id).val))
     }
 
+    /// Current values of the custom (`prefix.name`) parameters, placeholders
+    /// included: what an extension reads while a statement is analyzed.
+    pub fn custom_values(&self) -> Vec<(String, String)> {
+        (0..self.custom.len())
+            .filter_map(|i| {
+                let id = DEFS.len() + i;
+                Some((self.name(id).to_string(), self.get(self.name(id))?))
+            })
+            .collect()
+    }
+
     /// `GetConfigOptionResetString`.
     pub fn reset_string(&self, name: &str) -> Option<String> {
         let id = self.lookup(name)?;

@@ -3,8 +3,12 @@
 //! src/backend/utils/adt/levenshtein.c. `dmetaphone` and `daitch_mokotoff`
 //! live in their own files. The database encoding is UTF-8.
 
-use errors::{error, sqlstate};
-use types::{Builtin, Datum, Result};
+use ext::{Datum, Library, Registry, Result, error, sqlstate};
+
+pub const LIBRARY: Library = Library {
+    name: "fuzzystrmatch",
+    register,
+};
 
 const SOUNDEX_LEN: usize = 4;
 const SOUNDEX_TABLE: &[u8; 26] = b"01230120022455012623010202";
@@ -465,19 +469,19 @@ fn lev_le_costs(a: &[Datum]) -> Result<Datum> {
     )
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "soundex" => soundex,
-        "difference" => difference,
-        "metaphone" => metaphone,
-        "levenshtein" => lev,
-        "levenshtein_with_costs" => lev_costs,
-        "levenshtein_less_equal" => lev_le,
-        "levenshtein_less_equal_with_costs" => lev_le_costs,
-        "dmetaphone" => crate::dmetaphone::dmetaphone,
-        "dmetaphone_alt" => crate::dmetaphone::dmetaphone_alt,
-        _ => return None,
-    })
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("soundex", soundex),
+        ("difference", difference),
+        ("metaphone", metaphone),
+        ("levenshtein", lev),
+        ("levenshtein_with_costs", lev_costs),
+        ("levenshtein_less_equal", lev_le),
+        ("levenshtein_less_equal_with_costs", lev_le_costs),
+        ("dmetaphone", crate::dmetaphone::dmetaphone),
+        ("dmetaphone_alt", crate::dmetaphone::dmetaphone_alt),
+    ]);
+    r.with_cx(&[("daitch_mokotoff", crate::daitch_mokotoff::daitch_mokotoff)]);
 }
 
 #[cfg(test)]

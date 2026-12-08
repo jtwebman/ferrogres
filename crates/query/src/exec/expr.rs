@@ -354,6 +354,7 @@ impl SetCall {
                 };
                 f(&cx, &vals)?
             }
+            SetImpl::Ext(f) => f(&crate::funccmds::ExtCx(Some(io)), &vals)?,
             SetImpl::Sql(s) => {
                 let (rows, tuple) = s.rows(row, cx)?;
                 let rettype = io.cat.base_type(self.rettype);
@@ -448,6 +449,7 @@ impl SetCall {
 /// How a set-returning call runs.
 pub enum SetImpl {
     Native(SetFn),
+    Ext(ext::CxSetFn),
     Sql(Box<super::sqlfunc::SqlFnCall>),
 }
 
@@ -455,7 +457,7 @@ pub enum SetImpl {
 /// than one value.
 pub fn returns_rows(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<bool> {
     Ok(match implementation(cat, f.funcid)?.0 {
-        Impl::Native(Native::Set(_)) => true,
+        Impl::Native(Native::Set(_) | Native::ExtSet(_)) => true,
         Impl::Sql => cat
             .proc(f.funcid)
             .is_some_and(|p| super::sqlfunc::result_columns(cat, p, f.funcresulttype).is_some()),
@@ -544,6 +546,9 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
             Some(ext::Function::Strict(f)) => return Ok((Impl::Builtin(f), p.proisstrict)),
             Some(ext::Function::WithCx(f)) => return Ok((Impl::Ext(f), p.proisstrict)),
+            Some(ext::Function::WithCxSet(f)) => {
+                return Ok((Impl::Native(Native::ExtSet(f)), p.proisstrict));
+            }
             _ => {}
         }
         if let Some(f) = p
@@ -552,13 +557,6 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             .and_then(|l| contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc))
         {
             return Ok((Impl::Builtin(f), p.proisstrict));
-        }
-        if let Some(f) = p
-            .probin
-            .as_deref()
-            .and_then(|l| contrib::lookup_full(crate::funccmds::library_stem(l), &p.prosrc))
-        {
-            return Ok((Impl::Full(f), p.proisstrict));
         }
         return match super::funcs::c_function(p) {
             Some(n) => Ok((Impl::Native(n), p.proisstrict)),
@@ -771,6 +769,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
     let (args, argtypes) = call_args(cat, f, layout)?;
     let set = match imp {
         Impl::Native(Native::Set(set)) => SetImpl::Native(set),
+        Impl::Native(Native::ExtSet(set)) => SetImpl::Ext(set),
         Impl::Sql => {
             // The call evaluates its arguments itself.
             let call = super::sqlfunc::SqlFnCall::new(
@@ -1254,10 +1253,12 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     variadic: f.funcvariadic,
                     collation: f.inputcollid,
                 })),
-                Impl::Native(Native::Set(_)) => {
+                Impl::Native(Native::Set(_) | Native::ExtSet(_)) => {
                     let mut call = compile_set_call(cat, f, layout)?;
                     call.make_record(cat, f)?;
-                    if call.form.is_none() && !matches!(call.f, SetImpl::Native(_)) {
+                    if call.form.is_none()
+                        && !matches!(call.f, SetImpl::Native(_) | SetImpl::Ext(_))
+                    {
                         return Err(crate::analyze::not_supported(
                             "functions returning records outside FROM",
                         ));

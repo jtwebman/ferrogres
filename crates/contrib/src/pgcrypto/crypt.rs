@@ -2,9 +2,9 @@
 //! crypt-des.c, crypt-md5.c, crypt-blowfish.c, crypt-sha.c.
 
 use super::bf_tables;
-use errors::{PgError, error, report, sqlstate};
-use types::Result;
-use types::digest;
+use ext::errors::report;
+use ext::{PgError, error, sqlstate};
+use ext::{Result, digest};
 
 const ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BF_ITOA64: &[u8; 64] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -64,7 +64,7 @@ pub fn gen_salt(salt_type: &str, rounds: i32) -> Result<String> {
         }
     }
     let mut inp = vec![0u8; input_len];
-    types::uuid::strong_random(&mut inp).map_err(|_| {
+    ext::uuid::strong_random(&mut inp).map_err(|_| {
         error!(
             sqlstate::INTERNAL_ERROR,
             "could not generate a random number"

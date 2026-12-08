@@ -89,18 +89,19 @@ pub(crate) fn column_opclass(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let contrib_lib = p.probin.as_deref().map(contrib::library_stem);
-    // intarray's extractValue is the core ginarrayextract; its extractQuery is its own
-    let intarray = cat
-        .amproc(fam, t, t, 3)
-        .and_then(|q| cat.proc(q.amproc))
-        .is_some_and(|q| q.probin.as_deref().map(contrib::library_stem) == Some("_int"));
-    let ext = (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc));
+    // intarray's extractValue is the core ginarrayextract: its builder is
+    // registered under extractQuery (support 3)
+    let ext_of = |p: &catalog::PgProc| {
+        (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
+    };
+    let ext = ext_of(p).or_else(|| {
+        let q = cat.amproc(fam, t, t, 3).and_then(|q| cat.proc(q.amproc))?;
+        ext_of(q).filter(|f| matches!(f, ext::Function::Gin(_)))
+    });
     let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
         f(ecx)?
     } else if contrib_lib == Some("btree_gin") {
         contrib::btree_gin(&p.prosrc).ok_or_else(|| unsupported(&o.opcname))?
-    } else if intarray {
-        Box::new(contrib::IntGin)
     } else if contrib_lib == Some("hstore") {
         Box::new(contrib::HstoreGin)
     } else {

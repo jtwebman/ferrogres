@@ -12,33 +12,33 @@ mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
 pub mod hstore;
-pub mod intarray;
-pub mod isn;
+mod intarray;
+mod isn;
 mod isn_tables;
-pub mod ltree;
+mod ltree;
 mod pg_trgm;
-pub mod pgcrypto;
+mod pgcrypto;
 mod seg;
 
 pub use btree_gin::opclass as btree_gin;
 pub use btree_gist::opclass as btree_gist;
-pub use cube::CubeGist;
-pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
-pub use intarray::{
-    IntBigGist, IntGin, IntGist, NUMRANGES_DEFAULT as INT_NUMRANGES_DEFAULT,
-    SIGLEN_DEFAULT as INTBIG_SIGLEN_DEFAULT,
-};
-pub use ltree::{
-    ALtreeGist, ASIGLEN_DEFAULT as LTREE_ASIGLEN_DEFAULT, LtreeGist,
-    SIGLEN_DEFAULT as LTREE_SIGLEN_DEFAULT,
-};
-pub use seg::SegGist;
-
 pub use ext::library_stem;
-use types::{Builtin, BuiltinFull};
+pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
+use types::Builtin;
 
 /// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
-pub const LIBRARIES: &[ext::Library] = &[citext::LIBRARY, pg_trgm::LIBRARY];
+pub const LIBRARIES: &[ext::Library] = &[
+    citext::LIBRARY,
+    cube::LIBRARY,
+    earthdistance::LIBRARY,
+    fuzzystrmatch::LIBRARY,
+    intarray::LIBRARY,
+    isn::LIBRARY,
+    ltree::LIBRARY,
+    pg_trgm::LIBRARY,
+    pgcrypto::LIBRARY,
+    seg::LIBRARY,
+];
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
 /// name of `probin` without directory and extension), if we have it.
@@ -46,14 +46,7 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
         "btree_gin" => btree_gin::lookup(symbol),
         "btree_gist" => btree_gist::lookup(symbol),
-        "cube" => cube::lookup(symbol),
-        "earthdistance" => earthdistance::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
-        "_int" => intarray::lookup(symbol),
-        "ltree" => ltree::lookup(symbol),
-        "isn" => isn::lookup(symbol),
-        "pgcrypto" => pgcrypto::lookup(symbol),
-        "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
         "dict_int" => {
@@ -73,7 +66,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
             matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
         }
         "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(template_stub),
-        "seg" => seg::lookup(symbol),
         _ => None,
     }
 }
@@ -91,11 +83,7 @@ pub fn is_module(module: &str) -> bool {
         module,
         "btree_gin"
             | "btree_gist"
-            | "pgcrypto"
-            | "cube"
-            | "earthdistance"
             | "hstore"
-            | "fuzzystrmatch"
             | "tablefunc"
             // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
             | "pageinspect"
@@ -121,24 +109,12 @@ pub fn is_module(module: &str) -> bool {
             | "file_fdw"
             | "dblink"
             | "postgres_fdw"
-            | "_int"
-            | "isn"
-            | "ltree"
-            | "seg"
             // EXPLAIN and planner hooks: crates/query/src/modules.rs
             | "auto_explain"
             | "pg_overexplain"
             | "pg_plan_advice"
             | "pg_stash_advice"
     )
-}
-
-/// Functions that may return NULL (or take NULLs): `Impl::Full` ones.
-pub fn lookup_full(module: &str, symbol: &str) -> Option<BuiltinFull> {
-    match (module, symbol) {
-        ("fuzzystrmatch", "daitch_mokotoff") => Some(daitch_mokotoff::daitch_mokotoff),
-        _ => None,
-    }
 }
 
 /// [`lookup`] by `pg_proc.probin` (`$libdir/cube`) and `prosrc`.
