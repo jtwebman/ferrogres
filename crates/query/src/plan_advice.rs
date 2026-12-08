@@ -683,6 +683,7 @@ pub(crate) fn scan_advice(
 /// The join strategies advice can pick (`PGS_MERGEJOIN_PLAIN` ...).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Jm {
+    Foreign,
     Merge,
     MergeMat,
     Nest,
@@ -704,6 +705,8 @@ pub(crate) struct Effect {
 
 /// `PGPA_FB_INAPPLICABLE`, `PGPA_FB_CONFLICTING`: the feedback the
 /// planner records (matching and failure are found from the plan).
+pub(crate) const FB_PARTIAL: u8 = 1;
+pub(crate) const FB_FULL: u8 = 2;
 pub(crate) const FB_INAPPLICABLE: u8 = 4;
 pub(crate) const FB_CONFLICTING: u8 = 8;
 
@@ -759,14 +762,15 @@ enum Jo {
     Indifferent,
 }
 
-/// `pgpa_join_order_permits_join`.
-fn order_permits(outer: &[Rid], inner: &[Rid], target: &Target) -> Jo {
+/// `pgpa_join_order_permits_join`, and whether the entry is fully
+/// matched by this join.
+fn order_permits(outer: &[Rid], inner: &[Rid], target: &Target) -> (Jo, bool) {
     let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
     let mut target = target;
     let mut sublist = false;
     loop {
         let Target::Ordered(kids) = target else {
-            return Jo::Indifferent;
+            return (Jo::Indifferent, false);
         };
         let mut again = false;
         for c in kids {
@@ -783,7 +787,12 @@ fn order_permits(outer: &[Rid], inner: &[Rid], target: &Target) -> Jo {
                     again = true;
                     break;
                 }
-                return Jo::Indifferent;
+                // (an unordered list that is the whole target, exactly
+                // this join's relations)
+                return (
+                    Jo::Indifferent,
+                    m == Itm::Equal && !sublist && kids.len() == 1,
+                );
             }
         }
         if !again {
@@ -791,7 +800,7 @@ fn order_permits(outer: &[Rid], inner: &[Rid], target: &Target) -> Jo {
         }
     }
     let Target::Ordered(kids) = target else {
-        return Jo::Indifferent;
+        return (Jo::Indifferent, false);
     };
     let length = kids.len();
     let mut outer_length = 1;
@@ -800,17 +809,30 @@ fn order_permits(outer: &[Rid], inner: &[Rid], target: &Target) -> Jo {
         match itm(outer, &prefix) {
             Itm::Equal => break,
             Itm::TargetsAreSubset => outer_length += 1,
-            _ => return Jo::Denied,
+            _ => return (Jo::Denied, false),
         }
     }
     if outer_length < length {
-        return if itm(inner, &kids[outer_length]) == Itm::Equal {
-            Jo::Permitted
-        } else {
-            Jo::Denied
-        };
+        let eq = itm(inner, &kids[outer_length]) == Itm::Equal;
+        let full = !sublist && outer_length + 1 == length && eq;
+        return (if eq { Jo::Permitted } else { Jo::Denied }, full);
     }
-    if sublist { Jo::Denied } else { Jo::Permitted }
+    if sublist {
+        (Jo::Denied, false)
+    } else {
+        (Jo::Permitted, true)
+    }
+}
+
+/// `pgpa_opaque_join_permits_join` (FOREIGN_JOIN): whether the join is
+/// allowed, and whether the method is restricted (and the entry fully
+/// matched).
+fn opaque_permits(all: &[Rid], t: &Target) -> (bool, bool) {
+    match itm(all, t) {
+        Itm::Equal => (true, true),
+        Itm::KeysAreSubset | Itm::TargetsAreSubset => (true, false),
+        _ => (false, false),
+    }
 }
 
 /// `pgpa_join_method_permits_join`: whether the join is allowed, and
@@ -914,18 +936,24 @@ pub(crate) fn join_effect(
     let mut flags = Vec::new();
     let (mut mask, mut conflict) = (None, false);
     for (k, e) in entries.iter().enumerate() {
-        if itm(&all, &e.target) == Itm::Disjoint {
+        if itm(&all, &e.target) == Itm::Disjoint || e.tag.is_rel() {
             continue;
         }
+        flags.push((k, FB_PARTIAL));
         let m = match e.tag {
             Tag::JoinOrder => {
-                match order_permits(outer, inner, &e.target) {
+                let (jo, full) = order_permits(outer, inner, &e.target);
+                if full {
+                    flags.push((k, FB_FULL));
+                }
+                match jo {
                     Jo::Permitted => permit.push(k),
                     Jo::Denied => deny.push(k),
                     Jo::Indifferent => {}
                 }
                 continue;
             }
+            Tag::ForeignJoin => Jm::Foreign,
             Tag::MergeJoinPlain => Jm::Merge,
             Tag::MergeJoinMaterialize => Jm::MergeMat,
             Tag::NestedLoopPlain => Jm::Nest,
@@ -934,6 +962,9 @@ pub(crate) fn join_effect(
             Tag::HashJoin => Jm::Hash,
             Tag::SemijoinUnique | Tag::SemijoinNonUnique => {
                 let nullable = matches!(jt, J::UniqueOuter | J::RightSemi);
+                if itm(outer, &e.target) == Itm::Equal || itm(inner, &e.target) == Itm::Equal {
+                    flags.push((k, FB_FULL));
+                }
                 let (ok, restrict) = semijoin_permits(outer, inner, &e.target, nullable);
                 if !ok {
                     deny.push(k);
@@ -953,7 +984,13 @@ pub(crate) fn join_effect(
             }
             _ => continue,
         };
-        let (ok, restrict) = method_permits(outer, inner, &e.target);
+        let (ok, restrict) = match m {
+            Jm::Foreign => opaque_permits(&all, &e.target),
+            _ => method_permits(outer, inner, &e.target),
+        };
+        if restrict {
+            flags.push((k, FB_FULL));
+        }
         if !ok {
             deny.push(k);
         } else if restrict {
@@ -1613,16 +1650,6 @@ pub(crate) fn explain(
         for e in &entries {
             let mut rids = Vec::new();
             e.target.rids(&mut rids);
-            let matched = !rids.is_empty() && rids.iter().all(|r| ids.has(r));
-            // (join and rel advice overlapping the plan's relations is
-            // partly matched)
-            let partial = !e.tag.is_scan() && rids.iter().any(|r| ids.has(r));
-            let mut flags = match (matched, partial) {
-                (true, _) => "matched",
-                (_, true) => "partially matched",
-                _ => "not matched",
-            }
-            .to_string();
             // what planning found (scan advice: from the plan's relations)
             let fb = if e.tag.is_scan() {
                 match &e.target {
@@ -1640,6 +1667,23 @@ pub(crate) fn explain(
                 k += 1;
                 fb.get(k - 1).copied().unwrap_or(0)
             };
+            // join advice: as the join search matched it; scan and rel
+            // advice: by the plan's relations (overlapping rel advice is
+            // partly matched)
+            let (matched, partial) = if e.tag.is_scan() || e.tag.is_rel() {
+                (
+                    !rids.is_empty() && rids.iter().all(|r| ids.has(r)),
+                    e.tag.is_rel() && rids.iter().any(|r| ids.has(r)),
+                )
+            } else {
+                (fb & FB_FULL != 0, fb & FB_PARTIAL != 0)
+            };
+            let mut flags = match (matched, partial) {
+                (true, _) => "matched",
+                (_, true) => "partially matched",
+                _ => "not matched",
+            }
+            .to_string();
             if fb & FB_INAPPLICABLE != 0 {
                 flags.push_str(", inapplicable");
             }
