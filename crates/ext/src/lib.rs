@@ -27,12 +27,16 @@
 //!   NULL arguments and a NULL result are possible; the server skips the
 //!   call for NULL arguments when `proisstrict`. The [`Cx`] handle is the
 //!   session as an extension sees it (GUC reads and `SET`), never the
-//!   session struct. Planned (P8-2): notices (`cx.notice(PgError)`, pgcrypto),
-//!   argument/result types (`get_fn_expr_argtype`, hstore's
-//!   `populate_record`), and set-returning functions as
-//!   `WithCxSet(fn(&dyn Cx, &[Option<Datum>]) -> Result<Box<dyn Iterator<Item = Result<Vec<Option<Datum>>>>>>)`
-//!   (value-per-call, `funcapi.h`'s `SRF_*` become an iterator), plus record
-//!   results through a row descriptor on the Cx.
+//!   session struct: GUC reads/`SET` and notices (`cx.notice(PgError)`;
+//!   dropped without a session). While a statement is analyzed (constant
+//!   input like `'x'::isbn`) there is no session yet; `guc` then reads the
+//!   snapshot of the custom (`prefix.name`) GUCs taken when the statement
+//!   started, so `isn.weak` works. Planned (P8-2): argument/result types
+//!   (`get_fn_expr_argtype`, hstore's `populate_record`) and record results
+//!   through a row descriptor on the Cx.
+//! - [`Function::WithCxSet`]: a set-returning function, `fn(&dyn Cx,
+//!   &[Option<Datum>]) -> Result<Rows>` (value-per-call, `funcapi.h`'s
+//!   `SRF_*` become an iterator of rows; pgcrypto's `pgp_armor_headers`).
 //! - Errors are [`PgError`]s built with [`error!`] and the exact upstream
 //!   msgid, as everywhere else (re-exported here: [`errors`], [`sqlstate`]).
 //!
@@ -48,7 +52,10 @@
 //! [`gin::GinOpclass`] and is registered under the symbol of support
 //! function 2 (extractValue); [`Function::Gist`] builds a
 //! [`gist::GistOpclass`] under support function 1 (consistent), with the
-//! column's opclass options (`siglen=…`). The builders get a [`Cx`] (no
+//! column's opclass options (`siglen=…`, read with [`gist::int_option`]).
+//! When support function 2 is a core function (intarray's GIN uses
+//! `ginarrayextract`), register the [`Function::Gin`] under support
+//! function 3 (extractQuery) instead. The builders get a [`Cx`] (no
 //! session during VACUUM/index builds: GUCs read as unset). Those symbols
 //! (and the other support symbols, which an extension may register as a
 //! `Strict` stub) are not SQL-callable functions. Plain btree
@@ -56,11 +63,14 @@
 //! [`Function::Strict`]. Planned: SP-GiST and BRIN builders the same way
 //! when an extension needs them (none of ours does yet).
 //!
-//! **GUCs.** pg_trgm reads its thresholds as placeholder GUCs (unset: the
-//! boot value). Planned (P8-2): `Registry::guc(def)` with `guc::CustomDef`'s
-//! shape (name, description, context, kind with boot/min/max, check hook),
-//! defined at `_PG_init` time (first `LOAD`/call), replacing
-//! `query::modules` tables for auto_explain, plan advice, pgcrypto, isn.
+//! **GUCs.** pg_trgm, isn (`isn.weak`) and pgcrypto
+//! (`pgcrypto.builtin_crypto_enabled`) read their settings as placeholder
+//! GUCs through the [`Cx`] (unset: the boot value); none of them defines
+//! the GUC, as in the server today. Planned (P3): `Registry::guc(def)` with
+//! `guc::CustomDef`'s shape (name, description, context, kind with
+//! boot/min/max, check hook), defined at `_PG_init` time (first
+//! `LOAD`/call), replacing the `query::modules` tables for auto_explain
+//! and plan advice.
 //!
 //! **Hooks, FDWs (P8-3, sketch).** Traits registered on the [`Registry`]:
 //! `ExplainHook` (per-node extra lines, `EXPLAIN (option)` handlers:
@@ -86,20 +96,13 @@
 //!   varbit, timestamps: re-export from `types` as needed); btree_gist's
 //!   enum opclass needs the enum's sort order (a catalog read on the Cx
 //!   or builder argument); `builtin_cx` functions need the DateTime config.
-//! - cube, seg, earthdistance: `Strict`, Gist builder, array decode,
-//!   float output helpers, `geo::Point`.
+//! - (done in P8-2a: fuzzystrmatch, isn, cube, seg, earthdistance,
+//!   intarray, ltree, pgcrypto; they need no more than is exported here.)
 //! - hstore: `Strict`, Gin/Gist builders, `WithCx` for NULL-returning
 //!   functions, SRFs (`each`, `skeys`, `svals`), records (`populate_record`,
 //!   `hstore(record)`: row descriptor of a composite type), jsonb/json
 //!   helpers, array decode, a subscripting handler (`h['key']`, today
 //!   special-cased in query's expr.rs).
-//! - intarray, ltree: `Strict`, Gin/Gist builders, `WithCx` for NULL
-//!   results (ltree `lca`), array decode, `pg_qsort`, unicode case.
-//! - isn: `Strict`, a GUC (`isn.weak`) read and set.
-//! - fuzzystrmatch: `Strict`, `WithCx` (daitch_mokotoff returns NULL / an
-//!   array), DateTime config not needed.
-//! - pgcrypto: `Strict`, `WithCx` with notices and GUC reads
-//!   (`pgcrypto.builtin_crypto_enabled`), strong random.
 //! - tablefunc: SRFs with record results, query runner (crosstab,
 //!   connectby).
 //! - unaccent, dict_int, dict_xsyn: text-search dictionary templates
@@ -116,7 +119,10 @@
 //! Stable pieces from internal crates, part of the API: [`errors`] (and
 //! [`error!`], [`PgError`], [`Result`], [`sqlstate`]), [`Datum`],
 //! [`CaseMode`] (the database ctype's case mapping), the GIN/GiST opclass
-//! traits ([`gin`], [`gist`]) and the value helpers in [`util`].
+//! traits ([`gin`], [`gist`]), the value helpers in [`util`], and the
+//! small value-level pieces the ports use: [`array`], [`geo`], [`digest`],
+//! [`uuid`], [`mb`], [`unicode_case`], [`float4in`]/[`float8in_internal`]/
+//! [`float8out`], [`verify_utf8`], [`typoid`].
 
 use std::sync::Arc;
 
