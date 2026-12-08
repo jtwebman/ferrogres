@@ -937,9 +937,8 @@ pub(crate) fn join_effect(
         // a partitionwise join must be done within one side
         // (`jo_deny_rel_indexes`)
         if e.tag == Tag::Partitionwise {
-            let within = |side: &[Rid]| {
-                matches!(itm(side, &e.target), Itm::Equal | Itm::TargetsAreSubset)
-            };
+            let within =
+                |side: &[Rid]| matches!(itm(side, &e.target), Itm::Equal | Itm::TargetsAreSubset);
             if !within(outer) && !within(inner) {
                 deny_rel.push(k);
             }
@@ -1168,7 +1167,10 @@ fn table_step(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: usize
     if rte(r)?.mid {
         let mut relid = rte(r)?.relid;
         while let Some(up) = cat.partition_parent(relid) {
-            if let Some(t) = (1..r).rev().find(|&t| rte(t).is_some_and(|x| x.relid == up)) {
+            if let Some(t) = (1..r)
+                .rev()
+                .find(|&t| rte(t).is_some_and(|x| x.relid == up))
+            {
                 return Some(t);
             }
             relid = up;
@@ -1209,7 +1211,10 @@ fn table_chain(
 /// The topmost parent of entry `rti` that is a table; `rti` itself if
 /// none.
 fn table_top(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, rti: usize) -> usize {
-    table_chain(cat, lev, rti, 0).first().copied().unwrap_or(rti)
+    table_chain(cat, lev, rti, 0)
+        .first()
+        .copied()
+        .unwrap_or(rti)
 }
 
 /// The plan's relation identifiers, by query level and range table index.
@@ -1648,7 +1653,9 @@ impl Gen<'_> {
     /// (`child_append_relid_sets`): its members' parents that are
     /// tables, each a partitionwise scan.
     fn merged_appends(&mut self, children: &[Plan], lvl: usize, upto: usize) {
-        let Some(lev) = self.levels.get(lvl) else { return };
+        let Some(lev) = self.levels.get(lvl) else {
+            return;
+        };
         let mut seen = Vec::new();
         for c in children {
             let rti = match c {

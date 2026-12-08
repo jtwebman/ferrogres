@@ -7057,8 +7057,15 @@ fn extension_pg_plan_advice() {
     let mut b = difftest::Session::connect(config(&ours)).unwrap();
     let mut out = Vec::new();
     let opts = difftest::Options::default();
-    let sum =
-        difftest::compare(&mut a, &mut b, &script, "pg_plan_advice.sql", &opts, &mut out).unwrap();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "pg_plan_advice.sql",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 30, "{sum:?}");
 }

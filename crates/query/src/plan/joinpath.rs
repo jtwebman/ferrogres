@@ -2121,12 +2121,16 @@ impl JoinAdvice {
         // a partition (child joins join them): its table's identifier
         // with the partition's name (`pgpa_compute_identifier_by_rti`)
         for (parent, kids) in inh {
-            let Some(pr) = rids.get(parent).cloned() else { continue };
+            let Some(pr) = rids.get(parent).cloned() else {
+                continue;
+            };
             if !matches!(q.rte(*parent).kind, RteKind::Relation { .. }) {
                 continue;
             }
             for c in kids {
-                let Some(rel) = cat.rel(c.relid) else { continue };
+                let Some(rel) = cat.rel(c.relid) else {
+                    continue;
+                };
                 let nsp = cat.namespace(rel.relnamespace).map(|n| n.nspname.clone());
                 rids.insert(
                     c.rti,
@@ -7407,10 +7411,9 @@ impl Planner<'_, '_> {
                 .filter(|(ms, _, _)| ms.iter().any(|m| m.vars().is_empty()))
                 .cloned()
                 .collect();
-            let jadv = (!env.join_advice.is_empty())
-                .then(|| {
-                    JoinAdvice::new(self.cat, &env.join_advice, q, self.g.plan_name(), &self.inh)
-                });
+            let jadv = (!env.join_advice.is_empty()).then(|| {
+                JoinAdvice::new(self.cat, &env.join_advice, q, self.g.plan_name(), &self.inh)
+            });
             let mut pass = 0;
             loop {
                 let mut solver = Solver {

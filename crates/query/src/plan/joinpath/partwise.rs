@@ -1621,7 +1621,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 .collect();
             if (frac.iter().zip(&live)).any(|(f, (_, b, _))| !Rc::ptr_eq(&f.1.shape, &b.shape)) {
                 let mut path = self.pw_append_path(&frac, None, rel, width);
-        path.disabled += off;
+                path.disabled += off;
                 self.add_path(&mut rel.paths, path);
             }
         }
@@ -1654,7 +1654,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 })
                 .collect();
             let mut path = self.pw_append_path(&kids, Some(&pk), rel, width);
-        path.disabled += off;
+            path.disabled += off;
             self.add_path(&mut rel.paths, path);
             if let Some(t) = tuple_fraction {
                 let frac: Vec<(usize, Path, bool)> = (live.iter())
@@ -1665,7 +1665,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                     .collect();
                 if (frac.iter().zip(&kids)).any(|(f, k)| !Rc::ptr_eq(&f.1.shape, &k.1.shape)) {
                     let mut path = self.pw_append_path(&frac, Some(&pk), rel, width);
-        path.disabled += off;
+                    path.disabled += off;
                     self.add_path(&mut rel.paths, path);
                 }
             }
