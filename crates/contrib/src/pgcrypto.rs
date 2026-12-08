@@ -33,6 +33,17 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         },
         // CheckFIPSMode: OpenSSL is not in FIPS mode
         "pg_check_fipsmode" => |_| Ok(Datum::from_bool(false)),
+        // ponytail: the PGP functions are P1-318 slice b; the script needs
+        // their symbols to exist
+        "pgp_sym_encrypt_text" | "pgp_sym_encrypt_bytea" | "pgp_sym_decrypt_text"
+        | "pgp_sym_decrypt_bytea" | "pgp_pub_encrypt_text" | "pgp_pub_encrypt_bytea"
+        | "pgp_pub_decrypt_text" | "pgp_pub_decrypt_bytea" | "pgp_key_id_w" | "pg_armor"
+        | "pg_dearmor" | "pgp_armor_headers" => |_| {
+            Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "pgcrypto PGP functions are not implemented"
+            ))
+        },
         _ => return None,
     })
 }
