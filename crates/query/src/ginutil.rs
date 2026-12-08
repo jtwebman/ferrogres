@@ -88,7 +88,6 @@ pub(crate) fn column_opclass(
         .amproc(fam, t, t, 2)
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
-    let contrib_lib = p.probin.as_deref().map(contrib::library_stem);
     // intarray's extractValue is the core ginarrayextract: its builder is
     // registered under extractQuery (support 3)
     let ext_of = |p: &catalog::PgProc| {
@@ -100,8 +99,6 @@ pub(crate) fn column_opclass(
     });
     let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
         f(ecx)?
-    } else if contrib_lib == Some("hstore") {
-        Box::new(contrib::HstoreGin)
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
         types::gin::opclass(&p.prosrc, elem).ok_or_else(|| unsupported(&o.opcname))?
@@ -225,7 +222,7 @@ impl GinKeys {
             cat,
             cx.cluster,
             spec.indexid,
-            &crate::funccmds::ExtCx(Some(&cx.io)),
+            &crate::funccmds::ExtCx::new(Some(&cx.io)),
         )?;
         let ind = cat.index(spec.indexid).unwrap();
         let empty = Layout::new();

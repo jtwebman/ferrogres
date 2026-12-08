@@ -1915,7 +1915,7 @@ fn index_info(
         };
         (bt, None)
     } else if is_gin {
-        let g = crate::ginutil::gin_info(cat, c, index, &crate::funccmds::ExtCx(None))?;
+        let g = crate::ginutil::gin_info(cat, c, index, &crate::funccmds::ExtCx::new(None))?;
         let bt = BtIndex {
             loc: g.ix.loc,
             name: g.ix.name.clone(),

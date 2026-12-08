@@ -1283,7 +1283,7 @@ impl Rel<'_, '_> {
                                 cat,
                                 ind.indclass[i],
                                 kt,
-                                &crate::funccmds::ExtCx(None),
+                                &crate::funccmds::ExtCx::new(None),
                             )
                             .ok()
                             .map(|x| x.0)

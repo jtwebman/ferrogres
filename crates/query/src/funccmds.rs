@@ -19,6 +19,7 @@ use crate::utility::UtilityResult;
 use crate::{Column, QueryCtx};
 use catalog::{CatalogSnapshot, PgProc, ProcDef, SQL_LANGUAGE_ID};
 use errors::{Arg, Msg, PgError, Result, args, error, report, sqlstate};
+use ext::Datum;
 use parser::ast::{
     self, DefElem, FunctionParameterMode as M, Node, ObjectType, ObjectWithArgs, Stmt, TypeName,
 };
@@ -127,13 +128,44 @@ pub(crate) fn ext_function(
     ext::lookup(contrib::LIBRARIES, db, probin, symbol)
 }
 
-/// The session as an extension sees it (`None`: no session, as in VACUUM
-/// or an index build without one; GUCs read as unset).
-pub(crate) struct ExtCx<'a, 'b>(pub Option<&'a crate::exec::typeio::IoCx<'b>>);
+/// The session as an extension sees it (`io` is `None` with no session, as
+/// in VACUUM or an index build without one; GUCs read as unset), and the
+/// types of the call it is made for.
+pub(crate) struct ExtCx<'a, 'b> {
+    io: Option<&'a crate::exec::typeio::IoCx<'b>>,
+    argtypes: &'a [Oid],
+    rettype: Oid,
+}
 
-impl ExtCx<'_, '_> {
+impl<'a, 'b> ExtCx<'a, 'b> {
+    pub fn new(io: Option<&'a crate::exec::typeio::IoCx<'b>>) -> Self {
+        ExtCx {
+            io,
+            argtypes: &[],
+            rettype: 0,
+        }
+    }
+
+    /// For a call of a function with these argument and result types.
+    pub fn call(io: &'a crate::exec::typeio::IoCx<'b>, argtypes: &'a [Oid], rettype: Oid) -> Self {
+        ExtCx {
+            io: Some(io),
+            argtypes,
+            rettype,
+        }
+    }
+
+    fn io(&self) -> Result<&crate::exec::typeio::IoCx<'b>> {
+        self.io.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })
+    }
+
     fn session_guc(&self) -> Result<Option<std::cell::RefMut<'_, guc::Guc>>> {
-        let Some(io) = self.0 else { return Ok(None) };
+        let Some(io) = self.io else { return Ok(None) };
         let env = io.env.ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,
@@ -142,12 +174,39 @@ impl ExtCx<'_, '_> {
         })?;
         Ok(Some(env.guc.guc()))
     }
+
+    /// The columns of `typ` for a [`ext::Record`] with the typmods the
+    /// catalog knows (`record`: none).
+    fn columns(
+        &self,
+        io: &crate::exec::typeio::IoCx,
+        typ: Oid,
+        desc: &[storage::heap::Attr],
+    ) -> Vec<ext::Column> {
+        let mods: Vec<i32> = match io.cat.typ(typ) {
+            Some(t) if t.typrelid != 0 => io
+                .cat
+                .columns(t.typrelid)
+                .iter()
+                .map(|a| a.atttypmod)
+                .collect(),
+            _ => Vec::new(),
+        };
+        desc.iter()
+            .enumerate()
+            .map(|(i, a)| ext::Column {
+                name: a.name.clone(),
+                typid: a.typid,
+                typmod: mods.get(i).copied().unwrap_or(-1),
+            })
+            .collect()
+    }
 }
 
 impl ext::Cx for ExtCx<'_, '_> {
     fn guc(&self, name: &str) -> Result<Option<String>> {
         // parse analysis has no session: the snapshot in the DateTimeConfig
-        if let Some(io) = self.0.filter(|io| io.env.is_none()) {
+        if let Some(io) = self.io.filter(|io| io.env.is_none()) {
             let c = &io.dt.custom_gucs;
             return Ok(c
                 .iter()
@@ -158,9 +217,63 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn notice(&self, notice: errors::PgError) {
-        if let Some(env) = self.0.and_then(|io| io.env) {
+        if let Some(env) = self.io.and_then(|io| io.env) {
             env.session.notices.borrow_mut().push(notice);
         }
+    }
+
+    fn arg_type(&self, n: usize) -> Oid {
+        self.argtypes.get(n).copied().unwrap_or(0)
+    }
+
+    fn result_type(&self) -> Oid {
+        self.rettype
+    }
+
+    fn is_rowtype(&self, typ: Oid) -> bool {
+        let Some(io) = self.io else { return false };
+        let base = io.cat.base_type(typ);
+        base == catalog::pseudo::RECORD || io.cat.typ(base).is_some_and(|t| t.typtype == b'c')
+    }
+
+    fn deform(&self, d: &Datum) -> Result<ext::Record> {
+        let io = self.io()?;
+        let r = catalog::record::deform(io.cat, d)?;
+        let cols = self.columns(io, r.typid, &r.desc);
+        Ok(ext::Record::new(r.typid, cols, r.vals, Box::new(r.desc)))
+    }
+
+    fn null_record(&self, typ: Oid) -> Result<ext::Record> {
+        let io = self.io()?;
+        let t = io.cat.base_type(typ);
+        let desc = catalog::record::named_desc(io.cat, t)?;
+        let cols = self.columns(io, t, &desc);
+        let vals = vec![None; desc.len()];
+        Ok(ext::Record::new(t, cols, vals, Box::new(desc)))
+    }
+
+    fn form(&self, rec: &ext::Record) -> Result<Datum> {
+        let io = self.io()?;
+        let desc = rec
+            .host::<Vec<storage::heap::Attr>>()
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))?;
+        catalog::record::form_as(io.cat, rec.typid, desc, &rec.values)
+    }
+
+    fn type_output(&self, typ: Oid, d: &Datum) -> Result<String> {
+        crate::exec::typeio::output(self.io()?, typ, d)
+    }
+
+    fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
+        crate::exec::typeio::input(self.io()?, typ, s, typmod)
+    }
+
+    fn type_input_null(&self, typ: Oid) -> Result<()> {
+        crate::exec::typeio::input_null(self.io()?, typ)
+    }
+
+    fn check_domain(&self, typ: Oid, v: Option<Datum>) -> Result<()> {
+        crate::exec::expr::domain_check(self.io()?, typ, v)
     }
 
     fn set_guc(&self, name: &str, value: &str) -> Result<()> {
@@ -1906,7 +2019,6 @@ fn validate(
                 contrib::lookup(module, &p.prosrc).is_some()
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
-                    || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
                     || (module == "tablefunc"
                         && crate::exec::tablefuncs::native(&p.prosrc).is_some())
                     || crate::exec::funcs::c_function(p).is_some()

@@ -528,7 +528,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             if !cat.index(relid).is_some_and(|i| i.indisvalid) {
                 return Ok(Some(Datum::from_i64(0)));
             }
-            let ecx = crate::funccmds::ExtCx(Some(cx.io));
+            let ecx = crate::funccmds::ExtCx::new(Some(cx.io));
             let c = env.xact.cluster();
             let g = crate::ginutil::gin_info(cat, c, relid, &ecx)?;
             let mwm = crate::ginutil::mem_kb(cx.io, "maintenance_work_mem");
@@ -2038,9 +2038,6 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     }
     if super::super::funccmds::library_stem(lib) == "tablefunc" {
         return super::tablefuncs::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "hstore" {
-        return super::hstorefuncs::native(&p.prosrc);
     }
     if super::super::funccmds::library_stem(lib) == "amcheck" {
         return super::amcheck::native(&p.prosrc);

@@ -122,11 +122,6 @@ pub(crate) fn column_opclass(
         }
         _ => {}
     }
-    if p.probin.as_deref().map(contrib::library_stem) == Some("hstore") {
-        return Ok(Arc::new(contrib::HstoreGist {
-            siglen: siglen.unwrap_or(contrib::HSTORE_SIGLEN_DEFAULT),
-        }));
-    }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
             Arc::new(types::gist::TsvectorOps {
@@ -170,7 +165,7 @@ pub(crate) fn gist_index(
     c: &storage::Cluster,
     index: Oid,
 ) -> Result<GistIndex> {
-    gist_index_in(cat, c, index, &crate::funccmds::ExtCx(None))
+    gist_index_in(cat, c, index, &crate::funccmds::ExtCx::new(None))
 }
 
 /// `initGISTstate` with the session `ecx` (extension opclasses read GUCs).
@@ -302,7 +297,7 @@ impl GistKeys {
                 cat,
                 cx.cluster,
                 spec.indexid,
-                &crate::funccmds::ExtCx(Some(&cx.io)),
+                &crate::funccmds::ExtCx::new(Some(&cx.io)),
             )?)
         };
         Ok(GistKeys {

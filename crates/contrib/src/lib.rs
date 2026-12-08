@@ -11,7 +11,7 @@ mod daitch_mokotoff_tables;
 mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
-pub mod hstore;
+mod hstore;
 mod intarray;
 mod isn;
 mod isn_tables;
@@ -21,7 +21,6 @@ mod pgcrypto;
 mod seg;
 
 pub use ext::library_stem;
-pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 use types::Builtin;
 
 /// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
@@ -32,6 +31,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     cube::LIBRARY,
     earthdistance::LIBRARY,
     fuzzystrmatch::LIBRARY,
+    hstore::LIBRARY,
     intarray::LIBRARY,
     isn::LIBRARY,
     ltree::LIBRARY,
@@ -44,7 +44,6 @@ pub const LIBRARIES: &[ext::Library] = &[
 /// name of `probin` without directory and extension), if we have it.
 pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
-        "hstore" => hstore::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
         "dict_int" => {
@@ -79,8 +78,7 @@ fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        "hstore"
-            | "tablefunc"
+        "tablefunc"
             // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
             | "pageinspect"
             | "amcheck"

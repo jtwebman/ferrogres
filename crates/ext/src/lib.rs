@@ -31,14 +31,26 @@
 //!   dropped without a session). While a statement is analyzed (constant
 //!   input like `'x'::isbn`) there is no session yet; `guc` then reads the
 //!   snapshot of the custom (`prefix.name`) GUCs taken when the statement
-//!   started, so `isn.weak` works. Planned (P8-2): argument/result types
-//!   (`get_fn_expr_argtype`, hstore's `populate_record`) and record results
-//!   through a row descriptor on the Cx.
+//!   started, so `isn.weak` works. The Cx also answers the call's argument and
+//!   result types (`cx.arg_type(n)`, `cx.result_type()`: `get_fn_expr_argtype`)
+//!   and gives records and type I/O: `is_rowtype`, `deform`/`null_record`
+//!   -> [`Record`] (columns with name/type/typmod, values), `form`,
+//!   `type_input`/`type_output`/`type_input_null`, `check_domain`
+//!   (hstore's `populate_record` and `hstore(record)`). A Cx without a
+//!   session answers these with an error.
 //! - [`Function::WithCxSet`]: a set-returning function, `fn(&dyn Cx,
 //!   &[Option<Datum>]) -> Result<Rows>` (value-per-call, `funcapi.h`'s
 //!   `SRF_*` become an iterator of rows; pgcrypto's `pgp_armor_headers`).
 //! - Errors are [`PgError`]s built with [`error!`] and the exact upstream
 //!   msgid, as everywhere else (re-exported here: [`errors`], [`sqlstate`]).
+//!
+//! **Subscripting.** [`Function::Subscript`] builds a [`Subscripting`] under
+//! the handler's symbol (`pg_type.typsubscript`, hstore's
+//! `hstore_subscript_handler`): analysis asks it for the subscript and element
+//! types (and rejects a wrong count/slice with the handler's own message), the
+//! executor calls `fetch`/`assign` with the subscript and value datums. Only
+//! non-slice, fixed-count subscripts: array-like containers stay in the
+//! server.
 //!
 //! **Types.** Today an extension type reuses a built-in's I/O (citext uses
 //! `textin`/`textout`, which the catalog resolves itself), or registers
@@ -93,18 +105,17 @@
 //! pg_buffercache, pg_prewarm, bloom.
 //!
 //! # What each remaining module needs (input for P8-2..P8-4)
-//! - btree_gin, btree_gist: `Strict`, Gin/Gist builders; built-in
-//!   comparators/arithmetic of many types (numeric, interval, inet,
-//!   varbit, timestamps: re-export from `types` as needed); btree_gist's
-//!   enum opclass needs the enum's sort order (a catalog read on the Cx
-//!   or builder argument); `builtin_cx` functions need the DateTime config.
 //! - (done in P8-2a: fuzzystrmatch, isn, cube, seg, earthdistance,
 //!   intarray, ltree, pgcrypto; they need no more than is exported here.)
-//! - hstore: `Strict`, Gin/Gist builders, `WithCx` for NULL-returning
-//!   functions, SRFs (`each`, `skeys`, `svals`), records (`populate_record`,
-//!   `hstore(record)`: row descriptor of a composite type), jsonb/json
-//!   helpers, array decode, a subscripting handler (`h['key']`, today
-//!   special-cased in query's expr.rs).
+//! - (done in P8-2b: btree_gin, btree_gist, hstore. btree_gin/gist use the
+//!   re-exported built-in comparators [`builtin`]/[`builtin_cx`] and
+//!   [`datetime`]/[`network`]/[`varbit`] values; the GIN builder's
+//!   `extract_query_dt` carries the DateTime config. btree_gist's builders
+//!   are [`Function::GistIndexed`] ([`GistBuild`]: options, column count,
+//!   enum sort order). btree_gin's enum opclass still compares by OID
+//!   (ponytail: no `enumsortorder` in GIN builders yet). hstore: the
+//!   records on the Cx, SRFs as `WithCxSet`, [`json`]/[`jsonb`] helpers and
+//!   the subscripting hook below.)
 //! - tablefunc: SRFs with record results, query runner (crosstab,
 //!   connectby).
 //! - unaccent, dict_int, dict_xsyn: text-search dictionary templates
@@ -131,8 +142,8 @@ use std::sync::Arc;
 pub use errors::{self, PgError, Result, args, error, sqlstate};
 pub use types::{
     Builtin, BuiltinCx, CaseMode, DateTimeConfig, Datum, Oid, builtin, builtin_cx, digest,
-    float4_cmp, float4in, float8_cmp, float8in_internal, float8out, geo, numeric_cmp, typoid,
-    unicode_case, verify_utf8,
+    float4_cmp, float4in, float8_cmp, float8in_internal, float8out, geo, numeric_cmp, numeric_in,
+    typoid, unicode_case, verify_utf8,
 };
 
 /// Array values (`types::array`): decode and encode.
@@ -162,6 +173,16 @@ pub mod datetime {
         DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
         timestamp_not_finite,
     };
+}
+
+/// JSON text helpers (`types::json`).
+pub mod json {
+    pub use types::json::lex::{escape_json, is_valid_json_number};
+}
+
+/// jsonb values (`types::jsonb`): build one and encode it.
+pub mod jsonb {
+    pub use types::jsonb::{Jv, to_datum};
 }
 
 /// `inet` values (`types::network`).
@@ -224,6 +245,56 @@ impl Default for Database {
     }
 }
 
+/// One column of a [`Record`]; `typid` 0 is a dropped column.
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    pub typid: Oid,
+    pub typmod: i32,
+}
+
+/// A composite value taken apart (`heap_deform_tuple` plus its descriptor),
+/// or an all-NULL one built from a type ([`Cx::null_record`]).
+pub struct Record {
+    /// The composite type (`record` for an anonymous row).
+    pub typid: Oid,
+    pub columns: Vec<Column>,
+    pub values: Vec<Option<Datum>>,
+    /// The host's descriptor, needed to put the row back together.
+    host: Box<dyn std::any::Any>,
+}
+
+impl Record {
+    /// For hosts: a record with the descriptor `host` keeps for [`Cx::form`].
+    pub fn new(
+        typid: Oid,
+        columns: Vec<Column>,
+        values: Vec<Option<Datum>>,
+        host: Box<dyn std::any::Any>,
+    ) -> Record {
+        Record {
+            typid,
+            columns,
+            values,
+            host,
+        }
+    }
+
+    /// For hosts: the descriptor passed to [`Record::new`].
+    pub fn host<T: 'static>(&self) -> Option<&T> {
+        self.host.downcast_ref()
+    }
+}
+
+/// What a call without a session context (or a host that lacks the piece)
+/// answers for the `Cx` methods below that need the catalog.
+fn needs_session() -> PgError {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "function needs a session but has none"
+    )
+}
+
 /// The session as an extension sees it.
 pub trait Cx {
     /// GUC `name`'s current value; `None` when unset or with no session.
@@ -233,6 +304,75 @@ pub trait Cx {
     /// Queue a NOTICE/WARNING for the client (`ereport(NOTICE, ...)`);
     /// dropped when there is no session.
     fn notice(&self, notice: PgError);
+
+    // The call's types (`get_fn_expr_argtype`/`get_fn_expr_rettype`).
+
+    /// The type of argument `n` of the call (0-based); 0 when unknown.
+    fn arg_type(&self, _n: usize) -> Oid {
+        0
+    }
+    /// The call's result type; 0 when unknown.
+    fn result_type(&self) -> Oid {
+        0
+    }
+
+    // Types and rows (hstore's `populate_record`/`hstore(record)`).
+
+    /// `type_is_rowtype`: a composite type, a domain over one, or `record`.
+    fn is_rowtype(&self, _typ: Oid) -> bool {
+        false
+    }
+    /// Take a composite datum apart (`heap_deform_tuple`).
+    fn deform(&self, _d: &Datum) -> Result<Record> {
+        Err(needs_session())
+    }
+    /// A row of composite type `typ` (a domain's base) with every value NULL.
+    fn null_record(&self, _typ: Oid) -> Result<Record> {
+        Err(needs_session())
+    }
+    /// Put a [`Record`] (from [`Cx::deform`]/[`Cx::null_record`], values
+    /// changed) back together as a composite datum (`heap_form_tuple`).
+    fn form(&self, _rec: &Record) -> Result<Datum> {
+        Err(needs_session())
+    }
+    /// The output function of `typ` (a domain prints as its base type).
+    fn type_output(&self, _typ: Oid, _d: &Datum) -> Result<String> {
+        Err(needs_session())
+    }
+    /// The input function of `typ` on `s` (a domain's constraints included).
+    fn type_input(&self, _typ: Oid, _s: &str, _typmod: i32) -> Result<Datum> {
+        Err(needs_session())
+    }
+    /// What `typ`'s input function does with NULL (a domain's NOT NULL).
+    fn type_input_null(&self, _typ: Oid) -> Result<()> {
+        Err(needs_session())
+    }
+    /// Check a value (`None`: NULL) against the constraints of domain `typ`.
+    fn check_domain(&self, _typ: Oid, _v: Option<Datum>) -> Result<()> {
+        Err(needs_session())
+    }
+}
+
+/// A subscripting handler (`typsubscript`, `hstore_subscript_handler`):
+/// `container[key]` fetch and assignment with a fixed number of subscripts
+/// of one type, no slices. (Array-like subscripting stays in the server.)
+pub trait Subscripting: Send + Sync {
+    /// Analysis: the type the subscripts must be coerced to (assignment
+    /// cast) and the element type, which is also the result's; an error for
+    /// a wrong subscript count or a slice (`hstore allows only one subscript`).
+    fn types(&self, subscripts: usize, slice: bool) -> Result<(Oid, Oid)>;
+    /// The error for a subscript that cannot be coerced to the subscript type.
+    fn bad_subscript_type(&self) -> PgError;
+    /// `container[subs]`; NULL subscripts and containers are the handler's to
+    /// answer (`subs` has one entry per subscript, in order).
+    fn fetch(&self, container: Option<&Datum>, subs: &[Option<Datum>]) -> Result<Option<Datum>>;
+    /// `container[subs] = new`: the new container.
+    fn assign(
+        &self,
+        container: Option<&Datum>,
+        subs: &[Option<Datum>],
+        new: Option<&Datum>,
+    ) -> Result<Datum>;
 }
 
 /// The rows a set-returning function produces (one `Vec` per row, a datum
@@ -258,6 +398,8 @@ pub struct GistBuild<'a> {
     /// type; filled only for the support function `gbt_enum_consistent`.
     pub enum_order: &'a [(Oid, f32)],
 }
+/// Builds a subscripting handler (registered under the handler's symbol).
+pub type SubscriptFn = fn() -> Arc<dyn Subscripting>;
 pub type GistIndexFn = fn(&dyn Cx, &GistBuild) -> Result<Arc<dyn gist::GistOpclass>>;
 
 /// What a C symbol of an extension's script is.
@@ -273,6 +415,8 @@ pub enum Function {
     Gist(GistFn),
     /// Like `Gist`, with the index's shape ([`GistBuild`]).
     GistIndexed(GistIndexFn),
+    /// A subscripting handler function (`typsubscript`).
+    Subscript(SubscriptFn),
 }
 
 /// The symbols of one library, for one database.

@@ -1355,50 +1355,44 @@ impl ParseState<'_> {
         })
     }
 
-    /// contrib/hstore/hstore_subs.c `hstore_subscript_transform`: one
-    /// subscript, coerced to text; the result is text.
-    fn hstore_subscript_transform(
+    /// An extension's subscripting handler ([`ext::Subscripting`]), as
+    /// hstore_subs.c's `hstore_subscript_transform`.
+    fn ext_subscript_transform(
         &mut self,
+        h: &dyn ext::Subscripting,
         base: Expr,
         container: Oid,
         ind: &[&ast::AIndices],
     ) -> Result<SubscriptingRef> {
-        if ind.len() != 1 || ind[0].is_slice || ind[0].uidx.is_none() {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "hstore allows only one subscript"
-            ));
+        let slice = ind.iter().any(|a| a.is_slice);
+        let (subtype, elemtype) =
+            h.types(ind.len(), slice || ind.iter().any(|a| a.uidx.is_none()))?;
+        let mut upper = Vec::new();
+        for a in ind {
+            let n = a.uidx.as_ref().unwrap();
+            let e = self.transform_expr(n)?;
+            let t = e.typ();
+            let sub = match self.cx.coerce_to_target_type(
+                e,
+                t,
+                subtype,
+                -1,
+                CoercionContext::Assignment,
+                CoercionForm::ImplicitCast,
+                -1,
+            )? {
+                Some(e) => e,
+                None => return Err(self.pos(h.bad_subscript_type(), n.location())),
+            };
+            upper.push(Some(sub));
         }
-        let n = ind[0].uidx.as_ref().unwrap();
-        let e = self.transform_expr(n)?;
-        let t = e.typ();
-        let sub = match self.cx.coerce_to_target_type(
-            e,
-            t,
-            TEXT,
-            -1,
-            CoercionContext::Assignment,
-            CoercionForm::ImplicitCast,
-            -1,
-        )? {
-            Some(e) => e,
-            None => {
-                return Err(self.pos(
-                    error!(
-                        sqlstate::DATATYPE_MISMATCH,
-                        "hstore subscript must have type text"
-                    ),
-                    n.location(),
-                ));
-            }
-        };
         Ok(SubscriptingRef {
             refcontainertype: container,
-            refelemtype: TEXT,
-            refrestype: TEXT,
+            refelemtype: elemtype,
+            refrestype: elemtype,
             reftypmod: -1,
             refcollid: 0,
-            refupperindexpr: vec![Some(sub)],
+            refupperindexpr: upper,
             reflowerindexpr: Vec::new(),
             refexpr: base,
             refassgnexpr: None,
@@ -1432,8 +1426,8 @@ impl ParseState<'_> {
         {
             return self.jsonb_subscript_transform(base, container, ind);
         }
-        if crate::exec::expr::is_hstore_container(self.cx.cat, container) {
-            return self.hstore_subscript_transform(base, container, ind);
+        if let Some(h) = crate::exec::expr::ext_subscripting(self.cx.cat, container) {
+            return self.ext_subscript_transform(h.as_ref(), base, container, ind);
         }
         let mut elem = self.cx.cat.element_type(container);
         // raw_array_subscript_handler: fixed-length "arrays" (point, box, ...)
