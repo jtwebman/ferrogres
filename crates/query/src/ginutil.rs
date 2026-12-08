@@ -100,8 +100,6 @@ pub(crate) fn column_opclass(
     });
     let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
         f(ecx)?
-    } else if contrib_lib == Some("btree_gin") {
-        contrib::btree_gin(&p.prosrc).ok_or_else(|| unsupported(&o.opcname))?
     } else if contrib_lib == Some("hstore") {
         Box::new(contrib::HstoreGin)
     } else {

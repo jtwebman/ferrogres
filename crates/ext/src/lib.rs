@@ -128,7 +128,7 @@ use std::sync::Arc;
 
 pub use errors::{self, PgError, Result, args, error, sqlstate};
 pub use types::{
-    CaseMode, Datum, Oid, digest, float4in, float8in_internal, float8out, geo, typoid,
+    Builtin, BuiltinCx, CaseMode, DateTimeConfig, Datum, Oid, builtin, builtin_cx, digest, float4in, float8in_internal, float8out, geo, typoid,
     unicode_case, verify_utf8,
 };
 
@@ -145,6 +145,28 @@ pub mod uuid {
 /// Encoding checks (`types::mb`).
 pub mod mb {
     pub use types::mb::verify;
+}
+
+/// Date/time values and the session's DateTime config (btree_gin,
+/// btree_gist): the value types, their limits and the cross-type
+/// conversions the btree opclasses need.
+pub mod datetime {
+    pub use types::datetime::timestamp::{
+        timestamp_cmp_timestamptz_internal, timestamp2timestamptz_opt, timestamptz2timestamp_opt,
+    };
+    pub use types::datetime::{
+        DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
+    };
+}
+
+/// `inet` values (`types::network`).
+pub mod network {
+    pub use types::network::inet_in;
+}
+
+/// `bit varying` values (`types::varbit`).
+pub mod varbit {
+    pub use types::varbit::varbit_in;
 }
 
 /// GIN operator classes (`types::gin`).
