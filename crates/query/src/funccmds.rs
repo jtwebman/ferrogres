@@ -99,7 +99,72 @@ pub(crate) fn is_test_support_func(cat: &CatalogSnapshot, funcid: Oid) -> bool {
 /// Whether `LOAD` has a library by this name: the ones we build in.
 pub fn library_loadable(lib: &str) -> bool {
     let stem = library_stem(lib);
-    stem == "plpgsql" || is_regress_library(lib) || contrib::is_module(stem)
+    stem == "plpgsql" || is_regress_library(lib) || is_contrib_library(lib)
+}
+
+/// Whether `probin` names a library on the extension API (crates/ext).
+fn is_ext_library(probin: &str) -> bool {
+    ext::library(contrib::LIBRARIES, probin).is_some()
+}
+
+/// Whether `probin` names a contrib library we build in (on the
+/// extension API or not yet).
+pub(crate) fn is_contrib_library(probin: &str) -> bool {
+    is_ext_library(probin) || contrib::is_module(library_stem(probin))
+}
+
+/// Symbol `symbol` of the extension-API library `probin` names, for
+/// this database.
+pub(crate) fn ext_function(
+    cat: &CatalogSnapshot,
+    probin: &str,
+    symbol: &str,
+) -> Option<ext::Function> {
+    let db = ext::Database {
+        case_mode: cat.case_mode(100),
+        libc_collate: cat.libc_collate(100).is_some(),
+    };
+    ext::lookup(contrib::LIBRARIES, db, probin, symbol)
+}
+
+/// The session as an extension sees it (`None`: no session, as in VACUUM
+/// or an index build without one; GUCs read as unset).
+pub(crate) struct ExtCx<'a, 'b>(pub Option<&'a crate::exec::typeio::IoCx<'b>>);
+
+impl ExtCx<'_, '_> {
+    fn session_guc(&self) -> Result<Option<std::cell::RefMut<'_, guc::Guc>>> {
+        let Some(io) = self.0 else { return Ok(None) };
+        let env = io.env.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })?;
+        Ok(Some(env.guc.guc()))
+    }
+}
+
+impl ext::Cx for ExtCx<'_, '_> {
+    fn guc(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.session_guc()?.and_then(|g| g.get(name)))
+    }
+
+    fn set_guc(&self, name: &str, value: &str) -> Result<()> {
+        let Some(mut g) = self.session_guc()? else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            ));
+        };
+        g.set(
+            name,
+            Some(value),
+            guc::Context::Userset,
+            guc::Source::Session,
+            guc::Action::Set,
+        )?;
+        Ok(())
+    }
 }
 
 /// The library's file name without directory and extension.
@@ -1816,19 +1881,18 @@ fn validate(
             let lib = p.probin.as_deref().unwrap_or_default();
             let module = library_stem(lib);
             // fmgr_c_validator loads the library (its _PG_init)
-            if contrib::is_module(module) {
+            if is_contrib_library(lib) {
                 crate::modules::load(&mut ctx.guc.guc(), lib);
             }
             let found = if is_regress_library(lib) {
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
+            } else if is_ext_library(lib) {
+                ext_function(cat, lib, &p.prosrc).is_some()
             } else if contrib::is_module(module) {
-                contrib::lookup(module, &p.prosrc, types::CaseMode::C, false).is_some()
+                contrib::lookup(module, &p.prosrc).is_some()
                     || contrib::lookup_full(module, &p.prosrc).is_some()
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
-                    || (module == "pg_trgm"
-                        && (p.prosrc == "set_limit"
-                            || contrib::trgm_guc_fn(&p.prosrc, types::CaseMode::C).is_some()))
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
                     || (module == "isn" && contrib::isn::is_native(&p.prosrc))
                     || (module == "ltree" && contrib::ltree::is_native(&p.prosrc))

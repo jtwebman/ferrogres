@@ -32,33 +32,26 @@ pub use ltree::{
     ALtreeGist, ASIGLEN_DEFAULT as LTREE_ASIGLEN_DEFAULT, LtreeGist,
     SIGLEN_DEFAULT as LTREE_SIGLEN_DEFAULT,
 };
-pub use pg_trgm::{
-    GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
-    SET_LIMIT_GUC, ThresholdFn, TrgmGin, TrgmGist, guc_fn as trgm_guc_fn,
-};
 pub use seg::SegGist;
 
+pub use ext::library_stem;
 use types::{Builtin, BuiltinFull};
+
+/// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
+pub const LIBRARIES: &[ext::Library] = &[citext::LIBRARY, pg_trgm::LIBRARY];
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
 /// name of `probin` without directory and extension), if we have it.
-pub fn lookup(
-    module: &str,
-    symbol: &str,
-    mode: types::CaseMode,
-    libc_coll: bool,
-) -> Option<Builtin> {
+pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
         "btree_gin" => btree_gin::lookup(symbol),
         "btree_gist" => btree_gist::lookup(symbol),
-        "citext" => citext::lookup(symbol, mode, libc_coll),
         "cube" => cube::lookup(symbol),
         "earthdistance" => earthdistance::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
         "_int" => intarray::lookup(symbol),
         "ltree" => ltree::lookup(symbol),
         "isn" => isn::lookup(symbol),
-        "pg_trgm" => pg_trgm::lookup(symbol, mode),
         "pgcrypto" => pgcrypto::lookup(symbol),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
@@ -98,8 +91,6 @@ pub fn is_module(module: &str) -> bool {
         module,
         "btree_gin"
             | "btree_gist"
-            | "citext"
-            | "pg_trgm"
             | "pgcrypto"
             | "cube"
             | "earthdistance"
@@ -150,18 +141,7 @@ pub fn lookup_full(module: &str, symbol: &str) -> Option<BuiltinFull> {
     }
 }
 
-/// The library's file name without directory and extension.
-pub fn library_stem(lib: &str) -> &str {
-    let file = lib.rsplit('/').next().unwrap_or(lib);
-    file.split('.').next().unwrap_or(file)
-}
-
-/// [`lookup`] by `pg_proc.probin` (`$libdir/citext`) and `prosrc`.
-pub fn lookup_probin(
-    probin: &str,
-    symbol: &str,
-    mode: types::CaseMode,
-    libc_coll: bool,
-) -> Option<Builtin> {
-    lookup(library_stem(probin), symbol, mode, libc_coll)
+/// [`lookup`] by `pg_proc.probin` (`$libdir/cube`) and `prosrc`.
+pub fn lookup_probin(probin: &str, symbol: &str) -> Option<Builtin> {
+    lookup(library_stem(probin), symbol)
 }

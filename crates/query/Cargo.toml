@@ -9,6 +9,7 @@ publish.workspace = true
 catalog = { path = "../catalog" }
 contrib = { path = "../contrib" }
 errors = { path = "../errors" }
+ext = { path = "../ext" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
 pgclient = { path = "../pgclient" }

@@ -40,6 +40,7 @@ version = "0.1.0"
 dependencies = [
  "contrib",
  "errors",
+ "ext",
  "guc",
  "storage",
  "types",
@@ -69,6 +70,7 @@ dependencies = [
  "aes",
  "des",
  "errors",
+ "ext",
  "miniz_oxide",
  "num-bigint",
  "sha1",
@@ -132,6 +134,14 @@ dependencies = [
 [[package]]
 name = "errors"
 version = "0.1.0"
+
+[[package]]
+name = "ext"
+version = "0.1.0"
+dependencies = [
+ "errors",
+ "types",
+]
 
 [[package]]
 name = "generic-array"
@@ -239,6 +249,7 @@ dependencies = [
  "catalog",
  "contrib",
  "errors",
+ "ext",
  "guc",
  "parser",
  "pgclient",

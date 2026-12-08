@@ -1009,7 +1009,7 @@ fn lazy_vacuum_rel(
         old_rel_pages: r.relpages.max(0) as u32,
         old_rel_tuples: r.reltuples as f64,
     };
-    let trgm = crate::ginutil::trgm_limits(None);
+    let no_session = &crate::funccmds::ExtCx(None);
     let mwm = ctx.guc.guc().int("maintenance_work_mem").max(64) as usize;
     // (index pages, index tuples) of each bulk delete
     let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
@@ -1047,7 +1047,7 @@ fn lazy_vacuum_rel(
                         Some((c.nblocks(iloc)?, kept))
                     }
                     GIN_AM_OID => {
-                        let g = crate::ginutil::gin_info(cat, c, i, trgm)?;
+                        let g = crate::ginutil::gin_info(cat, c, i, no_session)?;
                         let s = storage::gin::vacuum::bulk_delete(c, &g.ix, gone, mwm)?;
                         Some((s.num_pages, s.num_index_tuples))
                     }
@@ -1109,7 +1109,7 @@ fn lazy_vacuum_rel(
                     }
                 },
                 GIN_AM_OID => {
-                    let g = crate::ginutil::gin_info(cat, c, i, trgm)?;
+                    let g = crate::ginutil::gin_info(cat, c, i, no_session)?;
                     let s = storage::gin::vacuum::cleanup(c, &g.ix, heap_tuples, mwm)?;
                     // estimated_count is the heap's
                     (!estimated).then_some((s.num_pages, s.num_index_tuples))

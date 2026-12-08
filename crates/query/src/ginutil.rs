@@ -1,5 +1,5 @@
 //! GIN glue between the catalogs, the opclass support functions
-//! (`types::gin`, `contrib::TrgmGin`) and `storage::gin`: what an index's
+//! (`types::gin`, extension opclasses) and `storage::gin`: what an index's
 //! columns need (ginutil.c `initGinState`), a row's entries
 //! (`ginExtractEntries`), and the bitmap scan (ginscan.c `ginNewScanKey`,
 //! ginget.c `gingetbitmap`, ginlogic.c).
@@ -62,20 +62,6 @@ pub(crate) fn insert(cx: &ExecCx, g: &GinInfo, e: &[Key], tid: Tid) -> Result<()
     gin::fast::insert(cx.xact, &g.ix, e, tid, limit, work_mem)
 }
 
-/// The session's pg_trgm thresholds (boot values without a session).
-pub(crate) fn trgm_limits(io: Option<&IoCx>) -> [f64; 3] {
-    let mut out = contrib::TRGM_GIN_LIMIT_GUCS.map(|(_, boot)| boot);
-    if let Some(env) = io.and_then(|io| io.env.as_ref()) {
-        let g = env.guc.guc();
-        for (i, (name, _)) in contrib::TRGM_GIN_LIMIT_GUCS.iter().enumerate() {
-            if let Some(v) = g.get(name).and_then(|v| v.parse().ok()) {
-                out[i] = v;
-            }
-        }
-    }
-    out
-}
-
 fn unsupported(name: &str) -> errors::PgError {
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -89,7 +75,7 @@ pub(crate) fn column_opclass(
     cat: &CatalogSnapshot,
     opclass: Oid,
     keytype: Oid,
-    limits: [f64; 3],
+    ecx: &dyn ext::Cx,
 ) -> Result<(Box<dyn GinOpclass>, bool)> {
     let o = cat.opclass(opclass).ok_or_else(|| {
         error!(
@@ -108,14 +94,9 @@ pub(crate) fn column_opclass(
         .amproc(fam, t, t, 3)
         .and_then(|q| cat.proc(q.amproc))
         .is_some_and(|q| q.probin.as_deref().map(contrib::library_stem) == Some("_int"));
-    let ops: Box<dyn GinOpclass> = if contrib_lib == Some("pg_trgm") {
-        if p.prosrc != "gin_extract_value_trgm" {
-            return Err(unsupported(&o.opcname));
-        }
-        Box::new(contrib::TrgmGin {
-            mode: cat.case_mode(100),
-            limits,
-        })
+    let ext = (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc));
+    let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
+        f(ecx)?
     } else if contrib_lib == Some("btree_gin") {
         contrib::btree_gin(&p.prosrc).ok_or_else(|| unsupported(&o.opcname))?
     } else if intarray {
@@ -134,7 +115,7 @@ pub(crate) fn gin_info(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
     index: Oid,
-    limits: [f64; 3],
+    ecx: &dyn ext::Cx,
 ) -> Result<GinInfo> {
     let rel = cat.rel(index).ok_or_else(|| {
         error!(
@@ -173,7 +154,7 @@ pub(crate) fn gin_info(
                 cat.typ(kt).map_or(String::new(), |t| t.typname.clone())
             )
         })?;
-        let (op, partial) = column_opclass(cat, opc, kt, limits)?;
+        let (op, partial) = column_opclass(cat, opc, kt, ecx)?;
         keys.push(a.attr());
         cmp.push(f);
         ops.push(op);
@@ -241,7 +222,12 @@ struct ScanKey {
 impl GinKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<GinKeys> {
         let cat = cx.io.cat;
-        let info = gin_info(cat, cx.cluster, spec.indexid, trgm_limits(Some(&cx.io)))?;
+        let info = gin_info(
+            cat,
+            cx.cluster,
+            spec.indexid,
+            &crate::funccmds::ExtCx(Some(&cx.io)),
+        )?;
         let ind = cat.index(spec.indexid).unwrap();
         let empty = Layout::new();
         let mut quals = Vec::new();

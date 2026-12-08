@@ -51,6 +51,12 @@ pub enum ExprState {
     NextValue(Oid, Oid),
     /// A function from [`super::funcs`].
     Native(Box<NativeCall>),
+    /// An extension's function with the session ([`ext::Function::WithCx`]).
+    Ext {
+        f: ext::CxFn,
+        strict: bool,
+        args: Vec<ExprState>,
+    },
     /// A record-returning function outside FROM: its (single) row.
     RowCall(Box<SetCall>),
     Distinct(types::Support, Box<[ExprState; 2]>),
@@ -463,6 +469,8 @@ pub enum Impl {
     Cx(BuiltinCx),
     Full(BuiltinFull),
     Native(Native),
+    /// An extension's function with the session (crates/ext).
+    Ext(ext::CxFn),
     /// LANGUAGE sql ([`super::sqlfunc`]), or a procedural language
     /// (its [`crate::spi::ProcLanguage`] handler).
     Sql,
@@ -532,12 +540,17 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         return Ok((Impl::Sql, p.proisstrict));
     }
     if p.prolang == catalog::C_LANGUAGE_ID {
-        // a contrib extension's C symbol (crates/contrib)
-        if let Some(f) = p.probin.as_deref().and_then(|l| {
-            let mode = cat.case_mode(100);
-            let lc = cat.libc_collate(100).is_some();
-            contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc, mode, lc)
-        }) {
+        // an extension's C symbol: the extension API, else crates/contrib
+        match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
+            Some(ext::Function::Strict(f)) => return Ok((Impl::Builtin(f), p.proisstrict)),
+            Some(ext::Function::WithCx(f)) => return Ok((Impl::Ext(f), p.proisstrict)),
+            _ => {}
+        }
+        if let Some(f) = p
+            .probin
+            .as_deref()
+            .and_then(|l| contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc))
+        {
             return Ok((Impl::Builtin(f), p.proisstrict));
         }
         if let Some(f) = p
@@ -1220,6 +1233,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 },
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
+                Impl::Ext(f) => ExprState::Ext { f, strict, args },
                 Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
                     // pg_column_size of anything but a column is its in-memory size
                     f: match (cat.proc(f.funcid), args.first()) {
@@ -1292,6 +1306,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     }
                     (Impl::Full(f), strict) => {
                         return Ok(ExprState::FuncFull {
+                            f,
+                            strict,
+                            args: all(&o.args)?,
+                        });
+                    }
+                    (Impl::Ext(f), strict) => {
+                        return Ok(ExprState::Ext {
                             f,
                             strict,
                             args: all(&o.args)?,
@@ -1841,6 +1862,17 @@ impl ExprState {
                     scalar: false,
                 };
                 (n.f)(&cx, &vals)?
+            }
+            ExprState::Ext { f, strict, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    let v = ev(a)?;
+                    if v.is_none() && *strict {
+                        return Ok(None);
+                    }
+                    vals.push(v);
+                }
+                f(&crate::funccmds::ExtCx(Some(io)), &vals)?
             }
             ExprState::Distinct(f, ab) => match (ev(&ab[0])?, ev(&ab[1])?) {
                 (None, None) => Some(Datum::from_bool(false)),
