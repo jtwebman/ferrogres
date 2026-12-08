@@ -49,7 +49,10 @@ fn math_failed() -> PgError {
     px("Math operation failed")
 }
 fn no_random() -> PgError {
-    error!(sqlstate::INTERNAL_ERROR, "could not generate a random number")
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "could not generate a random number"
+    )
 }
 fn random(buf: &mut [u8]) -> R<()> {
     types::uuid::strong_random(buf).map_err(|_| no_random())
@@ -66,8 +69,12 @@ struct Dbg {
 impl Dbg {
     fn log(&mut self, m: String) {
         if self.on {
-            self.notices
-                .push(report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "dbg: %s", m));
+            self.notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "dbg: %s",
+                m
+            ));
         }
     }
 }
@@ -658,16 +665,16 @@ impl Rd {
 
     /// `pullf_read`: up to `n` bytes, none at the end.
     fn read(&mut self, n: usize, d: &mut Dbg) -> R<Vec<u8>> {
-        if n > self.buf.len() - self.pos {
-            if let Some(m) = self.mdc.take() {
-                if !m.hdr_ok {
-                    d.log("mdcbuf_finish: bad MDC pkt hdr".into());
-                    return Err(corrupt());
-                }
-                if !m.hash_ok {
-                    d.log("mdcbuf_finish: MDC does not match".into());
-                    return Err(corrupt());
-                }
+        if n > self.buf.len() - self.pos
+            && let Some(m) = self.mdc.take()
+        {
+            if !m.hdr_ok {
+                d.log("mdcbuf_finish: bad MDC pkt hdr".into());
+                return Err(corrupt());
+            }
+            if !m.hash_ok {
+                d.log("mdcbuf_finish: MDC does not match".into());
+                return Err(corrupt());
             }
         }
         let n = n.min(self.buf.len() - self.pos);
@@ -990,8 +997,9 @@ fn read_key(src: &mut Rd, psw: Option<&[u8]>, pubtype: u8, d: &mut Dbg) -> R<Pub
                 }
                 pk = Some(process_secret_key(&mut pkt, psw, d)?);
             }
-            PKT_SIGNATURE | PKT_MARKER | PKT_TRUST | PKT_USER_ID | PKT_USER_ATTR
-            | PKT_PRIV_61 => skip_packet(&mut pkt, d)?,
+            PKT_SIGNATURE | PKT_MARKER | PKT_TRUST | PKT_USER_ID | PKT_USER_ATTR | PKT_PRIV_61 => {
+                skip_packet(&mut pkt, d)?
+            }
             _ => {
                 d.log(format!("unknown/unexpected packet: {}", tag));
                 return Err(px("Unexpected packet in key data"));
@@ -1048,8 +1056,9 @@ pub fn key_id(data: &[u8]) -> R<String> {
                 got_sym += 1;
                 skip_packet(&mut pkt, d)?;
             }
-            PKT_SIGNATURE | PKT_MARKER | PKT_TRUST | PKT_USER_ID | PKT_USER_ATTR
-            | PKT_PRIV_61 => skip_packet(&mut pkt, d)?,
+            PKT_SIGNATURE | PKT_MARKER | PKT_TRUST | PKT_USER_ID | PKT_USER_ATTR | PKT_PRIV_61 => {
+                skip_packet(&mut pkt, d)?
+            }
             _ => return Err(corrupt()),
         }
         if stop {
@@ -1116,7 +1125,12 @@ fn modpow(b: &BigUint, e: &BigUint, m: &BigUint) -> R<BigUint> {
 
 /// `pgp_elgamal_encrypt`
 fn elgamal_encrypt(pk: &PubKey, m: &Mpi) -> R<(Mpi, Mpi)> {
-    let (m, p, g, y) = (m.bn()?, pk.pubm[0].bn()?, pk.pubm[1].bn()?, pk.pubm[2].bn()?);
+    let (m, p, g, y) = (
+        m.bn()?,
+        pk.pubm[0].bn()?,
+        pk.pubm[1].bn()?,
+        pk.pubm[2].bn()?,
+    );
     let pb = p.bits() as usize;
     let k_bits = if pb <= 5120 {
         pb / 10 + 160
@@ -1243,9 +1257,7 @@ fn set_arg(ctx: &mut Ctx, key: &str, val: &str, ex: &mut Expect) -> R<()> {
                 return Err(arg_err());
             }
         }
-        "s2k-digest-algo" => {
-            ctx.s2k_digest_algo = digest_code(val).ok_or_else(unsupported_hash)?
-        }
+        "s2k-digest-algo" => ctx.s2k_digest_algo = digest_code(val).ok_or_else(unsupported_hash)?,
         "s2k-cipher-algo" => {
             ctx.s2k_cipher_algo = cipher_code(val).ok_or_else(unsupported_cipher)?
         }
@@ -1603,7 +1615,13 @@ fn prefix_init(ctx: &mut Ctx, r: &mut Rd) -> R<()> {
 
 /// `decrypt_key`: the separately encrypted session key.
 fn decrypt_key(ctx: &mut Ctx, s2k: &S2k, src: &[u8]) -> R<()> {
-    let mut cfb = Cfb::new(ctx.s2k_cipher_algo, &s2k.key, false, None, ctx.ignore_cipher_failure)?;
+    let mut cfb = Cfb::new(
+        ctx.s2k_cipher_algo,
+        &s2k.key,
+        false,
+        None,
+        ctx.ignore_cipher_failure,
+    )?;
     let algo = cfb.process(&src[..1], false)?[0];
     let key = cfb.process(&src[1..], false)?;
     ctx.sess_key = key.clone();
@@ -1797,13 +1815,15 @@ fn parse_compressed_data(ctx: &mut Ctx, dst: &mut Vec<u8>, pkt: &mut Rd) -> R<()
             process_data_packets(ctx, dst, &mut Rd::new(out), false, false)
         }
         COMPR_BZIP2 => {
-            ctx.dbg.log("parse_compressed_data: bzip2 unsupported".into());
+            ctx.dbg
+                .log("parse_compressed_data: bzip2 unsupported".into());
             ctx.unsupported_compr = true;
             // discard the data: it still feeds the MDC check
             pkt.read_all(&mut ctx.dbg).map(|_| ())
         }
         _ => {
-            ctx.dbg.log("parse_compressed_data: unknown compr type".into());
+            ctx.dbg
+                .log("parse_compressed_data: unknown compr type".into());
             Err(corrupt())
         }
     }
@@ -1979,7 +1999,8 @@ fn pgp_decrypt(ctx: &mut Ctx, data: &[u8], dst: &mut Vec<u8>) -> R<()> {
                 return Err(corrupt());
             }
             _ => {
-                ctx.dbg.log(format!("pgp_decrypt: unknown tag: 0x{:02x}", tag));
+                ctx.dbg
+                    .log(format!("pgp_decrypt: unknown tag: 0x{:02x}", tag));
                 return Err(corrupt());
             }
         }
@@ -2067,7 +2088,9 @@ fn decrypt_internal(
 }
 
 /// `parse_key_value_arrays`
-fn key_value_arrays(k: &Datum, v: &Datum) -> R<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+type Headers = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+fn key_value_arrays(k: &Datum, v: &Datum) -> R<Headers> {
     use types::array::Array;
     let (ka, va) = (
         Array::decode(k.as_bytes(), &crate::hstore::TEXT)?,
