@@ -532,6 +532,20 @@ pub struct Entry {
     pub target: Target,
 }
 
+impl Entry {
+    /// Made to name no relation (advice not enforced; it keeps its place,
+    /// so feedback indexes hold).
+    pub(crate) fn disable(&mut self) {
+        let none = Rid {
+            alias: String::new(),
+            occurrence: 0,
+            part: None,
+            plan: None,
+        };
+        self.target = Target::Id(none, None);
+    }
+}
+
 impl std::fmt::Display for Entry {
     /// `pgpa_cstring_trove_entry`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -915,8 +929,23 @@ pub(crate) fn join_effect(
         (vec![], vec![], vec![], vec![], vec![]);
     let mut flags = Vec::new();
     let (mut mask, mut conflict) = (None, false);
+    let mut deny_rel = vec![];
     for (k, e) in entries.iter().enumerate() {
-        if itm(&all, &e.target) == Itm::Disjoint || e.tag.is_rel() {
+        if itm(&all, &e.target) == Itm::Disjoint {
+            continue;
+        }
+        // a partitionwise join must be done within one side
+        // (`jo_deny_rel_indexes`)
+        if e.tag == Tag::Partitionwise {
+            let within = |side: &[Rid]| {
+                matches!(itm(side, &e.target), Itm::Equal | Itm::TargetsAreSubset)
+            };
+            if !within(outer) && !within(inner) {
+                deny_rel.push(k);
+            }
+            continue;
+        }
+        if e.tag.is_rel() {
             continue;
         }
         flags.push((k, FB_PARTIAL));
@@ -980,9 +1009,10 @@ pub(crate) fn join_effect(
         }
     }
     let mut conflicting = |ks: &[usize]| flags.extend(ks.iter().map(|&k| (k, FB_CONFLICTING)));
-    if !permit.is_empty() && !deny.is_empty() {
+    if !permit.is_empty() && (!deny.is_empty() || !deny_rel.is_empty()) {
         conflicting(&permit);
         conflicting(&deny);
+        conflicting(&deny_rel);
     }
     if conflict {
         conflicting(&jm);
@@ -992,7 +1022,7 @@ pub(crate) fn join_effect(
         conflicting(&sj_deny);
     }
     Effect {
-        deny: (!deny.is_empty() && permit.is_empty())
+        deny: ((!deny.is_empty() || !deny_rel.is_empty()) && permit.is_empty())
             || (!sj_deny.is_empty() && sj_permit.is_empty()),
         only: mask.filter(|_| !conflict),
         flags,
@@ -1054,6 +1084,20 @@ pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool, Vec<(
         false => Vec::new(),
     };
     (deny, saw_no && !saw_gather, flags)
+}
+
+/// PARTITIONWISE advice naming base relation `rid`, which is no
+/// inheritance parent: inapplicable, fully matched if it names only it
+/// (`pgpa_planner_apply_scan_advice`).
+pub(crate) fn pw_inapplicable(entries: &[Entry], rid: &Rid) -> Vec<(usize, u8)> {
+    let one = std::slice::from_ref(rid);
+    (entries.iter().enumerate())
+        .filter(|(_, e)| e.tag == Tag::Partitionwise && itm(one, &e.target) != Itm::Disjoint)
+        .map(|(k, e)| {
+            let full = if just_one_rel(&e.target) { FB_FULL } else { 0 };
+            (k, FB_PARTIAL | FB_INAPPLICABLE | full)
+        })
+        .collect()
 }
 
 /// `pgpa_planner_apply_joinrel_advice` for a join relation of `rids`: the
@@ -1139,8 +1183,16 @@ impl Ids {
                 if rte.group {
                     continue;
                 }
-                let (alias, part) = match lev.members.get(&rti) {
-                    Some((parent, _, _)) => {
+                // (the topmost parent that is a table: a UNION ALL
+                // member's relations are its own)
+                let mut top_rti = rti;
+                while let Some((parent, _, _)) = lev.members.get(&top_rti)
+                    && lev.rtes.get(parent - 1).is_some_and(|r| r.relid != 0)
+                {
+                    top_rti = *parent;
+                }
+                let (alias, part) = match (top_rti != rti).then_some(top_rti) {
+                    Some(parent) => {
                         let pn = lev.rtes.get(parent - 1).and_then(|r| r.refname.clone());
                         let part = cat
                             .rel(rte.relid)
@@ -1215,6 +1267,9 @@ struct Walk {
     gathers: Vec<(bool, Vec<Rid>)>,
     /// SEMIJOIN_UNIQUE / SEMIJOIN_NON_UNIQUE: the relations of the side.
     features: Vec<(Tag, Vec<Rid>)>,
+    /// PARTITIONWISE scans: a partitioned table's Append, a partitionwise
+    /// join's relations.
+    partitionwise: Vec<Vec<Rid>>,
 }
 
 struct Gen<'a> {
@@ -1225,6 +1280,8 @@ struct Gen<'a> {
     /// Below an unflattened set operation of this level
     /// (`within_setop`): no advice for its relations.
     setop: bool,
+    /// Walking the children of an Append of this query level.
+    append: Option<usize>,
 }
 
 /// An unflattened set operation's node (`pgpa_is_setop_parent`): a
@@ -1242,6 +1299,8 @@ fn setop_parent(p: &Plan) -> bool {
 /// A join tree node seen by the generator: a base relation or a join.
 enum Jt {
     Rel(Rid),
+    /// A partitionwise join's relations (one scan to the join above).
+    Set(Vec<Rid>),
     Join(Vec<Jt>),
 }
 
@@ -1249,6 +1308,7 @@ impl Jt {
     fn target(self) -> Target {
         match self {
             Jt::Rel(r) => Target::Id(r, None),
+            Jt::Set(rs) => Target::Unordered(rs.into_iter().map(|r| Target::Id(r, None)).collect()),
             Jt::Join(k) => Target::Ordered(k.into_iter().map(Jt::target).collect()),
         }
     }
@@ -1318,6 +1378,18 @@ impl Gen<'_> {
                 }
                 if !gathered {
                     self.w.no_gather.push(r.clone());
+                }
+                // a partition scanned alone: its Append elided (setrefs.c),
+                // still a partitionwise scan of the table
+                if let Some(parent) = self.table_parent(p, lvl)
+                    && self.append != Some(lvl)
+                    && let Some(pr) = self.ids.get(lvl, parent).cloned()
+                {
+                    self.w.partitionwise.push(vec![pr.clone()]);
+                    if !gathered {
+                        self.w.no_gather.push(pr.clone());
+                    }
+                    return Some(Jt::Rel(pr));
                 }
                 Some(Jt::Rel(r))
             }
@@ -1417,6 +1489,49 @@ impl Gen<'_> {
                     _ => None,
                 }
             }
+            // an appendrel's scan (partitions, inheritance children, a
+            // flattened UNION ALL) or a partitionwise join: one scan for
+            // the join problem above; each child its own problem, with no
+            // query features from above (pgpa_walk_recursively's
+            // extraplans)
+            Plan::Append {
+                children,
+                apprelid,
+                cols,
+                aware,
+                ..
+            } => {
+                let rs: Vec<Rid> = if *apprelid > 0 {
+                    self.ids.get(lvl, *apprelid).cloned().into_iter().collect()
+                } else {
+                    (cols.iter())
+                        .filter_map(|&r| self.ids.get(lvl, r as usize).cloned())
+                        .collect()
+                };
+                let table = *apprelid == 0
+                    || (self.levels.get(lvl))
+                        .and_then(|l| l.rtes.get(apprelid - 1))
+                        .is_some_and(|r| r.relid != 0);
+                if table && !rs.is_empty() {
+                    self.w.partitionwise.push(rs.clone());
+                }
+                if !gathered {
+                    self.w.no_gather.extend(rs.iter().cloned());
+                }
+                let saved = self.append.replace(lvl);
+                let first_partial = aware.unwrap_or(0);
+                for (i, c) in children.iter().enumerate() {
+                    // (a Parallel Append's non-partial children aren't
+                    // partial paths: NO_GATHER for them too)
+                    self.level(c, lvl, under_gather && i >= first_partial);
+                }
+                self.append = saved;
+                match &rs[..] {
+                    [] => None,
+                    [r] => Some(Jt::Rel(r.clone())),
+                    _ => Some(Jt::Set(rs)),
+                }
+            }
             // a set operation's output (no relation of its own)
             Plan::SubqueryScan {
                 child, level: None, ..
@@ -1447,7 +1562,7 @@ impl Gen<'_> {
             _ => {
                 let mut found = None;
                 for c in crate::explain::same_level_children(p) {
-                    let t = self.tree(c, lvl, gathered);
+                    let t = self.tree(c, lvl, under_gather);
                     if found.is_none() {
                         found = t;
                     }
@@ -1478,6 +1593,26 @@ impl Gen<'_> {
             self.w.orders.push(Jt::Join(k).target());
         }
     }
+
+    /// A partition's (or inheritance child's) topmost parent that is a
+    /// table, for a scan.
+    fn table_parent(&self, p: &Plan, lvl: usize) -> Option<usize> {
+        let rti = match p {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. } => *scanrelid,
+            _ => return None,
+        };
+        let lev = self.levels.get(lvl)?;
+        let mut top = rti;
+        while let Some((parent, _, _)) = lev.members.get(&top)
+            && lev.rtes.get(parent - 1).is_some_and(|r| r.relid != 0)
+        {
+            top = *parent;
+        }
+        (top != rti).then_some(top)
+    }
 }
 
 /// `pgpa_descend_any_unique` (through a merge join's Sort or a Gather):
@@ -1496,6 +1631,7 @@ fn sj_unique(mut p: &Plan) -> bool {
 fn flatten(t: &Jt, out: &mut Vec<Rid>) {
     match t {
         Jt::Rel(r) => out.push(r.clone()),
+        Jt::Set(rs) => out.extend(rs.iter().cloned()),
         Jt::Join(k) => k.iter().for_each(|k| flatten(k, out)),
     }
 }
@@ -1545,8 +1681,13 @@ fn generate(w: &Walk) -> String {
         Tag::BitmapHeapScan,
         Tag::IndexScan,
         Tag::IndexOnlyScan,
+        Tag::Partitionwise,
         Tag::TidScan,
     ] {
+        if tag == Tag::Partitionwise {
+            line(tag, w.partitionwise.iter().map(|rs| rels(rs)).collect());
+            continue;
+        }
         line(
             tag,
             w.scans
@@ -1612,6 +1753,7 @@ pub(crate) fn explain(
         ids: &ids,
         w: Walk::default(),
         setop: false,
+        append: None,
     };
     let top = p.levels.len().saturating_sub(1);
     walker.level(&p.plan, top, false);
@@ -1631,6 +1773,7 @@ pub(crate) fn explain(
         .for_each(|g| g.1.sort_by_key(pos));
     (walker.w.features.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
     (walker.w.joins.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
+    (walker.w.partitionwise.iter_mut()).for_each(|g| g.sort_by_key(pos));
     let generated = generate(&walker.w);
     let mut feedback = None;
     if let Some(s) = supplied(ctx, sql)
@@ -1700,7 +1843,49 @@ pub(crate) fn explain(
         }
         feedback = Some(buf);
     }
-    (feedback, plan_advice.then_some(generated))
+    (feedback, plan_advice.then_some(wrap(&generated)))
+}
+
+/// The generated advice wrapped as stock's output (`pgpa_maybe_linebreak`,
+/// wrap column 76): a possible break before each space between targets
+/// and after an item's closing parenthesis (not NO_GATHER's or
+/// DO_NOT_SCAN's); past the column, the line breaks at the previous one.
+fn wrap(generated: &str) -> String {
+    const WRAP: usize = 76;
+    let mut buf = String::new();
+    let mut cursor = 0;
+    let mut brk = |buf: &mut String| {
+        let line_start = buf.rfind('\n').map_or(0, |i| i + 1);
+        let save = std::mem::replace(&mut cursor, buf.len());
+        if buf.len() - line_start > WRAP && save > line_start {
+            buf.insert(save, '\n');
+            cursor += 1;
+        }
+    };
+    for (n, line) in generated.lines().enumerate() {
+        if n > 0 {
+            buf.push('\n');
+        }
+        let mut quoted = false;
+        let mut depth = 0;
+        for c in line.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                '(' if !quoted => depth += 1,
+                ')' if !quoted => depth -= 1,
+                ' ' if !quoted && depth > 0 => brk(&mut buf),
+                _ => {}
+            }
+            buf.push(c);
+        }
+        if !line.starts_with("NO_GATHER(") && !line.starts_with("DO_NOT_SCAN(") {
+            brk(&mut buf);
+        }
+    }
+    if generated.ends_with('\n') {
+        buf.push('\n');
+    }
+    buf
 }
 
 /// The plan nodes the supplied advice disabled (their path's own
@@ -1722,14 +1907,25 @@ pub(crate) fn disabled_nodes(
     let Some(items) = supplied(ctx, sql).and_then(|s| parse(&s).ok()) else {
         return out;
     };
-    let entries = trove(items);
+    let mut entries = trove(items);
     let ids = Ids::of(ctx.catalog, p);
     let top = p.levels.len().saturating_sub(1);
+    // (inapplicable PARTITIONWISE advice, as the planner neutralized it:
+    // naming a relation that is no inheritance parent)
+    for ((l, rti), rid) in &ids.rids {
+        let parent = (p.levels[*l].members.values()).any(|(parent, _, _)| parent == rti);
+        if rid.part.is_none() && !parent {
+            for (k, _) in pw_inapplicable(&entries, rid) {
+                entries[k].disable();
+            }
+        }
+    }
     let mut w = Off {
         cat: ctx.catalog,
         ids: &ids,
         entries: &entries,
         out: &mut out,
+        kid: false,
     };
     w.walk(&p.plan, top, false);
     out
@@ -1740,6 +1936,9 @@ struct Off<'a> {
     ids: &'a Ids,
     entries: &'a [Entry],
     out: &'a mut std::collections::HashSet<*const Plan>,
+    /// Below a partitionwise join's Append: its child joins are planned
+    /// without join advice.
+    kid: bool,
 }
 
 impl Off<'_> {
@@ -1789,11 +1988,11 @@ impl Off<'_> {
                 let (m, ip) = join_tag(p, inner);
                 let i = self.walk(ip, lvl, gathered);
                 let all: Vec<Rid> = o.iter().chain(&i).cloned().collect();
-                if !o.is_empty() && !i.is_empty() {
+                if !o.is_empty() && !i.is_empty() && !self.kid {
                     let e = join_effect(self.entries, &o, &i, *jointype);
-                    let nonpartial =
-                        !gathered && joinrel_deny(self.entries, &all).0 & PGS_NONPARTIAL != 0;
-                    if e.deny || e.only.is_some_and(|j| j != m) || nonpartial {
+                    let (gdeny, pw, _) = joinrel_deny(self.entries, &all);
+                    let nonpartial = !gathered && gdeny & PGS_NONPARTIAL != 0;
+                    if e.deny || e.only.is_some_and(|j| j != m) || nonpartial || pw > 0 {
                         self.out.insert(p);
                     }
                 }
@@ -1828,8 +2027,30 @@ impl Off<'_> {
                 scanrelid,
                 ..
             } => {
+                let kid = std::mem::take(&mut self.kid);
                 self.walk(child, level.unwrap_or(lvl), false);
+                self.kid = kid;
                 self.ids.get(lvl, *scanrelid).cloned().into_iter().collect()
+            }
+            // a partitionwise join: disabled by advice against it
+            Plan::Append {
+                children,
+                apprelid: 0,
+                cols,
+                ..
+            } if !cols.is_empty() => {
+                let kid = std::mem::replace(&mut self.kid, true);
+                for c in children {
+                    self.walk(c, lvl, gathered);
+                }
+                self.kid = kid;
+                let rs: Vec<Rid> = (cols.iter())
+                    .filter_map(|&r| self.ids.get(lvl, r as usize).cloned())
+                    .collect();
+                if !kid && joinrel_deny(self.entries, &rs).1 < 0 {
+                    self.out.insert(p);
+                }
+                rs
             }
             _ => {
                 let mut rs: Vec<Rid> = Vec::new();
@@ -2045,6 +2266,21 @@ pub(crate) fn check_advice(_: &guc::Guc, v: &mut guc::Val) -> Result<(), guc::Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wraps_like_stock() {
+        // (contrib/pg_plan_advice/expected/partitionwise.out)
+        let g = "SEQ_SCAN(pt2/public.pt2a pt3/public.pt3a pt2/public.pt2b pt3/public.pt3b pt2/public.pt2c pt3/public.pt3c)\n\
+                 NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a pt3/public.pt3b pt3/public.pt3c)\n";
+        assert_eq!(
+            wrap(g),
+            "SEQ_SCAN(pt2/public.pt2a pt3/public.pt3a pt2/public.pt2b pt3/public.pt3b\n \
+             pt2/public.pt2c pt3/public.pt3c)\n\
+             NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n \
+             pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n \
+             pt3/public.pt3b pt3/public.pt3c)\n"
+        );
+    }
 
     #[test]
     fn parse_errors_and_round_trip() {

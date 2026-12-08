@@ -8847,6 +8847,10 @@ impl Planner<'_, '_> {
                                         &rid,
                                     );
                                     env.note_advice(&flags);
+                                    env.note_advice(&crate::plan_advice::pw_inapplicable(
+                                        &env.join_advice,
+                                        &rid,
+                                    ));
                                     (d, discard)
                                 });
                             let consider = consider && !discard;

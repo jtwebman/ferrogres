@@ -2110,11 +2110,30 @@ struct JoinAdvice {
 }
 
 impl JoinAdvice {
-    fn new(entries: &[crate::plan_advice::Entry], q: &Query, plan: Option<&str>) -> JoinAdvice {
-        JoinAdvice {
-            entries: entries.to_vec(),
-            rids: crate::plan_advice::level_rids(q, plan),
+    fn new(
+        cat: &catalog::CatalogSnapshot,
+        entries: &[crate::plan_advice::Entry],
+        q: &Query,
+        plan: Option<&str>,
+    ) -> JoinAdvice {
+        let rids = crate::plan_advice::level_rids(q, plan);
+        let mut entries = entries.to_vec();
+        // PARTITIONWISE advice naming a relation that is no inheritance
+        // parent isn't enforced (inapplicable)
+        for (&rti, rid) in &rids {
+            let parent = match q.rte(rti).kind {
+                RteKind::Relation { relid, inh, .. } => {
+                    inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)
+                }
+                _ => true,
+            };
+            if !parent {
+                for (k, _) in crate::plan_advice::pw_inapplicable(&entries, rid) {
+                    entries[k].disable();
+                }
+            }
         }
+        JoinAdvice { entries, rids }
     }
 }
 
@@ -3550,8 +3569,9 @@ impl<'a> Solver<'_, 'a> {
         if self.jadv.is_none() || self.kid.is_some() {
             return 0;
         }
-        if self.workers(&o.shape) == 0
-            && self.rel_advice(s.jrels).0 & crate::plan_advice::PGS_NONPARTIAL != 0
+        let (gdeny, pw) = self.rel_advice(s.jrels);
+        // (PARTITIONWISE: only the partitionwise join's Append)
+        if pw > 0 || self.workers(&o.shape) == 0 && gdeny & crate::plan_advice::PGS_NONPARTIAL != 0
         {
             return 1;
         }
@@ -7365,7 +7385,7 @@ impl Planner<'_, '_> {
                 .cloned()
                 .collect();
             let jadv = (!env.join_advice.is_empty())
-                .then(|| JoinAdvice::new(&env.join_advice, q, self.g.plan_name()));
+                .then(|| JoinAdvice::new(self.cat, &env.join_advice, q, self.g.plan_name()));
             let mut pass = 0;
             loop {
                 let mut solver = Solver {
