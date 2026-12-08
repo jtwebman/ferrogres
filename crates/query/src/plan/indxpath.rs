@@ -157,10 +157,28 @@ pub struct Env<'a> {
     /// Inheritance children lists kept from before a lock wait
     /// (`lockcmds::inh_members`).
     pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
-    /// pg_plan_advice scan advice, by table (`pgpa_planner_apply_scan_advice`).
-    pub scan_advice: Vec<(Oid, ScanAdvice)>,
-    /// pg_plan_advice join order, join method and semijoin advice.
+    /// pg_plan_advice scan advice (`pgpa_planner_apply_scan_advice`).
+    pub scan_entries: Vec<crate::plan_advice::Entry>,
+    /// pg_plan_advice join order, join method, semijoin, gather and
+    /// partitionwise advice.
     pub join_advice: Vec<crate::plan_advice::Entry>,
+    /// The feedback flags planning set on `join_advice`'s entries
+    /// (`plan_advice::FB_*`; shared by the clones of the planning).
+    pub advice_fb: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl Env<'_> {
+    /// Record planner feedback on `join_advice` entries.
+    pub(crate) fn note_advice(&self, flags: &[(usize, u8)]) {
+        if flags.is_empty() {
+            return;
+        }
+        let mut fb = self.advice_fb.borrow_mut();
+        fb.resize(self.join_advice.len(), 0);
+        for &(k, f) in flags {
+            fb[k] |= f;
+        }
+    }
 }
 
 /// The scan a pg_plan_advice scan tag asks for: other paths of the table
@@ -250,8 +268,9 @@ impl<'a> Env<'a> {
             fold: None,
             temp_nsp: None,
             inh_pins: Default::default(),
-            scan_advice: Vec::new(),
+            scan_entries: Vec::new(),
             join_advice: Vec::new(),
+            advice_fb: Default::default(),
         }
     }
 }
@@ -317,6 +336,9 @@ pub(crate) struct Want {
     /// query pathkeys it can sort on, as its own equivalence class
     /// members (`generate_useful_gather_paths`); `None`: `pathkeys`.
     pub gather: Option<Vec<PathKey>>,
+    /// The gather bits pg_plan_advice clears from the relation's
+    /// `pgs_mask` (`plan_advice::PGS_GATHER` ...).
+    pub advice_deny: u8,
 }
 
 /// The table to scan (a `RelOptInfo`'s inputs).
@@ -337,6 +359,8 @@ pub(crate) struct ScanRel<'q> {
     /// the security level of the query's own quals.
     pub security: &'q [Expr],
     pub qual_level: usize,
+    /// Its pg_plan_advice scan advice.
+    pub advice: Option<ScanAdvice>,
     /// The quals that compute this relation's PlaceHolderVars (see
     /// `Planner::phv_quals`): no index or TID conditions.
     pub phv_quals: Vec<Expr>,
@@ -635,7 +659,7 @@ fn rel_paths_ex<T>(
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
         par: env.par,
-        advice: env.scan_advice.iter().find(|a| a.0 == r.relid).map(|a| a.1),
+        advice: r.advice,
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
     };
@@ -689,6 +713,7 @@ pub(crate) fn param_path(
         security: r.security,
         qual_level: r.qual_level,
         phv_quals: r.phv_quals.clone(),
+        advice: r.advice,
     };
     let want = Want::default();
     rel_paths_ex(
@@ -734,6 +759,7 @@ pub(crate) fn child_param_path(
         security: r.security,
         qual_level: r.qual_level,
         phv_quals: r.phv_quals.clone(),
+        advice: r.advice,
     };
     let want = Want::default();
     rel_paths_ex(
@@ -1566,11 +1592,19 @@ impl Rel<'_, '_> {
     }
 
     fn add_path(&self, list: &mut Vec<Path>, mut p: Path) {
-        if let Some(a) = self.advice
-            && !self.follows(&p.kind, a)
-        {
-            p.disabled += 1;
-        }
+        use crate::plan_advice::{PGS_GATHER, PGS_GATHER_MERGE, PGS_NONPARTIAL};
+        let deny = self.want.advice_deny;
+        let gather_off = match &p.kind {
+            Kind::Gather(_) => deny & PGS_GATHER != 0,
+            Kind::GatherMerge(_) => deny & PGS_GATHER_MERGE != 0,
+            _ => p.workers == 0 && deny & PGS_NONPARTIAL != 0,
+        };
+        // (a Gather's own bit, plus its partial scan's)
+        let scan_off = self.advice.is_some_and(|a| !self.follows(&p.kind, a));
+        p.disabled += match p.kind {
+            Kind::Gather(_) | Kind::GatherMerge(_) => gather_off as u32 + scan_off as u32,
+            _ => (gather_off || scan_off) as u32,
+        };
         add_path(list, p, self.consider_startup);
     }
 

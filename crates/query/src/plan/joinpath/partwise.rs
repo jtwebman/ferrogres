@@ -819,7 +819,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             qp: self.qp.clone(),
             unordered: self.unordered.clone(),
             en: self.en,
-            jadv: None,
+            // (child joins of partitions: the advice by their identifiers)
+            jadv: self.jadv,
             env: self.env,
             scanrels: self.scanrels,
             inh_rels: self.inh_rels,
@@ -1577,11 +1578,15 @@ impl<'s, 'a> Solver<'s, 'a> {
             rel.rows = 0.0;
             return;
         }
+        // pg_plan_advice: advice against joining it partitionwise
+        // (`PGS_APPEND`, `PGS_MERGE_APPEND` cleared)
+        let off = (self.rel_advice(&rel.relids).1 < 0) as u32;
         let width = cheapest(&rel.paths).est.width;
         let total: Vec<(usize, Path, bool)> = (live.iter())
             .map(|(i, p, _)| (*i, p.clone(), false))
             .collect();
-        let path = self.pw_append_path(&total, None, rel, width);
+        let mut path = self.pw_append_path(&total, None, rel, width);
+        path.disabled += off;
         self.add_path(&mut rel.paths, path);
         // under a LIMIT, each child's cheapest path for its fraction too
         // (add_paths_to_append_rel's startup subpaths,
@@ -1615,7 +1620,8 @@ impl<'s, 'a> Solver<'s, 'a> {
                 .map(|(i, best, paths)| (*i, pick(best, &mut paths.iter(), t), false))
                 .collect();
             if (frac.iter().zip(&live)).any(|(f, (_, b, _))| !Rc::ptr_eq(&f.1.shape, &b.shape)) {
-                let path = self.pw_append_path(&frac, None, rel, width);
+                let mut path = self.pw_append_path(&frac, None, rel, width);
+                path.disabled += off;
                 self.add_path(&mut rel.paths, path);
             }
         }
@@ -1647,7 +1653,8 @@ impl<'s, 'a> Solver<'s, 'a> {
                     s => (*i, cheapest(&s), false),
                 })
                 .collect();
-            let path = self.pw_append_path(&kids, Some(&pk), rel, width);
+            let mut path = self.pw_append_path(&kids, Some(&pk), rel, width);
+            path.disabled += off;
             self.add_path(&mut rel.paths, path);
             if let Some(t) = tuple_fraction {
                 let frac: Vec<(usize, Path, bool)> = (live.iter())
@@ -1657,7 +1664,8 @@ impl<'s, 'a> Solver<'s, 'a> {
                     })
                     .collect();
                 if (frac.iter().zip(&kids)).any(|(f, k)| !Rc::ptr_eq(&f.1.shape, &k.1.shape)) {
-                    let path = self.pw_append_path(&frac, Some(&pk), rel, width);
+                    let mut path = self.pw_append_path(&frac, Some(&pk), rel, width);
+                    path.disabled += off;
                     self.add_path(&mut rel.paths, path);
                 }
             }

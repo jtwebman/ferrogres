@@ -656,6 +656,7 @@ impl MemberScan {
             security: &p.q.rte(self.c.rti).security_quals,
             qual_level: super::qual_level(&p.q.rtable),
             phv_quals: self.phv_quals.clone(),
+            advice: None,
         }
     }
 }
@@ -1846,6 +1847,8 @@ impl Planner<'_, '_> {
         };
         if !self.g.parallel_ok
             || !super::parallel::rel_consider_parallel(self.cat, self.q.rte(c.rti), qual)
+            // (pg_plan_advice: NO_GATHER of the member)
+            || self.gather_advice(c.rti, false).1
         {
             return Ok(None);
         }

@@ -826,6 +826,9 @@ pub struct Prepared {
     /// Row-level security was considered for this user and setting: the
     /// plan is only good for them (`hasRowSecurity`, `planUserId`).
     rls_env: Option<rowsecurity::RlsEnv>,
+    /// pg_plan_advice feedback planning set (`plan_advice::FB_*`, per
+    /// entry of `Env::join_advice`).
+    pub(crate) advice_fb: Vec<u8>,
 }
 
 /// What rules made of a statement besides `query` (`QueryRewrite`'s
@@ -1035,7 +1038,7 @@ pub(crate) fn prepare_full(
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.inh_pins = ctx.xact.inh_pins();
-    env.scan_advice = plan_advice::scan_advice(ctx, &queries);
+    env.scan_entries = plan_advice::scan_entries(ctx);
     env.join_advice = plan_advice::join_advice(ctx);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
@@ -1154,6 +1157,7 @@ pub(crate) fn prepare_full(
         plan_error,
         rules,
         rls_env: rls_used.then_some(rls),
+        advice_fb: env.advice_fb.borrow().clone(),
     })
 }
 
