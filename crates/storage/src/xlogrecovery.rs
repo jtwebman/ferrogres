@@ -143,17 +143,17 @@ impl<'a> Redo<'a> {
                 unpacked = types::lz4::decompress_safe(&img.bytes, raw);
                 unpacked.as_ref()
             }
-            _ => {
-                // ponytail: no zstd decoder (it would be a dependency).
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "could not restore image at %X/%08X compressed with %s not supported by build, block %d",
-                    hi(r.lsn),
-                    lo(r.lsn),
-                    "zstd",
-                    b.id as i32
-                ));
+            0x10 => {
+                use std::io::Read;
+                // matches xlogreader.c RestoreBlockImage (ZSTD_decompress)
+                let mut v = Vec::with_capacity(raw);
+                let ok = ruzstd::decoding::StreamingDecoder::new(&img.bytes[..])
+                    .ok()
+                    .and_then(|d| d.take(raw as u64 + 1).read_to_end(&mut v).ok());
+                unpacked = ok.map(|_| v);
+                unpacked.as_ref()
             }
+            _ => None,
         }
         .filter(|u| u.len() == raw)
         .ok_or_else(|| {
