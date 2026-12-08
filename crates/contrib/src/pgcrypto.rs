@@ -1,13 +1,14 @@
-//! contrib/pgcrypto (pgcrypto.c, px.c, px-hmac.c, openssl.c), without the
-//! PGP functions. Stock Postgres is built against OpenSSL 3 without its
+//! contrib/pgcrypto (pgcrypto.c, px.c, px-hmac.c, openssl.c). Stock Postgres is built against OpenSSL 3 without its
 //! legacy provider, so Blowfish, DES and CAST5 fail the way it fails:
-//! "Cipher cannot be initialized". `crypt` and `gen_salt` are in
+//! "Cipher cannot be initialized". The PGP functions are in [`pgp`]; `crypt`
+//! and `gen_salt` are in
 //! [`crypt`]; they need the session (NOTICEs, the
 //! `pgcrypto.builtin_crypto_enabled` setting) and are called from
 //! crates/query.
 
 mod bf_tables;
 pub mod crypt;
+pub mod pgp;
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
@@ -29,25 +30,11 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         "pg_random_uuid" => |_| Ok(Datum::from_bytes(types::uuid::gen_random_uuid()?.to_vec())),
         // CheckFIPSMode: OpenSSL is not in FIPS mode
         "pg_check_fipsmode" => |_| Ok(Datum::from_bool(false)),
-        // ponytail: the PGP functions are P1-318 slice b; the script needs
-        // their symbols to exist
-        "pgp_sym_encrypt_text"
-        | "pgp_sym_encrypt_bytea"
-        | "pgp_sym_decrypt_text"
-        | "pgp_sym_decrypt_bytea"
-        | "pgp_pub_encrypt_text"
-        | "pgp_pub_encrypt_bytea"
-        | "pgp_pub_decrypt_text"
-        | "pgp_pub_decrypt_bytea"
-        | "pgp_key_id_w"
-        | "pg_armor"
-        | "pg_dearmor"
-        | "pgp_armor_headers" => |_| {
-            Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "pgcrypto PGP functions are not implemented"
-            ))
-        },
+        "pg_armor" => |a| pgp::call("pg_armor", a, &mut vec![]).unwrap(),
+        "pg_dearmor" => |a| pgp::call("pg_dearmor", a, &mut vec![]).unwrap(),
+        "pgp_key_id_w" => |a| pgp::call("pgp_key_id_w", a, &mut vec![]).unwrap(),
+        // the others raise NOTICEs (or return sets): crates/query/src/exec/funcs.rs
+        // calls [`pgp::call`] and [`pgp::armor_headers`]
         _ => return None,
     })
 }
@@ -242,6 +229,31 @@ fn cipher_fn(a: &[Datum], encrypt: bool, with_iv: bool) -> Result<Datum> {
     }
 }
 
+/// The block cipher for `key` (px: AES key sizes round up to 16/24/32 bytes,
+/// 3DES keys are zero-padded to 24).
+fn new_block(aes: bool, key: &[u8]) -> Block {
+    if aes {
+        let n = if key.len() <= 16 {
+            16
+        } else if key.len() <= 24 {
+            24
+        } else {
+            32
+        };
+        let mut k = key.to_vec();
+        k.resize(n, 0);
+        match n {
+            16 => Block::A128(Aes128::new_from_slice(&k).unwrap()),
+            24 => Block::A192(Aes192::new_from_slice(&k).unwrap()),
+            _ => Block::A256(Aes256::new_from_slice(&k).unwrap()),
+        }
+    } else {
+        let mut k = key.to_vec();
+        k.resize(24, 0);
+        Block::Tdes(TdesEde3::new_from_slice(&k).unwrap())
+    }
+}
+
 /// `combo_init` and the cipher itself; errors are `px_strerror` texts.
 fn run_cipher(
     algo: Algo,
@@ -263,29 +275,7 @@ fn run_cipher(
         Algo::Des3(m) => (24, m, 8),
     };
     let key = &key[..key.len().min(ks)];
-    let block = match algo {
-        Algo::Aes(_) => {
-            let n = if key.len() <= 16 {
-                16
-            } else if key.len() <= 24 {
-                24
-            } else {
-                32
-            };
-            let mut k = key.to_vec();
-            k.resize(n, 0);
-            match n {
-                16 => Block::A128(Aes128::new_from_slice(&k).unwrap()),
-                24 => Block::A192(Aes192::new_from_slice(&k).unwrap()),
-                _ => Block::A256(Aes256::new_from_slice(&k).unwrap()),
-            }
-        }
-        _ => {
-            let mut k = key.to_vec();
-            k.resize(24, 0);
-            Block::Tdes(TdesEde3::new_from_slice(&k).unwrap())
-        }
-    };
+    let block = new_block(matches!(algo, Algo::Aes(_)), key);
     let mut ivb = iv[..iv.len().min(blk)].to_vec();
     ivb.resize(blk, 0);
     let bs = block.size();
