@@ -1443,7 +1443,7 @@ fn register(r: &mut Registry) {
 }
 
 #[cfg(test)]
-mod tests {
+mod register_tests {
     #[test]
     fn strict_symbols_resolve() {
         for s in super::STRICT {
