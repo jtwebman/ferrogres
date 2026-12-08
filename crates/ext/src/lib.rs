@@ -41,8 +41,39 @@
 //! - [`Function::WithCxSet`]: a set-returning function, `fn(&dyn Cx,
 //!   &[Option<Datum>]) -> Result<Rows>` (value-per-call, `funcapi.h`'s
 //!   `SRF_*` become an iterator of rows; pgcrypto's `pgp_armor_headers`).
+//!   An SRF returning `record` reads its result row's columns with
+//!   `cx.result_columns()` (`get_call_result_type`: the FROM item's column
+//!   definition list, OUT parameters or the named composite type), and
+//!   builds rows from text with `type_input` (`BuildTupleFromCStrings`);
+//!   `cx.format_type(typ, typmod)` names types in messages. `cx.random()`
+//!   draws from the session's PRNG (`random()`'s, so `setseed` applies).
 //! - Errors are [`PgError`]s built with [`error!`] and the exact upstream
 //!   msgid, as everywhere else (re-exported here: [`errors`], [`sqlstate`]).
+//!
+//! **Query runner** ([`Cx::query`], `SPI_execute_with_args`): run a SQL
+//! string with typed parameters (`(type, value)` as `$1`, `$2`, ...) in the
+//! calling transaction and get a [`QueryResult`]: the [`Command`], result
+//! columns (name, type, typmod), all rows as datums (`QueryResult::text`
+//! is `SPI_getvalue`) and the processed count. Semantics follow SPI:
+//! - `read_only: true` (`SPI_execute(..., true, ...)`): no writes (a
+//!   data-modifying statement is an error), the caller's snapshot, no
+//!   command-counter increment. `false`: each statement takes a new
+//!   snapshot and sees what the ones before it (and the caller) did; only
+//!   where the host has an executor context (an SRF in FROM, a trigger),
+//!   elsewhere a non-read-only query is an error.
+//! - Several statements in one string run in order; the last one's result.
+//!   `limit` > 0 stops a SELECT after that many rows (0: all).
+//! - Errors propagate as the [`PgError`] of the failing statement with a
+//!   `SQL statement "..."` context line (`_SPI_error_callback`); notices
+//!   go to the client. No subtransaction: an error aborts the caller too.
+//! - It runs the same path PL/pgSQL does (the host's `Spi`: parse, analyze
+//!   with the parameter types, plan, execute), so permissions, locks and
+//!   row security apply as for any query.
+//!
+//! Not yet: prepared plans kept across calls (`SPI_prepare`/`SPI_keepplan`;
+//! each call parses and plans again), cursors / row-at-a-time fetches
+//! (`SPI_cursor_*`: results are materialized, fine for tablefunc and the
+//! trigger modules; dblink/FDWs will want them), and subtransactions.
 //!
 //! **Subscripting.** [`Function::Subscript`] builds a [`Subscripting`] under
 //! the handler's symbol (`pg_type.typsubscript`, hstore's
@@ -116,8 +147,8 @@
 //!   (ponytail: no `enumsortorder` in GIN builders yet). hstore: the
 //!   records on the Cx, SRFs as `WithCxSet`, [`json`]/[`jsonb`] helpers and
 //!   the subscripting hook below.)
-//! - tablefunc: SRFs with record results, query runner (crosstab,
-//!   connectby).
+//! - (done in P8-2c: tablefunc, on `result_columns`, `format_type`,
+//!   `random` and the query runner.)
 //! - unaccent, dict_int, dict_xsyn: text-search dictionary templates
 //!   (init/lexize) and file reads from the share dir.
 //! - lo, autoinc, refint, moddatetime, insert_username: trigger functions
@@ -219,6 +250,9 @@ pub mod util {
     pub use types::hashfn::{hash_bytes, hash_bytes_extended};
     /// libc `strcoll` order of the database's libc collation.
     pub use types::libc_collate::compare_bytes as libc_strcoll;
+    /// `quote_literal_cstr`: `'...'` (`E'...'` with backslashes), for SQL
+    /// built for [`crate::Cx::query`].
+    pub use types::quote_literal;
     /// `text[]` from items (`None`: NULL element).
     pub use types::regexp::text_array;
     /// `varstr_cmp` under the C collation.
@@ -350,6 +384,76 @@ pub trait Cx {
     /// Check a value (`None`: NULL) against the constraints of domain `typ`.
     fn check_domain(&self, _typ: Oid, _v: Option<Datum>) -> Result<()> {
         Err(needs_session())
+    }
+    /// `format_type_with_typemod` (`-1`: no typmod), for messages.
+    fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
+        "???".into()
+    }
+
+    // The calling set-returning function.
+
+    /// `get_call_result_type`: the columns of the result row (the FROM
+    /// item's column definition list, OUT parameters or the composite
+    /// result type), with upstream's errors when the call has none.
+    fn result_columns(&self) -> Result<Vec<Column>> {
+        Err(needs_session())
+    }
+
+    // Session state.
+
+    /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
+    /// applies): `[0, 1)`.
+    fn random(&self) -> Result<f64> {
+        Err(needs_session())
+    }
+
+    // The query runner (SPI).
+
+    /// `SPI_execute_with_args`: run `sql` (one or more statements; the
+    /// last one's result) in the calling transaction with `params` as
+    /// `$1`, `$2`, ... See "Query runner" in the design note.
+    fn query(
+        &self,
+        _sql: &str,
+        _params: &[Param],
+        _read_only: bool,
+        _limit: u64,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+}
+
+/// A query parameter (`$n`): its type and value (`None`: NULL).
+pub type Param = (Oid, Option<Datum>);
+
+/// What kind of statement a query was (`SPI_OK_SELECT`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Utility,
+}
+
+/// A finished query ([`Cx::query`]; `SPI_tuptable`, `SPI_processed`).
+pub struct QueryResult {
+    pub command: Command,
+    /// The result columns (a DML statement's `RETURNING` list).
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<Datum>>>,
+    /// Rows returned or affected.
+    pub processed: u64,
+}
+
+impl QueryResult {
+    /// `SPI_getvalue`: value `col` of row `row` as text, `None` for NULL.
+    pub fn text(&self, cx: &dyn Cx, row: usize, col: usize) -> Result<Option<String>> {
+        self.rows[row][col]
+            .as_ref()
+            .map(|d| cx.type_output(self.columns[col].typid, d))
+            .transpose()
     }
 }
 

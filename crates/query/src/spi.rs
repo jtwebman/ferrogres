@@ -781,6 +781,35 @@ impl<'a> Spi<'a> {
         Ok(self.snapshot.borrow().clone())
     }
 
+    /// `SPI_execute_with_args`: prepare `sql` with parameters of `types`
+    /// and run it with `params`; errors get the `SQL statement "..."`
+    /// context (`_SPI_error_callback`).
+    pub fn execute_with_args(
+        &self,
+        sql: &str,
+        types: &[Oid],
+        params: &[Option<Datum>],
+        limit: u64,
+    ) -> Result<SpiResult> {
+        let pp = crate::analyze::ParseParams {
+            types: RefCell::new(types.to_vec()),
+            variable: false,
+        };
+        let ctx = |e| {
+            exec::sqlfunc::add_context(
+                e,
+                errors::Msg {
+                    id: "SQL statement \"%s\"",
+                    args: vec![errors::Arg::from(sql)],
+                },
+            )
+        };
+        let plan = self
+            .prepare(sql, RawParseMode::Default, Some(&pp))
+            .map_err(ctx)?;
+        self.execute(&plan, params, limit).map_err(ctx)
+    }
+
     /// `SPI_execute_plan_with_paramlist`: run every statement of `plan`
     /// with `params` as the `PARAM_EXTERN` values (`$1` first); the last
     /// one's result. `limit` > 0 stops a SELECT after that many rows.

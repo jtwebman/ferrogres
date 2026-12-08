@@ -133,25 +133,43 @@ pub(crate) fn ext_function(
 /// types of the call it is made for.
 pub(crate) struct ExtCx<'a, 'b> {
     io: Option<&'a crate::exec::typeio::IoCx<'b>>,
+    /// The executor's context, where there is one (an SRF in FROM).
+    exec: Option<&'a crate::exec::ExecCx<'b>>,
     argtypes: &'a [Oid],
     rettype: Oid,
+    funcid: Oid,
+    /// The FROM item's column definition list.
+    coldefs: &'a [(String, Oid, i32)],
 }
 
 impl<'a, 'b> ExtCx<'a, 'b> {
     pub fn new(io: Option<&'a crate::exec::typeio::IoCx<'b>>) -> Self {
         ExtCx {
             io,
+            exec: None,
             argtypes: &[],
             rettype: 0,
+            funcid: 0,
+            coldefs: &[],
         }
     }
 
     /// For a call of a function with these argument and result types.
     pub fn call(io: &'a crate::exec::typeio::IoCx<'b>, argtypes: &'a [Oid], rettype: Oid) -> Self {
         ExtCx {
-            io: Some(io),
             argtypes,
             rettype,
+            ..ExtCx::new(Some(io))
+        }
+    }
+
+    /// For a set-returning call `call` the executor runs.
+    pub fn set_call(cx: &'a crate::exec::ExecCx<'b>, call: &'a crate::exec::expr::SetCall) -> Self {
+        ExtCx {
+            exec: Some(cx),
+            funcid: call.funcid,
+            coldefs: &call.coldefs,
+            ..ExtCx::call(&cx.io, &call.argtypes, call.rettype)
         }
     }
 
@@ -274,6 +292,106 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn check_domain(&self, typ: Oid, v: Option<Datum>) -> Result<()> {
         crate::exec::expr::domain_check(self.io()?, typ, v)
+    }
+
+    fn format_type(&self, typ: Oid, typmod: i32) -> String {
+        let Some(io) = self.io else {
+            return "???".into();
+        };
+        let acx = Cx {
+            cat: io.cat,
+            sp: io.sp,
+            sql: "",
+            dt: io.dt,
+            params: None,
+            warnings: Default::default(),
+            opened: Default::default(),
+        };
+        crate::analyze::format_type_with_typemod(&acx, typ, typmod)
+    }
+
+    fn result_columns(&self) -> Result<Vec<ext::Column>> {
+        let col = |(name, typid, typmod)| ext::Column {
+            name,
+            typid,
+            typmod,
+        };
+        if !self.coldefs.is_empty() {
+            return Ok(self.coldefs.iter().cloned().map(col).collect());
+        }
+        let cat = self.io()?.cat;
+        if let Some(cols) = cat
+            .proc(self.funcid)
+            .and_then(|p| result_columns(cat, p, self.rettype))
+        {
+            return Ok(cols
+                .into_iter()
+                .flatten()
+                .map(|(t, m)| col((String::new(), t, m)))
+                .collect());
+        }
+        if self.rettype == RECORD {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "function returning record called in context that cannot accept type record"
+            ));
+        }
+        Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "return type must be a row type"
+        ))
+    }
+
+    fn random(&self) -> Result<f64> {
+        let env = self.io()?.env.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })?;
+        crate::exec::funcs::prng_in(env, |p| p.double())
+    }
+
+    fn query(
+        &self,
+        sql: &str,
+        params: &[ext::Param],
+        read_only: bool,
+        limit: u64,
+    ) -> Result<ext::QueryResult> {
+        use crate::spi::{Spi, SpiKind};
+        let spi = match self.exec {
+            Some(cx) => Spi::from_exec(cx, read_only),
+            None if read_only => Spi::from_io(self.io()?),
+            None => None,
+        }
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })?;
+        let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = params.iter().cloned().unzip();
+        let r = spi.execute_with_args(sql, &types, &vals, limit)?;
+        Ok(ext::QueryResult {
+            command: match r.kind {
+                SpiKind::Select => ext::Command::Select,
+                SpiKind::Insert => ext::Command::Insert,
+                SpiKind::Update => ext::Command::Update,
+                SpiKind::Delete => ext::Command::Delete,
+                SpiKind::Merge => ext::Command::Merge,
+                SpiKind::Utility => ext::Command::Utility,
+            },
+            columns: (r.columns.into_iter())
+                .map(|c| ext::Column {
+                    name: c.name,
+                    typid: c.typ,
+                    typmod: c.typmod,
+                })
+                .collect(),
+            rows: r.rows,
+            processed: r.processed,
+        })
     }
 
     fn set_guc(&self, name: &str, value: &str) -> Result<()> {
@@ -2019,8 +2137,6 @@ fn validate(
                 contrib::lookup(module, &p.prosrc).is_some()
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
-                    || (module == "tablefunc"
-                        && crate::exec::tablefuncs::native(&p.prosrc).is_some())
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
                     || (module == "postgres_fdw" && crate::fdw::postgres_fdw::is_symbol(&p.prosrc))

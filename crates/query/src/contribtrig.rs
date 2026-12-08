@@ -48,24 +48,7 @@ fn run(
     params: &[Option<Datum>],
     n: u64,
 ) -> Result<SpiResult> {
-    let pp = ParseParams {
-        types: RefCell::new(types.to_vec()),
-        variable: false,
-    };
-    // _SPI_error_callback: `SQL statement "..."` context
-    let ctx = |e| {
-        crate::exec::sqlfunc::add_context(
-            e,
-            errors::Msg {
-                id: "SQL statement \"%s\"",
-                args: vec![errors::Arg::from(sql)],
-            },
-        )
-    };
-    let plan = spi
-        .prepare(sql, RawParseMode::Default, Some(&pp))
-        .map_err(ctx)?;
-    spi.execute(&plan, params, n).map_err(ctx)
+    spi.execute_with_args(sql, types, params, n)
 }
 
 /// `SPI_fnumber` (0-based here).

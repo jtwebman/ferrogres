@@ -19,6 +19,7 @@ mod ltree;
 mod pg_trgm;
 mod pgcrypto;
 mod seg;
+mod tablefunc;
 
 pub use ext::library_stem;
 use types::Builtin;
@@ -38,6 +39,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_trgm::LIBRARY,
     pgcrypto::LIBRARY,
     seg::LIBRARY,
+    tablefunc::LIBRARY,
 ];
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
@@ -78,9 +80,8 @@ fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        "tablefunc"
-            // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
-            | "pageinspect"
+        // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
+        "pageinspect"
             | "amcheck"
             | "pgstattuple"
             | "pg_visibility"
