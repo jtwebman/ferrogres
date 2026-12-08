@@ -2042,6 +2042,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         let n0 = q.rtable.len();
         pullup::pull_up_subqueries(g.cat, &mut q);
+        pullup::alias_placeholders(&mut q);
         if recursive.is_none() {
             pullup::flatten_simple_union_all(g.cat, &mut q);
         }
@@ -8124,7 +8125,7 @@ impl Planner<'_, '_> {
         // (a PlaceHolderVar only the scan's own quals read isn't returned:
         // add_placeholders_to_base_rels, ph_needed within ph_eval_at)
         let mut kept = out.clone();
-        kept.retain(|&a| a < PHV_ATTNO || !self.scan_only.contains(&(rti, a)));
+        kept.retain(|&a| !self.scan_only.contains(&(rti, a)));
         // (none returned: the plain scan, its quals computing them)
         if !kept.iter().any(|a| exprs.iter().any(|e| e.0 == *a)) {
             return scan;

@@ -2083,6 +2083,46 @@ pub(crate) fn map_vars(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&Var, u32) ->
     }
 }
 
+/// Visit `e` top down (mutably, sublink subqueries too) at query depth
+/// `depth`; `f` returns whether to go below the node.
+pub(crate) fn map_exprs(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&mut Expr, u32) -> bool) {
+    errors::check_stack_depth_unwind();
+    if !f(e, depth) {
+        return;
+    }
+    if let Expr::SubLink(s) = e {
+        map_query_exprs(&mut s.subselect, depth + 1, f);
+    }
+    for c in e.children_mut() {
+        map_exprs(c, depth, f);
+    }
+}
+
+/// [`map_exprs`] over every expression of `q` and the queries in it.
+pub(crate) fn map_query_exprs(
+    q: &mut Query,
+    depth: u32,
+    f: &mut dyn FnMut(&mut Expr, u32) -> bool,
+) {
+    for e in q.exprs_mut() {
+        map_exprs(e, depth, f);
+    }
+    for rte in &mut q.rtable {
+        match &mut rte.kind {
+            RteKind::Subquery(sq) => map_query_exprs(sq, depth + 1, f),
+            RteKind::Join { aliasvars, .. } => {
+                for e in aliasvars {
+                    map_exprs(e, depth, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for c in &mut q.cte_list {
+        map_query_exprs(&mut c.query, depth + 1, f);
+    }
+}
+
 /// [`map_vars`] over every expression of `q` and the queries in it.
 pub(crate) fn map_query_vars(
     q: &mut Query,

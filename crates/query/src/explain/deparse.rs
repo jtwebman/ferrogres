@@ -163,8 +163,50 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         }),
         // a merge join's Sort computing a key: its resjunk column
         Plan::Sort { exprs, child, .. } if i >= child.layout().len() && !exprs.is_empty() => {
+            let e = exprs.get(i - child.layout().len())?;
+            // (over a plain table's scan computing PlaceHolderVars: the
+            // scan computes the key, its PlaceHolderVars as expressions)
+            if let Plan::Append { apprelid, cols, .. } = &**child
+                && let Some(Plan::Result {
+                    tlist,
+                    child: Some(scan),
+                    ..
+                }) = super::virtual_member(child)
+            {
+                let mut e = e.clone();
+                crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                    let j = cols.iter().position(|&a| a == v.varattno)?;
+                    let t = tlist.get(j).filter(|_| v.varno == *apprelid && v.varlevelsup == d)?;
+                    Some(crate::nodes::read::level_copy(t, d))
+                });
+                return Some(Col {
+                    expr: Cow::Owned(e),
+                    ctx: scan,
+                    lvl,
+                });
+            }
+            // (likewise over a join computing them)
+            if let Plan::Project {
+                tlist,
+                layout,
+                child: join,
+            } = &**child
+            {
+                let mut e = e.clone();
+                crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                    let j = (layout.iter()).position(|&l| l == (v.varno, v.varattno))?;
+                    let t = (tlist.get(j))
+                        .filter(|_| v.varattno >= PHV_ATTNO && v.varlevelsup == d)?;
+                    Some(crate::nodes::read::level_copy(t, d))
+                });
+                return Some(Col {
+                    expr: Cow::Owned(e),
+                    ctx: join,
+                    lvl,
+                });
+            }
             Some(Col {
-                expr: Cow::Borrowed(exprs.get(i - child.layout().len())?),
+                expr: Cow::Borrowed(e),
                 ctx: child,
                 lvl,
             })
