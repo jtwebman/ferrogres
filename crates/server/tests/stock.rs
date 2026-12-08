@@ -7041,6 +7041,25 @@ fn extension_pg_trgm() {
     }
 }
 
+/// `sql/pgcrypto.sql` (P1-318a): contrib/pgcrypto's digest, hmac, encrypt,
+/// crypt and gen_salt (no PGP) through `difftest`: zero differences.
+#[test]
+fn extension_pgcrypto() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/pgcrypto.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "pgcrypto.sql", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 30, "{sum:?}");
+}
+
 /// P1-93: `sql/prepare.sql` (SQL PREPARE / EXECUTE / DEALLOCATE,
 /// `pg_prepared_statements`, plan_cache_mode, EXPLAIN EXECUTE, replanning
 /// after DDL, CREATE TABLE AS EXECUTE) through psql on fresh stock and

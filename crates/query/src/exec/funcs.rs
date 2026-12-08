@@ -2034,6 +2034,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pg_trgm" {
         return trgm_function(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "pgcrypto" {
+        return pgcrypto_function(&p.prosrc);
+    }
     if super::super::funccmds::library_stem(lib) == "unaccent" {
         return super::tsfuncs::unaccent_function(&p.prosrc);
     }
@@ -2745,6 +2748,57 @@ fn amvalidate_cross_type(cx: &FnCx, id: Oid) -> Result<bool> {
             errors::args![fam, if btree { "btree" } else { "hash" }],
         ));
     Ok(false)
+}
+
+/// contrib/pgcrypto `crypt` and `gen_salt`: they read
+/// `pgcrypto.builtin_crypto_enabled` (CheckBuiltinCryptoMode) and `crypt`
+/// raises NOTICEs. A placeholder GUC holds the text; unset means `on`.
+// ponytail: `fips` is treated as `on` (OpenSSL is never in FIPS mode here).
+fn pgcrypto_function(symbol: &str) -> Option<Native> {
+    fn check_mode(cx: &FnCx) -> Result<()> {
+        let g = cx.env()?.guc.guc();
+        let v = g.get("pgcrypto.builtin_crypto_enabled").unwrap_or_default();
+        if matches!(
+            v.to_ascii_lowercase().as_str(),
+            "off" | "false" | "no" | "0"
+        ) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "use of built-in crypto functions is disabled"
+            ));
+        }
+        Ok(())
+    }
+    fn gen_salt(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+        check_mode(cx)?;
+        let (Some(t), rounds) = (&a[0], a.get(1).and_then(|r| r.as_ref())) else {
+            return Ok(None);
+        };
+        let t = String::from_utf8_lossy(bytes(&Some(t.clone()))).into_owned();
+        let s = contrib::pgcrypto::crypt::gen_salt(&t, rounds.map_or(0, |r| r.as_i32()))?;
+        Ok(Some(Datum::from_bytes(s.into_bytes())))
+    }
+    fn crypt(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+        check_mode(cx)?;
+        let (Some(pw), Some(salt)) = (&a[0], &a[1]) else {
+            return Ok(None);
+        };
+        let mut notices = Vec::new();
+        let r = contrib::pgcrypto::crypt::crypt(pw.as_bytes(), salt.as_bytes(), &mut notices);
+        cx.env()?.session.notices.borrow_mut().extend(notices);
+        match r? {
+            Some(v) => Ok(Some(Datum::from_bytes(v))),
+            None => Err(error!(
+                sqlstate::EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+                "crypt(3) returned NULL"
+            )),
+        }
+    }
+    Some(Native::Scalar(match symbol {
+        "pg_crypt" => crypt,
+        "pg_gen_salt" | "pg_gen_salt_rounds" => gen_salt,
+        _ => return None,
+    }))
 }
 
 /// contrib/pg_trgm functions that read or set the threshold GUCs. A
