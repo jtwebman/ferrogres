@@ -1,0 +1,13 @@
+[package]
+name = "ext"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+errors = { path = "../errors" }
+types = { path = "../types" }
+
+[lints]
+workspace = true

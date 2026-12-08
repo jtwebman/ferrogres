@@ -899,6 +899,13 @@ impl CatalogSnapshot {
         let r = &rows;
 
         // Built-in function registry.
+        let this_db = r.database.iter().find(|d| d.oid == db.oid);
+        let ext_db = ext::Database {
+            case_mode: this_db.map_or(types::CaseMode::C, db_case_mode),
+            libc_collate: this_db.is_some_and(|d| {
+                d.datlocprovider == b'c' && types::libc_collate::has_collate(&d.datcollate)
+            }),
+        };
         let builtins: HashMap<Oid, Builtin> = r
             .proc
             .iter()
@@ -906,15 +913,13 @@ impl CatalogSnapshot {
                 let f = if p.prolang == INTERNAL_LANGUAGE_ID {
                     types::builtin(&p.prosrc)?
                 } else if p.prolang == C_LANGUAGE_ID {
-                    // a contrib extension's C symbol (crates/contrib)
-                    let mode = (r.database.iter().find(|d| d.oid == db.oid))
-                        .map_or(types::CaseMode::C, db_case_mode);
-                    let libc_coll =
-                        (r.database.iter().find(|d| d.oid == db.oid)).is_some_and(|d| {
-                            d.datlocprovider == b'c'
-                                && types::libc_collate::has_collate(&d.datcollate)
-                        });
-                    contrib::lookup_probin(p.probin.as_deref()?, &p.prosrc, mode, libc_coll)?
+                    // an extension's C symbol: the extension API, else crates/contrib
+                    let probin = p.probin.as_deref()?;
+                    match ext::lookup(contrib::LIBRARIES, ext_db, probin, &p.prosrc) {
+                        Some(ext::Function::Strict(f)) => f,
+                        Some(_) => return None,
+                        None => contrib::lookup_probin(probin, &p.prosrc)?,
+                    }
                 } else {
                     return None;
                 };

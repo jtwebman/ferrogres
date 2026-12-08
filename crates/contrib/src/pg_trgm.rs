@@ -4,8 +4,17 @@
 //! `char` (the reference platform; `GetDefaultCharSignedness()`).
 //! GIN (`TrgmGin`) and GiST (`TrgmGist`) opclass support are at the end.
 
-use errors::{error, sqlstate};
-use types::{Builtin, CaseMode, Datum, Result};
+use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+use ext::gist::{GistOpclass, Split};
+use ext::{
+    CaseMode, CxFn, Datum, Function, Library, PgError, Registry, Result, StrictFn, error, sqlstate,
+};
+use std::sync::Arc;
+
+pub const LIBRARY: Library = Library {
+    name: "pg_trgm",
+    register,
+};
 
 /// `trgm`: three bytes, compared as signed chars.
 type Trgm = [i8; 3];
@@ -303,7 +312,7 @@ fn show_trgm<const M: u8>(a: &[Datum]) -> Result<Datum> {
             })
         })
         .collect();
-    types::regexp::text_array(items)
+    ext::util::text_array(items)
 }
 
 fn unsupported(_: &[Datum]) -> Result<Datum> {
@@ -325,100 +334,155 @@ dist!(word_dist_comm, 0, true);
 dist!(strict_dist, STRICT, false);
 dist!(strict_dist_comm, STRICT, true);
 
-macro_rules! table {
-    ($symbol:expr, $m:literal) => {
-        Some(match $symbol {
-            "show_trgm" => show_trgm::<$m>,
-            "similarity" => |a| f4(similarity::<$m>(a)),
-            "word_similarity" => |a| f4(word_sim::<$m>(a, 0, false, 0.0)),
-            "strict_word_similarity" => |a| f4(word_sim::<$m>(a, STRICT, false, 0.0)),
-            "similarity_dist" => |a| f4((1.0 - similarity::<$m>(a) as f64) as f32),
-            "word_similarity_dist_op" => word_dist::<$m>,
-            "word_similarity_dist_commutator_op" => word_dist_comm::<$m>,
-            "strict_word_similarity_dist_op" => strict_dist::<$m>,
-            "strict_word_similarity_dist_commutator_op" => strict_dist_comm::<$m>,
-            // the gtrgm type and GiST/GIN support (the AMs don't exist yet)
-            "gtrgm_in"
-            | "gtrgm_out"
-            | "gtrgm_consistent"
-            | "gtrgm_distance"
-            | "gtrgm_compress"
-            | "gtrgm_decompress"
-            | "gtrgm_penalty"
-            | "gtrgm_picksplit"
-            | "gtrgm_union"
-            | "gtrgm_same"
-            | "gin_extract_value_trgm"
-            | "gin_extract_query_trgm"
-            | "gin_trgm_consistent"
-            | "gin_trgm_triconsistent"
-            | "gtrgm_options"
-            | "gin_extract_trgm" => unsupported,
-            _ => return None,
-        })
-    };
+/// Threshold GUC `(name, boot)`'s value, the boot value when unset.
+fn threshold(cx: &dyn ext::Cx, (name, boot): (&str, f64)) -> Result<f64> {
+    Ok(cx.guc(name)?.and_then(|v| v.parse().ok()).unwrap_or(boot))
 }
 
-/// The built-in for `symbol` under the database ctype's case mode.
-pub fn lookup(symbol: &str, mode: CaseMode) -> Option<Builtin> {
-    match mode {
-        CaseMode::C => table!(symbol, 0),
-        CaseMode::Libc => table!(symbol, 1),
-        CaseMode::Simple => table!(symbol, 2),
-        CaseMode::Full => table!(symbol, 3),
-        CaseMode::Latin1 => table!(symbol, 4),
-        CaseMode::Latin2 => table!(symbol, 5),
-        CaseMode::Latin9 => table!(symbol, 6),
+/// A function of its (non-NULL) arguments and threshold GUC `g`.
+fn with_threshold(
+    cx: &dyn ext::Cx,
+    a: &[Option<Datum>],
+    g: (&str, f64),
+    f: impl Fn(&[Datum], f64) -> Result<Datum>,
+) -> Result<Option<Datum>> {
+    let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    f(&args, threshold(cx, g)?).map(Some)
+}
+
+/// `set_limit`: SetConfigOption, then the value read back.
+// ponytail: no range check (0..1) on SET: the GUCs are placeholders, not defined.
+fn set_limit(cx: &dyn ext::Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let Some(v) = &a[0] else { return Ok(None) };
+    cx.set_guc(S.0, &v.as_f32().to_string())?;
+    Ok(Some(Datum::from_f32(threshold(cx, S)? as f32)))
+}
+
+const S: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
+const W: (&str, f64) = ("pg_trgm.word_similarity_threshold", DEFAULT_WORD_SIMILARITY);
+const X: (&str, f64) = (
+    "pg_trgm.strict_word_similarity_threshold",
+    DEFAULT_STRICT_WORD_SIMILARITY,
+);
+const CS: u8 = CHECK_ONLY | STRICT;
+
+/// Every symbol under case mode `M`.
+fn reg<const M: u8>(r: &mut Registry) {
+    let strict: [(&'static str, StrictFn); 9] = [
+        ("show_trgm", show_trgm::<M>),
+        ("similarity", |a| f4(similarity::<M>(a))),
+        ("word_similarity", |a| f4(word_sim::<M>(a, 0, false, 0.0))),
+        ("strict_word_similarity", |a| {
+            f4(word_sim::<M>(a, STRICT, false, 0.0))
+        }),
+        ("similarity_dist", |a| {
+            f4((1.0 - similarity::<M>(a) as f64) as f32)
+        }),
+        ("word_similarity_dist_op", word_dist::<M>),
+        ("word_similarity_dist_commutator_op", word_dist_comm::<M>),
+        ("strict_word_similarity_dist_op", strict_dist::<M>),
+        (
+            "strict_word_similarity_dist_commutator_op",
+            strict_dist_comm::<M>,
+        ),
+    ];
+    // the ones that read or set the session's threshold GUCs
+    let with_cx: [(&'static str, CxFn); 7] = [
+        ("set_limit", set_limit),
+        ("show_limit", |cx, a| {
+            with_threshold(cx, a, S, |_, t| f4(t as f32))
+        }),
+        ("similarity_op", |cx, a| {
+            with_threshold(cx, a, S, |a, t| boolean(similarity::<M>(a) as f64 >= t))
+        }),
+        ("word_similarity_op", |cx, a| {
+            with_threshold(cx, a, W, |a, t| {
+                boolean(word_sim::<M>(a, CHECK_ONLY, false, t) as f64 >= t)
+            })
+        }),
+        ("word_similarity_commutator_op", |cx, a| {
+            with_threshold(cx, a, W, |a, t| {
+                boolean(word_sim::<M>(a, CHECK_ONLY, true, t) as f64 >= t)
+            })
+        }),
+        ("strict_word_similarity_op", |cx, a| {
+            with_threshold(cx, a, X, |a, t| {
+                boolean(word_sim::<M>(a, CS, false, t) as f64 >= t)
+            })
+        }),
+        ("strict_word_similarity_commutator_op", |cx, a| {
+            with_threshold(cx, a, X, |a, t| {
+                boolean(word_sim::<M>(a, CS, true, t) as f64 >= t)
+            })
+        }),
+    ];
+    for (s, f) in strict {
+        r.add(s, Function::Strict(f));
+    }
+    for (s, f) in with_cx {
+        r.add(s, Function::WithCx(f));
+    }
+    r.add("gin_extract_value_trgm", Function::Gin(gin::<M>));
+    r.add("gtrgm_consistent", Function::Gist(gist::<M>));
+    // the other support functions: the opclasses above stand for them
+    for s in [
+        "gtrgm_in",
+        "gtrgm_out",
+        "gtrgm_distance",
+        "gtrgm_compress",
+        "gtrgm_decompress",
+        "gtrgm_penalty",
+        "gtrgm_picksplit",
+        "gtrgm_union",
+        "gtrgm_same",
+        "gin_extract_query_trgm",
+        "gin_trgm_consistent",
+        "gin_trgm_triconsistent",
+        "gtrgm_options",
+        "gin_extract_trgm",
+    ] {
+        r.add(s, Function::Strict(unsupported));
     }
 }
 
-/// A function of its arguments and a threshold GUC's value.
-pub type ThresholdFn = fn(&[Datum], f64) -> Result<Datum>;
-
-/// The functions that read a threshold GUC (the caller has the session):
-/// `(GUC name, boot value, function)`. `show_limit` returns the threshold.
-pub fn guc_fn(symbol: &str, mode: CaseMode) -> Option<(&'static str, f64, ThresholdFn)> {
-    match mode {
-        CaseMode::C => guc_fn_m::<0>(symbol),
-        CaseMode::Libc => guc_fn_m::<1>(symbol),
-        CaseMode::Simple => guc_fn_m::<2>(symbol),
-        CaseMode::Full => guc_fn_m::<3>(symbol),
-        CaseMode::Latin1 => guc_fn_m::<4>(symbol),
-        CaseMode::Latin2 => guc_fn_m::<5>(symbol),
-        CaseMode::Latin9 => guc_fn_m::<6>(symbol),
+/// The functions under the database ctype's case mode.
+fn register(r: &mut Registry) {
+    match r.database().case_mode {
+        CaseMode::C => reg::<0>(r),
+        CaseMode::Libc => reg::<1>(r),
+        CaseMode::Simple => reg::<2>(r),
+        CaseMode::Full => reg::<3>(r),
+        CaseMode::Latin1 => reg::<4>(r),
+        CaseMode::Latin2 => reg::<5>(r),
+        CaseMode::Latin9 => reg::<6>(r),
     }
 }
 
-fn guc_fn_m<const M: u8>(symbol: &str) -> Option<(&'static str, f64, ThresholdFn)> {
-    const S: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
-    const W: (&str, f64) = ("pg_trgm.word_similarity_threshold", DEFAULT_WORD_SIMILARITY);
-    const X: (&str, f64) = (
-        "pg_trgm.strict_word_similarity_threshold",
-        DEFAULT_STRICT_WORD_SIMILARITY,
-    );
-    const CS: u8 = CHECK_ONLY | STRICT;
-    let ((n, d), f): ((&str, f64), ThresholdFn) = match symbol {
-        "show_limit" => (S, |_, t| f4(t as f32)),
-        "similarity_op" => (S, |a, t| boolean(similarity::<M>(a) as f64 >= t)),
-        "word_similarity_op" => (W, |a, t| {
-            boolean(word_sim::<M>(a, CHECK_ONLY, false, t) as f64 >= t)
-        }),
-        "word_similarity_commutator_op" => (W, |a, t| {
-            boolean(word_sim::<M>(a, CHECK_ONLY, true, t) as f64 >= t)
-        }),
-        "strict_word_similarity_op" => (X, |a, t| {
-            boolean(word_sim::<M>(a, CS, false, t) as f64 >= t)
-        }),
-        "strict_word_similarity_commutator_op" => {
-            (X, |a, t| boolean(word_sim::<M>(a, CS, true, t) as f64 >= t))
-        }
-        _ => return None,
-    };
-    Some((n, d, f))
+/// The session's thresholds in [`S`], [`W`], [`X`] order (boot values
+/// without a session).
+fn limits(cx: &dyn ext::Cx) -> [f64; 3] {
+    [S, W, X].map(|g| threshold(cx, g).unwrap_or(g.1))
 }
 
-/// `set_limit`'s GUC and boot value.
-pub const SET_LIMIT_GUC: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
+fn gin<const M: u8>(cx: &dyn ext::Cx) -> Result<Box<dyn GinOpclass>> {
+    Ok(Box::new(TrgmGin {
+        mode: CaseMode::from_u8(M),
+        limits: limits(cx),
+    }))
+}
+
+fn gist<const M: u8>(cx: &dyn ext::Cx, options: &[String]) -> Result<Arc<dyn GistOpclass>> {
+    let siglen = options
+        .iter()
+        .find_map(|o| o.strip_prefix("siglen=")?.parse::<usize>().ok());
+    Ok(Arc::new(TrgmGist {
+        mode: CaseMode::from_u8(M),
+        limits: limits(cx),
+        siglen: siglen.unwrap_or(GIST_SIGLEN_DEFAULT),
+    }))
+}
 
 // --- GIN support (trgm_gin.c) ---
 
@@ -518,24 +582,14 @@ fn wildcard_trgm(m: CaseMode, s: &[u8]) -> Vec<Trgm> {
 }
 
 /// `gin_trgm_ops`, with the session's similarity thresholds
-/// (in [`GIN_LIMIT_GUCS`] order).
+/// (in [`limits`] order).
 ///
 /// ponytail: regular expressions (`~`, `~*`) extract no trigrams and scan
 /// the whole index (trgm_regexp.c's NFA isn't ported); results are right.
-pub struct TrgmGin {
-    pub mode: CaseMode,
-    pub limits: [f64; 3],
+struct TrgmGin {
+    mode: CaseMode,
+    limits: [f64; 3],
 }
-
-/// pg_trgm's threshold GUCs and boot values, in [`TrgmGin::limits`] order.
-pub const GIN_LIMIT_GUCS: [(&str, f64); 3] = [
-    ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY),
-    ("pg_trgm.word_similarity_threshold", DEFAULT_WORD_SIMILARITY),
-    (
-        "pg_trgm.strict_word_similarity_threshold",
-        DEFAULT_STRICT_WORD_SIMILARITY,
-    ),
-];
 
 fn int_entries(t: &[Trgm]) -> Vec<Option<Datum>> {
     t.iter()
@@ -543,19 +597,18 @@ fn int_entries(t: &[Trgm]) -> Vec<Option<Datum>> {
         .collect()
 }
 
-fn bad_strategy(s: u16) -> errors::PgError {
+fn bad_strategy(s: u16) -> PgError {
     error!(
         sqlstate::INTERNAL_ERROR,
         "unrecognized strategy number: %d", s as i32
     )
 }
 
-impl types::gin::GinOpclass for TrgmGin {
+impl GinOpclass for TrgmGin {
     fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
         Ok(int_entries(&sorted_unique(self.mode, txt(v))))
     }
-    fn extract_query(&self, q: &Datum, strategy: u16) -> Result<types::gin::GinQuery> {
-        use types::gin::{GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+    fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
         let trg = match strategy {
             SIMILARITY_STRATEGY
             | WORD_SIMILARITY_STRATEGY
@@ -577,7 +630,7 @@ impl types::gin::GinOpclass for TrgmGin {
             extra: Box::new(()),
         })
     }
-    fn consistent(&self, _q: &types::gin::GinQuery, strategy: u16, check: &[bool]) -> Result<bool> {
+    fn consistent(&self, _q: &GinQuery, strategy: u16, check: &[bool]) -> Result<bool> {
         let n = check.len();
         Ok(match strategy {
             SIMILARITY_STRATEGY | WORD_SIMILARITY_STRATEGY | STRICT_WORD_SIMILARITY_STRATEGY => {
@@ -599,7 +652,7 @@ impl types::gin::GinOpclass for TrgmGin {
 // --- gist_trgm_ops (trgm_gist.c) ---
 
 /// `SIGLEN_DEFAULT`.
-pub const GIST_SIGLEN_DEFAULT: usize = 12;
+const GIST_SIGLEN_DEFAULT: usize = 12;
 const TRGM_ARRKEY: u8 = 0x01;
 const TRGM_SIGNKEY: u8 = 0x02;
 const TRGM_ALLISTRUE: u8 = 0x04;
@@ -608,14 +661,14 @@ const WORD_DISTANCE_STRATEGY: u16 = 8;
 const STRICT_WORD_DISTANCE_STRATEGY: u16 = 10;
 
 /// `gist_trgm_ops` with signatures of `siglen` bytes and the session's
-/// similarity thresholds (in [`GIN_LIMIT_GUCS`] order).
+/// similarity thresholds (in [`limits`] order).
 ///
 /// ponytail: regular expressions match every key (rechecked), as with
 /// GIN: trgm_regexp.c's NFA isn't ported.
-pub struct TrgmGist {
-    pub mode: CaseMode,
-    pub limits: [f64; 3],
-    pub siglen: usize,
+struct TrgmGist {
+    mode: CaseMode,
+    limits: [f64; 3],
+    siglen: usize,
 }
 
 /// A decoded `TRGM` key.
@@ -762,7 +815,7 @@ fn contained_by(a: &[Trgm], b: &[Trgm]) -> bool {
     i == a.len()
 }
 
-impl types::gist::GistOpclass for TrgmGist {
+impl GistOpclass for TrgmGist {
     fn has_compress(&self) -> bool {
         true
     }
@@ -814,7 +867,7 @@ impl types::gist::GistOpclass for TrgmGist {
             n => self.hemdist(&self.cache(&o), &self.cache(&n)) as f32,
         })
     }
-    fn picksplit(&self, keys: &[Datum]) -> Result<types::gist::Split> {
+    fn picksplit(&self, keys: &[Datum]) -> Result<Split> {
         let n = keys.len();
         let mut cache: Vec<Option<Vec<u8>>> = vec![None; n + 1];
         for j in 1..=n {
@@ -844,7 +897,7 @@ impl types::gist::GistOpclass for TrgmGist {
                 (j as u16, (a - b).abs())
             })
             .collect();
-        types::tsearch::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
+        ext::util::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
         let bits = self.bits() as i32;
         let pop = |s: &[u8]| s.iter().map(|b| b.count_ones() as i32).sum::<i32>();
         let size = |u: &Option<Vec<u8>>, c: &Option<Vec<u8>>| match (u, c) {
@@ -887,7 +940,7 @@ impl types::gist::GistOpclass for TrgmGist {
             }
         }
         let d = |u: Option<Vec<u8>>| gdatum(&u.map_or(GKey::AllTrue, GKey::Sign));
-        Ok(types::gist::Split {
+        Ok(Split {
             left,
             right,
             ldatum: d(ul),

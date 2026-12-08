@@ -89,7 +89,7 @@ pub(crate) fn column_opclass(
     opclass: Oid,
     valtype: Oid,
     attoptions: &[String],
-    limits: [f64; 3],
+    ecx: &dyn ext::Cx,
     natts: usize,
 ) -> Result<Arc<dyn GistOpclass>> {
     let siglen = attoptions
@@ -104,15 +104,10 @@ pub(crate) fn column_opclass(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let vt = cat.base_type(valtype);
-    if p.probin.as_deref().map(contrib::library_stem) == Some("pg_trgm") {
-        if p.prosrc != "gtrgm_consistent" {
-            return Err(unsupported(&o.opcname));
-        }
-        return Ok(Arc::new(contrib::TrgmGist {
-            mode: cat.case_mode(100),
-            limits,
-            siglen: siglen.unwrap_or(contrib::TRGM_GIST_SIGLEN_DEFAULT),
-        }));
+    if let Some(ext::Function::Gist(f)) =
+        (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
+    {
+        return f(ecx, attoptions);
     }
     if p.probin.as_deref().map(contrib::library_stem) == Some("btree_gist") {
         let order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
@@ -202,21 +197,21 @@ pub(crate) fn value_types(cat: &CatalogSnapshot, index: Oid) -> Result<Vec<Oid>>
         .collect())
 }
 
-/// `initGISTstate` (pg_trgm's thresholds at their boot values).
+/// `initGISTstate` without the session (GUCs read as unset).
 pub(crate) fn gist_index(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
     index: Oid,
 ) -> Result<GistIndex> {
-    gist_index_limits(cat, c, index, crate::ginutil::trgm_limits(None))
+    gist_index_in(cat, c, index, &crate::funccmds::ExtCx(None))
 }
 
-/// `initGISTstate` with the session's pg_trgm thresholds.
-fn gist_index_limits(
+/// `initGISTstate` with the session `ecx` (extension opclasses read GUCs).
+fn gist_index_in(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
     index: Oid,
-    limits: [f64; 3],
+    ecx: &dyn ext::Cx,
 ) -> Result<GistIndex> {
     let rel = cat
         .rel(index)
@@ -238,7 +233,7 @@ fn gist_index_limits(
             ind.indclass[i],
             t,
             opts,
-            limits,
+            ecx,
             cols.len(),
         )?);
     }
@@ -336,11 +331,11 @@ impl GistKeys {
                 spec.indexid,
             )?)
         } else {
-            Ix::Gist(gist_index_limits(
+            Ix::Gist(gist_index_in(
                 cat,
                 cx.cluster,
                 spec.indexid,
-                crate::ginutil::trgm_limits(Some(&cx.io)),
+                &crate::funccmds::ExtCx(Some(&cx.io)),
             )?)
         };
         Ok(GistKeys {

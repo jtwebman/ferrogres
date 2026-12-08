@@ -1,10 +1,16 @@
 //! contrib/citext/citext.c. All the functions are STRICT and compare the
 //! lower-cased text (`str_tolower` with the default collation). A built-in
 //! can't see the database, so every function is instantiated per
-//! [`CaseMode`] (const generic `M`: case mode in bits 0-2, bit 3 libc `strcoll`) and `lookup` picks the database's.
+//! [`CaseMode`] (const generic `M`: case mode in bits 0-2, bit 3 libc `strcoll`) and `register` picks the database's.
 
+use ext::util::{hash_bytes, hash_bytes_extended, libc_strcoll, text_cmp};
+use ext::{CaseMode, Datum, Function, Library, Registry, Result, StrictFn};
 use std::cmp::Ordering;
-use types::{Builtin, CaseMode, Datum, Result, hashfn, text_cmp};
+
+pub const LIBRARY: Library = Library {
+    name: "citext",
+    register,
+};
 
 fn lc<const M: u8>(d: &Datum) -> Vec<u8> {
     CaseMode::from_u8(M & 7).lower(d.as_bytes())
@@ -14,7 +20,7 @@ fn lc<const M: u8>(d: &Datum) -> Vec<u8> {
 fn cmp<const M: u8>(a: &Datum, b: &Datum) -> Ordering {
     let (x, y) = (lc::<M>(a), lc::<M>(b));
     if M & 8 != 0 {
-        types::libc_collate::compare_bytes(&x, &y)
+        libc_strcoll(&x, &y)
     } else {
         text_cmp(&x, &y)
     }
@@ -56,10 +62,10 @@ fn citext_pattern_cmp<const M: u8>(a: &[Datum]) -> Result<Datum> {
     Ok(ord(pattern_cmp::<M>(&a[0], &a[1])))
 }
 fn hash<const M: u8>(a: &[Datum]) -> Result<Datum> {
-    Ok(Datum::from_i32(hashfn::hash_bytes(&lc::<M>(&a[0])) as i32))
+    Ok(Datum::from_i32(hash_bytes(&lc::<M>(&a[0])) as i32))
 }
 fn hash_extended<const M: u8>(a: &[Datum]) -> Result<Datum> {
-    let h = hashfn::hash_bytes_extended(&lc::<M>(&a[0]), a[1].as_i64() as u64);
+    let h = hash_bytes_extended(&lc::<M>(&a[0]), a[1].as_i64() as u64);
     Ok(Datum::from_i64(h as i64))
 }
 fn smaller<const M: u8>(a: &[Datum]) -> Result<Datum> {
@@ -79,46 +85,45 @@ fn larger<const M: u8>(a: &[Datum]) -> Result<Datum> {
     .clone())
 }
 
-/// Every symbol's `Builtin` for case mode `$m` (a literal `M`).
-macro_rules! table {
-    ($sym:expr, $m:literal) => {
-        Some(match $sym {
-            "citext_eq" => eq::<$m>,
-            "citext_ne" => ne::<$m>,
-            "citext_lt" => lt::<$m>,
-            "citext_le" => le::<$m>,
-            "citext_gt" => gt::<$m>,
-            "citext_ge" => ge::<$m>,
-            "citext_cmp" => citext_cmp::<$m>,
-            "citext_hash" => hash::<$m>,
-            "citext_hash_extended" => hash_extended::<$m>,
-            "citext_pattern_cmp" => citext_pattern_cmp::<$m>,
-            "citext_pattern_lt" => plt::<$m>,
-            "citext_pattern_le" => ple::<$m>,
-            "citext_pattern_gt" => pgt::<$m>,
-            "citext_pattern_ge" => pge::<$m>,
-            "citext_smaller" => smaller::<$m>,
-            "citext_larger" => larger::<$m>,
-            _ => return None,
-        })
-    };
+fn reg<const M: u8>(r: &mut Registry) {
+    let fns: [(&str, StrictFn); 16] = [
+        ("citext_eq", eq::<M>),
+        ("citext_ne", ne::<M>),
+        ("citext_lt", lt::<M>),
+        ("citext_le", le::<M>),
+        ("citext_gt", gt::<M>),
+        ("citext_ge", ge::<M>),
+        ("citext_cmp", citext_cmp::<M>),
+        ("citext_hash", hash::<M>),
+        ("citext_hash_extended", hash_extended::<M>),
+        ("citext_pattern_cmp", citext_pattern_cmp::<M>),
+        ("citext_pattern_lt", plt::<M>),
+        ("citext_pattern_le", ple::<M>),
+        ("citext_pattern_gt", pgt::<M>),
+        ("citext_pattern_ge", pge::<M>),
+        ("citext_smaller", smaller::<M>),
+        ("citext_larger", larger::<M>),
+    ];
+    for (s, f) in fns {
+        r.add(s, Function::Strict(f));
+    }
 }
 
-/// `libc_coll`: the database's collation is a libc one with `strcoll` tables.
-pub fn lookup(symbol: &str, mode: CaseMode, libc_coll: bool) -> Option<Builtin> {
+fn register(r: &mut Registry) {
+    let db = r.database();
     // ponytail: single-byte modes compare bytewise (libc_collate tables are UTF-8 only)
-    match (mode, libc_coll) {
-        (CaseMode::C, false) => table!(symbol, 0),
-        (CaseMode::Libc, false) => table!(symbol, 1),
-        (CaseMode::Simple, false) => table!(symbol, 2),
-        (CaseMode::Full, false) => table!(symbol, 3),
-        (CaseMode::C, true) => table!(symbol, 8),
-        (CaseMode::Libc, true) => table!(symbol, 9),
-        (CaseMode::Simple, true) => table!(symbol, 10),
-        (CaseMode::Full, true) => table!(symbol, 11),
-        (CaseMode::Latin1, _) => table!(symbol, 4),
-        (CaseMode::Latin2, _) => table!(symbol, 5),
-        (CaseMode::Latin9, _) => table!(symbol, 6),
+    match (db.case_mode, db.libc_collate) {
+        (CaseMode::C, false) => reg::<0>(r),
+        (CaseMode::Libc, false) => reg::<1>(r),
+        (CaseMode::Simple, false) => reg::<2>(r),
+        (CaseMode::Full, false) => reg::<3>(r),
+        (CaseMode::C, true) => reg::<8>(r),
+        (CaseMode::Libc, true) => reg::<9>(r),
+        (CaseMode::Simple, true) => reg::<10>(r),
+        (CaseMode::Full, true) => reg::<11>(r),
+        (CaseMode::Latin1, _) => reg::<4>(r),
+        (CaseMode::Latin2, _) => reg::<5>(r),
+        (CaseMode::Latin9, _) => reg::<6>(r),
     }
 }
 
