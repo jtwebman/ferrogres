@@ -820,7 +820,8 @@ fn semijoin_permits(
     )
 }
 
-/// The supplied join order, join method and semijoin advice, for the planner.
+/// The supplied join order, join method, semijoin, gather and
+/// partitionwise advice, for the planner.
 pub(crate) fn join_advice(ctx: &crate::QueryCtx) -> Vec<Entry> {
     let sql = ctx.session.debug_query_string.borrow().clone();
     let Some(items) = supplied(ctx, &sql).and_then(|s| parse(&s).ok()) else {
@@ -828,8 +829,32 @@ pub(crate) fn join_advice(ctx: &crate::QueryCtx) -> Vec<Entry> {
     };
     trove(items)
         .into_iter()
-        .filter(|e| !e.tag.is_scan() && !e.tag.is_rel())
+        .filter(|e| !e.tag.is_scan())
         .collect()
+}
+
+/// The identifiers of a query level's relations by range table index
+/// (`pgpa_compute_identifier_by_rti`).
+pub(crate) fn level_rids(q: &crate::nodes::Query) -> std::collections::HashMap<usize, Rid> {
+    let mut rids = std::collections::HashMap::new();
+    let mut seen: std::collections::HashMap<&str, i32> = Default::default();
+    for (i, rte) in q.rtable.iter().enumerate() {
+        if matches!(rte.kind, crate::nodes::RteKind::Join { .. }) {
+            continue;
+        }
+        let n = seen.entry(&rte.eref.aliasname).or_insert(0);
+        *n += 1;
+        rids.insert(
+            i + 1,
+            Rid {
+                alias: rte.eref.aliasname.clone(),
+                occurrence: *n,
+                part: None,
+                plan: None,
+            },
+        );
+    }
+    rids
 }
 
 /// `pgpa_planner_apply_join_path_advice` for one proposed join of `outer`
@@ -896,6 +921,106 @@ pub(crate) fn join_effect(
         deny: (deny && !permit) || (sj_deny && !sj_permit),
         only: mask.filter(|_| !conflict),
     }
+}
+
+/// `PGS_GATHER`, `PGS_GATHER_MERGE`, `PGS_CONSIDER_NONPARTIAL`: the bits
+/// of a relation's `pgs_mask` gather advice can clear.
+pub(crate) const PGS_GATHER: u8 = 1;
+pub(crate) const PGS_GATHER_MERGE: u8 = 2;
+pub(crate) const PGS_NONPARTIAL: u8 = 4;
+const PGS_ALL_GATHER: u8 = 7;
+
+fn just_one_rel(t: &Target) -> bool {
+    match t {
+        Target::Id(..) => true,
+        Target::Ordered(k) | Target::Unordered(k) => k.len() == 1,
+    }
+}
+
+/// The gather part of `pgpa_planner_apply_scan_advice` for a base
+/// relation: the gather bits the advice clears, and whether NO_GATHER
+/// discards its partial paths.
+pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool) {
+    let (mut mask, mut conflict, mut saw_gather, mut saw_no) = (0, false, false, false);
+    for e in entries {
+        if itm(std::slice::from_ref(rid), &e.target) == Itm::Disjoint {
+            continue;
+        }
+        let m = match e.tag {
+            Tag::Gather | Tag::GatherMerge => {
+                saw_gather = true;
+                match (just_one_rel(&e.target), e.tag) {
+                    (false, _) => PGS_NONPARTIAL,
+                    (_, Tag::Gather) => PGS_GATHER,
+                    _ => PGS_GATHER_MERGE,
+                }
+            }
+            Tag::NoGather => {
+                saw_no = true;
+                PGS_NONPARTIAL
+            }
+            _ => continue,
+        };
+        conflict |= mask != 0 && mask != m;
+        mask = m;
+    }
+    // (GATHER((this other)) and NO_GATHER(this) conflict)
+    conflict |= saw_no && saw_gather;
+    let deny = if mask != 0 && !conflict {
+        PGS_ALL_GATHER & !mask
+    } else {
+        0
+    };
+    (deny, saw_no && !saw_gather)
+}
+
+/// `pgpa_planner_apply_joinrel_advice` for a join relation of `rids`: the
+/// gather bits the advice clears, and the partitionwise outcome (1: only
+/// partitionwise, -1: no Append, 0: either).
+pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8) {
+    let (mut gmask, mut gconflict, mut pw, mut pconflict) = (0, false, 0i8, false);
+    for e in entries {
+        let i = itm(rids, &e.target);
+        if i == Itm::Disjoint {
+            continue;
+        }
+        let (mut g, mut p) = (0, 0i8);
+        match (e.tag, i == Itm::Equal) {
+            (Tag::NoGather, _) => g = PGS_NONPARTIAL,
+            (Tag::Partitionwise, true) => p = 1,
+            (Tag::Gather, true) => g = PGS_GATHER,
+            (Tag::GatherMerge, true) => g = PGS_GATHER_MERGE,
+            (Tag::Partitionwise, false) => {
+                p = -1;
+                if i != Itm::TargetsAreSubset {
+                    g = PGS_NONPARTIAL;
+                }
+            }
+            (Tag::Gather | Tag::GatherMerge, false) => {
+                g = PGS_NONPARTIAL;
+                if i != Itm::KeysAreSubset {
+                    p = -1;
+                }
+            }
+            _ => continue,
+        }
+        if g != 0 {
+            gconflict |= gmask != 0 && gmask != g;
+            gmask = g;
+        }
+        if p != 0 {
+            pconflict |= pw != 0 && pw != p;
+            pw = p;
+        }
+    }
+    (
+        if gmask != 0 && !gconflict {
+            PGS_ALL_GATHER & !gmask
+        } else {
+            0
+        },
+        if pconflict { 0 } else { pw },
+    )
 }
 
 /// The plan's relation identifiers, by query level and range table index.

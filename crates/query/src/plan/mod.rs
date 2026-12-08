@@ -7631,6 +7631,7 @@ impl Planner<'_, '_> {
                 parallel: false,
                 member: false,
                 gather: None,
+                advice_deny: 0,
             },
         ));
     }
@@ -8802,9 +8803,21 @@ impl Planner<'_, '_> {
                                 qual_level: qual_level(&self.q.rtable),
                                 phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
                             };
+                            // pg_plan_advice's gather advice (top level,
+                            // like its join advice); NO_GATHER discards
+                            // the partial paths
+                            let (deny, discard) = (self.g.level() == 0
+                                && !env.join_advice.is_empty())
+                            .then(|| crate::plan_advice::level_rids(self.q).remove(&rti))
+                            .flatten()
+                            .map_or((0, false), |rid| {
+                                crate::plan_advice::scan_gather_deny(&env.join_advice, &rid)
+                            });
+                            let consider = consider && !discard;
                             let mut w = want.clone().unwrap_or_default();
                             w.partial_workers = workers;
                             w.parallel = consider;
+                            w.advice_deny = deny;
                             if consider
                                 && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
                             {
@@ -8816,6 +8829,7 @@ impl Planner<'_, '_> {
                                 let mut jw = jw.clone();
                                 jw.partial_workers = workers;
                                 jw.parallel = consider;
+                                jw.advice_deny = deny;
                                 let paths = indxpath::scan_paths(self.cat, env, &jw, &sr)?;
                                 let plan = paths[0].0.clone();
                                 self.param_scans

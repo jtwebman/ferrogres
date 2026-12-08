@@ -2110,27 +2110,9 @@ struct JoinAdvice {
 
 impl JoinAdvice {
     fn new(entries: &[crate::plan_advice::Entry], q: &Query) -> JoinAdvice {
-        let mut rids = HashMap::new();
-        let mut seen: HashMap<&str, i32> = HashMap::new();
-        for (i, rte) in q.rtable.iter().enumerate() {
-            if matches!(rte.kind, RteKind::Join { .. }) {
-                continue;
-            }
-            let n = seen.entry(&rte.eref.aliasname).or_insert(0);
-            *n += 1;
-            rids.insert(
-                i + 1,
-                crate::plan_advice::Rid {
-                    alias: rte.eref.aliasname.clone(),
-                    occurrence: *n,
-                    part: None,
-                    plan: None,
-                },
-            );
-        }
         JoinAdvice {
             entries: entries.to_vec(),
-            rids,
+            rids: crate::plan_advice::level_rids(q),
         }
     }
 }
@@ -3517,7 +3499,7 @@ impl<'a> Solver<'_, 'a> {
         pathkeys: Vec<Pk>,
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
-        let disabled = disabled + self.advice_off(s, &method, i);
+        let disabled = disabled + self.advice_off(s, &method, o, i);
         Path {
             par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
@@ -3539,13 +3521,31 @@ impl<'a> Solver<'_, 'a> {
         }
     }
 
-    /// pg_plan_advice: 1 if the supplied join advice disables a path
-    /// joining `s` with `method` (`pgpa_join_path_setup`'s pgs_mask).
-    fn advice_off(&self, s: &JoinSides, method: &Method, i: &Path) -> u32 {
+    /// pg_plan_advice: the gather bits its advice clears from the join
+    /// relation of `relids` and its partitionwise outcome
+    /// (`pgpa_planner_apply_joinrel_advice`).
+    fn rel_advice(&self, relids: &BTreeSet<usize>) -> (u8, i8) {
+        let Some(a) = self.jadv.filter(|_| self.kid.is_none()) else {
+            return (0, 0);
+        };
+        let rids: Vec<_> = relids.iter().filter_map(|x| a.rids.get(x).cloned()).collect();
+        crate::plan_advice::joinrel_deny(&a.entries, &rids)
+    }
+
+    /// pg_plan_advice: 1 if the supplied advice disables a path joining
+    /// `s` with `method` (`pgpa_join_path_setup`'s pgs_mask: join order,
+    /// method, semijoin, and a non-partial path where the relation must
+    /// be gathered).
+    fn advice_off(&self, s: &JoinSides, method: &Method, o: &Path, i: &Path) -> u32 {
         use crate::plan_advice::Jm;
         let Some(a) = self.jadv.filter(|_| self.kid.is_none()) else {
             return 0;
         };
+        if self.workers(&o.shape) == 0
+            && self.rel_advice(s.jrels).0 & crate::plan_advice::PGS_NONPARTIAL != 0
+        {
+            return 1;
+        }
         let ids = |r: &BTreeSet<usize>| {
             (r.iter())
                 .map(|x| a.rids.get(x).cloned())
@@ -4529,8 +4529,14 @@ impl<'a> Solver<'_, 'a> {
         };
         let cp = self.est.cp;
         let rows = (!override_rows).then_some(rel.rows);
+        let deny = self.rel_advice(&rel.relids).0;
         let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
             let w = self.workers(&p.shape);
+            let off = deny
+                & match merge {
+                    None => crate::plan_advice::PGS_GATHER,
+                    Some(_) => crate::plan_advice::PGS_GATHER_MERGE,
+                };
             let (est, disabled, keys) = match &merge {
                 None => (cp.gather(p.est, w, rows), p.disabled, Vec::new()),
                 Some((k, false)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
@@ -4546,7 +4552,7 @@ impl<'a> Solver<'_, 'a> {
             };
             Path {
                 par_unsafe: true,
-                disabled,
+                disabled: disabled + (off != 0) as u32,
                 est,
                 shape: Rc::new(Shape::Gather {
                     child: p.shape.clone(),

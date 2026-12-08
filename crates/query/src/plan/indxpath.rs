@@ -317,6 +317,9 @@ pub(crate) struct Want {
     /// query pathkeys it can sort on, as its own equivalence class
     /// members (`generate_useful_gather_paths`); `None`: `pathkeys`.
     pub gather: Option<Vec<PathKey>>,
+    /// The gather bits pg_plan_advice clears from the relation's
+    /// `pgs_mask` (`plan_advice::PGS_GATHER` ...).
+    pub advice_deny: u8,
 }
 
 /// The table to scan (a `RelOptInfo`'s inputs).
@@ -1566,11 +1569,19 @@ impl Rel<'_, '_> {
     }
 
     fn add_path(&self, list: &mut Vec<Path>, mut p: Path) {
-        if let Some(a) = self.advice
-            && !self.follows(&p.kind, a)
-        {
-            p.disabled += 1;
-        }
+        use crate::plan_advice::{PGS_GATHER, PGS_GATHER_MERGE, PGS_NONPARTIAL};
+        let deny = self.want.advice_deny;
+        let gather_off = match &p.kind {
+            Kind::Gather(_) => deny & PGS_GATHER != 0,
+            Kind::GatherMerge(_) => deny & PGS_GATHER_MERGE != 0,
+            _ => p.workers == 0 && deny & PGS_NONPARTIAL != 0,
+        };
+        // (a Gather's own bit, plus its partial scan's)
+        let scan_off = self.advice.is_some_and(|a| !self.follows(&p.kind, a));
+        p.disabled += match p.kind {
+            Kind::Gather(_) | Kind::GatherMerge(_) => gather_off as u32 + scan_off as u32,
+            _ => (gather_off || scan_off) as u32,
+        };
         add_path(list, p, self.consider_startup);
     }
 
