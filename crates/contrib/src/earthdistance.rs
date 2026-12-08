@@ -1,8 +1,13 @@
 //! contrib/earthdistance/earthdistance.c: `geo_distance` (the `<@>`
 //! operator). The rest of the extension is SQL over cube.
 
-use types::geo::Point;
-use types::{Builtin, Datum, Result};
+use ext::geo::Point;
+use ext::{Datum, Library, Registry, Result};
+
+pub const LIBRARY: Library = Library {
+    name: "earthdistance",
+    register,
+};
 
 const EARTH_RADIUS: f64 = 3958.747716;
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
@@ -30,6 +35,6 @@ fn geo_distance(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_f64(2. * EARTH_RADIUS * sino.asin()))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    (symbol == "geo_distance").then_some(geo_distance as Builtin)
+fn register(r: &mut Registry) {
+    r.strict(&[("geo_distance", geo_distance)]);
 }

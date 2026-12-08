@@ -124,9 +124,6 @@ pub(crate) fn column_opclass(
             siglen: siglen.unwrap_or(contrib::HSTORE_SIGLEN_DEFAULT),
         }));
     }
-    if p.probin.as_deref().map(contrib::library_stem) == Some("cube") {
-        return Ok(Arc::new(contrib::CubeGist));
-    }
     if p.probin.as_deref().map(contrib::library_stem) == Some("_int") {
         let opt = |name: &str| {
             attoptions.iter().find_map(|o| {
@@ -156,9 +153,6 @@ pub(crate) fn column_opclass(
                 siglen: siglen.unwrap_or(contrib::LTREE_SIGLEN_DEFAULT),
             })
         });
-    }
-    if p.probin.as_deref().map(contrib::library_stem) == Some("seg") {
-        return Ok(Arc::new(contrib::SegGist));
     }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {

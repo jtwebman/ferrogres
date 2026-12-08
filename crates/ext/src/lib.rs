@@ -120,8 +120,11 @@
 
 use std::sync::Arc;
 
-pub use errors::{self, PgError, Result, error, sqlstate};
-pub use types::{CaseMode, Datum, Oid, typoid, verify_utf8};
+pub use errors::{self, PgError, Result, args, error, sqlstate};
+pub use types::{
+    CaseMode, Datum, Oid, float4in, float8in_internal, float8out, geo, typoid, unicode_case,
+    verify_utf8,
+};
 
 /// Array values (`types::array`): decode and encode.
 pub mod array {
@@ -130,12 +133,21 @@ pub mod array {
 
 /// GIN operator classes (`types::gin`).
 pub mod gin {
-    pub use types::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+    pub use types::gin::{
+        GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT, SEARCH_MODE_INCLUDE_EMPTY,
+    };
 }
 
 /// GiST operator classes (`types::gist`).
 pub mod gist {
     pub use types::gist::{GistOpclass, Split};
+
+    /// Integer opclass option `name` (`siglen=12` in the column's options).
+    pub fn int_option(options: &[String], name: &str) -> Option<usize> {
+        options
+            .iter()
+            .find_map(|o| o.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+    }
 }
 
 /// Value helpers matching upstream's (hashfn.c, varstr_cmp, ...).

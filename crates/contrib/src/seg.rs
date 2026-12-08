@@ -2,9 +2,14 @@
 //! float4 lower, float4 upper, then the chars l_sigd, u_sigd, l_ext, u_ext)
 //! and its GiST opclass.
 
-use errors::{args, error, sqlstate};
-use types::gist::{GistOpclass, Split};
-use types::{Builtin, Datum, Oid, Result};
+use ext::gist::{GistOpclass, Split};
+use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use std::sync::Arc;
+
+pub const LIBRARY: Library = Library {
+    name: "seg",
+    register,
+};
 
 const FLT_DIG: i32 = 6;
 
@@ -182,7 +187,7 @@ impl<'a> Parser<'a> {
     }
     fn float(&mut self, f: &str) -> Result<f32> {
         // seg_atof: float4in_internal
-        types::float4in(f)
+        ext::float4in(f)
     }
     /// `boundary: SEGFLOAT | EXTENSION SEGFLOAT`
     fn boundary(&mut self) -> Result<Bnd> {
@@ -579,7 +584,7 @@ fn unsupported(_: &[Datum]) -> Result<Datum> {
     ))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
+fn register(r: &mut Registry) {
     macro_rules! pred {
         ($f:expr) => {
             |a| {
@@ -596,53 +601,64 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
             }
         };
     }
-    Some(match symbol {
-        "seg_in" => |a| Ok(parse(types::verify_utf8(a[0].as_bytes())?)?.datum()),
-        "seg_out" => |a| Ok(Datum::from_bytes(out(&Seg::read(&a[0])).into_bytes())),
-        "seg_center" => |a| {
+    r.strict(&[
+        ("seg_in", |a| {
+            Ok(parse(ext::verify_utf8(a[0].as_bytes())?)?.datum())
+        }),
+        ("seg_out", |a| {
+            Ok(Datum::from_bytes(out(&Seg::read(&a[0])).into_bytes()))
+        }),
+        ("seg_center", |a| {
             let s = Seg::read(&a[0]);
             Ok(Datum::from_f32(
                 ((s.lower as f64 + s.upper as f64) / 2.0) as f32,
             ))
-        },
-        "seg_lower" => |a| Ok(Datum::from_f32(Seg::read(&a[0]).lower)),
-        "seg_upper" => |a| Ok(Datum::from_f32(Seg::read(&a[0]).upper)),
-        "seg_size" => |a| {
+        }),
+        ("seg_lower", |a| Ok(Datum::from_f32(Seg::read(&a[0]).lower))),
+        ("seg_upper", |a| Ok(Datum::from_f32(Seg::read(&a[0]).upper))),
+        ("seg_size", |a| {
             let s = Seg::read(&a[0]);
             Ok(Datum::from_f32((s.upper - s.lower).abs()))
-        },
-        "seg_same" => cmpop!(==),
-        "seg_different" => cmpop!(!=),
-        "seg_lt" => cmpop!(<),
-        "seg_le" => cmpop!(<=),
-        "seg_gt" => cmpop!(>),
-        "seg_ge" => cmpop!(>=),
-        "seg_cmp" => |a| {
+        }),
+        ("seg_same", cmpop!(==)),
+        ("seg_different", cmpop!(!=)),
+        ("seg_lt", cmpop!(<)),
+        ("seg_le", cmpop!(<=)),
+        ("seg_gt", cmpop!(>)),
+        ("seg_ge", cmpop!(>=)),
+        ("seg_cmp", |a| {
             let (x, y) = segs(a);
             Ok(Datum::from_i32(cmp(&x, &y)?))
-        },
-        "seg_contains" => pred!(contains),
-        "seg_contained" => |a| {
+        }),
+        ("seg_contains", pred!(contains)),
+        ("seg_contained", |a| {
             let (x, y) = segs(a);
             Ok(Datum::from_bool(contains(&y, &x)))
-        },
-        "seg_overlap" => pred!(overlap),
-        "seg_left" => pred!(left),
-        "seg_over_left" => pred!(over_left),
-        "seg_right" => pred!(right),
-        "seg_over_right" => pred!(over_right),
-        "seg_union" => |a| {
+        }),
+        ("seg_overlap", pred!(overlap)),
+        ("seg_left", pred!(left)),
+        ("seg_over_left", pred!(over_left)),
+        ("seg_right", pred!(right)),
+        ("seg_over_right", pred!(over_right)),
+        ("seg_union", |a| {
             let (x, y) = segs(a);
             Ok(union(&x, &y).datum())
-        },
-        "seg_inter" => |a| {
+        }),
+        ("seg_inter", |a| {
             let (x, y) = segs(a);
             Ok(inter(&x, &y).datum())
-        },
-        "gseg_consistent" | "gseg_compress" | "gseg_decompress" | "gseg_penalty"
-        | "gseg_picksplit" | "gseg_union" | "gseg_same" => unsupported,
-        _ => return None,
-    })
+        }),
+        ("gseg_compress", unsupported),
+        ("gseg_decompress", unsupported),
+        ("gseg_penalty", unsupported),
+        ("gseg_picksplit", unsupported),
+        ("gseg_union", unsupported),
+        ("gseg_same", unsupported),
+    ]);
+    r.add(
+        "gseg_consistent",
+        Function::Gist(|_, _| Ok(Arc::new(SegGist))),
+    );
 }
 
 // --- GiST ---

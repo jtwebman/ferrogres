@@ -22,7 +22,6 @@ mod seg;
 
 pub use btree_gin::opclass as btree_gin;
 pub use btree_gist::opclass as btree_gist;
-pub use cube::CubeGist;
 pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 pub use intarray::{
     IntBigGist, IntGin, IntGist, NUMRANGES_DEFAULT as INT_NUMRANGES_DEFAULT,
@@ -32,7 +31,6 @@ pub use ltree::{
     ALtreeGist, ASIGLEN_DEFAULT as LTREE_ASIGLEN_DEFAULT, LtreeGist,
     SIGLEN_DEFAULT as LTREE_SIGLEN_DEFAULT,
 };
-pub use seg::SegGist;
 
 pub use ext::library_stem;
 use types::Builtin;
@@ -40,9 +38,12 @@ use types::Builtin;
 /// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
     citext::LIBRARY,
+    cube::LIBRARY,
+    earthdistance::LIBRARY,
     fuzzystrmatch::LIBRARY,
     isn::LIBRARY,
     pg_trgm::LIBRARY,
+    seg::LIBRARY,
 ];
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
@@ -51,8 +52,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
         "btree_gin" => btree_gin::lookup(symbol),
         "btree_gist" => btree_gist::lookup(symbol),
-        "cube" => cube::lookup(symbol),
-        "earthdistance" => earthdistance::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
         "_int" => intarray::lookup(symbol),
         "ltree" => ltree::lookup(symbol),
@@ -76,7 +75,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
             matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
         }
         "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(template_stub),
-        "seg" => seg::lookup(symbol),
         _ => None,
     }
 }
@@ -95,8 +93,6 @@ pub fn is_module(module: &str) -> bool {
         "btree_gin"
             | "btree_gist"
             | "pgcrypto"
-            | "cube"
-            | "earthdistance"
             | "hstore"
             | "tablefunc"
             // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
@@ -125,7 +121,6 @@ pub fn is_module(module: &str) -> bool {
             | "postgres_fdw"
             | "_int"
             | "ltree"
-            | "seg"
             // EXPLAIN and planner hooks: crates/query/src/modules.rs
             | "auto_explain"
             | "pg_overexplain"

@@ -3,11 +3,16 @@
 //! the point bit is set, the upper-right ones, all float8; the datum is the
 //! bytes after the varlena header) and its GiST opclass.
 
-use errors::{args, error, sqlstate};
+use ext::array::{Array, Elem};
+use ext::gist::{GistOpclass, Split};
+use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
 use std::cmp::Ordering;
-use types::array::{Array, Elem};
-use types::gist::{GistOpclass, Split};
-use types::{Builtin, Datum, Oid, Result};
+use std::sync::Arc;
+
+pub const LIBRARY: Library = Library {
+    name: "cube",
+    register,
+};
 
 const CUBE_MAX_DIM: usize = 100;
 const POINT_BIT: u32 = 0x8000_0000;
@@ -283,7 +288,7 @@ fn floats(l: &[&str]) -> Result<Vec<f64>> {
     // float8in_internal on each element of the comma-joined list
     let joined = l.join(",");
     l.iter()
-        .map(|s| types::float8in_internal(s, "cube", &joined).map(|r| r.0))
+        .map(|s| ext::float8in_internal(s, "cube", &joined).map(|r| r.0))
         .collect()
 }
 
@@ -365,7 +370,7 @@ fn parse(s: &str) -> Result<Cube> {
 }
 
 fn cube_in(a: &[Datum]) -> Result<Datum> {
-    ret(parse(types::verify_utf8(a[0].as_bytes())?)?)
+    ret(parse(ext::verify_utf8(a[0].as_bytes())?)?)
 }
 
 /// cube_out with `extra_float_digits` (the default, 1, in the plain builtin).
@@ -373,7 +378,7 @@ pub fn out(d: &Datum, extra_float_digits: i32) -> String {
     let c = Cube::read(d);
     let list = |ur: bool| {
         (0..c.dim)
-            .map(|i| types::float8out(if ur { c.ur(i) } else { c.ll(i) }, extra_float_digits))
+            .map(|i| ext::float8out(if ur { c.ur(i) } else { c.ll(i) }, extra_float_digits))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -780,58 +785,64 @@ fn ll_ur(a: &[Datum], f: fn(f64, f64) -> f64) -> Result<Datum> {
     }))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "cube_in" => cube_in,
-        "cube_out" => cube_out,
-        "cube_a_f8_f8" => cube_a_f8_f8,
-        "cube_a_f8" => cube_a_f8,
-        "cube_subset" => cube_subset,
-        "cube_eq" => |a| Ok(Datum::from_bool(cmp(a) == 0)),
-        "cube_ne" => |a| Ok(Datum::from_bool(cmp(a) != 0)),
-        "cube_lt" => |a| Ok(Datum::from_bool(cmp(a) < 0)),
-        "cube_gt" => |a| Ok(Datum::from_bool(cmp(a) > 0)),
-        "cube_le" => |a| Ok(Datum::from_bool(cmp(a) <= 0)),
-        "cube_ge" => |a| Ok(Datum::from_bool(cmp(a) >= 0)),
-        "cube_cmp" => |a| Ok(Datum::from_i32(cmp(a))),
-        "cube_contains" => |a| {
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("cube_in", cube_in),
+        ("cube_out", cube_out),
+        ("cube_a_f8_f8", cube_a_f8_f8),
+        ("cube_a_f8", cube_a_f8),
+        ("cube_subset", cube_subset),
+        ("cube_eq", |a| Ok(Datum::from_bool(cmp(a) == 0))),
+        ("cube_ne", |a| Ok(Datum::from_bool(cmp(a) != 0))),
+        ("cube_lt", |a| Ok(Datum::from_bool(cmp(a) < 0))),
+        ("cube_gt", |a| Ok(Datum::from_bool(cmp(a) > 0))),
+        ("cube_le", |a| Ok(Datum::from_bool(cmp(a) <= 0))),
+        ("cube_ge", |a| Ok(Datum::from_bool(cmp(a) >= 0))),
+        ("cube_cmp", |a| Ok(Datum::from_i32(cmp(a)))),
+        ("cube_contains", |a| {
             let (x, y) = cubes(a);
             Ok(Datum::from_bool(contains_v0(&x, &y)))
-        },
-        "cube_contained" => |a| {
+        }),
+        ("cube_contained", |a| {
             let (x, y) = cubes(a);
             Ok(Datum::from_bool(contains_v0(&y, &x)))
-        },
-        "cube_overlap" => |a| {
+        }),
+        ("cube_overlap", |a| {
             let (x, y) = cubes(a);
             Ok(Datum::from_bool(overlap_v0(&x, &y)))
-        },
-        "cube_union" => |a| {
+        }),
+        ("cube_union", |a| {
             let (x, y) = cubes(a);
             ret(union_v0(&x, &y))
-        },
-        "cube_inter" => |a| {
+        }),
+        ("cube_inter", |a| {
             let (x, y) = cubes(a);
             ret(inter(&x, &y))
-        },
-        "cube_size" => |a| Ok(Datum::from_f64(size(&Cube::read(&a[0])))),
-        "cube_distance" => |a| {
+        }),
+        ("cube_size", |a| {
+            Ok(Datum::from_f64(size(&Cube::read(&a[0]))))
+        }),
+        ("cube_distance", |a| {
             let (x, y) = cubes(a);
             Ok(Datum::from_f64(euclid(&x, &y)))
-        },
-        "distance_taxicab" => |a| {
+        }),
+        ("distance_taxicab", |a| {
             let (x, y) = cubes(a);
             Ok(Datum::from_f64(taxicab(&x, &y)))
-        },
-        "distance_chebyshev" => |a| {
+        }),
+        ("distance_chebyshev", |a| {
             let (x, y) = cubes(a);
             Ok(Datum::from_f64(chebyshev(&x, &y)))
-        },
-        "cube_is_point" => |a| Ok(Datum::from_bool(Cube::read(&a[0]).is_point())),
-        "cube_dim" => |a| Ok(Datum::from_i32(Cube::read(&a[0]).dim as i32)),
-        "cube_ll_coord" => |a| ll_ur(a, min),
-        "cube_ur_coord" => |a| ll_ur(a, max),
-        "cube_coord" => |a| {
+        }),
+        ("cube_is_point", |a| {
+            Ok(Datum::from_bool(Cube::read(&a[0]).is_point()))
+        }),
+        ("cube_dim", |a| {
+            Ok(Datum::from_i32(Cube::read(&a[0]).dim as i32))
+        }),
+        ("cube_ll_coord", |a| ll_ur(a, min)),
+        ("cube_ur_coord", |a| ll_ur(a, max)),
+        ("cube_coord", |a| {
             let (c, n) = (Cube::read(&a[0]), a[1].as_i32());
             if n <= 0 || n as i64 > 2 * c.dim as i64 {
                 return Err(error!(
@@ -845,22 +856,33 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
             } else {
                 c.x[n]
             }))
-        },
-        "cube_coord_llur" => {
+        }),
+        ("cube_coord_llur", {
             |a| coord_llur(&Cube::read(&a[0]), a[1].as_i32(), true).map(Datum::from_f64)
-        }
-        "cube_f8" => |a| ret(point(vec![a[0].as_f64()])),
-        "cube_f8_f8" => cube_f8_f8,
-        "cube_c_f8" => cube_c_f8,
-        "cube_c_f8_f8" => cube_c_f8_f8,
-        "cube_enlarge" => |a| ret(enlarge(&Cube::read(&a[0]), a[1].as_f64(), a[2].as_i32())),
+        }),
+        ("cube_f8", |a| ret(point(vec![a[0].as_f64()]))),
+        ("cube_f8_f8", cube_f8_f8),
+        ("cube_c_f8", cube_c_f8),
+        ("cube_c_f8_f8", cube_c_f8_f8),
+        ("cube_enlarge", |a| {
+            ret(enlarge(&Cube::read(&a[0]), a[1].as_f64(), a[2].as_i32()))
+        }),
         // the GiST support functions are the trait below; cube_send/recv
         // have no binary-protocol caller yet
-        "g_cube_consistent" | "g_cube_compress" | "g_cube_decompress" | "g_cube_penalty"
-        | "g_cube_picksplit" | "g_cube_union" | "g_cube_same" | "g_cube_distance" | "cube_recv"
-        | "cube_send" => unsupported,
-        _ => return None,
-    })
+        ("g_cube_compress", unsupported),
+        ("g_cube_decompress", unsupported),
+        ("g_cube_penalty", unsupported),
+        ("g_cube_picksplit", unsupported),
+        ("g_cube_union", unsupported),
+        ("g_cube_same", unsupported),
+        ("g_cube_distance", unsupported),
+        ("cube_recv", unsupported),
+        ("cube_send", unsupported),
+    ]);
+    r.add(
+        "g_cube_consistent",
+        Function::Gist(|_, _| Ok(Arc::new(CubeGist))),
+    );
 }
 
 fn unsupported(_: &[Datum]) -> Result<Datum> {
