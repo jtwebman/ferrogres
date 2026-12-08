@@ -104,25 +104,23 @@ pub(crate) fn column_opclass(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let vt = cat.base_type(valtype);
-    if let Some(ext::Function::Gist(f)) =
-        (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
-    {
-        return f(ecx, attoptions);
-    }
-    if p.probin.as_deref().map(contrib::library_stem) == Some("btree_gist") {
-        let order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
-            cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
-        } else {
-            Vec::new()
-        };
-        return Ok(Arc::from(
-            contrib::btree_gist(&p.prosrc, natts, &order).ok_or_else(|| unsupported(&o.opcname))?,
-        ));
-    }
-    if p.probin.as_deref().map(contrib::library_stem) == Some("hstore") {
-        return Ok(Arc::new(contrib::HstoreGist {
-            siglen: siglen.unwrap_or(contrib::HSTORE_SIGLEN_DEFAULT),
-        }));
+    match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
+        Some(ext::Function::Gist(f)) => return f(ecx, attoptions),
+        Some(ext::Function::GistIndexed(f)) => {
+            // btree_gist's enum opclass needs the type's sort order
+            let enum_order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
+                cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
+            } else {
+                Vec::new()
+            };
+            let b = ext::GistBuild {
+                options: attoptions,
+                natts,
+                enum_order: &enum_order,
+            };
+            return f(ecx, &b);
+        }
+        _ => {}
     }
     Ok(match p.prosrc.as_str() {
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
@@ -167,7 +165,7 @@ pub(crate) fn gist_index(
     c: &storage::Cluster,
     index: Oid,
 ) -> Result<GistIndex> {
-    gist_index_in(cat, c, index, &crate::funccmds::ExtCx(None))
+    gist_index_in(cat, c, index, &crate::funccmds::ExtCx::new(None))
 }
 
 /// `initGISTstate` with the session `ecx` (extension opclasses read GUCs).
@@ -299,7 +297,7 @@ impl GistKeys {
                 cat,
                 cx.cluster,
                 spec.indexid,
-                &crate::funccmds::ExtCx(Some(&cx.io)),
+                &crate::funccmds::ExtCx::new(Some(&cx.io)),
             )?)
         };
         Ok(GistKeys {

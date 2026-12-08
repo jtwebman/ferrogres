@@ -3,17 +3,16 @@
 //! cross-type conversions and comparison functions, indexed by the right
 //! operand's type code in the high bits of the strategy number).
 
-use std::any::Any;
-use types::datetime::timestamp::{
+use ext::datetime::{
+    DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
     timestamp_cmp_timestamptz_internal, timestamp2timestamptz_opt, timestamptz2timestamp_opt,
 };
-use types::datetime::{
-    DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
+use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_DEFAULT};
+use ext::{
+    BuiltinCx, DateTimeConfig, Datum, Function, Library, PgError, Registry, Result, builtin,
+    builtin_cx, error, sqlstate,
 };
-use types::gin::{GinOpclass, GinQuery, SEARCH_MODE_DEFAULT};
-use types::{Builtin, DateTimeConfig, Datum, Result, builtin};
-
-use errors::{error, sqlstate};
+use std::any::Any;
 
 type Cvt = fn(&Datum, &DateTimeConfig) -> Datum;
 
@@ -130,12 +129,12 @@ fn kind_of(ty: &str) -> Option<Kind> {
         "interval" => kind!(|| Datum::from_bytes(Interval::NOBEGIN.to_bytes().to_vec()), [None], ["interval_cmp"]),
         "macaddr" => kind!(|| zeros(6), [None], ["macaddr_cmp"]),
         "macaddr8" => kind!(|| zeros(8), [None], ["macaddr8_cmp"]),
-        "inet" | "cidr" => kind!(|| Datum::from_bytes(types::network::inet_in("0.0.0.0/0").expect("inet")), [None], ["network_cmp"]),
+        "inet" | "cidr" => kind!(|| Datum::from_bytes(ext::network::inet_in("0.0.0.0/0").expect("inet")), [None], ["network_cmp"]),
         "text" => kind!(empty, [None, Some(cvt_name_text)], ["bttextcmp", "btnametextcmp"]),
         "bpchar" => kind!(empty, [None], ["bpcharcmp"]),
         "char" => kind!(|| Datum::from_char(0), [None], ["btcharcmp"]),
         "bytea" => kind!(empty, [None], ["byteacmp"]),
-        "bit" | "varbit" => kind!(|| Datum::from_bytes(types::varbit::varbit_in("", -1).expect("varbit")), [None], ["bitcmp"]),
+        "bit" | "varbit" => kind!(|| Datum::from_bytes(ext::varbit::varbit_in("", -1).expect("varbit")), [None], ["bitcmp"]),
         // a zero-length value stands for the leftmost numeric (gin_numeric_cmp)
         "numeric" => kind!(empty, [None], ["numeric_cmp"]),
         // enum OID 0 is the leftmost (gin_enum_cmp)
@@ -150,8 +149,8 @@ fn kind_of(ty: &str) -> Option<Kind> {
 
 #[derive(Clone, Copy)]
 enum Cmp {
-    Plain(Builtin),
-    Cx(types::BuiltinCx),
+    Plain(ext::Builtin),
+    Cx(BuiltinCx),
 }
 
 struct QueryInfo {
@@ -203,7 +202,7 @@ impl GinOpclass for BtreeGin {
         };
         let typecmp = match builtin(name) {
             Some(f) => Cmp::Plain(f),
-            None => Cmp::Cx(types::builtin_cx(name).ok_or_else(|| bad_strategy(strategy))?),
+            None => Cmp::Cx(builtin_cx(name).ok_or_else(|| bad_strategy(strategy))?),
         };
         Ok(GinQuery {
             entries: vec![Some(entry)],
@@ -256,17 +255,11 @@ impl GinOpclass for BtreeGin {
     }
 }
 
-fn bad_strategy(s: u16) -> errors::PgError {
+fn bad_strategy(s: u16) -> PgError {
     error!(
         sqlstate::INTERNAL_ERROR,
         "unrecognized strategy number: %d", s as i32
     )
-}
-
-/// The opclass whose extractValue proc is `prosrc` (`gin_extract_value_<type>`).
-pub fn opclass(prosrc: &str) -> Option<Box<dyn GinOpclass>> {
-    let ty = prosrc.strip_prefix("gin_extract_value_")?;
-    Some(Box::new(BtreeGin { kind: kind_of(ty)? }))
 }
 
 fn unsupported(_: &[Datum]) -> Result<Datum> {
@@ -286,22 +279,37 @@ fn numeric_cmp(a: &[Datum]) -> Result<Datum> {
     }
 }
 
+// matches gin_enum_cmp
 fn enum_cmp(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_i32(a[0].as_oid().cmp(&a[1].as_oid()) as i32))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "gin_numeric_cmp" => numeric_cmp,
-        "gin_enum_cmp" => enum_cmp,
-        "gin_btree_consistent" => unsupported,
-        s => {
-            let ty = s
-                .strip_prefix("gin_extract_value_")
-                .or_else(|| s.strip_prefix("gin_extract_query_"))
-                .or_else(|| s.strip_prefix("gin_compare_prefix_"))?;
-            kind_of(ty)?;
-            unsupported
-        }
-    })
+fn gin_of(ty: &'static str) -> Result<Box<dyn GinOpclass>> {
+    Ok(Box::new(BtreeGin {
+        kind: kind_of(ty).expect("btree_gin type"),
+    }))
+}
+
+pub const LIBRARY: Library = Library {
+    name: "btree_gin",
+    register,
+};
+
+macro_rules! per_type {
+    ($r:ident; $($ty:literal)*) => {$(
+        $r.add(concat!("gin_extract_value_", $ty), Function::Gin(|_| gin_of($ty)));
+        $r.add(concat!("gin_extract_query_", $ty), Function::Strict(unsupported));
+        $r.add(concat!("gin_compare_prefix_", $ty), Function::Strict(unsupported));
+    )*};
+}
+
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("gin_numeric_cmp", numeric_cmp),
+        ("gin_enum_cmp", enum_cmp),
+        ("gin_btree_consistent", unsupported),
+    ]);
+    per_type!(r; "anyenum" "bit" "bool" "bpchar" "bytea" "char" "cidr" "date" "float4" "float8"
+        "inet" "int2" "int4" "int8" "interval" "macaddr" "macaddr8" "money" "name" "numeric"
+        "oid" "text" "time" "timestamp" "timestamptz" "timetz" "uuid" "varbit");
 }

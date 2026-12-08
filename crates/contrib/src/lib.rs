@@ -11,7 +11,7 @@ mod daitch_mokotoff_tables;
 mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
-pub mod hstore;
+mod hstore;
 mod intarray;
 mod isn;
 mod isn_tables;
@@ -20,18 +20,18 @@ mod pg_trgm;
 mod pgcrypto;
 mod seg;
 
-pub use btree_gin::opclass as btree_gin;
-pub use btree_gist::opclass as btree_gist;
 pub use ext::library_stem;
-pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 use types::Builtin;
 
 /// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
+    btree_gin::LIBRARY,
+    btree_gist::LIBRARY,
     citext::LIBRARY,
     cube::LIBRARY,
     earthdistance::LIBRARY,
     fuzzystrmatch::LIBRARY,
+    hstore::LIBRARY,
     intarray::LIBRARY,
     isn::LIBRARY,
     ltree::LIBRARY,
@@ -44,9 +44,6 @@ pub const LIBRARIES: &[ext::Library] = &[
 /// name of `probin` without directory and extension), if we have it.
 pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
-        "btree_gin" => btree_gin::lookup(symbol),
-        "btree_gist" => btree_gist::lookup(symbol),
-        "hstore" => hstore::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
         "dict_int" => {
@@ -81,10 +78,7 @@ fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        "btree_gin"
-            | "btree_gist"
-            | "hstore"
-            | "tablefunc"
+        "tablefunc"
             // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
             | "pageinspect"
             | "amcheck"

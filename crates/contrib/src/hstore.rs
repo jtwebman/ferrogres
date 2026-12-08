@@ -3,15 +3,17 @@
 //! `size_` (count | HS_FLAG_NEWVERSION), then an `HEntry` (u32 end offset,
 //! HENTRY_ISFIRST on the first, HENTRY_ISNULL on a null value's) for each
 //! key and each value, then the key and value bytes back to back.
-//! The functions that need the session (records, set-returning ones) are
-//! in crates/query/src/exec/hstorefuncs.rs on top of [`Hs`].
 
-use errors::{error, sqlstate};
+use ext::array::{Array, Elem};
+use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+use ext::gist::{GistOpclass, Split, int_option};
+use ext::util::{hash_bytes, hash_bytes_extended};
+use ext::{
+    Builtin, Cx, Datum, Function, Library, Oid, PgError, Registry, Result, Rows, Subscripting,
+    error, sqlstate,
+};
 use std::cmp::Ordering;
-use types::array::{Array, Elem};
-use types::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
-use types::gist::{GistOpclass, Split};
-use types::{Builtin, Datum, Oid, Result, hashfn};
+use std::sync::Arc;
 
 const HENTRY_ISFIRST: u32 = 0x8000_0000;
 const HENTRY_ISNULL: u32 = 0x4000_0000;
@@ -103,7 +105,7 @@ fn key_cmp(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
-fn too_long(what: &'static str) -> errors::PgError {
+fn too_long(what: &'static str) -> PgError {
     match what {
         "key" => error!(
             sqlstate::STRING_DATA_RIGHT_TRUNCATION,
@@ -146,7 +148,7 @@ impl Parser<'_> {
     fn eof(&self) -> bool {
         self.ptr >= self.s.len()
     }
-    fn syntax(&self) -> errors::PgError {
+    fn syntax(&self) -> PgError {
         // pg_mblen of the character at ptr
         let rest = &self.s[self.ptr..];
         let n = match rest[0] {
@@ -164,7 +166,7 @@ impl Parser<'_> {
             self.ptr as i32
         )
     }
-    fn unexpected_eof() -> errors::PgError {
+    fn unexpected_eof() -> PgError {
         error!(
             sqlstate::SYNTAX_ERROR,
             "syntax error in hstore: unexpected end of string"
@@ -401,7 +403,7 @@ fn array_keys(d: &Datum) -> Result<Vec<Vec<u8>>> {
     Ok(keys)
 }
 
-fn bad_subscripts() -> errors::PgError {
+fn bad_subscripts() -> PgError {
     error!(
         sqlstate::ARRAY_SUBSCRIPT_ERROR,
         "wrong number of array subscripts"
@@ -416,7 +418,7 @@ pub fn from_text(a: &[Option<Datum>]) -> Result<Option<Datum>> {
     Ok(Some(Hs(vec![(k.as_bytes().to_vec(), v)]).datum()))
 }
 
-fn null_key() -> errors::PgError {
+fn null_key() -> PgError {
     error!(
         sqlstate::NULL_VALUE_NOT_ALLOWED,
         "null value not allowed for hstore key"
@@ -670,7 +672,7 @@ fn cmp(a: &Datum, b: &Datum) -> i32 {
 // --- json ---
 
 fn is_valid_number(s: &[u8]) -> bool {
-    std::str::from_utf8(s).is_ok_and(types::json::lex::is_valid_json_number)
+    std::str::from_utf8(s).is_ok_and(ext::json::is_valid_json_number)
 }
 
 /// The `loose` guess: 't'/'f' are booleans, numbers are numbers.
@@ -685,8 +687,7 @@ fn loose_kind(v: &[u8]) -> Option<bool> {
 fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
     let h = Hs::read(&a[0]);
     let mut s = String::from("{");
-    let esc =
-        |s: &mut String, b: &[u8]| types::json::lex::escape_json(s, &String::from_utf8_lossy(b));
+    let esc = |s: &mut String, b: &[u8]| ext::json::escape_json(s, &String::from_utf8_lossy(b));
     for (i, (k, v)) in h.0.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -709,7 +710,7 @@ fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
 }
 
 fn to_jsonb(a: &[Datum], loose: bool) -> Result<Datum> {
-    use types::jsonb::{Jv, to_datum};
+    use ext::jsonb::{Jv, to_datum};
     let h = Hs::read(&a[0]);
     let mut obj = Vec::new();
     for (k, v) in &h.0 {
@@ -717,7 +718,7 @@ fn to_jsonb(a: &[Datum], loose: bool) -> Result<Datum> {
             None => Jv::Null,
             Some(v) if loose && loose_kind(v).is_some() => Jv::Bool(loose_kind(v).unwrap()),
             Some(v) if loose && is_valid_number(v) => {
-                Jv::Numeric(types::numeric_in(&String::from_utf8_lossy(v), -1)?)
+                Jv::Numeric(ext::numeric_in(&String::from_utf8_lossy(v), -1)?)
             }
             Some(v) => Jv::String(String::from_utf8_lossy(v).into_owned()),
         };
@@ -734,7 +735,7 @@ fn b(v: bool) -> Result<Datum> {
 
 /// The strict built-ins; `hstore_fetchval` and the set-returning /
 /// non-strict functions are [`native`].
-pub fn lookup(symbol: &str) -> Option<Builtin> {
+fn lookup(symbol: &str) -> Option<Builtin> {
     Some(match symbol {
         "hstore_in" => |a| Ok(parse(a[0].as_bytes())?.datum()),
         "hstore_out" => |a| Ok(Datum::from_bytes(out(&a[0]))),
@@ -773,9 +774,9 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         "hstore_lt" => |a| b(cmp(&a[0], &a[1]) < 0),
         "hstore_le" => |a| b(cmp(&a[0], &a[1]) <= 0),
         "hstore_cmp" => |a| Ok(Datum::from_i32(cmp(&a[0], &a[1]))),
-        "hstore_hash" => |a| Ok(Datum::from_i32(hashfn::hash_bytes(a[0].as_bytes()) as i32)),
+        "hstore_hash" => |a| Ok(Datum::from_i32(hash_bytes(a[0].as_bytes()) as i32)),
         "hstore_hash_extended" => |a| {
-            let h = hashfn::hash_bytes_extended(a[0].as_bytes(), a[1].as_i64() as u64);
+            let h = hash_bytes_extended(a[0].as_bytes(), a[1].as_i64() as u64);
             Ok(Datum::from_i64(h as i64))
         },
         // type ghstore: no input or output
@@ -799,8 +800,6 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         | "ghstore_picksplit"
         | "ghstore_union"
         | "ghstore_same"
-        | "ghstore_consistent"
-        | "gin_extract_hstore"
         | "gin_extract_hstore_query"
         | "gin_consistent_hstore"
         | "hstore_recv"
@@ -816,27 +815,9 @@ fn unsupported(_: &[Datum]) -> Result<Datum> {
     ))
 }
 
-/// Symbols implemented in crates/query (non-strict, set-returning or
-/// needing the session): bound there.
-pub fn is_native(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "hstore_fetchval"
-            | "hstore_from_text"
-            | "hstore_from_arrays"
-            | "hstore_from_record"
-            | "hstore_populate_record"
-            | "hstore_each"
-            | "hstore_skeys"
-            | "hstore_svals"
-            | "ghstore_options"
-            | "hstore_subscript_handler"
-    )
-}
-
 // --- GiST (hstore_gist.c) ---
 
-pub const SIGLEN_DEFAULT: usize = 16;
+const SIGLEN_DEFAULT: usize = 16;
 const ALLISTRUE: i32 = 0x04;
 
 /// A `ghstore` key: the flag word and, unless ALLISTRUE, `siglen` bytes.
@@ -927,7 +908,7 @@ impl HstoreGist {
     }
 }
 
-fn strategy_error(s: u16) -> errors::PgError {
+fn strategy_error(s: u16) -> PgError {
     error!(
         sqlstate::INTERNAL_ERROR,
         "Unsupported strategy number: %d", s as i32
@@ -1192,5 +1173,281 @@ mod tests {
         assert_eq!(cmp(&a, &a), 0);
         let cat = concat(&Hs::read(&a), &parse(b"b=>3").unwrap());
         assert_eq!(cat.0[1].1.as_deref(), Some(&b"3"[..]));
+    }
+}
+
+// --- functions with NULL results, set-returning ones, records (hstore_io.c, hstore_op.c) ---
+
+fn text(b: &[u8]) -> Datum {
+    Datum::from_bytes(b.to_vec())
+}
+
+fn rows(v: Vec<Vec<Option<Datum>>>) -> Result<Rows> {
+    Ok(Box::new(v.into_iter().map(Ok)))
+}
+
+fn each(_: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
+    let Some(d) = &a[0] else { return rows(vec![]) };
+    rows(
+        Hs::read(d)
+            .0
+            .into_iter()
+            .map(|(k, v)| vec![Some(text(&k)), v.map(Datum::from_bytes)])
+            .collect(),
+    )
+}
+
+fn skeys(_: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
+    match &a[0] {
+        Some(d) => rows(
+            Hs::read(d)
+                .0
+                .into_iter()
+                .map(|(k, _)| vec![Some(Datum::from_bytes(k))])
+                .collect(),
+        ),
+        None => rows(vec![]),
+    }
+}
+
+fn svals(_: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
+    match &a[0] {
+        Some(d) => rows(
+            Hs::read(d)
+                .0
+                .into_iter()
+                .map(|(_, v)| vec![v.map(Datum::from_bytes)])
+                .collect(),
+        ),
+        None => rows(vec![]),
+    }
+}
+
+/// `hstore_from_record`
+fn from_record(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let rec = match &a[0] {
+        Some(d) => cx.deform(d)?,
+        None => cx.null_record(cx.arg_type(0))?,
+    };
+    let mut pairs = Vec::new();
+    for (col, v) in rec.columns.iter().zip(&rec.values) {
+        // dropped columns have no type
+        if col.typid == 0 {
+            continue;
+        }
+        let key = col.name.as_bytes().to_vec();
+        let val = match v {
+            Some(d) => Some(cx.type_output(col.typid, d)?.into_bytes()),
+            None => None,
+        };
+        check_pair(&key, val.as_deref())?;
+        pairs.push((key, val));
+    }
+    Ok(Some(Hs::from_pairs(pairs).datum()))
+}
+
+/// `hstore_populate_record`
+fn populate_record(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let argtype = cx.arg_type(0);
+    if !cx.is_rowtype(argtype) {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "first argument must be a rowtype"
+        ));
+    }
+    let rec = a[0].as_ref();
+    let Some(hd) = &a[1] else {
+        return Ok(rec.cloned());
+    };
+    let h = Hs::read(hd);
+    if h.0.is_empty()
+        && let Some(r) = rec
+    {
+        return Ok(Some(r.clone()));
+    }
+    let mut rec_in = match rec {
+        Some(d) => cx.deform(d)?,
+        None => cx.null_record(argtype)?,
+    };
+    for i in 0..rec_in.columns.len() {
+        let col = rec_in.columns[i].clone();
+        if col.typid == 0 {
+            rec_in.values[i] = None;
+            continue;
+        }
+        let idx = h.find(col.name.as_bytes());
+        // a non-null record's other fields are assumed valid; a null one's
+        // go through the input function in case of a domain
+        if idx.is_none() && rec.is_some() {
+            continue;
+        }
+        rec_in.values[i] = match idx.and_then(|i| h.0[i].1.as_ref()) {
+            Some(v) => Some(cx.type_input(col.typid, &String::from_utf8_lossy(v), col.typmod)?),
+            None => {
+                cx.type_input_null(col.typid)?;
+                None
+            }
+        };
+    }
+    let d = cx.form(&rec_in)?;
+    if argtype != rec_in.typid {
+        cx.check_domain(argtype, Some(d.clone()))?;
+    }
+    Ok(Some(d))
+}
+
+// --- subscripting (hstore_subs.c) ---
+
+struct HstoreSubs;
+
+impl Subscripting for HstoreSubs {
+    // hstore_subscript_transform: one subscript, coerced to text; the result is text
+    fn types(&self, subscripts: usize, slice: bool) -> Result<(Oid, Oid)> {
+        if subscripts != 1 || slice {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "hstore allows only one subscript"
+            ));
+        }
+        Ok((TEXT.typ, TEXT.typ))
+    }
+
+    fn bad_subscript_type(&self) -> PgError {
+        error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "hstore subscript must have type text"
+        )
+    }
+
+    fn fetch(&self, container: Option<&Datum>, subs: &[Option<Datum>]) -> Result<Option<Datum>> {
+        match (container, &subs[0]) {
+            (Some(c), Some(k)) => Ok(fetchval_opt(c, k.as_bytes())),
+            _ => Ok(None),
+        }
+    }
+
+    fn assign(
+        &self,
+        container: Option<&Datum>,
+        subs: &[Option<Datum>],
+        new: Option<&Datum>,
+    ) -> Result<Datum> {
+        let Some(key) = &subs[0] else {
+            return Err(error!(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                "hstore subscript in assignment must not be null"
+            ));
+        };
+        let val = new.map(|d| d.as_bytes().to_vec());
+        let key = key.as_bytes().to_vec();
+        check_pair(&key, val.as_deref())?;
+        let one = Hs(vec![(key, val)]);
+        Ok(match container {
+            None => one.datum(),
+            Some(c) => concat(&Hs::read(c), &one).datum(),
+        })
+    }
+}
+
+// --- registration ---
+
+pub const LIBRARY: Library = Library {
+    name: "hstore",
+    register,
+};
+
+/// The strict symbols of [`lookup`].
+const STRICT: &[&str] = &[
+    "hstore_in",
+    "hstore_out",
+    "hstore_version_diag",
+    "hstore_exists",
+    "hstore_exists_any",
+    "hstore_exists_all",
+    "hstore_defined",
+    "hstore_delete",
+    "hstore_delete_array",
+    "hstore_delete_hstore",
+    "hstore_concat",
+    "hstore_contains",
+    "hstore_contained",
+    "hstore_from_array",
+    "hstore_to_json",
+    "hstore_to_json_loose",
+    "hstore_to_jsonb",
+    "hstore_to_jsonb_loose",
+    "hstore_to_array",
+    "hstore_to_matrix",
+    "hstore_slice_to_array",
+    "hstore_slice_to_hstore",
+    "hstore_akeys",
+    "hstore_avals",
+    "hstore_eq",
+    "hstore_ne",
+    "hstore_gt",
+    "hstore_ge",
+    "hstore_lt",
+    "hstore_le",
+    "hstore_cmp",
+    "hstore_hash",
+    "hstore_hash_extended",
+    "ghstore_in",
+    "ghstore_out",
+    "ghstore_compress",
+    "ghstore_decompress",
+    "ghstore_penalty",
+    "ghstore_picksplit",
+    "ghstore_union",
+    "ghstore_same",
+    "gin_extract_hstore_query",
+    "gin_consistent_hstore",
+    "hstore_recv",
+    "hstore_send",
+];
+
+fn register(r: &mut Registry) {
+    for s in STRICT {
+        r.add(s, Function::Strict(lookup(s).expect("hstore symbol")));
+    }
+    r.with_cx(&[
+        ("hstore_fetchval", |_, a| match (&a[0], &a[1]) {
+            (Some(h), Some(k)) => Ok(fetchval_opt(h, k.as_bytes())),
+            _ => Ok(None),
+        }),
+        ("hstore_from_text", |_, a| from_text(a)),
+        ("hstore_from_arrays", |_, a| from_arrays(a)),
+        ("hstore_from_record", from_record),
+        ("hstore_populate_record", populate_record),
+        ("ghstore_options", |_, _| Ok(None)),
+    ]);
+    r.add("hstore_each", Function::WithCxSet(each));
+    r.add("hstore_skeys", Function::WithCxSet(skeys));
+    r.add("hstore_svals", Function::WithCxSet(svals));
+    r.add(
+        "hstore_subscript_handler",
+        Function::Subscript(|| Arc::new(HstoreSubs)),
+    );
+    // support 2 (extractValue) of the GIN opclass, support 1 (consistent) of the GiST one
+    r.add(
+        "gin_extract_hstore",
+        Function::Gin(|_| Ok(Box::new(HstoreGin))),
+    );
+    r.add(
+        "ghstore_consistent",
+        Function::Gist(|_, o| {
+            Ok(Arc::new(HstoreGist {
+                siglen: int_option(o, "siglen").unwrap_or(SIGLEN_DEFAULT),
+            }))
+        }),
+    );
+}
+
+#[cfg(test)]
+mod register_tests {
+    #[test]
+    fn strict_symbols_resolve() {
+        for s in super::STRICT {
+            assert!(super::lookup(s).is_some(), "{s}");
+        }
     }
 }

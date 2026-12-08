@@ -1651,7 +1651,12 @@ fn gin_refind_parent(r: &Rel, parentblk: u32, child: u32) -> Result<Option<Vec<u
 fn gin_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let r = open_index(cx, a, GIN_AM_OID)?;
     let name = r.name.as_str();
-    let g = crate::ginutil::gin_info(cx.io.cat, r.cluster, r.relid, &crate::funccmds::ExtCx(None))?;
+    let g = crate::ginutil::gin_info(
+        cx.io.cat,
+        r.cluster,
+        r.relid,
+        &crate::funccmds::ExtCx::new(None),
+    )?;
     let ix = &g.ix;
     let mut leafdepth = -1;
     let mut stack = vec![GinItem::<Vec<u8>> {

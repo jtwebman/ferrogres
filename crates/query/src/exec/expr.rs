@@ -56,6 +56,8 @@ pub enum ExprState {
         f: ext::CxFn,
         strict: bool,
         args: Vec<ExprState>,
+        argtypes: Vec<Oid>,
+        rettype: Oid,
     },
     /// A record-returning function outside FROM: its (single) row.
     RowCall(Box<SetCall>),
@@ -230,8 +232,8 @@ pub struct SubscriptState {
     jsonb: Option<Vec<bool>>,
     /// raw_array_subscript_handler: the container's fixed `typlen`.
     fixed: Option<i32>,
-    /// contrib/hstore's `hstore_subscript_handler`.
-    hstore: bool,
+    /// An extension's subscripting handler ([`ext::Subscripting`]).
+    ext: Option<std::sync::Arc<dyn ext::Subscripting>>,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -354,7 +356,10 @@ impl SetCall {
                 };
                 f(&cx, &vals)?
             }
-            SetImpl::Ext(f) => f(&crate::funccmds::ExtCx(Some(io)), &vals)?,
+            SetImpl::Ext(f) => f(
+                &crate::funccmds::ExtCx::call(io, &self.argtypes, self.rettype),
+                &vals,
+            )?,
             SetImpl::Sql(s) => {
                 let (rows, tuple) = s.rows(row, cx)?;
                 let rettype = io.cat.base_type(self.rettype);
@@ -1232,7 +1237,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 },
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
-                Impl::Ext(f) => ExprState::Ext { f, strict, args },
+                Impl::Ext(f) => ExprState::Ext {
+                    f,
+                    strict,
+                    args,
+                    argtypes,
+                    rettype,
+                },
                 Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
                     // pg_column_size of anything but a column is its in-memory size
                     f: match (cat.proc(f.funcid), args.first()) {
@@ -1317,6 +1328,8 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                             f,
                             strict,
                             args: all(&o.args)?,
+                            argtypes: o.args.iter().map(Expr::typ).collect(),
+                            rettype: o.opresulttype,
                         });
                     }
                     _ => {}
@@ -1515,7 +1528,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     .as_ref()
                     .is_some_and(is_assignment_indirection),
                 elem: elem_info(cat, r.refelemtype)?,
-                hstore: is_hstore_container(cat, r.refcontainertype),
+                ext: ext_subscripting(cat, r.refcontainertype),
                 fixed: cat
                     .typ(r.refcontainertype)
                     .filter(|t| t.typsubscript == RAW_ARRAY_SUBSCRIPT_HANDLER)
@@ -1864,7 +1877,13 @@ impl ExprState {
                 };
                 (n.f)(&cx, &vals)?
             }
-            ExprState::Ext { f, strict, args } => {
+            ExprState::Ext {
+                f,
+                strict,
+                args,
+                argtypes,
+                rettype,
+            } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     let v = ev(a)?;
@@ -1873,7 +1892,7 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
-                f(&crate::funccmds::ExtCx(Some(io)), &vals)?
+                f(&crate::funccmds::ExtCx::call(io, argtypes, *rettype), &vals)?
             }
             ExprState::Distinct(f, ab) => match (ev(&ab[0])?, ev(&ab[1])?) {
                 (None, None) => Some(Datum::from_bool(false)),
@@ -2306,15 +2325,17 @@ pub const JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
 /// `raw_array_subscript_handler`.
 pub const RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 
-/// Whether `typ`'s subscripting handler is contrib/hstore's.
-pub(crate) fn is_hstore_container(cat: &CatalogSnapshot, typ: Oid) -> bool {
-    cat.typ(typ).is_some_and(|t| {
-        t.typsubscript > 16384
-            && cat.proc(t.typsubscript).is_some_and(|p| {
-                p.prosrc == "hstore_subscript_handler"
-                    && p.probin.as_deref().map(contrib::library_stem) == Some("hstore")
-            })
-    })
+/// `typ`'s subscripting handler when it is an extension's.
+pub(crate) fn ext_subscripting(
+    cat: &CatalogSnapshot,
+    typ: Oid,
+) -> Option<std::sync::Arc<dyn ext::Subscripting>> {
+    let t = cat.typ(typ).filter(|t| t.typsubscript > 16384)?;
+    let p = cat.proc(t.typsubscript)?;
+    match crate::funccmds::ext_function(cat, p.probin.as_deref()?, &p.prosrc)? {
+        ext::Function::Subscript(f) => Some(f()),
+        _ => None,
+    }
 }
 
 impl SubscriptState {
@@ -2373,37 +2394,26 @@ impl SubscriptState {
         Ok(Some(jsonb::to_datum(&jf::set_element(&src, &path, &new)?)?))
     }
 
-    /// `ExecEvalSubscriptingRef` with hstore_subs.c's fetch and assign.
-    fn eval_hstore(
+    /// `ExecEvalSubscriptingRef` with an extension's handler.
+    fn eval_ext(
         &self,
+        h: &dyn ext::Subscripting,
         row: &[Option<Datum>],
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
-        use contrib::hstore::{self as hs, Hs};
         let ev = |e: &ExprState| e.eval(row, cx, case);
         let container = ev(&self.container)?;
-        let key = match self.upper[0].as_ref().map(ev).transpose()?.flatten() {
-            Some(k) => k,
-            None if self.assign.is_some() => {
-                return Err(error!(
-                    sqlstate::NULL_VALUE_NOT_ALLOWED,
-                    "hstore subscript in assignment must not be null"
-                ));
-            }
-            None => return Ok(None),
-        };
+        let subs = self
+            .upper
+            .iter()
+            .map(|e| e.as_ref().map(ev).transpose().map(Option::flatten))
+            .collect::<Result<Vec<_>>>()?;
         let Some(assign) = &self.assign else {
-            return Ok(container.and_then(|c| hs::fetchval_opt(&c, key.as_bytes())));
+            return h.fetch(container.as_ref(), &subs);
         };
-        let val = ev(assign)?.map(|d| d.as_bytes().to_vec());
-        let key = key.as_bytes().to_vec();
-        hs::check_pair(&key, val.as_deref())?;
-        let one = Hs(vec![(key, val)]);
-        Ok(Some(match container {
-            None => one.datum(),
-            Some(c) => hs::concat(&Hs::read(&c), &one).datum(),
-        }))
+        let new = ev(assign)?;
+        h.assign(container.as_ref(), &subs, new.as_ref()).map(Some)
     }
 
     /// Fixed-length arrays (arrayfuncs.c `array_get_element`/`array_set_element`
@@ -2496,8 +2506,8 @@ impl SubscriptState {
         if let Some(ints) = &self.jsonb {
             return self.eval_jsonb(ints, row, cx, case);
         }
-        if self.hstore {
-            return self.eval_hstore(row, cx, case);
+        if let Some(h) = &self.ext {
+            return self.eval_ext(h.as_ref(), row, cx, case);
         }
         let ev = |e: &ExprState| e.eval(row, cx, case);
         let container = ev(&self.container)?;

@@ -236,7 +236,10 @@ fn call_internal(
         Impl::Builtin(f) => f(&vals()).map(Some),
         Impl::Cx(f) => f(&vals(), cx.dt).map(Some),
         Impl::Full(f) => f(&args, cx.dt),
-        Impl::Ext(f) => f(&crate::funccmds::ExtCx(Some(cx)), &args),
+        Impl::Ext(f) => {
+            let argtypes = (cx.cat.proc(funcid)).map_or(Vec::new(), |p| p.proargtypes.clone());
+            f(&crate::funccmds::ExtCx::call(cx, &argtypes, rettype), &args)
+        }
         Impl::Native(Native::Scalar(f)) => {
             let mut argtypes = cx
                 .cat

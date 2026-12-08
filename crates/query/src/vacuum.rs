@@ -1009,7 +1009,7 @@ fn lazy_vacuum_rel(
         old_rel_pages: r.relpages.max(0) as u32,
         old_rel_tuples: r.reltuples as f64,
     };
-    let no_session = &crate::funccmds::ExtCx(None);
+    let no_session = &crate::funccmds::ExtCx::new(None);
     let mwm = ctx.guc.guc().int("maintenance_work_mem").max(64) as usize;
     // (index pages, index tuples) of each bulk delete
     let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
