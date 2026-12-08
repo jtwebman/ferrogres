@@ -104,20 +104,23 @@ pub(crate) fn column_opclass(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let vt = cat.base_type(valtype);
-    if let Some(ext::Function::Gist(f)) =
-        (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
-    {
-        return f(ecx, attoptions);
-    }
-    if p.probin.as_deref().map(contrib::library_stem) == Some("btree_gist") {
-        let order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
-            cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
-        } else {
-            Vec::new()
-        };
-        return Ok(Arc::from(
-            contrib::btree_gist(&p.prosrc, natts, &order).ok_or_else(|| unsupported(&o.opcname))?,
-        ));
+    match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
+        Some(ext::Function::Gist(f)) => return f(ecx, attoptions),
+        Some(ext::Function::GistIndexed(f)) => {
+            // btree_gist's enum opclass needs the type's sort order
+            let enum_order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
+                cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
+            } else {
+                Vec::new()
+            };
+            let b = ext::GistBuild {
+                options: attoptions,
+                natts,
+                enum_order: &enum_order,
+            };
+            return f(ecx, &b);
+        }
+        _ => {}
     }
     if p.probin.as_deref().map(contrib::library_stem) == Some("hstore") {
         return Ok(Arc::new(contrib::HstoreGist {

@@ -12,14 +12,19 @@
 //! ponytail: text keys compare bytewise (C collation) and assume a UTF-8
 //! database for the common-prefix length.
 
-use errors::{error, sqlstate};
+use ext::datetime::{
+    Interval, TimeTz, date, interval_cmp, interval_mi, interval_um, timestamp_mi,
+    timestamp_not_finite,
+};
+use ext::gist::{GistOpclass, Split};
+use ext::util::pg_qsort;
+use ext::varbit::bitcmp;
+use ext::{
+    Datum, Function, GistBuild, Library, Oid, PgError, Registry, Result, error, float4_cmp,
+    float8_cmp, numeric_cmp, sqlstate,
+};
 use std::cmp::Ordering;
-use types::datetime::date::date_mi;
-use types::datetime::timestamp::{interval_cmp, interval_mi, interval_um, timestamp_mi};
-use types::datetime::{Interval, TimeTz, timestamp_not_finite};
-use types::gist::{GistOpclass, Split};
-use types::tsearch::pg_qsort;
-use types::{Builtin, Datum, Oid, Result, float4_cmp, float8_cmp};
+use std::sync::Arc;
 
 const BT_LT: u16 = 1;
 const BT_LE: u16 = 2;
@@ -117,19 +122,15 @@ impl T {
     }
 }
 
-/// The GiST opclass for the `gbt_<ty>_consistent` function `prosrc`; `natts`
-/// is the number of columns of the index (penalties scale by it).
-pub fn opclass(
-    prosrc: &str,
-    natts: usize,
-    enum_order: &[(Oid, f32)],
-) -> Option<Box<dyn GistOpclass>> {
-    let ty = prosrc.strip_prefix("gbt_")?.strip_suffix("_consistent")?;
-    let t = type_of(ty)?;
-    Some(if t.is_var() {
-        Box::new(VarOps::new(t, natts))
+/// The GiST opclass of `gbt_<ty>_consistent`; `natts`, the number of columns of
+/// the index, scales the penalties.
+fn gist_of(ty: &str, b: &GistBuild) -> Result<Arc<dyn GistOpclass>> {
+    let (natts, enum_order) = (b.natts, b.enum_order);
+    let t = type_of(ty).expect("btree_gist type");
+    Ok(if t.is_var() {
+        Arc::new(VarOps::new(t, natts))
     } else {
-        Box::new(NumOps {
+        Arc::new(NumOps {
             t,
             natts,
             enum_order: enum_order.iter().copied().collect(),
@@ -403,9 +404,7 @@ impl NumOps {
             T::F4 => float_dist(f32_of(a) as f64, f32_of(b) as f64, false)?,
             T::F8 => float_dist(f64_of(a), f64_of(b), true)?,
             T::Date => (i32_of(a) as i64 - i32_of(b) as i64).abs() as f64,
-            T::Time => {
-                interval_to_sec(&types::datetime::date::time_mi_time(i64_of(a), i64_of(b))).abs()
-            }
+            T::Time => interval_to_sec(&date::time_mi_time(i64_of(a), i64_of(b))).abs(),
             T::Ts | T::Tstz => {
                 let (x, y) = (i64_of(a), i64_of(b));
                 if timestamp_not_finite(x) || timestamp_not_finite(y) {
@@ -748,7 +747,7 @@ impl VarOps {
                 let tl = |x: &[u8]| x.iter().rposition(|&c| c != b' ').map_or(0, |p| p + 1);
                 a[..tl(a)].cmp(&b[..tl(b)])
             }
-            T::Numeric => types::numeric_cmp(a, b),
+            T::Numeric => numeric_cmp(a, b),
             _ => a.cmp(b),
         }
     }
@@ -756,7 +755,7 @@ impl VarOps {
     /// `f_gt` and friends (leaf comparisons: bit strings compare as bit strings).
     fn leaf_cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
         if self.t == T::Bit {
-            types::varbit::bitcmp(a, b).cmp(&0)
+            bitcmp(a, b).cmp(&0)
         } else {
             self.cmp(a, b)
         }
@@ -1090,7 +1089,7 @@ fn translate_cmptype(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_i16(s as i16))
 }
 
-fn range_err(what: &str) -> errors::PgError {
+fn range_err(what: &str) -> PgError {
     error!(
         sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
         "%s out of range", what
@@ -1167,11 +1166,11 @@ fn float8_dist(a: &[Datum]) -> Result<Datum> {
 }
 fn date_dist(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_i32(
-        date_mi(a[0].as_i32(), a[1].as_i32())?.abs(),
+        date::date_mi(a[0].as_i32(), a[1].as_i32())?.abs(),
     ))
 }
 fn time_dist(a: &[Datum]) -> Result<Datum> {
-    let i = types::datetime::date::time_mi_time(a[0].as_i64(), a[1].as_i64());
+    let i = date::time_mi_time(a[0].as_i64(), a[1].as_i64());
     Ok(Datum::from_bytes(abs_interval(i)?.to_bytes().to_vec()))
 }
 fn ts_dist(a: &[Datum]) -> Result<Datum> {
@@ -1196,43 +1195,53 @@ fn interval_dist(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_bytes(abs_interval(d)?.to_bytes().to_vec()))
 }
 
-/// The C symbols of btree_gist.sql: the GiST support functions only run
-/// inside the access method ([`opclass`]).
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "gbtreekey_in" => gbtreekey_in,
-        "gbtreekey_out" => gbtreekey_out,
-        "gist_translate_cmptype_btree" => translate_cmptype,
-        "int2_dist" => int2_dist,
-        "int4_dist" => int4_dist,
-        "int8_dist" => int8_dist,
-        "cash_dist" => cash_dist,
-        "oid_dist" => oid_dist,
-        "float4_dist" => float4_dist,
-        "float8_dist" => float8_dist,
-        "date_dist" => date_dist,
-        "time_dist" => time_dist,
-        "ts_dist" | "tstz_dist" => ts_dist,
-        "interval_dist" => interval_dist,
-        "gbt_decompress" | "gbt_var_decompress" | "gbt_var_fetch" => unsupported,
-        s => {
-            let rest = s.strip_prefix("gbt_")?;
-            let (ty, f) = rest.rsplit_once('_')?;
-            type_of(ty)?;
-            matches!(
-                f,
-                "consistent"
-                    | "union"
-                    | "compress"
-                    | "decompress"
-                    | "penalty"
-                    | "picksplit"
-                    | "same"
-                    | "distance"
-                    | "fetch"
-                    | "sortsupport"
-            )
-            .then_some(unsupported as Builtin)?
-        }
-    })
+pub const LIBRARY: Library = Library {
+    name: "btree_gist",
+    register,
+};
+
+macro_rules! per_type {
+    ($r:ident; $($ty:literal)*) => {$(
+        $r.add(
+            concat!("gbt_", $ty, "_consistent"),
+            Function::GistIndexed(|_, b| gist_of($ty, b)),
+        );
+        $r.strict(&[
+            (concat!("gbt_", $ty, "_union"), unsupported),
+            (concat!("gbt_", $ty, "_compress"), unsupported),
+            (concat!("gbt_", $ty, "_decompress"), unsupported),
+            (concat!("gbt_", $ty, "_penalty"), unsupported),
+            (concat!("gbt_", $ty, "_picksplit"), unsupported),
+            (concat!("gbt_", $ty, "_same"), unsupported),
+            (concat!("gbt_", $ty, "_distance"), unsupported),
+            (concat!("gbt_", $ty, "_fetch"), unsupported),
+            (concat!("gbt_", $ty, "_sortsupport"), unsupported),
+        ]);
+    )*};
+}
+
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("gbtreekey_in", gbtreekey_in),
+        ("gbtreekey_out", gbtreekey_out),
+        ("gist_translate_cmptype_btree", translate_cmptype),
+        ("int2_dist", int2_dist),
+        ("int4_dist", int4_dist),
+        ("int8_dist", int8_dist),
+        ("cash_dist", cash_dist),
+        ("oid_dist", oid_dist),
+        ("float4_dist", float4_dist),
+        ("float8_dist", float8_dist),
+        ("date_dist", date_dist),
+        ("time_dist", time_dist),
+        ("ts_dist", ts_dist),
+        ("tstz_dist", ts_dist),
+        ("interval_dist", interval_dist),
+        ("gbt_decompress", unsupported),
+        ("gbt_var_decompress", unsupported),
+        ("gbt_var_fetch", unsupported),
+    ]);
+    per_type!(r; "bool" "int2" "int4" "int8" "oid" "enum" "float4" "float8" "date" "time"
+        "timetz" "ts" "tstz" "cash" "intv" "macad" "macaddr" "macad8" "uuid" "inet" "text" "bpchar"
+        "bytea" "bit" "varbit" "numeric");
 }

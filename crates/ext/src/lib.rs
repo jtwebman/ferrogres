@@ -53,6 +53,8 @@
 //! function 2 (extractValue); [`Function::Gist`] builds a
 //! [`gist::GistOpclass`] under support function 1 (consistent), with the
 //! column's opclass options (`siglen=…`, read with [`gist::int_option`]).
+//! [`Function::GistIndexed`] is the same with a [`GistBuild`] (options plus
+//! the index's column count and, for enum columns, the sort order).
 //! When support function 2 is a core function (intarray's GIN uses
 //! `ginarrayextract`), register the [`Function::Gin`] under support
 //! function 3 (extractQuery) instead. The builders get a [`Cx`] (no
@@ -128,7 +130,8 @@ use std::sync::Arc;
 
 pub use errors::{self, PgError, Result, args, error, sqlstate};
 pub use types::{
-    Builtin, BuiltinCx, CaseMode, DateTimeConfig, Datum, Oid, builtin, builtin_cx, digest, float4in, float8in_internal, float8out, geo, typoid,
+    Builtin, BuiltinCx, CaseMode, DateTimeConfig, Datum, Oid, builtin, builtin_cx, digest,
+    float4_cmp, float4in, float8_cmp, float8in_internal, float8out, geo, numeric_cmp, typoid,
     unicode_case, verify_utf8,
 };
 
@@ -152,10 +155,12 @@ pub mod mb {
 /// conversions the btree opclasses need.
 pub mod datetime {
     pub use types::datetime::timestamp::{
-        timestamp_cmp_timestamptz_internal, timestamp2timestamptz_opt, timestamptz2timestamp_opt,
+        interval_cmp, interval_mi, interval_um, timestamp_cmp_timestamptz_internal, timestamp_mi,
+        timestamp2timestamptz_opt, timestamptz2timestamp_opt,
     };
     pub use types::datetime::{
         DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
+        timestamp_not_finite,
     };
 }
 
@@ -166,7 +171,7 @@ pub mod network {
 
 /// `bit varying` values (`types::varbit`).
 pub mod varbit {
-    pub use types::varbit::varbit_in;
+    pub use types::varbit::{bitcmp, varbit_in};
 }
 
 /// GIN operator classes (`types::gin`).
@@ -241,6 +246,19 @@ pub type CxFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Option<Datum>>;
 pub type GinFn = fn(&dyn Cx) -> Result<Box<dyn gin::GinOpclass>>;
 /// With the column's opclass options (`name=value`).
 pub type GistFn = fn(&dyn Cx, &[String]) -> Result<Arc<dyn gist::GistOpclass>>;
+/// What a GiST builder that depends on the index itself gets besides the
+/// [`Cx`] (btree_gist: penalties scale with the column count, the enum
+/// opclass needs the sort order).
+pub struct GistBuild<'a> {
+    /// The column's opclass options (`name=value`).
+    pub options: &'a [String],
+    /// Number of columns of the index.
+    pub natts: usize,
+    /// `(enum oid, pg_enum.enumsortorder)` of the indexed column's enum
+    /// type; filled only for the support function `gbt_enum_consistent`.
+    pub enum_order: &'a [(Oid, f32)],
+}
+pub type GistIndexFn = fn(&dyn Cx, &GistBuild) -> Result<Arc<dyn gist::GistOpclass>>;
 
 /// What a C symbol of an extension's script is.
 #[derive(Clone, Copy)]
@@ -253,6 +271,8 @@ pub enum Function {
     Gin(GinFn),
     /// A GiST opclass, under its consistent (support 1) symbol.
     Gist(GistFn),
+    /// Like `Gist`, with the index's shape ([`GistBuild`]).
+    GistIndexed(GistIndexFn),
 }
 
 /// The symbols of one library, for one database.
