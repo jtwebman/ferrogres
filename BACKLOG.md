@@ -2382,7 +2382,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test with a snapshot held in another database shows the same VM bits, VACUUM VERBOSE removable counts and pg_check_visible output as stock.
 
 ### P1-344 plan advice / overexplain leftovers from P1-341
-- status: todo
+- status: doing (p1-344)
 - deps: P1-341
 - owns: crates/query/src/plan_advice.rs, crates/query/src/plan (per-rel path masks, disabled_nodes on Plan), crates/query/src/explain
 - do: (1) per-rel PGS_GATHER/GATHER_MERGE/CONSIDER_NONPARTIAL masks so GATHER/NO_GATHER advice is enforced (gather 16 hunks); (2) PARTITIONWISE advice (13 hunks); (3) Plan carries disabled_nodes from Path so EXPLAIN prints "Disabled: true" for advice-disabled nodes (scan ~10, join_order ~4); (4) feedback flags inapplicable/conflicting; (5) @plan-name advice, unnamed_subquery naming, DO_NOT_SCAN for alternative subplans/MinMaxAgg; (6) all-joins-denied picks hash join where stock picks nested loop; (7) pg_overexplain: elided nodes + subquery/inheritance RTEs in the flat range table, Parallel Safe, extParam/allParam, Executor Parameter Types `0` not `none`, Merge Append vs Append, Gather Disabled Nodes 2 vs 0, alias column lists `v (id, name, genus)`.
