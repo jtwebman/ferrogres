@@ -8,7 +8,6 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - main (batch-1207m): regress **241/243** (join, partition_join), isolation **139/139**, contrib **119/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary 363 tests green. Batch check: `(scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
 - No agents in flight. Two paused, unmerged task branches (state in their entries):
-  2. **p1-348** (on top of merged p1-347): join 50->44 hunks; needs cargo test -p query, a join_348 stock test, re-check of planner files, then resume the PHV group or merge as a partial.
 - Decided 2026-12-08: contrib moves onto the public Rust extension API (plan.md Extensions; P8-1..P8-4). P8-1 (Opus) goes next when a slot frees.
 - Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -2432,11 +2431,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks match.
 
 ### P1-348 join leftovers from P1-347 (PHV / lateral pull-up display)
-- status: doing (p1-348, resumed 2026-12-08; was paused, unmerged branch p1-348 (on p1-347), 4 commits: join 50->44, partition_join 1. Before merge: cargo test -p query, full stock binary, a join_348 stock test next to join_347, re-run planner files (equivclass/subselect/inherit/partition_prune/memoize/union/join_hash/partition_join/select_parallel/with 0, aggregates 6) after commits 3-4. Left in PHV group: whole-row join read above outer join wrapped per column not as one PHV (3894, 3927); merged-column coercion wraps bare 1 (3859); grouping sets keep VALUES RESULT (4715, 10393); constant PHV eval level, see paramassign.c ~572/669 (4836, 4860); PHV evaluated too high (10236, 10268, 6059); Subquery Scan/InitPlan shape (4491, 4802, 4892, 4935). Scratch: worktree agent-a611ab49a5ad06d6d build/scratch/mini.sh)
+- status: done (join 50->34 hunks, partition_join 1; stock join_348. pullup.rs: nulled whole-row join ref = one PHV; coerced/FULL JOIN USING merged column above a nulling outer join = one PHV (var.c add_nullingrels_if_needed); grouping-sets pull-up wraps computed outputs in PHVs (REPLACE_WRAP_ALL), drops FROM-less RESULT; merge_level offsets syn join markers; map_exprs walkers in nodes/read.rs. Left -> P1-349)
 - deps: P1-347
 - owns: crates/query/src/plan (prepjointree pull-up of LATERAL subqueries, PHV wrapping, setrefs), crates/query/src/explain
 - do: from P1-347 (join 50 hunks, partition_join 1): biggest group is PHV/lateral pull-up display (19 hunks: `(1)` vs `'1'::bigint`, Result RTE not removed, extra NULL outputs, Subquery Scan not pulled up): join 3859, 3894, 3927, 4491, 4655, 4715, 4733, 4802, 4836, 4860, 4892, 4935, 6059, 10236, 10268, 10361, 10393, 11576, 11617; overlaps P1-339's lateral pull-up item. Other groups: join order/cost 4258 (never forms {i41}+{i81,i42}), 6175, 6241, 6877, 7799, 5655; SubPlan/InitPlan numbering of sublinks copied with PHVs 7588, 7611, 7703, 7730; Memoize 7527, 10452; join removal over grouping-set subqueries 7879, 7911; self-join elimination 9867, 9881; parallel 3094; backward index scan for eager partial agg 2840; outer-join WHERE quals as EC members 5685; whole-row column_udt_usage.* 5029; function-scan PHV order 9541; lateral UNION ALL quals pushed into members 10845, 10879; partition_join 1710 (Result between Sort and non-projecting Append, EXPLAIN text only). GEQO variant of partition_join 939 picks another order when run alone.
 - done when: the PHV/lateral group matches; join hunks < 35.
+
+### P1-349 join leftovers from P1-348
+- status: todo
+- deps: P1-348
+- owns: crates/query/src/plan, crates/query/src/explain
+- do: join 34 hunks. PHV group: 4491 (volatile lateral ss0 stays Subquery Scan with PHV at its scan; we flatten to Result showing $0), 4802 (COALESCE(t.i,(1)) evaluated too high), 4836/4860 (constant PHV at the nestloop's left rel, paramassign.c identify_current_nestloop_params; our join search waits for the full eval set), 4892/4935 (PHVs with SubLinks: second InitPlan expr_2, keep Subquery Scan ss1), 10393 (grouping sets + nulled whole-row PHV; wrap skipped under outer joins). Join order/cost 4258, 5655, 6175, 6241, 6877, 7799; SubPlan numbering 7588, 7611, 7703, 7730; Memoize 7527, 7543, 10452; join removal 7879, 7911; self-join elimination 9867, 9881; parallel 3094; backward index scan 2840/2851; outer-join WHERE as EC members 5685; column_udt_usage.* 5029; function-scan PHV order 9541; lateral UNION ALL quals 10845, 10855, 10879; partition_join 1710. Scratch: build/scratch/mini.sh, q.sh in the old p1-348 worktree pattern.
+- done when: join hunks < 20.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
