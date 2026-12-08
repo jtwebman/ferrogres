@@ -35,10 +35,14 @@ pub use ltree::{
 pub use seg::SegGist;
 
 pub use ext::library_stem;
-use types::{Builtin, BuiltinFull};
+use types::Builtin;
 
 /// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
-pub const LIBRARIES: &[ext::Library] = &[citext::LIBRARY, pg_trgm::LIBRARY];
+pub const LIBRARIES: &[ext::Library] = &[
+    citext::LIBRARY,
+    fuzzystrmatch::LIBRARY,
+    pg_trgm::LIBRARY,
+];
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
 /// name of `probin` without directory and extension), if we have it.
@@ -53,7 +57,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "ltree" => ltree::lookup(symbol),
         "isn" => isn::lookup(symbol),
         "pgcrypto" => pgcrypto::lookup(symbol),
-        "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
         "dict_int" => {
@@ -95,7 +98,6 @@ pub fn is_module(module: &str) -> bool {
             | "cube"
             | "earthdistance"
             | "hstore"
-            | "fuzzystrmatch"
             | "tablefunc"
             // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
             | "pageinspect"
@@ -131,14 +133,6 @@ pub fn is_module(module: &str) -> bool {
             | "pg_plan_advice"
             | "pg_stash_advice"
     )
-}
-
-/// Functions that may return NULL (or take NULLs): `Impl::Full` ones.
-pub fn lookup_full(module: &str, symbol: &str) -> Option<BuiltinFull> {
-    match (module, symbol) {
-        ("fuzzystrmatch", "daitch_mokotoff") => Some(daitch_mokotoff::daitch_mokotoff),
-        _ => None,
-    }
 }
 
 /// [`lookup`] by `pg_proc.probin` (`$libdir/cube`) and `prosrc`.

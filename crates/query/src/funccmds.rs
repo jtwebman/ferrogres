@@ -1890,7 +1890,6 @@ fn validate(
                 ext_function(cat, lib, &p.prosrc).is_some()
             } else if contrib::is_module(module) {
                 contrib::lookup(module, &p.prosrc).is_some()
-                    || contrib::lookup_full(module, &p.prosrc).is_some()
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))

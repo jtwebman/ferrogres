@@ -121,7 +121,12 @@
 use std::sync::Arc;
 
 pub use errors::{self, PgError, Result, error, sqlstate};
-pub use types::{CaseMode, Datum};
+pub use types::{CaseMode, Datum, Oid, typoid};
+
+/// Array values (`types::array`): decode and encode.
+pub mod array {
+    pub use types::array::{Array, Elem};
+}
 
 /// GIN operator classes (`types::gin`).
 pub mod gin {
@@ -202,6 +207,20 @@ impl Registry {
 
     pub fn add(&mut self, symbol: &'static str, f: Function) {
         self.funcs.push((symbol, f));
+    }
+
+    /// A table of [`Function::Strict`] symbols.
+    pub fn strict(&mut self, table: &[(&'static str, StrictFn)]) {
+        for (s, f) in table {
+            self.add(s, Function::Strict(*f));
+        }
+    }
+
+    /// A table of [`Function::WithCx`] symbols.
+    pub fn with_cx(&mut self, table: &[(&'static str, CxFn)]) {
+        for (s, f) in table {
+            self.add(s, Function::WithCx(*f));
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! contrib/fuzzystrmatch/dmetaphone.c: Double Metaphone (from the perl
 //! module Text::DoubleMetaphone), with the C locale's ASCII upper-casing.
 
-use types::{Datum, Result};
+use ext::{Datum, Result};
 
 struct Meta {
     /// the upper-cased word followed by five spaces

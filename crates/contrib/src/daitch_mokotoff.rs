@@ -2,8 +2,8 @@
 //! coding chart is in `daitch_mokotoff_tables.rs`.
 
 use crate::daitch_mokotoff_tables::LETTER_;
-use types::array::{Array, Elem};
-use types::{Datum, Result, typoid};
+use ext::array::{Array, Elem};
+use ext::{Cx, Datum, Result, typoid};
 
 /// One or two sequential code digits for: start of name, before a vowel,
 /// any other.
@@ -314,7 +314,7 @@ fn coding(word: &[u8]) -> Option<Vec<[u8; DM_CODE_DIGITS]>> {
     Some(t.out)
 }
 
-pub fn daitch_mokotoff(a: &[Option<Datum>], _: &types::DateTimeConfig) -> Result<Option<Datum>> {
+pub fn daitch_mokotoff(_: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let Some(arg) = &a[0] else { return Ok(None) };
     // the text up to a NUL, as text_to_cstring
     let b = arg.as_bytes();
