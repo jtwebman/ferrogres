@@ -17,6 +17,7 @@ pub mod isn;
 mod isn_tables;
 pub mod ltree;
 mod pg_trgm;
+pub mod pgcrypto;
 mod seg;
 
 pub use btree_gin::opclass as btree_gin;
@@ -58,6 +59,7 @@ pub fn lookup(
         "ltree" => ltree::lookup(symbol),
         "isn" => isn::lookup(symbol),
         "pg_trgm" => pg_trgm::lookup(symbol, mode),
+        "pgcrypto" => pgcrypto::lookup(symbol),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
@@ -98,6 +100,7 @@ pub fn is_module(module: &str) -> bool {
             | "btree_gist"
             | "citext"
             | "pg_trgm"
+            | "pgcrypto"
             | "cube"
             | "earthdistance"
             | "hstore"
