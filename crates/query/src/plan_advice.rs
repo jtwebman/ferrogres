@@ -694,11 +694,18 @@ pub(crate) enum Jm {
 /// What the supplied advice does to the paths of one proposed join
 /// (`pgpa_planner_apply_join_path_advice`): every strategy off (`deny`),
 /// or all but `only`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Effect {
     pub deny: bool,
     pub only: Option<Jm>,
+    /// Feedback for the entries (index into the entries, `FB_*` flags).
+    pub flags: Vec<(usize, u8)>,
 }
+
+/// `PGPA_FB_INAPPLICABLE`, `PGPA_FB_CONFLICTING`: the feedback the
+/// planner records (matching and failure are found from the plan).
+pub(crate) const FB_INAPPLICABLE: u8 = 4;
+pub(crate) const FB_CONFLICTING: u8 = 8;
 
 /// `pgpa_itm_type`.
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -900,17 +907,21 @@ pub(crate) fn join_effect(
 ) -> Effect {
     use parser::ast::JoinType as J;
     let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
-    let (mut permit, mut deny, mut sj_permit, mut sj_deny) = (false, false, false, false);
+    // (the entries that permit, deny, restrict the method, permit and
+    // deny the semijoin strategy)
+    let (mut permit, mut deny, mut jm, mut sj_permit, mut sj_deny) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    let mut flags = Vec::new();
     let (mut mask, mut conflict) = (None, false);
-    for e in entries {
+    for (k, e) in entries.iter().enumerate() {
         if itm(&all, &e.target) == Itm::Disjoint {
             continue;
         }
         let m = match e.tag {
             Tag::JoinOrder => {
                 match order_permits(outer, inner, &e.target) {
-                    Jo::Permitted => permit = true,
-                    Jo::Denied => deny = true,
+                    Jo::Permitted => permit.push(k),
+                    Jo::Denied => deny.push(k),
                     Jo::Indifferent => {}
                 }
                 continue;
@@ -925,17 +936,17 @@ pub(crate) fn join_effect(
                 let nullable = matches!(jt, J::UniqueOuter | J::RightSemi);
                 let (ok, restrict) = semijoin_permits(outer, inner, &e.target, nullable);
                 if !ok {
-                    deny = true;
+                    deny.push(k);
                 } else if restrict {
                     let unique =
                         matches!(jt, J::UniqueInner | J::UniqueOuter | J::UniqueInnerPartial);
                     let non_unique = matches!(jt, J::Semi | J::RightSemi);
-                    if unique || non_unique {
-                        if (e.tag == Tag::SemijoinUnique) != unique {
-                            sj_deny = true;
-                        } else {
-                            sj_permit = true;
-                        }
+                    if !unique && !non_unique {
+                        flags.push((k, FB_INAPPLICABLE));
+                    } else if (e.tag == Tag::SemijoinUnique) != unique {
+                        sj_deny.push(k);
+                    } else {
+                        sj_permit.push(k);
                     }
                 }
                 continue;
@@ -944,15 +955,30 @@ pub(crate) fn join_effect(
         };
         let (ok, restrict) = method_permits(outer, inner, &e.target);
         if !ok {
-            deny = true;
+            deny.push(k);
         } else if restrict {
+            jm.push(k);
             conflict |= mask.is_some_and(|x| x != m);
             mask = Some(m);
         }
     }
+    let mut conflicting = |ks: &[usize]| flags.extend(ks.iter().map(|&k| (k, FB_CONFLICTING)));
+    if !permit.is_empty() && !deny.is_empty() {
+        conflicting(&permit);
+        conflicting(&deny);
+    }
+    if conflict {
+        conflicting(&jm);
+    }
+    if !sj_permit.is_empty() && !sj_deny.is_empty() {
+        conflicting(&sj_permit);
+        conflicting(&sj_deny);
+    }
     Effect {
-        deny: (deny && !permit) || (sj_deny && !sj_permit),
+        deny: (!deny.is_empty() && permit.is_empty())
+            || (!sj_deny.is_empty() && sj_permit.is_empty()),
         only: mask.filter(|_| !conflict),
+        flags,
     }
 }
 
@@ -973,9 +999,10 @@ fn just_one_rel(t: &Target) -> bool {
 /// The gather part of `pgpa_planner_apply_scan_advice` for a base
 /// relation: the gather bits the advice clears, and whether NO_GATHER
 /// discards its partial paths.
-pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool) {
+pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool, Vec<(usize, u8)>) {
     let (mut mask, mut conflict, mut saw_gather, mut saw_no) = (0, false, false, false);
-    for e in entries {
+    let mut seen = Vec::new();
+    for (k, e) in entries.iter().enumerate() {
         if itm(std::slice::from_ref(rid), &e.target) == Itm::Disjoint {
             continue;
         }
@@ -994,6 +1021,7 @@ pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool) {
             }
             _ => continue,
         };
+        seen.push(k);
         conflict |= mask != 0 && mask != m;
         mask = m;
     }
@@ -1004,15 +1032,20 @@ pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool) {
     } else {
         0
     };
-    (deny, saw_no && !saw_gather)
+    let flags = match conflict {
+        true => seen.into_iter().map(|k| (k, FB_CONFLICTING)).collect(),
+        false => Vec::new(),
+    };
+    (deny, saw_no && !saw_gather, flags)
 }
 
 /// `pgpa_planner_apply_joinrel_advice` for a join relation of `rids`: the
 /// gather bits the advice clears, and the partitionwise outcome (1: only
 /// partitionwise, -1: no Append, 0: either).
-pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8) {
+pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8, Vec<(usize, u8)>) {
     let (mut gmask, mut gconflict, mut pw, mut pconflict) = (0, false, 0i8, false);
-    for e in entries {
+    let (mut gseen, mut pseen) = (Vec::new(), Vec::new());
+    for (k, e) in entries.iter().enumerate() {
         let i = itm(rids, &e.target);
         if i == Itm::Disjoint {
             continue;
@@ -1038,12 +1071,20 @@ pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8) {
             _ => continue,
         }
         if g != 0 {
+            gseen.push(k);
             gconflict |= gmask != 0 && gmask != g;
             gmask = g;
         }
         if p != 0 {
+            pseen.push(k);
             pconflict |= pw != 0 && pw != p;
             pw = p;
+        }
+    }
+    let mut flags: Vec<(usize, u8)> = Vec::new();
+    for (c, seen) in [(gconflict, gseen), (pconflict, pseen)] {
+        if c {
+            flags.extend(seen.into_iter().map(|k| (k, FB_CONFLICTING)));
         }
     }
     (
@@ -1053,6 +1094,7 @@ pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8) {
             0
         },
         if pconflict { 0 } else { pw },
+        flags,
     )
 }
 
@@ -1127,6 +1169,12 @@ impl Ids {
 
     fn has(&self, r: &Rid) -> bool {
         self.rids.iter().any(|(_, x)| x == r)
+    }
+
+    /// The table of a relation identifier.
+    fn relid(&self, p: &crate::plan::Planned, r: &Rid) -> Option<storage::Oid> {
+        let ((l, rti), _) = self.rids.iter().find(|(_, x)| x == r)?;
+        Some(p.levels.get(*l)?.rtes.get(rti - 1)?.relid)
     }
 }
 
@@ -1514,6 +1562,7 @@ pub(crate) fn explain(
     sql: &str,
     plan_advice: bool,
     executing: bool,
+    fb: &[u8],
 ) -> (Option<String>, Option<String>) {
     let g = ctx.guc.guc();
     if !g.is_loaded("pg_plan_advice") {
@@ -1559,18 +1608,44 @@ pub(crate) fn explain(
     {
         let mut buf = String::new();
         let lines: Vec<&str> = generated.lines().collect();
-        for e in trove(items) {
+        let entries = trove(items);
+        let mut k = 0;
+        for e in &entries {
             let mut rids = Vec::new();
             e.target.rids(&mut rids);
             let matched = !rids.is_empty() && rids.iter().all(|r| ids.has(r));
-            // (join advice overlapping the plan's relations is partly matched)
-            let partial = !e.tag.is_scan() && !e.tag.is_rel() && rids.iter().any(|r| ids.has(r));
+            // (join and rel advice overlapping the plan's relations is
+            // partly matched)
+            let partial = !e.tag.is_scan() && rids.iter().any(|r| ids.has(r));
             let mut flags = match (matched, partial) {
                 (true, _) => "matched",
                 (_, true) => "partially matched",
                 _ => "not matched",
             }
             .to_string();
+            // what planning found (scan advice: from the plan's relations)
+            let fb = if e.tag.is_scan() {
+                match &e.target {
+                    Target::Id(r, idx) if ids.has(r) => {
+                        let inapplicable = idx.as_ref().is_some_and(|i| {
+                            ids.relid(p, r)
+                                .is_some_and(|rel| find_index(ctx.catalog, rel, i).is_none())
+                        });
+                        (inapplicable as u8 * FB_INAPPLICABLE)
+                            | (scan_choice(&entries, r).is_none() as u8 * FB_CONFLICTING)
+                    }
+                    _ => 0,
+                }
+            } else {
+                k += 1;
+                fb.get(k - 1).copied().unwrap_or(0)
+            };
+            if fb & FB_INAPPLICABLE != 0 {
+                flags.push_str(", inapplicable");
+            }
+            if fb & FB_CONFLICTING != 0 {
+                flags.push_str(", conflicting");
+            }
             let would = if e.tag == Tag::JoinOrder {
                 let Target::Ordered(t) = &e.target else {
                     unreachable!()

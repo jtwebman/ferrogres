@@ -159,8 +159,26 @@ pub struct Env<'a> {
     pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
     /// pg_plan_advice scan advice, by table (`pgpa_planner_apply_scan_advice`).
     pub scan_advice: Vec<(Oid, ScanAdvice)>,
-    /// pg_plan_advice join order, join method and semijoin advice.
+    /// pg_plan_advice join order, join method, semijoin, gather and
+    /// partitionwise advice.
     pub join_advice: Vec<crate::plan_advice::Entry>,
+    /// The feedback flags planning set on `join_advice`'s entries
+    /// (`plan_advice::FB_*`; shared by the clones of the planning).
+    pub advice_fb: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl Env<'_> {
+    /// Record planner feedback on `join_advice` entries.
+    pub(crate) fn note_advice(&self, flags: &[(usize, u8)]) {
+        if flags.is_empty() {
+            return;
+        }
+        let mut fb = self.advice_fb.borrow_mut();
+        fb.resize(self.join_advice.len(), 0);
+        for &(k, f) in flags {
+            fb[k] |= f;
+        }
+    }
 }
 
 /// The scan a pg_plan_advice scan tag asks for: other paths of the table
@@ -252,6 +270,7 @@ impl<'a> Env<'a> {
             inh_pins: Default::default(),
             scan_advice: Vec::new(),
             join_advice: Vec::new(),
+            advice_fb: Default::default(),
         }
     }
 }

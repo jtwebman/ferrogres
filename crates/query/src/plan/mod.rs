@@ -8811,7 +8811,10 @@ impl Planner<'_, '_> {
                             .then(|| crate::plan_advice::level_rids(self.q).remove(&rti))
                             .flatten()
                             .map_or((0, false), |rid| {
-                                crate::plan_advice::scan_gather_deny(&env.join_advice, &rid)
+                                let (d, discard, flags) =
+                                    crate::plan_advice::scan_gather_deny(&env.join_advice, &rid);
+                                env.note_advice(&flags);
+                                (d, discard)
                             });
                             let consider = consider && !discard;
                             let mut w = want.clone().unwrap_or_default();

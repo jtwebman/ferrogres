@@ -632,6 +632,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                     sql,
                     opts.plan_advice,
                     matches!(inner, parser::ast::Stmt::Execute(_)),
+                    &prepared.advice_fb,
                 );
                 if let Some(fb) = fb {
                     text_multiline(&mut ex.out, "Supplied Plan Advice", &fb);

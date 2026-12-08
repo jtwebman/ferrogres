@@ -3534,7 +3534,9 @@ impl<'a> Solver<'_, 'a> {
             return (0, 0);
         };
         let rids: Vec<_> = relids.iter().filter_map(|x| a.rids.get(x).cloned()).collect();
-        crate::plan_advice::joinrel_deny(&a.entries, &rids)
+        let (g, p, flags) = crate::plan_advice::joinrel_deny(&a.entries, &rids);
+        self.env.note_advice(&flags);
+        (g, p)
     }
 
     /// pg_plan_advice: 1 if the supplied advice disables a path joining
@@ -3578,7 +3580,9 @@ impl<'a> Solver<'_, 'a> {
                 .collect::<Option<Vec<_>>>()
         };
         let (o, inn) = (ids(s.orels)?, ids(s.irels)?);
-        Some(crate::plan_advice::join_effect(&a.entries, &o, &inn, s.jointype))
+        let e = crate::plan_advice::join_effect(&a.entries, &o, &inn, s.jointype);
+        self.env.note_advice(&e.flags);
+        Some(e)
     }
 
     /// The join strategy `m` is left in the pgs_mask the supplied advice

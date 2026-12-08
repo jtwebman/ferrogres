@@ -1014,6 +1014,7 @@ impl<'a> Spi<'a> {
             plan_error: None,
             rules: Default::default(),
             rls_env: None,
+            advice_fb: Vec::new(),
         };
         self.with_ctx(|ctx| {
             crate::portalcmds::spi_open(ctx, name, p, params.to_vec(), options, &plan.sql)

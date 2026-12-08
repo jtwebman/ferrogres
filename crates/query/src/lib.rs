@@ -826,6 +826,9 @@ pub struct Prepared {
     /// Row-level security was considered for this user and setting: the
     /// plan is only good for them (`hasRowSecurity`, `planUserId`).
     rls_env: Option<rowsecurity::RlsEnv>,
+    /// pg_plan_advice feedback planning set (`plan_advice::FB_*`, per
+    /// entry of `Env::join_advice`).
+    pub(crate) advice_fb: Vec<u8>,
 }
 
 /// What rules made of a statement besides `query` (`QueryRewrite`'s
@@ -1154,6 +1157,7 @@ pub(crate) fn prepare_full(
         plan_error,
         rules,
         rls_env: rls_used.then_some(rls),
+        advice_fb: env.advice_fb.borrow().clone(),
     })
 }
 
