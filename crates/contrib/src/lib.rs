@@ -12,27 +12,18 @@ mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
 pub mod hstore;
-pub mod intarray;
+mod intarray;
 mod isn;
 mod isn_tables;
-pub mod ltree;
+mod ltree;
 mod pg_trgm;
 pub mod pgcrypto;
 mod seg;
 
 pub use btree_gin::opclass as btree_gin;
 pub use btree_gist::opclass as btree_gist;
-pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
-pub use intarray::{
-    IntBigGist, IntGin, IntGist, NUMRANGES_DEFAULT as INT_NUMRANGES_DEFAULT,
-    SIGLEN_DEFAULT as INTBIG_SIGLEN_DEFAULT,
-};
-pub use ltree::{
-    ALtreeGist, ASIGLEN_DEFAULT as LTREE_ASIGLEN_DEFAULT, LtreeGist,
-    SIGLEN_DEFAULT as LTREE_SIGLEN_DEFAULT,
-};
-
 pub use ext::library_stem;
+pub use hstore::{HstoreGin, HstoreGist, SIGLEN_DEFAULT as HSTORE_SIGLEN_DEFAULT};
 use types::Builtin;
 
 /// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
@@ -41,7 +32,9 @@ pub const LIBRARIES: &[ext::Library] = &[
     cube::LIBRARY,
     earthdistance::LIBRARY,
     fuzzystrmatch::LIBRARY,
+    intarray::LIBRARY,
     isn::LIBRARY,
+    ltree::LIBRARY,
     pg_trgm::LIBRARY,
     seg::LIBRARY,
 ];
@@ -53,8 +46,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "btree_gin" => btree_gin::lookup(symbol),
         "btree_gist" => btree_gist::lookup(symbol),
         "hstore" => hstore::lookup(symbol),
-        "_int" => intarray::lookup(symbol),
-        "ltree" => ltree::lookup(symbol),
         "pgcrypto" => pgcrypto::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
@@ -119,8 +110,6 @@ pub fn is_module(module: &str) -> bool {
             | "file_fdw"
             | "dblink"
             | "postgres_fdw"
-            | "_int"
-            | "ltree"
             // EXPLAIN and planner hooks: crates/query/src/modules.rs
             | "auto_explain"
             | "pg_overexplain"

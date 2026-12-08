@@ -18,7 +18,6 @@ mod indexscan;
 pub mod instr;
 pub mod jsonfuncs;
 pub mod lofuncs;
-pub mod ltreefuncs;
 mod memoize;
 mod mergejoin;
 pub mod modify;

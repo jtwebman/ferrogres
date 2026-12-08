@@ -1901,7 +1901,6 @@ fn validate(
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
-                    || (module == "ltree" && contrib::ltree::is_native(&p.prosrc))
                     || (module == "tablefunc"
                         && crate::exec::tablefuncs::native(&p.prosrc).is_some())
                     || crate::exec::funcs::c_function(p).is_some()

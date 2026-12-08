@@ -13,12 +13,17 @@
 //! flag`, the signature (not for ALLTRUE or ONENODE), then the left and
 //! right ltrees as 4-byte-header varlenas.
 
-use errors::{args, error, sqlstate};
+use ext::array::{Array, Elem};
+use ext::gist::{GistOpclass, Split, int_option};
+use ext::unicode_case::{self, Kind};
+use ext::util::{hash_bytes, hash_bytes_extended};
+use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use std::sync::Arc;
 
-use types::array::{Array, Elem};
-use types::gist::{GistOpclass, Split};
-use types::unicode_case::{self, Kind};
-use types::{Builtin, Datum, Oid, Result, hashfn};
+pub const LIBRARY: Library = Library {
+    name: "ltree",
+    register,
+};
 
 const MAX_LEVELS: usize = u16::MAX as usize;
 const LABEL_MAX_CHARS: i32 = 1000;
@@ -1291,7 +1296,7 @@ fn cmp2(a: &[Datum]) -> i32 {
 fn hash_ltree(a: &Datum) -> u32 {
     let mut result = 1u32;
     for name in lt_of(a).levels() {
-        let h = hashfn::hash_bytes(name);
+        let h = hash_bytes(name);
         result = (result << 5).wrapping_sub(result).wrapping_add(h);
     }
     result
@@ -1304,7 +1309,7 @@ fn hash_ltree_extended(a: &Datum, seed: u64) -> u64 {
     }
     let mut result = 1u64;
     for name in l.levels() {
-        let h = hashfn::hash_bytes_extended(name, seed);
+        let h = hash_bytes_extended(name, seed);
         result = (result << 5).wrapping_sub(result).wrapping_add(h);
     }
     result
@@ -1363,7 +1368,7 @@ fn ltree_concat(a: &Lt, b: &Lt) -> Result<Datum> {
 }
 
 fn text_ltree(d: &Datum) -> Result<Datum> {
-    parse_ltree(types::verify_utf8(d.as_bytes())?)
+    parse_ltree(ext::verify_utf8(d.as_bytes())?)
 }
 
 fn ltree_index(a: &[Datum]) -> Result<Datum> {
@@ -1490,110 +1495,170 @@ fn stub(_: &[Datum]) -> Result<Datum> {
     ))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "ltree_in" => |a| text_ltree(&a[0]),
-        "ltree_out" => |a| Ok(Datum::from_bytes(deparse_ltree(&lt_of(&a[0])))),
-        "lquery_in" => |a| parse_lquery(types::verify_utf8(a[0].as_bytes())?),
-        "lquery_out" => |a| {
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("ltree_in", |a| text_ltree(&a[0])),
+        ("ltree_out", |a| {
+            Ok(Datum::from_bytes(deparse_ltree(&lt_of(&a[0]))))
+        }),
+        ("lquery_in", |a| {
+            parse_lquery(ext::verify_utf8(a[0].as_bytes())?)
+        }),
+        ("lquery_out", |a| {
             Ok(Datum::from_bytes(deparse_lquery(&read_lquery(
                 a[0].as_bytes(),
             ))))
-        },
-        "ltxtq_in" => |a| queryin(types::verify_utf8(a[0].as_bytes())?),
-        "ltxtq_out" => |a| ltxtq_out(&a[0]),
-        "ltree_cmp" => |a| Ok(Datum::from_i32(cmp2(a))),
-        "ltree_lt" => |a| b(cmp2(a) < 0),
-        "ltree_le" => |a| b(cmp2(a) <= 0),
-        "ltree_eq" => |a| b(cmp2(a) == 0),
-        "ltree_ge" => |a| b(cmp2(a) >= 0),
-        "ltree_gt" => |a| b(cmp2(a) > 0),
-        "ltree_ne" => |a| b(cmp2(a) != 0),
-        "hash_ltree" => |a| Ok(Datum::from_i32(hash_ltree(&a[0]) as i32)),
-        "hash_ltree_extended" => |a| {
+        }),
+        ("ltxtq_in", |a| queryin(ext::verify_utf8(a[0].as_bytes())?)),
+        ("ltxtq_out", |a| ltxtq_out(&a[0])),
+        ("ltree_cmp", |a| Ok(Datum::from_i32(cmp2(a)))),
+        ("ltree_lt", |a| b(cmp2(a) < 0)),
+        ("ltree_le", |a| b(cmp2(a) <= 0)),
+        ("ltree_eq", |a| b(cmp2(a) == 0)),
+        ("ltree_ge", |a| b(cmp2(a) >= 0)),
+        ("ltree_gt", |a| b(cmp2(a) > 0)),
+        ("ltree_ne", |a| b(cmp2(a) != 0)),
+        ("hash_ltree", |a| {
+            Ok(Datum::from_i32(hash_ltree(&a[0]) as i32))
+        }),
+        ("hash_ltree_extended", |a| {
             Ok(Datum::from_i64(
                 hash_ltree_extended(&a[0], a[1].as_i64() as u64) as i64,
             ))
-        },
-        "nlevel" => |a| Ok(Datum::from_i32(lt_of(&a[0]).n as i32)),
-        "ltree_isparent" => |a| b(isparent(&a[0], &a[1])),
-        "ltree_risparent" => |a| b(isparent(&a[1], &a[0])),
-        "subltree" => |a| inner_subltree(&lt_of(&a[0]), a[1].as_i32(), a[2].as_i32()),
-        "subpath" => subpath,
-        "ltree_index" => ltree_index,
-        "ltree_addltree" => |a| ltree_concat(&lt_of(&a[0]), &lt_of(&a[1])),
-        "ltree_addtext" => |a| {
+        }),
+        ("nlevel", |a| Ok(Datum::from_i32(lt_of(&a[0]).n as i32))),
+        ("ltree_isparent", |a| b(isparent(&a[0], &a[1]))),
+        ("ltree_risparent", |a| b(isparent(&a[1], &a[0]))),
+        ("subltree", |a| {
+            inner_subltree(&lt_of(&a[0]), a[1].as_i32(), a[2].as_i32())
+        }),
+        ("subpath", subpath),
+        ("ltree_index", ltree_index),
+        ("ltree_addltree", |a| {
+            ltree_concat(&lt_of(&a[0]), &lt_of(&a[1]))
+        }),
+        ("ltree_addtext", |a| {
             let t = text_ltree(&a[1])?;
             ltree_concat(&lt_of(&a[0]), &lt_of(&t))
-        },
-        "ltree_textadd" => |a| {
+        }),
+        ("ltree_textadd", |a| {
             let t = text_ltree(&a[0])?;
             ltree_concat(&lt_of(&t), &lt_of(&a[1]))
-        },
-        "ltree2text" => |a| Ok(Datum::from_bytes(deparse_ltree(&lt_of(&a[0])))),
-        "text2ltree" => |a| text_ltree(&a[0]),
-        "ltq_regex" => |a| b(ltq_regex(&a[0], &a[1])?),
-        "ltq_rregex" => |a| b(ltq_regex(&a[1], &a[0])?),
-        "lt_q_regex" => |a| b(lt_q_regex(&a[0], &a[1])?),
-        "lt_q_rregex" => |a| b(lt_q_regex(&a[1], &a[0])?),
-        "ltxtq_exec" => |a| b(ltxtq_exec(&a[0], &a[1])?),
-        "ltxtq_rexec" => |a| b(ltxtq_exec(&a[1], &a[0])?),
-        "_ltree_isparent" => |a| b(array_find(&a[0], &|t| Ok(isparent(t, &a[1])))?.is_some()),
-        "_ltree_r_isparent" => |a| b(array_find(&a[1], &|t| Ok(isparent(t, &a[0])))?.is_some()),
-        "_ltree_risparent" => |a| b(array_find(&a[0], &|t| Ok(isparent(&a[1], t)))?.is_some()),
-        "_ltree_r_risparent" => |a| b(array_find(&a[1], &|t| Ok(isparent(&a[0], t)))?.is_some()),
-        "_ltq_regex" => |a| b(array_find(&a[0], &|t| ltq_regex(t, &a[1]))?.is_some()),
-        "_ltq_rregex" => |a| b(array_find(&a[1], &|t| ltq_regex(t, &a[0]))?.is_some()),
-        "_lt_q_regex" => |a| b(_lt_q_regex(&a[0], &a[1])?),
-        "_lt_q_rregex" => |a| b(_lt_q_regex(&a[1], &a[0])?),
-        "_ltxtq_exec" => |a| b(array_find(&a[0], &|t| ltxtq_exec(t, &a[1]))?.is_some()),
-        "_ltxtq_rexec" => |a| b(array_find(&a[1], &|t| ltxtq_exec(t, &a[0]))?.is_some()),
-        "ltree_gist_in" => |_| {
+        }),
+        ("ltree2text", |a| {
+            Ok(Datum::from_bytes(deparse_ltree(&lt_of(&a[0]))))
+        }),
+        ("text2ltree", |a| text_ltree(&a[0])),
+        ("ltq_regex", |a| b(ltq_regex(&a[0], &a[1])?)),
+        ("ltq_rregex", |a| b(ltq_regex(&a[1], &a[0])?)),
+        ("lt_q_regex", |a| b(lt_q_regex(&a[0], &a[1])?)),
+        ("lt_q_rregex", |a| b(lt_q_regex(&a[1], &a[0])?)),
+        ("ltxtq_exec", |a| b(ltxtq_exec(&a[0], &a[1])?)),
+        ("ltxtq_rexec", |a| b(ltxtq_exec(&a[1], &a[0])?)),
+        ("_ltree_isparent", |a| {
+            b(array_find(&a[0], &|t| Ok(isparent(t, &a[1])))?.is_some())
+        }),
+        ("_ltree_r_isparent", |a| {
+            b(array_find(&a[1], &|t| Ok(isparent(t, &a[0])))?.is_some())
+        }),
+        ("_ltree_risparent", |a| {
+            b(array_find(&a[0], &|t| Ok(isparent(&a[1], t)))?.is_some())
+        }),
+        ("_ltree_r_risparent", |a| {
+            b(array_find(&a[1], &|t| Ok(isparent(&a[0], t)))?.is_some())
+        }),
+        ("_ltq_regex", |a| {
+            b(array_find(&a[0], &|t| ltq_regex(t, &a[1]))?.is_some())
+        }),
+        ("_ltq_rregex", |a| {
+            b(array_find(&a[1], &|t| ltq_regex(t, &a[0]))?.is_some())
+        }),
+        ("_lt_q_regex", |a| b(_lt_q_regex(&a[0], &a[1])?)),
+        ("_lt_q_rregex", |a| b(_lt_q_regex(&a[1], &a[0])?)),
+        ("_ltxtq_exec", |a| {
+            b(array_find(&a[0], &|t| ltxtq_exec(t, &a[1]))?.is_some())
+        }),
+        ("_ltxtq_rexec", |a| {
+            b(array_find(&a[1], &|t| ltxtq_exec(t, &a[0]))?.is_some())
+        }),
+        ("ltree_gist_in", |_| {
             Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot accept a value of type %s", "ltree_gist"
             ))
-        },
-        "ltree_gist_out" => |_| {
+        }),
+        ("ltree_gist_out", |_| {
             Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot display a value of type %s", "ltree_gist"
             ))
-        },
-        "ltree_recv"
-        | "ltree_send"
-        | "lquery_recv"
-        | "lquery_send"
-        | "ltxtq_recv"
-        | "ltxtq_send"
-        | "ltreeparentsel"
-        | "ltree_compress"
-        | "ltree_decompress"
-        | "ltree_same"
-        | "ltree_union"
-        | "ltree_penalty"
-        | "ltree_picksplit"
-        | "ltree_consistent"
-        | "ltree_gist_options"
-        | "_ltree_compress"
-        | "_ltree_same"
-        | "_ltree_union"
-        | "_ltree_penalty"
-        | "_ltree_picksplit"
-        | "_ltree_consistent"
-        | "_ltree_gist_options" => stub,
-        _ => return None,
-    })
+        }),
+        ("ltree_recv", stub),
+        ("ltree_send", stub),
+        ("lquery_recv", stub),
+        ("lquery_send", stub),
+        ("ltxtq_recv", stub),
+        ("ltxtq_send", stub),
+        ("ltreeparentsel", stub),
+        ("ltree_compress", stub),
+        ("ltree_decompress", stub),
+        ("ltree_same", stub),
+        ("ltree_union", stub),
+        ("ltree_penalty", stub),
+        ("ltree_picksplit", stub),
+        ("ltree_gist_options", stub),
+        ("_ltree_compress", stub),
+        ("_ltree_same", stub),
+        ("_ltree_union", stub),
+        ("_ltree_penalty", stub),
+        ("_ltree_picksplit", stub),
+        ("_ltree_gist_options", stub),
+    ]);
+    // all of these are strict and can return NULL
+    r.with_cx(&[
+        ("lca", |_, a| nullable(a, "lca")),
+        ("_lca", |_, a| nullable(a, "_lca")),
+        ("_ltree_extract_isparent", |_, a| {
+            nullable(a, "_ltree_extract_isparent")
+        }),
+        ("_ltree_extract_risparent", |_, a| {
+            nullable(a, "_ltree_extract_risparent")
+        }),
+        ("_ltq_extract_regex", |_, a| {
+            nullable(a, "_ltq_extract_regex")
+        }),
+        ("_ltxtq_extract_exec", |_, a| {
+            nullable(a, "_ltxtq_extract_exec")
+        }),
+    ]);
+    r.add(
+        "ltree_consistent",
+        Function::Gist(|_, o| {
+            Ok(Arc::new(LtreeGist {
+                siglen: int_option(o, "siglen").unwrap_or(SIGLEN_DEFAULT),
+            }))
+        }),
+    );
+    r.add(
+        "_ltree_consistent",
+        Function::Gist(|_, o| {
+            Ok(Arc::new(ALtreeGist {
+                siglen: int_option(o, "siglen").unwrap_or(ASIGLEN_DEFAULT),
+            }))
+        }),
+    );
 }
 
-/// Symbols that can return NULL, so are not plain [`Builtin`]s (all strict).
-pub fn is_native(symbol: &str) -> bool {
-    native(symbol).is_some()
+fn nullable(a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
+    let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    (native(symbol).expect("ltree native"))(&args)
 }
 
-pub type NullableFn = fn(&[Datum]) -> Result<Option<Datum>>;
+type NullableFn = fn(&[Datum]) -> Result<Option<Datum>>;
 
-pub fn native(symbol: &str) -> Option<NullableFn> {
+fn native(symbol: &str) -> Option<NullableFn> {
     fn extract(a: &[Datum], f: &dyn Fn(&Datum) -> Result<bool>) -> Result<Option<Datum>> {
         array_find(&a[0], f)
     }
@@ -1885,7 +1950,7 @@ impl GistOpclass for LtreeGist {
         let maxoff = keys.len();
         let kk: Vec<Key> = keys.iter().map(Key::read).collect();
         let mut arr: Vec<(usize, Lt)> = (1..=maxoff).map(|j| (j, kk[j - 1].getl(siglen))).collect();
-        types::tsearch::pg_qsort(&mut arr, &mut |a, b| ltree_compare(&a.1, &b.1));
+        ext::util::pg_qsort(&mut arr, &mut |a, b| ltree_compare(&a.1, &b.1));
         let (mut ls, mut rs) = (vec![0u8; siglen], vec![0u8; siglen]);
         let (mut lisat, mut risat) = (false, false);
         let (mut lu_r, mut ru_r): (Option<Lt>, Option<Lt>) = (None, None);
@@ -2177,7 +2242,7 @@ impl GistOpclass for ALtreeGist {
                 (j, (a - b).abs())
             })
             .collect();
-        types::tsearch::pg_qsort(&mut cost, &mut |a, b| a.1.wrapping_sub(b.1));
+        ext::util::pg_qsort(&mut cost, &mut |a, b| a.1.wrapping_sub(b.1));
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for (j, _) in cost {
             if j == seed_1 {
