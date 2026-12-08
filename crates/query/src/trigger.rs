@@ -1201,18 +1201,26 @@ impl RelTriggers {
         }
         let session = cx.io.env.map(|e| e.session);
         if p.prolang == catalog::C_LANGUAGE_ID
-            && let Some(f) = p.probin.as_deref().and_then(|l| {
-                crate::contribtrig::lookup(crate::funccmds::library_stem(l), &p.prosrc)
-            })
+            && let Some(ext::Function::Trigger(f)) = p
+                .probin
+                .as_deref()
+                .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
         {
-            // a contrib module's trigger function (lo_manage, autoinc, ...)
+            // an extension's trigger function (lo_manage, autoinc, ...)
             let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
-            let call = TriggerCall {
-                trigger: &t.row,
+            let columns: Vec<ext::Column> = (self.cols.iter())
+                .map(|c| ext::Column {
+                    name: c.name.clone(),
+                    typid: c.typ,
+                    typmod: c.typmod,
+                })
+                .collect();
+            let data = ext::TriggerData {
+                name: &t.row.tgname,
                 args: &t.args,
                 event,
-                rel: &self.rel,
-                cols: &self.cols,
+                relname: &self.rel.relname,
+                columns: &columns,
                 old: old.map(pick),
                 new: new.map(pick),
             };
@@ -1220,7 +1228,7 @@ impl RelTriggers {
             if let Some(d) = depth {
                 d.set(d.get() + 1);
             }
-            let out = f(cx, &call);
+            let out = f(&crate::funccmds::ExtCx::exec(cx), &data);
             if let Some(d) = depth {
                 d.set(d.get() - 1);
             }

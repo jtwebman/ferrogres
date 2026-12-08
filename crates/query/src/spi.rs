@@ -290,6 +290,17 @@ pub struct SubXact {
     read_only: String,
 }
 
+/// `_SPI_error_callback`: `SQL statement "..."`.
+fn sql_statement_context(e: PgError, sql: &str) -> PgError {
+    exec::sqlfunc::add_context(
+        e,
+        errors::Msg {
+            id: "SQL statement \"%s\"",
+            args: vec![errors::Arg::from(sql)],
+        },
+    )
+}
+
 /// A connection to the executor for procedural code (`SPI_connect`).
 pub struct Spi<'a> {
     pub xact: &'a Transaction,
@@ -791,23 +802,20 @@ impl<'a> Spi<'a> {
         params: &[Option<Datum>],
         limit: u64,
     ) -> Result<SpiResult> {
+        let plan = self.prepare_with_args(sql, types)?;
+        self.execute(&plan, params, limit)
+            .map_err(|e| sql_statement_context(e, sql))
+    }
+
+    /// `SPI_prepare(sql, nargs, types)`, errors with the `SQL statement`
+    /// context.
+    pub fn prepare_with_args(&self, sql: &str, types: &[Oid]) -> Result<SpiPlan> {
         let pp = crate::analyze::ParseParams {
             types: RefCell::new(types.to_vec()),
             variable: false,
         };
-        let ctx = |e| {
-            exec::sqlfunc::add_context(
-                e,
-                errors::Msg {
-                    id: "SQL statement \"%s\"",
-                    args: vec![errors::Arg::from(sql)],
-                },
-            )
-        };
-        let plan = self
-            .prepare(sql, RawParseMode::Default, Some(&pp))
-            .map_err(ctx)?;
-        self.execute(&plan, params, limit).map_err(ctx)
+        self.prepare(sql, RawParseMode::Default, Some(&pp))
+            .map_err(|e| sql_statement_context(e, sql))
     }
 
     /// `SPI_execute_plan_with_paramlist`: run every statement of `plan`

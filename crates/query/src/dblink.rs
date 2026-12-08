@@ -916,7 +916,7 @@ fn quote_ident(s: &str) -> String {
 }
 
 fn quote_literal(s: &str) -> String {
-    crate::contribtrig::quote_literal(s)
+    String::from_utf8_lossy(&types::quote_literal(s.as_bytes())).into_owned()
 }
 
 /// `dblink_get_pkey`.

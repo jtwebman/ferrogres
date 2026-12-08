@@ -173,6 +173,31 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         }
     }
 
+    /// For a call with the executor's context (a trigger function).
+    pub fn exec(cx: &'a crate::exec::ExecCx<'b>) -> Self {
+        ExtCx {
+            exec: Some(cx),
+            ..ExtCx::new(Some(&cx.io))
+        }
+    }
+
+    /// The query runner: the executor's snapshot where there is one, else
+    /// (read-only only) the transaction's.
+    fn spi(&self, read_only: bool) -> Result<crate::spi::Spi<'b>> {
+        use crate::spi::Spi;
+        match self.exec {
+            Some(cx) => Spi::from_exec(cx, read_only),
+            None if read_only => Spi::from_io(self.io()?),
+            None => None,
+        }
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })
+    }
+
     fn io(&self) -> Result<&crate::exec::typeio::IoCx<'b>> {
         self.io.ok_or_else(|| {
             error!(
@@ -359,20 +384,11 @@ impl ext::Cx for ExtCx<'_, '_> {
         read_only: bool,
         limit: u64,
     ) -> Result<ext::QueryResult> {
-        use crate::spi::{Spi, SpiKind};
-        let spi = match self.exec {
-            Some(cx) => Spi::from_exec(cx, read_only),
-            None if read_only => Spi::from_io(self.io()?),
-            None => None,
-        }
-        .ok_or_else(|| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "function needs a session but has none"
-            )
-        })?;
+        use crate::spi::SpiKind;
         let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = params.iter().cloned().unzip();
-        let r = spi.execute_with_args(sql, &types, &vals, limit)?;
+        let r = self
+            .spi(read_only)?
+            .execute_with_args(sql, &types, &vals, limit)?;
         Ok(ext::QueryResult {
             command: match r.kind {
                 SpiKind::Select => ext::Command::Select,
@@ -392,6 +408,10 @@ impl ext::Cx for ExtCx<'_, '_> {
             rows: r.rows,
             processed: r.processed,
         })
+    }
+
+    fn check_query(&self, sql: &str, types: &[Oid]) -> Result<()> {
+        self.spi(true)?.prepare_with_args(sql, types).map(drop)
     }
 
     fn set_guc(&self, name: &str, value: &str) -> Result<()> {
@@ -2135,7 +2155,6 @@ fn validate(
                 ext_function(cat, lib, &p.prosrc).is_some()
             } else if contrib::is_module(module) {
                 contrib::lookup(module, &p.prosrc).is_some()
-                    || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")

@@ -15,10 +15,12 @@ mod hstore;
 mod intarray;
 mod isn;
 mod isn_tables;
+mod lo;
 mod ltree;
 mod pg_trgm;
 mod pgcrypto;
 mod seg;
+mod spi;
 mod tablefunc;
 
 pub use ext::library_stem;
@@ -39,6 +41,11 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_trgm::LIBRARY,
     pgcrypto::LIBRARY,
     seg::LIBRARY,
+    spi::AUTOINC,
+    spi::INSERT_USERNAME,
+    spi::MODDATETIME,
+    spi::REFINT,
+    lo::LIBRARY,
     tablefunc::LIBRARY,
 ];
 
@@ -89,12 +96,7 @@ pub fn is_module(module: &str) -> bool {
             | "bloom"
             | "pg_prewarm"
             | "pg_buffercache"
-            // trigger functions and others that run queries live in crates/query
-            | "lo"
-            | "autoinc"
-            | "refint"
-            | "moddatetime"
-            | "insert_username"
+            // others that run queries or hook the server live in crates/query
             | "passwordcheck"
             | "dict_int"
             | "dict_xsyn"

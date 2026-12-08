@@ -70,10 +70,21 @@
 //!   with the parameter types, plan, execute), so permissions, locks and
 //!   row security apply as for any query.
 //!
-//! Not yet: prepared plans kept across calls (`SPI_prepare`/`SPI_keepplan`;
-//! each call parses and plans again), cursors / row-at-a-time fetches
-//! (`SPI_cursor_*`: results are materialized, fine for tablefunc and the
-//! trigger modules; dblink/FDWs will want them), and subtransactions.
+//! [`Cx::check_query`] is `SPI_prepare` for its errors only (refint checks
+//! all its queries before running any). Not yet: prepared plans kept
+//! across calls (`SPI_prepare`/`SPI_keepplan`; each call parses and plans
+//! again), cursors / row-at-a-time fetches (`SPI_cursor_*`: results are
+//! materialized, fine for tablefunc and the trigger modules; dblink/FDWs
+//! will want them), and subtransactions.
+//!
+//! **Triggers.** [`Function::Trigger`]: `fn(&dyn Cx, &TriggerData) ->
+//! Result<Option<row>>`. [`TriggerData`] is `TriggerData`/`TG_*`: name,
+//! arguments, event (BEFORE/AFTER/INSTEAD OF, row or statement, the
+//! operation), table name and columns, old/new row. The result is the row
+//! to use (BEFORE ROW: `None` skips the operation). The Cx has an executor
+//! context, so non-read-only queries work (lo, autoinc, refint,
+//! moddatetime, insert_username). Not yet: transition tables, `tg_relation`
+//! beyond the name, the trigger's other `pg_trigger` fields.
 //!
 //! **Subscripting.** [`Function::Subscript`] builds a [`Subscripting`] under
 //! the handler's symbol (`pg_type.typsubscript`, hstore's
@@ -123,10 +134,8 @@
 //! auto_explain), `PlannerHook` (advice in/out: pg_plan_advice,
 //! pg_stash_advice), `PasswordCheckHook` (passwordcheck), and
 //! `trait Fdw` (handler + validator: plan a foreign scan, iterate rows,
-//! modify, `IMPORT FOREIGN SCHEMA`) for file_fdw and postgres_fdw, with
-//! a query-runner on the Cx (SPI-like: run SQL, read rows) that tablefunc,
-//! dblink and the trigger modules (lo, autoinc, refint, moddatetime,
-//! insert_username) also need, plus trigger data (`TG_*`, old/new row).
+//! modify, `IMPORT FOREIGN SCHEMA`) for file_fdw and postgres_fdw, on the
+//! query runner above (dblink too; they will want its cursors).
 //!
 //! **Unstable internals (P8-4, sketch).** `ext::unstable`, no stability
 //! promise: read-only page/buffer access (relation forks, page images,
@@ -148,11 +157,10 @@
 //!   records on the Cx, SRFs as `WithCxSet`, [`json`]/[`jsonb`] helpers and
 //!   the subscripting hook below.)
 //! - (done in P8-2c: tablefunc, on `result_columns`, `format_type`,
-//!   `random` and the query runner.)
+//!   `random` and the query runner; lo, autoinc, refint, moddatetime,
+//!   insert_username as [`Function::Trigger`]s.)
 //! - unaccent, dict_int, dict_xsyn: text-search dictionary templates
 //!   (init/lexize) and file reads from the share dir.
-//! - lo, autoinc, refint, moddatetime, insert_username: trigger functions
-//!   (trigger data, query runner).
 //! - passwordcheck, auto_explain, pg_overexplain, pg_plan_advice,
 //!   pg_stash_advice: hooks and GUC definitions (P8-3).
 //! - file_fdw, postgres_fdw, dblink: `Fdw` trait, query runner, a client
@@ -421,7 +429,70 @@ pub trait Cx {
     ) -> Result<QueryResult> {
         Err(needs_session())
     }
+    /// `SPI_prepare`: parse and analyze `sql` with parameters of `types`
+    /// for its errors (with [`Cx::query`]'s context line), without running
+    /// it. (No plan is kept: [`Cx::query`] prepares again.)
+    fn check_query(&self, _sql: &str, _types: &[Oid]) -> Result<()> {
+        Err(needs_session())
+    }
 }
+
+/// What a trigger function is called with (`TriggerData`, `TG_*`).
+pub struct TriggerData<'a> {
+    /// `tgname`.
+    pub name: &'a str,
+    /// The trigger's arguments (`tgargs`).
+    pub args: &'a [String],
+    /// `tg_event` as `pg_trigger.tgtype` bits (see the methods).
+    pub event: i16,
+    /// The table's name.
+    pub relname: &'a str,
+    /// The table's columns (dropped ones left out); rows have one value
+    /// per column, in this order.
+    pub columns: &'a [Column],
+    /// The old row (UPDATE, DELETE) and the new one (INSERT, UPDATE).
+    pub old: Option<Vec<Option<Datum>>>,
+    pub new: Option<Vec<Option<Datum>>>,
+}
+
+impl TriggerData<'_> {
+    fn bit(&self, b: i16) -> bool {
+        self.event & b != 0
+    }
+    pub fn for_row(&self) -> bool {
+        self.bit(1)
+    }
+    pub fn before(&self) -> bool {
+        self.bit(2)
+    }
+    pub fn instead(&self) -> bool {
+        self.bit(64)
+    }
+    /// `TRIGGER_FIRED_AFTER`: neither BEFORE nor INSTEAD OF.
+    pub fn after(&self) -> bool {
+        !self.before() && !self.instead()
+    }
+    pub fn insert(&self) -> bool {
+        self.bit(4)
+    }
+    pub fn delete(&self) -> bool {
+        self.bit(8)
+    }
+    pub fn update(&self) -> bool {
+        self.bit(16)
+    }
+    pub fn truncate(&self) -> bool {
+        self.bit(32)
+    }
+    /// `SPI_fnumber`, 0-based: the column named `name`.
+    pub fn fnumber(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+}
+
+/// A trigger function: the row the trigger manager is to use (`None`:
+/// skip the operation; ignored for AFTER triggers).
+pub type TriggerFn = fn(&dyn Cx, &TriggerData) -> Result<Option<Vec<Option<Datum>>>>;
 
 /// A query parameter (`$n`): its type and value (`None`: NULL).
 pub type Param = (Oid, Option<Datum>);
@@ -521,6 +592,8 @@ pub enum Function {
     GistIndexed(GistIndexFn),
     /// A subscripting handler function (`typsubscript`).
     Subscript(SubscriptFn),
+    /// A trigger function (`RETURNS trigger`).
+    Trigger(TriggerFn),
 }
 
 /// The symbols of one library, for one database.
