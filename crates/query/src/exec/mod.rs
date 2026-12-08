@@ -16,7 +16,6 @@ pub mod hstorefuncs;
 mod incsort;
 mod indexscan;
 pub mod instr;
-pub mod isnfuncs;
 pub mod jsonfuncs;
 pub mod lofuncs;
 pub mod ltreefuncs;

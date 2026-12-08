@@ -13,7 +13,7 @@ mod earthdistance;
 mod fuzzystrmatch;
 pub mod hstore;
 pub mod intarray;
-pub mod isn;
+mod isn;
 mod isn_tables;
 pub mod ltree;
 mod pg_trgm;
@@ -41,6 +41,7 @@ use types::Builtin;
 pub const LIBRARIES: &[ext::Library] = &[
     citext::LIBRARY,
     fuzzystrmatch::LIBRARY,
+    isn::LIBRARY,
     pg_trgm::LIBRARY,
 ];
 
@@ -55,7 +56,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
         "hstore" => hstore::lookup(symbol),
         "_int" => intarray::lookup(symbol),
         "ltree" => ltree::lookup(symbol),
-        "isn" => isn::lookup(symbol),
         "pgcrypto" => pgcrypto::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
@@ -124,7 +124,6 @@ pub fn is_module(module: &str) -> bool {
             | "dblink"
             | "postgres_fdw"
             | "_int"
-            | "isn"
             | "ltree"
             | "seg"
             // EXPLAIN and planner hooks: crates/query/src/modules.rs

@@ -121,7 +121,7 @@
 use std::sync::Arc;
 
 pub use errors::{self, PgError, Result, error, sqlstate};
-pub use types::{CaseMode, Datum, Oid, typoid};
+pub use types::{CaseMode, Datum, Oid, typoid, verify_utf8};
 
 /// Array values (`types::array`): decode and encode.
 pub mod array {

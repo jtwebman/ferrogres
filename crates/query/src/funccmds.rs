@@ -146,6 +146,14 @@ impl ExtCx<'_, '_> {
 
 impl ext::Cx for ExtCx<'_, '_> {
     fn guc(&self, name: &str) -> Result<Option<String>> {
+        // parse analysis has no session: the snapshot in the DateTimeConfig
+        if let Some(io) = self.0.filter(|io| io.env.is_none()) {
+            let c = &io.dt.custom_gucs;
+            return Ok(c
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone()));
+        }
         Ok(self.session_guc()?.and_then(|g| g.get(name)))
     }
 
@@ -1893,7 +1901,6 @@ fn validate(
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
-                    || (module == "isn" && contrib::isn::is_native(&p.prosrc))
                     || (module == "ltree" && contrib::ltree::is_native(&p.prosrc))
                     || (module == "tablefunc"
                         && crate::exec::tablefuncs::native(&p.prosrc).is_some())

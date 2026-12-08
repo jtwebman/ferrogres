@@ -2046,9 +2046,6 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "ltree" {
         return super::ltreefuncs::native(&p.prosrc);
     }
-    if super::super::funccmds::library_stem(lib) == "isn" {
-        return super::isnfuncs::native(&p.prosrc);
-    }
     if super::super::funccmds::library_stem(lib) == "amcheck" {
         return super::amcheck::native(&p.prosrc);
     }

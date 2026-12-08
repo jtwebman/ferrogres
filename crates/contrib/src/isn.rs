@@ -1,12 +1,15 @@
 //! contrib/isn/isn.c: the ISBN/ISMN/ISSN/UPC/EAN13 types. The datum is an
 //! int8: the 13-digit EAN shifted left one bit, bit 0 set for "invalid
 //! check digit on input". The input functions depend on the session's
-//! `isn.weak` GUC, so they are [`input`] (called from
-//! crates/query/src/exec/isnfuncs.rs); the rest are [`lookup`].
+//! `isn.weak` GUC, so they are `WithCx` functions.
 
 use crate::isn_tables::{self as t, Index, Range};
-use errors::{error, sqlstate};
-use types::{Builtin, Datum, Result};
+use ext::{Cx, Datum, Library, Registry, Result, error, sqlstate};
+
+pub const LIBRARY: Library = Library {
+    name: "isn",
+    register,
+};
 
 const MAXEAN13LEN: usize = 18;
 
@@ -627,23 +630,6 @@ pub fn string2ean(s: &str, accept: IsnType, weak: bool) -> Result<u64> {
     Ok(str2ean(&buf[s1..]) | u64::from(!valid))
 }
 
-/// The input functions (`ean13_in`, `isbn_in`, ...).
-pub fn input_type(symbol: &str) -> Option<IsnType> {
-    Some(match symbol {
-        "ean13_in" => Ean13,
-        "isbn_in" => Isbn,
-        "ismn_in" => Ismn,
-        "issn_in" => Issn,
-        "upc_in" => Upc,
-        _ => return None,
-    })
-}
-
-/// Symbols that need the session ([`string2ean`] and the `isn.weak` GUC).
-pub fn is_native(symbol: &str) -> bool {
-    input_type(symbol).is_some() || matches!(symbol, "accept_weak_input" | "weak_input_status")
-}
-
 fn val(a: &[Datum]) -> u64 {
     a[0].as_i64() as u64
 }
@@ -652,18 +638,55 @@ fn ret(v: Result<u64>) -> Result<Datum> {
     v.map(|v| Datum::from_i64(v as i64))
 }
 
-pub fn lookup(symbol: &str) -> Option<Builtin> {
-    Some(match symbol {
-        "isn_out" => |a| Ok(Datum::from_bytes(ean2string(val(a), true)?.into_bytes())),
-        "ean13_out" => |a| Ok(Datum::from_bytes(ean2string(val(a), false)?.into_bytes())),
-        "isbn_cast_from_ean13" => |a| ret(ean2isn(val(a), Isbn)),
-        "ismn_cast_from_ean13" => |a| ret(ean2isn(val(a), Ismn)),
-        "issn_cast_from_ean13" => |a| ret(ean2isn(val(a), Issn)),
-        "upc_cast_from_ean13" => |a| ret(ean2isn(val(a), Upc)),
-        "is_valid" => |a| Ok(Datum::from_bool(val(a) & 1 == 0)),
-        "make_valid" => |a| Ok(Datum::from_i64((val(a) & !1) as i64)),
-        _ => return None,
-    })
+const GUC: &str = "isn.weak";
+
+/// `weak_input_status`: the `isn.weak` placeholder GUC (unset: off).
+fn weak(cx: &dyn Cx) -> Result<bool> {
+    Ok(cx.guc(GUC)?.is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "on" | "true" | "yes" | "1" | "t" | "y"
+        )
+    }))
+}
+
+fn input(cx: &dyn Cx, a: &[Option<Datum>], ty: IsnType) -> Result<Option<Datum>> {
+    let Some(d) = &a[0] else { return Ok(None) };
+    let s = ext::verify_utf8(d.as_bytes())?;
+    let v = string2ean(s, ty, weak(cx)?)?;
+    Ok(Some(Datum::from_i64(v as i64)))
+}
+
+fn register(r: &mut Registry) {
+    r.strict(&[
+        ("isn_out", |a| {
+            Ok(Datum::from_bytes(ean2string(val(a), true)?.into_bytes()))
+        }),
+        ("ean13_out", |a| {
+            Ok(Datum::from_bytes(ean2string(val(a), false)?.into_bytes()))
+        }),
+        ("isbn_cast_from_ean13", |a| ret(ean2isn(val(a), Isbn))),
+        ("ismn_cast_from_ean13", |a| ret(ean2isn(val(a), Ismn))),
+        ("issn_cast_from_ean13", |a| ret(ean2isn(val(a), Issn))),
+        ("upc_cast_from_ean13", |a| ret(ean2isn(val(a), Upc))),
+        ("is_valid", |a| Ok(Datum::from_bool(val(a) & 1 == 0))),
+        ("make_valid", |a| Ok(Datum::from_i64((val(a) & !1) as i64))),
+    ]);
+    r.with_cx(&[
+        ("ean13_in", |cx, a| input(cx, a, Ean13)),
+        ("isbn_in", |cx, a| input(cx, a, Isbn)),
+        ("ismn_in", |cx, a| input(cx, a, Ismn)),
+        ("issn_in", |cx, a| input(cx, a, Issn)),
+        ("upc_in", |cx, a| input(cx, a, Upc)),
+        ("accept_weak_input", |cx, a| {
+            let Some(v) = &a[0] else { return Ok(None) };
+            cx.set_guc(GUC, if v.as_bool() { "on" } else { "off" })?;
+            Ok(Some(Datum::from_bool(weak(cx)?)))
+        }),
+        ("weak_input_status", |cx, _| {
+            Ok(Some(Datum::from_bool(weak(cx)?)))
+        }),
+    ]);
 }
 
 #[cfg(test)]

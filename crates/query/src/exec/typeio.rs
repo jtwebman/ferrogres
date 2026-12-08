@@ -236,6 +236,7 @@ fn call_internal(
         Impl::Builtin(f) => f(&vals()).map(Some),
         Impl::Cx(f) => f(&vals(), cx.dt).map(Some),
         Impl::Full(f) => f(&args, cx.dt),
+        Impl::Ext(f) => f(&crate::funccmds::ExtCx(Some(cx)), &args),
         Impl::Native(Native::Scalar(f)) => {
             let mut argtypes = cx
                 .cat

@@ -286,7 +286,7 @@ fn random_against_stock() {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
-            isn_weak: false,
+            custom_gucs: Vec::new(),
             case_mode: types::CaseMode::C,
             warnings: Default::default(),
         };
