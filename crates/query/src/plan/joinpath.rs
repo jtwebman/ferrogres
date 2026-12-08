@@ -50,6 +50,7 @@ use super::equivclass::{self, Ec, Ecs};
 use super::indxpath::{Enable, Env, ScanPaths, ScanRel};
 use super::{Planner, conjuncts, dummy, is_const_false, rels_of};
 use crate::explain::Estimator;
+use crate::plan_advice::Jm;
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
@@ -2942,7 +2943,11 @@ impl<'a> Solver<'_, 'a> {
         mut keys: Vec<Expr>,
         mut binary: bool,
     ) -> Option<Path> {
-        if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
+        if !self.en.memoize
+            || !self.adv_allows(s, Jm::NestMemoize)
+            || o.est.rows < 2.0
+            || keys.is_empty()
+        {
             return None;
         }
         // (a semi or anti join only with a unique inner side, whose
@@ -3537,24 +3542,15 @@ impl<'a> Solver<'_, 'a> {
     /// method, semijoin, and a non-partial path where the relation must
     /// be gathered).
     fn advice_off(&self, s: &JoinSides, method: &Method, o: &Path, i: &Path) -> u32 {
-        use crate::plan_advice::Jm;
-        let Some(a) = self.jadv.filter(|_| self.kid.is_none()) else {
+        if self.jadv.is_none() || self.kid.is_some() {
             return 0;
-        };
+        }
         if self.workers(&o.shape) == 0
             && self.rel_advice(s.jrels).0 & crate::plan_advice::PGS_NONPARTIAL != 0
         {
             return 1;
         }
-        let ids = |r: &BTreeSet<usize>| {
-            (r.iter())
-                .map(|x| a.rids.get(x).cloned())
-                .collect::<Option<Vec<_>>>()
-        };
-        let (Some(o), Some(inn)) = (ids(s.orels), ids(s.irels)) else {
-            return 0;
-        };
-        let e = crate::plan_advice::join_effect(&a.entries, &o, &inn, s.jointype);
+        let Some(e) = self.join_eff(s) else { return 0 };
         if e.deny {
             return 1;
         }
@@ -3570,6 +3566,27 @@ impl<'a> Solver<'_, 'a> {
             Method::Merge { .. } => Jm::Merge,
         };
         (jm != only) as u32
+    }
+
+    /// What the supplied join advice does to joins of `s`
+    /// (`pgpa_planner_apply_join_path_advice`).
+    fn join_eff(&self, s: &JoinSides) -> Option<crate::plan_advice::Effect> {
+        let a = self.jadv.filter(|_| self.kid.is_none())?;
+        let ids = |r: &BTreeSet<usize>| {
+            (r.iter())
+                .map(|x| a.rids.get(x).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        let (o, inn) = (ids(s.orels)?, ids(s.irels)?);
+        Some(crate::plan_advice::join_effect(&a.entries, &o, &inn, s.jointype))
+    }
+
+    /// The join strategy `m` is left in the pgs_mask the supplied advice
+    /// sets for joins of `s`: stock doesn't make paths of a cleared one
+    /// (a plain nested loop always, disabled).
+    fn adv_allows(&self, s: &JoinSides, m: crate::plan_advice::Jm) -> bool {
+        self.join_eff(s)
+            .is_none_or(|e| !e.deny && e.only.is_none_or(|x| x == m))
     }
 
     /// `try_mergejoin_path`.
@@ -3663,8 +3680,8 @@ impl<'a> Solver<'_, 'a> {
             .est
             .mergejoin_est(oe, ie, &mc, &others, s.rows, no_rescan, scansel, sel);
         // final_cost_mergejoin's choices (PGS_MERGEJOIN_PLAIN/_MATERIALIZE)
-        let plain_ok = self.en.mergejoin;
-        let mat_ok = self.en.mergejoin && self.en.material;
+        let plain_ok = self.en.mergejoin && self.adv_allows(s, Jm::Merge);
+        let mat_ok = self.en.mergejoin && self.en.material && self.adv_allows(s, Jm::MergeMat);
         // (cheaper or needed; a presorted inner side that can't restore;
         // an inner sort that would spill)
         let mat = !skip_mark
@@ -3673,7 +3690,12 @@ impl<'a> Solver<'_, 'a> {
                 || (mat_ok
                     && inner_sort.is_some()
                     && cost::relation_byte_size(i.est.rows, i.est.width) > cp.work_mem * 1024.0));
-        disabled += if mat { !mat_ok } else { !plain_ok } as u32;
+        // (the advice's own bit is advice_off's)
+        disabled += if mat {
+            !(self.en.mergejoin && self.en.material)
+        } else {
+            !self.en.mergejoin
+        } as u32;
         // create_mergejoin_plan: each clause's sort order
         let okeys = outer_sort.as_deref().unwrap_or(&o.pathkeys);
         let strategies = mcs
@@ -3918,7 +3940,10 @@ impl<'a> Solver<'_, 'a> {
         // (no merge join or nested loop does RIGHT SEMI)
         let (mcs, merge_allowed) = if s.jointype == JoinType::RightSemi {
             (Vec::new(), false)
-        } else if self.en.mergejoin || s.jointype == JoinType::Full {
+        } else if (self.en.mergejoin
+            && (self.adv_allows(s, Jm::Merge) || self.adv_allows(s, Jm::MergeMat)))
+            || s.jointype == JoinType::Full
+        {
             self.merge_clauses(s)
         } else {
             (Vec::new(), true)
@@ -3938,8 +3963,12 @@ impl<'a> Solver<'_, 'a> {
                 .collect();
             let qc = self.est.qual_cost(all.iter().copied());
             let matpath =
-                (nest_ok && self.en.nestloop && self.en.material && !self.materializes(&ci))
-                    .then(|| cp.material(ci.est));
+                (nest_ok
+                    && self.en.nestloop
+                    && self.en.material
+                    && self.adv_allows(s, Jm::NestMat)
+                    && !self.materializes(&ci))
+                .then(|| cp.material(ci.est));
             let pps = if !s.grouped_inner
                 && matches!(
                     s.jointype,
@@ -4010,7 +4039,7 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         // hash_inner_and_outer
-        if self.en.hashjoin || s.jointype == JoinType::Full {
+        if (self.en.hashjoin && self.adv_allows(s, Jm::Hash)) || s.jointype == JoinType::Full {
             let Some(h) = self.hash_parts(s) else {
                 return;
             };
@@ -4348,7 +4377,10 @@ impl<'a> Solver<'_, 'a> {
                 .est
                 .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
             let ci_safe = self.safe(&ci.shape);
-            let matpath = (self.en.material && ci_safe && !self.materializes(&ci))
+            let matpath = (self.en.material
+                && self.adv_allows(s, Jm::NestMat)
+                && ci_safe
+                && !self.materializes(&ci))
                 .then(|| cp.material(ci.est));
             let pps = if s.irels.iter().all(|&r| self.rel_safe(r))
                 && matches!(
@@ -4466,7 +4498,10 @@ impl<'a> Solver<'_, 'a> {
         // the parallel-safe inner paths
         let (mcs, merge_allowed) = if s.jointype == JoinType::RightSemi {
             (Vec::new(), false)
-        } else if self.en.mergejoin || s.jointype == JoinType::Full {
+        } else if (self.en.mergejoin
+            && (self.adv_allows(s, Jm::Merge) || self.adv_allows(s, Jm::MergeMat)))
+            || s.jointype == JoinType::Full
+        {
             self.merge_clauses(s)
         } else {
             (Vec::new(), true)
@@ -4494,7 +4529,7 @@ impl<'a> Solver<'_, 'a> {
                 self.generate_mergejoin_paths(plist, &s2, &mcs, o, false, &pathkeys);
             }
         }
-        if (self.en.hashjoin || s.jointype == JoinType::Full)
+        if ((self.en.hashjoin && self.adv_allows(s, Jm::Hash)) || s.jointype == JoinType::Full)
             && s.jointype != JoinType::RightSemi
             && let Some(h) = self.hash_parts(s)
         {

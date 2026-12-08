@@ -204,7 +204,10 @@ impl<'a> Solver<'_, 'a> {
                     (p, req.clone(), pp.clauses.iter().copied().collect())
                 })
                 .collect();
-            let matpath = (self.en.nestloop && self.en.material && !self.materializes(&ci))
+            let matpath = (self.en.nestloop
+                && self.en.material
+                && self.adv_allows(s, crate::plan_advice::Jm::NestMat)
+                && !self.materializes(&ci))
                 .then(|| cp.material(ci.est));
             let outers: Vec<Cand> = (s.outer.iter().map(|o| (o, &none, &none)))
                 .chain(op.iter().map(|p| (&p.path, &p.req, &*p.serials)))
@@ -254,6 +257,7 @@ impl<'a> Solver<'_, 'a> {
         // hash_inner_and_outer: every pair of the sides' cheapest
         // parameterized paths (cheapest total ones included)
         if self.en.hashjoin
+            && self.adv_allows(s, crate::plan_advice::Jm::Hash)
             && let Some(h) = self.hash_parts(s)
         {
             let co = cheapest(s.outer);
