@@ -9,6 +9,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 - main (batch-1207m): regress **241/243** (join, partition_join), isolation **139/139**, contrib **119/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary 363 tests green. Batch check: `(scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
 - No agents in flight. Two paused, unmerged task branches (state in their entries):
   2. **p1-348** (on top of merged p1-347): join 50->44 hunks; needs cargo test -p query, a join_348 stock test, re-check of planner files, then resume the PHV group or merge as a partial.
+- Decided 2026-12-08: contrib moves onto the public Rust extension API (plan.md Extensions; P8-1..P8-4). P8-1 (Opus) goes next when a slot frees.
 - Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -3286,6 +3287,34 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 
 ## Phase 8 — Extensions (split when reached)
 Rust extension API; compatibility layer for simple function-only C extensions (fmgr V1); then popular third-party extensions, each in its own GitHub repo (`ferrogres-ext-<name>`) on the extension API, pulled in behind default-on Cargo features, same SQL surface as the original (pgvector first, then PostGIS — the owner uses both daily — then TimescaleDB, Citus, others by demand; citext and pg_trgm are contrib → P1-85/P1-86). Permissive originals ported directly; copyleft/source-available ones via the two-context clean-room in plan.md. If an original team ships a Rust-API version, switch to theirs. `CREATE EXTENSION` for SQL extensions belongs in Phase 3, contrib in Phase 4.
+
+### P8-1 Rust extension API: design + first cut on two contrib modules
+- status: todo
+- deps: none
+- owns: crates/ext (new API crate), crates/contrib/src/{citext,pg_trgm}.rs, crates/query/src/funccmds.rs (lookup glue)
+- do: decision 2026-12-08 (plan.md Extensions): contrib and third-party extensions use one public Rust API. Design note in crates/ext/src/lib.rs: how an extension registers (static linking behind Cargo features, `fn register(&mut Registry)` keyed by library name, replacing contrib::lookup's match), the function call interface (args/result datums, strict, SRF, notices/errors via the errors crate, session access without exposing the session struct), types (in/out/send/recv/typmod), opclass support functions (GIN/GiST/SP-GiST/btree), GUCs, and where hooks/FDW/unstable internals go later. Survey what crates/contrib and the contrib code inside query (exec/funcs.rs pgcrypto/pgp glue, exec/amcheck.rs, fdw/, plan advice, explain hooks) use today. Port citext and pg_trgm onto it as proof; crates/contrib's Cargo.toml must not depend on query/storage/catalog for them. Opus.
+- done when: citext and pg_trgm contrib tests still pass through the API; design note lists the API surface each remaining module needs (input for P8-2..P8-4).
+
+### P8-2 port the rest of crates/contrib onto the extension API
+- status: todo
+- deps: P8-1
+- owns: crates/contrib, crates/ext
+- do: btree_gin/gist, cube, seg, hstore, intarray, ltree, isn, earthdistance, fuzzystrmatch, pgcrypto (incl. its natives in query exec/funcs.rs), tablefunc, etc. Slice by module. Drop crates/contrib's dependency on internal crates.
+- done when: crates/contrib depends only on ext (+ errors/types if re-exported by ext); contrib pass count unchanged.
+
+### P8-3 hooks and FDW in the extension API; port postgres_fdw, file_fdw, dblink, auto_explain, pg_overexplain, plan advice
+- status: todo
+- deps: P8-1
+- owns: crates/ext, the listed modules (move out of crates/query)
+- do: executor/planner/explain hooks and FdwRoutine as API traits; move the modules out of query into extension crates.
+- done when: modules live outside query, contrib pass count unchanged.
+
+### P8-4 unstable internals API; port pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_buffercache, pg_prewarm, bloom
+- status: todo
+- deps: P8-1
+- owns: crates/ext (unstable module), the listed modules
+- do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) as an explicitly unstable part of the API; move modules out of query/storage.
+- done when: modules live outside query/storage, contrib pass count unchanged.
 
 ## Done log
 One line per finished task, newest first.
