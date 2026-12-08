@@ -2103,6 +2103,15 @@ impl Off<'_> {
                 self.kid = kid;
                 self.ids.get(lvl, *scanrelid).cloned().into_iter().collect()
             }
+            // an appendrel's scan: the parent's relation
+            Plan::Append {
+                children, apprelid, ..
+            } if *apprelid > 0 => {
+                for c in children {
+                    self.walk(c, lvl, gathered);
+                }
+                self.ids.get(lvl, *apprelid).cloned().into_iter().collect()
+            }
             // a partitionwise join: disabled by advice against it
             Plan::Append {
                 children,

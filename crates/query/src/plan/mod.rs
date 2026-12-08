@@ -8483,8 +8483,10 @@ impl Planner<'_, '_> {
             scans.as_mut(),
         )?;
         // generate_useful_gather_paths: a Gather over the cheapest partial
-        // path, if cheaper than the plain Append
-        if let Some(p) = partial {
+        // path, if cheaper than the plain Append (pg_plan_advice: none
+        // for NO_GATHER; the one its gather advice leaves enabled)
+        let (deny, discard) = self.gather_advice(rti, false);
+        if let Some(p) = partial.filter(|_| !discard) {
             if matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti) {
                 self.partial = Some(p.clone());
             }
@@ -8496,7 +8498,15 @@ impl Planner<'_, '_> {
                 merge: Vec::new(),
             };
             let pair = [cands[0].clone(), gather];
-            if self.cheapest_index(&pair, tree_disabled) == 1 {
+            let off = (
+                deny & crate::plan_advice::PGS_NONPARTIAL != 0,
+                deny & crate::plan_advice::PGS_GATHER != 0,
+            );
+            let pick = match off {
+                (a, g) if a != g => a as usize,
+                _ => self.cheapest_index(&pair, tree_disabled),
+            };
+            if pick == 1 {
                 let [_, g] = pair;
                 cands[0] = g;
             }
@@ -8835,24 +8845,7 @@ impl Planner<'_, '_> {
                             };
                             // pg_plan_advice's gather advice; NO_GATHER
                             // discards the partial paths
-                            let (deny, discard) = (!env.join_advice.is_empty())
-                                .then(|| {
-                                    crate::plan_advice::level_rids(self.q, self.g.plan_name())
-                                        .remove(&rti)
-                                })
-                                .flatten()
-                                .map_or((0, false), |rid| {
-                                    let (d, discard, flags) = crate::plan_advice::scan_gather_deny(
-                                        &env.join_advice,
-                                        &rid,
-                                    );
-                                    env.note_advice(&flags);
-                                    env.note_advice(&crate::plan_advice::pw_inapplicable(
-                                        &env.join_advice,
-                                        &rid,
-                                    ));
-                                    (d, discard)
-                                });
+                            let (deny, discard) = self.gather_advice(rti, true);
                             let consider = consider && !discard;
                             let mut w = want.clone().unwrap_or_default();
                             w.partial_workers = workers;
@@ -10577,6 +10570,26 @@ pub(crate) fn setop_plan_typmods(op: &SetOperationStmt) -> Vec<i32> {
 }
 
 impl Planner<'_, '_> {
+    /// pg_plan_advice's gather advice for base relation `rti` of this
+    /// level: the gather bits it clears, whether its partial paths go
+    /// (NO_GATHER). `plain`: no inheritance parent (PARTITIONWISE advice
+    /// naming it is inapplicable).
+    pub(super) fn gather_advice(&self, rti: usize, plain: bool) -> (u8, bool) {
+        let Some(env) = self.g.env.filter(|e| !e.join_advice.is_empty()) else {
+            return (0, false);
+        };
+        let Some(rid) = crate::plan_advice::level_rids(self.q, self.g.plan_name()).remove(&rti)
+        else {
+            return (0, false);
+        };
+        let (d, discard, flags) = crate::plan_advice::scan_gather_deny(&env.join_advice, &rid);
+        env.note_advice(&flags);
+        if plain {
+            env.note_advice(&crate::plan_advice::pw_inapplicable(&env.join_advice, &rid));
+        }
+        (d, discard)
+    }
+
     /// pg_plan_advice's scan advice for base relation `rti` (table
     /// `relid`) of this level.
     pub(super) fn scan_advice(&self, rti: usize, relid: Oid) -> Option<indxpath::ScanAdvice> {
