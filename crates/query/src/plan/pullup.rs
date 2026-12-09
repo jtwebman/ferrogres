@@ -1738,13 +1738,12 @@ fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
 /// leftmost leaf's entry becomes the parent (the target list's Vars read
 /// it), a subquery of the set operation, whose leftmost leaf is a copy of
 /// that entry at the end of the range table; the leaves are expanded with
-/// the other UNION ALL subqueries in FROM.
-pub(super) fn flatten_simple_union_all(cat: &CatalogSnapshot, q: &mut Query) {
-    let Some(op) = q.set_operations.as_deref() else {
-        return;
-    };
+/// the other UNION ALL subqueries in FROM. Returns the parent's index:
+/// its subquery members keep their entries (`childRToffset` 0).
+pub(super) fn flatten_simple_union_all(cat: &CatalogSnapshot, q: &mut Query) -> Option<usize> {
+    let op = q.set_operations.as_deref()?;
     if q.command_type != CmdType::Select || !super::simple_union_all(op, op) {
-        return;
+        return None;
     }
     let mut op = Box::new(op.clone());
     let mut node = &mut op.larg;
@@ -1772,13 +1771,12 @@ pub(super) fn flatten_simple_union_all(cat: &CatalogSnapshot, q: &mut Query) {
     sq.limit_count = None;
     sq.limit_with_ties = false;
     sq.cte_list.clear();
-    if union_all_leaves(cat, &sq).is_none() {
-        return;
-    }
+    union_all_leaves(cat, &sq)?;
     q.rtable.push(copy);
     q.rtable[lrti - 1].kind = RteKind::Subquery(Box::new(sq));
     q.set_operations = None;
     q.jointree.fromlist = vec![JoinNode::Rel(lrti)];
+    Some(lrti)
 }
 
 /// A leaf of a UNION ALL appendrel: the table its pulled-up query reads

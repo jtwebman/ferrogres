@@ -27,11 +27,13 @@ type Expanded = (
 /// Add the member tables of each inheritance parent to `q`'s range table
 /// (`expand_inherited_rtentry`; `inh` is only kept if `relhassubclass`,
 /// prepjointree.c). UPDATE/DELETE through a parent also read `tableoid`
-/// (a junk column after ctid).
+/// (a junk column after ctid). `flat`: the parent of a flattened UNION ALL
+/// (`flatten_simple_union_all`).
 pub(super) fn expand_inherited_tables(
     cat: &CatalogSnapshot,
     q: &mut Query,
     env: Option<&super::indxpath::Env>,
+    flat: Option<usize>,
 ) -> Result<Expanded> {
     let temp_nsp = env.map(|e| e.temp_nsp);
     let no_pins = HashMap::new();
@@ -39,7 +41,7 @@ pub(super) fn expand_inherited_tables(
     let mut out = HashMap::new();
     let mut mid_out = HashMap::new();
     let unions = match env {
-        Some(_) => add_union_leaves(cat, q),
+        Some(_) => add_union_leaves(cat, q, flat),
         None => Vec::new(),
     };
     for rti in 1..=q.rtable.len() {
@@ -288,7 +290,9 @@ type UnionRel = (usize, Vec<(usize, Vec<Expr>)>);
 /// The UNION ALL subqueries in `q`'s FROM that pull up into appendrels
 /// ([`super::pullup::union_all_leaves`]): their leaves' tables added to the
 /// range table, each with the subquery's columns as expressions over it.
-fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query) -> Vec<UnionRel> {
+/// The subquery members of the flattened UNION ALL `flat` keep their
+/// entries (they are this level's already).
+fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query, flat: Option<usize>) -> Vec<UnionRel> {
     let mut rels = std::collections::BTreeSet::new();
     (q.jointree.fromlist.iter()).for_each(|n| super::rels_of(n, &mut rels));
     let mut out = Vec::new();
@@ -315,8 +319,8 @@ fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query) -> Vec<UnionRel> {
         }
         // the subquery members' entries first, in the UNION ALL query's
         // range table order (pull_up_simple_union_all appends its range
-        // table; flatten_simple_union_all's leftmost copy is its last),
-        // then the pulled-up leaves' tables, in leaf order
+        // table; flatten_simple_union_all's members keep theirs), then the
+        // pulled-up leaves' tables, in leaf order
         let mut order: Vec<usize> = (0..leaves.len()).collect();
         order.sort_by_key(|&i| leaves[i].member.unwrap_or(usize::MAX));
         let mut lrtis = vec![0; leaves.len()];
@@ -329,6 +333,14 @@ fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query) -> Vec<UnionRel> {
             // closer (pull_up_simple_union_all)
             if let RteKind::Subquery(lq) = &mut rte.kind {
                 adjust_query_levels(lq, -1, 1);
+            }
+            if flat == Some(rti)
+                && let Some(m) = leaves[i].member
+                && leaves.iter().filter(|l| l.member == Some(m)).count() == 1
+            {
+                q.rtable[m - 1] = rte;
+                lrtis[i] = m;
+                continue;
             }
             q.rtable.push(rte);
             lrtis[i] = q.rtable.len();

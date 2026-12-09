@@ -2068,12 +2068,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     inline_ctes(g, &mut q)?;
     let mut phv_rels = BTreeSet::new();
+    let mut flat = None;
     if g.env.is_some() {
         let n0 = q.rtable.len();
         pullup::pull_up_subqueries(g.cat, &mut q);
         pullup::alias_placeholders(&mut q);
         if recursive.is_none() {
-            pullup::flatten_simple_union_all(g.cat, &mut q);
+            flat = pullup::flatten_simple_union_all(g.cat, &mut q);
         }
         if !q.grouping_sets.is_empty() {
             phv_rels.extend(n0 + 1..=q.rtable.len());
@@ -2491,7 +2492,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env)?;
+    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env, flat)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
