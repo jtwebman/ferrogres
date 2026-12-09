@@ -2139,7 +2139,12 @@ impl Planner<'_, '_> {
             // index paths ordered for merge joins too
             // (pathkeys_useful_for_merging)
             let mut w = super::indxpath::Want::default();
-            for (e, f) in self.join_wants.get(&rti).into_iter().flat_map(|jw| &jw.merge) {
+            for (e, f) in self
+                .join_wants
+                .get(&rti)
+                .into_iter()
+                .flat_map(|jw| &jw.merge)
+            {
                 if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0) {
                     let mut e = e.clone();
                     translate(&mut e, rti, c);

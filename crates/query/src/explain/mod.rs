@@ -426,7 +426,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     ex.advice_off = crate::plan_advice::disabled_nodes(ctx, &prepared.plan, sql);
     ex.result_relation = prepared.query.result_relation;
-    ex.no_rtable = prepared.query.rtable.is_empty();
+    ex.no_rtable = prepared.query.command_type == CmdType::Insert
+        && prepared.query.jointree.fromlist.is_empty()
+        && prepared.query.set_operations.is_none();
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     let mut ser_blocks = (0i64, 0i64);
     // ExecutorStart checks permissions also for a plain EXPLAIN
@@ -2981,7 +2983,7 @@ impl<'a> Ex<'a> {
         self.show_workers(&sh);
         // explain_per_node_hook
         if self.opts.debug || self.opts.range_table {
-            self.overexplain_node(p, lvl);
+            self.overexplain_node(p, lvl, sh.raw, sh.folded.first().map_or(lvl, |f| f.1));
         }
         // ExplainMissingMembers (after the hook, a property of the parent)
         if let Plan::Append { .. } = p {

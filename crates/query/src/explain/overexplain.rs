@@ -1,13 +1,13 @@
 //! contrib/pg_overexplain: EXPLAIN (DEBUG) and (RANGE_TABLE).
 //!
 //! ponytail: what our plans don't carry is approximated or left out:
-//! extParam/allParam (never shown in text format, "none" otherwise),
-//! Executor Parameter Types (nested loop and special parameters), Subplans
-//! Needing Rewind ("none"), elided nodes, and the flat range table (only the
-//! statement's own entries, numbered as in its query, plus inheritance
-//! members after them; no in-from-clause flag, so it is guessed).
+//! extParam/allParam (nested loop parameters only), Executor Parameter
+//! Types (nested loop and special parameters), Subplans Needing Rewind
+//! ("none"), the flat range table's order across query levels (planning
+//! order) and its in-from-clause flag (guessed), Lateral (false).
 
 use super::*;
+use crate::plan::{FlatRte, RteName};
 
 /// overexplain_bitmapset: the members, or "none".
 fn bitmapset(out: &mut Out, label: &str, v: &[usize]) {
@@ -24,7 +24,14 @@ fn bitmapset(out: &mut Out, label: &str, v: &[usize]) {
 
 impl Ex<'_> {
     /// overexplain_per_node_hook.
-    pub(super) fn overexplain_node(&mut self, p: &Plan, lvl: usize) {
+    /// `p` at level `lvl` is shown for `raw` at level `folded_level`.
+    pub(super) fn overexplain_node(
+        &mut self,
+        p: &Plan,
+        lvl: usize,
+        raw: &Plan,
+        folded_level: usize,
+    ) {
         if self.opts.debug {
             let disabled = disabled_nodes(p, &self.enable);
             self.out.integer("Disabled Nodes", None, disabled as i64);
@@ -74,7 +81,8 @@ impl Ex<'_> {
             }
         }
         if self.opts.range_table {
-            let off = self.rt_offset(lvl);
+            let flat = self.flat_rtable();
+            let at = |l: usize, rti: usize| flat_rti(&flat, l, rti);
             match p {
                 Plan::SeqScan { scanrelid, .. }
                 | Plan::IndexScan { scanrelid, .. }
@@ -82,51 +90,163 @@ impl Ex<'_> {
                 | Plan::TidScan { scanrelid, .. }
                 | Plan::ValuesScan { scanrelid, .. }
                 | Plan::SubqueryScan { scanrelid, .. } => {
-                    self.out.integer("Scan RTI", None, (off + scanrelid) as i64)
+                    self.out
+                        .integer("Scan RTI", None, at(lvl, *scanrelid) as i64)
                 }
                 Plan::FunctionScan { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
                 Plan::ModifyTable { .. } => {
-                    self.out
-                        .integer("Nominal RTI", None, self.result_relation as i64);
+                    let top = self.p.levels.len() - 1;
+                    let nominal = at(top, self.result_relation);
+                    self.out.integer("Nominal RTI", None, nominal as i64);
                     self.out.integer("Exclude Relation RTI", None, 0);
                 }
                 Plan::Append { .. } => {
-                    let mut parents: Vec<usize> = Vec::new();
-                    for c in same_level_children(p) {
-                        if let Some(rti) = scan_rti(c)
-                            && let Some((parent, _, _)) = self.p.levels[lvl].members.get(&rti)
-                            && !parents.contains(&(off + parent))
-                        {
-                            parents.push(off + parent);
-                        }
-                    }
-                    parents.sort();
-                    bitmapset(&mut self.out, "Append RTIs", &parents);
-                    self.out.text("Child Append RTIs", "none");
+                    let (parents, mids) = self.append_rtis(p, lvl);
+                    let f = |v: Vec<usize>| v.into_iter().map(|r| at(lvl, r)).collect::<Vec<_>>();
+                    bitmapset(&mut self.out, "Append RTIs", &f(parents));
+                    bitmapset(&mut self.out, "Child Append RTIs", &f(mids));
                 }
                 // an empty FROM's RTE_RESULT entry
                 Plan::Result { child: None, .. } => {
-                    let r: &[usize] = if self.no_rtable { &[1] } else { &[] };
-                    bitmapset(&mut self.out, "RTIs", r)
+                    let r: Vec<usize> = (flat.iter().enumerate())
+                        .filter(|(_, e)| e.0 == lvl && self.flat_entry(e.0, e.1).1.kind == "result")
+                        .map(|(i, _)| i + 1)
+                        .collect();
+                    bitmapset(&mut self.out, "RTIs", &r)
                 }
                 _ => {}
+            }
+            // the nodes setrefs.c removed above this one, innermost first
+            // (ElidedNode)
+            let mut elided = Vec::new();
+            let mut l = folded_level;
+            let mut q = raw;
+            while !std::ptr::eq(q, p) {
+                q = match q {
+                    Plan::Result { child: Some(c), .. } | Plan::Project { child: c, .. } => c,
+                    Plan::SubqueryScan {
+                        child,
+                        scanrelid,
+                        level,
+                        ..
+                    } => {
+                        elided.push(("SubqueryScan", vec![at(l, *scanrelid)], None));
+                        l = level.unwrap_or(l);
+                        child
+                    }
+                    Plan::Append {
+                        children, apprelid, ..
+                    } => {
+                        let (_, mids) = self.append_rtis(q, l);
+                        let mids: Vec<usize> = mids.into_iter().map(|r| at(l, r)).collect();
+                        elided.push(("Append", vec![at(l, *apprelid)], Some(mids)));
+                        &children[0]
+                    }
+                    _ => break,
+                };
+            }
+            for (tag, rtis, mids) in elided.into_iter().rev() {
+                self.out.text("Elided Node Type", tag);
+                bitmapset(&mut self.out, "Elided Node RTIs", &rtis);
+                if let Some(m) = mids {
+                    bitmapset(&mut self.out, "Elided Node Child Append RTIs", &m);
+                }
             }
         }
     }
 
-    /// The flat range table index of query level `lvl`'s first entry,
-    /// less one: the statement's own level comes first, then the others
-    /// in planning order.
-    fn rt_offset(&self, lvl: usize) -> usize {
-        let top = self.p.levels.len().saturating_sub(1);
-        if lvl == top {
-            return 0;
+    /// An Append's `apprelids` (its members' parents) and
+    /// `child_append_relid_sets` (the sub-partitioned partitions between
+    /// them, whose Appends it absorbed), as level `lvl`'s entries.
+    fn append_rtis(&self, p: &Plan, lvl: usize) -> (Vec<usize>, Vec<usize>) {
+        let lev = &self.p.levels[lvl];
+        let cat = self.ctx.catalog;
+        let (mut parents, mut mids) = (Vec::new(), Vec::new());
+        let children = match p {
+            Plan::Append { children, .. } => &children[..],
+            _ => &[],
+        };
+        for c in children {
+            let Some(rti) = scan_rti(shown(c, lvl).p) else {
+                continue;
+            };
+            let Some((parent, top_relid, _)) = lev.members.get(&rti) else {
+                continue;
+            };
+            if !parents.contains(parent) {
+                parents.push(*parent);
+            }
+            let mut relid = lev.rtes.get(rti - 1).map_or(0, |r| r.relid);
+            while let Some(up) = cat.partition_parent(relid).filter(|&u| u != *top_relid) {
+                relid = up;
+                let mid = (lev.rtes.iter().enumerate())
+                    .find(|(_, r)| r.mid && r.relid == up)
+                    .map(|(i, _)| i + 1);
+                if let Some(m) = mid
+                    && !mids.contains(&m)
+                {
+                    mids.push(m);
+                }
+            }
         }
-        self.p.levels[top].rtes.len()
-            + self.p.levels[..lvl]
-                .iter()
-                .map(|l| l.rtes.len())
-                .sum::<usize>()
+        parents.sort();
+        mids.sort();
+        (parents, mids)
+    }
+
+    /// Stock's flat range table (setrefs.c `add_rtes_to_flat_rtable`), as
+    /// (level, range table index) entries: the statement's own level
+    /// first, then the others in planning order; without the partitions
+    /// plan-time pruning removed (`expand_partitioned_rtentry` never adds
+    /// them), only the relations of subqueries no plan reads; plus the
+    /// RTE_RESULT of an INSERT's FROM-less source.
+    fn flat_rtable(&self) -> Vec<(usize, usize)> {
+        let cat = self.ctx.catalog;
+        let top = self.p.levels.len().saturating_sub(1);
+        let mut out = Vec::new();
+        for l in std::iter::once(top).chain(0..top) {
+            let lev = &self.p.levels[l];
+            // the leaf partitions left, with their ancestors
+            let mut live = HashSet::new();
+            for &rti in lev.members.keys() {
+                if lev.pruned_rtis.contains(&rti) {
+                    continue;
+                }
+                let mut relid = lev.rtes.get(rti - 1).map_or(0, |r| r.relid);
+                while let Some(up) = cat.partition_parent(relid) {
+                    live.insert(up);
+                    relid = up;
+                }
+            }
+            for (i, r) in lev.rtes.iter().enumerate() {
+                let rti = i + 1;
+                if lev.pruned_rtis.contains(&rti)
+                    || lev.dead && r.relid == 0
+                    || is_mid(cat, lev, r) && !live.contains(&r.relid)
+                {
+                    continue;
+                }
+                out.push((l, rti));
+            }
+            if l == top && self.no_rtable {
+                out.push((l, lev.rtes.len() + 1));
+            }
+        }
+        out
+    }
+
+    /// The entry `rti` of level `lvl`, and whether it is an inheritance
+    /// child (its alias is its eref, expand_single_inheritance_child).
+    fn flat_entry(&self, lvl: usize, rti: usize) -> (Option<&RteName>, FlatRte, bool) {
+        let lev = &self.p.levels[lvl];
+        match lev.rtes.get(rti - 1) {
+            Some(r) if r.result => (Some(r), FlatRte::result(), false),
+            Some(r) => {
+                let child = lev.members.contains_key(&rti) || is_mid(self.ctx.catalog, lev, r);
+                (Some(r), r.flat.clone(), child)
+            }
+            None => (None, FlatRte::result(), false),
+        }
     }
 
     /// overexplain_per_plan_hook.
@@ -201,82 +321,62 @@ impl Ex<'_> {
         let q = &prepared.query;
         let text = self.out.format == Format::Text;
         let top = self.p.levels.len().saturating_sub(1);
-        let members = &self.p.levels[top].members;
+        let flat = self.flat_rtable();
+        // the statement's target and its members (UPDATE/DELETE through a
+        // parent)
+        let target = |l: usize, rti: usize| {
+            l == top
+                && q.result_relation > 0
+                && (rti == q.result_relation
+                    || (self.p.levels[l].members.get(&rti))
+                        .is_some_and(|m| m.0 == q.result_relation))
+        };
         self.out
             .open_group("Range Table", Some("Range Table"), false);
         let mut unprunable = Vec::new();
         let mut perminfo = 0;
-        let n = q.rtable.len();
-        let mut entries: Vec<(usize, &RangeTblEntry, Option<storage::Oid>)> = q
-            .rtable
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (i + 1, r, None))
-            .collect();
-        let mut kids: Vec<_> = members.iter().filter(|(k, _)| **k > n).collect();
-        kids.sort_by_key(|(k, _)| **k);
-        for (rti, (parent, _, _)) in kids {
-            let relid = self.p.levels[top].rtes.get(rti - 1).map_or(0, |r| r.relid);
-            if let Some(r) = q.rtable.get(parent - 1) {
-                entries.push((*rti, r, Some(relid)));
-            }
-        }
-        let result = RangeTblEntry::new(
-            RteKind::Group { exprs: Vec::new() },
-            None,
-            Alias {
-                aliasname: "*RESULT*".into(),
-                colnames: Vec::new(),
-            },
-        );
-        if entries.is_empty() {
-            entries.push((1, &result, None));
-        }
-        for (rti, rte, child) in entries {
-            let (kind, relid, relkind, inh) = match &rte.kind {
-                &RteKind::Relation {
-                    relid,
-                    relkind,
-                    inh,
-                } => (
-                    "relation",
-                    child.unwrap_or(relid),
-                    Some(relkind),
-                    inh && child.is_none(),
-                ),
-                RteKind::Subquery(_) => ("subquery", 0, None, false),
-                RteKind::Join { .. } => ("join", 0, None, false),
-                RteKind::Function { .. } => ("function", 0, None, false),
-                RteKind::TableFunc(_) => ("tablefunc", 0, None, false),
-                RteKind::Values { .. } => ("values", 0, None, false),
-                RteKind::Cte { .. } => ("cte", 0, None, false),
-                RteKind::Enr { .. } => ("namedtuplestore", 0, None, false),
-                RteKind::Group { .. } => ("group", 0, None, false),
-            };
-            let kind = if std::ptr::eq(rte, &result) {
-                "result"
-            } else {
-                kind
-            };
-            let from = !matches!(kind, "join" | "group" | "result") && rti != q.result_relation;
-            let relkind = relid
-                .ne(&0)
-                .then(|| self.ctx.catalog.rel(relid).map(|c| c.relkind).or(relkind))
-                .flatten();
+        for (i, &(l, rti)) in flat.iter().enumerate() {
+            let (name, e, child) = self.flat_entry(l, rti);
+            let lev = &self.p.levels[l];
+            let relid = name.map_or(0, |n| n.relid);
+            let flat_rti = i + 1;
+            // (a sub-partitioned partition or a UNION ALL appendrel parent
+            // is expanded too)
+            let inh = e.inh
+                || name.is_some_and(|n| is_mid(self.ctx.catalog, lev, n))
+                || e.kind == "subquery" && lev.members.values().any(|m| m.0 == rti);
+            let from = !matches!(e.kind, "join" | "group" | "result")
+                && !(l == top && rti == q.result_relation);
             self.out.open_group("Range Table Entry", None, true);
             if text {
                 self.out.indent_text();
                 let i = if inh { ", inherited" } else { "" };
                 let f = if from { ", in-from-clause" } else { "" };
+                let kind = e.kind;
                 self.out
                     .buf
-                    .push_str(&format!("RTI {rti} ({kind}{i}{f}):\n"));
+                    .push_str(&format!("RTI {flat_rti} ({kind}{i}{f}):\n"));
                 self.out.indent += 1;
             } else {
-                self.out.integer("RTI", None, rti as i64);
-                self.out.text("Kind", kind);
+                self.out.integer("RTI", None, flat_rti as i64);
+                self.out.text("Kind", e.kind);
                 self.out.boolean("Inherited", inh);
                 self.out.boolean("In From Clause", from);
+            }
+            if l != top
+                && let Some(pn) = &lev.plan_name
+            {
+                if text {
+                    let s = if lev.dead {
+                        format!("{pn} (dummy)")
+                    } else {
+                        pn.clone()
+                    };
+                    self.out.text("Subplan", &s);
+                } else {
+                    self.out.text("Subplan", pn);
+                    self.out.boolean("Subplan Is Dummy", lev.dead);
+                }
             }
             let alias = |a: &Alias| {
                 let cols: Vec<String> = a
@@ -292,12 +392,14 @@ impl Ex<'_> {
             };
             // (an inheritance child's alias is its eref,
             // expand_single_inheritance_child)
-            if child.is_some() {
-                self.out.text("Alias", &alias(&rte.eref));
-            } else if let Some(a) = &rte.alias {
+            if child {
+                self.out.text("Alias", &alias(&e.eref));
+            } else if let Some(a) = &e.alias {
                 self.out.text("Alias", &alias(a));
             }
-            self.out.text("Eref", &alias(&rte.eref));
+            self.out.text("Eref", &alias(&e.eref));
+            let relkind = (relid != 0)
+                .then(|| (self.ctx.catalog.rel(relid)).map_or(e.relkind, |c| c.relkind));
             if relid != 0 {
                 let name = self
                     .ctx
@@ -324,24 +426,24 @@ impl Ex<'_> {
                 self.out.text("Relation Kind", s);
             }
             if relid != 0 {
-                let mode = if rti == q.result_relation {
+                let mode = if target(l, rti) {
                     "RowExclusiveLock"
                 } else {
                     "AccessShareLock"
                 };
                 self.out.text("Relation Lock Mode", mode);
-                unprunable.push(rti);
+                unprunable.push(flat_rti);
                 // perminfoindex: the parser's RTEPermissionInfo, one per
                 // table it added
-                if child.is_none() {
+                if !child && e.perm {
                     perminfo += 1;
                     self.out.integer("Permission Info Index", None, perminfo);
                 }
             }
-            if !text || rte.security_barrier {
-                self.out.boolean("Security Barrier", rte.security_barrier);
+            if !text || e.security_barrier {
+                self.out.boolean("Security Barrier", e.security_barrier);
             }
-            if let RteKind::Join { jointype, .. } = &rte.kind {
+            if let Some(jointype) = e.jointype {
                 let jt = match jointype {
                     JoinType::Inner => "Inner",
                     JoinType::Left => "Left",
@@ -351,15 +453,10 @@ impl Ex<'_> {
                 };
                 self.out.text("Join Type", jt);
             }
-            if let RteKind::Function { ordinality, .. } = &rte.kind {
-                self.out.boolean("WITH ORDINALITY", *ordinality);
+            if e.kind == "function" {
+                self.out.boolean("WITH ORDINALITY", e.ordinality);
             }
-            if let RteKind::Cte {
-                ctename,
-                levelsup,
-                self_reference,
-            } = &rte.kind
-            {
+            if let Some((ctename, levelsup, self_reference)) = &e.cte {
                 self.out.text("CTE Name", ctename);
                 self.out.integer("CTE Levels Up", None, *levelsup as i64);
                 self.out.boolean("CTE Self-Reference", *self_reference);
@@ -377,13 +474,29 @@ impl Ex<'_> {
             bitmapset(&mut self.out, "Unprunable RTIs", &unprunable);
         }
         let results: Vec<usize> = (q.result_relation > 0)
-            .then_some(q.result_relation)
+            .then(|| flat_rti(&flat, top, q.result_relation))
             .into_iter()
             .collect();
         if !text || !results.is_empty() {
             bitmapset(&mut self.out, "Result RTIs", &results);
         }
     }
+}
+
+/// `r` is a sub-partitioned partition expanded in level `lev` (its parent
+/// table is the level's too).
+fn is_mid(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: &RteName) -> bool {
+    r.mid
+        && cat
+            .partition_parent(r.relid)
+            .is_some_and(|p| lev.rtes.iter().any(|x| x.relid == p))
+}
+
+/// The flat range table index of entry `rti` of level `lvl` (0: none).
+fn flat_rti(flat: &[(usize, usize)], lvl: usize, rti: usize) -> usize {
+    flat.iter()
+        .position(|&e| e == (lvl, rti))
+        .map_or(0, |i| i + 1)
 }
 
 fn scan_rti(p: &Plan) -> Option<usize> {
@@ -423,8 +536,7 @@ fn exec_params(p: &Plan, out: &mut Vec<(usize, storage::Oid)>) {
         Plan::NestLoop { params, .. } => out.extend(params.iter().map(|(id, e)| (*id, e.typ()))),
         Plan::ModifyTable { .. } | Plan::LockRows { .. } => out.push((0, 0)),
         Plan::Gather {
-            single_copy: false,
-            ..
+            single_copy: false, ..
         } => out.push((usize::MAX, 0)),
         _ => {}
     }
