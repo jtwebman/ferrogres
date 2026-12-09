@@ -88,3 +88,22 @@ select * from
                     union all select z.q2 from j9_i8 z) ss
 where x.q2 = ss.v;
 reset enable_memoize;
+
+-- UNION ALL leaves with LATERAL references pull up (RESULT and table
+-- members), their quals per member
+explain (costs off)
+select * from
+  j9_i8 x left join j9_i8 y on x.q2 = y.q1,
+  lateral (select x.q1 as v union all select x.q1 + y.q2) ss
+where x.q2 = ss.v;
+select * from
+  j9_i8 x left join j9_i8 y on x.q2 = y.q1,
+  lateral (select x.q1 as v union all select x.q1 + y.q2) ss
+where x.q2 = ss.v;
+explain (costs off)
+select * from
+  j9_i8 x, lateral (select x.q1 as v from j9_i8 y union all select x.q1 + 1 from j9_i8 z) ss
+where x.q2 = ss.v;
+select count(*) from
+  j9_i8 x, lateral (select x.q1 as v from j9_i8 y union all select x.q1 + 1 from j9_i8 z) ss
+where x.q2 = ss.v;
