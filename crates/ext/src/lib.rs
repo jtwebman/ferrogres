@@ -874,6 +874,11 @@ pub mod util {
     pub fn c_bsearch<T>(v: &[T], cmp: impl Fn(&T) -> i32) -> Option<usize> {
         types::tsearch::c_bsearch(v, cmp)
     }
+    /// `check_stack_depth`: the `stack depth limit exceeded` error when
+    /// recursion went too deep.
+    pub fn check_stack_depth() -> Result<()> {
+        errors::stack::check_stack_depth().map_err(host::error)
+    }
     /// The bytes as UTF-8, else upstream's `invalid byte sequence` error.
     pub fn verify_utf8(b: &[u8]) -> Result<&str> {
         types::verify_utf8(b).map_err(host::error)
@@ -989,6 +994,19 @@ pub mod network {
     /// `inet_in`.
     pub fn inet_in(s: &str) -> Result<Vec<u8>> {
         host::result(types::network::inet_in(s))
+    }
+}
+
+/// Unicode character properties and case mapping (`unicode_case.c`,
+/// `unicode_category.c`).
+pub mod unicode {
+    /// `pg_u_isalnum(c, posix)`.
+    pub fn isalnum(c: u32, posix: bool) -> bool {
+        types::unicode_case::isalnum(c, posix)
+    }
+    /// `unicode_strfold` of UTF-8 text (`full`: full case folding).
+    pub fn fold(s: &[u8], full: bool) -> Vec<u8> {
+        types::unicode_case::convert(s, types::unicode_case::Kind::Fold, full)
     }
 }
 

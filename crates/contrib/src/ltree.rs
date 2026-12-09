@@ -13,11 +13,10 @@
 //! flag`, the signature (not for ALLTRUE or ONENODE), then the left and
 //! right ltrees as 4-byte-header varlenas.
 
-use ext::old::array::{Array, Elem};
-use ext::old::gist::{GistOpclass, Split, int_option};
-use ext::old::unicode_case::{self, Kind};
-use ext::old::util::{hash_bytes, hash_bytes_extended};
-use ext::old::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use ext::array::{Array, Elem};
+use ext::gist::{GistOpclass, Split, int_option};
+use ext::util::{check_stack_depth, hash_bytes, hash_bytes_extended};
+use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, sqlstate};
 use std::sync::Arc;
 
 pub const LIBRARY: Library = Library {
@@ -61,7 +60,7 @@ fn i32_at(b: &[u8], p: usize) -> i32 {
 
 /// ISLABEL: alphanumerics, `_` and `-`.
 fn islabel(c: char) -> bool {
-    c == '_' || c == '-' || unicode_case::isalnum(c as u32, true)
+    c == '_' || c == '-' || ext::unicode::isalnum(c as u32, true)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -81,7 +80,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn fold(s: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(s) {
-        Ok(_) => unicode_case::convert(s, Kind::Fold, false),
+        Ok(_) => ext::unicode::fold(s, false),
         Err(_) => s.to_ascii_lowercase(),
     }
 }
@@ -788,7 +787,7 @@ fn check_level(q: &QLevel, t: &[u8]) -> bool {
 }
 
 fn check_cond(mut q: &[QLevel], mut t: &[&[u8]]) -> Result<bool> {
-    errors::stack::check_stack_depth()?;
+    check_stack_depth()?;
     while !q.is_empty() {
         let cq = &q[0];
         let (low, mut high) = if cq.flag & LQL_COUNT != 0 || cq.vars.is_empty() {
@@ -868,7 +867,7 @@ fn ltree_execute(
     calcnot: bool,
     chk: &dyn Fn(&Item) -> bool,
 ) -> Result<bool> {
-    errors::stack::check_stack_depth()?;
+    check_stack_depth()?;
     let it = &items[cur];
     if it.typ == VAL {
         Ok(chk(it))
@@ -1078,7 +1077,7 @@ impl QState<'_> {
     /// matches ltxtquery_io.c makepol.
     fn makepol(&mut self) -> Result<Tok> {
         const STACKDEPTH: usize = 32;
-        errors::stack::check_stack_depth()?;
+        check_stack_depth()?;
         let mut stack: Vec<i32> = Vec::new();
         let flush = |me: &mut Self, stack: &mut Vec<i32>| -> Result<()> {
             while let Some(&top) = stack.last() {
@@ -1137,7 +1136,7 @@ impl QState<'_> {
 }
 
 fn findoprnd(ptr: &mut [Item], pos: &mut usize) -> Result<()> {
-    errors::stack::check_stack_depth()?;
+    check_stack_depth()?;
     let mypos = *pos;
     *pos += 1;
     if ptr[mypos].typ == VAL {
@@ -1219,7 +1218,7 @@ struct Infix<'a> {
 }
 
 fn infix(inf: &mut Infix, first: bool) -> Result<()> {
-    errors::stack::check_stack_depth()?;
+    check_stack_depth()?;
     let it = inf.items[inf.cur];
     if it.typ == VAL {
         let op = &inf.op[it.distance as usize..];
@@ -1368,7 +1367,7 @@ fn ltree_concat(a: &Lt, b: &Lt) -> Result<Datum> {
 }
 
 fn text_ltree(d: &Datum) -> Result<Datum> {
-    parse_ltree(ext::old::verify_utf8(d.as_bytes())?)
+    parse_ltree(ext::util::verify_utf8(d.as_bytes())?)
 }
 
 fn ltree_index(a: &[Datum]) -> Result<Datum> {
@@ -1496,13 +1495,13 @@ fn stub(_: &[Datum]) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("ltree_in", |a| text_ltree(&a[0])),
         ("ltree_out", |a| {
             Ok(Datum::from_bytes(deparse_ltree(&lt_of(&a[0]))))
         }),
         ("lquery_in", |a| {
-            parse_lquery(ext::old::verify_utf8(a[0].as_bytes())?)
+            parse_lquery(ext::util::verify_utf8(a[0].as_bytes())?)
         }),
         ("lquery_out", |a| {
             Ok(Datum::from_bytes(deparse_lquery(&read_lquery(
@@ -1510,7 +1509,7 @@ fn register(r: &mut Registry) {
             ))))
         }),
         ("ltxtq_in", |a| {
-            queryin(ext::old::verify_utf8(a[0].as_bytes())?)
+            queryin(ext::util::verify_utf8(a[0].as_bytes())?)
         }),
         ("ltxtq_out", |a| ltxtq_out(&a[0])),
         ("ltree_cmp", |a| Ok(Datum::from_i32(cmp2(a)))),
@@ -1617,7 +1616,7 @@ fn register(r: &mut Registry) {
         ("_ltree_gist_options", stub),
     ]);
     // all of these are strict and can return NULL
-    r.old_with_cx(&[
+    r.with_cx(&[
         ("lca", |_, a| nullable(a, "lca")),
         ("_lca", |_, a| nullable(a, "_lca")),
         ("_ltree_extract_isparent", |_, a| {
@@ -1952,7 +1951,7 @@ impl GistOpclass for LtreeGist {
         let maxoff = keys.len();
         let kk: Vec<Key> = keys.iter().map(Key::read).collect();
         let mut arr: Vec<(usize, Lt)> = (1..=maxoff).map(|j| (j, kk[j - 1].getl(siglen))).collect();
-        ext::old::util::pg_qsort(&mut arr, &mut |a, b| ltree_compare(&a.1, &b.1));
+        ext::util::pg_qsort(&mut arr, &mut |a, b| ltree_compare(&a.1, &b.1));
         let (mut ls, mut rs) = (vec![0u8; siglen], vec![0u8; siglen]);
         let (mut lisat, mut risat) = (false, false);
         let (mut lu_r, mut ru_r): (Option<Lt>, Option<Lt>) = (None, None);
@@ -2244,7 +2243,7 @@ impl GistOpclass for ALtreeGist {
                 (j, (a - b).abs())
             })
             .collect();
-        ext::old::util::pg_qsort(&mut cost, &mut |a, b| a.1.wrapping_sub(b.1));
+        ext::util::pg_qsort(&mut cost, &mut |a, b| a.1.wrapping_sub(b.1));
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for (j, _) in cost {
             if j == seed_1 {
