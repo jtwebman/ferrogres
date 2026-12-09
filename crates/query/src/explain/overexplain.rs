@@ -155,38 +155,48 @@ impl Ex<'_> {
         }
     }
 
-    /// An Append's `apprelids` (its members' parents) and
-    /// `child_append_relid_sets` (the sub-partitioned partitions between
-    /// them, whose Appends it absorbed), as level `lvl`'s entries.
+    /// An Append's `apprelids` (its relation, else its members' parents)
+    /// and `child_append_relid_sets` (the partitioned tables between them
+    /// and the members, whose Appends it absorbed), as level `lvl`'s
+    /// entries.
     fn append_rtis(&self, p: &Plan, lvl: usize) -> (Vec<usize>, Vec<usize>) {
         let lev = &self.p.levels[lvl];
         let cat = self.ctx.catalog;
-        let (mut parents, mut mids) = (Vec::new(), Vec::new());
-        let children = match p {
-            Plan::Append { children, .. } => &children[..],
-            _ => &[],
+        let relid_of = |r: usize| lev.rtes.get(r - 1).map_or(0, |x| x.relid);
+        let Plan::Append {
+            children, apprelid, ..
+        } = p
+        else {
+            return Default::default();
         };
+        let (mut parents, mut mids) = (Vec::new(), Vec::new());
+        if *apprelid > 0 {
+            parents.push(*apprelid);
+        }
         for c in children {
             let Some(rti) = scan_rti(shown(c, lvl).p) else {
                 continue;
             };
-            let Some((parent, top_relid, _)) = lev.members.get(&rti) else {
-                continue;
-            };
-            if !parents.contains(parent) {
+            if *apprelid == 0
+                && let Some((parent, _, _)) = lev.members.get(&rti)
+                && !parents.contains(parent)
+            {
                 parents.push(*parent);
             }
-            let mut relid = lev.rtes.get(rti - 1).map_or(0, |r| r.relid);
-            while let Some(up) = cat.partition_parent(relid).filter(|&u| u != *top_relid) {
-                relid = up;
-                let mid = (lev.rtes.iter().enumerate())
-                    .find(|(_, r)| r.mid && r.relid == up)
-                    .map(|(i, _)| i + 1);
-                if let Some(m) = mid
-                    && !mids.contains(&m)
-                {
-                    mids.push(m);
+            // each parent table: its nearest entry before (expanded depth
+            // first, after its own parent)
+            let (mut relid, mut at) = (relid_of(rti), rti);
+            while let Some(up) = cat.partition_parent(relid) {
+                let Some(t) = (1..at).rev().find(|&t| relid_of(t) == up) else {
+                    break;
+                };
+                if parents.contains(&t) {
+                    break;
                 }
+                if !mids.contains(&t) {
+                    mids.push(t);
+                }
+                (relid, at) = (up, t);
             }
         }
         parents.sort();
@@ -242,8 +252,14 @@ impl Ex<'_> {
         match lev.rtes.get(rti - 1) {
             Some(r) if r.result => (Some(r), FlatRte::result(), false),
             Some(r) => {
-                let child = lev.members.contains_key(&rti) || is_mid(self.ctx.catalog, lev, r);
-                (Some(r), r.flat.clone(), child)
+                // (a UNION ALL leaf's table is no child, its partitions are)
+                let cat = self.ctx.catalog;
+                let member = lev.members.get(&rti).is_some_and(|m| {
+                    r.flat.kind == "relation"
+                        && (lev.rtes.get(m.0 - 1).is_some_and(|p| p.relid != 0)
+                            || expanded(cat, lev, r))
+                });
+                (Some(r), r.flat.clone(), member || is_mid(cat, lev, r))
             }
             None => (None, FlatRte::result(), false),
         }
@@ -345,8 +361,15 @@ impl Ex<'_> {
             let inh = e.inh
                 || name.is_some_and(|n| is_mid(self.ctx.catalog, lev, n))
                 || e.kind == "subquery" && lev.members.values().any(|m| m.0 == rti);
+            // (set operation leaves aren't in FROM: the statement's, with
+            // flatten_simple_union_all's copy, and UNION ALL members)
+            let setop_leaf = e.kind == "subquery"
+                && (l == top && q.set_operations.is_some() && rti <= q.rtable.len() + 1
+                    || (lev.members.get(&rti))
+                        .is_some_and(|m| lev.rtes.get(m.0 - 1).is_some_and(|p| p.relid == 0)));
             let from = !matches!(e.kind, "join" | "group" | "result")
-                && !(l == top && rti == q.result_relation);
+                && !(l == top && rti == q.result_relation)
+                && !setop_leaf;
             self.out.open_group("Range Table Entry", None, true);
             if text {
                 self.out.indent_text();
@@ -435,7 +458,7 @@ impl Ex<'_> {
                 unprunable.push(flat_rti);
                 // perminfoindex: the parser's RTEPermissionInfo, one per
                 // table it added
-                if !child && e.perm {
+                if !child {
                     perminfo += 1;
                     self.out.integer("Permission Info Index", None, perminfo);
                 }
@@ -486,10 +509,12 @@ impl Ex<'_> {
 /// `r` is a sub-partitioned partition expanded in level `lev` (its parent
 /// table is the level's too).
 fn is_mid(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: &RteName) -> bool {
-    r.mid
-        && cat
-            .partition_parent(r.relid)
-            .is_some_and(|p| lev.rtes.iter().any(|x| x.relid == p))
+    r.mid && expanded(cat, lev, r)
+}
+
+/// `r` is a partition whose parent table is level `lev`'s too.
+fn expanded(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: &RteName) -> bool {
+    (cat.partition_parent(r.relid)).is_some_and(|p| lev.rtes.iter().any(|x| x.relid == p))
 }
 
 /// The flat range table index of entry `rti` of level `lvl` (0: none).
