@@ -35,7 +35,7 @@
 //!   An error the server hands an extension (from a [`Cx`] call) converts
 //!   back unchanged when the extension returns it.
 //! - [`CaseMode`]: the database ctype's case mapping (`lower`, `isalnum`).
-//! - Value helpers: [`array`] (decode/encode), [`digest`], [`uuid`]
+//! - Value helpers: [`array`](mod@array) (decode/encode), [`digest`], [`uuid`]
 //!   (strong random bytes), [`mb`], [`util`].
 //!
 //! **Functions** ([`Function`]):
@@ -54,6 +54,12 @@
 //! - [`Function::WithCxSet`]: a set-returning function, `fn(&dyn Cx,
 //!   &[Option<Datum>]) -> Result<Rows>` (value-per-call, `funcapi.h`'s
 //!   `SRF_*` become an iterator of rows; pgcrypto's `pgp_armor_headers`).
+//!
+//! **Extension types.** A type reuses a built-in's I/O (citext uses
+//! `textin`/`textout`, which the catalog resolves itself), or registers
+//! strict `*_in`/`*_out`/`*_recv`/`*_send` symbols as [`Function::Strict`]
+//! (cube, seg, hstore, ltree). Planned: typmod in/out, and in/out that
+//! need the type's OID or typmod (`fcinfo` args 2-3), as `WithCx`.
 //!
 //! **Operator classes.** Rust opclasses are trait objects, not one C
 //! function per support number: [`Function::Gin`] builds a
@@ -83,7 +89,7 @@
 //! # Still on the server's types (P8-5b)
 //! Only citext, pg_trgm and pgcrypto are on the types above so far. The
 //! other modules use the pre-P8-5 API, internal types re-exported, as
-//! `ext::old` (registered through [`Function::Old`]); P8-5b moves them and
+//! `ext::old` (registered as `Function::Old`); P8-5b moves them and
 //! these pieces here with the API's types, then deletes `ext::old`:
 //! - the rest of the [`Cx`]: the call's argument and result types
 //!   (`arg_type`, `result_type`: `get_fn_expr_argtype`), records

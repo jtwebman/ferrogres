@@ -85,7 +85,7 @@ pub mod util {
     /// libc `strcoll` order of the database's libc collation.
     pub use types::libc_collate::compare_bytes as libc_strcoll;
     /// `quote_literal_cstr`: `'...'` (`E'...'` with backslashes), for SQL
-    /// built for [`Cx::query`].
+    /// built for [`super::Cx::query`].
     pub use types::quote_literal;
     /// `text[]` from items (`None`: NULL element).
     pub use types::regexp::text_array;
