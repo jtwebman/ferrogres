@@ -2,7 +2,7 @@
 //!
 //! ponytail: what our plans don't carry is approximated or left out:
 //! extParam/allParam (never shown in text format, "none" otherwise),
-//! Executor Parameter Types (nested loop parameters only), Subplans
+//! Executor Parameter Types (nested loop and special parameters), Subplans
 //! Needing Rewind ("none"), elided nodes, and the flat range table (only the
 //! statement's own entries, numbered as in its query, plus inheritance
 //! members after them; no in-from-clause flag, so it is guessed).
@@ -150,7 +150,7 @@ impl Ex<'_> {
             };
             self.out.text("Relation OIDs", &s);
             let mut params = Vec::new();
-            nestloop_params(&prepared.plan.plan, &mut params);
+            exec_params(&prepared.plan.plan, &mut params);
             params.sort_by_key(|p| p.0);
             let s = if params.is_empty() {
                 "none".to_string()
@@ -267,10 +267,12 @@ impl Ex<'_> {
                     cols.join(", ")
                 )
             };
-            if let Some(a) = &rte.alias {
-                self.out.text("Alias", &alias(a));
-            } else if child.is_some() {
+            // (an inheritance child's alias is its eref,
+            // expand_single_inheritance_child)
+            if child.is_some() {
                 self.out.text("Alias", &alias(&rte.eref));
+            } else if let Some(a) = &rte.alias {
+                self.out.text("Alias", &alias(a));
             }
             self.out.text("Eref", &alias(&rte.eref));
             if relid != 0 {
@@ -371,8 +373,15 @@ fn scan_rti(p: &Plan) -> Option<usize> {
     }
 }
 
-/// `Plan.disabled_nodes`: the disabled nodes at and below `p`.
+/// `Plan.disabled_nodes`: the disabled nodes at and below `p` (0 for
+/// debug_parallel_query's Gather, standard_planner leaves it unset).
 fn disabled_nodes(p: &Plan, en: &crate::plan::indxpath::Enable) -> usize {
+    if let Plan::Gather {
+        single_copy: true, ..
+    } = p
+    {
+        return 0;
+    }
     node_disabled(p, en) as usize
         + plan_children(p)
             .into_iter()
@@ -381,13 +390,23 @@ fn disabled_nodes(p: &Plan, en: &crate::plan::indxpath::Enable) -> usize {
 }
 
 /// `paramExecTypes`, as far as our plans have them: the nested loops'
-/// parameters (id, type).
-fn nestloop_params(p: &Plan, out: &mut Vec<(usize, storage::Oid)>) {
-    if let Plan::NestLoop { params, .. } = p {
-        out.extend(params.iter().map(|(id, e)| (*id, e.typ())));
+/// parameters (id, type), and the untyped special parameters
+/// (`assign_special_exec_param`) of ModifyTable and LockRows (their EPQ
+/// parameter, assigned before createplan's: id 0) and of a parallel
+/// Gather (its rescan parameter, after its children's: `usize::MAX`).
+/// ponytail: ids only approximate the order of the special ones.
+fn exec_params(p: &Plan, out: &mut Vec<(usize, storage::Oid)>) {
+    match p {
+        Plan::NestLoop { params, .. } => out.extend(params.iter().map(|(id, e)| (*id, e.typ()))),
+        Plan::ModifyTable { .. } | Plan::LockRows { .. } => out.push((0, 0)),
+        Plan::Gather {
+            single_copy: false,
+            ..
+        } => out.push((usize::MAX, 0)),
+        _ => {}
     }
     for c in plan_children(p) {
-        nestloop_params(c, out);
+        exec_params(c, out);
     }
 }
 
