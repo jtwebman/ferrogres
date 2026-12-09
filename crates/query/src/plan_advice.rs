@@ -1853,21 +1853,27 @@ pub(crate) fn explain(
     for sp in subs {
         walker.level(&sp.plan, sp.level, false);
     }
-    // pgpa_classify_alternative_subplans: of levels that are alternatives
-    // to one another, those with no relation scanned were discarded;
-    // DO_NOT_SCAN their relations when another one was chosen
-    let alt = |l: usize| {
-        let a = &p.levels[l].alternative;
-        (p.levels.iter().filter(|o| o.alternative == *a).count() > 1).then_some(a)
+    // pgpa_classify_alternative_subplans: of plans (by name: a level we
+    // planned twice is one) that are alternatives to one another, those
+    // with no relation scanned were discarded; DO_NOT_SCAN their
+    // relations when another one was chosen
+    let lv = &p.levels;
+    let chosen = |name: &Option<String>| {
+        (0..lv.len()).any(|l| lv[l].plan_name == *name && walker.w.scanned.contains(&l))
     };
-    for l in 0..p.levels.len() {
-        let Some(a) = alt(l) else { continue };
-        let chosen = |l: usize| walker.w.scanned.contains(&l);
-        if !chosen(l) && (0..p.levels.len()).any(|o| alt(o) == Some(a) && chosen(o)) {
-            let rs = (ids.rids.iter()).filter(|((lv, _), _)| *lv == l);
-            walker.w.do_not_scan.extend(rs.map(|(_, r)| r.clone()));
+    let mut dns = Vec::new();
+    for (l, lev) in lv.iter().enumerate() {
+        let others = (lv.iter())
+            .filter(|o| o.alternative == lev.alternative && o.plan_name != lev.plan_name);
+        if !chosen(&lev.plan_name) && others.into_iter().any(|o| chosen(&o.plan_name)) {
+            for (_, r) in (ids.rids.iter()).filter(|((x, _), _)| *x == l) {
+                if !dns.contains(r) {
+                    dns.push(r.clone());
+                }
+            }
         }
     }
+    walker.w.do_not_scan = dns;
     // (range table order)
     let pos = |r: &Rid| {
         (ids.rids.iter())

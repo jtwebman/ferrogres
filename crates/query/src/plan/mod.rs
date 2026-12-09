@@ -6409,6 +6409,33 @@ impl Planner<'_, '_> {
         Ok(out)
     }
 
+    /// prepare_sort_from_pathkeys: a Sort by a pathkey sorts by the first
+    /// column of `tl` in its equivalence class (here: of the same type and
+    /// collation, so the key's comparison applies).
+    fn ec_sort_columns(&self, keys: &mut [SortKey], tl: &[TargetEntry]) {
+        if self.q.set_operations.is_some() || !self.q.grouping_sets.is_empty() {
+            return;
+        }
+        for k in keys {
+            let e = &tl[k.col].expr;
+            let fam = k.opfamily.map(|f| f.0);
+            let Some((ms, _, _)) = (self.group_ecs.iter()).find(|(ms, fams, coll)| {
+                fam.is_none_or(|f| fams.contains(&f))
+                    && *coll == e.collation()
+                    && ms.iter().any(|m| cost::strip(m) == cost::strip(e))
+            }) else {
+                continue;
+            };
+            if let Some(j) = tl.iter().position(|t| {
+                t.expr.typ() == e.typ()
+                    && t.expr.collation() == e.collation()
+                    && ms.iter().any(|m| cost::strip(m) == cost::strip(&t.expr))
+            }) {
+                k.col = j;
+            }
+        }
+    }
+
     /// The steps above grouping, windows and the projection: DISTINCT
     /// (sorted, and hashed where it can be: `create_final_distinct_paths`),
     /// ORDER BY, LIMIT. `by`: the order the grouping returns its rows in.
@@ -6609,7 +6636,8 @@ impl Planner<'_, '_> {
             let n = common_prefix(&order, &sorted);
             let satisfied = (self.presorted && !q.has_window_funcs) || n == order.len();
             if !satisfied {
-                let keys = sort_keys(cat, tl, &order)?;
+                let mut keys = sort_keys(cat, tl, &order)?;
+                self.ec_sort_columns(&mut keys, tl);
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
@@ -9775,7 +9803,7 @@ impl Planner<'_, '_> {
                 if std::ptr::eq(op, self.q.set_operations.as_deref().unwrap_or(op))
                     && simple_union_all(op, op)
                     && let Plan::Append { children, .. } = &plan
-                    && let Some(g) = self.union_gather(children)
+                    && let Some(g) = self.union_gather(children, true)
                 {
                     let cands = [plan, g];
                     let i = self.cheapest_index(&cands, tree_disabled);
@@ -9783,7 +9811,14 @@ impl Planner<'_, '_> {
                 }
                 return Ok(plan);
             }
-            // generate_union_paths: hashed and sorted, the cheaper
+            // generate_union_paths: hashed and sorted, the cheaper; each
+            // also over the Gather of the children's partial paths
+            // (ponytail: not for a lone child)
+            let gpath = match &plan {
+                Plan::Append { children, .. } => self.union_gather(children, false),
+                _ => None,
+            };
+            let inputs: Vec<Plan> = std::iter::once(plan).chain(gpath).collect();
             let procs: Option<Vec<(Oid, Oid)>> = op
                 .group_clauses
                 .iter()
@@ -9803,29 +9838,33 @@ impl Planner<'_, '_> {
                         nulls_first: false,
                         collation: op.col_collations.get(col).copied(),
                     })
-                    .collect();
-                cands.push(self.hashed_distinct(plan.clone(), group, procs));
+                    .collect::<Vec<_>>();
+                for p in &inputs {
+                    cands.push(self.hashed_distinct(p.clone(), group.clone(), procs.clone()));
+                }
             }
             if can_sort || cands.is_empty() {
                 let keys = self.set_op_keys(op)?;
-                // no columns: no Sort (generate_union_paths)
-                let child = if keys.is_empty() {
-                    plan
-                } else {
-                    Plan::Sort {
-                        keys: keys.clone(),
-                        exprs: Vec::new(),
-                        presorted: 0,
-                        child: Box::new(plan),
-                    }
-                };
-                cands.insert(
-                    0,
-                    Plan::Unique {
-                        keys,
-                        child: Box::new(child),
-                    },
-                );
+                for (i, plan) in inputs.into_iter().enumerate() {
+                    // no columns: no Sort (generate_union_paths)
+                    let child = if keys.is_empty() {
+                        plan
+                    } else {
+                        Plan::Sort {
+                            keys: keys.clone(),
+                            exprs: Vec::new(),
+                            presorted: 0,
+                            child: Box::new(plan),
+                        }
+                    };
+                    cands.insert(
+                        i,
+                        Plan::Unique {
+                            keys: keys.clone(),
+                            child: Box::new(child),
+                        },
+                    );
+                }
             }
             // ... and a Merge Append of the children's sorted plans, made
             // unique

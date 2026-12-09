@@ -380,8 +380,9 @@ impl super::Planner<'_, '_> {
     /// flatten_simple_union_all leaves alone) over leaves `children` (each
     /// a projection of its leaf's Subquery Scan): add_paths_to_append_rel's
     /// partial Append of the leaves' partial paths ([`ungather`]), and
-    /// generate_gather_paths' Gather over it.
-    pub(super) fn union_gather(&self, children: &[Plan]) -> Option<Plan> {
+    /// generate_gather_paths' Gather over it. `flat`: a UNION ALL
+    /// flattened into an appendrel (else generate_union_paths' Gather).
+    pub(super) fn union_gather(&self, children: &[Plan], flat: bool) -> Option<Plan> {
         if !self.g.parallel_ok {
             return None;
         }
@@ -398,9 +399,10 @@ impl super::Planner<'_, '_> {
             parallel,
             aware,
         };
-        // (the leftmost leaf's member entry comes last in the range table)
+        // (ties by relids: a flattened UNION ALL's leftmost leaf's member
+        // entry comes last in the range table)
         let ties: Vec<usize> = (0..children.len())
-            .map(|i| if i == 0 { children.len() } else { i })
+            .map(|i| if i == 0 && flat { children.len() } else { i })
             .collect();
         let p = self.append_partials(children.iter().collect(), partial, &ties, &append)?;
         Some(Plan::Gather {
