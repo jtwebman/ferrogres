@@ -2427,7 +2427,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock tests cover arrays/jsonb/hash partitions in a LATIN1 and an EUC_JP database matching stock.
 
 ### P1-351 CREATE SCHEMA elements run with search_path = the new schema
-- status: doing (p1-351)
+- status: done (schemacmds sets search_path = new schema, old path for elements, restored on error (nest level like utility.rs); spi.rs recomputes the search path in prepare_one when the search_path string changed (plpgsql set_config(..., true) took effect only after plain SET); stock test schema_search_path; seg 3/3. Gap: cached SPI plans not invalidated on search_path change)
 - deps: none
 - owns: crates/query/src/schemacmds.rs
 - do: contrib seg/security: `CREATE SCHEMA test_schema CREATE TABLE ... PARTITION OF ... (exfun(2))` where exfun runs CREATE EXTENSION seg + ALTER EXTENSION UPDATE. Stock (schemacmds.c CreateSchemaCommand) sets search_path to the new schema while running the schema elements, so the extension lands in test_schema and the update script doesn't see the user's look-alike `=`(oid, regclass) operator in regress_seg_schema. We don't override search_path, so the script hits the user's operator ("overloaded compare() called by postgres").
