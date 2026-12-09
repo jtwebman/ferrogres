@@ -356,10 +356,7 @@ impl SetCall {
                 };
                 f(&cx, &vals)?
             }
-            SetImpl::Ext(f) => f(
-                &crate::funccmds::ExtCx::call(io, &self.argtypes, self.rettype),
-                &vals,
-            )?,
+            SetImpl::Ext(f) => f(&crate::funccmds::ExtCx::set_call(cx, self), &vals)?,
             SetImpl::Sql(s) => {
                 let (rows, tuple) = s.rows(row, cx)?;
                 let rettype = io.cat.base_type(self.rettype);

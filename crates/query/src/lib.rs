@@ -87,7 +87,6 @@ mod cluster;
 mod collationcmds;
 mod comment;
 mod constraints;
-mod contribtrig;
 mod conversioncmds;
 mod crypt;
 mod dblink;

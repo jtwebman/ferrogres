@@ -41,8 +41,50 @@
 //! - [`Function::WithCxSet`]: a set-returning function, `fn(&dyn Cx,
 //!   &[Option<Datum>]) -> Result<Rows>` (value-per-call, `funcapi.h`'s
 //!   `SRF_*` become an iterator of rows; pgcrypto's `pgp_armor_headers`).
+//!   An SRF returning `record` reads its result row's columns with
+//!   `cx.result_columns()` (`get_call_result_type`: the FROM item's column
+//!   definition list, OUT parameters or the named composite type), and
+//!   builds rows from text with `type_input` (`BuildTupleFromCStrings`);
+//!   `cx.format_type(typ, typmod)` names types in messages. `cx.random()`
+//!   draws from the session's PRNG (`random()`'s, so `setseed` applies).
 //! - Errors are [`PgError`]s built with [`error!`] and the exact upstream
 //!   msgid, as everywhere else (re-exported here: [`errors`], [`sqlstate`]).
+//!
+//! **Query runner** ([`Cx::query`], `SPI_execute_with_args`): run a SQL
+//! string with typed parameters (`(type, value)` as `$1`, `$2`, ...) in the
+//! calling transaction and get a [`QueryResult`]: the [`Command`], result
+//! columns (name, type, typmod), all rows as datums (`QueryResult::text`
+//! is `SPI_getvalue`) and the processed count. Semantics follow SPI:
+//! - `read_only: true` (`SPI_execute(..., true, ...)`): no writes (a
+//!   data-modifying statement is an error), the caller's snapshot, no
+//!   command-counter increment. `false`: each statement takes a new
+//!   snapshot and sees what the ones before it (and the caller) did; only
+//!   where the host has an executor context (an SRF in FROM, a trigger),
+//!   elsewhere a non-read-only query is an error.
+//! - Several statements in one string run in order; the last one's result.
+//!   `limit` > 0 stops a SELECT after that many rows (0: all).
+//! - Errors propagate as the [`PgError`] of the failing statement with a
+//!   `SQL statement "..."` context line (`_SPI_error_callback`); notices
+//!   go to the client. No subtransaction: an error aborts the caller too.
+//! - It runs the same path PL/pgSQL does (the host's `Spi`: parse, analyze
+//!   with the parameter types, plan, execute), so permissions, locks and
+//!   row security apply as for any query.
+//!
+//! [`Cx::check_query`] is `SPI_prepare` for its errors only (refint checks
+//! all its queries before running any). Not yet: prepared plans kept
+//! across calls (`SPI_prepare`/`SPI_keepplan`; each call parses and plans
+//! again), cursors / row-at-a-time fetches (`SPI_cursor_*`: results are
+//! materialized, fine for tablefunc and the trigger modules; dblink/FDWs
+//! will want them), and subtransactions.
+//!
+//! **Triggers.** [`Function::Trigger`]: `fn(&dyn Cx, &TriggerData) ->
+//! Result<Option<row>>`. [`TriggerData`] is `TriggerData`/`TG_*`: name,
+//! arguments, event (BEFORE/AFTER/INSTEAD OF, row or statement, the
+//! operation), table name and columns, old/new row. The result is the row
+//! to use (BEFORE ROW: `None` skips the operation). The Cx has an executor
+//! context, so non-read-only queries work (lo, autoinc, refint,
+//! moddatetime, insert_username). Not yet: transition tables, `tg_relation`
+//! beyond the name, the trigger's other `pg_trigger` fields.
 //!
 //! **Subscripting.** [`Function::Subscript`] builds a [`Subscripting`] under
 //! the handler's symbol (`pg_type.typsubscript`, hstore's
@@ -92,10 +134,8 @@
 //! auto_explain), `PlannerHook` (advice in/out: pg_plan_advice,
 //! pg_stash_advice), `PasswordCheckHook` (passwordcheck), and
 //! `trait Fdw` (handler + validator: plan a foreign scan, iterate rows,
-//! modify, `IMPORT FOREIGN SCHEMA`) for file_fdw and postgres_fdw, with
-//! a query-runner on the Cx (SPI-like: run SQL, read rows) that tablefunc,
-//! dblink and the trigger modules (lo, autoinc, refint, moddatetime,
-//! insert_username) also need, plus trigger data (`TG_*`, old/new row).
+//! modify, `IMPORT FOREIGN SCHEMA`) for file_fdw and postgres_fdw, on the
+//! query runner above (dblink too; they will want its cursors).
 //!
 //! **Unstable internals (P8-4, sketch).** `ext::unstable`, no stability
 //! promise: read-only page/buffer access (relation forks, page images,
@@ -116,12 +156,11 @@
 //!   (ponytail: no `enumsortorder` in GIN builders yet). hstore: the
 //!   records on the Cx, SRFs as `WithCxSet`, [`json`]/[`jsonb`] helpers and
 //!   the subscripting hook below.)
-//! - tablefunc: SRFs with record results, query runner (crosstab,
-//!   connectby).
+//! - (done in P8-2c: tablefunc, on `result_columns`, `format_type`,
+//!   `random` and the query runner; lo, autoinc, refint, moddatetime,
+//!   insert_username as [`Function::Trigger`]s.)
 //! - unaccent, dict_int, dict_xsyn: text-search dictionary templates
 //!   (init/lexize) and file reads from the share dir.
-//! - lo, autoinc, refint, moddatetime, insert_username: trigger functions
-//!   (trigger data, query runner).
 //! - passwordcheck, auto_explain, pg_overexplain, pg_plan_advice,
 //!   pg_stash_advice: hooks and GUC definitions (P8-3).
 //! - file_fdw, postgres_fdw, dblink: `Fdw` trait, query runner, a client
@@ -219,6 +258,9 @@ pub mod util {
     pub use types::hashfn::{hash_bytes, hash_bytes_extended};
     /// libc `strcoll` order of the database's libc collation.
     pub use types::libc_collate::compare_bytes as libc_strcoll;
+    /// `quote_literal_cstr`: `'...'` (`E'...'` with backslashes), for SQL
+    /// built for [`crate::Cx::query`].
+    pub use types::quote_literal;
     /// `text[]` from items (`None`: NULL element).
     pub use types::regexp::text_array;
     /// `varstr_cmp` under the C collation.
@@ -351,6 +393,139 @@ pub trait Cx {
     fn check_domain(&self, _typ: Oid, _v: Option<Datum>) -> Result<()> {
         Err(needs_session())
     }
+    /// `format_type_with_typemod` (`-1`: no typmod), for messages.
+    fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
+        "???".into()
+    }
+
+    // The calling set-returning function.
+
+    /// `get_call_result_type`: the columns of the result row (the FROM
+    /// item's column definition list, OUT parameters or the composite
+    /// result type), with upstream's errors when the call has none.
+    fn result_columns(&self) -> Result<Vec<Column>> {
+        Err(needs_session())
+    }
+
+    // Session state.
+
+    /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
+    /// applies): `[0, 1)`.
+    fn random(&self) -> Result<f64> {
+        Err(needs_session())
+    }
+
+    // The query runner (SPI).
+
+    /// `SPI_execute_with_args`: run `sql` (one or more statements; the
+    /// last one's result) in the calling transaction with `params` as
+    /// `$1`, `$2`, ... See "Query runner" in the design note.
+    fn query(
+        &self,
+        _sql: &str,
+        _params: &[Param],
+        _read_only: bool,
+        _limit: u64,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// `SPI_prepare`: parse and analyze `sql` with parameters of `types`
+    /// for its errors (with [`Cx::query`]'s context line), without running
+    /// it. (No plan is kept: [`Cx::query`] prepares again.)
+    fn check_query(&self, _sql: &str, _types: &[Oid]) -> Result<()> {
+        Err(needs_session())
+    }
+}
+
+/// What a trigger function is called with (`TriggerData`, `TG_*`).
+pub struct TriggerData<'a> {
+    /// `tgname`.
+    pub name: &'a str,
+    /// The trigger's arguments (`tgargs`).
+    pub args: &'a [String],
+    /// `tg_event` as `pg_trigger.tgtype` bits (see the methods).
+    pub event: i16,
+    /// The table's name.
+    pub relname: &'a str,
+    /// The table's columns (dropped ones left out); rows have one value
+    /// per column, in this order.
+    pub columns: &'a [Column],
+    /// The old row (UPDATE, DELETE) and the new one (INSERT, UPDATE).
+    pub old: Option<Vec<Option<Datum>>>,
+    pub new: Option<Vec<Option<Datum>>>,
+}
+
+impl TriggerData<'_> {
+    fn bit(&self, b: i16) -> bool {
+        self.event & b != 0
+    }
+    pub fn for_row(&self) -> bool {
+        self.bit(1)
+    }
+    pub fn before(&self) -> bool {
+        self.bit(2)
+    }
+    pub fn instead(&self) -> bool {
+        self.bit(64)
+    }
+    /// `TRIGGER_FIRED_AFTER`: neither BEFORE nor INSTEAD OF.
+    pub fn after(&self) -> bool {
+        !self.before() && !self.instead()
+    }
+    pub fn insert(&self) -> bool {
+        self.bit(4)
+    }
+    pub fn delete(&self) -> bool {
+        self.bit(8)
+    }
+    pub fn update(&self) -> bool {
+        self.bit(16)
+    }
+    pub fn truncate(&self) -> bool {
+        self.bit(32)
+    }
+    /// `SPI_fnumber`, 0-based: the column named `name`.
+    pub fn fnumber(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+}
+
+/// A trigger function: the row the trigger manager is to use (`None`:
+/// skip the operation; ignored for AFTER triggers).
+pub type TriggerFn = fn(&dyn Cx, &TriggerData) -> Result<Option<Vec<Option<Datum>>>>;
+
+/// A query parameter (`$n`): its type and value (`None`: NULL).
+pub type Param = (Oid, Option<Datum>);
+
+/// What kind of statement a query was (`SPI_OK_SELECT`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Utility,
+}
+
+/// A finished query ([`Cx::query`]; `SPI_tuptable`, `SPI_processed`).
+pub struct QueryResult {
+    pub command: Command,
+    /// The result columns (a DML statement's `RETURNING` list).
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<Datum>>>,
+    /// Rows returned or affected.
+    pub processed: u64,
+}
+
+impl QueryResult {
+    /// `SPI_getvalue`: value `col` of row `row` as text, `None` for NULL.
+    pub fn text(&self, cx: &dyn Cx, row: usize, col: usize) -> Result<Option<String>> {
+        self.rows[row][col]
+            .as_ref()
+            .map(|d| cx.type_output(self.columns[col].typid, d))
+            .transpose()
+    }
 }
 
 /// A subscripting handler (`typsubscript`, `hstore_subscript_handler`):
@@ -417,6 +592,8 @@ pub enum Function {
     GistIndexed(GistIndexFn),
     /// A subscripting handler function (`typsubscript`).
     Subscript(SubscriptFn),
+    /// A trigger function (`RETURNS trigger`).
+    Trigger(TriggerFn),
 }
 
 /// The symbols of one library, for one database.

@@ -3,17 +3,28 @@
 //! tuplestore too); values go through text like `SPI_getvalue` and
 //! `BuildTupleFromCStrings`.
 
-use super::expr::Row;
-use super::funcs::{FnCx, Native, Rows, prng};
-use crate::spi::{Spi, SpiColumn, SpiKind, SpiResult};
-use errors::{Result, args, error, sqlstate};
-use parser::RawParseMode;
+use ext::typoid::{INT4, TEXT};
+use ext::{
+    Column, Command, Cx, Datum, Function, Library, PgError, QueryResult, Registry, Result, Rows,
+    args, error, sqlstate,
+};
 use std::collections::HashMap;
-use storage::Oid;
-use types::Datum;
-use types::typoid::{INT4, TEXT};
+
+pub const LIBRARY: Library = Library {
+    name: "tablefunc",
+    register,
+};
+
+fn register(r: &mut Registry) {
+    r.add("normal_rand", Function::WithCxSet(normal_rand));
+    r.add("crosstab", Function::WithCxSet(crosstab));
+    r.add("crosstab_hash", Function::WithCxSet(crosstab_hash));
+    r.add("connectby_text", Function::WithCxSet(connectby));
+    r.add("connectby_text_serial", Function::WithCxSet(connectby));
+}
 
 type Strs = Vec<Option<String>>;
+type Row = Vec<Option<Datum>>;
 
 fn rows(v: Vec<Row>) -> Result<Rows> {
     Ok(Box::new(v.into_iter().map(Ok)))
@@ -23,85 +34,34 @@ fn arg(a: &[Option<Datum>], i: usize) -> String {
     String::from_utf8_lossy(a[i].as_ref().map_or(&[][..], |d| d.as_bytes())).into_owned()
 }
 
-fn fmt(cx: &FnCx, t: Oid, typmod: i32) -> String {
-    let acx = crate::analyze::Cx {
-        cat: cx.io.cat,
-        sp: cx.io.sp,
-        sql: "",
-        dt: cx.io.dt,
-        params: None,
-        warnings: Default::default(),
-        opened: Default::default(),
-    };
-    crate::analyze::format_type_with_typemod(&acx, t, typmod)
-}
-
-fn spi<'a>(cx: &FnCx<'_, 'a>) -> Result<Spi<'a>> {
-    Spi::from_io(cx.io).ok_or_else(|| {
-        error!(
-            sqlstate::INTERNAL_ERROR,
-            "function needs a session but has none"
-        )
-    })
-}
-
 /// `SPI_execute(sql, true, 0)`
-fn exec(spi: &Spi, sql: &str) -> Result<SpiResult> {
-    let plan = spi.prepare(sql, RawParseMode::Default, None)?;
-    spi.execute(&plan, &[], 0)
+fn exec(cx: &dyn Cx, sql: &str) -> Result<QueryResult> {
+    cx.query(sql, &[], true, 0)
 }
 
-/// `SPI_getvalue`
-fn getvalue(cx: &FnCx, spi: &Spi, r: &SpiResult, row: &Row, i: usize) -> Result<Option<String>> {
-    row[i]
-        .as_ref()
-        .map(|d| spi.output(cx.io.cat, r.columns[i].typ, d))
-        .transpose()
-}
-
-/// `get_call_result_type`: the declared result columns (type, typmod).
-fn result_desc(cx: &FnCx) -> Result<Vec<(Oid, i32)>> {
-    if !cx.coldefs.is_empty() {
-        return Ok(cx.coldefs.iter().map(|c| (c.1, c.2)).collect());
-    }
-    let cat = cx.io.cat;
-    if let Some(cols) = cat
-        .proc(cx.funcid)
-        .and_then(|p| super::sqlfunc::result_columns(cat, p, cx.rettype))
-    {
-        return Ok(cols.into_iter().flatten().collect());
-    }
-    if cx.rettype == catalog::pseudo::RECORD {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "function returning record called in context that cannot accept type record"
-        ));
-    }
-    Err(error!(
-        sqlstate::DATATYPE_MISMATCH,
-        "return type must be a row type"
-    ))
+fn returned_rows(r: &QueryResult) -> bool {
+    r.command == Command::Select && !r.rows.is_empty()
 }
 
 /// Build the output row from text values (`BuildTupleFromCStrings`).
-fn build(cx: &FnCx, spi: &Spi, desc: &[(Oid, i32)], vals: &Strs) -> Result<Row> {
+fn build(cx: &dyn Cx, desc: &[Column], vals: &Strs) -> Result<Row> {
     desc.iter()
         .zip(vals)
-        .map(|(&(t, m), v)| {
+        .map(|(c, v)| {
             v.as_ref()
-                .map(|s| spi.input(cx.io.cat, t, s, m))
+                .map(|s| cx.type_input(c.typid, s, c.typmod))
                 .transpose()
         })
         .collect()
 }
 
-fn mismatch(msg: &'static str) -> errors::PgError {
+fn mismatch(msg: &'static str) -> PgError {
     error!(sqlstate::DATATYPE_MISMATCH, "%s", msg)
 }
 
 // ---- normal_rand ----
 
-fn normal_rand(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn normal_rand(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let n = a[0].as_ref().unwrap().as_i32();
     if n < 0 {
         return Err(error!(
@@ -114,21 +74,19 @@ fn normal_rand(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let mut out = Vec::with_capacity(n as usize);
     while out.len() < n as usize {
         // get_normal_pair: Knuth's Algorithm P
-        let (x1, x2) = prng(cx, |p| {
-            loop {
-                let v1 = 2.0 * p.double() - 1.0;
-                let v2 = 2.0 * p.double() - 1.0;
-                let s = v1 * v1 + v2 * v2;
-                if s >= 1.0 {
-                    continue;
-                }
-                if s == 0.0 {
-                    break (0.0, 0.0);
-                }
-                let s = ((-2.0 * s.ln()) / s).sqrt();
-                break (v1 * s, v2 * s);
+        let (x1, x2) = loop {
+            let v1 = 2.0 * cx.random()? - 1.0;
+            let v2 = 2.0 * cx.random()? - 1.0;
+            let s = v1 * v1 + v2 * v2;
+            if s >= 1.0 {
+                continue;
             }
-        })?;
+            if s == 0.0 {
+                break (0.0, 0.0);
+            }
+            let s = ((-2.0 * s.ln()) / s).sqrt();
+            break (v1 * s, v2 * s);
+        };
         out.push(vec![Some(Datum::from_f64(mean + stddev * x1))]);
         if out.len() < n as usize {
             out.push(vec![Some(Datum::from_f64(mean + stddev * x2))]);
@@ -141,44 +99,40 @@ fn normal_rand(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 
 /// The typmod check shared by compatCrosstabTupleDescs and
 /// compatConnectbyTupleDescs.
-fn typ_differs(ret: (Oid, i32), sql: &SpiColumn) -> bool {
-    ret.0 != sql.typ || (ret.1 >= 0 && ret.1 != sql.typmod)
+fn typ_differs(ret: &Column, sql: &Column) -> bool {
+    ret.typid != sql.typid || (ret.typmod >= 0 && ret.typmod != sql.typmod)
+}
+
+fn fmt(cx: &dyn Cx, c: &Column) -> String {
+    cx.format_type(c.typid, c.typmod)
 }
 
 /// compatCrosstabTupleDescs
-fn compat_crosstab(cx: &FnCx, ret: &[(Oid, i32)], sql: &[SpiColumn]) -> Result<()> {
+fn compat_crosstab(cx: &dyn Cx, ret: &[Column], sql: &[Column]) -> Result<()> {
     let bad = || mismatch("invalid crosstab return type");
     if ret.len() < 2 {
         return Err(bad().detail("Return row must have at least two columns.", vec![]));
     }
-    if typ_differs(ret[0], &sql[0]) {
+    if typ_differs(&ret[0], &sql[0]) {
         return Err(bad().detail(
             "Source row_name datatype %s does not match return row_name datatype %s.",
-            args![
-                fmt(cx, sql[0].typ, sql[0].typmod),
-                fmt(cx, ret[0].0, ret[0].1)
-            ],
+            args![fmt(cx, &sql[0]), fmt(cx, &ret[0])],
         ));
     }
-    for (i, &r) in ret.iter().enumerate().skip(1) {
+    for (i, r) in ret.iter().enumerate().skip(1) {
         if typ_differs(r, &sql[2]) {
             return Err(bad().detail(
                 "Source value datatype %s does not match return value datatype %s in column %d.",
-                args![
-                    fmt(cx, sql[2].typ, sql[2].typmod),
-                    fmt(cx, r.0, r.1),
-                    (i + 1) as i32
-                ],
+                args![fmt(cx, &sql[2]), fmt(cx, r), (i + 1) as i32],
             ));
         }
     }
     Ok(())
 }
 
-fn crosstab(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
-    let spi = spi(cx)?;
-    let r = exec(&spi, &arg(a, 0))?;
-    if r.kind != SpiKind::Select || r.rows.is_empty() {
+fn crosstab(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
+    let r = exec(cx, &arg(a, 0))?;
+    if !returned_rows(&r) {
         return rows(vec![]);
     }
     if r.columns.len() != 3 {
@@ -191,7 +145,7 @@ fn crosstab(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             vec![],
         ));
     }
-    let ret = result_desc(cx)?;
+    let ret = cx.result_columns()?;
     compat_crosstab(cx, &ret, &r.columns)?;
     let ncat = ret.len() - 1;
     let max = r.rows.len() as i64;
@@ -206,8 +160,7 @@ fn crosstab(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             if call >= max {
                 break;
             }
-            let row = &r.rows[call as usize];
-            let rowid = getvalue(cx, &spi, &r, row, 0)?;
+            let rowid = r.text(cx, call as usize, 0)?;
             if i == 0 {
                 values[0] = rowid.clone();
                 if !first && last == rowid {
@@ -216,7 +169,7 @@ fn crosstab(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
                 }
             }
             if rowid == values[0] {
-                values[1 + i] = getvalue(cx, &spi, &r, row, 2)?;
+                values[1 + i] = r.text(cx, call as usize, 2)?;
                 if i < ncat - 1 {
                     call += 1;
                 }
@@ -226,7 +179,7 @@ fn crosstab(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             }
         }
         if !skip {
-            out.push(build(cx, &spi, &ret, &values)?);
+            out.push(build(cx, &ret, &values)?);
         }
         last = values[0].clone();
         first = false;
@@ -241,18 +194,17 @@ fn key(s: &str) -> Vec<u8> {
 }
 
 #[allow(clippy::needless_range_loop)]
-fn crosstab_hash(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn crosstab_hash(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let (sql, cats_sql) = (arg(a, 0), arg(a, 1));
-    let ret = result_desc(cx)?;
+    let ret = cx.result_columns()?;
     if ret.len() < 2 {
         return Err(mismatch("invalid crosstab return type")
             .detail("Return row must have at least two columns.", vec![]));
     }
-    let spi = spi(cx)?;
     // load_categories_hash
     let mut cats: HashMap<Vec<u8>, usize> = HashMap::new();
-    let c = exec(&spi, &cats_sql)?;
-    if c.kind == SpiKind::Select && !c.rows.is_empty() {
+    let c = exec(cx, &cats_sql)?;
+    if returned_rows(&c) {
         if c.columns.len() != 1 {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
@@ -260,8 +212,8 @@ fn crosstab_hash(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             )
             .detail("The query must return one column.", vec![]));
         }
-        for (i, row) in c.rows.iter().enumerate() {
-            let Some(name) = getvalue(cx, &spi, &c, row, 0)? else {
+        for i in 0..c.rows.len() {
+            let Some(name) = c.text(cx, i, 0)? else {
                 return Err(error!(
                     sqlstate::NULL_VALUE_NOT_ALLOWED,
                     "crosstab category value must not be null"
@@ -276,9 +228,9 @@ fn crosstab_hash(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         }
     }
     // get_crosstab_tuplestore
-    let r = exec(&spi, &sql)?;
+    let r = exec(cx, &sql)?;
     let mut out = Vec::new();
-    if r.kind == SpiKind::Select && !r.rows.is_empty() {
+    if returned_rows(&r) {
         let ncols = r.columns.len();
         if cats.is_empty() {
             return Err(error!(
@@ -305,36 +257,35 @@ fn crosstab_hash(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         }
         let mut values: Strs = vec![None; result_ncols];
         let mut last: Option<String> = None;
-        for (i, row) in r.rows.iter().enumerate() {
-            let rowid = getvalue(cx, &spi, &r, row, 0)?;
+        for i in 0..r.rows.len() {
+            let rowid = r.text(cx, i, 0)?;
             if i == 0 || last != rowid {
                 if i > 0 {
-                    out.push(build(cx, &spi, &ret, &values)?);
+                    out.push(build(cx, &ret, &values)?);
                     values.iter_mut().for_each(|v| *v = None);
                 }
                 values[0] = rowid.clone();
                 for j in 1..ncols - 2 {
-                    values[j] = getvalue(cx, &spi, &r, row, j)?;
+                    values[j] = r.text(cx, i, j)?;
                 }
             }
-            if let Some(cat) = getvalue(cx, &spi, &r, row, ncols - 2)?
+            if let Some(cat) = r.text(cx, i, ncols - 2)?
                 && let Some(&idx) = cats.get(&key(&cat))
             {
-                values[idx + ncols - 2] = getvalue(cx, &spi, &r, row, ncols - 1)?;
+                values[idx + ncols - 2] = r.text(cx, i, ncols - 1)?;
             }
             last = rowid;
         }
-        out.push(build(cx, &spi, &ret, &values)?);
+        out.push(build(cx, &ret, &values)?);
     }
     rows(out)
 }
 
 // ---- connectby ----
 
-struct Cb<'a, 'b, 'c> {
-    cx: &'a FnCx<'b, 'c>,
-    spi: Spi<'c>,
-    desc: Vec<(Oid, i32)>,
+struct Cb<'a> {
+    cx: &'a dyn Cx,
+    desc: Vec<Column>,
     relname: String,
     key_fld: String,
     parent_key_fld: String,
@@ -348,7 +299,7 @@ struct Cb<'a, 'b, 'c> {
 }
 
 /// validateConnectbyTupleDesc
-fn validate_connectby(cx: &FnCx, td: &[(Oid, i32)], branch: bool, serial: bool) -> Result<()> {
+fn validate_connectby(cx: &dyn Cx, td: &[Column], branch: bool, serial: bool) -> Result<()> {
     let bad = || mismatch("invalid connectby return type");
     let expected = if branch { 4 } else { 3 } + serial as usize;
     if td.len() != expected {
@@ -357,26 +308,26 @@ fn validate_connectby(cx: &FnCx, td: &[(Oid, i32)], branch: bool, serial: bool) 
             args![expected as i32, td.len() as i32],
         ));
     }
-    let be = |t| crate::analyze::format_type_be(cx.io.cat, cx.io.sp, t);
-    if td[2].0 != INT4 {
+    let be = |t| cx.format_type(t, -1);
+    if td[2].typid != INT4 {
         return Err(bad().detail(
             "Third return column (depth) must be type %s.",
             args![be(INT4)],
         ));
     }
-    if branch && td[3].0 != TEXT {
+    if branch && td[3].typid != TEXT {
         return Err(bad().detail(
             "Fourth return column (branch) must be type %s.",
             args![be(TEXT)],
         ));
     }
-    if branch && serial && td[4].0 != INT4 {
+    if branch && serial && td[4].typid != INT4 {
         return Err(bad().detail(
             "Fifth return column (serial) must be type %s.",
             args![be(INT4)],
         ));
     }
-    if !branch && serial && td[3].0 != INT4 {
+    if !branch && serial && td[3].typid != INT4 {
         return Err(bad().detail(
             "Fourth return column (serial) must be type %s.",
             args![be(INT4)],
@@ -386,7 +337,7 @@ fn validate_connectby(cx: &FnCx, td: &[(Oid, i32)], branch: bool, serial: bool) 
 }
 
 /// compatConnectbyTupleDescs
-fn compat_connectby(cx: &FnCx, ret: &[(Oid, i32)], sql: &[SpiColumn]) -> Result<()> {
+fn compat_connectby(cx: &dyn Cx, ret: &[Column], sql: &[Column]) -> Result<()> {
     if sql.len() < 2 {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -401,20 +352,15 @@ fn compat_connectby(cx: &FnCx, ret: &[(Oid, i32)], sql: &[SpiColumn]) -> Result<
     .into_iter()
     .enumerate()
     {
-        if typ_differs(ret[i], &sql[i]) {
-            return Err(mismatch("invalid connectby return type").detail(
-                what,
-                args![
-                    fmt(cx, sql[i].typ, sql[i].typmod),
-                    fmt(cx, ret[i].0, ret[i].1)
-                ],
-            ));
+        if typ_differs(&ret[i], &sql[i]) {
+            return Err(mismatch("invalid connectby return type")
+                .detail(what, args![fmt(cx, &sql[i]), fmt(cx, &ret[i])]));
         }
     }
     Ok(())
 }
 
-impl Cb<'_, '_, '_> {
+impl Cb<'_> {
     fn push(&mut self, mut vals: Strs, level: i32, branch: &str) -> Result<()> {
         vals.push(Some(level.to_string()));
         if self.show_branch {
@@ -424,7 +370,7 @@ impl Cb<'_, '_, '_> {
             vals.push(Some(self.serial.to_string()));
             self.serial += 1;
         }
-        let row = build(self.cx, &self.spi, &self.desc, &vals)?;
+        let row = build(self.cx, &self.desc, &vals)?;
         self.out.push(row);
         Ok(())
     }
@@ -435,10 +381,11 @@ impl Cb<'_, '_, '_> {
             return Ok(());
         }
         let (k, p) = (&self.key_fld, &self.parent_key_fld);
+        let lit = ext::util::quote_literal(start_with.as_bytes());
         let mut sql = format!(
             "SELECT {k}, {p} FROM {} WHERE {p} = {} AND {k} IS NOT NULL AND {k} <> {p}",
             self.relname,
-            crate::contribtrig::quote_literal(start_with),
+            String::from_utf8_lossy(&lit),
         );
         if self.show_serial {
             sql += &format!(" ORDER BY {}", self.orderby_fld.as_deref().unwrap_or(""));
@@ -447,15 +394,15 @@ impl Cb<'_, '_, '_> {
             self.push(vec![Some(start_with.into()), None], level, start_with)?;
             level += 1;
         }
-        let r = exec(&self.spi, &sql)?;
-        if r.kind != SpiKind::Select || r.rows.is_empty() {
+        let r = exec(self.cx, &sql)?;
+        if !returned_rows(&r) {
             return Ok(());
         }
         compat_connectby(self.cx, &self.desc, &r.columns)?;
         let chk_branch = format!("{0}{branch}{0}", self.delim);
-        for row in &r.rows {
-            let key = getvalue(self.cx, &self.spi, &r, row, 0)?;
-            let parent = getvalue(self.cx, &self.spi, &r, row, 1)?;
+        for i in 0..r.rows.len() {
+            let key = r.text(self.cx, i, 0)?;
+            let parent = r.text(self.cx, i, 1)?;
             let mut cur = branch.to_string();
             if let Some(key) = &key {
                 if chk_branch.contains(&format!("{0}{key}{0}", self.delim)) {
@@ -475,17 +422,16 @@ impl Cb<'_, '_, '_> {
     }
 }
 
-fn connectby(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn connectby(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     // connectby_text: (rel, key, parent, start, depth [, delim]);
     // connectby_text_serial: (rel, key, parent, orderby, start, depth [, delim])
-    let serial = a.len() >= 6 && cx.argtypes.get(4) == Some(&TEXT);
+    let serial = a.len() >= 6 && cx.arg_type(4) == TEXT;
     let o = serial as usize;
     let show_branch = a.len() == 6 + o;
-    let desc = result_desc(cx)?;
+    let desc = cx.result_columns()?;
     validate_connectby(cx, &desc, show_branch, serial)?;
     let mut cb = Cb {
         cx,
-        spi: spi(cx)?,
         desc,
         relname: arg(a, 0),
         key_fld: arg(a, 1),
@@ -505,14 +451,4 @@ fn connectby(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let start = arg(a, 3 + o);
     cb.recurse(&start, &start, 0)?;
     rows(cb.out)
-}
-
-pub fn native(prosrc: &str) -> Option<Native> {
-    Some(match prosrc {
-        "normal_rand" => Native::Set(normal_rand),
-        "crosstab" => Native::Set(crosstab),
-        "crosstab_hash" => Native::Set(crosstab_hash),
-        "connectby_text" | "connectby_text_serial" => Native::Set(connectby),
-        _ => return None,
-    })
 }
