@@ -628,9 +628,12 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         match lib.as_str() {
             "pg_overexplain" => ex.overexplain_plan(&prepared, sql),
             "pg_plan_advice" => {
+                let top = prepared.plan.levels.len().saturating_sub(1);
+                let subs = ex.all_subplans(&prepared.plan.plan, top);
                 let (fb, generated) = crate::plan_advice::explain(
                     ctx,
                     &prepared.plan,
+                    &subs,
                     sql,
                     opts.plan_advice,
                     matches!(inner, parser::ast::Stmt::Execute(_)),
@@ -5001,6 +5004,31 @@ impl<'a> Estimator<'a> {
         for (c, l, _) in self.children(&sh) {
             self.subtree_subplans(c, l, keys, out);
         }
+    }
+
+    /// Every SubPlan (and InitPlan) the plan below `p` runs, nested ones
+    /// too, by plan id (a PlannedStmt's `subplans`).
+    pub(crate) fn all_subplans(&self, p: &'a Plan, lvl: usize) -> Vec<&'a SubPlan> {
+        fn walk<'a>(est: &Estimator<'a>, p: &'a Plan, lvl: usize, out: &mut Vec<&'a SubPlan>) {
+            let sh = shown(p, lvl);
+            let mut sps = Vec::new();
+            for e in est.node_exprs(&sh) {
+                subplans(e.0, &mut sps);
+            }
+            for sp in sps {
+                if !out.iter().any(|o| o.plan_id == sp.plan_id) {
+                    out.push(sp);
+                    walk(est, &sp.plan, sp.level, out);
+                }
+            }
+            for (c, l, _) in est.children(&sh) {
+                walk(est, c, l, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, p, lvl, &mut out);
+        out.sort_by_key(|s| s.plan_id);
+        out
     }
 
     /// The InitPlans of the level whose top node is `p`, in creation order.

@@ -1229,9 +1229,13 @@ impl Ids {
     /// (`eref`), occurrence among the level's entries of that alias, the
     /// partition for inheritance members, and the level's plan name.
     fn of(cat: &catalog::CatalogSnapshot, p: &crate::plan::Planned) -> Ids {
+        Ids::of_levels(cat, &p.levels, p.levels.len().saturating_sub(1))
+    }
+
+    /// [`Ids::of`] over `levels`, the statement's own level `top`.
+    fn of_levels(cat: &catalog::CatalogSnapshot, levels: &[crate::plan::Level], top: usize) -> Ids {
         let mut rids = Vec::new();
-        let top = p.levels.len().saturating_sub(1);
-        for (l, lev) in p.levels.iter().enumerate() {
+        for (l, lev) in levels.iter().enumerate() {
             let mut seen: Vec<(String, i32)> = Vec::new();
             for (i, rte) in lev.rtes.iter().enumerate() {
                 let rti = i + 1;
@@ -1322,6 +1326,10 @@ struct Walk {
     /// PARTITIONWISE scans: a partitioned table's Append, a partitionwise
     /// join's relations.
     partitionwise: Vec<Vec<Rid>>,
+    /// The levels with a relation scanned in the plan.
+    scanned: std::collections::BTreeSet<usize>,
+    /// DO_NOT_SCAN: the relations of discarded alternative levels.
+    do_not_scan: Vec<Rid>,
 }
 
 struct Gen<'a> {
@@ -1405,6 +1413,7 @@ impl Gen<'_> {
             | Plan::CteScan { .. }
             | Plan::WorkTableScan { .. } => {
                 let r = self.scan_rid(p, lvl)?;
+                self.w.scanned.insert(lvl);
                 let (tag, idx) = match p {
                     Plan::SeqScan { sample: None, .. } => (Some(Tag::SeqScan), None),
                     Plan::IndexScan {
@@ -1798,6 +1807,10 @@ fn generate(w: &Walk) -> String {
         Tag::NoGather,
         w.no_gather.iter().map(ToString::to_string).collect(),
     );
+    line(
+        Tag::DoNotScan,
+        w.do_not_scan.iter().map(ToString::to_string).collect(),
+    );
     if out.ends_with('\n') {
         out.pop();
     }
@@ -1809,6 +1822,7 @@ fn generate(w: &Walk) -> String {
 pub(crate) fn explain(
     ctx: &crate::QueryCtx,
     p: &crate::plan::Planned,
+    subs: &[&crate::nodes::SubPlan],
     sql: &str,
     plan_advice: bool,
     executing: bool,
@@ -1836,6 +1850,24 @@ pub(crate) fn explain(
     };
     let top = p.levels.len().saturating_sub(1);
     walker.level(&p.plan, top, false);
+    for sp in subs {
+        walker.level(&sp.plan, sp.level, false);
+    }
+    // pgpa_classify_alternative_subplans: of levels that are alternatives
+    // to one another, those with no relation scanned were discarded;
+    // DO_NOT_SCAN their relations when another one was chosen
+    let alt = |l: usize| {
+        let a = &p.levels[l].alternative;
+        (p.levels.iter().filter(|o| o.alternative == *a).count() > 1).then_some(a)
+    };
+    for l in 0..p.levels.len() {
+        let Some(a) = alt(l) else { continue };
+        let chosen = |l: usize| walker.w.scanned.contains(&l);
+        if !chosen(l) && (0..p.levels.len()).any(|o| alt(o) == Some(a) && chosen(o)) {
+            let rs = (ids.rids.iter()).filter(|((lv, _), _)| *lv == l);
+            walker.w.do_not_scan.extend(rs.map(|(_, r)| r.clone()));
+        }
+    }
     // (range table order)
     let pos = |r: &Rid| {
         (ids.rids.iter())
@@ -1974,6 +2006,29 @@ fn wrap(generated: &str) -> String {
 /// Gather or Gather Merge the relation's gather advice forbids, and a
 /// non-partial scan or join of a relation that must be gathered.
 /// ponytail: recomputed, not carried on `Plan` (no per-node field).
+/// The nodes of `plan` (query level `level` among `levels`, the
+/// statement's own still being planned) the advice `entries` disables:
+/// a SubPlan's `disabled_nodes`.
+pub(crate) fn plan_disabled(
+    cat: &catalog::CatalogSnapshot,
+    levels: &[crate::plan::Level],
+    entries: &[Entry],
+    plan: &Plan,
+    level: usize,
+) -> u32 {
+    let ids = Ids::of_levels(cat, levels, usize::MAX);
+    let mut out = std::collections::HashSet::new();
+    let mut w = Off {
+        cat,
+        ids: &ids,
+        entries,
+        out: &mut out,
+        kid: false,
+    };
+    w.walk(plan, level, false);
+    out.len() as u32
+}
+
 pub(crate) fn disabled_nodes(
     ctx: &crate::QueryCtx,
     p: &crate::plan::Planned,

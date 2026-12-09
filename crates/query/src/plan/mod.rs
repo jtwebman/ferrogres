@@ -265,6 +265,10 @@ pub struct Level {
     /// The level's `plan_name` (`choose_plan_name`; `None`: the
     /// statement's own level).
     pub plan_name: Option<String>,
+    /// `alternative_plan_name`: the levels sharing one are alternatives
+    /// for the same work (an EXISTS and its hashed ANY form, a query and
+    /// its MIN/MAX InitPlans); its own plan name otherwise.
+    pub alternative: Option<String>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -475,6 +479,8 @@ struct Glob<'a> {
     /// query level planned (its `plan_name`), and per level being
     /// planned its name (`None`: the statement's own level).
     next_plan_name: Option<String>,
+    /// The next level's [`Level::alternative`], if not its own name.
+    next_alternative: Option<Option<String>>,
     plan_names: Vec<Option<String>>,
     /// The plan name of the set operation leaf planned last: its sorted
     /// variant is the same subquery (`build_setop_child_paths`).
@@ -659,6 +665,7 @@ fn plan_inner<'a>(
         level_ctes: Vec::new(),
         subplan_names: Vec::new(),
         next_plan_name: None,
+        next_alternative: None,
         plan_names: Vec::new(),
         setop_leaf: None,
         nsubplans: 0,
@@ -740,6 +747,10 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.level_dead.push(Vec::new());
     g.level_subs.push(Vec::new());
     let plan_name = g.next_plan_name.take();
+    let alternative = g
+        .next_alternative
+        .take()
+        .unwrap_or_else(|| plan_name.clone());
     g.plan_names.push(plan_name.clone());
     let r = plan_level(g, q);
     g.plan_names.pop();
@@ -822,6 +833,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         pruned,
         pruned_rtis,
         plan_name,
+        alternative,
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
@@ -846,7 +858,8 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
             && let Some(alt) = sp.alt.take()
         {
             let cost = |s: &SubPlan| s.cost.startup + num_exec * s.cost.per_tuple;
-            if cost(&alt) <= cost(sp) {
+            // (fewer disabled nodes wins first)
+            if (alt.disabled, cost(&alt)) <= (sp.disabled, cost(sp)) {
                 *sp = alt;
             }
         }
@@ -864,7 +877,8 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
             if let Expr::SubPlan(sp) = e
                 && let Some(alt) = sp.alt.take()
             {
-                let cost = |s: &SubPlan, n: f64| s.cost.startup + n * s.cost.per_tuple;
+                let cost =
+                    |s: &SubPlan, n: f64| (s.disabled, s.cost.startup + n * s.cost.per_tuple);
                 let (once, recheck) = (
                     cost(&alt, 1.0) <= cost(sp, 1.0),
                     cost(&alt, num_exec) <= cost(sp, num_exec),
@@ -1741,11 +1755,13 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
         typmod: s.typmod,
         collid: s.collid,
         alt: None,
+        disabled: 0,
     };
     // (cost_subplan)
     if let Some(est) = glob_estimator(g) {
         sp.cost = est.subplan_cost(&sp);
     }
+    sp.disabled = advice_disabled(g, &sp.plan, level);
     // a correlated EXISTS: also as a hashed ANY, if it converts and its
     // rows fit in hash_mem; setrefs picks one (choose_alternatives)
     if let Some(sub) = simple
@@ -1754,6 +1770,8 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
         && let Some(any) = sublinks::exists_to_any(g.cat, &sub)
     {
         let mut ae = Expr::SubLink(Box::new(any));
+        // (subquery_planner's alternative_root)
+        g.next_alternative = Some(Some(sp.plan_name.clone()));
         make_subplan(g, &mut ae, Some("exists_to_any"), true)?;
         if let Expr::SubPlan(a) = ae
             && a.use_hash_table
@@ -1775,6 +1793,23 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
         ..sp
     }));
     Ok(())
+}
+
+/// The nodes of finished level `level`'s plan pg_plan_advice disables
+/// (a SubPlan's `disabled_nodes`). ponytail: advice only, not the
+/// enable_* GUCs'; add `tree_disabled` if an alternative choice needs them.
+fn advice_disabled(g: &Glob, plan: &Plan, level: usize) -> u32 {
+    let Some(env) = g
+        .env
+        .filter(|e| !e.scan_entries.is_empty() || !e.join_advice.is_empty())
+    else {
+        return 0;
+    };
+    let entries: Vec<_> = (env.scan_entries.iter())
+        .chain(&env.join_advice)
+        .cloned()
+        .collect();
+    crate::plan_advice::plan_disabled(g.cat, &g.done_levels, &entries, plan, level)
 }
 
 /// An estimator of the finished query levels' plans (with costs only).
@@ -5437,6 +5472,21 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. }
             | Plan::WindowAgg { child, .. } => child,
+            // a MinMaxAggPath: its InitPlans' (create_minmaxagg_path)
+            Plan::Result {
+                child: None, tlist, ..
+            } => {
+                let mut sps = 0;
+                for e in tlist {
+                    walk_expr(e, 0, &mut |n, _| {
+                        if let Expr::SubPlan(sp) = n {
+                            sps += sp.disabled;
+                        }
+                        true
+                    });
+                }
+                return n + sps;
+            }
             Plan::Result { child: Some(c), .. }
             | Plan::ProjectSet { child: Some(c), .. }
             | Plan::Project { child: c, .. } => c,
