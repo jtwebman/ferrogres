@@ -445,8 +445,63 @@ pub struct Column {
     pub typmod: i32,
 }
 
-/// The session as an extension sees it. (P8-5b adds the rest; see the
-/// crate docs.)
+/// A composite value taken apart (`heap_deform_tuple` plus its descriptor),
+/// or an all-NULL one built from a type ([`Cx::null_record`]).
+pub struct Record {
+    /// The composite type (`record` for an anonymous row).
+    pub typid: Oid,
+    pub columns: Vec<Column>,
+    pub values: Vec<Option<Datum>>,
+    /// The host's descriptor, needed to put the row back together.
+    host: Arc<dyn Any + Send + Sync>,
+}
+
+/// A query parameter (`$n`): its type and value (`None`: NULL).
+pub type Param = (Oid, Option<Datum>);
+
+/// What kind of statement a query was (`SPI_OK_SELECT`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Utility,
+}
+
+/// A finished query ([`Cx::query`]; `SPI_tuptable`, `SPI_processed`).
+pub struct QueryResult {
+    pub command: Command,
+    /// The result columns (a DML statement's `RETURNING` list).
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<Datum>>>,
+    /// Rows returned or affected.
+    pub processed: u64,
+}
+
+impl QueryResult {
+    /// `SPI_getvalue`: value `col` of row `row` as text, `None` for NULL.
+    pub fn text(&self, cx: &dyn Cx, row: usize, col: usize) -> Result<Option<String>> {
+        self.rows[row][col]
+            .as_ref()
+            .map(|d| cx.type_output(self.columns[col].typid, d))
+            .transpose()
+    }
+}
+
+/// What a call without a session (or a host that lacks the piece) answers
+/// for the [`Cx`] methods that need the catalog.
+fn needs_session() -> Error {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "function needs a session but has none"
+    )
+}
+
+/// The session as an extension sees it, and the call it is made for.
+/// Without a session (VACUUM, index builds) the catalog methods fail with
+/// an internal error.
 pub trait Cx {
     /// GUC `name`'s current value; `None` when unset or with no session.
     fn guc(&self, name: &str) -> Result<Option<String>>;
@@ -455,6 +510,109 @@ pub trait Cx {
     /// Queue a NOTICE/WARNING for the client (`ereport(NOTICE, ...)`);
     /// dropped when there is no session.
     fn notice(&self, notice: Error);
+
+    // The call's types (`get_fn_expr_argtype`/`get_fn_expr_rettype`).
+
+    /// The type of argument `n` of the call (0-based); 0 when unknown.
+    fn arg_type(&self, _n: usize) -> Oid {
+        0
+    }
+    /// The call's result type; 0 when unknown.
+    fn result_type(&self) -> Oid {
+        0
+    }
+
+    // Types and rows (hstore's `populate_record`/`hstore(record)`).
+
+    /// `type_is_rowtype`: a composite type, a domain over one, or `record`.
+    fn is_rowtype(&self, _typ: Oid) -> bool {
+        false
+    }
+    /// Take a composite datum apart (`heap_deform_tuple`).
+    fn deform(&self, _d: &Datum) -> Result<Record> {
+        Err(needs_session())
+    }
+    /// A row of composite type `typ` (a domain's base) with every value NULL.
+    fn null_record(&self, _typ: Oid) -> Result<Record> {
+        Err(needs_session())
+    }
+    /// Put a [`Record`] (from [`Cx::deform`]/[`Cx::null_record`], values
+    /// changed) back together as a composite datum (`heap_form_tuple`).
+    fn form(&self, _rec: &Record) -> Result<Datum> {
+        Err(needs_session())
+    }
+    /// The output function of `typ` (a domain prints as its base type).
+    fn type_output(&self, _typ: Oid, _d: &Datum) -> Result<String> {
+        Err(needs_session())
+    }
+    /// The input function of `typ` on `s` (a domain's constraints included).
+    fn type_input(&self, _typ: Oid, _s: &str, _typmod: i32) -> Result<Datum> {
+        Err(needs_session())
+    }
+    /// What `typ`'s input function does with NULL (a domain's NOT NULL).
+    fn type_input_null(&self, _typ: Oid) -> Result<()> {
+        Err(needs_session())
+    }
+    /// Check a value (`None`: NULL) against the constraints of domain `typ`.
+    fn check_domain(&self, _typ: Oid, _v: Option<Datum>) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `format_type_with_typemod` (`-1`: no typmod), for messages.
+    fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
+        "???".into()
+    }
+
+    // The calling set-returning function.
+
+    /// `get_call_result_type`: the columns of the result row (the FROM
+    /// item's column definition list, OUT parameters or the composite
+    /// result type), with upstream's errors when the call has none.
+    fn result_columns(&self) -> Result<Vec<Column>> {
+        Err(needs_session())
+    }
+
+    // Session state.
+
+    /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
+    /// applies): `[0, 1)`.
+    fn random(&self) -> Result<f64> {
+        Err(needs_session())
+    }
+
+    // Text search (unaccent).
+
+    /// `get_ts_dict_oid(stringToQualifiedNameList(name), false)`.
+    fn ts_dict_oid(&self, _name: &str) -> Result<Oid> {
+        Err(needs_session())
+    }
+    /// Run text search dictionary `dict`'s lexize on `word`: the lexemes,
+    /// `None` when it does not recognize the word.
+    fn ts_lexize(&self, _dict: Oid, _word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+        Err(needs_session())
+    }
+
+    // The query runner (SPI).
+
+    /// `SPI_execute_with_args`: run `sql` (one or more statements; the
+    /// last one's result) in the calling transaction with `params` as
+    /// `$1`, `$2`, ..., read-only or not, at most `limit` rows (0: all),
+    /// with SPI's snapshot semantics. Errors get a `SQL statement "..."`
+    /// context line. Not yet: kept plans, cursors, subtransactions.
+    fn query(
+        &self,
+        _sql: &str,
+        _params: &[Param],
+        _read_only: bool,
+        _limit: u64,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// `SPI_prepare`: parse and analyze `sql` with parameters of `types`
+    /// for its errors (with [`Cx::query`]'s context line), without running
+    /// it. (No plan is kept: [`Cx::query`] prepares again.)
+    fn check_query(&self, _sql: &str, _types: &[Oid]) -> Result<()> {
+        Err(needs_session())
+    }
 }
 
 // --- value helpers ---

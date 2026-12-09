@@ -2,9 +2,38 @@
 //! server's. Datums share their bytes; a server error keeps the original,
 //! so it converts back unchanged.
 
-use crate::{Arg, CaseMode, Datum, Error, Level, Msg, Repr, SqlState, array::Elem};
+use crate::{
+    Arg, CaseMode, Column, Datum, Error, Level, Msg, Oid, Record, Repr, SqlState, array::Elem,
+};
 use errors::{PgError, Severity};
+use std::any::Any;
 use std::sync::Arc;
+
+/// A [`Record`] whose descriptor `desc` the host gets back in
+/// [`Cx::form`](crate::Cx::form) ([`record_desc`]).
+pub fn record(
+    typid: Oid,
+    columns: Vec<Column>,
+    values: Vec<Option<Datum>>,
+    desc: Arc<dyn Any + Send + Sync>,
+) -> Record {
+    Record {
+        typid,
+        columns,
+        values,
+        host: desc,
+    }
+}
+
+/// The descriptor passed to [`record`].
+pub fn record_desc<T: 'static>(r: &Record) -> Option<&T> {
+    r.host.downcast_ref()
+}
+
+/// [`host_datum`] of each value, NULLs kept.
+pub fn host_opt_datums(a: Vec<Option<Datum>>) -> Vec<Option<types::Datum>> {
+    a.into_iter().map(|d| d.map(host_datum)).collect()
+}
 
 /// A server datum as the API's.
 pub fn datum(d: &types::Datum) -> Datum {

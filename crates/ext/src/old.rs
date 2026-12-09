@@ -1,9 +1,10 @@
 //! The extension API before P8-5: internal types re-exported. The modules
 //! not yet on the API's own types use it as `ext::old`. Removed in P8-5b.
 
+use crate::host;
 use std::sync::Arc;
 
-pub use crate::{Column, Database, Library, Registry, library, library_stem, lookup};
+pub use crate::{Column, Command, Database, Library, Registry, library, library_stem, lookup};
 pub use errors::{self, PgError, Result, args, error, sqlstate};
 pub use types::{
     Builtin, BuiltinCx, CaseMode, DateTimeConfig, Datum, Oid, builtin, builtin_cx, digest,
@@ -102,157 +103,132 @@ pub mod tsearch {
     };
 }
 
-/// A composite value taken apart (`heap_deform_tuple` plus its descriptor),
-/// or an all-NULL one built from a type ([`Cx::null_record`]).
+/// A composite value taken apart: [`crate::Record`] with server datums.
 pub struct Record {
     /// The composite type (`record` for an anonymous row).
     pub typid: Oid,
     pub columns: Vec<Column>,
     pub values: Vec<Option<Datum>>,
-    /// The host's descriptor, needed to put the row back together.
-    host: Box<dyn std::any::Any>,
+    host: crate::Record,
 }
 
-impl Record {
-    /// For hosts: a record with the descriptor `host` keeps for [`Cx::form`].
-    pub fn new(
-        typid: Oid,
-        columns: Vec<Column>,
-        values: Vec<Option<Datum>>,
-        host: Box<dyn std::any::Any>,
-    ) -> Record {
-        Record {
-            typid,
-            columns,
-            values,
-            host,
-        }
-    }
-
-    /// For hosts: the descriptor passed to [`Record::new`].
-    pub fn host<T: 'static>(&self) -> Option<&T> {
-        self.host.downcast_ref()
+fn old_record(r: crate::Record) -> Record {
+    Record {
+        typid: r.typid,
+        columns: r.columns.clone(),
+        values: host::host_opt_datums(r.values.clone()),
+        host: r,
     }
 }
 
-/// What a call without a session context (or a host that lacks the piece)
-/// answers for the `Cx` methods below that need the catalog.
-fn needs_session() -> PgError {
-    error!(
-        sqlstate::INTERNAL_ERROR,
-        "function needs a session but has none"
-    )
-}
-
-/// The session as an extension sees it.
+/// The session as an extension sees it: [`crate::Cx`] with server types
+/// (every [`crate::Cx`] is one).
 pub trait Cx {
-    /// GUC `name`'s current value; `None` when unset or with no session.
     fn guc(&self, name: &str) -> Result<Option<String>>;
-    /// `SET name = value` for the session (`SetConfigOption`, user context).
     fn set_guc(&self, name: &str, value: &str) -> Result<()>;
-    /// Queue a NOTICE/WARNING for the client (`ereport(NOTICE, ...)`);
-    /// dropped when there is no session.
     fn notice(&self, notice: PgError);
+    fn arg_type(&self, n: usize) -> Oid;
+    fn result_type(&self) -> Oid;
+    fn is_rowtype(&self, typ: Oid) -> bool;
+    fn deform(&self, d: &Datum) -> Result<Record>;
+    fn null_record(&self, typ: Oid) -> Result<Record>;
+    fn form(&self, rec: &Record) -> Result<Datum>;
+    fn type_output(&self, typ: Oid, d: &Datum) -> Result<String>;
+    fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> Result<Datum>;
+    fn type_input_null(&self, typ: Oid) -> Result<()>;
+    fn check_domain(&self, typ: Oid, v: Option<Datum>) -> Result<()>;
+    fn format_type(&self, typ: Oid, typmod: i32) -> String;
+    fn result_columns(&self) -> Result<Vec<Column>>;
+    fn random(&self) -> Result<f64>;
+    fn ts_dict_oid(&self, name: &str) -> Result<Oid>;
+    fn ts_lexize(&self, dict: Oid, word: &[u8]) -> Result<Option<Vec<Vec<u8>>>>;
+    fn query(&self, sql: &str, params: &[Param], read_only: bool, limit: u64)
+    -> Result<QueryResult>;
+    fn check_query(&self, sql: &str, types: &[Oid]) -> Result<()>;
+}
 
-    // The call's types (`get_fn_expr_argtype`/`get_fn_expr_rettype`).
-
-    /// The type of argument `n` of the call (0-based); 0 when unknown.
-    fn arg_type(&self, _n: usize) -> Oid {
-        0
+impl<T: crate::Cx + ?Sized> Cx for T {
+    fn guc(&self, name: &str) -> Result<Option<String>> {
+        host::host_result(crate::Cx::guc(self, name))
     }
-    /// The call's result type; 0 when unknown.
+    fn set_guc(&self, name: &str, value: &str) -> Result<()> {
+        host::host_result(crate::Cx::set_guc(self, name, value))
+    }
+    fn notice(&self, notice: PgError) {
+        crate::Cx::notice(self, host::error(notice))
+    }
+    fn arg_type(&self, n: usize) -> Oid {
+        crate::Cx::arg_type(self, n)
+    }
     fn result_type(&self) -> Oid {
-        0
+        crate::Cx::result_type(self)
     }
-
-    // Types and rows (hstore's `populate_record`/`hstore(record)`).
-
-    /// `type_is_rowtype`: a composite type, a domain over one, or `record`.
-    fn is_rowtype(&self, _typ: Oid) -> bool {
-        false
+    fn is_rowtype(&self, typ: Oid) -> bool {
+        crate::Cx::is_rowtype(self, typ)
     }
-    /// Take a composite datum apart (`heap_deform_tuple`).
-    fn deform(&self, _d: &Datum) -> Result<Record> {
-        Err(needs_session())
+    fn deform(&self, d: &Datum) -> Result<Record> {
+        host::host_result(crate::Cx::deform(self, &host::datum(d))).map(old_record)
     }
-    /// A row of composite type `typ` (a domain's base) with every value NULL.
-    fn null_record(&self, _typ: Oid) -> Result<Record> {
-        Err(needs_session())
+    fn null_record(&self, typ: Oid) -> Result<Record> {
+        host::host_result(crate::Cx::null_record(self, typ)).map(old_record)
     }
-    /// Put a [`Record`] (from [`Cx::deform`]/[`Cx::null_record`], values
-    /// changed) back together as a composite datum (`heap_form_tuple`).
-    fn form(&self, _rec: &Record) -> Result<Datum> {
-        Err(needs_session())
+    fn form(&self, rec: &Record) -> Result<Datum> {
+        let r = crate::Record {
+            typid: rec.typid,
+            columns: rec.columns.clone(),
+            values: host::opt_datums(&rec.values),
+            host: rec.host.host.clone(),
+        };
+        host::host_result(crate::Cx::form(self, &r)).map(host::host_datum)
     }
-    /// The output function of `typ` (a domain prints as its base type).
-    fn type_output(&self, _typ: Oid, _d: &Datum) -> Result<String> {
-        Err(needs_session())
+    fn type_output(&self, typ: Oid, d: &Datum) -> Result<String> {
+        host::host_result(crate::Cx::type_output(self, typ, &host::datum(d)))
     }
-    /// The input function of `typ` on `s` (a domain's constraints included).
-    fn type_input(&self, _typ: Oid, _s: &str, _typmod: i32) -> Result<Datum> {
-        Err(needs_session())
+    fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
+        host::host_result(crate::Cx::type_input(self, typ, s, typmod)).map(host::host_datum)
     }
-    /// What `typ`'s input function does with NULL (a domain's NOT NULL).
-    fn type_input_null(&self, _typ: Oid) -> Result<()> {
-        Err(needs_session())
+    fn type_input_null(&self, typ: Oid) -> Result<()> {
+        host::host_result(crate::Cx::type_input_null(self, typ))
     }
-    /// Check a value (`None`: NULL) against the constraints of domain `typ`.
-    fn check_domain(&self, _typ: Oid, _v: Option<Datum>) -> Result<()> {
-        Err(needs_session())
+    fn check_domain(&self, typ: Oid, v: Option<Datum>) -> Result<()> {
+        let v = v.as_ref().map(host::datum);
+        host::host_result(crate::Cx::check_domain(self, typ, v))
     }
-    /// `format_type_with_typemod` (`-1`: no typmod), for messages.
-    fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
-        "???".into()
+    fn format_type(&self, typ: Oid, typmod: i32) -> String {
+        crate::Cx::format_type(self, typ, typmod)
     }
-
-    // The calling set-returning function.
-
-    /// `get_call_result_type`: the columns of the result row (the FROM
-    /// item's column definition list, OUT parameters or the composite
-    /// result type), with upstream's errors when the call has none.
     fn result_columns(&self) -> Result<Vec<Column>> {
-        Err(needs_session())
+        host::host_result(crate::Cx::result_columns(self))
     }
-
-    // Session state.
-
-    /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
-    /// applies): `[0, 1)`.
     fn random(&self) -> Result<f64> {
-        Err(needs_session())
+        host::host_result(crate::Cx::random(self))
     }
-
-    // Text search (unaccent).
-
-    /// `get_ts_dict_oid(stringToQualifiedNameList(name), false)`.
-    fn ts_dict_oid(&self, _name: &str) -> Result<Oid> {
-        Err(needs_session())
+    fn ts_dict_oid(&self, name: &str) -> Result<Oid> {
+        host::host_result(crate::Cx::ts_dict_oid(self, name))
     }
-    /// Run text search dictionary `dict`'s lexize on `word`: the lexemes,
-    /// `None` when it does not recognize the word.
-    fn ts_lexize(&self, _dict: Oid, _word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
-        Err(needs_session())
+    fn ts_lexize(&self, dict: Oid, word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+        host::host_result(crate::Cx::ts_lexize(self, dict, word))
     }
-
-    // The query runner (SPI).
-
-    /// `SPI_execute_with_args`: run `sql` (one or more statements; the
-    /// last one's result) in the calling transaction with `params` as
-    /// `$1`, `$2`, ... See "Query runner" in the design note.
     fn query(
         &self,
-        _sql: &str,
-        _params: &[Param],
-        _read_only: bool,
-        _limit: u64,
+        sql: &str,
+        params: &[Param],
+        read_only: bool,
+        limit: u64,
     ) -> Result<QueryResult> {
-        Err(needs_session())
+        let params: Vec<crate::Param> = (params.iter())
+            .map(|(t, v)| (*t, v.as_ref().map(host::datum)))
+            .collect();
+        let r = host::host_result(crate::Cx::query(self, sql, &params, read_only, limit))?;
+        Ok(QueryResult {
+            command: r.command,
+            columns: r.columns,
+            rows: r.rows.into_iter().map(host::host_opt_datums).collect(),
+            processed: r.processed,
+        })
     }
-    /// `SPI_prepare`: parse and analyze `sql` with parameters of `types`
-    /// for its errors (with [`Cx::query`]'s context line), without running
-    /// it. (No plan is kept: [`Cx::query`] prepares again.)
-    fn check_query(&self, _sql: &str, _types: &[Oid]) -> Result<()> {
-        Err(needs_session())
+    fn check_query(&self, sql: &str, types: &[Oid]) -> Result<()> {
+        host::host_result(crate::Cx::check_query(self, sql, types))
     }
 }
 
@@ -316,18 +292,7 @@ pub type TriggerFn = fn(&dyn Cx, &TriggerData) -> Result<Option<Vec<Option<Datum
 /// A query parameter (`$n`): its type and value (`None`: NULL).
 pub type Param = (Oid, Option<Datum>);
 
-/// What kind of statement a query was (`SPI_OK_SELECT`, ...).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Merge,
-    Utility,
-}
-
-/// A finished query ([`Cx::query`]; `SPI_tuptable`, `SPI_processed`).
+/// A finished query ([`Cx::query`]) with server datums.
 pub struct QueryResult {
     pub command: Command,
     /// The result columns (a DML statement's `RETURNING` list).
