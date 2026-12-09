@@ -124,3 +124,23 @@ from (select case when false then remov.id end as c1
 select x.q1, ss.v from j9_i8 x,
   lateral (select (select x.q2 + 1) as v union all select (select max(q1) from j9_i8 where q1 < x.q1)) ss
 order by 1, 2;
+-- a joined grouped or DISTINCT subquery's sorted path feeds a merge join;
+-- several empty grouping sets: an Append of Results
+CREATE TEMP TABLE j9_b (id int PRIMARY KEY, c_id int);
+CREATE TEMP TABLE j9_d (a int, b int);
+INSERT INTO j9_b VALUES (0, 0), (1, NULL);
+INSERT INTO j9_d VALUES (1,3), (2,2), (3,1);
+explain (costs off)
+select j9_d.* from j9_d left join (select * from j9_b group by j9_b.id, j9_b.c_id) s
+  on j9_d.a = s.id;
+explain (costs off)
+select j9_d.* from j9_d left join (select distinct * from j9_b) s
+  on j9_d.a = s.id;
+select j9_d.* from j9_d left join (select distinct * from j9_b) s
+  on j9_d.a = s.id order by 1;
+explain (costs off)
+select j9_d.* from j9_d left join (select 1 as x from j9_b group by grouping sets((), ())) s
+  on j9_d.a = s.x;
+select 1 as x from j9_b group by grouping sets((), ());
+explain (costs off) select 1 as x from j9_b group by grouping sets((), ()) order by 1;
+select count(*) from (select 1 as x from j9_b group by grouping sets((), (), ())) s;

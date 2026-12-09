@@ -519,6 +519,10 @@ struct Glob<'a> {
     /// The next query planned may plan for this LIMIT's rows (a UNION ALL
     /// leaf under a LIMIT: set_subquery_pathlist's `tuple_fraction`).
     limit_hint: Option<cost::LimitArgs>,
+    /// The next query planned is a joined subquery's sorted path: it
+    /// sorts on its DISTINCT or (remaining) GROUP BY keys, left here.
+    sort_by_group: bool,
+    sorted_by: Vec<SortGroupClause>,
     /// `parallelModeOK` ([`parallel::mode_ok`]).
     parallel_ok: bool,
     /// Every (level, parameter) [`Glob::param_for`] handed out, in order.
@@ -683,6 +687,8 @@ fn plan_inner<'a>(
         run_conds: Vec::new(),
         exists: false,
         limit_hint: None,
+        sort_by_group: false,
+        sorted_by: Vec::new(),
         parallel_ok: parallel::mode_ok(cat, env, q),
         param_log: Vec::new(),
         cte_params: Vec::new(),
@@ -717,10 +723,16 @@ fn live_levels(p: &Plan, out: &mut BTreeSet<usize>) {
 }
 
 /// `create_degenerate_grouping_paths` applies (is_degenerate_grouping):
-/// HAVING or a lone empty grouping set (`GROUP BY ()`) without GROUP BY
+/// HAVING or only empty grouping sets (`GROUP BY ()`) without GROUP BY
 /// items or aggregates (the query level's Result replaces the
-/// aggregation). Several empty sets (an Append of Results) aren't done.
+/// aggregation, one per grouping set).
 fn degenerate_grouping(q: &Query) -> bool {
+    degenerate_sets(q).is_some()
+}
+
+/// The row count of a degenerate grouping ([`degenerate_grouping`]): its
+/// grouping sets' (1 without).
+fn degenerate_sets(q: &Query) -> Option<usize> {
     let mut has_agg = false;
     for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
         walk_expr(e, 0, &mut |n, _| {
@@ -728,13 +740,20 @@ fn degenerate_grouping(q: &Query) -> bool {
             !has_agg
         });
     }
-    let one_empty_set = !q.grouping_sets.is_empty()
-        && crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, Some(2))
-            .is_some_and(|s| s.len() == 1 && s[0].is_empty());
-    (q.has_aggs || one_empty_set)
+    // (preprocess_grouping_sets: the expanded sets; ponytail: up to 4096)
+    let empty_sets = match q.grouping_sets.is_empty() {
+        true => None,
+        false => {
+            crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, Some(4096))
+                .filter(|s| s.iter().all(|s| s.is_empty()))
+                .map(|s| s.len())
+        }
+    };
+    ((q.has_aggs || empty_sets.is_some())
         && !has_agg
         && q.group_clause.is_empty()
-        && (q.grouping_sets.is_empty() || one_empty_set)
+        && (q.grouping_sets.is_empty() || empty_sets.is_some()))
+    .then_some(empty_sets.unwrap_or(1))
 }
 
 /// Plan `q` as a new query level: its plan and its index in
@@ -1569,8 +1588,8 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
             && d > 0
             && v.varlevelsup == d
             && v.varattno >= PHV_ATTNO
-            && let Some(i) = (q.placeholders.iter())
-                .position(|p| (p.rti, p.attno) == (v.varno, v.varattno))
+            && let Some(i) =
+                (q.placeholders.iter()).position(|p| (p.rti, p.attno) == (v.varno, v.varattno))
             && !first.contains(&i)
         {
             first.push(i);
@@ -2200,6 +2219,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let run_conds = std::mem::take(&mut g.run_conds);
     let exists = std::mem::take(&mut g.exists);
     let limit_hint = std::mem::take(&mut g.limit_hint);
+    let sort_by_group = std::mem::take(&mut g.sort_by_group);
     let mut q = q.clone();
     wholerow::null_whole_rows(g.cat, &mut q);
     let extras = returning_extras_block(&q);
@@ -2311,6 +2331,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.grouping_sets.is_empty() {
         q.group_clause = preprocess_groupclause(&q);
         remove_useless_groupby_columns(g.cat, &mut q);
+    }
+    if sort_by_group && q.sort_clause.is_empty() {
+        q.sort_clause = match q.distinct_clause.is_empty() {
+            true => q.group_clause.clone(),
+            false => q.distinct_clause.clone(),
+        };
+        g.sorted_by = q.sort_clause.clone();
     }
     // preprocess_targetlist: UPDATE computes only the columns it sets and
     // DELETE none, then the row's identity (the executor fetches the old
@@ -2979,6 +3006,23 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 mark_projecting_scan(&mut plan, junk);
             }
             let mut plan = p.push_target(project_set(cat, plan)?);
+            // (several empty grouping sets: an Append of one Result per set)
+            if let Some(n @ 2..) = degenerate_sets(q)
+                && let Plan::Result { child: None, .. } = &plan
+            {
+                plan = Plan::Append {
+                    children: vec![plan; n],
+                    apprelid: 0,
+                    relid: 0,
+                    cols: Vec::new(),
+                    prune: Vec::new(),
+                    merge: Vec::new(),
+                    exprs: Vec::new(),
+                    ordered: false,
+                    parallel: 0,
+                    aware: None,
+                };
+            }
             // apply_scanjoin_target_to_paths: a parallel-safe final target
             // is computed below the Gather, in the workers (ponytail: not
             // below a Gather Merge, whose Sort can't project)
@@ -5242,8 +5286,9 @@ fn make_sort_input_target(
 /// class `ec_has_const`). Not under grouping sets, which null the
 /// grouped constant (a Var there).
 fn const_sort_key(cat: &CatalogSnapshot, q: &Query, sc: &SortGroupClause) -> bool {
+    // (only empty grouping sets null nothing)
     q.set_operations.is_none()
-        && q.grouping_sets.is_empty()
+        && (q.grouping_sets.is_empty() || q.group_clause.is_empty())
         && const_expr(cat, &q.target_list[sort_group_col(&q.target_list, sc)].expr)
 }
 
@@ -9303,6 +9348,52 @@ impl Planner<'_, '_> {
                     if !lone && !sub.sort_clause.is_empty() && pp.is_empty() {
                         let keys = self.subquery_pathkeys(rti, &sub);
                         self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
+                    }
+                    // set_subquery_pathlist: a joined DISTINCT or grouped
+                    // subquery's sorted path too (its cheapest one sorted
+                    // on the DISTINCT or remaining GROUP BY keys), when a
+                    // merge join could read it
+                    // ponytail: planned again sorted; not with sublinks or
+                    // WITH queries (their SubPlans would be made twice)
+                    let merge = (self.join_wants.get(&rti)).is_some_and(|w| !w.merge.is_empty());
+                    let mut links = false;
+                    walk_query(&sub, 0, &mut |e, _| {
+                        links |= matches!(e, Expr::SubLink(_));
+                        !links
+                    });
+                    if !lone
+                        && merge
+                        && !links
+                        && sub.cte_list.is_empty()
+                        && sub.sort_clause.is_empty()
+                        && pp.is_empty()
+                        && sub.limit_count.is_none()
+                        && sub.limit_offset.is_none()
+                        && sub.grouping_sets.is_empty()
+                        && (!sub.distinct_clause.is_empty() || !sub.group_clause.is_empty())
+                    {
+                        // (the same subquery: its level's name again)
+                        self.g.next_plan_name = self
+                            .g
+                            .done_levels
+                            .get(level)
+                            .and_then(|l| l.plan_name.clone());
+                        self.g.sort_by_group = true;
+                        let (child2, pp2, level2) = plan_child(self.g, &sub)?;
+                        if pp2.is_empty() {
+                            self.g.level_subs.last_mut().expect("level").push(level2);
+                            // (its pathkeys: the keys it sorted on)
+                            let mut sorted = sub.clone();
+                            sorted.sort_clause = std::mem::take(&mut self.g.sorted_by);
+                            let keys = self.subquery_pathkeys(rti, &sorted);
+                            let mut plan2 = plan.clone();
+                            if let Plan::SubqueryScan { child, level, .. } = &mut plan2 {
+                                **child = child2;
+                                *level = Some(level2);
+                            }
+                            self.scan_paths
+                                .insert(rti, vec![(plan.clone(), Vec::new(), 0), (plan2, keys, 0)]);
+                        }
                     }
                     return Ok((plan, pp));
                 }

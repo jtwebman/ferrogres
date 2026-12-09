@@ -403,7 +403,9 @@ pub(super) fn set_own_varno(e: &mut Expr, rti: usize) {
     {
         v.varno = rti;
     }
-    e.children_mut().into_iter().for_each(|c| set_own_varno(c, rti));
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| set_own_varno(c, rti));
 }
 
 /// A partition key expression's Vars (varno 1) as `rti`'s.
@@ -1196,7 +1198,9 @@ impl Planner<'_, '_> {
                 && sub.jointree.quals.is_none()
                 && super::sublinks::is_simple(self.cat, sub)
                 && !c.exprs.is_empty()
-                && c.exprs.iter().all(|e| e.vars().iter().all(|v| v.varno != c.rti))
+                && c.exprs
+                    .iter()
+                    .all(|e| e.vars().iter().all(|v| v.varno != c.rti))
             {
                 // (its sublinks become this level's SubPlans:
                 // EXPRKIND_APPINFO)
@@ -1205,8 +1209,7 @@ impl Planner<'_, '_> {
                 }
                 self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs.clone();
                 let mut mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
-                let lat =
-                    super::lateral_params(self.g, c.exprs.iter_mut().chain(&mut mq), c.rti);
+                let lat = super::lateral_params(self.g, c.exprs.iter_mut().chain(&mut mq), c.rti);
                 if !lat.is_empty() {
                     params.extend(lat);
                     self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs.clone();

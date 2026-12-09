@@ -1945,7 +1945,9 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
     for e in &tl {
         walk_expr(e, 0, &mut |e, d| {
             outer |= match e {
-                Expr::Var(v) => v.varlevelsup < d || v.varlevelsup == d && (v.varno != *r || v.varattno == 0),
+                Expr::Var(v) => {
+                    v.varlevelsup < d || v.varlevelsup == d && (v.varno != *r || v.varattno == 0)
+                }
                 Expr::SubLink(_) | Expr::SubPlan(_) => true,
                 _ => false,
             };
@@ -2033,10 +2035,9 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
             };
             if is_simple(cat, inner) {
                 let kids = pulled_leaf(cat, inner)?;
-                if !kids
-                    .iter()
-                    .all(|k| matches!(k.rte.kind, RteKind::Relation { .. }) && !reads_outer(&k.exprs))
-                {
+                if !kids.iter().all(|k| {
+                    matches!(k.rte.kind, RteKind::Relation { .. }) && !reads_outer(&k.exprs)
+                }) {
                     return None;
                 }
                 return Some(kids.into_iter().map(compose).collect());
