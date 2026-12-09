@@ -3356,7 +3356,6 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
-- 2026-12-09 batch-1209a: P1-340e async foreign scan, P1-318a/b pgcrypto, P2-3b zstd FPIs, P1-348 PHV/lateral pull-up, P8-1/P8-2/P8-6 contrib on the ext API, P8-5a ext-owned core types, P1-344/344b plan advice + overexplain, P1-346c EUC_JP/SJIS, P1-351 CREATE SCHEMA search_path. Contrib 119 -> 151/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
 - 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
 - 2026-12-06 batch-1207d: P1-323a FDW API + file_fdw, P1-322b pg_surgery/pg_prewarm/pg_buffercache/bloom, P1-338 join search, P1-336 amcheck, P1-335 plan-shape, P1-324 EXPLAIN extensions/auto_explain. Contrib 114/165 (pg_visibility flaked, passes alone -> P1-342), regress 241/243, isolation 139/139, unit 350 ok.
@@ -3369,6 +3368,7 @@ One line per finished task, newest first.
 - 2026-12-07 batch-1207k: P1-340c/c2 postgres_fdw join, ORDER BY/LIMIT, FOR UPDATE, aggregate pushdown (diff 8.3k -> 4.5k lines, postgres_fdw 1/2), P2-70 VACUUM/ANALYZE VERBOSE. Contrib 119/165, regress 241/243, isolation 139/139, unit 361 ok.
 - 2026-12-07 batch-1207l: P1-346b single-byte server encodings (+ lead fix: pg_column_size on by-value Datums). Contrib 119/165, regress 241/243, isolation 139/139, unit 362 ok.
 - 2026-12-07 batch-1207m: P1-347 join/partition_join leftovers. Contrib 119/165, regress 241/243, isolation 139/139, unit 363 ok.
+- 2026-12-09 batch-1209a: P1-340e async foreign scan, P1-318a/b pgcrypto, P2-3b zstd FPIs, P1-348 PHV/lateral pull-up, P8-1/P8-2/P8-6 contrib on the ext API, P8-5a ext-owned core types, P1-344/344b plan advice + overexplain, P1-346c EUC_JP/SJIS, P1-351 CREATE SCHEMA search_path. Contrib 119 -> 151/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1207a: P0-9 qfuzz, P1-328 desync/datum/CteScan fixes, P1-141 slice 1 (freezing), P2-64 autovacuum, P1-321/P1-325/P1-326 extension schema + libc case mapping + collation, P1-317/P1-319/P1-320a contrib. Contrib 6 -> 86/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1206z: P1-312 join leftovers, P1-314 groupingsets+subselect pass, P1-12 i18n message catalog (field I), P0-8 contrib metric (6/165). Regress 241/243 (left: join, partition_join), isolation 139/139.
 - P4-6 slice 3: shared Parallel Hash, parallel right/full hash joins
