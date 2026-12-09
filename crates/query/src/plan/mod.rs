@@ -265,6 +265,10 @@ pub struct Level {
     /// The level's `plan_name` (`choose_plan_name`; `None`: the
     /// statement's own level).
     pub plan_name: Option<String>,
+    /// `alternative_plan_name`: the levels sharing one are alternatives
+    /// for the same work (an EXISTS and its hashed ANY form, a query and
+    /// its MIN/MAX InitPlans); its own plan name otherwise.
+    pub alternative: Option<String>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -475,6 +479,8 @@ struct Glob<'a> {
     /// query level planned (its `plan_name`), and per level being
     /// planned its name (`None`: the statement's own level).
     next_plan_name: Option<String>,
+    /// The next level's [`Level::alternative`], if not its own name.
+    next_alternative: Option<Option<String>>,
     plan_names: Vec<Option<String>>,
     /// The plan name of the set operation leaf planned last: its sorted
     /// variant is the same subquery (`build_setop_child_paths`).
@@ -659,6 +665,7 @@ fn plan_inner<'a>(
         level_ctes: Vec::new(),
         subplan_names: Vec::new(),
         next_plan_name: None,
+        next_alternative: None,
         plan_names: Vec::new(),
         setop_leaf: None,
         nsubplans: 0,
@@ -740,6 +747,10 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.level_dead.push(Vec::new());
     g.level_subs.push(Vec::new());
     let plan_name = g.next_plan_name.take();
+    let alternative = g
+        .next_alternative
+        .take()
+        .unwrap_or_else(|| plan_name.clone());
     g.plan_names.push(plan_name.clone());
     let r = plan_level(g, q);
     g.plan_names.pop();
@@ -822,6 +833,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         pruned,
         pruned_rtis,
         plan_name,
+        alternative,
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
@@ -846,7 +858,8 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
             && let Some(alt) = sp.alt.take()
         {
             let cost = |s: &SubPlan| s.cost.startup + num_exec * s.cost.per_tuple;
-            if cost(&alt) <= cost(sp) {
+            // (fewer disabled nodes wins first)
+            if (alt.disabled, cost(&alt)) <= (sp.disabled, cost(sp)) {
                 *sp = alt;
             }
         }
@@ -864,7 +877,8 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
             if let Expr::SubPlan(sp) = e
                 && let Some(alt) = sp.alt.take()
             {
-                let cost = |s: &SubPlan, n: f64| s.cost.startup + n * s.cost.per_tuple;
+                let cost =
+                    |s: &SubPlan, n: f64| (s.disabled, s.cost.startup + n * s.cost.per_tuple);
                 let (once, recheck) = (
                     cost(&alt, 1.0) <= cost(sp, 1.0),
                     cost(&alt, num_exec) <= cost(sp, num_exec),
@@ -1741,11 +1755,13 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
         typmod: s.typmod,
         collid: s.collid,
         alt: None,
+        disabled: 0,
     };
     // (cost_subplan)
     if let Some(est) = glob_estimator(g) {
         sp.cost = est.subplan_cost(&sp);
     }
+    sp.disabled = advice_disabled(g, &sp.plan, level);
     // a correlated EXISTS: also as a hashed ANY, if it converts and its
     // rows fit in hash_mem; setrefs picks one (choose_alternatives)
     if let Some(sub) = simple
@@ -1754,6 +1770,8 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
         && let Some(any) = sublinks::exists_to_any(g.cat, &sub)
     {
         let mut ae = Expr::SubLink(Box::new(any));
+        // (subquery_planner's alternative_root)
+        g.next_alternative = Some(Some(sp.plan_name.clone()));
         make_subplan(g, &mut ae, Some("exists_to_any"), true)?;
         if let Expr::SubPlan(a) = ae
             && a.use_hash_table
@@ -1775,6 +1793,23 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
         ..sp
     }));
     Ok(())
+}
+
+/// The nodes of finished level `level`'s plan pg_plan_advice disables
+/// (a SubPlan's `disabled_nodes`). ponytail: advice only, not the
+/// enable_* GUCs'; add `tree_disabled` if an alternative choice needs them.
+fn advice_disabled(g: &Glob, plan: &Plan, level: usize) -> u32 {
+    let Some(env) = g
+        .env
+        .filter(|e| !e.scan_entries.is_empty() || !e.join_advice.is_empty())
+    else {
+        return 0;
+    };
+    let entries: Vec<_> = (env.scan_entries.iter())
+        .chain(&env.join_advice)
+        .cloned()
+        .collect();
+    crate::plan_advice::plan_disabled(g.cat, &g.done_levels, &entries, plan, level)
 }
 
 /// An estimator of the finished query levels' plans (with costs only).
@@ -5437,6 +5472,21 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. }
             | Plan::WindowAgg { child, .. } => child,
+            // a MinMaxAggPath: its InitPlans' (create_minmaxagg_path)
+            Plan::Result {
+                child: None, tlist, ..
+            } => {
+                let mut sps = 0;
+                for e in tlist {
+                    walk_expr(e, 0, &mut |n, _| {
+                        if let Expr::SubPlan(sp) = n {
+                            sps += sp.disabled;
+                        }
+                        true
+                    });
+                }
+                return n + sps;
+            }
             Plan::Result { child: Some(c), .. }
             | Plan::ProjectSet { child: Some(c), .. }
             | Plan::Project { child: c, .. } => c,
@@ -6359,6 +6409,33 @@ impl Planner<'_, '_> {
         Ok(out)
     }
 
+    /// prepare_sort_from_pathkeys: a Sort by a pathkey sorts by the first
+    /// column of `tl` in its equivalence class (here: of the same type and
+    /// collation, so the key's comparison applies).
+    fn ec_sort_columns(&self, keys: &mut [SortKey], tl: &[TargetEntry]) {
+        if self.q.set_operations.is_some() || !self.q.grouping_sets.is_empty() {
+            return;
+        }
+        for k in keys {
+            let e = &tl[k.col].expr;
+            let fam = k.opfamily.map(|f| f.0);
+            let Some((ms, _, _)) = (self.group_ecs.iter()).find(|(ms, fams, coll)| {
+                fam.is_none_or(|f| fams.contains(&f))
+                    && *coll == e.collation()
+                    && ms.iter().any(|m| cost::strip(m) == cost::strip(e))
+            }) else {
+                continue;
+            };
+            if let Some(j) = tl.iter().position(|t| {
+                t.expr.typ() == e.typ()
+                    && t.expr.collation() == e.collation()
+                    && ms.iter().any(|m| cost::strip(m) == cost::strip(&t.expr))
+            }) {
+                k.col = j;
+            }
+        }
+    }
+
     /// The steps above grouping, windows and the projection: DISTINCT
     /// (sorted, and hashed where it can be: `create_final_distinct_paths`),
     /// ORDER BY, LIMIT. `by`: the order the grouping returns its rows in.
@@ -6559,7 +6636,8 @@ impl Planner<'_, '_> {
             let n = common_prefix(&order, &sorted);
             let satisfied = (self.presorted && !q.has_window_funcs) || n == order.len();
             if !satisfied {
-                let keys = sort_keys(cat, tl, &order)?;
+                let mut keys = sort_keys(cat, tl, &order)?;
+                self.ec_sort_columns(&mut keys, tl);
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
@@ -9725,7 +9803,7 @@ impl Planner<'_, '_> {
                 if std::ptr::eq(op, self.q.set_operations.as_deref().unwrap_or(op))
                     && simple_union_all(op, op)
                     && let Plan::Append { children, .. } = &plan
-                    && let Some(g) = self.union_gather(children)
+                    && let Some(g) = self.union_gather(children, true)
                 {
                     let cands = [plan, g];
                     let i = self.cheapest_index(&cands, tree_disabled);
@@ -9733,7 +9811,14 @@ impl Planner<'_, '_> {
                 }
                 return Ok(plan);
             }
-            // generate_union_paths: hashed and sorted, the cheaper
+            // generate_union_paths: hashed and sorted, the cheaper; each
+            // also over the Gather of the children's partial paths
+            // (ponytail: not for a lone child)
+            let gpath = match &plan {
+                Plan::Append { children, .. } => self.union_gather(children, false),
+                _ => None,
+            };
+            let inputs: Vec<Plan> = std::iter::once(plan).chain(gpath).collect();
             let procs: Option<Vec<(Oid, Oid)>> = op
                 .group_clauses
                 .iter()
@@ -9753,29 +9838,33 @@ impl Planner<'_, '_> {
                         nulls_first: false,
                         collation: op.col_collations.get(col).copied(),
                     })
-                    .collect();
-                cands.push(self.hashed_distinct(plan.clone(), group, procs));
+                    .collect::<Vec<_>>();
+                for p in &inputs {
+                    cands.push(self.hashed_distinct(p.clone(), group.clone(), procs.clone()));
+                }
             }
             if can_sort || cands.is_empty() {
                 let keys = self.set_op_keys(op)?;
-                // no columns: no Sort (generate_union_paths)
-                let child = if keys.is_empty() {
-                    plan
-                } else {
-                    Plan::Sort {
-                        keys: keys.clone(),
-                        exprs: Vec::new(),
-                        presorted: 0,
-                        child: Box::new(plan),
-                    }
-                };
-                cands.insert(
-                    0,
-                    Plan::Unique {
-                        keys,
-                        child: Box::new(child),
-                    },
-                );
+                for (i, plan) in inputs.into_iter().enumerate() {
+                    // no columns: no Sort (generate_union_paths)
+                    let child = if keys.is_empty() {
+                        plan
+                    } else {
+                        Plan::Sort {
+                            keys: keys.clone(),
+                            exprs: Vec::new(),
+                            presorted: 0,
+                            child: Box::new(plan),
+                        }
+                    };
+                    cands.insert(
+                        i,
+                        Plan::Unique {
+                            keys: keys.clone(),
+                            child: Box::new(child),
+                        },
+                    );
+                }
             }
             // ... and a Merge Append of the children's sorted plans, made
             // unique

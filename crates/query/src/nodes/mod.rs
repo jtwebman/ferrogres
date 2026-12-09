@@ -798,6 +798,9 @@ pub struct SubPlan {
     /// node (setrefs.c `fix_alternative_subplan`). Its test is among the
     /// mutable children (translated with the rest), not the others.
     pub alt: Option<Box<SubPlan>>,
+    /// `disabled_nodes` of its plan (pg_plan_advice's denied scans): an
+    /// alternative or MIN/MAX InitPlan with fewer wins.
+    pub disabled: u32,
 }
 
 impl RowExpr {

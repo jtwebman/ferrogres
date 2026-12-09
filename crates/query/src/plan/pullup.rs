@@ -1998,6 +1998,53 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
             };
             Some(kids.into_iter().map(compose).collect())
         }
+        // pull_up_simple_subquery of the leaf over one subquery: that
+        // subquery's own pull-up first (its table; a WHERE then keeps the
+        // leaf a subquery member), else it stays, a subquery member
+        // (`SELECT * FROM (... OFFSET 0) x`)
+        // ponytail: a FROM-less subquery keeps the leaf a member (stock:
+        // its RESULT entry is the member)
+        RteKind::Subquery(inner) => {
+            if is_simple(cat, inner) && inner.jointree.fromlist.is_empty() {
+                return None;
+            }
+            let compose = |k: UnionLeaf| {
+                let exprs = (tl.iter().copied().cloned())
+                    .map(|mut e| {
+                        crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                            (v.varlevelsup == d).then(|| k.exprs[v.varattno as usize - 1].clone())
+                        });
+                        e
+                    })
+                    .collect();
+                UnionLeaf {
+                    rte: k.rte,
+                    exprs,
+                    member: None,
+                }
+            };
+            if is_simple(cat, inner) {
+                let kids = pulled_leaf(cat, inner)?;
+                if !kids
+                    .iter()
+                    .all(|k| matches!(k.rte.kind, RteKind::Relation { .. }))
+                {
+                    return None;
+                }
+                return Some(kids.into_iter().map(compose).collect());
+            }
+            let exprs = (tl.into_iter().cloned())
+                .map(|mut e| {
+                    super::inherit::set_varno(&mut e, 1);
+                    e
+                })
+                .collect();
+            Some(lift(vec![UnionLeaf {
+                rte: rte.clone(),
+                exprs,
+                member: None,
+            }]))
+        }
         _ => None,
     }
 }

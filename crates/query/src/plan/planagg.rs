@@ -227,6 +227,8 @@ fn build_minmax_path(
         location: Loc(-1),
     }));
     let ctes_start = g.ctes.len();
+    // (an alternative to the query's own plan)
+    g.next_alternative = Some(g.plan_name().map(str::to_string));
     let (plan, pp, level) = plan_child(g, &sq)?;
     // get_cheapest_fractional_path_for_pathkeys: only a presorted path
     let presorted = match &plan {
@@ -238,6 +240,7 @@ fn build_minmax_path(
     }
     g.nsubplans += 1;
     let id = g.new_param();
+    let disabled = advice_disabled(g, &plan, level);
     Ok(Some(Expr::SubPlan(Box::new(SubPlan {
         sub_link_type: SubLinkType::Expr,
         testexpr: None,
@@ -258,6 +261,7 @@ fn build_minmax_path(
         unknown_eq_false: false,
         cost: Default::default(),
         alt: None,
+        disabled,
     }))))
 }
 
