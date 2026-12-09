@@ -15512,7 +15512,7 @@ fn join_348() {
     difftest_file("join_348.sql", include_str!("sql/join_348.sql"), 12);
 }
 
-/// `sql/join_349.sql` (P1-349: merge keys in the ORDER BY's direction, dummy rels' rows).
+/// `sql/join_349.sql` (P1-349: merge keys in the ORDER BY's direction, dummy rels' rows, VALUES columns' distinct values).
 #[test]
 fn join_349() {
     difftest_file("join_349.sql", include_str!("sql/join_349.sql"), 5);

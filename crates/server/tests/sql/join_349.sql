@@ -36,3 +36,20 @@ select * from j9_i4 i42 left join j9_i4 i41 on false,
 select count(*) from j9_i4 i42 left join j9_i4 i41 on false,
      lateral (select i41.f1 + 1 as c2 from j9_i4 i43 join j9_i4 i44 on true
               offset 0) ss2;
+
+-- a VALUES list's columns are unique, its size known (selfuncs.c
+-- get_variable_numdistinct): a Memoize keyed by one
+create table j9_tk2 (unique1 int, unique2 int);
+insert into j9_tk2 select g, (g * 7919) % 10000 from generate_series(0, 9999) g;
+create unique index j9_tk2_u1 on j9_tk2 (unique1);
+create unique index j9_tk2_u2 on j9_tk2 (unique2);
+vacuum analyze j9_tk2;
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+explain (costs off)
+select count(*) from j9_tk2 a,
+  j9_tk2 b join lateral (values(a.unique1),(-1)) ss(x) on b.unique2 = ss.x;
+select count(*) from j9_tk2 a,
+  j9_tk2 b join lateral (values(a.unique1),(-1)) ss(x) on b.unique2 = ss.x;
+reset enable_hashjoin;
+reset enable_mergejoin;
