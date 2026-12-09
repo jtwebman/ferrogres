@@ -1871,8 +1871,8 @@ fn setop_leaves(
 fn leaf_query(cat: &CatalogSnapshot, rte: &RangeTblEntry, lq: &Query) -> Vec<UnionLeaf> {
     // a FROM-less leaf pulls up into a RESULT member
     // (replace_empty_jointree; is_safe_append_member's empty case): its
-    // columns are its expressions, LATERAL references included
-    // ponytail: one with sublinks stays a subquery member
+    // columns are its expressions, LATERAL references and sublinks
+    // included
     if lq.jointree.fromlist.is_empty()
         && lq.jointree.quals.is_none()
         && is_simple(cat, lq)
@@ -1880,8 +1880,8 @@ fn leaf_query(cat: &CatalogSnapshot, rte: &RangeTblEntry, lq: &Query) -> Vec<Uni
             let mut found = false;
             walk_expr(&t.expr, 0, &mut |e, d| {
                 found |= match e {
-                    Expr::Var(v) => v.varlevelsup <= d,
-                    Expr::SubLink(_) | Expr::SubPlan(_) => true,
+                    Expr::Var(v) => v.varlevelsup == d,
+                    Expr::SubPlan(_) => true,
                     _ => false,
                 };
                 !found

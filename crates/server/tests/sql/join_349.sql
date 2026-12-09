@@ -107,3 +107,20 @@ where x.q2 = ss.v;
 select count(*) from
   j9_i8 x, lateral (select x.q1 as v from j9_i8 y union all select x.q1 + 1 from j9_i8 z) ss
 where x.q2 = ss.v;
+
+-- a FROM-less UNION ALL leaf with a sublink pulls up too: the sublink is
+-- this level's SubPlan, reading the lateral PlaceHolderVar
+explain (verbose, costs off)
+select ss2.c2
+from (select case when false then remov.id end as c1
+      from j9_i4 i41 left join j9_a remov on i41.f1 = remov.id) ss1
+     right join j9_i4 i42 on true,
+     lateral ((select (select ss1.c1) as c2) union all (select (select ss1.c1))) ss2;
+select ss2.c2
+from (select case when false then remov.id end as c1
+      from j9_i4 i41 left join j9_a remov on i41.f1 = remov.id) ss1
+     right join j9_i4 i42 on true,
+     lateral ((select (select ss1.c1) as c2) union all (select (select ss1.c1))) ss2;
+select x.q1, ss.v from j9_i8 x,
+  lateral (select (select x.q2 + 1) as v union all select (select max(q1) from j9_i8 where q1 < x.q1)) ss
+order by 1, 2;

@@ -1198,6 +1198,12 @@ impl Planner<'_, '_> {
                 && !c.exprs.is_empty()
                 && c.exprs.iter().all(|e| e.vars().iter().all(|v| v.varno != c.rti))
             {
+                // (its sublinks become this level's SubPlans:
+                // EXPRKIND_APPINFO)
+                for e in &mut c.exprs {
+                    super::convert_sublinks(self.g, e, false)?;
+                }
+                self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs.clone();
                 let mut mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
                 let lat =
                     super::lateral_params(self.g, c.exprs.iter_mut().chain(&mut mq), c.rti);
