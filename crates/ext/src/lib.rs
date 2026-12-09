@@ -837,6 +837,10 @@ pub mod util {
     pub fn text_cmp(a: &[u8], b: &[u8]) -> Ordering {
         types::text_cmp(a, b)
     }
+    /// The bytes as UTF-8, else upstream's `invalid byte sequence` error.
+    pub fn verify_utf8(b: &[u8]) -> Result<&str> {
+        types::verify_utf8(b).map_err(host::error)
+    }
     /// A one-dimensional `text[]` from items (`None`: NULL element).
     pub fn text_array(items: Vec<Option<Vec<u8>>>) -> Result<Datum> {
         types::regexp::text_array(items)
@@ -846,6 +850,90 @@ pub mod util {
     /// `pg_qsort`: upstream's sort order for equal keys (picksplit).
     pub fn pg_qsort<T>(v: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> i32) {
         types::tsearch::pg_qsort(v, cmp)
+    }
+}
+
+/// Floating point I/O and order (float.c).
+pub mod float {
+    use crate::{Result, host};
+    use std::cmp::Ordering;
+
+    /// `float8in_internal`: a float8 from the start of `s` (`typname` and
+    /// `orig` for errors) and the bytes it used.
+    pub fn float8in_internal(s: &str, typname: &str, orig: &str) -> Result<(f64, usize)> {
+        host::result(types::float8in_internal(s, typname, orig))
+    }
+    /// `float4in`.
+    pub fn float4in(s: &str) -> Result<f32> {
+        host::result(types::float4in(s))
+    }
+    /// `float8out_internal` with `extra_float_digits`.
+    pub fn float8out(v: f64, extra_float_digits: i32) -> String {
+        types::float8out(v, extra_float_digits)
+    }
+    /// printf `%.*g`.
+    pub fn fmt_g(v: f64, prec: usize) -> String {
+        errors::fmt_g(v, prec)
+    }
+    /// `float8_cmp_internal`: NaN sorts last.
+    pub fn float8_cmp(a: f64, b: f64) -> Ordering {
+        types::float8_cmp(a, b)
+    }
+    /// `float4_cmp_internal`.
+    pub fn float4_cmp(a: f32, b: f32) -> Ordering {
+        types::float4_cmp(a, b)
+    }
+}
+
+/// `numeric` values (bytes of the datum).
+pub mod numeric {
+    use std::cmp::Ordering;
+
+    /// `cmp_numerics`.
+    pub fn numeric_cmp(a: &[u8], b: &[u8]) -> Ordering {
+        types::numeric_cmp(a, b)
+    }
+}
+
+/// `bit`/`bit varying` values (bytes of the datum).
+pub mod varbit {
+    use crate::{Result, host};
+
+    /// `bit_in`/`varbit_in`.
+    pub fn varbit_in(s: &str, typmod: i32) -> Result<Vec<u8>> {
+        host::result(types::varbit::varbit_in(s, typmod))
+    }
+    /// `bit_cmp`.
+    pub fn bitcmp(a: &[u8], b: &[u8]) -> i32 {
+        types::varbit::bitcmp(a, b)
+    }
+}
+
+/// `inet`/`cidr` values (bytes of the datum).
+pub mod network {
+    use crate::{Result, host};
+
+    /// `inet_in`.
+    pub fn inet_in(s: &str) -> Result<Vec<u8>> {
+        host::result(types::network::inet_in(s))
+    }
+}
+
+/// Geometric values.
+pub mod geo {
+    /// `point`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Point {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    impl Point {
+        /// A `point` datum's bytes.
+        pub fn from_bytes(b: &[u8]) -> Point {
+            let p = types::geo::Point::from_bytes(b);
+            Point { x: p.x, y: p.y }
+        }
     }
 }
 

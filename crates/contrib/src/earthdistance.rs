@@ -1,8 +1,8 @@
 //! contrib/earthdistance/earthdistance.c: `geo_distance` (the `<@>`
 //! operator). The rest of the extension is SQL over cube.
 
-use ext::old::geo::Point;
-use ext::old::{Datum, Library, Registry, Result};
+use ext::geo::Point;
+use ext::{Datum, Library, Registry, Result};
 
 pub const LIBRARY: Library = Library {
     name: "earthdistance",
@@ -36,5 +36,5 @@ fn geo_distance(a: &[Datum]) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[("geo_distance", geo_distance)]);
+    r.strict(&[("geo_distance", geo_distance)]);
 }
