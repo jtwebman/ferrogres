@@ -164,7 +164,7 @@ fn gin_index(db: u32, rel: u32, ncols: usize, name: &str) -> GinIndex {
         },
         name: name.into(),
         keys: vec![int4_attr(); ncols],
-        cmp: vec![types::builtin("btint4cmp").unwrap(); ncols],
+        cmp: vec![types::builtin("btint4cmp").unwrap().into(); ncols],
     }
 }
 

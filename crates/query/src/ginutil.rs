@@ -181,12 +181,12 @@ pub(crate) fn gin_info(
         let (fam, t) = (o.opcfamily, o.opcintype);
         let kt = a.atttypid;
         let f = match cat.amproc(fam, t, t, 1) {
-            Some(p) => cat.builtin(p.amproc),
+            Some(p) => cat.support(p.amproc),
             None => cat
                 .default_opclass(kt, BTREE_AM_OID)?
                 .and_then(|bo| cat.opclass(bo))
                 .and_then(|bo| cat.amproc(bo.opcfamily, kt, kt, 1))
-                .and_then(|p| cat.builtin(p.amproc)),
+                .and_then(|p| cat.support(p.amproc)),
         }
         .ok_or_else(|| {
             error!(
