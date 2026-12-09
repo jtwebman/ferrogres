@@ -260,36 +260,60 @@ fn create_schema(
     sp.path.insert(0, nsp);
     sp.creation = Some(nsp);
     sp.temp_creation_pending = false;
-    for e in &elts {
-        let sub = QueryCtx {
-            xact: ctx.xact,
-            snapshot: ctx.snapshot,
-            xact_snapshot: ctx.xact_snapshot,
-            read_only: ctx.read_only,
-            role: owner,
-            superuser: snap.is_superuser(owner),
-            catalog: &snap,
-            search_path: &sp,
-            output: ctx.output,
-            cancel: ctx.cancel,
-            guc: ctx.guc,
-            session: ctx.session,
-            dt: ctx.dt,
-        };
-        if !crate::utility::handles_utility(e) {
-            return Err(crate::analyze::not_supported("this CREATE SCHEMA element"));
+    // matches schemacmds.c CreateSchemaCommand: search_path = new schema, old path,
+    // at a new GUC nest level, restored afterwards (also on error).
+    let level = {
+        let mut g = ctx.guc.guc();
+        let level = g.new_nest_level();
+        let mut path = guc::quote_identifier(&name, false);
+        let old = g.str("search_path").trim_start().to_string();
+        if !old.is_empty() {
+            path = format!("{path}, {old}");
         }
-        let was = crate::evtrig::set_subcommand(ctx.session, true);
-        let r = crate::utility::utility(sql, e, &sub);
-        crate::evtrig::set_subcommand(ctx.session, was);
-        let r = r?;
-        notices.extend(r.notices);
-        if let Some(c) = r.catalog {
-            snap = Arc::new(c);
-            ctx.session.set_catalog(snap.clone());
+        let _ = g.set(
+            "search_path",
+            Some(&path),
+            guc::Context::Userset,
+            guc::Source::Session,
+            guc::Action::Save,
+        );
+        level
+    };
+    let r = (|| -> Result<()> {
+        for e in &elts {
+            let sub = QueryCtx {
+                xact: ctx.xact,
+                snapshot: ctx.snapshot,
+                xact_snapshot: ctx.xact_snapshot,
+                read_only: ctx.read_only,
+                role: owner,
+                superuser: snap.is_superuser(owner),
+                catalog: &snap,
+                search_path: &sp,
+                output: ctx.output,
+                cancel: ctx.cancel,
+                guc: ctx.guc,
+                session: ctx.session,
+                dt: ctx.dt,
+            };
+            if !crate::utility::handles_utility(e) {
+                return Err(crate::analyze::not_supported("this CREATE SCHEMA element"));
+            }
+            let was = crate::evtrig::set_subcommand(ctx.session, true);
+            let r = crate::utility::utility(sql, e, &sub);
+            crate::evtrig::set_subcommand(ctx.session, was);
+            let r = r?;
+            notices.extend(r.notices);
+            if let Some(c) = r.catalog {
+                snap = Arc::new(c);
+                ctx.session.set_catalog(snap.clone());
+            }
+            ctx.xact.command_counter_increment()?;
         }
-        ctx.xact.command_counter_increment()?;
-    }
+        Ok(())
+    })();
+    ctx.guc.guc().end_nest_level(false, level);
+    r?;
     // (the session already holds the result: Session::set_catalog)
     Ok(None)
 }
