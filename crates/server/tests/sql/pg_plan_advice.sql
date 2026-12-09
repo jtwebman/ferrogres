@@ -151,6 +151,79 @@ CREATE TABLE pa_ml2 PARTITION OF pa_ml FOR VALUES IN (2);
 EXPLAIN (PLAN_ADVICE, COSTS OFF)
 SELECT * FROM pa_ml WHERE a = 1 UNION ALL SELECT * FROM pa_ml;
 
+-- ORDER BY over a join sorts by the first target column of the key's
+-- equivalence class
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'gather((f d))';
+EXPLAIN (COSTS OFF)
+	SELECT * FROM pa_fact f JOIN pa_dim d ON f.dim_id = d.id ORDER BY d.id;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+	SELECT * FROM pa_fact f JOIN pa_dim d ON f.dim_id = d.id ORDER BY d.id;
+EXPLAIN (COSTS OFF)
+	SELECT d.id, f.* FROM pa_fact f JOIN pa_dim d ON f.dim_id = d.id ORDER BY f.dim_id;
+COMMIT;
+
+-- UNION: a Gather over a Parallel Append of the arms; NO_GATHER on the
+-- arms leaves a plain Append
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id FROM pa_fact UNION SELECT dim_id FROM pa_fact;
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'NO_GATHER(pa_fact@setop_1 pa_fact@setop_2)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT dim_id FROM pa_fact UNION SELECT dim_id FROM pa_fact;
+COMMIT;
+
+-- UNION ALL leaves over one subquery pull up: the subquery's table, or
+-- the subquery itself as a member
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT * FROM (
+	SELECT * FROM (SELECT dim_id FROM pa_fact OFFSET '0') x
+	UNION ALL
+	SELECT * FROM (SELECT dim_id FROM pa_fact OFFSET '0') y
+) s;
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'NO_GATHER(pa_fact@x)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT * FROM (
+	SELECT * FROM (SELECT dim_id FROM pa_fact OFFSET '0') x
+	UNION ALL
+	SELECT * FROM (SELECT dim_id FROM pa_fact OFFSET '0') y
+) s;
+COMMIT;
+-- (no PLAN_ADVICE: stock keeps the pulled-up leaf's entry, numbering the
+-- other unnamed_subquery#2)
+EXPLAIN (COSTS OFF)
+SELECT * FROM (
+	SELECT * FROM (SELECT dim_id + 1 AS v FROM pa_fact) x
+	UNION ALL
+	SELECT * FROM (SELECT id FROM pa_dim WHERE id > 5) y
+) s WHERE v < 10;
+
+-- alternative subplans and MIN/MAX InitPlans: DO_NOT_SCAN picks one,
+-- the discarded alternative is advised against
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather = 0;
+CREATE TABLE pa_alt1 (a int) WITH (autovacuum_enabled = false);
+CREATE TABLE pa_alt2 (a int) WITH (autovacuum_enabled = false);
+CREATE INDEX ON pa_alt2(a);
+INSERT INTO pa_alt1 SELECT generate_series(1, 1000);
+INSERT INTO pa_alt2 SELECT generate_series(1, 100000);
+ANALYZE pa_alt1, pa_alt2;
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT * FROM pa_alt1
+WHERE EXISTS (SELECT 1 FROM pa_alt2 WHERE pa_alt2.a = pa_alt1.a) OR pa_alt1.a < 0;
+SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(pa_alt2@exists_to_any_1)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT * FROM pa_alt1
+WHERE EXISTS (SELECT 1 FROM pa_alt2 WHERE pa_alt2.a = pa_alt1.a) OR pa_alt1.a < 0;
+SET LOCAL pg_plan_advice.advice = '';
+EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT min(a), max(a) FROM pa_alt2;
+SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(pa_alt2@minmax_2)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT min(a), max(a) FROM pa_alt2;
+ROLLBACK;
+
 -- pg_overexplain's range table: pruned partitions, subplans, elided
 -- nodes, child appends, an INSERT's RESULT entry
 LOAD 'pg_overexplain';
