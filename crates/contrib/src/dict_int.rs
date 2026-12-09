@@ -2,8 +2,8 @@
 //! truncates or rejects long integers.
 
 use crate::template_stub;
-use ext::old::tsearch::{DefElem, DictEnv, TemplateDict, TsLexeme};
-use ext::old::{Function, Library, Registry, Result, error, sqlstate};
+use ext::tsearch::{DefElem, DictEnv, Lexeme, TemplateDict};
+use ext::{Function, Library, Registry, Result, error, sqlstate};
 
 pub const LIBRARY: Library = Library {
     name: "dict_int",
@@ -67,7 +67,7 @@ fn init(opts: &[DefElem], _: &DictEnv) -> Result<Box<dyn TemplateDict>> {
 }
 
 impl TemplateDict for Dint {
-    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<TsLexeme>>> {
+    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<Lexeme>>> {
         if word.is_empty() {
             return Ok(None);
         }
@@ -80,10 +80,10 @@ impl TemplateDict for Dint {
             if self.rejectlong {
                 vec![]
             } else {
-                vec![TsLexeme::new(txt[..self.maxlen].to_vec())]
+                vec![Lexeme::new(txt[..self.maxlen].to_vec())]
             }
         } else {
-            vec![TsLexeme::new(txt.to_vec())]
+            vec![Lexeme::new(txt.to_vec())]
         }))
     }
 }

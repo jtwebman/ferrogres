@@ -1,14 +1,14 @@
 //! contrib/lo/lo.c: the `lo_manage` trigger (unlinks large objects a row
 //! stops referencing).
 
-use ext::old::{Cx, Function, Library, Registry, Result, TriggerData, error, sqlstate};
+use ext::{Cx, Function, Library, Registry, Result, TriggerData, error, sqlstate};
 
 pub const LIBRARY: Library = Library {
     name: "lo",
     register: |r: &mut Registry| r.add("lo_manage", Function::Trigger(lo_manage)),
 };
 
-type Row = Vec<Option<ext::old::Datum>>;
+type Row = Vec<Option<ext::Datum>>;
 
 fn text(cx: &dyn Cx, t: &TriggerData, row: &Row, i: usize) -> Result<Option<String>> {
     (row[i].as_ref())

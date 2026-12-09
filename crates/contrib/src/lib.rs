@@ -60,21 +60,29 @@ pub const LIBRARIES: &[ext::Library] = &[
 pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
         // index AM handler: crates/query/src/bloomutil.rs
-        "bloom" => (symbol == "blhandler").then_some(template_stub),
+        "bloom" => (symbol == "blhandler").then_some(server_stub),
         // sampling methods: crates/query/src/exec/sample.rs
-        "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(template_stub),
-        "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(template_stub),
+        "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(server_stub),
+        "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(server_stub),
         // foreign-data wrappers: crates/query/src/fdw
         "file_fdw" => {
-            matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(template_stub)
+            matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(server_stub)
         }
-        "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(template_stub),
+        "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(server_stub),
         _ => None,
     }
 }
 
 /// The symbol of a function only the server calls (a template's lexize).
-pub(crate) fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
+pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
+    Err(ext::error!(
+        ext::sqlstate::FEATURE_NOT_SUPPORTED,
+        "this function can only be called by the server"
+    ))
+}
+
+/// [`template_stub`] for [`lookup`]'s server-implemented handlers.
+fn server_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
     Err(errors::error!(
         errors::sqlstate::FEATURE_NOT_SUPPORTED,
         "this function can only be called by the server"

@@ -149,6 +149,30 @@ pub mod tsearch;
 
 pub type Oid = u32;
 
+/// OIDs of built-in types (`pg_type_d.h`'s `*OID` without the suffix).
+pub mod typoid {
+    use crate::Oid;
+    pub const BOOL: Oid = 16;
+    pub const BYTEA: Oid = 17;
+    pub const NAME: Oid = 19;
+    pub const INT8: Oid = 20;
+    pub const INT2: Oid = 21;
+    pub const INT4: Oid = 23;
+    pub const TEXT: Oid = 25;
+    pub const OID: Oid = 26;
+    pub const JSON: Oid = 114;
+    pub const FLOAT4: Oid = 700;
+    pub const FLOAT8: Oid = 701;
+    pub const BPCHAR: Oid = 1042;
+    pub const VARCHAR: Oid = 1043;
+    pub const DATE: Oid = 1082;
+    pub const TIMESTAMP: Oid = 1114;
+    pub const TIMESTAMPTZ: Oid = 1184;
+    pub const NUMERIC: Oid = 1700;
+    pub const RECORD: Oid = 2249;
+    pub const JSONB: Oid = 3802;
+}
+
 /// A value: a by-value word or the bytes of a by-reference value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Datum(Repr);
@@ -836,6 +860,19 @@ pub mod util {
     /// `varstr_cmp` under the C collation.
     pub fn text_cmp(a: &[u8], b: &[u8]) -> Ordering {
         types::text_cmp(a, b)
+    }
+    /// `quote_literal_cstr`: `'...'` (`E'...'` with backslashes), for SQL
+    /// built for [`Cx::query`](crate::Cx::query).
+    pub fn quote_literal(s: &[u8]) -> Vec<u8> {
+        types::quote_literal(s)
+    }
+    /// `str_tolower` under the C collation (text search's `lowerstr`).
+    pub fn str_tolower(s: &[u8]) -> Vec<u8> {
+        types::tsearch::str_tolower(s)
+    }
+    /// C `bsearch`: the index of an element `cmp` finds equal (0).
+    pub fn c_bsearch<T>(v: &[T], cmp: impl Fn(&T) -> i32) -> Option<usize> {
+        types::tsearch::c_bsearch(v, cmp)
     }
     /// The bytes as UTF-8, else upstream's `invalid byte sequence` error.
     pub fn verify_utf8(b: &[u8]) -> Result<&str> {

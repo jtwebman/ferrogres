@@ -2,8 +2,8 @@
 //! expands a word to its synonyms from a rules file.
 
 use crate::template_stub;
-use ext::old::tsearch::{DefElem, DictEnv, TemplateDict, TsLexeme};
-use ext::old::{Function, Library, Registry, Result, error, sqlstate, util};
+use ext::tsearch::{DefElem, DictEnv, Lexeme, TemplateDict};
+use ext::{Function, Library, Registry, Result, error, sqlstate, util};
 
 pub const LIBRARY: Library = Library {
     name: "dict_xsyn",
@@ -89,7 +89,7 @@ fn init(opts: &[DefElem], env: &DictEnv) -> Result<Box<dyn TemplateDict>> {
 }
 
 impl TemplateDict for Dxsyn {
-    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<TsLexeme>>> {
+    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<Lexeme>>> {
         if word.is_empty() || self.syn.is_empty() {
             return Ok(None);
         }
@@ -103,7 +103,7 @@ impl TemplateDict for Dxsyn {
         while let Some((s, e)) = find_word(value, pos) {
             // the first word is output only if keeporig
             if pos != 0 || self.keeporig {
-                res.push(TsLexeme::new(value[s..e].to_vec()));
+                res.push(Lexeme::new(value[s..e].to_vec()));
             }
             pos = e;
             if !self.keepsynonyms {

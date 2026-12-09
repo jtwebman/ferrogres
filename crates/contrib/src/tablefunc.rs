@@ -3,9 +3,9 @@
 //! tuplestore too); values go through text like `SPI_getvalue` and
 //! `BuildTupleFromCStrings`.
 
-use ext::old::typoid::{INT4, TEXT};
-use ext::old::{
-    Column, Command, Cx, Datum, Function, Library, PgError, QueryResult, Registry, Result, Rows,
+use ext::typoid::{INT4, TEXT};
+use ext::{
+    Column, Command, Cx, Datum, Error, Function, Library, QueryResult, Registry, Result, Rows,
     args, error, sqlstate,
 };
 use std::collections::HashMap;
@@ -55,7 +55,7 @@ fn build(cx: &dyn Cx, desc: &[Column], vals: &Strs) -> Result<Row> {
         .collect()
 }
 
-fn mismatch(msg: &'static str) -> PgError {
+fn mismatch(msg: &'static str) -> Error {
     error!(sqlstate::DATATYPE_MISMATCH, "%s", msg)
 }
 
@@ -381,7 +381,7 @@ impl Cb<'_> {
             return Ok(());
         }
         let (k, p) = (&self.key_fld, &self.parent_key_fld);
-        let lit = ext::old::util::quote_literal(start_with.as_bytes());
+        let lit = ext::util::quote_literal(start_with.as_bytes());
         let mut sql = format!(
             "SELECT {k}, {p} FROM {} WHERE {p} = {} AND {k} IS NOT NULL AND {k} <> {p}",
             self.relname,
