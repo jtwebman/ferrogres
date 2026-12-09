@@ -1200,16 +1200,12 @@ impl RelTriggers {
             return Ok(Some(full));
         }
         let session = cx.io.env.map(|e| e.session);
-        let ext_trigger = match (p.prolang == catalog::C_LANGUAGE_ID)
-            .then(|| p.probin.as_deref())
-            .flatten()
-            .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
+        if p.prolang == catalog::C_LANGUAGE_ID
+            && let Some(ext::Function::Trigger(f)) = p
+                .probin
+                .as_deref()
+                .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
         {
-            Some(ext::Function::Trigger(f)) => Some(Ok(f)),
-            Some(ext::Function::Old(ext::old::Function::Trigger(f))) => Some(Err(f)),
-            _ => None,
-        };
-        if let Some(f) = ext_trigger {
             // an extension's trigger function (lo_manage, autoinc, ...)
             let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
             let columns: Vec<ext::Column> = (self.cols.iter())
@@ -1233,10 +1229,7 @@ impl RelTriggers {
                 d.set(d.get() + 1);
             }
             let ecx = crate::funccmds::ExtCx::exec(cx);
-            let out = match f {
-                Ok(f) => f(&ecx, &data),
-                Err(f) => ext::old::call_trigger(f, &ecx, &data),
-            };
+            let out = f(&ecx, &data);
             if let Some(d) = depth {
                 d.set(d.get() - 1);
             }

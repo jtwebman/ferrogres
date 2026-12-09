@@ -6,8 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-types = { path = "../types" }
-errors = { path = "../errors" }
 ext = { path = "../ext" }
 aes = "0.8"
 des = "0.8"

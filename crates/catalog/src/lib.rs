@@ -926,13 +926,11 @@ impl CatalogSnapshot {
             {
                 // an extension's C symbol: the extension API, else crates/contrib
                 match ext::lookup(contrib::LIBRARIES, ext_db, probin, &p.prosrc) {
-                    Some(ext::Function::Old(ext::old::Function::Strict(f))) => Some(f),
                     Some(ext::Function::Strict(f)) => {
                         ext_strict.insert(p.oid, ext_strict_support(f));
                         None
                     }
-                    Some(_) => None,
-                    None => contrib::lookup_probin(probin, &p.prosrc),
+                    _ => None,
                 }
             } else {
                 None

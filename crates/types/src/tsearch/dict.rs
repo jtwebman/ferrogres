@@ -494,11 +494,8 @@ pub trait TemplateDict: Send + Sync {
     fn lexize(&self, word: &[u8]) -> Result<Option<Vec<TsLexeme>>>;
 }
 
-/// An extension template's init function (`dxsyn_init`, ...): the
-/// dictionary's options to its initialized state.
-pub type TemplateInit = fn(&[DefElem], &DictEnv) -> Result<Box<dyn TemplateDict>>;
-
-/// An extension's template init function as the host resolved it (its
+/// An extension template's init function (`dxsyn_init`, ...) as the host
+/// resolved it: the dictionary's options to its initialized state (its
 /// arguments and result converted from the extension API's types).
 #[derive(Clone)]
 pub struct ExtInit(pub ExtInitFn);

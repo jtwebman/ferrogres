@@ -27,9 +27,8 @@ mod tablefunc;
 mod unaccent;
 
 pub use ext::library_stem;
-use types::Builtin;
 
-/// The libraries on the extension API ([`ext`]); [`lookup`] has the rest.
+/// The libraries on the extension API ([`ext`]); [`is_module`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,
@@ -55,21 +54,19 @@ pub const LIBRARIES: &[ext::Library] = &[
     unaccent::LIBRARY,
 ];
 
-/// The strict built-in for symbol `symbol` of library `module` (the file
-/// name of `probin` without directory and extension), if we have it.
-pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
+/// Whether `symbol` of library `module` (the file name of `probin` without
+/// directory and extension) is a handler the server implements.
+pub fn server_symbol(module: &str, symbol: &str) -> bool {
     match module {
         // index AM handler: crates/query/src/bloomutil.rs
-        "bloom" => (symbol == "blhandler").then_some(server_stub),
+        "bloom" => symbol == "blhandler",
         // sampling methods: crates/query/src/exec/sample.rs
-        "tsm_system_rows" => (symbol == "tsm_system_rows_handler").then_some(server_stub),
-        "tsm_system_time" => (symbol == "tsm_system_time_handler").then_some(server_stub),
+        "tsm_system_rows" => symbol == "tsm_system_rows_handler",
+        "tsm_system_time" => symbol == "tsm_system_time_handler",
         // foreign-data wrappers: crates/query/src/fdw
-        "file_fdw" => {
-            matches!(symbol, "file_fdw_handler" | "file_fdw_validator").then_some(server_stub)
-        }
-        "postgres_fdw" => (symbol == "postgres_fdw_handler").then_some(server_stub),
-        _ => None,
+        "file_fdw" => matches!(symbol, "file_fdw_handler" | "file_fdw_validator"),
+        "postgres_fdw" => symbol == "postgres_fdw_handler",
+        _ => false,
     }
 }
 
@@ -77,14 +74,6 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
     Err(ext::error!(
         ext::sqlstate::FEATURE_NOT_SUPPORTED,
-        "this function can only be called by the server"
-    ))
-}
-
-/// [`template_stub`] for [`lookup`]'s server-implemented handlers.
-fn server_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
-    Err(errors::error!(
-        errors::sqlstate::FEATURE_NOT_SUPPORTED,
         "this function can only be called by the server"
     ))
 }
@@ -115,9 +104,4 @@ pub fn is_module(module: &str) -> bool {
             | "pg_plan_advice"
             | "pg_stash_advice"
     )
-}
-
-/// [`lookup`] by `pg_proc.probin` (`$libdir/cube`) and `prosrc`.
-pub fn lookup_probin(probin: &str, symbol: &str) -> Option<Builtin> {
-    lookup(library_stem(probin), symbol)
 }

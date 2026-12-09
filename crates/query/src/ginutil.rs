@@ -143,17 +143,10 @@ pub(crate) fn column_opclass(
     };
     let ext = ext_of(p).or_else(|| {
         let q = cat.amproc(fam, t, t, 3).and_then(|q| cat.proc(q.amproc))?;
-        ext_of(q).filter(|f| {
-            matches!(
-                f,
-                ext::Function::Gin(_) | ext::Function::Old(ext::old::Function::Gin(_))
-            )
-        })
+        ext_of(q).filter(|f| matches!(f, ext::Function::Gin(_)))
     });
     let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
         Box::new(ExtGin(ext::host::host_result(f(ecx))?))
-    } else if let Some(ext::Function::Old(ext::old::Function::Gin(f))) = ext {
-        f(ecx)?
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
         types::gin::opclass(&p.prosrc, elem).ok_or_else(|| unsupported(&o.opcname))?

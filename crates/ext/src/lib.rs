@@ -86,36 +86,35 @@
 //! `LOAD`/call), replacing the `query::modules` tables for auto_explain
 //! and plan advice.
 //!
-//! # Still on the server's types (P8-5b)
-//! Only citext, pg_trgm and pgcrypto are on the types above so far. The
-//! other modules use the pre-P8-5 API, internal types re-exported, as
-//! `ext::old` (registered as `Function::Old`); P8-5b moves them and
-//! these pieces here with the API's types, then deletes `ext::old`:
-//! - the rest of the [`Cx`]: the call's argument and result types
-//!   (`arg_type`, `result_type`: `get_fn_expr_argtype`), records
-//!   (`is_rowtype`, `deform`/`null_record` -> `Record` with [`Column`]s,
-//!   `form`), type I/O (`type_input`/`type_output`/`type_input_null`,
-//!   `check_domain`), `format_type`, `result_columns`
-//!   (`get_call_result_type`), `random` (the session's PRNG),
-//!   `ts_dict_oid`/`ts_lexize` (unaccent);
-//! - the query runner (`Cx::query`, `SPI_execute_with_args`: a SQL string
-//!   with typed parameters, run in the calling transaction, SPI's
-//!   read-only/snapshot/limit semantics, errors with a `SQL statement
-//!   "..."` context line; `Cx::check_query` is `SPI_prepare` for its
-//!   errors only; not yet: kept plans, cursors, subtransactions);
-//! - triggers (`Function::Trigger`, `TriggerData`/`TG_*`, the row to use as
-//!   the result; lo, autoinc, refint, moddatetime, insert_username);
-//! - text search dictionary templates (`Function::TsInit` under the
-//!   template's init symbol, `tsearch::TemplateDict::lexize`);
-//! - subscripting handlers (`Function::Subscript`, hstore's
-//!   `hstore_subscript_handler`: subscript/element types at analysis,
-//!   `fetch`/`assign` at run time; non-slice, fixed-count subscripts only);
-//! - `Function::GistIndexed` (a GiST builder with the index's column count
-//!   and enum sort order: btree_gist) and the GIN builder's
-//!   `extract_query_dt` (the session's DateTime config: btree_gin);
-//! - the value helpers the other ports use: built-in comparators
-//!   (btree_gin/gist), date/time, inet, varbit, json/jsonb, geo, numeric
-//!   and float I/O, `quote_literal`, `check_stack_depth` (ltree).
+//! **The rest of the [`Cx`]**: the call's argument and result types
+//! (`arg_type`, `result_type`: `get_fn_expr_argtype`), records
+//! (`is_rowtype`, `deform`/`null_record` -> [`Record`] with [`Column`]s,
+//! `form`: hstore), type I/O (`type_input`/`type_output`/`type_input_null`,
+//! `check_domain`), `format_type`, `result_columns`
+//! (`get_call_result_type`: tablefunc), `random` (the session's PRNG),
+//! `ts_dict_oid`/`ts_lexize` (unaccent), and the query runner
+//! ([`Cx::query`], `SPI_execute_with_args`: a SQL string with typed
+//! parameters, run in the calling transaction, SPI's
+//! read-only/snapshot/limit semantics, errors with a `SQL statement "..."`
+//! context line; [`Cx::check_query`] is `SPI_prepare` for its errors only;
+//! not yet: kept plans, cursors, subtransactions).
+//!
+//! **Other symbols**: triggers ([`Function::Trigger`], [`TriggerData`]
+//! with the `TG_*` tests, the row to use as the result: lo, autoinc,
+//! refint, moddatetime, insert_username); text search dictionary
+//! templates ([`Function::TsInit`] under the template's init symbol,
+//! [`tsearch::TemplateDict::lexize`]); subscripting handlers
+//! ([`Function::Subscript`], hstore's `hstore_subscript_handler`:
+//! subscript/element types at analysis, `fetch`/`assign` at run time;
+//! non-slice, fixed-count subscripts only); [`Function::GistIndexed`] (a
+//! GiST builder with the index's column count and enum sort order:
+//! btree_gist); the GIN opclass's `extract_query_dt` (the session's
+//! [`datetime::Config`]: btree_gin).
+//!
+//! **More value helpers**: [`builtin`] (the server's built-ins by name:
+//! btree_gin's comparisons), [`datetime`], [`float`], [`numeric`],
+//! [`varbit`], [`network`], [`geo`], [`json`]/[`jsonb`], [`unicode`],
+//! [`typoid`], `util::quote_literal`, `util::check_stack_depth`.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
@@ -141,8 +140,6 @@ use std::sync::Arc;
 pub mod datetime;
 #[doc(hidden)]
 pub mod host;
-#[doc(hidden)]
-pub mod old;
 pub mod tsearch;
 
 // --- values ---
@@ -1284,9 +1281,6 @@ pub enum Function {
     TsInit(tsearch::TemplateInit),
     /// A trigger function (`RETURNS trigger`).
     Trigger(TriggerFn),
-    /// A function of the pre-P8-5 API (removed in P8-5b).
-    #[doc(hidden)]
-    Old(old::Function),
 }
 
 /// The symbols of one library, for one database.

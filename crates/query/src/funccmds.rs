@@ -475,44 +475,30 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 }
 
-/// An extension's function with the session, either API.
+/// An extension's function with the session.
 #[derive(Clone, Copy)]
-pub enum ExtFn {
-    Old(ext::old::CxFn),
-    New(ext::CxFn),
-}
+pub struct ExtFn(pub ext::CxFn);
 
 impl ExtFn {
     pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<Option<Datum>> {
-        match self {
-            ExtFn::Old(f) => f(cx, args),
-            ExtFn::New(f) => ext::host::host_result(f(cx, &ext::host::opt_datums(args)))
-                .map(|r| r.map(ext::host::host_datum)),
-        }
+        ext::host::host_result((self.0)(cx, &ext::host::opt_datums(args)))
+            .map(|r| r.map(ext::host::host_datum))
     }
 }
 
-/// An extension's set-returning function, either API.
+/// The rows of an extension's set-returning function.
+pub(crate) type ExtRows = Box<dyn Iterator<Item = Result<Vec<Option<Datum>>>>>;
+
+/// An extension's set-returning function.
 #[derive(Clone, Copy)]
-pub enum ExtSetFn {
-    Old(ext::old::CxSetFn),
-    New(ext::CxSetFn),
-}
+pub struct ExtSetFn(pub ext::CxSetFn);
 
 impl ExtSetFn {
-    pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ext::old::Rows> {
-        match self {
-            ExtSetFn::Old(f) => f(cx, args),
-            ExtSetFn::New(f) => {
-                let rows = ext::host::host_result(f(cx, &ext::host::opt_datums(args)))?;
-                Ok(Box::new(rows.map(|r| {
-                    let r = ext::host::host_result(r)?;
-                    Ok(r.into_iter()
-                        .map(|d| d.map(ext::host::host_datum))
-                        .collect())
-                })))
-            }
-        }
+    pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ExtRows> {
+        let rows = ext::host::host_result((self.0)(cx, &ext::host::opt_datums(args)))?;
+        Ok(Box::new(rows.map(|r| {
+            ext::host::host_result(r).map(ext::host::host_opt_datums)
+        })))
     }
 }
 
@@ -2238,7 +2224,7 @@ fn validate(
             } else if is_ext_library(lib) {
                 ext_function(cat, lib, &p.prosrc).is_some()
             } else if contrib::is_module(module) {
-                contrib::lookup(module, &p.prosrc).is_some()
+                contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
                     || (module == "postgres_fdw" && crate::fdw::postgres_fdw::is_symbol(&p.prosrc))

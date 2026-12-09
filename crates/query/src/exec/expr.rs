@@ -552,26 +552,11 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             return Ok((Impl::Support(s), p.proisstrict));
         }
         use crate::funccmds::{ExtFn, ExtSetFn};
-        use ext::old::Function as Old;
         let set = |f| Ok((Impl::Native(Native::ExtSet(f)), p.proisstrict));
         match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
-            Some(ext::Function::WithCx(f)) => return Ok((Impl::Ext(ExtFn::New(f)), p.proisstrict)),
-            Some(ext::Function::WithCxSet(f)) => return set(ExtSetFn::New(f)),
-            Some(ext::Function::Old(Old::Strict(f))) => {
-                return Ok((Impl::Builtin(f), p.proisstrict));
-            }
-            Some(ext::Function::Old(Old::WithCx(f))) => {
-                return Ok((Impl::Ext(ExtFn::Old(f)), p.proisstrict));
-            }
-            Some(ext::Function::Old(Old::WithCxSet(f))) => return set(ExtSetFn::Old(f)),
+            Some(ext::Function::WithCx(f)) => return Ok((Impl::Ext(ExtFn(f)), p.proisstrict)),
+            Some(ext::Function::WithCxSet(f)) => return set(ExtSetFn(f)),
             _ => {}
-        }
-        if let Some(f) = p
-            .probin
-            .as_deref()
-            .and_then(|l| contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc))
-        {
-            return Ok((Impl::Builtin(f), p.proisstrict));
         }
         return match super::funcs::c_function(p) {
             Some(n) => Ok((Impl::Native(n), p.proisstrict)),
@@ -2355,7 +2340,6 @@ pub(crate) fn ext_subscripting(
     let p = cat.proc(t.typsubscript)?;
     match crate::funccmds::ext_function(cat, p.probin.as_deref()?, &p.prosrc)? {
         ext::Function::Subscript(f) => Some(f()),
-        ext::Function::Old(ext::old::Function::Subscript(f)) => Some(ext::old::subscripting(f())),
         _ => None,
     }
 }
