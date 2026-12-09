@@ -1178,11 +1178,12 @@ fn table_step(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: usize
         return None;
     }
     let (parent, _, _) = lev.members.get(&r)?;
-    // (a member's direct parent, if a sub-partitioned partition scanned)
+    // (a member's direct parent, if a sub-partitioned partition scanned,
+    // or a UNION ALL leaf's partitioned table)
     let up = cat.partition_parent(rte(r)?.relid);
     let direct = (*parent + 1..r)
         .rev()
-        .find(|&t| rte(t).is_some_and(|x| x.mid && Some(x.relid) == up));
+        .find(|&t| rte(t).is_some_and(|x| Some(x.relid) == up));
     let p = direct.unwrap_or(*parent);
     rte(p).is_some_and(|x| x.relid != 0).then_some(p)
 }

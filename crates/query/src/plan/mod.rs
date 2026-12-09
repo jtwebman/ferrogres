@@ -75,7 +75,7 @@ mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
 mod wholerow;
-pub(crate) use parallel::plan_safe as parallel_plan_safe;
+pub(crate) use parallel::plan_safe_in as parallel_plan_safe_in;
 pub(crate) use wholerow::null_whole_rows;
 mod wincond;
 
@@ -243,6 +243,9 @@ pub struct Level {
     /// every member of a table with: stock never adds them
     /// (`expand_partitioned_rtentry`), so EXPLAIN doesn't count them.
     pub pruned: usize,
+    /// The member entries partition pruning removed at plan time (not in
+    /// stock's range table: pg_overexplain).
+    pub pruned_rtis: BTreeSet<usize>,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
     /// attached to the level's top node, unused. Also those of quals
@@ -287,6 +290,94 @@ pub struct RteName {
     pub mid: bool,
     /// The RTE_RESULT `replace_empty_jointree` added (no FROM).
     pub result: bool,
+    /// What pg_overexplain's range table shows of it.
+    pub flat: FlatRte,
+}
+
+/// A range table entry without its contents (pg_overexplain's
+/// `overexplain_range_table`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatRte {
+    /// `rtekind`, as overexplain names it.
+    pub kind: &'static str,
+    pub inh: bool,
+    pub alias: Option<Alias>,
+    pub eref: Alias,
+    /// A relation's `relkind` (0: not a relation).
+    pub relkind: u8,
+    /// It has an `RTEPermissionInfo`.
+    pub perm: bool,
+    pub security_barrier: bool,
+    pub jointype: Option<JoinType>,
+    pub ordinality: bool,
+    /// A CTE reference's name, levels up and self-reference.
+    pub cte: Option<(String, u32, bool)>,
+}
+
+impl FlatRte {
+    fn of(rte: &RangeTblEntry) -> FlatRte {
+        let kind = match &rte.kind {
+            RteKind::Relation { .. } => "relation",
+            RteKind::Subquery(_) => "subquery",
+            RteKind::Join { .. } => "join",
+            RteKind::Function { .. } => "function",
+            RteKind::TableFunc(_) => "tablefunc",
+            RteKind::Values { .. } => "values",
+            RteKind::Cte { .. } => "cte",
+            RteKind::Enr { .. } => "namedtuplestore",
+            RteKind::Group { .. } => "group",
+        };
+        FlatRte {
+            kind,
+            inh: matches!(rte.kind, RteKind::Relation { inh: true, .. }),
+            alias: rte.alias.clone(),
+            eref: rte.eref.clone(),
+            relkind: match rte.kind {
+                RteKind::Relation { relkind, .. } => relkind,
+                _ => 0,
+            },
+            perm: rte.perm.is_some(),
+            security_barrier: rte.security_barrier,
+            jointype: match &rte.kind {
+                RteKind::Join { jointype, .. } => Some(*jointype),
+                _ => None,
+            },
+            ordinality: matches!(
+                rte.kind,
+                RteKind::Function {
+                    ordinality: true,
+                    ..
+                }
+            ),
+            cte: match &rte.kind {
+                RteKind::Cte {
+                    ctename,
+                    levelsup,
+                    self_reference,
+                } => Some((ctename.clone(), *levelsup, *self_reference)),
+                _ => None,
+            },
+        }
+    }
+
+    /// The RTE_RESULT of a FROM-less query.
+    pub fn result() -> FlatRte {
+        FlatRte {
+            kind: "result",
+            inh: false,
+            alias: None,
+            eref: Alias {
+                aliasname: "*RESULT*".into(),
+                colnames: Vec::new(),
+            },
+            relkind: 0,
+            perm: false,
+            security_barrier: false,
+            jointype: None,
+            ordinality: false,
+            cte: None,
+        }
+    }
 }
 
 impl RteName {
@@ -330,6 +421,7 @@ impl RteName {
                 }
             ),
             result: false,
+            flat: FlatRte::of(rte),
         }
     }
 }
@@ -407,6 +499,7 @@ struct Glob<'a> {
     /// The finished level's [`Level::members`].
     last_members: InhMembers,
     last_pruned: usize,
+    last_pruned_rtis: BTreeSet<usize>,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
     /// Per level being planned: the levels of its subquery RTEs.
@@ -576,6 +669,7 @@ fn plan_inner<'a>(
         last_join_order: JoinOrder::default(),
         last_members: HashMap::new(),
         last_pruned: 0,
+        last_pruned_rtis: BTreeSet::new(),
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
         level_subs: Vec::new(),
@@ -669,6 +763,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let join_order = std::mem::take(&mut g.last_join_order);
     let members = std::mem::take(&mut g.last_members);
     let pruned = std::mem::take(&mut g.last_pruned);
+    let pruned_rtis = std::mem::take(&mut g.last_pruned_rtis);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     // (parents of one table are expanded in range table order, so each
     // takes the first member entry an earlier one didn't)
@@ -708,6 +803,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             member: 0,
             mid: false,
             result: true,
+            flat: FlatRte::result(),
         });
     }
     g.done_levels.push(Level {
@@ -724,6 +820,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         grouping_sets: !q.grouping_sets.is_empty(),
         members,
         pruned,
+        pruned_rtis,
         plan_name,
     });
     let level = g.done_levels.len() - 1;
@@ -2068,12 +2165,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     inline_ctes(g, &mut q)?;
     let mut phv_rels = BTreeSet::new();
+    let mut flat = None;
     if g.env.is_some() {
         let n0 = q.rtable.len();
         pullup::pull_up_subqueries(g.cat, &mut q);
         pullup::alias_placeholders(&mut q);
         if recursive.is_none() {
-            pullup::flatten_simple_union_all(g.cat, &mut q);
+            flat = pullup::flatten_simple_union_all(g.cat, &mut q);
         }
         if !q.grouping_sets.is_empty() {
             phv_rels.extend(n0 + 1..=q.rtable.len());
@@ -2491,7 +2589,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env)?;
+    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env, flat)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
@@ -2507,6 +2605,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .map(|(p, c)| (c.rti, (p, q.rte_relid(p), c.attmap.clone())))
             .collect(),
         pruned: 0,
+        pruned_rtis: BTreeSet::new(),
         inh,
         inh_mid,
         upper_needed: HashMap::new(),
@@ -2966,6 +3065,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_join_order = std::mem::take(&mut p.join_order);
     p.g.last_members = std::mem::take(&mut p.members);
     p.g.last_pruned = p.pruned;
+    p.g.last_pruned_rtis = std::mem::take(&mut p.pruned_rtis);
     Ok((plan, q.rtable.clone()))
 }
 
@@ -3259,6 +3359,8 @@ struct Planner<'a, 'g> {
     members: InhMembers,
     /// [`Level::pruned`].
     pruned: usize,
+    /// [`Level::pruned_rtis`].
+    pruned_rtis: BTreeSet<usize>,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
     /// [`Level::attr_needed`].
@@ -8598,6 +8700,9 @@ impl Planner<'_, '_> {
 
     /// Partition pruning removed every member of `rti`: [`Level::pruned`].
     fn note_all_pruned(&mut self, rti: usize) {
+        let kids = (self.members.iter()).filter(|m| m.1.0 == rti).map(|m| *m.0);
+        let mids = self.inh_mid.get(&rti).into_iter().flatten().map(|c| c.rti);
+        self.pruned_rtis.extend(kids.chain(mids));
         let n = |m: &HashMap<usize, Vec<InhChild>>| m.get(&rti).map_or(0, Vec::len);
         self.pruned += self.members.values().filter(|m| m.0 == rti).count() + n(&self.inh_mid);
     }
@@ -8660,10 +8765,14 @@ impl Planner<'_, '_> {
                     &mut |_| unreachable!("the planner prunes with constants only"),
                     None,
                 )?;
-                self.inh
-                    .get_mut(&rti)
-                    .unwrap()
-                    .retain(|c| p.leaves.contains(&c.relid));
+                let removed = &mut self.pruned_rtis;
+                self.inh.get_mut(&rti).unwrap().retain(|c| {
+                    let keep = p.leaves.contains(&c.relid);
+                    if !keep {
+                        removed.insert(c.rti);
+                    }
+                    keep
+                });
                 if self.inh[&rti].is_empty() {
                     self.note_all_pruned(rti);
                 }

@@ -128,3 +128,37 @@ EXPLAIN (PLAN_ADVICE, COSTS OFF)
 SELECT * FROM papt1, papt2, papt3 WHERE papt1.id = papt2.id AND papt2.id = papt3.id
    AND val1 = 1 AND val2 = 1 AND val3 = 1;
 COMMIT;
+
+-- a semi join whose RHS could be unique: its clause keeps the LHS member
+-- first (reduce_unique_semijoins made it before the index paths)
+CREATE TABLE pa_sj (id integer primary key, val1 integer)
+	WITH (autovacuum_enabled = false);
+INSERT INTO pa_sj SELECT g, g%10+1 FROM generate_series(1, 1000) g;
+CREATE INDEX ON pa_sj (val1);
+VACUUM ANALYZE pa_sj;
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT * FROM generate_series(1,1000) g WHERE g in (select val1 from pa_sj);
+COMMIT;
+
+-- a flattened UNION ALL's subquery members keep their entries
+CREATE TABLE pa_ml (a int not null, b int not null) PARTITION BY LIST (a);
+CREATE TABLE pa_ml1 PARTITION OF pa_ml FOR VALUES IN (1) PARTITION BY LIST (b);
+CREATE TABLE pa_ml1_1 PARTITION OF pa_ml1 FOR VALUES IN (1);
+CREATE TABLE pa_ml1_2 PARTITION OF pa_ml1 FOR VALUES IN (2);
+CREATE TABLE pa_ml2 PARTITION OF pa_ml FOR VALUES IN (2);
+EXPLAIN (PLAN_ADVICE, COSTS OFF)
+SELECT * FROM pa_ml WHERE a = 1 UNION ALL SELECT * FROM pa_ml;
+
+-- pg_overexplain's range table: pruned partitions, subplans, elided
+-- nodes, child appends, an INSERT's RESULT entry
+LOAD 'pg_overexplain';
+EXPLAIN (RANGE_TABLE, COSTS OFF) SELECT * FROM pa_ml WHERE a = 2;
+EXPLAIN (RANGE_TABLE, COSTS OFF) SELECT * FROM pa_ml;
+EXPLAIN (RANGE_TABLE, COSTS OFF)
+SELECT * FROM pa_ml v, (SELECT * FROM pa_ml WHERE a = 2 OFFSET 0) sub;
+EXPLAIN (RANGE_TABLE, COSTS OFF) SELECT * FROM (SELECT * FROM pa_ml OFFSET 0) ss;
+EXPLAIN (RANGE_TABLE, COSTS OFF) INSERT INTO pa_ml VALUES (1, 1);
+EXPLAIN (RANGE_TABLE, COSTS OFF)
+SELECT * FROM pa_ml WHERE a = 1 UNION ALL SELECT * FROM pa_ml;
