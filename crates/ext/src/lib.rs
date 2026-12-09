@@ -963,9 +963,62 @@ pub mod float {
     }
 }
 
+/// JSON text helpers (json.c).
+pub mod json {
+    /// `escape_json`: `s` as a quoted JSON string, appended to `out`.
+    pub fn escape_json(out: &mut String, s: &str) {
+        types::json::lex::escape_json(out, s)
+    }
+    /// `IsValidJsonNumber`.
+    pub fn is_valid_json_number(s: &str) -> bool {
+        types::json::lex::is_valid_json_number(s)
+    }
+}
+
+/// jsonb values: build one and encode it.
+pub mod jsonb {
+    use crate::{Datum, Result, host};
+
+    /// A jsonb value (`JsonbValue`).
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Jv {
+        Null,
+        String(String),
+        /// A `numeric` datum's bytes ([`numeric_in`](crate::numeric::numeric_in)).
+        Numeric(Vec<u8>),
+        Bool(bool),
+        Array(Vec<Jv>),
+        Object(Vec<(String, Jv)>),
+    }
+
+    // ponytail: recursive conversion; fine for the shallow values extensions build
+    fn host_jv(v: &Jv) -> types::jsonb::Jv {
+        use types::jsonb::Jv as H;
+        match v {
+            Jv::Null => H::Null,
+            Jv::String(s) => H::String(s.clone()),
+            Jv::Numeric(n) => H::Numeric(n.clone()),
+            Jv::Bool(b) => H::Bool(*b),
+            Jv::Array(a) => H::Array(a.iter().map(host_jv).collect()),
+            Jv::Object(o) => H::Object(o.iter().map(|(k, v)| (k.clone(), host_jv(v))).collect()),
+        }
+    }
+
+    /// The `jsonb` datum of `v` (keys sorted and deduplicated as jsonb does).
+    pub fn to_datum(v: &Jv) -> Result<Datum> {
+        host::result(types::jsonb::to_datum(&host_jv(v))).map(|d| host::datum(&d))
+    }
+}
+
 /// `numeric` values (bytes of the datum).
 pub mod numeric {
+    use crate::{Result, host};
     use std::cmp::Ordering;
+
+    /// `numeric_in` with typmod `typmod` (-1: none).
+    pub fn numeric_in(s: &str, typmod: i32) -> Result<Vec<u8>> {
+        host::result(types::numeric_in(s, typmod))
+    }
 
     /// `cmp_numerics`.
     pub fn numeric_cmp(a: &[u8], b: &[u8]) -> Ordering {
