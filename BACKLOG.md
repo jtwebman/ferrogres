@@ -3308,6 +3308,13 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - do: btree_gin/gist, cube, seg, hstore, intarray, ltree, isn, earthdistance, fuzzystrmatch, pgcrypto (incl. its natives in query exec/funcs.rs), tablefunc, etc. Slice by module. Drop crates/contrib's dependency on internal crates.
 - done when: crates/contrib depends only on ext (+ errors/types if re-exported by ext); contrib pass count unchanged.
 
+### P8-5 ext owns its types (no internal re-exports)
+- status: todo
+- deps: P8-2c
+- owns: crates/ext, crates/contrib (adapt to the new types), the host-side glue (query funccmds/ExtCx, catalog lookup)
+- do: decision 2026-12-08 (plan.md Extensions): the API has its own set of types, owned by `ext`. Replace every re-export of `types::`/`errors::` internals (Datum, Oid, Array/Elem, Record/Column, PgError/Result, CaseMode, builtin/DateTimeConfig/datetime/network/varbit/json/jsonb/numeric helpers, geo, ...) with ext-defined types and functions; conversion to/from internals happens only in the host glue. Keep `error!` + exact upstream msgids (ext's own error type, converted by the host). Types may change until the first release. Do it before P8-3/P8-4 so later ports start on the final shape. Opus (design), slice if big: (a) core types + Function signatures + citext/pg_trgm/pgcrypto, (b) the rest of contrib.
+- done when: no `pub use` of internal crates' items in crates/ext; crates/contrib depends only on ext; contrib pass counts unchanged.
+
 ### P8-3 hooks and FDW in the extension API; port postgres_fdw, file_fdw, dblink, auto_explain, pg_overexplain, plan advice
 - status: todo
 - deps: P8-1
