@@ -18,6 +18,9 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 Decisions that need a human. Agents: add here, then work on something else.
 
+Open:
+- Q6. PL/Perl and PL/Python: 10 contrib tests (bool_plperl, hstore_plperl, jsonb_plperl, hstore_plpython, jsonb_plpython, ltree_plpython) fail with `language "plperl" does not exist`. Supporting them means embedding a Perl / Python interpreter (link libperl / libpython via FFI, or a crate like pyo3), a big dependency and a lot of unsafe FFI. Options: (a) skip: list them in DEVIATIONS.md as not supported; (b) PL/Python only via pyo3 (more users); (c) both. Lead suggests (a) for now, revisit after Phase 8.
+
 Answered:
 - Q5. pgcrypto: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, cast5, rsa, miniz_oxide etc.), small pure-Rust deps. Task P1-318.
 - Q4. zstd FPIs in WAL: (b) `ruzstd` (pure-Rust decoder). Task P2-3b.
@@ -2422,6 +2425,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/types (text storage encoding, mb), crates/storage/src/dbenc.rs, crates/server/src/clientenc.rs, crates/parser/src/lexer.rs
 - do: text inside arrays/composites/jsonb/tsvector/domains/extension types and shared catalogs stays UTF-8; hashtext/hash indexes/partitions and GIN/GiST/SP-GiST/BRIN keys hash UTF-8; SQL_ASCII has char not byte semantics; undefined WIN125x bytes rejected; name truncation at 63 UTF-8 bytes; single-byte libc collations compare code points; SJIS user-defined chars (\xf0\x40) rejected (no UTF-8 mapping for in-memory text); multibyte byte escapes split across quote-continued literals validated per literal; binary output inside arrays/composites/tsvector/xml unconverted; binary Bind params unsupported; EUC_KR/EUC_CN untested, no MULE_INTERNAL/EUC_TW/BIG5 direct converters. Slice by what a stock test can show.
 - done when: stock tests cover arrays/jsonb/hash partitions in a LATIN1 and an EUC_JP database matching stock.
+
+### P1-351 CREATE SCHEMA elements run with search_path = the new schema
+- status: doing (p1-351)
+- deps: none
+- owns: crates/query/src/schemacmds.rs
+- do: contrib seg/security: `CREATE SCHEMA test_schema CREATE TABLE ... PARTITION OF ... (exfun(2))` where exfun runs CREATE EXTENSION seg + ALTER EXTENSION UPDATE. Stock (schemacmds.c CreateSchemaCommand) sets search_path to the new schema while running the schema elements, so the extension lands in test_schema and the update script doesn't see the user's look-alike `=`(oid, regclass) operator in regress_seg_schema. We don't override search_path, so the script hits the user's operator ("overloaded compare() called by postgres").
+- done when: `FERRO_CONTRIB_ONLY=seg scripts/contrib-regress.sh` 3/3; stock test.
 
 ### P2-71 hash join skew buckets (ExecHashBuildSkewHash)
 - status: done (skew buckets (build/probe/remove, not for parallel-aware hash, skew column recorded by the planner for single-clause plain-column outer keys); ANALYZE sampling now acquire_sample_rows (block sampler + reservoir, random seed per call) instead of a deterministic OID/PID-seeded scan; stock test hash_skew. work_mem_spill keeps statistics 0: both servers now sample randomly (stock tests that ANALYZE tables > 30000 rows and depend on stats can flake). Gaps: skew matched flags on rescan; inherited ANALYZE samples children in full)
