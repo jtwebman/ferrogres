@@ -315,9 +315,10 @@ pub(crate) struct Want {
     /// The final ORDER BY's when `pathkeys` are the first window's
     /// (`sort_pathkeys` beside `query_pathkeys`).
     pub order: Vec<PathKey>,
-    /// Ascending orders on these expressions (by these btree opfamilies)
-    /// could feed a merge join (`pathkeys_useful_for_merging`).
-    pub merge: Vec<(Expr, Oid)>,
+    /// Orders on these expressions (by these btree opfamilies; descending
+    /// if the flag, `right_merge_direction`) could feed a merge join
+    /// (`pathkeys_useful_for_merging`).
+    pub merge: Vec<(Expr, Oid, bool)>,
     /// GROUP BY's and DISTINCT's pathkeys: a path sorted on any of
     /// them, in any order, can feed the grouping (`group_pathkeys`,
     /// `distinct_pathkeys`).
@@ -2308,7 +2309,7 @@ impl Rel<'_, '_> {
                 .chain(&w.order)
                 .chain(w.unordered.iter().flatten()))
             .any(|k| same_expr(&k.expr, &pk.expr))
-                || w.merge.iter().any(|(e, _)| same_expr(e, &pk.expr));
+                || w.merge.iter().any(|(e, _, _)| same_expr(e, &pk.expr));
             let fam = ix.opfamily[col];
             let bool_const = !in_ec
                 && (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
@@ -2339,13 +2340,12 @@ impl Rel<'_, '_> {
         for set in &self.want.unordered {
             n = n.max(keys.iter().take_while(|k| set.contains(k)).count());
         }
-        // pathkeys_useful_for_merging (right_merge_direction: ascending)
+        // pathkeys_useful_for_merging (right_merge_direction)
         let merge = keys
             .iter()
             .take_while(|k| {
-                !k.reverse
-                    && (self.want.merge.iter())
-                        .any(|(e, f)| *f == k.opfamily && same_expr(e, &k.expr))
+                (self.want.merge.iter())
+                    .any(|(e, f, r)| *f == k.opfamily && *r == k.reverse && same_expr(e, &k.expr))
             })
             .count();
         keys.into_iter().take(n.max(merge)).collect()

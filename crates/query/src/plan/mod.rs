@@ -8701,13 +8701,13 @@ impl Planner<'_, '_> {
         {
             let own = |e: &Expr| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0);
             let mut orders: Vec<Vec<indxpath::PathKey>> = Vec::new();
-            for (e, f) in &jw.merge {
+            for (e, f, r) in &jw.merge {
                 let pk = indxpath::PathKey {
                     collation: e.collation(),
                     expr: e.clone(),
                     opfamily: *f,
-                    reverse: false,
-                    nulls_first: false,
+                    reverse: *r,
+                    nulls_first: *r,
                 };
                 if own(e) && !orders.iter().any(|o| o[..] == [pk.clone()]) {
                     orders.push(vec![pk]);

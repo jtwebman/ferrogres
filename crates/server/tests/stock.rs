@@ -15512,6 +15512,12 @@ fn join_348() {
     difftest_file("join_348.sql", include_str!("sql/join_348.sql"), 12);
 }
 
+/// `sql/join_349.sql` (P1-349: merge keys in the ORDER BY's direction).
+#[test]
+fn join_349() {
+    difftest_file("join_349.sql", include_str!("sql/join_349.sql"), 5);
+}
+
 /// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
 /// from_collapse_limit keep sub-joinlists, planned as sub-problems).
 #[test]

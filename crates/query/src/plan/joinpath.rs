@@ -7153,15 +7153,27 @@ impl Planner<'_, '_> {
                 },
             );
         }
+        // matches pathkeys.c right_merge_direction: a query pathkey's
+        // direction for its class, else ascending
+        let qp = if order.is_empty() { &upper_qp } else { &order };
         for &c in &joinclauses {
             let Some(m) = mclause[c] else { continue };
             for k in [m.l, m.r] {
+                let reverse = (qp.iter())
+                    .find(|q| {
+                        q.opfamily == m.family
+                            && members.find(&q.expr).is_some_and(|qm| {
+                                info.closure(&members, &[qm], None, q.opfamily, q.collation)
+                                    .contains(&k)
+                            })
+                    })
+                    .is_some_and(|q| q.reverse);
                 let mb = &members.0[k];
                 if let Some(&r) = mb.relids.first()
                     && mb.relids.len() == 1
                     && let Some(w) = self.join_wants.get_mut(&r)
                 {
-                    w.merge.push((mb.expr.clone(), m.family));
+                    w.merge.push((mb.expr.clone(), m.family, reverse));
                 }
             }
         }

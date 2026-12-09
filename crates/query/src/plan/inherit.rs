@@ -2139,7 +2139,7 @@ impl Planner<'_, '_> {
             // index paths ordered for merge joins too
             // (pathkeys_useful_for_merging)
             let mut w = super::indxpath::Want::default();
-            for (e, f) in self
+            for (e, f, r) in self
                 .join_wants
                 .get(&rti)
                 .into_iter()
@@ -2148,7 +2148,7 @@ impl Planner<'_, '_> {
                 if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0) {
                     let mut e = e.clone();
                     translate(&mut e, rti, c);
-                    w.merge.push((e, *f));
+                    w.merge.push((e, *f, *r));
                 }
             }
             let plan = super::indxpath::best_scan(self.cat, env, &w, &sr)?.0;
