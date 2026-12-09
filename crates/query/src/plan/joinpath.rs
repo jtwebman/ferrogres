@@ -8137,6 +8137,7 @@ fn index_made(
     };
     // (an index's table makes no clause to a relation reading it laterally)
     let reads = |x: usize, y: usize| lateral.get(&x).is_some_and(|l| l.contains(&y));
+    let semi_rhs = analyzejoins::semijoin_distinct_rhs(cat, q);
     let mut out = HashMap::new();
     for (&c, &k) in &info.of {
         let Expr::Op(op) = &clauses[c] else { continue };
@@ -8144,6 +8145,12 @@ fn index_made(
             continue;
         };
         let (x, y) = if l.0 <= r.0 { (l, r) } else { (r, l) };
+        // (a semi join's distinct-able RHS: reduce_unique_semijoins made it
+        // first, the lefthand member first)
+        if x.0 != y.0 && (semi_rhs.contains(&x.0) || semi_rhs.contains(&y.0)) {
+            out.insert(c, !semi_rhs.contains(&l.0));
+            continue;
+        }
         // (a self-join's: remove_self_joins_one_group made it first, lower
         // relation first)
         let plain = |r: usize| match q.rte(r).kind {

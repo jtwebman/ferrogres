@@ -428,6 +428,28 @@ fn unique_semijoin(cat: &CatalogSnapshot, q: &Query, n: &JoinNode) -> Option<usi
     unique_semijoin(cat, q, &j.larg).or_else(|| unique_semijoin(cat, q, &j.rarg))
 }
 
+/// The single-relation righthand sides of the semi joins left whose
+/// relation could be distinct (`reduce_unique_semijoins` made their class
+/// join clauses first, the lefthand member first, before any index path).
+pub(super) fn semijoin_distinct_rhs(cat: &CatalogSnapshot, q: &Query) -> BTreeSet<usize> {
+    fn walk(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, out: &mut BTreeSet<usize>) {
+        let JoinNode::Join(j) = n else { return };
+        if j.jointype == JoinType::Semi
+            && let JoinNode::Rel(inner) = j.rarg
+            && distinct_of(cat, q, inner, Vec::new()).is_some()
+        {
+            out.insert(inner);
+        }
+        walk(cat, q, &j.larg, out);
+        walk(cat, q, &j.rarg, out);
+    }
+    let mut out = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        walk(cat, q, n, &mut out);
+    }
+    out
+}
+
 /// `reduce_semijoin_in_jointree`.
 fn reduce_semijoin(n: &mut JoinNode, inner: usize) -> bool {
     let JoinNode::Join(j) = n else { return false };
