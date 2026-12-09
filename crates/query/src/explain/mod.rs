@@ -5374,6 +5374,14 @@ impl<'a> Estimator<'a> {
         }
     }
 
+    /// `mark_dummy_rel` of base relation `rti`: its rows are 0 for later
+    /// estimates (`estimate_num_groups` clamps its distinct values).
+    pub(crate) fn mark_dummy(&self, lvl: usize, rti: usize) {
+        if let Some(r) = self.rels.borrow_mut().get_mut(&(lvl, rti)) {
+            r.1 = 0.0;
+        }
+    }
+
     /// The rows of `p`'s relation: a partial plan's estimate is per
     /// worker (costsize.c divides by `get_parallel_divisor`).
     pub(crate) fn rel_rows(&self, p: &'a Plan, lvl: usize) -> f64 {

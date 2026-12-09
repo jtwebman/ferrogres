@@ -22,3 +22,17 @@ order by x.thousand desc, x.twothousand limit 3;
 reset enable_hashagg;
 reset enable_nestloop;
 reset enable_hashjoin;
+
+-- a LEFT join's nullable side emptied by a constant FALSE ON clause has 0
+-- rows for later estimates (joinrels.c mark_dummy_rel): one distinct
+-- Memoize key
+create table j9_i4 (f1 int);
+insert into j9_i4 values (0), (123456), (-123456), (2147483647), (-2147483647);
+analyze j9_i4;
+explain (costs off)
+select * from j9_i4 i42 left join j9_i4 i41 on false,
+     lateral (select i41.f1 + 1 as c2 from j9_i4 i43 join j9_i4 i44 on true
+              offset 0) ss2;
+select count(*) from j9_i4 i42 left join j9_i4 i41 on false,
+     lateral (select i41.f1 + 1 as c2 from j9_i4 i43 join j9_i4 i44 on true
+              offset 0) ss2;

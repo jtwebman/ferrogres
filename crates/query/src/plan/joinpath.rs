@@ -2377,6 +2377,15 @@ impl<'a> Solver<'_, 'a> {
         sel.clamp(0.0, 1.0)
     }
 
+    /// [`dummy_paths`] of a LEFT join's nullable side (`mark_dummy_rel`:
+    /// a base relation's rows become 0 too).
+    fn dummy_rel(&self, list: &[Path], relids: &BTreeSet<usize>) -> Vec<Path> {
+        if let [r] = relids.iter().collect::<Vec<_>>()[..] {
+            self.est.mark_dummy(LVL, *r);
+        }
+        dummy_paths(list, relids)
+    }
+
     /// `is_dummy_rel`.
     fn is_dummy(&self, list: &[Path]) -> bool {
         list.iter().any(|p| match &*p.shape {
@@ -4812,7 +4821,7 @@ impl<'a> Solver<'_, 'a> {
                 return Ok((dummy_join(&a, &b, jt, &jrels), Vec::new()));
             }
             if self.const_false(&oj.on) && !self.is_dummy(&b) {
-                b = dummy_paths(&b, &brels);
+                b = self.dummy_rel(&b, &brels);
             }
         } else if self.is_dummy(&a) && self.is_dummy(&b) || self.const_false(&oj.filter) {
             return Ok((dummy_join(&a, &b, jt, &jrels), Vec::new()));
@@ -6018,7 +6027,7 @@ impl<'a> Solver<'_, 'a> {
         if let Some((a, b, sj)) = lj {
             // a constant FALSE ON conjunct empties its nullable side
             let bpaths = match self.const_false(&sj.on) && !self.is_dummy(&rels[b].paths) {
-                true => dummy_paths(&rels[b].paths, &rels[b].relids),
+                true => self.dummy_rel(&rels[b].paths, &rels[b].relids),
                 false => rels[b].paths.clone(),
             };
             let mut plist = std::mem::take(&mut rels[j].partial);
