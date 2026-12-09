@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-07)
 
-- main (batch-1207m): regress **241/243** (join, partition_join), isolation **139/139**, contrib **119/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary 363 tests green. Batch check: `(scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
+- main (batch-1209a): regress **241/243** (join, partition_join), isolation **139/139**, contrib **151/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary 369 tests green. Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
 - No agents in flight. Two paused, unmerged task branches (state in their entries):
 - Decided 2026-12-08: contrib moves onto the public Rust extension API (plan.md Extensions; P8-1..P8-4). P8-1 (Opus) goes next when a slot frees.
 - Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
@@ -3356,6 +3356,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-09 batch-1209a: P1-340e async foreign scan, P1-318a/b pgcrypto, P2-3b zstd FPIs, P1-348 PHV/lateral pull-up, P8-1/P8-2/P8-6 contrib on the ext API, P8-5a ext-owned core types, P1-344/344b plan advice + overexplain, P1-346c EUC_JP/SJIS, P1-351 CREATE SCHEMA search_path. Contrib 119 -> 151/165, regress 241/243, isolation 139/139.
 - 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
 - 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
 - 2026-12-06 batch-1207d: P1-323a FDW API + file_fdw, P1-322b pg_surgery/pg_prewarm/pg_buffercache/bloom, P1-338 join search, P1-336 amcheck, P1-335 plan-shape, P1-324 EXPLAIN extensions/auto_explain. Contrib 114/165 (pg_visibility flaked, passes alone -> P1-342), regress 241/243, isolation 139/139, unit 350 ok.
