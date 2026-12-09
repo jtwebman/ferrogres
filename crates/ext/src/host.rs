@@ -1,0 +1,132 @@
+//! For the server, not extensions: the API's types to and from the
+//! server's. Datums share their bytes; a server error keeps the original,
+//! so it converts back unchanged.
+
+use crate::{Arg, CaseMode, Datum, Error, Level, Msg, Repr, SqlState, array::Elem};
+use errors::{PgError, Severity};
+use std::sync::Arc;
+
+/// A server datum as the API's.
+pub fn datum(d: &types::Datum) -> Datum {
+    match d.as_arc() {
+        Some(b) => Datum::from_bytes(b.clone()),
+        None => Datum::from_word(d.word()),
+    }
+}
+
+/// The server's datum for an API one.
+pub fn host_datum(d: Datum) -> types::Datum {
+    match d.0 {
+        Repr::Word(w) => types::Datum::ByVal(w),
+        Repr::Bytes(b) => types::Datum::ByRef(b),
+    }
+}
+
+/// [`datum`] of each argument.
+pub fn datums(a: &[types::Datum]) -> Vec<Datum> {
+    a.iter().map(datum).collect()
+}
+
+/// [`datum`] of each argument, NULLs kept.
+pub fn opt_datums(a: &[Option<types::Datum>]) -> Vec<Option<Datum>> {
+    a.iter().map(|d| d.as_ref().map(datum)).collect()
+}
+
+/// A server error as the API's.
+pub fn error(e: PgError) -> Error {
+    Error {
+        level: match e.severity {
+            Severity::Error | Severity::Fatal | Severity::Panic => Level::Error,
+            Severity::Warning => Level::Warning,
+            _ => Level::Notice,
+        },
+        code: SqlState(e.code.0),
+        message: msg(&e.message),
+        detail: e.detail.as_ref().map(msg),
+        hint: e.hint.as_ref().map(msg),
+        host: Some(Arc::new(e)),
+    }
+}
+
+fn msg(m: &errors::Msg) -> Msg {
+    let args = (m.args.iter())
+        .filter_map(|a| {
+            Some(match a {
+                errors::Arg::Str(s) => Arg::Str(s.clone()),
+                errors::Arg::Int(v) => Arg::Int(*v),
+                errors::Arg::UInt(v) => Arg::UInt(*v),
+                errors::Arg::Float(v) => Arg::Float(*v),
+                errors::Arg::Msg(m) => Arg::Str(m.render()),
+                errors::Arg::Plural(..) => return None,
+            })
+        })
+        .collect();
+    Msg { id: m.id, args }
+}
+
+/// The server's error for an API one.
+pub fn host_error(e: Error) -> PgError {
+    if let Some(h) = e.host.and_then(|h| h.downcast::<PgError>().ok()) {
+        return Arc::try_unwrap(h).unwrap_or_else(|h| (*h).clone());
+    }
+    let severity = match e.level {
+        Level::Notice => Severity::Notice,
+        Level::Warning => Severity::Warning,
+        Level::Error => Severity::Error,
+    };
+    let mut p = PgError::new(
+        severity,
+        errors::SqlState(e.code.0),
+        e.message.id,
+        host_args(e.message.args),
+    );
+    p.detail = e.detail.map(host_msg);
+    p.hint = e.hint.map(host_msg);
+    p
+}
+
+fn host_msg(m: Msg) -> errors::Msg {
+    errors::Msg {
+        id: m.id,
+        args: host_args(m.args),
+    }
+}
+
+fn host_args(a: Vec<Arg>) -> Vec<errors::Arg> {
+    (a.into_iter())
+        .map(|a| match a {
+            Arg::Str(s) => errors::Arg::Str(s),
+            Arg::Int(v) => errors::Arg::Int(v),
+            Arg::UInt(v) => errors::Arg::UInt(v),
+            Arg::Float(v) => errors::Arg::Float(v),
+        })
+        .collect()
+}
+
+/// A server result as the API's.
+pub fn result<T>(r: errors::Result<T>) -> crate::Result<T> {
+    r.map_err(error)
+}
+
+/// An API result as the server's.
+pub fn host_result<T>(r: crate::Result<T>) -> errors::Result<T> {
+    r.map_err(host_error)
+}
+
+pub fn case_mode(m: types::CaseMode) -> CaseMode {
+    CaseMode::from_u8(m as u8)
+}
+
+pub(crate) fn host_case_mode(m: CaseMode) -> types::CaseMode {
+    types::CaseMode::from_u8(m as u8)
+}
+
+pub(crate) fn elem(e: &Elem) -> types::array::Elem {
+    types::array::Elem {
+        typ: e.typ,
+        len: e.len,
+        byval: e.byval,
+        align: e.align,
+        delim: e.delim,
+    }
+}

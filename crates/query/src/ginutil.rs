@@ -62,6 +62,44 @@ pub(crate) fn insert(cx: &ExecCx, g: &GinInfo, e: &[Key], tid: Tid) -> Result<()
     gin::fast::insert(cx.xact, &g.ix, e, tid, limit, work_mem)
 }
 
+/// An extension-API GIN opclass as the server's; its query rides in
+/// `GinQuery::extra`.
+struct ExtGin(Box<dyn ext::gin::GinOpclass>);
+
+fn ext_query(q: &GinQuery) -> &ext::gin::GinQuery {
+    q.extra
+        .downcast_ref()
+        .expect("GIN query of an extension opclass")
+}
+
+impl GinOpclass for ExtGin {
+    fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
+        let keys = ext::host::host_result(self.0.extract_value(&ext::host::datum(v)))?;
+        Ok(keys
+            .into_iter()
+            .map(|k| k.map(ext::host::host_datum))
+            .collect())
+    }
+    fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
+        let q = ext::host::host_result(self.0.extract_query(&ext::host::datum(q), strategy))?;
+        Ok(GinQuery {
+            entries: (q.entries.iter().cloned())
+                .map(|k| k.map(ext::host::host_datum))
+                .collect(),
+            partial: q.partial.clone(),
+            search_mode: q.search_mode,
+            extra: Box::new(q),
+        })
+    }
+    fn consistent(&self, q: &GinQuery, strategy: u16, check: &[bool]) -> Result<bool> {
+        ext::host::host_result(self.0.consistent(ext_query(q), strategy, check))
+    }
+    fn compare_partial(&self, q: &GinQuery, i: usize, key: &Datum, strategy: u16) -> Result<i32> {
+        let key = ext::host::datum(key);
+        ext::host::host_result(self.0.compare_partial(ext_query(q), i, &key, strategy))
+    }
+}
+
 fn unsupported(name: &str) -> errors::PgError {
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -75,7 +113,7 @@ pub(crate) fn column_opclass(
     cat: &CatalogSnapshot,
     opclass: Oid,
     keytype: Oid,
-    ecx: &dyn ext::Cx,
+    ecx: &crate::funccmds::ExtCx,
 ) -> Result<(Box<dyn GinOpclass>, bool)> {
     let o = cat.opclass(opclass).ok_or_else(|| {
         error!(
@@ -95,9 +133,16 @@ pub(crate) fn column_opclass(
     };
     let ext = ext_of(p).or_else(|| {
         let q = cat.amproc(fam, t, t, 3).and_then(|q| cat.proc(q.amproc))?;
-        ext_of(q).filter(|f| matches!(f, ext::Function::Gin(_)))
+        ext_of(q).filter(|f| {
+            matches!(
+                f,
+                ext::Function::Gin(_) | ext::Function::Old(ext::old::Function::Gin(_))
+            )
+        })
     });
     let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
+        Box::new(ExtGin(ext::host::host_result(f(ecx))?))
+    } else if let Some(ext::Function::Old(ext::old::Function::Gin(f))) = ext {
         f(ecx)?
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
@@ -111,7 +156,7 @@ pub(crate) fn gin_info(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
     index: Oid,
-    ecx: &dyn ext::Cx,
+    ecx: &crate::funccmds::ExtCx,
 ) -> Result<GinInfo> {
     let rel = cat.rel(index).ok_or_else(|| {
         error!(

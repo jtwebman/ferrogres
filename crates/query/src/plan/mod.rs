@@ -3542,9 +3542,9 @@ pub(crate) fn fold_consts(cat: &CatalogSnapshot, e: &mut Expr) {
         }
         None
     } else {
-        let Some(f) = cat.builtin(funcid) else { return };
+        let Some(f) = cat.support(funcid) else { return };
         let vals: Vec<types::Datum> = vals.into_iter().flatten().collect();
-        match f(&vals) {
+        match f.call(&vals) {
             Ok(d) => Some(d),
             Err(_) => return,
         }

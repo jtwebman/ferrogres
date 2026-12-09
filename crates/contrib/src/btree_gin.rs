@@ -3,12 +3,12 @@
 //! cross-type conversions and comparison functions, indexed by the right
 //! operand's type code in the high bits of the strategy number).
 
-use ext::datetime::{
+use ext::old::datetime::{
     DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
     timestamp_cmp_timestamptz_internal, timestamp2timestamptz_opt, timestamptz2timestamp_opt,
 };
-use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_DEFAULT};
-use ext::{
+use ext::old::gin::{GinOpclass, GinQuery, SEARCH_MODE_DEFAULT};
+use ext::old::{
     BuiltinCx, DateTimeConfig, Datum, Function, Library, PgError, Registry, Result, builtin,
     builtin_cx, error, sqlstate,
 };
@@ -129,12 +129,12 @@ fn kind_of(ty: &str) -> Option<Kind> {
         "interval" => kind!(|| Datum::from_bytes(Interval::NOBEGIN.to_bytes().to_vec()), [None], ["interval_cmp"]),
         "macaddr" => kind!(|| zeros(6), [None], ["macaddr_cmp"]),
         "macaddr8" => kind!(|| zeros(8), [None], ["macaddr8_cmp"]),
-        "inet" | "cidr" => kind!(|| Datum::from_bytes(ext::network::inet_in("0.0.0.0/0").expect("inet")), [None], ["network_cmp"]),
+        "inet" | "cidr" => kind!(|| Datum::from_bytes(ext::old::network::inet_in("0.0.0.0/0").expect("inet")), [None], ["network_cmp"]),
         "text" => kind!(empty, [None, Some(cvt_name_text)], ["bttextcmp", "btnametextcmp"]),
         "bpchar" => kind!(empty, [None], ["bpcharcmp"]),
         "char" => kind!(|| Datum::from_char(0), [None], ["btcharcmp"]),
         "bytea" => kind!(empty, [None], ["byteacmp"]),
-        "bit" | "varbit" => kind!(|| Datum::from_bytes(ext::varbit::varbit_in("", -1).expect("varbit")), [None], ["bitcmp"]),
+        "bit" | "varbit" => kind!(|| Datum::from_bytes(ext::old::varbit::varbit_in("", -1).expect("varbit")), [None], ["bitcmp"]),
         // a zero-length value stands for the leftmost numeric (gin_numeric_cmp)
         "numeric" => kind!(empty, [None], ["numeric_cmp"]),
         // enum OID 0 is the leftmost (gin_enum_cmp)
@@ -149,7 +149,7 @@ fn kind_of(ty: &str) -> Option<Kind> {
 
 #[derive(Clone, Copy)]
 enum Cmp {
-    Plain(ext::Builtin),
+    Plain(ext::old::Builtin),
     Cx(BuiltinCx),
 }
 
@@ -304,7 +304,7 @@ macro_rules! per_type {
 }
 
 fn register(r: &mut Registry) {
-    r.strict(&[
+    r.old_strict(&[
         ("gin_numeric_cmp", numeric_cmp),
         ("gin_enum_cmp", enum_cmp),
         ("gin_btree_consistent", unsupported),

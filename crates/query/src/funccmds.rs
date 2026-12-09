@@ -19,11 +19,11 @@ use crate::utility::UtilityResult;
 use crate::{Column, QueryCtx};
 use catalog::{CatalogSnapshot, PgProc, ProcDef, SQL_LANGUAGE_ID};
 use errors::{Arg, Msg, PgError, Result, args, error, report, sqlstate};
-use ext::Datum;
 use parser::ast::{
     self, DefElem, FunctionParameterMode as M, Node, ObjectType, ObjectWithArgs, Stmt, TypeName,
 };
 use storage::Oid;
+use types::Datum;
 
 const FUNC_MAX_ARGS: usize = 100;
 const INTERNAL_LANGUAGE_ID: Oid = 12;
@@ -121,11 +121,7 @@ pub(crate) fn ext_function(
     probin: &str,
     symbol: &str,
 ) -> Option<ext::Function> {
-    let db = ext::Database {
-        case_mode: cat.case_mode(100),
-        libc_collate: cat.libc_collate(100).is_some(),
-    };
-    ext::lookup(contrib::LIBRARIES, db, probin, symbol)
+    ext::lookup(contrib::LIBRARIES, cat.ext_database(), probin, symbol)
 }
 
 /// The session as an extension sees it (`io` is `None` with no session, as
@@ -218,7 +214,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         Ok(Some(env.guc.guc()))
     }
 
-    /// The columns of `typ` for a [`ext::Record`] with the typmods the
+    /// The columns of `typ` for a [`ext::old::Record`] with the typmods the
     /// catalog knows (`record`: none).
     fn columns(
         &self,
@@ -246,7 +242,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
     }
 }
 
-impl ext::Cx for ExtCx<'_, '_> {
+impl ext::old::Cx for ExtCx<'_, '_> {
     fn guc(&self, name: &str) -> Result<Option<String>> {
         // parse analysis has no session: the snapshot in the DateTimeConfig
         if let Some(io) = self.io.filter(|io| io.env.is_none()) {
@@ -279,23 +275,28 @@ impl ext::Cx for ExtCx<'_, '_> {
         base == catalog::pseudo::RECORD || io.cat.typ(base).is_some_and(|t| t.typtype == b'c')
     }
 
-    fn deform(&self, d: &Datum) -> Result<ext::Record> {
+    fn deform(&self, d: &Datum) -> Result<ext::old::Record> {
         let io = self.io()?;
         let r = catalog::record::deform(io.cat, d)?;
         let cols = self.columns(io, r.typid, &r.desc);
-        Ok(ext::Record::new(r.typid, cols, r.vals, Box::new(r.desc)))
+        Ok(ext::old::Record::new(
+            r.typid,
+            cols,
+            r.vals,
+            Box::new(r.desc),
+        ))
     }
 
-    fn null_record(&self, typ: Oid) -> Result<ext::Record> {
+    fn null_record(&self, typ: Oid) -> Result<ext::old::Record> {
         let io = self.io()?;
         let t = io.cat.base_type(typ);
         let desc = catalog::record::named_desc(io.cat, t)?;
         let cols = self.columns(io, t, &desc);
         let vals = vec![None; desc.len()];
-        Ok(ext::Record::new(t, cols, vals, Box::new(desc)))
+        Ok(ext::old::Record::new(t, cols, vals, Box::new(desc)))
     }
 
-    fn form(&self, rec: &ext::Record) -> Result<Datum> {
+    fn form(&self, rec: &ext::old::Record) -> Result<Datum> {
         let io = self.io()?;
         let desc = rec
             .host::<Vec<storage::heap::Attr>>()
@@ -395,23 +396,23 @@ impl ext::Cx for ExtCx<'_, '_> {
     fn query(
         &self,
         sql: &str,
-        params: &[ext::Param],
+        params: &[ext::old::Param],
         read_only: bool,
         limit: u64,
-    ) -> Result<ext::QueryResult> {
+    ) -> Result<ext::old::QueryResult> {
         use crate::spi::SpiKind;
         let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = params.iter().cloned().unzip();
         let r = self
             .spi(read_only)?
             .execute_with_args(sql, &types, &vals, limit)?;
-        Ok(ext::QueryResult {
+        Ok(ext::old::QueryResult {
             command: match r.kind {
-                SpiKind::Select => ext::Command::Select,
-                SpiKind::Insert => ext::Command::Insert,
-                SpiKind::Update => ext::Command::Update,
-                SpiKind::Delete => ext::Command::Delete,
-                SpiKind::Merge => ext::Command::Merge,
-                SpiKind::Utility => ext::Command::Utility,
+                SpiKind::Select => ext::old::Command::Select,
+                SpiKind::Insert => ext::old::Command::Insert,
+                SpiKind::Update => ext::old::Command::Update,
+                SpiKind::Delete => ext::old::Command::Delete,
+                SpiKind::Merge => ext::old::Command::Merge,
+                SpiKind::Utility => ext::old::Command::Utility,
             },
             columns: (r.columns.into_iter())
                 .map(|c| ext::Column {
@@ -444,6 +445,63 @@ impl ext::Cx for ExtCx<'_, '_> {
             guc::Action::Set,
         )?;
         Ok(())
+    }
+}
+
+/// The extension API's session handle: [`ext::old::Cx`]'s answers in the
+/// API's types.
+impl ext::Cx for ExtCx<'_, '_> {
+    fn guc(&self, name: &str) -> ext::Result<Option<String>> {
+        ext::host::result(ext::old::Cx::guc(self, name))
+    }
+
+    fn set_guc(&self, name: &str, value: &str) -> ext::Result<()> {
+        ext::host::result(ext::old::Cx::set_guc(self, name, value))
+    }
+
+    fn notice(&self, notice: ext::Error) {
+        ext::old::Cx::notice(self, ext::host::host_error(notice))
+    }
+}
+
+/// An extension's function with the session, either API.
+#[derive(Clone, Copy)]
+pub enum ExtFn {
+    Old(ext::old::CxFn),
+    New(ext::CxFn),
+}
+
+impl ExtFn {
+    pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<Option<Datum>> {
+        match self {
+            ExtFn::Old(f) => f(cx, args),
+            ExtFn::New(f) => ext::host::host_result(f(cx, &ext::host::opt_datums(args)))
+                .map(|r| r.map(ext::host::host_datum)),
+        }
+    }
+}
+
+/// An extension's set-returning function, either API.
+#[derive(Clone, Copy)]
+pub enum ExtSetFn {
+    Old(ext::old::CxSetFn),
+    New(ext::CxSetFn),
+}
+
+impl ExtSetFn {
+    pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ext::old::Rows> {
+        match self {
+            ExtSetFn::Old(f) => f(cx, args),
+            ExtSetFn::New(f) => {
+                let rows = ext::host::host_result(f(cx, &ext::host::opt_datums(args)))?;
+                Ok(Box::new(rows.map(|r| {
+                    let r = ext::host::host_result(r)?;
+                    Ok(r.into_iter()
+                        .map(|d| d.map(ext::host::host_datum))
+                        .collect())
+                })))
+            }
+        }
     }
 }
 

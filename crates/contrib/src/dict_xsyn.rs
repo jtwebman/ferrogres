@@ -2,8 +2,8 @@
 //! expands a word to its synonyms from a rules file.
 
 use crate::template_stub;
-use ext::tsearch::{DefElem, DictEnv, TemplateDict, TsLexeme};
-use ext::{Function, Library, Registry, Result, error, sqlstate, util};
+use ext::old::tsearch::{DefElem, DictEnv, TemplateDict, TsLexeme};
+use ext::old::{Function, Library, Registry, Result, error, sqlstate, util};
 
 pub const LIBRARY: Library = Library {
     name: "dict_xsyn",

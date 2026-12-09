@@ -12,14 +12,14 @@
 //! ponytail: text keys compare bytewise (C collation) and assume a UTF-8
 //! database for the common-prefix length.
 
-use ext::datetime::{
+use ext::old::datetime::{
     Interval, TimeTz, date, interval_cmp, interval_mi, interval_um, timestamp_mi,
     timestamp_not_finite,
 };
-use ext::gist::{GistOpclass, Split};
-use ext::util::pg_qsort;
-use ext::varbit::bitcmp;
-use ext::{
+use ext::old::gist::{GistOpclass, Split};
+use ext::old::util::pg_qsort;
+use ext::old::varbit::bitcmp;
+use ext::old::{
     Datum, Function, GistBuild, Library, Oid, PgError, Registry, Result, error, float4_cmp,
     float8_cmp, numeric_cmp, sqlstate,
 };
@@ -1206,7 +1206,7 @@ macro_rules! per_type {
             concat!("gbt_", $ty, "_consistent"),
             Function::GistIndexed(|_, b| gist_of($ty, b)),
         );
-        $r.strict(&[
+        $r.old_strict(&[
             (concat!("gbt_", $ty, "_union"), unsupported),
             (concat!("gbt_", $ty, "_compress"), unsupported),
             (concat!("gbt_", $ty, "_decompress"), unsupported),
@@ -1221,7 +1221,7 @@ macro_rules! per_type {
 }
 
 fn register(r: &mut Registry) {
-    r.strict(&[
+    r.old_strict(&[
         ("gbtreekey_in", gbtreekey_in),
         ("gbtreekey_out", gbtreekey_out),
         ("gist_translate_cmptype_btree", translate_cmptype),

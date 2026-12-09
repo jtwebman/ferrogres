@@ -388,7 +388,7 @@ impl CatalogSnapshot {
             "enum_cmp" => Some(self.enum_cmp_support(t)),
             "range_cmp" => Some(self.range_cmp_support(t, false)?),
             "multirange_cmp" => Some(self.range_cmp_support(t, true)?),
-            _ => self.builtin(proc).map(Support::from),
+            _ => self.support(proc),
         })
     }
 
@@ -585,7 +585,7 @@ impl CatalogSnapshot {
         let opc = self.default_opclass(t, HASH_AM).ok()??;
         let opc = self.opclass(opc)?;
         let p = self.amproc(opc.opcfamily, opc.opcintype, opc.opcintype, 1)?;
-        self.builtin(p.amproc).map(Support::from)
+        self.support(p.amproc)
     }
 
     /// The extended hash function (hash support function 2) of the default
@@ -658,7 +658,7 @@ impl CatalogSnapshot {
                     a[1].as_i64() as u64,
                 ) as i64))
             })),
-            _ => self.builtin(proc).map(Support::from),
+            _ => self.support(proc),
         })
     }
 

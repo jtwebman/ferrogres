@@ -31,12 +31,9 @@ impl CatalogSnapshot {
     /// `proc` (`pg_ts_template.tmplinit`) when its library provides it.
     pub fn ts_ext_init(&self, proc: Oid) -> Option<types::tsearch::dict::TemplateInit> {
         let p = self.proc(proc)?;
-        let db = ext::Database {
-            case_mode: self.case_mode(100),
-            libc_collate: self.libc_collate(100).is_some(),
-        };
+        let db = self.ext_database();
         match ext::lookup(contrib::LIBRARIES, db, p.probin.as_deref()?, &p.prosrc)? {
-            ext::Function::TsInit(f) => Some(f),
+            ext::Function::Old(ext::old::Function::TsInit(f)) => Some(f),
             _ => None,
         }
     }

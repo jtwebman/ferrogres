@@ -2,8 +2,8 @@
 //! strips accents by a rules file, and the `unaccent()` functions.
 
 use crate::template_stub;
-use ext::tsearch::{DefElem, DictEnv, TSL_FILTER, TemplateDict, TsLexeme};
-use ext::{Cx, Datum, Function, Library, Registry, Result, error, sqlstate};
+use ext::old::tsearch::{DefElem, DictEnv, TSL_FILTER, TemplateDict, TsLexeme};
+use ext::old::{Cx, Datum, Function, Library, Registry, Result, error, sqlstate};
 use std::collections::HashMap;
 
 pub const LIBRARY: Library = Library {

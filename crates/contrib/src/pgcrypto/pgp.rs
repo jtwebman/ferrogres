@@ -13,43 +13,43 @@
 // unicode-mode does no recoding (the database is assumed UTF8).
 
 use super::{Block, new_block};
-use ext::errors::report;
+use ext::report;
 use ext::{Datum, Result, digest};
-use ext::{PgError, error, sqlstate};
+use ext::{Error, error, sqlstate};
 use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib};
 use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
 use num_bigint::BigUint;
 use sha1::Digest as _;
 
-type R<T> = std::result::Result<T, PgError>;
+type R<T> = std::result::Result<T, Error>;
 
 // ---- errors (px.c px_strerror texts) ----
 
-fn px(m: &'static str) -> PgError {
+fn px(m: &'static str) -> Error {
     error!(sqlstate::EXTERNAL_ROUTINE_INVOCATION_EXCEPTION, "%s", m)
 }
-fn corrupt() -> PgError {
+fn corrupt() -> Error {
     px("Wrong key or corrupt data")
 }
-fn corrupt_armor() -> PgError {
+fn corrupt_armor() -> Error {
     px("Corrupt ascii-armor")
 }
-fn arg_err() -> PgError {
+fn arg_err() -> Error {
     px("Illegal argument to function")
 }
-fn bug() -> PgError {
+fn bug() -> Error {
     px("pgcrypto bug")
 }
-fn unsupported_cipher() -> PgError {
+fn unsupported_cipher() -> Error {
     px("Unsupported cipher algorithm")
 }
-fn unsupported_hash() -> PgError {
+fn unsupported_hash() -> Error {
     px("Unsupported digest algorithm")
 }
-fn math_failed() -> PgError {
+fn math_failed() -> Error {
     px("Math operation failed")
 }
-fn no_random() -> PgError {
+fn no_random() -> Error {
     error!(
         sqlstate::INTERNAL_ERROR,
         "could not generate a random number"
@@ -64,7 +64,7 @@ fn random(buf: &mut [u8]) -> R<()> {
 #[derive(Default)]
 struct Dbg {
     on: bool,
-    notices: Vec<PgError>,
+    notices: Vec<Error>,
 }
 
 impl Dbg {
@@ -1376,7 +1376,7 @@ fn init_work(is_text: bool, args: Option<&[u8]>) -> R<(Ctx, Expect)> {
 }
 
 /// `check_expect`
-fn check_expect(ctx: &Ctx, ex: &Expect, out: &mut Vec<PgError>) {
+fn check_expect(ctx: &Ctx, ex: &Expect, out: &mut Vec<Error>) {
     let mut chk = |name: &str, want: i32, got: i32| {
         if want >= 0 && want != got {
             out.push(report!(
@@ -2026,7 +2026,7 @@ fn encrypt_internal(
     data: &[u8],
     key: &[u8],
     args: Option<&[u8]>,
-    notices: &mut Vec<PgError>,
+    notices: &mut Vec<Error>,
 ) -> R<Datum> {
     let (mut ctx, _ex) = init_work(is_text, args)?;
     let mut r = if is_pub {
@@ -2057,7 +2057,7 @@ fn decrypt_internal(
     key: &[u8],
     psw: Option<&[u8]>,
     args: Option<&[u8]>,
-    notices: &mut Vec<PgError>,
+    notices: &mut Vec<Error>,
 ) -> R<Datum> {
     let (mut ctx, ex) = init_work(need_text, args)?;
     let mut r = if is_pub {
@@ -2094,8 +2094,8 @@ type Headers = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 fn key_value_arrays(k: &Datum, v: &Datum) -> R<Headers> {
     use ext::array::Array;
     let (ka, va) = (
-        Array::decode(k.as_bytes(), &crate::hstore::TEXT)?,
-        Array::decode(v.as_bytes(), &crate::hstore::TEXT)?,
+        Array::decode(k.as_bytes(), &ext::array::TEXT)?,
+        Array::decode(v.as_bytes(), &ext::array::TEXT)?,
     );
     if ka.ndim() > 1 || ka.ndim() != va.ndim() {
         return Err(error!(
@@ -2166,7 +2166,7 @@ fn key_value_arrays(k: &Datum, v: &Datum) -> R<Headers> {
 
 /// The pgp_* and armor symbols; `notices` gets the debug and `expect-*`
 /// NOTICEs (also when the call fails). `None`: not one of ours.
-pub fn call(symbol: &str, a: &[Datum], notices: &mut Vec<PgError>) -> Option<Result<Datum>> {
+pub fn call(symbol: &str, a: &[Datum], notices: &mut Vec<Error>) -> Option<Result<Datum>> {
     let arg = |i: usize| a.get(i).map(|d| d.as_bytes());
     Some(match symbol {
         "pgp_sym_encrypt_text" | "pgp_sym_encrypt_bytea" => encrypt_internal(

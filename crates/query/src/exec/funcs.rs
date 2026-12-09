@@ -74,7 +74,7 @@ pub type SetFn = fn(&FnCx, &[Option<Datum>]) -> Result<Rows>;
 pub enum Native {
     Scalar(ScalarFn),
     /// A set-returning function of an extension ([`ext::Function::WithCxSet`]).
-    ExtSet(ext::CxSetFn),
+    ExtSet(crate::funccmds::ExtSetFn),
     /// Rows of the function's result columns: set-returning functions,
     /// and functions returning a record (one row).
     Set(SetFn),

@@ -2,8 +2,8 @@
 //! float4 lower, float4 upper, then the chars l_sigd, u_sigd, l_ext, u_ext)
 //! and its GiST opclass.
 
-use ext::gist::{GistOpclass, Split};
-use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use ext::old::gist::{GistOpclass, Split};
+use ext::old::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
 use std::sync::Arc;
 
 pub const LIBRARY: Library = Library {
@@ -187,7 +187,7 @@ impl<'a> Parser<'a> {
     }
     fn float(&mut self, f: &str) -> Result<f32> {
         // seg_atof: float4in_internal
-        ext::float4in(f)
+        ext::old::float4in(f)
     }
     /// `boundary: SEGFLOAT | EXTENSION SEGFLOAT`
     fn boundary(&mut self) -> Result<Bnd> {
@@ -601,9 +601,9 @@ fn register(r: &mut Registry) {
             }
         };
     }
-    r.strict(&[
+    r.old_strict(&[
         ("seg_in", |a| {
-            Ok(parse(ext::verify_utf8(a[0].as_bytes())?)?.datum())
+            Ok(parse(ext::old::verify_utf8(a[0].as_bytes())?)?.datum())
         }),
         ("seg_out", |a| {
             Ok(Datum::from_bytes(out(&Seg::read(&a[0])).into_bytes()))

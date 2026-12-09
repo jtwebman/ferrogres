@@ -14,7 +14,7 @@ use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use des::TdesEde3;
-use ext::{Cx, Datum, Function, Library, Registry, Result, digest, error, errors, sqlstate};
+use ext::{Cx, Datum, Error, Function, Library, Registry, Result, digest, error, sqlstate};
 use sha1::Digest as _;
 
 pub const LIBRARY: Library = Library {
@@ -162,7 +162,7 @@ fn provider_name(b: &[u8]) -> String {
     s
 }
 
-fn cannot_use(name: &str, why: &str) -> errors::PgError {
+fn cannot_use(name: &str, why: &str) -> Error {
     error!(
         sqlstate::INVALID_PARAMETER_VALUE,
         "Cannot use \"%s\": %s", name, why

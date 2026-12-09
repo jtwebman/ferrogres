@@ -2,8 +2,8 @@
 //! coding chart is in `daitch_mokotoff_tables.rs`.
 
 use crate::daitch_mokotoff_tables::LETTER_;
-use ext::array::{Array, Elem};
-use ext::{Cx, Datum, Result, typoid};
+use ext::old::array::{Array, Elem};
+use ext::old::{Cx, Datum, Result, typoid};
 
 /// One or two sequential code digits for: start of name, before a vowel,
 /// any other.

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use storage::gist::scan::{self, Hit, KeyTest, Mode, OrderBy, ScanKey};
 use storage::gist::{GistIndex, build};
 use storage::{Oid, Tid};
+use types::Datum;
 use types::gist::{GistOpclass, RangeOps, RangeType};
 use types::range::Canonical;
 
@@ -30,6 +31,84 @@ fn unsupported(name: &str) -> errors::PgError {
         sqlstate::FEATURE_NOT_SUPPORTED,
         "gist operator class \"%s\" is not supported yet", name
     )
+}
+
+/// An extension-API GiST opclass as the server's.
+struct ExtGist(Arc<dyn ext::gist::GistOpclass>);
+
+impl GistOpclass for ExtGist {
+    fn has_compress(&self) -> bool {
+        self.0.has_compress()
+    }
+    fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
+        to_host(self.0.compress(&ext::host::datum(v), leaf))
+    }
+    fn decompress(&self, k: &Datum) -> Result<Datum> {
+        to_host(self.0.decompress(&ext::host::datum(k)))
+    }
+    fn union(&self, keys: &[&Datum]) -> Result<Datum> {
+        let keys: Vec<ext::Datum> = keys.iter().map(|k| ext::host::datum(k)).collect();
+        to_host(self.0.union(&keys.iter().collect::<Vec<_>>()))
+    }
+    fn penalty(&self, orig: &Datum, add: &Datum) -> Result<f32> {
+        let (o, a) = (ext::host::datum(orig), ext::host::datum(add));
+        ext::host::host_result(self.0.penalty(&o, &a))
+    }
+    fn picksplit(&self, keys: &[Datum]) -> Result<types::gist::Split> {
+        let s = ext::host::host_result(self.0.picksplit(&ext::host::datums(keys)))?;
+        Ok(types::gist::Split {
+            left: s.left,
+            right: s.right,
+            ldatum: ext::host::host_datum(s.ldatum),
+            rdatum: ext::host::host_datum(s.rdatum),
+        })
+    }
+    fn same(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        let (a, b) = (ext::host::datum(a), ext::host::datum(b));
+        ext::host::host_result(self.0.same(&a, &b))
+    }
+    fn consistent(
+        &self,
+        key: &Datum,
+        query: &Datum,
+        strategy: u16,
+        subtype: Oid,
+        leaf: bool,
+    ) -> Result<(bool, bool)> {
+        let (k, q) = (ext::host::datum(key), ext::host::datum(query));
+        ext::host::host_result(self.0.consistent(&k, &q, strategy, subtype, leaf))
+    }
+    fn has_distance(&self) -> bool {
+        self.0.has_distance()
+    }
+    fn distance(
+        &self,
+        key: &Datum,
+        query: &Datum,
+        strategy: u16,
+        subtype: Oid,
+        leaf: bool,
+    ) -> Result<(f64, bool)> {
+        let (k, q) = (ext::host::datum(key), ext::host::datum(query));
+        ext::host::host_result(self.0.distance(&k, &q, strategy, subtype, leaf))
+    }
+    fn has_fetch(&self) -> bool {
+        self.0.has_fetch()
+    }
+    fn fetch(&self, key: &Datum) -> Result<Datum> {
+        to_host(self.0.fetch(&ext::host::datum(key)))
+    }
+    fn has_sortsupport(&self) -> bool {
+        self.0.has_sortsupport()
+    }
+    fn sort_cmp(&self, a: &Datum, b: &Datum) -> Result<std::cmp::Ordering> {
+        let (a, b) = (ext::host::datum(a), ext::host::datum(b));
+        ext::host::host_result(self.0.sort_cmp(&a, &b))
+    }
+}
+
+fn to_host(r: ext::Result<ext::Datum>) -> Result<Datum> {
+    ext::host::host_result(r).map(ext::host::host_datum)
 }
 
 fn lookup_failed(what: &str, oid: Oid) -> errors::PgError {
@@ -89,7 +168,7 @@ pub(crate) fn column_opclass(
     opclass: Oid,
     valtype: Oid,
     attoptions: &[String],
-    ecx: &dyn ext::Cx,
+    ecx: &crate::funccmds::ExtCx,
     natts: usize,
 ) -> Result<Arc<dyn GistOpclass>> {
     let siglen = attoptions
@@ -105,15 +184,20 @@ pub(crate) fn column_opclass(
         .ok_or_else(|| unsupported(&o.opcname))?;
     let vt = cat.base_type(valtype);
     match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
-        Some(ext::Function::Gist(f)) => return f(ecx, attoptions),
-        Some(ext::Function::GistIndexed(f)) => {
+        Some(ext::Function::Gist(f)) => {
+            return Ok(Arc::new(ExtGist(ext::host::host_result(f(
+                ecx, attoptions,
+            ))?)));
+        }
+        Some(ext::Function::Old(ext::old::Function::Gist(f))) => return f(ecx, attoptions),
+        Some(ext::Function::Old(ext::old::Function::GistIndexed(f))) => {
             // btree_gist's enum opclass needs the type's sort order
             let enum_order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
                 cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
             } else {
                 Vec::new()
             };
-            let b = ext::GistBuild {
+            let b = ext::old::GistBuild {
                 options: attoptions,
                 natts,
                 enum_order: &enum_order,
@@ -173,7 +257,7 @@ fn gist_index_in(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
     index: Oid,
-    ecx: &dyn ext::Cx,
+    ecx: &crate::funccmds::ExtCx,
 ) -> Result<GistIndex> {
     let rel = cat
         .rel(index)

@@ -17,7 +17,7 @@ use crate::nodes::*;
 use catalog::{CatalogSnapshot, Tuple};
 use std::borrow::Cow;
 use storage::Oid;
-use types::{Builtin, Datum, typoid};
+use types::{Datum, Support, typoid};
 
 /// pg_statistic column positions (Anum_pg_statistic_* - 1).
 const STANULLFRAC: usize = 3;
@@ -115,8 +115,8 @@ pub(crate) fn slot_numbers(
 }
 
 /// The built-in implementation of operator `opno`.
-pub(crate) fn op_fn(cat: &CatalogSnapshot, opno: Oid) -> Option<Builtin> {
-    cat.oper(opno).and_then(|o| cat.builtin(o.oprcode))
+pub(crate) fn op_fn(cat: &CatalogSnapshot, opno: Oid) -> Option<Support> {
+    cat.oper(opno).and_then(|o| cat.support(o.oprcode))
 }
 
 /// `statistic_proc_security_check`: `opno`'s function may see the values
@@ -128,8 +128,8 @@ fn proc_ok(cat: &CatalogSnapshot, s: &ColStat, opno: Oid) -> bool {
             .is_some_and(|p| p.proleakproof)
 }
 
-fn call(f: Builtin, a: &Datum, b: &Datum) -> bool {
-    f(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
+fn call(f: &Support, a: &Datum, b: &Datum) -> bool {
+    f.call(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
 }
 
 pub(super) fn nullfrac(st: Option<ColStat>) -> f64 {
@@ -162,9 +162,9 @@ pub(crate) fn var_eq_const(
             });
         let hit = mcv.values.iter().position(|m| {
             if varonleft {
-                call(f, m, c)
+                call(&f, m, c)
             } else {
-                call(f, c, m)
+                call(&f, c, m)
             }
         });
         match hit {
@@ -242,13 +242,13 @@ pub(crate) fn scalarineqsel(
         slot(cat, s.relid, s.attno, s.inh, STATISTIC_KIND_MCV).filter(|_| proc_ok(cat, &s, opno))
     {
         for (val, n) in m.values.iter().zip(&m.numbers) {
-            if call(f, val, cv) {
+            if call(&f, val, cv) {
                 mcv_selec += n;
             }
             sumcommon += n;
         }
     }
-    let hist_selec = ineq_histogram_selectivity(cat, v, &s, opno, f, isgt, iseq, c);
+    let hist_selec = ineq_histogram_selectivity(cat, v, &s, opno, &f, isgt, iseq, c);
     let mut selec = 1.0 - nullfrac(st) - sumcommon;
     selec *= if hist_selec >= 0.0 { hist_selec } else { 0.5 };
     selec += mcv_selec;
@@ -271,7 +271,7 @@ fn ineq_histogram_selectivity(
     v: &Var,
     s: &ColStat,
     opno: Oid,
-    f: Builtin,
+    f: &Support,
     isgt: bool,
     iseq: bool,
     c: &Const,
@@ -593,7 +593,7 @@ pub(crate) fn eqjoinsel_inner(
         let selec = (1.0 - nf1) * (1.0 - nf2);
         return Some(selec / nd1.max(nd2));
     };
-    let (hm1, hm2, nmatches, mut matchprodfreq) = find_matches(f, &m1, &m2);
+    let (hm1, hm2, nmatches, mut matchprodfreq) = find_matches(&f, &m1, &m2);
     matchprodfreq = matchprodfreq.clamp(0.0, 1.0);
     let sum = |m: &Slot, hm: &[bool], want: bool| -> f64 {
         let s: f64 = m
@@ -670,7 +670,7 @@ pub(crate) fn eqjoinsel_semi(
     let clamped = (m2.values.len() as f64).min(nd2).max(0.0) as usize;
     m2.values.truncate(clamped);
     m2.numbers.truncate(clamped);
-    let (hm1, _, nmatches, _) = find_matches(f, &m1, &m2);
+    let (hm1, _, nmatches, _) = find_matches(&f, &m1, &m2);
     let matchfreq1: f64 = m1
         .numbers
         .iter()
@@ -696,7 +696,7 @@ pub(crate) fn eqjoinsel_semi(
 
 /// `eqjoinsel_find_matches`: which MCVs of each side match one of the
 /// other's, how many pairs, and the pairs' frequency.
-fn find_matches(f: Builtin, m1: &Slot, m2: &Slot) -> (Vec<bool>, Vec<bool>, usize, f64) {
+fn find_matches(f: &Support, m1: &Slot, m2: &Slot) -> (Vec<bool>, Vec<bool>, usize, f64) {
     let mut hm1 = vec![false; m1.values.len()];
     let mut hm2 = vec![false; m2.values.len()];
     let (mut n, mut freq) = (0, 0.0);
@@ -770,7 +770,7 @@ pub(crate) fn patternsel(
                 let n = h.values.len();
                 let m = h.values[1..n - 1]
                     .iter()
-                    .filter(|x| call(f, x, pattern))
+                    .filter(|x| call(&f, x, pattern))
                     .count();
                 m as f64 / (n - 2) as f64
             }
@@ -783,7 +783,7 @@ pub(crate) fn patternsel(
                 // prefix_selectivity
                 let ge = op_fn(cat, geopr)?;
                 let p =
-                    ineq_histogram_selectivity(cat, v, &s, geopr, ge, true, true, &konst(prefix));
+                    ineq_histogram_selectivity(cat, v, &s, geopr, &ge, true, true, &konst(prefix));
                 if p < 0.0 {
                     super::cost::DEFAULT_MATCH_SEL
                 } else {
@@ -795,7 +795,7 @@ pub(crate) fn patternsel(
                             v,
                             &s,
                             ltopr,
-                            lt,
+                            &lt,
                             false,
                             false,
                             &konst(&g),
@@ -819,7 +819,7 @@ pub(crate) fn patternsel(
             .filter(|_| proc_ok(cat, &s, opno))
         {
             for (val, n) in m.values.iter().zip(&m.numbers) {
-                if call(f, val, pattern) {
+                if call(&f, val, pattern) {
                     mcv_selec += n;
                 }
                 sumcommon += n;
@@ -863,10 +863,10 @@ fn variable_range(
             match range {
                 None => *range = Some((v.clone(), v.clone())),
                 Some((lo, hi)) => {
-                    if call(f, v, lo) {
+                    if call(&f, v, lo) {
                         *lo = v.clone();
                     }
-                    if call(f, hi, v) {
+                    if call(&f, hi, v) {
                         *hi = v.clone();
                     }
                 }

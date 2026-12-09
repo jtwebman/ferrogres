@@ -25,7 +25,8 @@ pub enum ExprState {
         strict: bool,
         args: Vec<ExprState>,
     },
-    /// A string comparison under an ICU collation (`collated_builtin`).
+    /// A string comparison under an ICU collation (`collated_builtin`), or
+    /// a strict function on the extension API.
     Collated {
         f: types::Support,
         strict: bool,
@@ -53,7 +54,7 @@ pub enum ExprState {
     Native(Box<NativeCall>),
     /// An extension's function with the session ([`ext::Function::WithCx`]).
     Ext {
-        f: ext::CxFn,
+        f: crate::funccmds::ExtFn,
         strict: bool,
         args: Vec<ExprState>,
         argtypes: Vec<Oid>,
@@ -232,8 +233,8 @@ pub struct SubscriptState {
     jsonb: Option<Vec<bool>>,
     /// raw_array_subscript_handler: the container's fixed `typlen`.
     fixed: Option<i32>,
-    /// An extension's subscripting handler ([`ext::Subscripting`]).
-    ext: Option<std::sync::Arc<dyn ext::Subscripting>>,
+    /// An extension's subscripting handler ([`ext::old::Subscripting`]).
+    ext: Option<std::sync::Arc<dyn ext::old::Subscripting>>,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -356,7 +357,7 @@ impl SetCall {
                 };
                 f(&cx, &vals)?
             }
-            SetImpl::Ext(f) => f(&crate::funccmds::ExtCx::set_call(cx, self), &vals)?,
+            SetImpl::Ext(f) => f.call(&crate::funccmds::ExtCx::set_call(cx, self), &vals)?,
             SetImpl::Sql(s) => {
                 let (rows, tuple) = s.rows(row, cx)?;
                 let rettype = io.cat.base_type(self.rettype);
@@ -451,7 +452,7 @@ impl SetCall {
 /// How a set-returning call runs.
 pub enum SetImpl {
     Native(SetFn),
-    Ext(ext::CxSetFn),
+    Ext(crate::funccmds::ExtSetFn),
     Sql(Box<super::sqlfunc::SqlFnCall>),
 }
 
@@ -474,7 +475,9 @@ pub enum Impl {
     Full(BuiltinFull),
     Native(Native),
     /// An extension's function with the session (crates/ext).
-    Ext(ext::CxFn),
+    Ext(crate::funccmds::ExtFn),
+    /// A strict function on the extension API (`ext::Function::Strict`).
+    Support(types::Support),
     /// LANGUAGE sql ([`super::sqlfunc`]), or a procedural language
     /// (its [`crate::spi::ProcLanguage`] handler).
     Sql,
@@ -545,12 +548,22 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     }
     if p.prolang == catalog::C_LANGUAGE_ID {
         // an extension's C symbol: the extension API, else crates/contrib
+        if let Some(s) = cat.ext_strict(funcid) {
+            return Ok((Impl::Support(s), p.proisstrict));
+        }
+        use crate::funccmds::{ExtFn, ExtSetFn};
+        use ext::old::Function as Old;
+        let set = |f| Ok((Impl::Native(Native::ExtSet(f)), p.proisstrict));
         match (p.probin.as_deref()).and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc)) {
-            Some(ext::Function::Strict(f)) => return Ok((Impl::Builtin(f), p.proisstrict)),
-            Some(ext::Function::WithCx(f)) => return Ok((Impl::Ext(f), p.proisstrict)),
-            Some(ext::Function::WithCxSet(f)) => {
-                return Ok((Impl::Native(Native::ExtSet(f)), p.proisstrict));
+            Some(ext::Function::WithCx(f)) => return Ok((Impl::Ext(ExtFn::New(f)), p.proisstrict)),
+            Some(ext::Function::WithCxSet(f)) => return set(ExtSetFn::New(f)),
+            Some(ext::Function::Old(Old::Strict(f))) => {
+                return Ok((Impl::Builtin(f), p.proisstrict));
             }
+            Some(ext::Function::Old(Old::WithCx(f))) => {
+                return Ok((Impl::Ext(ExtFn::Old(f)), p.proisstrict));
+            }
+            Some(ext::Function::Old(Old::WithCxSet(f))) => return set(ExtSetFn::Old(f)),
             _ => {}
         }
         if let Some(f) = p
@@ -701,6 +714,9 @@ pub fn function_support(cat: &CatalogSnapshot, funcid: Oid) -> Result<(types::Su
         && let Some(s) = crate::partsupport::sql_support(cat, funcid)?
     {
         return Ok((s, p.proisstrict));
+    }
+    if let Some(s) = cat.ext_strict(funcid) {
+        return Ok((s, cat.proc(funcid).is_some_and(|p| p.proisstrict)));
     }
     let (f, strict) = function(cat, funcid)?;
     Ok((types::Support::from(f), strict))
@@ -1233,6 +1249,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     },
                 },
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
+                Impl::Support(f) => ExprState::Collated { f, strict, args },
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
                 Impl::Ext(f) => ExprState::Ext {
                     f,
@@ -1327,6 +1344,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                             args: all(&o.args)?,
                             argtypes: o.args.iter().map(Expr::typ).collect(),
                             rettype: o.opresulttype,
+                        });
+                    }
+                    (Impl::Support(f), strict) => {
+                        return Ok(ExprState::Collated {
+                            f,
+                            strict,
+                            args: all(&o.args)?,
                         });
                     }
                     _ => {}
@@ -1889,7 +1913,7 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
-                f(&crate::funccmds::ExtCx::call(io, argtypes, *rettype), &vals)?
+                f.call(&crate::funccmds::ExtCx::call(io, argtypes, *rettype), &vals)?
             }
             ExprState::Distinct(f, ab) => match (ev(&ab[0])?, ev(&ab[1])?) {
                 (None, None) => Some(Datum::from_bool(false)),
@@ -2326,11 +2350,11 @@ pub const RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 pub(crate) fn ext_subscripting(
     cat: &CatalogSnapshot,
     typ: Oid,
-) -> Option<std::sync::Arc<dyn ext::Subscripting>> {
+) -> Option<std::sync::Arc<dyn ext::old::Subscripting>> {
     let t = cat.typ(typ).filter(|t| t.typsubscript > 16384)?;
     let p = cat.proc(t.typsubscript)?;
     match crate::funccmds::ext_function(cat, p.probin.as_deref()?, &p.prosrc)? {
-        ext::Function::Subscript(f) => Some(f()),
+        ext::Function::Old(ext::old::Function::Subscript(f)) => Some(f()),
         _ => None,
     }
 }
@@ -2394,7 +2418,7 @@ impl SubscriptState {
     /// `ExecEvalSubscriptingRef` with an extension's handler.
     fn eval_ext(
         &self,
-        h: &dyn ext::Subscripting,
+        h: &dyn ext::old::Subscripting,
         row: &[Option<Datum>],
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
