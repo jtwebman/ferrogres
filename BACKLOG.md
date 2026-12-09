@@ -3309,14 +3309,14 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: crates/contrib depends only on ext (+ errors/types if re-exported by ext); contrib pass count unchanged.
 
 ### P8-5 ext owns its types (no internal re-exports)
-- status: todo
+- status: doing (p8-5a)
 - deps: P8-2
 - owns: crates/ext, crates/contrib (adapt to the new types), the host-side glue (query funccmds/ExtCx, catalog lookup)
 - do: decision 2026-12-08 (plan.md Extensions): the API has its own set of types, owned by `ext`. Replace every re-export of `types::`/`errors::` internals (Datum, Oid, Array/Elem, Record/Column, PgError/Result, CaseMode, builtin/DateTimeConfig/datetime/network/varbit/json/jsonb/numeric helpers, geo, ...) with ext-defined types and functions; conversion to/from internals happens only in the host glue. Keep `error!` + exact upstream msgids (ext's own error type, converted by the host). Types may change until the first release. Do it before P8-3/P8-4 so later ports start on the final shape. Opus (design), slice if big: (a) core types + Function signatures + citext/pg_trgm/pgcrypto, (b) the rest of contrib.
 - done when: no `pub use` of internal crates' items in crates/ext; crates/contrib depends only on ext; contrib pass counts unchanged.
 
 ### P8-6 dict templates (unaccent, dict_int, dict_xsyn) on the extension API
-- status: doing (p8-6)
+- status: done (ext Function::TsInit(TemplateInit) + ext::tsearch (DefElem, DictEnv, TemplateDict, TsLexeme); Cx::ts_dict_oid/ts_lexize for unaccent(); contrib dict_int/dict_xsyn/unaccent modules; types Dictionary::Ext(Box<dyn TemplateDict>), catalog ts_ext_init lookup; contribdict.rs gone. Left as before: rule-file WARNINGs not sent, missing-dict error says public.unaccent)
 - deps: P8-2
 - owns: crates/ext, crates/contrib, crates/types/src/tsearch/contribdict.rs (move out), host glue in query funccmds/tsfuncs
 - do: add a text-search dictionary template hook to ext::Registry (init from options, lexize), move the three templates from types/tsearch/contribdict.rs into crates/contrib on it, unaccent() functions included.
