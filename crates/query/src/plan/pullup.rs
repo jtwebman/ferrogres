@@ -1998,6 +1998,44 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
             };
             Some(kids.into_iter().map(compose).collect())
         }
+        // pull_up_simple_subquery of the leaf over one subquery: that
+        // subquery's own pull-up first (its table), else it stays, a
+        // subquery member (`SELECT * FROM (... OFFSET 0) x`)
+        RteKind::Subquery(inner) => {
+            let compose = |k: UnionLeaf| {
+                let exprs = (tl.iter().copied().cloned())
+                    .map(|mut e| {
+                        crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                            (v.varlevelsup == d).then(|| k.exprs[v.varattno as usize - 1].clone())
+                        });
+                        e
+                    })
+                    .collect();
+                UnionLeaf {
+                    rte: k.rte,
+                    exprs,
+                    member: None,
+                }
+            };
+            if let Some(kids) = pulled_leaf(cat, inner)
+                && kids
+                    .iter()
+                    .all(|k| matches!(k.rte.kind, RteKind::Relation { .. }))
+            {
+                return Some(kids.into_iter().map(compose).collect());
+            }
+            let exprs = (tl.into_iter().cloned())
+                .map(|mut e| {
+                    super::inherit::set_varno(&mut e, 1);
+                    e
+                })
+                .collect();
+            Some(lift(vec![UnionLeaf {
+                rte: rte.clone(),
+                exprs,
+                member: None,
+            }]))
+        }
         _ => None,
     }
 }

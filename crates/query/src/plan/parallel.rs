@@ -274,19 +274,21 @@ impl super::Planner<'_, '_> {
         // (by range table index: the leftmost UNION ALL leaf's member
         // entry comes last)
         let ties: Vec<usize> = members.iter().map(|c| c.rti).collect();
-        self.append_partials(np, partial, &ties, &append)
+        self.append_partials(np, partial, &ties, &append, true)
     }
 
     /// [`Self::partial_append`]'s paths over members' cheapest paths `np`
     /// and cheapest partial paths `partial`, `append` making the Append;
     /// `ties`: each member's rank on equal costs (its relids,
-    /// append_*_cost_compare's bms_compare).
+    /// append_*_cost_compare's bms_compare). `mixed`: also a Parallel
+    /// Append with non-partial members (generate_union_paths has none).
     fn append_partials(
         &self,
         np: Vec<&Plan>,
         partial: Vec<Option<Plan>>,
         ties: &[usize],
         append: &dyn Fn(Vec<Plan>, u32, Option<usize>) -> Plan,
+        mixed: bool,
     ) -> Option<Plan> {
         let env = self.g.env?;
         // (the estimator memoizes by address: plans costed in place)
@@ -340,7 +342,7 @@ impl super::Planner<'_, '_> {
             let children = order.into_iter().map(partial_of).collect();
             cands.push(append(children, w, env.par.append.then_some(0)));
         }
-        if env.par.append {
+        if env.par.append && mixed {
             let (mut subs, mut parts) = (Vec::new(), Vec::new());
             for i in 0..np.len() {
                 let safe = plan_safe(self.cat, np[i]);
@@ -404,7 +406,7 @@ impl super::Planner<'_, '_> {
         let ties: Vec<usize> = (0..children.len())
             .map(|i| if i == 0 && flat { children.len() } else { i })
             .collect();
-        let p = self.append_partials(children.iter().collect(), partial, &ties, &append)?;
+        let p = self.append_partials(children.iter().collect(), partial, &ties, &append, flat)?;
         Some(Plan::Gather {
             workers: p.parallel_workers(),
             child: Box::new(p),
