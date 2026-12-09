@@ -853,6 +853,42 @@ pub mod util {
     }
 }
 
+/// The server's built-in functions, by `prosrc` name (`btint4cmp`):
+/// btree_gin's cross-type comparisons.
+pub mod builtin {
+    use crate::{Datum, Result, datetime, host};
+
+    /// A strict built-in function.
+    #[derive(Clone, Copy)]
+    pub struct Builtin(Kind);
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Plain(types::Builtin),
+        /// Reads the session's date/time settings.
+        Dt(types::BuiltinCx),
+    }
+
+    impl Builtin {
+        /// The built-in named `prosrc`, if the server has it as a strict
+        /// function of plain values.
+        pub fn lookup(prosrc: &str) -> Option<Builtin> {
+            (types::builtin(prosrc).map(Kind::Plain))
+                .or_else(|| types::builtin_cx(prosrc).map(Kind::Dt))
+                .map(Builtin)
+        }
+        /// Call it; `dt` is what the session's date/time settings would be.
+        pub fn call(&self, args: &[Datum], dt: &datetime::Config) -> Result<Datum> {
+            let a: Vec<types::Datum> = args.iter().cloned().map(host::host_datum).collect();
+            let r = match self.0 {
+                Kind::Plain(f) => f(&a),
+                Kind::Dt(f) => f(&a, &dt.0),
+            };
+            host::result(r).map(|d| host::datum(&d))
+        }
+    }
+}
+
 /// Floating point I/O and order (float.c).
 pub mod float {
     use crate::{Result, host};

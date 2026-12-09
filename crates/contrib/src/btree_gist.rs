@@ -12,17 +12,16 @@
 //! ponytail: text keys compare bytewise (C collation) and assume a UTF-8
 //! database for the common-prefix length.
 
-use ext::old::datetime::{
-    Interval, TimeTz, date, interval_cmp, interval_mi, interval_um, timestamp_mi,
+use ext::datetime::{
+    Interval, TimeTz, date_mi, interval_cmp, interval_mi, interval_um, time_mi_time, timestamp_mi,
     timestamp_not_finite,
 };
-use ext::old::gist::{GistOpclass, Split};
-use ext::old::util::pg_qsort;
-use ext::old::varbit::bitcmp;
-use ext::old::{
-    Datum, Function, GistBuild, Library, Oid, PgError, Registry, Result, error, float4_cmp,
-    float8_cmp, numeric_cmp, sqlstate,
-};
+use ext::float::{float4_cmp, float8_cmp};
+use ext::gist::{GistOpclass, Split};
+use ext::numeric::numeric_cmp;
+use ext::util::pg_qsort;
+use ext::varbit::bitcmp;
+use ext::{Datum, Error, Function, GistBuild, Library, Oid, Registry, Result, error, sqlstate};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -404,7 +403,7 @@ impl NumOps {
             T::F4 => float_dist(f32_of(a) as f64, f32_of(b) as f64, false)?,
             T::F8 => float_dist(f64_of(a), f64_of(b), true)?,
             T::Date => (i32_of(a) as i64 - i32_of(b) as i64).abs() as f64,
-            T::Time => interval_to_sec(&date::time_mi_time(i64_of(a), i64_of(b))).abs(),
+            T::Time => interval_to_sec(&time_mi_time(i64_of(a), i64_of(b))).abs(),
             T::Ts | T::Tstz => {
                 let (x, y) = (i64_of(a), i64_of(b));
                 if timestamp_not_finite(x) || timestamp_not_finite(y) {
@@ -1089,7 +1088,7 @@ fn translate_cmptype(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_i16(s as i16))
 }
 
-fn range_err(what: &str) -> PgError {
+fn range_err(what: &str) -> Error {
     error!(
         sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
         "%s out of range", what
@@ -1166,11 +1165,11 @@ fn float8_dist(a: &[Datum]) -> Result<Datum> {
 }
 fn date_dist(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_i32(
-        date::date_mi(a[0].as_i32(), a[1].as_i32())?.abs(),
+        date_mi(a[0].as_i32(), a[1].as_i32())?.abs(),
     ))
 }
 fn time_dist(a: &[Datum]) -> Result<Datum> {
-    let i = date::time_mi_time(a[0].as_i64(), a[1].as_i64());
+    let i = time_mi_time(a[0].as_i64(), a[1].as_i64());
     Ok(Datum::from_bytes(abs_interval(i)?.to_bytes().to_vec()))
 }
 fn ts_dist(a: &[Datum]) -> Result<Datum> {
@@ -1206,7 +1205,7 @@ macro_rules! per_type {
             concat!("gbt_", $ty, "_consistent"),
             Function::GistIndexed(|_, b| gist_of($ty, b)),
         );
-        $r.old_strict(&[
+        $r.strict(&[
             (concat!("gbt_", $ty, "_union"), unsupported),
             (concat!("gbt_", $ty, "_compress"), unsupported),
             (concat!("gbt_", $ty, "_decompress"), unsupported),
@@ -1221,7 +1220,7 @@ macro_rules! per_type {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("gbtreekey_in", gbtreekey_in),
         ("gbtreekey_out", gbtreekey_out),
         ("gist_translate_cmptype_btree", translate_cmptype),
