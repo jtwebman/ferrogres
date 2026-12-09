@@ -326,6 +326,8 @@ pub struct Spi<'a> {
     /// A query that fails midway gives the rows before the error and
     /// the error (for a FOR loop over a cursor).
     pub partial: Cell<bool>,
+    /// The search_path setting `sp` was computed from (set_config() can change it).
+    sp_setting: RefCell<String>,
 }
 
 impl<'a> Spi<'a> {
@@ -346,6 +348,7 @@ impl<'a> Spi<'a> {
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
+            sp_setting: RefCell::new(cx.io.env?.guc.guc().str("search_path").to_string()),
         })
     }
 
@@ -370,6 +373,7 @@ impl<'a> Spi<'a> {
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
+            sp_setting: RefCell::new(env.guc.guc().str("search_path").to_string()),
         })
     }
 
@@ -399,6 +403,7 @@ impl<'a> Spi<'a> {
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
             partial: Cell::new(false),
+            sp_setting: RefCell::new(ctx.guc.guc().str("search_path").to_string()),
         }
     }
 
@@ -423,6 +428,10 @@ impl<'a> Spi<'a> {
             iso.as_deref(),
             Some("repeatable read" | "serializable")
         ));
+        if *self.sp_setting.borrow() == setting {
+            return;
+        }
+        *self.sp_setting.borrow_mut() = setting.clone();
         let Ok(cat) = self.catalog() else { return };
         let temp = s.temp_namespace(self.xact);
         let Ok(sp) = cat.search_path(&setting, self.env.role, temp) else {
@@ -706,6 +715,7 @@ impl<'a> Spi<'a> {
         raw: &RawStmt,
         hooks: Option<&dyn ParamHooks>,
     ) -> Result<Option<SpiStmt>> {
+        self.refresh_settings();
         let cx = Cx {
             cat,
             sp: self.sp(),
