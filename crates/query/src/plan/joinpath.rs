@@ -7714,6 +7714,7 @@ impl Planner<'_, '_> {
             members: &members,
             ec: &info,
             lparams: &lparams,
+            inh: &self.inh,
             phvs: &phvs,
             phv_only: &self.phv_only,
             scan_only: &self.scan_only,
@@ -8213,6 +8214,8 @@ struct Builder<'b> {
     ec: &'b EcInfo,
     /// The parameters of the LATERAL relations' scans.
     lparams: &'b HashMap<usize, Vec<(usize, Expr)>>,
+    /// The appendrels' members.
+    inh: &'b HashMap<usize, Vec<InhChild>>,
     phvs: &'b [JoinPhv],
     /// The columns only `phvs` read above the scans.
     phv_only: &'b std::collections::HashSet<(usize, i16)>,
@@ -8393,10 +8396,54 @@ impl Builder<'_> {
                 _ => None,
             }
         }
+        // (a UNION ALL appendrel's members: each child its own translated
+        // copy, set_append_rel_size; a member's projection over its scan
+        // or subquery, a RESULT member's One-Time Filter)
+        fn member_qual(p: &mut Plan, rti: usize) -> Option<&mut Vec<Expr>> {
+            match p {
+                Plan::Result {
+                    child: None, qual, ..
+                } => Some(qual),
+                Plan::Result {
+                    child: Some(c),
+                    qual,
+                    ..
+                } if qual.is_empty() => member_qual(c, rti),
+                Plan::SubqueryScan {
+                    scanrelid, qual, ..
+                }
+                | Plan::SeqScan {
+                    scanrelid,
+                    qual,
+                    sample: None,
+                    ..
+                }
+                | Plan::IndexScan {
+                    scanrelid, qual, ..
+                }
+                | Plan::BitmapHeapScan {
+                    scanrelid, qual, ..
+                } if *scanrelid == rti => Some(qual),
+                _ => None,
+            }
+        }
         let table = !matches!(inner, Plan::ValuesScan { .. } | Plan::FunctionScan { .. });
-        let Some(scan) = scan_qual(inner) else {
-            return;
+        let members = match inner {
+            Plan::Append {
+                children,
+                apprelid,
+                relid: 0,
+                ..
+            } if *apprelid == r && children.len() > 1 => self.inh.get(&r).filter(|m| {
+                m.len() == children.len()
+                    && (children.iter_mut().zip(m.iter()))
+                        .all(|(p, c)| member_qual(p, c.rti).is_some())
+            }),
+            _ => None,
         };
+        if members.is_none() && scan_qual(inner).is_none() {
+            return;
+        }
         // (a table's: clauses of its LATERAL references only, its
         // `required_outer`: join_clause_is_movable_into)
         let lat: BTreeSet<usize> = (self.lparams.get(&r).into_iter().flatten())
@@ -8430,15 +8477,33 @@ impl Builder<'_> {
             JoinType::Left | JoinType::Semi | JoinType::Anti => vec![joinqual],
             _ => Vec::new(),
         };
+        let mut moved_all = Vec::new();
         for list in lists.iter_mut() {
             let (moved, kept): (Vec<Expr>, Vec<Expr>) = std::mem::take(&mut **list)
                 .into_iter()
                 .partition(|c| movable(c));
             **list = kept;
-            for c in moved {
-                let mut c = orient(c);
+            moved_all.extend(moved.into_iter().map(orient));
+        }
+        // the copies: (the member's rti, its scan's quals)
+        let mut copies: Vec<(usize, Expr)> = Vec::new();
+        for c in moved_all {
+            match members {
+                Some(m) => {
+                    for ch in m {
+                        let mut c = c.clone();
+                        super::inherit::translate(&mut c, r, ch);
+                        super::fold_consts(self.cat, &mut c);
+                        copies.push((ch.rti, c));
+                    }
+                }
+                None => copies.push((r, c)),
+            }
+        }
+        for (own, mut c) in copies {
+            {
                 crate::nodes::read::map_vars(&mut c, 0, &mut |v, depth| {
-                    if v.varlevelsup != 0 || depth != 0 || v.varno == r {
+                    if v.varlevelsup != 0 || depth != 0 || v.varno == own {
                         return None;
                     }
                     let found = params.iter().find(|(_, e)| {
@@ -8462,8 +8527,15 @@ impl Builder<'_> {
                         location: Loc(-1),
                     }))
                 });
-                scan.push(c);
             }
+            let target = match (members, &mut *inner) {
+                (Some(m), Plan::Append { children, .. }) => {
+                    let k = m.iter().position(|ch| ch.rti == own).expect("member");
+                    member_qual(&mut children[k], own)
+                }
+                _ => scan_qual(inner),
+            };
+            target.expect("checked above").push(c);
         }
     }
 
