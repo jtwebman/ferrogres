@@ -8,6 +8,8 @@ mod citext;
 mod cube;
 mod daitch_mokotoff;
 mod daitch_mokotoff_tables;
+mod dict_int;
+mod dict_xsyn;
 mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
@@ -22,6 +24,7 @@ mod pgcrypto;
 mod seg;
 mod spi;
 mod tablefunc;
+mod unaccent;
 
 pub use ext::library_stem;
 use types::Builtin;
@@ -32,6 +35,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     btree_gist::LIBRARY,
     citext::LIBRARY,
     cube::LIBRARY,
+    dict_int::LIBRARY,
+    dict_xsyn::LIBRARY,
     earthdistance::LIBRARY,
     fuzzystrmatch::LIBRARY,
     hstore::LIBRARY,
@@ -47,21 +52,13 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    unaccent::LIBRARY,
 ];
 
 /// The strict built-in for symbol `symbol` of library `module` (the file
 /// name of `probin` without directory and extension), if we have it.
 pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
-        // text search template functions: the dictionaries are
-        // types::tsearch::contribdict, called through their templates
-        "dict_int" => {
-            matches!(symbol, "dintdict_init" | "dintdict_lexize").then_some(template_stub)
-        }
-        "dict_xsyn" => matches!(symbol, "dxsyn_init" | "dxsyn_lexize").then_some(template_stub),
-        "unaccent" => {
-            matches!(symbol, "unaccent_init" | "unaccent_lexize").then_some(template_stub)
-        }
         // index AM handler: crates/query/src/bloomutil.rs
         "bloom" => (symbol == "blhandler").then_some(template_stub),
         // sampling methods: crates/query/src/exec/sample.rs
@@ -76,7 +73,8 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     }
 }
 
-fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
+/// The symbol of a function only the server calls (a template's lexize).
+pub(crate) fn template_stub(_: &[types::Datum]) -> types::Result<types::Datum> {
     Err(errors::error!(
         errors::sqlstate::FEATURE_NOT_SUPPORTED,
         "this function can only be called by the server"
@@ -98,9 +96,6 @@ pub fn is_module(module: &str) -> bool {
             | "pg_buffercache"
             // others that run queries or hook the server live in crates/query
             | "passwordcheck"
-            | "dict_int"
-            | "dict_xsyn"
-            | "unaccent"
             | "tsm_system_rows"
             | "tsm_system_time"
             | "file_fdw"

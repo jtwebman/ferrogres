@@ -3771,7 +3771,7 @@ impl Db {
                 tsearch_data: self.ts.tsearch_data.clone(),
                 lookup_dict: &lookup,
             };
-            Dictionary::init(init, opts, &env)?;
+            Dictionary::init(init, opts, &env, None)?;
         }
         Ok(())
     }

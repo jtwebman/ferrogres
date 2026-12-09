@@ -27,6 +27,20 @@ impl CatalogSnapshot {
             .unwrap_or_default()
     }
 
+    /// An extension's text search template init function: the C function
+    /// `proc` (`pg_ts_template.tmplinit`) when its library provides it.
+    pub fn ts_ext_init(&self, proc: Oid) -> Option<types::tsearch::dict::TemplateInit> {
+        let p = self.proc(proc)?;
+        let db = ext::Database {
+            case_mode: self.case_mode(100),
+            libc_collate: self.libc_collate(100).is_some(),
+        };
+        match ext::lookup(contrib::LIBRARIES, db, p.probin.as_deref()?, &p.prosrc)? {
+            ext::Function::TsInit(f) => Some(f),
+            _ => None,
+        }
+    }
+
     /// The `pg_ts_*` rows as plain data.
     fn ts_catalog_data(&self) -> TsCatalogData {
         let r = &self.rows;
@@ -40,6 +54,7 @@ impl CatalogSnapshot {
                     name: t.tmplname.clone(),
                     schema: self.ts_nsp_name(t.tmplnamespace),
                     init: prosrc(t.tmplinit),
+                    ext_init: self.ts_ext_init(t.tmplinit),
                     lexize: prosrc(t.tmpllexize).unwrap_or_default(),
                 })
                 .collect(),

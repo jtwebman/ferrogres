@@ -20,7 +20,6 @@
 use std::cmp::Ordering;
 
 pub mod config;
-pub mod contribdict;
 pub mod dict;
 pub mod exec;
 pub mod rank;
@@ -216,7 +215,7 @@ pub fn qunique<T>(v: &mut Vec<T>, eq: impl Fn(&T, &T) -> bool) {
 
 /// libc `bsearch` (BSD algorithm, as on macOS): `cmp(elem)` is
 /// `compar(key, elem)`. With duplicate keys it finds the same one stock does.
-pub(crate) fn c_bsearch<T>(v: &[T], cmp: impl Fn(&T) -> i32) -> Option<usize> {
+pub fn c_bsearch<T>(v: &[T], cmp: impl Fn(&T) -> i32) -> Option<usize> {
     let mut base = 0usize;
     let mut lim = v.len();
     while lim != 0 {

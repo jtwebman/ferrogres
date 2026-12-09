@@ -378,7 +378,7 @@ fn verify_options(cx: &Cx, ctx: &QueryCtx, template: Oid, opts: &[dict::DefElem]
         tsearch_data: dir.clone(),
         lookup_dict: &lookup,
     };
-    Dictionary::init(&init, opts, &env).map(drop)
+    Dictionary::init(&init, opts, &env, cx.cat.ts_ext_init(t.tmplinit)).map(drop)
 }
 
 fn lookup_dict_oid(cx: &Cx, names: &[String]) -> Result<Oid> {

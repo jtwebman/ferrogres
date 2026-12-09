@@ -86,6 +86,14 @@
 //! moddatetime, insert_username). Not yet: transition tables, `tg_relation`
 //! beyond the name, the trigger's other `pg_trigger` fields.
 //!
+//! **Dictionary templates.** [`Function::TsInit`] under the template's init
+//! symbol (`unaccent_init`, `dintdict_init`, `dxsyn_init`): it gets the
+//! dictionary's options ([`tsearch::DefElem`]) and a [`tsearch::DictEnv`]
+//! (`read_file` reads `tsearch_data/<name>.<ext>`) and returns a
+//! [`tsearch::TemplateDict`], whose `lexize(word)` returns the lexemes
+//! (`None`: not recognized; empty: stop word). `unaccent()` itself is a
+//! `WithCx` function on `Cx::ts_dict_oid`/`Cx::ts_lexize`.
+//!
 //! **Subscripting.** [`Function::Subscript`] builds a [`Subscripting`] under
 //! the handler's symbol (`pg_type.typsubscript`, hstore's
 //! `hstore_subscript_handler`): analysis asks it for the subscript and element
@@ -159,8 +167,7 @@
 //! - (done in P8-2c: tablefunc, on `result_columns`, `format_type`,
 //!   `random` and the query runner; lo, autoinc, refint, moddatetime,
 //!   insert_username as [`Function::Trigger`]s.)
-//! - unaccent, dict_int, dict_xsyn: text-search dictionary templates
-//!   (init/lexize) and file reads from the share dir.
+//! - (done in P8-6: unaccent, dict_int, dict_xsyn on [`Function::TsInit`].)
 //! - passwordcheck, auto_explain, pg_overexplain, pg_plan_advice,
 //!   pg_stash_advice: hooks and GUC definitions (P8-3).
 //! - file_fdw, postgres_fdw, dblink: `Fdw` trait, query runner, a client
@@ -266,7 +273,14 @@ pub mod util {
     /// `varstr_cmp` under the C collation.
     pub use types::text_cmp;
     /// `pg_qsort`: upstream's sort order for equal keys (picksplit).
-    pub use types::tsearch::pg_qsort;
+    pub use types::tsearch::{c_bsearch, pg_qsort, str_tolower};
+}
+
+/// Text search dictionary templates ([`Function::TsInit`]).
+pub mod tsearch {
+    pub use types::tsearch::dict::{
+        DefElem, DictEnv, TSL_FILTER, TemplateDict, TemplateInit, TsLexeme,
+    };
 }
 
 /// Fixed facts of the database a registry is built for.
@@ -412,6 +426,18 @@ pub trait Cx {
     /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
     /// applies): `[0, 1)`.
     fn random(&self) -> Result<f64> {
+        Err(needs_session())
+    }
+
+    // Text search (unaccent).
+
+    /// `get_ts_dict_oid(stringToQualifiedNameList(name), false)`.
+    fn ts_dict_oid(&self, _name: &str) -> Result<Oid> {
+        Err(needs_session())
+    }
+    /// Run text search dictionary `dict`'s lexize on `word`: the lexemes,
+    /// `None` when it does not recognize the word.
+    fn ts_lexize(&self, _dict: Oid, _word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
         Err(needs_session())
     }
 
@@ -592,6 +618,11 @@ pub enum Function {
     GistIndexed(GistIndexFn),
     /// A subscripting handler function (`typsubscript`).
     Subscript(SubscriptFn),
+    /// A text search template's init function (`pg_ts_template.tmplinit`):
+    /// dictionary options to the initialized dictionary, whose lexize is a
+    /// [`tsearch::TemplateDict`]. The template's lexize symbol is
+    /// registered as a `Strict` stub (only the server calls it).
+    TsInit(tsearch::TemplateInit),
     /// A trigger function (`RETURNS trigger`).
     Trigger(TriggerFn),
 }

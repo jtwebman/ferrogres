@@ -337,6 +337,12 @@ impl DictEnv<'_> {
         Ok(self.tsearch_data.join(format!("{basename}.{ext}")))
     }
 
+    /// The lines of data file `basename.ext` (`tsearch_readline`), for
+    /// extension templates; `what` picks the open error's wording.
+    pub fn read_file(&self, basename: &str, ext: &str, what: &'static str) -> Result<Vec<Vec<u8>>> {
+        Ok(DataFile::open(&self.config_filename(basename, ext)?, what)?.lines)
+    }
+
     /// The stock installation's `share/tsearch_data`, if found (tests).
     pub fn find_stock_dir() -> Option<PathBuf> {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -478,9 +484,19 @@ pub enum Dictionary {
         stop: StopList,
         dict: Box<super::spell::IspellDict>,
     },
-    /// A contrib module's template (dict_int, dict_xsyn, unaccent).
-    Contrib(super::contribdict::ContribDict),
+    /// A template an extension provides (dict_int, dict_xsyn, unaccent).
+    Ext(Box<dyn TemplateDict>),
 }
+
+/// An extension template's lexize function on its initialized state.
+/// `None` = word not recognized, `Some(vec![])` = stop word.
+pub trait TemplateDict: Send + Sync {
+    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<TsLexeme>>>;
+}
+
+/// An extension template's init function (`dxsyn_init`, ...): the
+/// dictionary's options to its initialized state.
+pub type TemplateInit = fn(&[DefElem], &DictEnv) -> Result<Box<dyn TemplateDict>>;
 
 impl std::fmt::Debug for Dictionary {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -490,7 +506,7 @@ impl std::fmt::Debug for Dictionary {
             Dictionary::Synonym { .. } => "synonym",
             Dictionary::Thesaurus(_) => "thesaurus",
             Dictionary::Ispell { .. } => "ispell",
-            Dictionary::Contrib(_) => "contrib",
+            Dictionary::Ext(_) => "ext",
         })
     }
 }
@@ -507,20 +523,27 @@ fn multiple(what: &'static str) -> PgError {
 impl Dictionary {
     /// Runs a template's init function (`pg_ts_template.tmplinit`'s
     /// prosrc: `dsimple_init`, `dsnowball_init`, `dsynonym_init`,
-    /// `thesaurus_init`, `dispell_init`) on the dictionary's options.
-    pub fn init(tmplinit: &str, opts: &[DefElem], env: &DictEnv) -> Result<Dictionary> {
+    /// `thesaurus_init`, `dispell_init`) on the dictionary's options; any
+    /// other template is `ext_init`, the host's lookup of its function.
+    pub fn init(
+        tmplinit: &str,
+        opts: &[DefElem],
+        env: &DictEnv,
+        ext_init: Option<TemplateInit>,
+    ) -> Result<Dictionary> {
         match tmplinit {
             "dsimple_init" => dsimple_init(opts, env),
             "dsnowball_init" => dsnowball_init(opts, env),
             "dsynonym_init" => dsynonym_init(opts, env),
             "thesaurus_init" => thesaurus_init(opts, env),
             "dispell_init" => dispell_init(opts, env),
-            _ => super::contribdict::init(tmplinit, opts, env).unwrap_or_else(|| {
-                Err(error!(
+            _ => match ext_init {
+                Some(f) => f(opts, env).map(Dictionary::Ext),
+                None => Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "text search template function %s is not supported", tmplinit
-                ))
-            }),
+                )),
+            },
         }
     }
 
@@ -575,7 +598,7 @@ impl Dictionary {
                 )
             }
             Dictionary::Thesaurus(t) => t.lexize(word, state),
-            Dictionary::Contrib(c) => Ok(c.lexize(word)),
+            Dictionary::Ext(d) => d.lexize(word),
             Dictionary::Ispell { stop, dict } => {
                 if word.is_empty() {
                     return Ok(None);

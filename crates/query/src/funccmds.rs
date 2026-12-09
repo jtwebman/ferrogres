@@ -367,6 +367,21 @@ impl ext::Cx for ExtCx<'_, '_> {
         ))
     }
 
+    fn ts_dict_oid(&self, name: &str) -> Result<Oid> {
+        let io = self.io()?;
+        io.cat.ts_dict_oid_by_names(io.sp, &[name])?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "text search dictionary \"%s.%s\" does not exist", "public", name
+            )
+        })
+    }
+
+    fn ts_lexize(&self, dict: Oid, word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+        let d = crate::exec::tsfuncs::cache_io(self.io()?).dictionary(dict)?;
+        types::tsearch::dict::ts_lexize(&d, word)
+    }
+
     fn random(&self) -> Result<f64> {
         let env = self.io()?.env.ok_or_else(|| {
             error!(
@@ -2155,7 +2170,6 @@ fn validate(
                 ext_function(cat, lib, &p.prosrc).is_some()
             } else if contrib::is_module(module) {
                 contrib::lookup(module, &p.prosrc).is_some()
-                    || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
                     || (module == "postgres_fdw" && crate::fdw::postgres_fdw::is_symbol(&p.prosrc))
