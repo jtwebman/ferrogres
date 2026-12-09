@@ -701,7 +701,7 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
 
 /// [`plan_safe`] where the Params `set` are set above `p`, below the
 /// Gather (a nested loop's parameters for its inner side).
-fn plan_safe_in(cat: &CatalogSnapshot, p: &Plan, set: &[usize]) -> bool {
+pub(crate) fn plan_safe_in(cat: &CatalogSnapshot, p: &Plan, set: &[usize]) -> bool {
     let ex = |es: &[Expr]| safe_in(cat, es, set);
     let ps = |p: &Plan| plan_safe_in(cat, p, set);
     match p {

@@ -2135,7 +2135,18 @@ impl Planner<'_, '_> {
         let ms = self.member_scan(rti, c, cols.clone(), qual.clone());
         let sr = ms.scanrel(self);
         let Some(w) = want else {
-            let plan = super::indxpath::best_scan(self.cat, env, &Default::default(), &sr)?.0;
+            // a join search member's cheapest total path is among its
+            // index paths ordered for merge joins too
+            // (pathkeys_useful_for_merging)
+            let mut w = super::indxpath::Want::default();
+            for (e, f) in self.join_wants.get(&rti).into_iter().flat_map(|jw| &jw.merge) {
+                if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0) {
+                    let mut e = e.clone();
+                    translate(&mut e, rti, c);
+                    w.merge.push((e, *f));
+                }
+            }
+            let plan = super::indxpath::best_scan(self.cat, env, &w, &sr)?.0;
             return Ok(vec![(plan, Vec::new())]);
         };
         let mut w = w.clone();

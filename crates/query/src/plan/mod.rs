@@ -75,7 +75,7 @@ mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
 mod wholerow;
-pub(crate) use parallel::plan_safe as parallel_plan_safe;
+pub(crate) use parallel::plan_safe_in as parallel_plan_safe_in;
 pub(crate) use wholerow::null_whole_rows;
 mod wincond;
 

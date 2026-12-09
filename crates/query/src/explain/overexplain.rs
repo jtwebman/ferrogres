@@ -28,6 +28,14 @@ impl Ex<'_> {
         if self.opts.debug {
             let disabled = disabled_nodes(p, &self.enable);
             self.out.integer("Disabled Nodes", None, disabled as i64);
+            // (a nested loop's parameters are set above the nodes reading
+            // them: the paths were safe before createplan made them Params)
+            let mut all = Vec::new();
+            exec_params(&self.p.plan, &mut all);
+            all.sort_by_key(|p| p.0);
+            let set: Vec<usize> = (all.iter()).filter(|p| p.1 != 0).map(|p| p.0).collect();
+            let cat = self.ctx.catalog;
+            let safe_in = |set: &[usize]| crate::plan::parallel_plan_safe_in(cat, p, set);
             // query_planner: a FROM-less Result considers parallelism
             // only under debug_parallel_query
             let safe = match p {
@@ -37,17 +45,32 @@ impl Ex<'_> {
                         .guc()
                         .get("debug_parallel_query")
                         .is_some_and(|v| v != "off")
-                        && crate::plan::parallel_plan_safe(self.ctx.catalog, p)
+                        && safe_in(&set)
                 }
-                _ => crate::plan::parallel_plan_safe(self.ctx.catalog, p),
+                _ => safe_in(&set),
             };
             self.out.boolean("Parallel Safe", safe);
             let id = self.plan_node_id.get();
             self.plan_node_id.set(id + 1);
             self.out.integer("Plan Node ID", None, id as i64);
-            if self.out.format != Format::Text {
-                self.out.text("extParam", "none");
-                self.out.text("allParam", "none");
+            // extParam (= allParam, no initplans): the parameters set above
+            // that it reads, numbered as stock's createplan would (the join
+            // search numbers paths it drops too). ponytail: found as those
+            // it is parallel-unsafe without, so none for a parallel-unsafe
+            // node
+            let ext: Vec<usize> = match safe_in(&set) {
+                true => (set.iter().copied())
+                    .filter(|&k| {
+                        let rest: Vec<usize> = set.iter().copied().filter(|&x| x != k).collect();
+                        !safe_in(&rest)
+                    })
+                    .filter_map(|k| all.iter().position(|p| p.0 == k))
+                    .collect(),
+                false => Vec::new(),
+            };
+            if self.out.format != Format::Text || !ext.is_empty() {
+                bitmapset(&mut self.out, "extParam", &ext);
+                bitmapset(&mut self.out, "allParam", &ext);
             }
         }
         if self.opts.range_table {
