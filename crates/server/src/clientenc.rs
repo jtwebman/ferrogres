@@ -104,6 +104,14 @@ impl Conv {
     /// `pg_client_to_server` (validation of UTF8 input stays with the caller,
     /// unless the database encoding isn't UTF8).
     pub fn to_server(self, b: &[u8]) -> Result<Cow<'_, [u8]>, PgError> {
+        if let (Some(c), Some(db)) = (self.0, self.1)
+            && !b.is_ascii()
+            && types::mb::has_direct(c, db)
+        {
+            // the database's bytes, as stock converts them (no UTF8 detour)
+            let d = types::mb::convert(c, db, b)?;
+            return Ok(Cow::Owned(types::mb::to_utf8(db, &d)?));
+        }
         let out = match self.0 {
             Some(enc) if !b.is_ascii() => Cow::Owned(types::mb::to_utf8(enc, b)?),
             _ => Cow::Borrowed(b),
@@ -128,7 +136,12 @@ impl Conv {
         if let Some(enc) = self.0
             && !b.is_ascii()
         {
-            *b = types::mb::from_utf8(enc, b)?;
+            *b = match self.1 {
+                Some(db) if types::mb::has_direct(enc, db) => {
+                    types::mb::convert(db, enc, &types::mb::from_utf8(db, b)?)?
+                }
+                _ => types::mb::from_utf8(enc, b)?,
+            };
         }
         Ok(())
     }
