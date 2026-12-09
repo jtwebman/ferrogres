@@ -13,11 +13,11 @@
 //! flag`, the signature (not for ALLTRUE or ONENODE), then the left and
 //! right ltrees as 4-byte-header varlenas.
 
-use ext::array::{Array, Elem};
-use ext::gist::{GistOpclass, Split, int_option};
-use ext::unicode_case::{self, Kind};
-use ext::util::{hash_bytes, hash_bytes_extended};
-use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use ext::old::array::{Array, Elem};
+use ext::old::gist::{GistOpclass, Split, int_option};
+use ext::old::unicode_case::{self, Kind};
+use ext::old::util::{hash_bytes, hash_bytes_extended};
+use ext::old::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
 use std::sync::Arc;
 
 pub const LIBRARY: Library = Library {
@@ -1368,7 +1368,7 @@ fn ltree_concat(a: &Lt, b: &Lt) -> Result<Datum> {
 }
 
 fn text_ltree(d: &Datum) -> Result<Datum> {
-    parse_ltree(ext::verify_utf8(d.as_bytes())?)
+    parse_ltree(ext::old::verify_utf8(d.as_bytes())?)
 }
 
 fn ltree_index(a: &[Datum]) -> Result<Datum> {
@@ -1496,20 +1496,22 @@ fn stub(_: &[Datum]) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.strict(&[
+    r.old_strict(&[
         ("ltree_in", |a| text_ltree(&a[0])),
         ("ltree_out", |a| {
             Ok(Datum::from_bytes(deparse_ltree(&lt_of(&a[0]))))
         }),
         ("lquery_in", |a| {
-            parse_lquery(ext::verify_utf8(a[0].as_bytes())?)
+            parse_lquery(ext::old::verify_utf8(a[0].as_bytes())?)
         }),
         ("lquery_out", |a| {
             Ok(Datum::from_bytes(deparse_lquery(&read_lquery(
                 a[0].as_bytes(),
             ))))
         }),
-        ("ltxtq_in", |a| queryin(ext::verify_utf8(a[0].as_bytes())?)),
+        ("ltxtq_in", |a| {
+            queryin(ext::old::verify_utf8(a[0].as_bytes())?)
+        }),
         ("ltxtq_out", |a| ltxtq_out(&a[0])),
         ("ltree_cmp", |a| Ok(Datum::from_i32(cmp2(a)))),
         ("ltree_lt", |a| b(cmp2(a) < 0)),
@@ -1615,7 +1617,7 @@ fn register(r: &mut Registry) {
         ("_ltree_gist_options", stub),
     ]);
     // all of these are strict and can return NULL
-    r.with_cx(&[
+    r.old_with_cx(&[
         ("lca", |_, a| nullable(a, "lca")),
         ("_lca", |_, a| nullable(a, "_lca")),
         ("_ltree_extract_isparent", |_, a| {
@@ -1950,7 +1952,7 @@ impl GistOpclass for LtreeGist {
         let maxoff = keys.len();
         let kk: Vec<Key> = keys.iter().map(Key::read).collect();
         let mut arr: Vec<(usize, Lt)> = (1..=maxoff).map(|j| (j, kk[j - 1].getl(siglen))).collect();
-        ext::util::pg_qsort(&mut arr, &mut |a, b| ltree_compare(&a.1, &b.1));
+        ext::old::util::pg_qsort(&mut arr, &mut |a, b| ltree_compare(&a.1, &b.1));
         let (mut ls, mut rs) = (vec![0u8; siglen], vec![0u8; siglen]);
         let (mut lisat, mut risat) = (false, false);
         let (mut lu_r, mut ru_r): (Option<Lt>, Option<Lt>) = (None, None);
@@ -2242,7 +2244,7 @@ impl GistOpclass for ALtreeGist {
                 (j, (a - b).abs())
             })
             .collect();
-        ext::util::pg_qsort(&mut cost, &mut |a, b| a.1.wrapping_sub(b.1));
+        ext::old::util::pg_qsort(&mut cost, &mut |a, b| a.1.wrapping_sub(b.1));
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for (j, _) in cost {
             if j == seed_1 {

@@ -3,8 +3,8 @@
 //! tuplestore too); values go through text like `SPI_getvalue` and
 //! `BuildTupleFromCStrings`.
 
-use ext::typoid::{INT4, TEXT};
-use ext::{
+use ext::old::typoid::{INT4, TEXT};
+use ext::old::{
     Column, Command, Cx, Datum, Function, Library, PgError, QueryResult, Registry, Result, Rows,
     args, error, sqlstate,
 };
@@ -381,7 +381,7 @@ impl Cb<'_> {
             return Ok(());
         }
         let (k, p) = (&self.key_fld, &self.parent_key_fld);
-        let lit = ext::util::quote_literal(start_with.as_bytes());
+        let lit = ext::old::util::quote_literal(start_with.as_bytes());
         let mut sql = format!(
             "SELECT {k}, {p} FROM {} WHERE {p} = {} AND {k} IS NOT NULL AND {k} <> {p}",
             self.relname,

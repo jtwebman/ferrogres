@@ -1201,7 +1201,7 @@ impl RelTriggers {
         }
         let session = cx.io.env.map(|e| e.session);
         if p.prolang == catalog::C_LANGUAGE_ID
-            && let Some(ext::Function::Trigger(f)) = p
+            && let Some(ext::Function::Old(ext::old::Function::Trigger(f))) = p
                 .probin
                 .as_deref()
                 .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
@@ -1215,7 +1215,7 @@ impl RelTriggers {
                     typmod: c.typmod,
                 })
                 .collect();
-            let data = ext::TriggerData {
+            let data = ext::old::TriggerData {
                 name: &t.row.tgname,
                 args: &t.args,
                 event,

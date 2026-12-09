@@ -234,11 +234,12 @@ fn call_internal(
     let vals = || args.iter().map(|a| a.clone().unwrap()).collect::<Vec<_>>();
     match imp {
         Impl::Builtin(f) => f(&vals()).map(Some),
+        Impl::Support(f) => f.call(&vals()).map(Some),
         Impl::Cx(f) => f(&vals(), cx.dt).map(Some),
         Impl::Full(f) => f(&args, cx.dt),
         Impl::Ext(f) => {
             let argtypes = (cx.cat.proc(funcid)).map_or(Vec::new(), |p| p.proargtypes.clone());
-            f(&crate::funccmds::ExtCx::call(cx, &argtypes, rettype), &args)
+            f.call(&crate::funccmds::ExtCx::call(cx, &argtypes, rettype), &args)
         }
         Impl::Native(Native::Scalar(f)) => {
             let mut argtypes = cx

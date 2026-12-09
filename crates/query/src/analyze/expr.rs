@@ -1355,11 +1355,11 @@ impl ParseState<'_> {
         })
     }
 
-    /// An extension's subscripting handler ([`ext::Subscripting`]), as
+    /// An extension's subscripting handler ([`ext::old::Subscripting`]), as
     /// hstore_subs.c's `hstore_subscript_transform`.
     fn ext_subscript_transform(
         &mut self,
-        h: &dyn ext::Subscripting,
+        h: &dyn ext::old::Subscripting,
         base: Expr,
         container: Oid,
         ind: &[&ast::AIndices],

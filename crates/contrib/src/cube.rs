@@ -3,9 +3,9 @@
 //! the point bit is set, the upper-right ones, all float8; the datum is the
 //! bytes after the varlena header) and its GiST opclass.
 
-use ext::array::{Array, Elem};
-use ext::gist::{GistOpclass, Split};
-use ext::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use ext::old::array::{Array, Elem};
+use ext::old::gist::{GistOpclass, Split};
+use ext::old::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -288,7 +288,7 @@ fn floats(l: &[&str]) -> Result<Vec<f64>> {
     // float8in_internal on each element of the comma-joined list
     let joined = l.join(",");
     l.iter()
-        .map(|s| ext::float8in_internal(s, "cube", &joined).map(|r| r.0))
+        .map(|s| ext::old::float8in_internal(s, "cube", &joined).map(|r| r.0))
         .collect()
 }
 
@@ -370,7 +370,7 @@ fn parse(s: &str) -> Result<Cube> {
 }
 
 fn cube_in(a: &[Datum]) -> Result<Datum> {
-    ret(parse(ext::verify_utf8(a[0].as_bytes())?)?)
+    ret(parse(ext::old::verify_utf8(a[0].as_bytes())?)?)
 }
 
 /// cube_out with `extra_float_digits` (the default, 1, in the plain builtin).
@@ -378,7 +378,7 @@ pub fn out(d: &Datum, extra_float_digits: i32) -> String {
     let c = Cube::read(d);
     let list = |ur: bool| {
         (0..c.dim)
-            .map(|i| ext::float8out(if ur { c.ur(i) } else { c.ll(i) }, extra_float_digits))
+            .map(|i| ext::old::float8out(if ur { c.ur(i) } else { c.ll(i) }, extra_float_digits))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -786,7 +786,7 @@ fn ll_ur(a: &[Datum], f: fn(f64, f64) -> f64) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.strict(&[
+    r.old_strict(&[
         ("cube_in", cube_in),
         ("cube_out", cube_out),
         ("cube_a_f8_f8", cube_a_f8_f8),
@@ -1050,10 +1050,11 @@ mod tests {
     fn ops() {
         let a = cube_in(&[t("(0,0),(2,2)")]).unwrap();
         let b = cube_in(&[t("(1,1)")]).unwrap();
-        let lookup = |sym| match ext::lookup(&[LIBRARY], ext::Database::default(), "cube", sym) {
-            Some(Function::Strict(f)) => f,
-            _ => panic!("{sym}"),
-        };
+        let lookup =
+            |sym| match ext::old::lookup(&[LIBRARY], ext::old::Database::default(), "cube", sym) {
+                Some(ext::Function::Old(Function::Strict(f))) => f,
+                _ => panic!("{sym}"),
+            };
         assert!(
             lookup("cube_contains")(&[a.clone(), b.clone()])
                 .unwrap()

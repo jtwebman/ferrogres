@@ -2,8 +2,8 @@
 //! truncates or rejects long integers.
 
 use crate::template_stub;
-use ext::tsearch::{DefElem, DictEnv, TemplateDict, TsLexeme};
-use ext::{Function, Library, Registry, Result, error, sqlstate};
+use ext::old::tsearch::{DefElem, DictEnv, TemplateDict, TsLexeme};
+use ext::old::{Function, Library, Registry, Result, error, sqlstate};
 
 pub const LIBRARY: Library = Library {
     name: "dict_int",

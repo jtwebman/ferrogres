@@ -2,8 +2,8 @@
 //! crypt-des.c, crypt-md5.c, crypt-blowfish.c, crypt-sha.c.
 
 use super::bf_tables;
-use ext::errors::report;
-use ext::{PgError, error, sqlstate};
+use ext::report;
+use ext::{Error, error, sqlstate};
 use ext::{Result, digest};
 
 const ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -16,13 +16,13 @@ const SHA_ROUNDS_DEFAULT: u32 = 5000;
 const SHA_ROUNDS_MIN: i32 = 1000;
 const SHA_ROUNDS_MAX: i32 = 999_999_999;
 
-fn invalid_salt() -> PgError {
+fn invalid_salt() -> Error {
     error!(sqlstate::INVALID_PARAMETER_VALUE, "invalid salt")
 }
 
 /// `px_crypt`: the hash, or `None` where C returns NULL. NOTICEs go to
 /// `notices`.
-pub fn crypt(pw: &[u8], salt: &[u8], notices: &mut Vec<PgError>) -> Result<Option<Vec<u8>>> {
+pub fn crypt(pw: &[u8], salt: &[u8], notices: &mut Vec<Error>) -> Result<Option<Vec<u8>>> {
     // C strings end at a NUL
     let cut = |s: &[u8]| s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())].to_vec();
     let (pw, salt) = (cut(pw), cut(salt));
@@ -199,7 +199,7 @@ fn contains(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
 }
 
-fn shacrypt(pw: &[u8], salt: &[u8], notices: &mut Vec<PgError>) -> Result<Vec<u8>> {
+fn shacrypt(pw: &[u8], salt: &[u8], notices: &mut Vec<Error>) -> Result<Vec<u8>> {
     let sha512 = salt[1] == b'6';
     let hash = |v: &[u8]| -> Vec<u8> {
         if sha512 {

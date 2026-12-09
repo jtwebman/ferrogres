@@ -7,7 +7,7 @@
 use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
 use ext::gist::{GistOpclass, Split};
 use ext::{
-    CaseMode, CxFn, Datum, Function, Library, PgError, Registry, Result, StrictFn, error, sqlstate,
+    CaseMode, CxFn, Datum, Error, Function, Library, Registry, Result, StrictFn, error, sqlstate,
 };
 use std::sync::Arc;
 
@@ -597,7 +597,7 @@ fn int_entries(t: &[Trgm]) -> Vec<Option<Datum>> {
         .collect()
 }
 
-fn bad_strategy(s: u16) -> PgError {
+fn bad_strategy(s: u16) -> Error {
     error!(
         sqlstate::INTERNAL_ERROR,
         "unrecognized strategy number: %d", s as i32

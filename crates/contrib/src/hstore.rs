@@ -4,11 +4,11 @@
 //! HENTRY_ISFIRST on the first, HENTRY_ISNULL on a null value's) for each
 //! key and each value, then the key and value bytes back to back.
 
-use ext::array::{Array, Elem};
-use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
-use ext::gist::{GistOpclass, Split, int_option};
-use ext::util::{hash_bytes, hash_bytes_extended};
-use ext::{
+use ext::old::array::{Array, Elem};
+use ext::old::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+use ext::old::gist::{GistOpclass, Split, int_option};
+use ext::old::util::{hash_bytes, hash_bytes_extended};
+use ext::old::{
     Builtin, Cx, Datum, Function, Library, Oid, PgError, Registry, Result, Rows, Subscripting,
     error, sqlstate,
 };
@@ -672,7 +672,7 @@ fn cmp(a: &Datum, b: &Datum) -> i32 {
 // --- json ---
 
 fn is_valid_number(s: &[u8]) -> bool {
-    std::str::from_utf8(s).is_ok_and(ext::json::is_valid_json_number)
+    std::str::from_utf8(s).is_ok_and(ext::old::json::is_valid_json_number)
 }
 
 /// The `loose` guess: 't'/'f' are booleans, numbers are numbers.
@@ -687,7 +687,8 @@ fn loose_kind(v: &[u8]) -> Option<bool> {
 fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
     let h = Hs::read(&a[0]);
     let mut s = String::from("{");
-    let esc = |s: &mut String, b: &[u8]| ext::json::escape_json(s, &String::from_utf8_lossy(b));
+    let esc =
+        |s: &mut String, b: &[u8]| ext::old::json::escape_json(s, &String::from_utf8_lossy(b));
     for (i, (k, v)) in h.0.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -710,7 +711,7 @@ fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
 }
 
 fn to_jsonb(a: &[Datum], loose: bool) -> Result<Datum> {
-    use ext::jsonb::{Jv, to_datum};
+    use ext::old::jsonb::{Jv, to_datum};
     let h = Hs::read(&a[0]);
     let mut obj = Vec::new();
     for (k, v) in &h.0 {
@@ -718,7 +719,7 @@ fn to_jsonb(a: &[Datum], loose: bool) -> Result<Datum> {
             None => Jv::Null,
             Some(v) if loose && loose_kind(v).is_some() => Jv::Bool(loose_kind(v).unwrap()),
             Some(v) if loose && is_valid_number(v) => {
-                Jv::Numeric(ext::numeric_in(&String::from_utf8_lossy(v), -1)?)
+                Jv::Numeric(ext::old::numeric_in(&String::from_utf8_lossy(v), -1)?)
             }
             Some(v) => Jv::String(String::from_utf8_lossy(v).into_owned()),
         };
@@ -1409,7 +1410,7 @@ fn register(r: &mut Registry) {
     for s in STRICT {
         r.add(s, Function::Strict(lookup(s).expect("hstore symbol")));
     }
-    r.with_cx(&[
+    r.old_with_cx(&[
         ("hstore_fetchval", |_, a| match (&a[0], &a[1]) {
             (Some(h), Some(k)) => Ok(fetchval_opt(h, k.as_bytes())),
             _ => Ok(None),

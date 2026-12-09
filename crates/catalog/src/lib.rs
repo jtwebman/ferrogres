@@ -119,7 +119,7 @@ use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
 use std::hash::Hash;
 use storage::{Attr, Cluster, Db, Oid, RelFileLocator, bootstrap};
-use types::{Builtin, Datum, TypeIo};
+use types::{Builtin, Datum, Support, TypeIo};
 
 /// `pg_language.oid` of `internal`.
 pub const INTERNAL_LANGUAGE_ID: Oid = 12;
@@ -264,6 +264,8 @@ pub struct CatalogSnapshot {
     amop_opr: Multi<Oid>,
     amproc_num: Ix<(Oid, Oid, Oid, i16)>,
     builtins: HashMap<Oid, Builtin>,
+    /// Strict functions on the extension API (not plain [`Builtin`]s).
+    ext_strict: HashMap<Oid, Support>,
     type_io: HashMap<Oid, TypeIo>,
     io_procs: HashMap<Oid, Oid>,
     /// Text search dictionaries and configurations, built on first use.
@@ -560,6 +562,14 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
 }
 
 /// The case mapping of a database's default collation.
+/// Extension-API strict function `f` as the server calls it: arguments and
+/// result converted (`ext::host`), the bytes shared.
+pub fn ext_strict_support(f: ext::StrictFn) -> Support {
+    Support::new(move |a| {
+        ext::host::host_result(f(&ext::host::datums(a))).map(ext::host::host_datum)
+    })
+}
+
 fn db_case_mode(d: &PgDatabase) -> types::CaseMode {
     match d.datlocprovider {
         b'i' => types::CaseMode::Full,
@@ -901,31 +911,36 @@ impl CatalogSnapshot {
         // Built-in function registry.
         let this_db = r.database.iter().find(|d| d.oid == db.oid);
         let ext_db = ext::Database {
-            case_mode: this_db.map_or(types::CaseMode::C, db_case_mode),
+            case_mode: ext::host::case_mode(this_db.map_or(types::CaseMode::C, db_case_mode)),
             libc_collate: this_db.is_some_and(|d| {
                 d.datlocprovider == b'c' && types::libc_collate::has_collate(&d.datcollate)
             }),
         };
-        let builtins: HashMap<Oid, Builtin> = r
-            .proc
-            .iter()
-            .filter_map(|p| {
-                let f = if p.prolang == INTERNAL_LANGUAGE_ID {
-                    types::builtin(&p.prosrc)?
-                } else if p.prolang == C_LANGUAGE_ID {
-                    // an extension's C symbol: the extension API, else crates/contrib
-                    let probin = p.probin.as_deref()?;
-                    match ext::lookup(contrib::LIBRARIES, ext_db, probin, &p.prosrc) {
-                        Some(ext::Function::Strict(f)) => f,
-                        Some(_) => return None,
-                        None => contrib::lookup_probin(probin, &p.prosrc)?,
+        let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
+        let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
+        for p in &r.proc {
+            let f = if p.prolang == INTERNAL_LANGUAGE_ID {
+                types::builtin(&p.prosrc)
+            } else if p.prolang == C_LANGUAGE_ID
+                && let Some(probin) = p.probin.as_deref()
+            {
+                // an extension's C symbol: the extension API, else crates/contrib
+                match ext::lookup(contrib::LIBRARIES, ext_db, probin, &p.prosrc) {
+                    Some(ext::Function::Old(ext::old::Function::Strict(f))) => Some(f),
+                    Some(ext::Function::Strict(f)) => {
+                        ext_strict.insert(p.oid, ext_strict_support(f));
+                        None
                     }
-                } else {
-                    return None;
-                };
-                Some((p.oid, f))
-            })
-            .collect();
+                    Some(_) => None,
+                    None => contrib::lookup_probin(probin, &p.prosrc),
+                }
+            } else {
+                None
+            };
+            if let Some(f) = f {
+                builtins.insert(p.oid, f);
+            }
+        }
         let io_key = |t: &PgType| (t.typinput, t.typoutput, t.typreceive, t.typsend);
         let by_funcs: HashMap<_, TypeIo> = r
             .typ
@@ -1061,6 +1076,7 @@ impl CatalogSnapshot {
                 )
             }),
             builtins,
+            ext_strict,
             type_io,
             io_procs,
             ts: Default::default(),
@@ -1633,6 +1649,26 @@ impl CatalogSnapshot {
     /// The Rust implementation of an internal-language function.
     pub fn builtin(&self, proc: Oid) -> Option<Builtin> {
         self.builtins.get(&proc).copied()
+    }
+
+    /// A strict function on the extension API ([`ext::Function::Strict`]),
+    /// called with its arguments converted.
+    // ponytail: the planner's cat.builtin() callers (selfuncs op_fn, partprune, indxpath) don't see these yet: P8-5b
+    pub fn ext_strict(&self, proc: Oid) -> Option<Support> {
+        self.ext_strict.get(&proc).cloned()
+    }
+
+    /// [`CatalogSnapshot::builtin`] or [`CatalogSnapshot::ext_strict`].
+    pub fn support(&self, proc: Oid) -> Option<Support> {
+        (self.builtin(proc).map(Support::from)).or_else(|| self.ext_strict(proc))
+    }
+
+    /// The database as the extension API's registries see it.
+    pub fn ext_database(&self) -> ext::Database {
+        ext::Database {
+            case_mode: ext::host::case_mode(self.case_mode(100)),
+            libc_collate: self.libc_collate(100).is_some(),
+        }
     }
 
     /// Whether collation `coll` (the database's for the default collation)
