@@ -369,19 +369,17 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn ts_dict_oid(&self, name: &str) -> Result<Oid> {
         let io = self.io()?;
-        io.cat
-            .ts_dict_oid_by_names(io.sp, &[name])?
-            .ok_or_else(|| {
-                error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "text search dictionary \"%s.%s\" does not exist", "public", name
-                )
-            })
+        io.cat.ts_dict_oid_by_names(io.sp, &[name])?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "text search dictionary \"%s.%s\" does not exist", "public", name
+            )
+        })
     }
 
     fn ts_lexize(&self, dict: Oid, word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
         let d = crate::exec::tsfuncs::cache_io(self.io()?).dictionary(dict)?;
-        Ok(types::tsearch::dict::ts_lexize(&d, word)?)
+        types::tsearch::dict::ts_lexize(&d, word)
     }
 
     fn random(&self) -> Result<f64> {
