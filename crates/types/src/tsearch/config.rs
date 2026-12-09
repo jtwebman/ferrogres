@@ -648,6 +648,8 @@ pub struct TemplateRow {
     pub name: String,
     pub schema: String,
     pub init: Option<String>,
+    /// The init function when an extension provides it.
+    pub ext_init: Option<super::dict::TemplateInit>,
     pub lexize: String,
 }
 
@@ -745,6 +747,7 @@ impl TsCatalogData {
                 name: name.into(),
                 schema: pc.clone(),
                 init: Some(init.into()),
+                ext_init: None,
                 lexize: lexize.into(),
             });
         }
@@ -902,6 +905,7 @@ impl TsCache {
             tmpl.init.as_deref().unwrap_or("dsimple_init"),
             &opts,
             &env,
+            tmpl.ext_init,
         )?);
         self.dicts.lock().unwrap().insert(oid, d.clone());
         Ok(d)
