@@ -1653,7 +1653,6 @@ impl CatalogSnapshot {
 
     /// A strict function on the extension API ([`ext::Function::Strict`]),
     /// called with its arguments converted.
-    // ponytail: the planner's cat.builtin() callers (selfuncs op_fn, partprune, indxpath) don't see these yet: P8-5b
     pub fn ext_strict(&self, proc: Oid) -> Option<Support> {
         self.ext_strict.get(&proc).cloned()
     }

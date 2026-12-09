@@ -104,8 +104,8 @@ impl ToJsonHooks for Hooks<'_, '_> {
         let out = if super::expr::is_sql_impl(cat, c.castfunc) {
             super::sqlfunc::call_by_oid(self.0, c.castfunc, vec![Some(d.clone())])?
         } else {
-            let (f, _) = super::expr::function(cat, c.castfunc)?;
-            Some(f(std::slice::from_ref(d))?)
+            let (f, _) = super::expr::function_support(cat, c.castfunc)?;
+            Some(f.call(std::slice::from_ref(d))?)
         };
         let out = out.ok_or_else(|| {
             error!(

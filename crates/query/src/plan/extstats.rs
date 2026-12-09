@@ -149,8 +149,8 @@ fn clamp(s: f64) -> f64 {
     s.clamp(0.0, 1.0)
 }
 
-fn call(f: types::Builtin, a: &Datum, b: &Datum) -> bool {
-    f(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
+fn call(f: &types::Support, a: &Datum, b: &Datum) -> bool {
+    f.call(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
 }
 
 /// `mcv_combine_selectivities`.
@@ -488,8 +488,9 @@ impl ExtRel<'_> {
                         if fin(*mi, is_or) {
                             continue;
                         }
-                        let hit =
-                            f.is_some_and(|f| if left { call(f, v, k) } else { call(f, k, v) });
+                        let hit = f
+                            .as_ref()
+                            .is_some_and(|f| if left { call(f, v, k) } else { call(f, k, v) });
                         *mi = merge(*mi, is_or, hit);
                     }
                 }
@@ -517,7 +518,7 @@ impl ExtRel<'_> {
                             if fin(hit, s.use_or) {
                                 break;
                             }
-                            hit = merge(hit, s.use_or, f.is_some_and(|f| call(f, v, el)));
+                            hit = merge(hit, s.use_or, f.as_ref().is_some_and(|f| call(f, v, el)));
                         }
                         *mi = merge(*mi, is_or, hit);
                     }

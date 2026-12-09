@@ -4352,11 +4352,11 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
         // compare the clause's constant with the predicate's
         let Some(cmp) = cat
             .amproc(fam, ct, pt, 1)
-            .and_then(|p| cat.builtin(p.amproc))
+            .and_then(|p| cat.support(p.amproc))
         else {
             continue;
         };
-        let Ok(r) = cmp(&[cv.clone(), pv.clone()]) else {
+        let Ok(r) = cmp.call(&[cv.clone(), pv.clone()]) else {
             continue;
         };
         let r = r.as_i32().signum();

@@ -1143,11 +1143,11 @@ fn atom_refutes(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
         };
         let Some(cmp) = cat
             .amproc(fam, ct, pt, 1)
-            .and_then(|f| cat.builtin(f.amproc))
+            .and_then(|f| cat.support(f.amproc))
         else {
             continue;
         };
-        let Ok(r) = cmp(&[cv.clone(), pv.clone()]) else {
+        let Ok(r) = cmp.call(&[cv.clone(), pv.clone()]) else {
             return false;
         };
         let r = r.as_i32().signum();

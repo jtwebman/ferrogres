@@ -18,7 +18,7 @@ use errors::{PgError, Result};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use storage::Oid;
-use types::{Builtin, Datum, Support};
+use types::{Datum, Support};
 
 /// `STATISTIC_KIND_*` (pg_statistic.h).
 pub(crate) const STATISTIC_KIND_MCV: i16 = 1;
@@ -53,7 +53,7 @@ pub(crate) struct Analyzed {
 
 enum Compute {
     Trivial,
-    Distinct(Builtin),
+    Distinct(Support),
     Scalar(Support),
     /// `range_typanalyze` / `multirange_typanalyze`: the column's base type.
     Range(Oid),
@@ -177,7 +177,7 @@ pub(crate) fn examine_target<'a>(
             Err(_) => Compute::Trivial,
         }
     } else if eqopr != 0 {
-        match cat.oper(eqopr).and_then(|o| cat.builtin(o.oprcode)) {
+        match cat.oper(eqopr).and_then(|o| cat.support(o.oprcode)) {
             Some(f) => Compute::Distinct(f),
             None => Compute::Trivial,
         }
@@ -736,7 +736,7 @@ pub(crate) fn compute(
         Compute::Range(t) => compute_range_stats(cat, c, *t, vals)?,
         Compute::Tsvector => compute_tsvector_stats(c, vals),
         Compute::Trivial => compute_trivial_stats(c, vals),
-        Compute::Distinct(eq) => compute_distinct_stats(c, *eq, vals, totalrows)?,
+        Compute::Distinct(eq) => compute_distinct_stats(c, eq, vals, totalrows)?,
         Compute::Scalar(cmp) => compute_scalar_stats(c, cmp, vals, totalrows)?,
     };
     if let Some(ae) = &c.array {
@@ -943,7 +943,7 @@ fn duj1(f1: i32, d: i32, samplerows: usize, null_cnt: usize, totalrows: f64, nul
 /// `compute_distinct_stats`.
 fn compute_distinct_stats(
     c: &Col,
-    eq: Builtin,
+    eq: &Support,
     vals: &[Option<&Datum>],
     totalrows: f64,
 ) -> Result<Stats> {
@@ -969,7 +969,7 @@ fn compute_distinct_stats(
         let mut matched = None;
         let mut firstcount1 = track.len();
         for (j, t) in track.iter().enumerate() {
-            if eq(&[value.clone(), t.0.clone()])?.as_bool() {
+            if eq.call(&[value.clone(), t.0.clone()])?.as_bool() {
                 matched = Some(j);
                 break;
             }
