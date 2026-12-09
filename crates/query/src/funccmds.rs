@@ -215,7 +215,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         Ok(Some(env.guc.guc()))
     }
 
-    /// The columns of `typ` for a [`ext::old::Record`] with the typmods the
+    /// The columns of `typ` for a [`ext::Record`] with the typmods the
     /// catalog knows (`record`: none).
     fn columns(
         &self,
