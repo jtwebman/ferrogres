@@ -81,7 +81,17 @@ impl GinOpclass for ExtGin {
             .collect())
     }
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
-        let q = ext::host::host_result(self.0.extract_query(&ext::host::datum(q), strategy))?;
+        self.extract_query_dt(q, strategy, &types::DateTimeConfig::default())
+    }
+    fn extract_query_dt(
+        &self,
+        q: &Datum,
+        strategy: u16,
+        dt: &types::DateTimeConfig,
+    ) -> Result<GinQuery> {
+        let dt = ext::host::datetime_config(dt);
+        let q =
+            ext::host::host_result(self.0.extract_query_dt(&ext::host::datum(q), strategy, &dt))?;
         Ok(GinQuery {
             entries: (q.entries.iter().cloned())
                 .map(|k| k.map(ext::host::host_datum))

@@ -1200,12 +1200,16 @@ impl RelTriggers {
             return Ok(Some(full));
         }
         let session = cx.io.env.map(|e| e.session);
-        if p.prolang == catalog::C_LANGUAGE_ID
-            && let Some(ext::Function::Old(ext::old::Function::Trigger(f))) = p
-                .probin
-                .as_deref()
-                .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
+        let ext_trigger = match (p.prolang == catalog::C_LANGUAGE_ID)
+            .then(|| p.probin.as_deref())
+            .flatten()
+            .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
         {
+            Some(ext::Function::Trigger(f)) => Some(Ok(f)),
+            Some(ext::Function::Old(ext::old::Function::Trigger(f))) => Some(Err(f)),
+            _ => None,
+        };
+        if let Some(f) = ext_trigger {
             // an extension's trigger function (lo_manage, autoinc, ...)
             let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
             let columns: Vec<ext::Column> = (self.cols.iter())
@@ -1215,24 +1219,29 @@ impl RelTriggers {
                     typmod: c.typmod,
                 })
                 .collect();
-            let data = ext::old::TriggerData {
+            let data = ext::TriggerData {
                 name: &t.row.tgname,
                 args: &t.args,
                 event,
                 relname: &self.rel.relname,
                 columns: &columns,
-                old: old.map(pick),
-                new: new.map(pick),
+                old: old.map(|r| ext::host::opt_datums(&pick(r))),
+                new: new.map(|r| ext::host::opt_datums(&pick(r))),
             };
             let depth = session.map(|s| &s.trigger_depth);
             if let Some(d) = depth {
                 d.set(d.get() + 1);
             }
-            let out = f(&crate::funccmds::ExtCx::exec(cx), &data);
+            let ecx = crate::funccmds::ExtCx::exec(cx);
+            let out = match f {
+                Ok(f) => f(&ecx, &data),
+                Err(f) => ext::old::call_trigger(f, &ecx, &data),
+            };
             if let Some(d) = depth {
                 d.set(d.get() - 1);
             }
-            return Ok(out?.map(|v| {
+            return Ok(ext::host::host_result(out)?.map(|v| {
+                let v = ext::host::host_opt_datums(v);
                 let mut full = vec![None; self.natts];
                 for (k, &i) in self.keep.iter().enumerate() {
                     full[i] = v.get(k).cloned().flatten();

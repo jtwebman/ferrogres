@@ -330,23 +330,30 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn type_output(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
         let d = ext::host::host_datum(d.clone());
-        ext::host::result(self.io().and_then(|io| crate::exec::typeio::output(io, typ, &d)))
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::exec::typeio::output(io, typ, &d)),
+        )
     }
 
     fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> ext::Result<ext::Datum> {
-        ext::host::result(
-            (self.io()).and_then(|io| crate::exec::typeio::input(io, typ, s, typmod)),
-        )
-        .map(|d| ext::host::datum(&d))
+        ext::host::result((self.io()).and_then(|io| crate::exec::typeio::input(io, typ, s, typmod)))
+            .map(|d| ext::host::datum(&d))
     }
 
     fn type_input_null(&self, typ: Oid) -> ext::Result<()> {
-        ext::host::result(self.io().and_then(|io| crate::exec::typeio::input_null(io, typ)))
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::exec::typeio::input_null(io, typ)),
+        )
     }
 
     fn check_domain(&self, typ: Oid, v: Option<ext::Datum>) -> ext::Result<()> {
         let v = v.map(ext::host::host_datum);
-        ext::host::result(self.io().and_then(|io| crate::exec::expr::domain_check(io, typ, v)))
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::exec::expr::domain_check(io, typ, v)),
+        )
     }
 
     fn format_type(&self, typ: Oid, typmod: i32) -> String {
@@ -464,9 +471,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn check_query(&self, sql: &str, types: &[Oid]) -> ext::Result<()> {
-        ext::host::result(
-            (self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)),
-        )
+        ext::host::result((self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)))
     }
 }
 

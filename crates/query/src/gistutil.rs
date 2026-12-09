@@ -190,19 +190,28 @@ pub(crate) fn column_opclass(
             ))?)));
         }
         Some(ext::Function::Old(ext::old::Function::Gist(f))) => return f(ecx, attoptions),
-        Some(ext::Function::Old(ext::old::Function::GistIndexed(f))) => {
+        Some(
+            f @ (ext::Function::GistIndexed(_)
+            | ext::Function::Old(ext::old::Function::GistIndexed(_))),
+        ) => {
             // btree_gist's enum opclass needs the type's sort order
             let enum_order: Vec<(Oid, f32)> = if p.prosrc == "gbt_enum_consistent" {
                 cat.enums_of(vt).map(|e| (e.oid, e.enumsortorder)).collect()
             } else {
                 Vec::new()
             };
-            let b = ext::old::GistBuild {
+            let b = ext::GistBuild {
                 options: attoptions,
                 natts,
                 enum_order: &enum_order,
             };
-            return f(ecx, &b);
+            return match f {
+                ext::Function::GistIndexed(f) => {
+                    Ok(Arc::new(ExtGist(ext::host::host_result(f(ecx, &b))?)))
+                }
+                ext::Function::Old(ext::old::Function::GistIndexed(f)) => f(ecx, &b),
+                _ => unreachable!(),
+            };
         }
         _ => {}
     }

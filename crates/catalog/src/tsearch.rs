@@ -29,13 +29,16 @@ impl CatalogSnapshot {
 
     /// An extension's text search template init function: the C function
     /// `proc` (`pg_ts_template.tmplinit`) when its library provides it.
-    pub fn ts_ext_init(&self, proc: Oid) -> Option<types::tsearch::dict::TemplateInit> {
+    pub fn ts_ext_init(&self, proc: Oid) -> Option<types::tsearch::dict::ExtInit> {
         let p = self.proc(proc)?;
         let db = self.ext_database();
-        match ext::lookup(contrib::LIBRARIES, db, p.probin.as_deref()?, &p.prosrc)? {
-            ext::Function::Old(ext::old::Function::TsInit(f)) => Some(f),
-            _ => None,
-        }
+        let f: types::tsearch::dict::ExtInitFn =
+            match ext::lookup(contrib::LIBRARIES, db, p.probin.as_deref()?, &p.prosrc)? {
+                ext::Function::Old(ext::old::Function::TsInit(f)) => std::sync::Arc::new(f),
+                ext::Function::TsInit(f) => ext::host::ts_init(f),
+                _ => return None,
+            };
+        Some(types::tsearch::dict::ExtInit(f))
     }
 
     /// The `pg_ts_*` rows as plain data.

@@ -142,8 +142,13 @@ pub trait Cx {
     fn random(&self) -> Result<f64>;
     fn ts_dict_oid(&self, name: &str) -> Result<Oid>;
     fn ts_lexize(&self, dict: Oid, word: &[u8]) -> Result<Option<Vec<Vec<u8>>>>;
-    fn query(&self, sql: &str, params: &[Param], read_only: bool, limit: u64)
-    -> Result<QueryResult>;
+    fn query(
+        &self,
+        sql: &str,
+        params: &[Param],
+        read_only: bool,
+        limit: u64,
+    ) -> Result<QueryResult>;
     fn check_query(&self, sql: &str, types: &[Oid]) -> Result<()>;
 }
 
@@ -345,18 +350,7 @@ pub type CxFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Option<Datum>>;
 pub type GinFn = fn(&dyn Cx) -> Result<Box<dyn gin::GinOpclass>>;
 /// With the column's opclass options (`name=value`).
 pub type GistFn = fn(&dyn Cx, &[String]) -> Result<Arc<dyn gist::GistOpclass>>;
-/// What a GiST builder that depends on the index itself gets besides the
-/// [`Cx`] (btree_gist: penalties scale with the column count, the enum
-/// opclass needs the sort order).
-pub struct GistBuild<'a> {
-    /// The column's opclass options (`name=value`).
-    pub options: &'a [String],
-    /// Number of columns of the index.
-    pub natts: usize,
-    /// `(enum oid, pg_enum.enumsortorder)` of the indexed column's enum
-    /// type; filled only for the support function `gbt_enum_consistent`.
-    pub enum_order: &'a [(Oid, f32)],
-}
+pub use crate::GistBuild;
 /// Builds a subscripting handler (registered under the handler's symbol).
 pub type SubscriptFn = fn() -> Arc<dyn Subscripting>;
 pub type GistIndexFn = fn(&dyn Cx, &GistBuild) -> Result<Arc<dyn gist::GistOpclass>>;
@@ -383,6 +377,60 @@ pub enum Function {
     TsInit(tsearch::TemplateInit),
     /// A trigger function (`RETURNS trigger`).
     Trigger(TriggerFn),
+}
+
+/// An old-style subscripting handler as a new one.
+pub fn subscripting(h: Arc<dyn Subscripting>) -> Arc<dyn crate::Subscripting> {
+    Arc::new(NewSub(h))
+}
+
+struct NewSub(Arc<dyn Subscripting>);
+
+impl crate::Subscripting for NewSub {
+    fn types(&self, subscripts: usize, slice: bool) -> crate::Result<(Oid, Oid)> {
+        host::result(self.0.types(subscripts, slice))
+    }
+    fn bad_subscript_type(&self) -> crate::Error {
+        host::error(self.0.bad_subscript_type())
+    }
+    fn fetch(
+        &self,
+        container: Option<&crate::Datum>,
+        subs: &[Option<crate::Datum>],
+    ) -> crate::Result<Option<crate::Datum>> {
+        let c = container.cloned().map(host::host_datum);
+        let s = host::host_opt_datums(subs.to_vec());
+        host::result(self.0.fetch(c.as_ref(), &s)).map(|d| d.map(|d| host::datum(&d)))
+    }
+    fn assign(
+        &self,
+        container: Option<&crate::Datum>,
+        subs: &[Option<crate::Datum>],
+        new: Option<&crate::Datum>,
+    ) -> crate::Result<crate::Datum> {
+        let c = container.cloned().map(host::host_datum);
+        let n = new.cloned().map(host::host_datum);
+        let s = host::host_opt_datums(subs.to_vec());
+        host::result(self.0.assign(c.as_ref(), &s, n.as_ref())).map(|d| host::datum(&d))
+    }
+}
+
+/// Call old-style trigger function `f` with new-style trigger data.
+pub fn call_trigger<C: crate::Cx>(
+    f: TriggerFn,
+    cx: &C,
+    d: &crate::TriggerData,
+) -> crate::Result<Option<Vec<Option<crate::Datum>>>> {
+    let data = TriggerData {
+        name: d.name,
+        args: d.args,
+        event: d.event,
+        relname: d.relname,
+        columns: d.columns,
+        old: d.old.clone().map(host::host_opt_datums),
+        new: d.new.clone().map(host::host_opt_datums),
+    };
+    host::result(f(cx, &data)).map(|r| r.map(|v| host::opt_datums(&v)))
 }
 
 impl From<Function> for crate::Function {

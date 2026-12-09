@@ -233,8 +233,8 @@ pub struct SubscriptState {
     jsonb: Option<Vec<bool>>,
     /// raw_array_subscript_handler: the container's fixed `typlen`.
     fixed: Option<i32>,
-    /// An extension's subscripting handler ([`ext::old::Subscripting`]).
-    ext: Option<std::sync::Arc<dyn ext::old::Subscripting>>,
+    /// An extension's subscripting handler ([`ext::Subscripting`]).
+    ext: Option<std::sync::Arc<dyn ext::Subscripting>>,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -2350,11 +2350,12 @@ pub const RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 pub(crate) fn ext_subscripting(
     cat: &CatalogSnapshot,
     typ: Oid,
-) -> Option<std::sync::Arc<dyn ext::old::Subscripting>> {
+) -> Option<std::sync::Arc<dyn ext::Subscripting>> {
     let t = cat.typ(typ).filter(|t| t.typsubscript > 16384)?;
     let p = cat.proc(t.typsubscript)?;
     match crate::funccmds::ext_function(cat, p.probin.as_deref()?, &p.prosrc)? {
-        ext::Function::Old(ext::old::Function::Subscript(f)) => Some(f()),
+        ext::Function::Subscript(f) => Some(f()),
+        ext::Function::Old(ext::old::Function::Subscript(f)) => Some(ext::old::subscripting(f())),
         _ => None,
     }
 }
@@ -2418,7 +2419,7 @@ impl SubscriptState {
     /// `ExecEvalSubscriptingRef` with an extension's handler.
     fn eval_ext(
         &self,
-        h: &dyn ext::old::Subscripting,
+        h: &dyn ext::Subscripting,
         row: &[Option<Datum>],
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
@@ -2430,11 +2431,17 @@ impl SubscriptState {
             .iter()
             .map(|e| e.as_ref().map(ev).transpose().map(Option::flatten))
             .collect::<Result<Vec<_>>>()?;
+        let (container, subs) = (
+            container.as_ref().map(ext::host::datum),
+            ext::host::opt_datums(&subs),
+        );
         let Some(assign) = &self.assign else {
-            return h.fetch(container.as_ref(), &subs);
+            let r = ext::host::host_result(h.fetch(container.as_ref(), &subs))?;
+            return Ok(r.map(ext::host::host_datum));
         };
-        let new = ev(assign)?;
-        h.assign(container.as_ref(), &subs, new.as_ref()).map(Some)
+        let new = ev(assign)?.as_ref().map(ext::host::datum);
+        let r = ext::host::host_result(h.assign(container.as_ref(), &subs, new.as_ref()))?;
+        Ok(Some(ext::host::host_datum(r)))
     }
 
     /// Fixed-length arrays (arrayfuncs.c `array_get_element`/`array_set_element`

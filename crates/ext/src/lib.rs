@@ -138,10 +138,12 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+pub mod datetime;
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
 pub mod old;
+pub mod tsearch;
 
 // --- values ---
 
@@ -490,6 +492,81 @@ impl QueryResult {
     }
 }
 
+/// What a trigger function is called with (`TriggerData`, `TG_*`).
+pub struct TriggerData<'a> {
+    /// `tgname`.
+    pub name: &'a str,
+    /// The trigger's arguments (`tgargs`).
+    pub args: &'a [String],
+    /// `tg_event` as `pg_trigger.tgtype` bits (see the methods).
+    pub event: i16,
+    /// The table's name.
+    pub relname: &'a str,
+    /// The table's columns (dropped ones left out); rows have one value
+    /// per column, in this order.
+    pub columns: &'a [Column],
+    /// The old row (UPDATE, DELETE) and the new one (INSERT, UPDATE).
+    pub old: Option<Vec<Option<Datum>>>,
+    pub new: Option<Vec<Option<Datum>>>,
+}
+
+impl TriggerData<'_> {
+    fn bit(&self, b: i16) -> bool {
+        self.event & b != 0
+    }
+    pub fn for_row(&self) -> bool {
+        self.bit(1)
+    }
+    pub fn before(&self) -> bool {
+        self.bit(2)
+    }
+    pub fn instead(&self) -> bool {
+        self.bit(64)
+    }
+    /// `TRIGGER_FIRED_AFTER`: neither BEFORE nor INSTEAD OF.
+    pub fn after(&self) -> bool {
+        !self.before() && !self.instead()
+    }
+    pub fn insert(&self) -> bool {
+        self.bit(4)
+    }
+    pub fn delete(&self) -> bool {
+        self.bit(8)
+    }
+    pub fn update(&self) -> bool {
+        self.bit(16)
+    }
+    pub fn truncate(&self) -> bool {
+        self.bit(32)
+    }
+    /// `SPI_fnumber`, 0-based: the column named `name`.
+    pub fn fnumber(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+}
+
+/// A subscripting handler (`typsubscript`, `hstore_subscript_handler`):
+/// `container[key]` fetch and assignment with a fixed number of subscripts
+/// of one type, no slices. (Array-like subscripting stays in the server.)
+pub trait Subscripting: Send + Sync {
+    /// Analysis: the type the subscripts must be coerced to (assignment
+    /// cast) and the element type, which is also the result's; an error for
+    /// a wrong subscript count or a slice (`hstore allows only one subscript`).
+    fn types(&self, subscripts: usize, slice: bool) -> Result<(Oid, Oid)>;
+    /// The error for a subscript that cannot be coerced to the subscript type.
+    fn bad_subscript_type(&self) -> Error;
+    /// `container[subs]`; NULL subscripts and containers are the handler's to
+    /// answer (`subs` has one entry per subscript, in order).
+    fn fetch(&self, container: Option<&Datum>, subs: &[Option<Datum>]) -> Result<Option<Datum>>;
+    /// `container[subs] = new`: the new container.
+    fn assign(
+        &self,
+        container: Option<&Datum>,
+        subs: &[Option<Datum>],
+        new: Option<&Datum>,
+    ) -> Result<Datum>;
+}
+
 /// What a call without a session (or a host that lacks the piece) answers
 /// for the [`Cx`] methods that need the catalog.
 fn needs_session() -> Error {
@@ -800,6 +877,18 @@ pub mod gin {
         fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>>;
         /// extractQuery for operator strategy `strategy`.
         fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery>;
+        /// [`extract_query`](Self::extract_query) for opclasses whose
+        /// conversions read the session's TimeZone (btree_gin); index scans
+        /// call this one.
+        fn extract_query_dt(
+            &self,
+            q: &Datum,
+            strategy: u16,
+            dt: &crate::datetime::Config,
+        ) -> Result<GinQuery> {
+            let _ = dt;
+            self.extract_query(q, strategy)
+        }
         /// consistent: may a row whose keys include exactly the entries with
         /// `check[i]` set match?
         fn consistent(&self, q: &GinQuery, strategy: u16, check: &[bool]) -> Result<bool>;
@@ -922,6 +1011,24 @@ pub type CxSetFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Rows>;
 pub type GinFn = fn(&dyn Cx) -> Result<Box<dyn gin::GinOpclass>>;
 /// With the column's opclass options (`name=value`).
 pub type GistFn = fn(&dyn Cx, &[String]) -> Result<Arc<dyn gist::GistOpclass>>;
+/// What a GiST builder that depends on the index itself gets besides the
+/// [`Cx`] (btree_gist: penalties scale with the column count, the enum
+/// opclass needs the sort order).
+pub struct GistBuild<'a> {
+    /// The column's opclass options (`name=value`).
+    pub options: &'a [String],
+    /// Number of columns of the index.
+    pub natts: usize,
+    /// `(enum oid, pg_enum.enumsortorder)` of the indexed column's enum
+    /// type; filled only for the support function `gbt_enum_consistent`.
+    pub enum_order: &'a [(Oid, f32)],
+}
+pub type GistIndexFn = fn(&dyn Cx, &GistBuild) -> Result<Arc<dyn gist::GistOpclass>>;
+/// Builds a subscripting handler (registered under the handler's symbol).
+pub type SubscriptFn = fn() -> Arc<dyn Subscripting>;
+/// A trigger function: the row the trigger manager is to use (`None`:
+/// skip the operation; ignored for AFTER triggers).
+pub type TriggerFn = fn(&dyn Cx, &TriggerData) -> Result<Option<Vec<Option<Datum>>>>;
 
 /// What a C symbol of an extension's script is.
 #[derive(Clone, Copy)]
@@ -934,6 +1041,17 @@ pub enum Function {
     Gin(GinFn),
     /// A GiST opclass, under its consistent (support 1) symbol.
     Gist(GistFn),
+    /// Like `Gist`, with the index's shape ([`GistBuild`]).
+    GistIndexed(GistIndexFn),
+    /// A subscripting handler function (`typsubscript`).
+    Subscript(SubscriptFn),
+    /// A text search template's init function (`pg_ts_template.tmplinit`):
+    /// dictionary options to the initialized dictionary, whose lexize is a
+    /// [`tsearch::TemplateDict`]. Register the template's lexize symbol as
+    /// a `Strict` stub (only the server calls it).
+    TsInit(tsearch::TemplateInit),
+    /// A trigger function (`RETURNS trigger`).
+    Trigger(TriggerFn),
     /// A function of the pre-P8-5 API (removed in P8-5b).
     #[doc(hidden)]
     Old(old::Function),

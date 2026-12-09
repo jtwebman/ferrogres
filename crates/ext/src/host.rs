@@ -159,3 +159,63 @@ pub(crate) fn elem(e: &Elem) -> types::array::Elem {
         delim: e.delim,
     }
 }
+
+/// The server's dictionary option for an API one.
+pub(crate) fn def_elem(d: &crate::tsearch::DefElem) -> types::tsearch::dict::DefElem {
+    use crate::tsearch::DefArg as A;
+    use types::tsearch::dict::DefArg as H;
+    types::tsearch::dict::DefElem {
+        name: d.name.clone(),
+        arg: d.arg.clone().map(|a| match a {
+            A::Str(s) => H::Str(s),
+            A::Int(i) => H::Int(i),
+            A::Float(s) => H::Float(s),
+            A::Bool(b) => H::Bool(b),
+        }),
+    }
+}
+
+fn api_def_elem(d: &types::tsearch::dict::DefElem) -> crate::tsearch::DefElem {
+    use crate::tsearch::DefArg as A;
+    use types::tsearch::dict::DefArg as H;
+    crate::tsearch::DefElem {
+        name: d.name.clone(),
+        arg: d.arg.clone().map(|a| match a {
+            H::Str(s) => A::Str(s),
+            H::Int(i) => A::Int(i),
+            H::Float(s) => A::Float(s),
+            H::Bool(b) => A::Bool(b),
+        }),
+    }
+}
+
+/// A text search template's init function as the server calls it.
+pub fn ts_init(f: crate::tsearch::TemplateInit) -> types::tsearch::dict::ExtInitFn {
+    Arc::new(move |opts, env| {
+        let opts: Vec<_> = opts.iter().map(api_def_elem).collect();
+        let d = host_result(f(&opts, &crate::tsearch::DictEnv(env)))?;
+        Ok(Box::new(HostDict(d)) as Box<dyn types::tsearch::dict::TemplateDict>)
+    })
+}
+
+struct HostDict(Box<dyn crate::tsearch::TemplateDict>);
+
+impl types::tsearch::dict::TemplateDict for HostDict {
+    fn lexize(&self, word: &[u8]) -> errors::Result<Option<Vec<types::tsearch::dict::TsLexeme>>> {
+        let l = host_result(self.0.lexize(word))?;
+        Ok(l.map(|v| {
+            (v.into_iter())
+                .map(|l| types::tsearch::dict::TsLexeme {
+                    nvariant: l.nvariant,
+                    flags: l.flags,
+                    lexeme: l.lexeme,
+                })
+                .collect()
+        }))
+    }
+}
+
+/// The session's date/time settings as the API's.
+pub fn datetime_config(c: &types::DateTimeConfig) -> crate::datetime::Config {
+    crate::datetime::Config(c.clone())
+}

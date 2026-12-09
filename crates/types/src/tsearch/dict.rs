@@ -498,6 +498,20 @@ pub trait TemplateDict: Send + Sync {
 /// dictionary's options to its initialized state.
 pub type TemplateInit = fn(&[DefElem], &DictEnv) -> Result<Box<dyn TemplateDict>>;
 
+/// An extension's template init function as the host resolved it (its
+/// arguments and result converted from the extension API's types).
+#[derive(Clone)]
+pub struct ExtInit(pub ExtInitFn);
+
+pub type ExtInitFn =
+    Arc<dyn Fn(&[DefElem], &DictEnv) -> Result<Box<dyn TemplateDict>> + Send + Sync>;
+
+impl std::fmt::Debug for ExtInit {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("ExtInit")
+    }
+}
+
 impl std::fmt::Debug for Dictionary {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(match self {
@@ -529,7 +543,7 @@ impl Dictionary {
         tmplinit: &str,
         opts: &[DefElem],
         env: &DictEnv,
-        ext_init: Option<TemplateInit>,
+        ext_init: Option<ExtInit>,
     ) -> Result<Dictionary> {
         match tmplinit {
             "dsimple_init" => dsimple_init(opts, env),
@@ -538,7 +552,7 @@ impl Dictionary {
             "thesaurus_init" => thesaurus_init(opts, env),
             "dispell_init" => dispell_init(opts, env),
             _ => match ext_init {
-                Some(f) => f(opts, env).map(Dictionary::Ext),
+                Some(f) => (f.0)(opts, env).map(Dictionary::Ext),
                 None => Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "text search template function %s is not supported", tmplinit
