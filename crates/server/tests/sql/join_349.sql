@@ -53,3 +53,19 @@ select count(*) from j9_tk2 a,
   j9_tk2 b join lateral (values(a.unique1),(-1)) ss(x) on b.unique2 = ss.x;
 reset enable_hashjoin;
 reset enable_mergejoin;
+
+-- PlaceHolderVars read inside a sublink are preprocessed first
+-- (planner.c preprocess_subquery_phvs): their SubPlans number first
+create table j9_a (id int primary key);
+explain (verbose, costs off)
+select (select ss1.c1 from j9_i4 i43 offset 0) as c2
+from (select case when false then remov.id else (select i41.f1) end as c1
+      from j9_i4 i41 left join j9_a remov on i41.f1 = remov.id) ss1
+     right join j9_i4 i42 on true;
+explain (verbose, costs off)
+select (select j.c1 from j9_i4 i43 offset 0) as c2
+from ((select (select i41.f1) as c1 from j9_i4 i41) ss1
+      full join j9_i4 i42(c1) using (c1)) j;
+select (select j.c1 from j9_i4 i43 offset 0) as c2
+from ((select (select i41.f1) as c1 from j9_i4 i41) ss1
+      full join j9_i4 i42(c1) using (c1)) j;

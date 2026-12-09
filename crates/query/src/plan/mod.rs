@@ -1560,6 +1560,26 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         v
     };
     let top = |e: &Expr| quals.contains(&(e as *const Expr));
+    // matches planner.c preprocess_subquery_phvs: the level's
+    // PlaceHolderVars read inside sublink and LATERAL subqueries first,
+    // in walk order (before the sublinks reading them become SubPlans)
+    let mut first: Vec<usize> = Vec::new();
+    walk_query(q, 0, &mut |e, d| {
+        if let Expr::Var(v) = e
+            && d > 0
+            && v.varlevelsup == d
+            && v.varattno >= PHV_ATTNO
+            && let Some(i) = (q.placeholders.iter())
+                .position(|p| (p.rti, p.attno) == (v.varno, v.varattno))
+            && !first.contains(&i)
+        {
+            first.push(i);
+        }
+        true
+    });
+    for i in first {
+        convert_sublinks(g, &mut q.placeholders[i].expr, false)?;
+    }
     if g.phv_cols.len() == base {
         for e in q.exprs_mut() {
             let t = top(e);
