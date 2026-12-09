@@ -69,3 +69,22 @@ from ((select (select i41.f1) as c1 from j9_i4 i41) ss1
 select (select j.c1 from j9_i4 i43 offset 0) as c2
 from ((select (select i41.f1) as c1 from j9_i4 i41) ss1
       full join j9_i4 i42(c1) using (c1)) j;
+
+-- a LATERAL UNION ALL appendrel's movable join clauses go to each member,
+-- translated (set_append_rel_size; a subquery member's scan filter)
+create table j9_i8 (q1 int8, q2 int8);
+insert into j9_i8 values (123, 456), (123, 4567890123456789), (4567890123456789, 123),
+  (4567890123456789, 4567890123456789), (4567890123456789, -4567890123456789);
+analyze j9_i8;
+-- ponytail: a Memoize over it doesn't key on the moved clauses yet
+set enable_memoize = off;
+explain (costs off)
+select * from
+  j9_i8 x, lateral (select y.q1 as v from j9_i8 y where y.q2 > x.q1
+                    union all select z.q2 from j9_i8 z) ss
+where x.q2 = ss.v;
+select * from
+  j9_i8 x, lateral (select y.q1 as v from j9_i8 y where y.q2 > x.q1
+                    union all select z.q2 from j9_i8 z) ss
+where x.q2 = ss.v;
+reset enable_memoize;
