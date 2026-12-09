@@ -3302,7 +3302,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: citext and pg_trgm contrib tests still pass through the API; design note lists the API surface each remaining module needs (input for P8-2..P8-4).
 
 ### P8-2 port the rest of crates/contrib onto the extension API
-- status: doing (p8-2c: tablefunc (needs an SPI-like query runner on the Cx, FROM column definition list, format_type, typed-text output, session PRNG for normal_rand; the runner is reused by dblink/trigger modules), unaccent/dict templates, trigger modules (lo, autoinc, refint, moddatetime, insert_username). p8-2b merged: btree_gin, btree_gist, hstore on ext; ext gained Function::GistIndexed(GistBuild{options,natts,enum_order}), Function::Subscript (ext::Subscripting hook, replaces hstore special-casing in analyzer/executor), Cx arg_type/result_type, records on the Cx (is_rowtype/deform/form/null_record, type_input/output, check_domain), json/jsonb/numeric/float re-exports; ponytail: btree_gin enum opclass compares by OID not enumsortorder. p8-2a merged: fuzzystrmatch, isn, cube, seg, earthdistance, intarray, ltree, pgcrypto on ext; ext gained Cx::notice, Function::WithCxSet (Rows iterator), Registry::strict/with_cx tables, gist::int_option, documented re-exports; analysis-time GUCs via DateTimeConfig.custom_gucs snapshot (Guc::custom_values, tcop.rs) read by ExtCx without a session; typeio call_internal handles Impl::Ext; intarray GIN builder under support 3 (ginutil falls back to 3). Registry::guc deferred to P8-3 (no defined GUCs yet))
+- status: done (p8-2c merged: tablefunc and trigger modules (lo, autoinc, refint, moddatetime, insert_username) on ext; ext gained Cx::query (SPI-like runner, reused by dblink), result_columns/format_type/random, Function::Trigger + TriggerData, Cx::check_query. contrib now depends only on ext/types/errors. Dict templates (unaccent, dict_int, dict_xsyn) still live in types/tsearch/contribdict.rs → P8-6. Earlier slices p8-2a/b: see Done log)
 - deps: P8-1
 - owns: crates/contrib, crates/ext
 - do: btree_gin/gist, cube, seg, hstore, intarray, ltree, isn, earthdistance, fuzzystrmatch, pgcrypto (incl. its natives in query exec/funcs.rs), tablefunc, etc. Slice by module. Drop crates/contrib's dependency on internal crates.
@@ -3310,10 +3310,17 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 
 ### P8-5 ext owns its types (no internal re-exports)
 - status: todo
-- deps: P8-2c
+- deps: P8-2
 - owns: crates/ext, crates/contrib (adapt to the new types), the host-side glue (query funccmds/ExtCx, catalog lookup)
 - do: decision 2026-12-08 (plan.md Extensions): the API has its own set of types, owned by `ext`. Replace every re-export of `types::`/`errors::` internals (Datum, Oid, Array/Elem, Record/Column, PgError/Result, CaseMode, builtin/DateTimeConfig/datetime/network/varbit/json/jsonb/numeric helpers, geo, ...) with ext-defined types and functions; conversion to/from internals happens only in the host glue. Keep `error!` + exact upstream msgids (ext's own error type, converted by the host). Types may change until the first release. Do it before P8-3/P8-4 so later ports start on the final shape. Opus (design), slice if big: (a) core types + Function signatures + citext/pg_trgm/pgcrypto, (b) the rest of contrib.
 - done when: no `pub use` of internal crates' items in crates/ext; crates/contrib depends only on ext; contrib pass counts unchanged.
+
+### P8-6 dict templates (unaccent, dict_int, dict_xsyn) on the extension API
+- status: todo
+- deps: P8-2
+- owns: crates/ext, crates/contrib, crates/types/src/tsearch/contribdict.rs (move out), host glue in query funccmds/tsfuncs
+- do: add a text-search dictionary template hook to ext::Registry (init from options, lexize), move the three templates from types/tsearch/contribdict.rs into crates/contrib on it, unaccent() functions included.
+- done when: contribdict.rs gone; contrib unaccent, dict_int, dict_xsyn still pass (FERRO_CONTRIB_ONLY='unaccent|dict_int|dict_xsyn' scripts/contrib-regress.sh).
 
 ### P8-3 hooks and FDW in the extension API; port postgres_fdw, file_fdw, dblink, auto_explain, pg_overexplain, plan advice
 - status: todo
