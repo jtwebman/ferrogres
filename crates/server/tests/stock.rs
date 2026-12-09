@@ -7591,6 +7591,123 @@ fn single_byte_server_encoding() {
     }
 }
 
+/// P1-346c: EUC_JP database, UTF8, SJIS and EUC_JP clients
+/// (`sql/multibyte_enc.sql` through difftest, then raw messages).
+#[test]
+fn multibyte_server_encoding() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let opts = difftest::Options::default();
+    let session = |s: &Server, db: &str| {
+        let mut c = config(s);
+        c.dbname = db.into();
+        difftest::Session::connect(c).unwrap()
+    };
+    let mut out = Vec::new();
+    let (mut a, mut b) = (session(&stock, "postgres"), session(&ours, "postgres"));
+    let create = difftest::split::split(
+        "CREATE DATABASE mb_eucjp TEMPLATE template0 ENCODING 'EUC_JP' LC_COLLATE 'C' LC_CTYPE 'C';",
+    );
+    let sum = difftest::compare(&mut a, &mut b, &create, "create", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    let script = difftest::split::split(include_str!("sql/multibyte_enc.sql"));
+    let (mut a, mut b) = (session(&stock, "mb_eucjp"), session(&ours, "mb_eucjp"));
+    let mut out = Vec::new();
+    let sum = difftest::compare(&mut a, &mut b, &script, "mb", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 40, "{sum:?}");
+    for client in ["UTF8", "SJIS", "EUC_JP"] {
+        let e = |s: &str| {
+            types::mb::from_utf8(client, s.as_bytes()).unwrap_or_else(|_| s.as_bytes().to_vec())
+        };
+        let run = |srv: &Server| {
+            let mut st = UnixStream::connect(srv.socket()).unwrap();
+            st.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            Startup::Message {
+                version: wire::PROTOCOL_3_0,
+                params: vec![
+                    (b"user".to_vec(), b"postgres".to_vec()),
+                    (b"database".to_vec(), b"mb_eucjp".to_vec()),
+                    (b"client_encoding".to_vec(), client.as_bytes().to_vec()),
+                ],
+            }
+            .write(&mut st)
+            .unwrap();
+            let mut out = Vec::new();
+            loop {
+                let m = wire::read_backend(&mut r).unwrap();
+                match m {
+                    B::ReadyForQuery(_) => break,
+                    B::ErrorResponse(_) => return vec![comparable(m)],
+                    B::ParameterStatus { ref name, .. } if name.ends_with(b"_encoding") => {
+                        out.push(m)
+                    }
+                    _ => {}
+                }
+            }
+            let mut q = |sql: Vec<u8>, copy_in: &[u8]| {
+                F::Query(sql).write(&mut st).unwrap();
+                loop {
+                    let m = wire::read_backend(&mut r).unwrap();
+                    if matches!(m, B::CopyInResponse(_)) {
+                        F::CopyData(copy_in.to_vec()).write(&mut st).unwrap();
+                        F::CopyDone.write(&mut st).unwrap();
+                    }
+                    let done = matches!(m, B::ReadyForQuery(_));
+                    out.push(comparable(m));
+                    if done {
+                        break;
+                    }
+                }
+            };
+            q(
+                e("SELECT 'あ漢ｱ' AS \"列\", octet_length('あ漢ｱ'), length('あ漢ｱ')"),
+                b"",
+            );
+            q(
+                e("SELECT ascii('あ'), chr(42146), 'ｱ' LIKE '_', 'あ' = 'あ'"),
+                b"",
+            );
+            q(b"SELECT U&'\\3042', U&'\\20AC'".to_vec(), b"");
+            q(
+                e("SELECT '\u{ff5e}', '\u{ff3c}', '\u{2225}', '\u{a5}', '\u{203e}', '\u{2015}'"),
+                b"",
+            );
+            q("SELECT '€'".as_bytes().to_vec(), b"");
+            q(e("SELECT '€'"), b"");
+            q(e("SELECT 'a\u{ff5e}b'::bytea"), b"");
+            q(
+                e("CREATE TEMP TABLE w (a text); INSERT INTO w VALUES ('かな')"),
+                b"",
+            );
+            q(b"COPY w FROM STDIN".to_vec(), &e("漢字\n"));
+            q(b"COPY w FROM STDIN".to_vec(), "€\n".as_bytes());
+            q(b"COPY w FROM STDIN".to_vec(), b"\x82\n");
+            q(b"COPY w TO STDOUT".to_vec(), b"");
+            q(
+                e("SELECT a, octet_length(a) FROM w WHERE a <> 'あ' ORDER BY a"),
+                b"",
+            );
+            q(e("DO $$ BEGIN RAISE NOTICE 'あ %', '漢'; END $$"), b"");
+            q(e("SELECT '①\u{7e8a}\u{2252}', 'あ'::int"), b"");
+            q(b"SELECT 'x\xfa\x5cy\xed\x40'".to_vec(), b"");
+            q(b"SET client_encoding = 'EUC_KR'".to_vec(), b"");
+            q(b"SET client_encoding = 'UTF8'".to_vec(), b"");
+            q(b"SELECT chr(42146), 'x' || chr(36529)".to_vec(), b"");
+            out
+        };
+        let (a, b) = (run(&stock), run(&ours));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x, y, "{client}: message {i}");
+        }
+        assert_eq!(a.len(), b.len(), "{client}: message count");
+    }
+}
+
 /// P1-215: `sql/regex_locale.sql` (regex character classes and case-insensitive
 /// matching per builtin-provider collation): identical to stock.
 #[test]

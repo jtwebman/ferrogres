@@ -11,7 +11,7 @@
 //! a big-endian integer.
 // ponytail: no combined-character maps (EUC_JIS_2004, SHIFT_JIS_2004 pairs
 // like U+304B+309A) and no direct conversions between two non-UTF8
-// encodings: those go through UTF8.
+// encodings but EUC_JP/SJIS (mb_jp.rs): those go through UTF8.
 
 use crate::Result;
 use errors::{error, sqlstate};
@@ -214,7 +214,7 @@ fn mblen(enc: &str, s: &[u8]) -> usize {
 }
 
 /// `pg_*_verifychar`: the length of the valid character at the start of `s`.
-fn verify_char(enc: &str, s: &[u8]) -> Option<usize> {
+pub(crate) fn verify_char(enc: &str, s: &[u8]) -> Option<usize> {
     let len = s.len();
     let range = |b: u8| (0xa1..=0xfe).contains(&b);
     match enc {
@@ -290,7 +290,7 @@ fn hex(s: &[u8]) -> String {
         .join(" ")
 }
 
-fn invalid(enc: &str, s: &[u8]) -> errors::PgError {
+pub(crate) fn invalid(enc: &str, s: &[u8]) -> errors::PgError {
     let l = if enc == "UTF8" {
         utf8_len(s[0]).min(s.len())
     } else {
@@ -673,6 +673,13 @@ pub fn convert_buf(src: &str, dst: &str, s: &[u8], no_error: bool) -> Result<(us
             )),
         };
     }
+    if let Some(direct) = match (src, dst) {
+        ("EUC_JP", "SJIS") => Some(crate::mb_jp::euc_jp_to_sjis(s)),
+        ("SJIS", "EUC_JP") => Some(crate::mb_jp::sjis_to_euc_jp(s)),
+        _ => None,
+    } {
+        return fin(direct);
+    }
     // two local encodings: character by character through UTF8
     let (mut p, mut out) = (0, Vec::new());
     while p < s.len() {
@@ -718,6 +725,11 @@ fn unsupported(src: &str, dst: &str) -> errors::PgError {
     )
 }
 
+/// Whether `a` and `b` convert directly rather than through UTF8.
+pub fn has_direct(a: &str, b: &str) -> bool {
+    matches!((a, b), ("EUC_JP", "SJIS") | ("SJIS", "EUC_JP"))
+}
+
 /// `pg_do_encoding_conversion`: `s` from `src` to `dst`. Identical encodings
 /// and SQL_ASCII involved mean no conversion (not even verification).
 pub fn convert(src: &str, dst: &str, s: &[u8]) -> Result<Vec<u8>> {
@@ -726,6 +738,9 @@ pub fn convert(src: &str, dst: &str, s: &[u8]) -> Result<Vec<u8>> {
     }
     if !supported(src) || !supported(dst) {
         return Err(unsupported(src, dst));
+    }
+    if has_direct(src, dst) {
+        return Ok(convert_buf(src, dst, s, false)?.1);
     }
     from_utf8(dst, &to_utf8(src, s)?)
 }

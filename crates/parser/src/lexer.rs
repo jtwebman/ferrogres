@@ -126,6 +126,9 @@ pub struct Lexer<'a> {
     pos: usize,
     opts: LexerOptions,
     notices: Vec<PgError>,
+    /// Start in the literal being scanned of a run of byte escapes of a
+    /// multibyte server encoding (`usize::MAX`: none), see `flush_raw`.
+    raw_run: std::cell::Cell<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -237,6 +240,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             opts,
             notices: Vec::new(),
+            raw_run: std::cell::Cell::new(usize::MAX),
         }
     }
 
@@ -417,6 +421,13 @@ impl<'a> Lexer<'a> {
     ) -> Result<()> {
         loop {
             let p = self.pos;
+            let byte_escape = extended
+                && self.at(p) == b'\\'
+                && (matches!(self.at(p + 1), b'0'..=b'7')
+                    || (self.at(p + 1) == b'x' && self.at(p + 2).is_ascii_hexdigit()));
+            if !byte_escape {
+                self.flush_raw(lit)?;
+            }
             match self.at(p) {
                 0 => return Err(self.yyerror("unterminated quoted string", start, self.sql.len())),
                 b'\'' if self.at(p + 1) == b'\'' => {
@@ -537,9 +548,33 @@ impl<'a> Lexer<'a> {
         self.opts.server_encoding
     }
 
+    /// The run of escaped bytes of a multibyte server encoding at the end of
+    /// `lit` as UTF8 (stock's pg_verifymbstr on the literal).
+    fn flush_raw(&self, lit: &mut Vec<u8>) -> Result<()> {
+        let from = self.raw_run.replace(usize::MAX);
+        if let (true, Some(e)) = (from != usize::MAX, self.opts.server_encoding) {
+            let u = (e.to_utf8)(e.name, &lit[from..])?;
+            lit.truncate(from);
+            lit.extend_from_slice(&u);
+        }
+        Ok(())
+    }
+
     fn push_byte_escape(&self, lit: &mut Vec<u8>, v: u8, saw_non_ascii: &mut bool) {
-        // ponytail: a multibyte server encoding's escaped bytes stay raw
-        // (and fail as UTF8), as do bytes undefined in a single-byte one
+        // ponytail: bytes undefined in a single-byte server encoding stay raw
+        if v >= 0x80
+            && self
+                .opts
+                .server_encoding
+                .is_some_and(|e| !e.single_byte && e.name != "SQL_ASCII")
+        {
+            if self.raw_run.get() == usize::MAX {
+                self.raw_run.set(lit.len());
+            }
+            lit.push(v);
+            *saw_non_ascii = true;
+            return;
+        }
         if let Some(e) = self
             .opts
             .server_encoding

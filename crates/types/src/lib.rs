@@ -71,7 +71,10 @@ pub mod mac;
 pub mod mb;
 #[rustfmt::skip]
 mod mb_tables;
+#[rustfmt::skip]
+mod mb_ibmkanji;
 pub mod case_mode;
+mod mb_jp;
 pub mod multirange;
 pub mod network;
 mod numeric;
