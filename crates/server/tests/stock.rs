@@ -7044,6 +7044,7 @@ fn extension_pg_trgm() {
 /// `sql/pg_plan_advice.sql` (P1-344): gather and partitionwise advice
 /// enforced (Disabled nodes, conflicting and inapplicable feedback),
 /// scan advice per range table entry and plan name, set operation arms,
+/// semi join clause order, pg_overexplain range tables,
 /// through `difftest`: zero differences.
 #[test]
 fn extension_pg_plan_advice() {
