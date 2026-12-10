@@ -258,6 +258,11 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         }
     }
 
+    /// The call is of function `funcid` (its SECURITY DEFINER owner).
+    pub fn for_func(self, funcid: Oid) -> Self {
+        ExtCx { funcid, ..self }
+    }
+
     /// For a set-returning call `call` the executor runs.
     pub fn set_call(cx: &'a crate::exec::ExecCx<'b>, call: &'a crate::exec::expr::SetCall) -> Self {
         ExtCx {
@@ -455,6 +460,44 @@ impl ext::Cx for ExtCx<'_, '_> {
             .map(|d| ext::host::datum(&d))
     }
 
+    fn type_input_under(
+        &self,
+        typ: Oid,
+        s: &str,
+        typmod: i32,
+        settings: &[(&str, &str)],
+    ) -> ext::Result<ext::Datum> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let mut dt = io.dt.clone();
+            for (name, v) in settings {
+                if name.eq_ignore_ascii_case("DateStyle") {
+                    if let Ok((st, o, _)) = types::datetime::check_datestyle(
+                        v,
+                        (io.dt.date_style, io.dt.date_order),
+                        "ISO, MDY",
+                    ) {
+                        dt.date_style = st;
+                        dt.date_order = o;
+                    }
+                } else if name.eq_ignore_ascii_case("IntervalStyle")
+                    && let Some(i) = types::datetime::interval_style(v)
+                {
+                    dt.interval_style = i;
+                }
+            }
+            let under = crate::exec::typeio::IoCx {
+                cat: io.cat,
+                sp: io.sp,
+                cfg: io.cfg,
+                dt: &dt,
+                env: io.env,
+            };
+            crate::exec::typeio::input(&under, typ, s, typmod)
+        })())
+        .map(|d| ext::host::datum(&d))
+    }
+
     fn type_input_null(&self, typ: Oid) -> ext::Result<()> {
         ext::host::result(
             self.io()
@@ -545,7 +588,16 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn superuser(&self) -> bool {
-        self.env().is_ok_and(|e| e.superuser)
+        // a SECURITY DEFINER function runs as its owner (the executor does
+        // not switch users for extension functions)
+        self.env().is_ok_and(|e| {
+            e.superuser
+                || self.io().is_ok_and(|io| {
+                    io.cat
+                        .proc(self.funcid)
+                        .is_some_and(|p| p.prosecdef && io.cat.is_superuser(p.proowner))
+                })
+        })
     }
 
     fn storage(&self) -> ext::Result<&dyn ext::storage::Storage> {
@@ -3307,7 +3359,6 @@ fn validate(
             } else if contrib::is_module(module) {
                 contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()
-                    || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

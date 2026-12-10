@@ -11,6 +11,7 @@ mod citext;
 mod cube;
 mod daitch_mokotoff;
 mod daitch_mokotoff_tables;
+mod dblink;
 mod dict_int;
 mod dict_xsyn;
 mod dmetaphone;
@@ -55,6 +56,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     btree_gist::LIBRARY,
     citext::LIBRARY,
     cube::LIBRARY,
+    dblink::LIBRARY,
     dict_int::LIBRARY,
     dict_xsyn::LIBRARY,
     earthdistance::LIBRARY,
@@ -113,6 +115,6 @@ pub fn is_module(module: &str) -> bool {
     matches!(
         module,
         // others that run queries or hook the server live in crates/query
-        "passwordcheck" | "tsm_system_rows" | "tsm_system_time" | "dblink"
+        "passwordcheck" | "tsm_system_rows" | "tsm_system_time"
     )
 }

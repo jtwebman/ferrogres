@@ -248,9 +248,6 @@ fn call_validator(
         let ecx = crate::funccmds::ExtCx::statement(ctx, &io, validator);
         return ext::host::host_result(f(&ecx, &args)).map(|_| ());
     }
-    if p.prolang == catalog::C_LANGUAGE_ID && p.prosrc == "dblink_fdw_validator" {
-        return crate::dblink::fdw_validator(cat, ctx.role, ctx.session, options, class);
-    }
     // ponytail: only the built-in validator can run; others are not called
     // (C and PL validators need the fmgr, which DDL has no access to).
     Ok(())
