@@ -2443,7 +2443,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the case matches stock in plpgsql_ddl_lookup (returning regclass, not text); no stock test regresses.
 
 ### P1-370 wrong result: whole row of an outer-join-nulled relation is '(,)' instead of NULL in UPDATE/DELETE ... FROM
-- status: todo
+- status: doing (p1-370)
 - deps: none
 - owns: crates/query (exec whole-row Vars, modify paths)
 - do: from P1-367a: with ferrogres as the remote server, `UPDATE t ... FROM a LEFT JOIN b ... RETURNING b::text` (or a whole-row of a relation nulled by an outer join, cast to text, inside UPDATE/DELETE ... FROM) gives '(,)' where stock gives NULL. A whole-row Var of a NULL-extended row must be NULL, not a row of NULLs (stock: ExecEvalWholeRowVar on a null slot / the join's null-extension sets the whole-row column NULL). Check plain SELECT too (`select b from a left join b on false`), subquery/CTE/view cases, and ModifyTable paths; may relate to P1-365 nullingrels.
