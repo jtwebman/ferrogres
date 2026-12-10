@@ -19,6 +19,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
+- Q8. XML support. Found by P1-354: the server has no XML at all (xml_in and every XML function raise "unsupported XML feature"); the `xml` regress test passes only against upstream's no-libxml variant `xml_1.out`. Our stock reference build has libxml + libxslt, so check-world there expects the full `xml.out`, `xmlmap`, and contrib xml2. Real XML means: the xml type (parse/serialize/validate, xmlparse/xmlserialize/xmlelement/xmlagg/xmlforest...), XPath 1.0 (xpath(), xmlexists, XMLTABLE), query_to_xml & friends, and for xml2 an XSLT 1.0 subset. Hard part: xml.out contains libxml's own parser error texts (e.g. "line 1: Couldn't find end of Start Tag"), so the parser must reproduce libxml's errors. Options: (a) implement XML in Rust on an existing parser crate (roxmltree / quick-xml are already in Cargo.lock transitively), hand-written XPath and XSLT subset, libxml error texts matched or listed in DEVIATIONS.md; (b) link libxml2/libxslt via FFI like stock (exact behaviour, system C dependency, unsafe, harder for WASM); (c) stay a no-XML build (keep xml_1.out, list xml.out/xmlmap/xml2 in DEVIATIONS.md). Lead suggests (a), with `xml` kept green on xml_1.out until xml.out matches, behind a Cargo feature.
 
 Answered:
 - Q7. TLS library (P9-3): `rustls` (owner 2026-12-09). Crypto provider: aws-lc-rs or ring natively; ring (or rustls-rustcrypto) for WASM, to verify when P9-3 starts. TLS behind a default-on Cargo feature so a WASM build can leave it out (host supplies the transport). Map ssl_* GUCs where rustls has an equivalent; DEVIATIONS.md entries where not (e.g. OpenSSL cipher strings in ssl_ciphers).
@@ -2407,7 +2408,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join passes; stock test.
 
 ### P1-354 xml2 contrib (xpath_*, xpath_table, xslt_process)
-- status: doing (p1-354)
+- status: blocked (Q8: the server has no XML support; xml2 needs the xml type, XPath, XSLT subset)
 - deps: none
 - owns: crates/contrib (xml2 module), XML helpers it needs via the public ext API
 - do: contrib xml2 0/1: `function xpath_table(...) does not exist`, `xslt_process(...) does not exist`, `unsupported XML feature`. Stock build has libxml and libxslt, so expected is xml2.out (not xml2_1.out). Port contrib/xml2 (xpath.c, xslt_proc.c) onto the public ext API (one public API, no internal tier).
@@ -2484,7 +2485,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join hunks < 20.
 
 ### P0-10 qfuzz in check.sh once clean
-- status: todo
+- status: doing (p0-10)
 - deps: P1-328, P1-329, P1-330, P1-331
 - owns: scripts/check.sh, scripts/qfuzz.sh
 - do: once the P0-9 findings are fixed, run qfuzz over seeds that are clean as a short check.sh step (fixed seeds, ~200 queries); keep a longer run for the lead's batch runs. Extend qgen with recursive CTEs, ntile, lag/lead.
