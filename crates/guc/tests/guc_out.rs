@@ -331,7 +331,7 @@ fn custom_gucs() {
     t.set("nosuch.setting", "nada").unwrap();
     assert_eq!(t.g.show_opt("nosuch.setting").as_deref(), Some("nada"));
     // Placeholders stay out of SHOW ALL.
-    assert!(t.g.show_all().iter().all(|(n, ..)| !n.contains('.')));
+    assert!(t.g.show_all(true).iter().all(|(n, ..)| !n.contains('.')));
 }
 
 #[test]

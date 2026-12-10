@@ -1341,8 +1341,8 @@ fn generate_series_numeric(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 /// `show_all_settings` (guc_funcs.c): the rows of `pg_settings`.
 fn show_all_settings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     let env = cx.env()?;
-    // ponytail: pg_read_all_settings membership is superuser for now.
-    let rows = env.guc.guc().settings(env.superuser);
+    let read_all = crate::varcmds::read_all_settings(cx.io.cat, env.role);
+    let rows = env.guc.guc().settings(read_all);
     let rows: Vec<Result<Row>> = rows
         .into_iter()
         .map(|r| {
@@ -1417,7 +1417,11 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// `current_setting(name [, missing_ok])`.
 fn current_setting(cx: &FnCx, a: &[Option<Datum>], missing_ok: bool) -> Result<Option<Datum>> {
     let n = str_arg(&a[0]);
-    let mut guc = cx.env()?.guc.guc();
+    let env = cx.env()?;
+    let mut guc = env.guc.guc();
+    // matches guc.c GetConfigOptionByName: invisible is an ERROR even
+    // with missing_ok
+    guc.check_visible(&n, crate::varcmds::read_all_settings(cx.io.cat, env.role))?;
     if missing_ok {
         return Ok(guc.show_opt(&n).map(|v| text(v.into_bytes())));
     }

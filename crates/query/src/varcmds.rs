@@ -332,9 +332,10 @@ pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
 /// SHOW: the column names and the rows (one, or all settings).
 pub fn show(ctx: &QueryCtx, name: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let mut g = ctx.guc.guc();
+    let read_all = read_all_settings(ctx.catalog, ctx.role);
     if name.eq_ignore_ascii_case("all") {
         let rows = g
-            .show_all()
+            .show_all(read_all)
             .into_iter()
             .map(|(n, v, d)| vec![n.into(), v, d.into()])
             .collect();
@@ -343,6 +344,13 @@ pub fn show(ctx: &QueryCtx, name: &str) -> Result<(Vec<String>, Vec<Vec<String>>
             rows,
         ));
     }
+    g.check_visible(name, read_all)?;
     let (col, v) = g.show(name)?;
     Ok((vec![col], vec![vec![v]]))
+}
+
+/// `has_privs_of_role(role, ROLE_PG_READ_ALL_SETTINGS)`: may see
+/// GUC_SUPERUSER_ONLY settings (guc_funcs.c `ConfigOptionIsVisible`).
+pub fn read_all_settings(cat: &catalog::CatalogSnapshot, role: storage::Oid) -> bool {
+    cat.has_privs_of_role(role, catalog::ROLE_PG_READ_ALL_SETTINGS)
 }

@@ -1446,13 +1446,16 @@ impl Session {
                 }))
             }
             Stmt::VariableShow(s) => {
+                let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
+                let read_all = query::varcmds::read_all_settings(&self.catalog, role);
                 let rows = if s.name.eq_ignore_ascii_case("all") {
                     self.guc
-                        .show_all()
+                        .show_all(read_all)
                         .into_iter()
                         .map(|(n, v, d)| vec![Some(n.into()), Some(v.into()), Some(d.into())])
                         .collect()
                 } else {
+                    self.guc.check_visible(&s.name, read_all)?;
                     vec![vec![Some(self.guc.show(&s.name)?.1.into())]]
                 };
                 Ok(Done {
@@ -1516,6 +1519,18 @@ impl Session {
             }
             // load_file (dfmgr.c); ponytail: no dlopen, only the libraries we build in.
             Stmt::Load(l) => {
+                // matches dfmgr.c check_restricted_library_name (utility.c
+                // passes restricted = !superuser())
+                let f = l.filename.as_str();
+                if !self.superuser
+                    && (!f.starts_with("$libdir/plugins/") || f[16..].contains('/'))
+                {
+                    return Err(error!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "access to library \"%s\" is not allowed",
+                        f
+                    ));
+                }
                 if !query::funccmds::library_loadable(&l.filename) {
                     return Err(error!(
                         sqlstate::UNDEFINED_FILE,
