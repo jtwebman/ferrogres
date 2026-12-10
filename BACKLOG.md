@@ -2351,6 +2351,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-323b (scan, qual pushdown, connection cache, column_name done; whole postgres_fdw.sql runs, ~10.3k diff lines): FdwRoutine modify callbacks + ModifyTable on foreign tables (~170 "cannot insert/update/delete" errors), IMPORT FOREIGN SCHEMA, ANALYZE, TRUNCATE; join/sort/limit/aggregate/upper-rel pushdown (deparse.c); use_remote_estimate; parameterized remote quals ($n); `extensions` option shippability; ALTER EXTENSION ADD OPERATOR CLASS/FAMILY; warnings at xact end go to the log not the client. Scratch runner: build/scratch/pf/run.sh. Slice it.
 - done when: postgres_fdw 2/2 in contrib-regress.
 
+### P1-358 regress regressions: subselect, incremental_sort (batch-1209b)
+- status: doing (p1-358)
+- deps: none
+- owns: crates/query/src/plan
+- do: batch-1209b: regress 240/243 (partition_join now passes; subselect and incremental_sort newly fail). subselect.out:1874: UNION ALL subquery with a FROM-less arm (`select true as b, 2 as id`) under `where b and f1 >= 0` -> ERROR "variable not found in subplan target list" (suspects: P1-344c UNION ALL leaf pull-up, P1-349 FROM-less LATERAL UNION ALL leaf pull-up). incremental_sort.out:1477: UNION dedup now picks Sort -> Gather -> Parallel Append where stock keeps Merge Append of Gather Merge -> Sort (suspect: P1-344c UNION over Gather of Parallel Append). Bisect the merges since batch-1209a (48c3a39b).
+- done when: both files pass again without losing pg_plan_advice 9/9, join hunks, partition_join; stock test for each.
+
 ### P1-357 one-time filter (gating Result) per Append child
 - status: todo
 - deps: none
