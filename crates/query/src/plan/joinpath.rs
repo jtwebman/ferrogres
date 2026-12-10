@@ -9830,6 +9830,39 @@ impl Builder<'_> {
                                 }
                             }
                         }
+                        // identify_current_nestloop_params: those of the
+                        // parameterized paths inside the inner side that
+                        // the outer side supplies (a join PlaceHolderVar
+                        // partly from the outer side: computed there too)
+                        let mut pending = self.pending.borrow_mut();
+                        let mut k = 0;
+                        while k < pending.len() {
+                            let rels = phv_varnos(&pending[k].1, self.phvs);
+                            if rels.is_subset(&o) {
+                                let p = pending.remove(k);
+                                if !params.iter().any(|(id, _)| *id == p.0) {
+                                    params.push(p);
+                                }
+                            } else if let Expr::Var(v) = &pending[k].1
+                                && let Some(ph) = self
+                                    .phvs
+                                    .iter()
+                                    .find(|p| (p.0, p.1) == (v.varno, v.varattno))
+                                && !rels.is_disjoint(&o)
+                                && rels.is_disjoint(&irels)
+                            {
+                                let p = pending.remove(k);
+                                if !params.iter().any(|(id, _)| *id == p.0) {
+                                    params.push(p);
+                                }
+                                if !outer_phvs.iter().any(|p| (p.0, p.1) == (ph.0, ph.1)) {
+                                    outer_phvs.push(ph);
+                                }
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        drop(pending);
                         // (not returned above the join unless all of
                         // ph_eval_at is in it: build_joinrel_tlist)
                         let mut hidden = Vec::new();
@@ -9854,43 +9887,6 @@ impl Builder<'_> {
                             }
                             project_cols(outer, extra)
                         };
-                        // identify_current_nestloop_params: those of the
-                        // parameterized paths inside the inner side that
-                        // the outer side supplies
-                        let mut pending = self.pending.borrow_mut();
-                        let mut k = 0;
-                        // (a join PlaceHolderVar partly from the outer side,
-                        // the rest from this join's own parameters: its
-                        // expression, computed here)
-                        let mut phv_here = Vec::new();
-                        while k < pending.len() {
-                            let rels = phv_varnos(&pending[k].1, self.phvs);
-                            if rels.is_subset(&o) {
-                                let p = pending.remove(k);
-                                if !params.iter().any(|(id, _)| *id == p.0) {
-                                    params.push(p);
-                                }
-                            } else if let Expr::Var(v) = &pending[k].1
-                                && let Some(ph) = self
-                                    .phvs
-                                    .iter()
-                                    .find(|p| (p.0, p.1) == (v.varno, v.varattno))
-                                && !rels.is_disjoint(&o)
-                                && rels.is_subset(&(&o | req))
-                            {
-                                let (id, _) = pending.remove(k);
-                                phv_here.push((id, ph.2.clone(), &rels - &o));
-                            } else {
-                                k += 1;
-                            }
-                        }
-                        drop(pending);
-                        for (id, mut e, outside) in phv_here {
-                            self.parameterize(&mut e, &outside);
-                            if !params.iter().any(|(i, _)| *i == id) {
-                                params.push((id, e));
-                            }
-                        }
                         let mut inner = inner;
                         if *method == Method::Nest
                             && let Shape::Rel(r, _) = &**si
