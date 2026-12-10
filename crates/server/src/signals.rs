@@ -3,12 +3,17 @@
 //! rules apply, because no code runs inside a signal handler. Also
 //! [`process_alive`] for the lock file, and [`wait_readable`] for a
 //! session's idle wait.
-// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0) and poll on two fds; no input data to fuzz.
+// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0), kill(self) and poll on two fds; no input data to fuzz.
 
 use std::io;
 
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
+/// The checkpointer tells the main thread a PANIC stopped the WAL.
+#[cfg(target_os = "linux")]
+pub const SIGUSR2: i32 = 12;
+#[cfg(not(target_os = "linux"))]
+pub const SIGUSR2: i32 = 31; // macOS and the BSDs
 
 #[cfg(target_os = "linux")]
 const SIG_BLOCK: i32 = 0;
@@ -74,6 +79,13 @@ pub fn process_alive(pid: i32) -> bool {
             io::Error::last_os_error().raw_os_error(),
             Some(EPERM | ESRCH)
         )
+}
+
+/// Send `sig` to this process (one of the blocked ones: [`Signals::wait`]
+/// takes it).
+pub fn raise(sig: i32) {
+    // SAFETY: no memory is passed.
+    unsafe { kill(std::process::id() as i32, sig) };
 }
 
 const SIG_DFL: usize = 0;

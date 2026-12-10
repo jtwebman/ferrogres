@@ -24,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use storage::{Cluster, Oid};
@@ -63,10 +63,12 @@ pub struct Shared {
     pub sessions: Mutex<HashMap<i32, Handle>>,
     /// Session ids double as the "process id" in BackendKeyData.
     pub next_pid: AtomicI32,
-    /// The data folder, opened once.
-    pub cluster: Arc<Cluster>,
-    /// Each database's committed catalog snapshot.
-    pub catalogs: Arc<Catalogs>,
+    /// The data folder and each database's committed catalog snapshot
+    /// ([`Shared::catalogs`]); a crash restart replaces them.
+    db: RwLock<Arc<Catalogs>>,
+    /// A PANIC stopped the WAL and the crash restart hasn't finished
+    /// (postmaster.c `FatalError`): new connections are refused.
+    pub crashed: AtomicBool,
     /// Free proc numbers (`ProcGlobal->freeProcs`: taken from the front,
     /// given back at the end), which name temp namespaces `pg_temp_N`.
     pub procs: Mutex<std::collections::VecDeque<u32>>,
@@ -82,6 +84,18 @@ pub struct Shared {
     pub stats: Arc<query::pgstat::StatsHub>,
     /// The running autovacuum workers (`AutoVacuumShmem->av_runningWorkers`).
     pub autovac: Mutex<Vec<autovacuum::Worker>>,
+}
+
+impl Shared {
+    /// Each database's committed catalog snapshot, and the cluster.
+    pub fn catalogs(&self) -> Arc<Catalogs> {
+        self.db.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The opened data folder (upstream's shared memory).
+    pub fn cluster(&self) -> Arc<Cluster> {
+        self.catalogs().cluster.clone()
+    }
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -336,7 +350,8 @@ fn main() {
 
 fn start() -> Result<(), PgError> {
     // Before any thread exists, so every thread inherits the blocked mask.
-    let signals = signals::Signals::block(&[signals::SIGINT, signals::SIGTERM]).map_err(|e| {
+    let signals = signals::Signals::block(&[signals::SIGINT, signals::SIGTERM, signals::SIGUSR2])
+        .map_err(|e| {
         report!(
             Fatal,
             sqlstate::SUCCESSFUL_COMPLETION,
@@ -361,48 +376,18 @@ fn start() -> Result<(), PgError> {
     let lock = LockFile::create(&data_dir, &guc)?;
     // postmaster.c PostmasterMain: "Remove old temporary files."
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
-    let wal = storage::xlog::WalSettings {
-        max_wal_size_mb: guc.int("max_wal_size") as u64,
-        min_wal_size_mb: guc.int("min_wal_size") as u64,
-        wal_keep_size_mb: guc.int("wal_keep_size") as u64,
-        completion_target: guc.real("checkpoint_completion_target"),
-        recycle: guc.bool("wal_recycle"),
-    };
-    let nbuffers = guc.int("shared_buffers").max(16) as usize;
-    let cluster =
-        Arc::new(Cluster::startup(&data_dir, wal, nbuffers, &mut |m| log(&m)).map_err(fatal)?);
-    cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
-    (cluster)
-        .set_max_prepared_xacts(guc.int("max_prepared_transactions"))
-        .map_err(fatal)?;
-    runtime_gucs(&mut guc, &data_dir, &cluster);
+    let catalogs = startup(&data_dir, &guc).map_err(fatal)?;
+    test_faults(&catalogs.cluster);
+    runtime_gucs(&mut guc, &data_dir, &catalogs.cluster);
     let port = guc.int("port") as u16;
-    let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
-    // restored prepared transactions' SIREAD locks name relations by OID
-    for db in cluster.restored_predicate_dbs() {
-        let Some(name) = template1.database(db).map(|d| d.datname.clone()) else {
-            continue;
-        };
-        let cat = CatalogSnapshot::load(&cluster, &name).map_err(fatal)?;
-        let by_oid: HashMap<Oid, Oid> = (cat.rows.class.iter())
-            .filter(|r| r.relfilenode != 0)
-            .map(|r| (r.oid, r.relfilenode))
-            .collect();
-        cluster.map_restored_predicate_locks(db, &|o| by_oid.get(&o).copied());
-    }
     let procs = (0..guc.int("max_connections").max(1) as u32).collect();
     let shared = Arc::new(Shared {
         guc,
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
         procs: Mutex::new(procs),
-        catalogs: Arc::new(Catalogs {
-            cluster: cluster.clone(),
-            map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
-            generation: AtomicU64::new(0),
-            committing: Mutex::new(()),
-        }),
-        cluster,
+        db: RwLock::new(catalogs),
+        crashed: AtomicBool::new(false),
         checkpointing: Mutex::new(false),
         shutting_down: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
@@ -496,10 +481,147 @@ fn start() -> Result<(), PgError> {
         sqlstate::SUCCESSFUL_COMPLETION,
         "database system is ready to accept connections"
     ));
-    if signals.wait().is_ok() {
-        shutdown(&shared, &socket_files, lock);
+    loop {
+        match signals.wait() {
+            Ok(signals::SIGUSR2) => {
+                if !crash_restart(&shared, &data_dir, &lock) {
+                    for f in &socket_files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                    drop(lock);
+                    std::process::exit(1);
+                }
+            }
+            Ok(_) => break shutdown(&shared, &socket_files, lock),
+            Err(_) => break,
+        }
     }
     Ok(())
+}
+
+/// `StartupXLOG` (crash recovery if needed) on `data_dir` and the state the
+/// server keeps of it: the cluster and template1's catalogs.
+fn startup(data_dir: &Path, guc: &Guc) -> Result<Arc<Catalogs>, PgError> {
+    let wal = storage::xlog::WalSettings {
+        max_wal_size_mb: guc.int("max_wal_size") as u64,
+        min_wal_size_mb: guc.int("min_wal_size") as u64,
+        wal_keep_size_mb: guc.int("wal_keep_size") as u64,
+        completion_target: guc.real("checkpoint_completion_target"),
+        recycle: guc.bool("wal_recycle"),
+    };
+    let nbuffers = guc.int("shared_buffers").max(16) as usize;
+    let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
+    cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
+    let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1")?);
+    // restored prepared transactions' SIREAD locks name relations by OID
+    for db in cluster.restored_predicate_dbs() {
+        let Some(name) = template1.database(db).map(|d| d.datname.clone()) else {
+            continue;
+        };
+        let cat = CatalogSnapshot::load(&cluster, &name)?;
+        let by_oid: HashMap<Oid, Oid> = (cat.rows.class.iter())
+            .filter(|r| r.relfilenode != 0)
+            .map(|r| (r.oid, r.relfilenode))
+            .collect();
+        cluster.map_restored_predicate_locks(db, &|o| by_oid.get(&o).copied());
+    }
+    Ok(Arc::new(Catalogs {
+        cluster,
+        map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
+        generation: AtomicU64::new(0),
+        committing: Mutex::new(()),
+    }))
+}
+
+/// Tests' fault injection: `FERROGRES_TEST_FAIL_FSYNC=<file>` (relative to
+/// the data folder) makes the first fsync of that file fail with EIO
+/// ([`storage::Smgr::fail_once`]). Not a setting: only tests set it.
+fn test_faults(c: &Cluster) {
+    if let Ok(path) = std::env::var("FERROGRES_TEST_FAIL_FSYNC") {
+        c.smgr.fail_once(&path, true);
+    }
+}
+
+/// The postmaster's crash cycle (postmaster.c HandleChildCrash, then
+/// PostmasterStateMachine from PM_WAIT_BACKENDS to a new startup): a PANIC
+/// stopped the WAL, so end every session, drop the cluster without a
+/// checkpoint, run crash recovery on the folder and accept connections
+/// again. `false`: the server must exit (restart_after_crash off, a session
+/// that wouldn't end, or recovery failed).
+fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
+    let msg = |m: &'static str| {
+        log(&PgError::new(
+            Severity::Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            m,
+            vec![],
+        ))
+    };
+    msg("terminating any other active server processes");
+    let old = shared.cluster();
+    if !end_sessions(shared) {
+        return false;
+    }
+    if !shared.guc.bool("restart_after_crash") {
+        msg("shutting down because \"restart_after_crash\" is off");
+        return false;
+    }
+    msg("all server processes terminated; reinitializing");
+    if shared.guc.bool("remove_temp_files_after_crash") {
+        storage::buffile::remove_temp_files(data_dir);
+    }
+    // ponytail: statistics, the NOTIFY queue and extensions' shared state
+    // survive the restart (stock resets its shared memory); reset them if
+    // anything trips over stale entries.
+    let new = match startup(data_dir, &shared.guc) {
+        Ok(c) => c,
+        Err(mut e) => {
+            e.severity = Severity::Log;
+            log(&e);
+            msg("shutting down due to startup process failure");
+            return false;
+        }
+    };
+    drop(old);
+    *shared.db.write().unwrap_or_else(|e| e.into_inner()) = new;
+    shared.crashed.store(false, Ordering::SeqCst);
+    lock.set_status("ready   ");
+    msg("database system is ready to accept connections");
+    true
+}
+
+/// A PANIC: refuse new connections and have the main thread run
+/// [`crash_restart`] (once).
+pub fn crash(shared: &Shared) {
+    // Nothing the crashed cluster holds reaches the disk from here on: no
+    // commit after a PANIC, no old page written over a replayed one.
+    shared.cluster().smgr.stop();
+    if !shared.crashed.swap(true, Ordering::SeqCst) {
+        signals::raise(signals::SIGUSR2);
+    }
+}
+
+/// Flag every session to end with a FATAL and wait for them
+/// (PM_WAIT_BACKENDS). `false` if some didn't end within 5 seconds.
+fn end_sessions(shared: &Shared) -> bool {
+    for h in shared.sessions.lock().unwrap().values() {
+        h.flags.terminate.store(true, Ordering::SeqCst);
+        h.flags.cancel.store(true, Ordering::SeqCst);
+        (h.wake)();
+    }
+    // ponytail: stock waits for its backends without a limit (SIGKILL
+    // after 5 s); threads can't be killed, so we give up instead.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if shared.sessions.lock().unwrap().is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `postmaster.pid` (miscinit.c CreateLockFile, AddToDataDirLockFile):
@@ -654,24 +776,11 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
     // Set before the sweep: a session registering now either is in the
     // map we sweep or sees the flag (session.rs).
     shared.shutting_down.store(true, Ordering::SeqCst);
-    for h in shared.sessions.lock().unwrap().values() {
-        h.flags.terminate.store(true, Ordering::SeqCst);
-        h.flags.cancel.store(true, Ordering::SeqCst);
-        (h.wake)();
-    }
-    // ponytail: stock waits for its backends without a limit.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut ended = false;
-    while !ended && Instant::now() < deadline {
-        ended = shared.sessions.lock().unwrap().is_empty();
-        if !ended {
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
+    let ended = end_sessions(shared);
     // The shutdown checkpoint, so stock can open the folder.
     let mut stopped = shared.checkpointing.lock().unwrap();
     *stopped = true;
-    if let Err(mut e) = shared.cluster.shutdown() {
+    if let Err(mut e) = shared.cluster().shutdown() {
         e.severity = Severity::Log;
         log(&e);
     }
@@ -700,7 +809,14 @@ fn checkpointer(shared: &Shared) {
     let mut last = Instant::now();
     loop {
         thread::sleep(Duration::from_secs(1));
-        let requested = shared.cluster.take_checkpoint_request();
+        let cluster = shared.cluster();
+        // A PANIC stopped the WAL: no checkpoint can pass; the main thread
+        // (our postmaster) restarts into crash recovery.
+        if cluster.crashed() {
+            crash(shared);
+            continue;
+        }
+        let requested = cluster.take_checkpoint_request();
         if !requested && last.elapsed() < every {
             continue;
         }
@@ -709,7 +825,7 @@ fn checkpointer(shared: &Shared) {
         if *stopped {
             return;
         }
-        match shared.cluster.checkpoint() {
+        match cluster.checkpoint() {
             Ok(()) if requested => shared.stats.count_checkpoint(),
             Ok(()) => {}
             Err(mut e) => {

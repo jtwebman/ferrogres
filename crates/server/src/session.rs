@@ -108,7 +108,7 @@ impl Session {
         }));
         query.stats.borrow_mut().db = db;
         query.xact_end = Some(std::rc::Rc::new(crate::EndHook {
-            catalogs: shared.catalogs.clone(),
+            catalogs: shared.catalogs(),
             db,
             dbname: dbname.into(),
         }));
@@ -120,8 +120,8 @@ impl Session {
             search_path: None,
             guc,
             xact: Xact::new(Some(crate::xact::Storage {
-                cluster: shared.cluster.clone(),
-                catalogs: shared.catalogs.clone(),
+                cluster: shared.cluster(),
+                catalogs: shared.catalogs(),
                 db,
                 dbname: dbname.into(),
                 pid,
@@ -230,6 +230,40 @@ pub fn serve<S: Read + Write + AsRawFd>(
     let _ = run(&mut c, version, params, wake, &shared);
 }
 
+/// canAcceptConnections' CAC_RECOVERY: a crash restart is under way.
+fn in_recovery() -> PgError {
+    report!(
+        Fatal,
+        sqlstate::CANNOT_CONNECT_NOW,
+        "the database system is in recovery mode"
+    )
+}
+
+/// postgres.c quickdie's PMQUIT_FOR_CRASH (sent to the client only), or
+/// ProcessInterrupts' ProcDiePending: how a terminated session ends.
+fn terminated(shared: &Shared) -> PgError {
+    if shared.crashed.load(Ordering::SeqCst) {
+        return report!(
+            Warning,
+            sqlstate::CRASH_SHUTDOWN,
+            "terminating connection because of crash of another server process"
+        )
+        .detail(
+            "The postmaster has commanded this server process to roll back the current transaction and exit, because another server process exited abnormally and possibly corrupted shared memory.",
+            vec![],
+        )
+        .hint(
+            "In a moment you should be able to reconnect to the database and repeat your command.",
+            vec![],
+        );
+    }
+    report!(
+        Fatal,
+        sqlstate::ADMIN_SHUTDOWN,
+        "terminating connection due to administrator command"
+    )
+}
+
 /// Reads the startup packet. `None`: the connection is done (cancel
 /// request, refusal, or error already reported).
 fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wire::Params)> {
@@ -321,7 +355,7 @@ struct ProcSlot<'a>(&'a Shared, u32);
 
 impl Drop for ProcSlot<'_> {
     fn drop(&mut self) {
-        self.0.cluster.drop_local_buffers(self.1);
+        self.0.cluster().drop_local_buffers(self.1);
         self.0.procs.lock().unwrap().push_back(self.1);
     }
 }
@@ -379,6 +413,11 @@ fn run<S: Read + Write>(
             unrecognized,
         });
     }
+    // canAcceptConnections' CAC_RECOVERY, before authentication.
+    let catalogs = shared.catalogs();
+    if shared.crashed.load(Ordering::SeqCst) {
+        return c.report(&in_recovery());
+    }
     if user.is_empty() {
         return c.report(&report!(
             Fatal,
@@ -403,7 +442,7 @@ fn run<S: Read + Write>(
     let fatal = |code, msg: &'static str, name: &str| {
         PgError::new(Severity::Fatal, code, msg, errors::args![name.to_string()])
     };
-    let cat = match shared.catalogs.shared() {
+    let cat = match catalogs.shared() {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Fatal;
@@ -483,7 +522,7 @@ fn run<S: Read + Write>(
     let superuser = role.rolsuper;
     let encoding = encoding_name(db.encoding);
     types::mb::set_db_encoding(Some(encoding)); // jsonb key order, name clipping: P1-350e
-    let catalog = match shared.catalogs.get(db.oid, &database) {
+    let catalog = match catalogs.get(db.oid, &database) {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Fatal;
@@ -563,6 +602,10 @@ fn run<S: Read + Write>(
             sqlstate::CANNOT_CONNECT_NOW,
             "the database system is shutting down"
         ));
+    }
+    // A crash restart began (or ended, and what we loaded is from before).
+    if shared.crashed.load(Ordering::SeqCst) || !Arc::ptr_eq(&catalogs, &shared.catalogs()) {
+        return c.report(&in_recovery());
     }
     let mut sess = Session::new(
         shared,
@@ -911,11 +954,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             }
             Err(e) => {
                 if sess.flags.terminate.load(Ordering::SeqCst) {
-                    return c.report(&report!(
-                        Fatal,
-                        sqlstate::ADMIN_SHUTDOWN,
-                        "terminating connection due to administrator command"
-                    ));
+                    return c.report(&terminated(&sess.shared));
                 }
                 fail(c, e);
                 return Ok(());
@@ -1020,11 +1059,13 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // DATABASE FORCE) also cancels the running statement, which
             // then ends the session with this FATAL, not the cancel ERROR.
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
-                return c.report(&report!(
-                    Fatal,
-                    sqlstate::ADMIN_SHUTDOWN,
-                    "terminating connection due to administrator command"
-                ));
+                return c.report(&terminated(&sess.shared));
+            }
+            // errfinish's PANIC: the client gets it, then the process
+            // aborts and the postmaster restarts into crash recovery.
+            if e.severity == Severity::Panic {
+                crate::crash(&sess.shared);
+                return c.report(&e);
             }
             sess.error(&mut c.out, e);
             // elog.c send_message_to_frontend flushes every error, so a

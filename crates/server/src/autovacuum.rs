@@ -122,10 +122,10 @@ fn pick_database(
     started: &HashMap<Oid, Instant>,
     naptime: Duration,
 ) -> (Option<(Oid, String, bool)>, usize) {
-    let Ok(cat) = shared.catalogs.shared() else {
+    let Ok(cat) = shared.catalogs().shared() else {
         return (None, 1);
     };
-    let (g, c) = (&shared.guc, &shared.cluster);
+    let (g, c) = (&shared.guc, &shared.cluster());
     let xid_force = force_limit(
         c.next_full_xid() as u32,
         g.int("autovacuum_freeze_max_age") as u32,
@@ -222,7 +222,7 @@ struct Horizon {
 
 impl Horizon {
     fn now(shared: &Shared) -> Horizon {
-        let c = &shared.cluster;
+        let c = &shared.cluster();
         let g = &shared.guc;
         Horizon {
             recent_xid: c.next_full_xid() as u32,
@@ -414,14 +414,17 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
     );
     let _registered = Registered(shared, pid);
     // registered first: a shutdown sets the flag before it ends everyone
-    if shared.shutting_down.load(Ordering::SeqCst) {
+    if shared.shutting_down.load(Ordering::SeqCst) || shared.crashed.load(Ordering::SeqCst) {
         return;
     }
     let report = |mut e: PgError| {
+        if e.severity == Severity::Panic {
+            crate::crash(shared);
+        }
         e.severity = Severity::Log;
         log(&e);
     };
-    let catalog = match shared.catalogs.get(db, dbname) {
+    let catalog = match shared.catalogs().get(db, dbname) {
         Ok(c) => c,
         Err(e) => return report(e),
     };
@@ -488,7 +491,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         if flags.terminate.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(cat) = shared.catalogs.get(db, dbname) else {
+        let Ok(cat) = shared.catalogs().get(db, dbname) else {
             break;
         };
         let Some(r) = cat.rel(relid) else { continue };

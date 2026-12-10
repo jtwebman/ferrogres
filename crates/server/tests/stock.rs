@@ -10388,19 +10388,23 @@ fn first_value(msgs: &[B]) -> String {
 
 /// Our server on `s`'s folder, its log appended to `dir/ferro.log`.
 fn spawn_ours(s: &Server) -> Child {
+    spawn_ours_cmd(s).spawn().unwrap()
+}
+
+/// [`spawn_ours`]' command, not started.
+fn spawn_ours_cmd(s: &Server) -> Command {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(s.dir.join("ferro.log"))
         .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_ferrogres"))
-        .arg("-D")
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ferrogres"));
+    c.arg("-D")
         .arg(s.dir.join("data"))
         .args(["-p", &s.port.to_string(), "-c", "listen_addresses=", "-k"])
         .arg(&s.dir)
-        .stderr(log)
-        .spawn()
-        .unwrap()
+        .stderr(log);
+    c
 }
 
 /// P2-12: every acknowledged commit survives a fast shutdown (SIGINT) or
@@ -12283,6 +12287,107 @@ fn we_recover_our_wal() {
     let (want, got) = (check(&stock), check(&ours));
     assert!(!got.contains("ERROR"), "{got}");
     assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P2-76: a failed fsync is a PANIC, and like stock's postmaster the
+/// server ends every session (stock's crash WARNING), runs crash recovery
+/// in-process and takes connections again; connections meanwhile get
+/// "the database system is in recovery mode". With restart_after_crash
+/// off it exits nonzero instead, and the next start recovers.
+#[test]
+fn panic_restarts_into_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create table t (id int); insert into t select generate_series(1, 100); checkpoint",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let path = s.psql(&["-Atc", "select pg_relation_filepath('t')"]);
+    let path = path.trim().to_string();
+    stop(&bin, &mut s);
+    // Ours with the table's next fsync failing (main.rs test_faults).
+    let spawn = |s: &mut Server, args: &[&str]| {
+        let _ = std::fs::remove_file(s.socket());
+        let mut cmd = spawn_ours_cmd(s);
+        cmd.args(args).env("FERROGRES_TEST_FAIL_FSYNC", &path);
+        s.child = Some(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    spawn(&mut s, &[]);
+    let (_idle, mut idle) = s.connect();
+    until_ready(&mut idle);
+    let out = s.psql(&["-c", "insert into t select generate_series(101, 200)"]);
+    assert_eq!(out, "INSERT 0 100\n");
+    let out = s.psql(&["-c", "checkpoint"]);
+    let want = format!("PANIC:  could not fsync file \"{path}\": Input/output error");
+    assert!(out.contains(&want), "{out}");
+    // Connections during the restart are refused like stock's.
+    let mut refused = 0;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "no restart");
+        let (_w, mut r) = s.connect();
+        let m = wire::read_backend(&mut r).unwrap();
+        if !matches!(m, B::ErrorResponse(_)) {
+            break;
+        }
+        assert_eq!(field(&m, b'C').as_deref(), Some("57P03"), "{m:?}");
+        assert_eq!(
+            field(&m, b'M').as_deref(),
+            Some("the database system is in recovery mode")
+        );
+        refused += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(refused > 0, "no connection saw the restart");
+    // The idle session got stock's crash WARNING, then the connection ended.
+    let m = wire::read_backend(&mut idle).unwrap();
+    assert_eq!(field(&m, b'S').as_deref(), Some("WARNING"), "{m:?}");
+    assert_eq!(field(&m, b'C').as_deref(), Some("57P02"));
+    assert_eq!(
+        field(&m, b'M').as_deref(),
+        Some("terminating connection because of crash of another server process")
+    );
+    assert!(field(&m, b'H').is_some_and(|h| h.starts_with("In a moment")));
+    assert!(wire::read_backend(&mut idle).is_err());
+    // Same process, rows from before the PANIC replayed, writes work.
+    assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    let out = s.psql(&["-Atc", "insert into t values (201); select count(*) from t"]);
+    assert_eq!(out, "INSERT 0 1\n201\n");
+    stop(&bin, &mut s);
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    for l in [
+        "LOG:  terminating any other active server processes",
+        "LOG:  all server processes terminated; reinitializing",
+        "LOG:  database system was not properly shut down; automatic recovery in progress",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+
+    // restart_after_crash = off: the PANIC ends the server.
+    spawn(&mut s, &["-c", "restart_after_crash=off"]);
+    let out = s.psql(&["-c", "insert into t values (202)"]);
+    assert_eq!(out, "INSERT 0 1\n");
+    let out = s.psql(&["-c", "checkpoint"]);
+    assert!(out.contains(&want), "{out}");
+    let st = s.child.take().unwrap().wait().unwrap();
+    assert_eq!(st.code(), Some(1));
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("LOG:  shutting down because \"restart_after_crash\" is off"),
+        "{log}"
+    );
+    restart(&bin, &mut s, false);
+    let out = s.psql(&["-Atc", "select count(*) from t"]);
+    assert_eq!(out, "202\n");
 }
 
 /// P2-3b: like [`we_recover_stock_wal`], with the records of the other
