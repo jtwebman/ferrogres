@@ -581,7 +581,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `explain (analyze, costs off, timing off, summary off, buffers off)` blocks in the suite match for plan shapes we produce.
 
 ### P1-69 flaky `types::json_diff::random_against_stock`
-- status: doing (p1-69)
+- status: done (cause: json_diff t/tp and tsearch_diff tv were persistent tables in the shared ferro_json db, overlapping runs dropped/filled each other's; now temp tables; seed printed, JSON_DIFF_SEED override; 10/10 under load + two simultaneous runs)
 - deps: —
 - owns: crates/types (tests)
 - do: fails occasionally when several agents share the stock server (seen twice); find why (timeouts? connection limits? nondeterministic generator?) and fix.
