@@ -332,7 +332,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         for t in x.scan(loc, &snap)? {
             let t = t?;
-            let mut values = t.deform(x.cluster(), &desc)?;
+            let mut values = t.deform(x.cluster(), self, &desc)?;
             if values[0].as_ref().map(|d| d.as_oid()) != Some(key) {
                 continue;
             }
@@ -952,7 +952,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             let s = |i: usize| v[i].as_ref().map_or(0, |d| d.as_i32());
             out.push((

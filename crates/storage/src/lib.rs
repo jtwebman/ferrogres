@@ -16,7 +16,8 @@
 //! let desc = bootstrap::desc(bootstrap::PG_DATABASE).unwrap();
 //! let mut scan = c.scan(loc)?;
 //! for tup in &mut scan {
-//!     let values = tup?.deform(&c, &desc)?; // Vec<Option<types::Datum>>, detoasted
+//!     // detoasted; the shared catalogs' TOAST tables are mapped
+//!     let values = tup?.deform(&c, &storage::toast::SharedCatalogs, &desc)?;
 //! }
 //! # Ok::<(), errors::PgError>(())
 //! ```
@@ -150,8 +151,6 @@ pub struct Cluster {
     pub(crate) relmap_pending: std::sync::Mutex<Vec<relmap::Pending>>,
     /// One map file writer at a time (`RelationMappingLock`).
     pub(crate) relmap_write: std::sync::Mutex<()>,
-    /// Where TOAST tables' `pg_class` rows are ([`toast`]'s relcache).
-    pub(crate) toast_rels: toast::RelCache,
     /// The relation lock table ([`lmgr`]).
     pub(crate) locks: lmgr::LockTable,
     /// Serializable transactions' SIREAD locks and rw-conflicts
@@ -217,7 +216,6 @@ impl Cluster {
             delay_checkpoint: Default::default(),
             relmap_pending: Default::default(),
             relmap_write: Default::default(),
-            toast_rels: Default::default(),
             locks: Default::default(),
             predicate: Default::default(),
             twophase: Default::default(),
@@ -241,7 +239,7 @@ impl Cluster {
         let loc = (self.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)).ok()?;
         let desc = bootstrap::desc(bootstrap::PG_DATABASE)?;
         for t in self.scan(loc).ok()? {
-            let v = t.ok()?.deform(self, &desc).ok()?;
+            let v = t.ok()?.deform(self, &toast::SharedCatalogs, &desc).ok()?;
             if v[0].as_ref().map(|d| d.as_oid()) == Some(oid) {
                 let n = v[1].as_ref()?.as_bytes();
                 let n = &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())];
@@ -263,7 +261,10 @@ impl Cluster {
             let desc = bootstrap::desc(bootstrap::PG_DATABASE)?;
             let col = desc.iter().position(|a| a.name == "encoding")?;
             for t in self.scan(loc).ok()? {
-                let v = t.ok()?.deform(self, &desc[..=col]).ok()?;
+                let v = t
+                    .ok()?
+                    .deform(self, &toast::SharedCatalogs, &desc[..=col])
+                    .ok()?;
                 if v[0].as_ref().map(|d| d.as_oid()) == Some(db) {
                     return Some(types::mb::encoding_name(v[col].as_ref()?.as_i32()));
                 }
@@ -510,12 +511,32 @@ impl Cluster {
         if let Some(d) = db
             && relfilenode != 0
             && self.file_dropped(loc)
-            && let Some((node, spc)) = toast::committed_file(self, d, relid)?
+            && let Some((node, spc)) = self.committed_file(d, relid)?
             && node != relfilenode
         {
             return self.locator(db, relid, relname, node, spc);
         }
         Ok(loc)
+    }
+
+    /// The file (`relfilenode`, `reltablespace`) of relation `relid` in
+    /// database `db` by its latest committed `pg_class` row, if it has one.
+    // ponytail: a pg_class scan per stale locator (only after a rewrite
+    // committed under a reader); stock gets it from relcache invalidation.
+    fn committed_file(&self, db: Db, relid: Oid) -> Result<Option<(Oid, Oid)>> {
+        let class = self.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
+        let desc = bootstrap::desc(bootstrap::PG_CLASS).expect("pg_class descriptor");
+        let col = |name: &str| desc.iter().position(|a| a.name == name).unwrap();
+        let (node, spc) = (col("relfilenode"), col("reltablespace"));
+        for t in self.scan(class)? {
+            // pg_class has no TOAST table: nothing out of line to fetch
+            let v = t?.deform_with(&desc[..=node.max(spc)], &mut |_| Ok(Vec::new()))?;
+            let get = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            if get(0) == relid && get(node) != 0 {
+                return Ok(Some((get(node), get(spc))));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether an ended transaction removed `rel`'s files.

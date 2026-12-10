@@ -68,7 +68,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), relid)?, &snap)? {
-            out.push(t?.deform(x.cluster(), &desc[..ncols])?);
+            out.push(t?.deform(x.cluster(), self, &desc[..ncols])?);
         }
         Ok(out)
     }
@@ -116,7 +116,7 @@ impl CatalogSnapshot {
         let mut hits = Vec::new();
         for t in x.scan(loc, &snap)? {
             let t = t?;
-            let v = t.deform(x.cluster(), &desc)?;
+            let v = t.deform(x.cluster(), self, &desc)?;
             let eq = key.iter().all(|&(c, want)| {
                 let i = pos(c);
                 v[i].as_ref().is_some_and(|d| match desc[i].len {

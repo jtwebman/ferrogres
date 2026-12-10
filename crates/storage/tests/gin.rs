@@ -261,7 +261,7 @@ fn builds_and_inserts_match_stock() {
     let x = Transaction::start(&c);
     let mut rows = Vec::new();
     nbtree::build::heap_scan(&x, hloc, "t", None, |tid, t, _| {
-        rows.push((tid, t.deform(&c, &hdesc)?));
+        rows.push((tid, t.deform(&c, &storage::toast::SharedCatalogs, &hdesc)?));
         Ok(())
     })
     .unwrap();
@@ -506,7 +506,11 @@ fn concurrent_writers() {
             .unwrap()
             .map(|r| {
                 let r = r.unwrap();
-                let a = elems(&r.deform(c, &hdesc).unwrap()[0]).unwrap();
+                let a = elems(
+                    &r.deform(c, &storage::toast::SharedCatalogs, &hdesc)
+                        .unwrap()[0],
+                )
+                .unwrap();
                 (r.tid, a[1].as_ref().unwrap().as_i32())
             })
             .collect();

@@ -266,8 +266,8 @@ impl CatalogSnapshot {
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), R::RELID)?, &snap)? {
             let t = t?;
-            let row = to_row(x.cluster(), &t, &desc[..n], &idx, relname)?;
-            out.push((t.tid, row, t.deform(x.cluster(), &desc)?));
+            let row = to_row(x.cluster(), self, &t, &desc[..n], &idx, relname)?;
+            out.push((t.tid, row, t.deform(x.cluster(), self, &desc)?));
         }
         Ok(out)
     }
@@ -628,7 +628,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut copies = Vec::new();
         for t in x.scan(sd_loc, &snap)? {
-            let mut v = t?.deform(x.cluster(), &sd_desc)?;
+            let mut v = t?.deform(x.cluster(), self, &sd_desc)?;
             if v[0].as_ref().map(|d| d.as_oid()) == Some(src.oid) {
                 v[0] = oid(dboid);
                 copies.push(v);
@@ -1040,7 +1040,7 @@ impl CatalogSnapshot {
                     .map_err(tuple_failed)?;
             }
             (Some((tid, _, _)), None) => {
-                heapam::delete(x, loc, tid)?.map_err(tuple_failed)?;
+                heapam::delete_toasted(x, loc, tid, &desc)?.map_err(tuple_failed)?;
             }
             (None, Some(items)) => {
                 self.tuple_insert(x, relid, loc, &desc, &[oid(db), oid(role), array(items)])?;

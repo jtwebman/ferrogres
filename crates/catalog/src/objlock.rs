@@ -104,7 +104,7 @@ impl CatalogSnapshot {
         };
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), classid)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             if v[col].as_ref().is_some_and(|d| d.as_oid() == objid) {
                 return Ok(true);
             }

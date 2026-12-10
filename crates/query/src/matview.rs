@@ -442,7 +442,7 @@ fn refresh_concurrently(
     let mut old: Vec<(storage::Tid, Row)> = Vec::new();
     for t in x.scan(loc, &snap)? {
         let t = t?;
-        old.push((t.tid, t.deform(c, &desc)?));
+        old.push((t.tid, t.deform(c, cat, &desc)?));
     }
     let mut by_row: HashMap<&Row, Vec<usize>> = HashMap::new();
     for (i, (_, r)) in old.iter().enumerate() {
@@ -463,7 +463,7 @@ fn refresh_concurrently(
     }
     for (i, (tid, _)) in old.iter().enumerate() {
         if !keep[i] {
-            let _ = storage::heapam::delete(x, loc, *tid)?;
+            let _ = storage::heapam::delete_toasted(x, loc, *tid, &desc)?;
         }
     }
     x.command_counter_increment()?;

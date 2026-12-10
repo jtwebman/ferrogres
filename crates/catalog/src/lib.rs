@@ -316,15 +316,17 @@ fn row_columns<R: Row>(desc: &[Attr], relname: &str) -> Result<(Vec<usize>, usiz
     Ok((idx, n))
 }
 
-/// A tuple as `R`; `desc` = the prefix `row_columns` asked for.
+/// A tuple as `R`; `desc` = the prefix `row_columns` asked for; its
+/// out-of-line values fetched through `toast`.
 fn to_row<R: Row>(
     c: &Cluster,
+    toast: &dyn storage::toast::ToastRels,
     t: &storage::HeapTuple,
     desc: &[Attr],
     idx: &[usize],
     relname: &str,
 ) -> Result<R> {
-    let vals = t.deform(c, desc)?;
+    let vals = t.deform(c, toast, desc)?;
     let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
     let mut r = R::from_values(&picked).map_err(|col| {
         error!(
@@ -337,15 +339,19 @@ fn to_row<R: Row>(
 }
 
 /// Read every visible row of a catalog. `desc` is its full descriptor;
-/// tuples are deformed only up to the last column `R` uses.
+/// tuples are deformed only up to the last column `R` uses. For a shared
+/// catalog or one without a TOAST table: out-of-line values are fetched
+/// through [`storage::toast::SharedCatalogs`].
 fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) -> Result<Vec<R>> {
-    read_from(c, &Source::Latest, loc, desc, relname)
+    let shared = &storage::toast::SharedCatalogs;
+    read_from(c, &Source::Latest, shared, loc, desc, relname)
 }
 
-/// [`read`] from `src`.
+/// [`read`] from `src`, out-of-line values fetched through `toast`.
 fn read_from<R: Row>(
     c: &Cluster,
     src: &Source,
+    toast: &dyn storage::toast::ToastRels,
     loc: RelFileLocator,
     desc: &[Attr],
     relname: &str,
@@ -353,7 +359,7 @@ fn read_from<R: Row>(
     let (idx, n) = row_columns::<R>(desc, relname)?;
     let mut out = Vec::new();
     for t in src.scan(c, loc)? {
-        out.push(to_row(c, &t?, &desc[..n], &idx, relname)?);
+        out.push(to_row(c, toast, &t?, &desc[..n], &idx, relname)?);
     }
     Ok(out)
 }
@@ -390,6 +396,7 @@ fn read_all<R: Row>(c: &Cluster, src: &Source, s: &CatalogSnapshot) -> Result<Ve
     read_from(
         c,
         src,
+        s,
         s.locator(c, R::RELID)?,
         &s.tuple_desc(R::RELID),
         name,
@@ -589,6 +596,46 @@ fn db_case_mode(d: &PgDatabase) -> types::CaseMode {
 /// [`ext::Function::IndexAm`]) in [`CatalogSnapshot::am_kind`].
 pub const EXT_AM_KIND: Oid = 9990;
 
+/// TOAST reads find their TOAST table here (stock's `table_open` of
+/// `va_toastrelid` through the relcache).
+impl storage::toast::ToastRels for CatalogSnapshot {
+    fn toast_rel(&self, c: &Cluster, toastrelid: Oid) -> Result<Option<storage::toast::ToastInfo>> {
+        let Some(toast) = self.rel(toastrelid) else {
+            return Ok(None);
+        };
+        let index = |i: &PgClass, ready, valid| -> Result<_> {
+            Ok(storage::toast::ToastIndex {
+                loc: self.locator(c, i.oid)?,
+                name: i.relname.clone(),
+                ready,
+                valid,
+            })
+        };
+        let mut indexes = Vec::new();
+        for i in self.indexes_of(toastrelid) {
+            if let Some(r) = self.rel(i.indexrelid) {
+                indexes.push(index(r, i.indisready, i.indisvalid)?);
+            }
+        }
+        // While the catalogs load, pg_index isn't read yet: the index is
+        // `<name>_index` then (catalogs' TOAST tables are never renamed).
+        if indexes.is_empty()
+            && let Some(r) =
+                self.rel_by_name(&format!("{}_index", toast.relname), toast.relnamespace)
+        {
+            indexes.push(index(r, true, true)?);
+        }
+        Ok(Some(storage::toast::ToastInfo {
+            toastrelid,
+            toast: self.locator(c, toastrelid)?,
+            toast_name: toast.relname.clone(),
+            tuple_target: None,
+            compression: Vec::new(),
+            indexes,
+        }))
+    }
+}
+
 impl CatalogSnapshot {
     /// Load the catalogs of database `dbname` from a data folder, with no
     /// extension libraries.
@@ -679,7 +726,7 @@ impl CatalogSnapshot {
             let (idx, n) = row_columns::<R>(&desc, relname)?;
             let mut out = Vec::new();
             for t in x.scan(s.locator(c, R::RELID)?, snap)? {
-                out.push(to_row(c, &t?, &desc[..n], &idx, relname)?);
+                out.push(to_row(c, s, &t?, &desc[..n], &idx, relname)?);
             }
             Ok(out)
         }
@@ -809,7 +856,7 @@ impl CatalogSnapshot {
                 None => c.scan(loc)?,
             };
             for t in scan {
-                let r: R = to_row(c, &t?, &desc[..n], &idx, relname)?;
+                let r: R = to_row(c, s, &t?, &desc[..n], &idx, relname)?;
                 if oids.contains(&key(&r)) && have.iter().any(|h| key(h) == key(&r) && *h != r) {
                     out.push(r);
                 }
@@ -884,7 +931,7 @@ impl CatalogSnapshot {
         }
         let desc = bootstrap::desc(bootstrap::PG_DATABASE).expect("bootstrap catalog");
         let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
-        rows.database = read_from(c, &src, loc, &desc, "pg_database")?;
+        rows.database = read_from(c, &src, self, loc, &desc, "pg_database")?;
         let Some(me) = rows.database.iter().find(|d| d.oid == self.db.oid) else {
             return Ok(None);
         };
@@ -1207,33 +1254,16 @@ impl CatalogSnapshot {
     }
 
     fn toast_info(&self, c: &Cluster, heap: &PgClass) -> Result<Option<storage::toast::ToastInfo>> {
-        let Some(toast) = self.rel(heap.reltoastrelid) else {
+        use storage::toast::ToastRels;
+        let Some(mut info) = self.toast_rel(c, heap.reltoastrelid)? else {
             return Ok(None);
         };
-        let mut indexes = Vec::new();
-        for i in self.indexes_of(toast.oid) {
-            if self.rel(i.indexrelid).is_some() {
-                indexes.push(storage::toast::ToastIndex {
-                    loc: self.locator(c, i.indexrelid)?,
-                    name: self.rel(i.indexrelid).unwrap().relname.clone(),
-                    ready: i.indisready,
-                    valid: i.indisvalid,
-                });
-            }
-        }
-        Ok(Some(storage::toast::ToastInfo {
-            toastrelid: toast.oid,
-            toast: self.locator(c, toast.oid)?,
-            toast_name: toast.relname.clone(),
-            tuple_target: (heap.reloptions.iter().flatten())
-                .find_map(|o| o.strip_prefix("toast_tuple_target=")?.parse().ok()),
-            compression: self
-                .columns(heap.oid)
-                .iter()
-                .map(|a| a.attcompression)
-                .collect(),
-            indexes,
-        }))
+        info.tuple_target = (heap.reloptions.iter().flatten())
+            .find_map(|o| o.strip_prefix("toast_tuple_target=")?.parse().ok());
+        info.compression = (self.columns(heap.oid).iter())
+            .map(|a| a.attcompression)
+            .collect();
+        Ok(Some(info))
     }
 
     /// The proc number whose temporary namespace `nsp` is (`pg_temp_N` or

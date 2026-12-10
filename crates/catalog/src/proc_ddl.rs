@@ -179,7 +179,7 @@ pub(crate) fn read_sqlbodies(
         let t = t?;
         // Built-in bodies are often compressed or TOASTed; deform
         // detoasts them.
-        let v = t.deform(c, &desc[..=i])?;
+        let v = t.deform(c, s, &desc[..=i])?;
         let oid = v[0].as_ref().map_or(0, |d| d.as_oid());
         if let Some(d) = &v[i] {
             let b = String::from_utf8_lossy(d.as_bytes()).into_owned();
@@ -293,12 +293,12 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_PROC)?, &snap)? {
             let t = t?;
-            if t.deform(x.cluster(), &desc[..1])?[0]
+            if t.deform(x.cluster(), self, &desc[..1])?[0]
                 .as_ref()
                 .map(|d| d.as_oid())
                 == Some(proc)
             {
-                return Ok((t.tid, t.deform(x.cluster(), &desc)?));
+                return Ok((t.tid, t.deform(x.cluster(), self, &desc)?));
             }
         }
         Err(cache_lookup_failed(proc))
@@ -398,7 +398,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             if o_(&v, 3) == PG_PROC && o_(&v, 4) == proc {
                 let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
                 out.push((

@@ -1252,13 +1252,13 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
         })())
     }
 
-    fn detoast(&self, rel: &ext::storage::Relation, value: &[u8]) -> ext::Result<Vec<u8>> {
+    fn detoast(&self, _rel: &ext::storage::Relation, value: &[u8]) -> ext::Result<Vec<u8>> {
         use types::varlena::{Varlena, decompress, parse};
         ext::host::result((|| match parse(value)?.0 {
             Varlena::Plain(b) => Ok(b.to_vec()),
             Varlena::Compressed { tcinfo, data } => decompress(tcinfo, data),
             Varlena::External(ptr) => {
-                storage::toast::detoast(self.cluster()?, host_locator(rel)?, &ptr)
+                storage::toast::detoast(self.cluster()?, self.io()?.cat, &ptr)
             }
         })())
     }

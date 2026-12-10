@@ -80,7 +80,7 @@ impl CatalogSnapshot {
         let desc = self.tuple_desc(PG_LARGEOBJECT_METADATA);
         let mut out = Vec::new();
         for t in x.scan(loc, snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             let id = o_(&v, 0);
             if only.is_none_or(|w| w == id) {
                 out.push((
@@ -249,7 +249,7 @@ impl CatalogSnapshot {
         let mut out = Vec::new();
         for t in x.scan(loc, snap)? {
             let t = t?;
-            let vals = t.deform(x.cluster(), &desc)?;
+            let vals = t.deform(x.cluster(), self, &desc)?;
             let pageno = vals[1].as_ref().map_or(0, |d| d.as_i32());
             if o_(&vals, 0) == loid && pageno >= from {
                 out.push(Page {

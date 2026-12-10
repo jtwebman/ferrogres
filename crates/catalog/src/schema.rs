@@ -130,7 +130,7 @@ impl CatalogSnapshot {
         let desc = self.tuple_desc(PG_DESCRIPTION);
         let snap = x.snapshot();
         for t in x.scan(loc, &snap)? {
-            let vals = t?.deform(x.cluster(), &desc[..4])?;
+            let vals = t?.deform(x.cluster(), self, &desc[..4])?;
             if o(&vals, 0) == objoid
                 && o(&vals, 1) == classoid
                 && vals[2].as_ref().map_or(0, |d| d.as_i32()) == subid

@@ -293,7 +293,11 @@ fn concurrent_writers() {
                 let r = r.unwrap();
                 (
                     r.tid,
-                    r.deform(c, &hdesc).unwrap()[0].as_ref().unwrap().as_i32(),
+                    r.deform(c, &storage::toast::SharedCatalogs, &hdesc)
+                        .unwrap()[0]
+                        .as_ref()
+                        .unwrap()
+                        .as_i32(),
                 )
             })
             .collect();

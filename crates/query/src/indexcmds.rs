@@ -1136,7 +1136,7 @@ fn validate_index(
         if have.contains(&tid) {
             return Ok(());
         }
-        let row: Row = (t.deform(c, &desc)?.into_iter().enumerate())
+        let row: Row = (t.deform(c, cat, &desc)?.into_iter().enumerate())
             .map(|(i, v)| match v {
                 None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
                 v => v,
@@ -2341,7 +2341,7 @@ pub(crate) fn find_conflict(
 fn heap_row(cx: &ExecCx, relid: Oid, t: &storage::HeapTuple) -> Result<Row> {
     let cat = cx.io.cat;
     let (desc, cols) = (cat.tuple_desc(relid), cat.columns(relid));
-    Ok((t.deform(cx.cluster, &desc)?.into_iter().enumerate())
+    Ok((t.deform(cx.cluster, cat, &desc)?.into_iter().enumerate())
         .map(|(i, v)| match v {
             None if i >= t.natts() => cols[i].missing_value(),
             v => v,
@@ -2843,7 +2843,7 @@ pub(crate) fn build_index(
         nbtree::build::heap_scan(x, heap_loc, &heap_name, snap.as_ref(), |tid, t, alive| {
             ctx_check_cancel(ctx)?;
             ctx.session.stats.borrow_mut().count_returned(heap, 1);
-            let row = t.deform(c, &desc)?;
+            let row = t.deform(c, cat, &desc)?;
             let row: Row = (row.into_iter().enumerate())
                 .map(|(i, v)| match v {
                     None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
@@ -2984,7 +2984,7 @@ pub(crate) fn index_rows(
     let mut out = Vec::new();
     nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, snap, |tid, t, _| {
         cx.check_cancel()?;
-        let row = t.deform(c, &desc)?;
+        let row = t.deform(c, cat, &desc)?;
         let row: Row = (row.into_iter().enumerate())
             .map(|(i, v)| match v {
                 None if i >= t.natts() => cat.columns(heap)[i].missing_value(),

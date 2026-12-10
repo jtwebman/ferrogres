@@ -113,7 +113,7 @@ impl HeapCols {
 
     /// The scan's columns of tuple `t`.
     pub fn row(&self, cx: &ExecCx, t: &storage::HeapTuple) -> Result<Row> {
-        let vals = t.deform(cx.cluster, &self.desc)?;
+        let vals = t.deform(cx.cluster, cx.io.cat, &self.desc)?;
         let natts = t.natts();
         Ok(self
             .cols

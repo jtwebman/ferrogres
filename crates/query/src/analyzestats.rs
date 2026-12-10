@@ -498,14 +498,14 @@ fn acquire_sample_rows(
             }
             liverows += 1.0;
             if rows.len() < targrows {
-                rows.push((t.tid, t.deform(c, &desc)?));
+                rows.push((t.tid, t.deform(c, cat, &desc)?));
             } else {
                 if rowstoskip < 0.0 {
                     rowstoskip = rs.next_s(samplerows, targrows);
                 }
                 if rowstoskip <= 0.0 {
                     let k = (targrows as f64 * fract(&mut rs.rng)) as usize;
-                    rows[k] = (t.tid, t.deform(c, &desc)?);
+                    rows[k] = (t.tid, t.deform(c, cat, &desc)?);
                 }
                 rowstoskip -= 1.0;
             }

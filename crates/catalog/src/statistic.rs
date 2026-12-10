@@ -43,7 +43,7 @@ pub(crate) fn scan_statistics(
     let desc = s.tuple_desc(PG_STATISTIC_RELID);
     let mut m = HashMap::new();
     for t in scan {
-        let v = t?.deform(c, &desc)?;
+        let v = t?.deform(c, s, &desc)?;
         m.insert(key(&v), Arc::new(v));
     }
     Ok(Statistics(Arc::new(m)))
@@ -125,7 +125,7 @@ pub(crate) fn scan_statext_data(
     let desc = s.tuple_desc(crate::PG_STATISTIC_EXT_DATA);
     let mut m = HashMap::new();
     for t in scan {
-        let v = t?.deform(c, &desc)?;
+        let v = t?.deform(c, s, &desc)?;
         m.insert(ext_key(&v), Arc::new(v));
     }
     Ok(StatExtData(Arc::new(m)))

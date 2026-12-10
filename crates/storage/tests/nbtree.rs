@@ -286,7 +286,11 @@ fn builds_and_inserts_match_stock() {
     let x = Transaction::start(&c);
     let mut rows = Vec::new();
     nbtree::build::heap_scan(&x, hloc, "t", None, |tid, t, alive| {
-        rows.push((tid, t.deform(&c, &hdesc)?, alive));
+        rows.push((
+            tid,
+            t.deform(&c, &storage::toast::SharedCatalogs, &hdesc)?,
+            alive,
+        ));
         Ok(())
     })
     .unwrap();
@@ -496,7 +500,14 @@ fn concurrent_writers() {
         let snap = x.snapshot();
         let mut v: Vec<_> = (x.scan(hloc, &snap).unwrap())
             .map(|r| r.unwrap())
-            .map(|r| (int(&r.deform(&c, &hdesc).unwrap()[0]), r.tid))
+            .map(|r| {
+                (
+                    int(&r
+                        .deform(&c, &storage::toast::SharedCatalogs, &hdesc)
+                        .unwrap()[0]),
+                    r.tid,
+                )
+            })
             .collect();
         v.sort();
         v
@@ -586,7 +597,9 @@ fn concurrent_writers() {
                             .unwrap()
                             .expect("shared rows are only updated");
                     let old = heapam::read_tuple(&c, hloc, tid).unwrap().unwrap();
-                    let v = int(&old.deform(&c, &hdesc).unwrap()[1]);
+                    let v = int(&old
+                        .deform(&c, &storage::toast::SharedCatalogs, &hdesc)
+                        .unwrap()[1]);
                     x.command_counter_increment().unwrap();
                     let new = row(id, v + 1);
                     let new =
@@ -636,7 +649,9 @@ fn concurrent_writers() {
     let seen: Vec<(Tid, i32, i32)> = (x.scan(hloc, &snap).unwrap())
         .map(|r| r.unwrap())
         .map(|r| {
-            let d = r.deform(&c, &hdesc).unwrap();
+            let d = r
+                .deform(&c, &storage::toast::SharedCatalogs, &hdesc)
+                .unwrap();
             (r.tid, int(&d[0]), int(&d[1]))
         })
         .collect();
@@ -867,7 +882,14 @@ fn concurrent_vacuum() {
     let snap = x.snapshot();
     let seen: Vec<(Tid, i32)> = (x.scan(hloc, &snap).unwrap())
         .map(|r| r.unwrap())
-        .map(|r| (r.tid, int(&r.deform(&c, &hdesc).unwrap()[0])))
+        .map(|r| {
+            (
+                r.tid,
+                int(&r
+                    .deform(&c, &storage::toast::SharedCatalogs, &hdesc)
+                    .unwrap()[0]),
+            )
+        })
         .collect();
     let in_index: HashSet<(Tid, i32)> = (BtScan::new(&c, &ix.bt, vec![], false))
         .map(|r| r.unwrap())

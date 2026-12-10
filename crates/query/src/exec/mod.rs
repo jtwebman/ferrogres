@@ -2127,7 +2127,7 @@ impl<'a> Node {
                     continue;
                 }
                 cx.stat(|s, _| s.count_returned(*relid, 1));
-                let vals = t.deform(cx.cluster, desc)?;
+                let vals = t.deform(cx.cluster, cx.io.cat, desc)?;
                 let natts = t.natts();
                 let row: Row = cols
                     .iter()

@@ -4,7 +4,33 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use storage::toast::{ToastIndex, ToastInfo};
 use storage::{Attr, Cluster, Db};
+
+/// Selects `<toast oid>,<toast file>,<index oid>,<index file>` of the
+/// table whose `pg_class` row is `c`.
+const TOAST_SQL: &str = "c.reltoastrelid || ',' || t.relfilenode || ',' || i.indexrelid || ',' || \
+     pg_relation_filenode(i.indexrelid) from pg_class c join pg_class t on t.oid = c.reltoastrelid \
+     join pg_index i on i.indrelid = t.oid";
+
+/// The TOAST table `f` (the fields [`TOAST_SQL`] selects) as a catalog
+/// snapshot would give it.
+fn toast_info(c: &Cluster, db: Db, f: &[u32]) -> ToastInfo {
+    let name = format!("pg_toast_{}", f[0]);
+    ToastInfo {
+        toastrelid: f[0],
+        toast: c.locator(Some(db), f[0], &name, f[1], 0).unwrap(),
+        indexes: vec![ToastIndex {
+            loc: c.locator(Some(db), f[2], "index", f[3], 0).unwrap(),
+            name: format!("{name}_index"),
+            ready: true,
+            valid: true,
+        }],
+        toast_name: name,
+        tuple_target: None,
+        compression: Vec::new(),
+    }
+}
 
 fn bin_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PG_BIN") {
@@ -115,9 +141,9 @@ fn compressed_and_external_values_read_plain() {
         );
         assert_eq!(forms.trim(), "pglz|lz4||pglz|lz4|t|t|t|t");
         psql("checkpoint");
-        psql(
-            "select oid || ',' || relfilenode || ',' || reltoastrelid from pg_class where relname = 'tt'",
-        )
+        psql(&format!(
+            "select c.oid || ',' || c.relfilenode || ',' || {TOAST_SQL} where c.relname = 'tt'"
+        ))
     }));
     let _ = Command::new(bin.join("pg_ctl"))
         .args(["stop", "-w", "-m", "fast", "-D"])
@@ -143,10 +169,11 @@ fn compressed_and_external_values_read_plain() {
     let mut desc = vec![a("id", 23, 4, true)];
     desc.extend(["a", "b", "c", "d", "e"].map(|n| a(n, 25, -1, false)));
     let loc = c.locator(Some(db), ids[0], "tt", ids[1], 0).unwrap();
+    let toasts = vec![toast_info(&c, db, &ids[2..])];
     let want = expected();
     let mut n = 0;
     for t in c.scan(loc).unwrap() {
-        let v = t.unwrap().deform(&c, &desc).unwrap();
+        let v = t.unwrap().deform(&c, &toasts, &desc).unwrap();
         for (i, w) in want.iter().enumerate() {
             let got = v[i + 1].as_ref().unwrap().as_bytes();
             assert!(
@@ -216,7 +243,7 @@ fn toast_fetch_cost_does_not_grow_with_table() {
                  from generate_series(1, {n}) g"
             ));
             ids.push(psql(&format!(
-                "select oid || ',' || relfilenode from pg_class where relname = '{t}'"
+                "select c.oid || ',' || c.relfilenode || ',' || {TOAST_SQL} where c.relname = '{t}'"
             )));
         }
         psql("checkpoint");
@@ -256,16 +283,21 @@ fn toast_fetch_cost_does_not_grow_with_table() {
         .zip(["small", "big"])
         .map(|(s, name)| {
             let v: Vec<u32> = s.trim().split(',').map(|s| s.parse().unwrap()).collect();
-            c.locator(Some(db), v[0], name, v[1], 0).unwrap()
+            (
+                c.locator(Some(db), v[0], name, v[1], 0).unwrap(),
+                toast_info(&c, db, &v[2..]),
+            )
         })
         .collect();
+    let toasts: Vec<ToastInfo> = locs.iter().map(|l| l.1.clone()).collect();
+    let locs: Vec<_> = locs.iter().map(|l| l.0).collect();
     // Best of 3: the first 100 values of each table.
     let time = |loc| {
         (0..3)
             .map(|_| {
                 let t0 = std::time::Instant::now();
                 for t in c.scan(loc).unwrap().take(100) {
-                    let v = t.unwrap().deform(&c, &desc).unwrap();
+                    let v = t.unwrap().deform(&c, &toasts, &desc).unwrap();
                     let id = v[0].as_ref().unwrap().as_i32();
                     assert!(v[1].as_ref().unwrap().as_bytes() == want(id).as_bytes());
                 }
@@ -283,7 +315,10 @@ fn toast_fetch_cost_does_not_grow_with_table() {
 
     // Slices: one chunk, a chunk range, past the end.
     let t = c.scan(locs[1]).unwrap().nth(41).unwrap().unwrap();
-    let id = t.deform(&c, &desc).unwrap()[0].as_ref().unwrap().as_i32();
+    let id = t.deform(&c, &toasts, &desc).unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .as_i32();
     let mut ptr = None;
     t.deform_with(&desc, &mut |p| {
         ptr = Some(*p);
@@ -292,7 +327,7 @@ fn toast_fetch_cost_does_not_grow_with_table() {
     .unwrap();
     let (ptr, w) = (ptr.unwrap(), want(id));
     for (off, len) in [(10, 5), (1990, 2100), (3000, -1), (4990, 50), (6000, 5)] {
-        let got = storage::toast::fetch_datum_slice(&c, locs[1], &ptr, off, len).unwrap();
+        let got = storage::toast::fetch_datum_slice(&c, &toasts, &ptr, off, len).unwrap();
         let end = if len < 0 {
             w.len()
         } else {
