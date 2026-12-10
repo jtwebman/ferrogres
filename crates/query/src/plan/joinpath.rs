@@ -361,8 +361,6 @@ fn item_level(it: &Item) -> usize {
     }
 }
 
-/// The join scope of each outer, semi or anti join ON clause in `p`
-/// (`ojscope`: the relations of its join's minimal sides).
 /// [`null_scopes`] with each outer join made an item of its problem
 /// needing only its `min_lefthand` and `min_righthand` (and the lower
 /// joins it commutes below, until which stock's joinrel lacks its relid).
@@ -383,6 +381,8 @@ fn sj_null_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
     }
 }
 
+/// The join scope of each outer, semi or anti join ON clause in `p`
+/// (`ojscope`: the relations of its join's minimal sides).
 fn oj_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
     fn add(out: &mut HashMap<usize, BTreeSet<usize>>, cs: &[usize], scope: &BTreeSet<usize>) {
         for &c in cs {
