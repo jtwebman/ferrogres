@@ -38,6 +38,65 @@ struct ToastRel {
     index: Option<BtIndex>,
 }
 
+/// A heap's TOAST table and the pg_attribute / pg_class facts writers need
+/// (what stock reads off `Relation`: `rd_rel->reltoastrelid`, the TOAST
+/// relation and its indexes, `attcompression`, `toast_tuple_target`). The
+/// caller builds it from its catalog snapshot and hands it to
+/// [`Transaction::set_toast`] when it opens the heap for writing.
+#[derive(Clone, Debug)]
+pub struct ToastInfo {
+    pub toastrelid: Oid,
+    pub toast: RelFileLocator,
+    pub toast_name: String,
+    /// `toast_tuple_target` reloption.
+    pub tuple_target: Option<usize>,
+    /// `attcompression` per column (0 = the default).
+    pub compression: Vec<u8>,
+    /// The TOAST table's indexes (`RelationGetIndexList`).
+    pub indexes: Vec<ToastIndex>,
+}
+
+/// One index of a TOAST table.
+#[derive(Clone, Debug)]
+pub struct ToastIndex {
+    pub loc: RelFileLocator,
+    pub name: String,
+    pub ready: bool,
+    pub valid: bool,
+}
+
+/// An opened TOAST table's writer side: its valid index, which the value
+/// ID check goes through, and the other ready indexes (a REINDEX
+/// CONCURRENTLY's new one) new chunks go into too.
+struct ToastRelAndIndex {
+    toast: RelFileLocator,
+    toastrelid: Oid,
+    index: BtIndex,
+    others: Vec<BtIndex>,
+}
+
+/// `table_open(toastrel, RowExclusiveLock)` + `toast_open_indexes`.
+/// Errors if it has no valid index.
+fn open_for_write(x: &Transaction, i: &ToastInfo) -> Result<ToastRelAndIndex> {
+    x.lock_relation(i.toast.db, i.toastrelid, crate::lmgr::ROW_EXCLUSIVE)?;
+    let bt = |ix: &ToastIndex| toast_btindex(ix.loc, &ix.name, &i.toast_name);
+    let Some(valid) = i.indexes.iter().find(|ix| ix.valid) else {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "no valid index found for toast relation with Oid %u", i.toastrelid
+        ));
+    };
+    Ok(ToastRelAndIndex {
+        toast: i.toast,
+        toastrelid: i.toastrelid,
+        index: bt(valid),
+        others: (i.indexes.iter())
+            .filter(|ix| ix.ready && ix.loc != valid.loc)
+            .map(bt)
+            .collect(),
+    })
+}
+
 /// The relcache part TOAST reads need: `(database, toastrelid)` → the
 /// `pg_class` file and the TIDs of the TOAST table's and its index's rows
 /// in it, as last found. [`open`] re-reads those two rows on every use and
@@ -45,12 +104,7 @@ struct ToastRel {
 pub(crate) type RelCache =
     std::sync::Mutex<std::collections::HashMap<(Oid, Oid), (RelFileLocator, Tid, Tid)>>;
 
-/// A transaction's TOAST index lists by `(db, toastrelid)`:
-/// `(indexrelid, indisready, indisvalid)` ([`toast_and_index`]).
-pub(crate) type IndexLists =
-    std::cell::RefCell<std::collections::HashMap<(Oid, Oid), Vec<(Oid, bool, bool)>>>;
-
-type ClassDesc = (Vec<Attr>, [usize; 9]);
+type ClassDesc = (Vec<Attr>, [usize; 7]);
 
 /// `pg_class`'s descriptor (up to the last column [`ClassRow`] uses) and
 /// the positions of those columns.
@@ -65,8 +119,6 @@ fn class_desc() -> ClassDesc {
         col("reltablespace"),
         col("relisshared"),
         col("relpersistence"),
-        col("reltoastrelid"),
-        col("reloptions"),
     ];
     let n = idx.into_iter().max().unwrap() + 1;
     (desc[..n].to_vec(), idx)
@@ -84,10 +136,6 @@ fn class_row(t: &HeapTuple, (desc, idx): &ClassDesc) -> Result<ClassRow> {
         tablespace: get(4)?.as_oid(),
         shared: get(5)?.as_bool(),
         temp: get(6)?.as_char() == b't',
-        toastrelid: get(7)?.as_oid(),
-        tuple_target: v[idx[8]]
-            .as_ref()
-            .and_then(|d| toast_tuple_target(d.as_bytes())),
     })
 }
 
@@ -319,11 +367,15 @@ fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> 
     let xid = c.pending_relmap_owner(&heap).map_or(0, |o| o.0);
     Ok(match index {
         Some(index) => {
-            let t = toast_index(c, xid, db, &toast, &index, heap.backend)?;
+            let index = toast_btindex(
+                locator_of(c, xid, db, &index, heap.backend)?,
+                &index.name,
+                &toast.name,
+            );
             ToastRel {
+                loc: locator_of(c, xid, db, &toast, heap.backend)?,
                 name: toast.name,
-                loc: t.toast,
-                index: Some(t.index),
+                index: Some(index),
             }
         }
         None => ToastRel {
@@ -350,10 +402,6 @@ fn locate(
         n => n,
     };
     c.locator(db, relid, name, node, spc)
-}
-
-fn my_xid(x: &Transaction) -> crate::TransactionId {
-    x.top_xid_if_any().unwrap_or(0)
 }
 
 fn nested() -> PgError {
@@ -595,7 +643,7 @@ const TOAST_TUPLE_TARGET_MAIN: usize = crate::page::MAX_HEAP_TUPLE_SIZE;
 /// `TOAST_POINTER_SIZE`: header, tag and `varatt_external`.
 const TOAST_POINTER_SIZE: usize = 18;
 
-/// The `pg_class` columns writers need.
+/// The `pg_class` columns the read path needs.
 struct ClassRow {
     oid: Oid,
     name: String,
@@ -604,53 +652,6 @@ struct ClassRow {
     tablespace: Oid,
     shared: bool,
     temp: bool,
-    toastrelid: Oid,
-    /// `toast_tuple_target` from `reloptions`.
-    tuple_target: Option<usize>,
-}
-
-/// The `toast_tuple_target=N` item of a `reloptions` array.
-fn toast_tuple_target(b: &[u8]) -> Option<usize> {
-    let e = types::array::Elem {
-        typ: types::typoid::TEXT,
-        len: -1,
-        byval: false,
-        align: b'i',
-        delim: b',',
-    };
-    let a = types::array::Array::decode(b, &e).ok()?;
-    a.items.iter().flatten().find_map(|d| {
-        std::str::from_utf8(d.as_bytes())
-            .ok()?
-            .strip_prefix("toast_tuple_target=")?
-            .parse()
-            .ok()
-    })
-}
-
-/// All of `pg_class` as `x` sees it, for the database `db`.
-///
-/// ponytail: a full scan per toasted write (no relcache); the tuples that
-/// get here are over 2 kB so the scan is not the cost that matters. Cache
-/// it per transaction when bulk loading big rows matters.
-fn class_rows(x: &Transaction, db: Db) -> Result<Vec<ClassRow>> {
-    let c = x.cluster();
-    let cd = class_desc();
-    let loc = locate(
-        c,
-        my_xid(x),
-        Some(db),
-        bootstrap::PG_CLASS,
-        "pg_class",
-        0,
-        0,
-    )?;
-    let snap = x.snapshot();
-    let mut rows = Vec::new();
-    for t in x.scan(loc, &snap)? {
-        rows.push(class_row(&t?, &cd)?);
-    }
-    Ok(rows)
 }
 
 fn locator_of(
@@ -675,114 +676,9 @@ fn locator_of(
     Ok(loc)
 }
 
-/// A TOAST table and its `(chunk_id, chunk_seq)` unique btree.
-struct ToastRelAndIndex {
-    toast: RelFileLocator,
-    toastrelid: Oid,
-    /// The valid index: reads and the value ID check go through it.
-    index: BtIndex,
-    /// The other ready indexes (a REINDEX CONCURRENTLY's new one): new
-    /// chunks go into them too.
-    others: Vec<BtIndex>,
-}
-
-/// `RelationGetIndexList` of TOAST table `toast` as `x` sees `pg_index`:
-/// `(indexrelid, indisready, indisvalid)`.
-fn toast_index_list(
-    x: &Transaction,
-    db: Db,
-    rows: &[ClassRow],
-    toast: Oid,
-) -> Result<Vec<(Oid, bool, bool)>> {
-    let Some(pg_index) = rows.iter().find(|r| r.oid == PG_INDEX) else {
-        return Ok(Vec::new());
-    };
-    let loc = locator_of(x.cluster(), my_xid(x), db, pg_index, None)?;
-    let desc = index_desc();
-    let snap = x.snapshot();
-    let mut out = Vec::new();
-    for t in x.scan(loc, &snap)? {
-        let (index, rel, ready, valid) = index_row(&t?, &desc)?;
-        if rel == toast {
-            out.push((index, ready, valid));
-        }
-    }
-    Ok(out)
-}
-
-/// `table_open(toastrel, RowExclusiveLock)` + `toast_open_indexes`: lock
-/// the TOAST table `toast` of `rows`, then find its indexes. The index
-/// list is cached for as long as the lock is held: a REINDEX CONCURRENTLY
-/// waits for lockers after each of its catalog commits, so a newly taken
-/// lock reads the list again (stock: relcache invalidations accepted when
-/// a lock is first taken). `None` if it has no valid index.
-fn toast_and_index(
-    x: &Transaction,
-    db: Db,
-    rows: &[ClassRow],
-    toast: &ClassRow,
-    backend: Option<u32>,
-) -> Result<Option<ToastRelAndIndex>> {
-    let lock_db = if toast.shared { 0 } else { db.oid };
-    let held = x.holds_relation_lock(lock_db, toast.oid, crate::lmgr::ROW_EXCLUSIVE);
-    x.lock_relation(lock_db, toast.oid, crate::lmgr::ROW_EXCLUSIVE)?;
-    let key = (lock_db, toast.oid);
-    let cached = match held {
-        true => x.toast_indexes.borrow().get(&key).cloned(),
-        false => None,
-    };
-    let list = match cached {
-        Some(l) => l,
-        None => {
-            let l = toast_index_list(x, db, rows, toast.oid)?;
-            x.toast_indexes.borrow_mut().insert(key, l.clone());
-            l
-        }
-    };
-    let row = |oid: Oid| rows.iter().find(|r| r.oid == oid);
-    let Some(valid) = list.iter().find(|i| i.2).and_then(|i| row(i.0)) else {
-        return Ok(None);
-    };
-    let (c, xid) = (x.cluster(), my_xid(x));
-    let mut t = toast_index(c, xid, db, toast, valid, backend)?;
-    for &(oid, ready, _) in &list {
-        if ready
-            && oid != valid.oid
-            && let Some(r) = row(oid)
-        {
-            t.others.push(toast_btindex(c, xid, db, toast, r, backend)?);
-        }
-    }
-    Ok(Some(t))
-}
-
-/// TOAST table `toast` and its index `index`, located with transaction
-/// `xid`'s relation map changes.
-fn toast_index(
-    c: &Cluster,
-    xid: crate::TransactionId,
-    db: Db,
-    toast: &ClassRow,
-    index: &ClassRow,
-    backend: Option<u32>,
-) -> Result<ToastRelAndIndex> {
-    Ok(ToastRelAndIndex {
-        toast: locator_of(c, xid, db, toast, backend)?,
-        toastrelid: toast.oid,
-        index: toast_btindex(c, xid, db, toast, index, backend)?,
-        others: Vec::new(),
-    })
-}
-
-/// TOAST index `index` of `toast` (columns `chunk_id`, `chunk_seq`).
-fn toast_btindex(
-    c: &Cluster,
-    xid: crate::TransactionId,
-    db: Db,
-    toast: &ClassRow,
-    index: &ClassRow,
-    backend: Option<u32>,
-) -> Result<BtIndex> {
+/// TOAST index `name` at `loc` of the TOAST table `heap_name` (columns
+/// `chunk_id`, `chunk_seq`).
+fn toast_btindex(loc: RelFileLocator, name: &str, heap_name: &str) -> BtIndex {
     let att = |name: &str, typid| Attr {
         name: name.into(),
         typid,
@@ -798,10 +694,10 @@ fn toast_btindex(
         desc: false,
         nulls_first: false,
     };
-    Ok(BtIndex {
-        loc: locator_of(c, xid, db, index, backend)?,
-        name: index.name.clone(),
-        heap_name: toast.name.clone(),
+    BtIndex {
+        loc,
+        name: name.into(),
+        heap_name: heap_name.into(),
         atts: vec![att("chunk_id", 26), att("chunk_seq", 23)],
         keys: vec![key("btoidcmp"), key("btint4cmp")],
         unique: true,
@@ -810,7 +706,7 @@ fn toast_btindex(
         deduplicate: true,
         enc: "UTF8",
         shapes: None,
-    })
+    }
 }
 
 /// `rel`'s database. Its default tablespace is `rel.spc` unless the
@@ -832,86 +728,6 @@ fn db_of(c: &Cluster, rel: RelFileLocator) -> Db {
             DEFAULT_TABLESPACE
         },
     }
-}
-
-/// Where a relation's out-of-line values go, and its columns'
-/// `attcompression` (0 = the default).
-struct Target {
-    db: Db,
-    rows: Vec<ClassRow>,
-    /// The TOAST table's position in `rows`.
-    toast: usize,
-    /// The TOAST table and indexes, once a value goes out of line (only
-    /// then is the TOAST table locked).
-    t: std::cell::OnceCell<ToastRelAndIndex>,
-    compression: Vec<u8>,
-    /// `RelationGetToastTupleTarget`.
-    tuple_target: usize,
-}
-
-/// `rel`'s TOAST target; `None` if it has no TOAST table (or no `pg_class`
-/// row, as while bootstrapping).
-fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<Target>> {
-    let c = x.cluster();
-    let db = db_of(c, rel);
-    let rows = class_rows(x, db)?;
-    // Mapped catalogs have relfilenode 0 in pg_class: find them through
-    // the relation map (a new file of theirs through our pending change).
-    let mapped = match c.pending_relmap_owner(&rel) {
-        Some((_, relid)) => Some(relid),
-        None => (c.relmap((rel.db != 0).then_some(db))?.0.iter())
-            .find(|m| m.1 == rel.rel)
-            .map(|m| m.0),
-    };
-    let Some(heap) = rows.iter().find(|r| match mapped {
-        Some(oid) => r.oid == oid && r.filenode == 0,
-        None => r.filenode == rel.rel && r.shared == (rel.db == 0),
-    }) else {
-        return Ok(None);
-    };
-    let Some(toast) = rows.iter().position(|r| r.oid == heap.toastrelid) else {
-        return Ok(None);
-    };
-    let (heap_oid, tuple_target) = (heap.oid, heap.tuple_target);
-
-    // attcompression: ponytail: a pg_attribute scan per toasted write;
-    // needs the relcache's tuple descriptor to avoid it.
-    let adesc = bootstrap::desc(bootstrap::PG_ATTRIBUTE).expect("pg_attribute descriptor");
-    let acol = |name: &str| adesc.iter().position(|a| a.name == name).unwrap();
-    let (rel_i, num_i, comp_i) = (acol("attrelid"), acol("attnum"), acol("attcompression"));
-    let n = rel_i.max(num_i).max(comp_i) + 1;
-    let aloc = locate(
-        c,
-        my_xid(x),
-        Some(db),
-        bootstrap::PG_ATTRIBUTE,
-        "pg_attribute",
-        0,
-        0,
-    )?;
-    let snap = x.snapshot();
-    let mut compression = vec![0u8; ncols];
-    for tup in x.scan(aloc, &snap)? {
-        let tup = tup?;
-        let v = tup.deform_with(&adesc[..n], &mut |_| Err(nested()))?;
-        let get = |i: usize| v[i].as_ref().ok_or_else(nested);
-        if get(rel_i)?.as_oid() != heap_oid {
-            continue;
-        }
-        let num = get(num_i)?.as_i16();
-        if num >= 1 && (num as usize) <= ncols {
-            compression[num as usize - 1] = get(comp_i)?.as_char();
-        }
-    }
-    let tuple_target = tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD);
-    Ok(Some(Target {
-        db,
-        rows,
-        toast,
-        t: Default::default(),
-        compression,
-        tuple_target,
-    }))
 }
 
 /// A column's value while the tuple is being squeezed.
@@ -1180,7 +996,7 @@ pub(crate) fn toast_tuple(
     rewrite: bool,
     reuse: &[Option<External>],
 ) -> Result<Vec<u8>> {
-    let tgt = target(x, rel, desc.len())?;
+    let tgt = x.toast_info(rel);
     let has_nulls = values.iter().any(Option::is_none);
     let hoff =
         (HEADER_LEN + if has_nulls { desc.len().div_ceil(8) } else { 0 }).next_multiple_of(8);
@@ -1225,7 +1041,11 @@ pub(crate) fn toast_tuple(
             },
         })
         .collect();
-    let comp_of = |i: usize| match tgt.as_ref().map_or(0, |t| t.compression[i]) {
+    let opened: std::cell::OnceCell<ToastRelAndIndex> = Default::default();
+    let comp_of = |i: usize| match tgt
+        .as_ref()
+        .map_or(0, |t| t.compression.get(i).copied().unwrap_or(0))
+    {
         0 => x.default_toast_compression(),
         m => m,
     };
@@ -1270,17 +1090,11 @@ pub(crate) fn toast_tuple(
     };
     let externalize = |cols: &mut [Col], i: usize| -> Result<()> {
         let tg = tgt.as_ref().expect("checked by the caller");
-        if tg.t.get().is_none() {
-            let toast = &tg.rows[tg.toast];
-            let Some(t) = toast_and_index(x, tg.db, &tg.rows, toast, rel.backend)? else {
-                return Err(error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "no valid index found for toast relation with Oid %u", toast.oid
-                ));
-            };
-            let _ = tg.t.set(t);
+        // only now is the TOAST table locked
+        if opened.get().is_none() {
+            let _ = opened.set(open_for_write(x, tg)?);
         }
-        let t = tg.t.get().unwrap();
+        let t = opened.get().unwrap();
         cols[i].flags |= TOASTCOL_IGNORE;
         // tai_oldexternal: the value ID it had in the table being rewritten
         let old = match values[i].as_ref() {
@@ -1298,10 +1112,9 @@ pub(crate) fn toast_tuple(
     let has_toast = tgt.is_some();
     let size = |cols: &[Col]| data_size(desc, values, cols);
 
-    let mut max_data = tgt
-        .as_ref()
-        .map_or(TOAST_TUPLE_THRESHOLD, |t| t.tuple_target)
-        - hoff;
+    let mut max_data = tgt.as_ref().map_or(TOAST_TUPLE_THRESHOLD, |t| {
+        t.tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD)
+    }) - hoff;
     // First: compress inline and externalize, biggest first, EXTENDED and
     // EXTERNAL columns.
     while size(&cols) > max_data {
@@ -1373,15 +1186,12 @@ pub(crate) fn delete_values(
         return Ok(());
     }
     let c = x.cluster();
-    let db = db_of(c, rel);
-    let rows = class_rows(x, db)?;
+    let info = x.toast_info(rel);
     for p in ptrs {
-        let Some(toast) = rows.iter().find(|r| r.oid == p.toastrelid) else {
+        let Some(info) = info.as_deref().filter(|i| i.toastrelid == p.toastrelid) else {
             continue;
         };
-        let Some(t) = toast_and_index(x, db, &rows, toast, rel.backend)? else {
-            continue;
-        };
+        let t = open_for_write(x, info)?;
         let tids: Vec<Tid> = BtScan::new(c, &t.index, vec![chunk_id_key(p.valueid)], false)
             .map(|r| r.map(|(tid, _)| tid))
             .collect::<Result<_>>()?;

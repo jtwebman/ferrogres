@@ -1166,7 +1166,59 @@ impl CatalogSnapshot {
         let r = self.rel(relid).ok_or_else(|| lookup_failed(relid))?;
         let db = if r.relisshared { 0 } else { self.db.oid };
         x.lock_relation(db, relid, storage::lmgr::ROW_EXCLUSIVE)?;
-        self.locator(x.cluster(), relid)
+        let loc = self.locator(x.cluster(), relid)?;
+        self.open_toast(x, loc, relid)?;
+        Ok(loc)
+    }
+
+    /// Tell `x` where heap `relid` (stored at `loc`) keeps its out-of-line
+    /// values and how its columns compress, from this snapshot: what stock
+    /// reads off the relcache entry (`reltoastrelid`, the TOAST relation
+    /// and its indexes, `attcompression`, `toast_tuple_target`). Every
+    /// writer of a heap with possibly big values calls it after opening the
+    /// relation; without it values stay inline.
+    pub fn open_toast(
+        &self,
+        x: &storage::Transaction,
+        loc: RelFileLocator,
+        relid: Oid,
+    ) -> Result<()> {
+        let info = match self.rel(relid) {
+            Some(r) if r.reltoastrelid != 0 => self.toast_info(x.cluster(), r)?,
+            _ => None,
+        };
+        x.set_toast(loc, info);
+        Ok(())
+    }
+
+    fn toast_info(&self, c: &Cluster, heap: &PgClass) -> Result<Option<storage::toast::ToastInfo>> {
+        let Some(toast) = self.rel(heap.reltoastrelid) else {
+            return Ok(None);
+        };
+        let mut indexes = Vec::new();
+        for i in self.indexes_of(toast.oid) {
+            if self.rel(i.indexrelid).is_some() {
+                indexes.push(storage::toast::ToastIndex {
+                    loc: self.locator(c, i.indexrelid)?,
+                    name: self.rel(i.indexrelid).unwrap().relname.clone(),
+                    ready: i.indisready,
+                    valid: i.indisvalid,
+                });
+            }
+        }
+        Ok(Some(storage::toast::ToastInfo {
+            toastrelid: toast.oid,
+            toast: self.locator(c, toast.oid)?,
+            toast_name: toast.relname.clone(),
+            tuple_target: (heap.reloptions.iter().flatten())
+                .find_map(|o| o.strip_prefix("toast_tuple_target=")?.parse().ok()),
+            compression: self
+                .columns(heap.oid)
+                .iter()
+                .map(|a| a.attcompression)
+                .collect(),
+            indexes,
+        }))
     }
 
     /// The proc number whose temporary namespace `nsp` is (`pg_temp_N` or

@@ -237,10 +237,20 @@ fn stock_reads_our_toast_writes() {
     let info =
         s.psql("select c.oid, c.relfilenode, c.reltoastrelid from pg_class c where relname = 'tt'");
     let ids: Vec<u32> = info.trim().split('|').map(|v| v.parse().unwrap()).collect();
+    let tinfo = s.psql(
+        "select t.oid, t.relfilenode, t.relname, ix.oid, ix.relfilenode, ix.relname \
+         from pg_class c join pg_class t on t.oid = c.reltoastrelid \
+         join pg_index i on i.indrelid = t.oid join pg_class ix on ix.oid = i.indexrelid \
+         where c.relname = 'tt'",
+    );
     let attrs = s.psql(
-        "select attname, atttypid, attlen, attbyval, attalign, attstorage from pg_attribute \
+        "select attname, atttypid, attlen, attbyval, attalign, attstorage, attcompression from pg_attribute \
          where attrelid = 'tt'::regclass and attnum > 0 order by attnum",
     );
+    let comp: Vec<u8> = attrs
+        .lines()
+        .map(|l| l.split('|').nth(6).unwrap().bytes().next().unwrap_or(0))
+        .collect();
     let desc: Vec<Attr> = attrs
         .lines()
         .map(|l| {
@@ -284,6 +294,41 @@ fn stock_reads_our_toast_writes() {
             0,
         )
         .unwrap();
+    let tf: Vec<&str> = tinfo.trim().split('|').collect();
+    let at = |i: usize, name: &str, node: &str| {
+        let db = Db {
+            oid: db,
+            tablespace: 1663,
+        };
+        c.locator(
+            Some(db),
+            tf[i].parse().unwrap(),
+            name,
+            node.parse().unwrap(),
+            0,
+        )
+        .unwrap()
+    };
+    let toast = at(0, tf[2], tf[1]);
+    let index = at(3, tf[5], tf[4]);
+    let set_toast = |x: &Transaction| {
+        x.set_toast(
+            loc,
+            Some(storage::toast::ToastInfo {
+                toastrelid: tf[0].parse().unwrap(),
+                toast,
+                toast_name: tf[2].into(),
+                tuple_target: None,
+                compression: comp.clone(),
+                indexes: vec![storage::toast::ToastIndex {
+                    loc: index,
+                    name: tf[5].into(),
+                    ready: true,
+                    valid: true,
+                }],
+            }),
+        )
+    };
     let datum_row = |id: i32, v: &[Option<String>; 5]| -> Vec<Option<Datum>> {
         let mut out = vec![Some(Datum::from_i32(id))];
         out.extend(
@@ -293,11 +338,13 @@ fn stock_reads_our_toast_writes() {
         out
     };
     let x = Transaction::start(&c);
+    set_toast(&x);
     for r in &all {
         heapam::insert(&x, loc, &desc, &datum_row(r.0, &r.1)).unwrap();
     }
     x.commit().unwrap();
     let x = Transaction::start(&c);
+    set_toast(&x);
     let snap = x.snapshot();
     let found: Vec<_> = x
         .scan(loc, &snap)
