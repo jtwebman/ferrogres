@@ -10077,6 +10077,12 @@ fn vacuum_wal_records_match_stock() {
         "create table vm (a int4, b text) with (autovacuum_enabled = off)",
         "-c",
         "insert into vm select g, md5(g::text) from generate_series(1, 1000) g",
+        "-c",
+        "create table vr (a int4, b text) with (fillfactor = 70, autovacuum_enabled = off)",
+        "-c",
+        "insert into vr select g, md5(g::text) from generate_series(1, 3000) g",
+        "-c",
+        "create index vr_a on vr (a)",
     ];
     // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
     // so VACUUM freezes them too. vw's and vn's deletes come after the
@@ -10123,6 +10129,24 @@ fn vacuum_wal_records_match_stock() {
         "vacuum (freeze) vm",
         "-c",
         "insert into vd select generate_series(1000, 1800)",
+        // P1-141: reads prune (PRUNE_ON_ACCESS, the map bits set by
+        // read-only statements): an index scan's pages first, then a seq
+        // scan's; an UPDATE's scan prunes without setting the map
+        "-c",
+        "update vr set b = md5(b) where a % 4 = 0",
+        "-c",
+        "delete from vr where a % 10 = 1",
+        "-c",
+        "set enable_seqscan = off; set enable_bitmapscan = off; \
+         select count(*) from vr where a between 200 and 900",
+        "-c",
+        "select count(*) from vr",
+        "-c",
+        "update vr set b = 'x' where a % 9 = 0",
+        "-c",
+        "update vr set b = 'y' where a % 13 = 0",
+        "-c",
+        "select count(*) from vr where b <> ''",
     ];
     let mut dumps = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
@@ -10163,6 +10187,7 @@ fn vacuum_wal_records_match_stock() {
     for kind in [
         "PRUNE_VACUUM_SCAN",
         "PRUNE_VACUUM_CLEANUP",
+        "PRUNE_ON_ACCESS",
         "VACUUM",
         "DELETE",
         "TRUNCATE",
@@ -10190,10 +10215,10 @@ fn vacuum_wal_records_match_stock() {
         // for the logged AccessExclusiveLock)
         "select relname, relminmxid, age(relfrozenxid) < age((select relfrozenxid \
          from pg_class where relname = 'pg_class')) from pg_class \
-         where relname in ('vw', 'vn', 'vf', 'vd', 'vm') order by 1"
+         where relname in ('vw', 'vn', 'vf', 'vd', 'vm', 'vr') order by 1"
             .into(),
     ];
-    for t in ["vw", "vn", "vf", "vd", "vm"] {
+    for t in ["vw", "vn", "vf", "vd", "vm", "vr"] {
         check.push("-c".into());
         check.push(format!(
             "select '{t}', s.*, (select count(*) from pg_check_frozen('{t}')) from pg_visibility_map_summary('{t}') s"

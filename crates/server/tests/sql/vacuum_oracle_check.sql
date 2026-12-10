@@ -70,3 +70,30 @@ select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from hp;
 select bt_index_check('hp_k', true), pg_relation_size('hp_k');
 select pg_relation_size('bl') / 8192 as blocks, pg_relation_size('bl', 'vm') as vm,
   (select ctid from bl where a = 0);
+-- P1-141: fillfactor in COPY, CTAS, matviews, rewrites
+select c.relname, pg_relation_size(c.oid) / 8192 as blocks,
+  (select avail from pg_freespace(c.oid) order by blkno limit 1) as fsm0
+  from pg_class c where c.relname in ('fcp', 'fct', 'fmv', 'fvf', 'fcl', 'fat') order by 1;
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from fcp;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fct;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fmv;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fvf;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fcl;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fat;
+-- P1-141: per-backend insert target blocks
+select pg_relation_size('tbk') / 8192 as blocks, (select ctid from tbk where a = 0);
+-- P1-141: hint bits set by CREATE INDEX
+select t_infomask & 3840 as hints, count(*)
+  from generate_series(0, (pg_relation_size('hb') / 8192)::int - 1) b,
+       heap_page_items(get_raw_page('hb', b))
+  group by 1 order by 1;
+-- P1-141: page contents after reads pruned them (all but LSN, checksum
+-- and xids: stock takes xids ferrogres doesn't, for its truncations' locks)
+select t, b as blkno, (h).flags, (h).lower, (h).upper, (h).special, md5(string_agg(concat_ws(':',
+    lp, lp_flags, lp_off, lp_len, t_infomask, t_infomask2, t_hoff, t_ctid, t_bits, t_data), ','
+    order by lp))
+  from (values ('hp'), ('bl')) r(t),
+       generate_series(0, least(7, (pg_relation_size(t) / 8192)::int - 1)) b,
+       page_header(get_raw_page(t, b)) h,
+       heap_page_items(get_raw_page(t, b))
+  group by 1, 2, 3, 4, 5, 6 order by 1, 2;

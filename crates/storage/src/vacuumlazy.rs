@@ -910,15 +910,16 @@ fn execute(p: &mut [u8], st: &Plan, lp_truncate_only: bool) {
 /// `SetHintBits`), and `MarkBufferDirtyHint`'s WAL: with checksums, the
 /// first hint after a checkpoint logs the page (`XLogSaveBufferForHint`,
 /// `FPI_FOR_HINT`); otherwise hints aren't logged. Whether it logged.
-fn set_hints(
+/// The page is left locked; dirtied only if a hint changed.
+pub(crate) fn set_hints(
     pool: &mut crate::bufmgr::Pool,
     c: &Cluster,
     rel: RelFileLocator,
     blk: u32,
 ) -> Result<bool> {
     const XLOG_FPI_FOR_HINT: u8 = 0xA0;
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    let mut changed = false;
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, blk)?;
+    let mut sets = Vec::new();
     for off in 1..=page::max_offset(&p[..]) {
         let lp = page::item_id(&p[..], off);
         let (s, l) = (lp.off as usize, lp.len as usize);
@@ -928,14 +929,17 @@ fn set_hints(
         let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
         let bits = heap::vacuum_hints(&t, c)?;
         if bits & !t.infomask != 0 {
-            p[s + 20..s + 22].copy_from_slice(&(t.infomask | bits).to_le_bytes());
-            changed = true;
+            sets.push((s, t.infomask | bits));
         }
     }
-    if changed
-        && c.checksums()
-        && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?
-    {
+    if sets.is_empty() {
+        return Ok(false);
+    }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    for (s, m) in sets {
+        p[s + 20..s + 22].copy_from_slice(&m.to_le_bytes());
+    }
+    if c.checksums() && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))? {
         let mut r = Record::new(xlog::RM_XLOG_ID, XLOG_FPI_FOR_HINT, 0);
         r.block(
             0,

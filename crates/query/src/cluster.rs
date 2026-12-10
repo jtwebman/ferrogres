@@ -456,6 +456,9 @@ fn rebuild_relation(
     // into the old file, so catalog writes skip them until rebuilt
     cur.rows.pending_reindex = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     let desc = cur.tuple_desc(relid);
+    if let Some(rel) = cur.rel(relid) {
+        crate::exec::modify::note_fillfactor(x, st.new, rel);
+    }
     for r in &rows {
         heapam::insert_rewrite(x, st.new, &desc, r)?;
     }

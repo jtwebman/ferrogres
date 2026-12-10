@@ -49,9 +49,13 @@ pub fn heap_scan(
     let mut stats = ScanStats::default();
     let mut p = new_page();
     for blk in 0..nblocks {
-        c.buffers
-            .lock()
-            .get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut p)?;
+        let mut pool = c.buffers.write();
+        if snap.is_none() {
+            // HeapTupleSatisfiesVacuum's SetHintBits on each tuple
+            crate::vacuumlazy::set_hints(&mut pool, c, rel, blk)?;
+        }
+        pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut p)?;
+        drop(pool);
         if page::is_new(&p[..]) {
             continue;
         }

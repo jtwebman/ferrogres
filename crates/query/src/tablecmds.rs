@@ -3255,6 +3255,9 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             .filter(|a| tab.cur.att_not_null_valid(a) && !a.attisdropped && a.attgenerated != b'v')
             .map(|a| a.attnum)
             .collect();
+        if let Some(rel) = tab.cur.rel(relid) {
+            crate::exec::modify::note_fillfactor(x, st.new, rel);
+        }
         // ATRewriteTable: TABLE_INSERT_SKIP_FSM with a BulkInsertState
         let mut bi = heapam::BulkInsert::new(true);
         for r in rows {
@@ -4295,6 +4298,9 @@ pub(crate) fn create_table_as(
     let desc = snap.tuple_desc(relid);
     let loc = snap.locator(ctx.xact.cluster(), relid)?;
     let n = desc.len();
+    if let Some(rel) = snap.rel(relid) {
+        crate::exec::modify::note_fillfactor(ctx.xact, loc, rel);
+    }
     // createas.c: TABLE_INSERT_SKIP_FSM with a BulkInsertState
     let mut bi = heapam::BulkInsert::new(true);
     for mut r in rows.iter().cloned() {

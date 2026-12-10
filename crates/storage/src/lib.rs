@@ -160,10 +160,15 @@ pub struct Cluster {
     pub(crate) twophase: twophase::TwoPhase,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
     pub record_types: std::sync::Arc<heap::RecordTypes>,
-    /// `smgr_targblock` by relation: where the last insert went
+    /// BRIN's `smgr_targblock` by index: where the last insert went
     /// (`RelationGetTargetBlock`). ponytail: one per cluster, not per
-    /// backend; forgotten where stock's relcache invalidation would.
+    /// backend like the heap's ([`TargetBlocks`]): BRIN ops have no
+    /// session at hand; forgotten where stock's relcache invalidation would.
     pub(crate) target_blocks: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u32>>,
+    /// How many times each relation's target block was forgotten (the
+    /// smgr / relcache invalidation every backend gets): a session's
+    /// [`TargetBlocks`] entry from an earlier count is stale.
+    target_gens: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u64>>,
     /// Relation files removed by an ended transaction (`backend` cleared):
     /// a catalog snapshot that still names one is stale ([`Cluster::locator`]).
     // ponytail: never shrinks (a few bytes per DROP/TRUNCATE/rewrite);
@@ -217,6 +222,7 @@ impl Cluster {
             twophase: Default::default(),
             record_types: Default::default(),
             target_blocks: Default::default(),
+            target_gens: Default::default(),
             dropped_files: Default::default(),
             pins: Default::default(),
             btree_vacuum: Default::default(),
@@ -345,6 +351,13 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&rel);
+        let mut g = self.target_gens.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(rel).or_default() += 1;
+    }
+
+    fn target_gen(&self, rel: RelFileLocator) -> u64 {
+        let g = self.target_gens.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&rel).copied().unwrap_or(0)
     }
 
     pub(crate) fn target_block(&self, rel: RelFileLocator) -> Option<u32> {
@@ -630,5 +643,23 @@ mod tests {
     #[test]
     fn crc32c_check_value() {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
+    }
+}
+
+/// A backend's heap insert target blocks (`smgr_targblock` of its
+/// `SMgrRelation`s, `RelationGetTargetBlock` / `RelationSetTargetBlock`):
+/// the session keeps one across its transactions; each entry holds the
+/// relation's forget count when set ([`Cluster::forget_target_block`]).
+#[derive(Default, Debug)]
+pub struct TargetBlocks(std::cell::RefCell<std::collections::HashMap<RelFileLocator, (u32, u64)>>);
+
+impl TargetBlocks {
+    pub(crate) fn get(&self, c: &Cluster, rel: RelFileLocator) -> Option<u32> {
+        let (blk, n) = *self.0.borrow().get(&rel)?;
+        (n == c.target_gen(rel)).then_some(blk)
+    }
+
+    pub(crate) fn set(&self, c: &Cluster, rel: RelFileLocator, blk: u32) {
+        self.0.borrow_mut().insert(rel, (blk, c.target_gen(rel)));
     }
 }
