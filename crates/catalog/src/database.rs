@@ -266,8 +266,8 @@ impl CatalogSnapshot {
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), R::RELID)?, &snap)? {
             let t = t?;
-            let row = to_row(x.cluster(), &t, &desc[..n], &idx, relname)?;
-            out.push((t.tid, row, t.deform(x.cluster(), &desc)?));
+            let row = to_row(x.cluster(), self, &t, &desc[..n], &idx, relname)?;
+            out.push((t.tid, row, t.deform(x.cluster(), self, &desc)?));
         }
         Ok(out)
     }
@@ -628,7 +628,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut copies = Vec::new();
         for t in x.scan(sd_loc, &snap)? {
-            let mut v = t?.deform(x.cluster(), &sd_desc)?;
+            let mut v = t?.deform(x.cluster(), self, &sd_desc)?;
             if v[0].as_ref().map(|d| d.as_oid()) == Some(src.oid) {
                 v[0] = oid(dboid);
                 copies.push(v);

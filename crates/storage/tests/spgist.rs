@@ -206,7 +206,11 @@ fn concurrent_writers() {
             .unwrap()
             .map(|r| {
                 let r = r.unwrap();
-                let t = r.deform(c, &hdesc).unwrap()[0].clone().unwrap();
+                let t = r
+                    .deform(c, &storage::toast::SharedCatalogs, &hdesc)
+                    .unwrap()[0]
+                    .clone()
+                    .unwrap();
                 (r.tid, t.as_bytes().to_vec())
             })
             .collect();

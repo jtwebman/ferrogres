@@ -1302,7 +1302,7 @@ impl CatalogSnapshot {
         let mut hits = Vec::new();
         for t in x.scan(loc, &snap)? {
             let t = t?;
-            let vals = t.deform(x.cluster(), &desc[..ncols])?;
+            let vals = t.deform(x.cluster(), self, &desc[..ncols])?;
             if pred(&vals) {
                 hits.push((t.tid, vals));
             }
@@ -1340,7 +1340,7 @@ impl CatalogSnapshot {
         // refobjid -> dependent tables
         let mut deps: std::collections::HashMap<Oid, Vec<Oid>> = Default::default();
         for t in x.scan(loc, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             let deptype = v[6].as_ref().map_or(0, |d| d.as_char());
             if g(0) == PG_CLASS
@@ -1441,7 +1441,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut deps = Vec::new();
         for t in x.scan(depend_loc, &snap)? {
-            let v = t?.deform(x.cluster(), &ddesc)?;
+            let v = t?.deform(x.cluster(), self, &ddesc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             deps.push((
                 g(0),

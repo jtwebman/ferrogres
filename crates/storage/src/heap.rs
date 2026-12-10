@@ -301,20 +301,19 @@ impl HeapTuple {
     ///
     /// Values come out plain, like `heap_deform_tuple` + `detoast_attr` on
     /// every varlena: compressed ones are decompressed and external ones
-    /// fetched from their TOAST table through `c` (see [`crate::toast`]),
-    /// as `Datum::Toasted` (plain bytes plus the stored form).
-    /// That needs to know where the tuple came from (`self.rel`, set by
-    /// scans and fetches); a tuple without it errors on external values.
-    pub fn deform(&self, c: &Cluster, desc: &[Attr]) -> Result<Vec<Option<Datum>>> {
-        let rel = self.rel;
-        let mut v = self.deform_with(desc, &mut |ptr| match rel {
-            Some(rel) => crate::toast::detoast(c, rel, ptr),
-            None => Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "out-of-line TOAST values are not supported here"
-            )),
-        })?;
-        if let Some(rel) = rel {
+    /// fetched from their TOAST table, which `toast` (the caller's catalog
+    /// snapshot) finds (see [`crate::toast`]), as `Datum::Toasted` (plain
+    /// bytes plus the stored form). Text is converted from the database
+    /// encoding if the tuple knows where it came from (`self.rel`, set by
+    /// scans and fetches).
+    pub fn deform(
+        &self,
+        c: &Cluster,
+        toast: &dyn crate::toast::ToastRels,
+        desc: &[Attr],
+    ) -> Result<Vec<Option<Datum>>> {
+        let mut v = self.deform_with(desc, &mut |ptr| crate::toast::detoast(c, toast, ptr))?;
+        if let Some(rel) = self.rel {
             crate::dbenc::from_disk(
                 || crate::dbenc::of(c, rel.db),
                 Some(c),

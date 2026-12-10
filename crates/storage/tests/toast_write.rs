@@ -311,24 +311,21 @@ fn stock_reads_our_toast_writes() {
     };
     let toast = at(0, tf[2], tf[1]);
     let index = at(3, tf[5], tf[4]);
-    let set_toast = |x: &Transaction| {
-        x.set_toast(
-            loc,
-            Some(storage::toast::ToastInfo {
-                toastrelid: tf[0].parse().unwrap(),
-                toast,
-                toast_name: tf[2].into(),
-                tuple_target: None,
-                compression: comp.clone(),
-                indexes: vec![storage::toast::ToastIndex {
-                    loc: index,
-                    name: tf[5].into(),
-                    ready: true,
-                    valid: true,
-                }],
-            }),
-        )
+    let info = storage::toast::ToastInfo {
+        toastrelid: tf[0].parse().unwrap(),
+        toast,
+        toast_name: tf[2].into(),
+        tuple_target: None,
+        compression: comp.clone(),
+        indexes: vec![storage::toast::ToastIndex {
+            loc: index,
+            name: tf[5].into(),
+            ready: true,
+            valid: true,
+        }],
     };
+    let set_toast = |x: &Transaction| x.set_toast(loc, Some(info.clone()));
+    let toasts = vec![info.clone()];
     let datum_row = |id: i32, v: &[Option<String>; 5]| -> Vec<Option<Datum>> {
         let mut out = vec![Some(Datum::from_i32(id))];
         out.extend(
@@ -350,7 +347,7 @@ fn stock_reads_our_toast_writes() {
         .scan(loc, &snap)
         .unwrap()
         .map(|t| t.unwrap())
-        .map(|t| (t.tid, t.deform(&c, &desc).unwrap()))
+        .map(|t| (t.tid, t.deform(&c, &toasts, &desc).unwrap()))
         .collect();
     assert_eq!(found.len(), all.len());
     for (tid, v) in &found {

@@ -129,7 +129,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             if o(&v, 3) == PG_EXTENSION && v[6].as_ref().map(|d| d.as_char()) == Some(b'e') {
                 let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
                 out.push(((o(&v, 0), o(&v, 1), sub), o(&v, 4)));
@@ -185,7 +185,7 @@ impl CatalogSnapshot {
             .map(|n| (PG_NAMESPACE, n.oid, 0))
             .collect();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             out.insert((o(&v, 0), o(&v, 1), 0));
         }
         Ok(out)
@@ -231,7 +231,7 @@ impl CatalogSnapshot {
         let mut found: Vec<ObjAddr> = Vec::new();
         let mut deps = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            deps.push(t?.deform(x.cluster(), &desc)?);
+            deps.push(t?.deform(x.cluster(), self, &desc)?);
         }
         // already members (an earlier statement of the script made them)
         let members: HashSet<(Oid, Oid)> = deps
@@ -297,7 +297,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut cur: Option<(Vec<Oid>, Vec<Option<Datum>>)> = None;
         for t in x.scan(loc, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             if o(&v, 0) != ext {
                 continue;
             }

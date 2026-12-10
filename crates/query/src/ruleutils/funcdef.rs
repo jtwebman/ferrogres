@@ -169,7 +169,7 @@ fn proconfig(io: &IoCx, oid: Oid) -> Result<Vec<String>> {
     let text = typeio::elem_info(cat, types::typoid::TEXT)?;
     for t in c.scan(cat.locator(c, 1255)?)? {
         let t = t?;
-        let v = t.deform(c, &desc[..=i])?;
+        let v = t.deform(c, cat, &desc[..=i])?;
         if v[0].as_ref().map(|d| d.as_oid()) != Some(oid) {
             continue;
         }

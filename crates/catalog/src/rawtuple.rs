@@ -22,7 +22,7 @@ impl CatalogSnapshot {
         let desc = self.tuple_desc(relid);
         let snap = x.snapshot();
         for t in x.scan(loc, &snap)? {
-            let vals = t?.deform(x.cluster(), &desc)?;
+            let vals = t?.deform(x.cluster(), self, &desc)?;
             if key(&vals) {
                 return Ok(Some(vals));
             }
@@ -43,7 +43,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         for t in x.scan(loc, &snap)? {
             let t = t?;
-            if key(&t.deform(x.cluster(), &desc)?) {
+            if key(&t.deform(x.cluster(), self, &desc)?) {
                 self.tuple_update(x, relid, loc, t.tid, &desc, vals)?
                     .map_err(|f| match f {
                         storage::TmFailure::SelfModified { .. } => {

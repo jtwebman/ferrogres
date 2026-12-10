@@ -161,7 +161,10 @@ fn rows(c: &Cluster, loc: RelFileLocator, desc: &[Attr], cols: &[&str]) -> Vec<S
     let mut scan = c.scan(loc).unwrap();
     let mut out: Vec<String> = (&mut scan)
         .map(|t| {
-            let vals = t.unwrap().deform(c, desc).unwrap();
+            let vals = t
+                .unwrap()
+                .deform(c, &storage::toast::SharedCatalogs, desc)
+                .unwrap();
             idx.iter()
                 .map(|&i| text(&vals[i], &desc[i]))
                 .collect::<Vec<_>>()
@@ -193,7 +196,11 @@ fn open(s: &Stock) -> (Cluster, Db) {
     let db = c
         .scan(loc)
         .unwrap()
-        .map(|t| t.unwrap().deform(&c, &desc[..12]).unwrap())
+        .map(|t| {
+            t.unwrap()
+                .deform(&c, &storage::toast::SharedCatalogs, &desc[..12])
+                .unwrap()
+        })
         .find(|v| text(&v[1], &desc[1]) == POSTGRES_DB)
         .map(|v| Db {
             oid: v[0].as_ref().unwrap().as_oid(),
@@ -287,7 +294,11 @@ fn user_table_matches() {
     let class = c
         .scan(catalog(&c, db, bootstrap::PG_CLASS))
         .unwrap()
-        .map(|t| t.unwrap().deform(&c, &cdesc[..9]).unwrap())
+        .map(|t| {
+            t.unwrap()
+                .deform(&c, &storage::toast::SharedCatalogs, &cdesc[..9])
+                .unwrap()
+        })
         .find(|r| text(&r[1], &cdesc[1]) == "t" && r[2].as_ref().unwrap().as_oid() == 2200)
         .unwrap();
     let oid = |i: usize| class[i].as_ref().unwrap().as_oid();
@@ -297,7 +308,11 @@ fn user_table_matches() {
     let mut atts: Vec<(i16, Attr)> = c
         .scan(catalog(&c, db, bootstrap::PG_ATTRIBUTE))
         .unwrap()
-        .map(|t| t.unwrap().deform(&c, &adesc[..17]).unwrap())
+        .map(|t| {
+            t.unwrap()
+                .deform(&c, &storage::toast::SharedCatalogs, &adesc[..17])
+                .unwrap()
+        })
         .filter(|r| r[0].as_ref().unwrap().as_oid() == relid)
         .map(|r| {
             let v = |i: usize| r[i].clone().unwrap();
@@ -332,7 +347,9 @@ fn user_table_matches() {
             unhinted += (m
                 & (storage::heap::HEAP_XMIN_COMMITTED | storage::heap::HEAP_XMIN_INVALID)
                 == 0) as usize;
-            let v = t.deform(&c, &desc).unwrap();
+            let v = t
+                .deform(&c, &storage::toast::SharedCatalogs, &desc)
+                .unwrap();
             (0..4)
                 .map(|i| text(&v[i], &desc[i]))
                 .collect::<Vec<_>>()
@@ -374,7 +391,11 @@ fn bootstrap_descriptors_match_pg_attribute() {
     let all: Vec<Vec<Option<Datum>>> = c
         .scan(catalog(&c, db, bootstrap::PG_ATTRIBUTE))
         .unwrap()
-        .map(|t| t.unwrap().deform(&c, &adesc[..20]).unwrap())
+        .map(|t| {
+            t.unwrap()
+                .deform(&c, &storage::toast::SharedCatalogs, &adesc[..20])
+                .unwrap()
+        })
         .collect();
     let v = |r: &[Option<Datum>], i: usize| r[i].clone().unwrap();
     for relid in [
@@ -478,7 +499,7 @@ fn corrupt_pages_error_not_panic() {
         std::fs::write(&file, &page).unwrap();
         for t in c.scan(loc).unwrap() {
             let Ok(t) = t else { break };
-            let _ = t.deform(&c, &desc);
+            let _ = t.deform(&c, &storage::toast::SharedCatalogs, &desc);
         }
     }
 }

@@ -768,7 +768,7 @@ fn fetch_row(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<Row>> {
         return Ok(None);
     };
     let natts = tup.natts();
-    let mut r = tup.deform(cx.cluster, &t.desc)?;
+    let mut r = tup.deform(cx.cluster, cx.io.cat, &t.desc)?;
     for (i, v) in r.iter_mut().enumerate().skip(natts) {
         *v = t.attrs[i].missing_value();
     }
@@ -962,7 +962,7 @@ fn select_row(
 ) -> Result<Option<(Row, Tid, Row)>> {
     let natts = tup.natts();
     let tid = tup.tid;
-    let mut old = tup.deform(cx.cluster, &t.desc)?;
+    let mut old = tup.deform(cx.cluster, cx.io.cat, &t.desc)?;
     for (i, v) in old.iter_mut().enumerate().skip(natts) {
         *v = t.attrs[i].missing_value();
     }
@@ -1050,7 +1050,7 @@ fn on_conflict_update(
         return select_row(cx, t, c, tup, excluded).map(Some);
     }
     let natts = tup.natts();
-    let mut old = tup.deform(cx.cluster, &t.desc)?;
+    let mut old = tup.deform(cx.cluster, cx.io.cat, &t.desc)?;
     for (i, v) in old.iter_mut().enumerate().skip(natts) {
         *v = t.attrs[i].missing_value();
     }
@@ -2564,7 +2564,7 @@ impl<'c> Mt<'c, '_> {
                     return Ok(None);
                 };
                 let natts = tup.natts();
-                let mut full = tup.deform(cx.cluster, &t.desc)?;
+                let mut full = tup.deform(cx.cluster, cx.io.cat, &t.desc)?;
                 for (i, v) in full.iter_mut().enumerate().skip(natts) {
                     *v = t.attrs[i].missing_value();
                 }

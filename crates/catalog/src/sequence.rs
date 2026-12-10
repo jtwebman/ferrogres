@@ -132,7 +132,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_SEQUENCE)?, &snap)? {
             let t = t?;
-            let v = t.deform(x.cluster(), &desc)?;
+            let v = t.deform(x.cluster(), self, &desc)?;
             let i = |n: usize| v[n].as_ref().map_or(0, |d| d.as_i64());
             if v[0].as_ref().map(|d| d.as_oid()) == Some(relid) {
                 let f = SeqForm {
@@ -349,7 +349,7 @@ impl CatalogSnapshot {
         let desc = self.tuple_desc(PG_DEPEND);
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             if g(0) == PG_CLASS
                 && g(1) == seq
@@ -427,7 +427,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            let v = t?.deform(x.cluster(), self, &desc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             let s = |i: usize| v[i].as_ref().map_or(0, |d| d.as_i32());
             let ty = v[6].as_ref().map_or(0, |d| d.as_char());

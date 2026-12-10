@@ -388,7 +388,7 @@ fn read_rows(
         if is_dead(x, &mut t, oldest_xmin, catalog, relname)? {
             return Ok(Scanned::Dead(t));
         }
-        let vals = t.deform(c, &desc)?;
+        let vals = t.deform(c, cat, &desc)?;
         let r = (vals.into_iter().enumerate())
             .map(|(i, v)| match v {
                 None if i >= t.natts() => cols[i].missing_value(),

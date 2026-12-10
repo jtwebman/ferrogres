@@ -10,7 +10,7 @@
 //! (`AtEOXact_RelationMap`); abort forgets them.
 
 use crate::xlog::{self, Put, Record};
-use crate::{Cluster, Db, Oid, RelFileLocator, Smgr, TransactionId, crc32c, u32_at};
+use crate::{Cluster, Db, Oid, Smgr, TransactionId, crc32c, u32_at};
 use errors::{Result, error, sqlstate};
 
 const FILENAME: &str = "pg_filenode.map";
@@ -119,12 +119,6 @@ pub(crate) struct Pending {
     pub node: Oid,
 }
 
-impl Pending {
-    fn holds(&self, rel: &RelFileLocator) -> bool {
-        self.node == rel.rel && self.db.map_or(0, |d| d.oid) == rel.db
-    }
-}
-
 impl Cluster {
     /// Mapped relation `relid`'s file as transaction `xid` changed it, if
     /// it did (`RelationMapOidToFilenumber` seeing the active updates).
@@ -134,25 +128,6 @@ impl Cluster {
         }
         let p = self.relmap_pending.lock().unwrap();
         (p.iter().find(|e| e.xid == xid && e.relid == relid)).map(|e| e.node)
-    }
-
-    /// The transaction that mapped a relation to `rel`'s file, and that
-    /// relation: until it commits, only that transaction reads the file.
-    pub(crate) fn pending_relmap_owner(
-        &self,
-        rel: &RelFileLocator,
-    ) -> Option<(TransactionId, Oid)> {
-        let p = self.relmap_pending.lock().unwrap();
-        p.iter().find(|e| e.holds(rel)).map(|e| (e.xid, e.relid))
-    }
-
-    /// The files any transaction mapped `relid` of database `db` to.
-    pub(crate) fn pending_files_of(&self, db: Option<Db>, relid: Oid) -> Vec<Oid> {
-        let p = self.relmap_pending.lock().unwrap();
-        (p.iter())
-            .filter(|e| e.relid == relid && e.db.map(|d| d.oid) == db.map(|d| d.oid))
-            .map(|e| e.node)
-            .collect()
     }
 
     pub(crate) fn add_pending_relmap(&self, e: Pending) {

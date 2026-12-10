@@ -314,7 +314,7 @@ fn builds_and_scans_match_stock() {
     let x = Transaction::start(&c);
     let mut rows = Vec::new();
     nbtree::build::heap_scan(&x, hloc, "t", None, |tid, t, _| {
-        rows.push((tid, t.deform(&c, &hdesc)?));
+        rows.push((tid, t.deform(&c, &storage::toast::SharedCatalogs, &hdesc)?));
         Ok(())
     })
     .unwrap();
