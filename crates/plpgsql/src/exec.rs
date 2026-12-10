@@ -1215,8 +1215,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         if simple {
             e.simple_in_use.set(true);
         }
+        let valid = p.valid_for.borrow().clone();
         let r = self.spi_call(mode, &q, spi_ctx, |s| {
-            s.spi.execute(&p.plan, &params, limit)
+            s.spi.execute_in(&p.plan, &valid, &params, limit)
         });
         if simple {
             e.simple_in_use.set(false);

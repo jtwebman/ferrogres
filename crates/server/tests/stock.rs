@@ -2850,6 +2850,43 @@ fn plpgsql() {
     }
 }
 
+/// `sql/plpgsql_ddl_lookup.sql` (P1-368: DDL then lookup by name in one
+/// function, simple and extended protocol): zero differences.
+#[test]
+fn plpgsql_ddl_lookup() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/plpgsql_ddl_lookup.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "plpgsql_ddl_lookup.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 15, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/plpgsql_privs_179.sql` (P1-216: security-restricted maintenance
 /// operations, MAINTAIN checks, error detail column visibility, plpgsql
 /// polymorphic ranges and transition tables) through `difftest`, simple and
