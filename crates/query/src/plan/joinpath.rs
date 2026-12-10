@@ -652,7 +652,7 @@ impl Build<'_> {
             ec.has_const()
                 && ec.coll == o.inputcollid
                 && ec.families == families
-                && ec.members.iter().any(|m| equivclass::same(outer, &m.expr))
+                && ec.members.iter().any(|m| equivclass::same_col(outer, &m.expr))
         });
         let made: Vec<Expr> = match ec {
             Some(ec) => (ec.members.iter())
@@ -680,8 +680,8 @@ impl Build<'_> {
                         return None;
                     }
                     let k = match (&qo.args[0], &qo.args[1]) {
-                        (x, k) if equivclass::same(outer, x) && level0(k).is_empty() => k,
-                        (k, x) if equivclass::same(outer, x) && level0(k).is_empty() => k,
+                        (x, k) if equivclass::same_col(outer, x) && level0(k).is_empty() => k,
+                        (k, x) if equivclass::same_col(outer, x) && level0(k).is_empty() => k,
                         _ => return None,
                     };
                     let op = equivclass::eq_op(cat, &families, inner_typ, k.typ())?;
@@ -733,8 +733,8 @@ impl Build<'_> {
         let Some(i) = self.oj.iter().position(|oc| match *oc {
             OjClause::Full { c, .. } => matches!(&self.clauses[c], Expr::Op(o)
                 if o.inputcollid == qo.inputcollid
-                    && equivclass::same(&o.args[0], cfirst)
-                    && equivclass::same(&o.args[1], csecond)
+                    && equivclass::same_col(&o.args[0], cfirst)
+                    && equivclass::same_col(&o.args[1], csecond)
                     && equivclass::candidate(cat, &self.clauses[c]).as_ref() == Some(&families)),
             _ => false,
         }) else {
@@ -1619,13 +1619,16 @@ impl Members {
     }
 }
 
-/// `equal()` of two members: Vars by their column.
+/// `equal()` of two members: Vars by their column and nulling.
 fn same_member(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Var(x), Expr::Var(y)) => {
-            x.varno == y.varno && x.varattno == y.varattno && x.varlevelsup == y.varlevelsup
+            x.varno == y.varno
+                && x.varattno == y.varattno
+                && x.varlevelsup == y.varlevelsup
+                && x.varnullingrels.0 == y.varnullingrels.0
         }
-        (x, y) => x == y,
+        (x, y) => crate::nodes::nullingrels::equal(x, y),
     }
 }
 
@@ -7672,8 +7675,8 @@ impl Planner<'_, '_> {
                     FkCol::Ec((cm, rm, fams)) => (info.ecs.iter())
                         .position(|ec| {
                             ec.families == fams
-                                && ec.members.iter().any(|m| equivclass::same(&m.expr, &cm))
-                                && ec.members.iter().any(|m| equivclass::same(&m.expr, &rm))
+                                && ec.members.iter().any(|m| equivclass::same_col(&m.expr, &cm))
+                                && ec.members.iter().any(|m| equivclass::same_col(&m.expr, &rm))
                         })
                         .map(FkCol::Ec),
                     FkCol::Const(e) => Some(FkCol::Const(e)),

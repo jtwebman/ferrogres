@@ -79,8 +79,20 @@ pub(super) fn has_sub(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
 }
 
-/// `equal()` of members: Vars by their column.
+/// `equal()` of members: Vars by their column and nulling (a Var above an
+/// outer join nulling it is another member than below it).
 pub(super) fn same(a: &Expr, b: &Expr) -> bool {
+    match (cost::strip(a), cost::strip(b)) {
+        (Expr::Var(x), Expr::Var(y)) => {
+            same_col(a, b) && x.varnullingrels.0 == y.varnullingrels.0
+        }
+        (x, y) => crate::nodes::nullingrels::equal(x, y),
+    }
+}
+
+/// [`same`] ignoring the nulling (an outer join's own clause against a
+/// qual above it reading the same columns).
+pub(super) fn same_col(a: &Expr, b: &Expr) -> bool {
     match (cost::strip(a), cost::strip(b)) {
         (Expr::Var(x), Expr::Var(y)) => {
             x.varno == y.varno && x.varattno == y.varattno && x.varlevelsup == y.varlevelsup
