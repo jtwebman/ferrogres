@@ -1443,6 +1443,17 @@ fn set_config(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
     let local = a[2].as_ref().is_some_and(Datum::as_bool);
     let env = cx.env()?;
+    env.session.check_sec_rest(&n)?;
+    if let Some(v) = &value {
+        let session_user = env.guc.guc().str("session_authorization").to_string();
+        crate::varcmds::check_role_setting(
+            cx.io.cat,
+            env.session.auth_role.get(),
+            &session_user,
+            &n,
+            v,
+        )?;
+    }
     let superuser = cx.io.cat.authid(env.role).is_some_and(|r| r.rolsuper);
     let mut guc = env.guc.guc();
     // matches commands/variable.c check_transaction_*: a query is running,

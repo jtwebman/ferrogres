@@ -3205,7 +3205,35 @@ fn create_function(
         }
         _ => None,
     };
+    // a SET search_path item: the validator resolves names with it
+    let sp = level.and_then(|_| {
+        let path = ctx.guc.guc().str("search_path").to_string();
+        let temp = ctx.session.temp_namespace(ctx.xact);
+        (snap.search_path(&path, ctx.role, temp).ok())
+            .map(|sp| ctx.session.intern_search_path(sp))
+    });
+    let (vcx, vctx);
+    let outer = cx;
+    let (cx, ctx) = match sp {
+        Some(sp) => {
+            vcx = Cx {
+                cat: cx.cat,
+                sp,
+                sql: cx.sql,
+                dt: cx.dt,
+                params: cx.params,
+                warnings: Default::default(),
+                opened: Default::default(),
+            };
+            vctx = QueryCtx { search_path: sp, ..*ctx };
+            (&vcx, &vctx)
+        }
+        None => (cx, ctx),
+    };
     let r = validate(cx, ctx, &snap, oid, body_queries.as_ref().map(|b| &b.0));
+    if !std::ptr::eq(cx, outer) {
+        outer.warnings.borrow_mut().extend(cx.take_warnings());
+    }
     if let Some(level) = level {
         ctx.guc.guc().end_nest_level(false, level);
     }

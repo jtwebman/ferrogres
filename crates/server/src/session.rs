@@ -83,6 +83,7 @@ impl Session {
         let db = catalog.db.oid;
         let mut query = query::Session::new(pid);
         query.proc_number = proc;
+        query.auth_role.set(catalog.authid_by_name(user).map_or(0, |a| a.oid));
         query.hub = Some(shared.hub.clone());
         query.ext_shared = shared.ext_shared.clone();
         query.stats_hub = Some(shared.stats.clone());

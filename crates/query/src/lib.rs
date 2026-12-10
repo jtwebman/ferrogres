@@ -332,6 +332,10 @@ pub struct Session {
     /// Nesting of security-restricted operations (`SecurityRestrictionContext`
     /// & SECURITY_RESTRICTED_OPERATION): see [`Session::restricted`].
     pub(crate) sec_restricted: Cell<u32>,
+    /// Nesting of SECURITY DEFINER calls (`SECURITY_LOCAL_USERID_CHANGE`).
+    pub(crate) local_userid_change: Cell<u32>,
+    /// The role the session logged in as (`GetAuthenticatedUserId`).
+    pub auth_role: Cell<Oid>,
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
@@ -655,6 +659,30 @@ impl Session {
     /// `InSecurityRestrictedOperation`.
     pub(crate) fn in_security_restricted(&self) -> bool {
         self.sec_restricted.get() > 0
+    }
+
+    /// guc.c `set_config_option`'s check of the GUC_NOT_WHILE_SEC_REST
+    /// parameters (`role`, `session_authorization`).
+    pub(crate) fn check_sec_rest(&self, name: &str) -> Result<()> {
+        let Some(d) = guc::Guc::definition(name).filter(|d| d.flags & guc::GUC_NOT_WHILE_SEC_REST != 0)
+        else {
+            return Ok(());
+        };
+        if self.local_userid_change.get() > 0 {
+            return Err(errors::error!(
+                errors::sqlstate::INSUFFICIENT_PRIVILEGE,
+                "cannot set parameter \"%s\" within security-definer function",
+                d.name
+            ));
+        }
+        if self.in_security_restricted() {
+            return Err(errors::error!(
+                errors::sqlstate::INSUFFICIENT_PRIVILEGE,
+                "cannot set parameter \"%s\" within security-restricted operation",
+                d.name
+            ));
+        }
+        Ok(())
     }
 
     /// Enter a security-restricted operation until the guard drops.

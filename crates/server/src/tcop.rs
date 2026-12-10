@@ -1934,38 +1934,9 @@ impl Session {
 
     /// `check_role` and `check_session_authorization` (commands/variable.c).
     fn check_role_setting(&self, name: &str, v: &str) -> Result<(), PgError> {
-        let is_role = name.eq_ignore_ascii_case("role");
-        if !(is_role && v != "none" || name.eq_ignore_ascii_case("session_authorization")) {
-            return Ok(());
-        }
-        let Some(r) = self.catalog.authid_by_name(v) else {
-            return Err(error!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "role \"%s\" does not exist", v
-            ));
-        };
-        let auth = self
-            .catalog
-            .authid_by_name(&self.auth_user)
-            .map_or(0, |a| a.oid);
-        if is_role {
-            let session = self
-                .catalog
-                .authid_by_name(self.guc.str("session_authorization"))
-                .map_or(0, |a| a.oid);
-            if !self.catalog.member_can_set_role(session, r.oid) {
-                return Err(error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to set role \"%s\"", v
-                ));
-            }
-        } else if r.oid != auth && !self.catalog.is_superuser(auth) {
-            return Err(error!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied to set session authorization \"%s\"", v
-            ));
-        }
-        Ok(())
+        let auth = (self.catalog.authid_by_name(&self.auth_user)).map_or(0, |a| a.oid);
+        let session = self.guc.str("session_authorization");
+        query::varcmds::check_role_setting(&self.catalog, auth, session, name, v)
     }
 
     /// `SetCurrentRoleId`'s side effect: `superuser` and the

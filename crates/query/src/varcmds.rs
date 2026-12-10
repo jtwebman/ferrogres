@@ -254,6 +254,44 @@ pub fn check_tablespace_setting(
     Ok(())
 }
 
+/// `check_role` and `check_session_authorization` (commands/variable.c):
+/// whether the session may set `role` / `session_authorization` to `v`.
+/// `auth`: the authenticated role; `session_user`: the current
+/// `session_authorization`.
+pub fn check_role_setting(
+    cat: &CatalogSnapshot,
+    auth: storage::Oid,
+    session_user: &str,
+    name: &str,
+    v: &str,
+) -> Result<()> {
+    let is_role = name.eq_ignore_ascii_case("role");
+    if !(is_role && v != "none" || name.eq_ignore_ascii_case("session_authorization")) {
+        return Ok(());
+    }
+    let Some(r) = cat.authid_by_name(v) else {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "role \"%s\" does not exist", v
+        ));
+    };
+    if is_role {
+        let session = cat.authid_by_name(session_user).map_or(0, |a| a.oid);
+        if !cat.member_can_set_role(session, r.oid) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to set role \"%s\"", v
+            ));
+        }
+    } else if r.oid != auth && !cat.is_superuser(auth) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to set session authorization \"%s\"", v
+        ));
+    }
+    Ok(())
+}
+
 /// `ExecSetVariableStmt` for procedural code. `snap`: a snapshot was
 /// taken in this transaction. SET ROLE and SESSION AUTHORIZATION change
 /// what the running statement is, which only the server can do.
@@ -268,6 +306,7 @@ pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
     let value = |name: &str, v: Option<&str>, action: Action| -> Result<()> {
         let mut g = ctx.guc.guc();
         if name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization") {
+            ctx.session.check_sec_rest(name)?;
             return Err(not_implemented());
         }
         let canon = match v {
