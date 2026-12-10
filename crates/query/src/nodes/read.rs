@@ -372,8 +372,7 @@ impl<'a> Reader<'a> {
                 let varcollid = self.oid("varcollid")?;
                 self.expect(":varnullingrels")?;
                 let nulling = self.bitmapset()?;
-                let varnullingrels =
-                    NullingRels(nulling.into_iter().map(|r| r as usize).collect());
+                let varnullingrels = NullingRels(nulling.into_iter().map(|r| r as usize).collect());
                 let varlevelsup = self.num("varlevelsup")?;
                 let varreturningtype = match self.num::<u8>("varreturningtype")? {
                     0 => ReturningType::Default,
@@ -2249,6 +2248,14 @@ mod tests {
     fn round_trip(s: &str) {
         let e = string_to_node(s).unwrap_or_else(|e| panic!("{s}: {}", e.message.render()));
         assert_eq!(node_to_string(&e), s);
+    }
+
+    /// A Var's outer-join marks round trip.
+    #[test]
+    fn varnullingrels_round_trip() {
+        round_trip(
+            "{VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b 3 5) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1}",
+        );
     }
 
     /// RETURNING old/new: `varreturningtype` and `ReturningExpr` round trip.

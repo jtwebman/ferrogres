@@ -161,6 +161,14 @@ pub(super) fn merge_join(q: &mut Query) {
         }))],
         quals: None,
     };
+    // the join nulls the source's (LEFT, FULL) or the target's (RIGHT,
+    // FULL) Vars above it, prepjointree.c transform_MERGE_to_join
+    // (ponytail: positionally, so the target's in the actions and RETURNING
+    // are marked and the source's in the join condition are not, unlike
+    // stock; fine while marks don't steer planning)
+    if jointype != JoinType::Inner {
+        crate::nodes::nullingrels::mark_positional(q, &|v| v.varno != joinrti);
+    }
 }
 
 /// The rest of `transform_MERGE_to_join` and preprocess_targetlist, after

@@ -814,9 +814,18 @@ fn map_rtindexes(q: &mut Query, f: &dyn Fn(usize) -> Option<usize>) {
         if v.varlevelsup != d || v.varno >= SETOP_VARNO {
             return None;
         }
-        f(v.varno).map(|n| {
+        // (the outer joins nulling it renumbered too)
+        let nulling = NullingRels(
+            v.varnullingrels
+                .iter()
+                .map(|&r| f(r).unwrap_or(r))
+                .collect(),
+        );
+        let n = f(v.varno);
+        (n.is_some() || nulling.0 != v.varnullingrels.0).then(|| {
             Expr::Var(Var {
-                varno: n,
+                varno: n.unwrap_or(v.varno),
+                varnullingrels: nulling,
                 ..v.clone()
             })
         })

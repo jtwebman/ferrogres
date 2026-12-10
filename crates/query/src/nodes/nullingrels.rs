@@ -14,7 +14,10 @@
 //! filled by `markRelsAsNulledBy` as each outer join is finished), read
 //! and written in stored trees (`:varnullingrels`), and kept through the
 //! planner's preprocessing (pull-up, sublink pull-up, outer-join
-//! reduction, RESULT removal). Upstream's `equal()` compares the field;
+//! reduction, join and RESULT removal, rule renumbering). Vars the planner
+//! makes with no upstream counterpart (whole-row placeholders, MERGE's
+//! join) get their marks from [`mark_positional`].
+//! Upstream's `equal()` compares the field;
 //! ours ignores it for now (like [`Syn`]), so adding it changed no plan:
 //! the planner spots that must start comparing it are listed in P1-365.
 //!
@@ -22,7 +25,7 @@
 //! tree (the outer joins between its relation and the expression, the
 //! FROM item for LATERAL references) and reports a mismatch, like
 //! setrefs.c's nullingrels cross-check; debug builds run it on each
-//! query level after preprocessing.
+//! query level before and after preprocessing (`plan_level`).
 
 use super::*;
 use std::collections::BTreeSet;
@@ -195,7 +198,6 @@ struct Checker<'a> {
     /// Which Vars to set to their positional marks (none: check them).
     fix: Option<&'a dyn Fn(&Var) -> bool>,
     err: Option<errors::PgError>,
-    ctx: &'static str, // NRDBG
 }
 
 impl Checker<'_> {
@@ -229,8 +231,9 @@ impl Checker<'_> {
                         want.extend(l.group.filter(|g| v.varnullingrels.contains(g)));
                         v.varnullingrels.0 = want;
                     }
-                } else if have != want {
-                    eprintln!("NRDBG {} {:?} of {}", self.ctx, v, self.levels.len()); // NRDBG
+                } else if have != want && v.varattno > 0 {
+                    // (system columns and whole-row Vars may be row identity
+                    // Vars, made without marks: setrefs.c skips them too)
                     let b = |s: &BTreeSet<usize>| {
                         let mut t = String::from("(b");
                         s.iter().for_each(|r| t.push_str(&format!(" {r}")));
@@ -325,7 +328,6 @@ impl Checker<'_> {
         }
         for e in tops {
             self.set(top.clone());
-            self.ctx = "top"; // NRDBG
             self.expr(e);
         }
         // the join tree: each join's quals see its inputs' nulling, each
@@ -338,7 +340,6 @@ impl Checker<'_> {
             if !in_tree[i + 1] {
                 // (GROUP BY expressions are computed above the join tree)
                 self.set(top.clone());
-                self.ctx = "rte-not-in-tree"; // NRDBG
                 self.rte(rte);
             }
         }
@@ -351,7 +352,6 @@ impl Checker<'_> {
                 seen
             });
             self.set(seen);
-            self.ctx = "placeholder"; // NRDBG
             self.expr(&mut p.expr);
         }
         for c in &mut q.cte_list {
@@ -384,14 +384,12 @@ impl Checker<'_> {
             JoinNode::Rel(r) => {
                 in_tree[*r] = true;
                 self.set(seen);
-                self.ctx = "rel-leaf"; // NRDBG
                 self.rte(&mut rtable[*r - 1]);
             }
             JoinNode::Join(j) => {
                 in_tree[j.rtindex] = true;
                 if let Some(e) = &mut j.quals {
                     self.set(seen.clone());
-                    self.ctx = "join-quals"; // NRDBG
                     self.expr(e);
                 }
                 self.node(rtable, &mut j.larg, &seen, in_tree, outs);
@@ -418,7 +416,6 @@ impl Checker<'_> {
         }
         for e in exprs {
             self.set(saved.clone());
-            self.ctx = "rte-expr"; // NRDBG
             self.expr(e);
         }
     }
@@ -433,7 +430,6 @@ pub fn check(q: &Query) -> errors::Result<()> {
         levels: Vec::new(),
         fix: None,
         err: None,
-        ctx: "", // NRDBG
     };
     c.query(&mut q.clone());
     c.err.map_or(Ok(()), Err)
@@ -448,7 +444,6 @@ pub fn mark_positional(q: &mut Query, which: &dyn Fn(&Var) -> bool) {
         levels: Vec::new(),
         fix: Some(which),
         err: None,
-        ctx: "", // NRDBG
     };
     c.query(q);
 }

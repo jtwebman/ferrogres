@@ -846,7 +846,13 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return None;
         }
         let t = tlist.iter().find(|t| t.resno == v.varattno)?;
-        Some(replaced_nulling(level_copy(&t.expr, d), v, d, &own, &top_nulling))
+        Some(replaced_nulling(
+            level_copy(&t.expr, d),
+            v,
+            d,
+            &own,
+            &top_nulling,
+        ))
     });
     super::clauses::expand_whole_row_null_tests(q, 0, rti);
     // A relabeled output under a relabeling of the Var collapses, as the

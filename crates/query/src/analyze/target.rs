@@ -251,7 +251,10 @@ impl ParseState<'_> {
                     ));
                 }
                 Ok(with_loc(
-                    visible.into_iter().flat_map(|n| self.expand_nsitem(n)).collect(),
+                    visible
+                        .into_iter()
+                        .flat_map(|n| self.expand_nsitem(n))
+                        .collect(),
                 ))
             }
             [rel] | [_, rel] | [_, _, rel] => {
