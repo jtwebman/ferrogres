@@ -235,7 +235,10 @@ pub(super) fn setup(
     // (an outer join clause's at its join's scope, as attr_needed)
     for (i, c) in clauses.iter().enumerate() {
         let mut by = varnos(c);
-        scopes.iter().filter_map(|m| m.get(&i)).for_each(|r| by.extend(r));
+        scopes
+            .iter()
+            .filter_map(|m| m.get(&i))
+            .for_each(|r| by.extend(r));
         for v in c.vars() {
             need(v, false, &by);
         }

@@ -661,7 +661,10 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         }
     }
     let mut skip = BTreeSet::new();
-    sub.jointree.fromlist.iter().for_each(|n| skipped(&sub, n, &mut skip));
+    sub.jointree
+        .fromlist
+        .iter()
+        .for_each(|n| skipped(&sub, n, &mut skip));
     subrels.retain(|r| !skip.contains(r));
     for &a in &phv_cols {
         let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
