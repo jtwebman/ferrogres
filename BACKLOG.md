@@ -19,6 +19,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
+- Q7. TLS (P9-3): which TLS library? (a) `rustls` (pure Rust, small, no OpenSSL; needs `ring` or `aws-lc-rs` for crypto), (b) link the system OpenSSL via FFI like stock (matches stock's cipher/GUC behaviour, e.g. ssl_ciphers strings, more unsafe), (c) `native-tls`. Lead suggests (a) rustls, with GUCs mapped where they have an equivalent and DEVIATIONS.md entries where not.
 - Q6. PL/Perl and PL/Python: 10 contrib tests (bool_plperl, hstore_plperl, jsonb_plperl, hstore_plpython, jsonb_plpython, ltree_plpython) fail with `language "plperl" does not exist`. Supporting them means embedding a Perl / Python interpreter (link libperl / libpython via FFI, or a crate like pyo3), a big dependency and a lot of unsafe FFI. Options: (a) skip: list them in DEVIATIONS.md as not supported; (b) PL/Python only via pyo3 (more users); (c) both. Lead suggests (a) for now, revisit after Phase 8.
 
 Answered:
@@ -3366,6 +3367,87 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - owns: crates/ext, the listed modules
 - do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) in the one public extension API (no separate unstable/internal API: every extension, ours included, uses the public API; owner decision 2026-12-09); move modules out of query/storage.
 - done when: modules live outside query/storage, contrib pass count unchanged.
+
+## Phase 9 — Production readiness (owner 2026-12-09: after the planned work)
+
+Not scheduled ahead of phases 1–8 unless the owner says so. Check what already exists before starting each one (some GUCs/views are already there without the behaviour).
+
+### P9-1 TAP suite runner and baseline
+- status: todo
+- deps: none
+- owns: scripts/tap.sh (new), tests/tap-passcount.txt, tests/tap-passlist.txt
+- do: upstream's ~300 TAP files (src/test/recovery, authentication, subscription, src/bin/*/t, contrib/*/t) never run against ferrogres. PostgreSQL::Test::Cluster drives initdb/pg_ctl/postgres binaries from PATH: find the least-invasive way to point it at ferrogres (a bin dir with stock tools + our server as `postgres`), run per-suite like contrib-regress.sh (--check/--save, per-file timeout), record pass counts. Most will fail at first: the point is the signal.
+- done when: script runs all TAP suites unattended and records a baseline; stock passes its own run of it.
+
+### P9-2 authentication: pg_hba.conf, SCRAM-SHA-256, md5, password
+- status: todo
+- deps: none
+- owns: crates/server (auth), crates/wire (auth messages), crates/catalog (pg_authid passwords), crates/guc (password_encryption etc.)
+- do: today everyone is trusted (server/src/session.rs). Parse pg_hba.conf/pg_ident.conf like hba.c (incl. pg_hba_file_rules / pg_ident_file_mappings views, reload), auth methods trust/reject/password/md5/scram-sha-256/peer, SCRAM verifiers stored by CREATE/ALTER ROLE PASSWORD (password_encryption), channel binding once TLS lands, connection-time error messages exactly as stock. Upstream: libpq/auth.c, auth-scram.c, hba.c.
+- done when: src/test/authentication TAP tests (via P9-1) that don't need LDAP/Kerberos pass; stock test for each method.
+
+### P9-3 TLS
+- status: todo
+- deps: P9-2, Q7
+- owns: crates/server (SSL negotiation), crates/wire
+- do: SSLRequest and direct SSL (ALPN), ssl/ssl_cert_file/ssl_key_file/ssl_ca_file/ssl_crl_file/ssl_min_protocol_version GUCs, clientcert/hostssl in pg_hba, pg_stat_ssl, sslinfo contrib. Library per Q7.
+- done when: src/test/ssl TAP tests pass (PG_TEST_EXTRA=ssl) or each difference is in DEVIATIONS.md.
+
+### P9-4 physical streaming replication and hot standby
+- status: todo
+- deps: P9-2
+- owns: crates/server (walsender, walreceiver, startup process), crates/storage (standby recovery), crates/wire (replication protocol)
+- do: replication connections (today ignored: session.rs "ponytail: no walsender"): IDENTIFY_SYSTEM, TIMELINE_HISTORY, START_REPLICATION, physical slots; walreceiver + standby.signal/primary_conninfo; hot standby read-only queries with conflict handling and hot_standby_feedback; promotion; synchronous_standby_names / synchronous_commit remote_*; pg_stat_replication / pg_stat_wal_receiver. Both directions with stock (stock standby of our primary and the reverse), since the WAL format is shared.
+- done when: the streaming/standby files of src/test/recovery pass; a stock standby follows a ferrogres primary and vice versa.
+
+### P9-5 base backups, WAL archiving, PITR
+- status: todo
+- deps: P9-4
+- owns: crates/server (BASE_BACKUP, archiver), crates/storage (recovery targets, timelines)
+- do: BASE_BACKUP replication command (pg_basebackup against us, incl. incremental backup summaries if cheap), pg_backup_start/stop, archive_mode/archive_command/archive_library and the archiver process, restore_command, recovery_target_* , timeline switch and history files, backup_label / tablespace_map. Upstream: replication/basebackup.c, postmaster/pgarch.c, access/transam/xlogrecovery.c.
+- done when: recovery TAP tests for archiving/PITR/timelines pass; pg_basebackup of a ferrogres server starts as a working standby.
+
+### P9-6 logical replication workers and decoding
+- status: todo
+- deps: P9-4
+- owns: crates/server (logical walsender, apply worker), crates/query (decoding output plugins)
+- do: logical decoding (reorder buffer, snapshot builder, logical slots, pg_logical_slot_*), pgoutput and test_decoding plugins, subscription apply/tablesync workers (today catalog only), conflict handling. Upstream: replication/logical/*.
+- done when: src/test/subscription TAP files pass; test_decoding contrib (now skipped) passes.
+
+### P9-7 our own initdb and server tools
+- status: todo
+- deps: none
+- owns: crates/server (bootstrap mode), new tool binaries
+- do: we start from data folders made by stock initdb. Bootstrap mode + our initdb (postgres.bki equivalent from our catalogs), pg_ctl compatibility (postmaster.pid format, signals, -w waiting), pg_controldata/pg_resetwal on our folders, pg_upgrade from a stock cluster (cheap because the on-disk format is shared), pg_checksums. Stock tools must keep working against our folders.
+- done when: `initdb` + `pg_ctl` from our build run the regress suite; src/bin TAP tests for these tools pass.
+
+### P9-8 logging
+- status: todo
+- deps: none
+- owns: crates/server (syslogger), crates/errors (log formatting)
+- do: logging_collector with log_directory/log_filename/rotation (age/size, pg_rotate_logfile), log_destination stderr/csvlog/jsonlog/syslog, log_line_prefix escapes, log_min_duration_statement / log_statement / log_connections / log_lock_waits etc. behaving like stock; check which GUCs exist without behaviour.
+- done when: a stock test compares log lines (masked timestamps/PIDs) for each destination; pg_current_logfile works.
+
+### P9-9 ops hardening
+- status: todo
+- deps: none
+- owns: crates/server, crates/storage (error paths)
+- do: verify and fix: SIGHUP config reload of every reloadable GUC, max_connections / reserved_connections / superuser_reserved_connections, statement/lock/idle_in_transaction/idle_session/transaction timeouts, disk-full on WAL and data (ERROR/PANIC like stock, no corruption, recovery after space returns), out-of-memory behaviour (work_mem/maintenance_work_mem respected, no process-wide abort), max_files_per_process, fuzzing the wire protocol and startup packet at the trust boundary (extend fuzz/), connection floods.
+- done when: a test per item (stock test or crashtest case), fuzz target for the startup/auth path.
+
+### P9-10 Linux as the production target; release builds
+- status: todo
+- deps: none
+- owns: scripts/, packaging (new)
+- do: development is on macOS; production is Linux. Build and run the full local checks on Linux (x86_64 + aarch64): fsync/fdatasync/O_DIRECT semantics, huge pages, shm limits, signals (signals.rs has a linux cfg). Release profile, a static-ish binary + Docker image, a minimal deploy doc (what is supported, DEVIATIONS.md).
+- done when: check.sh --regress --isolation and contrib pass on Linux; an image runs pgbench.
+
+### P9-11 long crash/soak run
+- status: todo
+- deps: P0-6
+- owns: crates/crashtest, scripts/crashtest.sh
+- do: hours-long pgbench + DDL + VACUUM under repeated kill -9 on an idle machine (P2-20 harness), with data_checksums on, amcheck/pg_visibility checks after each recovery, and a stock server opening the final folder.
+- done when: a 12-hour run with zero integrity errors, recorded in baseline/.
 
 ## Done log
 One line per finished task, newest first.
