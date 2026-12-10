@@ -244,9 +244,13 @@ fn stock_reads_our_toast_writes() {
          where c.relname = 'tt'",
     );
     let attrs = s.psql(
-        "select attname, atttypid, attlen, attbyval, attalign, attstorage from pg_attribute \
+        "select attname, atttypid, attlen, attbyval, attalign, attstorage, attcompression from pg_attribute \
          where attrelid = 'tt'::regclass and attnum > 0 order by attnum",
     );
+    let comp: Vec<u8> = attrs
+        .lines()
+        .map(|l| l.split('|').nth(6).unwrap().bytes().next().unwrap_or(0))
+        .collect();
     let desc: Vec<Attr> = attrs
         .lines()
         .map(|l| {
@@ -309,7 +313,7 @@ fn stock_reads_our_toast_writes() {
                 toast,
                 toast_name: tf[2].into(),
                 tuple_target: None,
-                compression: vec![0; desc.len()],
+                compression: comp.clone(),
                 indexes: vec![storage::toast::ToastIndex {
                     loc: index,
                     name: tf[5].into(),
