@@ -167,8 +167,13 @@ impl CatalogSnapshot {
             return Ok(Some(t));
         }
         let nsp = self.get_namespace_oid(name, missing_ok)?;
+        // another session's temp namespace: bootstrap-superuser-owned with
+        // no ACL (pg_namespace_aclmask's TEMP rule is for our own only)
+        let others_temp = |n: Oid| {
+            self.temp_backend(n).is_some() && sp.temp != Some(n) && !self.is_superuser(sp.role)
+        };
         if let Some(n) = nsp
-            && !self.object_aclcheck(PG_NAMESPACE_RELID, n, sp.role, ACL_USAGE)
+            && (others_temp(n) || !self.object_aclcheck(PG_NAMESPACE_RELID, n, sp.role, ACL_USAGE))
         {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,

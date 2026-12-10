@@ -296,7 +296,11 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
         }
         Kind::Schema => {
             let mode = parse(&privs, SCHEMA)?;
-            cat.object_aclcheck(PG_NAMESPACE_RELID, obj, user, mode)
+            // another session's temp namespace: no TEMP rule (owner only)
+            let others_temp = cat.temp_backend(obj).is_some()
+                && cx.io.sp.temp != Some(obj)
+                && !cat.is_superuser(user);
+            !others_temp && cat.object_aclcheck(PG_NAMESPACE_RELID, obj, user, mode)
         }
         Kind::Type => {
             let mode = parse(&privs, TYPE)?;
