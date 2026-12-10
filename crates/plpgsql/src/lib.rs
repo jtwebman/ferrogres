@@ -30,6 +30,7 @@ use query::QueryCtx;
 use query::exec::ExecCx;
 use query::exec::expr::Row;
 use query::spi::{FnCall, ProcLanguage, Spi, TriggerCall};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use types::Oid;
@@ -75,12 +76,194 @@ pub struct State {
     pub ctx_stack: Vec<Msg>,
 }
 
-/// The session's PL/pgSQL state, created on first use.
+/// The session's PL/pgSQL state, created on first use (the extensions'
+/// per-session state, as `ext::lang::session_state` keeps it).
 pub fn with_state<R>(session: &query::Session, f: impl FnOnce(&mut State) -> R) -> R {
-    let mut st = session.pl_state.borrow_mut();
-    let any = st.get_or_insert_with(|| Box::new(State::default()));
-    let s = any.downcast_mut::<State>().expect("PL/pgSQL session state");
-    f(s)
+    let any = (session.ext_state.borrow_mut().entry(LIBRARY.name.into()))
+        .or_insert_with(|| Rc::new(RefCell::new(State::default())))
+        .clone();
+    let st = any
+        .downcast::<RefCell<State>>()
+        .expect("PL/pgSQL session state");
+    f(&mut st.borrow_mut())
+}
+
+/// The library (`$libdir/plpgsql`): its parameters and handler symbols
+/// (pl_handler.c `_PG_init`). Calls don't go through the symbols yet: the
+/// server dispatches a language whose handler is in this library to
+/// [`HANDLER`] (`query::Session::pl`) until PL/pgSQL is on `ext::lang`.
+pub const LIBRARY: ext::Library = ext::Library {
+    name: "plpgsql",
+    register,
+};
+
+fn register(r: &mut ext::Registry) {
+    r.guc(&guc::VARIABLE_CONFLICT);
+    r.guc(&guc::PRINT_STRICT_PARAMS);
+    r.guc(&guc::CHECK_ASSERTS);
+    r.guc(&guc::EXTRA_WARNINGS);
+    r.guc(&guc::EXTRA_ERRORS);
+    r.reserve_guc_prefix(LIBRARY.name);
+    for s in [
+        "plpgsql_call_handler",
+        "plpgsql_inline_handler",
+        "plpgsql_validator",
+    ] {
+        r.add(s, ext::Function::Language(&HANDLER));
+    }
+}
+
+/// Only reached by a host that doesn't dispatch this library's languages
+/// to [`HANDLER`] (a `query::Session` without `pl`).
+// ponytail: stubs until P8-11h moves PL/pgSQL onto ext::lang (then ProcLanguage goes).
+impl ext::lang::Language for Plpgsql {
+    fn call(
+        &self,
+        _: &dyn ext::Cx,
+        _: &ext::lang::Proc,
+        _: &[Option<ext::Datum>],
+    ) -> ext::Result<ext::lang::Return> {
+        Err(no_session())
+    }
+    fn trigger(
+        &self,
+        _: &dyn ext::Cx,
+        _: &ext::lang::Proc,
+        _: &ext::TriggerData,
+    ) -> ext::Result<Option<Vec<Option<ext::Datum>>>> {
+        Err(no_session())
+    }
+    fn event_trigger(
+        &self,
+        _: &dyn ext::Cx,
+        _: &ext::lang::Proc,
+        _: &ext::lang::EventTriggerData,
+    ) -> ext::Result<()> {
+        Err(no_session())
+    }
+    fn inline(&self, _: &dyn ext::Cx, _: &str) -> ext::Result<()> {
+        Err(no_session())
+    }
+}
+
+fn no_session() -> ext::Error {
+    ext::error!(
+        ext::sqlstate::FEATURE_NOT_SUPPORTED,
+        "PL/pgSQL functions need a session"
+    )
+}
+
+/// The `plpgsql.*` parameters (pl_handler.c `_PG_init`).
+mod guc {
+    use ext::hooks::{
+        GucCheck, GucCheckError, GucContext, GucDef, GucEnumOption, GucKind, GucUnit,
+    };
+
+    pub static VARIABLE_CONFLICT: GucDef = GucDef {
+        name: "plpgsql.variable_conflict",
+        short_desc: "Sets handling of conflicts between PL/pgSQL variable names and table column names.",
+        long_desc: None,
+        context: GucContext::Suset,
+        unit: GucUnit::None,
+        kind: GucKind::Enum {
+            boot: 0,
+            options: &[
+                GucEnumOption {
+                    name: "error",
+                    val: 0,
+                    hidden: false,
+                },
+                GucEnumOption {
+                    name: "use_variable",
+                    val: 1,
+                    hidden: false,
+                },
+                GucEnumOption {
+                    name: "use_column",
+                    val: 2,
+                    hidden: false,
+                },
+            ],
+        },
+    };
+
+    pub static PRINT_STRICT_PARAMS: GucDef = GucDef {
+        name: "plpgsql.print_strict_params",
+        short_desc: "Print information about parameters in the DETAIL part of the error messages generated on INTO ... STRICT failures.",
+        long_desc: None,
+        context: GucContext::Userset,
+        unit: GucUnit::None,
+        kind: GucKind::Bool { boot: false },
+    };
+
+    pub static CHECK_ASSERTS: GucDef = GucDef {
+        name: "plpgsql.check_asserts",
+        short_desc: "Perform checks given in ASSERT statements.",
+        long_desc: None,
+        context: GucContext::Userset,
+        unit: GucUnit::None,
+        kind: GucKind::Bool { boot: true },
+    };
+
+    // ponytail: no GUC_LIST_INPUT (GucDef has no flags): SET x TO a, b is refused
+    pub static EXTRA_WARNINGS: GucDef = GucDef {
+        name: "plpgsql.extra_warnings",
+        short_desc: "List of programming constructs that should produce a warning.",
+        long_desc: None,
+        context: GucContext::Userset,
+        unit: GucUnit::None,
+        kind: GucKind::Str {
+            boot: Some("none"),
+            check: Some(extra_checks),
+        },
+    };
+
+    pub static EXTRA_ERRORS: GucDef = GucDef {
+        name: "plpgsql.extra_errors",
+        short_desc: "List of programming constructs that should produce an error.",
+        long_desc: None,
+        ..EXTRA_WARNINGS
+    };
+
+    // matches src/pl/plpgsql/src/pl_handler.c plpgsql_extra_checks_check_hook
+    // ponytail: comma split without SplitIdentifierString's quoting
+    fn extra_checks(_: &GucCheck, v: &str) -> Result<(), GucCheckError> {
+        if v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("none") {
+            return Ok(());
+        }
+        for tok in v.split(',').map(str::trim) {
+            let known = [
+                "shadowed_variables",
+                "too_many_rows",
+                "strict_multi_assignment",
+            ];
+            if tok.is_empty() {
+                return Err(GucCheckError::detail("List syntax is invalid.", vec![]));
+            } else if tok.eq_ignore_ascii_case("all") || tok.eq_ignore_ascii_case("none") {
+                return Err(GucCheckError::detail(
+                    "Key word \"%s\" cannot be combined with other key words.",
+                    ext::args![tok],
+                ));
+            } else if !known.iter().any(|k| tok.eq_ignore_ascii_case(k)) {
+                return Err(GucCheckError::detail(
+                    "Unrecognized key word: \"%s\".",
+                    ext::args![tok],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn extra_checks_hook() {
+        let g = GucCheck::new(&[]);
+        assert!(extra_checks(&g, "ALL").is_ok());
+        assert!(extra_checks(&g, "shadowed_variables, Too_Many_Rows").is_ok());
+        assert!(extra_checks(&g, "a,,b").is_err());
+        assert!(extra_checks(&g, "all, too_many_rows").is_err());
+        assert!(extra_checks(&g, "bogus").is_err());
+    }
 }
 
 /// `plpgsql_check_function_bodies` and friends, from the session GUCs.
@@ -94,7 +277,7 @@ fn guc_bool(spi_guc: &dyn query::GucCell, name: &str, default: bool) -> bool {
 
 impl ProcLanguage for Plpgsql {
     fn library(&self) -> &'static str {
-        "plpgsql"
+        LIBRARY.name
     }
 
     fn call(&self, cx: &ExecCx, f: &FnCall, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {

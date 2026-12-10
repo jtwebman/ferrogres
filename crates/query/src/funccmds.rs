@@ -100,8 +100,7 @@ pub(crate) fn is_test_support_func(cat: &CatalogSnapshot, funcid: Oid) -> bool {
 
 /// Whether `LOAD` has a library by this name: the ones we build in.
 pub fn library_loadable(libs: &ext::Libraries, lib: &str) -> bool {
-    let stem = library_stem(lib);
-    stem == "plpgsql" || is_regress_library(lib) || is_contrib_library(libs, lib)
+    is_regress_library(lib) || is_contrib_library(libs, lib)
 }
 
 /// Whether `probin` names a library linked in on the extension API
