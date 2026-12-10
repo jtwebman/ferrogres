@@ -317,7 +317,7 @@ fn recipe(
             });
             Some(Recipe::Var(v))
         }
-        RteKind::Subquery(_) => {
+        RteKind::Subquery(_) | RteKind::Cte { .. } => {
             let n = q
                 .jointree
                 .fromlist
@@ -492,7 +492,7 @@ fn present(q: &mut Query, n: &JoinNode) -> Option<Expr> {
         JoinNode::Rel(r) => {
             let r = *r;
             let rte = &q.rtable[r - 1];
-            if plain_table(rte) {
+            if plain_table(rte) || matches!(rte.kind, RteKind::Cte { .. }) {
                 Some(placeholder(q, r, bool_const(Some(true))))
             } else if matches!(&rte.kind, RteKind::Subquery(sub) if takes_column(sub)) {
                 Some(add_output(q, r, bool_const(Some(true))))

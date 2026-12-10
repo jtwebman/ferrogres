@@ -8474,7 +8474,7 @@ impl Planner<'_, '_> {
                 RteKind::Relation { relid, .. } => {
                     crate::generated::virtual_columns(self.cat, relid).unwrap_or_default()
                 }
-                RteKind::Function { .. } => Vec::new(),
+                RteKind::Function { .. } | RteKind::Cte { .. } => Vec::new(),
                 _ => continue,
             };
             for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
@@ -8589,7 +8589,7 @@ impl Planner<'_, '_> {
         // (a function scan's too: set_function_size_estimates' reltarget)
         let relid = match self.q.rte(rti).kind {
             RteKind::Relation { relid, .. } => relid,
-            RteKind::Function { .. } => 0,
+            RteKind::Function { .. } | RteKind::Cte { .. } => 0,
             _ => return scan,
         };
         // the reltarget: Vars (whole-row ones too) in order of appearance
