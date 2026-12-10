@@ -439,6 +439,13 @@ fn run<S: Read + Write>(
     };
 
     let mut guc = shared.guc.clone();
+    // check_role / check_session_authorization of the client's options
+    for (n, v) in &options {
+        if let Err(mut e) = query::varcmds::check_role_setting(&catalog, role.oid, &user, n, v) {
+            e.severity = Severity::Fatal;
+            return c.report(&e);
+        }
+    }
     if let Err(mut e) = guc.start_backend(&user, superuser, &options, encoding) {
         e.severity = Severity::Fatal;
         return c.report(&e);
@@ -628,7 +635,11 @@ fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: 
         for item in items {
             match crate::dbcommands::parse_long_option(item) {
                 (name, Some(v)) => {
-                    let r = guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set);
+                    let session = guc.str("session_authorization").to_string();
+                    let r = query::varcmds::check_role_setting(cat, role, &session, &name, v)
+                        .and_then(|()| {
+                            guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set)
+                        });
                     if let Err(e) = r {
                         log(&e);
                     }
