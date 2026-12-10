@@ -33,6 +33,7 @@ SELECT max('a') FROM t2 AS x3 JOIN t3 AS x4 ON x3.d = x4.d AND current_setting('
 EXPLAIN (COSTS OFF) SELECT max('a') FROM t2 AS x3 JOIN t3 AS x4 ON x3.d = x4.d AND random() > 2;
 RESET ALL;
 -- P1-362: "variable not found in subplan target list".
+SET search_path = qf;
 -- A UNION ALL arm pulled up into an appendrel reads the outer level: its
 -- outer references are the subplan's Params (38-190, 51-144, 60-27).
 SELECT count(*) FROM t1 AS x1 WHERE (EXISTS ((SELECT x1.f AS c0 FROM e AS x4) UNION ALL (SELECT true AS c0 FROM t4 AS x5)));
