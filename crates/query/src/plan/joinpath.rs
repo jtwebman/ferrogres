@@ -1004,7 +1004,18 @@ impl Build<'_> {
                 rels_of(&j.larg, &mut lrels);
                 rels_of(&j.rarg, &mut rrels);
                 let (mut lpool, mut rpool, mut on) = (Vec::new(), Vec::new(), Vec::new());
+                // the inner-join quals of the nullable side reading the
+                // other side (a pulled-up LATERAL subquery's) are this
+                // join's quals, before its own: deconstruct_distribute's
+                // lateral_clauses (else they'd filter the join's output)
+                // matches src/backend/optimizer/plan/initsplan.c deconstruct_distribute
                 let mut qs = Vec::new();
+                let (mut larg, mut rarg) = (j.larg.clone(), j.rarg.clone());
+                match j.jointype {
+                    JoinType::Left => lateral_on_quals(&mut rarg, &rrels, &mut qs),
+                    JoinType::Right => lateral_on_quals(&mut larg, &lrels, &mut qs),
+                    _ => {}
+                }
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut qs);
                 }
@@ -1021,8 +1032,8 @@ impl Build<'_> {
                         _ => on.push(self.add(c)),
                     }
                 }
-                let left = self.problem(&[&j.larg], lpool, j.jointype != JoinType::Left);
-                let right = self.problem(&[&j.rarg], rpool, j.jointype != JoinType::Right);
+                let left = self.problem(&[&larg], lpool, j.jointype != JoinType::Left);
+                let right = self.problem(&[&rarg], rpool, j.jointype != JoinType::Right);
                 for &c in &on {
                     if let Some(oc) =
                         self.oj_clause(j.jointype, c, (&left, &lrels), (&right, &rrels))
