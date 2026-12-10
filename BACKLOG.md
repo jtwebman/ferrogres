@@ -2532,6 +2532,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: correctness bug found by qfuzz seed 10 query 164 (`scripts/qfuzz.sh 10 200` reproduces; tables from difftest's qfuzz schema). With `SET enable_nestloop = off`: `WITH w0 AS NOT MATERIALIZED (SELECT DATE '2024-01-01' AS c0 FROM (t1 AS x1 LEFT JOIN LATERAL (SELECT x1.d AS c0 FROM t3 AS x2) AS q4 ON true) WHERE false) SELECT 'a' AS c0 FROM e AS x6 HAVING (NOT EXISTS (SELECT 1.00 AS c0 FROM (w0 AS x12 JOIN w0 AS x13 ON true)));` stock returns 1 row ('a'), ferrogres 0 rows.
 - done when: matches stock; stock test; qfuzz seed 10 clean (add 10 to the check.sh seed list if it stays fast).
 
+### P0-12 qfuzz sweep: seeds 11-60, triage mismatches
+- status: doing (p0-12)
+- deps: P0-10
+- owns: crates/difftest (generator fixes only), build/qfuzz repros
+- do: P0-10's seed 10 found a real wrong-result bug (P1-356) right away. Run scripts/qfuzz.sh over seeds 11-60 (200 queries each), minimize every mismatch, classify (real ferrogres bug vs generator nondeterminism), fix generator issues in difftest, report real bugs with minimized repro + both outputs so the lead files P1 tasks.
+- done when: every mismatch in seeds 11-60 is either a filed bug or a generator fix; clean seeds added to --qfuzz-long.
+
 ### P1-332 tablefunc contrib (crosstab, crosstab_hash, connectby, normal_rand)
 - status: done (normal_rand, crosstab, crosstab_hash, connectby; P1-319 leftovers (tsm random sampling, passwordcheck GUC, dictionary WARNINGs) still open)
 - deps: P0-8
