@@ -2365,6 +2365,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-340f: for a pseudoconstant qual like CURRENT_USER = SESSION_USER on a partitioned/inheritance parent, stock puts a gating Result on each Append child (the qual is pushed to each child rel and create_gating_plan wraps each child scan); we put one Result above the Append. General planner behaviour (plain partitions too). Upstream: allpaths.c set_append_rel_size (childquals), createplan.c create_gating_plan.
 - done when: plain-partition and postgres_fdw cases match stock in a stock test.
 
+### P1-359 btree page/WAL leftovers (from P1-141)
+- status: doing (p1-359)
+- deps: none
+- owns: crates/storage (nbtree)
+- do: (1) non-HOT update on a table with full heap pages and a btree index: stock writes XLOG_BTREE_DEDUP (_bt_dedup_pass before split) where we write INSERT_LEAF with an FPI (seen in P1-141b, worked around with fillfactor=70 on vr in vacuum_wal_records_match_stock: remove that workaround); (2) finish incomplete splits (_bt_finish_split, BTP_INCOMPLETE_SPLIT on read/insert); (3) isCatalogRel in the page-recycle check (_bt_page_recyclable / BTPageIsRecyclable with GlobalVisCheckRemovableFullXid per rel); (4) parent page item layout byte-identical to stock after splits.
+- done when: vacuum_wal_records_match_stock without the fillfactor workaround and a btree page-bytes case after splits/dedup match stock; crashtest -n 10 passes.
+
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
@@ -3078,7 +3085,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each fixed file matches expected run individually through psql (or its remaining diff is noted here); stock test covering the fixes 0 diffs; regress count ≥ 60.
 
 ### P1-141 VACUUM/heap leftovers from P1-137
-- status: doing (p1-141b: heap_page_prune_opt on reads + hint bits by index build + fillfactor in rewrites + per-session insert target block) (slice 1 done: freezing, relfrozenxid/relminmxid/datfrozenxid advancement, multixact freezing, freeze GUCs, wraparound limits; the rest of the list below remains)
+- status: todo (slice 1: freezing/horizons; p1-141b merged: on-access pruning was already in (P2-14 prune_opt, VM only in read-only statements, PRUNE_ON_ACCESS) and is now tested vs stock (vacuum_wal_records_match_stock replay, vacuum_files page bytes); index-build heap scan sets hint bits (FPI_FOR_HINT with checksums); fillfactor in COPY (incl. partitions), CTAS, matviews, ALTER TABLE rewrites, CLUSTER/VACUUM FULL (heapam::put_rewrite: no FSM, no prune hint); per-session storage::TargetBlocks with per-relation invalidation counter (BRIN still shared, ponytail). Left: btree items (-> P1-359), index tuple compression honouring COMPRESSION/default_toast_compression, GIN/GiST VACUUM record types, hint bits on ordinary reads, CIC heap scan hints/prune, rewrite keeps new xid instead of original versions)
 - deps: P1-137
 - owns: crates/storage (heapam, pruneheap/vacuumlazy, nbtree vacuum), crates/query (COPY/rewrite fillfactor wiring)
 - do: heap_page_prune_opt + visibility map setting during ordinary reads (pruneheap.c; read-only pages after VACUUM differ from stock until then); hint bits set by index build like stock; relfrozenxid/relminmxid/datfrozenxid advancement, multixact xmax freezing, vacuum_freeze_min_age/table_age GUCs; fillfactor in COPY, CLUSTER/VACUUM FULL/ALTER TABLE rewrites, matviews, CTAS; per-session insert target block; btree: finish incomplete splits, isCatalogRel in recycle check, parent page item layout byte-identical; index tuple compression honouring column COMPRESSION/default_toast_compression; GIN/GiST VACUUM with stock's record types.
