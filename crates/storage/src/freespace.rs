@@ -3,10 +3,10 @@
 //! a binary max-tree of one-byte categories (free space / 32) over its
 //! slots, the leaves of the bottom level one per heap block.
 //!
-//! Like stock, FSM changes are hints: not WAL-logged (stock's
-//! `MarkBufferDirtyHint`; with checksums it logs `FPI_FOR_HINT` images,
-//! which we leave out), except the image of the last page a truncation
-//! keeps (`FreeSpaceMapPrepareTruncateRel`'s `log_newpage_buffer`).
+//! Like stock, FSM changes are hints: not WAL-logged but through
+//! `MarkBufferDirtyHint` (with checksums, `FPI_FOR_HINT` images), except
+//! the image of the last page a truncation keeps
+//! (`FreeSpaceMapPrepareTruncateRel`'s `log_newpage_buffer`).
 //! Callers hold the page pool's lock.
 
 use crate::bufmgr::Pool;
@@ -275,16 +275,17 @@ fn read(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, a: Addr) -> Result<Op
 }
 
 /// Change FSM page `a` with `f` (extending the fork to it if `extend`)
-/// as a hint: not WAL-logged. `None` if it's past the end and not
-/// extended. The page is locked only meanwhile (unless the caller held
-/// it already): one FSM page at a time, as fsm_set_and_search's.
+/// as a hint, marked dirty (`MarkBufferDirtyHint`) if `f` says so. `None`
+/// if it's past the end and not extended. The page is locked only
+/// meanwhile (unless the caller held it already): one FSM page at a time,
+/// as fsm_set_and_search's.
 fn modify<R>(
     pool: &mut Pool,
     c: &Cluster,
     rel: RelFileLocator,
     a: Addr,
     extend: bool,
-    f: impl FnOnce(&mut [u8]) -> R,
+    f: impl FnOnce(&mut [u8]) -> (R, bool),
 ) -> Result<Option<R>> {
     let blk = physical(a);
     let n = pool.nblocks(&c.smgr, rel, Fork::Fsm)?;
@@ -295,18 +296,20 @@ fn modify<R>(
         }
         // fsm_extend: zero pages up to and including blk
         for _ in n..=blk {
-            let (b, _) = pool.extend(&c.smgr, rel, Fork::Fsm, |_| {})?;
-            if b != blk {
-                pool.unlock_unlogged(rel, Fork::Fsm, b);
-            }
+            pool.extend_zero(&c.smgr, rel, Fork::Fsm)?;
         }
     }
     let logged = pool.has_unlogged(rel, Fork::Fsm, blk);
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Fsm, blk)?;
-    if page::is_new(&p[..]) {
-        page::init(&mut p[..], 0);
-    }
-    let r = f(&mut p[..]);
+    let mut r = None;
+    c.buffers.hint_held(pool, rel, Fork::Fsm, blk, false, |p| {
+        if page::is_new(&p[..]) {
+            page::init(&mut p[..], 0);
+        }
+        let (v, dirty) = f(&mut p[..]);
+        r = Some(v);
+        dirty
+    })?;
+    let r = r.unwrap();
     if !logged {
         pool.skip_wal(rel, Fork::Fsm, blk);
     }
@@ -327,12 +330,13 @@ fn set_and_search(
     min: u8,
 ) -> Result<Option<u32>> {
     let r = modify(pool, c, rel, a, true, |p| {
-        set_avail(p, slot, value);
-        if min != 0 {
+        let dirty = set_avail(p, slot, value);
+        let found = if min != 0 {
             search_avail(p, min, a.level == 0)
         } else {
             None
-        }
+        };
+        (found, dirty)
     })?;
     Ok(r.flatten())
 }
@@ -352,7 +356,7 @@ fn search(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, min: u8) -> Result<
             Some(p) => {
                 // The search moves fp_next_slot: a hint change.
                 let s = modify(pool, c, rel, a, false, |p| {
-                    search_avail(p, min, a.level == 0)
+                    (search_avail(p, min, a.level == 0), false)
                 })?
                 .flatten();
                 if s.is_none() {
@@ -368,7 +372,7 @@ fn search(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, min: u8) -> Result<
                 if block_exists(pool, c, rel, blk)? {
                     return Ok(Some(blk));
                 }
-                modify(pool, c, rel, a, false, |p| set_avail(p, slot, 0))?;
+                modify(pool, c, rel, a, false, |p| ((), set_avail(p, slot, 0)))?;
                 restarts += 1;
                 if restarts > 10000 {
                     return Ok(None);
@@ -500,16 +504,15 @@ fn vacuum_page(
                 }
             };
             if get_avail(&read(pool, c, rel, a)?.unwrap(), slot) != avail {
-                modify(pool, c, rel, a, false, |p| set_avail(p, slot, avail))?;
+                modify(pool, c, rel, a, false, |p| ((), set_avail(p, slot, avail)))?;
             }
         }
     }
     let p = read(pool, c, rel, a)?.unwrap_or(p);
     let max = node(&p, 0);
-    // Reset the next slot pointer (a hint; stock doesn't dirty a clean
-    // page for it, so neither do we).
-    if next_slot(&p) != 0 && pool.is_dirty(rel, Fork::Fsm, physical(a)) {
-        modify(pool, c, rel, a, false, |p| set_next_slot(p, 0))?;
+    // Reset the next slot pointer (a hint, not even dirtying the page).
+    if next_slot(&p) != 0 {
+        modify(pool, c, rel, a, false, |p| (set_next_slot(p, 0), false))?;
     }
     Ok(Some(max))
 }

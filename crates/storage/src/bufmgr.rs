@@ -1378,6 +1378,27 @@ impl Pool {
         true
     }
 
+    /// `smgrzeroextend` by one block: a zero block written out at the
+    /// end of `fork`, left in the pool clean, as stock's FSM extension
+    /// leaves it (its first hint then dirties it). Its block number.
+    pub(crate) fn extend_zero(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+    ) -> Result<u32> {
+        let (b, _) = self.extend(smgr, rel, fork, |_| {})?;
+        let tag = (rel, fork, b);
+        if rel.backend.is_none() {
+            self.touched.remove(&tag);
+            let h = self.held.get_mut(&tag).unwrap();
+            self.sh.write_page(smgr, tag, &mut h.page)?;
+            h.dirty = false;
+            self.return_held_where(&|t| *t == tag);
+        }
+        Ok(b)
+    }
+
     /// Take block `tag` out of its frame for change (`ReadBuffer` +
     /// `LockBuffer(BUFFER_LOCK_EXCLUSIVE)`), read in if need be and
     /// checked like a scan checks it; `new`: a block being added, whose
@@ -2386,6 +2407,123 @@ impl Buffers {
                 (r.is_some(), r == Some(true))
             }
         }))
+    }
+
+    /// A reader's hint (`BufferSetHintBits16` + `MarkBufferDirtyHint`):
+    /// `f` changes block `blk`'s page in its frame by hints only (whether
+    /// it changed anything). Skipped if a writer has the page out (stock's
+    /// share-exclusive lock isn't to be had: a later reader sets it), if
+    /// it left the pool, and for temporary relations (ponytail: their
+    /// hints wait for a writer's [`Self::hint_held`]; local buffers would
+    /// need the session's pool). Whether it logged the page.
+    // matches src/backend/storage/buffer/bufmgr.c MarkSharedBufferDirtyHint
+    pub fn set_hint(
+        &self,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        std: bool,
+        f: impl FnOnce(&mut [u8; BLCKSZ]) -> bool,
+    ) -> Result<bool> {
+        if rel.backend.is_some() {
+            return Ok(false);
+        }
+        let sh = self.shared();
+        let tag = (rel, fork, blk);
+        let Some(i) = sh.mapped(&tag) else {
+            return Ok(false);
+        };
+        let mut s = wr(&sh.slots[i]);
+        if s.tag != Some(tag) || s.held {
+            return Ok(false);
+        }
+        let p = s
+            .page
+            .as_mut()
+            .expect("a frame holding a block has its page");
+        if !f(p) || sh.state[i].fetch_or(BM_DIRTY, Ordering::AcqRel) & BM_DIRTY != 0 {
+            return Ok(false);
+        }
+        count_usage(|u| u.dirtied += 1);
+        self.save_for_hint(sh, tag, std, p)
+    }
+
+    /// [`Self::set_hint`] on a page `pool` holds for change (stock's
+    /// hints under an exclusive lock): `f` changes it by hints (whether to
+    /// mark it dirty), which no record covers, so the guard doesn't log
+    /// them either.
+    pub fn hint_held(
+        &self,
+        pool: &mut Pool,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        std: bool,
+        f: impl FnOnce(&mut [u8; BLCKSZ]) -> bool,
+    ) -> Result<bool> {
+        let tag = (rel, fork, blk);
+        if let Some(b) = rel.backend {
+            let checksums = pool.sh.checksums;
+            let (lb, io) = pool.local_mut(b);
+            f(lb.page(&self.smgr, checksums, io, tag)?);
+            return Ok(false);
+        }
+        pool.need_writer();
+        pool.hold(&self.smgr, tag, false)?;
+        let sh = pool.sh.clone();
+        let h = pool.held.get_mut(&tag).unwrap();
+        let old = matches!(pool.touched.get(&tag), Some(Some(_))).then(|| copy_page(&h.page));
+        let dirty = f(&mut h.page);
+        // the page as of the guard's start or last record gets the hints
+        // too: they aren't changes to log
+        if let (Some(old), Some(Some(before))) = (old, pool.touched.get_mut(&tag)) {
+            for (i, (&a, &b)) in old.iter().zip(h.page.iter()).enumerate() {
+                if a != b {
+                    before[i] = b;
+                }
+            }
+        }
+        // (`h.dirty` also says the page was handed out for change, maybe
+        // unchanged: a change logged since the checkpoint shows in the
+        // LSN [`Self::save_for_hint`] checks)
+        if !dirty || h.idx.is_some_and(|i| sh.dirty(i)) {
+            return Ok(false);
+        }
+        if !std::mem::replace(&mut h.dirty, true) {
+            count_usage(|u| u.dirtied += 1);
+        }
+        self.save_for_hint(&sh, tag, std, &mut h.page)
+    }
+
+    /// `MarkBufferDirtyHint`'s WAL for a page just dirtied by a hint: with
+    /// checksums, a logged relation's first change since the checkpoint
+    /// logs its image (`XLogSaveBufferForHint`, `FPI_FOR_HINT`) and stamps
+    /// its LSN. Whether it logged.
+    // matches src/backend/access/transam/xloginsert.c XLogSaveBufferForHint
+    fn save_for_hint(
+        &self,
+        sh: &Shared,
+        tag: Tag,
+        std: bool,
+        p: &mut [u8; BLCKSZ],
+    ) -> Result<bool> {
+        if !sh.checksums || !sh.needs_wal(&self.smgr, tag.0, tag.1) {
+            return Ok(false);
+        }
+        let mut r = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI_FOR_HINT, 0);
+        let flags = if std { xlog::REGBUF_STANDARD } else { 0 };
+        r.block(0, tag.0, tag.1, tag.2, flags);
+        let lsn = self.with_wal(true, |w, smgr| {
+            if xlog::page_lsn(&p[..]) > w.redo {
+                return Ok(0);
+            }
+            let bytes = xlog::assemble(&r, &[&p[..]], w.redo);
+            w.insert(smgr, bytes)
+        })?;
+        if lsn != 0 {
+            xlog::set_page_lsn(&mut p[..], lsn);
+        }
+        Ok(lsn != 0)
     }
 
     /// `MarkDirtyUnpinnedBufferInternal` of frame `i` (0-based): `None` if

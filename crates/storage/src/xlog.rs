@@ -82,6 +82,7 @@ pub const XLOG_CHECKPOINT_SHUTDOWN: u8 = 0x00;
 pub const XLOG_CHECKPOINT_ONLINE: u8 = 0x10;
 pub const XLOG_NEXTOID: u8 = 0x30;
 pub const XLOG_FPI: u8 = 0xB0;
+pub const XLOG_FPI_FOR_HINT: u8 = 0xA0;
 pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;
 /// `XLR_SPECIAL_REL_UPDATE`.
 pub const XLR_SPECIAL_REL_UPDATE: u8 = 0x01;

@@ -10246,15 +10246,15 @@ fn hash_wal_records_match_stock() {
 /// are stock's: prune
 /// records of the first pass (with the visibility map bits), the btree and
 /// hash bulk deletes, the second pass's cleanup records, and the tail
-/// truncation (the FSM and VM page images, then `TRUNCATE`). Hint-bit
-/// images (`FPI_FOR_HINT`) are left out. P1-141: freezing too (xmin, xmax
+/// truncation (the FSM and VM page images, then `TRUNCATE`). P1-141: freezing too (xmin, xmax
 /// and lock-only multixact xmaxes, the all-frozen bits); ferrogres is then
 /// killed and stock replays our WAL on our folder: the same frozen
 /// tuples, map bits and `relminmxid` as in its own, and `pg_check_frozen`
 /// finds no unfrozen tuple on an all-frozen page. P1-360: Heap records
 /// (with their flags and registered blocks) of updates that lock the old
 /// version before going to another page or TOASTing, and the pages stock
-/// replays from them.
+/// replays from them. P1-364: on all tables, with the hint-bit images
+/// (`FPI_FOR_HINT`) of their heap, index and FSM pages.
 #[test]
 fn vacuum_wal_records_match_stock() {
     let Some(bin) = bindir() else {
@@ -10424,19 +10424,6 @@ fn vacuum_wal_records_match_stock() {
         restart(&bin, s, is_stock);
         let data = s.dir.join("data");
         let start = controldata(&bin, &data, "Latest checkpoint location");
-        // Heap records are compared for vu, vt and vt's TOAST table only
-        // (elsewhere stock's hint bits log pages first: FPI_FOR_HINT)
-        let heap_rels: Vec<String> = s
-            .psql(&[
-                "-At",
-                "-c",
-                "select pg_relation_filenode(c) from unnest(array['vu'::regclass, 'vt', \
-                 (select reltoastrelid from pg_class where relname = 'vt')]) c",
-            ])
-            .lines()
-            .map(|f| format!("/{} blk ", f.trim()))
-            .collect();
-        assert_eq!(heap_rels.len(), 3, "{heap_rels:?}");
         let out = s.psql(&work);
         assert!(!out.contains("ERROR"), "{out}");
         match s.child.take() {
@@ -10458,8 +10445,14 @@ fn vacuum_wal_records_match_stock() {
                 let desc = l.split("desc: ").nth(1).unwrap_or("");
                 let kind = desc.split_whitespace().next().unwrap_or("");
                 let fsm_vm = l.contains(" fork fsm ") || l.contains(" fork vm ");
+                // Heap records and hint-bit images (heap, index and FSM
+                // pages) of the tables, not the catalogs (stock's
+                // relcache reads set hints of its own)
+                let user = (l.split(": rel ").skip(1))
+                    .filter_map(|r| r.split(['/', ' ']).nth(2)?.parse::<u32>().ok())
+                    .any(|n| n >= 16384);
                 let keep = matches!(rmgr, "Heap2" | "Btree" | "Hash" | "Storage")
-                    || (rmgr == "Heap" && heap_rels.iter().any(|r| l.contains(r.as_str())))
+                    || (matches!(kind, "FPI_FOR_HINT") || rmgr == "Heap") && user
                     || (kind == "FPI" && fsm_vm);
                 // Heap: the flags and which blocks are registered too
                 // (the map pages an update clears)
@@ -10478,6 +10471,7 @@ fn vacuum_wal_records_match_stock() {
         dumps.push(records);
     }
     for kind in [
+        "FPI_FOR_HINT",
         "PRUNE_VACUUM_SCAN",
         "PRUNE_VACUUM_CLEANUP",
         "PRUNE_ON_ACCESS",
