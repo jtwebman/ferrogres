@@ -314,7 +314,9 @@ impl Smgr {
 
     /// `st_size` of a file or directory (`None` if it is gone).
     pub fn stat_len(&self, path: &str) -> Option<u64> {
-        std::fs::metadata(self.root.join(path)).ok().map(|m| m.len())
+        std::fs::metadata(self.root.join(path))
+            .ok()
+            .map(|m| m.len())
     }
 
     /// Rename a file (not synced: see [`Smgr::sync`] on its directory),

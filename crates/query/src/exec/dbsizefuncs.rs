@@ -219,11 +219,18 @@ fn db_dir_size(smgr: &storage::smgr::Smgr, path: &str) -> i64 {
 /// `calculate_database_size`.
 fn database_size(cx: &FnCx, db: Oid) -> Result<Option<Datum>> {
     let env = cx.io.env.ok_or_else(|| {
-        error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "function needs a session but has none"
+        )
     })?;
     let cat = cx.io.cat;
-    if !cat.object_aclcheck(catalog::PG_DATABASE_RELID, db, env.role, catalog::ACL_CONNECT)
-        && !cat.has_privs_of_role(env.role, PG_READ_ALL_STATS)
+    if !cat.object_aclcheck(
+        catalog::PG_DATABASE_RELID,
+        db,
+        env.role,
+        catalog::ACL_CONNECT,
+    ) && !cat.has_privs_of_role(env.role, PG_READ_ALL_STATS)
     {
         return Err(crate::aclchk::aclcheck_error(
             parser::ast::ObjectType::Database,
@@ -243,12 +250,17 @@ fn database_size(cx: &FnCx, db: Oid) -> Result<Option<Datum>> {
 /// `calculate_tablespace_size`: `None` if the directory is gone.
 fn tablespace_size(cx: &FnCx, spc: Oid) -> Result<Option<Datum>> {
     let env = cx.io.env.ok_or_else(|| {
-        error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "function needs a session but has none"
+        )
     })?;
     let cat = cx.io.cat;
     let row = cat.tablespace_by_oid(env.xact, spc)?;
     if spc != cat.db.tablespace && !cat.has_privs_of_role(env.role, PG_READ_ALL_STATS) {
-        let ok = row.as_ref().is_some_and(|t| cat.tablespace_create_ok(t, env.role));
+        let ok = row
+            .as_ref()
+            .is_some_and(|t| cat.tablespace_create_ok(t, env.role));
         if !ok {
             return Err(crate::aclchk::aclcheck_error(
                 parser::ast::ObjectType::Tablespace,
@@ -287,7 +299,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_tablespace_size_oid" => Scalar(|cx, a| {
             let spc = relid(a);
             let env = cx.io.env.ok_or_else(|| {
-                error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
             })?;
             if cx.io.cat.tablespace_by_oid(env.xact, spc)?.is_none() {
                 return Err(error!(
@@ -300,10 +315,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_tablespace_size_name" => Scalar(|cx, a| {
             let n = name_arg(a);
             let env = cx.io.env.ok_or_else(|| {
-                error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
             })?;
             let t = cx.io.cat.tablespace_by_name(env.xact, &n)?.ok_or_else(|| {
-                error!(sqlstate::UNDEFINED_OBJECT, "tablespace \"%s\" does not exist", &n)
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace \"%s\" does not exist", &n
+                )
             })?;
             tablespace_size(cx, t.oid)
         }),
@@ -320,7 +341,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_database_size_name" => Scalar(|cx, a| {
             let n = name_arg(a);
             let d = cx.io.cat.database_by_name(&n).ok_or_else(|| {
-                error!(sqlstate::UNDEFINED_DATABASE, "database \"%s\" does not exist", &n)
+                error!(
+                    sqlstate::UNDEFINED_DATABASE,
+                    "database \"%s\" does not exist", &n
+                )
             })?;
             database_size(cx, d.oid)
         }),

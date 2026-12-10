@@ -7394,7 +7394,10 @@ fn tablespace_other_db() {
         out += &db("alter table tod_t set tablespace tod_a");
         out += &db("drop table tod_t");
         out += &s.psql(&["-c", "drop tablespace tod_a"]);
-        out += &s.psql(&["-c", "select count(*) from pg_tablespace where spcname = 'tod_a'"]);
+        out += &s.psql(&[
+            "-c",
+            "select count(*) from pg_tablespace where spcname = 'tod_a'",
+        ]);
         out
     };
     let want = run(&stock);

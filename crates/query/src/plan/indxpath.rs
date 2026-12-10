@@ -140,7 +140,7 @@ pub struct Env<'a> {
     pub cluster: &'a storage::Cluster,
     pub cp: Params,
     /// Tablespaces with their own `seq_page_cost` / `random_page_cost`.
-    pub spc_costs: Vec<(Oid, Option<f64>, Option<f64>)>,
+    pub spc_costs: Vec<catalog::SpcCosts>,
     pub enable: Enable,
     pub par: Parallel,
     /// The user planning (0: none, no privilege checks) and whether a

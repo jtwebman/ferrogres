@@ -20,6 +20,9 @@ const PG_AUTHID: Oid = 1260;
 const PG_SHDEPEND: Oid = 1214;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
 
+/// A tablespace with its own `seq_page_cost` / `random_page_cost`: `(oid, seq, random)`.
+pub type SpcCosts = (Oid, Option<f64>, Option<f64>);
+
 impl CatalogSnapshot {
     /// `get_tablespace_oid` / TABLESPACEOID lookups by name.
     pub fn tablespace_by_name(&self, x: &Transaction, spc: &str) -> Result<Option<PgTablespace>> {
@@ -253,10 +256,7 @@ impl CatalogSnapshot {
 
     /// `get_tablespace_page_costs`' source: every tablespace's
     /// `(oid, seq_page_cost, random_page_cost)` that sets one of them.
-    pub fn tablespace_page_costs(
-        &self,
-        x: &Transaction,
-    ) -> Result<Vec<(Oid, Option<f64>, Option<f64>)>> {
+    pub fn tablespace_page_costs(&self, x: &Transaction) -> Result<Vec<SpcCosts>> {
         use crate::rows::FromDatum;
         let mut out = Vec::new();
         for v in self.scan_raw(x, PG_TABLESPACE, 5)? {

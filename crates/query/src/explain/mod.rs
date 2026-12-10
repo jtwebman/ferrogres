@@ -1425,7 +1425,7 @@ pub struct Estimator<'a> {
     pub(crate) cluster: &'a storage::Cluster,
     pub(crate) cp: Params,
     /// Tablespaces with their own `seq_page_cost` / `random_page_cost`.
-    pub(crate) spc_costs: Vec<(storage::Oid, Option<f64>, Option<f64>)>,
+    pub(crate) spc_costs: Vec<catalog::SpcCosts>,
     /// The materialized WITH queries by id (planned so far): plan, level.
     pub(crate) ctes: Vec<Option<(&'a Plan, usize)>>,
     /// Per query level: the WITH queries it materializes.
@@ -1693,7 +1693,10 @@ impl<'a> Ex<'a> {
         e.group_keys = p.levels.iter().map(|l| l.group_keys).collect();
         e.members = p.levels.iter().map(|l| &l.members).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
-        e.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact).unwrap_or_default();
+        e.spc_costs = ctx
+            .catalog
+            .tablespace_page_costs(ctx.xact)
+            .unwrap_or_default();
         e.fdw = (crate::copy::bare_cx(ctx).io.env)
             .map(|env| std::rc::Rc::new(crate::fdw::PlanCx::new(ctx.catalog, env)));
         let mut ex = Ex {

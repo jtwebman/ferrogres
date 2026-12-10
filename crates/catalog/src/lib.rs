@@ -62,6 +62,7 @@ mod statext;
 mod statistic;
 mod tablecmds;
 mod tablespace;
+pub use tablespace::SpcCosts;
 mod trigger;
 mod tsearch;
 mod typecmds;

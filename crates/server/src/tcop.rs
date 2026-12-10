@@ -1840,7 +1840,8 @@ impl Session {
                 self.check_role_setting(name, v)?;
                 if let Ok(tx) = self.xact.tx() {
                     query::varcmds::check_table_am_setting(&self.catalog, name, v)?;
-                    let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
+                    let role =
+                        (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
                     query::varcmds::check_tablespace_setting(&self.catalog, tx, role, name, v)?;
                 }
                 self.check_ts_config_setting(name, v)?

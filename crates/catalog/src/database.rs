@@ -529,7 +529,10 @@ impl CatalogSnapshot {
             // matches src/backend/commands/dbcommands.c createdb
             Some(t) => {
                 let spc = self.tablespace_by_name(x, t)?.ok_or_else(|| {
-                    error!(sqlstate::UNDEFINED_OBJECT, "tablespace \"%s\" does not exist", t)
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "tablespace \"%s\" does not exist", t
+                    )
                 })?;
                 if spc.oid == storage::smgr::GLOBAL_TABLESPACE {
                     return Err(error!(
