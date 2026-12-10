@@ -463,7 +463,7 @@ fn refresh_concurrently(
     }
     for (i, (tid, _)) in old.iter().enumerate() {
         if !keep[i] {
-            let _ = storage::heapam::delete(x, loc, *tid)?;
+            let _ = storage::heapam::delete_toasted(x, loc, *tid, &desc)?;
         }
     }
     x.command_counter_increment()?;

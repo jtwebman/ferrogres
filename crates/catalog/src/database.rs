@@ -1040,7 +1040,7 @@ impl CatalogSnapshot {
                     .map_err(tuple_failed)?;
             }
             (Some((tid, _, _)), None) => {
-                heapam::delete(x, loc, tid)?.map_err(tuple_failed)?;
+                heapam::delete_toasted(x, loc, tid, &desc)?.map_err(tuple_failed)?;
             }
             (None, Some(items)) => {
                 self.tuple_insert(x, relid, loc, &desc, &[oid(db), oid(role), array(items)])?;
