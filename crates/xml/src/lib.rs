@@ -7,6 +7,7 @@
 
 mod parser;
 pub mod tree;
+pub mod xmlmap;
 
 use errors::{PgError, Result, args, error, report, sqlstate};
 use parser::{DiagKind, Parser};
