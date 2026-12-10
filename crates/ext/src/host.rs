@@ -133,6 +133,10 @@ fn host_error_only(e: Error) -> PgError {
     p
 }
 
+pub(crate) fn render(m: &Msg) -> String {
+    host_msg(m.clone()).render()
+}
+
 fn host_msg(m: Msg) -> errors::Msg {
     errors::Msg {
         id: m.id,

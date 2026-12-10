@@ -583,7 +583,11 @@ impl ext::Cx for ExtCx<'_, '_> {
                 types: types.to_vec(),
                 plan: std::cell::RefCell::new(plan),
             };
-            Ok(ext::host::plan(types.to_vec(), columns, std::rc::Rc::new(h)))
+            Ok(ext::host::plan(
+                types.to_vec(),
+                columns,
+                std::rc::Rc::new(h),
+            ))
         })())
     }
 
@@ -616,18 +620,20 @@ impl ext::Cx for ExtCx<'_, '_> {
             check_param_count(plan, params)?;
             let spi = self.spi(read_only)?;
             let h = self.current_plan(&spi, plan)?;
+            let ctx = |e| crate::spi::sql_statement_context(e, &h.sql);
+            crate::spi::Spi::check_cursor_plan(&h.plan.borrow()).map_err(ctx)?;
             // matches src/backend/utils/mmgr/portalmem.c CreateNewPortal
-            let mut n = 1;
+            let count = &spi.session().unnamed_portals;
             let name = loop {
-                let name = format!("<unnamed portal {n}>");
+                count.set(count.get() + 1);
+                let name = format!("<unnamed portal {}>", count.get());
                 if !spi.cursor_exists(&name)? {
                     break name;
                 }
-                n += 1;
             };
             let vals = ext::host::host_opt_datums(params.to_vec());
             spi.cursor_open(&name, &h.plan.borrow(), &vals, 0)
-                .map_err(|e| crate::spi::sql_statement_context(e, &h.sql))?;
+                .map_err(ctx)?;
             Ok(ext::lang::Cursor { name })
         })())
     }
@@ -678,8 +684,8 @@ impl ext::Cx for ExtCx<'_, '_> {
             if !p.protrftypes.as_ref().is_some_and(|t| t.contains(&typ)) {
                 return Ok(None);
             }
-            let Some(t) = (cat.rows.transform.iter())
-                .find(|t| t.trftype == typ && t.trflang == p.prolang)
+            let Some(t) =
+                (cat.rows.transform.iter()).find(|t| t.trftype == typ && t.trflang == p.prolang)
             else {
                 return Ok(None);
             };
@@ -688,7 +694,10 @@ impl ext::Cx for ExtCx<'_, '_> {
                     return Ok(None);
                 }
                 let f = cat.proc(oid).and_then(|f| {
-                    let lib = f.probin.as_deref().filter(|_| f.prolang == catalog::C_LANGUAGE_ID)?;
+                    let lib = f
+                        .probin
+                        .as_deref()
+                        .filter(|_| f.prolang == catalog::C_LANGUAGE_ID)?;
                     ext_function(cat, lib, &f.prosrc)
                 });
                 match f {

@@ -1,0 +1,197 @@
+psql:testpl_only.sql:8: NOTICE:  00000: This is testpl.
+DO
+psql:testpl_only.sql:12: NOTICE:  00000: made do_tbl
+DO
+ a 
+---
+ 1
+(1 row)
+
+psql:testpl_only.sql:14: ERROR:  P0001: oops
+CONTEXT:  testpl anonymous code block
+psql:testpl_only.sql:15: ERROR:  42703: column "nosuchcol" does not exist
+LINE 1: SELECT nosuchcol
+               ^
+QUERY:  SELECT nosuchcol
+CONTEXT:  testpl anonymous code block
+psql:testpl_only.sql:18: ERROR:  42601: testpl command "nosuchcommand" does not exist
+CONTEXT:  testpl function "bad_body"
+SET
+CREATE FUNCTION
+RESET
+psql:testpl_only.sql:22: ERROR:  42601: testpl command "nosuchcommand" does not exist
+CONTEXT:  testpl function "bad_body"
+psql:testpl_only.sql:25: ERROR:  P0001: boom
+CONTEXT:  testpl function "nested_error_raise"
+SQL statement "SELECT nested_error_raise()"
+testpl function "nested_error_2"
+SQL statement "SELECT nested_error_2()"
+testpl function "nested_error_1"
+psql:testpl_only.sql:26: ERROR:  XX987: stop on error
+DETAIL:  some detail
+HINT:  some hint
+CONTEXT:  testpl function "raise_full"
+psql:testpl_only.sql:27: ERROR:  P0001: only a message
+CONTEXT:  testpl function "raise_full"
+CREATE FUNCTION
+psql:testpl_only.sql:34: INFO:  00000: info message
+psql:testpl_only.sql:34: NOTICE:  00000: notice message
+psql:testpl_only.sql:34: WARNING:  01000: warning message
+psql:testpl_only.sql:34: ERROR:  P0001: error message
+CONTEXT:  testpl function "elog_test"
+CREATE FUNCTION
+psql:testpl_only.sql:36: ERROR:  42601: syntax error at or near "FRO"
+LINE 1: SELECT * FRO users
+                 ^
+QUERY:  SELECT * FRO users
+CONTEXT:  testpl function "spi_syntax"
+CREATE FUNCTION
+psql:testpl_only.sql:38: NOTICE:  00000: caught 22012: division by zero
+ catch  
+--------
+ caught
+(1 row)
+
+ i 
+---
+(0 rows)
+
+CREATE FUNCTION
+psql:testpl_only.sql:43: WARNING:  01000: forcibly aborting a subtransaction that has not been exited
+ subtransaction_enter_without_exit 
+-----------------------------------
+ 
+(1 row)
+
+ i 
+---
+(0 rows)
+
+CREATE FUNCTION
+psql:testpl_only.sql:46: ERROR:  25000: subtransaction is not the innermost one
+CONTEXT:  testpl function "subtransaction_wrong_order"
+ test 
+------
+    1
+(1 row)
+
+CREATE FUNCTION
+psql:testpl_only.sql:51: NOTICE:  00000: command: Select
+psql:testpl_only.sql:51: NOTICE:  00000: columns: fname text, userid integer, n numeric(5,2)
+psql:testpl_only.sql:51: NOTICE:  00000: processed: 3
+ result_meta 
+-------------
+           3
+(1 row)
+
+CREATE FUNCTION
+psql:testpl_only.sql:53: NOTICE:  00000: command: Update
+psql:testpl_only.sql:53: NOTICE:  00000: columns: 
+psql:testpl_only.sql:53: NOTICE:  00000: processed: 3
+ result_meta_dml 
+-----------------
+               3
+(1 row)
+
+CREATE FUNCTION
+psql:testpl_only.sql:56: ERROR:  0A000: INSERT is not allowed in a non-volatile function
+CONTEXT:  SQL statement "INSERT INTO subtransaction_tbl VALUES (1)"
+testpl function "stable_write"
+CREATE FUNCTION
+ spi_prepared_plan_test_one | spi_prepared_plan_test_one 
+----------------------------+----------------------------
+ there are 3 does           | there are 1 smiths
+(1 row)
+
+ prepares 
+----------
+        1
+(1 row)
+
+ spi_prepared_plan_test_one 
+----------------------------
+ there are 3 does
+(1 row)
+
+ prepares 
+----------
+        1
+(1 row)
+
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+ gd_set | gd_get | gd_get 
+--------+--------+--------
+        | one    | 
+(1 row)
+
+ sd_calls | sd_calls | sd_calls2 
+----------+----------+-----------
+        1 |        2 |         1
+(1 row)
+
+You are now connected to database "postgres" as user "postgres".
+ gd_get | sd_calls 
+--------+----------
+        |        1
+(1 row)
+
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TRANSFORM
+CREATE FUNCTION
+CREATE FUNCTION
+psql:testpl_only.sql:80: NOTICE:  00000: arg 1: Some(Bool(true))
+psql:testpl_only.sql:80: NOTICE:  00000: arg 2: None
+psql:testpl_only.sql:80: NOTICE:  00000: arg 3: Some(Text("3"))
+ show_args 
+-----------
+ 
+(1 row)
+
+psql:testpl_only.sql:81: NOTICE:  00000: arg 1: Some(Text("t"))
+psql:testpl_only.sql:81: NOTICE:  00000: arg 2: Some(Text("3"))
+ show_args_plain 
+-----------------
+ 
+(1 row)
+
+CREATE FUNCTION
+CREATE FUNCTION
+psql:testpl_only.sql:84: NOTICE:  00000: testpl_to_bool(true)
+ ret_bool | ret_bool_plain 
+----------+----------------
+ t        | t
+(1 row)
+
+psql:testpl_only.sql:85: ERROR:  42704: transform for type integer language "testpl" does not exist
+psql:testpl_only.sql:86: NOTICE:  00000: arg 1: Some(Bool(true))
+psql:testpl_only.sql:86: NOTICE:  00000: arg 2: Some(Bool(false))
+psql:testpl_only.sql:86: NOTICE:  00000: arg 3: Some(Text("1"))
+ show_args 
+-----------
+ 
+(1 row)
+
+psql:testpl_only.sql:87: ERROR:  2BP01: cannot drop transform for boolean language testpl because other objects depend on it
+DETAIL:  function show_args(boolean,boolean,integer) depends on transform for boolean language testpl
+function ret_bool() depends on transform for boolean language testpl
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+psql:testpl_only.sql:88: NOTICE:  00000: drop cascades to 2 other objects
+DETAIL:  drop cascades to function show_args(boolean,boolean,integer)
+drop cascades to function ret_bool()
+DROP TRANSFORM
+psql:testpl_only.sql:89: NOTICE:  00000: arg 1: Some(Text("f"))
+psql:testpl_only.sql:89: NOTICE:  00000: arg 2: Some(Text("1"))
+ show_args_plain 
+-----------------
+ 
+(1 row)
+
+CREATE LANGUAGE
+psql:testpl_only.sql:93: ERROR:  0A000: language "testpl2" does not support inline code execution
+CREATE FUNCTION
+psql:testpl_only.sql:95: ERROR:  42601: testpl command "nosuchcommand" does not exist
+CONTEXT:  testpl function "no_validator"

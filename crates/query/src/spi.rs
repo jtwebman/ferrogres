@@ -111,8 +111,9 @@ pub(crate) fn language_handler(
 /// Whether functions in `prolang` run through a [`ProcLanguage`]
 /// (PL/pgSQL or a language on the extension API).
 pub(crate) fn is_proc_language(cat: &CatalogSnapshot, prolang: Oid) -> bool {
-    cat.language(prolang)
-        .is_some_and(|l| l.lanname == "plpgsql" || crate::extlang::ExtLanguage::of(cat, l).is_some())
+    cat.language(prolang).is_some_and(|l| {
+        l.lanname == "plpgsql" || crate::extlang::ExtLanguage::of(cat, l).is_some()
+    })
 }
 
 /// One output column of a statement.
@@ -318,8 +319,16 @@ pub struct SubXact {
     read_only: String,
 }
 
-/// `_SPI_error_callback`: `SQL statement "..."`.
-pub(crate) fn sql_statement_context(e: PgError, sql: &str) -> PgError {
+/// `_SPI_error_callback`: a syntax error position becomes one in `sql` as
+/// the internal query, else `SQL statement "..."` context.
+pub(crate) fn sql_statement_context(mut e: PgError, sql: &str) -> PgError {
+    // matches src/backend/executor/spi.c _SPI_error_callback
+    if let Some(p) = e.position.filter(|&p| p > 0) {
+        e.position = None;
+        e.internal_position = Some(p);
+        e.internal_query = Some(sql.to_string());
+        return e;
+    }
     exec::sqlfunc::add_context(
         e,
         errors::Msg {

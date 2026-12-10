@@ -130,12 +130,8 @@ pub trait Language: Send + Sync {
     /// The call handler for a trigger function: the row to use (one value
     /// per [`TriggerData::columns`]), `None` to skip the operation (ignored
     /// for AFTER and statement triggers).
-    fn trigger(
-        &self,
-        cx: &dyn Cx,
-        f: &Proc,
-        t: &TriggerData,
-    ) -> Result<Option<Vec<Option<Datum>>>>;
+    fn trigger(&self, cx: &dyn Cx, f: &Proc, t: &TriggerData)
+    -> Result<Option<Vec<Option<Datum>>>>;
     /// The call handler for an event trigger function.
     fn event_trigger(&self, cx: &dyn Cx, f: &Proc, e: &EventTriggerData) -> Result<()>;
     /// The inline handler: run a DO block's code.

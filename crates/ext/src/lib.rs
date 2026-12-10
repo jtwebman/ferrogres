@@ -396,6 +396,13 @@ pub struct Msg {
     pub args: Vec<Arg>,
 }
 
+impl Msg {
+    /// The message as text (the msgid formatted, untranslated).
+    pub fn render(&self) -> String {
+        host::render(self)
+    }
+}
+
 /// An error or notice report (`ereport`).
 #[derive(Clone, Debug)]
 pub struct Error {

@@ -2958,6 +2958,109 @@ fn plpgsql_xact() {
     }
 }
 
+/// P8-7: `sql/testpl.sql` (the server-side cases of src/pl/plpython and
+/// src/pl/plperl: calls with IN/OUT/INOUT/VARIADIC, SETOF, composites,
+/// triggers modifying and skipping rows, event triggers, kept plans,
+/// cursors, subtransactions) with the functions in testpl, the test
+/// language on the extension API (`sql/testpl_setup.sql`), against stock
+/// running the same functions in PL/pgSQL (`sql/testpl_setup_stock.sql`),
+/// simple and extended protocol: zero differences, CONTEXT lines and
+/// error positions aside (each language has its own).
+#[test]
+fn testpl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/testpl.sql"));
+    let setups = [
+        include_str!("sql/testpl_setup_stock.sql"),
+        include_str!("sql/testpl_setup.sql"),
+    ];
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut sessions = [
+            difftest::Session::connect(config(&stock)).unwrap(),
+            difftest::Session::connect(config(&ours)).unwrap(),
+        ];
+        for (s, setup) in sessions.iter_mut().zip(setups) {
+            for st in difftest::split::split(setup).statements {
+                let o = s.run(&st.sql, None, false, false);
+                let err = o.msgs.iter().find(|m| matches!(m, B::ErrorResponse(_)));
+                assert!(err.is_none() && o.lost.is_none(), "{}: {err:?}", st.sql);
+            }
+        }
+        let [a, b] = &mut sessions;
+        let mut out = String::new();
+        for st in &script.statements {
+            let ordered = difftest::diff::ordered(&st.sql);
+            let reply = |s: &mut difftest::Session| -> Vec<String> {
+                let o = s.run(&st.sql, None, extended, false);
+                (difftest::diff::render(&o, ordered, &Default::default()).into_iter())
+                    .filter(|l| {
+                        !["  context:", "  position:", "  internal "]
+                            .iter()
+                            .any(|p| l.starts_with(p))
+                    })
+                    .collect()
+            };
+            let (ra, rb) = (reply(a), reply(b));
+            if ra != rb {
+                out += &format!(
+                    "=== testpl.sql:{}\n{}\n{}",
+                    st.line,
+                    st.sql,
+                    difftest::diff::diff(&ra, &rb)
+                );
+            }
+        }
+        assert!(script.statements.len() > 90, "{}", script.statements.len());
+        assert!(out.is_empty(), "extended={extended}:\n{out}");
+    }
+}
+
+/// P8-7: `sql/testpl_only.sql` (testpl cases stock has no counterpart for:
+/// CONTEXT lines of nested calls, error fields, DO, the validator and
+/// `check_function_bodies`, TRANSFORM FOR TYPE, per-session state, result
+/// metadata, subtransaction misuse) through psql against
+/// `sql/testpl_only.out` (`FERRO_BLESS=1` rewrites it).
+#[test]
+fn testpl_only() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let setup = ours.psql(&["-q", "-f", "testpl_setup.sql"]);
+    assert!(setup.is_empty(), "{setup}");
+    // stderr into stdout: errors where they happen
+    let out = Command::new("sh")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql"))
+        .args(["-c", "exec \"$0\" \"$@\" 2>&1"])
+        .arg(bin.join("psql"))
+        .args(["-X", "-h"])
+        .arg(&ours.dir)
+        .args([
+            "-p",
+            &ours.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .args(["-f", "testpl_only.sql"])
+        .env_remove("PGOPTIONS")
+        .output()
+        .unwrap();
+    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql/testpl_only.out");
+    if std::env::var_os("FERRO_BLESS").is_some() {
+        std::fs::write(&path, &got).unwrap();
+    }
+    let want = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(got == want, "{}", first_diff(&want, &got));
+}
+
 /// The pg_proc and pg_depend rows our CREATE FUNCTION writes, read back by
 /// stock from our folder, equal stock's own (prosqlbody included).
 #[test]
