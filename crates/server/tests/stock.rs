@@ -10535,6 +10535,89 @@ fn vacuum_wal_records_match_stock() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P1-360: stock's WAL of updates that lock the old version first (Heap
+/// LOCK, clearing all-frozen bits) to go to another page or TOAST, after
+/// a crash: ferrogres replays a copy of the folder, and stock then finds
+/// the same heap, index and map pages there as its own replay made.
+#[test]
+fn update_lock_wal_replayed_by_ours() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let out = stock.psql(&[
+        "-c",
+        "create table vu (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "create index vu_a on vu (a)",
+        "-c",
+        "create table vt (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "alter table vt alter b set storage external",
+        "-c",
+        "insert into vu select g, md5(g::text) from generate_series(1, 1000) g",
+        "-c",
+        "insert into vt select g, repeat(md5(g::text), 80) from generate_series(1, 20) g",
+        "-c",
+        "vacuum (freeze) vu, vt",
+        "-c",
+        "checkpoint",
+        "-c",
+        "update vu set a = a + 5000 where a % 50 = 0",
+        "-c",
+        "update vu set b = b || 'x' where a % 50 = 1",
+        "-c",
+        "update vt set a = a + 100 where a % 2 = 0",
+        "-c",
+        "update vt set b = b || 'y' where a % 3 = 0",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let mut c = ours.child.take().unwrap();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let data = ours.dir.join("data");
+    std::fs::remove_dir_all(&data).unwrap();
+    let st = Command::new("cp")
+        .arg("-Rp")
+        .arg(stock.dir.join("data"))
+        .arg(&data)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    restart(&bin, &mut ours, false);
+    stop(&bin, &mut ours);
+    restart(&bin, &mut stock, true);
+    start_stock_on(&bin, &ours);
+    let check = [
+        "-c",
+        "create extension if not exists pageinspect",
+        "-c",
+        "select r, b, md5(get_raw_page(r::text, b)) from unnest(array['vu'::regclass, 'vu_a', \
+         'vt', (select reltoastrelid from pg_class where relname = 'vt')::regclass]) r, \
+         generate_series(0, (pg_relation_size(r) / 8192)::int - 1) b order by 1, 2",
+        "-c",
+        "select md5(get_raw_page('vu', 'vm', 0)), md5(get_raw_page('vt', 'vm', 0))",
+        "-c",
+        "select count(*), sum(a), md5(string_agg(b, ',' order by a, b)) from vu",
+        "-c",
+        "select count(*), sum(a), md5(string_agg(b, ',' order by a, b)) from vt",
+    ];
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(
+        !want.contains("ERROR") && want.contains("pg_toast"),
+        "{want}"
+    );
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P4-4: the SP-GiST records (and the build's `FPI`s) of builds, inserts
 /// (leaf chains moved, picksplits, added nodes, split prefixes), VACUUM of
 /// aborted inserts (leaf pages, a leaf root, redirects) and an unlogged
