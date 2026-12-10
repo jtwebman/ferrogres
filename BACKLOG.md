@@ -2457,7 +2457,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: with `xml` on, xmlmap.sql matches xmlmap.out; stock test. Then flip `xml` to default on once xml.out and xmlmap.out both match (check regress count doesn't drop).
 
 ### P1-355d XML: XSLT 1.0 subset
-- status: doing (p1-355d)
+- status: done (crates/xml/src/xslt.rs: templates (match/name/mode/priority, built-ins), apply-templates/call-template/with-param/param/variable/value-of/copy/copy-of/element/attribute/text/comment/PI/for-each/sort/if/choose, AVTs, strip/preserve-space, xsl:output xml/text; libxslt namespace rules; errors as stock (10608), recursion limit 3000 + stack check; xpath.rs $variables, current(), patterns; ext::xml::Stylesheet compile/apply; xml2 xslt_process matches xml2.out; extension_xml2 +40 cases vs stock (built with libxslt). Gaps: import/include, key, number, attribute sets, namespace-alias, decimal-format, document(), disable-output-escaping, html output, non-UTF-8 output encoding, equal-priority tie rules, xsl:attribute namespace without prefix)
 - deps: P1-355b
 - owns: crates/xml (xslt)
 - do: the subset contrib/xml2's tests use: xsl:template/apply-templates/copy/copy-of/element/value-of/param (string params from xslt_process's param list)/strip-space/output (method, indent, omit-xml-declaration), plus the error path for unsupported extension elements ("failed to apply stylesheet"). Hand-written on the crate's tree.
