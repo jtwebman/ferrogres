@@ -2937,7 +2937,10 @@ impl<'a> Solver<'_, 'a> {
         };
         // (a LEFT join's ON clauses too: an outer-join clause only can't go
         // into the join's outer side)
-        if !matches!(s.jointype, JoinType::Inner | JoinType::Semi | JoinType::Left) {
+        if !matches!(
+            s.jointype,
+            JoinType::Inner | JoinType::Semi | JoinType::Left
+        ) {
             return (ci, quals);
         }
         let need = self.req(s.irels);
