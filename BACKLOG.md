@@ -2407,6 +2407,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: (1) with checksums/wal_log_hints, stock writes FPI_FOR_HINT images much earlier than we do (197 vs 40 in vacuum_wal_records_match_stock's older tables), which changes which DELETE/LOCK records carry FPIs; match bufmgr.c MarkBufferDirtyHint (first hint-bit change after a checkpoint on a page not yet dirtied logs an FPI) everywhere hint bits are set (heapam_visibility.c SetHintBits callers: seq scans, index fetches, vacuum). (2) a second insert batch into a table after updates: we delete index entries previously flagged LP_DEAD where stock dedups the page (nbtinsert.c _bt_delete_or_dedup_one_page order / which items count as LP_DEAD at that point). Extend vacuum_wal_records_match_stock to compare Heap records on all tables once (1) holds.
 - done when: Heap record FPI layout matches on all of vacuum_wal_records_match_stock's tables; the vu second-batch sequence matches.
 
+### P1-365 outer-join-aware Vars (varnullingrels) and EC members from the nullable side (join.out 5685, last regress hunk)
+- status: todo
+- deps: none
+- owns: crates/query/src/plan, crates/query/src/analyze (Var nullingrels), crates/query/src/nodes
+- do: PG16+ marks each Var with the outer joins that can null it (varnullingrels; parser marks in transformJoinOnClause/markNullableIfNeeded, prepjointree/initsplan maintain it) so equivalence classes can hold `t2.x` (nullable) apart from `t2.x` below the join; stock then puts WHERE equalities reading the nullable side into ECs (join.out ~5685). Our Vars lack nullingrels. Design first: a minimal representation (bitset of outer-join RT indexes on Var/PHV), where it must be set and kept, and which planner decisions read it (EC membership, qual placement, join removal, reduce_outer_joins). Slice it: (a) representation + parser/prepjointree marking with no behaviour change, (b) EC members with nullingrels, (c) remove the ad-hoc substitutes it makes redundant.
+- done when: join.sql matches join.out (regress 243/243) with no other file regressing.
+
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
