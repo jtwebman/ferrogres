@@ -2387,7 +2387,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each repro matches stock; stock test with each; qfuzz seeds 23,36,46,59,19 clean at 200.
 
 ### P1-362 qfuzz: "variable not found in subplan target list" (EXISTS/NOT IN over UNION ALL arm with outer ref; CUBE over left join)
-- status: todo
+- status: doing (p1-362)
 - deps: none
 - owns: crates/query/src/plan
 - do: from P0-12: 38-190, 43-158, 51-144, 60-27: outer column referenced inside a UNION ALL arm of EXISTS / NOT IN: `SELECT 1::int8 AS c0 FROM t1 AS x1 WHERE (EXISTS ((SELECT x1.f AS c0 FROM e AS x4) UNION ALL (SELECT true AS c0 FROM t4 AS x5)));` (XX000; stock returns rows). 40-17: CUBE over a left join with a constant-only subquery, same error (maybe a second bug). Also seen by P1-340f in postgres_fdw.out. Repros in tests/qfuzz-repros/.
