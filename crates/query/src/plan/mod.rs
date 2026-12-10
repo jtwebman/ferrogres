@@ -1856,6 +1856,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
     let env = g.env?;
     let mut est = crate::explain::Estimator::new(g.cat, env.cluster, env.cp);
     est.expr_stats_denied = &env.expr_stats_denied;
+    est.fdw = env.fdw.clone();
     est.ctes = (g.ctes.iter().enumerate())
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
@@ -7561,6 +7562,7 @@ impl Planner<'_, '_> {
         let g = &*self.g;
         let mut est = crate::explain::Estimator::new(self.cat, env.cluster, env.cp);
         est.expr_stats_denied = &env.expr_stats_denied;
+        est.fdw = env.fdw.clone();
         est.ctes = (g.ctes.iter().enumerate())
             .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
             .collect();

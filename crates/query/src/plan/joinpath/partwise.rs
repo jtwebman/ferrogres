@@ -812,6 +812,8 @@ impl<'s, 'a> Solver<'s, 'a> {
     /// The solver of partition position `kd`.
     pub(super) fn kid(&self, kd: &'a Kid) -> Solver<'s, 'a> {
         let mut s = Solver {
+            attr_needed: self.attr_needed,
+            scan_only: self.scan_only,
             est: self.est,
             plans: self.plans,
             clauses: &kd.clauses,

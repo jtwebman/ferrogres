@@ -248,16 +248,12 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
     run += nrows * remote_cost.per_tuple;
     run += local_cost.per_tuple * retrieved;
     let total = startup + run;
-    let path = ForeignPath {
-        startup: startup + opts.fdw_startup_cost,
-        total: total
-            + opts.fdw_startup_cost
-            + opts.fdw_tuple_cost * retrieved
-            + cp.cpu_tuple_cost * retrieved,
-    };
+    let mut path = super::add_transfer(&opts, cp, retrieved, startup, total);
+    // merge_fdw_options
+    opts.use_remote_estimate |= i.o.use_remote_estimate;
     let mut locks = o.locks.clone();
     locks.extend(i.locks.iter().copied());
-    let info = RelInfo {
+    let mut info = RelInfo {
         server: o.server,
         relids: o.relids.union(&i.relids).copied().collect(),
         name: format!("({}) {} JOIN ({})", o.name, jointype_name(jt), i.name),
@@ -280,6 +276,16 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         locks,
         o: opts,
     };
+    // use_remote_estimate: the remote server's EXPLAIN of the join
+    if let Some(pcx) = (j.est.fdw.as_deref()).filter(|_| info.o.use_remote_estimate) {
+        let sql = select_sql(j.cat, &info, j.target, None).sql;
+        let r = super::remote_estimate(pcx, rels[0].1, &sql)?;
+        let startup = r.startup + local_cost.startup;
+        let total = r.total + local_cost.per_tuple * r.rows;
+        (info.rel_startup, info.rel_total) = (startup, total);
+        path = super::add_transfer(&info.o, cp, r.rows, startup, total);
+        path.rows = Some((clamp_row_est(r.rows * local_sel), r.width));
+    }
     Some((Rc::new(info), path))
 }
 
@@ -287,7 +293,8 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
 struct Out<'p> {
     cat: &'p CatalogSnapshot,
     exts: &'p [Oid],
-    params: &'p mut Vec<Expr>,
+    /// `None`: placeholders for the parameters (an EXPLAIN's).
+    params: Option<&'p mut Vec<Expr>>,
     marks: Vec<(usize, usize)>,
     target: &'p dyn Fn(&BTreeSet<usize>) -> Vec<Expr>,
 }
@@ -343,7 +350,7 @@ impl Out<'_> {
         let mut d = Expr2Sql {
             cx: &cx,
             buf: std::mem::take(buf),
-            params: Some(&mut *self.params),
+            params: self.params.as_deref_mut(),
             marks: std::mem::take(&mut self.marks),
         };
         if conds {
@@ -481,6 +488,46 @@ pub(super) fn plan(
     target: &dyn Fn(&BTreeSet<usize>) -> Vec<Expr>,
 ) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
     let info: &RelInfo = private.downcast_ref().expect("postgres_fdw join");
+    let mut params = Vec::new();
+    let d = select_sql(cat, info, target, Some(&mut params));
+    let marks: Vec<String> = (d.marks.iter()).map(|(o, n)| format!("{o}:{n}")).collect();
+    let types: Vec<String> = (d.tlist.iter())
+        .map(|e| format!("{}:{}", e.typ(), e.typmod()))
+        .collect();
+    let private = vec![
+        d.sql,
+        String::new(),
+        info.o.fetch_size.to_string(),
+        String::new(),
+        marks.join(","),
+        info.name.clone(),
+        types.join(","),
+        d.lock_len.to_string(),
+        encode_subqs(&d.subqs),
+    ];
+    (info.local_conds.clone(), private, params)
+}
+
+/// A join's remote query ([`select_sql`]).
+struct Deparsed {
+    sql: String,
+    /// The locking clause's length (at the end of `sql`).
+    lock_len: usize,
+    /// Where each `$n` in `sql` is: (byte offset, n).
+    marks: Vec<(usize, usize)>,
+    subqs: Vec<Subq>,
+    /// What it returns (`fdw_scan_tlist`).
+    tlist: Vec<Expr>,
+}
+
+/// `deparseSelectStmtForRel` of a join relation, its locking clause
+/// included; `params`: `None` for placeholders (a remote EXPLAIN's).
+fn select_sql(
+    cat: &CatalogSnapshot,
+    info: &RelInfo,
+    target: &dyn Fn(&BTreeSet<usize>) -> Vec<Expr>,
+    params: Option<&mut Vec<Expr>>,
+) -> Deparsed {
     // build_tlist_to_deparse: the columns returned, then the ones the
     // local conditions read
     let mut tlist = target(&info.relids);
@@ -492,11 +539,10 @@ pub(super) fn plan(
             }
         }
     }
-    let mut params = Vec::new();
     let mut out = Out {
         cat,
         exts: &info.o.extensions,
-        params: &mut params,
+        params,
         marks: Vec::new(),
         target,
     };
@@ -514,25 +560,15 @@ pub(super) fn plan(
             sql.push_str(&format!(" OF r{rti}"));
         }
     }
-    let lock_len = sql.len() - lock_at;
     let mut subqs = Vec::new();
     out.subqs(info, &mut subqs);
-    let marks: Vec<String> = out.marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
-    let types: Vec<String> = (tlist.iter())
-        .map(|e| format!("{}:{}", e.typ(), e.typmod()))
-        .collect();
-    let private = vec![
+    Deparsed {
+        lock_len: sql.len() - lock_at,
         sql,
-        String::new(),
-        info.o.fetch_size.to_string(),
-        String::new(),
-        marks.join(","),
-        info.name.clone(),
-        types.join(","),
-        lock_len.to_string(),
-        encode_subqs(&subqs),
-    ];
-    (info.local_conds.clone(), private, params)
+        marks: out.marks,
+        subqs,
+        tlist,
+    }
 }
 
 /// `fdw_private`'s form of the join's subqueries: `index/rti.attno,...`

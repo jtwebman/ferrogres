@@ -1042,6 +1042,11 @@ pub(crate) fn prepare_full(
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
+    let pcx = fold_cx
+        .io
+        .env
+        .map(|e| std::rc::Rc::new(fdw::PlanCx::new(ctx.catalog, e)));
+    env.fdw = pcx.clone();
     let mut plan_error = None;
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
@@ -1070,7 +1075,13 @@ pub(crate) fn prepare_full(
             Err(e) if defer => plan_error = plan_error.take().or(Some(e)),
             Err(e) => return Err(e),
         }
-        let plan = match plan::plan_with(ctx.catalog, &query, Some(&env)) {
+        let planned = plan::plan_with(ctx.catalog, &query, Some(&env));
+        // (a remote estimate's error: stock raises it while planning)
+        let planned = planned.and_then(|p| {
+            pcx.as_ref().map_or(Ok(()), |c| c.take_error())?;
+            Ok(p)
+        });
+        let plan = match planned {
             Ok(p) => p,
             // stock plans at Bind: the error comes from there (a stand-in
             // plan is never run)

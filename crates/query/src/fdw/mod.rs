@@ -98,10 +98,51 @@ pub(crate) struct RelSize {
     pub pages: f64,
 }
 
+/// The session a statement is planned in, for wrappers that ask the
+/// remote server for estimates while planning (postgres_fdw's
+/// `use_remote_estimate`): its connections, and the estimates got so far
+/// by remote query (`None`: the query failed).
+pub struct PlanCx<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub env: crate::exec::typeio::Env<'a>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<String, Option<RemoteEst>>>,
+    /// The first error asking failed with (the planner raises it).
+    pub error: std::cell::RefCell<Option<PgError>>,
+}
+
+/// A remote server's estimates of a query: rows, width, startup and
+/// total cost.
+#[derive(Clone, Copy)]
+pub struct RemoteEst {
+    pub rows: f64,
+    pub width: i32,
+    pub startup: f64,
+    pub total: f64,
+}
+
+impl<'a> PlanCx<'a> {
+    pub(crate) fn new(cat: &'a CatalogSnapshot, env: crate::exec::typeio::Env<'a>) -> Self {
+        PlanCx {
+            cat,
+            env,
+            cache: Default::default(),
+            error: Default::default(),
+        }
+    }
+
+    /// The error a remote estimate failed with, if any.
+    pub(crate) fn take_error(&self) -> Result<()> {
+        self.error.borrow_mut().take().map_or(Ok(()), Err)
+    }
+}
+
 /// A `ForeignPath`'s costs.
 pub(crate) struct ForeignPath {
     pub startup: f64,
     pub total: f64,
+    /// The rows and width it returns where the wrapper knows them (the
+    /// remote server's estimates); else the planner's.
+    pub rows: Option<(f64, i32)>,
 }
 
 /// `ForeignScanState`'s wrapper part (`fdw_state`).
@@ -158,6 +199,9 @@ pub(crate) struct JoinRel<'a> {
     pub phv_inside: bool,
     /// `relation_index` (subquery aliases).
     pub index: usize,
+    /// The columns a relation (by its base relations) returns, as for
+    /// [`FdwRoutine::get_join_plan`].
+    pub target: &'a dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
     /// The query level for `est`.
     pub lvl: usize,
 }
@@ -261,6 +305,21 @@ pub(crate) trait FdwRoutine: Sync {
         retrieved: f64,
         cp: &Params,
     ) -> Vec<ForeignPath>;
+
+    /// `GetForeignRelSize` and `GetForeignPaths` from the remote server's
+    /// estimates of `scan` (postgres_fdw's `use_remote_estimate`): the
+    /// rows, width and path; `local`: the selectivity and cost of the
+    /// quals the executor checks. `None`: use [`Self::get_paths`].
+    fn remote_paths(
+        &self,
+        _pcx: &PlanCx,
+        _rel: &ForeignRel,
+        _scan: &ForeignScan,
+        _local: (f64, QualCost),
+        _cp: &Params,
+    ) -> Option<(f64, i32, ForeignPath)> {
+        None
+    }
 
     /// `GetForeignPlan`: the quals the executor checks on the wrapper's
     /// rows (the rest are the wrapper's), its `fdw_private` and `fdw_exprs`.

@@ -2213,6 +2213,10 @@ struct Solver<'s, 'a> {
     /// (joinpath.c `extract_lateral_vars_from_PHVs`).
     lkeys: &'s HashMap<usize, Vec<Expr>>,
     phvs: &'s [JoinPhv],
+    /// [`super::Level::attr_needed`] and the columns only their scans'
+    /// quals read (a foreign join's remote EXPLAIN's target list).
+    attr_needed: &'s super::AttrNeeded,
+    scan_only: &'s std::collections::HashSet<(usize, i16)>,
     /// The query's PlaceHolderVars (scan and join ones).
     placeholders: &'a [PlaceHolder],
     /// A table's scan computing PlaceHolderVars (`Planner::virtual_scan`).
@@ -5783,6 +5787,39 @@ impl<'a> Solver<'_, 'a> {
         self.add_path(list, path);
     }
 
+    /// The columns of `s`'s base relations needed above their join: a
+    /// foreign join's remote EXPLAIN's (`build_tlist_to_deparse`).
+    /// ponytail: by relation, not in the join's column order (the
+    /// estimate doesn't depend on it).
+    fn fdw_target(&self, s: &BTreeSet<usize>) -> Vec<Expr> {
+        let mut out = Vec::new();
+        for &r in s {
+            let scan = self.plans.get(&r).and_then(|ps| ps.first()).map(|p| &p.0);
+            let Some(Plan::SeqScan { relid, cols, .. }) = scan else {
+                continue;
+            };
+            for &a in cols {
+                let c = (r, a);
+                let needed = !self.scan_only.contains(&c)
+                    && (self.attr_needed.get(&c))
+                        .is_none_or(|at| at.iter().any(|x| x.is_empty() || !x.is_subset(s)));
+                if !needed {
+                    continue;
+                }
+                out.push(match self.phvs.iter().find(|p| (p.0, p.1) == c) {
+                    Some(p) => crate::analyze::var(r, a, p.2.typ(), p.2.typmod(), p.2.collation()),
+                    None => match self.est.cat.attribute(*relid, a) {
+                        Some(at) => {
+                            crate::analyze::var(r, a, at.atttypid, at.atttypmod, at.attcollation)
+                        }
+                        None => crate::analyze::var(r, a, 0, -1, 0),
+                    },
+                });
+            }
+        }
+        out
+    }
+
     /// [`Self::foreign_join`] of `outer` and `inner` into `jrels` (`rows`
     /// and `width` its estimates; `j`: its position, for its alias).
     fn fdw_join_rel(
@@ -5813,8 +5850,11 @@ impl<'a> Solver<'_, 'a> {
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
             index: jrels.last().copied().unwrap_or(0) + j,
             lvl: LVL,
+            target: &|s| self.fdw_target(s),
         };
         let (private, fp) = routine.get_join_paths(&jin)?;
+        // (the wrapper's rows: the remote server's estimate)
+        let (rows, width) = fp.rows.unwrap_or((rows, width));
         let est = Est {
             startup: fp.startup,
             total: fp.total,
@@ -7504,6 +7544,7 @@ impl Planner<'_, '_> {
             }
             let mut est = Estimator::new(cat, env.cluster, env.cp);
             est.expr_stats_denied = &env.expr_stats_denied;
+            est.fdw = env.fdw.clone();
             for (&r, qs) in &self.phv_quals {
                 for q in qs {
                     walk_expr(q, 0, &mut |e, _| {
@@ -7546,6 +7587,8 @@ impl Planner<'_, '_> {
             let mut pass = 0;
             loop {
                 let mut solver = Solver {
+                    attr_needed: &self.attr_needed,
+                    scan_only: &self.scan_only,
                     est: &est,
                     plans: &plans,
                     clauses: &clauses,

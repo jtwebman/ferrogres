@@ -250,6 +250,7 @@ impl FdwRoutine for FileFdw {
         vec![ForeignPath {
             startup,
             total: startup + run,
+            rows: None,
         }]
     }
 
