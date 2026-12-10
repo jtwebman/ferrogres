@@ -1,15 +1,15 @@
 //! CLUSTER, REPACK and VACUUM FULL (src/backend/commands/repack.c
 //! `ExecRepack`, `cluster_rel`, `rebuild_relation`, `copy_table_data`).
 //!
-//! The visible rows are copied, in index order for CLUSTER and REPACK USING
+//! The rows not dead to every snapshot are copied with their headers
+//! ([`storage::rewriteheap`]), in index order for CLUSTER and REPACK USING
 //! INDEX and in heap order otherwise, into a new relfilenode (and a new
 //! TOAST table) by the same catalog machinery as ALTER TABLE's rewrite;
 //! then the indexes are rebuilt. A system catalog keeps its TOAST table
 //! (new files for it and its index); a mapped one (pg_class, the shared
 //! catalogs...) gets its new file through `pg_filenode.map` at commit
 //! (`CatalogSnapshot::rewrite_table`).
-// ponytail: only what the current snapshot sees is copied (stock keeps
-// recently dead versions for older snapshots); no VERBOSE report (its
+// ponytail: no VERBOSE report (its
 // plan and CPU numbers can't match); everything of a multi-table command
 // runs in the one transaction (stock commits per table); no CONCURRENTLY.
 
@@ -318,29 +318,94 @@ fn cluster_rel(
     rebuild_relation(&ctx, cat, relid, index).map(Some)
 }
 
-/// The visible rows of the table, in the order of `index` (0: heap order).
-fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> Result<Vec<Row>> {
+/// A tuple of the old heap: to copy, with its column values, or dead.
+enum Scanned {
+    Live(storage::HeapTuple, Row),
+    Dead(storage::HeapTuple),
+}
+
+/// heapam_relation_copy_for_cluster's `HeapTupleSatisfiesVacuum` test of
+/// `t`: whether it's dead.
+// matches src/backend/access/heap/heapam_handler.c heapam_relation_copy_for_cluster
+fn is_dead(
+    x: &storage::Transaction,
+    t: &mut storage::HeapTuple,
+    oldest_xmin: storage::TransactionId,
+    catalog: bool,
+    relname: &str,
+) -> Result<bool> {
+    use storage::heap::{self, VacStatus};
+    let c = x.cluster();
+    let st = storage::rewriteheap::satisfies_vacuum(x, t, oldest_xmin)?;
+    Ok(match st {
+        VacStatus::Dead => true,
+        VacStatus::Live | VacStatus::RecentlyDead => false,
+        VacStatus::InsertInProgress => {
+            if !catalog && !x.is_current(t.xmin) {
+                x.notice(report!(
+                    Warning,
+                    sqlstate::WARNING,
+                    "concurrent insert in progress within table \"%s\"",
+                    relname
+                ));
+            }
+            false
+        }
+        VacStatus::DeleteInProgress => {
+            if !catalog && !x.is_current(heap::update_xid(t, c)?) {
+                x.notice(report!(
+                    Warning,
+                    sqlstate::WARNING,
+                    "concurrent delete in progress within table \"%s\"",
+                    relname
+                ));
+            }
+            false
+        }
+    })
+}
+
+/// The table's tuples not dead to `oldest_xmin` in the order of `index`
+/// (0: heap order), the dead ones where the scan met them (a scan with
+/// `SnapshotAny`; with a sort, the dead ones come first: the rewrite sees
+/// them during the scan).
+fn read_rows(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    index: Oid,
+    oldest_xmin: storage::TransactionId,
+) -> Result<Vec<Scanned>> {
     let x = ctx.xact;
     let c = x.cluster();
     let loc = cat.locator(c, relid)?;
     let desc = cat.tuple_desc(relid);
     let cols = cat.columns(relid);
-    let snap = x.snapshot();
-    let row = |t: &storage::HeapTuple| -> Result<Row> {
+    let relname = cat.rel(relid).map_or("", |r| r.relname.as_str());
+    // IsSystemRelation
+    let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
+    let scanned = |mut t: storage::HeapTuple| -> Result<Scanned> {
+        if is_dead(x, &mut t, oldest_xmin, catalog, relname)? {
+            return Ok(Scanned::Dead(t));
+        }
         let vals = t.deform(c, &desc)?;
-        Ok(vals
-            .into_iter()
-            .enumerate()
+        let r = (vals.into_iter().enumerate())
             .map(|(i, v)| match v {
                 None if i >= t.natts() => cols[i].missing_value(),
                 v => v,
             })
-            .collect())
+            .collect();
+        Ok(Scanned::Live(t, r))
     };
-    let mut rows = Vec::new();
-    // A catalog's rows are sorted on the index's key columns (the same
-    // order; also right for folders whose catalog indexes predate P2-4c).
-    let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
+    // plan_cluster_use_sort: a heap scan and a sort when index scans are
+    // off (the cost comparison itself isn't modelled). A catalog's rows
+    // are sorted on the index's key columns (the same order; also right
+    // for folders whose catalog indexes predate P2-4c).
+    let use_sort = index != 0
+        && (catalog
+            || !(ctx.guc.guc().get("enable_indexscan"))
+                .and_then(|v| crate::utility::guc_bool(&v))
+                .unwrap_or(true));
     // An expression index: a heap scan sorted on the key values, which the
     // sort computes once per row (copytup_cluster); a plain index is walked.
     let infos = if index == 0 || catalog {
@@ -348,14 +413,46 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
     } else {
         crate::indexcmds::open_indexes(cat, c, relid)?
     };
-    if let Some(ii) = infos.iter().find(|i| i.oid == index && !i.exprs.is_empty()) {
-        let ecx = crate::copy::bare_cx(ctx);
-        let mut keyed: Vec<(Vec<Option<types::Datum>>, Row)> = Vec::new();
-        for t in x.scan(loc, &snap)? {
+    let expr = infos.iter().find(|i| i.oid == index && !i.exprs.is_empty());
+    let mut out = Vec::new();
+    if index != 0 && !use_sort && expr.is_none() {
+        // an index scan with SnapshotAny: every member of each HOT chain
+        let bt = crate::partsupport::btree(cat, c, index)?;
+        for r in BtScan::new(c, &bt, Vec::new(), false) {
             crate::indexcmds::ctx_check_cancel(ctx)?;
-            let r = row(&t?)?;
+            let (tid, _) = r?;
+            let mut chain = Vec::new();
+            heapam::hot_search(c, loc, tid, |t| {
+                chain.push(t.clone());
+                Ok(false)
+            })?;
+            for t in chain {
+                out.push(scanned(t)?);
+            }
+        }
+        return Ok(out);
+    }
+    for t in storage::HeapScan::shared(c.clone(), loc)? {
+        crate::indexcmds::ctx_check_cancel(ctx)?;
+        out.push(scanned(t?)?);
+    }
+    if index == 0 {
+        return Ok(out);
+    }
+    let (mut dead, live): (Vec<_>, Vec<_>) =
+        (out.into_iter()).partition(|s| matches!(s, Scanned::Dead(_)));
+    let live: Vec<(storage::HeapTuple, Row)> = (live.into_iter())
+        .map(|s| match s {
+            Scanned::Live(t, r) => (t, r),
+            Scanned::Dead(_) => unreachable!(),
+        })
+        .collect();
+    if let Some(ii) = expr {
+        let ecx = crate::copy::bare_cx(ctx);
+        let mut keyed = Vec::with_capacity(live.len());
+        for (t, r) in live {
             let k = ii.values(&ecx, &r)?.unwrap_or_default();
-            keyed.push((k, r));
+            keyed.push((k, t, r));
         }
         let mut err = None;
         types::tsearch::pg_qsort(&mut keyed, &mut |a, b| {
@@ -373,63 +470,53 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
         if let Some(e) = err {
             return Err(e);
         }
-        return Ok(keyed.into_iter().map(|(_, r)| r).collect());
+        dead.extend(keyed.into_iter().map(|(_, t, r)| Scanned::Live(t, r)));
+        return Ok(dead);
     }
-    // plan_cluster_use_sort: a heap scan and a sort when index scans are
-    // off (the cost comparison itself isn't modelled).
-    let use_sort = index != 0
-        && !(ctx.guc.guc().get("enable_indexscan"))
-            .and_then(|v| crate::utility::guc_bool(&v))
-            .unwrap_or(true);
-    if index == 0 || catalog || use_sort {
-        for t in x.scan(loc, &snap)? {
-            crate::indexcmds::ctx_check_cancel(ctx)?;
-            rows.push(row(&t?)?);
-        }
-        if index != 0 {
-            let bt = crate::partsupport::btree(cat, c, index)?;
-            let ind = cat.index(index).unwrap();
-            // tuplesort_begin_cluster: the index's keys, sorted as stock's
-            // tuplesort does (radix sort, abbreviated keys): equal keys
-            // come out in its order
-            let keys = bt
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    let coll = ind.indcollation.get(i).copied().unwrap_or(0);
-                    let proc = cat
-                        .opclass(ind.indclass[i])
-                        .and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
-                        .map_or(0, |p| p.amproc);
-                    let sk = crate::nodes::SortKey {
-                        col: ind.indkey[i] as usize - 1,
-                        cmp_proc: if cat.collated_builtin(proc, coll).is_some() {
-                            0
-                        } else {
-                            proc
-                        },
-                        opfamily: None,
-                        reverse: k.desc,
-                        nulls_first: k.nulls_first,
-                        collation: Some(coll),
-                    };
-                    (sk, k.cmp.clone())
-                })
-                .collect::<Vec<_>>();
-            rows = crate::exec::sort::sort_rows(rows, &keys)?;
-        }
-    } else {
-        let bt = crate::partsupport::btree(cat, c, index)?;
-        for r in BtScan::new(c, &bt, Vec::new(), false) {
-            crate::indexcmds::ctx_check_cancel(ctx)?;
-            let (tid, _) = r?;
-            if let Some(t) = x.fetch_hot(loc, tid, &snap)? {
-                rows.push(row(&t)?);
-            }
-        }
+    let bt = crate::partsupport::btree(cat, c, index)?;
+    let ind = cat.index(index).unwrap();
+    // tuplesort_begin_cluster: the index's keys, sorted as stock's
+    // tuplesort does (radix sort, abbreviated keys): equal keys come out
+    // in its order
+    let keys = bt
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let coll = ind.indcollation.get(i).copied().unwrap_or(0);
+            let proc = cat
+                .opclass(ind.indclass[i])
+                .and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
+                .map_or(0, |p| p.amproc);
+            let sk = crate::nodes::SortKey {
+                col: ind.indkey[i] as usize - 1,
+                cmp_proc: if cat.collated_builtin(proc, coll).is_some() {
+                    0
+                } else {
+                    proc
+                },
+                opfamily: None,
+                reverse: k.desc,
+                nulls_first: k.nulls_first,
+                collation: Some(coll),
+            };
+            (sk, k.cmp.clone())
+        })
+        .collect::<Vec<_>>();
+    // the tuples ride along as a trailing column holding their position
+    let (tups, rows): (Vec<_>, Vec<_>) = live.into_iter().unzip();
+    let mut tups: Vec<Option<storage::HeapTuple>> = tups.into_iter().map(Some).collect();
+    let rows = (rows.into_iter().enumerate())
+        .map(|(n, mut r): (usize, Row)| {
+            r.push(Some(types::Datum::from_i64(n as i64)));
+            r
+        })
+        .collect();
+    for mut r in crate::exec::sort::sort_rows(rows, &keys)? {
+        let n = r.pop().flatten().map_or(0, |d| d.as_i64()) as usize;
+        dead.push(Scanned::Live(tups[n].take().unwrap(), r));
     }
-    Ok(rows)
+    Ok(dead)
 }
 
 /// `rebuild_relation`: mark the index, copy the rows into a new file,
@@ -449,8 +536,9 @@ fn rebuild_relation(
     } else {
         cat
     };
-    let rows = read_rows(ctx, cat, relid, index)?;
-    let (st, mut cur) = cat.rewrite_table(x, relid)?;
+    let k = cutoffs(ctx, cat, relid)?;
+    let rows = read_rows(ctx, cat, relid, index, k.oldest_xmin)?;
+    let (st, mut cur) = cat.rewrite_table_frozen(x, relid, (k.freeze_limit, k.multixact_cutoff))?;
     x.command_counter_increment()?;
     // reindex_relation's REINDEX_REL_SUPPRESS_INDEX_USE: the indexes point
     // into the old file, so catalog writes skip them until rebuilt
@@ -459,11 +547,20 @@ fn rebuild_relation(
     if let Some(rel) = cur.rel(relid) {
         crate::exec::modify::note_fillfactor(x, st.new, rel);
     }
-    for r in &rows {
-        heapam::insert_rewrite(x, st.new, &desc, r)?;
+    let mut rw = storage::rewriteheap::Rewrite::begin(x, st.new, &desc, k)?;
+    let mut num_tuples = 0;
+    for s in &rows {
+        match s {
+            Scanned::Live(t, r) => {
+                num_tuples += 1;
+                rw.tuple(t, r)?;
+            }
+            Scanned::Dead(t) => {
+                rw.dead_tuple(t);
+            }
+        }
     }
-    // rewriteheap.c writes through smgr_bulk_write, not shared buffers
-    x.cluster().bulk_flush(st.new)?;
+    rw.end()?;
     x.command_counter_increment()?;
     crate::tablecmds::note_created(ctx, relid)?;
     // copy_table_data's statistics
@@ -472,7 +569,7 @@ fn rebuild_relation(
         x,
         relid,
         pages,
-        rows.len() as f32,
+        num_tuples as f32,
         Some((0, 0)),
         None,
         false,
@@ -502,6 +599,45 @@ fn rebuild_relation(
         };
     }
     Ok(cur)
+}
+
+/// copy_table_data's `vacuum_get_cutoffs` with all freeze ages 0 (the
+/// whole table is rewritten anyway), `FreezeLimit` and `MultiXactCutoff`
+/// not before the table's relfrozenxid / relminmxid.
+// matches src/backend/commands/repack.c copy_table_data
+fn cutoffs(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+) -> Result<storage::vacuumlazy::Cutoffs> {
+    use storage::multixact::precedes as mxid_precedes;
+    use storage::xact::xid_precedes;
+    let x = ctx.xact;
+    let c = x.cluster();
+    let r = cat.rel(relid).unwrap();
+    let age = |n: &str| ctx.guc.guc().int(n).max(0) as u32;
+    let params = storage::vacuumlazy::Params {
+        freeze_ages: [0; 4],
+        freeze_max_ages: [
+            age("autovacuum_freeze_max_age"),
+            age("autovacuum_multixact_freeze_max_age"),
+        ],
+        relfrozenxid: r.relfrozenxid,
+        relminmxid: r.relminmxid,
+        ..Default::default()
+    };
+    // GetOldestNonRemovableTransactionId(OldHeap): our own snapshot counts
+    // (VACUUM FULL isn't PROC_IN_VACUUM)
+    let oldest = c.oldest_nonremovable(Some(cat.locator(c, relid)?), None);
+    let (mut k, _, warnings) = storage::vacuumlazy::get_cutoffs(c, &params, oldest);
+    warnings.into_iter().for_each(|w| x.notice(w));
+    if r.relfrozenxid >= 3 && xid_precedes(k.freeze_limit, r.relfrozenxid) {
+        k.freeze_limit = r.relfrozenxid;
+    }
+    if r.relminmxid != 0 && mxid_precedes(k.multixact_cutoff, r.relminmxid) {
+        k.multixact_cutoff = r.relminmxid;
+    }
+    Ok(k)
 }
 
 /// VACUUM FULL of one table (`vacuum_rel` → `cluster_rel`).

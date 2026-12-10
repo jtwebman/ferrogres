@@ -1754,6 +1754,19 @@ impl CatalogSnapshot {
         x: &Transaction,
         relid: Oid,
     ) -> Result<(NewStorage, CatalogSnapshot)> {
+        let frozen = (x.snapshot().xmin, x.cluster().oldest_multixact());
+        self.rewrite_table_frozen(x, relid, frozen)
+    }
+
+    /// [`Self::rewrite_table`] whose new file holds rows of xids from
+    /// `frozen` (relfrozenxid, relminmxid) on: CLUSTER / VACUUM FULL keep
+    /// the rows' xmins (repack.c copy_table_data's `FreezeXid`).
+    pub fn rewrite_table_frozen(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        frozen: (u32, u32),
+    ) -> Result<(NewStorage, CatalogSnapshot)> {
         let rel = self.rel_row(relid)?.clone();
         let old = self.locator(x.cluster(), relid)?;
         let backend = old.backend;
@@ -1769,7 +1782,7 @@ impl CatalogSnapshot {
         // TransferPredicateLocksToHeapRelation: the rows get new ctids
         storage::predicate::transfer_to_heap(x.cluster(), &old, &new);
         if relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
-            return self.rewrite_catalog(x, &rel, NewStorage { old, new });
+            return self.rewrite_catalog(x, &rel, NewStorage { old, new }, frozen);
         }
         let cols: Vec<&PgAttribute> = self
             .columns(relid)
@@ -1817,8 +1830,8 @@ impl CatalogSnapshot {
             e.set("reltuples", Some(Datum::from_f32(-1.0)));
             e.set("relallvisible", int4(0));
             e.set("relallfrozen", int4(0));
-            e.set("relfrozenxid", oid(xmin));
-            e.set("relminmxid", oid(mxid));
+            e.set("relfrozenxid", oid(frozen.0));
+            e.set("relminmxid", oid(frozen.1));
         })?;
         // finish_heap_swap: the rewritten rows hold every value.
         cur.update_atts(
@@ -1846,6 +1859,7 @@ impl CatalogSnapshot {
         x: &Transaction,
         rel: &PgClass,
         st: NewStorage,
+        frozen: (u32, u32),
     ) -> Result<(NewStorage, CatalogSnapshot)> {
         let mut rows = self.rows.clone();
         if rel.reltoastrelid != 0 {
@@ -1859,7 +1873,7 @@ impl CatalogSnapshot {
             self.map_relation(x, &mut rows, rel, st.new.rel)?;
         }
         if rel.oid != PG_CLASS {
-            let (xmin, mxid) = (x.snapshot().xmin, x.cluster().oldest_multixact());
+            let (xmin, mxid) = frozen;
             self.update_class(x, &mut rows, rel.oid, |_, e| {
                 if !mapped {
                     e.set("relfilenode", oid(st.new.rel));

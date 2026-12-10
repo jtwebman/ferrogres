@@ -2157,6 +2157,102 @@ fn vacuum_full_concurrent() {
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
+/// P2-73: VACUUM FULL and CLUSTER keep each row's xmin, the versions a
+/// REPEATABLE READ snapshot taken before still sees (its view and its
+/// "could not serialize" over a row updated since, through the rebuilt
+/// update chain, a TOAST value two versions share), the new ctids and
+/// frozen bits (pageinspect), and later VACUUMs find no xid before
+/// relfrozenxid. Same replies as stock, and the same again after ours is
+/// SIGKILLed and recovers (the new files are logged as page images).
+#[test]
+fn rewrite_keeps_headers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let same_xmin = "select count(*) filter (where t.xmin::text = s.x), count(*) \
+                     from rw t join rw_saved s using (id)";
+    let pages = "select lp, t_ctid, t_infomask & 768 = 768 as frozen, \
+                 t_infomask & 2048 <> 0 as xmax_invalid \
+                 from heap_page_items(get_raw_page('rw', 0)) order by lp";
+    let view = "select id, left(v, 8), length(v), ctid from rw order by id";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create extension pageinspect")),
+        (
+            0,
+            Run("create table rw (id int primary key, v text) with (autovacuum_enabled = off)"),
+        ),
+        (
+            0,
+            Run("insert into rw select g, 'v' || g from generate_series(1, 8) g"),
+        ),
+        (0, Run("update rw set v = 'u2' where id = 2")),
+        (0, Run("delete from rw where id = 8")),
+        (
+            0,
+            Run("insert into rw select 10, string_agg(md5(g::text), '') \
+                 from generate_series(1, 300) g"),
+        ),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select 1")),
+        (0, Run("update rw set v = 'u3' where id = 3")),
+        (0, Run("update rw set v = 'u3b' where id = 3")),
+        (0, Run("delete from rw where id = 4")),
+        (0, Run("insert into rw values (9, 'v9')")),
+        (0, Run("update rw set id = 11 where id = 10")),
+        (
+            0,
+            Run("create table rw_saved as select id, xmin::text as x from rw"),
+        ),
+        (0, Run("vacuum full rw")),
+        (0, Run(same_xmin)),
+        (0, Run(view)),
+        (0, Run(pages)),
+        (1, Run(view)),
+        (1, Run("update rw set v = 's1' where id = 3")),
+        (1, Run("rollback")),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select 1")),
+        (0, Run("update rw set v = 'u5' where id = 5")),
+        (0, Run("cluster rw using rw_pkey")),
+        (0, Run(same_xmin)),
+        (0, Run(view)),
+        (0, Run(pages)),
+        (1, Run(view)),
+        (1, Run("update rw set v = 's5' where id = 5")),
+        (1, Run("rollback")),
+        (0, Run("vacuum full rw")),
+        (0, Run(same_xmin)),
+        (0, Run(pages)),
+        (0, Run("vacuum freeze rw")),
+        (0, Run("vacuum full pg_class")),
+        (0, Run("select count(*) from rw")),
+    ];
+    let (stock, mut ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter()
+            .filter(|l| l.contains("could not serialize"))
+            .count()
+            == 2,
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let check = [same_xmin, view, pages].map(|q| format!("{q};\n")).concat();
+    let (want, got) = (
+        psql_sql(&stock, "rw.sql", &check),
+        psql_sql(&ours, "rw.sql", &check),
+    );
+    assert!(!got.contains("ERROR") && got.contains("(0,1)"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

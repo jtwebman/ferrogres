@@ -74,6 +74,7 @@ pub mod nbtree;
 pub mod page;
 pub mod predicate;
 pub mod relmap;
+pub mod rewriteheap;
 pub mod sequence;
 pub mod smgr;
 pub mod spgist;

@@ -614,6 +614,30 @@ fn prepare_freeze(c: &Cluster, t: &HeapTuple, st: &mut Plan) -> Result<bool> {
     Ok((freeze_xmin || xmin_done) && (freeze_xmax || xmax_done))
 }
 
+/// heapam.c `heap_freeze_tuple` (a rewrite's: `OldestXmin` and
+/// `OldestMxact` are the freeze cutoffs of `k`): `t`'s new xmax,
+/// `t_infomask2` and `t_infomask` if it changes.
+pub(crate) fn freeze_tuple(
+    c: &Cluster,
+    t: &HeapTuple,
+    k: &Cutoffs,
+) -> Result<Option<(TransactionId, u16, u16)>> {
+    let lim = (k.freeze_limit, k.multixact_cutoff);
+    let mut st = Plan {
+        cutoffs: Cutoffs {
+            oldest_xmin: k.freeze_limit,
+            oldest_mxact: k.multixact_cutoff,
+            ..*k
+        },
+        freeze_required: true,
+        freeze_rel: lim,
+        nofreeze_rel: lim,
+        ..Plan::default()
+    };
+    prepare_freeze(c, t, &mut st)?;
+    Ok(st.frozen.pop().map(|(_, xmax, im2, im)| (xmax, im2, im)))
+}
+
 /// `heap_page_prune_and_freeze`'s planning: what to do with each line
 /// pointer of page `p` (block `blk`) given the horizon `oldest`.
 fn plan(
