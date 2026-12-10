@@ -108,6 +108,7 @@ pub fn opclass(prosrc: &str) -> Option<Box<dyn GistOpclass>> {
         "inet_gist_consistent" => Box::new(InetOps),
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => Box::new(TsvectorOps {
             siglen: SIGLEN_DEFAULT,
+            enc: "UTF8",
         }),
         "gtsquery_consistent" | "gtsquery_consistent_oldsig" => Box::new(TsqueryOps),
         _ => return None,
@@ -1838,6 +1839,18 @@ const TOAST_INDEX_TARGET: usize = 8160 / 16;
 /// tsvector_ops with signatures of `siglen` bytes.
 pub struct TsvectorOps {
     pub siglen: usize,
+    /// The encoding lexemes are stored (and their CRCs taken) in (P1-350d).
+    pub enc: &'static str,
+}
+
+impl TsvectorOps {
+    /// `crc32` of a lexeme as the database stores it.
+    fn crc(&self, w: &[u8]) -> i32 {
+        match crate::mb::to_server(self.enc, w) {
+            Ok(b) => crate::tsearch::legacy_crc32(&b) as i32,
+            Err(_) => crate::tsearch::legacy_crc32(w) as i32,
+        }
+    }
 }
 
 /// A decoded `SignTSVector` (payload: flag, then CRCs or signature).
@@ -1942,9 +1955,7 @@ impl GistOpclass for TsvectorOps {
     fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
         if leaf {
             let tv = crate::tsearch::tsvector::TsVectorRef::new(v.as_bytes());
-            let mut arr: Vec<i32> = (0..tv.size())
-                .map(|i| crate::tsearch::legacy_crc32(tv.lexeme(i)) as i32)
-                .collect();
+            let mut arr: Vec<i32> = (0..tv.size()).map(|i| self.crc(tv.lexeme(i))).collect();
             arr.sort_unstable();
             arr.dedup();
             // VARSIZE: header, flag, the CRCs
@@ -2104,7 +2115,7 @@ impl GistOpclass for TsvectorOps {
                 let sl = s.len();
                 let mut chk =
                     |_i: usize, o: &crate::tsearch::tsquery::Operand, _d: Option<&mut _>| {
-                        if o.prefix || getbit(s, hashval(o.valcrc, sl)) {
+                        if o.prefix || getbit(s, hashval(self.crc(query.word(o)), sl)) {
                             Ternary::Maybe
                         } else {
                             Ternary::No
@@ -2115,7 +2126,7 @@ impl GistOpclass for TsvectorOps {
             TsKey::Arr(a) => {
                 let mut chk =
                     |_i: usize, o: &crate::tsearch::tsquery::Operand, _d: Option<&mut _>| {
-                        if o.prefix || a.binary_search(&o.valcrc).is_ok() {
+                        if o.prefix || a.binary_search(&self.crc(query.word(o))).is_ok() {
                             Ternary::Maybe
                         } else {
                             Ternary::No

@@ -97,6 +97,8 @@ pub struct GistIndex {
     pub nkey: usize,
     /// Per key column.
     pub ops: Vec<Arc<dyn GistOpclass>>,
+    /// The encoding its INCLUDE text columns are stored in ([`crate::dbenc`]).
+    pub enc: &'static str,
 }
 
 /// A key column value (`None` = NULL).
@@ -217,6 +219,7 @@ impl GistIndex {
         if !leaf {
             comp.truncate(self.nkey);
         }
+        let comp = crate::dbenc::to_disk(|| self.enc, None, &crate::dbenc::no_types, atts, &comp)?;
         nbtree::form_tuple(atts, &comp, (0, TUPLE_IS_VALID))
     }
 
@@ -231,7 +234,15 @@ impl GistIndex {
 
     /// All columns of a leaf tuple, undecompressed.
     pub fn columns(&self, t: &[u8]) -> Result<Vec<Key>> {
-        nbtree::deform(t, &self.atts, self.atts.len())
+        let mut v = nbtree::deform(t, &self.atts, self.atts.len())?;
+        crate::dbenc::from_disk(
+            || self.enc,
+            None,
+            &crate::dbenc::no_types,
+            &self.atts,
+            &mut v,
+        )?;
+        Ok(v)
     }
 
     /// `gistpenalty` (the penalty procs are strict).
