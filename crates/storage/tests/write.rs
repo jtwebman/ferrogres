@@ -783,6 +783,60 @@ fn we_recover_our_crash() {
     assert!(!log.contains("redo starts at"), "{log}");
 }
 
+/// P2-72: a failed write keeps what it was writing for the next checkpoint;
+/// a failed fsync is a PANIC: no later checkpoint (shutdown's included)
+/// succeeds, so crash recovery replays what the kernel may have dropped.
+#[test]
+fn failed_write_or_fsync_loses_nothing() {
+    let Some(s) = Stock::init("fsyncfail") else {
+        return;
+    };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    s.psql("insert into t select g, 'stock' from generate_series(1, 100) g");
+    let t = describe(&s);
+    s.stop();
+
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let ins = |ids: std::ops::RangeInclusive<i32>, name: &str| {
+        let x = Transaction::start(&c);
+        for i in ids {
+            let row = t.row(&[Some(&i.to_string()), Some(name)]);
+            heapam::insert(&x, t.loc, &t.desc, &row).unwrap();
+        }
+        x.commit().unwrap();
+    };
+    // A pg_xact write fails: the checkpoint errors, the page stays dirty.
+    ins(1001..=1100, "clog");
+    c.smgr.fail_once("pg_xact/0000", false);
+    let e = c.checkpoint().unwrap_err();
+    assert_eq!(e.severity, errors::Severity::Error);
+    assert!(e.message.render().starts_with("could not write to file"));
+    c.checkpoint().unwrap();
+
+    // The table's fsync fails: PANIC, and the WAL stays stopped.
+    let path = t.loc.path(storage::Fork::Main);
+    let synced = std::fs::read(s.dir.join(&path)).unwrap();
+    ins(2001..=2050, "after");
+    c.smgr.fail_once(&path, true);
+    let e = c.checkpoint().unwrap_err();
+    assert_eq!(e.severity, errors::Severity::Panic);
+    assert_eq!(
+        e.message.render(),
+        format!("could not fsync file \"{path}\": Input/output error")
+    );
+    assert!(c.checkpoint().is_err());
+    assert!(c.shutdown().is_err());
+    // The kernel dropped the writes the fsync failed on.
+    std::fs::write(s.dir.join(&path), synced).unwrap();
+    std::mem::forget(c);
+
+    let c = Cluster::startup(&s.dir, Default::default(), 16384, &mut |_| {}).unwrap();
+    let c = Arc::new(c);
+    assert_eq!(name_counts(&c, &t), "after|50\nclog|100\nstock|100\n");
+    c.shutdown().unwrap();
+}
+
 /// The records after the last checkpoint of a crashed folder, and the WAL
 /// segment size.
 fn records_after_checkpoint(dir: &Path) -> (Vec<storage::xlogreader::Rec>, u64) {

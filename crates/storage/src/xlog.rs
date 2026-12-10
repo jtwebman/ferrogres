@@ -650,6 +650,13 @@ impl Wal {
         Ok(end)
     }
 
+    /// A PANIC (stock restarts into crash recovery): no WAL from here on,
+    /// so no checkpoint (shutdown's included) passes data that may not be
+    /// on disk, and the next start replays it from the last redo point.
+    pub(crate) fn fail(&mut self, e: PgError) {
+        self.failed.get_or_insert(e);
+    }
+
     /// Start of the last record inserted (`ProcLastRecPtr`).
     pub fn prev(&self) -> Lsn {
         self.prev

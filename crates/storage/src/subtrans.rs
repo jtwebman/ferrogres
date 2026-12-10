@@ -125,9 +125,13 @@ impl Subtrans {
         let mut p = self.lock();
         let dirty = std::mem::take(&mut p.dirty);
         let file = |pageno: u32| format!("pg_subtrans/{:04X}", pageno / SLRU_PAGES_PER_SEGMENT);
-        for &pageno in &dirty {
+        for (k, &pageno) in dirty.iter().enumerate() {
             let off = (pageno % SLRU_PAGES_PER_SEGMENT) as u64 * BLCKSZ as u64;
-            smgr.write_at(&file(pageno), off, &p.pages[&pageno][..])?;
+            if let Err(e) = smgr.write_at(&file(pageno), off, &p.pages[&pageno][..]) {
+                // still dirty: the next checkpoint writes them
+                p.dirty.extend(dirty.iter().skip(k));
+                return Err(e);
+            }
         }
         let mut segs: Vec<String> = dirty.iter().map(|&n| file(n)).collect();
         segs.dedup();

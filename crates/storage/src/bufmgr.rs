@@ -133,6 +133,15 @@ fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `e` as a PANIC, the WAL stopped by it ([`Wal::fail`]).
+fn panic(wal: &SharedWal, mut e: errors::PgError) -> errors::PgError {
+    e.severity = errors::Severity::Panic;
+    if let Some(w) = lk(wal).as_mut() {
+        w.fail(e.clone());
+    }
+    e
+}
+
 fn rd<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -1322,12 +1331,17 @@ impl Pool {
                     let sh = &self.sh;
                     if h.dirty {
                         let mut p = h.page;
-                        // ponytail: a failed write loses the page, as a
-                        // full pool left it no frame (stock errors
-                        // earlier: "no unpinned buffers available").
+                        // A page that can't be written has no frame to
+                        // stay in (stock errors earlier: "no unpinned
+                        // buffers available"): PANIC, so no checkpoint
+                        // passes it and crash recovery restores it.
+                        // ponytail: readers see the old page until the
+                        // server restarts (no PANIC crash-restart yet).
                         let lsn = xlog::page_lsn(&p[..]);
-                        if sh.flush_wal(&sh.smgr, lsn).is_ok() {
-                            let _ = sh.write_page(&sh.smgr, tag, &mut p);
+                        if let Err(e) = (sh.flush_wal(&sh.smgr, lsn))
+                            .and_then(|()| sh.write_page(&sh.smgr, tag, &mut p))
+                        {
+                            panic(&sh.wal, e);
                         }
                         let mut c = lk(&sh.counters);
                         c.evictions += 1;
@@ -1816,7 +1830,7 @@ impl Pool {
 
     /// Write every dirty page and fsync every file written since the last
     /// checkpoint (`BufferSync` + `ProcessSyncRequests`); the WAL must be
-    /// flushed already.
+    /// flushed already. A failed fsync is a PANIC that stops the WAL.
     pub(crate) fn write_dirty(&mut self, smgr: &Smgr) -> Result<()> {
         let n = self.write_frames(smgr, &|_: &Tag| true)?;
         lk(&self.sh.counters).writes += n;
@@ -1824,8 +1838,11 @@ impl Pool {
             .into_iter()
             .collect();
         files.sort_by_key(|t| (t.0.rel, t.1 as u8));
-        for t in &files {
-            smgr.sync_rel(&t.0, t.1)?;
+        for (k, t) in files.iter().enumerate() {
+            if let Err(e) = smgr.sync_rel(&t.0, t.1) {
+                lk(&self.sh.unsynced).extend(&files[k..]);
+                return Err(panic(&self.sh.wal, e));
+            }
         }
         lk(&self.sh.counters).fsyncs += files.len() as u64;
         // (The sizes stay: an extension made since may not be on disk.)
@@ -2060,6 +2077,14 @@ impl Buffers {
     /// Whether the WAL was opened (something was written).
     pub fn wal_open(&self) -> bool {
         lk(&self.wal).is_some()
+    }
+
+    /// `e`; a PANIC stops the WAL ([`Wal::fail`]).
+    pub(crate) fn stop_wal_on_panic(&self, e: errors::PgError) -> errors::PgError {
+        if e.severity == errors::Severity::Panic {
+            return panic(&self.wal, e);
+        }
+        e
     }
 
     /// `XLogInsert` of a record whose blocks are pages in `pool` (all
