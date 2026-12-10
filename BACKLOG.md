@@ -2457,7 +2457,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: with `xml` on, xmlmap.sql matches xmlmap.out; stock test. Then flip `xml` to default on once xml.out and xmlmap.out both match (check regress count doesn't drop).
 
 ### P1-355d XML: XSLT 1.0 subset
-- status: todo
+- status: doing (p1-355d)
 - deps: P1-355b
 - owns: crates/xml (xslt)
 - do: the subset contrib/xml2's tests use: xsl:template/apply-templates/copy/copy-of/element/value-of/param (string params from xslt_process's param list)/strip-space/output (method, indent, omit-xml-declaration), plus the error path for unsupported extension elements ("failed to apply stylesheet"). Hand-written on the crate's tree.
