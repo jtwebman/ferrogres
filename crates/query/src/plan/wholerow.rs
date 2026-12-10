@@ -87,6 +87,21 @@ fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSe
     if nulls.is_empty() {
         return;
     }
+    // The whole-row ROWs in a placeholder's expression (a pulled-up
+    // subquery's output) stay: the placeholder is computed at the scan
+    // and nulled as a whole, and a placeholder can't read another one there.
+    let mut kept = Vec::new();
+    for (i, p) in q.placeholders.iter_mut().enumerate() {
+        let unit = crate::analyze::null_const(p.expr.typ());
+        kept.push((i, std::mem::replace(&mut p.expr, unit)));
+    }
+    replace_rows_in(cat, q, nulls);
+    for (i, e) in kept {
+        q.placeholders[i].expr = e;
+    }
+}
+
+fn replace_rows_in(cat: &catalog::CatalogSnapshot, q: &mut Query, nulls: &BTreeSet<usize>) {
     // the rows referring to them (one of each, at level 0)
     let mut rows: BTreeMap<usize, RowExpr> = BTreeMap::new();
     map_query_rows(q, 0, &mut |r, d| {
