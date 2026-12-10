@@ -8927,8 +8927,14 @@ impl Planner<'_, '_> {
                 self.scan_paths.insert(rti, paths);
             }
         }
+        // (a RESULT member's parameterized path is its Result with the
+        // join clauses: reparameterize_path's T_Result)
         if let Some(scans) = scans
-            && scans.len() == self.inh[&rti].len()
+            && scans.len()
+                + (self.inh[&rti].iter())
+                    .filter(|c| self.result_member(c.rti))
+                    .count()
+                == self.inh[&rti].len()
         {
             self.param_inh.insert(rti, (scans, qual));
         }

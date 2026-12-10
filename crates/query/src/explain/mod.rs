@@ -1040,12 +1040,13 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 }
                 p = child;
             }
-            // a join computing PlaceHolderVars
+            // a join computing PlaceHolderVars (over an appendrel: a
+            // Result, as Append can't project)
             Plan::Project {
                 tlist,
                 layout,
                 child,
-            } => {
+            } if !projects_append(tlist, &[], child) => {
                 if proj.is_none() {
                     proj_layout = Some(&layout[..]);
                 }
@@ -1822,16 +1823,23 @@ impl<'a> Ex<'a> {
         for sp in sps {
             self.nestloop_params(&sp.plan, sp.level);
         }
+        // (before the children too: a lower loop's referent can read this
+        // loop's parameter, as a PlaceHolderVar computed over its inner
+        // side's parameterized path)
+        let own = |ex: &Self| {
+            if let Plan::NestLoop { params, outer, .. } = sh.p {
+                for (id, e) in params {
+                    let s = ex.referent(e, outer, sh.lvl);
+                    ex.params.borrow_mut().insert(*id, s);
+                }
+            }
+        };
+        own(self);
         for (c, l, _) in self.children(&sh) {
             self.nestloop_params(c, l);
         }
         // (after the children: a referent can read a lower loop's parameter)
-        if let Plan::NestLoop { params, outer, .. } = sh.p {
-            for (id, e) in params {
-                let s = self.referent(e, outer, sh.lvl);
-                self.params.borrow_mut().insert(*id, s);
-            }
-        }
+        own(self);
     }
 
     fn prescan(&mut self, p: &Plan, lvl: usize, used: &mut HashSet<(usize, usize)>) {
@@ -3559,6 +3567,10 @@ impl<'a> Ex<'a> {
                     })
                     .collect()
             }
+            // a join's PlaceHolderVars over an Append ([`shown_junk`])
+            None if let Plan::Project { tlist, child, .. } = sh.p => (tlist.iter())
+                .map(|e| self.deparse(e, child, sh.lvl, prefix, false))
+                .collect(),
             None if let Plan::Result {
                 tlist, child: None, ..
             } = sh.p =>

@@ -771,6 +771,15 @@ impl Planner<'_, '_> {
         Ok(out)
     }
 
+    /// UNION ALL member `crti` is a RESULT one (a pulled-up FROM-less
+    /// leaf): a Result of no input.
+    pub(super) fn result_member(&self, crti: usize) -> bool {
+        matches!(
+            self.union_subs.get(&crti).map(|v| &v[..]),
+            Some([(Plan::Result { child: None, .. }, _)])
+        )
+    }
+
     /// A member's scan parts: `cols` and `qual` over its columns
     /// (`set_append_rel_size`'s translated `baserestrictinfo`).
     fn member_scan(

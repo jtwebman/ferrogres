@@ -392,3 +392,37 @@ where ss.x::text is not null
 group by rollup (ss.x) order by 1;
 select x, count(*) from j9_i4 a left join ((select 1 as x) s cross join j9_i4 b)
   on a.f1 = b.f1 group by rollup(x) order by 1;
+-- a parameterized Append over a UNION ALL with a FROM-less member: its
+-- Result gated by the join clause (reparameterize_path's T_Result); the
+-- LATERAL subquery's PHV computed in a Result over it, inside a
+-- parameterized join (param_source_rels' lateral_relids)
+create table j9_t (i int primary key);
+explain (verbose, costs off)
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from j9_t union all select 0)
+             join (select 1 as j limit 1) on i = j)
+         right join (select 2 as x) on true
+         join (select 3 as y) on i is not null
+     ),
+     lateral (select k as kl limit 1);
+insert into j9_t values (0), (1), (2);
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from j9_t union all select 0)
+             join (select 1 as j limit 1) on i = j)
+         right join (select 2 as x) on true
+         join (select 3 as y) on i is not null
+     ),
+     lateral (select k as kl limit 1);
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from j9_t union all select 1)
+             join (select 1 as j limit 1) on i = j)
+         right join (select 2 as x) on true
+         join (select 3 as y) on i is not null
+     ),
+     lateral (select k as kl limit 1);
