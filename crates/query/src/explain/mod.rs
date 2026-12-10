@@ -758,6 +758,8 @@ pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> boo
         Plan::MergeJoin { .. } => !en.mergejoin,
         Plan::Material { .. } => !en.material,
         Plan::Memoize { .. } => !en.memoize,
+        // cost_gather_merge (PGS_GATHER_MERGE)
+        Plan::Gather { merge, .. } => !merge.is_empty() && !en.gathermerge,
         // cost_agg / create_setop_path
         Plan::Agg {
             hashed: Some(_), ..
@@ -1175,13 +1177,34 @@ fn projection_capable(p: &Plan) -> bool {
     )
 }
 
+/// matches createplan.c `is_projection_capable_plan` (an Incremental Sort
+/// is not in its list).
+fn can_project(p: &Plan) -> bool {
+    !matches!(
+        p,
+        Plan::Hash { .. }
+            | Plan::Material { .. }
+            | Plan::Memoize { .. }
+            | Plan::Sort { presorted: 0, .. }
+            | Plan::Unique { .. }
+            | Plan::SetOp { .. }
+            | Plan::LockRows { .. }
+            | Plan::Limit { .. }
+            | Plan::ModifyTable { .. }
+            | Plan::Append { .. }
+            | Plan::RecursiveUnion { .. }
+            | Plan::ProjectSet { .. }
+    )
+}
+
 /// A Sort's computed keys are its input's columns (prepare_sort_from_pathkeys
 /// adjusts a projection-capable input's tlist in place; a folded projection
-/// counts as its child's).
+/// counts as its child's). Else stock injects a Result computing them
+/// (inject_projection_plan), [`Ex::injected_result`].
 fn sort_computes_keys(child: &Plan) -> bool {
     match child {
-        Plan::Project { child, .. } => projection_capable(child),
-        c => virtual_member(c).is_some() || projection_capable(c),
+        Plan::Project { child, .. } => can_project(child),
+        c => virtual_member(c).is_some() || can_project(c),
     }
 }
 
@@ -3046,6 +3069,7 @@ impl<'a> Ex<'a> {
             }
         }
         let child_flags = self.child_flags(p, flags, lvl);
+        let sort_flags = flags;
         for (i, (c, l, rel)) in self.children(&sh).into_iter().enumerate() {
             let f = child_flags.get(i).copied().unwrap_or(CP_EXACT_TLIST);
             kids.push((c, l, rel, None, l != lvl, f));
@@ -3089,7 +3113,16 @@ impl<'a> Ex<'a> {
                 if let Some(o) = nl {
                     self.nl_outer.borrow_mut().push((o, lvl));
                 }
-                self.node(c, l, Some(rel), name, top, flags);
+                match p {
+                    Plan::Sort { exprs, child, .. }
+                        if !exprs.is_empty()
+                            && std::ptr::eq(c, &**child)
+                            && !sort_computes_keys(child) =>
+                    {
+                        self.injected_result(&sh, sort_flags, exprs, c, l, flags)
+                    }
+                    _ => self.node(c, l, Some(rel), name, top, flags),
+                }
                 if nl.is_some() {
                     self.nl_outer.borrow_mut().pop();
                 }
@@ -3097,6 +3130,70 @@ impl<'a> Ex<'a> {
             self.mult = saved;
             self.out.close_group("Plans", false);
         }
+        if text {
+            self.out.indent = save_indent;
+        }
+        self.out.close_group("Plan", true);
+    }
+
+    /// The Result stock puts between a Sort computing keys `exprs` and its
+    /// input `c` that can't project (createplan.c prepare_sort_from_pathkeys
+    /// -> inject_projection_plan): the Sort's columns, then the keys, at the
+    /// input's cost. ponytail: no pg_overexplain plan node id of its own.
+    fn injected_result(
+        &mut self,
+        sort: &Shown<'a>,
+        sort_flags: u8,
+        exprs: &'a [Expr],
+        c: &'a Plan,
+        lvl: usize,
+        flags: u8,
+    ) {
+        let text = self.out.format == Format::Text;
+        self.out.open_group("Plan", None, true);
+        let save_indent = self.out.indent;
+        if text {
+            self.out.indent_text();
+            self.out.buf.push_str("->  Result");
+            self.out.indent += 3;
+        } else {
+            self.out.text("Node Type", "Result");
+            self.out.text("Parent Relationship", "Outer");
+            self.out.boolean("Parallel Aware", false);
+            self.out.boolean("Async Capable", false);
+        }
+        if self.opts.costs {
+            let est = self.est(c, lvl);
+            if text {
+                self.out.buf.push_str(&format!(
+                    "  (cost={:.2}..{:.2} rows={:.0} width={})",
+                    est.startup, est.total, est.rows, est.width
+                ));
+            } else {
+                self.out.float("Startup Cost", None, est.startup, 2);
+                self.out.float("Total Cost", None, est.total, 2);
+                self.out.float("Plan Rows", None, est.rows, 0);
+                self.out.integer("Plan Width", None, est.width as i64);
+            }
+        }
+        if self.opts.analyze {
+            self.show_actual(&shown(c, lvl));
+        }
+        if text {
+            self.out.buf.push('\n');
+        } else {
+            self.out.boolean("Disabled", false);
+        }
+        if self.opts.verbose {
+            let mut items = self.tlist_items(sort, sort_flags);
+            items.truncate(items.len().saturating_sub(exprs.len()));
+            let prefix = self.rtable_size > 1;
+            items.extend(exprs.iter().map(|e| self.deparse(e, c, lvl, prefix, false)));
+            self.out.list("Output", &items);
+        }
+        self.out.open_group("Plans", Some("Plans"), false);
+        self.node(c, lvl, Some("Outer"), None, false, flags);
+        self.out.close_group("Plans", false);
         if text {
             self.out.indent = save_indent;
         }
@@ -3423,20 +3520,24 @@ impl<'a> Ex<'a> {
 
     /// `show_plan_tlist`.
     fn show_tlist(&mut self, sh: &Shown<'a>, flags: u8) {
+        let items = self.tlist_items(sh, flags);
+        if !items.is_empty() {
+            self.out.list("Output", &items);
+        }
+    }
+
+    /// The items [`Self::show_tlist`] shows.
+    fn tlist_items(&mut self, sh: &Shown<'a>, flags: u8) -> Vec<String> {
         if matches!(sh.p, Plan::Append { .. } | Plan::RecursiveUnion { .. })
             || matches!(sh.p, Plan::ModifyTable { returning, .. } if returning.is_empty())
         {
-            return;
+            return Vec::new();
         }
         let prefix = self.rtable_size > 1;
         if let Some(tl) = self.physical_tlist(sh, flags) {
-            let items: Vec<String> = (tl.iter())
+            return (tl.iter())
                 .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false))
                 .collect();
-            if !items.is_empty() {
-                self.out.list("Output", &items);
-            }
-            return;
         }
         let jrels = Self::join_rels(sh.p);
         // (a join only the columns needed above it: build_joinrel_tlist)
@@ -3537,11 +3638,10 @@ impl<'a> Ex<'a> {
                     _ => None,
                 };
                 let keys = sh.p.layout();
-                // (a Sort's computed keys: references to its input's)
+                // (a Sort's computed keys: references to its input's, or
+                // to its injected Result's)
                 let extra = match sh.p {
-                    Plan::Sort { exprs, child, .. }
-                        if keys.len() == n && sort_computes_keys(child) =>
-                    {
+                    Plan::Sort { exprs, child, .. } if keys.len() == n && !exprs.is_empty() => {
                         child.layout().len()..child.layout().len() + exprs.len()
                     }
                     _ => 0..0,
@@ -3689,9 +3789,7 @@ impl<'a> Ex<'a> {
                 });
             }
         }
-        if !items.is_empty() {
-            self.out.list("Output", &items);
-        }
+        items
     }
 
     /// The quals, keys and other details of each node type.

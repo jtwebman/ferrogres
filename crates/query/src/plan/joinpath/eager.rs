@@ -619,7 +619,8 @@ impl Solver<'_, '_> {
             };
             Path {
                 par_unsafe: true,
-                disabled,
+                // (cost_gather_merge: PGS_GATHER_MERGE)
+                disabled: disabled + (merge.is_some() && !self.en.gathermerge) as u32,
                 est,
                 shape: Rc::new(Shape::Gather {
                     child: p.shape.clone(),

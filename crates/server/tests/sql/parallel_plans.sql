@@ -220,6 +220,17 @@ explain select count(*) from pix join pmj on pix.a = pmj.a where pmj.b < 10;
 explain (costs off) select pix.b, pmj.b from pix join pmj on pix.a = pmj.a where pmj.b < 10 order by pix.b;
 reset enable_hashjoin;
 reset enable_mergejoin;
+-- P1-352: enable_gathermerge = off disables Gather Merge (cost_gather_merge):
+-- a Sort over a Gather instead, for a scan, a join and a grouping
+set enable_gathermerge = off;
+explain (costs off) select * from pp order by a;
+explain select * from pp order by a;
+explain (costs off) select b, count(*) from pp group by b order by b;
+explain (costs off) select pix.b, pmj.b from pix join pmj on pix.a = pmj.a where pmj.b < 10 order by pix.b;
+set enable_hashagg = off;
+explain (costs off) select b, count(*) from pp group by b;
+reset enable_hashagg;
+reset enable_gathermerge;
 alter table pix reset (parallel_workers);
 reset parallel_setup_cost;
 reset parallel_tuple_cost;

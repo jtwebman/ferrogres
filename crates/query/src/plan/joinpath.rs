@@ -4629,11 +4629,13 @@ impl<'a> Solver<'_, 'a> {
         let deny = self.rel_advice(&rel.relids).0;
         let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
             let w = self.workers(&p.shape);
-            let off = deny
-                & match merge {
-                    None => crate::plan_advice::PGS_GATHER,
-                    Some(_) => crate::plan_advice::PGS_GATHER_MERGE,
-                };
+            let gm_off = (merge.is_some() && !self.en.gathermerge) as u8;
+            let off = gm_off
+                | deny
+                    & match merge {
+                        None => crate::plan_advice::PGS_GATHER,
+                        Some(_) => crate::plan_advice::PGS_GATHER_MERGE,
+                    };
             let (est, disabled, keys) = match &merge {
                 None => (cp.gather(p.est, w, rows), p.disabled, Vec::new()),
                 Some((k, false)) => (cp.gather_merge(p.est, w, rows), p.disabled, k.clone()),
@@ -8809,8 +8811,9 @@ impl Builder<'_> {
         p
     }
 
-    fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
+    fn sort(&self, mut child: Plan, keys: &[Pk]) -> Plan {
         let (sk, exprs) = self.sort_keys(&child.layout(), keys, |_| true);
+        super::mark_sort_input(&mut child, &exprs);
         Plan::Sort {
             keys: sk,
             exprs,

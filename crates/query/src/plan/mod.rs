@@ -4257,6 +4257,16 @@ fn mark_projecting_scan(p: &mut Plan, junk: bool) {
     }
 }
 
+/// A Sort computing keys over a Subquery Scan: they join the scan's target
+/// list (createplan.c prepare_sort_from_pathkeys), so it is not trivial.
+pub(crate) fn mark_sort_input(child: &mut Plan, exprs: &[Expr]) {
+    if let Plan::SubqueryScan { projects, .. } = child
+        && !exprs.is_empty()
+    {
+        *projects = true;
+    }
+}
+
 fn has_sublink(e: &Expr) -> bool {
     matches!(e, Expr::SubLink(_)) || e.children().into_iter().any(has_sublink)
 }
@@ -5572,6 +5582,7 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
             // the partial plan's disabled nodes but its scan (a partial
             // seq scan, made only when it's no worse than the others)
             Plan::Gather { child, .. } => {
+                n += crate::explain::node_disabled(p, en) as u32;
                 return n + tree_disabled(child, en).saturating_sub(!en.seqscan as u32);
             }
             _ => return n,
