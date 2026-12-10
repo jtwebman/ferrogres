@@ -1,0 +1,15 @@
+[package]
+name = "hello_ext"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# An example extension as it would live in its own repository: it depends
+# on `ext` only, and a server build links it in by listing its LIBRARY
+# (crates/server/src/main.rs `libraries`), contrib untouched.
+[dependencies]
+ext = { path = ".." }
+
+[lints]
+workspace = true

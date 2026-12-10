@@ -162,6 +162,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hello_ext"
+version = "0.1.0"
+dependencies = [
+ "ext",
+]
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -279,6 +286,7 @@ dependencies = [
  "errors",
  "ext",
  "guc",
+ "hello_ext",
  "parser",
  "plpgsql",
  "query",

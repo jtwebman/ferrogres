@@ -1053,3 +1053,27 @@ fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
     }
     set(g, "huge_pages_status", "off".into());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An extension crate outside contrib (crates/ext/hello, on the public
+    /// API only) registers by being listed with the build's libraries.
+    #[test]
+    fn linked_extension_registers() {
+        let libs = [libraries(), vec![hello_ext::LIBRARY]].concat();
+        let libs = Arc::new(ext::Libraries::new(libs));
+        let db = ext::Database::default();
+        let Some(ext::Function::Strict(f)) = libs.lookup(db, "$libdir/hello", "hello_add_one")
+        else {
+            panic!("hello_add_one not registered");
+        };
+        assert_eq!(f(&[ext::Datum::from_i32(41)]).unwrap().as_i32(), 42);
+        assert!(query::funccmds::library_loadable(&libs, "$libdir/hello"));
+        let mut g = Guc::new();
+        query::modules::load(&libs, &mut g, "hello");
+        assert!(g.is_loaded("hello"));
+        assert_eq!(g.show("hello.step").unwrap().1, "1");
+    }
+}
