@@ -50,7 +50,10 @@ pub enum Kind {
     Text(String),
     CData(String),
     Comment(String),
-    Pi { target: String, data: Option<String> },
+    Pi {
+        target: String,
+        data: Option<String>,
+    },
     /// An entity reference left in place (`&nbsp;` with an unread DTD).
     EntityRef(String),
     DocType(DocType),

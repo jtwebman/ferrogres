@@ -178,6 +178,7 @@ pub enum ExprState {
     JsonCtor(Box<super::sqljson::JsonCtor>),
     JsonExpr(Box<super::sqljson::JsonExprState>),
     JsonIs(Box<super::sqljson::JsonIs>),
+    Xml(Box<super::xmlfuncs::XmlState>),
 }
 
 /// A compiled [`SubPlan`] (`SubPlanState`, nodeSubplan.c). The plan is
@@ -1594,20 +1595,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
         Expr::NextValue(n) => ExprState::NextValue(n.seqid, n.type_id),
-        // ExecEvalXmlExpr IS_DOCUMENT: null in, null out; else xml_is_document,
-        // which without libxml is NO_XML_SUPPORT.
-        Expr::XmlExpr(x) => ExprState::Native(Box::new(NativeCall {
-            f: |_, _| Err(super::typeio::no_xml_support()),
-            strict: true,
+        Expr::XmlExpr(x) => ExprState::Xml(Box::new(super::xmlfuncs::XmlState {
+            x: (**x).clone(),
             args: x
                 .args
                 .iter()
                 .map(|a| compile(cat, a, layout))
                 .collect::<Result<_>>()?,
-            argtypes: vec![142],
-            rettype: types::typoid::BOOL,
-            variadic: false,
-            collation: 0,
+            argtypes: x.args.iter().map(Expr::typ).collect(),
         })),
         Expr::CurrentOf(c) => {
             use super::typeio::oid::TID;
@@ -2103,6 +2098,7 @@ impl ExprState {
             ExprState::JsonCtor(j) => j.eval(row, cx, case)?,
             ExprState::JsonIs(j) => j.eval(row, cx, case)?,
             ExprState::JsonExpr(j) => j.eval(row, cx, case)?,
+            ExprState::Xml(x) => x.eval(row, cx, case)?,
             // ExecEvalConstraintNotNull, ExecEvalConstraintCheck
             ExprState::Domain {
                 arg,

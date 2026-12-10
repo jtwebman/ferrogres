@@ -297,6 +297,10 @@ pub struct DateTimeConfig {
     /// WARNINGs raised by functions that only see this config (jsonpath
     /// datetime precision); the executor moves them to the session's notices.
     pub warnings: Arc<std::sync::Mutex<Vec<errors::PgError>>>,
+    /// The `xmloption` GUC is DOCUMENT (else CONTENT), for xml input.
+    pub xmloption_document: bool,
+    /// The `xmlbinary` GUC is hex (else base64).
+    pub xmlbinary_hex: bool,
 }
 
 impl Default for DateTimeConfig {
@@ -318,6 +322,8 @@ impl Default for DateTimeConfig {
             custom_gucs: Vec::new(),
             case_mode: crate::CaseMode::C,
             warnings: Default::default(),
+            xmloption_document: false,
+            xmlbinary_hex: false,
         }
     }
 }
@@ -512,6 +518,8 @@ impl DateTimeConfig {
             custom_gucs: Vec::new(),
             case_mode: crate::CaseMode::C,
             warnings: Default::default(),
+            xmloption_document: false,
+            xmlbinary_hex: false,
         }
     }
 }

@@ -16,6 +16,11 @@ pgclient = { path = "../pgclient" }
 storage = { path = "../storage" }
 types = { path = "../types" }
 uca = { path = "../uca" }
+xml = { path = "../xml", optional = true }
+
+[features]
+# the xml type and SQL/XML functions (stock built --with-libxml)
+xml = ["dep:xml", "types/xml"]
 
 [dev-dependencies]
 wire = { path = "../wire" }

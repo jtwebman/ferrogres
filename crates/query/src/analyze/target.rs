@@ -42,6 +42,18 @@ fn figure_colname_internal(n: &Node) -> Option<(String, u8)> {
         Node::JsonParseExpr(_) => s("json", 2),
         Node::JsonScalarExpr(_) => s("json_scalar", 2),
         Node::JsonSerializeExpr(_) => s("json_serialize", 2),
+        // SQL/XML functions act like regular functions
+        Node::XmlExpr(x) => match x.op {
+            ast::XmlExprOp::Concat => s("xmlconcat", 2),
+            ast::XmlExprOp::Element => s("xmlelement", 2),
+            ast::XmlExprOp::Forest => s("xmlforest", 2),
+            ast::XmlExprOp::Parse => s("xmlparse", 2),
+            ast::XmlExprOp::Pi => s("xmlpi", 2),
+            ast::XmlExprOp::Root => s("xmlroot", 2),
+            ast::XmlExprOp::Serialize => s("xmlserialize", 2),
+            ast::XmlExprOp::Document => None,
+        },
+        Node::XmlSerialize(_) => s("xmlserialize", 2),
         Node::JsonFuncExpr(f) => s(
             match f.op {
                 ast::JsonExprOp::Exists => "json_exists",

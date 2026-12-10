@@ -45,6 +45,7 @@ pub mod wait_events;
 pub mod walfuncs;
 pub mod window;
 pub mod xidfuncs;
+pub mod xmlfuncs;
 
 use crate::nodes::{Plan, SetOpKind, SortKey};
 use errors::{PgError, Result, error, sqlstate};

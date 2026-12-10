@@ -32,12 +32,18 @@ fn errors() {
          line 1: attributes construct error\n<a><b x=1/></a>\n        ^\n\
          line 1: Couldn't find end of Start Tag b line 1\n<a><b x=1/></a>\n        ^"
     );
-    assert_eq!(detail("<a>", C), "line 1: Premature end of data in tag a line 1\n<a>\n   ^");
+    assert_eq!(
+        detail("<a>", C),
+        "line 1: Premature end of data in tag a line 1\n<a>\n   ^"
+    );
     assert_eq!(
         detail("<a b=\"1\" b=\"2\"/>", C),
         "line 1: Attribute b redefined\n<a b=\"1\" b=\"2\"/>\n              ^"
     );
-    assert_eq!(detail("</a>", C), "line 1: chunk is not well balanced\n</a>\n^");
+    assert_eq!(
+        detail("</a>", C),
+        "line 1: chunk is not well balanced\n</a>\n^"
+    );
     assert_eq!(
         detail("<a>]]></a>", C),
         "line 1: Sequence ']]>' not allowed in content\n<a>]]></a>\n   ^"
@@ -47,7 +53,10 @@ fn errors() {
         "line 1: CharRef: invalid hexadecimal value\n<a>&#xZ;</a>\n      ^\n\
          line 1: xmlParseCharRef: invalid xmlChar value 0\n<a>&#xZ;</a>\n      ^"
     );
-    assert_eq!(detail("<?XML x?>", C), "line 1: Invalid PI name\n<?XML x?>\n     ^");
+    assert_eq!(
+        detail("<?XML x?>", C),
+        "line 1: Invalid PI name\n<?XML x?>\n     ^"
+    );
     assert_eq!(
         detail("<a><!-- a -- b --></a>", C),
         "line 1: Double hyphen within comment: <!-- a \n<a><!-- a -- b --></a>\n          ^"
@@ -88,21 +97,33 @@ fn ser(s: &str, opt: XmlOption) -> String {
 #[test]
 fn indent() {
     assert_eq!(
-        ser("<foo><bar><val x=\"y\">42</val><val x=\"y\">text node<val>73</val></val></bar></foo>", D),
+        ser(
+            "<foo><bar><val x=\"y\">42</val><val x=\"y\">text node<val>73</val></val></bar></foo>",
+            D
+        ),
         "<foo>\n  <bar>\n    <val x=\"y\">42</val>\n    <val x=\"y\">text node<val>73</val></val>\n  </bar>\n</foo>"
     );
     assert_eq!(ser("<!DOCTYPE a><a/>", C), "<!DOCTYPE a>\n<a/>\n");
-    assert_eq!(ser("<foo>   <bar></bar>    </foo>", D), "<foo>\n  <bar/>\n</foo>");
+    assert_eq!(
+        ser("<foo>   <bar></bar>    </foo>", D),
+        "<foo>\n  <bar/>\n</foo>"
+    );
     assert_eq!(
         ser("text node<foo>    <bar></bar>   </foo>", C),
         "text node\n<foo>\n  <bar/>\n</foo>"
     );
     assert_eq!(ser("  ", C), "  ");
     assert_eq!(
-        ser("<?xml version=\"1.0\" encoding=\"UTF-8\"?><foo><bar><val>73</val></bar></foo>", D),
+        ser(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><foo><bar><val>73</val></bar></foo>",
+            D
+        ),
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<foo>\n  <bar>\n    <val>73</val>\n  </bar>\n</foo>"
     );
-    assert_eq!(ser("<foo a=\"é\">é\r\nx</foo>", C), "<foo a=\"é\">&#xE9;\nx</foo>");
+    assert_eq!(
+        ser("<foo a=\"é\">é\r\nx</foo>", C),
+        "<foo a=\"é\">&#xE9;\nx</foo>"
+    );
     assert!(serialize("", D, true, &mut Vec::new()).is_err());
 }
 
@@ -114,14 +135,26 @@ fn helpers() {
     );
     assert_eq!(element("foo", &[], &[String::new()]), "<foo></foo>");
     assert_eq!(element("foo", &[], &[]), "<foo/>");
-    assert_eq!(map_sql_identifier_to_xml_name("foo bar", false, false), "foo_x0020_bar");
-    assert_eq!(map_sql_identifier_to_xml_name(":one:", true, false), "_x003A_one_x003A_");
+    assert_eq!(
+        map_sql_identifier_to_xml_name("foo bar", false, false),
+        "foo_x0020_bar"
+    );
+    assert_eq!(
+        map_sql_identifier_to_xml_name(":one:", true, false),
+        "_x003A_one_x003A_"
+    );
     assert_eq!(map_xml_name_to_sql_identifier("foo_x0020_bar"), "foo bar");
     assert_eq!(
-        concat(&["<?xml version=\"1.1\"?><foo/>", "<?xml version=\"1.1\" standalone=\"no\"?><bar/>"]),
+        concat(&[
+            "<?xml version=\"1.1\"?><foo/>",
+            "<?xml version=\"1.1\" standalone=\"no\"?><bar/>"
+        ]),
         "<?xml version=\"1.1\"?><foo/><bar/>"
     );
-    assert_eq!(root("<foo/>", None, 0), "<?xml version=\"1.0\" standalone=\"yes\"?><foo/>");
+    assert_eq!(
+        root("<foo/>", None, 0),
+        "<?xml version=\"1.0\" standalone=\"yes\"?><foo/>"
+    );
     assert_eq!(out("<?xml version=\"1.0\"?>\n<foo/>"), "<foo/>");
     assert_eq!(base64(b"abcd"), "YWJjZA==");
     assert_eq!(binhex(&[0xab, 1]), "AB01");

@@ -182,7 +182,10 @@ fn chop(s: &mut String) {
 
 /// One error as xml_errorHandler formats it.
 pub(crate) fn format_diag(s: &[u8], pos: usize, msg: &str) -> String {
-    let line = 1 + s[..pos.min(s.len())].iter().filter(|&&b| b == b'\n').count();
+    let line = 1 + s[..pos.min(s.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
     let mut b = format!("line {line}: {msg}");
     chop(&mut b);
     b.push('\n');
@@ -217,7 +220,9 @@ fn has_scheme(s: &str) -> bool {
     let sch = &s.as_bytes()[..i];
     !sch.is_empty()
         && sch[0].is_ascii_alphabetic()
-        && sch.iter().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c))
+        && sch
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c))
 }
 
 impl<'a> Parser<'a> {
@@ -384,7 +389,10 @@ impl<'a> Parser<'a> {
     }
     /// xmlParseNCName.
     fn parse_ncname(&mut self) -> Option<String> {
-        self.parse_name_with(|c| c != 0x3A && is_name_start(c), |c| c != 0x3A && is_name_char(c))
+        self.parse_name_with(
+            |c| c != 0x3A && is_name_start(c),
+            |c| c != 0x3A && is_name_char(c),
+        )
     }
     /// xmlParseNmtoken.
     fn parse_nmtoken(&mut self) -> Option<String> {
@@ -519,7 +527,10 @@ impl<'a> Parser<'a> {
             if self.standalone == 1 || (!self.has_external_subset && !self.has_pe_refs) {
                 self.fatal(&format!("Entity '{name}' not defined\n"));
             } else {
-                self.report(DiagKind::UndeclaredEntity, &format!("Entity '{name}' not defined\n"));
+                self.report(
+                    DiagKind::UndeclaredEntity,
+                    &format!("Entity '{name}' not defined\n"),
+                );
                 if !self.in_subset && !in_attr {
                     self.add(Kind::EntityRef(name));
                 }
@@ -554,7 +565,9 @@ impl<'a> Parser<'a> {
             self.fatal("Detected an entity reference loop\n");
             return;
         }
-        let Some(Entity { value, .. }) = self.entities.get(name).cloned() else { return };
+        let Some(Entity { value, .. }) = self.entities.get(name).cloned() else {
+            return;
+        };
         let mut it = value.char_indices().peekable();
         while let Some((i, ch)) = it.next() {
             if ch == '&' {
@@ -581,7 +594,11 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             }
-            out.push(if matches!(ch, '\t' | '\n' | '\r') { ' ' } else { ch });
+            out.push(if matches!(ch, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                ch
+            });
         }
     }
 
@@ -598,7 +615,9 @@ impl<'a> Parser<'a> {
             }
             return;
         }
-        let Some(r) = self.parse_entity_ref(false) else { return };
+        let Some(r) = self.parse_entity_ref(false) else {
+            return;
+        };
         if !self.well_formed {
             return;
         }
@@ -686,7 +705,9 @@ impl<'a> Parser<'a> {
 
     fn emit_text(&mut self, start: usize, end: usize, check_blank: bool, known_blank: bool) {
         let text = &self.s[start..end];
-        let text_s = String::from_utf8_lossy(text).replace("\r\n", "\n").replace('\r', "\n");
+        let text_s = String::from_utf8_lossy(text)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         if !self.keep_blanks && check_blank {
             if self.are_blanks(text, known_blank) {
                 return;
@@ -1075,7 +1096,9 @@ impl<'a> Parser<'a> {
         };
         self.skip_blanks();
         if self.c() != b'=' {
-            self.fatal(&format!("Specification mandates value for attribute {name}\n"));
+            self.fatal(&format!(
+                "Specification mandates value for attribute {name}\n"
+            ));
             return None;
         }
         self.pos += 1;
@@ -1104,7 +1127,10 @@ impl<'a> Parser<'a> {
         if !valid_uri(url) {
             self.ns_err(&format!("{q}'{url}' is not a valid URI\n"));
         } else if prefix.is_none() && !has_scheme(url) {
-            self.report(DiagKind::NamespaceWarning, &format!("{q}URI {url} is not absolute\n"));
+            self.report(
+                DiagKind::NamespaceWarning,
+                &format!("{q}URI {url} is not absolute\n"),
+            );
         }
     }
 
@@ -1298,7 +1324,9 @@ impl<'a> Parser<'a> {
         if self.c() == b'>' {
             self.pos += 1;
         } else {
-            self.fatal(&format!("Couldn't find end of Start Tag {local} line {line}\n"));
+            self.fatal(&format!(
+                "Couldn't find end of Start Tag {local} line {line}\n"
+            ));
             self.end_element(ns, pushed);
             return -1;
         }
@@ -1781,7 +1809,9 @@ impl<'a> Parser<'a> {
             return self.fatal("xmlParseEntityDecl: no name\n");
         };
         if name.contains(':') {
-            self.ns_err(&format!("colons are forbidden from entities names '{name}'\n"));
+            self.ns_err(&format!(
+                "colons are forbidden from entities names '{name}'\n"
+            ));
         }
         if self.skip_blanks() == 0 {
             self.fatal("Space required after the entity name\n");
@@ -1855,7 +1885,9 @@ impl<'a> Parser<'a> {
         }
         self.skip_blanks();
         if self.c() != b'>' {
-            self.fatal(&format!("xmlParseEntityDecl: entity {name} not terminated\n"));
+            self.fatal(&format!(
+                "xmlParseEntityDecl: entity {name} not terminated\n"
+            ));
             self.halt();
             return;
         }

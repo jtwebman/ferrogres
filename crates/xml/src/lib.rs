@@ -297,7 +297,10 @@ pub fn parse(
         decl = parse_xml_decl(data).map_err(|c| {
             decl_error(
                 c,
-                error!(sqlstate::INVALID_XML_CONTENT, "invalid XML content: invalid XML declaration"),
+                error!(
+                    sqlstate::INVALID_XML_CONTENT,
+                    "invalid XML content: invalid XML declaration"
+                ),
             )
         })?;
         if doctype_in_content(&data[decl.len..]) {
@@ -309,7 +312,11 @@ pub fn parse(
         p.parse_document();
         if let Some(detail) = collect(&p, warnings) {
             return Err(if opt == XmlOption::Document {
-                xml_error(sqlstate::INVALID_XML_DOCUMENT, "invalid XML document", detail)
+                xml_error(
+                    sqlstate::INVALID_XML_DOCUMENT,
+                    "invalid XML document",
+                    detail,
+                )
             } else {
                 xml_error(sqlstate::INVALID_XML_CONTENT, "invalid XML content", detail)
             });
@@ -329,7 +336,11 @@ pub fn parse(
         let mut p = Parser::new(chunk.as_bytes(), preserve_whitespace, false);
         p.parse_chunk();
         if let Some(detail) = collect(&p, warnings) {
-            return Err(xml_error(sqlstate::INVALID_XML_CONTENT, "invalid XML content", detail));
+            return Err(xml_error(
+                sqlstate::INVALID_XML_CONTENT,
+                "invalid XML content",
+                detail,
+            ));
         }
         doc = p.doc;
     }
@@ -413,7 +424,11 @@ pub fn concat<S: AsRef<str>>(args: &[S]) -> String {
     }
     if !version_no_value || global_standalone >= 0 {
         let mut b2 = String::new();
-        let v = if version_no_value { None } else { global_version.as_deref() };
+        let v = if version_no_value {
+            None
+        } else {
+            global_version.as_deref()
+        };
         print_xml_decl(&mut b2, v, global_standalone);
         b2.push_str(&buf);
         return b2;
@@ -428,7 +443,10 @@ pub fn pi(target: &str, arg: Option<&str>, arg_is_null: bool) -> Result<Option<S
             sqlstate::INVALID_XML_PROCESSING_INSTRUCTION,
             "invalid XML processing instruction"
         )
-        .detail("XML processing instruction target name cannot be \"%s\".", args![target]));
+        .detail(
+            "XML processing instruction target name cannot be \"%s\".",
+            args![target],
+        ));
     }
     if arg_is_null {
         return Ok(None);
@@ -572,7 +590,11 @@ pub fn is_well_formed(data: &str, opt: XmlOption, warnings: &mut Vec<PgError>) -
 }
 
 /// matches xml.c map_sql_identifier_to_xml_name
-pub fn map_sql_identifier_to_xml_name(ident: &str, fully_escaped: bool, escape_period: bool) -> String {
+pub fn map_sql_identifier_to_xml_name(
+    ident: &str,
+    fully_escaped: bool,
+    escape_period: bool,
+) -> String {
     let mut out = String::new();
     for (i, c) in ident.char_indices() {
         let rest = &ident[i..];
@@ -580,7 +602,11 @@ pub fn map_sql_identifier_to_xml_name(ident: &str, fully_escaped: bool, escape_p
             out.push_str("_x003A_");
         } else if c == '_' && rest.as_bytes().get(1) == Some(&b'x') {
             out.push_str("_x005F_");
-        } else if fully_escaped && i == 0 && rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("xml") {
+        } else if fully_escaped
+            && i == 0
+            && rest.len() >= 3
+            && rest[..3].eq_ignore_ascii_case("xml")
+        {
             out.push_str(if c == 'x' { "_x0078_" } else { "_x0058_" });
         } else if escape_period && c == '.' {
             out.push_str("_x002E_");
@@ -649,8 +675,16 @@ pub fn base64(data: &[u8]) -> String {
         }
         out.push(T[(i[0] >> 2) as usize] as char);
         out.push(T[(((i[0] & 3) << 4) | (i[1] >> 4)) as usize] as char);
-        out.push(if g.len() < 2 { '=' } else { T[(((i[1] & 0xF) << 2) | (i[2] >> 6)) as usize] as char });
-        out.push(if g.len() < 3 { '=' } else { T[(i[2] & 0x3F) as usize] as char });
+        out.push(if g.len() < 2 {
+            '='
+        } else {
+            T[(((i[1] & 0xF) << 2) | (i[2] >> 6)) as usize] as char
+        });
+        out.push(if g.len() < 3 {
+            '='
+        } else {
+            T[(i[2] & 0x3F) as usize] as char
+        });
         linelen += 4;
     }
     out
