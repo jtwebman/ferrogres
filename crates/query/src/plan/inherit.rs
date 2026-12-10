@@ -347,9 +347,11 @@ fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query, flat: Option<usize>) -
         }
         let mut kids = Vec::new();
         for (l, lrti) in leaves.into_iter().zip(lrtis) {
+            // (LATERAL references are two levels up in the leaf)
             let exprs = (l.exprs.into_iter())
                 .map(|mut e| {
-                    set_varno(&mut e, lrti);
+                    set_own_varno(&mut e, lrti);
+                    adjust_levels(&mut e, -2, 1);
                     super::fold_consts(cat, &mut e);
                     e
                 })
@@ -392,6 +394,18 @@ fn partition_tree(cat: &CatalogSnapshot, relid: storage::Oid) -> Result<Vec<(sto
         }
     }
     Ok(out)
+}
+
+/// The level's own Vars of `e` (a pulled-up leaf's) as `rti`'s.
+pub(super) fn set_own_varno(e: &mut Expr, rti: usize) {
+    if let Expr::Var(v) = e
+        && v.varlevelsup == 0
+    {
+        v.varno = rti;
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| set_own_varno(c, rti));
 }
 
 /// A partition key expression's Vars (varno 1) as `rti`'s.
@@ -546,6 +560,19 @@ fn member_nulltests(cat: &CatalogSnapshot, e: &mut Expr, c: &InhChild, level: &Q
             1 => var_nonnullable(cat, level, lv),
             _ => false,
         }
+    {
+        *e = super::clauses::bool_const(Some(
+            n.nulltesttype == parser::ast::NullTestType::IsNotNull,
+        ));
+        return;
+    }
+    // (a RESULT member's LATERAL reference)
+    if let Expr::NullTest(n) = e
+        && !n.argisrow
+        && let Expr::Var(v) = &*n.arg
+        && v.varno != c.rti
+        && v.varlevelsup == 0
+        && var_nonnullable(cat, level, v)
     {
         *e = super::clauses::bool_const(Some(
             n.nulltesttype == parser::ast::NullTestType::IsNotNull,
@@ -1152,18 +1179,41 @@ impl Planner<'_, '_> {
                     && matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
             });
         let mut params: Vec<(usize, Expr)> = Vec::new();
-        for c in self.inh[&rti].clone() {
+        for (k, mut c) in self.inh[&rti].clone().into_iter().enumerate() {
             let rte = q.rte(c.rti);
             let RteKind::Subquery(sub) = &rte.kind else {
+                // a table member's LATERAL references
+                let lat = super::lateral_params(self.g, c.exprs.iter_mut(), c.rti);
+                if !lat.is_empty() {
+                    params.extend(lat);
+                    self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs;
+                }
                 continue;
             };
-            let mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
             // a RESULT member (a pulled-up FROM-less leaf): a Result
-            // computing its columns, the quals its One-Time Filter
+            // computing its columns (its LATERAL references the
+            // parameters a nested loop above sets), the quals its One-Time
+            // Filter
             if sub.jointree.fromlist.is_empty()
+                && sub.jointree.quals.is_none()
+                && super::sublinks::is_simple(self.cat, sub)
                 && !c.exprs.is_empty()
-                && c.exprs.iter().all(|e| e.vars().is_empty())
+                && c.exprs
+                    .iter()
+                    .all(|e| e.vars().iter().all(|v| v.varno != c.rti))
             {
+                // (its sublinks become this level's SubPlans:
+                // EXPRKIND_APPINFO)
+                for e in &mut c.exprs {
+                    super::convert_sublinks(self.g, e, false)?;
+                }
+                self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs.clone();
+                let mut mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
+                let lat = super::lateral_params(self.g, c.exprs.iter_mut().chain(&mut mq), c.rti);
+                if !lat.is_empty() {
+                    params.extend(lat);
+                    self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs.clone();
+                }
                 // (create_resultscan_plan: the volatile quals are its own
                 // resconstantqual, under the others' gating Result)
                 let (vol, one): (Vec<Expr>, Vec<Expr>) =
@@ -1187,6 +1237,7 @@ impl Planner<'_, '_> {
                 self.union_subs.insert(c.rti, vec![(plan, Vec::new())]);
                 continue;
             }
+            let mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
             let (sub, mq, run_conds) = super::push_into_subquery(
                 self.cat,
                 c.rti,
@@ -2139,7 +2190,7 @@ impl Planner<'_, '_> {
             // index paths ordered for merge joins too
             // (pathkeys_useful_for_merging)
             let mut w = super::indxpath::Want::default();
-            for (e, f) in self
+            for (e, f, r) in self
                 .join_wants
                 .get(&rti)
                 .into_iter()
@@ -2148,7 +2199,7 @@ impl Planner<'_, '_> {
                 if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0) {
                     let mut e = e.clone();
                     translate(&mut e, rti, c);
-                    w.merge.push((e, *f));
+                    w.merge.push((e, *f, *r));
                 }
             }
             let plan = super::indxpath::best_scan(self.cat, env, &w, &sr)?.0;

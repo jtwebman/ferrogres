@@ -462,7 +462,7 @@ impl Planner<'_, '_> {
                             ..k.clone()
                         })
                         .collect(),
-                    merge: want.merge.iter().map(|(e, f)| (tr(e), *f)).collect(),
+                    merge: want.merge.iter().map(|(e, f, r)| (tr(e), *f, *r)).collect(),
                     ..Default::default()
                 };
                 let sr = m.scanrel(self);

@@ -1488,6 +1488,9 @@ pub struct Estimator<'a> {
     /// The entries of `rels` that are appendrel parents (their
     /// inheritance tree's statistics).
     inh_rels: RefCell<HashSet<(usize, usize)>>,
+    /// The entries of `rels` that are VALUES lists (their columns count
+    /// as unique: selfuncs.c get_variable_numdistinct, RTE_VALUES).
+    values_rels: RefCell<HashSet<(usize, usize)>>,
     /// (level, rti) of costed subquery and CTE scans → the subquery's
     /// level and columns.
     subqs: RefCell<HashMap<(usize, usize), SubqueryCols>>,
@@ -1532,6 +1535,7 @@ impl<'a> Estimator<'a> {
             rel_rows: RefCell::default(),
             rels: RefCell::default(),
             inh_rels: RefCell::default(),
+            values_rels: RefCell::default(),
             subqs: RefCell::default(),
             roots: HashSet::new(),
             pruned: HashMap::new(),
@@ -5199,6 +5203,9 @@ impl<'a> Estimator<'a> {
         }
         let mut st = cost::ColStat {
             tuples: r.0,
+            // (a boolean column: two values, as without statistics)
+            unique: v.vartype != types::typoid::BOOL
+                && self.values_rels.borrow().contains(&(lvl, v.varno)),
             ..Default::default()
         };
         self.simple_var(rels, lvl, v, &mut st);
@@ -5371,6 +5378,14 @@ impl<'a> Estimator<'a> {
                 e.insert(s);
                 self.inh_rels.borrow_mut().insert((lvl, p));
             }
+        }
+    }
+
+    /// `mark_dummy_rel` of base relation `rti`: its rows are 0 for later
+    /// estimates (`estimate_num_groups` clamps its distinct values).
+    pub(crate) fn mark_dummy(&self, lvl: usize, rti: usize) {
+        if let Some(r) = self.rels.borrow_mut().get_mut(&(lvl, rti)) {
+            r.1 = 0.0;
         }
     }
 
@@ -5621,9 +5636,18 @@ impl<'a> Estimator<'a> {
                 rows: c.rows,
                 width: 0,
             },
-            Plan::ValuesScan { lists, qual, .. } => {
-                let mut e = scan(qual, lists.len() as f64, cp.cpu_operator_cost, 0.0);
+            Plan::ValuesScan {
+                lists,
+                qual,
+                scanrelid,
+                ..
+            } => {
+                let tuples = lists.len() as f64;
+                let mut e = scan(qual, tuples, cp.cpu_operator_cost, 0.0);
                 e.width = lists.first().map_or(0, |l| self.width(l, lvl));
+                // (set_values_size_estimates: rel->tuples)
+                (self.rels.borrow_mut()).insert((lvl, *scanrelid), (tuples, e.rows, 0));
+                self.values_rels.borrow_mut().insert((lvl, *scanrelid));
                 e
             }
             Plan::FunctionScan {

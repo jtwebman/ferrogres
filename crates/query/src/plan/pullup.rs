@@ -1869,17 +1869,21 @@ fn setop_leaves(
 /// members, else a subquery member (`pull_up_union_leaf_queries`: the
 /// leaf entry stays when `pull_up_subqueries_recurse` can't pull it up).
 fn leaf_query(cat: &CatalogSnapshot, rte: &RangeTblEntry, lq: &Query) -> Vec<UnionLeaf> {
-    // a FROM-less leaf reading nothing pulls up into a RESULT member
+    // a FROM-less leaf pulls up into a RESULT member
     // (replace_empty_jointree; is_safe_append_member's empty case): its
-    // columns are its expressions
-    // ponytail: one with LATERAL references stays a subquery member
+    // columns are its expressions, LATERAL references and sublinks
+    // included
     if lq.jointree.fromlist.is_empty()
         && lq.jointree.quals.is_none()
         && is_simple(cat, lq)
         && lq.target_list.iter().all(|t| {
             let mut found = false;
-            walk_expr(&t.expr, 0, &mut |e, _| {
-                found |= matches!(e, Expr::Var(_) | Expr::SubLink(_) | Expr::SubPlan(_));
+            walk_expr(&t.expr, 0, &mut |e, d| {
+                found |= match e {
+                    Expr::Var(v) => v.varlevelsup == d,
+                    Expr::SubPlan(_) => true,
+                    _ => false,
+                };
                 !found
             });
             !found
@@ -1916,6 +1920,8 @@ fn lift(mut kids: Vec<UnionLeaf>) -> Vec<UnionLeaf> {
         if let RteKind::Subquery(q) = &mut k.rte.kind {
             adjust_query_levels(q, -1, 1);
         }
+        // (a RESULT member's LATERAL references)
+        k.exprs.iter_mut().for_each(|e| adjust_levels(e, -1, 1));
     }
     kids
 }
@@ -1934,11 +1940,14 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
         .filter(|t| !t.resjunk)
         .map(|t| &t.expr)
         .collect();
+    // (LATERAL references stay, outer levels' Vars)
     let mut outer = false;
     for e in &tl {
         walk_expr(e, 0, &mut |e, d| {
             outer |= match e {
-                Expr::Var(v) => v.varlevelsup != d || v.varno != *r || v.varattno == 0,
+                Expr::Var(v) => {
+                    v.varlevelsup < d || v.varlevelsup == d && (v.varno != *r || v.varattno == 0)
+                }
                 Expr::SubLink(_) | Expr::SubPlan(_) => true,
                 _ => false,
             };
@@ -1962,7 +1971,7 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
         } => {
             let exprs = (tl.into_iter().cloned())
                 .map(|mut e| {
-                    super::inherit::set_varno(&mut e, 1);
+                    super::inherit::set_own_varno(&mut e, 1);
                     e
                 })
                 .collect();
@@ -1974,10 +1983,11 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
         }
         RteKind::Subquery(inner) if inner.set_operations.is_some() => {
             let kids = union_all_leaves(cat, inner)?;
-            // (a subquery member of the inner UNION ALL: the leaf stays one)
+            // (a subquery member of the inner UNION ALL, or LATERAL
+            // references in one: the leaf stays one)
             if kids
                 .iter()
-                .any(|k| matches!(k.rte.kind, RteKind::Subquery(_)))
+                .any(|k| matches!(k.rte.kind, RteKind::Subquery(_)) || reads_outer(&k.exprs))
             {
                 return None;
             }
@@ -2025,17 +2035,16 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
             };
             if is_simple(cat, inner) {
                 let kids = pulled_leaf(cat, inner)?;
-                if !kids
-                    .iter()
-                    .all(|k| matches!(k.rte.kind, RteKind::Relation { .. }))
-                {
+                if !kids.iter().all(|k| {
+                    matches!(k.rte.kind, RteKind::Relation { .. }) && !reads_outer(&k.exprs)
+                }) {
                     return None;
                 }
                 return Some(kids.into_iter().map(compose).collect());
             }
             let exprs = (tl.into_iter().cloned())
                 .map(|mut e| {
-                    super::inherit::set_varno(&mut e, 1);
+                    super::inherit::set_own_varno(&mut e, 1);
                     e
                 })
                 .collect();
@@ -2047,6 +2056,18 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
         }
         _ => None,
     }
+}
+
+/// `exprs` read an outer level (a pulled-up leaf's LATERAL references).
+fn reads_outer(exprs: &[Expr]) -> bool {
+    exprs.iter().any(|e| {
+        let mut found = false;
+        walk_expr(e, 0, &mut |e, d| {
+            found |= matches!(e, Expr::Var(v) if v.varlevelsup > d);
+            !found
+        });
+        found
+    })
 }
 
 /// `is_standard_join_alias_expression`: nulling `e` (at depth `d`) nulls
