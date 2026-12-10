@@ -3862,7 +3862,12 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
     let cat = cx.cat;
     let oid = lookup_func_with_args(cx, a.objtype, &a.func, false)?.unwrap();
     let p = cat.proc(oid).unwrap();
-    check_owner(ctx, p)?;
+    if !crate::aclchk::owns(ctx, p.proowner) {
+        return Err(crate::aclchk::not_owner_error(
+            a.objtype,
+            &a.func.objname.join("."),
+        ));
+    }
     if p.prokind == b'a' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,

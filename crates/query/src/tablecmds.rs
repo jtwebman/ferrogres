@@ -3910,7 +3910,6 @@ pub(crate) fn truncate(
     cx: &Cx,
     stmt: &ast::TruncateStmt,
     ctx: &QueryCtx,
-    notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let mut relids: Vec<Oid> = Vec::new();
@@ -3992,7 +3991,8 @@ pub(crate) fn truncate(
                 break;
             }
             for relid in more {
-                notices.push(report!(
+                // (sent at once: a permission error on the table follows)
+                ctx.session.notices.borrow_mut().push(report!(
                     Notice,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "truncate cascades to table \"%s\"",

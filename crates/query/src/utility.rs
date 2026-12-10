@@ -452,7 +452,7 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
-        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx, n)?),
+        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx)?),
         Stmt::Vacuum(_)
         | Stmt::CreateTableSpace(_)
         | Stmt::DropTableSpace(_)
