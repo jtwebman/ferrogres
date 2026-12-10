@@ -2373,7 +2373,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: vacuum_wal_records_match_stock without the fillfactor workaround and a btree page-bytes case after splits/dedup match stock; crashtest -n 10 passes.
 
 ### P1-360 heap_update: LOCK record before a cross-page non-HOT update
-- status: doing (p1-360)
+- status: done (heapam update_wait follows heap_update: TOAST-needed or doesn't-fit -> old tuple marked locked (bits, all-frozen clear, LOCK record bytes = stock) before releasing the page; TOAST work in the unlocked window (LOCK, TOAST inserts, old toast deletes, UPDATE); xmax/combo cid computed once (set_xmax split; log_lock shared with heap_lock_tuple); put_anywhere locks both pages lower block first (table extension locks old page before extending: no output difference); fixed same-page all-visible VM-clear record flag/slot. Tests: vacuum_wal_records_match_stock compares Heap records (flags, blocks) for vu/vt/vt toast; new update_lock_wal_replayed_by_ours (stock crash WAL replayed by us = stock's own replay, page bytes). Leftovers -> P1-364)
 - deps: none
 - owns: crates/storage (heapam update)
 - do: from P1-359: stock heap_update, when the new version goes to another page and it must release the old page's lock (heapam.c: 'we're about to release the buffer lock... set xmax and infomask on the old tuple first' -> log_heap_lock / XLOG_HEAP_LOCK with XLH_LOCK_ALL_FROZEN_CLEARED as applicable), writes a Heap LOCK record before the UPDATE record; we don't. Match it (WAL byte-compat for crash/replay with stock) and add Heap records to vacuum_wal_records_match_stock's comparison for that case.
