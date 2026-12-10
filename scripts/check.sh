@@ -2,6 +2,7 @@
 # Everything that must pass before a task lands on main.
 # `--regress` also runs the pg_regress pass-count check (~15 min); the lead runs
 # that once per batch of merges, agents don't.
+# `--qfuzz-long` fuzzes ~10x more queries (several minutes).
 # `--isolation` runs the isolation-suite pass-count check (scripts/isolation.sh).
 set -eu
 cd "$(dirname "$0")/.."
@@ -11,6 +12,14 @@ cargo clippy -q --all-targets -- -D warnings
 # exhausts macOS shared memory (initdb: "No space left on device").
 RUST_TEST_THREADS=${RUST_TEST_THREADS:-4} cargo test -q
 scripts/check-unsafe-fuzz.sh
+# Differential query fuzz vs stock on fixed seeds (default ~200 queries);
+# `--qfuzz-long` runs many more (batch runs). Seeds were clean when picked
+# (P0-10); a mismatch is a real bug or a generator bug, repros in build/qfuzz/.
+qfuzz_seeds="1 2 3 4 5"; qfuzz_count=40
+for a in "$@"; do
+  [ "$a" = --qfuzz-long ] && { qfuzz_seeds="1 2 3 4 5 6"; qfuzz_count=300; }
+done
+scripts/qfuzz.sh "$qfuzz_seeds" "$qfuzz_count" || { echo "check: qfuzz mismatch, repros in build/qfuzz/" >&2; exit 1; }
 for a in "$@"; do
   [ "$a" = --regress ] && scripts/ferro-regress.sh --check
   [ "$a" = --isolation ] && scripts/isolation.sh --check

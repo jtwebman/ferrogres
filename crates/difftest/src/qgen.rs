@@ -241,6 +241,8 @@ pub struct Query {
 pub struct Cte {
     pub name: String,
     pub mat: Option<bool>,
+    /// A `WITH RECURSIVE` counter CTE (its variants are not reduced: they could loop).
+    pub rec: bool,
     pub q: Query,
 }
 
@@ -335,7 +337,11 @@ impl Query {
     }
     fn write(&self, o: &mut String) {
         if !self.ctes.is_empty() {
-            o.push_str("WITH ");
+            o.push_str(if self.ctes.iter().any(|c| c.rec) {
+                "WITH RECURSIVE "
+            } else {
+                "WITH "
+            });
             for (i, c) in self.ctes.iter().enumerate() {
                 if i > 0 {
                     o.push_str(", ");
@@ -565,7 +571,7 @@ impl Query {
         if self.ncols() > 1 {
             v.extend((0..self.ncols()).filter_map(|i| self.drop_col(i)));
         }
-        for i in 0..self.ctes.len() {
+        for i in (0..self.ctes.len()).filter(|&i| !self.ctes[i].rec) {
             for cq in self.ctes[i].q.variants() {
                 let mut q = self.clone();
                 q.ctes[i].q = cq;
@@ -835,20 +841,56 @@ impl Gen {
         let mut ctes = Vec::new();
         if self.rng.chance(25) {
             for i in 0..1 + self.rng.below(2) {
-                let q = self.query_at(None, &[], 1, false);
                 let name = format!("w{i}");
+                let (q, rec) = if self.rng.chance(25) {
+                    (self.recursive(&name), true)
+                } else {
+                    (self.query_at(None, &[], 1, false), false)
+                };
                 self.ctes.push((name.clone(), q.types()));
                 let mat = match self.rng.below(3) {
                     0 => None,
                     1 => Some(true),
                     _ => Some(false),
                 };
-                ctes.push(Cte { name, mat, q });
+                ctes.push(Cte { name, mat, rec, q });
             }
         }
         let mut q = self.query_at(None, &[], 2, true);
         q.ctes = ctes;
         q
+    }
+
+    /// `SELECT a FROM t WHERE ..  UNION [ALL] SELECT c0 + 1 FROM name WHERE c0 < k`:
+    /// always terminates, one int column.
+    fn recursive(&mut self, name: &str) -> Query {
+        let sel = |items: Vec<Expr>, rel: &str, filter: String| {
+            Query::of(Select {
+                distinct: 0,
+                items,
+                from: vec![FromItem::Rel(rel.into(), "r".into())],
+                filter: Some(Expr::Leaf(Bool, filter)),
+                group: None,
+                having: None,
+            })
+        };
+        let t = self.rng.pick(&["t1", "t2", "t3", "t4", "e", "p"]);
+        let (lo, k) = (self.rng.below(3), 1 + self.rng.below(7));
+        let base = sel(
+            vec![Expr::Leaf(Int, "r.a".into())],
+            t,
+            format!("r.a BETWEEN {lo} AND {}", lo + 2),
+        );
+        let step = sel(
+            vec![Expr::Leaf(Int, "r.c0 + 1".into())],
+            name,
+            format!("r.c0 < {k}"),
+        );
+        let op = self.rng.pick(&["UNION", "UNION ALL"]);
+        Query {
+            body: Body::SetOp(op, Box::new(base.clone()), Box::new(step)),
+            ..base
+        }
     }
 
     /// A plain select with a WHERE predicate, for TLP and NoREC.
@@ -1528,6 +1570,23 @@ impl Gen {
             win: false,
         };
         let a = |g: &mut Gen, t| g.expr(t, &sc, cx);
+        if self.rng.chance(25) {
+            // ORDER BY every column: peers are identical rows, so results are deterministic.
+            let all: Vec<String> = local
+                .iter()
+                .map(|c| format!("{}.{}", c.rel, c.name))
+                .collect();
+            let order = format!(" OVER (ORDER BY {})", all.join(", "));
+            let k = 1 + self.rng.below(3);
+            let mut parts: Vec<Part> = if ty == Int && self.rng.chance(40) {
+                vec![format!("ntile({})", 1 + self.rng.below(5)).into()]
+            } else {
+                let f = self.rng.pick(&["lag(", "lead("]);
+                vec![f.into(), a(self, ty).into(), format!(", {k})").into()]
+            };
+            parts.push(order.into());
+            return Expr::Node(ty, parts);
+        }
         let mm = self.rng.pick(&["min(", "max("]);
         let mut parts: Vec<Part> = match ty {
             Big => match self.rng.below(5) {
@@ -1579,10 +1638,12 @@ mod tests {
 
     #[test]
     fn deterministic_and_parses() {
+        let mut all = String::new();
         for seed in 0..300 {
             let q = Gen::new(seed).query().sql();
             assert_eq!(q, Gen::new(seed).query().sql());
             parses(&q);
+            all += &q;
             let o = Gen::new(seed).oracle_query();
             let (a, b) = o.tlp().unwrap();
             parses(&a);
@@ -1590,6 +1651,9 @@ mod tests {
             let (a, b) = o.norec().unwrap();
             parses(&a);
             parses(&b);
+        }
+        for f in ["WITH RECURSIVE", "ntile(", "lag(", "lead("] {
+            assert!(all.contains(f), "generator never emits {f}");
         }
         parses(&schema_sql());
     }
