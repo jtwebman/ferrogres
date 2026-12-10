@@ -2429,7 +2429,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: (1) matches stock in a stock test; postgres_fdw diff shrinks; an isolation-style test shows EPQ recheck on a foreign join behaves like stock.
 
 ### P1-368 plpgsql: second call can't see an index the function just created
-- status: doing (p1-368)
+- status: done (text_regclass/regclassin looked names up in the plan's prepare-time catalog: now IoCx::current_catalog(); plpgsql ran reused plans with plan.catalog instead of the revalidated valid_for: Spi::execute_in. Workaround: when a composite type's attrs changed, plpgsql keeps the old catalog (datum_versions expects the stale error): CatalogSnapshot::composite_attrs_changed -> revisit in P1-369. Stock test plpgsql_ddl_lookup (create/rename/drop-recreate then lookup, fn + DO, in/across xacts). Gap -> P1-369)
 - deps: none
 - owns: crates/query (plpgsql plan cache / invalidation), crates/catalog (syscache inval if needed)
 - do: from P1-366: in a plpgsql function that does CREATE INDEX <t>_ii and then evaluates `pg_relation_size(t || '_ii')` (text -> regclass), the first call works but the second call (other table name) fails `relation "ts2_ii" does not exist`; stock works. Suspect: cached plan / regclass resolution or catalog snapshot not refreshed after DDL inside the same function (plancache invalidation, CommandCounterIncrement between statements, or regclassin using a stale snapshot). Repro: crates/server/tests/sql/gist_tsvector.sql's helper before its EXECUTE ... INTO workaround (git log -p on that file, branch p1-366).
