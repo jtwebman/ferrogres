@@ -1839,6 +1839,22 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     Ok(r)
 }
 
+/// A missing language (with stock's hint when an extension of that name is available).
+fn no_language(ctx: &QueryCtx, name: &str) -> PgError {
+    let e = error!(
+        sqlstate::UNDEFINED_OBJECT,
+        "language \"%s\" does not exist", name
+    );
+    if crate::extension::file_exists(&ctx.guc.guc(), name) {
+        e.hint(
+            "Use CREATE EXTENSION to load the language into the database.",
+            errors::args![],
+        )
+    } else {
+        e
+    }
+}
+
 /// DO (`ExecuteDoStmt`).
 fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
     let (mut code, mut language) = (None, None);
@@ -1858,10 +1874,7 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
     };
     let language = language.unwrap_or("plpgsql");
     let Some(lang) = cx.cat.rows.language.iter().find(|l| l.lanname == language) else {
-        return Err(error!(
-            sqlstate::UNDEFINED_OBJECT,
-            "language \"%s\" does not exist", language
-        ));
+        return Err(no_language(ctx, language));
     };
     // trusted: USAGE; untrusted: superuser
     if !ctx.superuser
@@ -2724,12 +2737,9 @@ fn create_function(
             ));
         }
     };
-    let lang = cat.language_by_name(&lang_name).ok_or_else(|| {
-        error!(
-            sqlstate::UNDEFINED_OBJECT,
-            "language \"%s\" does not exist", &lang_name
-        )
-    })?;
+    let lang = cat
+        .language_by_name(&lang_name)
+        .ok_or_else(|| no_language(ctx, &lang_name))?;
     let lang_oid = lang.oid;
     if lang.lanpltrusted
         && !ctx.superuser

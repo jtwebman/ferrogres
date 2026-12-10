@@ -1597,6 +1597,13 @@ pub(crate) fn config_dump(
     cat.extension_config_dump(env.xact, ext, table, condition)
 }
 
+/// `extension_file_exists`: a control file of that name is on the path.
+pub(crate) fn file_exists(g: &guc::Guc, name: &str) -> bool {
+    dirs_of(g)
+        .iter()
+        .any(|(_, d)| d.join(format!("{name}.control")).is_file())
+}
+
 /// The share directory's `extension` directory for a session's settings.
 pub(crate) fn dir_of(g: &guc::Guc) -> PathBuf {
     extension_dir_from(g.share_dir().map(Path::to_path_buf))

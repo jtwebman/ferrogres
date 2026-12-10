@@ -7138,7 +7138,8 @@ fn ext_cast_agg() {
     let mut b = difftest::Session::connect(config(&ours)).unwrap();
     let mut out = Vec::new();
     let opts = difftest::Options::default();
-    let sum = difftest::compare(&mut a, &mut b, &script, "ext_cast_agg.sql", &opts, &mut out).unwrap();
+    let sum =
+        difftest::compare(&mut a, &mut b, &script, "ext_cast_agg.sql", &opts, &mut out).unwrap();
     let out = String::from_utf8_lossy(&out);
     assert_eq!(sum.differ, 0, "{out}");
     assert!(sum.statements > 60, "{sum:?}");

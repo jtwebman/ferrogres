@@ -361,7 +361,10 @@ impl CatalogSnapshot {
                         opclass != 0
                     };
                     match (hard, opclass) {
-                        (true, 0) => MemberRef { hard: true, ..loose },
+                        (true, 0) => MemberRef {
+                            hard: true,
+                            ..loose
+                        },
                         (true, c) => MemberRef {
                             hard: true,
                             family: false,

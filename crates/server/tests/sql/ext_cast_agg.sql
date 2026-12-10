@@ -130,9 +130,6 @@ alter extension pageinspect add table ea_tab2;
 alter extension pageinspect drop table ea_tab2;
 drop extension pageinspect;
 drop extension amcheck;
--- pinned
-alter extension plpgsql add schema pg_catalog;
-drop extension plpgsql;
 create extension amcheck;
 alter extension amcheck add schema pg_catalog;
 drop extension amcheck;
@@ -289,3 +286,18 @@ select convert('\xa4a2'::bytea, 'EUC_JP', 'LATIN1');
 select convert('\xe9'::bytea, 'LATIN1', 'WIN1252');
 select convert('\xe9'::bytea, 'LATIN1', 'MULE_INTERNAL');
 select pg_extension_config_dump('pg_class'::regclass, '');
+set extension_control_path = '/nonexistent:$system';
+select count(*) > 50, count(distinct location) from pg_available_extensions;
+create extension citext;
+select count(*) from pg_available_extensions where location <> '$system';
+drop extension citext;
+set extension_control_path = '$system:/nonexistent';
+create extension citext;
+drop extension citext;
+reset extension_control_path;
+-- pinned
+alter extension plpgsql add schema pg_catalog;
+drop extension plpgsql;
+do $$ begin end $$;
+create function ea_nolang() returns int language plpgsql as 'begin return 1; end';
+do $$ begin end $$ language nosuch;
