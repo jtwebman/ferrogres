@@ -21,7 +21,9 @@ types = { path = "../types" }
 wire = { path = "../wire" }
 
 [features]
-# the xml type and SQL/XML functions (stock built --with-libxml)
+# xml is on by default (stock is built --with-libxml); embedded/WASM builds pass --no-default-features
+default = ["xml"]
+# the xml type and SQL/XML functions
 xml = ["query/xml"]
 
 [dev-dependencies]
