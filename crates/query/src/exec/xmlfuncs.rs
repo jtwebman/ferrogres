@@ -42,7 +42,7 @@ fn xmloption(o: parser::ast::XmlOptionType) -> xml::XmlOption {
 
 /// Runs `f` with a warnings list, then hands the warnings to the session.
 #[cfg(feature = "xml")]
-fn warn<T>(io: &IoCx, f: impl FnOnce(&mut Vec<errors::PgError>) -> T) -> T {
+pub(super) fn warn<T>(io: &IoCx, f: impl FnOnce(&mut Vec<errors::PgError>) -> T) -> T {
     let mut w = Vec::new();
     let r = f(&mut w);
     if !w.is_empty() {
