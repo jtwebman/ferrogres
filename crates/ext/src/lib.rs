@@ -306,8 +306,9 @@
 //!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - More hooks: `PasswordCheckHook` (passwordcheck), executor hooks for
-//!   nested statements (SPI, SQL functions); postgres_fdw and dblink on
-//!   [`fdw`] and the query runner (a client connection kept per session).
+//!   nested statements (SPI, SQL functions); dblink on the query runner
+//!   (a client connection kept per session, as postgres_fdw keeps its own
+//!   in [`Cx::session_state`]).
 //! - More storage: table-sample methods (tsm_system_rows/time); for
 //!   index AMs, `amgettuple` (index and index-only scans), ordering
 //!   operators and the planner reading the AM's flags (ivfflat/hnsw).

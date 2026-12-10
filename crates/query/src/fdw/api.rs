@@ -1256,7 +1256,13 @@ impl ForeignModifyState for ExtModify {
             CmdType::Update => b.m.update(&ecx, &junk, &values),
             _ => b.m.delete(&ecx, &junk),
         };
-        Ok(host_result(out)?.map(row))
+        // (a delete's empty row: the scan's)
+        Ok(
+            host_result(out)?.map(|v| match v.is_empty() && !r.is_empty() {
+                true => r.clone(),
+                false => row(v),
+            }),
+        )
     }
 
     fn end(&mut self, cx: &ExecCx) -> Result<()> {

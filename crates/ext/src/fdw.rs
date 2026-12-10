@@ -49,16 +49,17 @@
 //! [`Cx::has_privs_of_role`] the role check around file and program
 //! options.
 //!
-//! **What this server does with it now** (P8-3c1): the planner builds the
-//! plan before costing it, so [`Fdw::get_plan`] comes first (without a
-//! path), then [`Fdw::get_rel_size`] and [`Fdw::get_paths`], whose first
-//! path costs the scan; planning calls get a [`Cx`] without a session (GUCs
-//! read as unset). A rescan begins a new scan. `fdw_exprs`
-//! ([`ForeignPlan::exprs`]) must be empty. The modify, direct-modify,
-//! truncate, join and upper entry points are defined but not called yet
-//! for wrappers on this API: a foreign table of such a wrapper is not a
-//! result relation (`cannot insert into foreign table`), and its joins and
-//! aggregates run locally. postgres_fdw moves onto them next (P8-3c2).
+//! **What this server does with it now**: the planner builds the plan
+//! before costing it, so [`Fdw::get_plan`] comes first (without a path),
+//! then [`Fdw::get_rel_size`] and [`Fdw::get_paths`], whose first path
+//! costs the scan; a sorted path the planner picks is planned again with
+//! it. Planning calls get the session's [`Cx`] when there is one (GUCs,
+//! session state; none for a bare estimate: a wrapper costs without remote
+//! calls then). [`ForeignPlan::exprs`] come back to the scan as its
+//! parameters' values, at the start and on each rescan
+//! ([`ForeignScan::rescan`]). Modify (with INSERT batches), direct modify,
+//! truncate, join and upper (grouping, ORDER BY, LIMIT) pushdown and async
+//! capability are all called; postgres_fdw (contrib) uses every one.
 
 use crate::hooks::{ExplainState, JoinType};
 use crate::{Cx, Datum, Oid, Result};
@@ -871,7 +872,8 @@ pub trait ForeignModify {
         junk: &[Option<Datum>],
         row: &[Option<Datum>],
     ) -> Result<Option<Vec<Option<Datum>>>>;
-    /// `ExecForeignDelete`.
+    /// `ExecForeignDelete`: the row as deleted (for RETURNING), `None` if
+    /// none was; an empty row: deleted, the scan's row stands for it.
     fn delete(&mut self, cx: &dyn Cx, junk: &[Option<Datum>])
     -> Result<Option<Vec<Option<Datum>>>>;
     /// `EndForeignModify` / `EndForeignInsert`.
