@@ -595,7 +595,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: timestamp/timestamptz/timetz regress diffs have no date/time-caused hunks left.
 
 ### P1-71 VACUUM FULL, ALTER TABLESPACE, tablespace dependencies
-- status: todo
+- status: doing (p1-71)
 - deps: P1-60
 - owns: crates/query (vacuum, tablespace), crates/catalog
 - do: VACUUM FULL (rewrite via `catalog::rewrite_table`, reset stats), ALTER TABLE … SET TABLESPACE, ALTER TABLESPACE (rename/owner/options), `temp_tablespaces`, pg_shdepend 't'/'o' rows so DROP TABLESPACE / DROP OWNED see dependents, VACUUM of an inheritance parent includes children, one transaction per table.
