@@ -4683,6 +4683,7 @@ fn foreign_modify_plans(
                 .as_ref()
                 .is_some_and(|oc| oc.action == OnConflictKind::Nothing),
             plain: q.returning_list.is_empty() && q.with_check_options.is_empty(),
+            old_row: map.is_none(),
         };
         if let Some(p) = crate::fdw::routine_by_relid(cat, oid)?.plan_modify(&m)? {
             out.push((oid, p));
@@ -4704,7 +4705,22 @@ fn foreign_direct_plan(
     use parser::ast::{TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
     let rti = q.result_relation;
     let ev = crate::trigger::event_of(q.command_type);
-    if !matches!(q.command_type, CmdType::Update | CmdType::Delete)
+    // contain_vars_returning_old_or_new
+    let mut old_or_new = false;
+    for t in &q.returning_list {
+        crate::nodes::walk_expr(&t.expr, 0, &mut |e, depth| {
+            old_or_new |= match e {
+                Expr::Var(v) => {
+                    v.varlevelsup == depth && v.varreturningtype != ReturningType::Default
+                }
+                Expr::Returning(r) => r.retlevelsup == depth,
+                _ => false,
+            };
+            !old_or_new
+        });
+    }
+    if old_or_new
+        || !matches!(q.command_type, CmdType::Update | CmdType::Delete)
         || !children.is_empty()
         || cat.rel(relid).is_none_or(|r| r.relkind != b'f')
         || !q.with_check_options.is_empty()

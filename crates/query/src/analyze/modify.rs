@@ -626,10 +626,12 @@ fn foreign_wholerow(
 ) {
     use parser::ast::{TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
     let ev = crate::trigger::event_of(cmd);
+    // (an UPDATE always: the new row's unchanged columns, RETURNING OLD)
     if cat.rel(relid).is_none_or(|r| r.relkind != b'f')
-        || !cat.triggers(relid).iter().any(|t| {
-            t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_ROW | ev
-        })
+        || cmd != CmdType::Update
+            && !cat.triggers(relid).iter().any(|t| {
+                t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_ROW | ev
+            })
     {
         return;
     }
@@ -641,7 +643,10 @@ fn foreign_wholerow(
     };
     let row = Expr::Row(RowExpr {
         args: (cat.columns(relid).iter())
-            .map(|a| var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
+            .map(|a| match a.attisdropped {
+                true => super::null_const(types::typoid::INT4),
+                false => var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+            })
             .collect(),
         row_typeid: cat.rel(relid).map_or(0, |r| r.reltype),
         row_format: parser::ast::CoercionForm::ImplicitCast,

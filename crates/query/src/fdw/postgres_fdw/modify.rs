@@ -71,7 +71,9 @@ pub(super) fn plan(m: &ModifyRel) -> Vec<String> {
     let attrs = cat.columns(relid);
     let target: Vec<i16> = match m.operation {
         CmdType::Insert => deparse::live_columns(cat, relid),
-        CmdType::Update if has_row_trigger(cat, relid, true, UPDATE) => {
+        // (only with the old row: else its unchanged columns would be
+        // written as NULLs)
+        CmdType::Update if m.old_row && has_row_trigger(cat, relid, true, UPDATE) => {
             deparse::live_columns(cat, relid)
         }
         CmdType::Update => m.updated.clone(),
