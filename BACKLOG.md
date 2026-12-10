@@ -743,7 +743,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `domain.sql` core cases match stock.
 
 ### P1-92 extension / CREATE CAST / CREATE AGGREGATE leftovers
-- status: todo
+- status: doing (p1-92)
 - deps: P1-85
 - owns: crates/query (extension.rs, castagg.rs, basetype.rs), crates/catalog
 - do: ALTER EXTENSION … SET SCHEMA, `extension_control_path`, initial ACLs on members (pg_init_privs), membership recorded per statement (config_dump member check); DROP CAST / DROP AGGREGATE; ordered-set/hypothetical/moving-aggregate params in CREATE AGGREGATE, SORTOP check; real per-AM `amvalidate` (opr_sanity); `convert_from`/`convert_to` for all encodings; citext_utf8 under a UTF-8 locale.
