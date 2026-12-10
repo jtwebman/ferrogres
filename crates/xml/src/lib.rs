@@ -9,6 +9,7 @@ mod parser;
 pub mod tree;
 pub mod xmlmap;
 pub mod xpath;
+pub mod xslt;
 
 use errors::{PgError, Result, args, error, report, sqlstate};
 use parser::{DiagKind, Parser};
