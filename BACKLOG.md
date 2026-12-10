@@ -3426,7 +3426,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: contribdict.rs gone; contrib unaccent, dict_int, dict_xsyn still pass (FERRO_CONTRIB_ONLY='unaccent|dict_int|dict_xsyn' scripts/contrib-regress.sh).
 
 ### P8-3 hooks and FDW in the extension API; port postgres_fdw, file_fdw, dblink, auto_explain, pg_overexplain, plan advice
-- status: doing (p8-3a: hooks API + auto_explain, pg_overexplain; next b: plan advice (pg_plan_advice, pg_stash_advice); c: FdwRoutine trait + file_fdw, postgres_fdw, dblink)
+- status: doing (p8-3b: pg_plan_advice + pg_stash_advice onto hooks (planner hook, per-plan hook, GUCs, plan_advice option); next c: FdwRoutine trait + file_fdw, postgres_fdw, dblink. a merged: ext::hooks (Registry guc/reserve_guc_prefix/explain_option/explain_hook/executor_hook; GucDef with check hooks; ExplainHook per_node/per_plan writing ExplainState formatted by the host in text/XML/JSON/YAML; PlanNode/PlannedStmt/RangeTblEntry views; ExecutorHook start/end with QueryDesc.explain(); Level::Log/Debug1-5); auto_explain + pg_overexplain in contrib; query/explain/hooks.rs host views; guc custom defs owned. Gaps: only top-level statements reach executor hooks (log_nested_statements no-op: needs SPI/SQL-function call sites), log_parameter_max_length, JIT summary, overexplain JOIN USING Columns / named tuplestore fields; NodeTag approximate in places)
 - deps: P8-1
 - owns: crates/ext, the listed modules (move out of crates/query)
 - do: executor/planner/explain hooks and FdwRoutine as API traits; move the modules out of query into extension crates.
