@@ -514,7 +514,9 @@ impl<'a> Solver<'_, 'a> {
             |c: (usize, Option<usize>)| !ireq.is_empty() && self.movable(c, s.irels, ireq, sjs);
         let mut out: Vec<usize> = Vec::new();
         for &(c, on) in self.joininfo.borrow().iter().flatten() {
+            // (the joinrel's joininfo: not its own join clauses)
             if self.ec.of.contains_key(&c)
+                || self.req_rels(c).is_subset(s.jrels)
                 || !self.movable((c, on), s.jrels, required, sjs)
                 || into_outer((c, on))
                 || into_inner((c, on))

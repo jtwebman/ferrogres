@@ -426,3 +426,31 @@ select * from
          join (select 3 as y) on i is not null
      ),
      lateral (select k as kl limit 1);
+-- a parameterized join's moved-down clauses are not its own join clauses
+-- (get_joinrel_parampathinfo's joininfo): the parameterized join under the
+-- relations of a LATERAL PHV is no costlier than stock's, which picks it
+create table j9_tenk (unique1 int, unique2 int, two int, four int, ten int, twenty int,
+  hundred int, thousand int, twothousand int, fivethous int, tenthous int, odd int,
+  even int, stringu1 name, stringu2 name, string4 name);
+insert into j9_tenk select u, (u * 7919) % 10000, u % 2, u % 4, u % 10, u % 20, u % 100,
+  u % 1000, u % 2000, u % 5000, u, (u % 100) * 2 + 1, (u % 100) * 2, 'AAAA' || u, 'BBBB' || u, 'HHHH'
+  from (select (g * 3037) % 10000 as u from generate_series(0, 9999) g) s;
+create index j9_tenk_th on j9_tenk (thousand, tenthous);
+create index j9_tenk_u1 on j9_tenk (unique1);
+analyze j9_tenk;
+explain (verbose, costs off)
+select ss1.d1 from
+  j9_tenk as t1
+  inner join j9_tenk as t2
+  on t1.tenthous = t2.ten
+  inner join
+    j9_i8 as i8
+    left join j9_i4 as i4
+      inner join (select 64::information_schema.cardinal_number as d1
+                  from j9_tenk t3,
+                       lateral (select abs(t3.unique1) + random()) ss0(x)
+                  where t3.fivethous < 0) as ss1
+      on i4.f1 = ss1.d1
+    on i8.q1 = i4.f1
+  on t1.tenthous = ss1.d1
+where t1.unique1 < i4.f1;
