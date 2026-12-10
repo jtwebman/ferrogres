@@ -981,6 +981,7 @@ fn bare_search_path() -> catalog::SearchPath {
         temp_creation_pending: false,
         temp: None,
         role: 0,
+        backend: None,
     }
 }
 

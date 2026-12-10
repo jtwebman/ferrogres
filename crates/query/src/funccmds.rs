@@ -978,6 +978,7 @@ impl ext::Cx for ExtCx<'_, '_> {
             temp_creation_pending: false,
             temp: None,
             role: 0,
+            backend: None,
         };
         let acx = Cx {
             cat: io.cat,
@@ -999,6 +1000,7 @@ impl ext::Cx for ExtCx<'_, '_> {
             temp_creation_pending: false,
             temp: None,
             role: 0,
+            backend: None,
         };
         let pio = crate::exec::typeio::IoCx {
             cat: io.cat,

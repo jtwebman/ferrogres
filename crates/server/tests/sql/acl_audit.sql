@@ -337,6 +337,11 @@ SELECT has_table_privilege('ab.t', 'SELECT'), has_any_column_privilege('ab.t', '
 SELECT has_column_privilege('ab.t', 'b', 'UPDATE'), has_column_privilege('ab.t', 'a', 'UPDATE'), has_column_privilege('ab.t', 'a', 'INSERT');
 -- REFERENCES / TRIGGER
 CREATE TABLE ab_fk (x int REFERENCES ab.t (a));
+-- the session's first temp table, as a non-superuser: the index and
+-- sequence it makes name the temp schema made by the same statement
+CREATE TEMP TABLE ab_tmp (a int PRIMARY KEY, b serial);
+SELECT has_schema_privilege(pg_my_temp_schema(), 'USAGE');
+DROP TABLE ab_tmp;
 CREATE TEMP TABLE ab_fk (x int REFERENCES ab.secret (s));
 CREATE TRIGGER trg BEFORE INSERT ON ab.t FOR EACH ROW EXECUTE FUNCTION ab.f_ins();
 CREATE INDEX ON ab.t (a);

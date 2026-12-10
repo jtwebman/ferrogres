@@ -1084,7 +1084,8 @@ impl Session {
         let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
         if !matches!(&self.search_path, Some((s, u, p)) if s == setting && u == user && p.temp == temp)
         {
-            let sp = self.catalog.search_path(setting, role, temp)?;
+            let mut sp = self.catalog.search_path(setting, role, temp)?;
+            sp.backend = Some(self.query.proc_number);
             self.search_path = Some((setting.into(), user.into(), sp));
         }
         let iso = self.guc.get("transaction_isolation");
