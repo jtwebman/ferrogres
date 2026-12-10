@@ -15607,6 +15607,19 @@ fn lateral_phv() {
     difftest_file("lateral_phv.sql", include_str!("sql/lateral_phv.sql"), 25);
 }
 
+/// `sql/qfuzz_regress.sql` over difftest's qfuzz schema (P1-361: pulled-up
+/// LATERAL quals under outer joins, Memoize keys of SubPlan clauses,
+/// gating quals of partial paths).
+#[test]
+fn qfuzz_regress() {
+    let text = format!(
+        "SET search_path = qf;\n{}{}",
+        difftest::qgen::schema_sql(),
+        include_str!("sql/qfuzz_regress.sql")
+    );
+    difftest_file("qfuzz_regress.sql", &text, 25);
+}
+
 /// `sql/pullup.sql` (P1-123 slices 4-5: FROM subqueries pulled up, PlaceHolderVars, one-row
 /// VALUES, LATERAL join clauses as Subquery Scan filters, nested IN).
 #[test]

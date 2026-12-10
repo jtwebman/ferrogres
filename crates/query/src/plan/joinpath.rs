@@ -1004,7 +1004,18 @@ impl Build<'_> {
                 rels_of(&j.larg, &mut lrels);
                 rels_of(&j.rarg, &mut rrels);
                 let (mut lpool, mut rpool, mut on) = (Vec::new(), Vec::new(), Vec::new());
+                // the inner-join quals of the nullable side reading the
+                // other side (a pulled-up LATERAL subquery's) are this
+                // join's quals, before its own: deconstruct_distribute's
+                // lateral_clauses (else they'd filter the join's output)
+                // matches src/backend/optimizer/plan/initsplan.c deconstruct_distribute
                 let mut qs = Vec::new();
+                let (mut larg, mut rarg) = (j.larg.clone(), j.rarg.clone());
+                match j.jointype {
+                    JoinType::Left => lateral_on_quals(&mut rarg, &rrels, &mut qs),
+                    JoinType::Right => lateral_on_quals(&mut larg, &lrels, &mut qs),
+                    _ => {}
+                }
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut qs);
                 }
@@ -1021,8 +1032,8 @@ impl Build<'_> {
                         _ => on.push(self.add(c)),
                     }
                 }
-                let left = self.problem(&[&j.larg], lpool, j.jointype != JoinType::Left);
-                let right = self.problem(&[&j.rarg], rpool, j.jointype != JoinType::Right);
+                let left = self.problem(&[&larg], lpool, j.jointype != JoinType::Left);
+                let right = self.problem(&[&rarg], rpool, j.jointype != JoinType::Right);
                 for &c in &on {
                     if let Some(oc) =
                         self.oj_clause(j.jointype, c, (&left, &lrels), (&right, &rrels))
@@ -2238,6 +2249,10 @@ struct Solver<'s, 'a> {
     top_param: RefCell<Vec<PPath>>,
     /// [`JoinSearch::scoped`].
     scoped: &'s [(usize, BTreeSet<usize>)],
+    /// The relations of the problem being searched when a variable-free
+    /// conjunct of it is parallel restricted: that join relation isn't
+    /// `consider_parallel` (no partial paths).
+    restricted: RefCell<BTreeSet<usize>>,
     /// Eager aggregation's setup, and the top grouped relation's paths.
     eager: Option<&'s eager::Setup>,
     top_grouped: RefCell<Vec<Path>>,
@@ -2809,7 +2824,8 @@ impl<'a> Solver<'_, 'a> {
     /// `paraminfo_get_equal_hashops` over a parameterized path's join
     /// clauses: their outer-side expressions, and whether to compare them
     /// bytewise (a clause that isn't a hashable equality).
-    fn clause_keys(&self, clauses: &[usize], orels: &BTreeSet<usize>) -> Option<(Vec<Expr>, bool)> {
+    // matches src/backend/optimizer/path/joinpath.c paraminfo_get_equal_hashops
+    fn clause_keys(&self, clauses: &[usize], s: &JoinSides) -> Option<(Vec<Expr>, bool)> {
         let mut keys: Vec<Expr> = Vec::new();
         let mut binary = false;
         for &c in clauses {
@@ -2820,10 +2836,17 @@ impl<'a> Solver<'_, 'a> {
                 return None;
             }
             binary |= !self.hashop[c];
-            let k = op.args.iter().find(|a| {
-                let v = varnos(a);
-                !v.is_empty() && v.is_subset(orels)
-            })?;
+            // clause_sides_match_join: one side the outer relations', the
+            // other the inner ones' (not a SubPlan reading the outer side
+            // too: its other Params would be no key)
+            let (a, b) = (varnos(&op.args[0]), varnos(&op.args[1]));
+            let k = if !a.is_empty() && a.is_subset(s.orels) && b.is_disjoint(s.orels) {
+                &op.args[0]
+            } else if !b.is_empty() && b.is_subset(s.orels) && a.is_disjoint(s.orels) {
+                &op.args[1]
+            } else {
+                return None;
+            };
             if !keys.contains(k) {
                 keys.push(k.clone());
             }
@@ -4277,7 +4300,7 @@ impl<'a> Solver<'_, 'a> {
             let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
             let ck = match pp.clauses.is_empty() {
                 true => Some((Vec::new(), false)),
-                false => self.clause_keys(&pp.clauses, s.orels),
+                false => self.clause_keys(&pp.clauses, s),
             };
             // (memoize_add_cache_key: lateral keys are compared bytewise)
             let Some((mut keys, binary)) = ck.filter(|_| !blocked) else {
@@ -4570,7 +4593,7 @@ impl<'a> Solver<'_, 'a> {
                     // (get_memoize_path, as add_paths)
                     let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
                     if !blocked
-                        && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+                        && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s)
                         && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
                     {
                         let e = cp.nestloop_ex(
@@ -5164,6 +5187,11 @@ impl<'a> Solver<'_, 'a> {
             })
             .collect::<Result<_>>()?;
         *self.outer_prels.borrow_mut() = outer.clone();
+        // (after the items' own searches)
+        *self.restricted.borrow_mut() = match self.consts_parallel_ok(p) {
+            true => BTreeSet::new(),
+            false => &all - &outer,
+        };
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<Mask, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
@@ -5303,9 +5331,17 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         let mut pairing = masks.clone();
-        for &(k, sj, _) in &semis {
+        for &(k, sj, lhs) in &semis {
             for &c in &sj.on {
                 pairing.push((c, item_mask(&self.req_rels(c)) | 1 << k));
+            }
+            // one without join clauses (they all went to its LHS, none to
+            // classes) still relates its min_lefthand and RHS:
+            // has_join_restriction and have_join_order_restriction of its
+            // SpecialJoinInfo (an RHS of more items is only joined bushy)
+            // matches src/backend/optimizer/path/joinrels.c have_join_order_restriction
+            if sj.uniq.is_empty() {
+                pairing.push((NO_CLAUSE, lhs | 1 << k));
             }
         }
         // an outer join's ON conjuncts need its min_lefthand and
@@ -5601,7 +5637,20 @@ impl<'a> Solver<'_, 'a> {
         *self.top_pw.borrow_mut() = rels[top].pw.take().filter(|_| no_consts);
         *self.top_fdw.borrow_mut() = rels[top].fdw.clone().filter(|_| no_consts);
         let top = &rels[top];
-        *self.top_partial.borrow_mut() = top.partial.clone();
+        // the partial paths check the variable-free conjuncts too, under
+        // the Gather (a parallel-restricted one left none: restricted)
+        *self.top_partial.borrow_mut() = if p.consts.is_empty() {
+            top.partial.clone()
+        } else if self.consts_parallel_ok(p) {
+            (top.partial.iter())
+                .map(|pp| Path {
+                    shape: Rc::new(Shape::Gate(pp.shape.clone(), p.consts.clone())),
+                    ..pp.clone()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !outer.is_empty() && no_consts {
             *self.top_param.borrow_mut() = top.param.paths.clone();
         }
@@ -5697,12 +5746,27 @@ impl<'a> Solver<'_, 'a> {
         self.scoped.iter().any(|(_, s)| s.is_subset(relids))
     }
 
+    /// `p`'s variable-free conjuncts can be checked under a Gather: a
+    /// parallel-restricted one (an outer level's Param) makes the join
+    /// relation not `consider_parallel` (build_join_rel's
+    /// is_parallel_safe of its restrictlist); a volatile one is a join
+    /// qual ([`Self::search`]'s end), kept out of partial paths.
+    // matches src/backend/optimizer/util/relnode.c build_join_rel
+    fn consts_parallel_ok(&self, p: &Problem) -> bool {
+        let cat = self.est.cat;
+        (p.consts.iter()).all(|&c| {
+            let e = &self.clauses[c];
+            super::parallel::safe(cat, [e]) && !func_volatility(cat, e, b'v')
+        })
+    }
+
     /// `relids`' paths check a parallel-restricted pseudoconstant
     /// ([`Builder::gate`]): the relation isn't `consider_parallel`.
     fn gate_unsafe(&self, relids: &BTreeSet<usize>) -> bool {
-        (self.scoped.iter()).any(|(c, s)| {
-            s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
-        })
+        *self.restricted.borrow() == *relids
+            || (self.scoped.iter()).any(|(c, s)| {
+                s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
+            })
     }
 
     /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
@@ -7918,6 +7982,7 @@ impl Planner<'_, '_> {
                     outer_prels: RefCell::default(),
                     top_param: RefCell::default(),
                     scoped: &scoped,
+                    restricted: RefCell::default(),
                     eager: eager_setup.as_ref(),
                     top_grouped: RefCell::default(),
                     limit: match (q.limit_count.is_some() || q.limit_offset.is_some())

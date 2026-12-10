@@ -427,7 +427,7 @@ impl<'a> Solver<'_, 'a> {
             && by_outer
             && mat.is_none()
             && !((!rest.is_empty() || !s.filter.is_empty()) && s.unique)
-            && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+            && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s)
             && let Some(mp) = self.memoize_path(s, o, i, keys, binary)
         {
             let e = cp.nestloop_ex(o.est, mp.est, self.rescan(&mp), rows, qc, s.factors, false);
