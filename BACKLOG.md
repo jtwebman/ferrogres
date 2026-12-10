@@ -2366,11 +2366,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: plain-partition and postgres_fdw cases match stock in a stock test.
 
 ### P1-359 btree page/WAL leftovers (from P1-141)
-- status: doing (p1-359)
+- status: done (1: XLOG_BTREE_DEDUP written (was FPI on next INSERT_LEAF); executor indexUnchanged hint (index_unchanged_by_update over SET columns; insert_wait `unchanged` arg); nbtree/delete.rs simple + bottom-up deletion with heap check, XLOG_BTREE_DELETE; fillfactor workaround on vr removed, vb case added; fixes: _bt_killitems skips pages whose LSN changed, LP_DEAD marking logs FPI_FOR_HINT with checksums, surely_dead follows HOT chains/pruned lps. 2: incomplete splits were already finished (btree_incomplete_split). 3: FSM-reused page checked against the relation's horizon (isCatalogRel false until logical slots). 4: vacuum_files hashes all pages of 3 indexes after splits/updates = stock. Left: Heap LOCK record before a cross-page non-HOT update (-> P1-360); DELETE snapshotConflictHorizon not gated on wal_level)
 - deps: none
 - owns: crates/storage (nbtree)
 - do: (1) non-HOT update on a table with full heap pages and a btree index: stock writes XLOG_BTREE_DEDUP (_bt_dedup_pass before split) where we write INSERT_LEAF with an FPI (seen in P1-141b, worked around with fillfactor=70 on vr in vacuum_wal_records_match_stock: remove that workaround); (2) finish incomplete splits (_bt_finish_split, BTP_INCOMPLETE_SPLIT on read/insert); (3) isCatalogRel in the page-recycle check (_bt_page_recyclable / BTPageIsRecyclable with GlobalVisCheckRemovableFullXid per rel); (4) parent page item layout byte-identical to stock after splits.
 - done when: vacuum_wal_records_match_stock without the fillfactor workaround and a btree page-bytes case after splits/dedup match stock; crashtest -n 10 passes.
+
+### P1-360 heap_update: LOCK record before a cross-page non-HOT update
+- status: todo
+- deps: none
+- owns: crates/storage (heapam update)
+- do: from P1-359: stock heap_update, when the new version goes to another page and it must release the old page's lock (heapam.c: 'we're about to release the buffer lock... set xmax and infomask on the old tuple first' -> log_heap_lock / XLOG_HEAP_LOCK with XLH_LOCK_ALL_FROZEN_CLEARED as applicable), writes a Heap LOCK record before the UPDATE record; we don't. Match it (WAL byte-compat for crash/replay with stock) and add Heap records to vacuum_wal_records_match_stock's comparison for that case.
+- done when: the WAL record sequence of a cross-page non-HOT update matches stock in a stock test; crashtest -n 10 passes.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
