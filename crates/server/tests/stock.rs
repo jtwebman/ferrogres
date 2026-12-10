@@ -6472,6 +6472,46 @@ fn partition_prune_runtime() {
     );
 }
 
+/// P1-357: `sql/gating_append.sql` (a pseudoconstant qual of a lone
+/// partitioned table, inheritance parent or UNION ALL subquery gates each
+/// member: plain, projected, pruned, sorted, parallel, generic-plan and
+/// postgres_fdw foreign members) through `difftest`, simple and extended
+/// protocol: zero differences.
+#[test]
+fn gating_append() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/gating_append.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "gating_append.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 60, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// P1-219: `sql/append_index_paths.sql` (Append members' own access paths:
 /// parameterized Appends of index scans under nested loops, reparameterized
 /// seq scans, run-time pruning with nested loop params and initplans,
