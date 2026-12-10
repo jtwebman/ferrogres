@@ -1801,7 +1801,8 @@ pub fn update_wait(
     let vals = disk_values(x, rel, desc, values)?;
     let kept = crate::toast::kept_compressed(desc, &vals)?;
     let raw = heap::form_tuple_raw(desc, &vals, &kept)?;
-    let new_external = (values.iter()).any(|v| matches!(v, Some(Datum::Toasted(t)) if t.chunk_id.is_some()));
+    let new_external =
+        (values.iter()).any(|v| matches!(v, Some(Datum::Toasted(t)) if t.chunk_id.is_some()));
     let mode = if keys_updated {
         LockMode::Exclusive
     } else {
@@ -1841,7 +1842,8 @@ pub fn update_wait(
         log_lock(&mut pool, c, rel, &locked, xid)?;
         drop(pool);
         let reuse = crate::toast::unchanged_externals(&old, desc, values)?;
-        let t = if raw.len() > crate::toast::TOAST_TUPLE_THRESHOLD || reuse.iter().any(Option::is_some)
+        let t = if raw.len() > crate::toast::TOAST_TUPLE_THRESHOLD
+            || reuse.iter().any(Option::is_some)
         {
             crate::toast::toast_tuple(x, rel, desc, &vals, kept, false, &reuse)?
         } else {
@@ -1917,8 +1919,10 @@ pub fn update_wait(
         p[at + 18..at + 20].copy_from_slice(&newtup[18..20]);
     }
     let vm_page = |b: u32| b / crate::vacuumlazy::VM_PER_PAGE;
-    let new_first = vm_page(new_tid.0) <= vm_page(tid.0);
-    if new_first {
+    // (on the old page, the new version clears its bits as the old: stock
+    // clear_all_visible_new only for another page)
+    let (other_page, new_first) = (new_tid.0 != tid.0, vm_page(new_tid.0) <= vm_page(tid.0));
+    if other_page && new_first {
         (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
     }
     set_xmax(&mut old, xm_old, cmax, new_tid);
@@ -1934,7 +1938,7 @@ pub fn update_wait(
     }
     page::set_prunable(&mut p[..], xid);
     let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
-    if !new_first {
+    if other_page && !new_first {
         (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
     }
     let cleared = (old_cleared, old_vm);
