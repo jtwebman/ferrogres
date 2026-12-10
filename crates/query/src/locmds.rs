@@ -147,7 +147,9 @@ fn tablespace(stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                         ));
                     }
                 } else {
-                    items.push(format!("{}={}", d.defname, crate::vacuum::def_string(d)?));
+                    let value = crate::vacuum::def_string(d)?;
+                    crate::vacuum::check_tablespace_option(&d.defname, &value)?;
+                    items.push(format!("{}={}", d.defname, value));
                 }
             }
             cat.set_tablespace_options(x, spc.oid, &items)?;

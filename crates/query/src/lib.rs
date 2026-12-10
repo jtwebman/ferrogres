@@ -1092,6 +1092,7 @@ pub(crate) fn prepare_full(
     let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
+    env.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact)?;
     env.inh_pins = ctx.xact.inh_pins();
     env.planner_hooks = modules::planner_setup(ctx)?;
     let fold_cx = copy::bare_cx(ctx);

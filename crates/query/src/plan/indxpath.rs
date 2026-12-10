@@ -139,6 +139,8 @@ pub type Refold<'a> = dyn Fn(&mut Query) -> Result<()> + 'a;
 pub struct Env<'a> {
     pub cluster: &'a storage::Cluster,
     pub cp: Params,
+    /// Tablespaces with their own `seq_page_cost` / `random_page_cost`.
+    pub spc_costs: Vec<(Oid, Option<f64>, Option<f64>)>,
     pub enable: Enable,
     pub par: Parallel,
     /// The user planning (0: none, no privilege checks) and whether a
@@ -193,6 +195,7 @@ impl<'a> Env<'a> {
         Env {
             cluster,
             cp: Params::from_guc(g),
+            spc_costs: Vec::new(),
             enable: Enable {
                 seqscan: g.bool("enable_seqscan"),
                 indexscan: g.bool("enable_indexscan"),
@@ -622,9 +625,22 @@ fn rel_paths_ex<T>(
     } else {
         relallvisible / pages
     };
+    // get_tablespace_page_costs of the heap's tablespace
+    // ponytail: the index's own tablespace costs aren't used for index pages
+    let mut cp = env.cp;
+    if !env.spc_costs.is_empty() {
+        let spc = match cat.rel(r.relid).map_or(0, |c| c.reltablespace) {
+            0 => cat.db.tablespace,
+            s => s,
+        };
+        if let Some(&(_, seq, rnd)) = env.spc_costs.iter().find(|c| c.0 == spc) {
+            cp.seq_page_cost = seq.unwrap_or(cp.seq_page_cost);
+            cp.random_page_cost = rnd.unwrap_or(cp.random_page_cost);
+        }
+    }
     let mut rel = Rel {
         cat,
-        cp: env.cp,
+        cp,
         en: env.enable,
         r,
         want,

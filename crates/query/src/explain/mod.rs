@@ -1424,6 +1424,8 @@ pub struct Estimator<'a> {
     pub(crate) cat: &'a CatalogSnapshot,
     pub(crate) cluster: &'a storage::Cluster,
     pub(crate) cp: Params,
+    /// Tablespaces with their own `seq_page_cost` / `random_page_cost`.
+    pub(crate) spc_costs: Vec<(storage::Oid, Option<f64>, Option<f64>)>,
     /// The materialized WITH queries by id (planned so far): plan, level.
     pub(crate) ctes: Vec<Option<(&'a Plan, usize)>>,
     /// Per query level: the WITH queries it materializes.
@@ -1478,11 +1480,28 @@ pub struct Estimator<'a> {
 }
 
 impl<'a> Estimator<'a> {
+    /// `get_tablespace_page_costs` of a relation: (seq, random).
+    pub(crate) fn page_costs(&self, relid: storage::Oid) -> (f64, f64) {
+        let (mut seq, mut rnd) = (self.cp.seq_page_cost, self.cp.random_page_cost);
+        if !self.spc_costs.is_empty() {
+            let spc = match self.cat.rel(relid).map_or(0, |c| c.reltablespace) {
+                0 => self.cat.db.tablespace,
+                s => s,
+            };
+            if let Some(&(_, s, r)) = self.spc_costs.iter().find(|c| c.0 == spc) {
+                seq = s.unwrap_or(seq);
+                rnd = r.unwrap_or(rnd);
+            }
+        }
+        (seq, rnd)
+    }
+
     pub(crate) fn new(cat: &'a CatalogSnapshot, cluster: &'a storage::Cluster, cp: Params) -> Self {
         Estimator {
             cat,
             cluster,
             cp,
+            spc_costs: Vec::new(),
             ctes: Vec::new(),
             level_ctes: Vec::new(),
             memo: RefCell::default(),
@@ -1674,6 +1693,7 @@ impl<'a> Ex<'a> {
         e.group_keys = p.levels.iter().map(|l| l.group_keys).collect();
         e.members = p.levels.iter().map(|l| &l.members).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
+        e.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact).unwrap_or_default();
         e.fdw = (crate::copy::bare_cx(ctx).io.env)
             .map(|env| std::rc::Rc::new(crate::fdw::PlanCx::new(ctx.catalog, env)));
         let mut ex = Ex {
@@ -5633,7 +5653,8 @@ impl<'a> Estimator<'a> {
                     .and_then(|l| self.cluster.nblocks(l))
                     .unwrap_or(0);
                 let (mut pages, mut tuples) = cost::rel_size(self.cat, *relid, cur);
-                let mut page_cost = cp.seq_page_cost;
+                let (seq_cost, rnd_cost) = self.page_costs(*relid);
+                let mut page_cost = seq_cost;
                 // set_tablesample_rel_size (SampleScanGetSampleSize of
                 // bernoulli.c / system.c) and cost_samplescan: system reads
                 // a sample of the pages, at random
@@ -5641,7 +5662,7 @@ impl<'a> Estimator<'a> {
                     let f = ts.fract.unwrap_or(0.1) as f64;
                     if ts.tsmhandler == crate::exec::sample::SYSTEM {
                         pages = clamp_row_est(pages * f).floor();
-                        page_cost = cp.random_page_cost;
+                        page_cost = rnd_cost;
                     }
                     tuples = clamp_row_est(tuples * f);
                 }

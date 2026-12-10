@@ -7960,6 +7960,7 @@ impl Planner<'_, '_> {
                 }
             }
             let mut est = Estimator::new(cat, env.cluster, env.cp);
+            est.spc_costs = env.spc_costs.clone();
             est.expr_stats_denied = &env.expr_stats_denied;
             est.fdw = env.fdw.clone();
             for (&r, qs) in &self.phv_quals {

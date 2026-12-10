@@ -7229,6 +7229,18 @@ fn tablespace_vacuum() {
     );
 }
 
+/// P1-71: tablespace pg_shdepend rows, DROP OWNED / REASSIGN OWNED, ALTER
+/// TABLESPACE options and plans, SET TABLESPACE privileges and transactions,
+/// VACUUM FULL odds and ends.
+#[test]
+fn tablespace_deps() {
+    difftest_file(
+        "tablespace_deps.sql",
+        include_str!("sql/tablespace_deps.sql"),
+        100,
+    );
+}
+
 /// `sql/fkeys.sql` (P2-4c: FOREIGN KEY constraints, their catalog rows
 /// and RI triggers, ON DELETE/UPDATE actions, deferred checks and SET
 /// CONSTRAINTS) through `difftest`, simple and extended protocol: zero differences.

@@ -801,6 +801,7 @@ impl<'a> Spi<'a> {
             crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
         (env.role, env.superuser) = (self.env.role, self.env.superuser);
         env.temp_nsp = self.session().temp_namespace(self.xact);
+        env.spc_costs = cat.tablespace_page_costs(self.xact)?;
         let pcx = std::rc::Rc::new(crate::fdw::PlanCx::new(cat, self.env));
         env.fdw = Some(pcx.clone());
         let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
