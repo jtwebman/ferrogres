@@ -32,7 +32,7 @@ use query::exec::expr::Row;
 use query::spi::{FnCall, ProcLanguage, Spi, TriggerCall};
 use std::collections::HashMap;
 use std::rc::Rc;
-use storage::Oid;
+use types::Oid;
 
 pub const VOID: Oid = 2278;
 
