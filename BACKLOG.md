@@ -2435,6 +2435,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-366: in a plpgsql function that does CREATE INDEX <t>_ii and then evaluates `pg_relation_size(t || '_ii')` (text -> regclass), the first call works but the second call (other table name) fails `relation "ts2_ii" does not exist`; stock works. Suspect: cached plan / regclass resolution or catalog snapshot not refreshed after DDL inside the same function (plancache invalidation, CommandCounterIncrement between statements, or regclassin using a stale snapshot). Repro: crates/server/tests/sql/gist_tsvector.sql's helper before its EXECUTE ... INTO workaround (git log -p on that file, branch p1-366).
 - done when: the repro matches stock in a stock test (plpgsql-related); root cause fixed for all DDL-then-lookup in one function.
 
+### P1-369 executor: outer statement's catalog snapshot predates DDL done inside a called function
+- status: todo
+- deps: none
+- owns: crates/query (exec catalog handling, regclass/regtype output), crates/server (statement catalog snapshot)
+- do: from P1-368: `SELECT f()` where f (plpgsql) creates or renames a relation and returns a regclass prints the OID instead of the name: the outer statement's output functions use the catalog snapshot taken before f's DDL. Stock's syscache sees catalog changes made by the current transaction at the time output runs (CommandCounterIncrement + AcceptInvalidationMessages). Find every place output/IO functions read the statement's catalog and make them see the transaction's current catalog (like IoCx::current_catalog from P1-368); also the P1-368 workaround `CatalogSnapshot::composite_attrs_changed` in plpgsql (stale datum-version error) should be revisited.
+- done when: the case matches stock in plpgsql_ddl_lookup (returning regclass, not text); no stock test regresses.
+
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
