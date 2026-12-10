@@ -6,6 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-09)
 
+- 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
 - In flight: P1-353 (partition_join last hunk + enable_gathermerge), P8-4b (pageinspect + amcheck on ext).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
@@ -19,6 +20,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
+- Q9. Client tools: which do we rewrite and which keep using stock binaries? P7 covers psql/pg_dump, P9-7 initdb/pg_ctl/pg_controldata/pg_resetwal/pg_upgrade/pg_checksums. Undecided: pg_restore, pg_dumpall, pgbench, vacuumdb & other scripts, pg_isready, pg_basebackup, pg_receivewal, pg_recvlogical, pg_rewind, pg_waldump, pg_amcheck, pg_verifybackup, pg_combinebackup, ecpg. Lead's suggestion: rewrite only what reads our on-disk format or must ship in the embedded/WASM build (pg_waldump, pg_amcheck, pg_basebackup/pg_verifybackup/pg_combinebackup, pg_rewind); keep stock's pure protocol clients (pgbench, vacuumdb, pg_isready, pg_receivewal, pg_recvlogical, pg_restore, pg_dumpall, ecpg) as supported clients.
+- Q10. JIT: no task or deviation today (pg_jit_available() errors, jit* GUCs do nothing). Lead's suggestion: deviation 'same as stock built without LLVM' (pg_jit_available() = false, jit settings accepted and ignored, as stock without --with-llvm); revisit in Phase 5 if ever.
 
 Answered:
 - Q8. XML support: (a) in Rust (owner 2026-12-09): new `xml` crate (parser on an existing crate from Cargo.lock such as roxmltree/quick-xml, or hand-written if libxml's error texts need it), hand-written XPath 1.0 and an XSLT 1.0 subset; libxml's error texts matched where feasible, the rest in DEVIATIONS.md; behind a Cargo feature `xml`, default off until `xml.out` matches (until then `xml` keeps passing on xml_1.out). Tasks P1-355a..e.
@@ -83,6 +86,13 @@ Answered:
 - deps: P0-1
 - owns: scripts/bench-tpch.sh, baseline/tpch.md
 - do: SF1 load and the 22 queries on stock, timings recorded.
+
+### P0-13 test blind spots: stock tests fail (not skip) under CI=1; NO_INSTALLCHECK contrib, contrib isolation, src/test/modules + ecpg runners
+- status: todo
+- deps: none
+- owns: scripts/, crates/server/tests/stock.rs (skip logic)
+- do: (2026-12-10 audit) stock tests print 'skipping' and pass when stock binaries are missing (stock.rs:350 etc.): make them fail when CI=1 / FERRO_STRICT=1 and have check.sh set it. contrib-regress.sh skips NO_INSTALLCHECK modules (pg_stat_statements, pg_walinspect, pg_freespacemap, test_decoding, basic_archive, pg_logicalinspect): run them the way upstream's `make check` does (temp-config); run contrib isolation specs (pgrowlocks, tcn, ...). Add a runner for src/test/modules (62 modules) regress/isolation and ecpg, with a DEVIATIONS list of modules that only test C internals (test_bitmapset, test_radixtree, ...).
+- done when: check.sh reports pass counts for each new suite; baselines saved; a missing stock binary fails check.sh.
 
 ## Phase 1 — Thin slice
 
@@ -3367,6 +3377,69 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P1-8, P1-9, P1-10
 - do: get the first files passing. pg_regress runs every file even if `test_setup` fails, and files like `boolean` make their own tables, so aim at those first; `test_setup` itself needs GRANT, tablespaces, COPY, VACUUM ANALYZE, INHERITS, enums, ranges, C functions from `regress.so`, SQL functions, operator classes. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
 
+### P1-371 NOTIFY wakes idle listeners
+- status: todo
+- deps: none
+- owns: crates/server (session.rs, tcop), crates/query/src/notify.rs
+- do: (2026-12-10 audit) notify.rs:4 ponytail: an idle session only gets notifications at its next command (deliver_notifies runs before ReadyForQuery / after the next message; wake fires only on Terminate). LISTEN job queues (pg-boss, Graphile Worker, framework adapters) hang. On enqueue wake each listener's blocked read and send NotificationResponse while idle (async.c ProcessNotifyInterrupt / ProcessClientReadInterrupt); LISTEN takes effect at commit; real pg_notification_queue_usage.
+- done when: stock test: A LISTENs and blocks idle, B NOTIFYs, A receives it without sending anything; also inside/outside a transaction like stock.
+
+### P1-372 one server thread-spawn helper: stack size, stack-depth guard, session settings
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/parallel.rs, crates/server (thread spawns), crates/errors/src/stack.rs
+- do: (2026-12-10 audit) parallel workers spawn with Rust's default 2 MB stack and never call set_stack_base, so stack_is_too_deep is always false there: deep recursion in a worker overflows and kills the whole process (every connection). Autovacuum/other threads don't copy the db encoding either. One helper that every server thread goes through: stack size from max_stack_depth, set_stack_base, per-session settings handed over explicitly.
+- done when: a deeply recursive expression in a parallel worker gives stock's 'stack depth limit exceeded' instead of a crash (stock test); every std::thread::spawn in crates/ outside tests goes through the helper.
+
+### P1-373 per-session state off thread-locals (DB_ENC/byte_chars, buffer ring, usage counters)
+- status: todo
+- deps: P1-372
+- owns: crates/types/src/mb.rs, crates/storage (bufmgr RING/USAGE, xlog WAL_USAGE), crates/server/src/session.rs, crates/query
+- do: (2026-12-10 audit) CLAUDE.md: per-connection state lives in a session struct. types::mb DB_ENC + byte_chars (P1-350e/f), bufmgr RING/USAGE, xlog WAL_USAGE are thread-locals that only work while one session = one thread: they break the embedded library / M:N scheduling (Phase 6) and every new thread must remember to copy them. Pass them through the session / Cx / IoCx / call context instead (errors/stack.rs STACK stays: stack depth is per thread).
+- done when: no thread_local! left in crates/ except errors/stack.rs; whole stock binary + encoding tests green.
+
+### P1-374 executor results carry Datums; binary output via typsend; FunctionCall without SQL
+- status: todo
+- deps: none
+- owns: crates/query (QueryResult, exec sinks), crates/server/src/tcop.rs
+- do: (2026-12-10 audit) QueryResult.rows is Vec<Vec<Option<String>>> (query/lib.rs:889); binary-format results re-parse the text through input+send (tcop.rs:305-330, :560; its comment says client encoding is skipped for arrays/composites/tsvector/xml). Likely wrong: binary float8 with extra_float_digits < 1 loses digits. FunctionCall answered by running SELECT f(args) (tcop.rs:893). Make sinks carry Datums and call typout/typsend directly (printtup.c); FunctionCall via fastpath.c semantics.
+- done when: binary results for every type = stock byte for byte (stock test over the extended protocol incl. float8 with extra_float_digits=0, arrays/composites in a non-UTF8 client encoding); FunctionCall matches stock.
+
+### P1-375 bound process-lifetime registries (memory growth)
+- status: todo
+- deps: none
+- owns: crates/query/src/lib.rs (SearchPath), crates/storage (heap.rs RecordTypes, lib.rs dropped_files), crates/query pgstat
+- do: (2026-12-10 audit) Box::leak of one SearchPath per distinct search path per session (query/lib.rs:469,699-708) leaks on every reconnect; RecordTypes never pruned (storage/heap.rs:70); dropped_files never shrinks (storage/lib.rs:174; temp-table-heavy apps); pgstat dropped set grows (pgstat.rs:411). Use Arc / prune at the points stock frees them.
+- done when: a soak (reconnect loop with distinct search paths + temp tables, 1h) shows flat RSS; crashtest --soak reports it.
+
+### P1-376 admin/monitoring builtins (~80 missing)
+- status: todo
+- deps: none
+- owns: crates/query/src/exec (sysviewfuncs, statfuncs, aclfuncs), crates/types
+- do: (2026-12-10 audit) static scan of pg_proc.dat: ~80 SQL-callable functions missing outside replication/backup (P9 tasks): pg_is_in_recovery, pg_postmaster_start_time, pg_conf_load_time, pg_reload_conf, pg_current_wal_insert_lsn/_flush_lsn, pg_switch_wal, pg_create_restore_point, inet_client_addr/port, inet_server_addr/port, current_query, pg_client_encoding, pg_get_keywords, has_tablespace_privilege (6), has_parameter_privilege (3), pg_get_loaded_modules, to_ascii (3), length(bytea,name), oidvectortypes, pg_get_replica_identity_index, pg_get_wal_resource_managers, pg_ls_logdir/replslotdir, pg_stat_get_backend_client_addr/_port/_subxact, pg_stat_get_autovacuum_scores, numrange_subdiff, pg_import_system_collations, pg_database_collation_actual_version, icu_unicode_version; pg_show_all_file_settings returns no rows. Monitoring tools (Patroni, pgAdmin, exporters) call pg_is_in_recovery/pg_postmaster_start_time every poll.
+- done when: each is callable; a stock test matches stock on the deterministic ones; the pg_proc scan's 'really missing' list is empty outside P9 areas.
+
+### P1-377 exported snapshots: pg_export_snapshot, SET TRANSACTION SNAPSHOT
+- status: todo
+- deps: none
+- owns: crates/query (varcmds, snapshot funcs), crates/storage (procarray/snapshot)
+- do: (2026-12-10 audit) pg_export_snapshot missing, SET TRANSACTION SNAPSHOT -> not_implemented (varcmds.rs:343). Breaks pg_dump -j / --snapshot; needed by logical slot EXPORT_SNAPSHOT (P9-6). snapmgr.c ExportSnapshot/ImportSnapshot (pg_snapshots files, xmin held by the exporter, checks on isolation level / read-only / same database).
+- done when: stock pg_dump -j4 of the regression db restores identically; an isolation-style test shows the importer sees exactly the exporter's snapshot; error cases match stock.
+
+### P1-378 locale formatting GUCs: lc_monetary, lc_numeric, lc_time
+- status: todo
+- deps: none
+- owns: crates/types (cash.rs, formatting/to_char), crates/guc
+- do: (2026-12-10 audit) lc_monetary/lc_numeric/lc_time are never read outside guc: money output and to_char L/D/G/TM always use C/English (cash.rs:9). pg_locale.c PGLC_localeconv / cache_locale_time, with locale data that works on Linux, macOS and WASM (generated tables like the collation work, or OS calls in an unsafe-ffi-only file behind a feature).
+- done when: money and to_char(L,D,G,TMMonth,TMDay) under de_DE/fr_FR/sv_SE match stock (stock test); C locale unchanged.
+
+### P1-379 DEVIATIONS.md and comment clean-up from the audit
+- status: todo
+- deps: none
+- owns: DEVIATIONS.md, crates/server/src/tcop.rs, crates/guc/src/hooks.rs
+- do: (2026-12-10 audit) 'A write ... can fail with 40001' is a limitation (stock succeeds), not a deliberate deviation: move to a backlog task. Re-check the CREATE DATABASE entry ('no WAL yet', 'no catalog index entries') and whether CREATE DATABASE is crash-safe now; fix or task it. Stale comments: tcop.rs:1851 (SET ROLE does update superuser now), guc/hooks.rs:4 header.
+- done when: every DEVIATIONS entry is a deliberate choice that still holds; limitations have tasks.
+
 ## Phase 2 — Storage core (split further when reached)
 Test for the phase: data folders swap both ways with stock.
 
@@ -3473,6 +3546,34 @@ Test for the phase: data folders swap both ways with stock.
 - P2-11 ALTER TABLE ADD COLUMN attribute versions (`pg_attver`): distinct LSN per change (no-op WAL padding until real WAL).
 - P2-12 Our own initdb (bootstrap from `postgres.bki` data + the SQL scripts initdb runs).
 
+### P2-72 fsync/write failure = PANIC like stock (silent data loss today)
+- status: todo
+- deps: none
+- owns: crates/storage (bufmgr.rs write_dirty / eviction, xact.rs checkpoint, smgr)
+- do: (2026-12-10 audit) TOP PRIORITY (data loss). bufmgr.rs write_dirty mem::takes the whole unsynced set before syncing: if one sync_rel fails, that file and every later one drop out, the next checkpoint succeeds without them, moves the redo point and recycles the WAL that covered them. Stock PANICs (data_sync_retry=off, never read by us). Also bufmgr.rs ~1325 (ponytail): a dirty page with no frame whose WAL flush or write fails is dropped (`let _ = sh.write_page`), the next read gets the old page. Fix: a failed fsync/write of a dirty buffer is a PANIC (crash -> WAL replay) like stock's data_sync_retry=off, or keep the file/page and fail the checkpoint; never forget a dirty page. xlog.rs:336 already does the right thing for WAL.
+- done when: a fault-injection test (smgr failing sync/write once) shows no data loss after restart: either PANIC + recovery reproduces the rows, or the checkpoint fails and retries; crashtest -n 50 green.
+
+### P2-73 rewriteheap: CLUSTER / VACUUM FULL keep tuple headers and update chains
+- status: todo
+- deps: none
+- owns: crates/query/src/cluster.rs, crates/storage (heapam insert_rewrite, rewriteheap, logical mapping)
+- do: (2026-12-10 audit) cluster.rs:463 -> heapam::insert_rewrite (heapam.rs:625) is a plain insert under the current xid (comment at xact.rs:1749; ponytail note in P1-119): every copied row gets a new xmin. Breaks apps using xmin as a row version (Npgsql/EF Core concurrency tokens), loses rows for snapshots taken before the rewrite, and a crash between the pg_filenode.map write and the commit can leave mapped catalogs unreadable. Port rewriteheap.c: keep xmin/xmax/infomask/cmin, rebuild t_ctid chains (unresolved tups), freeze by cutoffs like stock, logical rewrite mappings; check relmapper crash ordering.
+- done when: xmin unchanged across CLUSTER/VACUUM FULL (stock test); an RR snapshot taken before VACUUM FULL in another session still sees its rows like stock; crash test killing CLUSTER of a mapped catalog (pg_class) at each step recovers.
+
+### P2-74 TOAST gets relation info from the caller, not its own catalog scan
+- status: todo
+- deps: none
+- owns: crates/storage/src/toast.rs, crates/query (callers)
+- do: (2026-12-10 audit) toast.rs:147,633,877 scan pg_class/pg_attribute directly with no snapshot, once per toasted write: a second catalog reader that bypasses the catalog crate's snapshots, and O(relations) per write. Pass toast relid/index/attrs from the caller's catalog snapshot (like stock's Relation->rd_rel->reltoastrelid).
+- done when: no catalog scans left in storage/toast.rs; toast tests + crashtest green; a 10k-relation db shows no per-write slowdown.
+
+### P2-75 commit timestamps (track_commit_timestamp)
+- status: todo
+- deps: none
+- owns: crates/storage (commit_ts SLRU + WAL), crates/query (functions)
+- do: (2026-12-10 audit) track_commit_timestamp only read by a subscription check; pg_xact_commit_timestamp, _origin, pg_last_committed_xact missing; no pg_commit_ts SLRU or WAL. PG18+ subscription conflict detection needs it. commit_ts.c.
+- done when: src/test/modules/commit_ts tests pass (with P0-13's runner); crash recovery keeps timestamps.
+
 ## Phase 3 — SQL breadth (split when reached)
 All types/functions/operators, full grammar, full planner with upstream's cost model, executor nodes, catalogs and system views, DDL. Most regression files pass.
 
@@ -3558,6 +3659,62 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - do: embed libperl. Perl's embedding API is mostly C macros (dSP, PUSHMARK, SvPV...), so a small C shim compiled with the `cc` build-dependency (ask under Questions if `cc` isn't already in the tree) wraps the macros as functions; Rust calls the shim. Port src/pl/plperl behaviour (spi_* functions, elog, return_next, %_TD, %_SHARED, plperl.on_init / on_plperl_init / on_plperlu_init, trusted Safe-opcode restrictions for plperl vs plperlu, array/hash conversions, error messages as upstream). Then bool_plperl, hstore_plperl, jsonb_plperl transforms. unsafe -> fuzz target.
 - done when: src/pl/plperl 17/17, the *_plperl contrib tests pass.
 
+### P8-11 PL/pgSQL on the public language API (ext::lang)
+- status: todo
+- deps: none
+- owns: crates/plpgsql, crates/query/src/spi.rs, crates/ext/src/lang.rs
+- do: (2026-12-10 audit) one-public-API rule: plpgsql uses a private trait query::spi::ProcLanguage (spi.rs:34) instead of ext::lang::Language, with "plpgsql" name special cases at spi.rs:105,115, modules.rs:83, funccmds.rs:104, and crates/plpgsql depends on query/storage/catalog. Move it onto ext::lang (extend the public API with what's missing: that is the point), delete ProcLanguage and the name checks.
+- done when: crates/plpgsql depends only on ext (+ small shared crates); no 'plpgsql' string in query/server code paths except catalog data; plpgsql stock/regress tests unchanged.
+
+### P8-12 tablesample + check_password hooks in ext; passwordcheck and tsm_system_rows/time to contrib
+- status: todo
+- deps: none
+- owns: crates/ext, crates/contrib, crates/query (passwordcheck.rs, exec/sample.rs), crates/server/src/tcop.rs
+- do: (2026-12-10 audit) passwordcheck lives in query/src/passwordcheck.rs and LOAD matches its filename (tcop.rs:1544-1551); tsm_system_rows/time live in exec/sample.rs:40-45 matched via contrib is_module/server_symbol (contrib/lib.rs:114-119). Add public TableSampleMethod and check_password hooks, move both modules to contrib, and give tsm_system_rows/time stock's random block sampling (today physical order).
+- done when: no module names in server code; passwordcheck + tsm_* contrib tests pass; sampling matches stock for fixed seeds where stock is deterministic.
+
+### P8-13 regress.so test functions on ext behind a test feature; no planner special cases for them
+- status: todo
+- deps: P8-15
+- owns: crates/query (cost.rs, inline.rs, explain, foreigncmds, funccmds REGRESS_SYMBOLS), crates/contrib or a test crate
+- do: (2026-12-10 audit) regress.so functions are compiled into the production server and special-cased by name: cost.rs:1322-1326 hard-codes int4eq selectivity for test_support_func, inline.rs:667-672 re-implements test_inline_in_from_support_func, plus explain/mod.rs:7489, foreigncmds.rs:1146, REGRESS_SYMBOLS (funccmds.rs:40-86). Implement them as a test-only ext library (like testpl) using P8-15's support-function API.
+- done when: no regress function names in query/server; regress 242/243 unchanged with the test library built only for tests.
+
+### P8-14 extension registry built by the server and passed in (catalog and query do not depend on contrib)
+- status: todo
+- deps: none
+- owns: crates/ext, crates/catalog, crates/query (funccmds, modules), crates/server, crates/contrib
+- do: (2026-12-10 audit) catalog depends on contrib (catalog/lib.rs:932, tsearch.rs:35) and query names contrib::LIBRARIES (funccmds.rs:109,125, modules.rs:19,67): an extension in its own repo (pgvector plan) can't register without editing contrib, embedded/WASM builds can't leave contrib out; ext::lookup re-registers the whole library on every lookup (ext/lib.rs:1840). One Library list assembled by the server binary from Cargo features, passed through Shared; registration once.
+- done when: catalog and query have no contrib dependency; an out-of-tree example extension crate registers by being linked in; contrib suite unchanged.
+
+### P8-15 planner integration in ext: support functions, oprrest/oprjoin by OID, typanalyze, BRIN/SP-GiST opclass dispatch
+- status: todo
+- deps: none
+- owns: crates/ext, crates/query/src/plan (cost.rs), crates/query (brinutil, spgist, analyze)
+- do: (2026-12-10 audit) no planner support functions (SupportRequestSimplify/Selectivity/Cost/Rows/IndexCondition); restriction/join estimators picked by proname (cost.rs:2221-2225, :1399, :2328): an extension's estimator silently gets the default and a function named eqsel in any schema is treated as built-in; BRIN opclasses dispatched by C symbol name (brinutil.rs:164-169); no typanalyze. PostGIS/pgvector need these. Dispatch by pg_proc OID / registered symbol; built-ins register through the same table.
+- done when: an ext test extension with its own estimator, support function, typanalyze and BRIN opclass gets used by the planner (stock-style test); no proname matching in cost.rs.
+
+### P8-16 pg_stat_statements + query jumbling
+- status: todo
+- deps: P0-13
+- owns: crates/query (queryjumble), crates/contrib (pg_stat_statements), crates/ext (hooks if missing)
+- do: (2026-12-10 audit) no code at all; query_id is a hash of the statement text (query/lib.rs:281), not upstream's jumble. queryjumblefuncs.c with constant locations (normalized text), shared entry table behind Arc, pg_stat_statements(), _reset, _info, GUCs, dump file at shutdown; on the public ext API (hooks).
+- done when: contrib pg_stat_statements regress (temp-config, via P0-13) passes; EXPLAIN VERBOSE query ids = stock.
+
+### P8-17 missing contrib modules: pg_walinspect, pgrowlocks, pg_freespacemap, tcn, auth_delay, pg_logicalinspect, basic_archive, uuid-ossp
+- status: todo
+- deps: P0-13
+- owns: crates/contrib, crates/ext
+- do: (2026-12-10 audit) not in crates/contrib, no task (stock installs all but basic_archive). uuid-ossp isn't in our stock build (no uuid lib) but uuid_generate_v4() is very widely used: build stock with --with-uuid=e2fs or compare against its expected file. All on the public ext API.
+- done when: each module's regress/isolation tests pass (P0-13 runner); uuid-ossp matches its expected output.
+
+### P8-18 ext API: background workers, custom scan, table AM, ProcessUtility + shared-memory hooks
+- status: todo
+- deps: none
+- owns: crates/ext, crates/query, crates/server
+- do: (2026-12-10 audit) none of these exist (autoprewarm missing: contrib/pg_prewarm.rs:14; CREATE TABLE USING ignored). TimescaleDB, Citus, pg_cron need them. Design each on the public API (threads not processes for bgworkers), port autoprewarm on it as the proof.
+- done when: autoprewarm works on bgworkers; a test extension with a custom scan, a table AM and a ProcessUtility hook passes its tests.
+
 ## Phase 9 — Production readiness (owner 2026-12-09: after the planned work)
 
 Not scheduled ahead of phases 1–8 unless the owner says so. Check what already exists before starting each one (some GUCs/views are already there without the behaviour).
@@ -3638,6 +3795,62 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/crashtest, scripts/crashtest.sh
 - do: hours-long pgbench + DDL + VACUUM under repeated kill -9 on an idle machine (P2-20 harness), with data_checksums on, amcheck/pg_visibility checks after each recovery, and a stock server opening the final folder.
 - done when: a 12-hour run with zero integrity errors, recorded in baseline/.
+
+### P9-12 glibc libc collations and non-en locales
+- status: todo
+- deps: P9-10
+- owns: crates/types (collation), crates/catalog (collversion)
+- do: (2026-12-10 audit) libc collation tables come from macOS (P1-326 gaps: da_DK, sv_SE, tr_TR... and glibc ordering). Linux (P9-10) is the production target; a stock Linux cluster in en_US.UTF-8 has text btrees in glibc order, which we'd read in the wrong order (wrong index scans, missed unique checks). strcoll_l/strxfrm_l via an unsafe-ffi-only file on Linux, or generated glibc tables; collversion mismatch warnings.
+- done when: on Linux, text btrees built by stock in en_US/de_DE/sv_SE pass amcheck and scan correctly under ferrogres; ORDER BY matches stock.
+
+### P9-13 one shared timer for all session timeouts
+- status: todo
+- deps: none
+- owns: crates/server (tcop, session), crates/query
+- do: (2026-12-10 audit) every statement with statement_timeout spawns an OS thread (tcop.rs:679), against the 10k-connection design; idle_session_timeout, idle_in_transaction_session_timeout, transaction_timeout aren't implemented (P9-9 lists them). One timer thread/wheel for all sessions (timeout.c semantics: which error, at which point, in which state).
+- done when: all four timeouts match stock's errors and session states (stock tests); no per-statement thread.
+
+### P9-14 connection liveness: tcp_keepalives_*, client_connection_check_interval
+- status: todo
+- deps: none
+- owns: crates/server
+- do: (2026-12-10 audit) tcp_keepalives_* only appear in SHOW hooks (guc/hooks.rs:599), client_connection_check_interval never read: dead clients behind NAT/load balancers hold locks forever. Set the socket options (unsafe-ffi-only file if std lacks them) and poll the socket during long queries like stock.
+- done when: a test shows the socket options set and a vanished client's query cancelled and locks released.
+
+### P9-15 synchronous_commit off/local, commit_delay, wal_writer_delay, wal_compression, wal_sync_method
+- status: todo
+- deps: none
+- owns: crates/storage (xlog, walwriter), crates/guc
+- do: (2026-12-10 audit) accepted but never read: every commit flushes, FPIs never compressed. Correct but slower / bigger WAL than stock with the same settings. Async commit needs a WAL writer and the clog LSN-group rule for hint bits.
+- done when: synchronous_commit=off shows stock's durability window in a crash test (only the last wal_writer_delay of commits may be lost, never corruption); wal_compression=lz4/zstd/pglz produce FPIs stock can read.
+
+### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
+- status: todo
+- deps: P9-2, P9-3
+- owns: crates/server (auth), DEVIATIONS.md
+- do: (2026-12-10 audit) P9-2 lists trust/reject/password/md5/scram/peer only. Decide per method (implement in Rust vs deviation): cert (with P9-3 TLS), ident, LDAP, GSSAPI + GSS encryption, SSPI (Windows), OAuth (oauth_validator_libraries).
+- done when: each method implemented with its upstream TAP tests passing, or listed in DEVIATIONS.md.
+
+### P9-17 replication origins, CREATE SUBSCRIPTION ... SERVER, WAL summaries
+- status: todo
+- deps: P9-1, P9-6
+- owns: crates/query, crates/storage
+- do: (2026-12-10 audit) 13 pg_replication_origin_* functions missing (pg_replication_origin_create a stub at sysviewfuncs.rs:350); CREATE SUBSCRIPTION ... SERVER refused (subscriptioncmds.rs:625); summarize_wal + 3 WAL-summary functions missing (P9-5 says 'if cheap'). P9-6 doesn't name them.
+- done when: upstream subscription and pg_combinebackup TAP tests for these pass (P9-1 runner).
+
+### P9-18 SIGHUP reload, pg_reload_conf, smart shutdown, SIGQUIT; bgwriter/checkpointer stats
+- status: todo
+- deps: none
+- owns: crates/server (signals, main), crates/query (statfuncs)
+- do: (2026-12-10 audit) only SIGINT/SIGTERM handled (signals.rs; SIGTERM = fast shutdown, main.rs:637): no config reload, no smart shutdown, no SIGQUIT immediate shutdown. bgwriter/checkpointer counters return zero (statfuncs.rs:946-959). Overlaps P9-9/P9-7: do the signal/reload part here.
+- done when: postgresql.conf edit + SIGHUP or pg_reload_conf() applies sighup GUCs like stock; pg_ctl stop -m smart/fast/immediate behave like stock; pg_stat_bgwriter/checkpointer counters move.
+
+### P9-19 REPACK (CONCURRENTLY)
+- status: todo
+- deps: P9-6, P2-73
+- owns: crates/query/src/cluster.rs, crates/storage
+- do: (2026-12-10 audit) new in PG19; cluster.rs:589 'REPACK (CONCURRENTLY) is not supported yet'. Needs logical decoding of concurrent changes.
+- done when: upstream REPACK CONCURRENTLY tests pass.
 
 ## Done log
 One line per finished task, newest first.
