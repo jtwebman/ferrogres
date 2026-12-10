@@ -2415,7 +2415,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join.sql matches join.out (regress 243/243) with no other file regressing.
 
 ### P1-366 GiST tsvector tree shape differs from stock (UTF-8 too)
-- status: todo
+- status: doing (p1-366)
 - deps: none
 - owns: crates/storage/src/gist, crates/types (tsgistidx)
 - do: from P1-350d: a GiST index on tsvector over ~1500 rows has a different tree (page splits / unions) than stock even in a UTF-8 db, so page bytes differ. Compare gtsvector picksplit (tsgistidx.c gtsvector_picksplit: cost by hemdist over signatures, ALLISTRUE handling, SIGLEN from siglen opclass option), penalty, union and compress against ours; then gistsplit.c/gistutil.c choices (gistchoose tie-breaking, gistSplitByKey). 
