@@ -166,7 +166,7 @@ fn concurrent_writers() {
             if brin::get_tuple(&c, &ix, blk).unwrap().is_some() {
                 continue;
             }
-            let t = brin::form_tuple(&stored, blk, &MemTuple::new(1), b'p').unwrap();
+            let t = brin::form_tuple(&stored, blk, &MemTuple::new(1), b'p', "UTF8").unwrap();
             brin::insert_tuple(&x, &ix, blk, &t).unwrap();
         }
         x.commit().unwrap();
@@ -191,7 +191,7 @@ fn concurrent_writers() {
                 let x = Transaction::start(&c);
                 // (none: not summarized yet)
                 while let Some((tid, orig)) = brin::get_tuple(&c, &ix, blk).unwrap() {
-                    let mut mt = brin::deform_tuple(&stored, &orig).unwrap();
+                    let mut mt = brin::deform_tuple(&stored, &orig, "UTF8").unwrap();
                     let col = &mut mt.cols[0];
                     if mt.empty_range || col.allnulls {
                         *col = Values {
@@ -205,7 +205,7 @@ fn concurrent_writers() {
                         let (lo, hi) = (col.values[0].as_i32(), col.values[1].as_i32());
                         col.values = vec![Datum::from_i32(lo.min(v)), Datum::from_i32(hi.max(v))];
                     }
-                    let new = brin::form_tuple(&stored, blk, &mt, b'p').unwrap();
+                    let new = brin::form_tuple(&stored, blk, &mt, b'p', "UTF8").unwrap();
                     if brin::update_tuple(&x, &ix, blk, tid, &orig, &new).unwrap() {
                         got.push((blk, v));
                         break;
@@ -223,7 +223,7 @@ fn concurrent_writers() {
         std::thread::spawn(move || {
             for blk in FIRST..RANGES {
                 let x = Transaction::start(&c);
-                let t = brin::form_tuple(&stored, blk, &MemTuple::new(1), b'p').unwrap();
+                let t = brin::form_tuple(&stored, blk, &MemTuple::new(1), b'p', "UTF8").unwrap();
                 brin::insert_tuple(&x, &ix, blk, &t).unwrap();
                 x.commit().unwrap();
             }
@@ -240,7 +240,7 @@ fn concurrent_writers() {
                     match t {
                         Some(t) => {
                             assert_eq!(brin::tuple_blkno(t), blk as u32);
-                            brin::deform_tuple(&stored, t).unwrap();
+                            brin::deform_tuple(&stored, t, "UTF8").unwrap();
                         }
                         None => assert!(blk as u32 >= FIRST, "range {blk} lost its summary"),
                     }
@@ -262,7 +262,8 @@ fn concurrent_writers() {
     assert!(all.iter().all(|t| t.is_some()));
     for h in workers {
         for (blk, v) in h.join().unwrap() {
-            let mt = brin::deform_tuple(&stored, all[blk as usize].as_ref().unwrap()).unwrap();
+            let mt =
+                brin::deform_tuple(&stored, all[blk as usize].as_ref().unwrap(), "UTF8").unwrap();
             let col = &mt.cols[0];
             assert!(!mt.empty_range && !col.allnulls, "range {blk} empty");
             let (lo, hi) = (col.values[0].as_i32(), col.values[1].as_i32());

@@ -4,9 +4,8 @@
 
 use crate::inspect::{
     HEADER_SIZE, LP_DEAD, LP_UNUSED, Row, boold, bt_opaque, free_space, i16d, i32d, i64d,
-    index_data_off, index_deform, is_dead, is_new, item, item_id, max_off, oidd, open, open_name,
-    page_lsn, relkind_detail, rows, s, special_size, tid, tid_at, txt, u16_at, u32_at, u64_at,
-    varsize_any,
+    index_data_off, is_dead, is_new, item, item_id, max_off, oidd, open, open_name, page_lsn,
+    relkind_detail, rows, s, special_size, tid, tid_at, txt, u16_at, u32_at, u64_at, varsize_any,
 };
 use ext::array::{Array, Elem};
 use ext::storage::{Attribute, BLCKSZ, Fork, Relation, Storage};
@@ -1350,7 +1349,7 @@ fn gist_page_items(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     for off in 1..=max_off(p) {
         let t = item(p, off)?;
         let size = (u16_at(t, 6) & 0x1FFF) as usize;
-        let vals = index_deform(st, &r, t, atts)?;
+        let vals = st.index_deform(&r, t, atts)?;
         let mut buf = format!("({cols})=(");
         for (i, v) in vals.iter().enumerate() {
             let value = match v {
@@ -1495,7 +1494,7 @@ fn brin_deform(
         .filter(|(k, _)| !(nulls && bit(*k)))
         .flat_map(|(_, s)| s.iter().cloned())
         .collect();
-    let mut vals = index_deform(st, r, &it, &atts)?.into_iter();
+    let mut vals = st.index_deform(r, &it, &atts)?.into_iter();
     let mut out = Vec::new();
     for (k, sts) in stored.iter().enumerate() {
         let mut col = BrinCol {
