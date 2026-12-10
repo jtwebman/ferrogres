@@ -5757,8 +5757,8 @@ impl<'a> Solver<'_, 'a> {
     fn gate_unsafe(&self, relids: &BTreeSet<usize>) -> bool {
         *self.restricted.borrow() == *relids
             || (self.scoped.iter()).any(|(c, s)| {
-            s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
-        })
+                s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
+            })
     }
 
     /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
