@@ -921,6 +921,19 @@ pub(crate) fn perform_deletion(
     for (o, _, _) in plan.objects.iter().filter(|p| !roots.contains(&p.0)) {
         cat.acquire_deletion_lock(ctx.xact, *o)?;
     }
+    // findDependentObjects: IsPinnedObject
+    // matches src/backend/catalog/dependency.c findDependentObjects
+    if let Some((o, _, _)) = plan
+        .objects
+        .iter()
+        .find(|(o, _, _)| catalog::object_is_pinned(o.0, o.1))
+    {
+        return Err(error!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop %s because it is required by the database system",
+            Arg::Msg(describe(cx, *o))
+        ));
+    }
     // An object that is internally part of another can't be dropped alone.
     for (o, from, k) in &plan.objects {
         if *k == b'I'
