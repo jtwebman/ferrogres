@@ -10232,7 +10232,10 @@ fn hash_wal_records_match_stock() {
 /// and lock-only multixact xmaxes, the all-frozen bits); ferrogres is then
 /// killed and stock replays our WAL on our folder: the same frozen
 /// tuples, map bits and `relminmxid` as in its own, and `pg_check_frozen`
-/// finds no unfrozen tuple on an all-frozen page.
+/// finds no unfrozen tuple on an all-frozen page. P1-360: Heap records
+/// (with their flags and registered blocks) of updates that lock the old
+/// version before going to another page or TOASTing, and the pages stock
+/// replays from them.
 #[test]
 fn vacuum_wal_records_match_stock() {
     let Some(bin) = bindir() else {
@@ -10281,6 +10284,14 @@ fn vacuum_wal_records_match_stock() {
         "insert into vb select g, 0, md5(g::text) from generate_series(1, 2000) g",
         "-c",
         "create index vb_a on vb (a)",
+        "-c",
+        "create table vu (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "create index vu_a on vu (a)",
+        "-c",
+        "create table vt (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "alter table vt alter b set storage external",
     ];
     // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
     // so VACUUM freezes them too. vw's and vn's deletes come after the
@@ -10364,6 +10375,27 @@ fn vacuum_wal_records_match_stock() {
          select count(*) from vb where a between 1200 and 1300",
         "-c",
         "insert into vb select g, 1, 'z' from generate_series(1200, 1400) g",
+        // P1-360: an update whose new version goes to another page locks
+        // the old one first (Heap LOCK, then UPDATE), indexed column
+        // changed or not; so does one with out-of-line values, TOASTing
+        // in between (the TOAST table's INSERTs and DELETEs)
+        "-c",
+        "insert into vu select g, md5(g::text) from generate_series(1, 1000) g",
+        "-c",
+        "update vu set a = a + 5000 where a % 50 = 0",
+        "-c",
+        "update vu set b = b || 'x' where a % 50 = 1",
+        "-c",
+        "insert into vt select g, repeat(md5(g::text), 80) from generate_series(1, 20) g",
+        "-c",
+        "update vt set a = a + 100 where a % 2 = 0",
+        "-c",
+        "update vt set b = b || 'y' where a % 3 = 0",
+        // a frozen page: the LOCK clears the all-frozen bit
+        "-c",
+        "vacuum (freeze) vt",
+        "-c",
+        "update vt set a = a + 1000 where a = 1",
     ];
     let mut dumps = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
@@ -10373,6 +10405,19 @@ fn vacuum_wal_records_match_stock() {
         restart(&bin, s, is_stock);
         let data = s.dir.join("data");
         let start = controldata(&bin, &data, "Latest checkpoint location");
+        // Heap records are compared for vu, vt and vt's TOAST table only
+        // (elsewhere stock's hint bits log pages first: FPI_FOR_HINT)
+        let heap_rels: Vec<String> = s
+            .psql(&[
+                "-At",
+                "-c",
+                "select pg_relation_filenode(c) from unnest(array['vu'::regclass, 'vt', \
+                 (select reltoastrelid from pg_class where relname = 'vt')]) c",
+            ])
+            .lines()
+            .map(|f| format!("/{} blk ", f.trim()))
+            .collect();
+        assert_eq!(heap_rels.len(), 3, "{heap_rels:?}");
         let out = s.psql(&work);
         assert!(!out.contains("ERROR"), "{out}");
         match s.child.take() {
@@ -10395,8 +10440,20 @@ fn vacuum_wal_records_match_stock() {
                 let kind = desc.split_whitespace().next().unwrap_or("");
                 let fsm_vm = l.contains(" fork fsm ") || l.contains(" fork vm ");
                 let keep = matches!(rmgr, "Heap2" | "Btree" | "Hash" | "Storage")
+                    || (rmgr == "Heap" && heap_rels.iter().any(|r| l.contains(r.as_str())))
                     || (kind == "FPI" && fsm_vm);
-                keep.then(|| format!("{rmgr} {lens} {kind}\n"))
+                // Heap: the flags and which blocks are registered too
+                // (the map pages an update clears)
+                let mut more = String::new();
+                if rmgr == "Heap" {
+                    let flags = desc.split("flags: ").nth(1).unwrap_or("");
+                    more = format!(" {}", flags.split(',').next().unwrap_or(""));
+                    for b in l.split("blkref ").skip(1) {
+                        more += b.split(':').next().unwrap_or("");
+                        more += if b.contains(" fork vm ") { "vm" } else { "" };
+                    }
+                }
+                keep.then(|| format!("{rmgr} {lens} {kind}{more}\n"))
             })
             .collect();
         dumps.push(records);
@@ -10454,9 +10511,110 @@ fn vacuum_wal_records_match_stock() {
              heap_page_items(get_raw_page('{t}', b))"
         ));
     }
+    for t in ["vu", "vt"] {
+        check.push("-c".into());
+        check.push(format!(
+            "select '{t}', s.*, (select count(*) from pg_check_frozen('{t}')) from pg_visibility_map_summary('{t}') s"
+        ));
+        // line pointers, chains and header bits but hints
+        check.push("-c".into());
+        check.push(format!(
+            "select md5(string_agg(format('%s %s %s %s %s %s', b, lp, lp_flags, t_ctid, \
+             t_infomask2, t_infomask & ~3840), ',' order by b, lp)) \
+             from generate_series(0, (pg_relation_size('{t}') / 8192)::int - 1) b, \
+             heap_page_items(get_raw_page('{t}', b))"
+        ));
+        check.push("-c".into());
+        check.push(format!(
+            "select count(*), sum(a), md5(string_agg(b, ',' order by a, b)) from {t}"
+        ));
+    }
     let check: Vec<&str> = check.iter().map(String::as_str).collect();
     let (want, got) = (stock.psql(&check), ours.psql(&check));
     assert!(!want.contains("ERROR") && want.contains(" vm "), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P1-360: stock's WAL of updates that lock the old version first (Heap
+/// LOCK, clearing all-frozen bits) to go to another page or TOAST, after
+/// a crash: ferrogres replays a copy of the folder, and stock then finds
+/// the same heap, index and map pages there as its own replay made.
+#[test]
+fn update_lock_wal_replayed_by_ours() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let out = stock.psql(&[
+        "-c",
+        "create table vu (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "create index vu_a on vu (a)",
+        "-c",
+        "create table vt (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "alter table vt alter b set storage external",
+        "-c",
+        "insert into vu select g, md5(g::text) from generate_series(1, 1000) g",
+        "-c",
+        "insert into vt select g, repeat(md5(g::text), 80) from generate_series(1, 20) g",
+        "-c",
+        "vacuum (freeze) vu, vt",
+        "-c",
+        "checkpoint",
+        "-c",
+        "update vu set a = a + 5000 where a % 50 = 0",
+        "-c",
+        "update vu set b = b || 'x' where a % 50 = 1",
+        "-c",
+        "update vt set a = a + 100 where a % 2 = 0",
+        "-c",
+        "update vt set b = b || 'y' where a % 3 = 0",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let mut c = ours.child.take().unwrap();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let data = ours.dir.join("data");
+    std::fs::remove_dir_all(&data).unwrap();
+    let st = Command::new("cp")
+        .arg("-Rp")
+        .arg(stock.dir.join("data"))
+        .arg(&data)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    restart(&bin, &mut ours, false);
+    stop(&bin, &mut ours);
+    restart(&bin, &mut stock, true);
+    start_stock_on(&bin, &ours);
+    let check = [
+        "-c",
+        "create extension if not exists pageinspect",
+        "-c",
+        "select r, b, md5(get_raw_page(r::text, b)) from unnest(array['vu'::regclass, 'vu_a', \
+         'vt', (select reltoastrelid from pg_class where relname = 'vt')::regclass]) r, \
+         generate_series(0, (pg_relation_size(r) / 8192)::int - 1) b order by 1, 2",
+        "-c",
+        "select md5(get_raw_page('vu', 'vm', 0)), md5(get_raw_page('vt', 'vm', 0))",
+        "-c",
+        "select count(*), sum(a), md5(string_agg(b, ',' order by a, b)) from vu",
+        "-c",
+        "select count(*), sum(a), md5(string_agg(b, ',' order by a, b)) from vt",
+    ];
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(
+        !want.contains("ERROR") && want.contains("pg_toast"),
+        "{want}"
+    );
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 

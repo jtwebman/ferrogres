@@ -15,8 +15,8 @@
 //! Lock order: the page pool, then the transaction state, then `pg_xact`.
 //! Pages are held for change ([`crate::bufmgr::Buffers::write`]: their
 //! exclusive content locks) in upstream's order: heap pages (two only in
-//! an update: the lower block first, or the other one only if it is free
-//! at once), then their visibility map pages by block, then one FSM page
+//! an update: the lower block first; the old page is let go, its tuple
+//! marked locked, while a page for the new version is found), then their visibility map pages by block, then one FSM page
 //! at a time; a heap page that won't take the tuple is let go before the
 //! next one is tried (hio.c `RelationGetBufferForTuple`).
 
@@ -54,19 +54,38 @@ fn prepare(
     rewrite: bool,
     reuse: &[Option<types::varlena::External>],
 ) -> Result<Vec<u8>> {
-    let values = &*crate::dbenc::to_disk(
-        || crate::dbenc::of(x.cluster(), rel.db),
-        Some(x.cluster()),
-        &crate::dbenc::types(x.cluster(), rel.db),
-        desc,
-        values,
-    )?;
+    let values = &*disk_values(x, rel, desc, values)?;
     let kept = crate::toast::kept_compressed(desc, values)?;
     let mut t = heap::form_tuple_raw(desc, values, &kept)?;
     // heap_prepare_insert / heap_update: heap_toast_insert_or_update
     if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD || reuse.iter().any(Option::is_some) {
         t = crate::toast::toast_tuple(x, rel, desc, values, kept, rewrite, reuse)?;
     }
+    finish_tuple(t, (xid, cid), infomask)
+}
+
+/// `values` in the database encoding, as stored.
+fn disk_values<'a>(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &'a [Option<Datum>],
+) -> Result<std::borrow::Cow<'a, [Option<Datum>]>> {
+    crate::dbenc::to_disk(
+        || crate::dbenc::of(x.cluster(), rel.db),
+        Some(x.cluster()),
+        &crate::dbenc::types(x.cluster(), rel.db),
+        desc,
+        values,
+    )
+}
+
+/// [`prepare`]'s size check and header for a formed (and TOASTed) tuple.
+fn finish_tuple(
+    mut t: Vec<u8>,
+    (xid, cid): (TransactionId, CommandId),
+    infomask: u16,
+) -> Result<Vec<u8>> {
     if t.len() > MAX_HEAP_TUPLE_SIZE {
         return Err(error!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -360,7 +379,8 @@ const MAX_BUFFERS_TO_EXTEND_BY: u32 = 64;
 /// before the FSM and the relation grows by several pages at once.
 /// `num_pages`: how many pages the caller expects to need (heap_multi_insert).
 /// `other`: the block an update holds its old version on
-/// (`otherBuffer`), kept; `clear_vm` as for [`put`]. `x`'s session keeps
+/// (`otherBuffer`), not held on entry, held with the target on return;
+/// `clear_vm` as for [`put`]. `x`'s session keeps
 /// the target block; `ssi`: check for serializable conflicts.
 #[allow(clippy::too_many_arguments)]
 fn put_anywhere(
@@ -410,18 +430,15 @@ fn put_anywhere(
         if blk >= n {
             break;
         }
-        // Lock order: with the old version's page held, a lower block
-        // only if it is free now. ponytail: else extend (stock lets the
-        // old page go and takes both in order, the old tuple marked
-        // locked meanwhile); a busy page costs a new one.
-        let p = match other {
-            Some(o) if blk < o => match pool.try_lock_page(&c.smgr, rel, Fork::Main, blk)? {
-                Some(p) => p,
-                None => break,
-            },
-            _ => pool.lock_page(&c.smgr, rel, Fork::Main, blk)?,
-        };
-        if page::is_new(&p[..]) {
+        // Both pages locked, the lower block first.
+        if let Some(o) = other.filter(|&o| o < blk) {
+            pool.lock_page(&c.smgr, rel, Fork::Main, o)?;
+        }
+        let new = page::is_new(&pool.lock_page(&c.smgr, rel, Fork::Main, blk)?[..]);
+        if let Some(o) = other.filter(|&o| o > blk) {
+            pool.lock_page(&c.smgr, rel, Fork::Main, o)?;
+        }
+        if new {
             let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
             page::init(&mut p[..], 0);
         }
@@ -439,8 +456,9 @@ fn put_anywhere(
             return Ok(placed);
         }
         // LockBuffer(buffer, BUFFER_LOCK_UNLOCK) before the FSM
-        if other != Some(blk) {
-            c.buffers.unlock(pool, rel, Fork::Main, blk)?;
+        c.buffers.unlock(pool, rel, Fork::Main, blk)?;
+        if let Some(o) = other.filter(|&o| o != blk) {
+            c.buffers.unlock(pool, rel, Fork::Main, o)?;
         }
         if let Some(b) = bi.as_deref_mut()
             && let Some(nf) = b.next_free
@@ -466,6 +484,11 @@ fn put_anywhere(
             .max(b.already_extended_by)
             .min(MAX_BUFFERS_TO_EXTEND_BY),
     };
+    // The other page first, below the new block. (Stock takes it after
+    // extending, conditionally: it does no I/O holding it.)
+    if let Some(o) = other {
+        pool.lock_page(&c.smgr, rel, Fork::Main, o)?;
+    }
     // BAS_BULKWRITE: a bistate's extends count in that I/O context
     pool.bulk = bi.is_some();
     let r = pool
@@ -1228,23 +1251,25 @@ fn locked_tuple<'c>(
     Ok((pool, t))
 }
 
-/// Mark `t` deleted (`mode` Exclusive) or updated by us
-/// (`compute_new_xmax_infomask`, `HeapTupleHeaderAdjustCmax`).
-fn set_xmax(
-    x: &Transaction,
-    t: &mut HeapTuple,
-    xid: TransactionId,
-    cid: CommandId,
-    mode: LockMode,
-    ctid: Tid,
-) -> Result<()> {
-    let (xmax, m, m2) = compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, true)?;
-    let ours = t.infomask & HEAP_XMIN_COMMITTED == 0 && x.is_current(t.xmin);
-    let (cid, combo) = if ours {
+/// `HeapTupleHeaderAdjustCmax`: the cmax to store in `t` for command
+/// `cid`, a combo cid if this transaction also inserted it.
+fn adjust_cmax(x: &Transaction, t: &HeapTuple, cid: CommandId) -> (CommandId, bool) {
+    if t.infomask & HEAP_XMIN_COMMITTED == 0 && x.is_current(t.xmin) {
         (x.combo_cid(t.cmin(x), cid), true)
     } else {
         (cid, false)
-    };
+    }
+}
+
+/// Store in `t` the xmax and infomask bits `xm` (from
+/// `compute_new_xmax_infomask`), cmax `(cid, combo)` from [`adjust_cmax`]
+/// and `ctid`, as a delete/update/lock leaves the old version.
+fn set_xmax(
+    t: &mut HeapTuple,
+    (xmax, m, m2): (TransactionId, u16, u16),
+    (cid, combo): (CommandId, bool),
+    ctid: Tid,
+) {
     t.infomask &= !(HEAP_XMAX_BITS | HEAP_MOVED | HEAP_COMBOCID);
     if combo {
         t.infomask |= HEAP_COMBOCID;
@@ -1255,7 +1280,6 @@ fn set_xmax(
     t.xmax = xmax;
     t.cid = cid;
     t.ctid = ctid;
-    Ok(())
 }
 
 /// heap_delete's `l1` / heap_update's `l2` loop: the tuple at `tid` with
@@ -1366,7 +1390,9 @@ pub fn delete_wait(
     };
     crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
     let ctid = if changing_part { MOVED_PARTITIONS } else { tid };
-    set_xmax(x, &mut t, xid, cid, mode, ctid)?;
+    let xm = compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, true)?;
+    let cmax = adjust_cmax(x, &t, cid);
+    set_xmax(&mut t, xm, cmax, ctid);
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     store_header(&mut p[..], &t);
     page::set_prunable(&mut p[..], xid);
@@ -1554,11 +1580,25 @@ fn set_lock(
         t.ctid = tid;
     }
     t.xmax = xmax;
+    log_lock(&mut pool, c, rel, &t, xid)
+}
+
+/// Store the locked header of `t` on its page, clear the page's
+/// all-frozen bit and write `XLOG_HEAP_LOCK` (heap_lock_tuple, and
+/// heap_update before it lets the old page go).
+fn log_lock(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    t: &HeapTuple,
+    xid: TransactionId,
+) -> Result<()> {
+    let tid = t.tid;
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    store_header(&mut p[..], &t);
+    store_header(&mut p[..], t);
     let all_visible = page::header(&p[..]).flags & PD_ALL_VISIBLE != 0;
     let vm = if all_visible {
-        vm_clear(&mut pool, c, rel, tid.0, 2)?
+        vm_clear(pool, c, rel, tid.0, 2)?
     } else {
         None
     };
@@ -1567,14 +1607,14 @@ fn set_lock(
     // xl_heap_lock: xmax, offnum, infobits_set, flags
     // (XLH_LOCK_ALL_FROZEN_CLEARED)
     (r.main)
-        .u32(xmax)
+        .u32(t.xmax)
         .u16(tid.1)
-        .u8(infobits(nm, t.infomask2))
+        .u8(infobits(t.infomask, t.infomask2))
         .u8(vm.is_some() as u8);
     if let Some(vm) = vm {
         r.block(1, rel, Fork::Vm, vm, 0);
     }
-    c.buffers.log(&mut pool, &r)?;
+    c.buffers.log(pool, &r)?;
     Ok(())
 }
 
@@ -1758,123 +1798,160 @@ pub fn update_wait(
     let xid = x.xid()?;
     let cid = x.command_id(true);
     let c = x.cluster();
-    // The old version's values the new one keeps out of line as they are
-    // (toast_tuple_init with oldtup). Its data can't change under us, and
-    // if it is gone the update fails below.
-    let reuse = match read_tuple(c, rel, tid)? {
-        Some(old) => crate::toast::unchanged_externals(&old, desc, values)?,
-        None => Vec::new(),
-    };
-    let mut newtup = prepare(
-        x,
-        rel,
-        desc,
-        values,
-        (xid, cid),
-        HEAP_UPDATED,
-        false,
-        &reuse,
-    )?;
+    let vals = disk_values(x, rel, desc, values)?;
+    let kept = crate::toast::kept_compressed(desc, &vals)?;
+    let raw = heap::form_tuple_raw(desc, &vals, &kept)?;
+    let new_external =
+        (values.iter()).any(|v| matches!(v, Some(Datum::Toasted(t)) if t.chunk_id.is_some()));
     let mode = if keys_updated {
         LockMode::Exclusive
     } else {
         LockMode::NoKeyExclusive
     };
-    let (new_tid, old_ptrs) = {
-        let (mut pool, mut old, carry) = match lock_for_change(x, w, rel, tid, Oper::Update, mode)?
-        {
-            Ok(v) => v,
-            Err(f) => return Ok(Err(f)),
-        };
-        crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
-        // The new version keeps the old one's surviving (key-share)
-        // lockers. ponytail: a finished locker whose xmax stock would
-        // have hinted invalid while checking isn't carried on.
-        let new_xmax = if carry && old.infomask & HEAP_XMAX_INVALID == 0 {
-            let (m, m2) = if old.infomask & HEAP_XMAX_IS_MULTI != 0 {
-                multi_hint_bits(c, old.xmax)?
-            } else {
-                (HEAP_XMAX_KEYSHR_LOCK | HEAP_XMAX_LOCK_ONLY, 0)
-            };
-            newtup[4..8].copy_from_slice(&old.xmax.to_le_bytes());
-            let im = u16::from_le_bytes([newtup[20], newtup[21]]) & !HEAP_XMAX_INVALID | m;
-            newtup[20..22].copy_from_slice(&im.to_le_bytes());
-            let im2 = u16::from_le_bytes([newtup[18], newtup[19]]) | m2;
-            newtup[18..20].copy_from_slice(&im2.to_le_bytes());
-            old.xmax
+    let (mut pool, mut old, carry) = match lock_for_change(x, w, rel, tid, Oper::Update, mode)? {
+        Ok(v) => v,
+        Err(f) => return Ok(Err(f)),
+    };
+    crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
+    let xm_old = compute_new_xmax(x, old.xmax, old.infomask, old.infomask2, xid, mode, true)?;
+    // The new version keeps the old one's surviving (key-share)
+    // lockers. ponytail: a finished locker whose xmax stock would
+    // have hinted invalid while checking isn't carried on.
+    let carried = if carry && old.infomask & HEAP_XMAX_INVALID == 0 {
+        Some(if old.infomask & HEAP_XMAX_IS_MULTI != 0 {
+            multi_hint_bits(c, old.xmax)?
         } else {
-            0
+            (HEAP_XMAX_KEYSHR_LOCK | HEAP_XMAX_LOCK_ONLY, 0)
+        })
+    } else {
+        None
+    };
+    let cmax = adjust_cmax(x, &old, cid);
+    let need_toast = old.infomask & HEAP_HASEXTERNAL != 0
+        || new_external
+        || raw.len() > crate::toast::TOAST_TUPLE_THRESHOLD;
+    let pagefree = page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?);
+    let (raw, relocked) = if need_toast || raw.len().next_multiple_of(8) > pagefree {
+        // The old page is let go while the tuple is TOASTed and/or a
+        // page found for the new version: mark the old version locked
+        // meanwhile, logged (an aborted xmax if we crash before the
+        // update), so no one else updates it.
+        let xm_lock = compute_new_xmax(x, old.xmax, old.infomask, old.infomask2, xid, mode, false)?;
+        let mut locked = old.clone();
+        set_xmax(&mut locked, xm_lock, cmax, tid);
+        log_lock(&mut pool, c, rel, &locked, xid)?;
+        drop(pool);
+        let reuse = crate::toast::unchanged_externals(&old, desc, values)?;
+        let t = if raw.len() > crate::toast::TOAST_TUPLE_THRESHOLD
+            || reuse.iter().any(Option::is_some)
+        {
+            crate::toast::toast_tuple(x, rel, desc, &vals, kept, false, &reuse)?
+        } else {
+            raw
         };
-        let set_im2 = |t: &mut [u8], on: bool, bit: u16| {
-            let im2 = u16::from_le_bytes([t[18], t[19]]);
-            let im2 = if on { im2 | bit } else { im2 & !bit };
-            t[18..20].copy_from_slice(&im2.to_le_bytes());
-        };
-        set_im2(&mut newtup, hot_ok, heap::HEAP_ONLY_TUPLE);
-        // (the map bits of both pages are cleared below, map pages in
-        // block order)
-        let same = put(&mut pool, c, rel, tid.0, &newtup, xid, false)?;
-        set_im2(&mut newtup, hot_ok && same.is_some(), heap::HEAP_ONLY_TUPLE);
-        let mut new_at = match same {
-            Some(t) => t,
-            None => put_anywhere(
-                &mut pool,
-                x,
-                rel,
-                &newtup,
-                xid,
-                x.target_page_free_space(rel),
-                None,
-                1,
-                Some(tid.0),
-                false,
-                false,
-            )?,
-        };
-        let new_tid = new_at.tid;
-        let vm_page = |b: u32| b / crate::vacuumlazy::VM_PER_PAGE;
-        let new_first = vm_page(new_tid.0) <= vm_page(tid.0);
-        if new_first {
-            (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
-        }
-        set_xmax(x, &mut old, xid, cid, mode, new_tid)?;
-        if hot_ok && new_tid.0 == tid.0 {
-            old.infomask2 |= HEAP_HOT_UPDATED;
-        }
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-        store_header(&mut p[..], &old);
-        if new_tid.0 != tid.0 {
-            // PageSetFull: the old page could use pruning
-            let f = page::header(&p[..]).flags;
-            page::set_flags(&mut p[..], f | page::PD_PAGE_FULL);
-        }
-        page::set_prunable(&mut p[..], xid);
-        let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
-        if !new_first {
-            (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
-        }
-        let cleared = (old_cleared, old_vm);
-        log_update(
-            &mut pool,
-            c,
-            rel,
-            &old,
-            new_at,
-            cleared,
-            (&newtup, new_xmax),
-            xid,
-        )?;
-        // The old version's out-of-line values the new one doesn't share
-        // are dead with it (toast_tuple_cleanup's toast_delete_datum).
+        // toast_tuple_cleanup: the old version's out-of-line values the
+        // new one doesn't share are dead with it
         let mut ptrs = if old.infomask & HEAP_HASEXTERNAL != 0 {
             crate::toast::external_pointers(&old, desc)?
         } else {
             Vec::new()
         };
         ptrs.retain(|p| !reuse.contains(&Some(*p)));
-        (new_tid, ptrs)
+        crate::toast::delete_values(x, rel, &ptrs, false)?;
+        pool = c.buffers.write();
+        (t, true)
+    } else {
+        (raw, false)
     };
-    crate::toast::delete_values(x, rel, &old_ptrs, false)?;
+    let mut newtup = finish_tuple(raw, (xid, cid), HEAP_UPDATED)?;
+    let new_xmax = match carried {
+        Some((m, m2)) => {
+            newtup[4..8].copy_from_slice(&old.xmax.to_le_bytes());
+            let im = u16::from_le_bytes([newtup[20], newtup[21]]) & !HEAP_XMAX_INVALID | m;
+            newtup[20..22].copy_from_slice(&im.to_le_bytes());
+            let im2 = u16::from_le_bytes([newtup[18], newtup[19]]) | m2;
+            newtup[18..20].copy_from_slice(&im2.to_le_bytes());
+            old.xmax
+        }
+        None => 0,
+    };
+    let set_im2 = |t: &mut [u8], on: bool, bit: u16| {
+        let im2 = u16::from_le_bytes([t[18], t[19]]);
+        let im2 = if on { im2 | bit } else { im2 & !bit };
+        t[18..20].copy_from_slice(&im2.to_le_bytes());
+    };
+    set_im2(&mut newtup, hot_ok, heap::HEAP_ONLY_TUPLE);
+    // (the map bits of both pages are cleared below, map pages in
+    // block order)
+    let mut same = None;
+    if newtup.len().next_multiple_of(8) <= pagefree {
+        // (re)locks the old page, rechecking its free space
+        same = put(&mut pool, c, rel, tid.0, &newtup, xid, false)?;
+        if same.is_none() {
+            assert!(relocked, "free space was checked");
+            c.buffers.unlock(&mut pool, rel, Fork::Main, tid.0)?;
+        }
+    }
+    set_im2(&mut newtup, hot_ok && same.is_some(), heap::HEAP_ONLY_TUPLE);
+    let mut new_at = match same {
+        Some(t) => t,
+        None => put_anywhere(
+            &mut pool,
+            x,
+            rel,
+            &newtup,
+            xid,
+            x.target_page_free_space(rel),
+            None,
+            1,
+            Some(tid.0),
+            false,
+            false,
+        )?,
+    };
+    let new_tid = new_at.tid;
+    if hot_ok && same.is_none() && new_tid.0 == tid.0 {
+        // the old page took it after all (space freed while it was let
+        // go): heap-only, as stock decides HOT once both pages are locked
+        set_im2(&mut newtup, true, heap::HEAP_ONLY_TUPLE);
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        let at = page::item_id(&p[..], new_tid.1).off as usize;
+        p[at + 18..at + 20].copy_from_slice(&newtup[18..20]);
+    }
+    let vm_page = |b: u32| b / crate::vacuumlazy::VM_PER_PAGE;
+    // (on the old page, the new version clears its bits as the old: stock
+    // clear_all_visible_new only for another page)
+    let (other_page, new_first) = (new_tid.0 != tid.0, vm_page(new_tid.0) <= vm_page(tid.0));
+    if other_page && new_first {
+        (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
+    }
+    set_xmax(&mut old, xm_old, cmax, new_tid);
+    if hot_ok && new_tid.0 == tid.0 {
+        old.infomask2 |= HEAP_HOT_UPDATED;
+    }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    store_header(&mut p[..], &old);
+    if new_tid.0 != tid.0 {
+        // PageSetFull: the old page could use pruning
+        let f = page::header(&p[..]).flags;
+        page::set_flags(&mut p[..], f | page::PD_PAGE_FULL);
+    }
+    page::set_prunable(&mut p[..], xid);
+    let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
+    if other_page && !new_first {
+        (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
+    }
+    let cleared = (old_cleared, old_vm);
+    log_update(
+        &mut pool,
+        c,
+        rel,
+        &old,
+        new_at,
+        cleared,
+        (&newtup, new_xmax),
+        xid,
+    )?;
     Ok(Ok(new_tid))
 }
 
