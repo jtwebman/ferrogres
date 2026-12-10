@@ -2709,6 +2709,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // a pulled-up UNION ALL leaf's outer references are Params too
     // (subquery_planner's preprocess_expression of the appendrels'
     // translated_vars, EXPRKIND_APPINFO)
+    // matches src/backend/optimizer/plan/planner.c subquery_planner
     let union_leaves = union_parts.values_mut().flatten().map(|p| &mut p.leaf);
     for c in inh.values_mut().flatten().chain(union_leaves) {
         c.exprs.iter_mut().for_each(|e| replace_correlation(g, e));

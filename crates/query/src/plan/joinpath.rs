@@ -5396,6 +5396,7 @@ impl<'a> Solver<'_, 'a> {
         }
         // (likewise one whose clauses relate neither: `x = ANY (SELECT
         // NULL ...)` folds to a constant)
+        // matches src/backend/optimizer/path/joinrels.c have_join_order_restriction
         for &(k, _, lhs) in &semis {
             if !(pairing.iter()).any(|&(_, m)| m & 1 << k != 0 && m & lhs != 0) {
                 pairing.push((NO_CLAUSE, lhs | 1 << k));

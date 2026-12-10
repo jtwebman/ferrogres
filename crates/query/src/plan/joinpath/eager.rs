@@ -233,6 +233,7 @@ pub(super) fn setup(
         }
     }
     // (an outer join clause's at its join's scope, as attr_needed)
+    // matches src/backend/optimizer/plan/initsplan.c distribute_qual_to_rels
     for (i, c) in clauses.iter().enumerate() {
         let mut by = varnos(c);
         scopes

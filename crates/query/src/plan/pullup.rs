@@ -643,6 +643,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     // (an empty RESULT entry beside another item of an inner join is
     // stock's FromExpr holding a WHERE, no relation: the join search skips
     // it, so no join's relids cover it)
+    // matches src/backend/optimizer/prep/prepjointree.c pull_up_simple_subquery
     fn skipped(q: &Query, n: &JoinNode, out: &mut BTreeSet<usize>) {
         if let JoinNode::Join(j) = n {
             let empty = |n: &JoinNode| matches!(n, JoinNode::Rel(r) if empty_result(q.rte(*r)));
