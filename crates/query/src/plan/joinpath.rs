@@ -5780,14 +5780,7 @@ impl<'a> Solver<'_, 'a> {
         if !rels_of(plus).is_disjoint(&open) {
             return None;
         }
-        // have_dangerous_phv: a parameter one nested loop can't supply
-        // (a join PlaceHolderVar partly inside the join)
-        let split = (jrels.iter())
-            .filter_map(|r| self.lparams.get(r))
-            .flatten()
-            .map(|(_, e)| phv_varnos(e, self.phvs))
-            .any(|v| !v.is_disjoint(&jrels) && !v.is_subset(&jrels));
-        (!split).then_some((fwd, rev))
+        Some((fwd, rev))
     }
 
     /// `GetForeignRelSize`'s `fdw_private` of base relation `r` if it is
@@ -7847,6 +7840,17 @@ impl Planner<'_, '_> {
                     });
                 }
             }
+            for (id, e) in lparams.values().flatten() {
+                if let Expr::Var(v) = e
+                    && v.varattno >= PHV_ATTNO
+                {
+                    let mut x = e.clone();
+                    expand_phvs(&mut x, &q.placeholders);
+                    if let Expr::Const(_) = cost::strip(&x) {
+                        est.phv_consts.insert(*id, cost::strip(&x).clone());
+                    }
+                }
+            }
             // (PlaceHolderVars are transparent for statistics:
             // examine_variable's strip_all_phvs_deep)
             for p in &phvs {
@@ -8716,10 +8720,12 @@ pub(super) fn with_phvs(
     phvs: &[JoinPhv],
     phv_only: &std::collections::HashSet<(usize, i16)>,
     scan_only: &std::collections::HashSet<(usize, i16)>,
+    needed: &dyn Fn(&JoinPhv) -> bool,
 ) -> Plan {
     let rels = o | i;
     let here: Vec<&JoinPhv> = (phvs.iter())
         .filter(|p| p.3.is_subset(&rels) && !p.3.is_subset(o) && !p.3.is_subset(i))
+        .filter(|p| needed(p))
         .collect();
     if here.is_empty() {
         return join;
@@ -8786,6 +8792,37 @@ fn lateral_phv_params(p: &mut Plan, params: &[(usize, Expr)]) {
             }
         }
         _ => {}
+    }
+}
+
+/// `child` with `extra` columns appended (their `(varno, attno)` and
+/// expressions).
+fn project_cols(child: Plan, extra: Vec<((usize, i16), Expr)>) -> Plan {
+    if extra.is_empty() {
+        return child;
+    }
+    let (mut tlist, mut layout, child) = match child {
+        Plan::Project {
+            tlist,
+            layout,
+            child,
+        } => (tlist, layout, child),
+        c => {
+            let layout = c.layout();
+            let tlist = (layout.iter())
+                .map(|&(r, a)| crate::analyze::var(r, a, 0, -1, 0))
+                .collect();
+            (tlist, layout, Box::new(c))
+        }
+    };
+    for (k, e) in extra {
+        layout.push(k);
+        tlist.push(e);
+    }
+    Plan::Project {
+        tlist,
+        layout,
+        child,
     }
 }
 
@@ -8956,6 +8993,42 @@ impl Builder<'_> {
                 .partition(|c| movable(c));
             **list = kept;
             moved_all.extend(moved.into_iter().map(orient));
+        }
+        // (a table computing lateral PlaceHolderVars: the qual goes below
+        // their projection, so it reads their expressions, setrefs.c
+        // fix_scan_expr)
+        let computed: Vec<(i16, Expr)> = match &*inner {
+            Plan::Append {
+                children,
+                cols,
+                relid: 0,
+                ..
+            } if members.is_none() && children.len() == 1 => match &children[0] {
+                Plan::Result {
+                    tlist,
+                    child: Some(_),
+                    ..
+                } => (cols.iter().zip(tlist))
+                    .filter(
+                        |(a, e)| !matches!(e, Expr::Var(v) if (v.varno, v.varattno) == (r, **a)),
+                    )
+                    .map(|(a, e)| (*a, e.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        if !computed.is_empty() {
+            for c in &mut moved_all {
+                crate::nodes::read::map_vars(c, 0, &mut |v, depth| {
+                    if v.varlevelsup != 0 || depth != 0 || v.varno != r {
+                        return None;
+                    }
+                    (computed.iter())
+                        .find(|(a, _)| *a == v.varattno)
+                        .map(|(_, e)| e.clone())
+                });
+            }
         }
         // the copies: (the member's rti, its scan's quals)
         let mut copies: Vec<(usize, Expr)> = Vec::new();
@@ -9262,11 +9335,22 @@ impl Builder<'_> {
     /// only PlaceHolderVars computed at or below it read
     /// (`build_joinrel_tlist`).
     fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
-        let mut p = with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only);
+        // (one only lower relations read isn't returned:
+        // add_placeholders_to_joinrel's ph_needed check)
+        let rels = o | i;
+        let needed = |p: &JoinPhv| self.needed_above(&(p.0, p.1), &rels);
+        let mut p = with_phvs(
+            join,
+            o,
+            i,
+            self.phvs,
+            self.phv_only,
+            self.scan_only,
+            &needed,
+        );
         // (a lateral PlaceHolderVar's references: parameters the nested
         // loop above supplies, replace_nestloop_params)
         if let Plan::Project { tlist, .. } = &mut p {
-            let rels = o | i;
             for e in tlist {
                 let outside: BTreeSet<usize> = &phv_varnos(e, self.phvs) - &rels;
                 if !outside.is_empty() {
@@ -9715,13 +9799,50 @@ impl Builder<'_> {
                     }
                     Method::Nest | Method::NestMat | Method::NestParam { .. } => {
                         let o = shape_rels(so);
-                        // the LATERAL references the outer side supplies
-                        let mut params: Vec<(usize, Expr)> = (shape_rels(si).iter())
-                            .filter_map(|r| self.lparams.get(r))
-                            .flatten()
-                            .filter(|(_, e)| phv_varnos(e, self.phvs).is_subset(&o))
-                            .cloned()
-                            .collect();
+                        let irels = shape_rels(si);
+                        // the LATERAL references the outer side supplies;
+                        // a join PlaceHolderVar partly from the outer side,
+                        // the rest from this join's own required outer
+                        // relations, is computed in the outer path
+                        // (paramassign.c identify_current_nestloop_params,
+                        // createplan.c create_nestloop_plan)
+                        let mut outer_phvs: Vec<&JoinPhv> = Vec::new();
+                        let mut params: Vec<(usize, Expr)> = Vec::new();
+                        for (id, e) in (irels.iter()).filter_map(|r| self.lparams.get(r)).flatten()
+                        {
+                            let rels = phv_varnos(e, self.phvs);
+                            if rels.is_subset(&o) {
+                                params.push((*id, e.clone()));
+                            } else if let Expr::Var(v) = e
+                                && let Some(ph) =
+                                    (self.phvs.iter()).find(|p| (p.0, p.1) == (v.varno, v.varattno))
+                                && !rels.is_disjoint(&o)
+                                && rels.is_disjoint(&irels)
+                            {
+                                params.push((*id, e.clone()));
+                                if !outer_phvs.iter().any(|p| (p.0, p.1) == (ph.0, ph.1)) {
+                                    outer_phvs.push(ph);
+                                }
+                            }
+                        }
+                        let outer = if outer_phvs.is_empty() {
+                            outer
+                        } else {
+                            let layout0 = outer.layout();
+                            let mut extra = Vec::new();
+                            for ph in outer_phvs {
+                                if layout0.contains(&(ph.0, ph.1)) {
+                                    continue;
+                                }
+                                let mut x = ph.2.clone();
+                                let outside = &phv_varnos(&x, self.phvs) - &o;
+                                if !outside.is_empty() {
+                                    self.parameterize(&mut x, &outside);
+                                }
+                                extra.push(((ph.0, ph.1), x));
+                            }
+                            project_cols(outer, extra)
+                        };
                         // identify_current_nestloop_params: those of the
                         // parameterized paths inside the inner side that
                         // the outer side supplies

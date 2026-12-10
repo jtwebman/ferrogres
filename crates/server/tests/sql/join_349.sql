@@ -293,3 +293,33 @@ select x0.f1, (select count(*) from j9_big t1 left join
      left join j9_q t4 on t2.a = t4.q2)
   on t1.a = t2.b) from j9_x x0 order by 1;
 rollback;
+-- P1-349d: a nestloop parameter PlaceHolderVar whose ph_eval_at mentions an
+-- outer join computed in the rels supplying the parameters is computed in
+-- the left path (paramassign.c identify_current_nestloop_params)
+create table j9_one ();
+insert into j9_one default values;
+analyze j9_one;
+explain (verbose, costs off)
+select v.k from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true
+where v.k > s.x;
+select v.k from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true
+where v.k > s.x;
+explain (verbose, costs off)
+select v.k, g from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true,
+  lateral generate_series(v.k, 1) g
+where v.k > s.x;
+select v.k, g from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true,
+  lateral generate_series(v.k, 1) g
+where v.k > s.x order by 2;

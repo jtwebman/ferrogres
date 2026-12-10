@@ -8254,7 +8254,9 @@ impl Planner<'_, '_> {
             return join;
         }
         let phvs = self.join_phvs();
-        joinpath::with_phvs(join, o, i, &phvs, &self.phv_only, &self.scan_only)
+        joinpath::with_phvs(join, o, i, &phvs, &self.phv_only, &self.scan_only, &|_| {
+            true
+        })
     }
 
     /// `e` is the expression of a PlaceHolderVar a join computes.

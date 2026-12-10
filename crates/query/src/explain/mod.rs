@@ -1469,6 +1469,9 @@ pub struct Estimator<'a> {
     /// Join PlaceHolderVars over a plain column: that column (statistics
     /// look through them, selfuncs.c examine_variable).
     pub(crate) phv_vars: HashMap<(usize, i16), Var>,
+    /// Nested loop parameters of lateral PlaceHolderVars over a constant:
+    /// that constant (estimate_expression_value strips PlaceHolderVars).
+    pub(crate) phv_consts: HashMap<usize, Expr>,
     /// The session, for foreign tables' remote estimates.
     pub(crate) fdw: Option<std::rc::Rc<crate::fdw::PlanCx<'a>>>,
 }
@@ -1498,6 +1501,7 @@ impl<'a> Estimator<'a> {
             expr_stats_denied: &[],
             phv_params: HashMap::new(),
             phv_vars: HashMap::new(),
+            phv_consts: HashMap::new(),
             fdw: None,
         }
     }
@@ -7446,6 +7450,17 @@ impl<'a> Estimator<'a> {
         let Expr::Func(f) = e else {
             return 1.0;
         };
+        let mut f = f.clone();
+        if !self.phv_consts.is_empty() {
+            for a in &mut f.args {
+                if let Expr::Param(p) = a
+                    && p.paramkind == ParamKind::Exec
+                    && let Some(c) = self.phv_consts.get(&p.paramid)
+                {
+                    *a = c.clone();
+                }
+            }
+        }
         let Some(p) = self.cat.proc(f.funcid) else {
             return 1.0;
         };
