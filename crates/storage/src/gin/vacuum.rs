@@ -36,6 +36,17 @@ pub fn bulk_delete(
     gone: &HashSet<Tid>,
     work_mem_kb: usize,
 ) -> Result<Stats> {
+    bulk_delete_by(c, ix, &|t| gone.contains(&t), work_mem_kb)
+}
+
+/// [`bulk_delete`] of the TIDs `is_gone` picks (index.c `validate_index`
+/// passes one that picks none and keeps them all).
+pub fn bulk_delete_by(
+    c: &Cluster,
+    ix: &GinIndex,
+    is_gone: &dyn Fn(Tid) -> bool,
+    work_mem_kb: usize,
+) -> Result<Stats> {
     let mut pool = c.buffers.write();
     let mut r = Rel {
         pool: &mut pool,
@@ -46,7 +57,6 @@ pub fn bulk_delete(
     };
     r.insert_cleanup(true, false, true, work_mem_kb)?;
     let mut stats = Stats::default();
-    let is_gone = |t: Tid| gone.contains(&t);
     // the leftmost entry leaf
     let mut blk = GIN_ROOT_BLKNO;
     loop {
@@ -58,10 +68,10 @@ pub fn bulk_delete(
     }
     loop {
         let mut p = r.read(blk)?;
-        let mut v = vacuum_entry_page(ix, &p[..], &is_gone)?;
+        let mut v = vacuum_entry_page(ix, &p[..], is_gone)?;
         if v.0.is_some() {
             p = r.lock(blk)?;
-            v = vacuum_entry_page(ix, &p[..], &is_gone)?;
+            v = vacuum_entry_page(ix, &p[..], is_gone)?;
             if let Some(np) = &v.0 {
                 r.write(blk, &np[..])?;
             }
@@ -82,10 +92,10 @@ pub fn bulk_delete(
             let mut void = false;
             loop {
                 let mut p = r.read(b)?;
-                if vacuum_data_leaf(&p[..], &is_gone).0.is_some() {
+                if vacuum_data_leaf(&p[..], is_gone).0.is_some() {
                     p = r.lock(b)?;
                     let n = leaf_items(&p[..]).len();
-                    let (np, live) = vacuum_data_leaf(&p[..], &is_gone);
+                    let (np, live) = vacuum_data_leaf(&p[..], is_gone);
                     if let Some(np) = np {
                         stats.tuples_removed += (n - live) as f64;
                         r.write(b, &np[..])?;

@@ -4090,6 +4090,133 @@ fn ric_dic_concurrent_writers() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-28: CREATE INDEX CONCURRENTLY, REINDEX INDEX CONCURRENTLY and DROP
+/// INDEX CONCURRENTLY on hash, GiST, SP-GiST, GIN and BRIN indexes block
+/// no writer: rows written while the index is built (its build stalls on
+/// an advisory lock in the expression) and once it is ready are found
+/// through it afterwards (index and bitmap scans only; BRIN finds a
+/// value only if its range summary covers it). Same replies as stock.
+#[test]
+fn cic_ric_other_ams_concurrent_writers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    fn s(x: String) -> &'static str {
+        Box::leak(x.into_boxed_str())
+    }
+    // (am, index expression, a condition on it matching value n)
+    let ams: &[(&str, &str, &str)] = &[
+        ("hash", "lck(id)", "lck(id) = n"),
+        (
+            "gist",
+            "point(lck(id), 0)",
+            "point(lck(id), 0) <@ box(point(n, -1), point(n, 1))",
+        ),
+        (
+            "spgist",
+            "point(lck(id), 0)",
+            "point(lck(id), 0) <@ box(point(n, -1), point(n, 1))",
+        ),
+        ("gin", "(array[lck(id)])", "array[lck(id)] @> array[n]"),
+        ("brin", "lck(id)", "lck(id) = n"),
+    ];
+    let mut steps: Vec<(usize, Lk)> = vec![
+        (
+            0,
+            Run(
+                "create function lck(int) returns int immutable language plpgsql as $$ \
+                 begin if current_setting('ri.stall', true) = 'on' then \
+                 perform pg_advisory_lock_shared(7); perform pg_advisory_unlock_shared(7); \
+                 end if; return $1; end $$",
+            ),
+        ),
+        // only the DDL session's builds stall
+        (2, Run("set ri.stall = on")),
+        (0, Run("set enable_seqscan = off")),
+    ];
+    for &(am, expr, cond) in ams {
+        let t = format!("t_{am}");
+        let ix = format!("{t}_ix");
+        let state = s(format!(
+            "select c.relname, i.indisvalid, i.indisready, i.indislive from pg_index i \
+             join pg_class c on c.oid = i.indexrelid where i.indrelid = '{t}'::regclass order by 1"
+        ));
+        steps.push((0, Run(s(format!("create table {t} (id int, v text)")))));
+        steps.push((
+            0,
+            Run(s(format!(
+                "insert into {t} select g, 'x' from generate_series(1, 10) g"
+            ))),
+        ));
+        let ddl = [
+            format!("create index concurrently {ix} on {t} using {am} ({expr})"),
+            format!("reindex index concurrently {ix}"),
+        ];
+        for (k, ddl) in ddl.into_iter().enumerate() {
+            let b = 1000 * (4 * k as i32 + 1);
+            let check = s(format!(
+                "select n, (select count(*) from {t} where {cond}) from \
+                 unnest(array[1, 2, 11, {}, {}, {}, {}]) n",
+                b,
+                b + 100,
+                b + 1000,
+                b + 2000
+            ));
+            steps.extend([
+                (3, Run("select pg_advisory_lock(7)")),
+                (1, Run("begin")),
+                (1, Run(s(format!("insert into {t} values ({b}, 'a')")))),
+                (2, Blocks(s(ddl))),
+                (
+                    0,
+                    Run(s(format!("insert into {t} values ({}, 'b')", b + 100))),
+                ),
+                (0, Run(s(format!("update {t} set v = 'c' where id = 1")))),
+                (1, Run("commit")),
+                (2, Pending),
+                (0, Run(state)),
+                (0, Run("begin")),
+                (
+                    0,
+                    Run(s(format!("insert into {t} values ({}, 'd')", b + 1000))),
+                ),
+                (3, Run("select pg_advisory_unlock(7)")),
+                (2, Pending),
+                (
+                    0,
+                    Run(s(format!("insert into {t} values ({}, 'e')", b + 2000))),
+                ),
+                (0, Run(s(format!("update {t} set v = 'f' where id = 2")))),
+                (0, Run("commit")),
+                (2, Await),
+                (0, Run(state)),
+                (0, Run(s(format!("explain (costs off) {check}")))),
+                (0, Run(check)),
+            ]);
+        }
+        steps.extend([
+            (1, Run("begin")),
+            (1, Run(s(format!("insert into {t} values (9000, 'g')")))),
+            (2, Blocks(s(format!("drop index concurrently {ix}")))),
+            (0, Run(s(format!("insert into {t} values (9100, 'h')")))),
+            (0, Run(state)),
+            (1, Run("commit")),
+            (2, Await),
+            (0, Run(state)),
+        ]);
+    }
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 4, &steps), lock_steps(&ours, 4, &steps));
+    assert!(
+        a.iter().filter(|l| l.contains("blocks: true")).count() == 3 * ams.len(),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-49: a REINDEX CONCURRENTLY whose index expression drops another
 /// index never waits for its own session's locks: dropping an index the
 /// REINDEX works on fails as in use (the relations are pinned while the

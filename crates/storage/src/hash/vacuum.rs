@@ -60,6 +60,16 @@ pub fn dead_heap_tids(c: &Cluster, rel: RelFileLocator) -> Result<HashSet<Tid>> 
 /// `hashbulkdelete` + `hashvacuumcleanup`: drop the entries of `dead`
 /// heap rows and those splits left behind, squeezing the buckets.
 pub fn bulk_delete(x: &Transaction, ix: &HashIndex, dead: &HashSet<Tid>) -> Result<Stats> {
+    bulk_delete_by(x, ix, &|t| dead.contains(&t))
+}
+
+/// [`bulk_delete`] of the entries whose heap TID `dead` picks (index.c
+/// `validate_index` passes one that picks none and keeps them all).
+pub fn bulk_delete_by(
+    x: &Transaction,
+    ix: &HashIndex,
+    dead: &dyn Fn(Tid) -> bool,
+) -> Result<Stats> {
     let c = x.cluster();
     let mut pool = c.buffers.write();
     let mut r = Rel {
@@ -75,7 +85,7 @@ pub fn bulk_delete(x: &Transaction, ix: &HashIndex, dead: &HashSet<Tid>) -> Resu
     let mut stats = Stats::default();
     let mut cur_bucket = 0;
     let mut cur_maxbucket = orig_maxbucket;
-    let mut cb = |t: Tid| dead.contains(&t);
+    let mut cb = |t: Tid| dead(t);
     let (mut mp, mut m) = loop {
         while cur_bucket <= cur_maxbucket {
             let blk = cm.bucket_to_blkno(cur_bucket);

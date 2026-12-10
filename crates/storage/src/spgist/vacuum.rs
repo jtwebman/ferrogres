@@ -19,7 +19,7 @@ fn p16(v: &mut Vec<u8>, x: u16) {
 
 struct Bulk<'a, 'b> {
     r: Rel<'a>,
-    dead: &'b HashSet<Tid>,
+    dead: &'b dyn Fn(Tid) -> bool,
     pending: Vec<(Tid, bool)>,
     removed: f64,
     kept: f64,
@@ -55,7 +55,7 @@ impl Bulk<'_, '_> {
             let lt = item(&p[..], i as u16);
             match tupstate(lt) {
                 LIVE => {
-                    if self.dead.contains(&leaf_heap_tid(lt)) {
+                    if (self.dead)(leaf_heap_tid(lt)) {
                         self.removed += 1.0;
                         deletable[i] = true;
                         n_deletable += 1;
@@ -164,7 +164,7 @@ impl Bulk<'_, '_> {
                     tupstate(lt) as i32
                 ));
             }
-            if self.dead.contains(&leaf_heap_tid(lt)) {
+            if (self.dead)(leaf_heap_tid(lt)) {
                 self.removed += 1.0;
                 to_delete.push(i);
             } else {
@@ -319,6 +319,12 @@ impl Bulk<'_, '_> {
 /// `spgbulkdelete` + `spgvacuumcleanup`: drop the entries pointing at
 /// `dead` heap rows; returns the index tuples left.
 pub fn bulk_delete(x: &Transaction, ix: &SpgIndex, dead: &HashSet<Tid>) -> Result<f64> {
+    bulk_delete_by(x, ix, &|t| dead.contains(&t))
+}
+
+/// [`bulk_delete`] of the entries whose heap TID `dead` picks (index.c
+/// `validate_index` passes one that picks none and keeps them all).
+pub fn bulk_delete_by(x: &Transaction, ix: &SpgIndex, dead: &dyn Fn(Tid) -> bool) -> Result<f64> {
     let c = x.cluster();
     let mut pool = c.buffers.write();
     let mut r = Rel::new(&mut pool, c, ix, Fork::Main);

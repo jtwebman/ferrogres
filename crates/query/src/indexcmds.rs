@@ -9,8 +9,8 @@
 //! `BuildIndexValueDescription`).
 //!
 //! CREATE INDEX, REINDEX and DROP INDEX CONCURRENTLY run in phases, each
-//! committed, blocking no writer (btree only: other access methods build
-//! the plain way under the plain locks). Index expressions in error
+//! committed, blocking no writer (any access method; temporary tables
+//! build the plain way). Index expressions in error
 //! details show the index column's name, not the deparsed expression.
 
 use crate::QueryCtx;
@@ -381,13 +381,9 @@ pub(crate) fn define_index_with(
     // DefineIndex: ShareLock keeps writers out while the index is built;
     // CONCURRENTLY (not on a temporary table) lets them in and builds in
     // phases ([`build_concurrently`]).
-    // ponytail: btree only; other access methods build the plain way.
     let concurrent = stmt.concurrent
         && ctx.session.xact_end.is_some()
-        && cat.rel(relid).is_some_and(|r| r.relpersistence != b't')
-        && cat
-            .am_by_name(stmt.access_method.as_deref().unwrap_or("btree"))
-            .is_some_and(|a| cat.am_kind(a.oid) == crate::analyze::BTREE_AM_OID);
+        && cat.rel(relid).is_some_and(|r| r.relpersistence != b't');
     if stmt.concurrent && !concurrent {
         // (the writers there are go first, so newcomers don't queue
         // behind the ShareLock meanwhile)
@@ -1143,7 +1139,7 @@ fn validate_index(
         info.pred = Some(compile(cat, &folded, &layout)?);
     }
     let snap = x.snapshot();
-    let have = nbtree::vacuum::all_heap_tids(x, &info.bt)?;
+    let have = index_heap_tids(ctx, cat, index, &info)?;
     let desc = cat.tuple_desc(heap);
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
@@ -1161,6 +1157,49 @@ fn validate_index(
         insert_entries(&ecx, heap_loc, std::slice::from_ref(&info), &row, tid)
     })?;
     Ok(snap.xmin)
+}
+
+/// The heap TIDs index `index` has entries for, as `validate_index`'s
+/// `index_bulk_delete` with `validate_index_callback` (which keeps them
+/// all) collects them, for any access method. BRIN's `brinbulkdelete`
+/// never calls back: every row the reference snapshot sees goes to
+/// `brininsert` again (a no-op for what its summaries cover).
+// matches src/backend/catalog/index.c validate_index, validate_index_callback
+fn index_heap_tids(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    index: Oid,
+    info: &IndexInfo,
+) -> Result<std::collections::HashSet<Tid>> {
+    let x = ctx.xact;
+    let c = x.cluster();
+    if info.brin.is_none()
+        && info.gin.is_none()
+        && info.gist.is_none()
+        && info.hash.is_none()
+        && info.spgist.is_none()
+        && info.ext.is_none()
+    {
+        return nbtree::vacuum::all_heap_tids(x, &info.bt);
+    }
+    let have = std::cell::RefCell::new(std::collections::HashSet::new());
+    let keep = |t: Tid| {
+        have.borrow_mut().insert(t);
+        false
+    };
+    if let Some(g) = &info.gin {
+        let mwm = ctx.guc.guc().int("maintenance_work_mem").max(64) as usize;
+        storage::gin::vacuum::bulk_delete_by(c, &g.ix, &keep, mwm)?;
+    } else if let Some(g) = &info.gist {
+        storage::gist::vacuum::vacuum_scan_by(c, g, Some(&keep))?;
+    } else if let Some(h) = &info.hash {
+        storage::hash::vacuum::bulk_delete_by(x, &h.ix, &keep)?;
+    } else if let Some(s) = &info.spgist {
+        storage::spgist::vacuum::bulk_delete_by(x, s, &keep)?;
+    } else if let Some(am) = info.ext {
+        crate::extam::bulk_delete(cat, x, am, index, None, &mut |t| keep(t))?;
+    }
+    Ok(have.into_inner())
 }
 
 /// `index_opclass_options`: operator class options checked against the
@@ -3660,13 +3699,11 @@ fn reindex_all(
             ));
         }
     }
-    // btree indexes of permanent tables build in phases
+    // indexes of permanent tables build in phases
     // ([`reindex_concurrently`]); the others the plain way, below.
-    // ponytail: btree only, as CREATE INDEX CONCURRENTLY.
     let (phased, indexes): (Vec<_>, Vec<_>) = indexes.into_iter().partition(|&(i, _)| {
         concurrent
             && ctx.session.xact_end.is_some()
-            && cat.rel_am(i) == crate::analyze::BTREE_AM_OID
             && cat.rel(i).is_some_and(|r| r.relpersistence != b't')
     });
     let _pinned = concurrent.then(|| {
@@ -3711,9 +3748,9 @@ fn reindex_all(
             }
         }
         // reindex_index: ShareLock on the table keeps writers out of the
-        // build, AccessExclusiveLock on the index. CONCURRENTLY here (not
-        // btree, or a temporary table) runs the plain way, so it needs them too (writers opened the old file
-        // after it was dropped: P2-20 crashtest).
+        // build, AccessExclusiveLock on the index. CONCURRENTLY here (a
+        // temporary table) runs the plain way, so it needs them too (writers
+        // opened the old file after it was dropped: P2-20 crashtest).
         crate::lockcmds::lock_rel(ctx, heap(index), storage::lmgr::SHARE)?;
         crate::lockcmds::lock_rel(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE)?;
         if !concurrent {
@@ -3775,7 +3812,7 @@ fn report_reindexed(ctx: &QueryCtx, cat: &CatalogSnapshot, index: Oid, concurren
     ctx.session.notices.borrow_mut().push(i);
 }
 
-/// `ReindexRelationConcurrently` for btree `indexes` (each with the
+/// `ReindexRelationConcurrently` for `indexes` (each with the
 /// tablespace to move it to): a copy of each is made, built and validated
 /// as CREATE INDEX CONCURRENTLY does, swapped in for the old one, which
 /// then dies and goes as DROP INDEX CONCURRENTLY's does. Each phase is a
