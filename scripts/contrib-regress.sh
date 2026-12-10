@@ -77,10 +77,14 @@ for t in json.load(open(sys.argv[1])):
             args.append(a[j]); j += 1
         run[m[:-len("-running")]] = (args, c[c.index("--tests") + 1:i])
     else: norun.add(m)
+# PL/Perl and PL/Python are not shipped (DEVIATIONS.md): their transform modules aren't run
+notshipped = {m for m in run if m.endswith(("_plperl", "_plpython"))}
+for m in sorted(notshipped): print("NOTSHIPPED\t" + m)
 for m in sorted(norun - set(run)): print("SKIP\t" + m)
-for m in sorted(run): print(m + "\t" + " ".join(run[m][1]) + "\t" + " ".join(run[m][0]))
+for m in sorted(set(run) - notshipped): print(m + "\t" + " ".join(run[m][1]) + "\t" + " ".join(run[m][0]))
 PY
 grep '^SKIP' "$out/modules.tsv" | cut -f2 | tr '\n' ' ' | sed 's/^/contrib: skipped (no installcheck): /;s/$/\n/'
+grep '^NOTSHIPPED' "$out/modules.tsv" | cut -f2 | tr '\n' ' ' | sed 's/^/contrib: not shipped (DEVIATIONS.md): /;s/$/\n/'
 mtimeout=${FERRO_CONTRIB_TIMEOUT:-600}
 : > "$out/passed.txt"
 grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9]+})	" "$out/modules.tsv" | while IFS="	" read -r mod names args; do

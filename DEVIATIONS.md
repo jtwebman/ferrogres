@@ -81,3 +81,21 @@ Problems of more than 63 items (stock: no limit) keep the FROM order of
 nested loops.
 
 No expected-file overrides.
+
+## PL/Perl and PL/Python are not shipped
+
+Stock builds `plperl`/`plperlu` and `plpython3u` when Perl and Python are
+found, and check-world then runs src/pl/plperl (17 files), src/pl/plpython
+(23 files) and the transform contrib modules bool_plperl, hstore_plperl,
+jsonb_plperl, hstore_plpython, jsonb_plpython, ltree_plpython (10 tests).
+Those tests check Postgres's glue to each interpreter (type conversion, SPI,
+triggers, errors from inside Perl/Python), which only exists if we embed the
+interpreters. We don't (owner decision 2026-12-09, Q6): `CREATE LANGUAGE
+plperl` / `CREATE EXTENSION plpython3u` fail as on a stock build configured
+without them. The server side those languages rely on (language handler,
+SPI, triggers, DO, subtransactions, transforms) is covered by our own Rust
+tests on the extension API (BACKLOG P8-7). scripts/contrib-regress.sh lists
+the transform modules as "not shipped" and leaves them out of the total.
+A PL/Python extension can come later on the public extension API (P8-8).
+
+No expected-file overrides: the tests are not run.
