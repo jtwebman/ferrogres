@@ -1126,7 +1126,8 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
                 return c.report(&terminated(&sess.shared));
             }
-            if e.code == sqlstate::QUERY_CANCELED && sess.flags.xact_timeout.load(Ordering::SeqCst) {
+            if e.code == sqlstate::QUERY_CANCELED && sess.flags.xact_timeout.load(Ordering::SeqCst)
+            {
                 return c.report(&xact_timeout());
             }
             // errfinish's PANIC: the client gets it, then the process
