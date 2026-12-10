@@ -137,6 +137,9 @@ pub(crate) struct ExtCx<'a, 'b> {
     funcid: Oid,
     /// The FROM item's column definition list.
     coldefs: &'a [(String, Oid, i32)],
+    /// In FROM, the column count of a function returning one record: its
+    /// NULL result (a `[None]` row) becomes a row of NULLs.
+    null_row: Option<usize>,
 }
 
 impl<'a, 'b> ExtCx<'a, 'b> {
@@ -148,6 +151,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             rettype: 0,
             funcid: 0,
             coldefs: &[],
+            null_row: None,
         }
     }
 
@@ -166,6 +170,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             exec: Some(cx),
             funcid: call.funcid,
             coldefs: &call.coldefs,
+            null_row: call.null_row.filter(|_| !call.scalar),
             ..ExtCx::call(&cx.io, &call.argtypes, call.rettype)
         }
     }
@@ -522,6 +527,16 @@ fn host_locator(r: &ext::storage::Relation) -> Result<storage::RelFileLocator> {
     })
 }
 
+fn attribute(a: &storage::Attr) -> ext::storage::Attribute {
+    ext::storage::Attribute {
+        name: a.name.clone(),
+        typid: a.typid,
+        len: a.len,
+        byval: a.byval,
+        align: a.align,
+    }
+}
+
 /// The heap tuple at line pointer `off` of `page`.
 fn page_tuple(page: &[u8], blk: u32, off: u16) -> Result<storage::heap::HeapTuple> {
     let id = storage::page::item_id(page, off);
@@ -566,10 +581,49 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
                 name: r.relname.clone(),
                 relkind: r.relkind,
                 relam: r.relam,
-                index: cat.index(oid).map(|i| (i.indrelid, i.indisvalid)),
+                index: cat.index(oid).map(|i| ext::storage::Index {
+                    heap: i.indrelid,
+                    valid: i.indisvalid,
+                    nkeyatts: i.indnkeyatts as usize,
+                }),
                 locator: loc,
             })
         })())
+    }
+
+    fn attributes(
+        &self,
+        rel: &ext::storage::Relation,
+    ) -> ext::Result<Vec<ext::storage::Attribute>> {
+        let cat = ext::host::result(self.io())?.cat;
+        Ok(cat.tuple_desc(rel.oid).iter().map(attribute).collect())
+    }
+
+    fn brin_stored(
+        &self,
+        rel: &ext::storage::Relation,
+    ) -> ext::Result<Vec<Vec<ext::storage::Attribute>>> {
+        ext::host::result((|| {
+            let d = crate::brinutil::brin_index(self.io()?.cat, self.cluster()?, rel.oid)?;
+            Ok((d.stored().iter())
+                .map(|c| c.iter().map(attribute).collect())
+                .collect())
+        })())
+    }
+
+    fn detoast(&self, rel: &ext::storage::Relation, value: &[u8]) -> ext::Result<Vec<u8>> {
+        use types::varlena::{Varlena, decompress, parse};
+        ext::host::result((|| match parse(value)?.0 {
+            Varlena::Plain(b) => Ok(b.to_vec()),
+            Varlena::Compressed { tcinfo, data } => decompress(tcinfo, data),
+            Varlena::External(ptr) => {
+                storage::toast::detoast(self.cluster()?, host_locator(rel)?, &ptr)
+            }
+        })())
+    }
+
+    fn page_checksum(&self, page: &[u8], blk: u32) -> u16 {
+        storage::page::checksum(page, blk)
     }
 
     fn fork_exists(
@@ -721,8 +775,13 @@ pub struct ExtSetFn(pub ext::CxSetFn);
 impl ExtSetFn {
     pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ExtRows> {
         let rows = ext::host::host_result((self.0)(cx, &ext::host::opt_datums(args)))?;
-        Ok(Box::new(rows.map(|r| {
-            ext::host::host_result(r).map(ext::host::host_opt_datums)
+        let null_row = cx.null_row;
+        Ok(Box::new(rows.map(move |r| {
+            let r = ext::host::host_result(r).map(ext::host::host_opt_datums)?;
+            Ok(match null_row {
+                Some(n) if r.len() == 1 && r[0].is_none() => vec![None; n],
+                _ => r,
+            })
         })))
     }
 }

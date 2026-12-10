@@ -57,10 +57,34 @@ pub struct Relation {
     pub relkind: u8,
     /// `pg_class.relam` (heap is 2).
     pub relam: Oid,
-    /// For an index: `pg_index.indrelid` and `indisvalid`.
-    pub index: Option<(Oid, bool)>,
+    /// For an index, its `pg_index` facts.
+    pub index: Option<Index>,
     /// `None` for a relation without storage.
     pub locator: Option<Locator>,
+}
+
+/// An index's `pg_index` facts.
+#[derive(Clone, Copy, Debug)]
+pub struct Index {
+    /// `indrelid`: the table.
+    pub heap: Oid,
+    /// `indisvalid`.
+    pub valid: bool,
+    /// `indnkeyatts`: the key columns (the rest are INCLUDE columns).
+    pub nkeyatts: usize,
+}
+
+/// One column of a tuple descriptor (`pg_attribute`): what decoding a
+/// stored value needs.
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    pub name: String,
+    pub typid: Oid,
+    /// `attlen`: > 0 fixed, -1 varlena, -2 cstring.
+    pub len: i16,
+    pub byval: bool,
+    /// `attalign`: `c`, `s`, `i` or `d`.
+    pub align: u8,
 }
 
 /// One shared buffer's descriptor (`BufferDesc`).
@@ -90,11 +114,24 @@ pub trait Storage {
     fn relation(&self, oid: Oid) -> Result<Relation>;
     /// `smgrexists`.
     fn fork_exists(&self, rel: &Relation, fork: Fork) -> Result<bool>;
+    /// The relation's tuple descriptor (`RelationGetDescr`: every column,
+    /// dropped ones included, in `attnum` order).
+    fn attributes(&self, rel: &Relation) -> Result<Vec<Attribute>>;
+    /// A BRIN index's stored value types per key column (`brin_build_desc`'s
+    /// `oi_typcache`: minmax stores two of the column's type, inclusion the
+    /// union and two booleans).
+    fn brin_stored(&self, rel: &Relation) -> Result<Vec<Vec<Attribute>>>;
+    /// `detoast_attr` of a varlena found in `rel` (header included:
+    /// compressed inline, or an on-disk TOAST pointer): the plain value.
+    fn detoast(&self, rel: &Relation, value: &[u8]) -> Result<Vec<u8>>;
     /// `RelationGetNumberOfBlocksInFork` (0 for a missing fork).
     fn nblocks(&self, rel: &Relation, fork: Fork) -> Result<u32>;
     /// A copy of block `blk` as the buffer pool has it (read in if needed,
     /// which is also what prewarming is).
     fn read_page(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<Page>;
+
+    /// `pg_checksum_page` of a page image as block `blk`.
+    fn page_checksum(&self, page: &[u8], blk: u32) -> u16;
 
     /// Every shared buffer's descriptor, in buffer order (`NBuffers` of them).
     fn buffers(&self) -> Result<Vec<BufferInfo>>;

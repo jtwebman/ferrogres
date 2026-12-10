@@ -54,6 +54,9 @@
 //! - [`Function::WithCxSet`]: a set-returning function, `fn(&dyn Cx,
 //!   &[Option<Datum>]) -> Result<Rows>` (value-per-call, `funcapi.h`'s
 //!   `SRF_*` become an iterator of rows; pgcrypto's `pgp_armor_headers`).
+//!   Also for a function returning one record (OUT parameters, not
+//!   `SETOF`): one row; its NULL result (`PG_RETURN_NULL`) is the row
+//!   `[None]`, a NULL record outside FROM and a row of NULLs in it.
 //!
 //! **Extension types.** A type reuses a built-in's I/O (citext uses
 //! `textin`/`textout`, which the catalog resolves itself), or registers
@@ -124,7 +127,11 @@
 //! evict/mark-dirty, the visibility-map count and truncation, heap tuple
 //! visibility (dirty snapshot, vacuum status against a horizon), and
 //! pg_surgery's kill/freeze: pg_buffercache, pg_prewarm, pg_surgery,
-//! pg_visibility and pgstattuple. [`Cx::superuser`] is `superuser()`.
+//! pg_visibility and pgstattuple. For decoding tuples (pageinspect): a
+//! relation's tuple descriptor ([`storage::Attribute`]: type, attlen,
+//! attbyval, attalign), a BRIN index's stored value types, `detoast` of a
+//! compressed or out-of-line varlena, and the page checksum.
+//! [`Cx::superuser`] is `superuser()`.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
@@ -136,8 +143,9 @@
 //!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
 //!   too; they will want its cursors and a client connection kept per
 //!   session).
-//! - More storage: heap tuple decoding (pageinspect), index-AM trait for
-//!   bloom, table-sample methods (tsm_system_rows/time).
+//! - More storage: what amcheck needs (btree comparisons, xid horizons
+//!   and status, snapshots), index-AM trait for bloom, table-sample
+//!   methods (tsm_system_rows/time).
 
 use std::any::Any;
 use std::fmt;

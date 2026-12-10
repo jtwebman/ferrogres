@@ -2041,9 +2041,6 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "amcheck" {
         return super::amcheck::native(&p.prosrc);
     }
-    if super::super::funccmds::library_stem(lib) == "pageinspect" {
-        return super::pageinspect::native(p);
-    }
     if super::super::funccmds::library_stem(lib) == "pg_stash_advice" {
         return crate::stash_advice::native(&p.prosrc);
     }

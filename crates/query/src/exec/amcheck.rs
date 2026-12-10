@@ -4,12 +4,99 @@
 //! each read); heapallindexed fingerprints in a HashSet, not a Bloom filter.
 
 use super::funcs::{FnCx, Native, Rows};
-use super::pageinspect::{BtOpaque, Rel, bt_opaque, i32d, i64d, max_off, open, rows, s, txt};
 use errors::{PgError, Result, args, error, sqlstate};
 use std::collections::HashSet;
 use storage::nbtree::{self, BtIndex, ScanInsert};
 use storage::{BLCKSZ, Fork, RelFileLocator, Snapshot, Tid, gin, heap, page};
 use types::Datum;
+
+// ---- relation and page access ----
+
+type Row = Vec<Option<Datum>>;
+
+fn rows(v: Vec<Row>) -> Result<Rows> {
+    Ok(Box::new(v.into_iter().map(Ok)))
+}
+
+fn s(d: &Datum) -> String {
+    String::from_utf8_lossy(d.as_bytes()).into_owned()
+}
+
+fn txt(v: impl AsRef<str>) -> Option<Datum> {
+    Some(Datum::from_bytes(v.as_ref().as_bytes().to_vec()))
+}
+
+fn i32d(v: i64) -> Option<Datum> {
+    Some(Datum::from_i32(v as i32))
+}
+
+fn i64d(v: i64) -> Option<Datum> {
+    Some(Datum::from_i64(v))
+}
+
+fn max_off(p: &[u8]) -> u16 {
+    page::max_offset(p)
+}
+
+struct BtOpaque {
+    prev: u32,
+    next: u32,
+    level: u32,
+    flags: u16,
+}
+
+fn bt_opaque(p: &[u8]) -> BtOpaque {
+    let o = BLCKSZ - 16;
+    let u32_at = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
+    BtOpaque {
+        prev: u32_at(o),
+        next: u32_at(o + 4),
+        level: u32_at(o + 8),
+        flags: u16::from_le_bytes([p[o + 12], p[o + 13]]),
+    }
+}
+
+struct Rel<'a> {
+    relid: storage::Oid,
+    /// `None` for a relation without storage.
+    loc: Option<RelFileLocator>,
+    cluster: &'a storage::Cluster,
+    name: String,
+    relkind: u8,
+    relam: storage::Oid,
+}
+
+fn open<'a>(cx: &'a FnCx, relid: storage::Oid) -> Result<Rel<'a>> {
+    let cat = cx.io.cat;
+    let r = cat.rel(relid).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "could not open relation with OID %u", relid
+        )
+    })?;
+    let c = cx.env()?.xact.cluster();
+    Ok(Rel {
+        relid,
+        loc: if matches!(r.relkind, b'r' | b'i' | b'S' | b't' | b'm') {
+            Some(cat.locator(c, relid)?)
+        } else {
+            None
+        },
+        cluster: c,
+        name: r.relname.clone(),
+        relkind: r.relkind,
+        relam: r.relam,
+    })
+}
+
+impl Rel<'_> {
+    fn nblocks(&self, f: Fork) -> Result<u32> {
+        self.cluster.fork_nblocks(self.loc.unwrap(), f)
+    }
+    fn page(&self, f: Fork, blk: u32) -> Result<Box<[u8; BLCKSZ]>> {
+        self.cluster.read_page(self.loc.unwrap(), f, blk)
+    }
+}
 
 const BTREE_AM_OID: u32 = 403;
 const GIN_AM_OID: u32 = 2742;

@@ -20,6 +20,7 @@ mod isn;
 mod isn_tables;
 mod lo;
 mod ltree;
+mod pageinspect;
 mod pg_buffercache;
 mod pg_prewarm;
 mod pg_surgery;
@@ -48,6 +49,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     intarray::LIBRARY,
     isn::LIBRARY,
     ltree::LIBRARY,
+    pageinspect::LIBRARY,
     pg_buffercache::LIBRARY,
     pg_prewarm::LIBRARY,
     pg_surgery::LIBRARY,
@@ -93,9 +95,8 @@ pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        // page readers: crates/query/src/exec/{pageinspect,amcheck}.rs
-        "pageinspect"
-            | "amcheck"
+        // page checks: crates/query/src/exec/amcheck.rs
+        "amcheck"
             | "bloom"
             // others that run queries or hook the server live in crates/query
             | "passwordcheck"

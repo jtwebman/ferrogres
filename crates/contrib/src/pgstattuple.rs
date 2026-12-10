@@ -245,7 +245,7 @@ fn pgstat_relation(i: &dyn Storage, r: Relation) -> Result<Rows> {
 }
 
 fn not_valid(r: &Relation) -> Result<()> {
-    if r.index.is_some_and(|x| !x.1) {
+    if r.index.is_some_and(|x| !x.valid) {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "index \"%s\" is not valid",
