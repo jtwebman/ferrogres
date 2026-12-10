@@ -50,16 +50,14 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     for e in q.exprs_mut() {
         crate::rewrite::sublinks_mut(e, &mut |sq| null_whole_rows(cat, sq));
     }
-    // ponytail: not in UPDATE/DELETE/MERGE (their scans compute no
-    // PlaceHolderVars yet), which keep the ROW
-    if q.command_type != CmdType::Select {
-        return;
-    }
     let mut nulls = BTreeSet::new();
     for n in &q.jointree.fromlist {
         nullable_items(n, false, &mut nulls);
     }
+    // RETURNING of UPDATE/DELETE: the Vars it reads end the target list
+    let extras = super::returning_extras_block(q);
     replace_rows(cat, q, &nulls);
+    super::refresh_returning_extras(q, extras);
 }
 
 /// Whole-row references to the plain tables of a level that joins (after
