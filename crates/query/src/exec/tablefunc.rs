@@ -1,10 +1,10 @@
-//! JSON_TABLE: nodeTableFuncscan.c plus the JsonTable routines of
-//! utils/adt/jsonpath_exec.c. The rows of one table are built eagerly (stock
-//! loads them into a tuplestore too).
+//! JSON_TABLE and XMLTABLE: nodeTableFuncscan.c plus the JsonTable routines
+//! of utils/adt/jsonpath_exec.c (XMLTABLE's are in xpathfuncs.rs). The rows
+//! of one table are built eagerly (stock loads them into a tuplestore too).
 
 use super::ExecCx;
 use super::expr::{ExprState, Layout, Row, compile};
-use crate::nodes::{JsonTablePlan, TableFunc};
+use crate::nodes::{JsonTablePlan, TableFunc, TableFuncPlan};
 use errors::Result;
 use storage::Oid;
 use types::Datum;
@@ -24,8 +24,14 @@ enum Pl {
     Join(Box<Pl>, Box<Pl>),
 }
 
+/// A compiled table function.
+pub enum TableFuncState {
+    Json(JsonTableState),
+    Xml(super::xpathfuncs::XmlTableState),
+}
+
 /// A compiled JSON_TABLE.
-pub struct TableFuncState {
+pub struct JsonTableState {
     doc: ExprState,
     passing: Vec<(String, Oid, ExprState)>,
     cols: Vec<Option<ExprState>>,
@@ -67,10 +73,18 @@ pub fn compile_table_func(
     tf: &TableFunc,
     layout: &Layout,
 ) -> Result<TableFuncState> {
+    let plan = match &tf.plan {
+        TableFuncPlan::Json(p) => p,
+        TableFuncPlan::Xml(x) => {
+            return Ok(TableFuncState::Xml(super::xpathfuncs::compile_xmltable(
+                cat, tf, x, layout,
+            )?));
+        }
+    };
     let crate::nodes::Expr::JsonExpr(j) = &tf.docexpr else {
         unreachable!("JSON_TABLE document is a JsonExpr")
     };
-    Ok(TableFuncState {
+    Ok(TableFuncState::Json(JsonTableState {
         doc: compile(cat, &j.formatted_expr, layout)?,
         passing: j
             .passing_names
@@ -83,8 +97,8 @@ pub fn compile_table_func(
             .iter()
             .map(|c| c.as_ref().map(|c| compile(cat, c, layout)).transpose())
             .collect::<Result<_>>()?,
-        plan: compile_plan(&tf.plan)?,
-    })
+        plan: compile_plan(plan)?,
+    }))
 }
 
 /// Evaluation context of one table.
@@ -239,6 +253,15 @@ impl TableFuncState {
     /// `tfuncFetchRows`: all rows of the table for the input row `input`
     /// (the LATERAL child row; the column values follow it).
     pub fn rows(&self, input: &Row, cx: &ExecCx) -> Result<Vec<Row>> {
+        match self {
+            TableFuncState::Json(s) => s.rows(input, cx),
+            TableFuncState::Xml(s) => s.rows(input, cx),
+        }
+    }
+}
+
+impl JsonTableState {
+    fn rows(&self, input: &Row, cx: &ExecCx) -> Result<Vec<Row>> {
         let mut out = Vec::new();
         let mut vars = Vec::new();
         for (name, typ, e) in &self.passing {

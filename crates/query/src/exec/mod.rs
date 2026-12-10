@@ -48,6 +48,7 @@ pub mod xidfuncs;
 pub mod xmlfuncs;
 #[cfg(feature = "xml")]
 mod xmlmapfuncs;
+mod xpathfuncs;
 
 use crate::nodes::{Plan, SetOpKind, SortKey};
 use errors::{PgError, Result, error, sqlstate};

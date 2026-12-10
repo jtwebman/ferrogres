@@ -682,10 +682,13 @@ impl<'a, 'b> Dp<'a, 'b> {
     /// `get_json_table`.
     pub(crate) fn json_table(&mut self, tf: &TableFunc) {
         use parser::ast::JsonBehaviorType as B;
+        if let TableFuncPlan::Xml(x) = &tf.plan {
+            return self.xmltable(tf, x);
+        }
         let Expr::JsonExpr(j) = &tf.docexpr else {
             return;
         };
-        let JsonTablePlan::PathScan(root) = &tf.plan else {
+        let TableFuncPlan::Json(JsonTablePlan::PathScan(root)) = &tf.plan else {
             return;
         };
         self.buf.push_str("JSON_TABLE(");
@@ -725,6 +728,64 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.indent_level -= PRETTYINDENT_VAR;
         }
         self.keyword(")", 0, 0, 0);
+    }
+
+    /// `get_xmltable` (showimplicit on, as get_from_clause_item calls it).
+    fn xmltable(&mut self, tf: &TableFunc, x: &XmlTable) {
+        self.buf.push_str("XMLTABLE(");
+        if !x.ns_uris.is_empty() {
+            self.buf.push_str("XMLNAMESPACES (");
+            for (i, (e, n)) in x.ns_uris.iter().zip(&x.ns_names).enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                match n {
+                    Some(n) => {
+                        self.expr(e, true);
+                        let _ = write!(self.buf, " AS {}", quote(n));
+                    }
+                    None => {
+                        self.buf.push_str("DEFAULT ");
+                        self.expr(e, true);
+                    }
+                }
+            }
+            self.buf.push_str("), ");
+        }
+        self.buf.push('(');
+        self.expr(&x.rowexpr, true);
+        self.buf.push_str(") PASSING (");
+        self.expr(&tf.docexpr, true);
+        self.buf.push(')');
+        if !x.colexprs.is_empty() {
+            self.buf.push_str(" COLUMNS ");
+            for i in 0..tf.colnames.len() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                let name = quote(&tf.colnames[i]);
+                if i as i32 == x.ordinalitycol {
+                    let _ = write!(self.buf, "{name} FOR ORDINALITY");
+                    continue;
+                }
+                let tn = self.type_name(tf.coltypes[i], tf.coltypmods[i]);
+                let _ = write!(self.buf, "{name} {tn}");
+                if let Some(d) = &x.coldefexprs[i] {
+                    self.buf.push_str(" DEFAULT (");
+                    self.expr(d, true);
+                    self.buf.push(')');
+                }
+                if let Some(p) = &x.colexprs[i] {
+                    self.buf.push_str(" PATH (");
+                    self.expr(p, true);
+                    self.buf.push(')');
+                }
+                if x.notnulls[i] {
+                    self.buf.push_str(" NOT NULL");
+                }
+            }
+        }
+        self.buf.push(')');
     }
 
     /// `get_json_table_columns`.

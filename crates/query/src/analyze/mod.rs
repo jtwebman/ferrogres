@@ -33,6 +33,7 @@ pub use expr::type_name_type_id_and_mod;
 mod func;
 mod identity;
 mod jsontable;
+mod xmltable;
 pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;

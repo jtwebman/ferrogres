@@ -975,6 +975,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::pubfuncs::native(prosrc))
                 .or_else(|| super::jsonfuncs::native(prosrc))
                 .or_else(|| super::xmlfuncs::native(prosrc))
+                .or_else(|| super::xpathfuncs::native(prosrc))
                 .or_else(|| crate::ruleutils::native(prosrc))
                 .or_else(|| crate::statsimport::native(prosrc))
                 .or_else(|| crate::statsext::native(prosrc));

@@ -1974,10 +1974,13 @@ impl<'a> Ex<'a> {
     ) {
         use parser::ast::JsonBehaviorType as B;
         let prefix = self.opts.verbose;
+        if let TableFuncPlan::Xml(x) = &tf.plan {
+            return self.xmltable(buf, tf, x, ctx, lvl);
+        }
         let Expr::JsonExpr(j) = &tf.docexpr else {
             return;
         };
-        let JsonTablePlan::PathScan(root) = &tf.plan else {
+        let TableFuncPlan::Json(JsonTablePlan::PathScan(root)) = &tf.plan else {
             return;
         };
         buf.push_str("JSON_TABLE(");
@@ -2000,6 +2003,72 @@ impl<'a> Ex<'a> {
             && b.btype != B::EmptyArray
         {
             self.json_behavior(buf, b, "ERROR", ctx, lvl, prefix);
+        }
+        buf.push(')');
+    }
+
+    /// `get_xmltable` (showimplicit off, as show_expression deparses it).
+    fn xmltable(
+        &self,
+        buf: &mut String,
+        tf: &'a TableFunc,
+        x: &'a XmlTable,
+        ctx: &'a Plan,
+        lvl: usize,
+    ) {
+        let prefix = self.opts.verbose;
+        buf.push_str("XMLTABLE(");
+        if !x.ns_uris.is_empty() {
+            buf.push_str("XMLNAMESPACES (");
+            for (i, (e, n)) in x.ns_uris.iter().zip(&x.ns_names).enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                match n {
+                    Some(n) => {
+                        self.expr(buf, e, ctx, lvl, prefix, false);
+                        let _ = write!(buf, " AS {}", quote(n));
+                    }
+                    None => {
+                        buf.push_str("DEFAULT ");
+                        self.expr(buf, e, ctx, lvl, prefix, false);
+                    }
+                }
+            }
+            buf.push_str("), ");
+        }
+        buf.push('(');
+        self.expr(buf, &x.rowexpr, ctx, lvl, prefix, false);
+        buf.push_str(") PASSING (");
+        self.expr(buf, &tf.docexpr, ctx, lvl, prefix, false);
+        buf.push(')');
+        if !x.colexprs.is_empty() {
+            buf.push_str(" COLUMNS ");
+            for i in 0..tf.colnames.len() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                let name = quote(&tf.colnames[i]);
+                if i as i32 == x.ordinalitycol {
+                    let _ = write!(buf, "{name} FOR ORDINALITY");
+                    continue;
+                }
+                let tn = self.type_name(tf.coltypes[i], tf.coltypmods[i]);
+                let _ = write!(buf, "{name} {tn}");
+                if let Some(d) = &x.coldefexprs[i] {
+                    buf.push_str(" DEFAULT (");
+                    self.expr(buf, d, ctx, lvl, prefix, false);
+                    buf.push(')');
+                }
+                if let Some(p) = &x.colexprs[i] {
+                    buf.push_str(" PATH (");
+                    self.expr(buf, p, ctx, lvl, prefix, false);
+                    buf.push(')');
+                }
+                if x.notnulls[i] {
+                    buf.push_str(" NOT NULL");
+                }
+            }
         }
         buf.push(')');
     }
