@@ -423,6 +423,14 @@ impl ext::Cx for ExtCx<'_, '_> {
         })())
     }
 
+    fn superuser(&self) -> bool {
+        self.env().is_ok_and(|e| e.superuser)
+    }
+
+    fn storage(&self) -> ext::Result<&dyn ext::storage::Storage> {
+        ext::host::result(self.env()).map(|_| self as &dyn ext::storage::Storage)
+    }
+
     fn random(&self) -> ext::Result<f64> {
         ext::host::result((|| {
             let env = self.io()?.env.ok_or_else(|| {
@@ -472,6 +480,223 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn check_query(&self, sql: &str, types: &[Oid]) -> ext::Result<()> {
         ext::host::result((self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)))
+    }
+}
+
+// ext::storage: relations, pages, buffers.
+
+const _: () = assert!(storage::BLCKSZ == ext::storage::BLCKSZ);
+
+fn fork(f: ext::storage::Fork) -> storage::Fork {
+    use ext::storage::Fork as F;
+    match f {
+        F::Main => storage::Fork::Main,
+        F::Fsm => storage::Fork::Fsm,
+        F::Vm => storage::Fork::Vm,
+        F::Init => storage::Fork::Init,
+    }
+}
+
+fn locator(l: &storage::RelFileLocator) -> ext::storage::Locator {
+    ext::storage::Locator {
+        spc: l.spc,
+        db: l.db,
+        rel: l.rel,
+        backend: l.backend,
+    }
+}
+
+fn host_locator(r: &ext::storage::Relation) -> Result<storage::RelFileLocator> {
+    let l = r.locator.ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "relation \"%s\" does not have storage",
+            r.name.as_str()
+        )
+    })?;
+    Ok(storage::RelFileLocator {
+        spc: l.spc,
+        db: l.db,
+        rel: l.rel,
+        backend: l.backend,
+    })
+}
+
+/// The heap tuple at line pointer `off` of `page`.
+fn page_tuple(page: &[u8], blk: u32, off: u16) -> Result<storage::heap::HeapTuple> {
+    let id = storage::page::item_id(page, off);
+    let (o, l) = (id.off as usize, id.len as usize);
+    let raw = page
+        .get(o..o + l)
+        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "invalid ItemId"))?;
+    storage::heap::HeapTuple::parse(raw.to_vec(), (blk, off), id.off)
+}
+
+impl<'b> ExtCx<'_, 'b> {
+    fn env(&self) -> Result<crate::exec::typeio::Env<'b>> {
+        self.io()?.env.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })
+    }
+    fn cluster(&self) -> Result<&'b storage::Cluster> {
+        Ok(self.env()?.xact.cluster())
+    }
+}
+
+impl ext::storage::Storage for ExtCx<'_, '_> {
+    fn relation(&self, oid: Oid) -> ext::Result<ext::storage::Relation> {
+        ext::host::result((|| {
+            let cat = self.io()?.cat;
+            let r = cat.rel(oid).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not open relation with OID %u", oid
+                )
+            })?;
+            let loc = if matches!(r.relkind, b'r' | b'i' | b'S' | b't' | b'm') {
+                Some(locator(&cat.locator(self.cluster()?, oid)?))
+            } else {
+                None
+            };
+            Ok(ext::storage::Relation {
+                oid,
+                name: r.relname.clone(),
+                relkind: r.relkind,
+                relam: r.relam,
+                index: cat.index(oid).map(|i| (i.indrelid, i.indisvalid)),
+                locator: loc,
+            })
+        })())
+    }
+
+    fn fork_exists(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+    ) -> ext::Result<bool> {
+        ext::host::result((|| {
+            Ok(self.cluster()?.smgr.exists(&host_locator(rel)?, fork(f)))
+        })())
+    }
+
+    fn nblocks(&self, rel: &ext::storage::Relation, f: ext::storage::Fork) -> ext::Result<u32> {
+        ext::host::result((|| {
+            self.cluster()?.fork_nblocks(host_locator(rel)?, fork(f))
+        })())
+    }
+
+    fn read_page(
+        &self,
+        rel: &ext::storage::Relation,
+        f: ext::storage::Fork,
+        blk: u32,
+    ) -> ext::Result<ext::storage::Page> {
+        ext::host::result((|| {
+            self.cluster()?.read_page(host_locator(rel)?, fork(f), blk)
+        })())
+    }
+
+    fn buffers(&self) -> ext::Result<Vec<ext::storage::BufferInfo>> {
+        let c = ext::host::result(self.cluster())?;
+        Ok((c.buffers().buffer_infos().into_iter())
+            .map(|b| ext::storage::BufferInfo {
+                tag: b.tag.map(|(l, f, blk)| {
+                    use ext::storage::Fork as F;
+                    let f = match f {
+                        storage::Fork::Main => F::Main,
+                        storage::Fork::Fsm => F::Fsm,
+                        storage::Fork::Vm => F::Vm,
+                        storage::Fork::Init => F::Init,
+                    };
+                    (locator(&l), f, blk)
+                }),
+                dirty: b.dirty,
+                usage: b.usage,
+                pins: b.pins,
+            })
+            .collect())
+    }
+
+    fn evict_buffer(&self, i: usize) -> ext::Result<Option<(bool, bool)>> {
+        ext::host::result((|| {
+            let c = self.cluster()?;
+            c.buffers().evict_buffer(&c.smgr, i)
+        })())
+    }
+
+    fn mark_buffer_dirty(&self, i: usize) -> ext::Result<Option<(bool, bool)>> {
+        ext::host::result(self.cluster()).map(|c| c.buffers().mark_dirty_buffer(i))
+    }
+
+    fn oldest_nonremovable(&self, rel: &ext::storage::Relation, strict: bool) -> ext::Result<u32> {
+        ext::host::result((|| {
+            let x = self.env()?.xact;
+            let (c, loc) = (x.cluster(), host_locator(rel)?);
+            let top = x.top_xid_if_any().unwrap_or(0);
+            Ok(if strict {
+                c.strict_oldest_nonremovable(loc, top)
+            } else {
+                c.removable_horizon(loc, top)
+            })
+        })())
+    }
+
+    fn heap_tuple_dirty(&self, page: &[u8], blk: u32, off: u16) -> ext::Result<bool> {
+        ext::host::result((|| {
+            let t = page_tuple(page, blk, off)?;
+            Ok(storage::heap::satisfies_dirty(&t, self.env()?.xact)?.is_some())
+        })())
+    }
+
+    fn heap_tuple_vacuum(
+        &self,
+        page: &[u8],
+        blk: u32,
+        off: u16,
+        oldest_xmin: u32,
+    ) -> ext::Result<ext::storage::VacStatus> {
+        use ext::storage::VacStatus as V;
+        use storage::heap::VacStatus as H;
+        ext::host::result((|| {
+            let t = page_tuple(page, blk, off)?;
+            Ok(
+                match storage::heap::satisfies_vacuum(&t, self.cluster()?, oldest_xmin)? {
+                    H::Dead => V::Dead,
+                    H::Live => V::Live,
+                    H::RecentlyDead => V::RecentlyDead,
+                    H::InsertInProgress => V::InsertInProgress,
+                    H::DeleteInProgress => V::DeleteInProgress,
+                },
+            )
+        })())
+    }
+
+    fn vm_count(&self, rel: &ext::storage::Relation) -> ext::Result<(u64, u64)> {
+        ext::host::result((|| {
+            let (v, f) = storage::heapam::visibilitymap_count(self.cluster()?, host_locator(rel)?)?;
+            Ok((v as u64, f as u64))
+        })())
+    }
+
+    fn truncate_vm(&self, rel: &ext::storage::Relation) -> ext::Result<()> {
+        ext::host::result((|| {
+            storage::vacuumlazy::truncate_visibility_map(self.env()?.xact, host_locator(rel)?)
+        })())
+    }
+
+    fn heap_force(
+        &self,
+        rel: &ext::storage::Relation,
+        kill: bool,
+        tids: Vec<(u32, u16)>,
+    ) -> ext::Result<()> {
+        ext::host::result((|| {
+            let x = self.env()?.xact;
+            storage::heapam::force_surgery(x, host_locator(rel)?, &rel.name, kill, tids)
+        })())
     }
 }
 

@@ -2044,21 +2044,6 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "pageinspect" {
         return super::pageinspect::native(p);
     }
-    if super::super::funccmds::library_stem(lib) == "pg_surgery" {
-        return super::pgsurgery::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "pg_prewarm" {
-        return super::pgprewarm::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "pg_buffercache" {
-        return super::pgbuffercache::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "pg_visibility" {
-        return super::pgvisibility::native(&p.prosrc);
-    }
-    if super::super::funccmds::library_stem(lib) == "pgstattuple" {
-        return super::pgstattuple::native(&p.prosrc);
-    }
     if super::super::funccmds::library_stem(lib) == "pg_stash_advice" {
         return crate::stash_advice::native(&p.prosrc);
     }

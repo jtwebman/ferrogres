@@ -116,6 +116,16 @@
 //! [`varbit`], [`network`], [`geo`], [`json`]/[`jsonb`], [`unicode`],
 //! [`typoid`], `util::quote_literal`, `util::check_stack_depth`.
 //!
+//! **Storage** ([`storage`]): [`Cx::storage`] gives a
+//! [`storage::Storage`]: relations by OID with their kind, access method,
+//! index facts and locator ([`storage::Relation`]), fork sizes, page
+//! images read through the buffer pool (raw bytes; layouts are
+//! upstream's, parsed by the extension), buffer descriptors and
+//! evict/mark-dirty, the visibility-map count and truncation, heap tuple
+//! visibility (dirty snapshot, vacuum status against a horizon), and
+//! pg_surgery's kill/freeze: pg_buffercache, pg_prewarm, pg_surgery,
+//! pg_visibility and pgstattuple. [`Cx::superuser`] is `superuser()`.
+//!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
 //!   (per-node extra lines, `EXPLAIN (option)` handlers: pg_overexplain),
@@ -126,12 +136,8 @@
 //!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
 //!   too; they will want its cursors and a client connection kept per
 //!   session).
-//! - Unstable internals: `ext::unstable`, no stability promise: read-only
-//!   page/buffer access (relation forks, page images, buffer headers,
-//!   visibility map), heap tuple decoding, index-AM trait for bloom,
-//!   table-sample methods (tsm_system_rows/time). For pageinspect, amcheck,
-//!   pgstattuple, pg_visibility, pg_surgery (writes!), pg_buffercache,
-//!   pg_prewarm, bloom.
+//! - More storage: heap tuple decoding (pageinspect), index-AM trait for
+//!   bloom, table-sample methods (tsm_system_rows/time).
 
 use std::any::Any;
 use std::fmt;
@@ -140,6 +146,7 @@ use std::sync::Arc;
 pub mod datetime;
 #[doc(hidden)]
 pub mod host;
+pub mod storage;
 pub mod tsearch;
 
 // --- values ---
@@ -671,6 +678,14 @@ pub trait Cx {
 
     // Session state.
 
+    /// `superuser()`: the current user is a superuser (false with no session).
+    fn superuser(&self) -> bool {
+        false
+    }
+    /// Relations, pages and buffers ([`storage`]).
+    fn storage(&self) -> Result<&dyn storage::Storage> {
+        Err(needs_session())
+    }
     /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
     /// applies): `[0, 1)`.
     fn random(&self) -> Result<f64> {
