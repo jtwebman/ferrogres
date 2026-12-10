@@ -288,3 +288,4 @@ select convert('\xa4a2'::bytea, 'EUC_JP', 'MULE_INTERNAL');
 select convert('\xa4a2'::bytea, 'EUC_JP', 'LATIN1');
 select convert('\xe9'::bytea, 'LATIN1', 'WIN1252');
 select convert('\xe9'::bytea, 'LATIN1', 'MULE_INTERNAL');
+select pg_extension_config_dump('pg_class'::regclass, '');

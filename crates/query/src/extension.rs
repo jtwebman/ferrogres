@@ -5,7 +5,7 @@
 //! statement through [`crate::spi::Spi`] with the extension's schema first
 //! in the search path; the C functions it declares are bound to Rust
 //! implementations by the `contrib` crate (see `exec::expr::implementation`).
-//! Membership (`pg_depend` type `e`) is recorded when the script ends, see
+//! Membership (`pg_depend` type `e`) is recorded after each statement, see
 //! [`catalog::CatalogSnapshot::adopt_extension_members`].
 //!
 //! Not here: `ALTER EXTENSION ... SET SCHEMA`, `pg_extension_config_dump`,
@@ -981,7 +981,7 @@ impl Run<'_, '_> {
         let before = self.cat().extension_baseline(ctx.xact)?;
         let nnotices = ctx.session.notices.borrow().len();
         ctx.session.creating_extension.set(ext);
-        let r = self.run_statements(&text, &path, role, superuser, &file);
+        let r = self.run_statements(&text, &path, role, superuser, &file, &before);
         ctx.session.creating_extension.set(0);
         ctx.guc.guc().end_nest_level(r.is_ok(), level);
         {
@@ -997,7 +997,6 @@ impl Run<'_, '_> {
             }
         }
         r?;
-        self.cat().adopt_extension_members(ctx.xact, ext, &before)?;
         self.cci()?;
         Ok(())
     }
@@ -1009,6 +1008,7 @@ impl Run<'_, '_> {
         role: Oid,
         superuser: bool,
         file: &Path,
+        before: &std::collections::HashSet<catalog::ObjAddr>,
     ) -> Result<()> {
         let ctx = self.ctx;
         let cat = self.cat();
@@ -1050,9 +1050,13 @@ impl Run<'_, '_> {
                     "transaction control statements are not allowed within an extension script"
                 ));
             }
+            let ext = ctx.session.creating_extension.get();
             let run = || -> Result<()> {
                 let plan = spi.prepare(stmt_text, parser::RawParseMode::Default, None)?;
                 spi.execute(&plan, &[], 0)?;
+                // recordDependencyOnCurrentExtension, per statement
+                self.cat().adopt_extension_members(ctx.xact, ext, before)?;
+                self.cci()?;
                 Ok(())
             };
             if let Err(mut e) = run() {
@@ -1502,8 +1506,8 @@ pub(crate) fn available_extensions(dirs: &[Loc]) -> Result<Vec<Row>> {
 /// relocatable, schema, requires, comment), one row per installable version.
 pub(crate) fn available_extension_versions(dirs: &[Loc]) -> Result<Vec<Row>> {
     let mut out = Vec::new();
-    for (n, i) in control_names(dirs) {
-        let p = Control::read(&dirs[i..=i], &n)?;
+    for (n, di) in control_names(dirs) {
+        let p = Control::read(&dirs[di..=di], &n)?;
         let vs = Versions::read(&p);
         // the versions that can be installed, directly or by updating
         for (i, v) in vs.0.iter().enumerate() {
@@ -1527,7 +1531,7 @@ pub(crate) fn available_extension_versions(dirs: &[Loc]) -> Result<Vec<Row>> {
                 Some(types::Datum::from_bool(c.relocatable)),
                 c.schema.as_deref().and_then(name_d),
                 requires,
-                location_d(&dirs[i]),
+                location_d(&dirs[di]),
                 c.comment.as_deref().and_then(text_d),
             ]);
         }
@@ -1583,8 +1587,13 @@ pub(crate) fn config_dump(
             "relation with OID %u does not exist", table
         ));
     }
-    // ponytail: no check that the table is a member of the extension being
-    // created (membership is recorded when the script ends).
+    if cat.extension_of_object(env.xact, (1259, table, 0))? != Some(ext) {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "table \"%s\" is not a member of the extension being created",
+            cat.rel(table).map_or("", |r| r.relname.as_str())
+        ));
+    }
     cat.extension_config_dump(env.xact, ext, table, condition)
 }
 
