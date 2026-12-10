@@ -219,7 +219,11 @@ fn verify_utf8(lit: &[u8], enc: &str) -> Result<()> {
     let len = utf8_mblen(rest[0]).min(rest.len()).min(8);
     // SQL_ASCII has no check of its own: bytes that are not UTF8 fail in the
     // conversion to the client's
-    let enc = if enc == "SQL_ASCII" && rest[0] != 0 { "UTF8" } else { enc };
+    let enc = if enc == "SQL_ASCII" && rest[0] != 0 {
+        "UTF8"
+    } else {
+        enc
+    };
     let bytes: Vec<String> = rest[..len].iter().map(|b| format!("0x{b:02x}")).collect();
     Err(error!(
         sqlstate::CHARACTER_NOT_IN_REPERTOIRE,

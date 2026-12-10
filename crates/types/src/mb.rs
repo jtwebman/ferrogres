@@ -115,8 +115,8 @@ pub fn clip_stored(s: &str, limit: usize) -> (&str, usize) {
     };
     let mut stored = 0;
     for (i, c) in s.char_indices() {
-        let l = from_utf8(enc, c.encode_utf8(&mut [0; 4]).as_bytes())
-            .map_or(c.len_utf8(), |b| b.len());
+        let l =
+            from_utf8(enc, c.encode_utf8(&mut [0; 4]).as_bytes()).map_or(c.len_utf8(), |b| b.len());
         if stored + l > limit {
             return (&s[..i], stored);
         }
