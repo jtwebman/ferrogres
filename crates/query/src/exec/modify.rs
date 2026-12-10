@@ -3179,7 +3179,12 @@ impl<'c> Mt<'c, '_> {
         }
         oldrow = None;
         let _ = (oldrow, &main);
-        Ok(Some((in_main(t, &res), INVALID_TID, toid)))
+        let res = in_main(t, &res);
+        // ExecDelete: the row the wrapper deleted is RETURNING's old row
+        if self.want_old && operation == CmdType::Delete && old_whole.is_none() {
+            self.old = Some((res.clone(), INVALID_TID, toid));
+        }
+        Ok(Some((res, INVALID_TID, toid)))
     }
 }
 

@@ -8278,13 +8278,14 @@ impl Planner<'_, '_> {
     }
 
     /// `e` is the RETURNING list of an UPDATE/DELETE on a table: its columns
-    /// of the target come from the row written, not from the scan.
+    /// of the target come from the row written (a foreign table's: what
+    /// the wrapper sends back), not from the scan.
     fn target_returning(&self, e: &Expr) -> bool {
         matches!(self.q.command_type, CmdType::Update | CmdType::Delete)
             && matches!(
                 self.q.rte(self.q.result_relation).kind,
                 RteKind::Relation {
-                    relkind: b'r' | b'p',
+                    relkind: b'r' | b'p' | b'f',
                     ..
                 }
             )
