@@ -20,9 +20,9 @@ Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
 - Q7. TLS (P9-3): which TLS library? (a) `rustls` (pure Rust, small, no OpenSSL; needs `ring` or `aws-lc-rs` for crypto), (b) link the system OpenSSL via FFI like stock (matches stock's cipher/GUC behaviour, e.g. ssl_ciphers strings, more unsafe), (c) `native-tls`. Lead suggests (a) rustls, with GUCs mapped where they have an equivalent and DEVIATIONS.md entries where not.
-- Q6. PL/Perl and PL/Python: 10 contrib tests (bool_plperl, hstore_plperl, jsonb_plperl, hstore_plpython, jsonb_plpython, ltree_plpython) fail with `language "plperl" does not exist`. Supporting them means embedding a Perl / Python interpreter (link libperl / libpython via FFI, or a crate like pyo3), a big dependency and a lot of unsafe FFI. Options: (a) skip: list them in DEVIATIONS.md as not supported; (b) PL/Python only via pyo3 (more users); (c) both. Lead suggests (a) for now, revisit after Phase 8.
 
 Answered:
+- Q6. PL/Perl and PL/Python: needed for check-world, because check-world on our stock build includes them (src/pl/plperl 17 + src/pl/plpython 23 regression files + 10 contrib transform tests). Owner 2026-12-09. Owner considering (a) port the tests to Rust against a Rust test language on the PL API (P8-7) and list the upstream files in DEVIATIONS.md, vs (b) ship both languages (P8-8/P8-9). P8-7 serves both.
 - Q5. pgcrypto: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, cast5, rsa, miniz_oxide etc.), small pure-Rust deps. Task P1-318.
 - Q4. zstd FPIs in WAL: (b) `ruzstd` (pure-Rust decoder). Task P2-3b.
 - Q3. ICU collations: (b) implement the Unicode Collation Algorithm in Rust with generated CLDR root tables (no ICU dependency, WASM-friendly), root first, then attributes/tailorings. Tasks P1-244, P1-245.
@@ -3367,6 +3367,27 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - owns: crates/ext, the listed modules
 - do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) in the one public extension API (no separate unstable/internal API: every extension, ours included, uses the public API; owner decision 2026-12-09); move modules out of query/storage.
 - done when: modules live outside query/storage, contrib pass count unchanged.
+
+### P8-7 procedural-language API in ext + src/pl test runner
+- status: todo
+- deps: P8-5
+- owns: crates/ext (language handler API), host glue in crates/query (function call / trigger / DO dispatch to ext languages), scripts/pl-regress.sh (new), tests/pl-pass*.txt
+- do: owner decision Q6: PL/Perl and PL/Python are needed (check-world). Both are extensions on the one public ext API (no internal tier). Add what a language needs: handler/validator/inline (DO) entry points registered per language, calling a function with its pg_proc row (source, arg names/types/modes, return type, SETOF, volatility), triggers and event triggers (TriggerData exists), SPI through Cx::query incl. prepared plans and cursors, subtransactions, errors with CONTEXT lines, TRANSFORM FOR TYPE (pg_transform lookup + from/to-SQL functions), per-session interpreter state owned by the extension (no global mutable state in the server; the interpreter itself is per-session or per-thread). Look at how plpgsql hooks in for the call/trigger paths, but don't move plpgsql. Script running src/pl/plperl and src/pl/plpython regression suites via pg_regress like contrib-regress.sh (--check/--save).
+- done when: API documented in the design note; a small test language written in Rust exercises call, trigger, event trigger, DO, SPI (plans, cursors), subtransactions, errors with CONTEXT, transforms, with the server-side cases of src/pl/plperl and src/pl/plpython ported to it as Rust/stock tests; pl-regress.sh records a baseline (0 passing is fine).
+
+### P8-8 PL/Python (plpython3u) on the ext API
+- status: blocked (owner choosing 2026-12-09: ship the languages, or port the tests to Rust (P8-7) and list src/pl/plperl, src/pl/plpython and the *_plperl/*_plpython contrib tests in DEVIATIONS.md)
+- deps: P8-7
+- owns: crates/plpython (new crate), fuzz/fuzz_targets/plpython_*.rs
+- do: embed libpython3 through raw FFI on the CPython C API (no pyo3 unless a Question approves it: few dependencies), linked via python3-config at build time behind a default-on Cargo feature; port src/pl/plpython behaviour (plpy module: execute/prepare/cursor/subtransaction/notice/error/quote_*, type conversion incl. arrays/composites/bytea, SD/GD dicts, generator SRFs, trigger TD dict, error messages exactly as upstream). Then hstore_plpython, jsonb_plpython, ltree_plpython transforms. unsafe -> fuzz target required (CLAUDE.md).
+- done when: src/pl/plpython 23/23, the three *_plpython contrib tests pass.
+
+### P8-9 PL/Perl (plperl, plperlu) on the ext API
+- status: blocked (owner choice pending, see P8-8)
+- deps: P8-7
+- owns: crates/plperl (new crate), its small C shim, fuzz/fuzz_targets/plperl_*.rs
+- do: embed libperl. Perl's embedding API is mostly C macros (dSP, PUSHMARK, SvPV...), so a small C shim compiled with the `cc` build-dependency (ask under Questions if `cc` isn't already in the tree) wraps the macros as functions; Rust calls the shim. Port src/pl/plperl behaviour (spi_* functions, elog, return_next, %_TD, %_SHARED, plperl.on_init / on_plperl_init / on_plperlu_init, trusted Safe-opcode restrictions for plperl vs plperlu, array/hash conversions, error messages as upstream). Then bool_plperl, hstore_plperl, jsonb_plperl transforms. unsafe -> fuzz target.
+- done when: src/pl/plperl 17/17, the *_plperl contrib tests pass.
 
 ## Phase 9 — Production readiness (owner 2026-12-09: after the planned work)
 
