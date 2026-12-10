@@ -68,6 +68,12 @@ pub fn error(e: PgError) -> Error {
             Severity::Error | Severity::Fatal | Severity::Panic => Level::Error,
             Severity::Warning => Level::Warning,
             Severity::Info => Level::Info,
+            Severity::Log => Level::Log,
+            Severity::Debug1 => Level::Debug1,
+            Severity::Debug2 => Level::Debug2,
+            Severity::Debug3 => Level::Debug3,
+            Severity::Debug4 => Level::Debug4,
+            Severity::Debug5 => Level::Debug5,
             _ => Level::Notice,
         },
         code: SqlState(e.code.0),
@@ -117,6 +123,12 @@ fn host_error_only(e: Error) -> PgError {
         return Arc::try_unwrap(h).unwrap_or_else(|h| (*h).clone());
     }
     let severity = match e.level {
+        Level::Debug5 => Severity::Debug5,
+        Level::Debug4 => Severity::Debug4,
+        Level::Debug3 => Severity::Debug3,
+        Level::Debug2 => Severity::Debug2,
+        Level::Debug1 => Severity::Debug1,
+        Level::Log => Severity::Log,
         Level::Info => Severity::Info,
         Level::Notice => Severity::Notice,
         Level::Warning => Severity::Warning,
@@ -137,7 +149,7 @@ pub(crate) fn render(m: &Msg) -> String {
     host_msg(m.clone()).render()
 }
 
-fn host_msg(m: Msg) -> errors::Msg {
+pub fn host_msg(m: Msg) -> errors::Msg {
     errors::Msg {
         id: m.id,
         args: host_args(m.args),

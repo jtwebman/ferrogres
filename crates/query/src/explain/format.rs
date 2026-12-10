@@ -215,6 +215,11 @@ impl Out {
         self.property(label, unit, &value.to_string(), true);
     }
 
+    /// `ExplainPropertyUInteger`.
+    pub fn uinteger(&mut self, label: &str, unit: Option<&str>, value: u64) {
+        self.property(label, unit, &value.to_string(), true);
+    }
+
     /// `ExplainPropertyFloat`.
     pub fn float(&mut self, label: &str, unit: Option<&str>, value: f64, digits: usize) {
         self.property(label, unit, &format!("{value:.digits$}"), true);

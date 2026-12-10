@@ -85,11 +85,32 @@
 //! **GUCs.** pg_trgm, isn (`isn.weak`) and pgcrypto
 //! (`pgcrypto.builtin_crypto_enabled`) read their settings as placeholder
 //! GUCs through the [`Cx`] (unset: the boot value); none of them defines
-//! the GUC, as in the server today. Planned (P3): `Registry::guc(def)` with
-//! `guc::CustomDef`'s shape (name, description, context, kind with
-//! boot/min/max, check hook), defined at `_PG_init` time (first
-//! `LOAD`/call), replacing the `query::modules` tables for auto_explain
-//! and plan advice.
+//! the GUC, as in the server today. A library that defines its parameters
+//! registers them ([`Registry::guc`], below).
+//!
+//! **Hooks** ([`hooks`]): what `_PG_init` installs, registered on the
+//! [`Registry`] and active once the library is loaded into the session
+//! (`LOAD`, `*_preload_libraries`, a call of one of its functions), in
+//! load order. Parameters: [`Registry::guc`] with a [`hooks::GucDef`]
+//! (name, descriptions, [`hooks::GucContext`], [`hooks::GucUnit`],
+//! [`hooks::GucKind`] with boot/min/max or enum options, a string check
+//! hook getting a [`hooks::GucCheck`]), [`Registry::reserve_guc_prefix`];
+//! read back with [`Cx::guc`]. EXPLAIN: [`Registry::explain_option`]
+//! (Boolean options; [`hooks::ExplainState::option`]) and
+//! [`Registry::explain_hook`] ([`hooks::ExplainHook`]: `per_node`,
+//! `per_plan`) over an [`hooks::ExplainState`] (stock's
+//! `ExplainProperty*`/groups/indentation in all four formats, written by
+//! the server) and a view of the plan with upstream's field names
+//! ([`hooks::PlanNode`]: tag, ids, params, RTIs, elided nodes;
+//! [`hooks::PlannedStmt`]: flags, OIDs, the flat range table of
+//! [`hooks::RangeTblEntry`]). Executor: [`Registry::executor_hook`]
+//! ([`hooks::ExecutorHook`]: `start` returns the
+//! [`hooks::InstrumentOptions`] to watch a statement, `end` gets its
+//! [`hooks::QueryDesc`]: source text, nesting level, total time and
+//! [`hooks::QueryDesc::explain`], an [`hooks::ExplainPrint`] for
+//! auto_explain's `ExplainPrintPlan` & co). No Run/Finish hooks: the
+//! server reports the nesting level. auto_explain and pg_overexplain use
+//! them; [`Level`] has `Log` and `Debug1`-`Debug5` for such reports.
 //!
 //! **The rest of the [`Cx`]**: the call's argument and result types
 //! (`arg_type`, `result_type`: `get_fn_expr_argtype`), records
@@ -221,11 +242,9 @@
 //! definition list), backward/absolute cursor moves.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
-//! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
-//!   (per-node extra lines, `EXPLAIN (option)` handlers: pg_overexplain),
-//!   `ExecutorHook` (start/end with plan text and timing: auto_explain),
-//!   `PlannerHook` (advice in/out: pg_plan_advice, pg_stash_advice),
-//!   `PasswordCheckHook` (passwordcheck), and `trait Fdw` (handler +
+//! - More hooks and FDWs: `PlannerHook` (advice in/out: pg_plan_advice,
+//!   pg_stash_advice), `PasswordCheckHook` (passwordcheck), executor
+//!   hooks for nested statements (SPI, SQL functions), and `trait Fdw` (handler +
 //!   validator: plan a foreign scan, iterate rows, modify, `IMPORT FOREIGN
 //!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
 //!   too; they will want its cursors and a client connection kept per
@@ -239,6 +258,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub mod datetime;
+pub mod hooks;
 #[doc(hidden)]
 pub mod host;
 pub mod indexam;
@@ -390,6 +410,13 @@ pub mod sqlstate {
 /// How bad a report is (`elevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    Debug5,
+    Debug4,
+    Debug3,
+    Debug2,
+    Debug1,
+    /// Server log (`LOG`): to the client only under `client_min_messages`.
+    Log,
     Info,
     Notice,
     Warning,
@@ -1504,6 +1531,7 @@ pub enum Function {
 pub struct Registry {
     db: Database,
     funcs: Vec<(&'static str, Function)>,
+    hooks: hooks::Hooks,
 }
 
 impl Registry {
@@ -1558,6 +1586,7 @@ pub fn lookup(libs: &[Library], db: Database, probin: &str, symbol: &str) -> Opt
     let mut r = Registry {
         db,
         funcs: Vec::new(),
+        hooks: hooks::Hooks::default(),
     };
     (lib.register)(&mut r);
     r.funcs

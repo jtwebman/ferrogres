@@ -3,6 +3,7 @@
 //! an extension's script. One module per extension.
 
 mod amcheck;
+mod auto_explain;
 mod bloom;
 mod btree_gin;
 mod btree_gist;
@@ -24,6 +25,7 @@ mod lo;
 mod ltree;
 mod pageinspect;
 mod pg_buffercache;
+mod pg_overexplain;
 mod pg_prewarm;
 mod pg_surgery;
 mod pg_trgm;
@@ -42,6 +44,7 @@ pub use ext::library_stem;
 /// The libraries on the extension API ([`ext`]); [`is_module`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
+    auto_explain::LIBRARY,
     bloom::LIBRARY,
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,
@@ -57,6 +60,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     ltree::LIBRARY,
     pageinspect::LIBRARY,
     pg_buffercache::LIBRARY,
+    pg_overexplain::LIBRARY,
     pg_prewarm::LIBRARY,
     pg_surgery::LIBRARY,
     pg_trgm::LIBRARY,
@@ -108,9 +112,7 @@ pub fn is_module(module: &str) -> bool {
             | "file_fdw"
             | "dblink"
             | "postgres_fdw"
-            // EXPLAIN and planner hooks: crates/query/src/modules.rs
-            | "auto_explain"
-            | "pg_overexplain"
+            // planner hooks: crates/query/src/modules.rs
             | "pg_plan_advice"
             | "pg_stash_advice"
     )

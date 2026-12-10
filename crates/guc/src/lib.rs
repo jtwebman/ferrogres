@@ -20,7 +20,9 @@ pub use hooks::{HookErr, split_guc_list, split_identifier_string};
 pub use value::{parse_int, parse_real, unit_name};
 
 use errors::{Msg, PgError, Severity, args, error, sqlstate};
+use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const GUC_LIST_INPUT: u32 = 0x000001;
 pub const GUC_LIST_QUOTE: u32 = 0x000002;
@@ -132,7 +134,7 @@ pub enum Action {
 
 /// One enum option (`config_enum_entry`). `val` is the index of the first
 /// option with the same C value, so aliases share it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EnumOpt {
     pub name: &'static str,
     pub val: u16,
@@ -159,7 +161,8 @@ pub enum Kind {
     },
     Enum {
         boot: u16,
-        options: &'static [EnumOpt],
+        /// Borrowed for built-ins, owned for an extension's.
+        options: Cow<'static, [EnumOpt]>,
     },
 }
 
@@ -191,14 +194,36 @@ static PLACEHOLDER: Def = Def {
 
 /// A loadable module's parameter (`DefineCustom*Variable`): its
 /// definition and check hook.
-#[derive(Debug)]
 pub struct CustomDef {
     pub def: Def,
     pub check: Option<CheckHook>,
 }
 
+impl std::fmt::Debug for CustomDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.def.fmt(f)
+    }
+}
+
 /// A module parameter's check hook; may canonicalize the value.
-pub type CheckHook = fn(&Guc, &mut Val) -> Result<(), HookErr>;
+pub type CheckHook = Arc<dyn Fn(&Guc, &mut Val) -> Result<(), HookErr> + Send + Sync>;
+
+/// A parameter's definition: a built-in's, or a loaded module's.
+#[derive(Clone, Debug)]
+pub enum DefRef {
+    Static(&'static Def),
+    Custom(Arc<CustomDef>),
+}
+
+impl std::ops::Deref for DefRef {
+    type Target = Def;
+    fn deref(&self) -> &Def {
+        match self {
+            DefRef::Static(d) => d,
+            DefRef::Custom(c) => &c.def,
+        }
+    }
+}
 
 /// Obsolete names mapped to current ones (`map_old_guc_names`).
 const OLD_NAMES: &[(&str, &str)] = &[
@@ -273,7 +298,7 @@ pub struct Guc {
     vars: Vec<Var>,
     /// Placeholders and module parameters (with their definition),
     /// indexed after `vars`.
-    custom: Vec<(String, Var, Option<&'static CustomDef>)>,
+    custom: Vec<(String, Var, Option<Arc<CustomDef>>)>,
     /// The libraries loaded into the session (`LOAD`,
     /// `*_preload_libraries`; dfmgr.c's `file_list`): their hooks and
     /// EXPLAIN options are active.
@@ -355,7 +380,7 @@ pub fn valid_custom_name(name: &str) -> bool {
 }
 
 fn enum_name(def: &Def, v: u16) -> &'static str {
-    match def.kind {
+    match &def.kind {
         Kind::Enum { options, .. } => options[v as usize].name,
         _ => unreachable!(),
     }
@@ -467,12 +492,14 @@ impl Guc {
         }
     }
 
-    fn def(&self, id: usize) -> &'static Def {
-        DEFS.get(id)
-            .unwrap_or_else(|| match self.custom[id - DEFS.len()].2 {
-                Some(c) => &c.def,
-                None => &PLACEHOLDER,
-            })
+    fn def(&self, id: usize) -> DefRef {
+        match DEFS.get(id) {
+            Some(d) => DefRef::Static(d),
+            None => match &self.custom[id - DEFS.len()].2 {
+                Some(c) => DefRef::Custom(c.clone()),
+                None => DefRef::Static(&PLACEHOLDER),
+            },
+        }
     }
 
     fn name(&self, id: usize) -> &str {
@@ -636,7 +663,8 @@ impl Guc {
     /// WARNING and the boot value).
     // ponytail: only the placeholder's current value is reapplied, not its
     // reset value or SET LOCAL stack.
-    pub fn define_custom(&mut self, cd: &'static CustomDef) {
+    pub fn define_custom(&mut self, cd: CustomDef) {
+        let cd = Arc::new(cd);
         let name = cd.def.name;
         let var = new_var(boot_val(&cd.def));
         let Some(i) = self
@@ -716,7 +744,7 @@ impl Guc {
             Some(u) => (" ", u),
             None => ("", ""),
         };
-        let mut v = match def.kind {
+        let mut v = match &def.kind {
             Kind::Bool { .. } => match types::parse_bool(value) {
                 Some(b) => Val::Bool(b),
                 None => {
@@ -729,7 +757,7 @@ impl Guc {
                     return Ok(None);
                 }
             },
-            Kind::Int { min, max, .. } => match value::parse_int(value, def.flags) {
+            &Kind::Int { min, max, .. } => match value::parse_int(value, def.flags) {
                 Err(h) => {
                     self.ereport(elevel, invalid(h))?;
                     return Ok(None);
@@ -754,7 +782,7 @@ impl Guc {
                 }
                 Ok(n) => Val::Int(n),
             },
-            Kind::Real { min, max, .. } => match value::parse_real(value, def.flags) {
+            &Kind::Real { min, max, .. } => match value::parse_real(value, def.flags) {
                 Err(h) => {
                     self.ereport(elevel, invalid(h))?;
                     return Ok(None);
@@ -819,7 +847,7 @@ impl Guc {
     ) -> Result<bool, PgError> {
         let name = self.name(id).to_string();
         let r = match self.custom.get(id.wrapping_sub(DEFS.len())) {
-            Some((_, _, Some(CustomDef { check: Some(f), .. }))) => f(self, v),
+            Some((_, _, Some(cd))) if cd.check.is_some() => (cd.check.as_ref().unwrap())(self, v),
             _ => hooks::check(self, &name, v, source),
         };
         let Err(h) = r else {
@@ -846,7 +874,7 @@ impl Guc {
                         h.code,
                         "invalid value for parameter \"%s\": \"%s\"",
                         n,
-                        enum_name(self.def(id), *x)
+                        enum_name(&self.def(id), *x)
                     ),
                 }
             }
@@ -1003,7 +1031,7 @@ impl Guc {
                 None => return Ok(SetResult::Failed),
             }
         } else if source == Source::Default {
-            let mut v = boot_val(def);
+            let mut v = boot_val(&def);
             if !self.call_check_hook(id, &mut v, source, elevel)? {
                 return Ok(SetResult::Failed);
             }
@@ -1274,7 +1302,7 @@ impl Guc {
         match &self.var(id).val {
             Val::Int(i) => value::show_int(*i, def.flags, use_units),
             Val::Real(r) => value::show_real(*r, def.flags, use_units),
-            v => raw_string(def, v),
+            v => raw_string(&def, v),
         }
     }
 
@@ -1314,7 +1342,7 @@ impl Guc {
                 };
                 let raw = |v: &Val| match v {
                     Val::Str(None) => None,
-                    v => Some(raw_string(def, v)),
+                    v => Some(raw_string(&def, v)),
                 };
                 let (file, line) = match (&var.sourcefile, var.source) {
                     (Some((f, l)), Source::File) if file_location => (s(f), s(&l.to_string())),
@@ -1413,7 +1441,7 @@ impl Guc {
     /// unknown).
     pub fn get(&self, name: &str) -> Option<String> {
         let id = self.lookup(name)?;
-        Some(raw_string(self.def(id), &self.var(id).val))
+        Some(raw_string(&self.def(id), &self.var(id).val))
     }
 
     /// Current values of the custom (`prefix.name`) parameters, placeholders
@@ -1430,7 +1458,7 @@ impl Guc {
     /// `GetConfigOptionResetString`.
     pub fn reset_string(&self, name: &str) -> Option<String> {
         let id = self.lookup(name)?;
-        Some(raw_string(self.def(id), &self.var(id).reset))
+        Some(raw_string(&self.def(id), &self.var(id).reset))
     }
 
     /// The definition of a parameter (`None` for unknown names and
@@ -1443,10 +1471,10 @@ impl Guc {
 
     /// Like [`Guc::definition`], also for the parameters loaded modules
     /// defined.
-    pub fn def_of(&self, name: &str) -> Option<&'static Def> {
-        Guc::definition(name).or_else(|| {
+    pub fn def_of(&self, name: &str) -> Option<DefRef> {
+        Guc::definition(name).map(DefRef::Static).or_else(|| {
             let id = self.lookup(name)?;
-            self.custom[id - DEFS.len()].2.map(|c| &c.def)
+            (self.custom[id - DEFS.len()].2.clone()).map(DefRef::Custom)
         })
     }
 
@@ -1509,7 +1537,7 @@ impl Guc {
     pub fn enum_str(&self, name: &str) -> &'static str {
         let id = self.lookup(name).expect("unknown GUC");
         match self.var(id).val {
-            Val::Enum(e) => enum_name(self.def(id), e),
+            Val::Enum(e) => enum_name(&self.def(id), e),
             ref v => panic!("{name} is not an enum: {v:?}"),
         }
     }
