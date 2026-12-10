@@ -3353,11 +3353,11 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - do: executor/planner/explain hooks and FdwRoutine as API traits; move the modules out of query into extension crates.
 - done when: modules live outside query, contrib pass count unchanged.
 
-### P8-4 unstable internals API; port pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_buffercache, pg_prewarm, bloom
-- status: doing (p8-4a: unstable API + pg_buffercache, pg_prewarm, pg_surgery, pg_visibility, pgstattuple (query/src/exec/*.rs); next b: pageinspect (1644 lines) + amcheck (2804); c: bloom index-AM trait (storage/bloom.rs, query/bloomutil.rs))
+### P8-4 page/buffer/index-AM access in the public extension API; port pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_buffercache, pg_prewarm, bloom
+- status: doing (p8-4a: public API for page/buffer/fork/VM access + pg_buffercache, pg_prewarm, pg_surgery, pg_visibility, pgstattuple (query/src/exec/*.rs); next b: pageinspect (1644 lines) + amcheck (2804); c: bloom index-AM trait (storage/bloom.rs, query/bloomutil.rs))
 - deps: P8-1
-- owns: crates/ext (unstable module), the listed modules
-- do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) as an explicitly unstable part of the API; move modules out of query/storage.
+- owns: crates/ext, the listed modules
+- do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) in the one public extension API (no separate unstable/internal API: every extension, ours included, uses the public API; owner decision 2026-12-09); move modules out of query/storage.
 - done when: modules live outside query/storage, contrib pass count unchanged.
 
 ## Done log
