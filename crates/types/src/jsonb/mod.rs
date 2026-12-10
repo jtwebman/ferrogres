@@ -385,12 +385,16 @@ fn too_big(what: &'static str) -> PgError {
 }
 
 /// `convertJsonbScalar`: appends the value's data, returns its JEntry.
-fn encode_scalar(buf: &mut Vec<u8>, v: &Jv) -> u32 {
+fn encode_scalar(buf: &mut Vec<u8>, v: &Jv, sc: Sc) -> u32 {
     match v {
         Jv::Null => JENTRY_ISNULL,
         Jv::String(s) => {
-            buf.extend_from_slice(s.as_bytes());
-            s.len() as u32
+            let n = buf.len();
+            match sc {
+                Some(f) => buf.extend_from_slice(&f(s)),
+                None => buf.extend_from_slice(s.as_bytes()),
+            }
+            (buf.len() - n) as u32
         }
         Jv::Numeric(n) => {
             let pad = pad_to_int(buf);
@@ -423,14 +427,14 @@ fn encode_scalar(buf: &mut Vec<u8>, v: &Jv) -> u32 {
     }
 }
 
-fn encode_value(buf: &mut Vec<u8>, v: &Jv, raw_scalar: bool) -> Result<u32> {
+fn encode_value(buf: &mut Vec<u8>, v: &Jv, raw_scalar: bool, sc: Sc) -> Result<u32> {
     match v {
-        Jv::Array(elems) => encode_container(buf, elems.iter(), None, raw_scalar),
+        Jv::Array(elems) => encode_container(buf, elems.iter(), None, raw_scalar, sc),
         Jv::Object(pairs) => {
             let keys: Vec<Jv> = pairs.iter().map(|p| Jv::String(p.0.clone())).collect();
-            encode_container(buf, pairs.iter().map(|p| &p.1), Some(&keys), false)
+            encode_container(buf, pairs.iter().map(|p| &p.1), Some(&keys), false, sc)
         }
-        _ => Ok(encode_scalar(buf, v)),
+        _ => Ok(encode_scalar(buf, v, sc)),
     }
 }
 
@@ -440,6 +444,7 @@ fn encode_container<'a>(
     vals: impl ExactSizeIterator<Item = &'a Jv>,
     keys: Option<&[Jv]>,
     raw_scalar: bool,
+    sc: Sc,
 ) -> Result<u32> {
     let is_obj = keys.is_some();
     let keys = keys.unwrap_or(&[]);
@@ -471,11 +476,11 @@ fn encode_container<'a>(
         Ok(())
     };
     for (i, k) in keys.iter().enumerate() {
-        let meta = encode_scalar(buf, k);
+        let meta = encode_scalar(buf, k, sc);
         put(buf, meta, i, &mut totallen)?;
     }
     for (i, v) in vals.enumerate() {
-        let meta = encode_value(buf, v, false)?;
+        let meta = encode_value(buf, v, false, sc)?;
         put(buf, meta, i + keys.len(), &mut totallen)?;
     }
     let total = buf.len() - base;
@@ -508,16 +513,23 @@ pub(crate) fn deep_bytes(n: usize) -> bool {
 
 /// `JsonbValueToJsonb`: the datum bytes (without varlena header).
 pub fn encode(v: &Jv) -> Result<Vec<u8>> {
-    let deep = depth(v) > crate::json::lex::SHALLOW;
-    crate::json::lex::maybe_deep(deep, || encode_shallow(v))
+    encode_sc(v, None)
 }
 
-fn encode_shallow(v: &Jv) -> Result<Vec<u8>> {
+/// How string bytes are written (the database encoding's, P1-350).
+type Sc<'a> = Option<&'a (dyn Fn(&str) -> Vec<u8> + Sync)>;
+
+fn encode_sc(v: &Jv, sc: Sc) -> Result<Vec<u8>> {
+    let deep = depth(v) > crate::json::lex::SHALLOW;
+    crate::json::lex::maybe_deep(deep, || encode_shallow(v, sc))
+}
+
+fn encode_shallow(v: &Jv, sc: Sc) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     if v.is_scalar() {
-        encode_container(&mut buf, std::iter::once(v), None, true)?;
+        encode_container(&mut buf, std::iter::once(v), None, true, sc)?;
     } else {
-        encode_value(&mut buf, v, false)?;
+        encode_value(&mut buf, v, false, sc)?;
     }
     Ok(buf)
 }
@@ -539,8 +551,15 @@ fn rd_u32(b: &[u8], at: usize) -> Result<u32> {
         .ok_or_else(corrupt)
 }
 
+type Dc<'a> = Option<&'a (dyn Fn(&[u8]) -> Result<String> + Sync)>;
+
 /// The container at `b[0..]` (4-byte aligned relative to the datum).
 fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
+    decode_container_with(b, base, None)
+}
+
+/// `dc`: converts string bytes to UTF8 (stored in another encoding).
+fn decode_container_with(b: &[u8], base: usize, dc: Dc) -> Result<Jv> {
     let header = rd_u32(b, base)?;
     let n = (header & JB_CMASK) as usize;
     let is_obj = header & JB_FOBJECT != 0;
@@ -566,9 +585,10 @@ fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
         }
         let v = match je & JENTRY_TYPEMASK {
             JENTRY_ISNULL => Jv::Null,
-            JENTRY_ISSTRING => {
-                Jv::String(String::from_utf8(b[start..stop].to_vec()).map_err(|_| corrupt())?)
-            }
+            JENTRY_ISSTRING => Jv::String(match dc {
+                Some(f) => f(&b[start..stop])?,
+                None => String::from_utf8(b[start..stop].to_vec()).map_err(|_| corrupt())?,
+            }),
             JENTRY_ISNUMERIC => {
                 let a = data + off.next_multiple_of(4);
                 let len = (rd_u32(b, a)? >> 2) as usize;
@@ -579,7 +599,7 @@ fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
             }
             JENTRY_ISBOOL_TRUE => Jv::Bool(true),
             JENTRY_ISBOOL_FALSE => Jv::Bool(false),
-            JENTRY_ISCONTAINER => decode_container(b, data + off.next_multiple_of(4))?,
+            JENTRY_ISCONTAINER => decode_container_with(b, data + off.next_multiple_of(4), dc)?,
             _ => return Err(corrupt()),
         };
         out.push(v);
@@ -604,6 +624,51 @@ fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
     } else {
         Ok(Jv::Array(out))
     }
+}
+
+/// jsonb datum bytes with strings and keys passed through `to` (UTF8 to the
+/// database encoding's bytes; an error if unrepresentable), or, `!disk`, the
+/// bytes in that encoding back to UTF8 through `from`. Keys are re-sorted
+/// since (length, bytes) order depends on the encoding (P1-350).
+pub fn transcode(
+    b: &[u8],
+    disk: bool,
+    to: &(dyn Fn(&str) -> Result<Vec<u8>> + Sync),
+    from: &(dyn Fn(&[u8]) -> Result<String> + Sync),
+) -> Result<Vec<u8>> {
+    fn sort(v: &mut Jv, lt: &dyn Fn(&str, &str) -> Ordering) {
+        match v {
+            Jv::Array(a) => a.iter_mut().for_each(|x| sort(x, lt)),
+            Jv::Object(p) => {
+                p.iter_mut().for_each(|x| sort(&mut x.1, lt));
+                p.sort_by(|x, y| lt(&x.0, &y.0));
+            }
+            _ => {}
+        }
+    }
+    let deep = deep_bytes(b.len());
+    let mut v = crate::json::lex::maybe_deep(deep, || {
+        decode_container_with(b, 0, (!disk).then_some(from))
+    })?;
+    if !disk {
+        sort(&mut v, &key_cmp);
+        return encode(&v);
+    }
+    let err = std::sync::Mutex::new(None);
+    let conv = |s: &str| {
+        to(s).unwrap_or_else(|e| {
+            err.lock().unwrap().get_or_insert(e);
+            Vec::new()
+        })
+    };
+    // keys in the database encoding's (length, bytes) order
+    let bytes = |s: &str| to(s).unwrap_or_default();
+    sort(&mut v, &|x, y| {
+        let (x, y) = (bytes(x), bytes(y));
+        x.len().cmp(&y.len()).then_with(|| x.cmp(&y))
+    });
+    let out = encode_sc(&v, Some(&conv))?;
+    err.into_inner().unwrap().map_or(Ok(out), Err)
 }
 
 /// Decodes datum bytes; a raw scalar comes back as the scalar.

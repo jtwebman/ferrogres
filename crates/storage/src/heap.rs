@@ -315,7 +315,13 @@ impl HeapTuple {
             )),
         })?;
         if let Some(rel) = rel {
-            crate::dbenc::from_disk(|| crate::dbenc::of(c, rel.db), desc, &mut v)?;
+            crate::dbenc::from_disk(
+                || crate::dbenc::of(c, rel.db),
+                Some(c),
+                &crate::dbenc::types(c, rel.db),
+                desc,
+                &mut v,
+            )?;
         }
         Ok(v)
     }

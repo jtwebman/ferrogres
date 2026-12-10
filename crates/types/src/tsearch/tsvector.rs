@@ -191,6 +191,17 @@ pub fn build(lexemes: &[Lexeme]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A tsvector with its lexemes passed through `f` (UTF8 to or from the
+/// database encoding, P1-350), in the new bytes' order.
+pub fn transcode(v: &[u8], f: &dyn Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut lx = TsVectorRef::new(v).lexemes();
+    for l in &mut lx {
+        l.word = f(&l.word)?;
+    }
+    lx.sort_by(|a, b| ts_compare_string(&a.word, &b.word, false).cmp(&0));
+    build(&lx)
+}
+
 fn too_long(n: usize) -> errors::PgError {
     error!(
         sqlstate::PROGRAM_LIMIT_EXCEEDED,
