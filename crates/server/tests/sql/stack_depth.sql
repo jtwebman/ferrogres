@@ -103,3 +103,20 @@ alter type two_ints alter attribute b type two_ints_range;
 select row(1, 2)::two_ints < row(1, 3)::two_ints;
 select array[row(1, 2)::two_ints] < array[row(1, 3)::two_ints];
 select x from (values (array[row(2, 1)::two_ints]), (array[row(1, 2)::two_ints])) v(x) order by 1;
+-- P1-372: the same in a parallel worker thread: the error, with its HINT,
+-- instead of a crash of the whole server
+create function infinite_recurse_p() returns int as
+'select infinite_recurse_p()' language sql parallel safe;
+create function catch_deep_hint(q text) returns text language plpgsql as $$
+declare h text;
+begin
+  execute q;
+  return 'ok';
+exception when statement_too_complex then
+  get stacked diagnostics h = pg_exception_hint;
+  return sqlstate || ': ' || sqlerrm || ' / ' || h;
+end $$;
+set debug_parallel_query = on;
+select catch_deep_hint('select infinite_recurse_p()');
+reset debug_parallel_query;
+select 1;

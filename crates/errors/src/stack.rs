@@ -38,6 +38,34 @@ pub fn set_stack_base(size: usize) {
     });
 }
 
+/// Stack size of every server thread (connections, workers, background
+/// processes). Nested function calls recurse through the executor, so it
+/// is bigger than Rust's 2 MB default; untouched pages cost nothing, and
+/// [`check_stack_depth`] stops recursion well before the end.
+pub const SERVER_STACK: usize = 64 << 20;
+
+/// The one way to start a server thread: a [`SERVER_STACK`] stack, the
+/// stack base set (so [`check_stack_depth`] works in it), the caller's
+/// `max_stack_depth` (a forked process inherits GUCs), then `init` (the
+/// per-session settings the caller hands over, e.g. the database
+/// encoding), then `f`.
+pub fn spawn_server_thread<T: Send + 'static>(
+    name: &str,
+    init: impl FnOnce() + Send + 'static,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    let kb = STACK.with(Cell::get).2;
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(SERVER_STACK)
+        .spawn(move || {
+            set_stack_base(SERVER_STACK);
+            set_max_stack_depth(kb);
+            init();
+            f()
+        })
+}
+
 /// `assign_max_stack_depth`.
 pub fn set_max_stack_depth(kb: i32) {
     STACK.with(|s| {

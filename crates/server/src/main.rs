@@ -412,11 +412,11 @@ fn start() -> Result<(), PgError> {
     });
     {
         let shared = shared.clone();
-        thread::spawn(move || checkpointer(&shared));
+        spawn_session(move || checkpointer(&shared));
     }
     {
         let shared = shared.clone();
-        thread::spawn(move || autovacuum::launcher(shared));
+        spawn_session(move || autovacuum::launcher(shared));
     }
 
     let mut threads = Vec::new();
@@ -445,7 +445,11 @@ fn start() -> Result<(), PgError> {
                             port
                         ));
                         let shared = shared.clone();
-                        threads.push(thread::spawn(move || accept_tcp(l, shared)));
+                        threads.extend(errors::stack::spawn_server_thread(
+                            "accept",
+                            || {},
+                            move || accept_tcp(l, shared),
+                        ));
                     }
                     // ponytail: %m messages go out unformatted until the errors crate renders %m.
                     Err(e) => eprintln!("LOG:  could not bind {fam} address \"{}\": {e}", a.ip()),
@@ -466,7 +470,11 @@ fn start() -> Result<(), PgError> {
                 ));
                 socket_files.push(path);
                 let shared = shared.clone();
-                threads.push(thread::spawn(move || accept_unix(l, shared)));
+                threads.extend(errors::stack::spawn_server_thread(
+                    "accept",
+                    || {},
+                    move || accept_unix(l, shared),
+                ));
             }
             Err(e) => eprintln!(
                 "LOG:  could not bind Unix address \"{}\": {e}",
@@ -731,11 +739,7 @@ fn bind_unix(path: &Path) -> io::Result<UnixListener> {
 /// executor. Untouched stack pages cost nothing. Deep recursion stops at
 /// `check_stack_depth` (`max_stack_depth`), well before the stack's end.
 fn spawn_session(f: impl FnOnce() + Send + 'static) {
-    const STACK: usize = 64 << 20;
-    let _ = thread::Builder::new().stack_size(STACK).spawn(move || {
-        errors::stack::set_stack_base(STACK);
-        f()
-    });
+    let _ = errors::stack::spawn_server_thread("session", || {}, f);
 }
 
 fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
