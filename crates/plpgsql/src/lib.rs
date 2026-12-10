@@ -82,7 +82,9 @@ pub fn with_state<R>(session: &query::Session, f: impl FnOnce(&mut State) -> R) 
     let any = (session.ext_state.borrow_mut().entry(LIBRARY.name.into()))
         .or_insert_with(|| Rc::new(RefCell::new(State::default())))
         .clone();
-    let st = any.downcast::<RefCell<State>>().expect("PL/pgSQL session state");
+    let st = any
+        .downcast::<RefCell<State>>()
+        .expect("PL/pgSQL session state");
     f(&mut st.borrow_mut())
 }
 
@@ -153,7 +155,9 @@ fn no_session() -> ext::Error {
 
 /// The `plpgsql.*` parameters (pl_handler.c `_PG_init`).
 mod guc {
-    use ext::hooks::{GucCheck, GucCheckError, GucContext, GucDef, GucEnumOption, GucKind, GucUnit};
+    use ext::hooks::{
+        GucCheck, GucCheckError, GucContext, GucDef, GucEnumOption, GucKind, GucUnit,
+    };
 
     pub static VARIABLE_CONFLICT: GucDef = GucDef {
         name: "plpgsql.variable_conflict",
@@ -228,7 +232,11 @@ mod guc {
             return Ok(());
         }
         for tok in v.split(',').map(str::trim) {
-            let known = ["shadowed_variables", "too_many_rows", "strict_multi_assignment"];
+            let known = [
+                "shadowed_variables",
+                "too_many_rows",
+                "strict_multi_assignment",
+            ];
             if tok.is_empty() {
                 return Err(GucCheckError::detail("List syntax is invalid.", vec![]));
             } else if tok.eq_ignore_ascii_case("all") || tok.eq_ignore_ascii_case("none") {
