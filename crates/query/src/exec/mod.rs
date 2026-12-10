@@ -699,6 +699,8 @@ pub struct ForeignNode {
     cols: Vec<i16>,
     qual: Vec<ExprState>,
     ended: bool,
+    /// A table's whole row (column 0), formed from its columns.
+    whole: Option<(record::Stamp, Vec<storage::heap::Attr>)>,
 }
 
 impl ForeignNode {
@@ -718,6 +720,12 @@ impl ForeignNode {
             let row: Row = (self.cols.iter())
                 .map(|&a| match a {
                     a if a > 0 => Ok(full.get(a as usize - 1).cloned().flatten()),
+                    0 if let Some((stamp, desc)) = &self.whole => {
+                        let vals: Vec<_> = (0..desc.len())
+                            .map(|i| full.get(i).cloned().flatten())
+                            .collect();
+                        record::form(stamp, desc, &vals).map(Some)
+                    }
                     -1 => Ok(Some(
                         self.state
                             .ctid()
@@ -1227,6 +1235,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols,
                 qual: quals(qual, &layout_of(layout))?,
                 ended: false,
+                whole: None,
             }))
         }
         Plan::SeqScan {
@@ -1246,6 +1255,14 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols: cols.clone(),
                 qual: quals(qual, &layout_of(&plan.layout()))?,
                 ended: false,
+                whole: match cols.contains(&0) {
+                    true => {
+                        let t = cat.rel(*relid).map_or(0, |r| r.reltype);
+                        let desc = record::named_desc(cat, t)?;
+                        Some((record::stamp(cat, t, &desc)?, desc))
+                    }
+                    false => None,
+                },
             }))
         }
         Plan::SeqScan {

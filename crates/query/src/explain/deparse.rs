@@ -82,6 +82,7 @@ pub(crate) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::BitmapHeapScan { bitmap, .. } => vec![bitmap],
         Plan::SetOp { left, right, .. } => vec![left, right],
         Plan::RecursiveUnion { nonrec, rec, .. } => vec![nonrec, rec],
+        Plan::ForeignRel { outer, .. } => outer.iter().map(|c| &**c).collect(),
         _ => Vec::new(),
     }
 }

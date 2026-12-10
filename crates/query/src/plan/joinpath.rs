@@ -2137,6 +2137,9 @@ struct FdwRel {
     est: Option<Est>,
     /// A join's path with pathkeys: its remote query sorts.
     sorted: bool,
+    /// A join's local join path EvalPlanQual rechecks a row with
+    /// (`fdw_outerpath`), and its pathkeys.
+    epq: Option<(Rc<Shape>, Rc<Vec<Pk>>)>,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -2201,6 +2204,9 @@ struct Solver<'s, 'a> {
     env: &'s Env<'a>,
     /// The level as planner hooks see it, when there are any.
     jadv: Option<&'s ext::hooks::QueryLevel>,
+    /// EvalPlanQual may recheck the joins' rows (UPDATE, DELETE, row
+    /// marks): a foreign join keeps a local join path for it.
+    epq: bool,
     /// The tables whose parameterized index scans a nested loop can use.
     scanrels: &'s HashMap<usize, ScanRel<'a>>,
     /// The inheritance parents whose parameterized Appends it can use.
@@ -4894,6 +4900,7 @@ impl<'a> Solver<'_, 'a> {
                     .collect();
                 let rows = cheapest(&list).est.rows;
                 let made = self.fdw_join_rel(
+                    &list,
                     (&o, &i),
                     (&sides.0.1, &sides.1.1),
                     &jrels,
@@ -5932,6 +5939,7 @@ impl<'a> Solver<'_, 'a> {
             private,
             est: None,
             sorted: false,
+            epq: None,
         })
     }
 
@@ -5954,6 +5962,7 @@ impl<'a> Solver<'_, 'a> {
         };
         let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
         let Some((fr, paths)) = self.fdw_join_rel(
+            &list[..],
             (o, i),
             (&rels[a].relids, &rels[b].relids),
             &rels[j].relids,
@@ -5989,6 +5998,11 @@ impl<'a> Solver<'_, 'a> {
                 if !needed {
                     continue;
                 }
+                if a == 0 {
+                    let t = self.est.cat.rel(*relid).map_or(0, |r| r.reltype);
+                    out.push(crate::analyze::var(r, 0, t, -1, 0));
+                    continue;
+                }
                 out.push(match self.phvs.iter().find(|p| (p.0, p.1) == c) {
                     Some(p) => crate::analyze::var(r, a, p.2.typ(), p.2.typmod(), p.2.collation()),
                     None => match self.est.cat.attribute(*relid, a) {
@@ -6008,6 +6022,7 @@ impl<'a> Solver<'_, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn fdw_join_rel(
         &self,
+        local: &[Path],
         (o, i): (&FdwRel, &FdwRel),
         (o_rels, i_rels): (&BTreeSet<usize>, &BTreeSet<usize>),
         jrels: &BTreeSet<usize>,
@@ -6016,9 +6031,31 @@ impl<'a> Solver<'_, 'a> {
         (rows, width): (f64, i32),
         j: usize,
     ) -> Option<(FdwRel, Vec<Path>)> {
-        if o.server != i.server || !self.req(jrels).is_empty() || self.covers_scope(jrels) {
+        // (a unique-ified side's join: stock passes JOIN_UNIQUE_INNER /
+        // OUTER, which postgres_fdw's foreign_join_ok refuses)
+        let plain = !matches!(
+            jointype,
+            JoinType::UniqueInner | JoinType::UniqueOuter | JoinType::UniqueInnerPartial
+        );
+        if !plain || o.server != i.server || !self.req(jrels).is_empty() || self.covers_scope(jrels)
+        {
             return None;
         }
+        // postgres_fdw's GetExistingLocalJoinPath: the cheapest local join
+        // path, its foreign join inputs replaced by their own local paths
+        let epq = match self.epq {
+            false => None,
+            true => {
+                let p = (local.iter())
+                    .filter(|p| matches!(&*p.shape, Shape::Join { req, .. } if req.is_empty()))
+                    .min_by(|a, b| {
+                        (a.disabled, a.est.total)
+                            .partial_cmp(&(b.disabled, b.est.total))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })?;
+                Some((epq_shape(&p.shape), Rc::new(p.pathkeys.clone())))
+            }
+        };
         let cat = self.est.cat;
         let routine = crate::fdw::routine_by_relid(cat, o.relid).ok()?;
         // (a class-made clause as whichever made it first built it, as
@@ -6075,6 +6112,7 @@ impl<'a> Solver<'_, 'a> {
                     private,
                     est: Some(est),
                     sorted: !keys.is_empty(),
+                    epq: epq.clone(),
                 };
                 let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
                 let path = Path {
@@ -7320,8 +7358,15 @@ impl Planner<'_, '_> {
             }
         };
         let top = BTreeSet::new();
+        // (a foreign table's whole row: its whole-row Var)
+        let mut upper: Vec<&Expr> = Vec::new();
+        for t in &q.target_list {
+            match foreign_whole_row(self.cat, q, &t.expr) {
+                Some(r) => add(&crate::analyze::var(r, 0, 0, -1, 0), &top),
+                None => upper.push(&t.expr),
+            }
+        }
         // (everything but the FROM items' quals, which are the clauses)
-        let mut upper: Vec<&Expr> = q.target_list.iter().map(|t| &t.expr).collect();
         upper.extend(q.with_check_options.iter().flat_map(|w| &w.qual));
         upper.extend(q.returning_list.iter().map(|t| &t.expr));
         for a in &q.merge_action_list {
@@ -8031,6 +8076,8 @@ impl Planner<'_, '_> {
                     en: env.enable,
                     env,
                     jadv: jadv.as_ref(),
+                    epq: matches!(q.command_type, CmdType::Update | CmdType::Delete)
+                        || !q.row_marks.is_empty(),
                     scanrels: &scanrels,
                     inh_rels: &inh_rels,
                     ppaths: RefCell::default(),
@@ -8268,6 +8315,11 @@ impl Planner<'_, '_> {
             && !q.has_window_funcs
         {
             for t in &q.target_list {
+                // (a whole row: a foreign join's whole-row column)
+                if let Some(r) = foreign_whole_row(cat, q, &t.expr) {
+                    top_order.push((r, 0));
+                    continue;
+                }
                 for v in t.expr.vars() {
                     let k = (v.varno, v.varattno);
                     if v.varlevelsup == 0 && srels.contains(&v.varno) && !top_order.contains(&k) {
@@ -8842,6 +8894,93 @@ struct Builder<'b> {
     scoped: &'b [(usize, BTreeSet<usize>)],
 }
 
+/// Local join path `s` with its foreign join inputs replaced by their
+/// local join paths (`GetExistingLocalJoinPath`).
+fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
+    let local = |s: &Rc<Shape>| match &**s {
+        Shape::Foreign(fr, ..) => fr.epq.clone(),
+        _ => None,
+    };
+    // (a merge join's side sorted already: no Sort)
+    let sorted = |side: Option<(Rc<Shape>, Rc<Vec<Pk>>)>, keys: &Option<Vec<Pk>>| match (side, keys)
+    {
+        (Some((_, pks)), Some(keys)) => {
+            keys.len() <= pks.len() && keys.iter().zip(pks.iter()).all(|(a, b)| same_ec(a, b))
+        }
+        _ => false,
+    };
+    match &**s {
+        Shape::Join {
+            method,
+            jointype,
+            outer,
+            inner,
+            conds,
+            joinqual,
+            qual,
+            unique,
+            req,
+        } => Rc::new(Shape::Join {
+            method: match method.clone() {
+                Method::Merge {
+                    outer_sort,
+                    outer_presorted,
+                    inner_sort,
+                    mat,
+                    strategies,
+                } => {
+                    let o = sorted(local(outer), &outer_sort);
+                    let i = sorted(local(inner), &inner_sort);
+                    Method::Merge {
+                        outer_sort: if o { None } else { outer_sort },
+                        outer_presorted: if o { 0 } else { outer_presorted },
+                        inner_sort: if i { None } else { inner_sort },
+                        mat,
+                        strategies,
+                    }
+                }
+                m => m,
+            },
+            jointype: *jointype,
+            outer: local(outer).map_or_else(|| outer.clone(), |l| l.0),
+            inner: local(inner).map_or_else(|| inner.clone(), |l| l.0),
+            conds: conds.clone(),
+            joinqual: joinqual.clone(),
+            qual: qual.clone(),
+            unique: *unique,
+            req: req.clone(),
+        }),
+        _ => s.clone(),
+    }
+}
+
+/// The foreign table whose whole row target list entry `e` is (a
+/// whole-row Var; a `ROW_MARK_COPY` row mark's junk column): its scan
+/// returns the row as column 0 (stock's whole-row Var in the reltarget,
+/// build_base_rel_tlists), not the columns only the row reads.
+pub(super) fn foreign_whole_row(
+    cat: &catalog::CatalogSnapshot,
+    q: &Query,
+    e: &Expr,
+) -> Option<usize> {
+    let Expr::Row(r) = e else { return None };
+    let own = r.args.iter().enumerate().all(|(i, a)| match a {
+        Expr::Var(v) => (v.varno, v.varattno as usize, v.varlevelsup) == (r.wholerow.0, i + 1, 0),
+        Expr::Const(c) => c.value.is_none(),
+        _ => false,
+    });
+    (r.wholerow.0 > 0
+        && r.wholerow.2 == 0
+        && own
+        && matches!(
+            q.rte(r.wholerow.0).kind,
+            RteKind::Relation { relkind: b'f', .. }
+        )
+        && !super::is_inh_parent(cat, &q.rte(r.wholerow.0).kind)
+        && q.target_list.iter().any(|t| std::ptr::eq(&t.expr, e)))
+    .then_some(r.wholerow.0)
+}
+
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
 /// expression and `ph_eval_at`.
 pub(super) type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
@@ -9304,6 +9443,7 @@ impl Builder<'_> {
                 async_capable: false,
             }),
             cost: (est.startup, est.total, est.rows),
+            outer: fr.epq.as_ref().map(|s| Box::new(self.build(&s.0))),
         }
     }
 
@@ -9318,6 +9458,10 @@ impl Builder<'_> {
             | Plan::TidScan { relid, .. } => Some(*relid),
             _ => None,
         });
+        if a == 0 {
+            let t = relid.and_then(|r| self.cat.rel(r)).map_or(0, |r| r.reltype);
+            return crate::analyze::var(r, 0, t, -1, 0);
+        }
         match relid.and_then(|relid| self.cat.attribute(relid, a)) {
             Some(at) => crate::analyze::var(r, a, at.atttypid, at.atttypmod, at.attcollation),
             None => crate::analyze::var(r, a, 0, -1, 0),

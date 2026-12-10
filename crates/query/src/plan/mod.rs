@@ -2592,7 +2592,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 marked.push(r);
                 let name = format!("ctid{}", marked.len());
                 q.target_list.push(junk(r, -1, tid, name));
-            } else if let Some(expr) = copy_mark(cat, &q, r) {
+            } else if let Some(expr) = match q.rte(r).kind {
+                // (a foreign table's: select_rowmark_type's ROW_MARK_COPY)
+                RteKind::Relation {
+                    relkind: b'f',
+                    relid,
+                    ..
+                } => Some(foreign_copy_mark(cat, relid, r)),
+                _ => copy_mark(cat, &q, r),
+            } {
                 marked.push(r);
                 q.target_list.push(TargetEntry {
                     expr,
@@ -6839,7 +6847,11 @@ impl Planner<'_, '_> {
                 plan = project_below_gather(cat, project_set(cat, proj)?);
             }
             // postgres_fdw's add_foreign_final_paths: a foreign scan doing
-            // the whole query locks its rows itself (remotely)
+            // the whole query locks its rows itself (remotely); its final
+            // path has no local join plan
+            if !q.row_marks.is_empty() && crate::fdw::scans_all(&plan) {
+                crate::fdw::drop_outer(&mut plan);
+            }
             if !q.row_marks.is_empty() && !crate::fdw::scans_all(&plan) {
                 // create_lockrows_path, under the LIMIT
                 let marks = (q.row_marks.iter().enumerate())
@@ -7102,6 +7114,7 @@ impl Planner<'_, '_> {
                 qual,
                 fdw: Box::new(gp.scan),
                 cost: gp.cost,
+                outer: None,
             })),
         })
     }
@@ -7257,9 +7270,12 @@ impl Planner<'_, '_> {
             let mut leaf = leaf.clone();
             match &mut leaf {
                 Plan::SeqScan { fdw: Some(f), .. } => **f = new,
-                Plan::ForeignRel { fdw, cost, .. } => {
+                Plan::ForeignRel {
+                    fdw, cost, outer, ..
+                } => {
                     **fdw = new;
                     *cost = c;
+                    *outer = None;
                 }
                 _ => unreachable!(),
             }
@@ -7749,6 +7765,11 @@ impl Planner<'_, '_> {
             }
             let ret = self.target_returning(e);
             let phv = self.join_placeholder_expr(e);
+            // a foreign table's whole row: its whole-row Var
+            if let Some(r) = joinpath::foreign_whole_row(cat, q, e) {
+                uses.push(((r, 0), true));
+                return;
+            }
             // a ROW_MARK_COPY junk column: stock's is the whole-row Var
             // (preprocess_rowmarks), in the reltarget as such
             if let Expr::Row(r) = e
@@ -8326,6 +8347,10 @@ impl Planner<'_, '_> {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         for e in self.q.exprs() {
             if self.placeholder_expr(e) {
+                continue;
+            }
+            if let Some(r) = joinpath::foreign_whole_row(self.cat, self.q, e) {
+                needed.push((r, 0));
                 continue;
             }
             let ret = self.target_returning(e);

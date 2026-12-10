@@ -2454,6 +2454,9 @@ pub enum Plan {
         fdw: Box<ForeignScan>,
         /// The wrapper's estimates: startup and total cost, rows.
         cost: (f64, f64, f64),
+        /// A join's local join plan for EvalPlanQual rechecks (its
+        /// `fdw_outerpath`'s plan, `outerPlan`).
+        outer: Option<Box<Plan>>,
     },
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
