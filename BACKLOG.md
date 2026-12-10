@@ -2408,11 +2408,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Heap record FPI layout matches on all of vacuum_wal_records_match_stock's tables; the vu second-batch sequence matches.
 
 ### P1-365 outer-join-aware Vars (varnullingrels) and EC members from the nullable side (join.out 5685, last regress hunk)
-- status: todo
+- status: doing (p1-365a: representation + marking, no behaviour change)
 - deps: none
 - owns: crates/query/src/plan, crates/query/src/analyze (Var nullingrels), crates/query/src/nodes
 - do: PG16+ marks each Var with the outer joins that can null it (varnullingrels; parser marks in transformJoinOnClause/markNullableIfNeeded, prepjointree/initsplan maintain it) so equivalence classes can hold `t2.x` (nullable) apart from `t2.x` below the join; stock then puts WHERE equalities reading the nullable side into ECs (join.out ~5685). Our Vars lack nullingrels. Design first: a minimal representation (bitset of outer-join RT indexes on Var/PHV), where it must be set and kept, and which planner decisions read it (EC membership, qual placement, join removal, reduce_outer_joins). Slice it: (a) representation + parser/prepjointree marking with no behaviour change, (b) EC members with nullingrels, (c) remove the ad-hoc substitutes it makes redundant.
 - done when: join.sql matches join.out (regress 243/243) with no other file regressing.
+
+### P1-366 GiST tsvector tree shape differs from stock (UTF-8 too)
+- status: todo
+- deps: none
+- owns: crates/storage/src/gist, crates/types (tsgistidx)
+- do: from P1-350d: a GiST index on tsvector over ~1500 rows has a different tree (page splits / unions) than stock even in a UTF-8 db, so page bytes differ. Compare gtsvector picksplit (tsgistidx.c gtsvector_picksplit: cost by hemdist over signatures, ALLISTRUE handling, SIGLEN from siglen opclass option), penalty, union and compress against ours; then gistsplit.c/gistutil.c choices (gistchoose tie-breaking, gistSplitByKey). 
+- done when: per-page md5 of a 1500-row tsvector GiST index matches stock (stock test), also for the 350d encoding tests' larger table.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
