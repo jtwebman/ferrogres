@@ -2429,7 +2429,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join passes; stock test.
 
 ### P1-354 xml2 contrib (xpath_*, xpath_table, xslt_process)
-- status: blocked (deps P1-355a..c; done as P1-355e)
+- status: done (superseded by P1-355e: xml2 1/1)
 - deps: none
 - owns: crates/contrib (xml2 module), XML helpers it needs via the public ext API
 - do: contrib xml2 0/1: `function xpath_table(...) does not exist`, `xslt_process(...) does not exist`, `unsupported XML feature`. Stock build has libxml and libxslt, so expected is xml2.out (not xml2_1.out). Port contrib/xml2 (xpath.c, xslt_proc.c) onto the public ext API (one public API, no internal tier).
@@ -2464,7 +2464,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: unit tests per instruction; contrib xml2's xslt_process cases produce xml2.out's output in a direct psql run.
 
 ### P1-355e XML: contrib xml2 on the public ext API
-- status: doing (p1-355e)
+- status: done (ext::xml (feature ext/xml, on with query/xml): Document::parse/root/root_element/eval, XPath::compile, Value Nodes|Bool|Number|String with libxml casts, Node dump; contrib xml2.rs (library pgxml) with xml2's lax rules; xslt_process errors as stock without libxslt, so xml2 matches xml2_1.out (1/1) until P1-355d, then xml2.out; contrib-regress.sh builds the server with --features xml; stock test extension_xml2 (feature xml). Gaps: namespace errors make a doc not well-formed (NULL), XPath Syntax Error DETAIL lacks earlier warnings)
 - deps: P1-355b, P1-355d
 - owns: crates/contrib (xml2), crates/ext (XML additions to the one public API: parse/serialize/xpath/xslt entry points with ext-owned types), host glue in query funccmds.rs
 - do: xml_valid, xml_encode_special_chars, xpath_nodeset/list/string/number/bool, xpath_table (through Cx::query), xslt_process. One public extension API, no internal tier (owner rule).
