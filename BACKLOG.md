@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-73 (rewriteheap), P1-372 (thread-spawn helper).
+- In flight: P1-19 (binary Bind params), P8-11 (plpgsql on ext::lang).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -246,7 +246,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests match.
 
 ### P1-19 query — `$n` parameters and extended-protocol typing
-- status: todo
+- status: doing (p1-19)
 - deps: P1-8c
 - owns: crates/query, crates/server
 - do: parse_param.c (fixed and variable param types, `could not determine data type of parameter $%d`), Bind parameter conversion (text and binary via typinput/typreceive), parameter-count checks, ParameterDescription.
@@ -3385,7 +3385,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test: A LISTENs and blocks idle, B NOTIFYs, A receives it without sending anything; also inside/outside a transaction like stock.
 
 ### P1-372 one server thread-spawn helper: stack size, stack-depth guard, session settings
-- status: doing (p1-372)
+- status: done (errors::stack::spawn_server_thread(name, init, f): SERVER_STACK 64MB, set_stack_base, copies max_stack_depth, init hook; used by spawn_session (connections, autovacuum, checkpointer, accept threads), statement_timeout timer, parallel workers (init sets DB encoding); stack_depth.sql covers a parallel worker. Not routed: json lex / regex on_big_stack helpers (scoped big-stack recursion; regex has no errors dep), test-only threads)
 - deps: none
 - owns: crates/query/src/exec/parallel.rs, crates/server (thread spawns), crates/errors/src/stack.rs
 - do: (2026-12-10 audit) parallel workers spawn with Rust's default 2 MB stack and never call set_stack_base, so stack_is_too_deep is always false there: deep recursion in a worker overflows and kills the whole process (every connection). Autovacuum/other threads don't copy the db encoding either. One helper that every server thread goes through: stack size from max_stack_depth, set_stack_base, per-session settings handed over explicitly.
@@ -3561,11 +3561,18 @@ Test for the phase: data folders swap both ways with stock.
 - done when: stock-style test: fault-inject an fsync failure, the server restarts into recovery by itself and the rows are there; new connections during the restart get stock's 'the database system is in recovery mode'/'is starting up' errors.
 
 ### P2-73 rewriteheap: CLUSTER / VACUUM FULL keep tuple headers and update chains
-- status: doing (p2-73)
+- status: done (storage/rewriteheap.rs port: xmin/xmax/cmin/infomask kept, freeze by stock cutoffs, t_ctid chains rebuilt, pages FPI-logged; cluster.rs copies recently-dead rows (heap/index/sort order) with stock's concurrent-insert/delete warnings; catalog rewrite_table_frozen keeps relfrozenxid sane; stock test rewrite_keeps_headers incl. SIGKILL recovery. Gaps: crash test killing CLUSTER pg_class between map write and commit needs injection points -> P2-77; logical rewrite mappings (no logical decoding yet, ponytail note); always WAL-logs (stock skips at wal_level=minimal); unresolved old tuples written in tid order, multixact xmax hints unset)
 - deps: none
 - owns: crates/query/src/cluster.rs, crates/storage (heapam insert_rewrite, rewriteheap, logical mapping)
 - do: (2026-12-10 audit) cluster.rs:463 -> heapam::insert_rewrite (heapam.rs:625) is a plain insert under the current xid (comment at xact.rs:1749; ponytail note in P1-119): every copied row gets a new xmin. Breaks apps using xmin as a row version (Npgsql/EF Core concurrency tokens), loses rows for snapshots taken before the rewrite, and a crash between the pg_filenode.map write and the commit can leave mapped catalogs unreadable. Port rewriteheap.c: keep xmin/xmax/infomask/cmin, rebuild t_ctid chains (unresolved tups), freeze by cutoffs like stock, logical rewrite mappings; check relmapper crash ordering.
 - done when: xmin unchanged across CLUSTER/VACUUM FULL (stock test); an RR snapshot taken before VACUUM FULL in another session still sees its rows like stock; crash test killing CLUSTER of a mapped catalog (pg_class) at each step recovers.
+
+### P2-77 injection points for crash tests (CLUSTER of pg_class between relmap write and commit)
+- status: todo
+- deps: none
+- owns: crates/storage (injection hook), crates/server/tests or crates/crashtest
+- do: P2-73 left the 'crash killing CLUSTER of a mapped catalog at each step recovers' check untested: no way to stop the server at a chosen point. Add the smallest injection-point facility (cf. src/test/modules/injection_points: named points, 'error'/'wait'/'kill' actions, set via a test-only GUC or SQL function behind a test feature, per-cluster not global) and use it to kill VACUUM FULL / CLUSTER pg_class after the relmap WAL record, after the map file write, and before the commit record; restart and check catalogs read fine.
+- done when: that crash test passes; the facility is off in normal builds.
 
 ### P2-74 TOAST gets relation info from the caller, not its own catalog scan
 - status: todo
@@ -3667,7 +3674,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: src/pl/plperl 17/17, the *_plperl contrib tests pass.
 
 ### P8-11 PL/pgSQL on the public language API (ext::lang)
-- status: todo
+- status: doing (p8-11)
 - deps: none
 - owns: crates/plpgsql, crates/query/src/spi.rs, crates/ext/src/lang.rs
 - do: (2026-12-10 audit) one-public-API rule: plpgsql uses a private trait query::spi::ProcLanguage (spi.rs:34) instead of ext::lang::Language, with "plpgsql" name special cases at spi.rs:105,115, modules.rs:83, funccmds.rs:104, and crates/plpgsql depends on query/storage/catalog. Move it onto ext::lang (extend the public API with what's missing: that is the point), delete ProcLanguage and the name checks.
@@ -3862,6 +3869,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P2-73: rewriteheap port, CLUSTER/VACUUM FULL keep xmin and update chains; stock test rewrite_keeps_headers; mapped-catalog crash test -> P2-77.
+- 2026-12-10 P1-372: errors::stack::spawn_server_thread for every server thread; stack depth errors in parallel workers instead of a crash.
 - 2026-12-10 P2-72: failed fsync = PANIC that stops the WAL (recovery replays on next start); failed writes keep pages/files dirty in bufmgr/clog/multixact/subtrans; fault-injection test; crashtest 50/50. Auto crash-restart on PANIC -> P2-76.
 - 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
 - 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
