@@ -2422,7 +2422,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: per-page md5 of a 1500-row tsvector GiST index matches stock (stock test), also for the 350d encoding tests' larger table.
 
 ### P1-367 postgres_fdw: DELETE RETURNING old.* NULL, direct modify of joins, EPQ recheck
-- status: todo
+- status: doing (p1-367a: items 1+2)
 - deps: none
 - owns: crates/contrib/src/postgres_fdw, crates/ext/src/fdw.rs, crates/query/src/fdw/api.rs, crates/query/src/exec (EPQ)
 - do: from P1-340g: (1) wrong result: `DELETE ... RETURNING old.c1` on a foreign table returns NULL (stock returns the deleted value). (2) direct modify of joins: UPDATE ... FROM / DELETE ... USING sent as one remote statement (Foreign Update/Delete over a join; needs a join form of DirectRel in ext::fdw and UPDATE ... FROM deparse: postgres_fdw.c postgresPlanDirectModify, deparse.c deparseDirectUpdateSql with from list) (~70 diff lines). (3) executor runs the EPQ outer plan (RecheckForeignScan / fdw_recheck_quals in the API) for concurrent-update rechecks on foreign joins; local EPQ join orders vs stock.
