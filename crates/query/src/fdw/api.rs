@@ -1135,7 +1135,8 @@ impl Routine {
             ),
             None => (Vec::new(), Vec::new()),
         };
-        let relations: Vec<(usize, &api::ForeignTable)> = rels.iter().map(|(r, t)| (*r, t)).collect();
+        let relations: Vec<(usize, &api::ForeignTable)> =
+            rels.iter().map(|(r, t)| (*r, t)).collect();
         let dr = api::DirectRel {
             table: &t,
             rti: d.rti,

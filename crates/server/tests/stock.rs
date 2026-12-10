@@ -1043,7 +1043,8 @@ fn file_fdw_scan() {
 /// the sync subplan's rows first under LIMIT, EXPLAIN ANALYZE of pending
 /// requests, the option and enable_async_append turning it off, COPY of a
 /// partitioned table with foreign partitions, a foreign table's
-/// inheritance children) through `difftest`, simple and extended
+/// inheritance children; P1-367: RETURNING old/new of foreign tables,
+/// direct modify of joins) through `difftest`, simple and extended
 /// protocol: zero differences.
 #[test]
 fn postgres_fdw_async() {

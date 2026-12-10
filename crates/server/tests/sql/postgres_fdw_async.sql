@@ -54,3 +54,59 @@ create foreign table foreign_tbl (a int, b int) server loopback options (table_n
 create foreign table foreign_tbl2 () inherits (foreign_tbl) server loopback2 options (table_name 'base_tbl2');
 explain (verbose, costs off) select count(*) from foreign_tbl where b < 20;
 select count(*) from foreign_tbl where b < 20;
+-- P1-367: RETURNING old/new of foreign tables (row by row: old is the
+-- row the remote DELETE sent back, the old whole row of an UPDATE)
+create table rt_base (c1 int primary key, c2 int, c3 text);
+create table rt_other (c1 int primary key, c2 int, c3 text);
+create table rt_third (c1 int primary key, c2 int);
+insert into rt_base select i, i % 10, to_char(i, 'FM0000') from generate_series(1, 100) i;
+insert into rt_other select i, i + 1, 'o' || i from generate_series(1, 20) i;
+insert into rt_third select i, i * 2 from generate_series(1, 20, 3) i;
+create foreign table rt_ft (c1 int, c2 int, c3 text) server loopback options (table_name 'rt_base');
+create foreign table rt_fo (c1 int, c2 int, c3 text) server loopback options (table_name 'rt_other');
+create foreign table rt_f3 (c1 int, c2 int) server loopback options (table_name 'rt_third');
+analyze rt_ft;
+analyze rt_fo;
+analyze rt_f3;
+begin;
+explain (verbose, costs off) delete from rt_ft where c1 % 10 = 6 and c1 < 40 returning old.c1, c3;
+delete from rt_ft where c1 % 10 = 6 and c1 < 40 returning old.c1, c3;
+with d as (delete from rt_ft where c1 % 10 = 7 returning old.*, new.*, old, new) select * from d order by 1;
+with u as (update rt_ft set c2 = c2 + 400, c3 = c3 || '_x' where c1 % 10 = 8 returning old.*, new.*)
+  select * from u order by 1;
+update rt_ft set c2 = c2 + 1 where c1 = 9 returning old.c2, new.c2, old, new;
+insert into rt_ft values (201, 1, 'a'), (202, 2, 'b') returning old, new, old.*, new.*;
+alter foreign table rt_ft options (add batch_size '10');
+insert into rt_ft values (203, 1, 'a'), (204, 2, 'b') returning old.c1, new.c1;
+insert into rt_ft values (205, 1, 'a'), (206, 2, 'b');
+with d as (delete from rt_ft where c1 > 200 returning old.c1, new.c1, c1) select * from d order by 1;
+rollback;
+-- direct modify of a join: one remote UPDATE .. FROM / DELETE .. USING
+begin;
+explain (verbose, costs off)
+  update rt_ft set c2 = rt_ft.c2 + 500, c3 = rt_fo.c3 || rt_ft.c3 from rt_fo where rt_fo.c1 = rt_ft.c2 and rt_fo.c1 % 2 = 1;
+update rt_ft set c2 = rt_ft.c2 + 500, c3 = rt_fo.c3 || rt_ft.c3 from rt_fo where rt_fo.c1 = rt_ft.c2 and rt_fo.c1 % 2 = 1;
+select * from rt_ft where c2 > 500 order by c1 limit 5;
+explain (verbose, costs off)
+  update rt_ft set c3 = 'foo' from rt_fo inner join rt_f3 on (rt_fo.c1 = rt_f3.c1)
+  where rt_ft.c1 > 50 and rt_ft.c2 = rt_fo.c1 returning rt_ft, rt_ft.*, rt_fo, rt_fo.*;
+with u as (update rt_ft set c3 = 'foo' from rt_fo inner join rt_f3 on (rt_fo.c1 = rt_f3.c1)
+  where rt_ft.c1 > 50 and rt_ft.c2 = rt_fo.c1 returning rt_ft, rt_ft.*, rt_fo, rt_fo.*) select * from u order by 2;
+explain (verbose, costs off)
+  update rt_ft set c3 = rt_fo.c3 from rt_fo left join rt_f3 on (rt_fo.c1 = rt_f3.c1)
+  where rt_ft.c1 > 80 and rt_ft.c2 = rt_fo.c1 returning rt_ft.c1, rt_fo, rt_f3.c2, rt_ft.tableoid::regclass;
+with u as (update rt_ft set c3 = rt_fo.c3 from rt_fo left join rt_f3 on (rt_fo.c1 = rt_f3.c1)
+  where rt_ft.c1 > 80 and rt_ft.c2 = rt_fo.c1 returning rt_ft.c1, rt_fo, rt_f3.c2, rt_ft.tableoid::regclass)
+  select * from u order by c1;
+update rt_ft set c3 = 'bar' from rt_fo where rt_ft.c1 = 41 and rt_fo.c1 = rt_ft.c2 returning rt_ft.tableoid::regclass;
+explain (verbose, costs off)
+  delete from rt_ft using rt_fo left join rt_f3 on (rt_fo.c1 = rt_f3.c1)
+  where rt_ft.c1 > 60 and rt_ft.c1 % 10 = 0 and rt_ft.c2 = rt_fo.c1 returning 100;
+delete from rt_ft using rt_fo left join rt_f3 on (rt_fo.c1 = rt_f3.c1)
+  where rt_ft.c1 > 60 and rt_ft.c1 % 10 = 0 and rt_ft.c2 = rt_fo.c1 returning 100;
+with d as (delete from rt_ft using rt_fo where rt_ft.c1 > 90 and rt_ft.c2 = rt_fo.c1
+  returning old.c1, rt_fo.c1 as f) select * from d order by 1;
+with d as (delete from rt_ft using rt_fo where rt_ft.c2 = rt_fo.c1 + 1 and rt_ft.c1 < 30
+  returning rt_fo.*, rt_ft.c1 as x) select * from d order by x;
+select count(*), sum(c2) from rt_ft;
+rollback;

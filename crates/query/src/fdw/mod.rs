@@ -509,7 +509,12 @@ pub(crate) fn direct_others(
     for e in returning {
         crate::nodes::walk_expr(e, 0, &mut |e, depth| {
             let (v, whole) = match e {
-                Expr::Row(r) if depth == 0 && r.wholerow.0 != 0 && r.wholerow.0 != rti && r.wholerow.2 == 0 => {
+                Expr::Row(r)
+                    if depth == 0
+                        && r.wholerow.0 != 0
+                        && r.wholerow.0 != rti
+                        && r.wholerow.2 == 0 =>
+                {
                     let r = r.wholerow.0;
                     (crate::analyze::var(r, 0, reltype(r), -1, 0), true)
                 }

@@ -2587,21 +2587,23 @@ impl<'a> Ex<'a> {
                     ("Result".into(), "Result", None, None)
                 }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
-                Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. } => match f.operation {
-                    Some(CmdType::Update) => (
-                        "Foreign Update".into(),
-                        "Foreign Scan",
-                        None,
-                        Some("Update"),
-                    ),
-                    Some(CmdType::Delete) => (
-                        "Foreign Delete".into(),
-                        "Foreign Scan",
-                        None,
-                        Some("Delete"),
-                    ),
-                    _ => ("Foreign Scan".into(), "Foreign Scan", None, Some("Select")),
-                },
+                Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. } => {
+                    match f.operation {
+                        Some(CmdType::Update) => (
+                            "Foreign Update".into(),
+                            "Foreign Scan",
+                            None,
+                            Some("Update"),
+                        ),
+                        Some(CmdType::Delete) => (
+                            "Foreign Delete".into(),
+                            "Foreign Scan",
+                            None,
+                            Some("Delete"),
+                        ),
+                        _ => ("Foreign Scan".into(), "Foreign Scan", None, Some("Select")),
+                    }
+                }
                 Plan::SeqScan {
                     sample: Some(_), ..
                 } => ("Sample Scan".into(), "Sample Scan", None, None),
