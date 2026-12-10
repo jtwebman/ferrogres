@@ -1446,8 +1446,7 @@ impl Session {
                 }))
             }
             Stmt::VariableShow(s) => {
-                let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
-                let read_all = query::varcmds::read_all_settings(&self.catalog, role);
+                let read_all = self.read_all_settings();
                 let rows = if s.name.eq_ignore_ascii_case("all") {
                     self.guc
                         .show_all(read_all)
@@ -1606,12 +1605,21 @@ impl Session {
     }
 
     /// SHOW's result columns (`GetPGVariableResultDesc`).
+    /// (`GetPGVariableResultDesc`: an invisible parameter is an ERROR
+    /// already at Parse.)
     fn show_columns(&mut self, name: &str) -> Result<Vec<Column>, PgError> {
         Ok(if name.eq_ignore_ascii_case("all") {
             ["name", "setting", "description"].map(text_column).into()
         } else {
+            self.guc.check_visible(name, self.read_all_settings())?;
             vec![text_column(&self.guc.show(name)?.0)]
         })
+    }
+
+    /// The current user may see GUC_SUPERUSER_ONLY settings.
+    fn read_all_settings(&self) -> bool {
+        let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
+        query::varcmds::read_all_settings(&self.catalog, role)
     }
 
     /// The TransactionStmt cases of `standard_ProcessUtility`.
