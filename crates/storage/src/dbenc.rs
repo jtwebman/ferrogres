@@ -14,8 +14,8 @@
 //! composite datum with more columns than its cached shape re-reads it.
 //
 // P1-350b: btree keys of such columns too ([`index_shapes`]).
-// ponytail: extension types (citext), tsquery and the keys of GIN, GiST,
-// SP-GiST and BRIN indexes stay UTF8 (tsvector GiST signatures hash UTF8).
+// P1-350c: tsquery, and extension types of the string category (citext).
+// ponytail: the keys of GIN, GiST, SP-GiST and BRIN indexes stay UTF8 (tsvector GiST signatures hash UTF8).
 
 use crate::heap::{HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple};
 use crate::{Attr, Cluster, Oid, Result};
@@ -31,6 +31,7 @@ fn is_text(typid: Oid) -> bool {
 const RECORD: Oid = 2249;
 const JSONB: Oid = 3802;
 const TSVECTOR: Oid = 3614;
+const TSQUERY: Oid = 3615;
 
 /// What holds text inside a value of some type.
 #[derive(Debug)]
@@ -41,6 +42,7 @@ pub enum Kind {
     Text,
     Jsonb,
     TsVector,
+    TsQuery,
     /// An array of this element type (also in its header).
     Array(Oid),
     /// A composite: its columns, or `None` for `record` (blessed typmod).
@@ -192,6 +194,7 @@ fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
         (RECORD, _) => return base(Kind::Row(None)),
         (JSONB, _) => return base(Kind::Jsonb),
         (TSVECTOR, _) => return base(Kind::TsVector),
+        (TSQUERY, _) => return base(Kind::TsQuery),
         (t, _) if is_text(t) => return base(Kind::Text),
         (_, b'd') => return read_shape(c, db, get("typbasetype")?.as_oid(), depth + 1),
         (_, b'c') => {
@@ -225,6 +228,10 @@ fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
             return base(Kind::Row(Some(attrs.into())));
         }
         _ => {}
+    }
+    // an extension type of the string category (citext's CATEGORY = 'S') holds text
+    if len == -1 && elem == 0 && typtype == b'b' && get("typcategory")?.as_char() == b'S' {
+        return base(Kind::Text);
     }
     base(if len == -1 && elem != 0 && typtype == b'b' {
         Kind::Array(elem)
@@ -308,6 +315,7 @@ impl Cx<'_> {
                 },
             )?,
             Kind::TsVector => types::tsearch::tsvector::transcode(b, &|w| self.text(w))?,
+            Kind::TsQuery => types::tsearch::tsquery::transcode(b, &|w| self.text(w))?,
             Kind::Array(_) => return self.array(b),
             Kind::Row(attrs) => return self.row(b, attrs.as_deref()),
         }))

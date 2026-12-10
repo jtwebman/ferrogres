@@ -208,3 +208,12 @@ SELECT to_tsvector('simple', 'éa'), to_tsvector('simple', 'é'), to_tsvector('s
 SELECT * FROM ts_parse('default', 'café éa naïve 語 a1é');
 SELECT to_tsquery('simple', 'éa & b'), plainto_tsquery('simple', 'ñandú x'), ts_headline('simple', 'un café là', to_tsquery('simple', 'caf'));
 SELECT alias, token FROM ts_debug('simple', 'é1 ü');
+CREATE EXTENSION citext;
+CREATE TABLE ci (a citext, b tsquery, c citext[], d tsquery[]);
+INSERT INTO ci VALUES ('Café', to_tsquery('simple', 'caf & é:*'), ARRAY['Ünï'::citext], ARRAY['é'::tsquery]);
+INSERT INTO ci VALUES ('zebra', 'a <-> ñ'::tsquery, NULL, NULL);
+CREATE INDEX cii ON ci (a);
+SELECT a, b, c, d, a = 'CAFÉ' FROM ci ORDER BY a;
+SELECT b FROM ci WHERE b = 'a <-> ñ'::tsquery;
+SELECT lp, t_data FROM heap_page_items(get_raw_page('ci', 0));
+SELECT data FROM bt_page_items('cii', 1);
