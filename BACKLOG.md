@@ -3412,11 +3412,18 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: modules live outside query, contrib pass count unchanged.
 
 ### P8-4 page/buffer/index-AM access in the public extension API; port pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_buffercache, pg_prewarm, bloom
-- status: doing (p8-4d; p8-4c merged: all of amcheck in contrib (amcheck/verify_nbtree.rs own _bt_mkscankey/_bt_compare/_bt_binsrch, verify_gin.rs); ext::storage gained Index.unique/nulls_not_distinct, Comparator, KeyOrder, index_key_order, btree_allequalimage, index_deform, index_build_scan (owner + safe search_path, security-restricted), heap_tid_visible (statement snapshot); query exec/amcheck.rs and the C-validator stopgap deleted. Corrupt GIN key now says 'unexpected end of tuple data' (untested). Next d: bloom index-AM trait in ext (storage/bloom.rs, query/bloomutil.rs), then drop bloom from contrib::server_symbol/is_module. p8-4b: pageinspect + verify_heapam; p8-4a: ext::storage)
+- status: done (p8-4d merged: ext::indexam (trait IndexAm registered as Function::IndexAm under the handler symbol: flags, options, build/build_empty/insert/bulk_delete/vacuum_cleanup, cost_estimate via CostCx (genericcostestimate), validate, begin_scan -> rescan/get_bitmap; IndexRelation page access + GenericXLog writing upstream generic WAL), bloom in contrib, storage/bloom.rs + query/bloomutil.rs deleted, catalog EXT_AM_KIND, host glue query/extam.rs, storage/generic_xlog.rs + redo (replays stock's generic WAL too), stock test bloom_wal_recovery. Gaps -> P8-10. p8-4a-c: ext::storage, pageinspect, amcheck)
 - deps: P8-1
 - owns: crates/ext, the listed modules
 - do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) in the one public extension API (no separate unstable/internal API: every extension, ours included, uses the public API; owner decision 2026-12-09); move modules out of query/storage.
 - done when: modules live outside query/storage, contrib pass count unchanged.
+
+### P8-10 index-AM API leftovers from P8-4d
+- status: todo
+- deps: P8-4
+- owns: crates/ext (indexam), crates/query/src/extam.rs, planner use of AM flags
+- do: extension AMs only get bitmap scans: add amgettuple (plain index scans), ordered scans (amcanorderbyop, needed for pgvector's ORDER BY <->), index-only scans, array/NULL keys, parallel build/scan; planner should read the AM's flags instead of bloom-shaped special cases; generic_cost_estimate(0) (tuple count from selectivity); bloom free-page search should skip locked pages (ConditionalLockBuffer, ponytail); bloom validate via catalog lookups, not SQL; GIN TRUNCATE of a table created in the same xact still writes a btree metapage.
+- done when: a test AM in ext's tests exercises gettuple + ordered scan through the planner; bloom unchanged.
 
 ### P8-7 procedural-language API in ext + src/pl test runner
 - status: todo
