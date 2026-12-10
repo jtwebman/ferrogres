@@ -721,7 +721,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `portals.sql` core cases match stock and a limited Execute over 1e8 rows keeps memory flat.
 
 ### P1-89 foreign key leftovers
-- status: doing (p1-89a: integrity audit first)
+- status: todo (p1-89a merged: integrity fixes: ALTER CONSTRAINT ENFORCED took no lock on the referenced table (concurrent parent delete left an orphan behind a validated FK): ShareRowExclusive / AccessExclusive like stock; DROP INDEX dropped a plain unique index an FK references (now refused, CASCADE drops FKs). Also: RI serialization error has no SQL CONTEXT (fast path), child UPDATE changed-key detection via equality op (1.0 -> 1.00 no recheck; cast-needed cases still bytewise, ponytail), SET CONSTRAINTS WARNING outside a block. Audit of concurrency/cascades/MATCH FULL/partitioned/NOT VALID/savepoints/TRUNCATE/replica/ALTER TYPE/PERIOD/RLS in RI/procedures matched. Stock tests fk_audit (727 stmts), fk_audit_concurrent (3 sessions). Left: deferred queue keyed by xact start timestamp (no wrong result found), fast-path check skips btree/collation/opfamily conditions, no RI plan cache (perf), plpgsql NEW.ctid missing (-> P1-66))
 - deps: P2-4c (FK part)
 - owns: crates/query (fkeys, ri_triggers), crates/catalog
 - do: ALTER CONSTRAINT (DEFERRABLE, ENFORCED/NOT ENFORCED adding/dropping triggers; ~25 upstream diffs), ROLLBACK TO dropping deferred events (P2-7), ALTER COLUMN TYPE on FK columns re-adding the constraint, FKs on partitioned tables and PERIOD keys, FOR KEY SHARE locks (P2-5), SET CONSTRAINTS WARNING outside a block, deferred queue keyed by a real per-xact id, image-equality for changed-key detection, RI plan cache.
