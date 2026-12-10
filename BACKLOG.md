@@ -2422,7 +2422,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: per-page md5 of a 1500-row tsvector GiST index matches stock (stock test), also for the 350d encoding tests' larger table.
 
 ### P1-367 postgres_fdw: DELETE RETURNING old.* NULL, direct modify of joins, EPQ recheck
-- status: doing (p1-367a: items 1+2)
+- status: todo (p1-367a merged: diff 3227 -> 3030 (123 -> 117 hunks): DELETE/UPDATE RETURNING old/new read the wrapper's row (row-by-row, direct, batch); scan no longer fetches the target's RETURNING columns; UPDATE ... FROM / DELETE ... USING sent as one remote statement (inner-join quals to WHERE, target on non-nullable side of outer joins, RETURNING other rels' columns/whole rows); public API: ext::fdw DirectRel.rti + join: Option<DirectJoin>. Gaps: remote RETURNING list puts target columns first (stock interleaves); joins needing $n params fall back to row-by-row; non-direct join modifies differ in row-mark whole rows and local EPQ join order. Left: item (3) EPQ recheck)
 - deps: none
 - owns: crates/contrib/src/postgres_fdw, crates/ext/src/fdw.rs, crates/query/src/fdw/api.rs, crates/query/src/exec (EPQ)
 - do: from P1-340g: (1) wrong result: `DELETE ... RETURNING old.c1` on a foreign table returns NULL (stock returns the deleted value). (2) direct modify of joins: UPDATE ... FROM / DELETE ... USING sent as one remote statement (Foreign Update/Delete over a join; needs a join form of DirectRel in ext::fdw and UPDATE ... FROM deparse: postgres_fdw.c postgresPlanDirectModify, deparse.c deparseDirectUpdateSql with from list) (~70 diff lines). (3) executor runs the EPQ outer plan (RecheckForeignScan / fdw_recheck_quals in the API) for concurrent-update rechecks on foreign joins; local EPQ join orders vs stock.
