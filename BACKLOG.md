@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-365c (nullingrels slice c).
+- In flight: P1-365c (nullingrels slice c), P9-13 (session timeouts).
 - batch-1210c2 (main ad3fd0c0): regress **242/243** (only join), isolation **139/139**, contrib **154/155**, stock binary green, qfuzz clean, crashtest -n 50 green.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3896,7 +3896,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: on Linux, text btrees built by stock in en_US/de_DE/sv_SE pass amcheck and scan correctly under ferrogres; ORDER BY matches stock.
 
 ### P9-13 one shared timer for all session timeouts
-- status: todo
+- status: doing (p9-13)
 - deps: none
 - owns: crates/server (tcop, session), crates/query
 - do: (P1-371 note: session.rs wait_for_message already poll()s before each message read: idle timeouts can be a poll timeout there.) (2026-12-10 audit) every statement with statement_timeout spawns an OS thread (tcop.rs:679), against the 10k-connection design; idle_session_timeout, idle_in_transaction_session_timeout, transaction_timeout aren't implemented (P9-9 lists them). One timer thread/wheel for all sessions (timeout.c semantics: which error, at which point, in which state).
