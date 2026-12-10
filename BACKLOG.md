@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-76 (PANIC -> crash restart), P1-365b (nullingrels slice b).
+- In flight: P2-74 (TOAST relation info from caller), P1-365b (nullingrels slice b).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -3554,11 +3554,18 @@ Test for the phase: data folders swap both ways with stock.
 - done when: a fault-injection test (smgr failing sync/write once) shows no data loss after restart: either PANIC + recovery reproduces the rows, or the checkpoint fails and retries; crashtest -n 50 green.
 
 ### P2-76 PANIC restarts the server into crash recovery like the postmaster
-- status: doing (p2-76)
+- status: done (Shared holds cluster+catalogs in RwLock<Arc<..>> (shared.cluster()/catalogs()), startup() shared by first start and restart; PANIC in checkpointer/session/autovacuum -> Smgr::stop fences old cluster, SIGUSR2 wakes main thread which terminates sessions (57P02 WARNING), waits 5s, reruns recovery; 57P03 for new connections meanwhile; restart_after_crash=off exits 1; test hook env FERROGRES_TEST_FAIL_FSYNC; stock test panic_restarts_into_recovery; crashtest 20/20. Out-of-checkpoint fsync failures reviewed: PANIC already restarts. Gaps -> P2-78)
 - deps: P2-72
 - owns: crates/server (main.rs checkpointer, crash-restart path), crates/storage (Wal stopped state)
 - do: after P2-72 a PANIC stops the WAL but the server keeps running: every write gets the PANIC error, the checkpointer (server main.rs ~704) downgrades it to LOG and retries each checkpoint_timeout, readers see the old disk page for a frameless dirty page whose write failed (ponytail note in bufmgr.rs), and recovery waits for a manual restart. Stock's postmaster kills all backends and restarts into crash recovery at once (postmaster.c HandleChildCrash / PM_WAIT_BACKENDS -> StartupProcess). Do the same: on a PANIC terminate sessions, run recovery in-process (or exit nonzero if in-process restart is too big; say which), checkpointer stops retrying once the WAL is stopped. Also review fsync failures outside checkpoints (CREATE DATABASE copy_dir/sync_dir, relmap, control file) for whether they must stop the WAL.
 - done when: stock-style test: fault-inject an fsync failure, the server restarts into recovery by itself and the rows are there; new connections during the restart get stock's 'the database system is in recovery mode'/'is starting up' errors.
+
+### P2-78 crash restart leftovers: reset shared state, missing log lines, stuck sessions
+- status: todo
+- deps: P2-76
+- owns: crates/server (main.rs restart path), crates/query (stats/notify shared state reset)
+- do: after P2-76's in-process restart, statistics, the NOTIFY queue and extensions' shared state survive (stock reinitializes shared memory; ponytail note in main.rs); stock's "server process (PID %d) was terminated by signal %d" and "database system was interrupted; last known up at %s" (pg_control time in log_timezone) aren't logged; a session stuck > 5s (blocked client write) makes the server exit instead of restarting (stock SIGKILLs it): close its socket / abandon the thread and continue.
+- done when: panic_restarts_into_recovery also checks stats reset and the log lines; a session blocked on a full socket doesn't stop the restart.
 
 ### P2-73 rewriteheap: CLUSTER / VACUUM FULL keep tuple headers and update chains
 - status: done (storage/rewriteheap.rs port: xmin/xmax/cmin/infomask kept, freeze by stock cutoffs, t_ctid chains rebuilt, pages FPI-logged; cluster.rs copies recently-dead rows (heap/index/sort order) with stock's concurrent-insert/delete warnings; catalog rewrite_table_frozen keeps relfrozenxid sane; stock test rewrite_keeps_headers incl. SIGKILL recovery. Gaps: crash test killing CLUSTER pg_class between map write and commit needs injection points -> P2-77; logical rewrite mappings (no logical decoding yet, ponytail note); always WAL-logs (stock skips at wal_level=minimal); unresolved old tuples written in tid order, multixact xmax hints unset)
@@ -3575,7 +3582,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: that crash test passes; the facility is off in normal builds.
 
 ### P2-74 TOAST gets relation info from the caller, not its own catalog scan
-- status: todo
+- status: doing (p2-74)
 - deps: none
 - owns: crates/storage/src/toast.rs, crates/query (callers)
 - do: (2026-12-10 audit) toast.rs:147,633,877 scan pg_class/pg_attribute directly with no snapshot, once per toasted write: a second catalog reader that bypasses the catalog crate's snapshots, and O(relations) per write. Pass toast relid/index/attrs from the caller's catalog snapshot (like stock's Relation->rd_rel->reltoastrelid).
@@ -3918,6 +3925,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P2-76: PANIC -> sessions terminated, in-process crash recovery, back to accepting connections (restart_after_crash); leftovers -> P2-78.
 - 2026-12-10 P1-371: NOTIFY reaches idle listeners at once (wake pipe + poll between messages); stock test notify_wakes_idle_listener.
 - 2026-12-10 P8-11 part 1: language dispatch by handler library, plpgsql drops guc/storage deps; rest split into P8-11b..h (multi-day).
 - 2026-12-10 P1-19: binary-format Bind parameters (typreceive), stock errors; stock test bind_binary_params.
