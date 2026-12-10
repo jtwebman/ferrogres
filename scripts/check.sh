@@ -17,7 +17,7 @@ scripts/check-unsafe-fuzz.sh
 # (P0-10); a mismatch is a real bug or a generator bug, repros in build/qfuzz/.
 qfuzz_seeds="1 2 3 4 5 10"; qfuzz_count=40
 for a in "$@"; do
-  [ "$a" = --qfuzz-long ] && { qfuzz_seeds="1 2 3 4 5 6"; qfuzz_count=300; }
+  [ "$a" = --qfuzz-long ] && { qfuzz_seeds="1 2 3 4 5 6 11 12 13 14"; qfuzz_count=200; }
 done
 scripts/qfuzz.sh "$qfuzz_seeds" "$qfuzz_count" || { echo "check: qfuzz mismatch, repros in build/qfuzz/" >&2; exit 1; }
 for a in "$@"; do
