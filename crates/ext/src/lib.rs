@@ -135,7 +135,19 @@
 //! and the TOAST table on [`storage::Relation`], the xid counters
 //! ([`storage::XidRange`]), a transaction's status ([`storage::XidStatus`]),
 //! a multixact's updater, the statement snapshot's xmin, a value's TOAST
-//! chunks as stored, and a bulk-read buffer ring for long scans.
+//! chunks as stored, and a bulk-read buffer ring for long scans. For
+//! checking btree and GIN indexes (amcheck's bt_index_check,
+//! bt_index_parent_check, gin_index_check): `indisunique` and
+//! `indnullsnotdistinct` on [`storage::Index`], each key column's ordering
+//! ([`storage::KeyOrder`]: the opclass's comparison as a callable
+//! [`storage::Comparator`], DESC, NULLS FIRST), `_bt_allequalimage`,
+//! `index_deform` (an index tuple as server values: the host decompresses
+//! and converts text from the database encoding), the index build scan
+//! (heapallindexed: the index's values per visible heap row, expressions
+//! run as the table owner with a safe search_path) and whether a heap TID
+//! is visible to the statement's snapshot. Page layouts and algorithms
+//! (`_bt_compare`, `_bt_binsrch`, GIN entry keys and posting lists) are the
+//! extension's, as for pageinspect.
 //! [`Cx::superuser`] is `superuser()`.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
@@ -148,9 +160,7 @@
 //!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
 //!   too; they will want its cursors and a client connection kept per
 //!   session).
-//! - More storage: what amcheck's btree and GIN checks need (index key
-//!   comparisons, the index build scan, heap visibility for unique
-//!   checks), index-AM trait for bloom, table-sample methods
+//! - More storage: an index-AM trait for bloom, table-sample methods
 //!   (tsm_system_rows/time).
 
 use std::any::Any;
