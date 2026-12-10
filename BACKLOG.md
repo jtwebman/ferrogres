@@ -743,7 +743,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `domain.sql` core cases match stock.
 
 ### P1-92 extension / CREATE CAST / CREATE AGGREGATE leftovers
-- status: doing (p1-92)
+- status: done (audit: pg_init_privs, DROP CAST/AGGREGATE, ordered-set/hypothetical/moving-agg params + SORTOP, convert_from/to all encodings, citext_utf8 already matched. Fixed: drop extension could drop pg_catalog via membership dep (pinned check), membership recorded per script statement + pg_extension_config_dump member check + shell type keeps membership, convert_from(SQL_ASCII) returned '' for non-UTF8 (now validates/errors), ALTER EXTENSION SET SCHEMA (relocatable, no_relocate, moves fns/types/tables/ops/opclasses/opfamilies/collations/conversions), extension_control_path ($system, location column), real amvalidate per AM (crates/query/src/amvalidate.rs, stock INFO text), CREATE OPERATOR CLASS for spgist/brin, DROP CAST/CREATE CAST/AGGREGATE error positions. Stock test ext_cast_agg (~300 stmts). Left: spgist validate doesn't call config fn; SET SCHEMA skips text-search objects; @extschema@ handling, CREATE EXTENSION ... FROM untouched; membership-dep drop check may differ on other cascade paths)
 - deps: P1-85
 - owns: crates/query (extension.rs, castagg.rs, basetype.rs), crates/catalog
 - do: ALTER EXTENSION … SET SCHEMA, `extension_control_path`, initial ACLs on members (pg_init_privs), membership recorded per statement (config_dump member check); DROP CAST / DROP AGGREGATE; ordered-set/hypothetical/moving-aggregate params in CREATE AGGREGATE, SORTOP check; real per-AM `amvalidate` (opr_sanity); `convert_from`/`convert_to` for all encodings; citext_utf8 under a UTF-8 locale.
