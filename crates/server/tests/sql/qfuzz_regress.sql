@@ -49,3 +49,8 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT DATE '2024-01-01' AS c0 FROM (SELECT TIMESTA
 -- (attr_needed at the join's scope) (43-158).
 SELECT x2.s, bool_and(x2.d <= x5.d), count(*) FROM p AS x2, (t2 AS x5 LEFT JOIN e AS x3 ON x5.f) GROUP BY x2.s ORDER BY 1;
 SELECT count(*) FROM (t4 AS x1 JOIN LATERAL (SELECT TIMESTAMP '2024-01-01 00:00:00' AS c0 FROM p AS x2, ((SELECT x1.f AS c0 FROM e AS x3) AS q4 RIGHT JOIN t2 AS x5 ON x5.f) GROUP BY x2.s HAVING bool_and(true) FILTER (WHERE (x2.d <= x5.d))) AS q6 ON true);
+-- A semi join whose only clause folds to a constant (x = NULL) still
+-- relates its LHS and RHS of two tables (38-21: failed to build any
+-- 4-way joins).
+SELECT 1 AS c0 FROM (SELECT 'a' AS c0 FROM t1 AS x2, p AS x4 WHERE (x2.a = ANY (SELECT NULL::int4 AS c0 FROM (t2 AS x6 JOIN e AS x7 ON true)))) AS q9;
+EXPLAIN (COSTS OFF) SELECT 1 FROM t1 AS x2, t3 AS x4 WHERE x2.a = ANY (SELECT NULL::int4 FROM t2 x6 JOIN e x7 ON true);
