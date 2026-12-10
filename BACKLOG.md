@@ -2429,21 +2429,21 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: contrib xml2 1/1.
 
 ### P1-355a XML: xml type, parser, constructors (crates/xml, feature `xml`)
-- status: doing (p1-355a)
+- status: done (crates/xml: hand-written parser modelled on libxml2 2.9.13 (messages, positions, recovery, caret lines), node tree for XPath, libxml serializer (INDENT); feature plumbing server/xml -> query/xml -> types/xml (default off); xml in/out/send/recv, every XmlExpr + XMLSERIALIZE analyzed/evaluated/stored-node format/deparsed, xml functions, bytea/XSD mapping; plan-time folding of constant XML exprs (clauses.rs), analysis-time warnings now reach the client (coerce.rs). With feature on: xml.out 15 hunks left, all XPath/xmlexists/XMLTABLE; off: xml_1.out matches. Stock test xml_exec (feature xml only). Gaps: extended-protocol plan-time warning order (we plan at Parse), xml_recv assumes UTF-8/CONTENT, xml_out stored-value WARNING, DTD ELEMENT/ATTLIST/NOTATION skipped (no attribute defaults), non-ASCII name-char tables approximate. Note: check.sh lints/tests default features only; add a --features xml clippy+xml_exec step when the feature flips on)
 - deps: none
 - owns: crates/xml (new), crates/types (xml type I/O hookup), crates/query (XML expression nodes: XmlExpr, xmlparse/xmlserialize/IS DOCUMENT, xmlagg), Cargo features in server/query/types
 - do: Q8 (a). Today every XML path raises "unsupported XML feature" (typeio.rs, sysviewfuncs.rs, exec/expr.rs, analyze/expr.rs) and `xml` passes on xml_1.out. New crate `xml` with a well-formedness parser (DOCUMENT and CONTENT, xmloption, DTD/entity handling as libxml does for these tests), serialization, and libxml-compatible error reporting (xml.c xml_ereport / libxml messages such as "line 1: Couldn't find end of Start Tag", with the DETAIL line structure stock prints). Then the xml type in/out/send/recv, casts, xmlcomment, xmlconcat, xmlelement/xmlattributes/xmlforest/xmlpi/xmlroot, xmlparse/xmlserialize (INDENT), IS DOCUMENT, xmlagg, xml_is_well_formed*, escaping rules (map_sql_value_to_xml_value). Behind Cargo feature `xml` (default off). Upstream: src/backend/utils/adt/xml.c. Measure with the feature on: run src/test/regress/sql/xml.sql directly and diff against expected/xml.out (not xml_1.out); count hunks.
 - done when: with `xml` on, every non-XPath/non-XMLTABLE/non-xmlmap section of xml.sql matches xml.out; with it off, `xml` still matches xml_1.out; stock test (feature on).
 
 ### P1-355b XML: XPath 1.0, xpath(), xmlexists, XMLTABLE
-- status: todo
+- status: doing (p1-355b)
 - deps: P1-355a
 - owns: crates/xml (xpath), crates/query (XMLTABLE table function, xpath functions)
 - do: hand-written XPath 1.0 (axes incl. namespace::, predicates, unions, functions, number/string/boolean results, node-set serialization as libxml does), namespaces arrays in xpath(), xpath_exists/xmlexists (PASSING BY REF/VALUE), XMLTABLE (COLUMNS ... PATH, FOR ORDINALITY, DEFAULT, NOT NULL, namespaces) with EXPLAIN output as stock. Error texts as stock.
 - done when: with `xml` on, the XPath/XMLTABLE sections of xml.sql match xml.out; stock test.
 
 ### P1-355c XML: query_to_xml family (xmlmap)
-- status: todo
+- status: doing (p1-355c)
 - deps: P1-355a
 - owns: crates/query/src/exec/sysviewfuncs.rs (XML mapping functions), crates/xml
 - do: table_to_xml/query_to_xml/cursor_to_xml (+ _and_xmlschema, xmlschema variants), schema_to_xml*, database_to_xml*, SQL-to-XML name escaping (map_sql_identifier_to_xml_name), XML Schema type mapping, as xml.c does.
