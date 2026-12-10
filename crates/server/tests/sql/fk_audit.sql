@@ -825,4 +825,37 @@ insert into dp values (2);
 insert into im values (2, 1);
 table dp;
 
+create schema s11;
+set search_path = s11;
+-- FK-side key changes compare with the FK = FK operator
+create table np (id numeric primary key);
+create table nc (id numeric references np, n int);
+insert into np values (1);
+set session_replication_role = replica;
+insert into nc values (2.0, 1), (1.0, 2), (null, 3);
+reset session_replication_role;
+update nc set id = 2.00 where n = 1;
+update nc set id = 2.0 where n = 1;
+update nc set n = 10 where n = 1;
+update nc set id = 1.00 where n = 2;
+update nc set id = 1 where n = 3;
+update nc set id = null where n = 3;
+create table tp (id text primary key);
+create table tc (id varchar(5) references tp, n int);
+insert into tp values ('a');
+set session_replication_role = replica;
+insert into tc values ('zz', 1);
+reset session_replication_role;
+update tc set id = 'zz';
+update tc set id = 'zz '::varchar;
+create table fp (a int, b float8, primary key (a, b));
+create table fc (a int, b float8, foreign key (a, b) references fp match full);
+set session_replication_role = replica;
+insert into fc values (1, 0);
+reset session_replication_role;
+update fc set b = '-0';
+update fc set b = 1;
+table nc;
+table tc;
+
 reset search_path;
