@@ -2393,14 +2393,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_plan_advice 9/9, pg_overexplain 1/1.
 
 ### P1-352 plan advice leftovers from P1-344
-- status: doing (p1-353 does item 1)
+- status: todo (item 1 done in p1-353: Enable.gathermerge, disabled Gather Merge at scan/join/eager-agg/upper levels, Disabled: true; stock test parallel_plans. New: SELECT DISTINCT b ... ORDER BY b over a parallel scan doesn't use parallel partial DISTINCT; final path choice lacks stock's fuzzy cost + pathkeys comparison (Unique over Sort over Gather); window function over partitioned table shows extra Result above Append with reordered columns)
 - deps: P1-344
 - owns: crates/query/src/plan, crates/query/src/plan_advice.rs, crates/query/src/explain
 - do: (1) with enable_gathermerge = off we still pick Gather Merge where stock puts Sort over Gather (wrong plan, check first); (2) SubPlan disabled count covers advice only, not enable_* (stock counts both); (3) pulled-up UNION ALL leaf: stock keeps the dead RTE so later leaves are numbered unnamed_subquery#2 (we print unnamed_subquery; PLAN_ADVICE removed from that query in the stock test); FROM-less inner subquery under a UNION ALL leaf keeps the leaf as member (stock uses its RESULT RTE); (4) from p1-344b: nestloop param ids renumbered for display only, extParam via leave-one-out parallel safety, overexplain RTE in-from-clause guessed / lateral always false, Append width over partitioned table 68 vs 22.
 - done when: (1) matches stock in a stock test; the rest as cheap.
 
 ### P1-353 Result over a non-projecting Append for computed sort keys (partition_join last hunk)
-- status: doing (p1-353)
+- status: done (EXPLAIN shows Result between a Sort computing keys and a non-projecting input (is_projection_capable_plan list), with COSTS/VERBOSE/ANALYZE/JSON; Subquery Scan kept when a sort computes keys over it (mark_sort_input); partition_join 1 -> 0 hunks, join unchanged; stock test partitionwise_join. Gap: Merge Append children that can't project get no Result)
 - deps: none
 - owns: crates/query/src/plan (createplan / sort tlist)
 - do: partition_join.out:1710: `ORDER BY` over a merge join with sort key ((t1.*)::prt1)::text: stock puts `Result` over the `Append` (Append is not projection-capable: createplan.c is_projection_capable_path/plan, prepare_sort_from_pathkeys adding a tlist entry -> inject_projection_plan); we compute the expression in the Append's tlist. Last hunk of partition_join.
