@@ -278,6 +278,10 @@ pub struct SetCall {
     /// A strict function that isn't set-returning yields one row of this
     /// many NULLs for a NULL argument (a NULL record), not no rows.
     pub null_row: Option<usize>,
+    /// For functions that cache their row type at the first call (the
+    /// populate_record family's fn_extra): the catalogs that call saw
+    /// (`None`: the statement's), kept for the later calls.
+    pub first_cat: Option<std::cell::OnceCell<Option<std::sync::Arc<CatalogSnapshot>>>>,
 }
 
 /// How a function's result row becomes one composite datum.
@@ -356,6 +360,12 @@ impl SetCall {
         let rows: super::funcs::Rows = match &self.f {
             SetImpl::Native(f) => {
                 let now = io.current_catalog();
+                let now = match &self.first_cat {
+                    Some(c) => {
+                        (c.get_or_init(|| now.filter(|n| io.refreshed(Some(n)).is_some()))).clone()
+                    }
+                    None => now,
+                };
                 let fresh = io.refreshed(now.as_deref());
                 let io = fresh.as_ref().unwrap_or(io);
                 let cx = FnCx {
@@ -839,6 +849,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 form: None,
                 scalar: false,
                 null_row: None,
+                first_cat: None,
             });
         }
         _ => {
@@ -868,6 +879,12 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                     .count()
             })
         }),
+        // matches src/backend/utils/adt/jsonfuncs.c populate_record_worker
+        // (fn_extra) / update_cached_tupdesc: the row type of the first call
+        first_cat: cat
+            .proc(f.funcid)
+            .filter(|p| super::jsonfuncs::caches_rowtype(&p.prosrc))
+            .map(|_| Default::default()),
     })
 }
 

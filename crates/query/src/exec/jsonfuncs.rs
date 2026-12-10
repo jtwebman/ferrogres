@@ -1071,6 +1071,22 @@ fn populate_recordset(
     rows(out)
 }
 
+/// Functions that look their row type up once per call site (fn_extra) and
+/// keep it, even if the type is altered by a later call's argument.
+pub fn caches_rowtype(prosrc: &str) -> bool {
+    matches!(
+        prosrc,
+        "json_populate_record"
+            | "jsonb_populate_record"
+            | "json_populate_recordset"
+            | "jsonb_populate_recordset"
+            | "json_to_record"
+            | "jsonb_to_record"
+            | "json_to_recordset"
+            | "jsonb_to_recordset"
+    )
+}
+
 /// Functions that give a whole record when called outside FROM.
 pub fn forms_own_record(prosrc: &str) -> bool {
     matches!(

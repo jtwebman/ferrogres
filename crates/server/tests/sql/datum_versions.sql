@@ -45,6 +45,27 @@ SELECT '(1,\\x4649584d45)'::dv_tab,
        '(2,\\x464958544f4f)'::dv_tab;
 DROP TABLE dv_tab;
 
+-- P1-374: json_populate_record keeps the row type of its first call (fn_extra),
+-- so an ALTER by a later row's argument makes record_out fail; an ALTER
+-- before the first call is seen
+CREATE TYPE dv_type AS (b bytea);
+CREATE FUNCTION dv_json(n int, alter_at int) RETURNS json LANGUAGE plpgsql AS $$
+BEGIN
+  IF n = alter_at THEN
+    ALTER TYPE dv_type ALTER ATTRIBUTE b TYPE text;
+  END IF;
+  RETURN '{"b": "\\x4649584d45"}'::json;
+END;
+$$;
+BEGIN;
+SELECT n, json_populate_record(NULL::dv_type, dv_json(n, 2))::text FROM generate_series(1, 2) g(n);
+ROLLBACK;
+BEGIN;
+SELECT n, json_populate_record(NULL::dv_type, dv_json(n, 1))::text FROM generate_series(1, 2) g(n);
+ROLLBACK;
+DROP FUNCTION dv_json(int, int);
+DROP TYPE dv_type;
+
 -- PL/pgSQL variables keep the descriptor of their first value
 CREATE TYPE dv_type AS (a bytea, b bytea);
 DO $$
