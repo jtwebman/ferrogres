@@ -15,7 +15,7 @@ scripts/check-unsafe-fuzz.sh
 # Differential query fuzz vs stock on fixed seeds (default ~200 queries);
 # `--qfuzz-long` runs many more (batch runs). Seeds were clean when picked
 # (P0-10); a mismatch is a real bug or a generator bug, repros in build/qfuzz/.
-qfuzz_seeds="1 2 3 4 5"; qfuzz_count=40
+qfuzz_seeds="1 2 3 4 5 10"; qfuzz_count=40
 for a in "$@"; do
   [ "$a" = --qfuzz-long ] && { qfuzz_seeds="1 2 3 4 5 6"; qfuzz_count=300; }
 done
