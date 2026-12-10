@@ -4,12 +4,12 @@ The source of truth for what's done and what's next. How to claim and finish a
 task: see `CLAUDE.md`. Status is one of `todo`, `doing (<who>)`, `done`, `blocked (<why>)`.
 Later phases are coarse on purpose; split them into tasks when we get there.
 
-## Resume here (lead handoff 2026-12-07)
+## Resume here (lead handoff 2026-12-09)
 
-- main (batch-1209a): regress **241/243** (join, partition_join), isolation **139/139**, contrib **151/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary 369 tests green. Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- No agents in flight. Two paused, unmerged task branches (state in their entries):
-- Decided 2026-12-08: contrib moves onto the public Rust extension API (plan.md Extensions; P8-1..P8-4). P8-1 (Opus) goes next when a slot frees.
-- Next candidates after those: P1-346 slice c (multibyte non-UTF-8 encodings), P1-344 (plan advice), P1-340 slice d (use_remote_estimate, parameterized foreign paths), P0-10 (qfuzz in check.sh), P1-339 remainder.
+- main (batch-1209a): regress **241/243** (join, partition_join), isolation **139/139**, contrib **151/165** (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary ~370 tests green. Since the batch: P1-349 (join 34 -> 20 hunks), P8-5 done (contrib on ext-owned types only), P8-4a (ext::storage). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
+- In flight: P1-353 (partition_join last hunk + enable_gathermerge), P8-4b (pageinspect + amcheck on ext).
+- Owner rules 2026-12-09: max 2 agents; ONE public extension API for every extension, ours included (no unstable/internal tier).
+- Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers). Q6 (PL/Perl, PL/Python) open.
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
 - Worktrees cleaned 2026-12-07: only agent-a219d0e2da5ac97f1 (p1-340e) and agent-a611ab49a5ad06d6d (p1-348) remain under .claude/worktrees. Merged task/batch branches still exist (refs only).
