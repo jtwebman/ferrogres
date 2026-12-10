@@ -3,10 +3,10 @@
 //! (moddatetime.c) and insert_username (insert_username.c). Each is its own
 //! library.
 
-use ext::old::typoid::{INT4, TEXT, TIMESTAMP, TIMESTAMPTZ};
-use ext::old::util::quote_literal;
-use ext::old::{
-    Cx, Datum, Function, Library, Oid, PgError, Registry, Result, TriggerData, args, error,
+use ext::typoid::{INT4, TEXT, TIMESTAMP, TIMESTAMPTZ};
+use ext::util::quote_literal;
+use ext::{
+    Cx, Datum, Error, Function, Level, Library, Oid, Registry, Result, TriggerData, args, error,
     sqlstate,
 };
 
@@ -35,13 +35,8 @@ pub const INSERT_USERNAME: Library = Library {
 
 type Row = Vec<Option<Datum>>;
 
-fn internal(msg: &'static str) -> PgError {
-    PgError::new(
-        ext::old::errors::Severity::Error,
-        sqlstate::INTERNAL_ERROR,
-        msg,
-        vec![],
-    )
+fn internal(msg: &'static str) -> Error {
+    Error::new(Level::Error, sqlstate::INTERNAL_ERROR, msg, vec![])
 }
 
 fn quote(s: &str) -> String {
@@ -205,11 +200,7 @@ fn insert_username(cx: &dyn Cx, t: &TriggerData) -> Result<Option<Row>> {
 // ---- refint ----
 
 /// Key column values (`None` if one is NULL) as query parameters.
-fn key_params(
-    t: &TriggerData,
-    row: &Row,
-    names: &[String],
-) -> Result<Option<Vec<ext::old::Param>>> {
+fn key_params(t: &TriggerData, row: &Row, names: &[String]) -> Result<Option<Vec<ext::Param>>> {
     let mut out = Vec::new();
     for n in names {
         let Some(i) = t.fnumber(n) else {
@@ -410,7 +401,7 @@ fn check_foreign_key(cx: &dyn Cx, t: &TriggerData) -> Result<Option<Row>> {
                 (b'c', false) => "deleted",
                 _ => "set to null",
             };
-            cx.notice(ext::old::errors::report!(
+            cx.notice(ext::report!(
                 Notice,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "%s: %lu tuple(s) of %s are %s",

@@ -2,8 +2,8 @@
 //! strips accents by a rules file, and the `unaccent()` functions.
 
 use crate::template_stub;
-use ext::old::tsearch::{DefElem, DictEnv, TSL_FILTER, TemplateDict, TsLexeme};
-use ext::old::{Cx, Datum, Function, Library, Registry, Result, error, sqlstate};
+use ext::tsearch::{DefElem, DictEnv, Lexeme, TSL_FILTER, TemplateDict};
+use ext::{Cx, Datum, Function, Library, Registry, Result, error, sqlstate};
 use std::collections::HashMap;
 
 pub const LIBRARY: Library = Library {
@@ -167,7 +167,7 @@ fn read_rules(env: &DictEnv, fname: &str) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
 }
 
 impl TemplateDict for Unaccent {
-    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<TsLexeme>>> {
+    fn lexize(&self, word: &[u8]) -> Result<Option<Vec<Lexeme>>> {
         let mut buf: Option<Vec<u8>> = None;
         let mut at = 0;
         while at < word.len() {
@@ -193,7 +193,7 @@ impl TemplateDict for Unaccent {
         }
         // a result only if something was substituted
         Ok(buf.map(|b| {
-            vec![TsLexeme {
+            vec![Lexeme {
                 nvariant: 0,
                 flags: TSL_FILTER,
                 lexeme: b,

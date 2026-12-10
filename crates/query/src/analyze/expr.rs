@@ -1355,18 +1355,19 @@ impl ParseState<'_> {
         })
     }
 
-    /// An extension's subscripting handler ([`ext::old::Subscripting`]), as
+    /// An extension's subscripting handler ([`ext::Subscripting`]), as
     /// hstore_subs.c's `hstore_subscript_transform`.
     fn ext_subscript_transform(
         &mut self,
-        h: &dyn ext::old::Subscripting,
+        h: &dyn ext::Subscripting,
         base: Expr,
         container: Oid,
         ind: &[&ast::AIndices],
     ) -> Result<SubscriptingRef> {
         let slice = ind.iter().any(|a| a.is_slice);
-        let (subtype, elemtype) =
-            h.types(ind.len(), slice || ind.iter().any(|a| a.uidx.is_none()))?;
+        let (subtype, elemtype) = ext::host::host_result(
+            h.types(ind.len(), slice || ind.iter().any(|a| a.uidx.is_none())),
+        )?;
         let mut upper = Vec::new();
         for a in ind {
             let n = a.uidx.as_ref().unwrap();
@@ -1382,7 +1383,10 @@ impl ParseState<'_> {
                 -1,
             )? {
                 Some(e) => e,
-                None => return Err(self.pos(h.bad_subscript_type(), n.location())),
+                None => {
+                    let e = ext::host::host_error(h.bad_subscript_type());
+                    return Err(self.pos(e, n.location()));
+                }
             };
             upper.push(Some(sub));
         }

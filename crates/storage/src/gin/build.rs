@@ -27,10 +27,10 @@ pub fn extract_entries(ix: &GinIndex, attnum: u16, value: Extracted) -> Result<V
     }
     let has_null = keys.iter().any(Option::is_none);
     let mut vals: Vec<Datum> = keys.into_iter().flatten().collect();
-    let cmp = ix.cmp[attnum as usize - 1];
+    let cmp = &ix.cmp[attnum as usize - 1];
     let mut err = None;
-    let mut c = |a: &Datum, b: &Datum| match cmp(&[a.clone(), b.clone()]) {
-        Ok(v) => v.as_i32().cmp(&0),
+    let mut c = |a: &Datum, b: &Datum| match cmp.compare(a, b) {
+        Ok(v) => v.cmp(&0),
         Err(e) => {
             err.get_or_insert(e);
             std::cmp::Ordering::Equal

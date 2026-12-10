@@ -22,6 +22,7 @@ use errors::{Arg, Msg, PgError, Result, args, error, report, sqlstate};
 use parser::ast::{
     self, DefElem, FunctionParameterMode as M, Node, ObjectType, ObjectWithArgs, Stmt, TypeName,
 };
+use std::sync::Arc;
 use storage::Oid;
 use types::Datum;
 
@@ -214,7 +215,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         Ok(Some(env.guc.guc()))
     }
 
-    /// The columns of `typ` for a [`ext::old::Record`] with the typmods the
+    /// The columns of `typ` for a [`ext::Record`] with the typmods the
     /// catalog knows (`record`: none).
     fn columns(
         &self,
@@ -242,8 +243,9 @@ impl<'a, 'b> ExtCx<'a, 'b> {
     }
 }
 
-impl ext::old::Cx for ExtCx<'_, '_> {
-    fn guc(&self, name: &str) -> Result<Option<String>> {
+/// The extension API's session handle.
+impl ext::Cx for ExtCx<'_, '_> {
+    fn guc(&self, name: &str) -> ext::Result<Option<String>> {
         // parse analysis has no session: the snapshot in the DateTimeConfig
         if let Some(io) = self.io.filter(|io| io.env.is_none()) {
             let c = &io.dt.custom_gucs;
@@ -252,12 +254,31 @@ impl ext::old::Cx for ExtCx<'_, '_> {
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
                 .map(|(_, v)| v.clone()));
         }
-        Ok(self.session_guc()?.and_then(|g| g.get(name)))
+        ext::host::result(self.session_guc().map(|g| g.and_then(|g| g.get(name))))
     }
 
-    fn notice(&self, notice: errors::PgError) {
+    fn set_guc(&self, name: &str, value: &str) -> ext::Result<()> {
+        ext::host::result((|| {
+            let Some(mut g) = self.session_guc()? else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                ));
+            };
+            g.set(
+                name,
+                Some(value),
+                guc::Context::Userset,
+                guc::Source::Session,
+                guc::Action::Set,
+            )?;
+            Ok(())
+        })())
+    }
+
+    fn notice(&self, notice: ext::Error) {
         if let Some(env) = self.io.and_then(|io| io.env) {
-            env.session.notices.borrow_mut().push(notice);
+            (env.session.notices.borrow_mut()).push(ext::host::host_error(notice));
         }
     }
 
@@ -275,49 +296,64 @@ impl ext::old::Cx for ExtCx<'_, '_> {
         base == catalog::pseudo::RECORD || io.cat.typ(base).is_some_and(|t| t.typtype == b'c')
     }
 
-    fn deform(&self, d: &Datum) -> Result<ext::old::Record> {
-        let io = self.io()?;
-        let r = catalog::record::deform(io.cat, d)?;
-        let cols = self.columns(io, r.typid, &r.desc);
-        Ok(ext::old::Record::new(
-            r.typid,
-            cols,
-            r.vals,
-            Box::new(r.desc),
-        ))
+    fn deform(&self, d: &ext::Datum) -> ext::Result<ext::Record> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let r = catalog::record::deform(io.cat, &ext::host::host_datum(d.clone()))?;
+            let cols = self.columns(io, r.typid, &r.desc);
+            let vals = ext::host::opt_datums(&r.vals);
+            Ok(ext::host::record(r.typid, cols, vals, Arc::new(r.desc)))
+        })())
     }
 
-    fn null_record(&self, typ: Oid) -> Result<ext::old::Record> {
-        let io = self.io()?;
-        let t = io.cat.base_type(typ);
-        let desc = catalog::record::named_desc(io.cat, t)?;
-        let cols = self.columns(io, t, &desc);
-        let vals = vec![None; desc.len()];
-        Ok(ext::old::Record::new(t, cols, vals, Box::new(desc)))
+    fn null_record(&self, typ: Oid) -> ext::Result<ext::Record> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let t = io.cat.base_type(typ);
+            let desc = catalog::record::named_desc(io.cat, t)?;
+            let cols = self.columns(io, t, &desc);
+            let vals = vec![None; desc.len()];
+            Ok(ext::host::record(t, cols, vals, Arc::new(desc)))
+        })())
     }
 
-    fn form(&self, rec: &ext::old::Record) -> Result<Datum> {
-        let io = self.io()?;
-        let desc = rec
-            .host::<Vec<storage::heap::Attr>>()
-            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))?;
-        catalog::record::form_as(io.cat, rec.typid, desc, &rec.values)
+    fn form(&self, rec: &ext::Record) -> ext::Result<ext::Datum> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let desc = ext::host::record_desc::<Vec<storage::heap::Attr>>(rec)
+                .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))?;
+            let vals = ext::host::host_opt_datums(rec.values.clone());
+            catalog::record::form_as(io.cat, rec.typid, desc, &vals)
+        })())
+        .map(|d| ext::host::datum(&d))
     }
 
-    fn type_output(&self, typ: Oid, d: &Datum) -> Result<String> {
-        crate::exec::typeio::output(self.io()?, typ, d)
+    fn type_output(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
+        let d = ext::host::host_datum(d.clone());
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::exec::typeio::output(io, typ, &d)),
+        )
     }
 
-    fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
-        crate::exec::typeio::input(self.io()?, typ, s, typmod)
+    fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> ext::Result<ext::Datum> {
+        ext::host::result((self.io()).and_then(|io| crate::exec::typeio::input(io, typ, s, typmod)))
+            .map(|d| ext::host::datum(&d))
     }
 
-    fn type_input_null(&self, typ: Oid) -> Result<()> {
-        crate::exec::typeio::input_null(self.io()?, typ)
+    fn type_input_null(&self, typ: Oid) -> ext::Result<()> {
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::exec::typeio::input_null(io, typ)),
+        )
     }
 
-    fn check_domain(&self, typ: Oid, v: Option<Datum>) -> Result<()> {
-        crate::exec::expr::domain_check(self.io()?, typ, v)
+    fn check_domain(&self, typ: Oid, v: Option<ext::Datum>) -> ext::Result<()> {
+        let v = v.map(ext::host::host_datum);
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::exec::expr::domain_check(io, typ, v)),
+        )
     }
 
     fn format_type(&self, typ: Oid, typmod: i32) -> String {
@@ -336,7 +372,7 @@ impl ext::old::Cx for ExtCx<'_, '_> {
         crate::analyze::format_type_with_typemod(&acx, typ, typmod)
     }
 
-    fn result_columns(&self) -> Result<Vec<ext::Column>> {
+    fn result_columns(&self) -> ext::Result<Vec<ext::Column>> {
         let col = |(name, typid, typmod)| ext::Column {
             name,
             typid,
@@ -345,7 +381,7 @@ impl ext::old::Cx for ExtCx<'_, '_> {
         if !self.coldefs.is_empty() {
             return Ok(self.coldefs.iter().cloned().map(col).collect());
         }
-        let cat = self.io()?.cat;
+        let cat = ext::host::result(self.io())?.cat;
         if let Some(cols) = cat
             .proc(self.funcid)
             .and_then(|p| result_columns(cat, p, self.rettype))
@@ -357,62 +393,70 @@ impl ext::old::Cx for ExtCx<'_, '_> {
                 .collect());
         }
         if self.rettype == RECORD {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
+            return Err(ext::error!(
+                ext::sqlstate::FEATURE_NOT_SUPPORTED,
                 "function returning record called in context that cannot accept type record"
             ));
         }
-        Err(error!(
-            sqlstate::DATATYPE_MISMATCH,
+        Err(ext::error!(
+            ext::sqlstate::DATATYPE_MISMATCH,
             "return type must be a row type"
         ))
     }
 
-    fn ts_dict_oid(&self, name: &str) -> Result<Oid> {
-        let io = self.io()?;
-        io.cat.ts_dict_oid_by_names(io.sp, &[name])?.ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "text search dictionary \"%s.%s\" does not exist", "public", name
-            )
-        })
+    fn ts_dict_oid(&self, name: &str) -> ext::Result<Oid> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            io.cat.ts_dict_oid_by_names(io.sp, &[name])?.ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "text search dictionary \"%s.%s\" does not exist", "public", name
+                )
+            })
+        })())
     }
 
-    fn ts_lexize(&self, dict: Oid, word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
-        let d = crate::exec::tsfuncs::cache_io(self.io()?).dictionary(dict)?;
-        types::tsearch::dict::ts_lexize(&d, word)
+    fn ts_lexize(&self, dict: Oid, word: &[u8]) -> ext::Result<Option<Vec<Vec<u8>>>> {
+        ext::host::result((|| {
+            let d = crate::exec::tsfuncs::cache_io(self.io()?).dictionary(dict)?;
+            types::tsearch::dict::ts_lexize(&d, word)
+        })())
     }
 
-    fn random(&self) -> Result<f64> {
-        let env = self.io()?.env.ok_or_else(|| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "function needs a session but has none"
-            )
-        })?;
-        crate::exec::funcs::prng_in(env, |p| p.double())
+    fn random(&self) -> ext::Result<f64> {
+        ext::host::result((|| {
+            let env = self.io()?.env.ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
+            })?;
+            crate::exec::funcs::prng_in(env, |p| p.double())
+        })())
     }
 
     fn query(
         &self,
         sql: &str,
-        params: &[ext::old::Param],
+        params: &[ext::Param],
         read_only: bool,
         limit: u64,
-    ) -> Result<ext::old::QueryResult> {
+    ) -> ext::Result<ext::QueryResult> {
         use crate::spi::SpiKind;
-        let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = params.iter().cloned().unzip();
-        let r = self
-            .spi(read_only)?
-            .execute_with_args(sql, &types, &vals, limit)?;
-        Ok(ext::old::QueryResult {
+        let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = (params.iter().cloned())
+            .map(|(t, v)| (t, v.map(ext::host::host_datum)))
+            .unzip();
+        let r = ext::host::result(
+            (self.spi(read_only)).and_then(|s| s.execute_with_args(sql, &types, &vals, limit)),
+        )?;
+        Ok(ext::QueryResult {
             command: match r.kind {
-                SpiKind::Select => ext::old::Command::Select,
-                SpiKind::Insert => ext::old::Command::Insert,
-                SpiKind::Update => ext::old::Command::Update,
-                SpiKind::Delete => ext::old::Command::Delete,
-                SpiKind::Merge => ext::old::Command::Merge,
-                SpiKind::Utility => ext::old::Command::Utility,
+                SpiKind::Select => ext::Command::Select,
+                SpiKind::Insert => ext::Command::Insert,
+                SpiKind::Update => ext::Command::Update,
+                SpiKind::Delete => ext::Command::Delete,
+                SpiKind::Merge => ext::Command::Merge,
+                SpiKind::Utility => ext::Command::Utility,
             },
             columns: (r.columns.into_iter())
                 .map(|c| ext::Column {
@@ -421,87 +465,40 @@ impl ext::old::Cx for ExtCx<'_, '_> {
                     typmod: c.typmod,
                 })
                 .collect(),
-            rows: r.rows,
+            rows: r.rows.iter().map(|r| ext::host::opt_datums(r)).collect(),
             processed: r.processed,
         })
     }
 
-    fn check_query(&self, sql: &str, types: &[Oid]) -> Result<()> {
-        self.spi(true)?.prepare_with_args(sql, types).map(drop)
-    }
-
-    fn set_guc(&self, name: &str, value: &str) -> Result<()> {
-        let Some(mut g) = self.session_guc()? else {
-            return Err(error!(
-                sqlstate::INTERNAL_ERROR,
-                "function needs a session but has none"
-            ));
-        };
-        g.set(
-            name,
-            Some(value),
-            guc::Context::Userset,
-            guc::Source::Session,
-            guc::Action::Set,
-        )?;
-        Ok(())
+    fn check_query(&self, sql: &str, types: &[Oid]) -> ext::Result<()> {
+        ext::host::result((self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)))
     }
 }
 
-/// The extension API's session handle: [`ext::old::Cx`]'s answers in the
-/// API's types.
-impl ext::Cx for ExtCx<'_, '_> {
-    fn guc(&self, name: &str) -> ext::Result<Option<String>> {
-        ext::host::result(ext::old::Cx::guc(self, name))
-    }
-
-    fn set_guc(&self, name: &str, value: &str) -> ext::Result<()> {
-        ext::host::result(ext::old::Cx::set_guc(self, name, value))
-    }
-
-    fn notice(&self, notice: ext::Error) {
-        ext::old::Cx::notice(self, ext::host::host_error(notice))
-    }
-}
-
-/// An extension's function with the session, either API.
+/// An extension's function with the session.
 #[derive(Clone, Copy)]
-pub enum ExtFn {
-    Old(ext::old::CxFn),
-    New(ext::CxFn),
-}
+pub struct ExtFn(pub ext::CxFn);
 
 impl ExtFn {
     pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<Option<Datum>> {
-        match self {
-            ExtFn::Old(f) => f(cx, args),
-            ExtFn::New(f) => ext::host::host_result(f(cx, &ext::host::opt_datums(args)))
-                .map(|r| r.map(ext::host::host_datum)),
-        }
+        ext::host::host_result((self.0)(cx, &ext::host::opt_datums(args)))
+            .map(|r| r.map(ext::host::host_datum))
     }
 }
 
-/// An extension's set-returning function, either API.
+/// The rows of an extension's set-returning function.
+pub(crate) type ExtRows = Box<dyn Iterator<Item = Result<Vec<Option<Datum>>>>>;
+
+/// An extension's set-returning function.
 #[derive(Clone, Copy)]
-pub enum ExtSetFn {
-    Old(ext::old::CxSetFn),
-    New(ext::CxSetFn),
-}
+pub struct ExtSetFn(pub ext::CxSetFn);
 
 impl ExtSetFn {
-    pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ext::old::Rows> {
-        match self {
-            ExtSetFn::Old(f) => f(cx, args),
-            ExtSetFn::New(f) => {
-                let rows = ext::host::host_result(f(cx, &ext::host::opt_datums(args)))?;
-                Ok(Box::new(rows.map(|r| {
-                    let r = ext::host::host_result(r)?;
-                    Ok(r.into_iter()
-                        .map(|d| d.map(ext::host::host_datum))
-                        .collect())
-                })))
-            }
-        }
+    pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ExtRows> {
+        let rows = ext::host::host_result((self.0)(cx, &ext::host::opt_datums(args)))?;
+        Ok(Box::new(rows.map(|r| {
+            ext::host::host_result(r).map(ext::host::host_opt_datums)
+        })))
     }
 }
 
@@ -2227,7 +2224,7 @@ fn validate(
             } else if is_ext_library(lib) {
                 ext_function(cat, lib, &p.prosrc).is_some()
             } else if contrib::is_module(module) {
-                contrib::lookup(module, &p.prosrc).is_some()
+                contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
                     || (module == "postgres_fdw" && crate::fdw::postgres_fdw::is_symbol(&p.prosrc))

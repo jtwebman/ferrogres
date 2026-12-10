@@ -1201,7 +1201,7 @@ impl RelTriggers {
         }
         let session = cx.io.env.map(|e| e.session);
         if p.prolang == catalog::C_LANGUAGE_ID
-            && let Some(ext::Function::Old(ext::old::Function::Trigger(f))) = p
+            && let Some(ext::Function::Trigger(f)) = p
                 .probin
                 .as_deref()
                 .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
@@ -1215,24 +1215,26 @@ impl RelTriggers {
                     typmod: c.typmod,
                 })
                 .collect();
-            let data = ext::old::TriggerData {
+            let data = ext::TriggerData {
                 name: &t.row.tgname,
                 args: &t.args,
                 event,
                 relname: &self.rel.relname,
                 columns: &columns,
-                old: old.map(pick),
-                new: new.map(pick),
+                old: old.map(|r| ext::host::opt_datums(&pick(r))),
+                new: new.map(|r| ext::host::opt_datums(&pick(r))),
             };
             let depth = session.map(|s| &s.trigger_depth);
             if let Some(d) = depth {
                 d.set(d.get() + 1);
             }
-            let out = f(&crate::funccmds::ExtCx::exec(cx), &data);
+            let ecx = crate::funccmds::ExtCx::exec(cx);
+            let out = f(&ecx, &data);
             if let Some(d) = depth {
                 d.set(d.get() - 1);
             }
-            return Ok(out?.map(|v| {
+            return Ok(ext::host::host_result(out)?.map(|v| {
+                let v = ext::host::host_opt_datums(v);
                 let mut full = vec![None; self.natts];
                 for (k, &i) in self.keep.iter().enumerate() {
                     full[i] = v.get(k).cloned().flatten();

@@ -52,7 +52,7 @@ use crate::{
     Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, Transaction, page, u16_at, u32_at,
 };
 use errors::{error, sqlstate};
-use types::{Builtin, Datum};
+use types::{Datum, Support};
 
 // GinPageOpaqueData.flags
 pub const GIN_DATA: u16 = 1 << 0;
@@ -114,7 +114,7 @@ pub struct GinIndex {
     /// column's type).
     pub keys: Vec<Attr>,
     /// Per index column: the opclass's compare proc (support 1).
-    pub cmp: Vec<Builtin>,
+    pub cmp: Vec<Support>,
 }
 
 impl GinIndex {
@@ -178,7 +178,7 @@ pub fn compare_entries(ix: &GinIndex, attnum: u16, a: &Key, b: &Key) -> Result<i
     let (Some(x), Some(y)) = (&a.datum, &b.datum) else {
         return Ok(0);
     };
-    Ok((ix.cmp[attnum as usize - 1])(&[x.clone(), y.clone()])?.as_i32())
+    ix.cmp[attnum as usize - 1].compare(x, y)
 }
 
 /// `ginCompareAttEntries`.

@@ -86,36 +86,35 @@
 //! `LOAD`/call), replacing the `query::modules` tables for auto_explain
 //! and plan advice.
 //!
-//! # Still on the server's types (P8-5b)
-//! Only citext, pg_trgm and pgcrypto are on the types above so far. The
-//! other modules use the pre-P8-5 API, internal types re-exported, as
-//! `ext::old` (registered as `Function::Old`); P8-5b moves them and
-//! these pieces here with the API's types, then deletes `ext::old`:
-//! - the rest of the [`Cx`]: the call's argument and result types
-//!   (`arg_type`, `result_type`: `get_fn_expr_argtype`), records
-//!   (`is_rowtype`, `deform`/`null_record` -> `Record` with [`Column`]s,
-//!   `form`), type I/O (`type_input`/`type_output`/`type_input_null`,
-//!   `check_domain`), `format_type`, `result_columns`
-//!   (`get_call_result_type`), `random` (the session's PRNG),
-//!   `ts_dict_oid`/`ts_lexize` (unaccent);
-//! - the query runner (`Cx::query`, `SPI_execute_with_args`: a SQL string
-//!   with typed parameters, run in the calling transaction, SPI's
-//!   read-only/snapshot/limit semantics, errors with a `SQL statement
-//!   "..."` context line; `Cx::check_query` is `SPI_prepare` for its
-//!   errors only; not yet: kept plans, cursors, subtransactions);
-//! - triggers (`Function::Trigger`, `TriggerData`/`TG_*`, the row to use as
-//!   the result; lo, autoinc, refint, moddatetime, insert_username);
-//! - text search dictionary templates (`Function::TsInit` under the
-//!   template's init symbol, `tsearch::TemplateDict::lexize`);
-//! - subscripting handlers (`Function::Subscript`, hstore's
-//!   `hstore_subscript_handler`: subscript/element types at analysis,
-//!   `fetch`/`assign` at run time; non-slice, fixed-count subscripts only);
-//! - `Function::GistIndexed` (a GiST builder with the index's column count
-//!   and enum sort order: btree_gist) and the GIN builder's
-//!   `extract_query_dt` (the session's DateTime config: btree_gin);
-//! - the value helpers the other ports use: built-in comparators
-//!   (btree_gin/gist), date/time, inet, varbit, json/jsonb, geo, numeric
-//!   and float I/O, `quote_literal`, `check_stack_depth` (ltree).
+//! **The rest of the [`Cx`]**: the call's argument and result types
+//! (`arg_type`, `result_type`: `get_fn_expr_argtype`), records
+//! (`is_rowtype`, `deform`/`null_record` -> [`Record`] with [`Column`]s,
+//! `form`: hstore), type I/O (`type_input`/`type_output`/`type_input_null`,
+//! `check_domain`), `format_type`, `result_columns`
+//! (`get_call_result_type`: tablefunc), `random` (the session's PRNG),
+//! `ts_dict_oid`/`ts_lexize` (unaccent), and the query runner
+//! ([`Cx::query`], `SPI_execute_with_args`: a SQL string with typed
+//! parameters, run in the calling transaction, SPI's
+//! read-only/snapshot/limit semantics, errors with a `SQL statement "..."`
+//! context line; [`Cx::check_query`] is `SPI_prepare` for its errors only;
+//! not yet: kept plans, cursors, subtransactions).
+//!
+//! **Other symbols**: triggers ([`Function::Trigger`], [`TriggerData`]
+//! with the `TG_*` tests, the row to use as the result: lo, autoinc,
+//! refint, moddatetime, insert_username); text search dictionary
+//! templates ([`Function::TsInit`] under the template's init symbol,
+//! [`tsearch::TemplateDict::lexize`]); subscripting handlers
+//! ([`Function::Subscript`], hstore's `hstore_subscript_handler`:
+//! subscript/element types at analysis, `fetch`/`assign` at run time;
+//! non-slice, fixed-count subscripts only); [`Function::GistIndexed`] (a
+//! GiST builder with the index's column count and enum sort order:
+//! btree_gist); the GIN opclass's `extract_query_dt` (the session's
+//! [`datetime::Config`]: btree_gin).
+//!
+//! **More value helpers**: [`builtin`] (the server's built-ins by name:
+//! btree_gin's comparisons), [`datetime`], [`float`], [`numeric`],
+//! [`varbit`], [`network`], [`geo`], [`json`]/[`jsonb`], [`unicode`],
+//! [`typoid`], `util::quote_literal`, `util::check_stack_depth`.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
@@ -138,14 +137,38 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+pub mod datetime;
 #[doc(hidden)]
 pub mod host;
-#[doc(hidden)]
-pub mod old;
+pub mod tsearch;
 
 // --- values ---
 
 pub type Oid = u32;
+
+/// OIDs of built-in types (`pg_type_d.h`'s `*OID` without the suffix).
+pub mod typoid {
+    use crate::Oid;
+    pub const BOOL: Oid = 16;
+    pub const BYTEA: Oid = 17;
+    pub const NAME: Oid = 19;
+    pub const INT8: Oid = 20;
+    pub const INT2: Oid = 21;
+    pub const INT4: Oid = 23;
+    pub const TEXT: Oid = 25;
+    pub const OID: Oid = 26;
+    pub const JSON: Oid = 114;
+    pub const FLOAT4: Oid = 700;
+    pub const FLOAT8: Oid = 701;
+    pub const BPCHAR: Oid = 1042;
+    pub const VARCHAR: Oid = 1043;
+    pub const DATE: Oid = 1082;
+    pub const TIMESTAMP: Oid = 1114;
+    pub const TIMESTAMPTZ: Oid = 1184;
+    pub const NUMERIC: Oid = 1700;
+    pub const RECORD: Oid = 2249;
+    pub const JSONB: Oid = 3802;
+}
 
 /// A value: a by-value word or the bytes of a by-reference value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -445,8 +468,138 @@ pub struct Column {
     pub typmod: i32,
 }
 
-/// The session as an extension sees it. (P8-5b adds the rest; see the
-/// crate docs.)
+/// A composite value taken apart (`heap_deform_tuple` plus its descriptor),
+/// or an all-NULL one built from a type ([`Cx::null_record`]).
+pub struct Record {
+    /// The composite type (`record` for an anonymous row).
+    pub typid: Oid,
+    pub columns: Vec<Column>,
+    pub values: Vec<Option<Datum>>,
+    /// The host's descriptor, needed to put the row back together.
+    host: Arc<dyn Any + Send + Sync>,
+}
+
+/// A query parameter (`$n`): its type and value (`None`: NULL).
+pub type Param = (Oid, Option<Datum>);
+
+/// What kind of statement a query was (`SPI_OK_SELECT`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Utility,
+}
+
+/// A finished query ([`Cx::query`]; `SPI_tuptable`, `SPI_processed`).
+pub struct QueryResult {
+    pub command: Command,
+    /// The result columns (a DML statement's `RETURNING` list).
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<Datum>>>,
+    /// Rows returned or affected.
+    pub processed: u64,
+}
+
+impl QueryResult {
+    /// `SPI_getvalue`: value `col` of row `row` as text, `None` for NULL.
+    pub fn text(&self, cx: &dyn Cx, row: usize, col: usize) -> Result<Option<String>> {
+        self.rows[row][col]
+            .as_ref()
+            .map(|d| cx.type_output(self.columns[col].typid, d))
+            .transpose()
+    }
+}
+
+/// What a trigger function is called with (`TriggerData`, `TG_*`).
+pub struct TriggerData<'a> {
+    /// `tgname`.
+    pub name: &'a str,
+    /// The trigger's arguments (`tgargs`).
+    pub args: &'a [String],
+    /// `tg_event` as `pg_trigger.tgtype` bits (see the methods).
+    pub event: i16,
+    /// The table's name.
+    pub relname: &'a str,
+    /// The table's columns (dropped ones left out); rows have one value
+    /// per column, in this order.
+    pub columns: &'a [Column],
+    /// The old row (UPDATE, DELETE) and the new one (INSERT, UPDATE).
+    pub old: Option<Vec<Option<Datum>>>,
+    pub new: Option<Vec<Option<Datum>>>,
+}
+
+impl TriggerData<'_> {
+    fn bit(&self, b: i16) -> bool {
+        self.event & b != 0
+    }
+    pub fn for_row(&self) -> bool {
+        self.bit(1)
+    }
+    pub fn before(&self) -> bool {
+        self.bit(2)
+    }
+    pub fn instead(&self) -> bool {
+        self.bit(64)
+    }
+    /// `TRIGGER_FIRED_AFTER`: neither BEFORE nor INSTEAD OF.
+    pub fn after(&self) -> bool {
+        !self.before() && !self.instead()
+    }
+    pub fn insert(&self) -> bool {
+        self.bit(4)
+    }
+    pub fn delete(&self) -> bool {
+        self.bit(8)
+    }
+    pub fn update(&self) -> bool {
+        self.bit(16)
+    }
+    pub fn truncate(&self) -> bool {
+        self.bit(32)
+    }
+    /// `SPI_fnumber`, 0-based: the column named `name`.
+    pub fn fnumber(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+}
+
+/// A subscripting handler (`typsubscript`, `hstore_subscript_handler`):
+/// `container[key]` fetch and assignment with a fixed number of subscripts
+/// of one type, no slices. (Array-like subscripting stays in the server.)
+pub trait Subscripting: Send + Sync {
+    /// Analysis: the type the subscripts must be coerced to (assignment
+    /// cast) and the element type, which is also the result's; an error for
+    /// a wrong subscript count or a slice (`hstore allows only one subscript`).
+    fn types(&self, subscripts: usize, slice: bool) -> Result<(Oid, Oid)>;
+    /// The error for a subscript that cannot be coerced to the subscript type.
+    fn bad_subscript_type(&self) -> Error;
+    /// `container[subs]`; NULL subscripts and containers are the handler's to
+    /// answer (`subs` has one entry per subscript, in order).
+    fn fetch(&self, container: Option<&Datum>, subs: &[Option<Datum>]) -> Result<Option<Datum>>;
+    /// `container[subs] = new`: the new container.
+    fn assign(
+        &self,
+        container: Option<&Datum>,
+        subs: &[Option<Datum>],
+        new: Option<&Datum>,
+    ) -> Result<Datum>;
+}
+
+/// What a call without a session (or a host that lacks the piece) answers
+/// for the [`Cx`] methods that need the catalog.
+fn needs_session() -> Error {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "function needs a session but has none"
+    )
+}
+
+/// The session as an extension sees it, and the call it is made for.
+/// Without a session (VACUUM, index builds) the catalog methods fail with
+/// an internal error.
 pub trait Cx {
     /// GUC `name`'s current value; `None` when unset or with no session.
     fn guc(&self, name: &str) -> Result<Option<String>>;
@@ -455,6 +608,109 @@ pub trait Cx {
     /// Queue a NOTICE/WARNING for the client (`ereport(NOTICE, ...)`);
     /// dropped when there is no session.
     fn notice(&self, notice: Error);
+
+    // The call's types (`get_fn_expr_argtype`/`get_fn_expr_rettype`).
+
+    /// The type of argument `n` of the call (0-based); 0 when unknown.
+    fn arg_type(&self, _n: usize) -> Oid {
+        0
+    }
+    /// The call's result type; 0 when unknown.
+    fn result_type(&self) -> Oid {
+        0
+    }
+
+    // Types and rows (hstore's `populate_record`/`hstore(record)`).
+
+    /// `type_is_rowtype`: a composite type, a domain over one, or `record`.
+    fn is_rowtype(&self, _typ: Oid) -> bool {
+        false
+    }
+    /// Take a composite datum apart (`heap_deform_tuple`).
+    fn deform(&self, _d: &Datum) -> Result<Record> {
+        Err(needs_session())
+    }
+    /// A row of composite type `typ` (a domain's base) with every value NULL.
+    fn null_record(&self, _typ: Oid) -> Result<Record> {
+        Err(needs_session())
+    }
+    /// Put a [`Record`] (from [`Cx::deform`]/[`Cx::null_record`], values
+    /// changed) back together as a composite datum (`heap_form_tuple`).
+    fn form(&self, _rec: &Record) -> Result<Datum> {
+        Err(needs_session())
+    }
+    /// The output function of `typ` (a domain prints as its base type).
+    fn type_output(&self, _typ: Oid, _d: &Datum) -> Result<String> {
+        Err(needs_session())
+    }
+    /// The input function of `typ` on `s` (a domain's constraints included).
+    fn type_input(&self, _typ: Oid, _s: &str, _typmod: i32) -> Result<Datum> {
+        Err(needs_session())
+    }
+    /// What `typ`'s input function does with NULL (a domain's NOT NULL).
+    fn type_input_null(&self, _typ: Oid) -> Result<()> {
+        Err(needs_session())
+    }
+    /// Check a value (`None`: NULL) against the constraints of domain `typ`.
+    fn check_domain(&self, _typ: Oid, _v: Option<Datum>) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `format_type_with_typemod` (`-1`: no typmod), for messages.
+    fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
+        "???".into()
+    }
+
+    // The calling set-returning function.
+
+    /// `get_call_result_type`: the columns of the result row (the FROM
+    /// item's column definition list, OUT parameters or the composite
+    /// result type), with upstream's errors when the call has none.
+    fn result_columns(&self) -> Result<Vec<Column>> {
+        Err(needs_session())
+    }
+
+    // Session state.
+
+    /// `pg_prng_double` on the session's PRNG (`random()`'s, so `setseed`
+    /// applies): `[0, 1)`.
+    fn random(&self) -> Result<f64> {
+        Err(needs_session())
+    }
+
+    // Text search (unaccent).
+
+    /// `get_ts_dict_oid(stringToQualifiedNameList(name), false)`.
+    fn ts_dict_oid(&self, _name: &str) -> Result<Oid> {
+        Err(needs_session())
+    }
+    /// Run text search dictionary `dict`'s lexize on `word`: the lexemes,
+    /// `None` when it does not recognize the word.
+    fn ts_lexize(&self, _dict: Oid, _word: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+        Err(needs_session())
+    }
+
+    // The query runner (SPI).
+
+    /// `SPI_execute_with_args`: run `sql` (one or more statements; the
+    /// last one's result) in the calling transaction with `params` as
+    /// `$1`, `$2`, ..., read-only or not, at most `limit` rows (0: all),
+    /// with SPI's snapshot semantics. Errors get a `SQL statement "..."`
+    /// context line. Not yet: kept plans, cursors, subtransactions.
+    fn query(
+        &self,
+        _sql: &str,
+        _params: &[Param],
+        _read_only: bool,
+        _limit: u64,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// `SPI_prepare`: parse and analyze `sql` with parameters of `types`
+    /// for its errors (with [`Cx::query`]'s context line), without running
+    /// it. (No plan is kept: [`Cx::query`] prepares again.)
+    fn check_query(&self, _sql: &str, _types: &[Oid]) -> Result<()> {
+        Err(needs_session())
+    }
 }
 
 // --- value helpers ---
@@ -602,6 +858,28 @@ pub mod util {
     pub fn text_cmp(a: &[u8], b: &[u8]) -> Ordering {
         types::text_cmp(a, b)
     }
+    /// `quote_literal_cstr`: `'...'` (`E'...'` with backslashes), for SQL
+    /// built for [`Cx::query`](crate::Cx::query).
+    pub fn quote_literal(s: &[u8]) -> Vec<u8> {
+        types::quote_literal(s)
+    }
+    /// `str_tolower` under the C collation (text search's `lowerstr`).
+    pub fn str_tolower(s: &[u8]) -> Vec<u8> {
+        types::tsearch::str_tolower(s)
+    }
+    /// C `bsearch`: the index of an element `cmp` finds equal (0).
+    pub fn c_bsearch<T>(v: &[T], cmp: impl Fn(&T) -> i32) -> Option<usize> {
+        types::tsearch::c_bsearch(v, cmp)
+    }
+    /// `check_stack_depth`: the `stack depth limit exceeded` error when
+    /// recursion went too deep.
+    pub fn check_stack_depth() -> Result<()> {
+        errors::stack::check_stack_depth().map_err(host::error)
+    }
+    /// The bytes as UTF-8, else upstream's `invalid byte sequence` error.
+    pub fn verify_utf8(b: &[u8]) -> Result<&str> {
+        types::verify_utf8(b).map_err(host::error)
+    }
     /// A one-dimensional `text[]` from items (`None`: NULL element).
     pub fn text_array(items: Vec<Option<Vec<u8>>>) -> Result<Datum> {
         types::regexp::text_array(items)
@@ -611,6 +889,192 @@ pub mod util {
     /// `pg_qsort`: upstream's sort order for equal keys (picksplit).
     pub fn pg_qsort<T>(v: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> i32) {
         types::tsearch::pg_qsort(v, cmp)
+    }
+}
+
+/// The server's built-in functions, by `prosrc` name (`btint4cmp`):
+/// btree_gin's cross-type comparisons.
+pub mod builtin {
+    use crate::{Datum, Result, datetime, host};
+
+    /// A strict built-in function.
+    #[derive(Clone, Copy)]
+    pub struct Builtin(Kind);
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Plain(types::Builtin),
+        /// Reads the session's date/time settings.
+        Dt(types::BuiltinCx),
+    }
+
+    impl Builtin {
+        /// The built-in named `prosrc`, if the server has it as a strict
+        /// function of plain values.
+        pub fn lookup(prosrc: &str) -> Option<Builtin> {
+            (types::builtin(prosrc).map(Kind::Plain))
+                .or_else(|| types::builtin_cx(prosrc).map(Kind::Dt))
+                .map(Builtin)
+        }
+        /// Call it; `dt` is what the session's date/time settings would be.
+        pub fn call(&self, args: &[Datum], dt: &datetime::Config) -> Result<Datum> {
+            let a: Vec<types::Datum> = args.iter().cloned().map(host::host_datum).collect();
+            let r = match self.0 {
+                Kind::Plain(f) => f(&a),
+                Kind::Dt(f) => f(&a, &dt.0),
+            };
+            host::result(r).map(|d| host::datum(&d))
+        }
+    }
+}
+
+/// Floating point I/O and order (float.c).
+pub mod float {
+    use crate::{Result, host};
+    use std::cmp::Ordering;
+
+    /// `float8in_internal`: a float8 from the start of `s` (`typname` and
+    /// `orig` for errors) and the bytes it used.
+    pub fn float8in_internal(s: &str, typname: &str, orig: &str) -> Result<(f64, usize)> {
+        host::result(types::float8in_internal(s, typname, orig))
+    }
+    /// `float4in`.
+    pub fn float4in(s: &str) -> Result<f32> {
+        host::result(types::float4in(s))
+    }
+    /// `float8out_internal` with `extra_float_digits`.
+    pub fn float8out(v: f64, extra_float_digits: i32) -> String {
+        types::float8out(v, extra_float_digits)
+    }
+    /// printf `%.*g`.
+    pub fn fmt_g(v: f64, prec: usize) -> String {
+        errors::fmt_g(v, prec)
+    }
+    /// `float8_cmp_internal`: NaN sorts last.
+    pub fn float8_cmp(a: f64, b: f64) -> Ordering {
+        types::float8_cmp(a, b)
+    }
+    /// `float4_cmp_internal`.
+    pub fn float4_cmp(a: f32, b: f32) -> Ordering {
+        types::float4_cmp(a, b)
+    }
+}
+
+/// JSON text helpers (json.c).
+pub mod json {
+    /// `escape_json`: `s` as a quoted JSON string, appended to `out`.
+    pub fn escape_json(out: &mut String, s: &str) {
+        types::json::lex::escape_json(out, s)
+    }
+    /// `IsValidJsonNumber`.
+    pub fn is_valid_json_number(s: &str) -> bool {
+        types::json::lex::is_valid_json_number(s)
+    }
+}
+
+/// jsonb values: build one and encode it.
+pub mod jsonb {
+    use crate::{Datum, Result, host};
+
+    /// A jsonb value (`JsonbValue`).
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Jv {
+        Null,
+        String(String),
+        /// A `numeric` datum's bytes ([`numeric_in`](crate::numeric::numeric_in)).
+        Numeric(Vec<u8>),
+        Bool(bool),
+        Array(Vec<Jv>),
+        Object(Vec<(String, Jv)>),
+    }
+
+    // ponytail: recursive conversion; fine for the shallow values extensions build
+    fn host_jv(v: &Jv) -> types::jsonb::Jv {
+        use types::jsonb::Jv as H;
+        match v {
+            Jv::Null => H::Null,
+            Jv::String(s) => H::String(s.clone()),
+            Jv::Numeric(n) => H::Numeric(n.clone()),
+            Jv::Bool(b) => H::Bool(*b),
+            Jv::Array(a) => H::Array(a.iter().map(host_jv).collect()),
+            Jv::Object(o) => H::Object(o.iter().map(|(k, v)| (k.clone(), host_jv(v))).collect()),
+        }
+    }
+
+    /// The `jsonb` datum of `v` (keys sorted and deduplicated as jsonb does).
+    pub fn to_datum(v: &Jv) -> Result<Datum> {
+        host::result(types::jsonb::to_datum(&host_jv(v))).map(|d| host::datum(&d))
+    }
+}
+
+/// `numeric` values (bytes of the datum).
+pub mod numeric {
+    use crate::{Result, host};
+    use std::cmp::Ordering;
+
+    /// `numeric_in` with typmod `typmod` (-1: none).
+    pub fn numeric_in(s: &str, typmod: i32) -> Result<Vec<u8>> {
+        host::result(types::numeric_in(s, typmod))
+    }
+
+    /// `cmp_numerics`.
+    pub fn numeric_cmp(a: &[u8], b: &[u8]) -> Ordering {
+        types::numeric_cmp(a, b)
+    }
+}
+
+/// `bit`/`bit varying` values (bytes of the datum).
+pub mod varbit {
+    use crate::{Result, host};
+
+    /// `bit_in`/`varbit_in`.
+    pub fn varbit_in(s: &str, typmod: i32) -> Result<Vec<u8>> {
+        host::result(types::varbit::varbit_in(s, typmod))
+    }
+    /// `bit_cmp`.
+    pub fn bitcmp(a: &[u8], b: &[u8]) -> i32 {
+        types::varbit::bitcmp(a, b)
+    }
+}
+
+/// `inet`/`cidr` values (bytes of the datum).
+pub mod network {
+    use crate::{Result, host};
+
+    /// `inet_in`.
+    pub fn inet_in(s: &str) -> Result<Vec<u8>> {
+        host::result(types::network::inet_in(s))
+    }
+}
+
+/// Unicode character properties and case mapping (`unicode_case.c`,
+/// `unicode_category.c`).
+pub mod unicode {
+    /// `pg_u_isalnum(c, posix)`.
+    pub fn isalnum(c: u32, posix: bool) -> bool {
+        types::unicode_case::isalnum(c, posix)
+    }
+    /// `unicode_strfold` of UTF-8 text (`full`: full case folding).
+    pub fn fold(s: &[u8], full: bool) -> Vec<u8> {
+        types::unicode_case::convert(s, types::unicode_case::Kind::Fold, full)
+    }
+}
+
+/// Geometric values.
+pub mod geo {
+    /// `point`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Point {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    impl Point {
+        /// A `point` datum's bytes.
+        pub fn from_bytes(b: &[u8]) -> Point {
+            let p = types::geo::Point::from_bytes(b);
+            Point { x: p.x, y: p.y }
+        }
     }
 }
 
@@ -642,6 +1106,18 @@ pub mod gin {
         fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>>;
         /// extractQuery for operator strategy `strategy`.
         fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery>;
+        /// [`extract_query`](Self::extract_query) for opclasses whose
+        /// conversions read the session's TimeZone (btree_gin); index scans
+        /// call this one.
+        fn extract_query_dt(
+            &self,
+            q: &Datum,
+            strategy: u16,
+            dt: &crate::datetime::Config,
+        ) -> Result<GinQuery> {
+            let _ = dt;
+            self.extract_query(q, strategy)
+        }
         /// consistent: may a row whose keys include exactly the entries with
         /// `check[i]` set match?
         fn consistent(&self, q: &GinQuery, strategy: u16, check: &[bool]) -> Result<bool>;
@@ -764,6 +1240,24 @@ pub type CxSetFn = fn(&dyn Cx, &[Option<Datum>]) -> Result<Rows>;
 pub type GinFn = fn(&dyn Cx) -> Result<Box<dyn gin::GinOpclass>>;
 /// With the column's opclass options (`name=value`).
 pub type GistFn = fn(&dyn Cx, &[String]) -> Result<Arc<dyn gist::GistOpclass>>;
+/// What a GiST builder that depends on the index itself gets besides the
+/// [`Cx`] (btree_gist: penalties scale with the column count, the enum
+/// opclass needs the sort order).
+pub struct GistBuild<'a> {
+    /// The column's opclass options (`name=value`).
+    pub options: &'a [String],
+    /// Number of columns of the index.
+    pub natts: usize,
+    /// `(enum oid, pg_enum.enumsortorder)` of the indexed column's enum
+    /// type; filled only for the support function `gbt_enum_consistent`.
+    pub enum_order: &'a [(Oid, f32)],
+}
+pub type GistIndexFn = fn(&dyn Cx, &GistBuild) -> Result<Arc<dyn gist::GistOpclass>>;
+/// Builds a subscripting handler (registered under the handler's symbol).
+pub type SubscriptFn = fn() -> Arc<dyn Subscripting>;
+/// A trigger function: the row the trigger manager is to use (`None`:
+/// skip the operation; ignored for AFTER triggers).
+pub type TriggerFn = fn(&dyn Cx, &TriggerData) -> Result<Option<Vec<Option<Datum>>>>;
 
 /// What a C symbol of an extension's script is.
 #[derive(Clone, Copy)]
@@ -776,9 +1270,17 @@ pub enum Function {
     Gin(GinFn),
     /// A GiST opclass, under its consistent (support 1) symbol.
     Gist(GistFn),
-    /// A function of the pre-P8-5 API (removed in P8-5b).
-    #[doc(hidden)]
-    Old(old::Function),
+    /// Like `Gist`, with the index's shape ([`GistBuild`]).
+    GistIndexed(GistIndexFn),
+    /// A subscripting handler function (`typsubscript`).
+    Subscript(SubscriptFn),
+    /// A text search template's init function (`pg_ts_template.tmplinit`):
+    /// dictionary options to the initialized dictionary, whose lexize is a
+    /// [`tsearch::TemplateDict`]. Register the template's lexize symbol as
+    /// a `Strict` stub (only the server calls it).
+    TsInit(tsearch::TemplateInit),
+    /// A trigger function (`RETURNS trigger`).
+    Trigger(TriggerFn),
 }
 
 /// The symbols of one library, for one database.

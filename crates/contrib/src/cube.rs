@@ -3,9 +3,9 @@
 //! the point bit is set, the upper-right ones, all float8; the datum is the
 //! bytes after the varlena header) and its GiST opclass.
 
-use ext::old::array::{Array, Elem};
-use ext::old::gist::{GistOpclass, Split};
-use ext::old::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use ext::array::{Array, Elem};
+use ext::gist::{GistOpclass, Split};
+use ext::{Datum, Error, Function, Library, Oid, Registry, Result, args, error, sqlstate};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -96,7 +96,7 @@ fn point(x: Vec<f64>) -> Cube {
     }
 }
 
-fn too_many_dims() -> errors::PgError {
+fn too_many_dims() -> Error {
     error!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "can't extend cube").detail(
         "A cube cannot have more than %d dimensions.",
         args![CUBE_MAX_DIM as i32],
@@ -201,7 +201,7 @@ fn tokens(s: &str) -> Vec<Tok<'_>> {
     out
 }
 
-fn syntax_error(t: Tok) -> errors::PgError {
+fn syntax_error(t: Tok) -> Error {
     let e = error!(
         sqlstate::INVALID_TEXT_REPRESENTATION,
         "invalid input syntax for cube"
@@ -288,7 +288,7 @@ fn floats(l: &[&str]) -> Result<Vec<f64>> {
     // float8in_internal on each element of the comma-joined list
     let joined = l.join(",");
     l.iter()
-        .map(|s| ext::old::float8in_internal(s, "cube", &joined).map(|r| r.0))
+        .map(|s| ext::float::float8in_internal(s, "cube", &joined).map(|r| r.0))
         .collect()
 }
 
@@ -370,7 +370,7 @@ fn parse(s: &str) -> Result<Cube> {
 }
 
 fn cube_in(a: &[Datum]) -> Result<Datum> {
-    ret(parse(ext::old::verify_utf8(a[0].as_bytes())?)?)
+    ret(parse(ext::util::verify_utf8(a[0].as_bytes())?)?)
 }
 
 /// cube_out with `extra_float_digits` (the default, 1, in the plain builtin).
@@ -378,7 +378,7 @@ pub fn out(d: &Datum, extra_float_digits: i32) -> String {
     let c = Cube::read(d);
     let list = |ur: bool| {
         (0..c.dim)
-            .map(|i| ext::old::float8out(if ur { c.ur(i) } else { c.ll(i) }, extra_float_digits))
+            .map(|i| ext::float::float8out(if ur { c.ur(i) } else { c.ll(i) }, extra_float_digits))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -429,7 +429,7 @@ fn f8_items(d: &Datum) -> Result<Vec<f64>> {
     Ok(items(d, &F8)?.iter().map(Datum::as_f64).collect())
 }
 
-fn array_too_long() -> errors::PgError {
+fn array_too_long() -> Error {
     error!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "array is too long").detail(
         "A cube cannot have more than %d dimensions.",
         args![CUBE_MAX_DIM as i32],
@@ -640,7 +640,7 @@ fn chebyshev(a: &Cube, b: &Cube) -> f64 {
         .fold(0.0, |s, d| if d.abs() > s { d.abs() } else { s })
 }
 
-fn zero_index() -> errors::PgError {
+fn zero_index() -> Error {
     error!(
         sqlstate::ARRAY_ELEMENT_ERROR,
         "zero cube index is not defined"
@@ -786,7 +786,7 @@ fn ll_ur(a: &[Datum], f: fn(f64, f64) -> f64) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("cube_in", cube_in),
         ("cube_out", cube_out),
         ("cube_a_f8_f8", cube_a_f8_f8),
@@ -1042,7 +1042,7 @@ mod tests {
         assert_eq!(roundtrip("(1,2),(1,2)"), "(1, 2)");
         assert_eq!(roundtrip("()"), "()");
         let e = cube_in(&[t("(1,2),(1)")]).unwrap_err();
-        assert!(e.message.render().contains("invalid input syntax for cube"));
+        assert!(e.message.id == "invalid input syntax for cube");
         assert!(cube_in(&[t("1e")]).is_err());
     }
 
@@ -1050,11 +1050,10 @@ mod tests {
     fn ops() {
         let a = cube_in(&[t("(0,0),(2,2)")]).unwrap();
         let b = cube_in(&[t("(1,1)")]).unwrap();
-        let lookup =
-            |sym| match ext::old::lookup(&[LIBRARY], ext::old::Database::default(), "cube", sym) {
-                Some(ext::Function::Old(Function::Strict(f))) => f,
-                _ => panic!("{sym}"),
-            };
+        let lookup = |sym| match ext::lookup(&[LIBRARY], ext::Database::default(), "cube", sym) {
+            Some(Function::Strict(f)) => f,
+            _ => panic!("{sym}"),
+        };
         assert!(
             lookup("cube_contains")(&[a.clone(), b.clone()])
                 .unwrap()

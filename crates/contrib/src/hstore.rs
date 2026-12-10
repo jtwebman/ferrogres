@@ -4,12 +4,12 @@
 //! HENTRY_ISFIRST on the first, HENTRY_ISNULL on a null value's) for each
 //! key and each value, then the key and value bytes back to back.
 
-use ext::old::array::{Array, Elem};
-use ext::old::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
-use ext::old::gist::{GistOpclass, Split, int_option};
-use ext::old::util::{hash_bytes, hash_bytes_extended};
-use ext::old::{
-    Builtin, Cx, Datum, Function, Library, Oid, PgError, Registry, Result, Rows, Subscripting,
+use ext::array::{Array, Elem};
+use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+use ext::gist::{GistOpclass, Split, int_option};
+use ext::util::{hash_bytes, hash_bytes_extended};
+use ext::{
+    Cx, Datum, Error, Function, Library, Oid, Registry, Result, Rows, StrictFn, Subscripting,
     error, sqlstate,
 };
 use std::cmp::Ordering;
@@ -105,7 +105,7 @@ fn key_cmp(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
-fn too_long(what: &'static str) -> PgError {
+fn too_long(what: &'static str) -> Error {
     match what {
         "key" => error!(
             sqlstate::STRING_DATA_RIGHT_TRUNCATION,
@@ -148,7 +148,7 @@ impl Parser<'_> {
     fn eof(&self) -> bool {
         self.ptr >= self.s.len()
     }
-    fn syntax(&self) -> PgError {
+    fn syntax(&self) -> Error {
         // pg_mblen of the character at ptr
         let rest = &self.s[self.ptr..];
         let n = match rest[0] {
@@ -166,7 +166,7 @@ impl Parser<'_> {
             self.ptr as i32
         )
     }
-    fn unexpected_eof() -> PgError {
+    fn unexpected_eof() -> Error {
         error!(
             sqlstate::SYNTAX_ERROR,
             "syntax error in hstore: unexpected end of string"
@@ -375,7 +375,7 @@ fn text_array(items: Vec<Option<Vec<u8>>>, dims: Vec<i32>, lbounds: Vec<i32>) ->
 
 fn one_dim(items: Vec<Option<Vec<u8>>>) -> Datum {
     if items.is_empty() {
-        return Array::empty(25).encode(&TEXT);
+        return Array::from_items(25, Vec::new()).encode(&TEXT);
     }
     let n = items.len() as i32;
     text_array(items, vec![n], vec![1])
@@ -403,7 +403,7 @@ fn array_keys(d: &Datum) -> Result<Vec<Vec<u8>>> {
     Ok(keys)
 }
 
-fn bad_subscripts() -> PgError {
+fn bad_subscripts() -> Error {
     error!(
         sqlstate::ARRAY_SUBSCRIPT_ERROR,
         "wrong number of array subscripts"
@@ -418,7 +418,7 @@ pub fn from_text(a: &[Option<Datum>]) -> Result<Option<Datum>> {
     Ok(Some(Hs(vec![(k.as_bytes().to_vec(), v)]).datum()))
 }
 
-fn null_key() -> PgError {
+fn null_key() -> Error {
     error!(
         sqlstate::NULL_VALUE_NOT_ALLOWED,
         "null value not allowed for hstore key"
@@ -562,7 +562,7 @@ fn slice_to_array(a: &[Datum]) -> Result<Datum> {
     let h = Hs::read(&a[0]);
     let keys = decode_text(&a[1])?;
     if keys.items.is_empty() {
-        return Ok(Array::empty(25).encode(&TEXT));
+        return Ok(Array::from_items(25, Vec::new()).encode(&TEXT));
     }
     let items = keys
         .items
@@ -600,7 +600,7 @@ fn avals(a: &[Datum]) -> Result<Datum> {
 fn to_array_internal(d: &Datum, ndims: i32) -> Datum {
     let h = Hs::read(d);
     if h.0.is_empty() {
-        return Array::empty(25).encode(&TEXT);
+        return Array::from_items(25, Vec::new()).encode(&TEXT);
     }
     let count = h.0.len() as i32;
     let items = h.0.into_iter().flat_map(|(k, v)| [Some(k), v]).collect();
@@ -672,7 +672,7 @@ fn cmp(a: &Datum, b: &Datum) -> i32 {
 // --- json ---
 
 fn is_valid_number(s: &[u8]) -> bool {
-    std::str::from_utf8(s).is_ok_and(ext::old::json::is_valid_json_number)
+    std::str::from_utf8(s).is_ok_and(ext::json::is_valid_json_number)
 }
 
 /// The `loose` guess: 't'/'f' are booleans, numbers are numbers.
@@ -687,8 +687,7 @@ fn loose_kind(v: &[u8]) -> Option<bool> {
 fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
     let h = Hs::read(&a[0]);
     let mut s = String::from("{");
-    let esc =
-        |s: &mut String, b: &[u8]| ext::old::json::escape_json(s, &String::from_utf8_lossy(b));
+    let esc = |s: &mut String, b: &[u8]| ext::json::escape_json(s, &String::from_utf8_lossy(b));
     for (i, (k, v)) in h.0.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -711,7 +710,7 @@ fn to_json(a: &[Datum], loose: bool) -> Result<Datum> {
 }
 
 fn to_jsonb(a: &[Datum], loose: bool) -> Result<Datum> {
-    use ext::old::jsonb::{Jv, to_datum};
+    use ext::jsonb::{Jv, to_datum};
     let h = Hs::read(&a[0]);
     let mut obj = Vec::new();
     for (k, v) in &h.0 {
@@ -719,7 +718,7 @@ fn to_jsonb(a: &[Datum], loose: bool) -> Result<Datum> {
             None => Jv::Null,
             Some(v) if loose && loose_kind(v).is_some() => Jv::Bool(loose_kind(v).unwrap()),
             Some(v) if loose && is_valid_number(v) => {
-                Jv::Numeric(ext::old::numeric_in(&String::from_utf8_lossy(v), -1)?)
+                Jv::Numeric(ext::numeric::numeric_in(&String::from_utf8_lossy(v), -1)?)
             }
             Some(v) => Jv::String(String::from_utf8_lossy(v).into_owned()),
         };
@@ -736,7 +735,7 @@ fn b(v: bool) -> Result<Datum> {
 
 /// The strict built-ins; `hstore_fetchval` and the set-returning /
 /// non-strict functions are [`native`].
-fn lookup(symbol: &str) -> Option<Builtin> {
+fn lookup(symbol: &str) -> Option<StrictFn> {
     Some(match symbol {
         "hstore_in" => |a| Ok(parse(a[0].as_bytes())?.datum()),
         "hstore_out" => |a| Ok(Datum::from_bytes(out(&a[0]))),
@@ -909,7 +908,7 @@ impl HstoreGist {
     }
 }
 
-fn strategy_error(s: u16) -> PgError {
+fn strategy_error(s: u16) -> Error {
     error!(
         sqlstate::INTERNAL_ERROR,
         "Unsupported strategy number: %d", s as i32
@@ -1313,7 +1312,7 @@ impl Subscripting for HstoreSubs {
         Ok((TEXT.typ, TEXT.typ))
     }
 
-    fn bad_subscript_type(&self) -> PgError {
+    fn bad_subscript_type(&self) -> Error {
         error!(
             sqlstate::DATATYPE_MISMATCH,
             "hstore subscript must have type text"
@@ -1410,7 +1409,7 @@ fn register(r: &mut Registry) {
     for s in STRICT {
         r.add(s, Function::Strict(lookup(s).expect("hstore symbol")));
     }
-    r.old_with_cx(&[
+    r.with_cx(&[
         ("hstore_fetchval", |_, a| match (&a[0], &a[1]) {
             (Some(h), Some(k)) => Ok(fetchval_opt(h, k.as_bytes())),
             _ => Ok(None),

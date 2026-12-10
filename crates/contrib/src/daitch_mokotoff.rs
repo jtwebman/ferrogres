@@ -2,8 +2,8 @@
 //! coding chart is in `daitch_mokotoff_tables.rs`.
 
 use crate::daitch_mokotoff_tables::LETTER_;
-use ext::old::array::{Array, Elem};
-use ext::old::{Cx, Datum, Result, typoid};
+use ext::array::{Array, TEXT};
+use ext::{Cx, Datum, Result};
 
 /// One or two sequential code digits for: start of name, before a vowel,
 /// any other.
@@ -326,12 +326,5 @@ pub fn daitch_mokotoff(_: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>>
         .into_iter()
         .map(|c| Some(Datum::from_bytes(c.to_vec())))
         .collect();
-    let elem = Elem {
-        typ: typoid::TEXT,
-        len: -1,
-        byval: false,
-        align: b'i',
-        delim: b',',
-    };
-    Ok(Some(Array::from_items(typoid::TEXT, items).encode(&elem)))
+    Ok(Some(Array::from_items(TEXT.typ, items).encode(&TEXT)))
 }

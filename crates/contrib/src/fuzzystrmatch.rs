@@ -3,7 +3,7 @@
 //! src/backend/utils/adt/levenshtein.c. `dmetaphone` and `daitch_mokotoff`
 //! live in their own files. The database encoding is UTF-8.
 
-use ext::old::{Datum, Library, Registry, Result, error, sqlstate};
+use ext::{Datum, Library, Registry, Result, error, sqlstate};
 
 pub const LIBRARY: Library = Library {
     name: "fuzzystrmatch",
@@ -470,7 +470,7 @@ fn lev_le_costs(a: &[Datum]) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("soundex", soundex),
         ("difference", difference),
         ("metaphone", metaphone),
@@ -481,7 +481,7 @@ fn register(r: &mut Registry) {
         ("dmetaphone", crate::dmetaphone::dmetaphone),
         ("dmetaphone_alt", crate::dmetaphone::dmetaphone_alt),
     ]);
-    r.old_with_cx(&[("daitch_mokotoff", crate::daitch_mokotoff::daitch_mokotoff)]);
+    r.with_cx(&[("daitch_mokotoff", crate::daitch_mokotoff::daitch_mokotoff)]);
 }
 
 #[cfg(test)]

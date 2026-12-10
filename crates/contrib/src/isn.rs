@@ -4,7 +4,7 @@
 //! `isn.weak` GUC, so they are `WithCx` functions.
 
 use crate::isn_tables::{self as t, Index, Range};
-use ext::old::{Cx, Datum, Library, Registry, Result, error, sqlstate};
+use ext::{Cx, Datum, Error, Library, Registry, Result, error, sqlstate};
 
 pub const LIBRARY: Library = Library {
     name: "isn",
@@ -229,7 +229,7 @@ fn checkdig(num: &[u8], mut size: u32) -> u32 {
     check
 }
 
-fn too_big(ean: u64, ty: IsnType) -> errors::PgError {
+fn too_big(ean: u64, ty: IsnType) -> Error {
     error!(
         sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
         "value \"%lu\" is out of range for %s type",
@@ -652,13 +652,13 @@ fn weak(cx: &dyn Cx) -> Result<bool> {
 
 fn input(cx: &dyn Cx, a: &[Option<Datum>], ty: IsnType) -> Result<Option<Datum>> {
     let Some(d) = &a[0] else { return Ok(None) };
-    let s = ext::old::verify_utf8(d.as_bytes())?;
+    let s = ext::util::verify_utf8(d.as_bytes())?;
     let v = string2ean(s, ty, weak(cx)?)?;
     Ok(Some(Datum::from_i64(v as i64)))
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("isn_out", |a| {
             Ok(Datum::from_bytes(ean2string(val(a), true)?.into_bytes()))
         }),
@@ -672,7 +672,7 @@ fn register(r: &mut Registry) {
         ("is_valid", |a| Ok(Datum::from_bool(val(a) & 1 == 0))),
         ("make_valid", |a| Ok(Datum::from_i64((val(a) & !1) as i64))),
     ]);
-    r.old_with_cx(&[
+    r.with_cx(&[
         ("ean13_in", |cx, a| input(cx, a, Ean13)),
         ("isbn_in", |cx, a| input(cx, a, Isbn)),
         ("ismn_in", |cx, a| input(cx, a, Ismn)),

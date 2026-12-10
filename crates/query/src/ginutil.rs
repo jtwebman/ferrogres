@@ -81,7 +81,17 @@ impl GinOpclass for ExtGin {
             .collect())
     }
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
-        let q = ext::host::host_result(self.0.extract_query(&ext::host::datum(q), strategy))?;
+        self.extract_query_dt(q, strategy, &types::DateTimeConfig::default())
+    }
+    fn extract_query_dt(
+        &self,
+        q: &Datum,
+        strategy: u16,
+        dt: &types::DateTimeConfig,
+    ) -> Result<GinQuery> {
+        let dt = ext::host::datetime_config(dt);
+        let q =
+            ext::host::host_result(self.0.extract_query_dt(&ext::host::datum(q), strategy, &dt))?;
         Ok(GinQuery {
             entries: (q.entries.iter().cloned())
                 .map(|k| k.map(ext::host::host_datum))
@@ -133,17 +143,10 @@ pub(crate) fn column_opclass(
     };
     let ext = ext_of(p).or_else(|| {
         let q = cat.amproc(fam, t, t, 3).and_then(|q| cat.proc(q.amproc))?;
-        ext_of(q).filter(|f| {
-            matches!(
-                f,
-                ext::Function::Gin(_) | ext::Function::Old(ext::old::Function::Gin(_))
-            )
-        })
+        ext_of(q).filter(|f| matches!(f, ext::Function::Gin(_)))
     });
     let ops: Box<dyn GinOpclass> = if let Some(ext::Function::Gin(f)) = ext {
         Box::new(ExtGin(ext::host::host_result(f(ecx))?))
-    } else if let Some(ext::Function::Old(ext::old::Function::Gin(f))) = ext {
-        f(ecx)?
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
         types::gin::opclass(&p.prosrc, elem).ok_or_else(|| unsupported(&o.opcname))?
@@ -181,12 +184,12 @@ pub(crate) fn gin_info(
         let (fam, t) = (o.opcfamily, o.opcintype);
         let kt = a.atttypid;
         let f = match cat.amproc(fam, t, t, 1) {
-            Some(p) => cat.builtin(p.amproc),
+            Some(p) => cat.support(p.amproc),
             None => cat
                 .default_opclass(kt, BTREE_AM_OID)?
                 .and_then(|bo| cat.opclass(bo))
                 .and_then(|bo| cat.amproc(bo.opcfamily, kt, kt, 1))
-                .and_then(|p| cat.builtin(p.amproc)),
+                .and_then(|p| cat.support(p.amproc)),
         }
         .ok_or_else(|| {
             error!(

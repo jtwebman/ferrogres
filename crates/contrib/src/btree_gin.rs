@@ -3,15 +3,13 @@
 //! cross-type conversions and comparison functions, indexed by the right
 //! operand's type code in the high bits of the strategy number).
 
-use ext::old::datetime::{
-    DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval, TimeTz, USECS_PER_HOUR, date,
-    timestamp_cmp_timestamptz_internal, timestamp2timestamptz_opt, timestamptz2timestamp_opt,
+use ext::builtin::Builtin;
+use ext::datetime::{
+    self as dt, Config as DateTimeConfig, DATEVAL_NOBEGIN, DT_NOBEGIN, END_TIMESTAMP, Interval,
+    TimeTz, USECS_PER_HOUR,
 };
-use ext::old::gin::{GinOpclass, GinQuery, SEARCH_MODE_DEFAULT};
-use ext::old::{
-    BuiltinCx, DateTimeConfig, Datum, Function, Library, PgError, Registry, Result, builtin,
-    builtin_cx, error, sqlstate,
-};
+use ext::gin::{GinOpclass, GinQuery, SEARCH_MODE_DEFAULT};
+use ext::{Datum, Error, Function, Library, Registry, Result, error, sqlstate};
 use std::any::Any;
 
 type Cvt = fn(&Datum, &DateTimeConfig) -> Datum;
@@ -59,31 +57,31 @@ fn sat<T>(r: std::result::Result<T, T>) -> T {
     r.unwrap_or_else(|v| v)
 }
 fn cvt_date_ts(d: &Datum, _: &DateTimeConfig) -> Datum {
-    Datum::from_i64(sat(date::date2timestamp_safe(d.as_i32())))
+    Datum::from_i64(sat(dt::date2timestamp_safe(d.as_i32())))
 }
 fn cvt_tstz_ts(d: &Datum, c: &DateTimeConfig) -> Datum {
     let val = d.as_i64();
-    let mut r = sat(timestamptz2timestamp_opt(val, &c.timezone));
+    let mut r = sat(dt::timestamptz2timestamp_safe(val, c));
     // result <= val is critical (see btree_gin.c cvt_timestamptz_timestamp)
     if r == i64::MAX {
         r = END_TIMESTAMP;
     }
-    while timestamp_cmp_timestamptz_internal(r, val, c).is_gt() {
+    while dt::timestamp_cmp_timestamptz(r, val, c).is_gt() {
         r -= USECS_PER_HOUR;
     }
     Datum::from_i64(r)
 }
 fn cvt_date_tstz(d: &Datum, c: &DateTimeConfig) -> Datum {
-    Datum::from_i64(sat(date::date2timestamptz_safe(d.as_i32(), c)))
+    Datum::from_i64(sat(dt::date2timestamptz_safe(d.as_i32(), c)))
 }
 fn cvt_ts_tstz(d: &Datum, c: &DateTimeConfig) -> Datum {
-    Datum::from_i64(sat(timestamp2timestamptz_opt(d.as_i64(), &c.timezone)))
+    Datum::from_i64(sat(dt::timestamp2timestamptz_safe(d.as_i64(), c)))
 }
 fn cvt_ts_date(d: &Datum, _: &DateTimeConfig) -> Datum {
-    Datum::from_i32(date::timestamp_date(d.as_i64()).unwrap_or(DATEVAL_NOBEGIN))
+    Datum::from_i32(dt::timestamp_date(d.as_i64()).unwrap_or(DATEVAL_NOBEGIN))
 }
 fn cvt_tstz_date(d: &Datum, c: &DateTimeConfig) -> Datum {
-    Datum::from_i32(date::timestamptz_date(d.as_i64(), c).unwrap_or(DATEVAL_NOBEGIN))
+    Datum::from_i32(dt::timestamptz_date(d.as_i64(), c).unwrap_or(DATEVAL_NOBEGIN))
 }
 fn cvt_name_text(d: &Datum, _: &DateTimeConfig) -> Datum {
     let b = d.as_bytes();
@@ -129,12 +127,12 @@ fn kind_of(ty: &str) -> Option<Kind> {
         "interval" => kind!(|| Datum::from_bytes(Interval::NOBEGIN.to_bytes().to_vec()), [None], ["interval_cmp"]),
         "macaddr" => kind!(|| zeros(6), [None], ["macaddr_cmp"]),
         "macaddr8" => kind!(|| zeros(8), [None], ["macaddr8_cmp"]),
-        "inet" | "cidr" => kind!(|| Datum::from_bytes(ext::old::network::inet_in("0.0.0.0/0").expect("inet")), [None], ["network_cmp"]),
+        "inet" | "cidr" => kind!(|| Datum::from_bytes(ext::network::inet_in("0.0.0.0/0").expect("inet")), [None], ["network_cmp"]),
         "text" => kind!(empty, [None, Some(cvt_name_text)], ["bttextcmp", "btnametextcmp"]),
         "bpchar" => kind!(empty, [None], ["bpcharcmp"]),
         "char" => kind!(|| Datum::from_char(0), [None], ["btcharcmp"]),
         "bytea" => kind!(empty, [None], ["byteacmp"]),
-        "bit" | "varbit" => kind!(|| Datum::from_bytes(ext::old::varbit::varbit_in("", -1).expect("varbit")), [None], ["bitcmp"]),
+        "bit" | "varbit" => kind!(|| Datum::from_bytes(ext::varbit::varbit_in("", -1).expect("varbit")), [None], ["bitcmp"]),
         // a zero-length value stands for the leftmost numeric (gin_numeric_cmp)
         "numeric" => kind!(empty, [None], ["numeric_cmp"]),
         // enum OID 0 is the leftmost (gin_enum_cmp)
@@ -147,16 +145,10 @@ fn kind_of(ty: &str) -> Option<Kind> {
     })
 }
 
-#[derive(Clone, Copy)]
-enum Cmp {
-    Plain(ext::old::Builtin),
-    Cx(BuiltinCx),
-}
-
 struct QueryInfo {
     strategy: u16,
     orig: Datum,
-    typecmp: Cmp,
+    typecmp: Builtin,
     dt: DateTimeConfig,
 }
 
@@ -164,17 +156,9 @@ struct BtreeGin {
     kind: Kind,
 }
 
-fn owned(v: &Datum) -> Datum {
-    match v {
-        Datum::ByVal(_) => v.clone(),
-        _ => Datum::from_bytes(v.as_bytes()),
-    }
-}
-
 impl GinOpclass for BtreeGin {
     fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
-        // values stored in the index are not toasted
-        Ok(vec![Some(owned(v))])
+        Ok(vec![Some(v.clone())])
     }
 
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
@@ -190,7 +174,7 @@ impl GinOpclass for BtreeGin {
             .cmp
             .get(rhs)
             .ok_or_else(|| bad_strategy(strategy))?;
-        let q = owned(q);
+        let q = q.clone();
         let (entry, partial) = match btree {
             1 | 2 => ((self.kind.leftmost)(), true),
             4 | 5 => (cvt.map_or_else(|| q.clone(), |f| f(&q, dt)), true),
@@ -200,10 +184,7 @@ impl GinOpclass for BtreeGin {
             },
             _ => return Err(bad_strategy(strategy)),
         };
-        let typecmp = match builtin(name) {
-            Some(f) => Cmp::Plain(f),
-            None => Cmp::Cx(builtin_cx(name).ok_or_else(|| bad_strategy(strategy))?),
-        };
+        let typecmp = Builtin::lookup(name).ok_or_else(|| bad_strategy(strategy))?;
         Ok(GinQuery {
             entries: vec![Some(entry)],
             partial: vec![partial],
@@ -228,11 +209,7 @@ impl GinOpclass for BtreeGin {
             .downcast_ref::<QueryInfo>()
             .expect("btree_gin query");
         let args = [d.orig.clone(), key.clone()];
-        let cmp = match d.typecmp {
-            Cmp::Plain(f) => f(&args)?,
-            Cmp::Cx(f) => f(&args, &d.dt)?,
-        }
-        .as_i32();
+        let cmp = d.typecmp.call(&args, &d.dt)?.as_i32();
         Ok(match (d.strategy & 0x0F) as i32 {
             1 => i32::from(cmp <= 0),
             2 => i32::from(cmp < 0),
@@ -255,7 +232,7 @@ impl GinOpclass for BtreeGin {
     }
 }
 
-fn bad_strategy(s: u16) -> PgError {
+fn bad_strategy(s: u16) -> Error {
     error!(
         sqlstate::INTERNAL_ERROR,
         "unrecognized strategy number: %d", s as i32
@@ -275,7 +252,7 @@ fn numeric_cmp(a: &[Datum]) -> Result<Datum> {
         (true, true) => Ok(Datum::from_i32(0)),
         (true, false) => Ok(Datum::from_i32(-1)),
         (false, true) => Ok(Datum::from_i32(1)),
-        _ => builtin("numeric_cmp").expect("numeric_cmp")(a),
+        _ => Ok(Datum::from_i32(ext::numeric::numeric_cmp(x, y) as i32)),
     }
 }
 
@@ -304,7 +281,7 @@ macro_rules! per_type {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("gin_numeric_cmp", numeric_cmp),
         ("gin_enum_cmp", enum_cmp),
         ("gin_btree_consistent", unsupported),

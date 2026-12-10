@@ -69,12 +69,10 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "des",
- "errors",
  "ext",
  "miniz_oxide",
  "num-bigint",
  "sha1",
- "types",
 ]
 
 [[package]]

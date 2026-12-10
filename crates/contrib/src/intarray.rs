@@ -9,11 +9,11 @@
 //! compressed key holds ranges), a `gist__intbig_ops` key is `GISTTYPE`:
 //! `int32 flag`, then the signature unless ALLISTRUE.
 
-use ext::old::gin::{
+use ext::gin::{
     GinOpclass, GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT, SEARCH_MODE_INCLUDE_EMPTY,
 };
-use ext::old::gist::{GistOpclass, Split, int_option};
-use ext::old::{Datum, Function, Library, Oid, Registry, Result, error, errors, sqlstate};
+use ext::gist::{GistOpclass, Split, int_option};
+use ext::{Datum, Error, Function, Library, Oid, Registry, Result, error, sqlstate};
 use std::sync::Arc;
 
 pub const LIBRARY: Library = Library {
@@ -23,7 +23,7 @@ pub const LIBRARY: Library = Library {
 
 // --- int4 arrays (the ARRPTR/CHECKARRVALID/new_intArrayType macros) ---
 
-fn nulls_error() -> errors::PgError {
+fn nulls_error() -> Error {
     error!(
         sqlstate::NULL_VALUE_NOT_ALLOWED,
         "array must not contain nulls"
@@ -690,7 +690,7 @@ fn unsupported(_: &[Datum]) -> Result<Datum> {
 }
 
 fn register(r: &mut Registry) {
-    r.old_strict(&[
+    r.strict(&[
         ("bqarr_in", bqarr_in),
         ("bqarr_out", bqarr_out),
         ("querytree", |_| {
@@ -981,7 +981,7 @@ impl GistOpclass for IntGist {
                 (i, ((a - size_l) - (b - size_r)).abs())
             })
             .collect();
-        ext::old::util::pg_qsort(&mut cost, &mut |a, b| {
+        ext::util::pg_qsort(&mut cost, &mut |a, b| {
             if a.1 == b.1 {
                 0
             } else if a.1 > b.1 {
@@ -1191,7 +1191,7 @@ impl GistOpclass for IntBigGist {
                 (j, (a - b).abs())
             })
             .collect();
-        ext::old::util::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
+        ext::util::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
         let (mut left, mut right) = (Vec::new(), Vec::new());
         for (j, _) in cost {
             if j == seed_1 {

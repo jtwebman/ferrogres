@@ -2,8 +2,8 @@
 //! float4 lower, float4 upper, then the chars l_sigd, u_sigd, l_ext, u_ext)
 //! and its GiST opclass.
 
-use ext::old::gist::{GistOpclass, Split};
-use ext::old::{Datum, Function, Library, Oid, Registry, Result, args, error, errors, sqlstate};
+use ext::gist::{GistOpclass, Split};
+use ext::{Datum, Error, Function, Library, Oid, Registry, Result, args, error, sqlstate};
 use std::sync::Arc;
 
 pub const LIBRARY: Library = Library {
@@ -123,7 +123,7 @@ fn tokens(s: &str) -> Vec<Tok<'_>> {
     out
 }
 
-fn syntax_error(t: Tok) -> errors::PgError {
+fn syntax_error(t: Tok) -> Error {
     let e = error!(sqlstate::SYNTAX_ERROR, "bad seg representation");
     let text = match t {
         Tok::End => return e.detail("%s at end of input", args!["syntax error"]),
@@ -187,7 +187,7 @@ impl<'a> Parser<'a> {
     }
     fn float(&mut self, f: &str) -> Result<f32> {
         // seg_atof: float4in_internal
-        ext::old::float4in(f)
+        ext::float::float4in(f)
     }
     /// `boundary: SEGFLOAT | EXTENSION SEGFLOAT`
     fn boundary(&mut self) -> Result<Bnd> {
@@ -242,8 +242,8 @@ fn parse(s: &str) -> Result<Seg> {
                 Seg {
                     lower,
                     upper,
-                    l_sigd: sig_digits(&errors::fmt_g(lower as f64, 6)).max(m),
-                    u_sigd: sig_digits(&errors::fmt_g(upper as f64, 6)).max(m),
+                    l_sigd: sig_digits(&ext::float::fmt_g(lower as f64, 6)).max(m),
+                    u_sigd: sig_digits(&ext::float::fmt_g(upper as f64, 6)).max(m),
                     l_ext: 0,
                     u_ext: 0,
                 }
@@ -480,7 +480,7 @@ fn rt_size(a: &Seg) -> f32 {
     }
 }
 
-fn bogus(what: &str, a: u8, b: u8) -> errors::PgError {
+fn bogus(what: &str, a: u8, b: u8) -> Error {
     error!(
         sqlstate::INTERNAL_ERROR,
         "bogus %s boundary types %d %d", what, a as i32, b as i32
@@ -601,9 +601,9 @@ fn register(r: &mut Registry) {
             }
         };
     }
-    r.old_strict(&[
+    r.strict(&[
         ("seg_in", |a| {
-            Ok(parse(ext::old::verify_utf8(a[0].as_bytes())?)?.datum())
+            Ok(parse(ext::util::verify_utf8(a[0].as_bytes())?)?.datum())
         }),
         ("seg_out", |a| {
             Ok(Datum::from_bytes(out(&Seg::read(&a[0])).into_bytes()))
