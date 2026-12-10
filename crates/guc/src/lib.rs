@@ -1389,12 +1389,11 @@ impl Guc {
         match self.lookup(name) {
             Some(id) if !self.visible(id, read_all) => Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied to examine \"%s\"",
-                name
+                "permission denied to examine \"%s\"", name
             )
             .detail(
                 "Only roles with privileges of the \"%s\" role may examine this parameter.",
-                args!["pg_read_all_settings"]
+                args!["pg_read_all_settings"],
             )),
             _ => Ok(()),
         }

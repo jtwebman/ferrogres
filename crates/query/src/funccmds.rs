@@ -3209,8 +3209,7 @@ fn create_function(
     let sp = level.and_then(|_| {
         let path = ctx.guc.guc().str("search_path").to_string();
         let temp = ctx.session.temp_namespace(ctx.xact);
-        (snap.search_path(&path, ctx.role, temp).ok())
-            .map(|sp| ctx.session.intern_search_path(sp))
+        (snap.search_path(&path, ctx.role, temp).ok()).map(|sp| ctx.session.intern_search_path(sp))
     });
     let (vcx, vctx);
     let outer = cx;
@@ -3225,7 +3224,10 @@ fn create_function(
                 warnings: Default::default(),
                 opened: Default::default(),
             };
-            vctx = QueryCtx { search_path: sp, ..*ctx };
+            vctx = QueryCtx {
+                search_path: sp,
+                ..*ctx
+            };
             (&vcx, &vctx)
         }
         None => (cx, ctx),

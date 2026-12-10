@@ -1521,13 +1521,11 @@ impl Session {
                 // matches dfmgr.c check_restricted_library_name (utility.c
                 // passes restricted = !superuser())
                 let f = l.filename.as_str();
-                if !self.superuser
-                    && (!f.starts_with("$libdir/plugins/") || f[16..].contains('/'))
+                if !self.superuser && (!f.starts_with("$libdir/plugins/") || f[16..].contains('/'))
                 {
                     return Err(error!(
                         sqlstate::INSUFFICIENT_PRIVILEGE,
-                        "access to library \"%s\" is not allowed",
-                        f
+                        "access to library \"%s\" is not allowed", f
                     ));
                 }
                 if !query::funccmds::library_loadable(&l.filename) {

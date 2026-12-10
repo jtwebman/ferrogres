@@ -590,7 +590,9 @@ pub(crate) fn as_definer<T>(
         for it in items {
             let n = &env.session.local_userid_change;
             n.set(n.get() + 1);
-            let r = env.session.check_sec_rest(it.split_once('=').map_or(it.as_str(), |s| s.0));
+            let r = env
+                .session
+                .check_sec_rest(it.split_once('=').map_or(it.as_str(), |s| s.0));
             n.set(n.get() - 1);
             r?;
         }
@@ -611,7 +613,11 @@ pub(crate) fn as_definer<T>(
     // a SET search_path item: the body resolves names with it
     let sp = items
         .iter()
-        .any(|it| it.split('=').next().is_some_and(|n| n.eq_ignore_ascii_case("search_path")))
+        .any(|it| {
+            it.split('=')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("search_path"))
+        })
         .then(|| {
             let path = env.guc.guc().str("search_path").to_string();
             let temp = env.session.temp_namespace(env.xact);

@@ -664,7 +664,8 @@ impl Session {
     /// guc.c `set_config_option`'s check of the GUC_NOT_WHILE_SEC_REST
     /// parameters (`role`, `session_authorization`).
     pub(crate) fn check_sec_rest(&self, name: &str) -> Result<()> {
-        let Some(d) = guc::Guc::definition(name).filter(|d| d.flags & guc::GUC_NOT_WHILE_SEC_REST != 0)
+        let Some(d) =
+            guc::Guc::definition(name).filter(|d| d.flags & guc::GUC_NOT_WHILE_SEC_REST != 0)
         else {
             return Ok(());
         };
@@ -1134,7 +1135,13 @@ pub(crate) fn prepare_full(
     let mut plan_error = None;
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
-        inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, Some(ctx.role), &mut query)?;
+        inline::inline_query(
+            ctx.catalog,
+            ctx.search_path,
+            ctx.dt,
+            Some(ctx.role),
+            &mut query,
+        )?;
         let mut mine = aclchk::Perms::default();
         aclchk::gather(&query, &mut mine);
         // subquery_planner checks the views first thing (stock plans at

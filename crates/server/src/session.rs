@@ -83,7 +83,9 @@ impl Session {
         let db = catalog.db.oid;
         let mut query = query::Session::new(pid);
         query.proc_number = proc;
-        query.auth_role.set(catalog.authid_by_name(user).map_or(0, |a| a.oid));
+        query
+            .auth_role
+            .set(catalog.authid_by_name(user).map_or(0, |a| a.oid));
         query.hub = Some(shared.hub.clone());
         query.ext_shared = shared.ext_shared.clone();
         query.stats_hub = Some(shared.stats.clone());
@@ -420,7 +422,10 @@ fn run<S: Read + Write>(
             .filter(|(_, b)| b.aux.is_empty() && f(b))
             .count() as i32
     };
-    if role.rolconnlimit >= 0 && !role.rolsuper && others(&|b| b.user == role.oid) >= role.rolconnlimit {
+    if role.rolconnlimit >= 0
+        && !role.rolsuper
+        && others(&|b| b.user == role.oid) >= role.rolconnlimit
+    {
         return c.report(&fatal(
             sqlstate::TOO_MANY_CONNECTIONS,
             "too many connections for role \"%s\"",
@@ -443,7 +448,12 @@ fn run<S: Read + Write>(
     }
     // CheckMyDatabase
     if !role.rolsuper
-        && !cat.object_aclcheck(catalog::PG_DATABASE_RELID, db.oid, role.oid, catalog::ACL_CONNECT)
+        && !cat.object_aclcheck(
+            catalog::PG_DATABASE_RELID,
+            db.oid,
+            role.oid,
+            catalog::ACL_CONNECT,
+        )
     {
         return c.report(
             &fatal(
