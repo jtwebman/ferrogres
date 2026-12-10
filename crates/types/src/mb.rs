@@ -89,12 +89,27 @@ thread_local! {
 /// the connection thread (and handed to its helper threads); this is
 /// per-connection state, a connection being a thread.
 pub fn set_db_encoding(enc: Option<&'static str>) {
-    DB_ENC.set(enc.filter(|e| stored_differently(e)));
+    DB_ENC.set(enc);
 }
 
-/// The encoding set by [`set_db_encoding`].
+/// The encoding set by [`set_db_encoding`] when text is stored in another
+/// than UTF8 or SQL_ASCII.
 pub fn db_encoding() -> Option<&'static str> {
+    DB_ENC.get().filter(|e| stored_differently(e))
+}
+
+/// The encoding as set, to hand to another thread's [`set_db_encoding`].
+pub fn raw_encoding() -> Option<&'static str> {
     DB_ENC.get()
+}
+
+/// P1-350f: a SQL_ASCII database (single-byte to stock) counts, slices,
+/// pads and matches text by bytes. In memory text is the bytes as the
+/// client sent them (valid UTF8: input with other bytes is refused, and
+/// output drops bytes that are not UTF8), so a result cut inside a
+/// character loses it on output; stock would send the partial bytes.
+pub fn byte_chars() -> bool {
+    DB_ENC.get() == Some("SQL_ASCII")
 }
 
 /// The length of `s` in the database's stored form (P1-350e; `s.len()` in a

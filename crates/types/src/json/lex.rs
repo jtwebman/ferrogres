@@ -608,7 +608,7 @@ pub(crate) const SHALLOW: usize = 200;
 // ponytail: one thread per deep value; iterative walkers would avoid it
 // (and are needed for WASM).
 pub fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    let enc = crate::mb::db_encoding();
+    let enc = crate::mb::raw_encoding();
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)

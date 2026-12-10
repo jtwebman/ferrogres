@@ -28,9 +28,10 @@ fn check_alloc(bytes: i64) -> Result<()> {
 
 /// Byte offsets of each character start, plus the end.
 fn char_bounds(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let bytes = crate::mb::byte_chars();
     s.iter()
         .enumerate()
-        .filter(|&(_, &c)| c & 0xC0 != 0x80)
+        .filter(move |&(_, &c)| bytes || c & 0xC0 != 0x80)
         .map(|(i, _)| i)
         .chain(std::iter::once(s.len()))
 }
@@ -246,7 +247,7 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
             Some(e) => Some(e as i64),
         },
     };
-    if !utf8 {
+    if !utf8 || crate::mb::byte_chars() {
         let clip = |n: i64| n.clamp(0, s.len() as i64) as usize;
         let from = clip(s1 - 1);
         let to = end.map_or(s.len(), |e| clip(e - 1)).max(from);
@@ -829,6 +830,9 @@ pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
 }
 
 fn next_char_len(s: &[u8]) -> usize {
+    if crate::mb::byte_chars() {
+        return 1;
+    }
     1 + s[1..].iter().take_while(|&&c| c & 0xC0 == 0x80).count()
 }
 

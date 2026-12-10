@@ -22,7 +22,7 @@ fn ends_with_escape() -> errors::PgError {
 /// Advance `t` one character: a byte, or a UTF8 sequence.
 fn next_char(t: &[u8], utf8: bool) -> &[u8] {
     let mut i = 1;
-    if utf8 {
+    if utf8 && !crate::mb::byte_chars() {
         while i < t.len() && t[i] & 0xC0 == 0x80 {
             i += 1;
         }

@@ -622,7 +622,7 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     // SQL_ASCII: a character is a byte (P1-350e)
     if matches!(
         p.prosrc.as_str(),
-        "textlen" | "bpcharlen" | "textpos" | "ascii"
+        "textlen" | "bpcharlen" | "textpos" | "ascii" | "chr"
     ) && cat.encoding() == "SQL_ASCII"
         && let Some(n) = super::funcs::native(&p.prosrc)
     {

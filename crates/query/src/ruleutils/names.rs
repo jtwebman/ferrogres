@@ -15,14 +15,11 @@ fn is_unique(name: &str, c: &Cols, using_names: &[String]) -> bool {
 }
 
 /// `name` with `_i` added, the name cut (by whole characters) to fit
-/// NAMEDATALEN.
+/// NAMEDATALEN stored bytes.
 pub(crate) fn suffixed(name: &str, i: u32) -> String {
     let suffix = format!("_{i}");
-    let mut n = name.len();
-    while n + suffix.len() >= 64 || !name.is_char_boundary(n) {
-        n -= 1;
-    }
-    format!("{}{suffix}", &name[..n])
+    let head = types::mb::clip_stored(name, 63 - suffix.len()).0;
+    format!("{head}{suffix}")
 }
 
 /// `make_colname_unique`.
