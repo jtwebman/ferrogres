@@ -146,9 +146,11 @@ pub fn mb2wchar(s: &[u8]) -> (Vec<Chr>, Vec<usize>) {
     let mut chrs = Vec::with_capacity(s.len());
     let mut offs = Vec::with_capacity(s.len() + 1);
     let mut i = 0;
+    let bytes = crate::mb::byte_chars(); // SQL_ASCII: a byte is a character
     while i < s.len() && s[i] != 0 {
         let b = s[i];
         let (n, lead) = match b {
+            _ if bytes => (1, b as u32),
             _ if b & 0x80 == 0 => (1, b as u32),
             _ if b & 0xe0 == 0xc0 => (2, (b & 0x1f) as u32),
             _ if b & 0xf0 == 0xe0 => (3, (b & 0x0f) as u32),
@@ -797,6 +799,9 @@ pub fn regexp_fixed_prefix(
         Prefix::Prefix(s) => (s, false),
         Prefix::Exact(s) => (s, true),
     };
+    if crate::mb::byte_chars() {
+        return Ok(Some((s.iter().map(|&c| c as u8).collect(), exact)));
+    }
     let s: String = s.iter().filter_map(|&c| char::from_u32(c)).collect();
     Ok(Some((s.into_bytes(), exact)))
 }

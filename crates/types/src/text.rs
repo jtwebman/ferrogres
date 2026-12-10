@@ -19,11 +19,17 @@ pub const VARHDRSZ: i32 = 4;
 
 /// Number of characters (UTF8 code points) in `s`.
 pub fn mbstrlen(s: &[u8]) -> usize {
+    if crate::mb::byte_chars() {
+        return s.len();
+    }
     s.iter().filter(|&&c| c & 0xC0 != 0x80).count()
 }
 
 /// `pg_mbcharcliplen`: byte length of the first `limit` characters.
 fn mbcharcliplen(s: &[u8], limit: usize) -> usize {
+    if crate::mb::byte_chars() {
+        return s.len().min(limit);
+    }
     let mut chars = 0;
     for (i, &c) in s.iter().enumerate() {
         if c & 0xC0 != 0x80 {
@@ -39,6 +45,9 @@ fn mbcharcliplen(s: &[u8], limit: usize) -> usize {
 /// `pg_mbcliplen`: longest prefix of at most `limit` bytes (of the stored
 /// form in a non-UTF8 database) that ends on a character boundary.
 fn mbcliplen(s: &[u8], limit: usize) -> usize {
+    if crate::mb::byte_chars() {
+        return s.len().min(limit);
+    }
     match std::str::from_utf8(s) {
         Ok(u) => crate::mb::clip_stored(u, limit).0.len(),
         Err(_) => s.len().min(limit),
@@ -82,6 +91,9 @@ pub fn textlen(t: &[u8]) -> Result<i32> {
 /// `pg_mbstrlen_with_len` for UTF8: stops at a NUL, and a character announced
 /// to run past the end is an error (`pg_mblen_with_len`).
 pub fn mbstrlen_with_len(t: &[u8]) -> Result<usize> {
+    if crate::mb::byte_chars() {
+        return Ok(t.iter().position(|&c| c == 0).unwrap_or(t.len()));
+    }
     let (mut p, mut n) = (0, 0);
     while p < t.len() && t[p] != 0 {
         p += mblen_with_len(&t[p..])?;
@@ -92,6 +104,9 @@ pub fn mbstrlen_with_len(t: &[u8]) -> Result<usize> {
 
 /// `pg_mblen_with_len`/`pg_mblen_range` for UTF8 (`s` is the rest of the string).
 pub fn mblen_with_len(s: &[u8]) -> Result<usize> {
+    if crate::mb::byte_chars() {
+        return Ok(1);
+    }
     let l = crate::mb::encoding_mblen("UTF8", s);
     if l > s.len() {
         return Err(crate::mb::invalid_encoding("UTF8", s));
@@ -317,7 +332,7 @@ pub fn nameout(n: &[u8]) -> String {
 
 pub fn namerecv(buf: &mut &[u8]) -> Result<Vec<u8>> {
     let s = getmsgtext(buf)?;
-    if s.len() >= NAMEDATALEN {
+    if crate::mb::stored_len(s) >= NAMEDATALEN {
         return Err(
             error!(sqlstate::NAME_TOO_LONG, "identifier too long").detail(
                 "Identifier must be less than %d characters.",

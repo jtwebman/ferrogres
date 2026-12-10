@@ -8349,6 +8349,23 @@ fn single_byte_server_encoding() {
         SELECT length(a), char_length(a), length(a::char(10)), position('é' in a), strpos(a, '€'), ascii(a), ascii(d) FROM t;\n\
         SELECT length('é'), length(repeat('é', 3)), length('é' || 'é'), octet_length('é'), upper('é'), lower('É'), 'é'::varchar(2);\n\
         SELECT E'a\\x00b';\n\
+        CREATE FUNCTION hx(text) RETURNS text LANGUAGE sql AS 'SELECT encode(convert_to($1, ''SQL_ASCII''), ''hex'')';\n\
+        SELECT hx(substr('café €', 4, 2)), hx(substr('café €', 5)), hx(substring('café €' from 2 for 3)), hx(left('café', 4)), hx(right('café', 2)), hx(left('café', -1)), hx(right('café', -1));\n\
+        SELECT hx(reverse('café')), hx(lpad('é', 5, 'ü')), hx(rpad('é', 5, 'ü')), hx(lpad('café', 3)), hx(overlay('café' placing 'e' from 4)), hx(overlay('café' placing 'é' from 3 for 1));\n\
+        SELECT split_part('é,ü', ',', 2), hx(translate('café', 'é', 'e')), hx(translate('café', 'c', 'é')), hx(repeat('é', 2)), hx(chr(233)), hx(chr(65)), chr(255) IS NULL, ascii(chr(233));\n\
+        SELECT 'é' LIKE '_', 'é' LIKE '__', 'é' LIKE '%_', 'é' ILIKE '__', 'café' LIKE 'caf__', 'é' ~ '^.$', 'é' ~ '^..$', 'é' ~ '^[é]$', 'é' ~ '^\\w+$', 'É' ~* 'é';\n\
+        SELECT hx(substring('café €' from '.{2}$')), hx((regexp_match('café', 'f.'))[1]), hx(regexp_replace('café', '.', 'x')), hx(substring('café' similar 'caf#\"_#\"' escape '#'));\n\
+        SELECT hx(initcap('éa bé')), hx(upper('café')), hx(lower('CAFÉ')), 'é'::char(1) = 'é'::char(2), length('é'::char(3)), octet_length('é'::char(3)), hx('é'::char(1));\n\
+        SELECT hx('éé'::varchar(3)), hx('éé'::varchar(2)), hx('é'::char(1)), hx('éé'::char(3)), hx('éé'::char(2)), hx('é'::varchar(1));\n\
+        CREATE TABLE v (a varchar(3), c char(3), n name);\n\
+        INSERT INTO v VALUES ('éé', 'é', 'é');\n\
+        INSERT INTO v VALUES ('éé€', 'é', 'é');\n\
+        SELECT hx(a), hx(c), length(a), length(c), octet_length(c) FROM v;\n\
+        SELECT hx(repeat('é', 40)::name), hx(repeat('é', 40)::varchar(70)), length(repeat('é', 40)::name);\n\
+        SELECT format('%5s|%-5s|', 'é', 'é'), length(format('%5s', 'é')), to_char(1, 'FM\"é\"9'), length(to_char(1, 'FMé999')), hx(trim(both 'é' from 'éaé')), hx(btrim('éaé', 'é')), hx(ltrim('éa', 'é')), position('b' in 'éb'), hx(substr('é', 1, 1));\n\
+        SELECT hx(substr('éa', 2)), length(substr('éa', 2)), hx(regexp_replace('éa', '^.', 'x')), regexp_split_to_array('é,ü', ','), hx(concat_ws('é', 'a', 'b')), hx(quote_literal('é'));\n\
+        SET client_encoding = 'SQL_ASCII';\n\
+        SELECT hx(substr('café', 4, 1)), length('é'), 'é' LIKE '_', 'é' ~ '^.$', hx(lpad('é', 3, 'x'));\n\
         SET client_encoding = 'LATIN1';\nSET client_encoding = 'UTF8';\n";
     for (name, script) in [
         ("sb_l1", include_str!("sql/single_byte_enc.sql")),

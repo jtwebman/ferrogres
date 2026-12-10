@@ -864,11 +864,20 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_i32(c as i32)))
         }),
         // matches src/backend/utils/adt/oracle_compat.c chr
-        // ponytail: SQL_ASCII databases treat the argument as a code point
-        // (stock: a byte, which may not be UTF8)
+        // SQL_ASCII: the byte n (not UTF8 for n > 127: output drops it, see
+        // types::mb::byte_chars)
         "chr" => Scalar(|cx, a| {
             let enc = cx.io.cat.encoding();
             let n = a[0].as_ref().unwrap().as_i32();
+            if enc == "SQL_ASCII" && n > 127 {
+                if n > 255 {
+                    return Err(error!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "requested character too large for encoding: %u", n as u32
+                    ));
+                }
+                return Ok(Some(text(vec![n as u8])));
+            }
             if !types::mb::stored_differently(enc) || n <= 127 {
                 return Ok(Some(text(types::chr(n)?)));
             }

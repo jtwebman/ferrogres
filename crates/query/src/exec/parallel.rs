@@ -458,7 +458,7 @@ impl Gather {
             };
             let stop = stop.clone();
             let cluster = s.cluster.clone();
-            let key_enc = types::mb::db_encoding(); // P1-350e
+            let key_enc = types::mb::raw_encoding(); // P1-350e
             let spawned = std::thread::Builder::new()
                 .name("parallel worker".into())
                 .spawn(move || {
