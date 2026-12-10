@@ -4851,8 +4851,9 @@ fn foreign_direct_plan(
         set,
         returning: used,
         scan: &f.private,
+        quals: &f.remote,
     };
-    let Some(private) = crate::fdw::routine_by_relid(cat, relid)?.plan_direct(&d) else {
+    let Some(private) = crate::fdw::routine_by_relid(cat, relid)?.plan_direct(&d)? else {
         return Ok(None);
     };
     Ok(Some(Plan::SeqScan {
@@ -4869,6 +4870,8 @@ fn foreign_direct_plan(
             remote: Vec::new(),
             cost: None,
             sorted: false,
+            keys: Vec::new(),
+            lock: "",
             async_capable: false,
         })),
     }))
@@ -7226,6 +7229,7 @@ impl Planner<'_, '_> {
             let f = crate::fdw::FinalRel {
                 cat: self.cat,
                 cp: &est.cp,
+                pcx: est.fdw.as_deref(),
                 relid,
                 rels: &rels,
                 scan,
@@ -9271,8 +9275,14 @@ impl Planner<'_, '_> {
                             let target: Vec<i16> = (cols.iter().copied())
                                 .filter(|&a| !self.scan_only.contains(&(rti, a)))
                                 .collect();
-                            let (qual, fdw) =
-                                crate::fdw::scan_node(self.cat, *relid, &target, qual, lock)?;
+                            let (qual, fdw) = crate::fdw::scan_node(
+                                self.cat,
+                                self.g.env.and_then(|e| e.fdw.as_deref()),
+                                (rti, *relid),
+                                &target,
+                                qual,
+                                lock,
+                            )?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,

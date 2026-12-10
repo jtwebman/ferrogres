@@ -764,7 +764,7 @@ fn exec_vacuum_inner(
             }
             if r.relkind == b'f'
                 && crate::fdw::routine_by_relid(cat, relid)?
-                    .analyze_table(cat, relid)?
+                    .analyze_table(&crate::copy::bare_cx(ctx), relid)?
                     .is_none()
             {
                 // analyze_rel: the wrapper's AnalyzeForeignTable

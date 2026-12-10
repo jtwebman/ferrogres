@@ -20,7 +20,6 @@
 mod agg;
 mod clause;
 mod coerce;
-pub(crate) use coerce::strip_implicit_coercions;
 pub(crate) mod collate;
 pub(crate) mod cte;
 mod expr;

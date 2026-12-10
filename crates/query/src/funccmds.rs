@@ -777,6 +777,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         let um = (io.cat.user_mapping(env.role, server)).or_else(|| io.cat.user_mapping(0, server));
         Ok(um.map(|u| ext::fdw::UserMapping {
             umid: u.oid,
+            server: u.umserver,
             user: u.umuser,
             options: ext::fdw::parse_options(
                 u.umoptions
@@ -786,6 +787,179 @@ impl ext::Cx for ExtCx<'_, '_> {
                     .map(String::as_str),
             ),
         }))
+    }
+
+    fn foreign_table(&self, relid: Oid) -> ext::Result<ext::fdw::ForeignTable> {
+        ext::host::result(
+            self.io()
+                .and_then(|io| crate::fdw::api::table(io.cat, relid)),
+        )
+    }
+
+    fn foreign_server(&self, oid: Oid) -> ext::Result<Option<ext::fdw::Server>> {
+        let io = ext::host::result(self.io())?;
+        Ok(io.cat.server_by_oid(oid).map(crate::fdw::api::server))
+    }
+
+    fn foreign_server_by_name(&self, name: &str) -> ext::Result<Option<ext::fdw::Server>> {
+        let io = ext::host::result(self.io())?;
+        Ok(io.cat.server_by_name(name).map(crate::fdw::api::server))
+    }
+
+    fn user_mapping_for(
+        &self,
+        user: Oid,
+        server: Oid,
+    ) -> ext::Result<Option<ext::fdw::UserMapping>> {
+        let io = ext::host::result(self.io())?;
+        let um = (io.cat.user_mapping(user, server)).or_else(|| io.cat.user_mapping(0, server));
+        Ok(um.map(crate::fdw::api::user_mapping))
+    }
+
+    fn user_mapping_by_id(&self, umid: Oid) -> ext::Result<Option<ext::fdw::UserMapping>> {
+        let io = ext::host::result(self.io())?;
+        Ok(io
+            .cat
+            .user_mapping_by_oid(umid)
+            .map(crate::fdw::api::user_mapping))
+    }
+
+    fn current_user(&self) -> Oid {
+        self.env().map_or(0, |e| e.role)
+    }
+
+    fn role_name(&self, role: Oid) -> Option<String> {
+        let io = self.io.filter(|io| io.cat.authid(role).is_some())?;
+        Some(io.cat.role_name(role))
+    }
+
+    fn database_name(&self) -> String {
+        (self.io)
+            .and_then(|io| io.cat.database(io.cat.db.oid))
+            .map_or_else(String::new, |d| d.datname.clone())
+    }
+
+    fn backend_pid(&self) -> i32 {
+        self.env().map_or(0, |e| e.session.backend_pid)
+    }
+
+    fn env_var(&self, name: &str) -> Option<String> {
+        self.env()
+            .ok()?
+            .session
+            .env_vars
+            .borrow()
+            .get(name)
+            .cloned()
+    }
+
+    fn xact_nest_level(&self) -> u32 {
+        self.env().map_or(0, |e| e.xact.nest_level() as u32)
+    }
+
+    fn xact_read_only(&self) -> bool {
+        self.env().is_ok_and(|e| e.read_only)
+    }
+
+    fn check_for_interrupts(&self) -> ext::Result<()> {
+        match self.env() {
+            Ok(e) if e.cancel.load(std::sync::atomic::Ordering::Relaxed) => Err(ext::error!(
+                ext::sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn proc_info(&self, oid: Oid) -> Option<ext::fdw::Proc> {
+        let cat = self.io?.cat;
+        let p = cat.proc(oid)?;
+        Some(ext::fdw::Proc {
+            name: p.proname.clone(),
+            namespace: p.pronamespace,
+            schema: (cat.namespace(p.pronamespace)).map_or_else(String::new, |n| n.nspname.clone()),
+            volatility: p.provolatile,
+        })
+    }
+
+    fn operator_info(&self, oid: Oid) -> Option<ext::fdw::Operator> {
+        let cat = self.io?.cat;
+        let o = cat.oper(oid)?;
+        Some(ext::fdw::Operator {
+            name: o.oprname.clone(),
+            namespace: o.oprnamespace,
+            schema: (cat.namespace(o.oprnamespace)).map_or_else(String::new, |n| n.nspname.clone()),
+            code: o.oprcode,
+        })
+    }
+
+    fn extension_of(&self, class: Oid, oid: Oid) -> Option<Oid> {
+        let (io, env) = (self.io?, self.env().ok()?);
+        (io.cat.extension_of_object(env.xact, (class, oid, 0)))
+            .ok()
+            .flatten()
+    }
+
+    fn extension_oid(&self, name: &str) -> Option<Oid> {
+        Some(self.io?.cat.extension_by_name(name)?.oid)
+    }
+
+    fn type_sort_ops(&self, typ: Oid) -> (Oid, Oid) {
+        let Some(io) = self.io else { return (0, 0) };
+        let (lt, _, gt) =
+            crate::analyze::sort_group_ops(io.cat, io.cat.base_type(typ)).unwrap_or((0, 0, 0));
+        (lt, gt)
+    }
+
+    fn format_type_extended(&self, typ: Oid, typmod: i32, qualify: bool) -> String {
+        let Some(io) = self.io else {
+            return "???".into();
+        };
+        // (the remote session's search_path: pg_catalog only, or none)
+        let sp = catalog::SearchPath {
+            path: if qualify {
+                Vec::new()
+            } else {
+                vec![catalog::PG_CATALOG_NAMESPACE]
+            },
+            creation: None,
+            temp_creation_pending: false,
+            temp: None,
+            role: 0,
+        };
+        let acx = Cx {
+            cat: io.cat,
+            sp: &sp,
+            sql: "",
+            dt: io.dt,
+            params: None,
+            warnings: Default::default(),
+            opened: Default::default(),
+        };
+        crate::analyze::format_type_with_typemod(&acx, typ, typmod)
+    }
+
+    fn type_output_portable(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
+        let io = ext::host::result(self.io())?;
+        let sp = catalog::SearchPath {
+            path: vec![catalog::PG_CATALOG_NAMESPACE],
+            creation: None,
+            temp_creation_pending: false,
+            temp: None,
+            role: 0,
+        };
+        let pio = crate::exec::typeio::IoCx {
+            cat: io.cat,
+            sp: &sp,
+            cfg: types::OutputConfig {
+                extra_float_digits: 3,
+                ..Default::default()
+            },
+            dt: crate::exec::typeio::default_dt(),
+            env: None,
+        };
+        let d = ext::host::host_datum(d.clone());
+        ext::host::result(crate::exec::typeio::output(&pio, typ, &d))
     }
 
     fn has_privs_of_role(&self, role: &str) -> ext::Result<bool> {
@@ -3134,7 +3308,6 @@ fn validate(
                 contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
-                    || (module == "postgres_fdw" && crate::fdw::postgres_fdw::is_symbol(&p.prosrc))
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

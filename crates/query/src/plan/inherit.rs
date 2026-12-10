@@ -1539,7 +1539,8 @@ impl Planner<'_, '_> {
                     .collect();
                 let (qual0, fdw) = super::super::fdw::scan_node(
                     self.cat,
-                    c.relid,
+                    self.g.env.and_then(|e| e.fdw.as_deref()),
+                    (c.rti, c.relid),
                     &child_attnos(c, &target),
                     qual0,
                     lock,

@@ -306,8 +306,9 @@
 //!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - More hooks: `PasswordCheckHook` (passwordcheck), executor hooks for
-//!   nested statements (SPI, SQL functions); postgres_fdw and dblink on
-//!   [`fdw`] and the query runner (a client connection kept per session).
+//!   nested statements (SPI, SQL functions); dblink on the query runner
+//!   (a client connection kept per session, as postgres_fdw keeps its own
+//!   in [`Cx::session_state`]).
 //! - More storage: table-sample methods (tsm_system_rows/time); for
 //!   index AMs, `amgettuple` (index and index-only scans), ordering
 //!   operators and the planner reading the AM's flags (ivfflat/hnsw).
@@ -1076,6 +1077,95 @@ pub trait Cx {
     /// failed program's error.
     fn copy_from_end(&self, _rd: fdw::CopyFrom) -> Result<()> {
         Err(needs_session())
+    }
+    /// The [`fdw::ForeignTable`] view of foreign table `relid`.
+    fn foreign_table(&self, _relid: Oid) -> Result<fdw::ForeignTable> {
+        Err(needs_session())
+    }
+    /// `GetForeignServer` (`None`: no such server).
+    fn foreign_server(&self, _oid: Oid) -> Result<Option<fdw::Server>> {
+        Err(needs_session())
+    }
+    /// `GetForeignServerByName`.
+    fn foreign_server_by_name(&self, _name: &str) -> Result<Option<fdw::Server>> {
+        Err(needs_session())
+    }
+    /// `GetUserMapping(user, server)` (falling back to PUBLIC's).
+    fn user_mapping_for(&self, _user: Oid, _server: Oid) -> Result<Option<fdw::UserMapping>> {
+        Err(needs_session())
+    }
+    /// The user mapping with OID `umid`, if it still exists.
+    fn user_mapping_by_id(&self, _umid: Oid) -> Result<Option<fdw::UserMapping>> {
+        Err(needs_session())
+    }
+
+    // Catalog lookups (syscache) and session facts.
+
+    /// `GetUserId()`.
+    fn current_user(&self) -> Oid {
+        0
+    }
+    /// A role's name (`GetUserNameFromId`).
+    fn role_name(&self, _role: Oid) -> Option<String> {
+        None
+    }
+    /// The current database's name.
+    fn database_name(&self) -> String {
+        String::new()
+    }
+    /// `MyProcPid`.
+    fn backend_pid(&self) -> i32 {
+        0
+    }
+    /// The session's environment variable `name` (libpq's `PG*` defaults).
+    fn env_var(&self, _name: &str) -> Option<String> {
+        None
+    }
+    /// `GetCurrentTransactionNestLevel() - 1`: 0 in the top-level
+    /// transaction, 1 in its first savepoint, ...
+    fn xact_nest_level(&self) -> u32 {
+        0
+    }
+    /// `XactReadOnly`.
+    fn xact_read_only(&self) -> bool {
+        false
+    }
+    /// `CHECK_FOR_INTERRUPTS`: the statement's cancel error, if it was
+    /// canceled.
+    fn check_for_interrupts(&self) -> Result<()> {
+        Ok(())
+    }
+    /// A function's name, schema and volatility.
+    fn proc_info(&self, _oid: Oid) -> Option<fdw::Proc> {
+        None
+    }
+    /// An operator's name, schema and function.
+    fn operator_info(&self, _oid: Oid) -> Option<fdw::Operator> {
+        None
+    }
+    /// `getExtensionOfObject(class, oid)` (`None`: not an extension's).
+    fn extension_of(&self, _class: Oid, _oid: Oid) -> Option<Oid> {
+        None
+    }
+    /// `get_extension_oid` (`None`: not installed).
+    fn extension_oid(&self, _name: &str) -> Option<Oid> {
+        None
+    }
+    /// A type's default btree `<` and `>` operators (`lookup_type_cache`'s
+    /// `lt_opr`, `gt_opr`; 0 without).
+    fn type_sort_ops(&self, _typ: Oid) -> (Oid, Oid) {
+        (0, 0)
+    }
+    /// `format_type_extended` with the typmod given; `qualify`:
+    /// `FORMAT_TYPE_FORCE_QUALIFY` (else qualified outside pg_catalog).
+    fn format_type_extended(&self, typ: Oid, typmod: i32, _qualify: bool) -> String {
+        self.format_type(typ, typmod)
+    }
+    /// The output of `d` as a server reads it back the same anywhere
+    /// (`set_transmission_modes`: DateStyle ISO, IntervalStyle postgres,
+    /// extra_float_digits 3).
+    fn type_output_portable(&self, typ: Oid, d: &Datum) -> Result<String> {
+        self.type_output(typ, d)
     }
 }
 

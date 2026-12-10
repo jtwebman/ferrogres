@@ -4128,7 +4128,18 @@ impl<'a> Ex<'a> {
         if let Some((_, private)) = fdw_modify.iter().find(|f| f.0 == relid)
             && let Ok(r) = crate::fdw::routine_by_relid(self.cat, relid)
         {
-            r.explain_modify(private, self.opts.verbose, &mut self.out);
+            let scan = crate::nodes::ForeignScan {
+                private: private.clone(),
+                exprs: Vec::new(),
+                operation: None,
+                remote: Vec::new(),
+                cost: None,
+                sorted: false,
+                keys: Vec::new(),
+                lock: "",
+                async_capable: false,
+            };
+            self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
         }
     }
 
@@ -4255,18 +4266,11 @@ impl<'a> Ex<'a> {
                             .unwrap_or_default();
                         (rte.map_or(0, |r| r.relid), refname)
                     };
-                    match r.ext() {
-                        Some(f) => self.ext_fdw_explain(f, *relid, scan),
-                        None => r.explain_scan(
-                            self.cat,
-                            *relid,
-                            scan,
-                            self.opts.costs,
-                            self.opts.verbose,
-                            &names,
-                            &mut self.out,
-                        ),
-                    }
+                    let rtes: Vec<(storage::Oid, String)> =
+                        (1..=self.p.levels[lvl].rtes.len()).map(names).collect();
+                    self.ext_fdw_explain(r, *relid, scan, false, &|rti| {
+                        rtes.get(rti.wrapping_sub(1)).cloned().unwrap_or_default()
+                    });
                 }
                 if let Plan::CteScan { cte, .. } = p
                     && self.opts.analyze
@@ -5561,52 +5565,31 @@ impl<'a> Estimator<'a> {
                 let rel = crate::fdw::ForeignRel {
                     cat: self.cat,
                     relid: *relid,
+                    rti: *scanrelid,
                     cols,
                     width,
-                    lock: "",
+                    lock: f.lock,
                 };
                 let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
-                let size = routine.map_or(
-                    crate::fdw::RelSize {
-                        tuples: 0.0,
-                        pages: 0.0,
-                    },
-                    |r| r.get_rel_size(&rel),
-                );
+                let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))
+                    .chain(merged.iter().copied())
+                    .collect();
+                let pcx = self.fdw.as_deref();
+                let size = routine.map_or(crate::fdw::RelSize::default(), |r| {
+                    r.get_rel_size(&rel, &quals, pcx)
+                });
                 let insert = |rows| {
                     (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
                 };
                 insert(size.tuples);
-                let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))
-                    .chain(merged.iter().copied())
-                    .collect();
                 let qc = self.qual_cost(quals.iter().copied());
-                let local: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
-                let local_sel = self.selectivity(&local, lvl);
-                // (use_remote_estimate: the remote server's)
-                let remote = (self.fdw.as_deref().zip(routine)).and_then(|(pcx, r)| {
-                    let local_cost = self.qual_cost(local.iter().copied());
-                    r.remote_paths(pcx, &rel, f, (local_sel, local_cost), &cp)
-                });
-                if let Some((rows, width, path)) = remote {
-                    insert(rows);
-                    let (startup, total, rows) = f.cost.unwrap_or((path.startup, path.total, rows));
-                    return Est {
-                        startup,
-                        total,
-                        rows,
-                        width,
-                    };
-                }
                 let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
+                let planner = crate::fdw::api::HostPlanner::of(self, lvl);
+                let path =
+                    routine.and_then(|r| r.scan_path(&rel, &quals, &size, qc, rows, f, &planner));
+                // (use_remote_estimate: the remote server's rows and width)
+                let (rows, width) = path.as_ref().and_then(|p| p.rows).unwrap_or((rows, width));
                 insert(rows);
-                // retrieved_rows: before the local conditions
-                let retrieved = rows / local_sel;
-                let path = routine.and_then(|r| {
-                    (r.get_paths(&rel, &size, qc, rows, retrieved, &cp, f)
-                        .into_iter())
-                    .next()
-                });
                 // (one doing the ORDER BY or LIMIT too)
                 if let Some((startup, total, rows)) = f.cost {
                     return Est {

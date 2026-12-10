@@ -1,31 +1,30 @@
 //! postgres_fdw's connection cache and remote transactions
 //! (contrib/postgres_fdw/connection.c).
 //!
-//! The cache lives in the session ([`crate::Session::pgfdw`]), keyed by
-//! user mapping. The server's transaction code calls [`xact_callback`] at
-//! each (sub)transaction end, as upstream's `RegisterXactCallback` does.
-//! Invalidation (`pgfdw_inval_callback`): an entry keeps the server and
-//! user mapping rows it connected with and is invalidated once they differ.
+//! The cache is the session's state of the library ([`Cx::session_state`]),
+//! keyed by user mapping; [`XactCallback`] ends the remote (sub)transactions
+//! as upstream's `RegisterXactCallback`/`RegisterSubXactCallback` do.
+//! Invalidation (`pgfdw_inval_callback`): an entry keeps the server and user
+//! mapping it connected with and is invalidated once they differ.
 
-use catalog::{CatalogSnapshot, PgForeignServer, PgUserMapping};
-use errors::{Msg, PgError, Result, Severity, SqlState, error, report, sqlstate};
+use ext::fdw::{Server, UserMapping};
+use ext::hooks::{SubXactEvent, XactEvent, XactHook};
+use ext::{Cx, Error, Level, Oid, Result, SqlState, args, error, report, sqlstate};
 use pgclient::{Conn, PgResult, Status, XactStatus};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use storage::Oid;
 
 /// A shared remote connection.
-pub(crate) type PgConn = Rc<RefCell<Conn>>;
+pub(super) type PgConn = Rc<RefCell<Conn>>;
 
 /// `ConnCacheEntry`.
 struct Entry {
     conn: Option<PgConn>,
     serverid: Oid,
     /// 0 = no remote xact, 1 = main xact open, 2 = one savepoint, ...
-    xact_depth: usize,
+    xact_depth: u32,
     have_prep_stmt: bool,
     have_error: bool,
     /// The remote (sub)transaction is read-only.
@@ -33,88 +32,90 @@ struct Entry {
     changing_xact_state: bool,
     invalidated: bool,
     keep_connections: bool,
-    /// The rows connected with (gone = `None`).
-    server: Option<PgForeignServer>,
-    mapping: Option<PgUserMapping>,
+    /// What it connected with (gone = `None`).
+    server: Option<Server>,
+    mapping: Option<UserMapping>,
 }
 
 /// `ConnectionHash` and the per-transaction counters.
 #[derive(Default)]
-pub struct Cache {
+pub(super) struct Cache {
     entries: BTreeMap<Oid, Entry>,
     got_connection: bool,
     /// Nesting level of the topmost read-only local transaction (0: none).
-    read_only_level: usize,
+    read_only_level: u32,
     cursor_number: u32,
     prep_stmt_number: u32,
-    /// Insert batches with rows waiting (`es_insert_pending_result_relations`).
-    pub(super) pending: Vec<std::rc::Weak<RefCell<super::modify::Modify>>>,
 }
 
-/// The transaction events postgres_fdw handles.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum XactEvent {
-    PreCommit,
-    PrePrepare,
-    Abort,
-    SubPreCommit,
-    SubAbort,
+/// The session's cache.
+pub(super) fn cache(cx: &dyn Cx) -> Result<Rc<RefCell<Cache>>> {
+    let st = cx.session_state("postgres_fdw", &mut || {
+        Rc::new(RefCell::new(Cache::default()))
+    })?;
+    st.downcast::<RefCell<Cache>>().map_err(|_| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "postgres_fdw session state has the wrong type"
+        )
+    })
 }
 
-/// What a connection is looked up for.
-pub(crate) struct User<'a> {
-    pub cat: &'a CatalogSnapshot,
-    pub env: crate::exec::typeio::Env<'a>,
-    pub um: &'a PgUserMapping,
-    /// The user the mapping is for (`UserMapping.userid`).
-    pub userid: Oid,
+/// `MappingUserName`.
+pub(super) fn mapping_user_name(cx: &dyn Cx, user: Oid) -> String {
+    match user {
+        0 => "public".into(),
+        u => cx.role_name(u).unwrap_or_default(),
+    }
 }
 
 /// `GetUserMapping`.
-pub(crate) fn user_mapping(
-    cat: &CatalogSnapshot,
-    userid: Oid,
-    serverid: Oid,
-) -> Result<&PgUserMapping> {
-    cat.user_mapping(userid, serverid)
-        .or_else(|| cat.user_mapping(0, serverid))
-        .ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "user mapping not found for user \"%s\", server \"%s\"",
-                crate::foreigncmds::mapping_user_name(cat, userid),
-                cat.server_by_oid(serverid)
-                    .map_or("", |s| s.srvname.as_str())
-            )
-        })
+pub(super) fn user_mapping(cx: &dyn Cx, user: Oid, server: Oid) -> Result<UserMapping> {
+    cx.user_mapping_for(user, server)?.ok_or_else(|| {
+        let srvname = cx
+            .foreign_server(server)
+            .ok()
+            .flatten()
+            .map_or_else(String::new, |s| s.name);
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "user mapping not found for user \"%s\", server \"%s\"",
+            mapping_user_name(cx, user),
+            srvname
+        )
+    })
 }
 
-fn opt(list: &Option<Vec<String>>, name: &str) -> Option<String> {
-    list.iter()
-        .flatten()
-        .map(|o| crate::fdw::untransform(o))
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v)
+/// `GetConnection` of server `server` for the current user.
+pub(super) fn connect_server(cx: &dyn Cx, server: Oid, will_prep_stmt: bool) -> Result<PgConn> {
+    let um = user_mapping(cx, cx.current_user(), server)?;
+    get_connection(cx, &um, will_prep_stmt)
 }
 
-fn bool_opt(list: &Option<Vec<String>>, name: &str, default: bool) -> bool {
-    opt(list, name)
-        .and_then(|v| crate::dblink::def_get_boolean(name, &v).ok())
+fn bool_opt(opts: &ext::fdw::Options, name: &str, default: bool) -> bool {
+    (ext::fdw::option(opts, name))
+        .and_then(|v| super::option::def_bool(name, v).ok())
         .unwrap_or(default)
 }
 
-/// `GetConnection`: the connection for user mapping `u.um`, with a
-/// remote transaction open at the current nesting level.
-pub(crate) fn get_connection(u: &User, will_prep_stmt: bool) -> Result<PgConn> {
-    let cache = &u.env.session.pgfdw;
-    let umid = u.um.oid;
-    let server = u.cat.server_by_oid(u.um.umserver);
+/// `GetConnection`: the connection for user mapping `um`, with a remote
+/// transaction open at the current nesting level.
+pub(super) fn get_connection(
+    cx: &dyn Cx,
+    um: &UserMapping,
+    will_prep_stmt: bool,
+) -> Result<PgConn> {
+    // (the transaction callbacks run once the library is loaded)
+    let _ = cx.load_library("postgres_fdw");
+    let cache = cache(cx)?;
+    let umid = um.umid;
+    let server = cx.foreign_server(um.server)?;
     {
         let mut c = cache.borrow_mut();
         c.got_connection = true;
         let e = c.entries.entry(umid).or_insert_with(|| Entry {
             conn: None,
-            serverid: u.um.umserver,
+            serverid: um.server,
             xact_depth: 0,
             have_prep_stmt: false,
             have_error: false,
@@ -125,8 +126,8 @@ pub(crate) fn get_connection(u: &User, will_prep_stmt: bool) -> Result<PgConn> {
             server: None,
             mapping: None,
         });
-        reject_incomplete(u.cat, e)?;
-        if e.conn.is_some() && (e.server.as_ref() != server || e.mapping.as_ref() != Some(u.um)) {
+        reject_incomplete(cx, e)?;
+        if e.conn.is_some() && (e.server != server || e.mapping.as_ref() != Some(um)) {
             e.invalidated = true;
         }
         if e.conn.is_some() && e.invalidated && e.xact_depth == 0 {
@@ -135,10 +136,9 @@ pub(crate) fn get_connection(u: &User, will_prep_stmt: bool) -> Result<PgConn> {
     }
     let new = cache.borrow().entries[&umid].conn.is_none();
     if new {
-        make_new_connection(u)?;
+        make_new_connection(cx, &cache, um, server.as_ref())?;
     }
-    let r = begin_remote_xact(u);
-    if let Err(err) = r {
+    if let Err(err) = begin_remote_xact(cx, &cache, um) {
         let retry = {
             let c = cache.borrow();
             let e = &c.entries[&umid];
@@ -149,73 +149,69 @@ pub(crate) fn get_connection(u: &User, will_prep_stmt: bool) -> Result<PgConn> {
         if !retry {
             return Err(err);
         }
-        cache.borrow_mut().entries.get_mut(&umid).unwrap().conn = None;
-        make_new_connection(u)?;
-        begin_remote_xact(u)?;
+        if let Some(e) = cache.borrow_mut().entries.get_mut(&umid) {
+            e.conn = None;
+        }
+        make_new_connection(cx, &cache, um, server.as_ref())?;
+        begin_remote_xact(cx, &cache, um)?;
     }
     let mut c = cache.borrow_mut();
-    let e = c.entries.get_mut(&umid).unwrap();
+    let e = c.entries.get_mut(&umid).expect("made above");
     e.have_prep_stmt |= will_prep_stmt;
-    Ok(e.conn.clone().unwrap())
+    Ok(e.conn.clone().expect("connected above"))
 }
 
 /// `make_new_connection`.
-fn make_new_connection(u: &User) -> Result<()> {
-    let server = u.cat.server_by_oid(u.um.umserver).cloned();
-    let conn = connect_pg_server(u)?;
-    let mut c = u.env.session.pgfdw.borrow_mut();
-    let e = c.entries.get_mut(&u.um.oid).unwrap();
+fn make_new_connection(
+    cx: &dyn Cx,
+    cache: &RefCell<Cache>,
+    um: &UserMapping,
+    server: Option<&Server>,
+) -> Result<()> {
+    let conn = connect_pg_server(cx, um, server)?;
+    let mut c = cache.borrow_mut();
+    let e = c.entries.get_mut(&um.umid).expect("made by get_connection");
     e.xact_depth = 0;
     e.have_prep_stmt = false;
     e.have_error = false;
     e.changing_xact_state = false;
     e.invalidated = false;
-    e.serverid = u.um.umserver;
-    let srvopts = server.as_ref().and_then(|s| s.srvoptions.clone());
-    e.keep_connections = bool_opt(&srvopts, "keep_connections", true);
-    e.server = server;
-    e.mapping = Some(u.um.clone());
+    e.serverid = um.server;
+    e.keep_connections = server.is_none_or(|s| bool_opt(&s.options, "keep_connections", true));
+    e.server = server.cloned();
+    e.mapping = Some(um.clone());
     e.conn = Some(Rc::new(RefCell::new(conn)));
     Ok(())
 }
 
 /// `connect_pg_server`.
 // matches contrib/postgres_fdw/connection.c connect_pg_server
-fn connect_pg_server(u: &User) -> Result<Conn> {
-    let server = u.cat.server_by_oid(u.um.umserver);
-    let srvname = server.map_or("", |s| s.srvname.as_str());
+fn connect_pg_server(cx: &dyn Cx, um: &UserMapping, server: Option<&Server>) -> Result<Conn> {
+    let srvname = server.map_or("", |s| s.name.as_str());
     // construct_connection_params
     let mut opts: Vec<(String, String)> = Vec::new();
-    for list in [
-        server.and_then(|s| s.srvoptions.as_ref()),
-        u.um.umoptions.as_ref(),
-    ] {
-        for o in list.into_iter().flatten() {
-            let (k, v) = crate::fdw::untransform(o);
-            if super::option::is_libpq_option(&k) {
-                opts.push((k, v));
-            }
+    let srvopts = server.map(|s| s.options.as_slice()).unwrap_or_default();
+    for (k, v) in srvopts.iter().chain(&um.options) {
+        if super::option::is_libpq_option(k) {
+            opts.push((k.clone(), v.clone()));
         }
     }
-    let guc_app = u
-        .env
-        .guc
-        .guc()
-        .get("postgres_fdw.application_name")
-        .filter(|s| !s.is_empty());
-    if let Some(a) = guc_app {
+    if let Some(a) = cx
+        .guc("postgres_fdw.application_name")?
+        .filter(|s| !s.is_empty())
+    {
         opts.push(("application_name".into(), a));
     }
     if let Some(i) = opts.iter().rposition(|(k, _)| k == "application_name") {
-        let app = u.env.guc.guc().get("application_name").unwrap_or_default();
-        let db = u
-            .cat
-            .database(u.cat.db.oid)
-            .map(|d| d.datname.clone())
-            .unwrap_or_default();
-        let user = u.cat.role_name(u.env.role);
-        let pid = u.env.session.backend_pid;
-        let v = super::option::process_appname(&opts[i].1, &app, pid, &db, &user);
+        let app = cx.guc("application_name")?.unwrap_or_default();
+        let user = cx.role_name(cx.current_user()).unwrap_or_default();
+        let v = super::option::process_appname(
+            &opts[i].1,
+            &app,
+            cx.backend_pid(),
+            &cx.database_name(),
+            &user,
+        );
         if v.is_empty() {
             opts.remove(i);
         } else {
@@ -224,9 +220,9 @@ fn connect_pg_server(u: &User) -> Result<Conn> {
     }
     opts.push(("fallback_application_name".into(), "postgres_fdw".into()));
     opts.push(("client_encoding".into(), "UTF8".into()));
-    let superuser = u.cat.is_superuser(u.userid);
+    let superuser = cx.superuser();
     let has_pw = opts.iter().any(|(k, v)| k == "password" && !v.is_empty());
-    let pw_required = bool_opt(&u.um.umoptions, "password_required", true);
+    let pw_required = bool_opt(&um.options, "password_required", true);
     // check_conn_params
     if !superuser && !has_pw && pw_required {
         return Err(error!(
@@ -247,13 +243,12 @@ fn connect_pg_server(u: &User) -> Result<Conn> {
             ));
         }
     }
-    let vars = u.env.session.env_vars.borrow().clone();
-    let mut conn = Conn::connect_opts(opts, &|k: &str| vars.get(k).cloned()).map_err(|msg| {
+    let mut conn = Conn::connect_opts(opts, &|k: &str| cx.env_var(k)).map_err(|msg| {
         error!(
             sqlstate::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
             "could not connect to server \"%s\"", srvname
         )
-        .detail("%s", errors::args![msg.trim_end()])
+        .detail("%s", args![msg.trim_end()])
     })?;
     // pgfdw_security_check
     if !superuser && pw_required && !(conn.used_password() && has_pw) {
@@ -284,37 +279,31 @@ fn connect_pg_server(u: &User) -> Result<Conn> {
 }
 
 /// `begin_remote_xact`.
-fn begin_remote_xact(u: &User) -> Result<()> {
-    let curlevel = u.env.xact.nest_level() + 1;
-    let guc = u.env.guc.guc();
-    let serializable = guc.get("transaction_isolation").as_deref() == Some("serializable");
-    let deferrable = guc.get("transaction_deferrable").as_deref() == Some("on");
-    let mut c = u.env.session.pgfdw.borrow_mut();
-    // ponytail: the topmost read-only local level isn't tracked by the
-    // transaction code; the level where the first read-only use happens
-    // stands for it (differs only for a read-only mode set in an
-    // enclosing level after the remote transaction started).
-    if u.env.read_only && c.read_only_level == 0 {
-        c.read_only_level = if u.env.xact.nest_level() == 0 {
-            1
-        } else {
-            curlevel
-        };
+fn begin_remote_xact(cx: &dyn Cx, cache: &RefCell<Cache>, um: &UserMapping) -> Result<()> {
+    let nest = cx.xact_nest_level();
+    let curlevel = nest + 1;
+    let serializable = cx.guc("transaction_isolation")?.as_deref() == Some("serializable");
+    let deferrable = cx.guc("transaction_deferrable")?.as_deref() == Some("on");
+    let mut c = cache.borrow_mut();
+    // ponytail: the topmost read-only local level isn't known; the level
+    // where the first read-only use happens stands for it (differs only for
+    // a read-only mode set in an enclosing level after the remote
+    // transaction started).
+    if cx.xact_read_only() && c.read_only_level == 0 {
+        c.read_only_level = if nest == 0 { 1 } else { curlevel };
     }
     let read_only_level = c.read_only_level;
-    let e = c.entries.get_mut(&u.um.oid).unwrap();
-    let conn = e.conn.clone().unwrap();
+    let e = c.entries.get_mut(&um.umid).expect("made by get_connection");
+    let conn = e.conn.clone().expect("connected");
     let mut conn = conn.borrow_mut();
     if e.xact_depth == 0 {
         let ro = read_only_level == 1;
-        let mut sql = format!(
-            "START TRANSACTION ISOLATION LEVEL {}",
-            if serializable {
-                "SERIALIZABLE"
-            } else {
-                "REPEATABLE READ"
-            }
-        );
+        let mut sql = String::from("START TRANSACTION ISOLATION LEVEL ");
+        sql.push_str(if serializable {
+            "SERIALIZABLE"
+        } else {
+            "REPEATABLE READ"
+        });
         if ro {
             sql.push_str(" READ ONLY");
         }
@@ -350,43 +339,41 @@ fn begin_remote_xact(u: &User) -> Result<()> {
 }
 
 /// `pgfdw_reject_incomplete_xact_state_change`.
-fn reject_incomplete(cat: &CatalogSnapshot, e: &Entry) -> Result<()> {
+fn reject_incomplete(cx: &dyn Cx, e: &Entry) -> Result<()> {
     if e.conn.is_none() || !e.changing_xact_state {
         return Ok(());
     }
+    let name = (cx.foreign_server(e.serverid).ok().flatten()).map_or_else(String::new, |s| s.name);
     Err(error!(
         sqlstate::CONNECTION_EXCEPTION,
-        "connection to server \"%s\" cannot be used due to abort cleanup failure",
-        cat.server_by_oid(e.serverid)
-            .map_or("", |s| s.srvname.as_str())
+        "connection to server \"%s\" cannot be used due to abort cleanup failure", name
     ))
 }
 
 /// `GetCursorNumber`.
-pub(crate) fn cursor_number(cache: &RefCell<Cache>) -> u32 {
-    let mut c = cache.borrow_mut();
+pub(super) fn cursor_number(cx: &dyn Cx) -> Result<u32> {
+    let c = cache(cx)?;
+    let mut c = c.borrow_mut();
     c.cursor_number += 1;
-    c.cursor_number
+    Ok(c.cursor_number)
 }
 
 /// `GetPrepStmtNumber`.
-pub(crate) fn prep_stmt_number(cache: &RefCell<Cache>) -> u32 {
-    let mut c = cache.borrow_mut();
+pub(super) fn prep_stmt_number(cx: &dyn Cx) -> Result<u32> {
+    let c = cache(cx)?;
+    let mut c = c.borrow_mut();
     c.prep_stmt_number += 1;
-    c.prep_stmt_number
+    Ok(c.prep_stmt_number)
 }
 
 /// `pgfdw_get_result`: the last result of the query in progress, waiting
-/// for it interruptibly (`cancel`: the statement's cancel flag).
-pub(crate) fn get_result(conn: &mut Conn, cancel: Option<&AtomicBool>) -> Result<Option<PgResult>> {
+/// for it interruptibly (`cx`: whose cancel to check).
+pub(super) fn get_result(conn: &mut Conn, cx: Option<&dyn Cx>) -> Result<Option<PgResult>> {
     let mut last = None;
     loop {
         while conn.is_busy() {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(error!(
-                    sqlstate::QUERY_CANCELED,
-                    "canceling statement due to user request"
-                ));
+            if let Some(cx) = cx {
+                cx.check_for_interrupts()?;
             }
             if !conn.wait(Duration::from_millis(100)) {
                 break;
@@ -404,27 +391,28 @@ pub(crate) fn get_result(conn: &mut Conn, cancel: Option<&AtomicBool>) -> Result
 }
 
 /// `pgfdw_exec_query`.
-pub(crate) fn exec_query(
-    conn: &mut Conn,
-    sql: &str,
-    cancel: Option<&AtomicBool>,
-) -> Result<PgResult> {
+pub(super) fn exec_query(conn: &mut Conn, sql: &str, cx: Option<&dyn Cx>) -> Result<PgResult> {
     if !conn.send_query(sql) {
         return Ok(PgResult::client_error(conn.error_message()));
     }
-    Ok(get_result(conn, cancel)?.unwrap_or_else(|| PgResult::client_error(conn.error_message())))
+    Ok(get_result(conn, cx)?.unwrap_or_else(|| PgResult::client_error(conn.error_message())))
+}
+
+/// [`exec_query`] of a query returning rows; a failure is reported.
+pub(super) fn query_rows(conn: &mut Conn, sql: &str, cx: &dyn Cx) -> Result<PgResult> {
+    let res = exec_query(conn, sql, Some(cx))?;
+    if res.status != Status::TuplesOk {
+        return Err(report(conn, Some(&res), Some(sql)));
+    }
+    Ok(res)
 }
 
 /// `do_sql_command`.
-pub(crate) fn do_sql_command(
-    conn: &mut Conn,
-    sql: &str,
-    cancel: Option<&AtomicBool>,
-) -> Result<()> {
+pub(super) fn do_sql_command(conn: &mut Conn, sql: &str, cx: Option<&dyn Cx>) -> Result<()> {
     if !conn.send_query(sql) {
         return Err(report(conn, None, Some(sql)));
     }
-    match get_result(conn, cancel)? {
+    match get_result(conn, cx)? {
         Some(r) if r.status == Status::CommandOk => Ok(()),
         r => Err(report(conn, r.as_ref(), Some(sql))),
     }
@@ -433,11 +421,10 @@ pub(crate) fn do_sql_command(
 /// `pgfdw_report_error` at ERROR: remote error `res` (or the connection's
 /// error message) as ours, with the remote SQL in its context.
 // matches contrib/postgres_fdw/connection.c pgfdw_report_internal
-pub(crate) fn report(conn: &Conn, res: Option<&PgResult>, sql: Option<&str>) -> PgError {
+pub(super) fn report(conn: &Conn, res: Option<&PgResult>, sql: Option<&str>) -> Error {
     let f = |c| res.and_then(|r| r.field(c));
-    let code = f(b'C')
-        .filter(|c| c.len() == 5)
-        .map(|c| SqlState(c.as_bytes().try_into().unwrap()))
+    let code = (f(b'C').filter(|c| c.len() == 5))
+        .and_then(|c| Some(SqlState(c.as_bytes().try_into().ok()?)))
         .unwrap_or(sqlstate::CONNECTION_FAILURE);
     let primary = f(b'M').unwrap_or_else(|| conn.error_message().trim_end().to_string());
     let mut e = if primary.is_empty() {
@@ -446,39 +433,64 @@ pub(crate) fn report(conn: &Conn, res: Option<&PgResult>, sql: Option<&str>) -> 
         error!(code, "%s", primary)
     };
     if let Some(d) = f(b'D') {
-        e = e.detail("%s", errors::args![d]);
+        e = e.detail("%s", args![d]);
     }
     if let Some(h) = f(b'H') {
-        e = e.hint("%s", errors::args![h]);
+        e = e.hint("%s", args![h]);
     }
-    let mut ctx: Vec<String> = f(b'W').into_iter().collect();
+    if let Some(w) = f(b'W') {
+        e = e.context("%s", args![w]);
+    }
     if let Some(sql) = sql {
-        ctx.push(format!("remote SQL command: {sql}"));
-    }
-    if !ctx.is_empty() {
-        e.context = Some(Msg {
-            id: "%s",
-            args: errors::args![ctx.join("\n")],
-        });
+        e = e.context("remote SQL command: %s", args![sql]);
     }
     e
 }
 
-/// The server's transaction code tells the cache of a (sub)transaction
-/// end (`pgfdw_xact_callback`, `pgfdw_subxact_callback`); `curlevel` is
-/// the nesting level ending (1 = top). WARNINGs go to `warnings`.
+/// The transaction events postgres_fdw handles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Event {
+    PreCommit,
+    PrePrepare,
+    Abort,
+    SubPreCommit,
+    SubAbort,
+}
+
+/// `pgfdw_xact_callback` and `pgfdw_subxact_callback`.
+pub(super) struct XactCallback;
+
+impl XactHook for XactCallback {
+    fn xact(&self, cx: &dyn Cx, event: XactEvent) -> Result<()> {
+        let ev = match event {
+            XactEvent::PreCommit | XactEvent::ParallelPreCommit => Event::PreCommit,
+            XactEvent::PrePrepare => Event::PrePrepare,
+            XactEvent::Abort | XactEvent::ParallelAbort => Event::Abort,
+            _ => return Ok(()),
+        };
+        xact_callback(cx, ev, 1)
+    }
+
+    fn subxact(&self, cx: &dyn Cx, event: SubXactEvent, level: u32) -> Result<()> {
+        let ev = match event {
+            SubXactEvent::PreCommit => Event::SubPreCommit,
+            SubXactEvent::Abort => Event::SubAbort,
+            _ => return Ok(()),
+        };
+        xact_callback(cx, ev, level)
+    }
+}
+
+/// A (sub)transaction end; `curlevel` is the nesting level ending (1 =
+/// top). WARNINGs go to `cx`'s notices.
 // matches contrib/postgres_fdw/connection.c pgfdw_xact_callback
-pub fn xact_callback(
-    cache: &RefCell<Cache>,
-    event: XactEvent,
-    curlevel: usize,
-    warnings: &mut Vec<PgError>,
-) -> Result<()> {
+fn xact_callback(cx: &dyn Cx, event: Event, curlevel: u32) -> Result<()> {
+    let cache = cache(cx)?;
     let mut c = cache.borrow_mut();
     if !c.got_connection {
         return Ok(());
     }
-    let sub = matches!(event, XactEvent::SubPreCommit | XactEvent::SubAbort);
+    let sub = matches!(event, Event::SubPreCommit | Event::SubAbort);
     let read_only_level = c.read_only_level;
     let mut result = Ok(());
     for e in c.entries.values_mut() {
@@ -491,12 +503,13 @@ pub fn xact_callback(
         if e.xact_depth > 0 {
             let mut conn = conn.borrow_mut();
             match event {
-                XactEvent::PreCommit | XactEvent::SubPreCommit => {
+                Event::PreCommit | Event::SubPreCommit => {
                     if e.changing_xact_state {
+                        let name = e.server.as_ref().map_or("", |s| s.name.as_str());
                         result = Err(error!(
                             sqlstate::CONNECTION_EXCEPTION,
                             "connection to server \"%s\" cannot be used due to abort cleanup failure",
-                            e.server.as_ref().map_or("", |s| s.srvname.as_str())
+                            name
                         ));
                         break;
                     }
@@ -521,16 +534,14 @@ pub fn xact_callback(
                         e.have_error = false;
                     }
                 }
-                XactEvent::PrePrepare => {
+                Event::PrePrepare => {
                     result = Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "cannot PREPARE a transaction that has operated on postgres_fdw foreign tables"
                     ));
                     break;
                 }
-                XactEvent::Abort | XactEvent::SubAbort => {
-                    abort_cleanup(e, &mut conn, !sub, warnings);
-                }
+                Event::Abort | Event::SubAbort => abort_cleanup(cx, e, &mut conn, !sub),
             }
         }
         // pgfdw_reset_xact_state
@@ -538,14 +549,15 @@ pub fn xact_callback(
             e.xact_depth -= 1;
         } else {
             e.xact_depth = 0;
-            let conn = conn.borrow();
-            if conn.is_bad()
-                || conn.transaction_status() != Some(XactStatus::Idle)
-                || e.changing_xact_state
-                || e.invalidated
-                || !e.keep_connections
-            {
-                drop(conn);
+            let drop_it = {
+                let conn = conn.borrow();
+                conn.is_bad()
+                    || conn.transaction_status() != Some(XactStatus::Idle)
+                    || e.changing_xact_state
+                    || e.invalidated
+                    || !e.keep_connections
+            };
+            if drop_it {
                 e.conn = None;
             }
         }
@@ -563,14 +575,19 @@ pub fn xact_callback(
     result
 }
 
+fn warning(mut e: Error) -> Error {
+    e.level = Level::Warning;
+    e
+}
+
 /// `pgfdw_abort_cleanup`.
-fn abort_cleanup(e: &mut Entry, conn: &mut Conn, toplevel: bool, warnings: &mut Vec<PgError>) {
+fn abort_cleanup(cx: &dyn Cx, e: &mut Entry, conn: &mut Conn, toplevel: bool) {
     if e.changing_xact_state {
         return;
     }
     e.changing_xact_state = true;
     e.have_error = true;
-    if conn.transaction_status().is_none() && !cancel_query(conn, warnings) {
+    if conn.transaction_status().is_none() && !cancel_query(cx, conn) {
         return;
     }
     let sql = if toplevel {
@@ -581,13 +598,11 @@ fn abort_cleanup(e: &mut Entry, conn: &mut Conn, toplevel: bool, warnings: &mut 
             e.xact_depth
         )
     };
-    if !exec_cleanup_query(conn, &sql, false, warnings) {
+    if !exec_cleanup_query(cx, conn, &sql, false) {
         return;
     }
     if toplevel {
-        if e.have_prep_stmt
-            && e.have_error
-            && !exec_cleanup_query(conn, "DEALLOCATE ALL", true, warnings)
+        if e.have_prep_stmt && e.have_error && !exec_cleanup_query(cx, conn, "DEALLOCATE ALL", true)
         {
             return;
         }
@@ -598,9 +613,9 @@ fn abort_cleanup(e: &mut Entry, conn: &mut Conn, toplevel: bool, warnings: &mut 
 }
 
 /// `pgfdw_cancel_query`: cancel the running query and drain its results.
-fn cancel_query(conn: &mut Conn, warnings: &mut Vec<PgError>) -> bool {
+fn cancel_query(cx: &dyn Cx, conn: &mut Conn) -> bool {
     if let Err(m) = conn.cancel() {
-        warnings.push(report!(
+        cx.notice(report!(
             Warning,
             sqlstate::CONNECTION_FAILURE,
             "could not send cancel request: %s",
@@ -608,11 +623,7 @@ fn cancel_query(conn: &mut Conn, warnings: &mut Vec<PgError>) -> bool {
         ));
         return false;
     }
-    drain(conn)
-}
-
-/// Wait out the query in progress (up to 30 s, CONNECTION_CLEANUP_TIMEOUT).
-fn drain(conn: &mut Conn) -> bool {
+    // wait out the query in progress (CONNECTION_CLEANUP_TIMEOUT)
     let end = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         while conn.is_busy() {
@@ -627,16 +638,9 @@ fn drain(conn: &mut Conn) -> bool {
 }
 
 /// `pgfdw_exec_cleanup_query`.
-fn exec_cleanup_query(
-    conn: &mut Conn,
-    sql: &str,
-    ignore_errors: bool,
-    warnings: &mut Vec<PgError>,
-) -> bool {
+fn exec_cleanup_query(cx: &dyn Cx, conn: &mut Conn, sql: &str, ignore_errors: bool) -> bool {
     if !conn.send_query(sql) {
-        let mut w = report(conn, None, Some(sql));
-        w.severity = Severity::Warning;
-        warnings.push(w);
+        cx.notice(warning(report(conn, None, Some(sql))));
         return false;
     }
     let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -655,9 +659,7 @@ fn exec_cleanup_query(
     match last {
         Some(r) if r.status != Status::CommandOk => {
             if !ignore_errors {
-                let mut w = report(conn, Some(&r), Some(sql));
-                w.severity = Severity::Warning;
-                warnings.push(w);
+                cx.notice(warning(report(conn, Some(&r), Some(sql))));
             }
             ignore_errors
         }
@@ -666,20 +668,20 @@ fn exec_cleanup_query(
 }
 
 /// (server name, user name, valid, used in xact, remote pid)
-pub(crate) type ConnInfo = (Option<String>, Option<String>, bool, bool, i32);
+pub(super) type ConnInfo = (Option<String>, Option<String>, bool, bool, i32);
 
-/// `postgres_fdw_get_connections(_1_2)`: (server name, user name, valid,
-/// used in xact, closed, remote pid) of each open connection.
-pub(crate) fn connections(cat: &CatalogSnapshot, cache: &RefCell<Cache>) -> Vec<ConnInfo> {
+/// `postgres_fdw_get_connections(_1_2)`'s open connections.
+pub(super) fn connections(cx: &dyn Cx) -> Result<Vec<ConnInfo>> {
+    let cache = cache(cx)?;
     let mut c = cache.borrow_mut();
     let mut out = Vec::new();
-    for (umid, e) in c.entries.iter_mut() {
+    for (&umid, e) in c.entries.iter_mut() {
         let Some(conn) = &e.conn else {
             continue;
         };
-        let server = cat.server_by_oid(e.serverid);
-        let mapping = cat.user_mapping_by_oid(*umid);
-        if server != e.server.as_ref() || mapping != e.mapping.as_ref() {
+        let server = cx.foreign_server(e.serverid)?;
+        let mapping = cx.user_mapping_by_id(umid)?;
+        if server != e.server || mapping != e.mapping {
             e.invalidated = true;
         }
         if e.invalidated && e.xact_depth == 0 {
@@ -687,30 +689,26 @@ pub(crate) fn connections(cat: &CatalogSnapshot, cache: &RefCell<Cache>) -> Vec<
             continue;
         }
         out.push((
-            server.map(|s| s.srvname.clone()),
-            mapping.map(|m| crate::foreigncmds::mapping_user_name(cat, m.umuser)),
+            server.map(|s| s.name),
+            mapping.map(|m| mapping_user_name(cx, m.user)),
             !e.invalidated,
             e.xact_depth > 0,
             conn.borrow().backend_pid(),
         ));
     }
-    out
+    Ok(out)
 }
 
 /// `disconnect_cached_connections` (`serverid` 0: all).
-pub(crate) fn disconnect(
-    cat: &CatalogSnapshot,
-    cache: &RefCell<Cache>,
-    serverid: Oid,
-    warnings: &mut Vec<PgError>,
-) -> bool {
+pub(super) fn disconnect(cx: &dyn Cx, serverid: Oid) -> Result<bool> {
+    let cache = cache(cx)?;
     let mut result = false;
     for e in cache.borrow_mut().entries.values_mut() {
         if e.conn.is_none() || (serverid != 0 && e.serverid != serverid) {
             continue;
         }
         if e.xact_depth > 0 {
-            warnings.push(match cat.server_by_oid(e.serverid) {
+            cx.notice(match cx.foreign_server(e.serverid)? {
                 None => report!(
                     Warning,
                     sqlstate::WARNING,
@@ -720,7 +718,7 @@ pub(crate) fn disconnect(
                     Warning,
                     sqlstate::WARNING,
                     "cannot close connection for server \"%s\" because it is still in use",
-                    s.srvname.as_str()
+                    s.name
                 ),
             });
         } else {
@@ -728,5 +726,5 @@ pub(crate) fn disconnect(
             result = true;
         }
     }
-    result
+    Ok(result)
 }

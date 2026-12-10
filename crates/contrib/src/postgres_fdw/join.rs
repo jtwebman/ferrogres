@@ -4,29 +4,26 @@
 //! `deparseSelectStmtForRel`, `deparseFromExprForRel`,
 //! `deparseRangeTblRef`, `deparseLockingClause`).
 //!
-//! ponytail: no parameterized foreign joins, no EvalPlanQual path, the
-//! remote estimates (`use_remote_estimate`) are not asked for.
+//! ponytail: no parameterized foreign joins, no EvalPlanQual path.
 
-use super::RelOptions;
 use super::deparse::{self, Ctx, Expr2Sql, Subq};
-use crate::fdw::{BaseRel, ForeignPath, JoinRel, RelPrivate};
-use crate::nodes::Expr;
-use crate::plan::cost::clamp_row_est;
-use catalog::CatalogSnapshot;
-use parser::ast::JoinType;
+use super::{RelOptions, add_transfer, lock_clause, remote_estimate, sort_order};
+use ext::fdw::{self, Expr, ForeignTable, Planner};
+use ext::hooks::{ExplainState, JoinType};
+use ext::{Cx, Oid, Result};
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::rc::Rc;
-use storage::Oid;
 
 /// `PgFdwRelationInfo` of a base or join relation the remote server can
-/// do.
+/// do (a path's [`fdw::PathState`]).
 #[derive(Clone)]
 pub(super) struct RelInfo {
     server: Oid,
     relids: BTreeSet<usize>,
     kind: Kind,
     remote_conds: Vec<Expr>,
-    pub(super) local_conds: Vec<Expr>,
+    local_conds: Vec<Expr>,
     rows: f64,
     /// The relation's costs before the transfer costs
     /// (`rel_startup_cost`, `rel_total_cost`).
@@ -50,7 +47,7 @@ pub(super) struct RelInfo {
 #[derive(Clone)]
 enum Kind {
     Base {
-        relid: Oid,
+        table: Box<ForeignTable>,
     },
     Join {
         jointype: JoinType,
@@ -62,54 +59,59 @@ enum Kind {
     },
 }
 
-/// `postgresGetForeignRelSize`'s `fdw_private` of a base relation.
-pub(super) fn base(b: &BaseRel) -> RelPrivate {
-    let rel = &b.rel;
-    let cat = rel.cat;
-    let size = crate::fdw::FdwRoutine::get_rel_size(&super::PostgresFdw, rel);
-    let cp = b.cp;
-    // estimate_path_cost_size of a base relation
-    let startup = b.restrict.startup;
-    let run =
-        cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + b.restrict.per_tuple) * size.tuples;
-    // (the scan's own locking clause: deparseLockingClause)
-    let sql = b.scan.private.first().map_or("", |s| s.as_str());
-    let locks = match [" FOR UPDATE", " FOR SHARE"]
-        .into_iter()
-        .find(|l| sql.ends_with(l))
-    {
-        Some(l) => vec![(b.rti, l)],
-        None => Vec::new(),
+/// `postgresGetForeignRelSize`'s `fdw_private` of a base relation:
+/// `estimate_path_cost_size` before the transfer costs.
+pub(super) fn base(
+    rel: &fdw::ForeignRel,
+    o: &RelOptions,
+    remote: Vec<Expr>,
+    local: Vec<Expr>,
+    p: &fdw::PathCx,
+) -> Rc<dyn Any> {
+    let startup = p.restrict_cost.startup;
+    let run = p.costs.seq_page_cost * p.size.pages
+        + (p.costs.cpu_tuple_cost + p.restrict_cost.per_tuple) * p.size.tuples;
+    let locks = match lock_clause(rel.lock) {
+        "" => Vec::new(),
+        l => vec![(rel.rti, l)],
     };
     Rc::new(RelInfo {
-        server: cat.foreign_table(rel.relid).map_or(0, |f| f.ftserver),
-        relids: BTreeSet::from([b.rti]),
-        kind: Kind::Base { relid: rel.relid },
-        remote_conds: b.remote.to_vec(),
-        local_conds: b.local.to_vec(),
-        rows: b.rows,
+        server: rel.table.server.oid,
+        relids: BTreeSet::from([rel.rti]),
+        kind: Kind::Base {
+            table: Box::new(rel.table.clone()),
+        },
+        remote_conds: remote,
+        local_conds: local,
+        rows: p.rows,
         rel_startup: startup,
         rel_total: startup + run,
-        name: b.rti.to_string(),
-        index: b.rti,
+        name: rel.rti.to_string(),
+        index: rel.rti,
         lower_subquery_rels: BTreeSet::new(),
         hidden_subquery_rels: BTreeSet::new(),
         locks,
-        o: super::rel_options(cat, rel.relid),
-        retrieved: b.rows,
+        o: o.clone(),
+        retrieved: p.rows,
         order: Vec::new(),
     })
 }
 
 /// The base relations of `info` (range table index, table), in order.
-fn base_rels(info: &RelInfo, out: &mut Vec<(usize, Oid)>) {
+fn base_rels(info: &RelInfo, out: &mut Vec<(usize, ForeignTable)>) {
     match &info.kind {
-        Kind::Base { relid } => out.push((*info.relids.first().unwrap_or(&0), *relid)),
+        Kind::Base { table } => out.push((*info.relids.first().unwrap_or(&0), (**table).clone())),
         Kind::Join { outer, inner, .. } => {
             base_rels(outer, out);
             base_rels(inner, out);
         }
     }
+}
+
+fn rels_of(info: &RelInfo) -> Vec<(usize, ForeignTable)> {
+    let mut rels = Vec::new();
+    base_rels(info, &mut rels);
+    rels
 }
 
 fn jointype_name(jt: JoinType) -> &'static str {
@@ -122,61 +124,62 @@ fn jointype_name(jt: JoinType) -> &'static str {
     }
 }
 
-/// `postgresGetForeignJoinPaths` and `foreign_join_ok`.
+fn info_of(p: &fdw::ForeignPath) -> Option<Rc<RelInfo>> {
+    Rc::downcast::<RelInfo>(p.state.as_ref()?.0.clone()).ok()
+}
+
+fn path_of(info: RelInfo, mut path: fdw::ForeignPath) -> fdw::ForeignPath {
+    path.state = Some(fdw::PathState(Rc::new(info)));
+    path
+}
+
+/// `postgresGetForeignJoinPaths` and `foreign_join_ok`, with
+/// `add_paths_with_pathkeys_for_rel`'s sorted paths.
 // matches contrib/postgres_fdw/postgres_fdw.c foreign_join_ok
-pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
+pub(super) fn join_paths(cx: &dyn Cx, j: &fdw::JoinRel) -> Result<Vec<fdw::ForeignPath>> {
     let jt = j.jointype;
     if !matches!(
         jt,
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Semi
     ) {
-        return None;
+        return Ok(Vec::new());
     }
-    let o: &RelInfo = j.outer.downcast_ref()?;
-    let i: &RelInfo = j.inner.downcast_ref()?;
+    let (Some(o), Some(i)) = (info_of(j.outer), info_of(j.inner)) else {
+        return Ok(Vec::new());
+    };
     if o.server != i.server || !o.local_conds.is_empty() || !i.local_conds.is_empty() {
-        return None;
+        return Ok(Vec::new());
     }
     if j.phv_inside {
-        return None;
+        return Ok(Vec::new());
     }
+    let all: Vec<usize> = o.relids.union(&i.relids).copied().collect();
     // semijoin_target_ok: a semi join deparses as EXISTS, so its target
     // can't read the inner side
-    if jt == JoinType::Semi {
-        let all: BTreeSet<usize> = o.relids.union(&i.relids).copied().collect();
-        let target = (j.target)(&all);
-        if target
-            .iter()
+    if jt == JoinType::Semi
+        && (j.planner.target(&all).iter())
             .flat_map(|e| e.vars())
-            .any(|v| i.relids.contains(&v.varno))
-        {
-            return None;
-        }
+            .any(|v| i.relids.contains(&v.rti))
+    {
+        return Ok(Vec::new());
     }
-    let mut rels = Vec::new();
-    base_rels(o, &mut rels);
-    base_rels(i, &mut rels);
+    let mut rels = rels_of(&o);
+    base_rels(&i, &mut rels);
     let mut opts = o.o.clone();
     opts.fetch_size = opts.fetch_size.max(i.o.fetch_size);
-    let cx = Ctx {
-        cat: j.cat,
-        xact: None,
-        relid: 0,
-        exts: &opts.extensions,
-        qualify: 0,
+    let dcx = Ctx {
         rels: &rels,
-        subqs: &[],
-        upper: false,
+        ..Ctx::new(cx, &rels[0].1, &opts.extensions)
     };
     let outer_join = matches!(jt, JoinType::Left | JoinType::Right | JoinType::Full);
     let mut joinclauses = Vec::new();
     let mut remote_conds = Vec::new();
     let mut local_conds = Vec::new();
-    for &(c, pushed) in &j.restrict {
-        let remote = deparse::is_foreign_expr(&cx, c);
+    for (c, pushed) in j.clauses {
+        let remote = deparse::is_foreign_expr(&dcx, c);
         if outer_join && !pushed {
             if !remote {
-                return None;
+                return Ok(Vec::new());
             }
             joinclauses.push(c.clone());
         } else if remote {
@@ -185,13 +188,11 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
             local_conds.push(c.clone());
         }
     }
-    let mut lower: BTreeSet<usize> = o
-        .lower_subquery_rels
+    let mut lower: BTreeSet<usize> = (o.lower_subquery_rels)
         .union(&i.lower_subquery_rels)
         .copied()
         .collect();
-    let mut hidden: BTreeSet<usize> = o
-        .hidden_subquery_rels
+    let mut hidden: BTreeSet<usize> = (o.hidden_subquery_rels)
         .union(&i.hidden_subquery_rels)
         .copied()
         .collect();
@@ -247,17 +248,17 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         }
     }
     // estimate_path_cost_size of a join relation
-    let est = j.est;
-    let cp = j.cp;
-    let local_sel = est.selectivity(&local_conds.iter().collect::<Vec<_>>(), j.lvl);
-    let joinclause_sel = est.selectivity(&joinclauses.iter().collect::<Vec<_>>(), j.lvl);
+    let planner = j.planner;
+    let cp = &j.costs;
+    let local_sel = planner.selectivity(&local_conds);
+    let joinclause_sel = planner.selectivity(&joinclauses);
     let rows = j.rows;
     let mut nrows = i.rows * o.rows;
-    let retrieved = clamp_row_est(rows / local_sel).min(nrows);
+    let retrieved = fdw::clamp_row_est(rows / local_sel).min(nrows);
     // (ponytail: subplans cost nothing here)
-    let qc = |l: &[Expr]| cp.qual_cost(j.cat, l, &|_| Default::default());
-    let (join_cost, remote_cost) = (qc(&joinclauses), qc(&remote_conds));
-    let local_cost = qc(&local_conds);
+    let join_cost = planner.qual_cost(&joinclauses);
+    let remote_cost = planner.qual_cost(&remote_conds);
+    let local_cost = planner.qual_cost(&local_conds);
     let startup = i.rel_startup
         + o.rel_startup
         + join_cost.startup
@@ -265,23 +266,23 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         + local_cost.startup;
     let mut run = (i.rel_total - i.rel_startup) + (o.rel_total - o.rel_startup);
     run += nrows * join_cost.per_tuple;
-    nrows = clamp_row_est(nrows * joinclause_sel);
+    nrows = fdw::clamp_row_est(nrows * joinclause_sel);
     run += nrows * remote_cost.per_tuple;
     run += local_cost.per_tuple * retrieved;
     let total = startup + run;
-    let mut path = super::add_transfer(&opts, cp, retrieved, startup, total);
+    let mut path = add_transfer(&opts, cp, retrieved, startup, total);
     // merge_fdw_options
     opts.use_remote_estimate |= i.o.use_remote_estimate;
     let mut locks = o.locks.clone();
     locks.extend(i.locks.iter().copied());
     let mut info = RelInfo {
         server: o.server,
-        relids: o.relids.union(&i.relids).copied().collect(),
+        relids: all.iter().copied().collect(),
         name: format!("({}) {} JOIN ({})", o.name, jointype_name(jt), i.name),
         kind: Kind::Join {
             jointype: jt,
-            outer: Rc::downcast(j.outer.clone()).ok()?,
-            inner: Rc::downcast(j.inner.clone()).ok()?,
+            outer: o.clone(),
+            inner: i.clone(),
             joinclauses,
             outer_sub,
             inner_sub,
@@ -291,7 +292,7 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         rows,
         rel_startup: startup,
         rel_total: total,
-        index: j.index,
+        index: j.alias_index,
         lower_subquery_rels: lower,
         hidden_subquery_rels: hidden,
         locks,
@@ -300,89 +301,94 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         order: Vec::new(),
     };
     // use_remote_estimate: the remote server's EXPLAIN of the join
-    if let Some(pcx) = (j.est.fdw.as_deref()).filter(|_| info.o.use_remote_estimate) {
-        let sql = select_sql(j.cat, &info, j.target, None).sql;
-        let r = super::remote_estimate(pcx, rels[0].1, &sql)?;
+    if info.o.use_remote_estimate {
+        let sql = select_sql(cx, &info, planner, None).sql;
+        let Some(r) = remote_estimate(cx, planner, &rels[0].1, &sql)? else {
+            return Ok(Vec::new());
+        };
         let startup = r.startup + local_cost.startup;
         let total = r.total + local_cost.per_tuple * r.rows;
         (info.rel_startup, info.rel_total, info.retrieved) = (startup, total, r.rows);
-        path = super::add_transfer(&info.o, cp, r.rows, startup, total);
-        path.rows = Some((clamp_row_est(r.rows * local_sel), r.width));
+        path = add_transfer(&info.o, cp, r.rows, startup, total);
+        path.rows = Some(fdw::clamp_row_est(r.rows * local_sel));
+        path.width = Some(r.width);
     }
-    Some((Rc::new(info), path))
+    let mut out = Vec::new();
+    for keys in j.useful_pathkeys {
+        if let Some(p) = sorted_join(cx, j, &info, keys, &rels)? {
+            out.push(p);
+        }
+    }
+    out.insert(0, path_of(info, path));
+    Ok(out)
 }
 
 /// `add_paths_with_pathkeys_for_rel` of a join relation: its path sorted
 /// on `keys` (`estimate_path_cost_size` with pathkeys).
-pub(super) fn sorted_join(
-    j: &JoinRel,
-    private: &RelPrivate,
-    keys: &[(Vec<&Expr>, Oid, bool)],
-) -> Option<(RelPrivate, ForeignPath)> {
-    let info: &RelInfo = private.downcast_ref()?;
-    let mut rels = Vec::new();
-    base_rels(info, &mut rels);
-    let cx = Ctx {
-        cat: j.cat,
-        xact: None,
-        relid: 0,
-        exts: &info.o.extensions,
-        qualify: 0,
-        rels: &rels,
-        subqs: &[],
-        upper: false,
+fn sorted_join(
+    cx: &dyn Cx,
+    j: &fdw::JoinRel,
+    info: &RelInfo,
+    keys: &[fdw::PathKey],
+    rels: &[(usize, ForeignTable)],
+) -> Result<Option<fdw::ForeignPath>> {
+    let dcx = Ctx {
+        rels,
+        ..Ctx::new(cx, &rels[0].1, &info.o.extensions)
     };
     // is_foreign_pathkey: a shippable member outside the semi joins'
     // inner sides (find_em_for_rel), a built-in sort operator
+    let hidden: Vec<usize> = info.hidden_subquery_rels.iter().copied().collect();
+    let Some(order) = sort_order(&dcx, keys, &hidden) else {
+        return Ok(None);
+    };
     let mut sorted = info.clone();
-    for (ems, sortop, nulls_first) in keys {
-        let em = ems.iter().find(|e| {
-            (e.vars().iter()).all(|v| !info.hidden_subquery_rels.contains(&v.varno))
-                && deparse::is_foreign_expr(&cx, e)
-        })?;
-        if *sortop >= 10000 {
-            return None;
-        }
-        sorted.order.push(((*em).clone(), *sortop, *nulls_first));
-    }
-    let path = match j.est.fdw.as_deref().filter(|_| info.o.use_remote_estimate) {
-        Some(pcx) => {
-            let sql = select_sql(j.cat, &sorted, j.target, None).sql;
-            let r = super::remote_estimate(pcx, rels[0].1, &sql)?;
-            let local =
-                j.cp.qual_cost(j.cat, &info.local_conds, &|_| Default::default());
-            let mut p = super::add_transfer(
+    sorted.order = order;
+    let mut path = match info.o.use_remote_estimate {
+        true => {
+            let sql = select_sql(cx, &sorted, j.planner, None).sql;
+            let Some(r) = remote_estimate(cx, j.planner, &rels[0].1, &sql)? else {
+                return Ok(None);
+            };
+            let local = j.planner.qual_cost(&info.local_conds);
+            let mut p = add_transfer(
                 &info.o,
-                j.cp,
+                &j.costs,
                 r.rows,
                 r.startup + local.startup,
                 r.total + local.per_tuple * r.rows,
             );
-            let sel = (j.est).selectivity(&info.local_conds.iter().collect::<Vec<_>>(), j.lvl);
-            p.rows = Some((clamp_row_est(r.rows * sel), r.width));
+            let sel = j.planner.selectivity(&info.local_conds);
+            p.rows = Some(fdw::clamp_row_est(r.rows * sel));
+            p.width = Some(r.width);
             p
         }
-        None => {
-            let m = super::upper::SORT_MULTIPLIER;
+        false => {
+            let m = super::SORT_MULTIPLIER;
             let startup = info.rel_startup * m;
             let total = startup + (info.rel_total - info.rel_startup) * m;
-            super::add_transfer(&info.o, j.cp, info.retrieved, startup, total)
+            add_transfer(&info.o, &j.costs, info.retrieved, startup, total)
         }
     };
-    Some((Rc::new(sorted), path))
+    path.pathkeys = keys.to_vec();
+    Ok(Some(path_of(sorted, path)))
 }
 
 /// What deparsing a statement collects: parameters and their `$n` marks.
 struct Out<'p> {
-    cat: &'p CatalogSnapshot,
+    cx: &'p dyn Cx,
     exts: &'p [Oid],
     /// `None`: placeholders for the parameters (an EXPLAIN's).
     params: Option<&'p mut Vec<Expr>>,
     marks: Vec<(usize, usize)>,
-    target: &'p dyn Fn(&BTreeSet<usize>) -> Vec<Expr>,
+    planner: &'p dyn Planner,
 }
 
 impl Out<'_> {
+    fn target(&self, s: &BTreeSet<usize>) -> Vec<Expr> {
+        self.planner.target(&s.iter().copied().collect::<Vec<_>>())
+    }
+
     /// The subqueries visible in `info`'s FROM clause, outermost first.
     fn subqs(&self, info: &RelInfo, out: &mut Vec<Subq>) {
         if let Kind::Join {
@@ -398,10 +404,9 @@ impl Out<'_> {
                     out.push(Subq {
                         relids: r.relids.iter().copied().collect(),
                         index: r.index,
-                        cols: (self.target)(&r.relids)
-                            .iter()
+                        cols: (self.target(&r.relids).iter())
                             .filter_map(|e| match e {
-                                Expr::Var(v) => Some((v.varno, v.varattno)),
+                                Expr::Var(v) => Some((v.rti, v.attno)),
                                 _ => None,
                             })
                             .collect(),
@@ -415,27 +420,17 @@ impl Out<'_> {
 
     /// Deparse `exprs` (ANDed or a comma list) in `info`'s context.
     fn exprs(&mut self, buf: &mut String, info: &RelInfo, exprs: &[Expr], conds: bool) {
-        let mut rels = Vec::new();
-        base_rels(info, &mut rels);
+        let rels = rels_of(info);
         let single = rels.len() == 1;
         let mut subqs = Vec::new();
         self.subqs(info, &mut subqs);
-        let cx = Ctx {
-            cat: self.cat,
-            xact: None,
-            relid: rels.first().map_or(0, |r| r.1),
-            exts: self.exts,
-            qualify: 0,
+        let dcx = Ctx {
             rels: if single { &[] } else { &rels },
             subqs: &subqs,
-            upper: false,
+            ..Ctx::new(self.cx, &rels[0].1, self.exts)
         };
-        let mut d = Expr2Sql {
-            cx: &cx,
-            buf: std::mem::take(buf),
-            params: self.params.as_deref_mut(),
-            marks: std::mem::take(&mut self.marks),
-        };
+        let mut d = Expr2Sql::new(&dcx, std::mem::take(buf), self.params.as_deref_mut());
+        d.marks = std::mem::take(&mut self.marks);
         if conds {
             d.conditions(exprs);
         } else {
@@ -453,9 +448,8 @@ impl Out<'_> {
         self.marks = d.marks;
     }
 
-    /// `deparseSelectStmtForRel` of a join or base relation (`tlist`: its
-    /// explicit target list; `None`: a subquery's, its relation's
-    /// columns).
+    /// `deparseSelectStmtForRel` of a join or base relation, `tlist` its
+    /// target list.
     fn select(&mut self, buf: &mut String, info: &RelInfo, tlist: &[Expr]) {
         buf.push_str("SELECT ");
         self.exprs(buf, info, tlist, false);
@@ -482,31 +476,30 @@ impl Out<'_> {
         alias: bool,
         additional: &mut Vec<String>,
     ) {
-        let Kind::Join {
-            jointype,
-            outer,
-            inner,
-            joinclauses,
-            outer_sub,
-            inner_sub,
-        } = &info.kind
-        else {
-            let Kind::Base { relid } = info.kind else {
-                unreachable!()
-            };
-            buf.push_str(&deparse::relation(self.cat, relid));
-            if alias {
-                buf.push_str(&format!(" r{}", info.relids.first().unwrap_or(&0)));
+        let (jointype, outer, inner, joinclauses, outer_sub, inner_sub) = match &info.kind {
+            Kind::Base { table } => {
+                buf.push_str(&deparse::relation(table));
+                if alias {
+                    buf.push_str(&format!(" r{}", info.relids.first().unwrap_or(&0)));
+                }
+                return;
             }
-            return;
+            Kind::Join {
+                jointype,
+                outer,
+                inner,
+                joinclauses,
+                outer_sub,
+                inner_sub,
+            } => (*jointype, outer, inner, joinclauses, *outer_sub, *inner_sub),
         };
         let mut add_o = Vec::new();
         let mut add_i = Vec::new();
         let mut o_sql = String::new();
-        self.range_tbl_ref(&mut o_sql, outer, *outer_sub, &mut add_o);
+        self.range_tbl_ref(&mut o_sql, outer, outer_sub, &mut add_o);
         let mut i_sql = String::new();
-        self.range_tbl_ref(&mut i_sql, inner, *inner_sub, &mut add_i);
-        if *jointype == JoinType::Semi {
+        self.range_tbl_ref(&mut i_sql, inner, inner_sub, &mut add_i);
+        if jointype == JoinType::Semi {
             let mut s = format!("EXISTS (SELECT NULL FROM {i_sql}");
             if !joinclauses.is_empty() || !add_i.is_empty() {
                 s.push_str(" WHERE ");
@@ -524,7 +517,7 @@ impl Out<'_> {
         } else {
             buf.push_str(&format!(
                 "({o_sql} {} JOIN {i_sql} ON ",
-                jointype_name(*jointype)
+                jointype_name(jointype)
             ));
             if joinclauses.is_empty() {
                 buf.push_str("(TRUE)");
@@ -550,7 +543,7 @@ impl Out<'_> {
         if !sub {
             return self.from(buf, info, true, add);
         }
-        let cols = (self.target)(&info.relids);
+        let cols = self.target(&info.relids);
         buf.push('(');
         self.select(buf, info, &cols);
         buf.push(')');
@@ -564,16 +557,10 @@ impl Out<'_> {
 
 /// `postgresGetForeignPlan` of a join relation: `fdw_private` is (SQL,
 /// retrieved attnums (none), fetch_size, "", `$n` marks, relations, the
-/// output columns' types).
-pub(super) fn plan(
-    cat: &CatalogSnapshot,
-    private: &RelPrivate,
-    target: &dyn Fn(&BTreeSet<usize>) -> Vec<Expr>,
-) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
-    let info: &RelInfo = private.downcast_ref().expect("postgres_fdw join");
+/// output columns' types, the locking clause's length, subqueries).
+pub(super) fn plan(cx: &dyn Cx, info: &RelInfo, planner: &dyn Planner) -> fdw::RelPlan {
     let mut params = Vec::new();
-    let d = select_sql(cat, info, target, Some(&mut params));
-    let marks: Vec<String> = (d.marks.iter()).map(|(o, n)| format!("{o}:{n}")).collect();
+    let d = select_sql(cx, info, planner, Some(&mut params));
     let types: Vec<String> = (d.tlist.iter())
         .map(|e| format!("{}:{}", e.typ(), e.typmod()))
         .collect();
@@ -582,13 +569,18 @@ pub(super) fn plan(
         String::new(),
         info.o.fetch_size.to_string(),
         String::new(),
-        marks.join(","),
+        super::marks_text(&d.marks),
         info.name.clone(),
         types.join(","),
         d.lock_len.to_string(),
         encode_subqs(&d.subqs),
     ];
-    (info.local_conds.clone(), private, params)
+    fdw::RelPlan {
+        local_quals: info.local_conds.clone(),
+        private,
+        exprs: params,
+        tlist: d.tlist,
+    }
 }
 
 /// A join's remote query ([`select_sql`]).
@@ -606,51 +598,36 @@ struct Deparsed {
 /// `deparseSelectStmtForRel` of a join relation, its locking clause
 /// included; `params`: `None` for placeholders (a remote EXPLAIN's).
 fn select_sql(
-    cat: &CatalogSnapshot,
+    cx: &dyn Cx,
     info: &RelInfo,
-    target: &dyn Fn(&BTreeSet<usize>) -> Vec<Expr>,
+    planner: &dyn Planner,
     params: Option<&mut Vec<Expr>>,
 ) -> Deparsed {
-    // build_tlist_to_deparse: the columns returned, then the ones the
-    // local conditions read
-    let mut tlist = target(&info.relids);
-    for c in &info.local_conds {
-        for v in c.vars() {
-            let e = Expr::Var(v.clone());
-            if v.varlevelsup == 0 && !tlist.contains(&e) {
-                tlist.push(e);
-            }
-        }
-    }
     let mut out = Out {
-        cat,
+        cx,
         exts: &info.o.extensions,
         params,
         marks: Vec::new(),
-        target,
+        planner,
     };
+    // build_tlist_to_deparse: the columns returned, then the ones the
+    // local conditions read
+    let mut tlist = out.target(&info.relids);
+    for v in info.local_conds.iter().flat_map(|c| c.vars()) {
+        let e = Expr::Var(v.clone());
+        if v.levelsup == 0 && !tlist.contains(&e) {
+            tlist.push(e);
+        }
+    }
     let mut sql = String::new();
     out.select(&mut sql, info, &tlist);
     // appendOrderByClause
     for (k, (e, sortop, nulls_first)) in info.order.iter().enumerate() {
         sql.push_str(if k == 0 { " ORDER BY " } else { ", " });
         out.exprs(&mut sql, info, std::slice::from_ref(e), false);
-        let cx = Ctx {
-            cat,
-            xact: None,
-            relid: 0,
-            exts: &[],
-            qualify: 0,
-            rels: &[],
-            subqs: &[],
-            upper: false,
-        };
-        let mut d = Expr2Sql {
-            cx: &cx,
-            buf: std::mem::take(&mut sql),
-            params: None,
-            marks: Vec::new(),
-        };
+        let rels = rels_of(info);
+        let dcx = Ctx::new(cx, &rels[0].1, &[]);
+        let mut d = Expr2Sql::new(&dcx, std::mem::take(&mut sql), None);
         d.order_suffix(*sortop, e.typ(), *nulls_first);
         sql = d.buf;
     }
@@ -711,12 +688,7 @@ pub(super) fn decode_subqs(s: &str) -> Vec<Subq> {
 
 /// `postgresExplainForeignScan`'s `Relations`: the range table indexes in
 /// `raw` replaced by the relations' names.
-pub(super) fn relations(
-    cat: &CatalogSnapshot,
-    raw: &str,
-    verbose: bool,
-    names: &dyn Fn(usize) -> (Oid, String),
-) -> String {
+pub(super) fn relations(cx: &dyn Cx, raw: &str, es: &dyn ExplainState) -> String {
     let mut out = String::new();
     let mut chars = raw.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
@@ -733,24 +705,40 @@ pub(super) fn relations(
             chars.next();
         }
         let rti: usize = raw[at..end].parse().unwrap_or(0);
-        let (relid, refname) = names(rti);
-        let rel = cat.rel(relid);
-        let relname = rel.map_or("", |r| r.relname.as_str());
-        if verbose {
-            let nsp = rel
-                .and_then(|r| cat.namespace(r.relnamespace))
-                .map_or("", |n| n.nspname.as_str());
+        let (relid, refname) = es.rte(rti).unwrap_or_default();
+        let (nsp, relname) = cx
+            .foreign_table(relid)
+            .map_or_else(|_| (String::new(), String::new()), |t| (t.schema, t.name));
+        if es.verbose() {
             out.push_str(&format!(
                 "{}.{}",
-                deparse::quote_ident(nsp),
-                deparse::quote_ident(relname)
+                deparse::quote_ident(&nsp),
+                deparse::quote_ident(&relname)
             ));
         } else {
-            out.push_str(&deparse::quote_ident(relname));
+            out.push_str(&deparse::quote_ident(&relname));
         }
         if refname != relname {
             out.push_str(&format!(" {}", deparse::quote_ident(&refname)));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subqs_round_trip() {
+        let s = vec![Subq {
+            relids: vec![1, 2],
+            index: 4,
+            cols: vec![(1, 1), (2, 3)],
+        }];
+        let back = decode_subqs(&encode_subqs(&s));
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].index, &back[0].cols), (4, &s[0].cols));
+        assert_eq!(back[0].relids, vec![1, 2]);
+    }
 }

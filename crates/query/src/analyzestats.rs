@@ -313,10 +313,7 @@ pub(crate) fn analyze_rel(
         // the wrapper's AcquireSampleRowsFunc, and AnalyzeForeignTable's pages
         let r = crate::fdw::routine_by_relid(cat, relid)?;
         let cx = crate::copy::bare_cx(ctx);
-        let pages = match r.analyze_pages(&cx, relid)? {
-            Some(p) => p,
-            None => r.analyze_table(cat, relid)?.unwrap_or(0),
-        };
+        let pages = r.analyze_table(&cx, relid)?.unwrap_or(0);
         let (rows, total) = r.acquire_sample_rows(&cx, relid, targrows)?;
         fdw_notices = cx.notices.take();
         (pages as i32, rows, total, 0.0)
