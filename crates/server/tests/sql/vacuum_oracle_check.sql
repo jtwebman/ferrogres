@@ -82,3 +82,8 @@ select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fcl;
 select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fat;
 -- P1-141: per-backend insert target blocks
 select pg_relation_size('tbk') / 8192 as blocks, (select ctid from tbk where a = 0);
+-- P1-141: hint bits set by CREATE INDEX
+select t_infomask & 3840 as hints, count(*)
+  from generate_series(0, (pg_relation_size('hb') / 8192)::int - 1) b,
+       heap_page_items(get_raw_page('hb', b))
+  group by 1 order by 1;

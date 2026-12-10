@@ -116,3 +116,11 @@ vacuum tbk;
 insert into tbk select g, repeat('c', 1500) from generate_series(1, 12) g;
 \c
 insert into tbk values (0, 'new');
+-- P1-141: CREATE INDEX's heap scan sets hint bits (HeapTupleSatisfiesVacuum):
+-- committed and aborted inserters (no other scan reads hb first)
+create table hb (a int4, t text) with (autovacuum_enabled = off);
+insert into hb select g, md5(g::text) from generate_series(1, 2000) g;
+begin;
+insert into hb select g, 'x' from generate_series(1, 300) g;
+rollback;
+create index hb_a on hb (a);
