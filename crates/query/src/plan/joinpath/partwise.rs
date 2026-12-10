@@ -828,6 +828,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             en: self.en,
             // (child joins of partitions: the hooks see their relations)
             jadv: self.jadv,
+            epq: self.epq,
             env: self.env,
             scanrels: self.scanrels,
             inh_rels: self.inh_rels,

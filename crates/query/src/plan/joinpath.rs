@@ -2137,6 +2137,9 @@ struct FdwRel {
     est: Option<Est>,
     /// A join's path with pathkeys: its remote query sorts.
     sorted: bool,
+    /// A join's local join path EvalPlanQual rechecks a row with
+    /// (`fdw_outerpath`).
+    epq: Option<Rc<Shape>>,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -2201,6 +2204,9 @@ struct Solver<'s, 'a> {
     env: &'s Env<'a>,
     /// The level as planner hooks see it, when there are any.
     jadv: Option<&'s ext::hooks::QueryLevel>,
+    /// EvalPlanQual may recheck the joins' rows (UPDATE, DELETE, row
+    /// marks): a foreign join keeps a local join path for it.
+    epq: bool,
     /// The tables whose parameterized index scans a nested loop can use.
     scanrels: &'s HashMap<usize, ScanRel<'a>>,
     /// The inheritance parents whose parameterized Appends it can use.
@@ -4894,6 +4900,7 @@ impl<'a> Solver<'_, 'a> {
                     .collect();
                 let rows = cheapest(&list).est.rows;
                 let made = self.fdw_join_rel(
+                    &list,
                     (&o, &i),
                     (&sides.0.1, &sides.1.1),
                     &jrels,
@@ -5932,6 +5939,7 @@ impl<'a> Solver<'_, 'a> {
             private,
             est: None,
             sorted: false,
+            epq: None,
         })
     }
 
@@ -5954,6 +5962,7 @@ impl<'a> Solver<'_, 'a> {
         };
         let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
         let Some((fr, paths)) = self.fdw_join_rel(
+            &list[..],
             (o, i),
             (&rels[a].relids, &rels[b].relids),
             &rels[j].relids,
@@ -6011,6 +6020,7 @@ impl<'a> Solver<'_, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn fdw_join_rel(
         &self,
+        local: &[Path],
         (o, i): (&FdwRel, &FdwRel),
         (o_rels, i_rels): (&BTreeSet<usize>, &BTreeSet<usize>),
         jrels: &BTreeSet<usize>,
@@ -6022,6 +6032,21 @@ impl<'a> Solver<'_, 'a> {
         if o.server != i.server || !self.req(jrels).is_empty() || self.covers_scope(jrels) {
             return None;
         }
+        // postgres_fdw's GetExistingLocalJoinPath: the cheapest local join
+        // path, its foreign join inputs replaced by their own local paths
+        let epq = match self.epq {
+            false => None,
+            true => {
+                let p = (local.iter())
+                    .filter(|p| matches!(&*p.shape, Shape::Join { req, .. } if req.is_empty()))
+                    .min_by(|a, b| {
+                        (a.disabled, a.est.total)
+                            .partial_cmp(&(b.disabled, b.est.total))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })?;
+                Some(epq_shape(&p.shape))
+            }
+        };
         let cat = self.est.cat;
         let routine = crate::fdw::routine_by_relid(cat, o.relid).ok()?;
         // (a class-made clause as whichever made it first built it, as
@@ -6078,6 +6103,7 @@ impl<'a> Solver<'_, 'a> {
                     private,
                     est: Some(est),
                     sorted: !keys.is_empty(),
+                    epq: epq.clone(),
                 };
                 let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
                 let path = Path {
@@ -8046,6 +8072,8 @@ impl Planner<'_, '_> {
                     en: env.enable,
                     env,
                     jadv: jadv.as_ref(),
+                    epq: matches!(q.command_type, CmdType::Update | CmdType::Delete)
+                        || !q.row_marks.is_empty(),
                     scanrels: &scanrels,
                     inh_rels: &inh_rels,
                     ppaths: RefCell::default(),
@@ -8862,6 +8890,39 @@ struct Builder<'b> {
     scoped: &'b [(usize, BTreeSet<usize>)],
 }
 
+/// Local join path `s` with its foreign join inputs replaced by their
+/// local join paths (`GetExistingLocalJoinPath`).
+fn epq_shape(s: &Rc<Shape>) -> Rc<Shape> {
+    let local = |s: &Rc<Shape>| match &**s {
+        Shape::Foreign(fr, ..) => fr.epq.clone().unwrap_or_else(|| s.clone()),
+        _ => s.clone(),
+    };
+    match &**s {
+        Shape::Join {
+            method,
+            jointype,
+            outer,
+            inner,
+            conds,
+            joinqual,
+            qual,
+            unique,
+            req,
+        } => Rc::new(Shape::Join {
+            method: method.clone(),
+            jointype: *jointype,
+            outer: local(outer),
+            inner: local(inner),
+            conds: conds.clone(),
+            joinqual: joinqual.clone(),
+            qual: qual.clone(),
+            unique: *unique,
+            req: req.clone(),
+        }),
+        _ => s.clone(),
+    }
+}
+
 /// Column `c` is needed above a foreign join of `s` (`needed_above`, but
 /// not for a column only a whole row reads: the join returns that row).
 fn fdw_needed(attr_needed: &super::AttrNeeded, c: &(usize, i16), s: &BTreeSet<usize>) -> bool {
@@ -9384,6 +9445,7 @@ impl Builder<'_> {
                 async_capable: false,
             }),
             cost: (est.startup, est.total, est.rows),
+            outer: fr.epq.as_ref().map(|s| Box::new(self.build(s))),
         }
     }
 

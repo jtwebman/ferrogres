@@ -6847,7 +6847,11 @@ impl Planner<'_, '_> {
                 plan = project_below_gather(cat, project_set(cat, proj)?);
             }
             // postgres_fdw's add_foreign_final_paths: a foreign scan doing
-            // the whole query locks its rows itself (remotely)
+            // the whole query locks its rows itself (remotely); its final
+            // path has no local join plan
+            if !q.row_marks.is_empty() && crate::fdw::scans_all(&plan) {
+                crate::fdw::drop_outer(&mut plan);
+            }
             if !q.row_marks.is_empty() && !crate::fdw::scans_all(&plan) {
                 // create_lockrows_path, under the LIMIT
                 let marks = (q.row_marks.iter().enumerate())
@@ -7110,6 +7114,7 @@ impl Planner<'_, '_> {
                 qual,
                 fdw: Box::new(gp.scan),
                 cost: gp.cost,
+                outer: None,
             })),
         })
     }
@@ -7265,9 +7270,12 @@ impl Planner<'_, '_> {
             let mut leaf = leaf.clone();
             match &mut leaf {
                 Plan::SeqScan { fdw: Some(f), .. } => **f = new,
-                Plan::ForeignRel { fdw, cost, .. } => {
+                Plan::ForeignRel {
+                    fdw, cost, outer, ..
+                } => {
                     **fdw = new;
                     *cost = c;
+                    *outer = None;
                 }
                 _ => unreachable!(),
             }

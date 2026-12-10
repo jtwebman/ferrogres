@@ -470,6 +470,17 @@ pub(crate) fn scans_all(mut p: &crate::nodes::Plan) -> bool {
         || matches!(p, Plan::ForeignRel { tlist, .. } if tlist.is_empty())
 }
 
+/// [`scans_all`]'s foreign join without its local join plan (an upper
+/// relation's path has none).
+pub(crate) fn drop_outer(p: &mut crate::nodes::Plan) {
+    use crate::nodes::Plan;
+    match p {
+        Plan::Result { child: Some(c), .. } => drop_outer(c),
+        Plan::ForeignRel { outer, .. } => *outer = None,
+        _ => {}
+    }
+}
+
 /// Is `child`, the input of a ModifyTable, a direct modify scan?
 pub(crate) fn is_direct(child: &crate::nodes::Plan) -> bool {
     matches!(child, crate::nodes::Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_some())
