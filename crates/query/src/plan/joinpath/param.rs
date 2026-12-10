@@ -180,7 +180,10 @@ impl<'a> Solver<'_, 'a> {
         src: &BTreeSet<usize>,
         sjs: &[Sj],
     ) {
+        // (an outer side reading the inner one LATERAL: no nested loop,
+        // as add_paths)
         if op.is_empty() && ip.is_empty()
+            || !self.req(s.orels).is_disjoint(s.irels)
             || s.grouped_inner
             || !matches!(
                 s.jointype,

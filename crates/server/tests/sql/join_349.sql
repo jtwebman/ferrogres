@@ -293,3 +293,83 @@ select x0.f1, (select count(*) from j9_big t1 left join
      left join j9_q t4 on t2.a = t4.q2)
   on t1.a = t2.b) from j9_x x0 order by 1;
 rollback;
+-- P1-349d: a nestloop parameter PlaceHolderVar whose ph_eval_at mentions an
+-- outer join computed in the rels supplying the parameters is computed in
+-- the left path (paramassign.c identify_current_nestloop_params)
+create table j9_one ();
+insert into j9_one default values;
+analyze j9_one;
+explain (verbose, costs off)
+select v.k from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true
+where v.k > s.x;
+select v.k from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true
+where v.k > s.x;
+explain (verbose, costs off)
+select v.k, g from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true,
+  lateral generate_series(v.k, 1) g
+where v.k > s.x;
+select v.k, g from (select 1) d
+  left join (select t1.f1, 1 from j9_i4 t1, j9_one t2
+               left join j9_one t3 on true) s(x, y) on true
+  left join lateral (select s.y from j9_one t4) v(k) on true,
+  lateral generate_series(v.k, 1) g
+where v.k > s.x order by 2;
+-- PHVs containing SubLinks: each copy in a LATERAL subquery gets its own
+-- (unused) InitPlan; the PHV is computed at the nestloop's left scan and
+-- again where all of ph_eval_at is joined
+explain (verbose, costs off)
+select *
+from j9_q i8
+  inner join
+    (select (select true) as x
+       from j9_i4 i4, lateral (select i4.f1 as y limit 1) ss1
+       where i4.f1 = 0) ss2 on true
+  right join (select false as z) ss3 on true,
+  lateral (select i8.q2 as q2l where x limit 1) ss4
+where i8.q2 = 123;
+select *
+from j9_q i8
+  inner join
+    (select (select true) as x
+       from j9_i4 i4, lateral (select i4.f1 as y limit 1) ss1
+       where i4.f1 = 0) ss2 on true
+  right join (select false as z) ss3 on true,
+  lateral (select i8.q2 as q2l where x limit 1) ss4
+where i8.q2 = 123;
+explain (verbose, costs off)
+select *
+from j9_q i8
+  inner join
+    (select (select true) as x
+       from j9_i4 i4, lateral (select 1 as y limit 1) ss1
+       where i4.f1 = 0) ss2 on true
+  right join (select false as z) ss3 on true,
+  lateral (select i8.q2 as q2l where x limit 1) ss4
+where i8.q2 = 123;
+-- a lateral PlaceHolderVar evaluated at a function scan: the LATERAL
+-- subquery is pulled up, the PHV follows the scan's columns
+create table j9_emp (id int, code int);
+insert into j9_emp values (1, 10), (2, 20), (3, null);
+analyze j9_emp;
+explain (verbose, costs off)
+select * from j9_emp t2 left join
+    lateral (select t2.id as t1id, * from generate_series(1,1) t3) s on true;
+select * from j9_emp t2 left join
+    lateral (select t2.id as t1id, * from generate_series(1,1) t3) s on true order by 1;
+explain (verbose, costs off)
+select * from j9_emp t2 left join
+    lateral (select t2.id + t3 as x, * from generate_series(t2.id,3) t3) s on true;
+select * from j9_emp t2 left join
+    lateral (select t2.id + t3 as x, * from generate_series(t2.id,3) t3) s on true order by 1, 3;
+select * from j9_emp t2 left join
+    lateral (select t2.code as c, * from generate_series(1,2) with ordinality t3(a,b)) s on true
+where s.c is null order by 1, 3;

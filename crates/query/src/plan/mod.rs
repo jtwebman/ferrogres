@@ -1596,6 +1596,29 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         }
         true
     });
+    // (and, for the LATERAL subqueries, once more per copy after the
+    // level's expressions: the RTE pass's preprocess_subquery_phvs; the
+    // nested loop parameter reads the placeholder_list's version
+    // (paramassign.c identify_current_nestloop_params), so these SubPlans
+    // are shown but unused)
+    let mut lat_copies: Vec<Expr> = Vec::new();
+    for rte in &q.rtable {
+        let RteKind::Subquery(sq) = &rte.kind else {
+            continue;
+        };
+        walk_query(sq, 1, &mut |e, d| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == d
+                && v.varattno >= PHV_ATTNO
+                && let Some(p) =
+                    (q.placeholders.iter()).find(|p| (p.rti, p.attno) == (v.varno, v.varattno))
+                && has_sublink(&p.expr)
+            {
+                lat_copies.push(p.expr.clone());
+            }
+            true
+        });
+    }
     for i in first {
         convert_sublinks(g, &mut q.placeholders[i].expr, false)?;
     }
@@ -1603,6 +1626,10 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         for e in q.exprs_mut() {
             let t = top(e);
             convert_sublinks(g, e, t)?;
+        }
+        for mut c in lat_copies {
+            convert_sublinks(g, &mut c, false)?;
+            init_plans_shown(g, &c);
         }
         return Ok(());
     }
@@ -1637,6 +1664,10 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         i = j;
     }
     drop(es);
+    for mut c in lat_copies {
+        convert_sublinks(g, &mut c, false)?;
+        init_plans_shown(g, &c);
+    }
     for (_, r, a, _, mut copies) in g.phv_cols.split_off(base) {
         for c in &copies {
             init_plans_shown(g, c);
@@ -8254,7 +8285,9 @@ impl Planner<'_, '_> {
             return join;
         }
         let phvs = self.join_phvs();
-        joinpath::with_phvs(join, o, i, &phvs, &self.phv_only, &self.scan_only)
+        joinpath::with_phvs(join, o, i, &phvs, &self.phv_only, &self.scan_only, &|_| {
+            true
+        })
     }
 
     /// `e` is the expression of a PlaceHolderVar a join computes.
@@ -8341,10 +8374,13 @@ impl Planner<'_, '_> {
             }
         }
         for (&rti, set) in &mut self.needed {
-            let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
-                continue;
+            let mut cols = match self.q.rte(rti).kind {
+                RteKind::Relation { relid, .. } => {
+                    crate::generated::virtual_columns(self.cat, relid).unwrap_or_default()
+                }
+                RteKind::Function { .. } => Vec::new(),
+                _ => continue,
             };
-            let mut cols = crate::generated::virtual_columns(self.cat, relid).unwrap_or_default();
             for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
                 cols.push((p.attno, p.expr.clone()));
             }
@@ -8454,8 +8490,11 @@ impl Planner<'_, '_> {
         let Some((out, exprs)) = self.virt.get(&rti) else {
             return scan;
         };
-        let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
-            return scan;
+        // (a function scan's too: set_function_size_estimates' reltarget)
+        let relid = match self.q.rte(rti).kind {
+            RteKind::Relation { relid, .. } => relid,
+            RteKind::Function { .. } => 0,
+            _ => return scan,
         };
         // the reltarget: Vars (whole-row ones too) in order of appearance
         // (build_base_rel_tlists), then the PlaceHolderVars
@@ -8487,7 +8526,7 @@ impl Planner<'_, '_> {
             .map(|&a| match exprs.iter().find(|e| e.0 == a) {
                 Some((_, e)) => e.clone(),
                 None => {
-                    let att = self.cat.attribute(relid, a);
+                    let att = (relid != 0).then(|| self.cat.attribute(relid, a)).flatten();
                     crate::analyze::var(
                         rti,
                         a,
