@@ -50,16 +50,14 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     for e in q.exprs_mut() {
         crate::rewrite::sublinks_mut(e, &mut |sq| null_whole_rows(cat, sq));
     }
-    // ponytail: not in UPDATE/DELETE/MERGE (their scans compute no
-    // PlaceHolderVars yet), which keep the ROW
-    if q.command_type != CmdType::Select {
-        return;
-    }
     let mut nulls = BTreeSet::new();
     for n in &q.jointree.fromlist {
         nullable_items(n, false, &mut nulls);
     }
+    // RETURNING of UPDATE/DELETE: the Vars it reads end the target list
+    let extras = super::returning_extras_block(q);
     replace_rows(cat, q, &nulls);
+    super::refresh_returning_extras(q, extras);
 }
 
 /// Whole-row references to the plain tables of a level that joins (after
@@ -89,6 +87,21 @@ fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSe
     if nulls.is_empty() {
         return;
     }
+    // The whole-row ROWs in a placeholder's expression (a pulled-up
+    // subquery's output) stay: the placeholder is computed at the scan
+    // and nulled as a whole, and a placeholder can't read another one there.
+    let mut kept = Vec::new();
+    for (i, p) in q.placeholders.iter_mut().enumerate() {
+        let unit = crate::analyze::null_const(p.expr.typ());
+        kept.push((i, std::mem::replace(&mut p.expr, unit)));
+    }
+    replace_rows_in(cat, q, nulls);
+    for (i, e) in kept {
+        q.placeholders[i].expr = e;
+    }
+}
+
+fn replace_rows_in(cat: &catalog::CatalogSnapshot, q: &mut Query, nulls: &BTreeSet<usize>) {
     // the rows referring to them (one of each, at level 0)
     let mut rows: BTreeMap<usize, RowExpr> = BTreeMap::new();
     map_query_rows(q, 0, &mut |r, d| {
@@ -319,7 +332,7 @@ fn recipe(
             });
             Some(Recipe::Var(v))
         }
-        RteKind::Subquery(_) => {
+        RteKind::Subquery(_) | RteKind::Cte { .. } => {
             let n = q
                 .jointree
                 .fromlist
@@ -494,7 +507,7 @@ fn present(q: &mut Query, n: &JoinNode) -> Option<Expr> {
         JoinNode::Rel(r) => {
             let r = *r;
             let rte = &q.rtable[r - 1];
-            if plain_table(rte) {
+            if plain_table(rte) || matches!(rte.kind, RteKind::Cte { .. }) {
                 Some(placeholder(q, r, bool_const(Some(true))))
             } else if matches!(&rte.kind, RteKind::Subquery(sub) if takes_column(sub)) {
                 Some(add_output(q, r, bool_const(Some(true))))
