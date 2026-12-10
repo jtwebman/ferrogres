@@ -185,6 +185,9 @@ pub struct Cluster {
     wrap_limits_vacuum: std::sync::Mutex<()>,
     /// `pg_database.encoding` by database OID ([`Cluster::db_encoding`]).
     db_encodings: std::sync::RwLock<std::collections::HashMap<Oid, &'static str>>,
+    /// What text a type holds, by (database, type) ([`dbenc::types`]).
+    type_shapes:
+        std::sync::RwLock<std::collections::HashMap<(Oid, Oid), std::sync::Arc<dbenc::Shape>>>,
 }
 
 impl Cluster {
@@ -221,6 +224,7 @@ impl Cluster {
             worker_ids: Default::default(),
             wrap_limits_vacuum: Default::default(),
             db_encodings: Default::default(),
+            type_shapes: Default::default(),
         })
     }
 

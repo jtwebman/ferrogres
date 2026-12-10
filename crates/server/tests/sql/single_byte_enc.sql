@@ -71,3 +71,34 @@ SELECT attname FROM pg_attribute WHERE attrelid = '"tablé"'::regclass AND attnu
 CREATE VIEW vé AS SELECT 'é'::text AS x;
 SELECT * FROM vé;
 SELECT pg_get_viewdef('vé');
+-- P1-350a: text nested in arrays, composites, domains, jsonb, tsvector
+-- (a composite datum carries a per-server attribute version, so those
+-- rows are compared by length and by the bytes of their text)
+SET client_encoding TO 'UTF8';
+CREATE TYPE nc AS (a text, b int, c varchar, d name);
+CREATE DOMAIN dt AS text;
+CREATE DOMAIN dnc AS nc;
+CREATE TABLE n (id int, ar text[], nm name[], vc varchar[], dm dt, js jsonb, ts tsvector, dar dt[]);
+CREATE TABLE ncomp (id int, cp nc, nca nc[], dd dnc);
+INSERT INTO n VALUES (1, ARRAY['café', 'ñandú', NULL, 'x'], ARRAY['naïve'::name, 'zé'], ARRAY['ü'::varchar], 'ü',
+  '{"é": "ü", "z": ["ñ", {"éé": "x", "b": null}], "ü": "é"}', '''café'':1 ''ñandú'':2 ''über'':3 ''ça'':4 ''zebra'':5', ARRAY['é'::dt, 'ü']);
+INSERT INTO n VALUES (2, ARRAY[['é', 'ü'], ['a', 'b']], NULL, NULL, NULL, '"é"', NULL, NULL);
+INSERT INTO ncomp VALUES (1, ROW('é', 1, 'ü', 'ñ'), ARRAY[ROW('é', 2, 'ö', 'å')::nc, NULL, ROW('plain', 3, 'x', 'y')::nc], ROW('ü', 4, 'é', 'ö')::dnc);
+SELECT lp, t_data FROM heap_page_items(get_raw_page('n', 0));
+SELECT lp, length(t_data), position('\xe9'::bytea in t_data) > 0, position('\xc3a9'::bytea in t_data) > 0, position('\xf1'::bytea in t_data) > 0, position('\xc3b1'::bytea in t_data) > 0, position('\xfc'::bytea in t_data) > 0 FROM heap_page_items(get_raw_page('ncomp', 0));
+SELECT * FROM n ORDER BY id;
+SELECT * FROM ncomp;
+SELECT ar[2], octet_length(ar[2]), octet_length(dm), js->>'é', js->'z'->1->>'éé', ts @@ 'café'::tsquery, dar[1] FROM n WHERE id = 1;
+SELECT octet_length((cp).a), octet_length((cp).d::text), (nca[1]).c, octet_length((nca[1]).a), (dd).a FROM ncomp;
+SELECT jsonb_object_keys(js) FROM n WHERE id = 1;
+SELECT lexeme, positions FROM n, unnest(ts) WHERE id = 1;
+SELECT ar, js FROM n WHERE ar @> ARRAY['café'] AND js ? 'é';
+UPDATE n SET ar = ar || 'ß', js = js || '{"ß": "ö"}', ts = ts || '''ß''' WHERE id = 1;
+UPDATE ncomp SET cp = ROW('ß', 5, 'ß', 'ß'), nca = nca || ROW('ß', 1, 'ß', 'ß')::nc;
+SELECT lp, t_data FROM heap_page_items(get_raw_page('n', 0));
+SELECT lp, length(t_data), position('\xdf'::bytea in t_data) > 0, position('\xc39f'::bytea in t_data) > 0 FROM heap_page_items(get_raw_page('ncomp', 0));
+SELECT ar, js, ts FROM n WHERE id = 1;
+SELECT cp, nca FROM ncomp;
+INSERT INTO n (id, ar) VALUES (3, ARRAY['€']);
+INSERT INTO n (id, js) VALUES (4, '{"€": 1}');
+INSERT INTO ncomp (id, cp) VALUES (2, ROW('€', 1, 'x', 'y'));

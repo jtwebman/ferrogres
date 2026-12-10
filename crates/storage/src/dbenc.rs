@@ -3,12 +3,21 @@
 //! in `pg_database.encoding` on disk, converted where heap and btree tuples
 //! are formed and deformed, so pages match stock's. Shared catalogs
 //! (database 0) stay UTF8.
-// ponytail: only the top-level text types below; text inside arrays,
-// composites, jsonb, tsvector, domains over text and extension types
-// (citext) stays UTF8 on disk (it round-trips, but isn't stock's bytes).
+//!
+//! P1-350a: heap tuples also convert text nested in arrays, composites
+//! (records) and domains over text, and jsonb and tsvector values. What a
+//! column's type holds is a [`Shape`], read from `pg_type` / `pg_attribute`
+//! of the relation's database through the cluster (cached in
+//! `Cluster::type_shapes`; a type created and used in the same transaction
+//! resolves too, a missing row is simply left UTF8).
+// ponytail: btree keys convert only the top-level text types (index tuples
+// of array/composite/jsonb columns stay UTF8), as do extension types
+// (citext) and tsquery.
 
+use crate::heap::{HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple};
 use crate::{Attr, Cluster, Oid, Result};
 use std::borrow::Cow;
+use std::sync::Arc;
 use types::Datum;
 
 /// name, text, json, xml, pg_node_tree, bpchar, varchar, cstring (name_ops index keys).
@@ -16,35 +25,332 @@ fn is_text(typid: Oid) -> bool {
     matches!(typid, 19 | 25 | 114 | 142 | 194 | 1042 | 1043 | 2275)
 }
 
-fn needs(a: &Attr, v: &Option<Datum>) -> bool {
-    is_text(a.typid) && v.as_ref().is_some_and(|d| !d.as_bytes().is_ascii())
+const RECORD: Oid = 2249;
+const JSONB: Oid = 3802;
+const TSVECTOR: Oid = 3614;
+
+/// What holds text inside a value of some type.
+#[derive(Debug)]
+pub enum Kind {
+    /// Nothing that depends on the encoding.
+    Plain,
+    /// A text-like string.
+    Text,
+    Jsonb,
+    TsVector,
+    /// An array (element type in its header).
+    Array,
+    /// A composite: its columns, or `None` for `record` (blessed typmod).
+    Row(Option<Arc<[Attr]>>),
 }
 
-/// `d` with its bytes passed through `f`; a `name` (`len` 64) stays
-/// NUL-padded, exactly 64 bytes on disk.
-fn convert(a: &Attr, d: &Datum, disk: bool, f: impl Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Datum> {
-    let b = d.as_bytes();
-    let out = if a.len > 0 {
-        let len = a.len as usize;
-        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        let mut v = f(&b[..n])?;
-        // ponytail: a name whose UTF8 form exceeds NAMEDATALEN stays longer
-        // in memory (namein truncates UTF8 bytes, stock database bytes)
-        if disk {
-            v.truncate(len - 1);
+/// A type's [`Kind`] and storage properties.
+#[derive(Debug)]
+pub struct Shape {
+    pub kind: Kind,
+    pub len: i16,
+    pub byval: bool,
+    pub align: u8,
+}
+
+/// Looks up the [`Shape`] of a type of the relation's database; `None`:
+/// unknown (left as is).
+pub type Types<'a> = &'a dyn Fn(Oid) -> Option<Arc<Shape>>;
+
+/// For callers whose values have no nested types (index tuples).
+pub fn no_types(_: Oid) -> Option<Arc<Shape>> {
+    None
+}
+
+/// The type resolver for database `db`.
+pub fn types(c: &Cluster, db: Oid) -> impl Fn(Oid) -> Option<Arc<Shape>> + '_ {
+    move |t| shape(c, db, t)
+}
+
+fn shape(c: &Cluster, db: Oid, typid: Oid) -> Option<Arc<Shape>> {
+    if db == 0 {
+        return None;
+    }
+    if let Some(s) = c.type_shapes.read().unwrap().get(&(db, typid)) {
+        return Some(s.clone());
+    }
+    let s = Arc::new(read_shape(c, db, typid, 0)?);
+    c.type_shapes
+        .write()
+        .unwrap()
+        .insert((db, typid), s.clone());
+    Some(s)
+}
+
+/// The `pg_type` row of `typid` and, for a composite, its columns, scanned
+/// raw (no encoding conversion: this runs inside it).
+fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
+    use crate::bootstrap::{self, PG_ATTRIBUTE, PG_TYPE};
+    if depth > 8 {
+        return None;
+    }
+    // the database's default tablespace, from pg_database
+    let dbrow = {
+        let loc = c
+            .locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)
+            .ok()?;
+        let desc = bootstrap::desc(bootstrap::PG_DATABASE)?;
+        let ts = desc.iter().position(|a| a.name == "dattablespace")?;
+        let mut found = None;
+        for t in c.scan(loc).ok()? {
+            let v = t
+                .ok()?
+                .deform_with(&desc[..=ts], &mut |_| Ok(Vec::new()))
+                .ok()?;
+            if v[0].as_ref().map(|d| d.as_oid()) == Some(db) {
+                found = Some(crate::Db {
+                    oid: db,
+                    tablespace: v[ts].as_ref()?.as_oid(),
+                });
+            }
         }
-        if v.len() < len {
-            v.resize(len, 0);
-        }
-        v
-    } else if a.len == -2 {
-        // cstring index keys of name_ops get the heap's NUL-padded name
-        f(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])?
-    } else {
-        f(b)?
+        found?
     };
-    Ok(match d {
-        Datum::Toasted(t) => Datum::Toasted(std::sync::Arc::new(types::Toasted {
+    let rows = |relid: Oid, name: &str, pick: &dyn Fn(&[Attr], &[Option<Datum>]) -> bool| {
+        let loc = c.locator(Some(dbrow), relid, name, 0, 0).ok()?;
+        let desc = bootstrap::desc(relid)?;
+        let mut out = Vec::new();
+        for t in c.scan(loc).ok()? {
+            let v = t.ok()?.deform_with(&desc, &mut |_| Ok(Vec::new())).ok()?;
+            if pick(&desc, &v) {
+                out.push(v);
+            }
+        }
+        Some((desc, out))
+    };
+    let col = |desc: &[Attr], n: &str| desc.iter().position(|a| a.name == n).unwrap();
+    let (desc, mut r) = rows(PG_TYPE, "pg_type", &|_, v| {
+        v[0].as_ref().map(|d| d.as_oid()) == Some(typid)
+    })?;
+    let v = r.pop()?;
+    let get = |n: &str| v[col(&desc, n)].as_ref();
+    let len = get("typlen")?.as_i16();
+    let (byval, align) = (get("typbyval")?.as_bool(), get("typalign")?.as_char());
+    let (typtype, elem) = (get("typtype")?.as_char(), get("typelem")?.as_oid());
+    let base = |kind| {
+        Some(Shape {
+            kind,
+            len,
+            byval,
+            align,
+        })
+    };
+    match (typid, typtype) {
+        (RECORD, _) => return base(Kind::Row(None)),
+        (JSONB, _) => return base(Kind::Jsonb),
+        (TSVECTOR, _) => return base(Kind::TsVector),
+        (t, _) if is_text(t) => return base(Kind::Text),
+        (_, b'd') => return read_shape(c, db, get("typbasetype")?.as_oid(), depth + 1),
+        (_, b'c') => {
+            let relid = get("typrelid")?.as_oid();
+            let (ad, mut cols) = rows(PG_ATTRIBUTE, "pg_attribute", &|d, v| {
+                v[0].as_ref().map(|x| x.as_oid()) == Some(relid)
+                    && v[col(d, "attnum")].as_ref().is_some_and(|x| x.as_i16() > 0)
+            })?;
+            let g = |v: &[Option<Datum>], n: &str| v[col(&ad, n)].clone().unwrap();
+            cols.sort_by_key(|v| g(v, "attnum").as_i16());
+            let attrs: Vec<Attr> = cols
+                .iter()
+                .map(|v| {
+                    let dropped = g(v, "attisdropped").as_bool();
+                    Attr {
+                        name: String::from_utf8_lossy(g(v, "attname").as_bytes())
+                            .trim_end_matches('\0')
+                            .to_string(),
+                        typid: if dropped {
+                            0
+                        } else {
+                            g(v, "atttypid").as_oid()
+                        },
+                        len: g(v, "attlen").as_i16(),
+                        byval: g(v, "attbyval").as_bool(),
+                        align: g(v, "attalign").as_char(),
+                        storage: g(v, "attstorage").as_char(),
+                    }
+                })
+                .collect();
+            return base(Kind::Row(Some(attrs.into())));
+        }
+        _ => {}
+    }
+    base(if len == -1 && elem != 0 && typtype == b'b' {
+        Kind::Array
+    } else {
+        Kind::Plain
+    })
+}
+
+/// Conversion state: one direction, one database encoding.
+struct Cx<'a> {
+    c: Option<&'a Cluster>,
+    enc: &'static str,
+    disk: bool,
+    ty: Types<'a>,
+}
+
+impl Cx<'_> {
+    fn text(&self, f: &[u8]) -> Result<Vec<u8>> {
+        if self.disk {
+            types::mb::to_server(self.enc, f)
+        } else {
+            types::mb::from_server(self.enc, f)
+        }
+    }
+
+    /// The converted value of type `typid` (stored as `len`), `None` if
+    /// unchanged.
+    fn value(&self, typid: Oid, len: i16, d: &Datum) -> Result<Option<Vec<u8>>> {
+        if matches!(d, Datum::ByVal(_)) || d.as_bytes().is_ascii() {
+            return Ok(None);
+        }
+        let b = d.as_bytes();
+        if is_text(typid) {
+            return self.string(len, b).map(Some);
+        }
+        let Some(sh) = (self.ty)(typid) else {
+            return Ok(None);
+        };
+        Ok(Some(match &sh.kind {
+            Kind::Plain => return Ok(None),
+            Kind::Text => self.string(sh.len, b)?,
+            Kind::Jsonb => types::jsonb::transcode(
+                b,
+                self.disk,
+                &|s| types::mb::to_server(self.enc, s.as_bytes()),
+                &|s| {
+                    String::from_utf8(types::mb::from_server(self.enc, s)?).map_err(|_| {
+                        errors::error!(errors::sqlstate::DATA_CORRUPTED, "invalid jsonb value")
+                    })
+                },
+            )?,
+            Kind::TsVector => types::tsearch::tsvector::transcode(b, &|w| self.text(w))?,
+            Kind::Array => return self.array(b),
+            Kind::Row(attrs) => return self.row(b, attrs.as_deref()),
+        }))
+    }
+
+    /// A string stored with `attlen` `len`; a `name` (`len` 64) stays
+    /// NUL-padded, exactly 64 bytes on disk.
+    fn string(&self, len: i16, b: &[u8]) -> Result<Vec<u8>> {
+        if len > 0 {
+            let len = len as usize;
+            let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            let mut v = self.text(&b[..n])?;
+            // ponytail: a name whose UTF8 form exceeds NAMEDATALEN stays longer
+            // in memory (namein truncates UTF8 bytes, stock database bytes)
+            if self.disk {
+                v.truncate(len - 1);
+            }
+            if v.len() < len {
+                v.resize(len, 0);
+            }
+            Ok(v)
+        } else if len == -2 {
+            // cstring index keys of name_ops get the heap's NUL-padded name
+            self.text(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
+        } else {
+            self.text(b)
+        }
+    }
+
+    fn array(&self, b: &[u8]) -> Result<Option<Vec<u8>>> {
+        use types::array::{Array, Elem};
+        if b.len() < 12 || types::array::ndim(b) == 0 {
+            return Ok(None);
+        }
+        let et = types::array::elemtype(b);
+        let Some(es) = (self.ty)(et) else {
+            return Ok(None);
+        };
+        if matches!(es.kind, Kind::Plain) {
+            return Ok(None);
+        }
+        let e = Elem {
+            typ: et,
+            len: es.len,
+            byval: es.byval,
+            align: es.align,
+            delim: b',',
+        };
+        let mut a = Array::decode(b, &e)?;
+        for it in a.items.iter_mut().flatten() {
+            if let Some(v) = self.value(et, es.len, it)? {
+                *it = Datum::from_bytes(v);
+            }
+        }
+        Ok(Some(a.encode(&e).as_bytes().to_vec()))
+    }
+
+    fn row(&self, b: &[u8], attrs: Option<&[Attr]>) -> Result<Option<Vec<u8>>> {
+        // header: typmod, typid, t_ctid, natts, infomask (after the varlena header)
+        if b.len() < 18 {
+            return Ok(None);
+        }
+        let typid = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        let owned: Arc<[Attr]>;
+        let desc: &[Attr] = if typid == RECORD {
+            let typmod = i32::from_le_bytes(b[0..4].try_into().unwrap());
+            let Some(d) = self.c.and_then(|c| c.record_types.lookup(typmod)) else {
+                return Ok(None);
+            };
+            owned = d;
+            &owned
+        } else {
+            match (self.ty)(typid).as_deref() {
+                Some(Shape {
+                    kind: Kind::Row(Some(a)),
+                    ..
+                }) => {
+                    owned = a.clone();
+                    &owned
+                }
+                _ => match attrs {
+                    Some(a) => a,
+                    None => return Ok(None),
+                },
+            }
+        };
+        let mut tup = vec![0u8; 4];
+        tup.extend_from_slice(b);
+        let t = HeapTuple::parse(tup, (0, 0), 0)?;
+        let mut vals = t.deform_with(desc, &mut |_| Ok(Vec::new()))?;
+        let mut changed = false;
+        for (a, v) in desc.iter().zip(vals.iter_mut()) {
+            if a.typid == 0 {
+                continue;
+            }
+            if let Some(d) = v.as_ref()
+                && let Some(n) = self.value(a.typid, a.len, d)?
+            {
+                *v = Some(Datum::from_bytes(n));
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let mut new = crate::heap::form_tuple(desc, &vals)?;
+        new[4..18].copy_from_slice(&b[0..14]);
+        let im = u16::from_le_bytes([new[20], new[21]]) | HEAP_XMAX_COMMITTED | HEAP_XMAX_INVALID;
+        new[20..22].copy_from_slice(&im.to_le_bytes());
+        Ok(Some(new[4..].to_vec()))
+    }
+}
+
+/// Whether `a`'s value `v` may hold text to convert.
+fn needs(a: &Attr, v: &Option<Datum>) -> bool {
+    (is_text(a.typid) || (!a.byval && a.typid != 0))
+        && v.as_ref().is_some_and(|d| !d.as_bytes().is_ascii())
+}
+
+fn rebuild(d: &Datum, out: Vec<u8>) -> Datum {
+    match d {
+        Datum::Toasted(t) => Datum::Toasted(Arc::new(types::Toasted {
             bytes: out.into(),
             size: t.size,
             method: t.method,
@@ -52,7 +358,19 @@ fn convert(a: &Attr, d: &Datum, disk: bool, f: impl Fn(&[u8]) -> Result<Vec<u8>>
             toastrelid: t.toastrelid,
         })),
         _ => Datum::from_bytes(out),
-    })
+    }
+}
+
+fn run(cx: &Cx, desc: &[Attr], values: &mut [Option<Datum>]) -> Result<()> {
+    for (a, v) in desc.iter().zip(values.iter_mut()) {
+        if needs(a, v) {
+            let d = v.as_ref().unwrap();
+            if let Some(out) = cx.value(a.typid, a.len, d)? {
+                *v = Some(rebuild(d, out));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The encoding text of relations in database `db` is stored in.
@@ -64,6 +382,8 @@ pub fn of(c: &Cluster, db: Oid) -> &'static str {
 /// only asked when some text value isn't ASCII).
 pub fn to_disk<'a>(
     enc: impl FnOnce() -> &'static str,
+    c: Option<&Cluster>,
+    ty: Types,
     desc: &[Attr],
     values: &'a [Option<Datum>],
 ) -> Result<Cow<'a, [Option<Datum>]>> {
@@ -75,18 +395,21 @@ pub fn to_disk<'a>(
         return Ok(Cow::Borrowed(values));
     }
     let mut out = values.to_vec();
-    for (a, v) in desc.iter().zip(out.iter_mut()) {
-        if needs(a, v) {
-            let d = v.as_ref().unwrap();
-            *v = Some(convert(a, d, true, |b| types::mb::to_server(enc, b))?);
-        }
-    }
+    let cx = Cx {
+        c,
+        enc,
+        disk: true,
+        ty,
+    };
+    run(&cx, desc, &mut out)?;
     Ok(Cow::Owned(out))
 }
 
 /// Deformed `values` with text in encoding `enc()` back in UTF8.
 pub fn from_disk(
     enc: impl FnOnce() -> &'static str,
+    c: Option<&Cluster>,
+    ty: Types,
     desc: &[Attr],
     values: &mut [Option<Datum>],
 ) -> Result<()> {
@@ -97,13 +420,13 @@ pub fn from_disk(
     if !types::mb::stored_differently(enc) {
         return Ok(());
     }
-    for (a, v) in desc.iter().zip(values.iter_mut()) {
-        if needs(a, v) {
-            let d = v.as_ref().unwrap();
-            *v = Some(convert(a, d, false, |b| types::mb::from_server(enc, b))?);
-        }
-    }
-    Ok(())
+    let cx = Cx {
+        c,
+        enc,
+        disk: false,
+        ty,
+    };
+    run(&cx, desc, values)
 }
 
 #[cfg(test)]
@@ -132,21 +455,29 @@ mod tests {
             Some(Datum::from_bytes(name.clone())),
             Some(Datum::from_bytes(&b"\xc3\xa9"[..])),
         ];
-        let disk = to_disk(|| "WIN1252", &desc, &vals).unwrap().into_owned();
+        let disk = to_disk(|| "WIN1252", None, &no_types, &desc, &vals)
+            .unwrap()
+            .into_owned();
         assert_eq!(disk[0].as_ref().unwrap().as_bytes(), b"\x80uro \xe9");
         let n = disk[1].as_ref().unwrap().as_bytes();
         assert_eq!((n.len(), &n[..6]), (64, &b"na\xefve\0"[..]));
         assert_eq!(disk[2].as_ref().unwrap().as_bytes(), b"na\xefve");
         assert_eq!(disk[3], vals[3], "bytea is not text");
         let mut back = disk.clone();
-        from_disk(|| "WIN1252", &desc, &mut back).unwrap();
+        from_disk(|| "WIN1252", None, &no_types, &desc, &mut back).unwrap();
         assert_eq!(back[..2], vals[..2]);
         assert!(
-            to_disk(|| "LATIN1", &desc, &vals).is_err(),
+            to_disk(|| "LATIN1", None, &no_types, &desc, &vals).is_err(),
             "€ is not LATIN1"
         );
         let ascii = [Some(Datum::from_bytes(&b"abc"[..]))];
-        let r = to_disk(|| panic!("ASCII needs no encoding"), &desc[..1], &ascii);
+        let r = to_disk(
+            || panic!("ASCII needs no encoding"),
+            None,
+            &no_types,
+            &desc[..1],
+            &ascii,
+        );
         assert!(matches!(r, Ok(Cow::Borrowed(_))));
     }
 }

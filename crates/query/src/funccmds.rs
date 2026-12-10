@@ -916,7 +916,13 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
             let mut v = storage::nbtree::deform(t, &atts, atts.len())?;
             let c = self.cluster()?;
             let db = host_locator(rel)?.db;
-            storage::dbenc::from_disk(|| storage::dbenc::of(c, db), &atts, &mut v)?;
+            storage::dbenc::from_disk(
+                || storage::dbenc::of(c, db),
+                None,
+                &storage::dbenc::no_types,
+                &atts,
+                &mut v,
+            )?;
             Ok(ext::host::opt_datums(&v))
         })())
     }
