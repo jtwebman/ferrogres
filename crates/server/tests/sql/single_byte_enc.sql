@@ -143,3 +143,32 @@ SELECT n FROM hix WHERE n = 'ñandú';
 SELECT b FROM hix WHERE b = 'über';
 RESET enable_seqscan;
 RESET enable_bitmapscan;
+-- P1-350b: btree keys of array/composite/jsonb columns in the database
+-- encoding (composite keys compared past their type header); jsonb orders
+-- and hashes by the stored bytes, keys in their stored (length, bytes) order
+SET client_encoding TO 'UTF8';
+CREATE TABLE bk (ar text[], cp nc, js jsonb);
+INSERT INTO bk VALUES (ARRAY['é', 'b'], ROW('ü', 1, 'é', 'ñ'), '{"é": "ü"}'), (ARRAY['z'], ROW('a', 2, 'b', 'c'), '{"a": 1}'), (ARRAY['ÿ'], ROW('ÿ', 3, 'x', 'y'), '{"ÿ": 1, "z": 2}');
+CREATE INDEX bka ON bk (ar);
+CREATE INDEX bkc ON bk (cp);
+CREATE INDEX bkj ON bk (js);
+SELECT itemoffset, data FROM bt_page_items('bka', 1);
+SELECT itemoffset, substr(data, 25) FROM bt_page_items('bkc', 1);
+SELECT itemoffset, data FROM bt_page_items('bkj', 1);
+SET enable_seqscan = off;
+SELECT ar FROM bk WHERE ar > ARRAY['a'] ORDER BY ar;
+SELECT cp FROM bk WHERE cp = ROW('ü', 1, 'é', 'ñ')::nc;
+SELECT js FROM bk WHERE js = '{"é": "ü"}';
+RESET enable_seqscan;
+CREATE TABLE jo (js jsonb, ja jsonb[]);
+INSERT INTO jo SELECT x, ARRAY[x] FROM unnest(ARRAY['"é"', '"ab"', '"z"', '{"é": 1, "ab": 2}', '{"abc": 1, "é": 2}', '{"ab": 1, "é": 2, "x": 3}', '["é", "ab"]', '["ab", "é"]']::jsonb[]) x;
+SELECT jsonb_typeof(js), jsonb_hash(js), jsonb_hash_extended(js, 3) FROM jo ORDER BY js;
+SELECT jsonb_hash(ja[1]) FROM jo ORDER BY ja;
+SELECT '{"é": 1}'::jsonb < '{"ab": 1}'::jsonb, jsonb_cmp('{"é": 1}', '{"ab": 1}'), jsonb_cmp('"é"', '"a"'), '["é"]'::jsonb > '["ab"]';
+CREATE INDEX joh ON jo USING hash (js);
+SELECT ctid, data FROM hash_page_items(get_raw_page('joh', 1)) ORDER BY ctid;
+CREATE TABLE jp (js jsonb) PARTITION BY HASH (js);
+CREATE TABLE jp0 PARTITION OF jp FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE jp1 PARTITION OF jp FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO jp SELECT js FROM jo;
+SELECT tableoid::regclass, jsonb_hash(js) FROM jp ORDER BY js;
