@@ -2820,7 +2820,8 @@ impl<'a> Solver<'_, 'a> {
     /// `paraminfo_get_equal_hashops` over a parameterized path's join
     /// clauses: their outer-side expressions, and whether to compare them
     /// bytewise (a clause that isn't a hashable equality).
-    fn clause_keys(&self, clauses: &[usize], orels: &BTreeSet<usize>) -> Option<(Vec<Expr>, bool)> {
+    // matches src/backend/optimizer/path/joinpath.c paraminfo_get_equal_hashops
+    fn clause_keys(&self, clauses: &[usize], s: &JoinSides) -> Option<(Vec<Expr>, bool)> {
         let mut keys: Vec<Expr> = Vec::new();
         let mut binary = false;
         for &c in clauses {
@@ -2831,10 +2832,17 @@ impl<'a> Solver<'_, 'a> {
                 return None;
             }
             binary |= !self.hashop[c];
-            let k = op.args.iter().find(|a| {
-                let v = varnos(a);
-                !v.is_empty() && v.is_subset(orels)
-            })?;
+            // clause_sides_match_join: one side the outer relations', the
+            // other the inner ones' (not a SubPlan reading the outer side
+            // too: its other Params would be no key)
+            let (a, b) = (varnos(&op.args[0]), varnos(&op.args[1]));
+            let k = if !a.is_empty() && a.is_subset(s.orels) && b.is_disjoint(s.orels) {
+                &op.args[0]
+            } else if !b.is_empty() && b.is_subset(s.orels) && a.is_disjoint(s.orels) {
+                &op.args[1]
+            } else {
+                return None;
+            };
             if !keys.contains(k) {
                 keys.push(k.clone());
             }
@@ -4288,7 +4296,7 @@ impl<'a> Solver<'_, 'a> {
             let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
             let ck = match pp.clauses.is_empty() {
                 true => Some((Vec::new(), false)),
-                false => self.clause_keys(&pp.clauses, s.orels),
+                false => self.clause_keys(&pp.clauses, s),
             };
             // (memoize_add_cache_key: lateral keys are compared bytewise)
             let Some((mut keys, binary)) = ck.filter(|_| !blocked) else {
@@ -4581,7 +4589,7 @@ impl<'a> Solver<'_, 'a> {
                     // (get_memoize_path, as add_paths)
                     let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
                     if !blocked
-                        && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+                        && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s)
                         && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
                     {
                         let e = cp.nestloop_ex(
