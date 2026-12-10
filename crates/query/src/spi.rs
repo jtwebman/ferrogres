@@ -882,8 +882,8 @@ impl<'a> Spi<'a> {
     }
 
     /// [`Self::execute`] with the catalogs `cat` the plan was last found
-    /// still valid with ([`Self::recheck`]), which run-time name lookups
-    /// (regclassin) see; the plan's own may predate DDL it survived.
+    /// still valid with ([`Self::recheck`]): the plan's own may predate DDL
+    /// it survived (or a function ran), which run-time lookups must see.
     pub fn execute_in(
         &self,
         plan: &SpiPlan,

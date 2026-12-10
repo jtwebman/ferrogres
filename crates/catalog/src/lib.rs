@@ -1432,6 +1432,24 @@ impl CatalogSnapshot {
         v.sort_by_key(|i| i.inhseqno);
         v.into_iter().map(|i| i.inhparent).collect()
     }
+    /// Whether a composite type's columns differ in `now` from `self`
+    /// (ALTER TYPE ... ATTRIBUTE). A cached expression keeps the row
+    /// layout (datum version) it was built with, as stock's cached
+    /// ExprState does, so it runs with `self`'s catalogs then.
+    pub fn composite_attrs_changed(&self, now: &CatalogSnapshot) -> bool {
+        let comp: std::collections::HashSet<Oid> = (self.rows.class.iter())
+            .filter(|c| c.relkind == b'c')
+            .map(|c| c.oid)
+            .collect();
+        !comp.is_empty()
+            && (self.rows.attribute.iter())
+                .filter(|a| comp.contains(&a.attrelid))
+                .ne(now
+                    .rows
+                    .attribute
+                    .iter()
+                    .filter(|a| comp.contains(&a.attrelid)))
+    }
     /// Whether a plan made with `self` over relations `rels` is still good
     /// with `now` (plancache.c `PlanCacheRelCallback`: only invalidations
     /// of the relations a plan uses reach it). Changes that leave it good:

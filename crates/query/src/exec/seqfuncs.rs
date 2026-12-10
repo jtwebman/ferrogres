@@ -481,9 +481,10 @@ fn text_regclass(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
             ));
         }
     };
-    let relid = cx
-        .io
-        .cat
+    let now = cx.io.current_catalog();
+    let relid = now
+        .as_deref()
+        .unwrap_or(cx.io.cat)
         .range_var_get_relid(cx.io.sp, cat, schema, rel, false)?;
     Ok(relid.map(Datum::from_oid))
 }

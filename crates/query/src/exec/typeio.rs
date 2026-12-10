@@ -57,6 +57,16 @@ pub struct IoCx<'a> {
     pub env: Option<Env<'a>>,
 }
 
+impl IoCx<'_> {
+    /// The catalogs a name lookup at execution sees (RangeVarGetRelid reads
+    /// the syscache): the session's current ones, not the plan's, which
+    /// keep an older snapshot when the plan survived DDL or a function
+    /// running it made DDL.
+    pub fn current_catalog(&self) -> Option<std::sync::Arc<CatalogSnapshot>> {
+        self.env.and_then(|e| e.session.catalog.borrow().clone())
+    }
+}
+
 /// A `DateTimeConfig` with the defaults, for callers with no session.
 pub fn default_dt() -> &'static types::DateTimeConfig {
     static D: std::sync::LazyLock<types::DateTimeConfig> =
@@ -450,7 +460,12 @@ pub(crate) fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
             ));
         }
     };
-    match cx.cat.range_var_get_relid(cx.sp, cat, schema, rel, true)? {
+    let now = cx.current_catalog();
+    match now
+        .as_deref()
+        .unwrap_or(cx.cat)
+        .range_var_get_relid(cx.sp, cat, schema, rel, true)?
+    {
         Some(r) => Ok(r),
         None => Err(error!(
             sqlstate::UNDEFINED_TABLE,
