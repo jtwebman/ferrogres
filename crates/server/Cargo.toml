@@ -20,6 +20,10 @@ storage = { path = "../storage" }
 types = { path = "../types" }
 wire = { path = "../wire" }
 
+[features]
+# the xml type and SQL/XML functions (stock built --with-libxml)
+xml = ["query/xml"]
+
 [dev-dependencies]
 difftest = { path = "../difftest" }
 # the test-only procedural language for the stock tests (testpl*.sql)

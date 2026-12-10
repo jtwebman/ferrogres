@@ -719,19 +719,36 @@ impl<'a> Reader<'a> {
                 syn: self.coalesce_syn()?,
             }),
             "XMLEXPR" => {
-                if self.int("op")? != 7 {
-                    return Err(self.bad()); // only IS_DOCUMENT so far
-                }
-                for f in ["name", "named_args", "arg_names"] {
-                    self.skip_field(f)?;
-                }
-                let args = self.list_field("args", Reader::expr)?;
-                for f in ["xmloption", "indent", "type", "typmod"] {
-                    self.skip_field(f)?;
-                }
+                use parser::ast::XmlExprOp as O;
+                let op = match self.int("op")? {
+                    0 => O::Concat,
+                    1 => O::Element,
+                    2 => O::Forest,
+                    3 => O::Parse,
+                    4 => O::Pi,
+                    5 => O::Root,
+                    6 => O::Serialize,
+                    7 => O::Document,
+                    _ => return Err(self.bad()),
+                };
+                let name = self.opt_string("name")?;
+                let mut args = self.list_field("named_args", Reader::expr)?;
+                self.expect(":arg_names")?;
+                let arg_names = self.strings()?;
+                args.extend(self.list_field("args", Reader::expr)?);
+                let xmloption = match self.int("xmloption")? {
+                    0 => parser::ast::XmlOptionType::Document,
+                    _ => parser::ast::XmlOptionType::Content,
+                };
                 Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
-                    op: parser::ast::XmlExprOp::Document,
+                    op,
+                    name,
+                    arg_names,
                     args,
+                    xmloption,
+                    indent: self.boolean("indent")?,
+                    typ: self.oid("type")?,
+                    typmod: self.int("typmod")?,
                     location: self.location()?,
                 }))
             }

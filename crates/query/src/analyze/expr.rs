@@ -315,29 +315,8 @@ impl ParseState<'_> {
             Node::JsonSerializeExpr(j) => self.transform_json_serialize_expr(j),
             Node::JsonIsPredicate(p) => self.transform_json_is_predicate(p),
             Node::JsonFuncExpr(f) => self.transform_json_func_expr(f),
-            // transformXmlExpr, IS_DOCUMENT only so far
-            Node::XmlExpr(x) if x.op == ast::XmlExprOp::Document => {
-                let a = self.transform_expr(&x.args[0])?;
-                let a = self.cx.coerce_to_specific_type(a, 142, "IS DOCUMENT")?;
-                Ok(Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
-                    op: x.op,
-                    args: vec![a],
-                    location: Loc(x.location),
-                })))
-            }
-            // XMLFOREST: analyzed so execution reports NO_XML_SUPPORT as stock
-            // without libxml does (xmlmap_1.out); no deparse.
-            Node::XmlExpr(x) if x.op == ast::XmlExprOp::Forest => {
-                let args = (x.named_args.iter())
-                    .filter_map(|t| t.val.as_ref())
-                    .map(|v| self.transform_expr(v))
-                    .collect::<Result<_>>()?;
-                Ok(Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
-                    op: x.op,
-                    args,
-                    location: Loc(x.location),
-                })))
-            }
+            Node::XmlExpr(x) => self.transform_xml_expr(x),
+            Node::XmlSerialize(x) => self.transform_xml_serialize(x),
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,
@@ -387,6 +366,120 @@ impl ParseState<'_> {
                 Ok(v) => mk(types::typoid::BIT, -1, Datum::from_bytes(v)),
                 Err(e) => Err(self.pos(e, c.location)),
             },
+        }
+    }
+
+    /// matches src/backend/parser/parse_expr.c transformXmlExpr
+    fn transform_xml_expr(&mut self, x: &ast::XmlExpr) -> Result<Expr> {
+        use ast::XmlExprOp as O;
+        let name = x.name.as_deref().map(|n| xml_name(n, false)).transpose()?;
+        let mut args = Vec::new();
+        let mut arg_names: Vec<String> = Vec::new();
+        for r in &x.named_args {
+            let val = r.val.as_ref().expect("XML named argument");
+            let e = self.transform_expr(val)?;
+            let argname = match (&r.name, val) {
+                (Some(n), _) => xml_name(n, false)?,
+                (None, Node::ColumnRef(_)) => xml_name(&super::target::figure_colname(val), true)?,
+                _ => {
+                    let e = if x.op == O::Element {
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "unnamed XML attribute value must be a column reference"
+                        )
+                    } else {
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "unnamed XML element value must be a column reference"
+                        )
+                    };
+                    return Err(self.pos(e, r.location));
+                }
+            };
+            if x.op == O::Element && arg_names.contains(&argname) {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "XML attribute name \"%s\" appears more than once", argname
+                    ),
+                    r.location,
+                ));
+            }
+            args.push(e);
+            arg_names.push(argname);
+        }
+        for (i, a) in x.args.iter().enumerate() {
+            let e = self.transform_expr(a)?;
+            let xml = types::typoid::XML;
+            let target = match x.op {
+                O::Concat => Some((xml, "XMLCONCAT")),
+                O::Element | O::Serialize => None,
+                O::Forest => Some((xml, "XMLFOREST")),
+                O::Parse if i == 0 => Some((TEXT, "XMLPARSE")),
+                O::Parse => {
+                    args.push(self.cx.coerce_to_boolean(e, "XMLPARSE")?);
+                    continue;
+                }
+                O::Pi => Some((TEXT, "XMLPI")),
+                O::Root if i == 0 => Some((xml, "XMLROOT")),
+                O::Root if i == 1 => Some((TEXT, "XMLROOT")),
+                O::Root => Some((INT4, "XMLROOT")),
+                O::Document => Some((xml, "IS DOCUMENT")),
+            };
+            args.push(match target {
+                Some((t, what)) => self.cx.coerce_to_specific_type(e, t, what)?,
+                None => e,
+            });
+        }
+        Ok(Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
+            op: x.op,
+            name,
+            arg_names,
+            args,
+            xmloption: x.xmloption,
+            indent: x.indent,
+            typ: types::typoid::XML,
+            typmod: -1,
+            location: Loc(x.location),
+        })))
+    }
+
+    /// matches src/backend/parser/parse_expr.c transformXmlSerialize
+    fn transform_xml_serialize(&mut self, xs: &ast::XmlSerialize) -> Result<Expr> {
+        let a = self.transform_expr(&xs.expr)?;
+        let a = self
+            .cx
+            .coerce_to_specific_type(a, types::typoid::XML, "XMLSERIALIZE")?;
+        let (typ, typmod) = self.typename_type_id_and_mod(&xs.type_name)?;
+        let x = Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
+            op: ast::XmlExprOp::Serialize,
+            name: None,
+            arg_names: Vec::new(),
+            args: vec![a],
+            xmloption: xs.xmloption,
+            indent: xs.indent,
+            typ,
+            typmod,
+            location: Loc(xs.location),
+        }));
+        match self.cx.coerce_to_target_type(
+            x,
+            TEXT,
+            typ,
+            typmod,
+            CoercionContext::Implicit,
+            CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(e) => Ok(e),
+            None => Err(self.pos(
+                error!(
+                    sqlstate::CANNOT_COERCE,
+                    "cannot cast XMLSERIALIZE result to %s",
+                    self.cx.format_type(typ)
+                ),
+                xs.location,
+            )),
         }
     }
 
@@ -1843,5 +1936,21 @@ fn record_columns_in(
             }
         }
         _ => None,
+    }
+}
+
+/// `map_sql_identifier_to_xml_name(ident, fully_escaped, false)`, which
+/// without libxml is NO_XML_SUPPORT.
+fn xml_name(ident: &str, fully_escaped: bool) -> Result<String> {
+    #[cfg(feature = "xml")]
+    return Ok(xml::map_sql_identifier_to_xml_name(
+        ident,
+        fully_escaped,
+        false,
+    ));
+    #[cfg(not(feature = "xml"))]
+    {
+        let _ = (ident, fully_escaped);
+        Err(crate::exec::typeio::no_xml_support())
     }
 }

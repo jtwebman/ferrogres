@@ -94,6 +94,8 @@ mod strfuncs;
 mod text;
 pub mod tid;
 pub mod tsearch;
+#[cfg(feature = "xml")]
+pub mod xmltype;
 #[rustfmt::skip]
 mod libc_ctype_tables;
 #[rustfmt::skip]
@@ -184,6 +186,7 @@ pub mod typoid {
     pub const PG_SNAPSHOT: Oid = 5038;
     pub const OID8: Oid = 6437;
     pub const JSON: Oid = 114;
+    pub const XML: Oid = 142;
     pub const JSONB: Oid = 3802;
     pub const JSONPATH: Oid = 4072;
     pub const TSVECTOR: Oid = 3614;
@@ -555,6 +558,8 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
         ),
         TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
         JSON | JSONB | JSONPATH => return json_io(typ),
+        #[cfg(feature = "xml")]
+        XML => xmltype::io(),
         TSVECTOR | TSQUERY => return tsearch_io(typ),
         POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
         TID | XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID

@@ -10,6 +10,11 @@ errors = { path = "../errors" }
 parser = { path = "../parser" }
 regex = { path = "../regex" }
 uca = { path = "../uca" }
+xml = { path = "../xml", optional = true }
+
+[features]
+# the xml type (stock built --with-libxml)
+xml = ["dep:xml"]
 
 [dev-dependencies]
 difftest = { path = "../difftest" }

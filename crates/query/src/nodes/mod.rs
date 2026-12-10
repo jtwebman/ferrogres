@@ -97,16 +97,35 @@ pub enum Expr {
     JsonIsPredicate(Box<JsonIsPredicate>),
     /// JSON_EXISTS / JSON_QUERY / JSON_VALUE (`JsonExpr`).
     JsonExpr(Box<JsonExpr>),
-    /// `xml IS DOCUMENT` (`XmlExpr`; the other XML ops aren't analyzed yet).
+    /// XMLELEMENT, XMLCONCAT, ..., `IS DOCUMENT` (`XmlExpr`).
     XmlExpr(Box<XmlExpr>),
 }
 
-/// `XmlExpr`, so far only `IS_DOCUMENT` (one xml argument, boolean result).
+/// `XmlExpr`. `args` holds the named arguments (XMLATTRIBUTES or XMLFOREST
+/// items, one per `arg_names` entry) followed by the plain ones; upstream
+/// keeps them in two lists (`named_args`, `args`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct XmlExpr {
     pub op: parser::ast::XmlExprOp,
+    /// The XML name of `NAME foo` (XMLELEMENT, XMLPI).
+    pub name: Option<String>,
+    pub arg_names: Vec<String>,
     pub args: Vec<Expr>,
+    pub xmloption: parser::ast::XmlOptionType,
+    pub indent: bool,
+    /// XMLSERIALIZE's target type and typmod (else xml, -1).
+    pub typ: Oid,
+    pub typmod: i32,
     pub location: Loc,
+}
+
+impl XmlExpr {
+    pub fn named_args(&self) -> &[Expr] {
+        &self.args[..self.arg_names.len()]
+    }
+    pub fn plain_args(&self) -> &[Expr] {
+        &self.args[self.arg_names.len()..]
+    }
 }
 
 /// `JsonBehavior`: `expr` is the value (`None` for ERROR); `coerce` says to
@@ -841,8 +860,12 @@ impl Expr {
             Expr::ScalarArrayOp(_) | Expr::Bool(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => {
                 types::typoid::BOOL
             }
-            Expr::XmlExpr(x) if x.op == parser::ast::XmlExprOp::Forest => 142,
-            Expr::XmlExpr(_) => types::typoid::BOOL,
+            // exprType: IS DOCUMENT is boolean, XMLSERIALIZE text, the rest xml
+            Expr::XmlExpr(x) => match x.op {
+                parser::ast::XmlExprOp::Document => types::typoid::BOOL,
+                parser::ast::XmlExprOp::Serialize => types::typoid::TEXT,
+                _ => types::typoid::XML,
+            },
             Expr::Relabel(r) => r.resulttype,
             Expr::Collate(c) => c.arg.typ(),
             Expr::Returning(r) => r.retexpr.typ(),
@@ -986,10 +1009,13 @@ impl Expr {
             Expr::Func(f) => f.funccollid,
             Expr::NamedArg(n) => n.arg.collation(),
             Expr::Op(o) => o.opcollid,
+            // XMLSERIALIZE's text has the default collation; xml and
+            // boolean have none
+            Expr::XmlExpr(x) if x.op == parser::ast::XmlExprOp::Serialize => 100,
+            Expr::XmlExpr(_) => 0,
             Expr::ScalarArrayOp(_)
             | Expr::Bool(_)
             | Expr::NullTest(_)
-            | Expr::XmlExpr(_)
             | Expr::BooleanTest(_)
             | Expr::NextValue(_)
             | Expr::GroupingFunc(_)
@@ -1052,7 +1078,7 @@ impl Expr {
             Expr::Op(o) => leftmost(o.location.0, list(&o.args)),
             Expr::ScalarArrayOp(o) => leftmost(o.location.0, list(&o.args)),
             Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
-            Expr::XmlExpr(x) => leftmost(x.location.0, list(&x.args)),
+            Expr::XmlExpr(x) => leftmost(x.location.0, list(x.plain_args())),
             Expr::Relabel(r) => leftmost(r.location.0, r.arg.location()),
             Expr::Collate(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Returning(r) => r.retexpr.location(),

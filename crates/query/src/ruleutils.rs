@@ -321,11 +321,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                     | WindowFunc(_)
                     | Case(_)
             ) || matches!(p, Op(o) if o.kind == OpKind::NullIf)
+                || matches!(p, XmlExpr(x) if x.op != parser::ast::XmlExprOp::Document)
         };
         match node {
             Var(_) | Const(_) | Param(_) | CoerceToDomainValue(_) => true,
             Row(r) if whole_row_var(r).is_some() => true,
             JsonConstructor(_) | JsonExpr(_) => true,
+            XmlExpr(x) if x.op != parser::ast::XmlExprOp::Document => true,
             JsonValueExpr(j) => self.is_simple(&j.raw_expr, node),
             SubscriptingRef(_) | Array(_) | Coalesce(_) | MinMax(_) | SqlValueFunction(_)
             | NextValue(_) | Aggref(_) | WindowFunc(_) | Func(_) | Case(_) => true,
@@ -336,7 +338,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             Collate(_) => false,
             FieldSelect(_) => !matches!(parent, FieldSelect(_)),
             Op(o) if o.kind == OpKind::NullIf => true,
-            Op(_) | SubLink(_) | NullTest(_) | BooleanTest(_) | JsonIsPredicate(_) => {
+            Op(_) | SubLink(_) | NullTest(_) | BooleanTest(_) | JsonIsPredicate(_) | XmlExpr(_) => {
                 if self.pretty.paren
                     && let Op(po) = parent
                     && po.kind == OpKind::Op
@@ -385,6 +387,20 @@ impl<'a, 'b> Dp<'a, 'b> {
             },
             _ => false,
         }
+    }
+
+    fn xml_expr(&mut self, x: &crate::nodes::XmlExpr, e: &Expr) {
+        let mut buf = std::mem::take(&mut self.buf);
+        let t = self.type_name(x.typ, x.typmod);
+        deparse_xml_expr(&mut buf, x, self.pretty.paren, &t, &mut |buf, a, how| {
+            std::mem::swap(buf, &mut self.buf);
+            match how {
+                XmlArg::Expr(show) => self.expr(a, show),
+                XmlArg::Paren => self.expr_paren(a, false, e),
+            }
+            std::mem::swap(buf, &mut self.buf);
+        });
+        self.buf = buf;
     }
 
     /// `get_rule_expr_paren`.
@@ -1237,17 +1253,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             Expr::JsonConstructor(c) => self.json_constructor(c),
             Expr::JsonExpr(j) => self.json_expr(j, showimplicit),
-            // matches src/backend/utils/adt/ruleutils.c get_rule_expr T_XmlExpr (IS_DOCUMENT)
-            Expr::XmlExpr(x) => {
-                if !self.pretty.paren {
-                    self.buf.push('(');
-                }
-                self.expr_paren(&x.args[0], false, e);
-                self.buf.push_str(" IS DOCUMENT");
-                if !self.pretty.paren {
-                    self.buf.push(')');
-                }
-            }
+            Expr::XmlExpr(x) => self.xml_expr(x, e),
             Expr::JsonIsPredicate(p) => {
                 if !self.pretty.paren {
                     self.buf.push('(');
@@ -1323,8 +1329,141 @@ fn looks_like_function(e: &Expr) -> bool {
         | Expr::Aggref(_)
         | Expr::WindowFunc(_) => true,
         Expr::Op(o) => o.kind == OpKind::NullIf,
+        Expr::XmlExpr(x) => x.op != parser::ast::XmlExprOp::Document,
         _ => false,
     }
+}
+
+/// How [`deparse_xml_expr`] wants an argument printed: `get_rule_expr`
+/// with showimplicit, or `get_rule_expr_paren`.
+pub(crate) enum XmlArg {
+    Expr(bool),
+    Paren,
+}
+
+/// matches src/backend/utils/adt/ruleutils.c get_rule_expr T_XmlExpr; `arg`
+/// prints an argument, `type_name` is XMLSERIALIZE's target type.
+pub(crate) fn deparse_xml_expr(
+    buf: &mut String,
+    x: &crate::nodes::XmlExpr,
+    pretty_paren: bool,
+    type_name: &str,
+    arg: &mut dyn FnMut(&mut String, &Expr, XmlArg),
+) {
+    use parser::ast::{XmlExprOp as O, XmlOptionType};
+    buf.push_str(match x.op {
+        O::Concat => "XMLCONCAT(",
+        O::Element => "XMLELEMENT(",
+        O::Forest => "XMLFOREST(",
+        O::Parse => "XMLPARSE(",
+        O::Pi => "XMLPI(",
+        O::Root => "XMLROOT(",
+        O::Serialize => "XMLSERIALIZE(",
+        // postfix test, like IS NULL: not self-delimiting
+        O::Document if !pretty_paren => "(",
+        O::Document => "",
+    });
+    if matches!(x.op, O::Parse | O::Serialize) {
+        buf.push_str(if x.xmloption == XmlOptionType::Document {
+            "DOCUMENT "
+        } else {
+            "CONTENT "
+        });
+    }
+    let mut needcomma = false;
+    if let Some(n) = &x.name {
+        buf.push_str("NAME ");
+        buf.push_str(&quote(&xml_name_to_sql(n)));
+        needcomma = true;
+    }
+    if !x.arg_names.is_empty() {
+        if x.op != O::Forest {
+            if needcomma {
+                buf.push_str(", ");
+            }
+            buf.push_str("XMLATTRIBUTES(");
+            needcomma = false;
+        }
+        for (a, n) in x.named_args().iter().zip(&x.arg_names) {
+            if needcomma {
+                buf.push_str(", ");
+            }
+            arg(buf, a, XmlArg::Expr(true));
+            buf.push_str(" AS ");
+            buf.push_str(&quote(&xml_name_to_sql(n)));
+            needcomma = true;
+        }
+        if x.op != O::Forest {
+            buf.push(')');
+        }
+    }
+    let args = x.plain_args();
+    if !args.is_empty() {
+        if needcomma {
+            buf.push_str(", ");
+        }
+        match x.op {
+            O::Parse => {
+                arg(buf, &args[0], XmlArg::Expr(true));
+                let preserve = matches!(&args[1], Expr::Const(c)
+                    if c.value.as_ref().is_some_and(|d| d.as_bool()));
+                buf.push_str(if preserve {
+                    " PRESERVE WHITESPACE"
+                } else {
+                    " STRIP WHITESPACE"
+                });
+            }
+            O::Root => {
+                arg(buf, &args[0], XmlArg::Expr(true));
+                buf.push_str(", VERSION ");
+                match &args[1] {
+                    Expr::Const(c) if c.value.is_none() => buf.push_str("NO VALUE"),
+                    v => arg(buf, v, XmlArg::Expr(false)),
+                }
+                if let Expr::Const(c) = &args[2]
+                    && let Some(v) = &c.value
+                {
+                    buf.push_str(match v.as_i32() {
+                        0 => ", STANDALONE YES",
+                        1 => ", STANDALONE NO",
+                        2 => ", STANDALONE NO VALUE",
+                        _ => "",
+                    });
+                }
+            }
+            O::Document => arg(buf, &args[0], XmlArg::Paren),
+            _ => {
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(", ");
+                    }
+                    arg(buf, a, XmlArg::Expr(true));
+                }
+            }
+        }
+    }
+    if x.op == O::Serialize {
+        buf.push_str(" AS ");
+        buf.push_str(type_name);
+        buf.push_str(if x.indent { " INDENT" } else { " NO INDENT" });
+    }
+    if x.op == O::Document {
+        buf.push_str(" IS DOCUMENT");
+        if !pretty_paren {
+            buf.push(')');
+        }
+    } else {
+        buf.push(')');
+    }
+}
+
+/// `map_xml_name_to_sql_identifier` (only names of analyzed XmlExprs, so
+/// only with the `xml` feature, reach it).
+fn xml_name_to_sql(name: &str) -> String {
+    #[cfg(feature = "xml")]
+    return xml::map_xml_name_to_sql_identifier(name);
+    #[cfg(not(feature = "xml"))]
+    name.to_string()
 }
 
 /// `get_range_partbound_string`.

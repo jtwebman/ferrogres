@@ -1925,9 +1925,11 @@ impl<'a> Ex<'a> {
                 buf.push(')');
             }
             Expr::XmlExpr(x) => {
-                buf.push('(');
-                self.expr(buf, &x.args[0], ctx, lvl, prefix, true);
-                buf.push_str(" IS DOCUMENT)");
+                let t = self.type_name(x.typ, x.typmod);
+                crate::ruleutils::deparse_xml_expr(buf, x, false, &t, &mut |buf, a, how| {
+                    let show = matches!(how, crate::ruleutils::XmlArg::Expr(true));
+                    self.expr(buf, a, ctx, lvl, prefix, show)
+                });
             }
             Expr::SubPlan(sp) => self.subplan_ref(buf, sp, ctx, lvl, prefix),
         }

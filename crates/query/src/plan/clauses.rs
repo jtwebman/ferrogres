@@ -738,7 +738,14 @@ impl Ece<'_, '_> {
                     .into_iter()
                     .map(|a| self.fold(a))
                     .collect::<Result<_>>()?;
-                Expr::XmlExpr(x)
+                // xmlexpr_is_immutable: all but XMLELEMENT and XMLFOREST,
+                // which call other types' output functions
+                use parser::ast::XmlExprOp as O;
+                if !matches!(x.op, O::Element | O::Forest) && x.args.iter().all(is_const) {
+                    self.evaluate(Expr::XmlExpr(x))?
+                } else {
+                    Expr::XmlExpr(x)
+                }
             }
             Expr::NamedArg(mut n) => {
                 n.arg = self.fold(n.arg)?;

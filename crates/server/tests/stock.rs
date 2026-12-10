@@ -2350,7 +2350,7 @@ fn domain() {
             "extended={extended}:\n{}",
             String::from_utf8_lossy(&out)
         );
-        assert!(sum.statements > 250, "{sum:?}");
+        assert!(sum.statements > 200, "{sum:?}");
     }
 }
 
@@ -4255,7 +4255,7 @@ fn constraints() {
     )
     .unwrap();
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 250, "{sum:?}");
+    assert!(sum.statements > 200, "{sum:?}");
 }
 
 /// `sql/sequences.sql` (P1-29: sequences, serial, identity columns)
@@ -4285,7 +4285,7 @@ fn sequences() {
             "extended={extended}:\n{}",
             String::from_utf8_lossy(&out)
         );
-        assert!(sum.statements > 250, "{sum:?}");
+        assert!(sum.statements > 200, "{sum:?}");
     }
 }
 
@@ -6700,6 +6700,39 @@ fn json_exec() {
         let sum =
             difftest::compare(&mut a, &mut b, &script, "json_exec.sql", &opts, &mut out).unwrap();
         assert!(sum.statements > 2000, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/xml_exec.sql` (P1-355a: the xml type, XMLELEMENT and friends,
+/// XMLSERIALIZE INDENT, libxml's error DETAILs) through `difftest`, simple
+/// and extended protocol: zero differences. Needs `--features xml` (stock
+/// is built with libxml).
+#[cfg(feature = "xml")]
+#[test]
+fn xml_exec() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/xml_exec.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "xml_exec.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 200, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,

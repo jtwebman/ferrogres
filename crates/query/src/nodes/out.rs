@@ -688,12 +688,22 @@ fn node(s: &mut Out, e: &Expr) {
                 p.expr_base_type
             );
         }
-        // outXmlExpr; op 7 = IS_DOCUMENT
+        // outXmlExpr
         Expr::XmlExpr(x) => {
-            s.push_str("{XMLEXPR :op 7 :name <> :named_args <> :arg_names <> :args ");
-            list(s, &x.args, node);
+            w!("{{XMLEXPR :op {} :name ", x.op as i32);
+            opt_token(s, x.name.as_deref());
+            s.push_str(" :named_args ");
+            list(s, x.named_args(), node);
+            s.push_str(" :arg_names ");
+            strings(s, &x.arg_names);
+            s.push_str(" :args ");
+            list(s, x.plain_args(), node);
             w!(
-                " :xmloption 1 :indent false :type 0 :typmod -1 :location {}}}",
+                " :xmloption {} :indent {} :type {} :typmod {} :location {}}}",
+                x.xmloption as i32,
+                b(x.indent),
+                x.typ,
+                x.typmod,
                 x.location.0
             );
         }

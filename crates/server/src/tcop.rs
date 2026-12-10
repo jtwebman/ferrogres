@@ -1050,6 +1050,8 @@ impl Session {
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
         dt.custom_gucs = self.guc.custom_values();
         dt.case_mode = self.catalog.case_mode(100);
+        dt.xmloption_document = self.guc.enum_str("xmloption") == "document";
+        dt.xmlbinary_hex = self.guc.enum_str("xmlbinary") == "hex";
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self
