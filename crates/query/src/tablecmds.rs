@@ -4193,7 +4193,8 @@ pub(crate) fn create_table_as(
     // intorel_startup: the columns from the target list.
     let mut names = into.col_names.iter();
     let mut columns = Vec::new();
-    for t in query.target_list.iter().filter(|t| !t.resjunk) {
+    let tms = crate::plan::query_plan_typmods(&query);
+    for (i, t) in query.target_list.iter().filter(|t| !t.resjunk).enumerate() {
         let name = names
             .next()
             .cloned()
@@ -4215,7 +4216,7 @@ pub(crate) fn create_table_as(
         columns.push(ColumnDef {
             name,
             typid,
-            typmod: t.expr.typmod(),
+            typmod: tms.get(i).copied().unwrap_or_else(|| t.expr.typmod()),
             ndims: 0,
             collation: Some(coll),
             not_null: false,

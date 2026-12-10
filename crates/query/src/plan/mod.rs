@@ -10949,15 +10949,39 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
     }
 }
 
+/// A SELECT's output typmods where the planner's differ from the parser's
+/// (a set operation's columns); empty otherwise.
+pub(crate) fn query_plan_typmods(q: &Query) -> Vec<i32> {
+    match (&q.set_operations, q.command_type) {
+        (Some(op), CmdType::Select) => setop_plan_typmods(op, &q.rtable),
+        _ => Vec::new(),
+    }
+}
+
 /// The typmods of a set operation's planned output columns: a UNION's
 /// (`generate_append_tlist`) are those its inputs agree on, else -1; the
 /// others' (`generate_setop_tlist`) are the left input's.
-pub(crate) fn setop_plan_typmods(op: &SetOperationStmt) -> Vec<i32> {
+pub(crate) fn setop_plan_typmods(op: &SetOperationStmt, rtable: &[RangeTblEntry]) -> Vec<i32> {
     let child = |c: &SetOpChild, tl: &[Expr]| -> Vec<i32> {
         match c {
-            SetOpChild::Leaf(_) => tl.iter().map(Expr::typmod).collect(),
+            SetOpChild::Leaf(rti) => {
+                let mut tm: Vec<i32> = tl.iter().map(Expr::typmod).collect();
+                // a leaf that is itself a set operation (it has an ORDER BY
+                // or LIMIT) is planned with the planner's typmods
+                if let RteKind::Subquery(sq) = &rtable[rti - 1].kind
+                    && let Some(o) = &sq.set_operations
+                {
+                    let inner = setop_plan_typmods(o, &sq.rtable);
+                    for (i, t) in tm.iter_mut().enumerate() {
+                        if inner.get(i).is_some() && o.col_types.get(i) == op.col_types.get(i) {
+                            *t = inner[i];
+                        }
+                    }
+                }
+                tm
+            }
             SetOpChild::Op(o) => {
-                let tm = setop_plan_typmods(o);
+                let tm = setop_plan_typmods(o, rtable);
                 (0..tm.len())
                     .map(|i| {
                         if o.col_types[i] == op.col_types[i] {
