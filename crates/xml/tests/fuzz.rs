@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use xml::xpath::{self, XNode, XPath, Value};
+use xml::xpath::{self, Value, XNode, XPath};
 use xml::xslt::Stylesheet;
 use xml::{XmlOption, parse, serialize};
 
@@ -35,18 +35,81 @@ impl Rng {
 }
 
 const TOKENS: &[&str] = &[
-    "<", ">", "&", "]]>", "<![CDATA[", "<!--", "-->", "<?", "?>", "<!ENTITY", "<!DOCTYPE", "<!ELEMENT",
-    "<!ATTLIST", "&#", "&#x", "&amp;", "&lt;", "&e;", "xmlns:", "xmlns=\"\"", "\"", "'", "/>", "</", "=",
-    "\u{0}", "\u{fffe}", "\u{10ffff}", "é", "xsl:", "<xsl:", "select=\"", "match=\"", "//", "..", "::",
-    "[", "]", "(", ")", "|", "$", "@", "*", "ancestor::", "count(", "id(", "last()", "-", "1e", ".",
-    "<xsl:template match=\"*\">", "<xsl:apply-templates/>", "<xsl:call-template name=\"t\"/>",
-    "<xsl:for-each select=\"//*\">", "<xsl:copy-of select=\".\"/>", "<xsl:variable name=\"v\">",
+    "<",
+    ">",
+    "&",
+    "]]>",
+    "<![CDATA[",
+    "<!--",
+    "-->",
+    "<?",
+    "?>",
+    "<!ENTITY",
+    "<!DOCTYPE",
+    "<!ELEMENT",
+    "<!ATTLIST",
+    "&#",
+    "&#x",
+    "&amp;",
+    "&lt;",
+    "&e;",
+    "xmlns:",
+    "xmlns=\"\"",
+    "\"",
+    "'",
+    "/>",
+    "</",
+    "=",
+    "\u{0}",
+    "\u{fffe}",
+    "\u{10ffff}",
+    "é",
+    "xsl:",
+    "<xsl:",
+    "select=\"",
+    "match=\"",
+    "//",
+    "..",
+    "::",
+    "[",
+    "]",
+    "(",
+    ")",
+    "|",
+    "$",
+    "@",
+    "*",
+    "ancestor::",
+    "count(",
+    "id(",
+    "last()",
+    "-",
+    "1e",
+    ".",
+    "<xsl:template match=\"*\">",
+    "<xsl:apply-templates/>",
+    "<xsl:call-template name=\"t\"/>",
+    "<xsl:for-each select=\"//*\">",
+    "<xsl:copy-of select=\".\"/>",
+    "<xsl:variable name=\"v\">",
 ];
 
 /// What deep nesting looks like for each target: repeated openers.
 const OPENERS: &[&str] = &[
-    "<a>", "<a b='", "<!--", "(", "((", "a/", "[", "not(", "-", "<xsl:if test=\"1\">", "<xsl:for-each select=\".\">",
-    "<xsl:template match=\"/\"><xsl:apply-templates select=\".\"/>", "&e;", "<![CDATA[",
+    "<a>",
+    "<a b='",
+    "<!--",
+    "(",
+    "((",
+    "a/",
+    "[",
+    "not(",
+    "-",
+    "<xsl:if test=\"1\">",
+    "<xsl:for-each select=\".\">",
+    "<xsl:template match=\"/\"><xsl:apply-templates select=\".\"/>",
+    "&e;",
+    "<![CDATA[",
 ];
 
 struct Corpus {
@@ -56,8 +119,13 @@ struct Corpus {
 }
 
 fn corpus() -> Corpus {
-    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus.txt")).unwrap();
-    let mut c = Corpus { xml: vec![], xpath: vec![], xslt: vec![] };
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus.txt")).unwrap();
+    let mut c = Corpus {
+        xml: vec![],
+        xpath: vec![],
+        xslt: vec![],
+    };
     for part in text.split("@@").skip(1) {
         let (kind, body) = part.split_once('\n').unwrap();
         let body = body.strip_suffix('\n').unwrap_or(body).to_string();
@@ -97,7 +165,10 @@ fn mutate(r: &mut Rng, base: &str, other: &str) -> String {
             6 => {
                 // deep nesting, mostly modest, sometimes far past any limit
                 let n = [20, 100, 300, 1000, 5000, 50_000][r.below(6)];
-                b.splice(at..at, OPENERS[r.below(OPENERS.len())].repeat(n).into_bytes());
+                b.splice(
+                    at..at,
+                    OPENERS[r.below(OPENERS.len())].repeat(n).into_bytes(),
+                );
             }
             _ if !b.is_empty() => {
                 let (s, e) = (r.below(b.len()), r.below(b.len()));
@@ -126,7 +197,11 @@ fn input(r: &mut Rng, v: &[String]) -> String {
         mutate(r, base, other)
     };
     if std::env::var_os("XML_FUZZ_SEED").is_some() {
-        eprintln!("input ({} bytes): {:?}", s.len(), s.chars().take(300).collect::<String>());
+        eprintln!(
+            "input ({} bytes): {:?}",
+            s.len(),
+            s.chars().take(300).collect::<String>()
+        );
     }
     SHOWN.with(|c| c.borrow_mut().push_str(&format!("{s}\n@@\n")));
     s
@@ -149,7 +224,11 @@ fn target_parse(r: &mut Rng, c: &Corpus) {
             // what parses serializes, and the result parses again
             let out = serialize(&s, opt, true, &mut w).expect("serialize of a parsed value");
             let again = parse(&out, opt, true, &mut w);
-            assert!(s.contains("xmlns") || again.is_ok(), "reparse of serialized {out:?} failed: {:?}", again.err().map(|e| e.message.render()));
+            assert!(
+                s.contains("xmlns") || again.is_ok(),
+                "reparse of serialized {out:?} failed: {:?}",
+                again.err().map(|e| e.message.render())
+            );
         }
         let _ = xml::is_well_formed(&s, opt, &mut w);
     }
@@ -158,8 +237,14 @@ fn target_parse(r: &mut Rng, c: &Corpus) {
 fn target_xpath(r: &mut Rng, c: &Corpus) {
     let (doc, expr) = (input(r, &c.xml), input(r, &c.xpath));
     let mut w = Vec::new();
-    if let (Ok(d), Ok(x)) = (xpath::parse_xpath_input(&doc, &mut w), xpath::compile(&expr)) {
-        let ns = [("n".to_string(), "u".to_string()), ("p".to_string(), "v".to_string())];
+    if let (Ok(d), Ok(x)) = (
+        xpath::parse_xpath_input(&doc, &mut w),
+        xpath::compile(&expr),
+    ) {
+        let ns = [
+            ("n".to_string(), "u".to_string()),
+            ("p".to_string(), "v".to_string()),
+        ];
         let n = d.doc.nodes.len();
         for i in 0..n.min(6) {
             let node = XNode::Node(if i == 0 { 0 } else { r.below(n) });
@@ -173,8 +258,10 @@ fn target_xpath(r: &mut Rng, c: &Corpus) {
 fn target_xslt(r: &mut Rng, c: &Corpus) {
     let (sheet, doc) = (input(r, &c.xslt), input(r, &c.xml));
     let mut w = Vec::new();
-    if let (Ok(sd), Ok(d)) = (xpath::parse_document(&sheet, &mut w), xpath::parse_document(&doc, &mut w))
-        && let Ok(ss) = Stylesheet::compile(&sd)
+    if let (Ok(sd), Ok(d)) = (
+        xpath::parse_document(&sheet, &mut w),
+        xpath::parse_document(&doc, &mut w),
+    ) && let Ok(ss) = Stylesheet::compile(&sd)
     {
         let _ = ss.apply(&d, &[("n1", "'v1'"), ("n2", "//*")]);
     }
@@ -184,8 +271,12 @@ type Target = fn(&mut Rng, &Corpus);
 
 fn run(name: &str, f: Target) {
     let (secs, one) = (
-        std::env::var("XML_FUZZ_SECS").ok().and_then(|v| v.parse::<u64>().ok()),
-        std::env::var("XML_FUZZ_SEED").ok().and_then(|v| v.parse::<u64>().ok()),
+        std::env::var("XML_FUZZ_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
+        std::env::var("XML_FUZZ_SEED")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
     );
     let t = name.to_string();
     // a hang is not a case that ends: abort, the last-case file names it
@@ -199,51 +290,77 @@ fn run(name: &str, f: Target) {
             if n != seen.0 {
                 seen = (n, Instant::now());
             } else if n != u64::MAX && seen.1.elapsed() > 10 * BUDGET {
-                eprintln!("HANG: a case ran over {:?}; see xml-fuzz-last-*.txt", 10 * BUDGET);
+                eprintln!(
+                    "HANG: a case ran over {:?}; see xml-fuzz-last-*.txt",
+                    10 * BUDGET
+                );
                 std::process::abort();
             }
         }
     });
-    let h = std::thread::Builder::new().stack_size(STACK).spawn(move || {
-        errors::stack::set_stack_base(STACK);
-        let c = corpus();
-        let last = format!("{}/xml-fuzz-last-{}.txt", env!("CARGO_TARGET_TMPDIR"), t);
-        let base = one.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1);
-        let start = Instant::now();
-        let mut fails = Vec::new();
-        let mut i = 0u64;
-        loop {
-            match (secs, one) {
-                (_, Some(_)) if i > 0 => break,
-                (Some(s), _) if start.elapsed().as_secs() >= s => break,
-                (None, None) if i >= CASES => break,
-                _ => {}
+    let h = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            errors::stack::set_stack_base(STACK);
+            let c = corpus();
+            let last = format!("{}/xml-fuzz-last-{}.txt", env!("CARGO_TARGET_TMPDIR"), t);
+            let base = one.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64
+                    | 1
+            });
+            let start = Instant::now();
+            let mut fails = Vec::new();
+            let mut i = 0u64;
+            loop {
+                match (secs, one) {
+                    (_, Some(_)) if i > 0 => break,
+                    (Some(s), _) if start.elapsed().as_secs() >= s => break,
+                    (None, None) if i >= CASES => break,
+                    _ => {}
+                }
+                // a failure's seed alone reproduces it
+                let seed = if one.is_some() {
+                    base
+                } else {
+                    (base.wrapping_add(i)).wrapping_mul(0x9E3779B97F4A7C15) | 1
+                };
+                i += 1;
+                beat.store(i, Relaxed);
+                let _ = std::fs::write(&last, format!("{t} seed {seed}\n"));
+                let t0 = Instant::now();
+                SHOWN.with(|c| c.borrow_mut().clear());
+                let res = catch_unwind(AssertUnwindSafe(|| f(&mut Rng(seed), &c)));
+                let shown = SHOWN.with(|c| c.borrow().clone());
+                let el = t0.elapsed();
+                let clip = |s: &str| s.chars().take(400).collect::<String>();
+                if let Err(e) = res {
+                    let msg = e
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "(non-string payload; an error unwound)".into());
+                    fails.push(format!(
+                        "{t} PANIC seed {seed}: {}\n  input: {:?}",
+                        clip(&msg),
+                        clip(&shown)
+                    ));
+                } else if el > BUDGET {
+                    fails.push(format!(
+                        "{t} SLOW {el:?} seed {seed}\n  input: {:?}",
+                        clip(&shown)
+                    ));
+                }
+                if fails.len() >= 5 {
+                    break;
+                }
             }
-            // a failure's seed alone reproduces it
-            let seed = if one.is_some() { base } else { (base.wrapping_add(i)).wrapping_mul(0x9E3779B97F4A7C15) | 1 };
-            i += 1;
-            beat.store(i, Relaxed);
-            let _ = std::fs::write(&last, format!("{t} seed {seed}\n"));
-            let t0 = Instant::now();
-            SHOWN.with(|c| c.borrow_mut().clear());
-            let res = catch_unwind(AssertUnwindSafe(|| f(&mut Rng(seed), &c)));
-            let shown = SHOWN.with(|c| c.borrow().clone());
-            let el = t0.elapsed();
-            let clip = |s: &str| s.chars().take(400).collect::<String>();
-            if let Err(e) = res {
-                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "(non-string payload; an error unwound)".into());
-                fails.push(format!("{t} PANIC seed {seed}: {}\n  input: {:?}", clip(&msg), clip(&shown)));
-            } else if el > BUDGET {
-                fails.push(format!("{t} SLOW {el:?} seed {seed}\n  input: {:?}", clip(&shown)));
-            }
-            if fails.len() >= 5 {
-                break;
-            }
-        }
-        beat.store(u64::MAX, Relaxed);
-        eprintln!("{t}: {i} cases");
-        fails
-    });
+            beat.store(u64::MAX, Relaxed);
+            eprintln!("{t}: {i} cases");
+            fails
+        });
     let fails = h.unwrap().join().unwrap();
     assert!(fails.is_empty(), "\n{}", fails.join("\n"));
 }
