@@ -87,3 +87,13 @@ select t_infomask & 3840 as hints, count(*)
   from generate_series(0, (pg_relation_size('hb') / 8192)::int - 1) b,
        heap_page_items(get_raw_page('hb', b))
   group by 1 order by 1;
+-- P1-141: page contents after reads pruned them (all but LSN, checksum
+-- and xids: stock takes xids ferrogres doesn't, for its truncations' locks)
+select t, b as blkno, (h).flags, (h).lower, (h).upper, (h).special, md5(string_agg(concat_ws(':',
+    lp, lp_flags, lp_off, lp_len, t_infomask, t_infomask2, t_hoff, t_ctid, t_bits, t_data), ','
+    order by lp))
+  from (values ('hp'), ('bl')) r(t),
+       generate_series(0, least(7, (pg_relation_size(t) / 8192)::int - 1)) b,
+       page_header(get_raw_page(t, b)) h,
+       heap_page_items(get_raw_page(t, b))
+  group by 1, 2, 3, 4, 5, 6 order by 1, 2;
