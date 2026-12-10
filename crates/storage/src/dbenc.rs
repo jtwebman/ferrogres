@@ -111,7 +111,8 @@ fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
         }
         found?
     };
-    let rows = |relid: Oid, name: &str, pick: &dyn Fn(&[Attr], &[Option<Datum>]) -> bool| {
+    type Pick<'a> = &'a dyn Fn(&[Attr], &[Option<Datum>]) -> bool;
+    let rows = |relid: Oid, name: &str, pick: Pick| {
         let loc = c.locator(Some(dbrow), relid, name, 0, 0).ok()?;
         let desc = bootstrap::desc(relid)?;
         let mut out = Vec::new();
