@@ -70,3 +70,13 @@ select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from hp;
 select bt_index_check('hp_k', true), pg_relation_size('hp_k');
 select pg_relation_size('bl') / 8192 as blocks, pg_relation_size('bl', 'vm') as vm,
   (select ctid from bl where a = 0);
+-- P1-141: fillfactor in COPY, CTAS, matviews, rewrites
+select c.relname, pg_relation_size(c.oid) / 8192 as blocks,
+  (select avail from pg_freespace(c.oid) order by blkno limit 1) as fsm0
+  from pg_class c where c.relname in ('fcp', 'fct', 'fmv', 'fvf', 'fcl', 'fat') order by 1;
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from fcp;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fct;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fmv;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fvf;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fcl;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fat;

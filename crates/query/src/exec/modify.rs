@@ -39,6 +39,19 @@ fn cannot_write(rel: &PgClass, why: &str) -> PgError {
     )
 }
 
+/// Heap `rel`'s fillfactor reloption for inserts into `loc` (its file,
+/// or a rewrite's new one): `RelationGetTargetPageFreeSpace`.
+pub(crate) fn note_fillfactor(
+    x: &storage::xact::Transaction,
+    loc: storage::RelFileLocator,
+    rel: &PgClass,
+) {
+    let fillfactor = (rel.reloptions.iter().flatten())
+        .find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok())
+        .unwrap_or(100);
+    x.set_fillfactor(loc, fillfactor);
+}
+
 /// `CheckValidResultRel` and what we can't maintain yet.
 pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relkind != b'r' {
@@ -649,10 +662,7 @@ fn target<'c>(
     if rel.relisshared && catalog::is_reread_shared(relid) {
         cx.xact.note_shared_catalogs();
     }
-    let fillfactor = (rel.reloptions.iter().flatten())
-        .find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok())
-        .unwrap_or(100);
-    cx.xact.set_fillfactor(loc, fillfactor);
+    note_fillfactor(cx.xact, loc, rel);
     Ok(Target {
         part_check,
         rel,

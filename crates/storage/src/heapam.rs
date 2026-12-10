@@ -274,6 +274,42 @@ fn put(
     }))
 }
 
+/// rewriteheap.c `raw_heap_insert`'s page choice for a CLUSTER / VACUUM
+/// FULL rewrite's new file: the last page if the tuple leaves `save` bytes
+/// (fillfactor) free, enforced unconditionally, else a new page. No FSM,
+/// no prune hint, no map to clear (the file is new).
+fn put_rewrite(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    t: &[u8],
+    save: usize,
+) -> Result<Placed> {
+    let len = t.len().next_multiple_of(8);
+    let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
+    let fits = n > 0
+        && len + save <= page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, n - 1)?);
+    let blk = if fits {
+        n - 1
+    } else {
+        if n > 0 {
+            c.buffers.unlock(pool, rel, Fork::Main, n - 1)?;
+        }
+        pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?.0
+    };
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    let Some(off) = page::add_heap_item(&mut p[..], t) else {
+        return Err(error!(sqlstate::INTERNAL_ERROR, "failed to add tuple"));
+    };
+    let at = page::item_id(&p[..], off).off as usize;
+    put_ctid(&mut p[at..], (blk, off));
+    Ok(Placed {
+        tid: (blk, off),
+        cleared: false,
+        vm: None,
+    })
+}
+
 /// `BulkInsertState` (heapam.c GetBulkInsertState) plus the statement's
 /// `TABLE_INSERT_SKIP_FSM` option: the page inserts go to, and the pages a
 /// bulk extension left over (hio.c RelationAddBlocks).
@@ -594,19 +630,12 @@ fn insert_opts(
     )?;
     let c = x.cluster();
     let mut pool = c.buffers.write();
-    let at = put_anywhere(
-        &mut pool,
-        c,
-        rel,
-        &t,
-        xid,
-        x.target_page_free_space(rel),
-        bi,
-        1,
-        None,
-        true,
-        Some(x),
-    )?;
+    let save = x.target_page_free_space(rel);
+    let at = if rewrite {
+        put_rewrite(&mut pool, c, rel, &t, save)?
+    } else {
+        put_anywhere(&mut pool, c, rel, &t, xid, save, bi, 1, None, true, Some(x))?
+    };
     if token != 0 {
         // RelationPutHeapTuple leaves the token in place
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, at.tid.0)?;

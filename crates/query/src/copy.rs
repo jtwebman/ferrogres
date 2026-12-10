@@ -2169,6 +2169,9 @@ fn copy_from(
             crate::indexcmds::open_indexes(cat, ctx.xact.cluster(), relid)?,
         ),
     };
+    if let Some(l) = loc {
+        modify::note_fillfactor(ctx.xact, l, rel);
+    }
     let trigs = crate::trigger::RelTriggers::load(&ecx, relid)?;
     let mut after = crate::trigger::AfterQueue::default();
     // Tuple routing (CopyFrom → ExecFindPartition), the partitions opened
@@ -2613,19 +2616,23 @@ impl<'c> LeafRel<'c> {
             modify::check_writable(rel)?;
         }
         let attrs = cat.columns(relid);
+        let loc = match foreign {
+            true => storage::RelFileLocator {
+                spc: 0,
+                db: 0,
+                rel: 0,
+                backend: None,
+            },
+            false => cat.locator(cx.cluster, relid)?,
+        };
+        if !foreign {
+            modify::note_fillfactor(cx.xact, loc, rel);
+        }
         Ok(LeafRel {
             rel,
             attrs,
             desc: attrs.iter().map(PgAttribute::attr).collect(),
-            loc: match foreign {
-                true => storage::RelFileLocator {
-                    spc: 0,
-                    db: 0,
-                    rel: 0,
-                    backend: None,
-                },
-                false => cat.locator(cx.cluster, relid)?,
-            },
+            loc,
             checks: modify::check_constraints(cx, rel, attrs)?,
             gens: modify::stored_generated(cx, relid, attrs)?,
             indexes: match foreign {

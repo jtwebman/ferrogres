@@ -84,3 +84,25 @@ create table bl as select g as a, repeat('x', 100) as b from generate_series(1, 
 select count(*) from bl;
 \o
 insert into bl values (0, 'new');
+-- P1-141: fillfactor in COPY, CTAS, matviews, CLUSTER / VACUUM FULL and
+-- ALTER TABLE rewrites
+create table fcp (id int4, t text default repeat('c', 40)) with (fillfactor = 40, autovacuum_enabled = off);
+copy fcp (id) from program 'seq 1 3000';
+create table fct with (fillfactor = 30, autovacuum_enabled = off) as
+  select g as a, md5(g::text) as b from generate_series(1, 3000) g;
+create materialized view fmv with (fillfactor = 50) as
+  select g as a, md5(g::text) as b from generate_series(1, 3000) g;
+refresh materialized view fmv;
+create table fvf (a int4, b text) with (autovacuum_enabled = off);
+insert into fvf select g, md5(g::text) from generate_series(1, 3000) g;
+create index fvf_a on fvf (a);
+alter table fvf set (fillfactor = 60);
+vacuum full fvf;
+create table fcl (a int4, b text) with (autovacuum_enabled = off);
+insert into fcl select g, md5(g::text) from generate_series(3000, 1, -1) g;
+create index fcl_a on fcl (a);
+alter table fcl set (fillfactor = 70);
+cluster fcl using fcl_a;
+create table fat (a int4, b text) with (autovacuum_enabled = off);
+insert into fat select g, md5(g::text) from generate_series(1, 3000) g;
+alter table fat set (fillfactor = 45), alter column a type int8;

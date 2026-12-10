@@ -356,6 +356,9 @@ fn refresh_data(
     let (st, mut cur) = cur.rewrite_table(x, relid)?;
     x.command_counter_increment()?;
     let desc = cur.tuple_desc(relid);
+    if let Some(rel) = cur.rel(relid) {
+        crate::exec::modify::note_fillfactor(x, st.new, rel);
+    }
     // matview.c: TABLE_INSERT_SKIP_FSM with a BulkInsertState
     let mut bi = storage::heapam::BulkInsert::new(true);
     for r in &rows {
