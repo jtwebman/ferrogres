@@ -348,11 +348,12 @@ const MAX_BUFFERS_TO_EXTEND_BY: u32 = 64;
 /// before the FSM and the relation grows by several pages at once.
 /// `num_pages`: how many pages the caller expects to need (heap_multi_insert).
 /// `other`: the block an update holds its old version on
-/// (`otherBuffer`), kept; `clear_vm` as for [`put`].
+/// (`otherBuffer`), kept; `clear_vm` as for [`put`]. `x`'s session keeps
+/// the target block; `ssi`: check for serializable conflicts.
 #[allow(clippy::too_many_arguments)]
 fn put_anywhere(
     pool: &mut Pool,
-    c: &Cluster,
+    x: &Transaction,
     rel: RelFileLocator,
     t: &[u8],
     xid: TransactionId,
@@ -361,14 +362,16 @@ fn put_anywhere(
     num_pages: u32,
     other: Option<u32>,
     clear_vm: bool,
-    ssi: Option<&Transaction>,
+    ssi: bool,
 ) -> Result<Placed> {
+    let c = x.cluster();
+    let targets = x.target_blocks();
     // heap_insert's CheckForSerializableConflictIn (relation-level SIREAD
     // locks are all a new tuple can conflict with): after the target page
     // is locked, before the tuple goes on it, so no scan slips in between.
     let check = || match ssi {
-        Some(x) => crate::predicate::check_conflict_in(x, &rel, None, None),
-        None => Ok(()),
+        true => crate::predicate::check_conflict_in(x, &rel, None, None),
+        false => Ok(()),
     };
     let use_fsm = bi.as_ref().is_none_or(|b| !b.skip_fsm);
     let len = t.len().next_multiple_of(8);
@@ -382,7 +385,7 @@ fn put_anywhere(
     let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
     let mut target = match bi.as_ref().and_then(|b| b.current) {
         Some(b) => Some(b),
-        None => c.target_block(rel),
+        None => targets.get(c, rel),
     }
     .filter(|&b| b < n);
     if target.is_none() && use_fsm {
@@ -417,7 +420,7 @@ fn put_anywhere(
         if need <= free
             && let Some(placed) = put(pool, c, rel, blk, t, xid, clear_vm)?
         {
-            c.set_target_block(rel, blk);
+            targets.set(c, rel, blk);
             if let Some(b) = bi {
                 b.current = Some(blk);
             }
@@ -484,7 +487,7 @@ fn put_anywhere(
         b.already_extended_by += extend_by;
         b.current = Some(blk);
     }
-    c.set_target_block(rel, blk);
+    targets.set(c, rel, blk);
     check()?;
     Ok(put(pool, c, rel, blk, t, xid, clear_vm)?.expect("a tuple fits an empty page"))
 }
@@ -634,7 +637,7 @@ fn insert_opts(
     let at = if rewrite {
         put_rewrite(&mut pool, c, rel, &t, save)?
     } else {
-        put_anywhere(&mut pool, c, rel, &t, xid, save, bi, 1, None, true, Some(x))?
+        put_anywhere(&mut pool, x, rel, &t, xid, save, bi, 1, None, true, true)?
     };
     if token != 0 {
         // RelationPutHeapTuple leaves the token in place
@@ -827,7 +830,7 @@ pub fn insert_multi(
         }
         let at = put_anywhere(
             &mut pool,
-            c,
+            x,
             rel,
             &tups[i],
             xid,
@@ -836,7 +839,7 @@ pub fn insert_multi(
             (npages - npages_used).max(1),
             None,
             !frozen,
-            None,
+            false,
         )?;
         starting_empty = at.tid.1 == 1;
         let blk = at.tid.0;
@@ -1804,7 +1807,7 @@ pub fn update_wait(
             Some(t) => t,
             None => put_anywhere(
                 &mut pool,
-                c,
+                x,
                 rel,
                 &newtup,
                 xid,
@@ -1813,7 +1816,7 @@ pub fn update_wait(
                 1,
                 Some(tid.0),
                 false,
-                None,
+                false,
             )?,
         };
         let new_tid = new_at.tid;

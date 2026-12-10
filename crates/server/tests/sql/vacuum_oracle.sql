@@ -106,3 +106,13 @@ cluster fcl using fcl_a;
 create table fat (a int4, b text) with (autovacuum_enabled = off);
 insert into fat select g, md5(g::text) from generate_series(1, 3000) g;
 alter table fat set (fillfactor = 45), alter column a type int8;
+-- P1-141: insert target blocks are per backend: a new session has none
+-- and asks the FSM (filled in by VACUUM), not the page the last
+-- session's inserts went to
+create table tbk (a int4, t text) with (autovacuum_enabled = off);
+insert into tbk select g, repeat('a', 100) from generate_series(1, 100) g;
+insert into tbk select g, repeat('b', 1500) from generate_series(1, 20) g;
+vacuum tbk;
+insert into tbk select g, repeat('c', 1500) from generate_series(1, 12) g;
+\c
+insert into tbk values (0, 'new');

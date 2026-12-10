@@ -111,6 +111,8 @@ pub struct Xact {
     pub notices: Vec<PgError>,
     /// `None` in unit tests: block states and GUCs only.
     storage: Option<Storage>,
+    /// The backend's heap insert target blocks, across its transactions.
+    targets: std::rc::Rc<storage::TargetBlocks>,
     /// The open storage transaction.
     tx: Option<Transaction>,
     /// The current snapshot (`FirstSnapshotSet` if any).
@@ -242,6 +244,7 @@ impl Xact {
             pgfdw: None,
             notices: Vec::new(),
             storage,
+            targets: std::rc::Rc::default(),
             tx: None,
             snapshot: None,
             ddl: None,
@@ -819,6 +822,7 @@ impl Xact {
         if let (Some(tx), Some(s)) = (&self.tx, &self.storage) {
             tx.set_pid(s.pid);
             tx.set_database(s.db);
+            tx.set_target_blocks(self.targets.clone());
             // default_toast_compression: pglz or lz4 (the boot value)
             let lz4 = guc
                 .get("default_toast_compression")

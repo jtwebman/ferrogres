@@ -837,6 +837,8 @@ pub struct Transaction {
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
+    /// The session's heap insert target blocks.
+    targets: RefCell<std::rc::Rc<crate::TargetBlocks>>,
     /// TOAST tables' index lists (`(indexrelid, indisready, indisvalid)`)
     /// by `(db, toastrelid)`, read while holding the TOAST table's lock
     /// ([`crate::toast`]).
@@ -954,6 +956,7 @@ impl Transaction {
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             fillfactors: RefCell::default(),
+            targets: RefCell::default(),
             toast_indexes: RefCell::default(),
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
@@ -1074,6 +1077,16 @@ impl Transaction {
         if fillfactor < 100 {
             f.push((rel, fillfactor));
         }
+    }
+
+    /// The session's insert target blocks, kept across its transactions
+    /// (else this transaction has its own).
+    pub fn set_target_blocks(&self, t: std::rc::Rc<crate::TargetBlocks>) {
+        *self.targets.borrow_mut() = t;
+    }
+
+    pub(crate) fn target_blocks(&self) -> std::rc::Rc<crate::TargetBlocks> {
+        self.targets.borrow().clone()
     }
 
     /// `RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR)`.

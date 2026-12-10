@@ -80,3 +80,5 @@ select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fmv;
 select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fvf;
 select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fcl;
 select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from fat;
+-- P1-141: per-backend insert target blocks
+select pg_relation_size('tbk') / 8192 as blocks, (select ctid from tbk where a = 0);
