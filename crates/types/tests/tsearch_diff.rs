@@ -633,7 +633,7 @@ fn literals_against_stock() {
         // binary receive of stock's bytes is our recv; on-disk bytes
         query(
             &mut c,
-            "drop table if exists tv; create table tv(i int, v tsvector storage plain, q tsquery storage plain)",
+            "drop table if exists pg_temp.tv; create temp table tv(i int, v tsvector storage plain, q tsquery storage plain)",
         );
         let mut want = vec![];
         for (i, ((vl, vb), (ql, qb))) in good_v.iter().zip(&good_q).enumerate() {
