@@ -559,6 +559,7 @@ fn random_against_stock() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x150e_d1ff_u64);
     let show = std::env::var("SHOW_CASES").is_ok();
+    eprintln!("json diff seed {seed} (override with JSON_DIFF_SEED)");
     let mut r = Rng(seed | 1);
     let mut fails: Vec<String> = vec![];
     let mut checked = 0usize;
@@ -595,7 +596,7 @@ fn random_against_stock() {
         // send bytes and on-disk bytes
         query(
             &mut c,
-            "drop table if exists t; create table t(i int, j jsonb storage plain)",
+            "drop table if exists pg_temp.t; create temp table t(i int, j jsonb storage plain)",
         );
         let mut want = vec![];
         for (i, d) in good.iter().enumerate() {
@@ -729,7 +730,7 @@ fn jsonpath_io_against_stock() {
     lits.dedup();
     query(
         &mut c,
-        "drop table if exists tp; create table tp(p jsonpath storage plain)",
+        "drop table if exists pg_temp.tp; create temp table tp(p jsonpath storage plain)",
     );
     let mut fails = vec![];
     let mut good = vec![];
