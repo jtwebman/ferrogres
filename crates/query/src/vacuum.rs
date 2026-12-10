@@ -1145,6 +1145,7 @@ fn lazy_vacuum_rel(
     }
     // lazy_truncate_heap: only if AccessExclusiveLock is free right now
     let mut pages = out.rel_pages;
+    let orig_pages = pages;
     if out.failsafe {
         // lazy_check_wraparound_failsafe
         let nsp = cat
@@ -1207,6 +1208,24 @@ fn lazy_vacuum_rel(
             "%s",
             m.render()
         ));
+        if pages < orig_pages {
+            // lazy_truncate_heap's INFO, with vacuum_error_callback's context
+            let (db, nsp) = names_of(cat, r);
+            let _ = db;
+            let mut e = report!(
+                Info,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "table \"%s\": truncated %u to %u pages",
+                r.relname.clone(),
+                orig_pages,
+                pages
+            );
+            e.context = Some(errors::Msg {
+                id: "while truncating relation \"%s.%s\" to %u blocks",
+                args: args![nsp, r.relname.clone(), pages],
+            });
+            ctx.xact.notice(e);
+        }
     }
     // ponytail: the dead-item store's size is estimated (stock's is a
     // TidStore's allocation); one reset per index scan, or one for dead

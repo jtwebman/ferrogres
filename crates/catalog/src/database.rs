@@ -30,7 +30,6 @@ const PG_SHDEPEND: Oid = 1214;
 const PG_SHDESCRIPTION: Oid = 2396;
 const PG_SHSECLABEL: Oid = 3592;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
-const DEFAULT_TABLESPACE: Oid = 1663;
 const TEXT_OID: Oid = 25;
 /// `DATCONNLIMIT_INVALID_DB`: a DROP DATABASE was interrupted.
 const DATCONNLIMIT_INVALID_DB: i32 = -2;
@@ -527,19 +526,24 @@ impl CatalogSnapshot {
 
         let tablespace = match d.tablespace.as_deref() {
             None => src.dattablespace,
-            // ponytail: no pg_tablespace lookups; only the built-in two.
-            Some("pg_default") => DEFAULT_TABLESPACE,
-            Some("pg_global") => {
-                return Err(error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "pg_global cannot be used as default tablespace"
-                ));
-            }
+            // matches src/backend/commands/dbcommands.c createdb
             Some(t) => {
-                return Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "tablespace \"%s\" does not exist", t
-                ));
+                let spc = self.tablespace_by_name(x, t)?.ok_or_else(|| {
+                    error!(sqlstate::UNDEFINED_OBJECT, "tablespace \"%s\" does not exist", t)
+                })?;
+                if spc.oid == storage::smgr::GLOBAL_TABLESPACE {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "pg_global cannot be used as default tablespace"
+                    ));
+                }
+                if spc.oid != self.db.tablespace && !self.tablespace_create_ok(&spc, user) {
+                    return Err(error!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "permission denied for tablespace %s", t
+                    ));
+                }
+                spc.oid
             }
         };
         let databases = self.scan_rows::<PgDatabase>(x)?;

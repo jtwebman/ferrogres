@@ -204,9 +204,126 @@ fn currtid_internal(io: &IoCx, relid: Oid, tid: &[u8]) -> Result<Vec<u8>> {
     Ok(tid.to_vec())
 }
 
+const PG_READ_ALL_STATS: Oid = 3375;
+
+/// `db_dir_size`: the sizes of the entries of `path` (not recursive).
+fn db_dir_size(smgr: &storage::smgr::Smgr, path: &str) -> i64 {
+    let Ok(ents) = smgr.list_dir(path) else {
+        return 0;
+    };
+    (ents.iter())
+        .filter_map(|(n, _)| smgr.stat_len(&format!("{path}/{n}")))
+        .sum::<u64>() as i64
+}
+
+/// `calculate_database_size`.
+fn database_size(cx: &FnCx, db: Oid) -> Result<Option<Datum>> {
+    let env = cx.io.env.ok_or_else(|| {
+        error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+    })?;
+    let cat = cx.io.cat;
+    if !cat.object_aclcheck(catalog::PG_DATABASE_RELID, db, env.role, catalog::ACL_CONNECT)
+        && !cat.has_privs_of_role(env.role, PG_READ_ALL_STATS)
+    {
+        return Err(crate::aclchk::aclcheck_error(
+            parser::ast::ObjectType::Database,
+            cat.database(db).map_or("", |d| &d.datname),
+        ));
+    }
+    let smgr = &env.xact.cluster().smgr;
+    let mut total = db_dir_size(smgr, &format!("base/{db}"));
+    let v = storage::smgr::tablespace_path(0);
+    let ver = v.rsplit('/').next().unwrap_or("");
+    for (n, _) in smgr.list_dir("pg_tblspc").unwrap_or_default() {
+        total += db_dir_size(smgr, &format!("pg_tblspc/{n}/{ver}/{db}"));
+    }
+    Ok((total != 0).then(|| Datum::from_i64(total)))
+}
+
+/// `calculate_tablespace_size`: `None` if the directory is gone.
+fn tablespace_size(cx: &FnCx, spc: Oid) -> Result<Option<Datum>> {
+    let env = cx.io.env.ok_or_else(|| {
+        error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+    })?;
+    let cat = cx.io.cat;
+    let row = cat.tablespace_by_oid(env.xact, spc)?;
+    if spc != cat.db.tablespace && !cat.has_privs_of_role(env.role, PG_READ_ALL_STATS) {
+        let ok = row.as_ref().is_some_and(|t| cat.tablespace_create_ok(t, env.role));
+        if !ok {
+            return Err(crate::aclchk::aclcheck_error(
+                parser::ast::ObjectType::Tablespace,
+                row.as_ref().map_or("", |t| &t.spcname),
+            ));
+        }
+    }
+    let smgr = &env.xact.cluster().smgr;
+    let dir = storage::smgr::tablespace_path(spc);
+    let Ok(ents) = smgr.list_dir(&dir) else {
+        return Ok(None);
+    };
+    let mut total = 0i64;
+    for (n, regular) in ents {
+        let p = format!("{dir}/{n}");
+        let Some(len) = smgr.stat_len(&p) else {
+            continue;
+        };
+        if !regular {
+            total += db_dir_size(smgr, &p);
+        }
+        total += len as i64;
+    }
+    Ok(Some(Datum::from_i64(total)))
+}
+
+fn name_arg(a: &[Option<Datum>]) -> String {
+    let b = a[0].as_ref().unwrap().as_bytes();
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::Scalar;
     Some(match prosrc {
+        "pg_tablespace_size_oid" => Scalar(|cx, a| {
+            let spc = relid(a);
+            let env = cx.io.env.ok_or_else(|| {
+                error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+            })?;
+            if cx.io.cat.tablespace_by_oid(env.xact, spc)?.is_none() {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace with OID %u does not exist", spc
+                ));
+            }
+            tablespace_size(cx, spc)
+        }),
+        "pg_tablespace_size_name" => Scalar(|cx, a| {
+            let n = name_arg(a);
+            let env = cx.io.env.ok_or_else(|| {
+                error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+            })?;
+            let t = cx.io.cat.tablespace_by_name(env.xact, &n)?.ok_or_else(|| {
+                error!(sqlstate::UNDEFINED_OBJECT, "tablespace \"%s\" does not exist", &n)
+            })?;
+            tablespace_size(cx, t.oid)
+        }),
+        "pg_database_size_oid" => Scalar(|cx, a| {
+            let db = relid(a);
+            if cx.io.cat.database(db).is_none() {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "database with OID %u does not exist", db
+                ));
+            }
+            database_size(cx, db)
+        }),
+        "pg_database_size_name" => Scalar(|cx, a| {
+            let n = name_arg(a);
+            let d = cx.io.cat.database_by_name(&n).ok_or_else(|| {
+                error!(sqlstate::UNDEFINED_DATABASE, "database \"%s\" does not exist", &n)
+            })?;
+            database_size(cx, d.oid)
+        }),
         // matches src/backend/utils/adt/tid.c currtid_byrelname
         "currtid_byrelname" => Scalar(|cx, a| {
             let name = String::from_utf8_lossy(a[0].as_ref().unwrap().as_bytes()).into_owned();

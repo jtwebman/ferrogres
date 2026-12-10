@@ -1803,7 +1803,7 @@ pub(crate) fn relation_am(
 
 /// The tablespace for a new table (tablecmds.c `DefineRelation`,
 /// tablespace.c `GetDefaultTablespace`): 0 for the database's default.
-// ponytail: temp tables always use the default tablespace (no temp_tablespaces).
+// ponytail: temp tables use the first usable temp_tablespaces entry, not stock's round robin.
 pub(crate) fn relation_tablespace(
     cx: &Cx,
     ctx: &QueryCtx,
@@ -1851,6 +1851,24 @@ pub(crate) fn relation_tablespace_for(
             None => None,
         },
     };
+    if found.is_none() && persistence == b't' {
+        // PrepareTempTablespaces + GetNextTempTableSpace
+        let names = ctx.guc.guc().str("temp_tablespaces").to_string();
+        for n in guc::split_identifier_string(&names, b',').unwrap_or_default() {
+            if n.is_empty() {
+                return Ok(0);
+            }
+            let Some(t) = cx.cat.tablespace_by_name(ctx.xact, &n)? else {
+                continue;
+            };
+            if t.oid == db_spc {
+                return Ok(0);
+            }
+            if cx.cat.tablespace_create_ok(&t, ctx.role) {
+                return Ok(t.oid);
+            }
+        }
+    }
     if found.is_none() && persistence != b't' {
         let d = ctx.guc.guc().get("default_tablespace").unwrap_or_default();
         if !d.is_empty() {

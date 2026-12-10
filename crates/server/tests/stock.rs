@@ -7218,6 +7218,17 @@ fn altertable() {
     }
 }
 
+/// P1-71: SET TABLESPACE (ALL IN, partitioned, toast), ALTER TABLESPACE,
+/// temp_tablespaces, pg_shdepend, VACUUM FULL, DROP TABLESPACE.
+#[test]
+fn tablespace_vacuum() {
+    difftest_file(
+        "tablespace_vacuum.sql",
+        include_str!("sql/tablespace_vacuum.sql"),
+        90,
+    );
+}
+
 /// `sql/fkeys.sql` (P2-4c: FOREIGN KEY constraints, their catalog rows
 /// and RI triggers, ON DELETE/UPDATE actions, deferred checks and SET
 /// CONSTRAINTS) through `difftest`, simple and extended protocol: zero differences.
