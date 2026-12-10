@@ -14,7 +14,8 @@
 //! composite datum with more columns than its cached shape re-reads it.
 //
 // P1-350b: btree keys of such columns too ([`index_shapes`]).
-// ponytail: extension types (citext) and tsquery stay UTF8.
+// ponytail: extension types (citext), tsquery and the keys of GIN, GiST,
+// SP-GiST and BRIN indexes stay UTF8 (tsvector GiST signatures hash UTF8).
 
 use crate::heap::{HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple};
 use crate::{Attr, Cluster, Oid, Result};
