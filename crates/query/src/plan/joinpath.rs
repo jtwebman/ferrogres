@@ -1322,15 +1322,11 @@ impl Flat<'_> {
             && size <= self.join_limit
             && *n + size - 1 <= self.join_limit
             // (a LATERAL reference out of the nullable side only into the
-            // LHS, from a nullable side that is one relation)
-            // ponytail: stock flattens the others too, joining the LATERAL
-            // relation's other partners inside the nullable side first
+            // LHS: join_is_legal keeps the referencer inside the nullable
+            // side until that joins its LHS)
             && (syn_r.iter())
                 .filter_map(|x| self.lateral.get(x))
-                .all(|refs| {
-                    refs.is_subset(&syn_r)
-                        || r.items.len() == 1 && refs.iter().all(|x| syn_l.contains(x) || syn_r.contains(x))
-                });
+                .all(|refs| refs.iter().all(|x| syn_l.contains(x) || syn_r.contains(x)));
         if !flat {
             out.items.push(Item::Outer(Box::new(OuterJoin {
                 jointype,
@@ -2915,6 +2911,12 @@ impl<'a> Solver<'_, 'a> {
     /// (`get_joinrel_parampathinfo`, `join_clause_is_movable_into`); the
     /// path, and the clauses left to the join of `s`.
     fn push_into_lateral_join(&self, s: &JoinSides, ci: Path) -> (Path, Vec<usize>) {
+        // (not those the inner join took already: make_join_rel)
+        let mut inside = Vec::new();
+        self.outside_clauses(&ci.shape, &mut inside);
+        let quals: Vec<usize> = (s.quals.iter().copied())
+            .filter(|c| !inside.contains(c))
+            .collect();
         let Shape::Join {
             method,
             jointype,
@@ -2927,12 +2929,12 @@ impl<'a> Solver<'_, 'a> {
             req,
         } = &*ci.shape
         else {
-            return (ci, s.quals.to_vec());
+            return (ci, quals);
         };
         // (a LEFT join's ON clauses too: an outer-join clause only can't go
         // into the join's outer side)
         if !matches!(s.jointype, JoinType::Inner | JoinType::Semi | JoinType::Left) {
-            return (ci, s.quals.to_vec());
+            return (ci, quals);
         }
         let need = self.req(s.irels);
         // (not one movable into a parameterized input of the inner join:
@@ -2952,7 +2954,7 @@ impl<'a> Solver<'_, 'a> {
         // drops those, get_param_path_clause_serials)
         let mut done = Vec::new();
         param_clauses(&ci.shape, &mut done);
-        let (moved, rest): (Vec<usize>, Vec<usize>) = (s.quals.iter())
+        let (moved, rest): (Vec<usize>, Vec<usize>) = (quals.iter())
             .filter(|c| !done.contains(c))
             .partition(|&&c| {
                 let v = self.req_rels(c);
@@ -2988,6 +2990,34 @@ impl<'a> Solver<'_, 'a> {
             },
             rest,
         )
+    }
+
+    /// The clauses joins within `s` evaluate that read relations outside
+    /// them (moved into a LATERAL join: make_join_rel).
+    fn outside_clauses(&self, s: &Shape, out: &mut Vec<usize>) {
+        match s {
+            Shape::Join {
+                outer,
+                inner,
+                conds,
+                joinqual,
+                qual,
+                ..
+            } => {
+                let rels = shape_rels(s);
+                out.extend(
+                    (conds.iter().map(|c| c.0))
+                        .chain(joinqual.iter().chain(qual).copied())
+                        .filter(|&c| !self.req_rels(c).is_subset(&rels)),
+                );
+                self.outside_clauses(outer, out);
+                self.outside_clauses(inner, out);
+            }
+            Shape::Memo(c, _) | Shape::Unique { child: c, .. } | Shape::Gate(c, _) => {
+                self.outside_clauses(c, out)
+            }
+            _ => {}
+        }
     }
 
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
@@ -3578,7 +3608,15 @@ impl<'a> Solver<'_, 'a> {
                     .collect(),
                 qual: s.filter.to_vec(),
                 unique: if s.unique { s.factors } else { None },
-                req: BTreeSet::new(),
+                // (clauses moved into a LATERAL join read the nested loop's
+                // parameters: make_join_rel)
+                req: match self.req(s.jrels) {
+                    need if need.is_empty() => need,
+                    need => (s.quals.iter().chain(s.filter))
+                        .flat_map(|&c| self.req_rels(c))
+                        .filter(|r| need.contains(r))
+                        .collect(),
+                },
             }),
         }
     }
@@ -5983,6 +6021,32 @@ impl<'a> Solver<'_, 'a> {
         };
         if self.pw.is_some() {
             self.try_partitionwise_join(rels, pw_l, pw_r, j, pw_jt, masks, semis, (sjs, ojs));
+        }
+        // an inner join left parameterized by LATERAL references: the join
+        // clauses movable into it (and into neither input) are its own
+        // (get_joinrel_parampathinfo's pclauses; the joinrel's rows don't
+        // count them)
+        let need = self.req(&rels[j].relids);
+        if special.is_none()
+            && lj.is_none()
+            && !need.is_empty()
+            && let Some(ji) = self.joininfo.borrow().as_ref()
+        {
+            let jrels = &rels[j].relids;
+            let into = |x: &BTreeSet<usize>, cl: (usize, Option<usize>)| {
+                self.movable(cl, x, &(&self.req(x) | &need), psjs)
+            };
+            for &(c, on) in ji {
+                if !restrict.contains(&c)
+                    && !self.ec.of.contains_key(&c)
+                    && !self.req_rels(c).is_subset(jrels)
+                    && into(jrels, (c, on))
+                    && !into(&rels[r1].relids, (c, on))
+                    && !into(&rels[r2].relids, (c, on))
+                {
+                    restrict.push(c);
+                }
+            }
         }
         // a semi or anti join's variable-free quals are its join's
         if let Some((_, _, sj, _)) = special {
