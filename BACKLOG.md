@@ -623,7 +623,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `updatable_views.sql`/`rules.sql` core cases match stock.
 
 ### P1-75 roles/ACL leftovers
-- status: todo
+- status: doing (p1-75a: audit + security-relevant gaps first)
 - deps: P1-51
 - owns: crates/catalog, crates/query, crates/server
 - do: `createrole_self_grant` applied by CREATE ROLE (rest of create_role.sql diffs); default ACLs applied in create_schema; ALTER DEFAULT PRIVILEGES + pg_default_acl applied at CREATE; ACL checks for queries run via SPI/SQL functions and for sequence functions; ALTER … OWNER for schemas/types/databases; DROP OWNED / REASSIGN OWNED for all object kinds; ACLs on tablespaces, FDWs/servers, large objects, parameters; SCRAM-SHA-256 password storage (+ auth later); `UPDATE t SET a = a` counts `a`; `createrole_self_grant`.
