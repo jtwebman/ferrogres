@@ -6,8 +6,11 @@
 //! [`out`]), the format of `pg_attrdef.adbin` and the other
 //! `pg_node_tree` catalog columns.
 
+pub mod nullingrels;
 pub mod out;
 pub mod read;
+
+pub use nullingrels::NullingRels;
 
 use parser::ast::{
     BoolExprType, BoolTestType, CoercionForm, JoinType, MinMaxOp, NullTestType, SqlValueFunctionOp,
@@ -295,6 +298,10 @@ pub struct Var {
     pub vartype: Oid,
     pub vartypmod: i32,
     pub varcollid: Oid,
+    /// The outer joins that can null this value where it is read
+    /// (`varnullingrels`; see [`nullingrels`]). For a PlaceHolderVar (a
+    /// Var of attno >= [`PHV_ATTNO`]) it is `phnullingrels`.
+    pub varnullingrels: NullingRels,
     /// Query levels up (0 = this query), for outer references.
     pub varlevelsup: u32,
     pub varreturningtype: ReturningType,

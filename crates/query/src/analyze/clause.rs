@@ -312,8 +312,11 @@ impl ParseState<'_> {
                 let ri = find(&r_ns, "right")?;
                 l_used.push(li);
                 r_used.push(ri);
-                lvars.push(l_ns.columns[li].clone().unwrap());
-                rvars.push(r_ns.columns[ri].clone().unwrap());
+                for (ns, i, vars) in [(&l_ns, li, &mut lvars), (&r_ns, ri, &mut rvars)] {
+                    let mut e = ns.columns[i].clone().unwrap();
+                    self.mark_nullable(&mut e);
+                    vars.push(e);
+                }
                 res_colnames.push(u.clone());
             }
             // transformJoinUsingClause: l = r for each pair, ANDed.
@@ -349,6 +352,21 @@ impl ParseState<'_> {
         } else {
             None
         };
+        // An outer join nulls its inputs' columns from here on (the join's
+        // rtindex is the next one: markRelsAsNulledBy).
+        let jindex = self.rtable.len() + 1;
+        match j.jointype {
+            JoinType::Left => self.mark_rels_as_nulled_by(&rarg, jindex),
+            JoinType::Right => self.mark_rels_as_nulled_by(&larg, jindex),
+            JoinType::Full => {
+                self.mark_rels_as_nulled_by(&larg, jindex);
+                self.mark_rels_as_nulled_by(&rarg, jindex);
+            }
+            _ => {}
+        }
+        for e in res_columns.iter_mut().flatten() {
+            self.mark_nullable(e);
+        }
         // extractRemainingColumns
         for (ns, used) in [(&l_ns, &l_used), (&r_ns, &r_used)] {
             for (i, c) in ns.names.colnames.iter().enumerate() {
@@ -356,7 +374,11 @@ impl ParseState<'_> {
                     continue;
                 }
                 res_colnames.push(c.clone());
-                res_columns.push(ns.columns[i].clone());
+                let mut e = ns.columns[i].clone();
+                if let Some(e) = &mut e {
+                    self.mark_nullable(e);
+                }
+                res_columns.push(e);
             }
         }
         // extractRemainingColumns' input column numbers, merged ones first.
@@ -402,6 +424,7 @@ impl ParseState<'_> {
             perm: None,
             tablesample: None,
         });
+        debug_assert_eq!(rtindex, jindex);
         let mut names = Alias {
             aliasname: "unnamed_join".into(),
             colnames: res_colnames,

@@ -203,14 +203,19 @@ impl ParseState<'_> {
     }
 
     /// The (name, expr) pairs of an item's live columns.
-    pub(super) fn expand_nsitem(ns: &NsItem) -> Vec<(String, Expr)> {
+    /// (`expandNSItemVars`: marked nullable as seen from this level)
+    pub(super) fn expand_nsitem(&self, ns: &NsItem) -> Vec<(String, Expr)> {
         let n = ns.columns.len() - ns.dontexpand;
         ns.names
             .colnames
             .iter()
             .zip(&ns.columns)
             .take(n)
-            .filter_map(|(n, c)| Some((n.clone(), c.clone()?)))
+            .filter_map(|(n, c)| {
+                let mut e = c.clone()?;
+                self.mark_nullable(&mut e);
+                Some((n.clone(), e))
+            })
             .collect()
     }
 
@@ -246,7 +251,7 @@ impl ParseState<'_> {
                     ));
                 }
                 Ok(with_loc(
-                    visible.into_iter().flat_map(Self::expand_nsitem).collect(),
+                    visible.into_iter().flat_map(|n| self.expand_nsitem(n)).collect(),
                 ))
             }
             [rel] | [_, rel] | [_, _, rel] => {
@@ -270,7 +275,8 @@ impl ParseState<'_> {
                 }
                 match self.refname_nsitem(schema, rel, c.location)? {
                     Some((up, n)) => {
-                        let mut v = Self::expand_nsitem(&self.up(up).namespace[n]);
+                        let p = self.up(up);
+                        let mut v = p.expand_nsitem(&p.namespace[n]);
                         for (_, e) in &mut v {
                             super::relation::increment_levels_up(e, up);
                         }

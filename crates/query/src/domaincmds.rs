@@ -578,6 +578,7 @@ pub(crate) fn validate_domain(
                     vartype: base,
                     vartypmod: -1,
                     varcollid: 0,
+                    varnullingrels: Default::default(),
                     varlevelsup: 0,
                     varreturningtype: Default::default(),
                     varsyn: Default::default(),

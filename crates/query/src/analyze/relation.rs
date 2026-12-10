@@ -258,6 +258,7 @@ impl ParseState<'_> {
             Expr::Coalesce(c) => c.location = Loc(location),
             _ => {}
         }
+        self.mark_nullable(&mut e);
         Ok(Some(e))
     }
 
@@ -640,6 +641,7 @@ impl ParseState<'_> {
             && let Some(Some(e)) = ns.columns.first()
         {
             let mut e = e.clone();
+            p.mark_nullable(&mut e);
             increment_levels_up(&mut e, up);
             return Ok(e);
         }
@@ -649,6 +651,7 @@ impl ParseState<'_> {
             match c {
                 Some(e) => {
                     let mut e = e.clone();
+                    p.mark_nullable(&mut e);
                     increment_levels_up(&mut e, up);
                     if let Expr::Var(v) = &mut e {
                         v.location = Loc(loc);

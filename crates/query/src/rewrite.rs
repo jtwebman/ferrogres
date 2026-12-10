@@ -2238,6 +2238,7 @@ fn row_templates(cat: &CatalogSnapshot, q: &Query) -> RowTemplates {
             vartype,
             vartypmod,
             varcollid,
+            varnullingrels: Default::default(),
             varlevelsup: 0,
             varreturningtype: Default::default(),
             varsyn: Default::default(),

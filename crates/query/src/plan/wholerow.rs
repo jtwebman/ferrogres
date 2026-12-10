@@ -105,6 +105,7 @@ fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSe
         None
     });
     let mut recipes = BTreeMap::new();
+    let n0 = q.placeholders.len();
     for (rti, row) in rows {
         if let Some(r) = recipe(cat, q, rti, row) {
             recipes.insert(rti, r);
@@ -113,6 +114,14 @@ fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSe
     if recipes.is_empty() {
         return;
     }
+    // (their Vars marked where they are read, below)
+    let mut made: Vec<&Expr> = (recipes.values())
+        .map(|r| match r {
+            Recipe::Var(e) | Recipe::Case(e) => e,
+        })
+        .collect();
+    made.extend(q.placeholders[n0..].iter().map(|p| &p.expr));
+    let made = var_ids(&made);
     map_query_rows(q, 0, &mut |r, d| {
         if r.wholerow.2 != d {
             return None;
@@ -138,6 +147,32 @@ fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSe
             }
         })
     });
+    remark(q, &made);
+}
+
+/// The (varno, varattno) of the level-0 Vars of `exprs`.
+pub(super) fn var_ids(exprs: &[&Expr]) -> BTreeSet<(usize, i16)> {
+    let mut out = BTreeSet::new();
+    for e in exprs {
+        walk_expr(e, 0, &mut |e, d| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == d
+            {
+                out.insert((v.varno, v.varattno));
+            }
+            true
+        });
+    }
+    out
+}
+
+/// The Vars `ids` of `q` marked with the outer joins nulling them where
+/// they are read: they stand for stock's whole-row Vars and
+/// PlaceHolderVars, which carry the marks of where they are read.
+pub(super) fn remark(q: &mut Query, ids: &BTreeSet<(usize, i16)>) {
+    if !ids.is_empty() {
+        crate::nodes::nullingrels::mark_positional(q, &|v| ids.contains(&(v.varno, v.varattno)));
+    }
 }
 
 /// The relations and joins (range table indexes) on the nullable side of
@@ -307,6 +342,7 @@ fn recipe(
 /// `CASE WHEN <present> THEN <expr> END`.
 // matches src/backend/optimizer/util/placeholder.c find_placeholder_info
 pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
+    let mut made = BTreeSet::new();
     let mut i = 0;
     while i < q.placeholders.len() {
         let p = &q.placeholders[i];
@@ -348,6 +384,7 @@ pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
             let p = &mut q.placeholders[i];
             (p.rti, p.attno, p.eval_at) = (r, a, BTreeSet::new());
             let v = crate::analyze::var(r, a, p.expr.typ(), p.expr.typmod(), p.expr.collation());
+            made.extend(var_ids(&[&v, &q.placeholders[i].expr]));
             replace_var(q, rti, attno, &v);
         } else if keep {
             q.placeholders[i].eval_at = eval;
@@ -373,11 +410,13 @@ pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
                 // ponytail: not nulled
                 None => p.expr,
             };
+            made.extend(var_ids(&[&e]));
             replace_var(q, rti, attno, &e);
             continue;
         }
         i += 1;
     }
+    remark(q, &made);
 }
 
 /// Both sides of the outer joins at or under `n` whose relations are all

@@ -7,17 +7,13 @@ use super::*;
 use parser::ast::JoinType;
 use std::fmt::Write;
 
-/// The text being written, and what Vars need to know of where they are:
-/// per query level (outermost first), the outer joins that null each
-/// range table entry's columns at the current point (`varnullingrels`).
+/// The text being written.
 #[derive(Default)]
 pub(crate) struct Out<'a> {
     cat: Option<&'a catalog::CatalogSnapshot>,
     s: String,
-    levels: Vec<Vec<Vec<usize>>>,
-    /// The GROUP entries' columns that grouping sets null: (level index,
-    /// its rtindex, the attnos), innermost last.
-    gnull: Vec<(usize, usize, Vec<i16>)>,
+    /// How many queries deep the writing is.
+    depth: usize,
     /// Writing a rule's actions: their OLD and NEW entries aren't in FROM.
     rule: bool,
     /// Columns of the next query's entries read elsewhere (a NOTHING
@@ -40,14 +36,6 @@ impl std::ops::Deref for Out<'_> {
 impl std::ops::DerefMut for Out<'_> {
     fn deref_mut(&mut self) -> &mut String {
         &mut self.s
-    }
-}
-
-impl Out<'_> {
-    fn nulling(&self, v: &Var) -> &[usize] {
-        let l = self.levels.len().checked_sub(1 + v.varlevelsup as usize);
-        l.and_then(|l| self.levels[l].get(v.varno))
-            .map_or(&[], |n| &n[..])
     }
 }
 
@@ -259,15 +247,7 @@ fn node(s: &mut Out, e: &Expr) {
                 v.vartypmod,
                 v.varcollid
             );
-            let mut n: Vec<usize> = s.nulling(v).to_vec();
-            let l = s.levels.len().checked_sub(1 + v.varlevelsup as usize);
-            if s.gnull
-                .iter()
-                .any(|(gl, g, cols)| l == Some(*gl) && v.varno == *g && cols.contains(&v.varattno))
-            {
-                n.push(v.varno);
-            }
-            for j in n {
+            for j in v.varnullingrels.iter() {
                 w!(" {j}");
             }
             w!(
@@ -1063,12 +1043,7 @@ fn cte(s: &mut Out, c: &CommonTableExpr) {
     s.push_str(" :aliascolnames ");
     strings(s, &c.aliascolnames);
     let _ = write!(s, " :ctematerialized {m} :ctequery ");
-    // A WITH query sees none of this level's relations.
-    let saved = s.levels.last_mut().map(std::mem::take);
     query(s, &c.query, false);
-    if let (Some(l), Some(v)) = (s.levels.last_mut(), saved) {
-        *l = v;
-    }
     s.push_str(" :search_clause ");
     match &c.search_clause {
         None => s.push_str("<>"),
@@ -1173,57 +1148,7 @@ fn set_op(s: &mut Out, c: &SetOpChild) {
     }
 }
 
-/// Per range table entry, the outer joins that null its columns.
-type Nulling = Vec<Vec<usize>>;
-
-/// The nulling of the relations under `n` as seen above it; `at` gets,
-/// per join, the nulling inside its ON clause and at its output.
-fn nulling(n: &JoinNode, q: &Query, at: &mut Vec<Option<(Nulling, Nulling)>>) -> Nulling {
-    let size = q.rtable.len() + 2;
-    match n {
-        JoinNode::Rel(_) => vec![Vec::new(); size],
-        JoinNode::Join(j) => {
-            let l = nulling(&j.larg, q, at);
-            let r = nulling(&j.rarg, q, at);
-            let (lr, rr) = (rels_under(&j.larg), rels_under(&j.rarg));
-            let mut inside = vec![Vec::new(); size];
-            for (i, v) in inside.iter_mut().enumerate() {
-                v.extend(&l[i]);
-                v.extend(&r[i]);
-            }
-            let mut out = inside.clone();
-            let null_left = matches!(j.jointype, JoinType::Right | JoinType::Full);
-            let null_right = matches!(j.jointype, JoinType::Left | JoinType::Full);
-            for (rels, null) in [(&lr, null_left), (&rr, null_right)] {
-                if null {
-                    for &r in rels {
-                        out[r].push(j.rtindex);
-                        out[r].sort_unstable();
-                    }
-                }
-            }
-            if let Some(slot) = at.get_mut(j.rtindex) {
-                *slot = Some((inside, out.clone()));
-            }
-            out
-        }
-    }
-}
-
-/// The range table entries a join tree node covers (joins included).
-fn rels_under(n: &JoinNode) -> Vec<usize> {
-    match n {
-        JoinNode::Rel(r) => vec![*r],
-        JoinNode::Join(j) => {
-            let mut v = rels_under(&j.larg);
-            v.extend(rels_under(&j.rarg));
-            v.push(j.rtindex);
-            v
-        }
-    }
-}
-
-fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nulling)>]) {
+fn join_node(s: &mut Out, n: &JoinNode, q: &Query) {
     match n {
         JoinNode::Rel(r) => {
             let _ = write!(s, "{{RANGETBLREF :rtindex {r}}}");
@@ -1245,9 +1170,9 @@ fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nullin
                 "{{JOINEXPR :jointype {jt} :isNatural {} :larg ",
                 b(j.info.natural)
             );
-            join_node(s, &j.larg, q, at);
+            join_node(s, &j.larg, q);
             s.push_str(" :rarg ");
-            join_node(s, &j.rarg, q, at);
+            join_node(s, &j.rarg, q);
             s.push_str(" :usingClause ");
             strings(s, &j.info.using);
             s.push_str(" :join_using_alias ");
@@ -1256,13 +1181,7 @@ fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nullin
                 None => s.push_str("<>"),
             }
             s.push_str(" :quals ");
-            let inside = at
-                .get(j.rtindex)
-                .and_then(|a| a.as_ref())
-                .map(|a| a.0.clone());
-            let saved = std::mem::replace(s.levels.last_mut().unwrap(), inside.unwrap_or_default());
             opt(s, j.quals.as_ref());
-            *s.levels.last_mut().unwrap() = saved;
             s.push_str(" :alias ");
             match q.rtable.get(j.rtindex - 1).and_then(|r| r.alias.as_ref()) {
                 Some(a) => alias(s, a),
@@ -1333,16 +1252,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         b(grti > 0),
         b(is_return || q.is_return)
     );
-    // Nulling at the top (target list, WHERE) and inside each join.
-    let mut at = vec![None; q.rtable.len() + 2];
-    let mut top: Nulling = vec![Vec::new(); q.rtable.len() + 2];
-    for n in &q.jointree.fromlist {
-        let m = nulling(n, q, &mut at);
-        for (t, v) in top.iter_mut().zip(m) {
-            t.extend(v);
-        }
-    }
-    s.levels.push(Vec::new());
+    s.depth += 1;
     list(s, &q.cte_list, cte);
 
     // The columns each relation entry reads (markVarForSelectPriv).
@@ -1424,7 +1334,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     );
                     match &rte.tablesample {
                         Some(ts) => {
-                            *s.levels.last_mut().unwrap() = Vec::new();
                             w!("{{TABLESAMPLECLAUSE :tsmhandler {} :args ", ts.tsmhandler);
                             list(s, &ts.args, node);
                             s.push_str(" :repeatable ");
@@ -1436,7 +1345,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                 }
                 RteKind::Subquery(sq) => {
                     s.push_str(" :rtekind 1 :subquery ");
-                    *s.levels.last_mut().unwrap() = Vec::new();
                     query(s, sq, false);
                     s.push_str(if rte.security_barrier {
                         " :security_barrier true"
@@ -1485,8 +1393,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                         |j| j.info.mergedcols,
                     );
                     w!(" :rtekind 2 :jointype {jt} :joinmergedcols {merged} :joinaliasvars ");
-                    let out = at.get(rti).and_then(|a| a.as_ref()).map(|a| a.1.clone());
-                    *s.levels.last_mut().unwrap() = out.unwrap_or_default();
                     list(s, aliasvars, node);
                     let (lc, rc) = match j {
                         Some(j) if !j.info.leftcols.is_empty() || !j.info.rightcols.is_empty() => {
@@ -1509,7 +1415,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     ordinality,
                 } => {
                     s.push_str(" :rtekind 3 :functions ");
-                    *s.levels.last_mut().unwrap() = Vec::new();
                     list(s, functions, |s, f| {
                         s.push_str("{RANGETBLFUNCTION :funcexpr ");
                         node(s, &f.funcexpr);
@@ -1541,7 +1446,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                 }
                 RteKind::TableFunc(tf) => {
                     s.push_str(" :rtekind 4 :tablefunc ");
-                    *s.levels.last_mut().unwrap() = Vec::new();
                     table_func(s, tf);
                 }
                 RteKind::Values {
@@ -1550,7 +1454,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     coltypmods,
                 } => {
                     s.push_str(" :rtekind 5 :values_lists ");
-                    *s.levels.last_mut().unwrap() = Vec::new();
                     list(s, lists, |s, l| list(s, l, node));
                     s.push_str(" :coltypes ");
                     oids(s, 'o', coltypes);
@@ -1573,7 +1476,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                 }
                 RteKind::Group { exprs } => {
                     s.push_str(" :rtekind 9 :groupexprs ");
-                    *s.levels.last_mut().unwrap() = top.clone();
                     list(s, exprs, node);
                 }
                 RteKind::Cte {
@@ -1669,13 +1571,12 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         }
         s.push(')');
     }
-    *s.levels.last_mut().unwrap() = top.clone();
     if utility.is_some() {
         // (a utility query has no jointree)
         s.push_str(" :jointree <> :mergeActionList ");
     } else {
         s.push_str(" :jointree {FROMEXPR :fromlist ");
-        list(s, &q.jointree.fromlist, |s, n| join_node(s, n, q, &at));
+        list(s, &q.jointree.fromlist, |s, n| join_node(s, n, q));
         s.push_str(" :quals ");
         opt(s, q.jointree.quals.as_ref());
         s.push_str("} :mergeActionList ");
@@ -1709,17 +1610,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     );
     opt(s, q.merge_join_condition.as_ref());
     s.push_str(" :targetList ");
-    let sets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
-        .unwrap_or_default();
-    let nulled: Vec<i16> = (q.group_clause.iter().enumerate())
-        .filter(|(_, g)| sets.iter().any(|s| !s.contains(&g.tle_sort_group_ref)))
-        .map(|(i, _)| i as i16 + 1)
-        .collect();
-    let pushed = !nulled.is_empty();
-    if pushed {
-        let l = s.levels.len() - 1;
-        s.gnull.push((l, grti, nulled));
-    }
     list(s, &q.target_list, target_entry);
     if q.returning_list.is_empty() {
         s.push_str(" :override 0 :onConflict ");
@@ -1747,9 +1637,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     list(s, &q.grouping_sets, grouping_set);
     s.push_str(" :havingQual ");
     opt(s, q.having_qual.as_ref());
-    if pushed {
-        s.gnull.pop();
-    }
     s.push_str(" :windowClause ");
     list(s, &q.window_clause, window_clause);
     s.push_str(" :distinctClause ");
@@ -1791,7 +1678,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         None => s.push_str("<>"),
     }
     s.push_str(" :constraintDeps <> :withCheckOptions <> :stmt_location -1 :stmt_len -1}");
-    s.levels.pop();
+    s.depth -= 1;
 }
 
 /// `outGroupingSet`.
@@ -1869,7 +1756,7 @@ fn grouping_set(s: &mut Out, g: &GroupingSet) {
 fn stored_whole_row(s: &Out, r: &RowExpr) -> Option<Var> {
     let Syn(rti, _, up) = r.wholerow;
     let ok = s.whole_row_vars
-        && !s.levels.is_empty()
+        && s.depth > 0
         && rti > 0
         && r.row_typeid != catalog::pseudo::RECORD
         && r.row_format == parser::ast::CoercionForm::ImplicitCast

@@ -393,6 +393,7 @@ pub(super) fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
         (v.varlevelsup == d).then(|| {
             Expr::Var(Var {
                 varno: v.varno + off,
+                varnullingrels: v.varnullingrels.offset(off),
                 ..v.clone()
             })
         })

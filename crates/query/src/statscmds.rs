@@ -453,6 +453,7 @@ pub(crate) fn create_statistics_as(
                         vartype: a.atttypid,
                         vartypmod: a.atttypmod,
                         varcollid: a.attcollation,
+                        varnullingrels: Default::default(),
                         varlevelsup: 0,
                         varreturningtype: Default::default(),
                         varsyn: Default::default(),

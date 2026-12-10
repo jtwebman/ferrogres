@@ -2248,6 +2248,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let limit_hint = std::mem::take(&mut g.limit_hint);
     let sort_by_group = std::mem::take(&mut g.sort_by_group);
     let mut q = q.clone();
+    if cfg!(debug_assertions) {
+        crate::nodes::nullingrels::check(&q)?;
+    }
     wholerow::null_whole_rows(g.cat, &mut q);
     let extras = returning_extras_block(&q);
     debug_assert!(
@@ -2713,6 +2716,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
+    // (what the join search reads)
+    if cfg!(debug_assertions) {
+        crate::nodes::nullingrels::check(&q)?;
+    }
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
     let (mut inh, inh_mid, mut union_parts) = expand_inherited_tables(g.cat, &mut q, g.env, flat)?;
     // a pulled-up UNION ALL leaf's outer references are Params too
