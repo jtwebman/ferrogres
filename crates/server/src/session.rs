@@ -413,6 +413,20 @@ fn run<S: Read + Write>(
             &user,
         ));
     }
+    // client backends per role and database, this one not yet counted
+    // (CountUserBackends / CountDBConnections count it)
+    let others = |f: &dyn Fn(&query::pgstat::Backend) -> bool| {
+        (shared.stats.backends().iter())
+            .filter(|(_, b)| b.aux.is_empty() && f(b))
+            .count() as i32
+    };
+    if role.rolconnlimit >= 0 && !role.rolsuper && others(&|b| b.user == role.oid) >= role.rolconnlimit {
+        return c.report(&fatal(
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "too many connections for role \"%s\"",
+            &user,
+        ));
+    }
     let Some(db) = cat.database_by_name(&database) else {
         return c.report(&fatal(
             sqlstate::UNDEFINED_DATABASE,
@@ -424,6 +438,26 @@ fn run<S: Read + Write>(
         return c.report(&fatal(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "database \"%s\" is not currently accepting connections",
+            &database,
+        ));
+    }
+    // CheckMyDatabase
+    if !role.rolsuper
+        && !cat.object_aclcheck(catalog::PG_DATABASE_RELID, db.oid, role.oid, catalog::ACL_CONNECT)
+    {
+        return c.report(
+            &fatal(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied for database \"%s\"",
+                &database,
+            )
+            .detail("User does not have CONNECT privilege.", vec![]),
+        );
+    }
+    if db.datconnlimit >= 0 && !role.rolsuper && others(&|b| b.db == db.oid) >= db.datconnlimit {
+        return c.report(&fatal(
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "too many connections for database \"%s\"",
             &database,
         ));
     }
