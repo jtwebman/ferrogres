@@ -2526,7 +2526,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: once the P0-9 findings are fixed, run qfuzz over seeds that are clean as a short check.sh step (fixed seeds, ~200 queries); keep a longer run for the lead's batch runs. Extend qgen with recursive CTEs, ntile, lag/lead.
 
 ### P1-356 wrong result: HAVING NOT EXISTS over an empty self-joined CTE (qfuzz seed 10)
-- status: doing (p1-356)
+- status: done (root cause: plan/pullup.rs wrapped a subquery's single join FROM item in a 'new' join that was the item itself, so a constant/stable WHERE overwrote the join's ON (WHERE false -> LEFT JOIN ON false = all outer rows; stable quals dropped a real ON clause -> cross join). Lone join item now gets its own empty-RESULT wrapper (prepjointree.c pull_up_simple_subquery), shared helper one_item_from; stock test pullup_lone_join; qfuzz seed 10 added to check.sh short list)
 - deps: none
 - owns: crates/query (wherever the cause is: plan for subplan/empty-rel handling, exec for EXISTS/HAVING)
 - do: correctness bug found by qfuzz seed 10 query 164 (`scripts/qfuzz.sh 10 200` reproduces; tables from difftest's qfuzz schema). With `SET enable_nestloop = off`: `WITH w0 AS NOT MATERIALIZED (SELECT DATE '2024-01-01' AS c0 FROM (t1 AS x1 LEFT JOIN LATERAL (SELECT x1.d AS c0 FROM t3 AS x2) AS q4 ON true) WHERE false) SELECT 'a' AS c0 FROM e AS x6 HAVING (NOT EXISTS (SELECT 1.00 AS c0 FROM (w0 AS x12 JOIN w0 AS x13 ON true)));` stock returns 1 row ('a'), ferrogres 0 rows.
