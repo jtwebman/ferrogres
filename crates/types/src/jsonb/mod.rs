@@ -1009,6 +1009,18 @@ pub fn hash_scalar(v: &Jv, hash: &mut u32) {
     hash_scalar_sb(v, hash, &as_is)
 }
 
+/// [`hash_scalar`] of the bytes a database storing text in `enc` has (P1-350d).
+pub fn hash_scalar_enc(v: &Jv, hash: &mut u32, enc: &str) {
+    hash_scalar_sb(
+        v,
+        hash,
+        &|s| match crate::mb::to_server(enc, s.as_bytes()) {
+            Ok(b) => b.into(),
+            Err(_) => s.as_bytes().into(),
+        },
+    )
+}
+
 fn hash_scalar_sb(v: &Jv, hash: &mut u32, sb: Sb) {
     let tmp = match v {
         Jv::Null => 0x01,

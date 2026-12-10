@@ -78,11 +78,11 @@ pub trait GinOpclass: Send + Sync {
 
 /// The opclass whose extractValue proc is `prosrc`; `elem` is the key
 /// storage for `ginarrayextract`.
-pub fn opclass(prosrc: &str, elem: Option<Elem>) -> Option<Box<dyn GinOpclass>> {
+pub fn opclass(prosrc: &str, elem: Option<Elem>, enc: &'static str) -> Option<Box<dyn GinOpclass>> {
     Some(match prosrc {
         "ginarrayextract" | "ginarrayextract_2args" => Box::new(ArrayOps { elem: elem? }),
-        "gin_extract_jsonb" => Box::new(JsonbOps),
-        "gin_extract_jsonb_path" => Box::new(JsonbPathOps),
+        "gin_extract_jsonb" => Box::new(JsonbOps { enc }),
+        "gin_extract_jsonb_path" => Box::new(JsonbPathOps { enc }),
         "gin_extract_tsvector" | "gin_extract_tsvector_2args" => Box::new(TsvectorOps),
         _ => return None,
     })
@@ -164,11 +164,19 @@ const JGINFLAG_STR: u8 = 0x05;
 const JGINFLAG_HASHED: u8 = 0x10;
 const JGIN_MAXLENGTH: usize = 125;
 
-/// `make_text_key`.
-fn text_key(mut flag: u8, s: &[u8]) -> Datum {
+/// The bytes of `s` as the database storing text in `enc` has them.
+fn stored<'a>(enc: &str, s: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    match crate::mb::to_server(enc, s) {
+        Ok(b) => b.into(),
+        Err(_) => s.into(),
+    }
+}
+
+/// `make_text_key` (the length limit and the hash are of the stored bytes).
+fn text_key(mut flag: u8, s: &[u8], enc: &str) -> Datum {
     let hashed;
-    let s = if s.len() > JGIN_MAXLENGTH {
-        hashed = format!("{:08x}", hashfn::hash_bytes(s));
+    let s = if stored(enc, s).len() > JGIN_MAXLENGTH {
+        hashed = format!("{:08x}", hashfn::hash_bytes(&stored(enc, s)));
         flag |= JGINFLAG_HASHED;
         hashed.as_bytes()
     } else {
@@ -181,37 +189,38 @@ fn text_key(mut flag: u8, s: &[u8]) -> Datum {
 }
 
 /// `make_scalar_key`.
-fn scalar_key(v: &jsonb::Jv, is_key: bool) -> Datum {
+fn scalar_key(v: &jsonb::Jv, is_key: bool, enc: &str) -> Datum {
     use jsonb::Jv;
     match v {
-        Jv::Null => text_key(JGINFLAG_NULL, b""),
-        Jv::Bool(b) => text_key(JGINFLAG_BOOL, if *b { b"t" } else { b"f" }),
-        Jv::Numeric(n) => text_key(JGINFLAG_NUM, crate::numeric_normalize(n).as_bytes()),
+        Jv::Null => text_key(JGINFLAG_NULL, b"", enc),
+        Jv::Bool(b) => text_key(JGINFLAG_BOOL, if *b { b"t" } else { b"f" }, enc),
+        Jv::Numeric(n) => text_key(JGINFLAG_NUM, crate::numeric_normalize(n).as_bytes(), enc),
         Jv::String(s) => text_key(
             if is_key { JGINFLAG_KEY } else { JGINFLAG_STR },
             s.as_bytes(),
+            enc,
         ),
         // jsonpath datetimes never reach an index
-        _ => text_key(JGINFLAG_STR, b""),
+        _ => text_key(JGINFLAG_STR, b"", enc),
     }
 }
 
 /// `gin_extract_jsonb`.
-fn jsonb_ops_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
+fn jsonb_ops_keys(d: &Datum, enc: &str) -> Result<Vec<Option<Datum>>> {
     use jsonb::Jv;
     let v = jsonb::from_datum(d)?;
     let mut out = Vec::new();
     let mut stack: Vec<&Jv> = Vec::new();
     match &v {
         Jv::Array(_) | Jv::Object(_) => stack.push(&v),
-        s => out.push(Some(scalar_key(s, matches!(s, Jv::String(_))))),
+        s => out.push(Some(scalar_key(s, matches!(s, Jv::String(_)), enc))),
     }
     while let Some(c) = stack.pop() {
         match c {
             Jv::Array(a) => {
                 for e in a.iter().rev() {
                     if e.is_scalar() {
-                        out.push(Some(scalar_key(e, matches!(e, Jv::String(_)))));
+                        out.push(Some(scalar_key(e, matches!(e, Jv::String(_)), enc)));
                     } else {
                         stack.push(e);
                     }
@@ -219,9 +228,9 @@ fn jsonb_ops_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
             }
             Jv::Object(p) => {
                 for (k, val) in p {
-                    out.push(Some(text_key(JGINFLAG_KEY, k.as_bytes())));
+                    out.push(Some(text_key(JGINFLAG_KEY, k.as_bytes(), enc)));
                     if val.is_scalar() {
-                        out.push(Some(scalar_key(val, false)));
+                        out.push(Some(scalar_key(val, false, enc)));
                     } else {
                         stack.push(val);
                     }
@@ -234,7 +243,7 @@ fn jsonb_ops_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
 }
 
 /// `gin_extract_jsonb_path`: a hash of each path to a scalar.
-fn jsonb_path_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
+fn jsonb_path_keys(d: &Datum, enc: &str) -> Result<Vec<Option<Datum>>> {
     use jsonb::Jv;
     let v = jsonb::from_datum(d)?;
     let mut out = Vec::new();
@@ -254,7 +263,7 @@ fn jsonb_path_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
                 for e in a {
                     if e.is_scalar() {
                         let mut h = base;
-                        jsonb::hash_scalar(e, &mut h);
+                        jsonb::hash_scalar_enc(e, &mut h, enc);
                         out.push(Some(Datum::from_i32(h as i32)));
                     } else {
                         stack.push((e, base));
@@ -264,9 +273,9 @@ fn jsonb_path_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
             Jv::Object(p) => {
                 for (k, val) in p {
                     let mut h = base;
-                    jsonb::hash_scalar(&Jv::String(k.clone()), &mut h);
+                    jsonb::hash_scalar_enc(&Jv::String(k.clone()), &mut h, enc);
                     if val.is_scalar() {
-                        jsonb::hash_scalar(val, &mut h);
+                        jsonb::hash_scalar_enc(val, &mut h, enc);
                         out.push(Some(Datum::from_i32(h as i32)));
                     } else {
                         stack.push((val, h));
@@ -279,16 +288,18 @@ fn jsonb_path_keys(d: &Datum) -> Result<Vec<Option<Datum>>> {
     Ok(out)
 }
 
-struct JsonbOps;
+struct JsonbOps {
+    enc: &'static str,
+}
 
 impl GinOpclass for JsonbOps {
     fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
-        jsonb_ops_keys(v)
+        jsonb_ops_keys(v, self.enc)
     }
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
         Ok(match strategy {
             JSONB_CONTAINS => {
-                let e = jsonb_ops_keys(q)?;
+                let e = jsonb_ops_keys(q, self.enc)?;
                 let mode = if e.is_empty() {
                     SEARCH_MODE_ALL
                 } else {
@@ -297,7 +308,7 @@ impl GinOpclass for JsonbOps {
                 GinQuery::new(e, mode)
             }
             JSONB_EXISTS => GinQuery::new(
-                vec![Some(text_key(JGINFLAG_KEY, q.as_bytes()))],
+                vec![Some(text_key(JGINFLAG_KEY, q.as_bytes(), self.enc))],
                 SEARCH_MODE_DEFAULT,
             ),
             JSONB_EXISTS_ANY | JSONB_EXISTS_ALL => {
@@ -306,7 +317,7 @@ impl GinOpclass for JsonbOps {
                     .items
                     .into_iter()
                     .flatten()
-                    .map(|k| Some(text_key(JGINFLAG_KEY, k.as_bytes())))
+                    .map(|k| Some(text_key(JGINFLAG_KEY, k.as_bytes(), self.enc)))
                     .collect();
                 let mode = if e.is_empty() && strategy == JSONB_EXISTS_ALL {
                     SEARCH_MODE_ALL
@@ -331,16 +342,18 @@ impl GinOpclass for JsonbOps {
     }
 }
 
-struct JsonbPathOps;
+struct JsonbPathOps {
+    enc: &'static str,
+}
 
 impl GinOpclass for JsonbPathOps {
     fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
-        jsonb_path_keys(v)
+        jsonb_path_keys(v, self.enc)
     }
     fn extract_query(&self, q: &Datum, strategy: u16) -> Result<GinQuery> {
         Ok(match strategy {
             JSONB_CONTAINS => {
-                let e = jsonb_path_keys(q)?;
+                let e = jsonb_path_keys(q, self.enc)?;
                 let mode = if e.is_empty() {
                     SEARCH_MODE_ALL
                 } else {

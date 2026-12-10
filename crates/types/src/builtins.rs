@@ -460,6 +460,25 @@ pub fn encoded_array(prosrc: &str, enc: &'static str) -> Option<Support> {
     }))
 }
 
+/// The GIN compare procs (support 1) of jsonb_ops and tsvector_ops on the
+/// bytes stored in encoding `enc` (P1-350d). `None` for other functions.
+pub fn encoded_gin(prosrc: &str, enc: &'static str) -> Option<Support> {
+    let f: fn(&[u8], &[u8]) -> i32 = match prosrc {
+        "gin_compare_jsonb" => |x, y| x.cmp(y) as i32,
+        "gin_cmp_tslexeme" => |x, y| crate::tsearch::ts_compare_string(x, y, false),
+        _ => return None,
+    };
+    Some(Support::cmp(move |a, b| {
+        let (x, y) = (a.as_bytes(), b.as_bytes());
+        Ok(
+            match (crate::mb::to_server(enc, x), crate::mb::to_server(enc, y)) {
+                (Ok(x), Ok(y)) => f(&x, &y),
+                _ => f(x, y),
+            },
+        )
+    }))
+}
+
 /// The string comparisons of `prosrc` under the C collation in a database
 /// whose encoding `enc` orders bytes unlike UTF8 (memcmp of the stored
 /// bytes, P1-346b). `None` for other functions.
