@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-365c (nullingrels slice c), P2-79 (TOAST read path).
+- In flight: P1-365c (nullingrels slice c).
 - batch-1210c2 (main ad3fd0c0): regress **242/243** (only join), isolation **139/139**, contrib **154/155**, stock binary green, qfuzz clean, crashtest -n 50 green.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3597,7 +3597,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: no catalog scans left in storage/toast.rs; toast tests + crashtest green; a 10k-relation db shows no per-write slowdown.
 
 ### P2-79 TOAST read path without catalog scans
-- status: doing (p2-79)
+- status: done (storage::toast::ToastRels trait (toast_rel(c, toastrelid) -> ToastInfo) passed to HeapTuple::deform/detoast/fetch_datum_slice; impls CatalogSnapshot and SharedCatalogs (7 shared catalogs' fixed toast OIDs, pre-snapshot pg_database reads); RelCache toast cache and toast.rs scans removed; unregistered toasted delete = internal error; matview REFRESH CONCURRENTLY and pg_db_role_setting deletes now drop chunks. Gaps: committed_file pg_class scan moved to storage/lib.rs (relcache-invalidation fallback, ponytail); ext Storage::detoast's rel arg unused)
 - deps: P2-74
 - owns: crates/storage/src/toast.rs (open, find_class, committed_file, toast_index_oid), HeapTuple::deform/detoast callers
 - do: P2-74 removed the write-path scans; detoast still scans pg_class/pg_index (cached by TID in RelCache) because HeapTuple::deform(c, desc) only has the cluster and the tuple's rel. Pass the toast relation (or a resolver from the caller's catalog snapshot) through deform/detoast like stock's toast_fetch_datum (va_toastrelid -> table_open). Also make an unregistered heap delete with TOAST columns an error (debug assert) instead of silently leaving chunks.
@@ -3947,6 +3947,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P2-79: TOAST reads via ToastRels from the caller's snapshot, no catalog scans in toast.rs; two orphan-chunk delete paths fixed.
 - 2026-12-10 P8-11b: plpgsql is an ext::Library (GUCs, prefix, symbols); no plpgsql name checks in LOAD/library_loadable; follow-ups P8-16.
 - 2026-12-10 P8-14: one ext::Libraries list built by the server, registered once; catalog/query no longer depend on contrib; hello_ext example. Unblocks P8-11b.
 - 2026-12-10 P1-374: rowtypes_alter regression from P1-369 fixed (json populate fns keep their first call's catalog).
