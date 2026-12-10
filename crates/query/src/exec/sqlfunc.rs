@@ -585,16 +585,26 @@ pub(crate) fn as_definer<T>(
     } else {
         guc::Context::Userset
     };
-    if p.prosecdef {
-        // fmgr_security_definer switches the user before ProcessGUCArray
-        for it in items {
+    let is_role = |it: &String| {
+        it.split('=').next().is_some_and(|n| {
+            n.eq_ignore_ascii_case("role") || n.eq_ignore_ascii_case("session_authorization")
+        })
+    };
+    for it in items {
+        let (name, v) = it.split_once('=').unwrap_or((it, ""));
+        if p.prosecdef {
+            // fmgr_security_definer switches the user before ProcessGUCArray
             let n = &env.session.local_userid_change;
             n.set(n.get() + 1);
-            let r = env
-                .session
-                .check_sec_rest(it.split_once('=').map_or(it.as_str(), |s| s.0));
+            let r = env.session.check_sec_rest(name);
             n.set(n.get() - 1);
             r?;
+        } else {
+            // the check hooks of role and session_authorization
+            env.session.check_sec_rest(name)?;
+            let su = env.guc.guc().str("session_authorization").to_string();
+            let auth = env.session.auth_role.get();
+            crate::varcmds::check_role_setting(cx.io.cat, auth, &su, name, v)?;
         }
     }
     let level = {
@@ -625,6 +635,20 @@ pub(crate) fn as_definer<T>(
             Some(env.session.intern_search_path(sp))
         })
         .flatten();
+    // a SET role or session_authorization item: the call runs as that
+    // role (SetCurrentRoleId, SetSessionAuthorization)
+    let as_user = (!p.prosecdef && items.iter().any(is_role)).then(|| {
+        let g = env.guc.guc();
+        let r = match g.str("role") {
+            "" | "none" => g.str("session_authorization"),
+            r => r,
+        };
+        cx.io.cat.authid_by_name(r).map_or(env.role, |a| a.oid)
+    });
+    let run = |cx: &ExecCx| match as_user {
+        Some(u) => as_role(cx, u, run),
+        None => run(cx),
+    };
     let r = match sp {
         Some(sp) => with_io(cx, IoCx { sp, ..cx.io }, run),
         None => run(cx),

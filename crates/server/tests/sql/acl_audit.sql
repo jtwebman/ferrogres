@@ -1049,3 +1049,119 @@ ALTER TABLE ae.p SET (fillfactor = 50);
 ALTER TABLE ae.p REPLICA IDENTITY FULL;
 ALTER TABLE ae.p ADD CONSTRAINT cc CHECK (v > 0);
 RESET ROLE;
+
+-- COPY with RLS and column privileges, SECURITY DEFINER procedures, FORCE/BYPASSRLS, SET role in a function's SET clause
+CREATE ROLE ai_owner;
+CREATE ROLE ai_user;
+CREATE SCHEMA ai AUTHORIZATION ai_owner;
+GRANT USAGE ON SCHEMA ai TO ai_user;
+SET ROLE ai_owner;
+CREATE TABLE ai.r (o text, v int);
+INSERT INTO ai.r VALUES ('ai_user', 1), ('x', 2);
+ALTER TABLE ai.r ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON ai.r USING (o = current_user);
+GRANT SELECT, INSERT ON ai.r TO ai_user;
+CREATE TABLE ai.cp (a int, b int);
+INSERT INTO ai.cp VALUES (1, 2);
+GRANT SELECT (a), INSERT (a) ON ai.cp TO ai_user;
+CREATE VIEW ai.v AS SELECT a FROM ai.cp;
+GRANT SELECT ON ai.v TO ai_user;
+CREATE PROCEDURE ai.pc() LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN COMMIT; END $$;
+CREATE PROCEDURE ai.pi() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$;
+GRANT EXECUTE ON PROCEDURE ai.pc(), ai.pi() TO ai_user;
+CREATE FUNCTION ai.mk() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN CREATE TEMP TABLE IF NOT EXISTS dtemp (a int); END $$;
+RESET ROLE;
+SET ROLE ai_user;
+COPY ai.r TO STDOUT;
+COPY ai.r (v) TO STDOUT;
+COPY (SELECT * FROM ai.r) TO STDOUT;
+COPY ai.r FROM STDIN;
+\.
+COPY ai.cp (a) TO STDOUT;
+COPY ai.cp TO STDOUT;
+COPY ai.cp (b) TO STDOUT;
+COPY ai.cp (a) FROM STDIN;
+5
+\.
+COPY ai.cp (b) FROM STDIN;
+5
+\.
+COPY ai.v TO STDOUT;
+COPY (SELECT * FROM ai.v) TO STDOUT;
+CALL ai.pc();
+CALL ai.pi();
+SELECT ai.mk();
+SELECT count(*) FROM dtemp;
+ALTER TABLE ai.r DISABLE ROW LEVEL SECURITY;
+ALTER TABLE ai.r FORCE ROW LEVEL SECURITY;
+ALTER TABLE ai.r NO FORCE ROW LEVEL SECURITY;
+DROP POLICY p ON ai.r;
+ALTER POLICY p ON ai.r USING (true);
+SET SESSION AUTHORIZATION ai_user;
+RESET ROLE;
+SET SESSION AUTHORIZATION ai_user;
+RESET SESSION AUTHORIZATION;
+SELECT current_user, session_user;
+SET row_security = off;
+SELECT * FROM ai.r;
+RESET row_security;
+RESET ROLE;
+-- owner subject to its own policies only with FORCE
+SET ROLE ai_owner;
+SELECT count(*) FROM ai.r;
+ALTER TABLE ai.r FORCE ROW LEVEL SECURITY;
+SELECT count(*) FROM ai.r;
+SET row_security = off;
+SELECT count(*) FROM ai.r;
+RESET row_security;
+ALTER TABLE ai.r NO FORCE ROW LEVEL SECURITY;
+RESET ROLE;
+-- BYPASSRLS
+CREATE ROLE ai_bypass BYPASSRLS;
+GRANT SELECT ON ai.r TO ai_bypass;
+GRANT USAGE ON SCHEMA ai TO ai_bypass;
+SET ROLE ai_bypass;
+SELECT count(*) FROM ai.r;
+SET row_security = off;
+SELECT count(*) FROM ai.r;
+RESET row_security;
+RESET ROLE;
+-- views owned by a role subject to RLS; security_invoker
+SET ROLE ai_owner;
+CREATE VIEW ai.rv AS SELECT * FROM ai.r;
+CREATE VIEW ai.rvi WITH (security_invoker) AS SELECT * FROM ai.r;
+GRANT SELECT ON ai.rv, ai.rvi TO ai_user;
+RESET ROLE;
+SET ROLE ai_user;
+SELECT * FROM ai.rv;
+SELECT * FROM ai.rvi;
+RESET ROLE;
+-- prepared statements across SET ROLE with RLS
+SET ROLE ai_user;
+PREPARE rq AS SELECT count(*) FROM ai.r;
+EXECUTE rq;
+RESET ROLE;
+EXECUTE rq;
+SET ROLE ai_owner;
+EXECUTE rq;
+RESET ROLE;
+DEALLOCATE rq;
+-- functions with SET role in the proconfig
+SET ROLE ai_owner;
+CREATE FUNCTION ai.setrole() RETURNS text LANGUAGE sql SET role = 'ai_user' AS 'SELECT current_user::text';
+CREATE FUNCTION ai.setrole_def() RETURNS text LANGUAGE sql SECURITY DEFINER SET role = 'ai_user' AS 'SELECT current_user::text';
+RESET ROLE;
+SELECT ai.setrole();
+SELECT ai.setrole_def();
+SELECT current_user;
+CREATE SCHEMA aiu AUTHORIZATION ai_user;
+SET ROLE ai_user;
+CREATE FUNCTION aiu.esc() RETURNS text LANGUAGE sql SET role = 'postgres' AS 'SELECT current_user::text';
+SELECT aiu.esc();
+CREATE FUNCTION aiu.esc2() RETURNS text LANGUAGE sql SET session_authorization = 'postgres' AS 'SELECT current_user::text';
+SELECT aiu.esc2();
+CREATE FUNCTION aiu.ok() RETURNS text LANGUAGE sql SET role = 'ai_user' AS 'SELECT current_user::text';
+SELECT aiu.ok();
+SELECT current_user;
+RESET ROLE;
+SELECT aiu.esc();
