@@ -17,7 +17,7 @@
 mod deparse;
 mod hooks;
 pub(crate) use deparse::member_rti;
-pub(crate) use hooks::query_explain;
+pub(crate) use hooks::{plan_tree, query_explain};
 pub mod format;
 
 use crate::exec::instr::{Extra, Instr, Instrumentation};
@@ -55,8 +55,6 @@ pub struct Opts {
     pub format: Format,
     /// The extension options (`ApplyExtensionExplainOption`), all Boolean.
     pub ext: Vec<(String, bool)>,
-    /// pg_plan_advice's PLAN_ADVICE.
-    pub plan_advice: bool,
 }
 
 impl Opts {
@@ -144,7 +142,6 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
         io: false,
         format: Format::Text,
         ext: Vec::new(),
-        plan_advice: false,
     };
     let (mut timing, mut buffers, mut summary) = (None, None, None);
     for d in list {
@@ -193,9 +190,6 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
                 }
             }
             // ApplyExtensionExplainOption
-            "plan_advice" if crate::modules::explain_option(g, "plan_advice") => {
-                o.plan_advice = def_bool(d)?
-            }
             name if crate::modules::explain_option(g, name) => o.set_ext_option(name, def_bool(d)?),
             _ => {
                 return Err(pos(
@@ -405,7 +399,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             types: RefCell::new(Vec::new()),
             variable: true,
         });
-        let mut p = crate::prepare_full(sql, &raw, ctx, false, pp.as_ref(), None, Some(&hooks))?;
+        // (planner hooks: planned for this EXPLAIN)
+        ctx.session.planning_explain.set(true);
+        let p = crate::prepare_full(sql, &raw, ctx, false, pp.as_ref(), None, Some(&hooks));
+        ctx.session.planning_explain.set(false);
+        let mut p = p?;
         if scroll && !crate::portalcmds::supports_backward(&p.plan.plan) {
             let child = std::mem::replace(
                 &mut p.plan.plan,
@@ -432,7 +430,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
-    ex.advice_off = crate::plan_advice::disabled_nodes(ctx, &prepared.plan, sql);
+    ex.hooks_disabled = ex.planner_disabled(&prepared);
     ex.result_relation = prepared.query.result_relation;
     ex.no_rtable = no_rtable(&prepared.query);
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
@@ -544,7 +542,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             .show_opt("compute_query_id")
             .is_some_and(|v| v == "on")
     {
-        let id = crate::stash_advice::query_id(sql);
+        let id = crate::query_id(sql);
         ex.out.integer("Query Identifier", None, id);
     }
     // Planning: buffer and/or memory usage
@@ -620,35 +618,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         ex.out.close_group("Serialization", true);
     }
     // explain_per_plan_hook of the loaded modules, in load order
-    let libs = ctx.guc.guc().loaded_libraries().to_vec();
-    for lib in libs {
-        match lib.as_str() {
-            l if l != "pg_plan_advice" => {
-                if let Some(l) = ext::library(contrib::LIBRARIES, l) {
-                    ex.per_plan_hooks(&ext::hooks::hooks(l).explain, &prepared)?;
-                }
-            }
-            _ => {
-                let top = prepared.plan.levels.len().saturating_sub(1);
-                let subs = ex.all_subplans(&prepared.plan.plan, top);
-                let (fb, generated) = crate::plan_advice::explain(
-                    ctx,
-                    &prepared.plan,
-                    &subs,
-                    sql,
-                    opts.plan_advice,
-                    matches!(inner, parser::ast::Stmt::Execute(_)),
-                    &prepared.advice_fb,
-                );
-                if let Some(fb) = fb {
-                    text_multiline(&mut ex.out, "Supplied Plan Advice", &fb);
-                }
-                if let Some(g) = generated {
-                    text_multiline(&mut ex.out, "Generated Plan Advice", &g);
-                }
-            }
-        }
-    }
+    let hooks = crate::modules::explain_hooks(&ctx.guc.guc());
+    ex.per_plan_hooks(&hooks, &prepared)?;
     if opts.summary && opts.analyze {
         ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
     }
@@ -672,27 +643,6 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         notices,
         rows: Some((vec![result_column(&opts)], rows)),
     })
-}
-
-/// pg_plan_advice_explain_text_multiline: each line of `value` indented
-/// below the label in text format (nothing if empty).
-fn text_multiline(out: &mut Out, label: &str, value: &str) {
-    if out.format != Format::Text {
-        out.text(label, value);
-        return;
-    }
-    if value.is_empty() {
-        return;
-    }
-    out.indent_text();
-    out.buf.push_str(&format!("{label}:\n"));
-    out.indent += 1;
-    for l in value.strip_suffix('\n').unwrap_or(value).split('\n') {
-        out.indent_text();
-        out.buf.push_str(l);
-        out.buf.push('\n');
-    }
-    out.indent -= 1;
 }
 
 /// ExplainPrintSettings.
@@ -1655,9 +1605,9 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
-    /// The nodes pg_plan_advice's supplied advice disabled
-    /// (`plan_advice::disabled_nodes`).
-    advice_off: HashSet<*const Plan>,
+    /// The nodes the planner hooks disabled
+    /// ([`ext::hooks::Planning::disabled_nodes`]).
+    hooks_disabled: HashSet<*const Plan>,
     /// The outer sides of the nested loops whose inner side is being
     /// shown, innermost last (`find_param_referent`'s ancestors).
     nl_outer: RefCell<Vec<(&'a Plan, usize)>>,
@@ -1766,7 +1716,7 @@ impl<'a> Ex<'a> {
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
-            advice_off: HashSet::new(),
+            hooks_disabled: HashSet::new(),
             nl_outer: RefCell::default(),
             windows: HashMap::new(),
             ctx,
@@ -2886,7 +2836,7 @@ impl<'a> Ex<'a> {
             self.show_actual(&sh);
         }
         let disabled =
-            node_disabled(p, &self.enable) || self.advice_off.contains(&(p as *const Plan));
+            node_disabled(p, &self.enable) || self.hooks_disabled.contains(&(p as *const Plan));
         if text {
             self.out.buf.push('\n');
             if disabled {

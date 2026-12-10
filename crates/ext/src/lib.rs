@@ -112,6 +112,37 @@
 //! server reports the nesting level. auto_explain and pg_overexplain use
 //! them; [`Level`] has `Log` and `Debug1`-`Debug5` for such reports.
 //!
+//! **Planner hooks** (PG19's `planner_setup_hook` & co):
+//! [`Registry::planner_hook`] ([`hooks::PlannerHook`]: `setup` gets a
+//! [`hooks::PlannerSetup`], with the statement text, its query ID (0 when
+//! `compute_query_id` is off) and whether EXPLAIN plans it. It returns
+//! the planning's [`hooks::Planning`] state or `None` to stay out). The
+//! planner asks that state, in load order, and ANDs the answers:
+//! `base_rel` (`build_simple_rel_hook`: a [`hooks::RelStrategy`] with the
+//! `pgs_mask`, the disabled indexes, and whether partial paths go),
+//! `join_rel` (`joinrel_setup_hook`) and `join_path`
+//! (`join_path_setup_hook`) return a `pgs_mask` ([`hooks::pgs`]'s
+//! `PGS_*` bits). A cleared bit disables those paths, as upstream does.
+//! They see a query level as a [`hooks::QueryLevel`]: plan name and
+//! range table of [`hooks::LevelRte`], with names, OIDs, partition
+//! ancestors, indexes, and inheritance parent. The host keeps no
+//! `disabled_nodes` per path, so `disabled_nodes` names the nodes of a
+//! finished [`hooks::PlanTree`] that the state disabled. The planner
+//! uses them to choose among alternative SubPlans; EXPLAIN uses them for
+//! `Disabled: true`. The state stays with the plan:
+//! [`hooks::PlannedStmt::extension_state`] (by library;
+//! downcast with `as &dyn Any`) and [`hooks::PlannedStmt::plan_tree`] give
+//! it back to an EXPLAIN `per_plan` hook, both under EXPLAIN and
+//! under auto_explain. pg_plan_advice uses them.
+//!
+//! **Libraries and shared state.** [`Registry::requires`] loads another
+//! library first (pg_stash_advice needs pg_plan_advice).
+//! [`Cx::library_loaded`] and [`Cx::load_library`] do the same at run
+//! time. A library's functions load it when called. [`Cx::shared_state`]
+//! is a value shared by every session of the cluster, by key (the
+//! library's name). It stands in for dynamic shared memory: create it on
+//! first use, lock inside. [`Cx::session_state`] is the per-session one.
+//!
 //! **The rest of the [`Cx`]**: the call's argument and result types
 //! (`arg_type`, `result_type`: `get_fn_expr_argtype`), records
 //! (`is_rowtype`, `deform`/`null_record` -> [`Record`] with [`Column`]s,
@@ -951,6 +982,30 @@ pub trait Cx {
         _key: &str,
         _init: &mut dyn FnMut() -> std::rc::Rc<dyn Any>,
     ) -> Result<std::rc::Rc<dyn Any>> {
+        Err(needs_session())
+    }
+
+    // Libraries.
+
+    /// Library `name` is loaded in the session (its hooks are active).
+    fn library_loaded(&self, _name: &str) -> bool {
+        false
+    }
+    /// Load library `name` into the session if it isn't (`LOAD` without
+    /// the privilege check; fmgr's `load_external_function`): what a
+    /// library's own functions do so its parameters exist, or a library
+    /// relying on another one's.
+    fn load_library(&self, _name: &str) -> Result<()> {
+        Err(needs_session())
+    }
+    /// The state under `key` shared by all sessions of the cluster (made
+    /// by `init` on first use; kept until shutdown): an extension's
+    /// shared memory. Lock what changes inside it.
+    fn shared_state(
+        &self,
+        _key: &str,
+        _init: &mut dyn FnMut() -> std::sync::Arc<dyn Any + Send + Sync>,
+    ) -> Result<std::sync::Arc<dyn Any + Send + Sync>> {
         Err(needs_session())
     }
 }

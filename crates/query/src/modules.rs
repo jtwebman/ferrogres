@@ -3,8 +3,7 @@
 //! the session's [`Guc`] and define its parameters. A library on the
 //! extension API registers its parameters, EXPLAIN options and hooks
 //! ([`ext::hooks`]); the server calls the hooks of the loaded ones (no
-//! global hook variables). pg_plan_advice and pg_stash_advice are still
-//! built in here.
+//! global hook variables), in load order.
 
 use ext::hooks::{self as eh, GucContext, GucKind, GucUnit};
 use guc::{CheckHook, Context, CustomDef, Def, EnumOpt, Guc, HookErr, Kind, Val};
@@ -12,26 +11,21 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// `RegisterExtensionExplainOption` of the built-in modules: (library,
-/// option), all Boolean (`GUCCheckBooleanExplainOption`).
-const EXPLAIN_OPTIONS: &[(&str, &str)] = &[("pg_plan_advice", "plan_advice")];
-
 /// What the loaded libraries on the extension API register, in load order.
 // ponytail: registers each library per call (a few entries); keep them in
 // the session if it shows in profiles.
-fn loaded(g: &Guc) -> Vec<eh::Hooks> {
+fn loaded(g: &Guc) -> Vec<(&'static str, eh::Hooks)> {
     (g.loaded_libraries().iter())
         .filter_map(|l| ext::library(contrib::LIBRARIES, l))
-        .map(eh::hooks)
+        .map(|l| (l.name, eh::hooks(l)))
         .collect()
 }
 
 /// The EXPLAIN options of the loaded libraries.
 fn loaded_explain_options(g: &Guc) -> Vec<&'static str> {
-    let builtin = (EXPLAIN_OPTIONS.iter()).filter(|(lib, _)| g.is_loaded(lib));
-    builtin
-        .map(|(_, o)| *o)
-        .chain(loaded(g).into_iter().flat_map(|h| h.explain_options))
+    loaded(g)
+        .into_iter()
+        .flat_map(|(_, h)| h.explain_options)
         .collect()
 }
 
@@ -45,7 +39,7 @@ pub(crate) fn explain_hooks(g: &Guc) -> Vec<&'static dyn eh::ExplainHook> {
     if g.loaded_libraries().is_empty() {
         return Vec::new();
     }
-    loaded(g).into_iter().flat_map(|h| h.explain).collect()
+    loaded(g).into_iter().flat_map(|(_, h)| h.explain).collect()
 }
 
 const fn def(
@@ -66,100 +60,18 @@ const fn def(
     }
 }
 
-const fn custom(def: Def) -> CustomDef {
-    CustomDef { def, check: None }
-}
-
-const fn boolean(
-    name: &'static str,
-    desc: &'static str,
-    boot: bool,
-    context: Context,
-) -> CustomDef {
-    custom(def(name, desc, context, 0, Kind::Bool { boot }))
-}
-
-// matches contrib/pg_plan_advice/pg_plan_advice.c _PG_init
-fn plan_advice() -> Vec<CustomDef> {
-    vec![
-        CustomDef {
-            def: def(
-                "pg_plan_advice.advice",
-                "advice to apply during query planning",
-                Context::Userset,
-                0,
-                Kind::Str { boot: None },
-            ),
-            check: Some(Arc::new(crate::plan_advice::check_advice)),
-        },
-        boolean(
-            "pg_plan_advice.always_explain_supplied_advice",
-            "EXPLAIN output includes supplied advice even without EXPLAIN (PLAN_ADVICE)",
-            true,
-            Context::Userset,
-        ),
-        custom(Def {
-            long_desc: Some("Use this option to see generated advice for prepared queries."),
-            ..def(
-                "pg_plan_advice.always_store_advice_details",
-                "Generate advice strings even when seemingly not required",
-                Context::Userset,
-                0,
-                Kind::Bool { boot: false },
-            )
-        }),
-        boolean(
-            "pg_plan_advice.feedback_warnings",
-            "Warn when supplied advice does not apply cleanly",
-            false,
-            Context::Userset,
-        ),
-        boolean(
-            "pg_plan_advice.trace_mask",
-            "Emit debugging messages showing the computed strategy mask for each relation",
-            false,
-            Context::Userset,
-        ),
-    ]
-}
-
-// matches contrib/pg_stash_advice/pg_stash_advice.c _PG_init
-// (pg_stash_advice.persist exists only when preloaded; not here)
-fn stash_advice() -> Vec<CustomDef> {
-    vec![
-        custom(def(
-            "pg_stash_advice.persist_interval",
-            "Interval between advice stash saves, in seconds.",
-            Context::Sighup,
-            guc::GUC_UNIT_S,
-            Kind::Int {
-                boot: 30,
-                min: 0,
-                max: 3600,
-            },
-        )),
-        CustomDef {
-            def: def(
-                "pg_stash_advice.stash_name",
-                "Name of the advice stash to be used in this session.",
-                Context::Userset,
-                0,
-                Kind::Str { boot: Some("") },
-            ),
-            check: Some(Arc::new(crate::stash_advice::check_name_guc)),
-        },
-    ]
-}
-
 /// Load library `file` into the session: `_PG_init` of the modules that
 /// have one.
 pub fn load(g: &mut Guc, file: &str) {
     let lib = contrib::library_stem(file);
-    if !g.mark_loaded(lib) {
-        return;
-    }
     if let Some(l) = ext::library(contrib::LIBRARIES, lib) {
         let h = eh::hooks(l);
+        for r in &h.requires {
+            load(g, r);
+        }
+        if !g.mark_loaded(lib) {
+            return;
+        }
         for d in h.gucs {
             g.define_custom(custom_def(d));
         }
@@ -168,20 +80,9 @@ pub fn load(g: &mut Guc, file: &str) {
         }
         return;
     }
-    let (defs, prefix) = match lib {
-        "pg_plan_advice" => (plan_advice(), lib),
-        "pg_stash_advice" => {
-            // _PG_init's load_external_function("pg_plan_advice", ...)
-            load(g, "pg_plan_advice");
-            (stash_advice(), lib)
-        }
-        "plpgsql" => (Vec::new(), lib),
-        _ => return,
-    };
-    for d in defs {
-        g.define_custom(d);
+    if lib == "plpgsql" && g.mark_loaded(lib) {
+        g.mark_prefix_reserved(lib);
     }
-    g.mark_prefix_reserved(prefix);
 }
 
 /// An extension's parameter as the server's.
@@ -322,7 +223,10 @@ pub(crate) fn executor_start<'a>(
         if g.loaded_libraries().is_empty() {
             return Ok(None);
         }
-        loaded(&g).into_iter().flat_map(|h| h.executor).collect()
+        loaded(&g)
+            .into_iter()
+            .flat_map(|(_, h)| h.executor)
+            .collect()
     };
     if hooks.is_empty() {
         return Ok(None);
@@ -370,4 +274,232 @@ pub(crate) fn executor_end<'a>(
         ext::host::host_result(h.end(&cx, &q))?;
     }
     Ok(())
+}
+
+// --- planner hooks ---
+
+/// The planner hooks' states of one planning, by library
+/// ([`eh::Planning`]; kept with the plan, `pstmt->extension_state`).
+#[derive(Clone, Default)]
+pub struct PlannerState(Vec<(&'static str, Rc<dyn eh::Planning>)>);
+
+impl std::ops::Deref for PlannerState {
+    type Target = [(&'static str, Rc<dyn eh::Planning>)];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PlannerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(l, _)| l))
+            .finish()
+    }
+}
+
+/// `planner_setup_hook` of the loaded libraries, for the statement the
+/// session runs.
+pub(crate) fn planner_setup(ctx: &crate::QueryCtx) -> errors::Result<PlannerState> {
+    let (hooks, query_id) = {
+        let g = ctx.guc.guc();
+        if g.loaded_libraries().is_empty() {
+            return Ok(PlannerState::default());
+        }
+        let hooks: Vec<_> = (loaded(&g).into_iter())
+            .flat_map(|(lib, h)| h.planner.into_iter().map(move |p| (lib, p)))
+            .collect();
+        (
+            hooks,
+            g.show_opt("compute_query_id").is_none_or(|v| v != "off"),
+        )
+    };
+    if hooks.is_empty() {
+        return Ok(PlannerState::default());
+    }
+    let sql = ctx.session.debug_query_string.borrow().clone();
+    let s = eh::PlannerSetup {
+        query_string: &sql,
+        query_id: if query_id { crate::query_id(&sql) } else { 0 },
+        explain: ctx.session.planning_explain.get(),
+    };
+    let io = crate::io_cx(ctx);
+    let cx = crate::funccmds::ExtCx::new(Some(&io));
+    let mut out = Vec::new();
+    for (lib, h) in hooks {
+        if let Some(p) = ext::host::host_result(h.setup(&cx, &s))? {
+            out.push((lib, Rc::from(p)));
+        }
+    }
+    Ok(PlannerState(out))
+}
+
+/// The join type as planner hooks see it.
+pub(crate) fn ext_jointype(jt: parser::ast::JoinType) -> eh::JoinType {
+    use parser::ast::JoinType as J;
+    match jt {
+        J::Inner => eh::JoinType::Inner,
+        J::Left => eh::JoinType::Left,
+        J::Full => eh::JoinType::Full,
+        J::Right => eh::JoinType::Right,
+        J::Semi => eh::JoinType::Semi,
+        J::Anti => eh::JoinType::Anti,
+        J::RightSemi => eh::JoinType::RightSemi,
+        J::RightAnti => eh::JoinType::RightAnti,
+        J::UniqueOuter => eh::JoinType::UniqueOuter,
+        J::UniqueInner | J::UniqueInnerPartial => eh::JoinType::UniqueInner,
+    }
+}
+
+/// Table `relid`'s indexes as planner hooks see them.
+fn rel_indexes(cat: &catalog::CatalogSnapshot, relid: storage::Oid) -> Vec<eh::RelIndex> {
+    if relid == 0 {
+        return Vec::new();
+    }
+    (cat.indexes_of(relid))
+        .filter_map(|i| rel_index(cat, i.indexrelid))
+        .collect()
+}
+
+/// Index `oid`'s names.
+pub(crate) fn rel_index(cat: &catalog::CatalogSnapshot, oid: storage::Oid) -> Option<eh::RelIndex> {
+    let c = cat.rel(oid)?;
+    Some(eh::RelIndex {
+        oid,
+        nspname: nspname(cat, c.relnamespace),
+        relname: c.relname.clone(),
+    })
+}
+
+fn nspname(cat: &catalog::CatalogSnapshot, nsp: storage::Oid) -> String {
+    cat.namespace(nsp)
+        .map_or(String::new(), |n| n.nspname.clone())
+}
+
+/// A range table entry of table `relid` (0: none) as planner hooks see
+/// it, without kind, name and family.
+pub(crate) fn level_rte(
+    cat: &catalog::CatalogSnapshot,
+    kind: eh::RteKind,
+    name: Option<String>,
+    relid: storage::Oid,
+) -> eh::LevelRte {
+    let rel = (relid != 0).then(|| cat.rel(relid)).flatten();
+    let mut ancestors = Vec::new();
+    let mut r = relid;
+    while let Some(up) = cat.partition_parent(r) {
+        ancestors.push(up);
+        r = up;
+    }
+    eh::LevelRte {
+        kind,
+        name,
+        relid,
+        relname: rel.map_or(String::new(), |c| c.relname.clone()),
+        nspname: rel.map_or(String::new(), |c| nspname(cat, c.relnamespace)),
+        inh: false,
+        parent: None,
+        mid: false,
+        ancestors,
+        indexes: rel_indexes(cat, relid),
+    }
+}
+
+/// Query level `q`, planned as `plan_name`, as planner hooks see it
+/// (`inh`: the inheritance children expanded, by parent).
+pub(crate) fn planning_level(
+    cat: &catalog::CatalogSnapshot,
+    q: &crate::nodes::Query,
+    plan_name: Option<&str>,
+    inh: &std::collections::HashMap<usize, Vec<crate::nodes::InhChild>>,
+) -> eh::QueryLevel {
+    use crate::nodes::RteKind as K;
+    let mut rtable: Vec<eh::LevelRte> = (q.rtable.iter())
+        .map(|rte| {
+            let kind = match &rte.kind {
+                K::Relation { .. } => eh::RteKind::Relation,
+                K::Subquery(_) => eh::RteKind::Subquery,
+                K::Join { .. } => eh::RteKind::Join,
+                K::Function { .. } | K::Enr { .. } => eh::RteKind::Function,
+                K::TableFunc(_) => eh::RteKind::TableFunc,
+                K::Values { .. } => eh::RteKind::Values,
+                K::Cte { .. } => eh::RteKind::Cte,
+                K::Group { .. } => eh::RteKind::Group,
+            };
+            let relid = match rte.kind {
+                K::Relation { relid, .. } => relid,
+                _ => 0,
+            };
+            let mut r = level_rte(cat, kind, Some(rte.eref.aliasname.clone()), relid);
+            r.inh = matches!(rte.kind, K::Relation { inh: true, .. })
+                && cat.rel(relid).is_some_and(|c| c.relhassubclass);
+            r
+        })
+        .collect();
+    for (&parent, kids) in inh {
+        for c in kids {
+            if let Some(r) = rtable.get_mut(c.rti.wrapping_sub(1)) {
+                r.parent = Some(parent);
+            }
+        }
+    }
+    eh::QueryLevel {
+        plan_name: plan_name.map(str::to_string),
+        alternative: None,
+        rtable,
+    }
+}
+
+/// What the planner hooks leave base relation `rti` of `level` (`inh`:
+/// whether it is expanded as an inheritance parent, if known).
+pub(crate) fn rel_strategy(
+    hooks: &PlannerState,
+    level: &mut eh::QueryLevel,
+    rti: usize,
+    inh: Option<bool>,
+) -> eh::RelStrategy {
+    if let (Some(inh), Some(r)) = (inh, level.rtable.get_mut(rti.wrapping_sub(1))) {
+        r.inh = inh;
+    }
+    let mut st = eh::RelStrategy::default();
+    for (_, h) in hooks.iter() {
+        let s = h.base_rel(level, rti);
+        st.pgs_mask &= s.pgs_mask;
+        st.disabled_indexes.extend(s.disabled_indexes);
+        st.discard_partial_paths |= s.discard_partial_paths;
+    }
+    st
+}
+
+/// The `pgs_mask` the planner hooks leave the join relation of `relids`.
+pub(crate) fn join_rel_mask(hooks: &PlannerState, level: &eh::QueryLevel, relids: &[usize]) -> u64 {
+    (hooks.iter()).fold(eh::pgs::ALL, |m, (_, h)| m & h.join_rel(level, relids))
+}
+
+/// The join strategies the planner hooks leave paths joining `outer` and
+/// `inner`.
+pub(crate) fn join_path_mask(
+    hooks: &PlannerState,
+    level: &eh::QueryLevel,
+    outer: &[usize],
+    inner: &[usize],
+    jt: parser::ast::JoinType,
+) -> u64 {
+    let jt = ext_jointype(jt);
+    (hooks.iter()).fold(eh::pgs::ALL, |m, (_, h)| {
+        m & h.join_path(level, outer, inner, jt)
+    })
+}
+
+/// The nodes of `tree` the planner hooks disabled (`ptrs`: the plan
+/// nodes by id).
+pub(crate) fn disabled_nodes(
+    hooks: &PlannerState,
+    tree: &eh::PlanTree,
+    ptrs: &[*const crate::nodes::Plan],
+) -> std::collections::HashSet<*const crate::nodes::Plan> {
+    (hooks.iter())
+        .flat_map(|(_, h)| h.disabled_nodes(tree))
+        .filter_map(|id| ptrs.get(id).copied())
+        .collect()
 }

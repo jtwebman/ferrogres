@@ -327,6 +327,8 @@ fn range_table(es: &mut dyn ExplainState, stmt: &dyn PlannedStmt) {
                 JoinType::Anti => "Anti",
                 JoinType::RightSemi => "Right Semi",
                 JoinType::RightAnti => "Right Anti",
+                // (planner-only, never a range table entry's)
+                JoinType::UniqueOuter | JoinType::UniqueInner => "Inner",
             };
             es.property_text("Join Type", s);
         }

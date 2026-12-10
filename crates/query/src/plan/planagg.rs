@@ -240,7 +240,7 @@ fn build_minmax_path(
     }
     g.nsubplans += 1;
     let id = g.new_param();
-    let disabled = advice_disabled(g, &plan, level);
+    let disabled = hooks_disabled(g, &plan, level);
     Ok(Some(Expr::SubPlan(Box::new(SubPlan {
         sub_link_type: SubLinkType::Expr,
         testexpr: None,

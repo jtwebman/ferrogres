@@ -95,8 +95,6 @@ mod locmds;
 pub mod modules;
 mod notify;
 mod passwordcheck;
-mod plan_advice;
-pub mod stash_advice;
 pub use fdw::postgres_fdw::connection::{
     Cache as FdwConnCache, XactEvent as FdwXactEvent, xact_callback as fdw_xact_callback,
 };
@@ -275,6 +273,60 @@ impl Session {
     }
 }
 
+/// Extensions' state shared by all sessions, by key.
+pub type ExtShared = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    >,
+>;
+
+/// The query identifier of statement `sql` (`queryId`, EXPLAIN VERBOSE's
+/// "Query Identifier").
+// ponytail: hash of the statement text (queryjumblefuncs.c ignores
+// constants and the EXPLAIN around it; this doesn't).
+pub(crate) fn query_id(sql: &str) -> i64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    statement_text(sql).hash(&mut h);
+    (h.finish() as i64) | 1
+}
+
+/// `sql` without a leading EXPLAIN and its options, trailing semicolons
+/// and whitespace differences, so EXPLAIN and plain runs share an ID.
+fn statement_text(sql: &str) -> String {
+    let mut s = sql.trim_start();
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("explain") {
+        s = s[7..].trim_start();
+        if let Some(r) = s.strip_prefix('(') {
+            s = r.split_once(')').map_or("", |(_, t)| t);
+        } else {
+            while let Some((w, t)) = s.split_once(char::is_whitespace) {
+                if !["analyze", "analyse", "verbose"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k))
+                {
+                    break;
+                }
+                s = t.trim_start();
+            }
+        }
+    }
+    let words: Vec<&str> = s
+        .trim_end()
+        .trim_end_matches(';')
+        .split_whitespace()
+        .collect();
+    words.join(" ")
+}
+
+#[test]
+fn statement_text_ignores_explain_and_spacing() {
+    let a = statement_text("EXPLAIN (VERBOSE, FORMAT TEXT) \nSELECT 1\n\tFROM t;\n");
+    assert_eq!(a, "SELECT 1 FROM t");
+    assert_eq!(statement_text("explain analyze verbose SELECT 1 FROM t"), a);
+    assert_eq!(statement_text("SELECT 1   FROM t;"), a);
+}
+
 /// What this crate keeps per session between statements; the session
 /// owns one and lends it to every [`QueryCtx`].
 #[derive(Default)]
@@ -312,8 +364,11 @@ pub struct Session {
     pub password_check: Cell<bool>,
     /// The text of the statement the client sent (`debug_query_string`).
     pub debug_query_string: RefCell<std::rc::Rc<str>>,
-    /// pg_stash_advice's stashes; the server shares one among sessions.
-    pub advice_stashes: stash_advice::SharedStashes,
+    /// Extensions' state shared by all sessions ([`ext::Cx::shared_state`]);
+    /// the server hands each session the cluster's.
+    pub ext_shared: ExtShared,
+    /// Planning a statement for EXPLAIN (the planner hooks' `es`).
+    pub(crate) planning_explain: Cell<bool>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -833,9 +888,8 @@ pub struct Prepared {
     /// Row-level security was considered for this user and setting: the
     /// plan is only good for them (`hasRowSecurity`, `planUserId`).
     rls_env: Option<rowsecurity::RlsEnv>,
-    /// pg_plan_advice feedback planning set (`plan_advice::FB_*`, per
-    /// entry of `Env::join_advice`).
-    pub(crate) advice_fb: Vec<u8>,
+    /// The planner hooks' states (`pstmt->extension_state`).
+    pub(crate) planner_state: modules::PlannerState,
 }
 
 /// What rules made of a statement besides `query` (`QueryRewrite`'s
@@ -1045,8 +1099,7 @@ pub(crate) fn prepare_full(
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.inh_pins = ctx.xact.inh_pins();
-    env.scan_entries = plan_advice::scan_entries(ctx);
-    env.join_advice = plan_advice::join_advice(ctx);
+    env.planner_hooks = modules::planner_setup(ctx)?;
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
@@ -1175,7 +1228,7 @@ pub(crate) fn prepare_full(
         plan_error,
         rules,
         rls_env: rls_used.then_some(rls),
-        advice_fb: env.advice_fb.borrow().clone(),
+        planner_state: env.planner_hooks.clone(),
     })
 }
 

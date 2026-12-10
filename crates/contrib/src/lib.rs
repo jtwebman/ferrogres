@@ -26,7 +26,9 @@ mod ltree;
 mod pageinspect;
 mod pg_buffercache;
 mod pg_overexplain;
+mod pg_plan_advice;
 mod pg_prewarm;
+mod pg_stash_advice;
 mod pg_surgery;
 mod pg_trgm;
 mod pg_visibility;
@@ -62,7 +64,9 @@ pub const LIBRARIES: &[ext::Library] = &[
     pageinspect::LIBRARY,
     pg_buffercache::LIBRARY,
     pg_overexplain::LIBRARY,
+    pg_plan_advice::LIBRARY,
     pg_prewarm::LIBRARY,
+    pg_stash_advice::LIBRARY,
     pg_surgery::LIBRARY,
     pg_trgm::LIBRARY,
     pg_visibility::LIBRARY,
@@ -114,8 +118,5 @@ pub fn is_module(module: &str) -> bool {
             | "file_fdw"
             | "dblink"
             | "postgres_fdw"
-            // planner hooks: crates/query/src/modules.rs
-            | "pg_plan_advice"
-            | "pg_stash_advice"
     )
 }

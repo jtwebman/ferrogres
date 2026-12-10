@@ -622,6 +622,182 @@ impl eh::PlannedStmt for StmtView<'_, '_> {
             .into_iter()
             .collect()
     }
+
+    fn extension_state(&self, lib: &str) -> Option<&dyn eh::Planning> {
+        (self.prepared.planner_state.iter())
+            .find(|(l, _)| *l == lib)
+            .map(|(_, p)| &**p)
+    }
+
+    fn plan_tree(&self) -> Option<eh::PlanTree> {
+        Some(self.ex.stmt_tree().0)
+    }
+}
+
+impl Ex<'_> {
+    /// The statement's plan as planner hooks see it, with its SubPlans;
+    /// and the plan nodes by id.
+    fn stmt_tree(&self) -> (eh::PlanTree, Vec<*const Plan>) {
+        let top = self.p.levels.len().saturating_sub(1);
+        let subs = self.all_subplans(&self.p.plan, top);
+        let cat = self.ctx.catalog;
+        plan_tree(cat, &self.p.levels, Some(top), &self.p.plan, top, &subs)
+    }
+
+    /// The nodes of `prepared`'s plan its planner hooks disabled.
+    pub(super) fn planner_disabled(&self, prepared: &crate::Prepared) -> HashSet<*const Plan> {
+        if prepared.planner_state.is_empty() {
+            return HashSet::new();
+        }
+        let (tree, ptrs) = self.stmt_tree();
+        crate::modules::disabled_nodes(&prepared.planner_state, &tree, &ptrs)
+    }
+}
+
+/// `levels` as planner hooks see them.
+fn hook_levels(
+    cat: &catalog::CatalogSnapshot,
+    levels: &[crate::plan::Level],
+) -> Vec<eh::QueryLevel> {
+    (levels.iter())
+        .map(|lev| {
+            let rtable = (lev.rtes.iter().enumerate())
+                .map(|(i, r)| {
+                    let kind = match r.flat.kind {
+                        _ if r.result => eh::RteKind::Result,
+                        _ if r.group => eh::RteKind::Group,
+                        "relation" => eh::RteKind::Relation,
+                        "subquery" => eh::RteKind::Subquery,
+                        "join" => eh::RteKind::Join,
+                        "tablefunc" => eh::RteKind::TableFunc,
+                        "values" => eh::RteKind::Values,
+                        "cte" => eh::RteKind::Cte,
+                        "namedtuplestore" => eh::RteKind::NamedTuplestore,
+                        "group" => eh::RteKind::Group,
+                        "result" => eh::RteKind::Result,
+                        _ => eh::RteKind::Function,
+                    };
+                    let mut e = crate::modules::level_rte(cat, kind, r.refname.clone(), r.relid);
+                    e.inh = r.flat.inh;
+                    e.parent = lev.members.get(&(i + 1)).map(|m| m.0);
+                    e.mid = r.mid;
+                    e
+                })
+                .collect();
+            eh::QueryLevel {
+                plan_name: lev.plan_name.clone(),
+                alternative: lev.alternative.clone(),
+                rtable,
+            }
+        })
+        .collect()
+}
+
+/// Plan `p` (at level `level` of `levels`; `top`: the statement's own,
+/// `None` while it is planned) and its SubPlans `subs` as planner hooks
+/// see them, and the plan nodes by id.
+pub(crate) fn plan_tree(
+    cat: &catalog::CatalogSnapshot,
+    levels: &[crate::plan::Level],
+    top: Option<usize>,
+    p: &Plan,
+    level: usize,
+    subs: &[&SubPlan],
+) -> (eh::PlanTree, Vec<*const Plan>) {
+    let mut ptrs = Vec::new();
+    let plan = hook_node(cat, p, &mut ptrs);
+    let subplans = (subs.iter())
+        .map(|sp| (hook_node(cat, &sp.plan, &mut ptrs), sp.level))
+        .collect();
+    let tree = eh::PlanTree {
+        levels: hook_levels(cat, levels),
+        top,
+        plan,
+        level,
+        subplans,
+    };
+    (tree, ptrs)
+}
+
+/// Plan node `p` and the children at its level (a SubqueryScan's at its
+/// subquery's) as planner hooks see them.
+fn hook_node(cat: &catalog::CatalogSnapshot, p: &Plan, ptrs: &mut Vec<*const Plan>) -> eh::Plan {
+    let mut n = eh::Plan::new(node_tag(p));
+    n.id = ptrs.len();
+    ptrs.push(p as *const Plan);
+    match p {
+        Plan::SeqScan {
+            scanrelid,
+            relid,
+            parallel,
+            ..
+        }
+        | Plan::TidScan {
+            scanrelid,
+            relid,
+            parallel,
+            ..
+        } => {
+            (n.scanrelid, n.relid, n.parallel_aware) = (*scanrelid, *relid, *parallel > 0);
+        }
+        Plan::IndexScan {
+            scanrelid,
+            relid,
+            index,
+            ..
+        } => {
+            (n.scanrelid, n.relid) = (*scanrelid, *relid);
+            n.index = crate::modules::rel_index(cat, index.indexid);
+        }
+        Plan::BitmapHeapScan {
+            scanrelid, relid, ..
+        } => (n.scanrelid, n.relid) = (*scanrelid, *relid),
+        Plan::ValuesScan { scanrelid, .. }
+        | Plan::FunctionScan { scanrelid, .. }
+        | Plan::TableFuncScan { scanrelid, .. }
+        | Plan::CteScan { scanrelid, .. }
+        | Plan::WorkTableScan { scanrelid, .. } => n.scanrelid = *scanrelid,
+        Plan::NestLoop { jointype, .. }
+        | Plan::HashJoin { jointype, .. }
+        | Plan::MergeJoin { jointype, .. } => {
+            n.jointype = Some(crate::modules::ext_jointype(*jointype));
+        }
+        Plan::Gather { single_copy, .. } => n.single_copy = *single_copy,
+        Plan::Dummy { relids, upper, .. } => {
+            n.upper = *upper;
+            n.dummy = (!upper).then(|| relids.clone());
+        }
+        Plan::Append {
+            apprelid,
+            cols,
+            aware,
+            ..
+        } => {
+            n.apprelid = *apprelid;
+            if *apprelid == 0 {
+                n.joinrelids = cols.iter().map(|&c| c as usize).collect();
+            }
+            n.first_partial_plan = *aware;
+        }
+        Plan::Agg { split, .. } => n.simple_agg = *split == crate::nodes::AggSplit::Simple,
+        Plan::SubqueryScan {
+            scanrelid,
+            level,
+            child,
+            ..
+        } => {
+            n.scanrelid = *scanrelid;
+            n.subquery_level = *level;
+            if level.is_some() {
+                n.children.push(hook_node(cat, child, ptrs));
+            }
+        }
+        _ => {}
+    }
+    for c in same_level_children(p) {
+        n.children.push(hook_node(cat, c, ptrs));
+    }
+    n
 }
 
 /// The `NodeTag` of the node stock planned for `p`.
@@ -708,11 +884,7 @@ pub(crate) fn query_explain<'a>(
     // ApplyExtensionExplainOption (validated by the caller)
     for (name, v) in &o.extension {
         let on = eh::def_get_boolean(v.as_ref()).unwrap_or(false);
-        if name == "plan_advice" {
-            opts.plan_advice = on;
-        } else {
-            opts.set_ext_option(name, on);
-        }
+        opts.set_ext_option(name, on);
     }
     let p = &prepared.plan;
     let params = Params::from_guc(&ctx.guc.guc());
@@ -720,6 +892,7 @@ pub(crate) fn query_explain<'a>(
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     ex.result_relation = prepared.query.result_relation;
     ex.no_rtable = no_rtable(&prepared.query);
+    ex.hooks_disabled = ex.planner_disabled(prepared);
     let triggers = stats.is_some();
     ex.stats = stats;
     Box::new(Print {

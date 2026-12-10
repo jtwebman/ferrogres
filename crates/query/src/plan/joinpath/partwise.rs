@@ -826,7 +826,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             qp: self.qp.clone(),
             unordered: self.unordered.clone(),
             en: self.en,
-            // (child joins of partitions: the advice by their identifiers)
+            // (child joins of partitions: the hooks see their relations)
             jadv: self.jadv,
             env: self.env,
             scanrels: self.scanrels,
@@ -1588,8 +1588,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             rel.rows = 0.0;
             return;
         }
-        // pg_plan_advice: advice against joining it partitionwise
-        // (`PGS_APPEND`, `PGS_MERGE_APPEND` cleared)
+        // planner hooks against joining it partitionwise (`PGS_APPEND`,
+        // `PGS_MERGE_APPEND` cleared)
         let off = (self.rel_advice(&rel.relids).1 < 0) as u32;
         let width = cheapest(&rel.paths).est.width;
         let total: Vec<(usize, Path, bool)> = (live.iter())
