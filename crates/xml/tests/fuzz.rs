@@ -200,7 +200,7 @@ fn input(r: &mut Rng, v: &[String]) -> String {
         eprintln!(
             "input ({} bytes): {:?}",
             s.len(),
-            s.chars().take(300).collect::<String>()
+            s.chars().take(5000).collect::<String>()
         );
     }
     SHOWN.with(|c| c.borrow_mut().push_str(&format!("{s}\n@@\n")));

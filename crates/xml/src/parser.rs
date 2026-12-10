@@ -568,9 +568,13 @@ impl<'a> Parser<'a> {
     /// xmlStringDecodeEntities for an attribute value: expands references,
     /// whitespace to spaces.
     fn decode_attr_entity(&mut self, name: &str, out: &mut String, depth: usize) {
-        if depth > 40 {
-            self.fatal("Detected an entity reference loop\n");
+        if self.halted {
             return;
+        }
+        if depth > 40 {
+            // halts, so the levels above stop too (they used to go on with
+            // their next references: exponential in the fan-out)
+            return self.entity_loop();
         }
         let Some(Entity { value, .. }) = self.entities.get(name).cloned() else {
             return;

@@ -177,3 +177,13 @@ fn many_errors_and_elements_are_linear() {
 line 3: Opening and ending tag mismatch: a line 1 and b\n</b>\n    ^"
     );
 }
+
+/// fuzz: a looping entity with several self-references in an attribute value
+/// took exponential time to give up.
+#[test]
+fn attr_entity_loop_is_fast() {
+    let t = std::time::Instant::now();
+    let s = "<!DOCTYPE r [<!ENTITY b \"&b;&b;&b;&b;&b;&b;&b;&b;\">]><r a=\"&b;\"/>";
+    assert!(parse(s, D, true, &mut Vec::new()).is_err());
+    assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+}
