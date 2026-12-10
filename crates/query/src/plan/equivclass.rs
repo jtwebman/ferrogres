@@ -9,9 +9,12 @@
 //! (`generate_join_implied_equalities`).
 //!
 //! A class belongs to a join domain (the nullable side of an outer join is
-//! a domain of its own, PG 16's `JoinDomain`): our Vars have no
-//! `varnullingrels`, so a Var above an outer join and below it would be the
-//! same member; keeping classes per domain keeps them apart.
+//! a domain of its own, PG 16's `JoinDomain`). Members compare with their
+//! Vars' `varnullingrels` ([`same`]): a WHERE equality reading a nullable
+//! side above its outer join has nulled members, other than the Vars below
+//! the join, and the join search computes them above it.
+//! ponytail: classes are still kept per domain too (P1-365 slice b drops
+//! that once nothing else relies on it).
 //!
 //! `reconsider_outer_join_clauses` (constants through outer-join clauses)
 //! is the join search's ([`super::joinpath`]).
@@ -79,8 +82,18 @@ pub(super) fn has_sub(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
 }
 
-/// `equal()` of members: Vars by their column.
+/// `equal()` of members: Vars by their column and nulling (a Var above an
+/// outer join nulling it is another member than below it).
 pub(super) fn same(a: &Expr, b: &Expr) -> bool {
+    match (cost::strip(a), cost::strip(b)) {
+        (Expr::Var(x), Expr::Var(y)) => same_col(a, b) && x.varnullingrels.0 == y.varnullingrels.0,
+        (x, y) => crate::nodes::nullingrels::equal(x, y),
+    }
+}
+
+/// [`same`] ignoring the nulling (an outer join's own clause against a
+/// qual above it reading the same columns).
+pub(super) fn same_col(a: &Expr, b: &Expr) -> bool {
     match (cost::strip(a), cost::strip(b)) {
         (Expr::Var(x), Expr::Var(y)) => {
             x.varno == y.varno && x.varattno == y.varattno && x.varlevelsup == y.varlevelsup

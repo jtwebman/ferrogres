@@ -111,6 +111,8 @@ struct SemiJoin {
 
 struct OuterJoin {
     jointype: JoinType,
+    /// Its JOIN entry's rtindex (`ojrelid`).
+    ojrelid: usize,
     left: Problem,
     right: Problem,
     /// ON conjuncts evaluated at the join (indexes into the clauses).
@@ -129,6 +131,8 @@ type KidParam = (BTreeSet<usize>, Rc<Vec<Sj>>);
 /// A LEFT join whose sides are items of the problem (`SpecialJoinInfo`;
 /// a RIGHT join is turned around), see [`Flat`].
 struct Sj {
+    /// [`OuterJoin::ojrelid`].
+    ojrelid: usize,
     syn_l: BTreeSet<usize>,
     syn_r: BTreeSet<usize>,
     min_l: BTreeSet<usize>,
@@ -262,6 +266,40 @@ fn var_rels(q: &Query, v: &Var) -> BTreeSet<usize> {
     }
 }
 
+/// Per outer join (its JOIN entry's rtindex), the relations under it: a
+/// Var it nulls is computable once they are all joined (stock's joinrel
+/// has the `ojrelid` then; going by the syntactic sides is PG15's
+/// `required_relids`, never earlier than stock).
+fn null_scopes(q: &Query) -> HashMap<usize, BTreeSet<usize>> {
+    fn walk(n: &JoinNode, out: &mut HashMap<usize, BTreeSet<usize>>) {
+        if let JoinNode::Join(j) = n {
+            walk(&j.larg, out);
+            walk(&j.rarg, out);
+            if j.jointype != JoinType::Inner {
+                let mut rels = BTreeSet::new();
+                super::rels_of(n, &mut rels);
+                out.insert(j.rtindex, rels);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for n in &q.jointree.fromlist {
+        walk(n, &mut out);
+    }
+    out
+}
+
+/// The relations the outer joins nulling `e`'s Vars need ([`null_scopes`]).
+fn nulled_rels(e: &Expr, scopes: &HashMap<usize, BTreeSet<usize>>) -> BTreeSet<usize> {
+    (e.vars().iter())
+        .filter(|v| v.varlevelsup == 0)
+        .flat_map(|v| v.varnullingrels.iter())
+        .filter_map(|r| scopes.get(r))
+        .flatten()
+        .copied()
+        .collect()
+}
+
 /// [`varnos`] with the Vars of join PlaceHolderVars standing for the
 /// relations they are evaluated at.
 pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
@@ -320,6 +358,26 @@ fn item_level(it: &Item) -> usize {
     match it {
         Item::Semi(sj) => sj.right.items.iter().map(item_level).sum(),
         _ => 1,
+    }
+}
+
+/// [`null_scopes`] with each outer join made an item of its problem
+/// needing only its `min_lefthand` and `min_righthand` (and the lower
+/// joins it commutes below, until which stock's joinrel lacks its relid).
+fn sj_null_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
+    for sj in &p.ojs {
+        out.insert(sj.ojrelid, &(&sj.min_l | &sj.min_r) | &sj.commute_below);
+    }
+    for it in &p.items {
+        match it {
+            Item::Rel(_) => {}
+            Item::Outer(o) => {
+                sj_null_scopes(&o.left, out);
+                sj_null_scopes(&o.right, out);
+            }
+            Item::Semi(sj) => sj_null_scopes(&sj.right, out),
+            Item::Sub(sp) => sj_null_scopes(sp, out),
+        }
     }
 }
 
@@ -382,6 +440,8 @@ struct Build<'c> {
     /// The relations of the inner join each variable-free ON conjunct
     /// is of (distribute_qual_to_rels' `qualscope`).
     const_scope: HashMap<usize, BTreeSet<usize>>,
+    /// [`null_scopes`].
+    null_scope: HashMap<usize, BTreeSet<usize>>,
 }
 
 /// The relations on the nullable side of an outer join (or an anti
@@ -652,7 +712,11 @@ impl Build<'_> {
             ec.has_const()
                 && ec.coll == o.inputcollid
                 && ec.families == families
-                && ec.members.iter().any(|m| equivclass::same(outer, &m.expr))
+                // (a nulled member: by top_consts, as before classes had them)
+                && (ec.members.iter()).any(|m| {
+                    !crate::nodes::nullingrels::nulled(&m.expr)
+                        && equivclass::same_col(outer, &m.expr)
+                })
         });
         let made: Vec<Expr> = match ec {
             Some(ec) => (ec.members.iter())
@@ -680,8 +744,8 @@ impl Build<'_> {
                         return None;
                     }
                     let k = match (&qo.args[0], &qo.args[1]) {
-                        (x, k) if equivclass::same(outer, x) && level0(k).is_empty() => k,
-                        (k, x) if equivclass::same(outer, x) && level0(k).is_empty() => k,
+                        (x, k) if equivclass::same_col(outer, x) && level0(k).is_empty() => k,
+                        (k, x) if equivclass::same_col(outer, x) && level0(k).is_empty() => k,
                         _ => return None,
                     };
                     let op = equivclass::eq_op(cat, &families, inner_typ, k.typ())?;
@@ -733,8 +797,8 @@ impl Build<'_> {
         let Some(i) = self.oj.iter().position(|oc| match *oc {
             OjClause::Full { c, .. } => matches!(&self.clauses[c], Expr::Op(o)
                 if o.inputcollid == qo.inputcollid
-                    && equivclass::same(&o.args[0], cfirst)
-                    && equivclass::same(&o.args[1], csecond)
+                    && equivclass::same_col(&o.args[0], cfirst)
+                    && equivclass::same_col(&o.args[1], csecond)
                     && equivclass::candidate(cat, &self.clauses[c]).as_ref() == Some(&families)),
             _ => false,
         }) else {
@@ -785,6 +849,17 @@ impl Build<'_> {
     /// qual (security_level > 0) joins a class only if leakproof.
     fn secure(&self, c: &Expr) -> bool {
         super::qual_level(&self.q.rtable) == 0 || !super::clauses::contain_leaked_vars(self.cat, c)
+    }
+
+    /// Whether every Var of `c` on a nullable side of `p` is marked nulled
+    /// (read above the outer joins; Vars the planner made unmarked aren't
+    /// trusted).
+    fn nulled_above(&self, c: &Expr, p: &Problem) -> bool {
+        let mut nulls = BTreeSet::new();
+        nullable_rels(p, &mut nulls);
+        (c.vars().iter())
+            .filter(|v| v.varlevelsup == 0)
+            .all(|v| !v.varnullingrels.is_empty() || var_rels(self.q, v).is_disjoint(&nulls))
     }
 
     fn ec_ok(rels: &BTreeSet<usize>, p: &Problem) -> bool {
@@ -1077,6 +1152,7 @@ impl Build<'_> {
                 }
                 p.items.push(Item::Outer(Box::new(OuterJoin {
                     jointype: j.jointype,
+                    ojrelid: j.rtindex,
                     left,
                     right,
                     on,
@@ -1102,24 +1178,29 @@ impl Build<'_> {
                 return;
             }
         }
-        let c = if Self::ec_ok(&clause_varnos(self.q, &c), p) && self.secure(&c) {
-            let q = self.q;
-            match self
-                .ecs
-                .process_with(self.cat, c, self.domain, &|e| clause_varnos(q, e))
-            {
+        let ok = Self::ec_ok(&clause_varnos(self.q, &c), p);
+        if !ok
+            && self.domain == 1
+            && self.secure(&c)
+            && equivclass::candidate(self.cat, &c).is_some()
+            && matches!(&c, Expr::Op(o)
+                if level0(&o.args[0]).is_empty() != level0(&o.args[1]).is_empty())
+        {
+            self.top_consts.push(c.clone());
+        }
+        // a conjunct reading a nullable side above the outer joins nulling
+        // it (its Vars marked so) is a class's too: its nulled members are
+        // other members than the Vars below the joins, computable above
+        // them (distribute_qual_to_rels, process_equivalence)
+        let c = if (ok || self.nulled_above(&c, p)) && self.secure(&c) {
+            let (q, scope) = (self.q, &self.null_scope);
+            match self.ecs.process_with(self.cat, c, self.domain, &|e| {
+                &clause_varnos(q, e) | &nulled_rels(e, scope)
+            }) {
                 Ok(()) => return,
                 Err(c) => c,
             }
         } else {
-            if self.domain == 1
-                && self.secure(&c)
-                && equivclass::candidate(self.cat, &c).is_some()
-                && matches!(&c, Expr::Op(o)
-                    if level0(&o.args[0]).is_empty() != level0(&o.args[1]).is_empty())
-            {
-                self.top_consts.push(c.clone());
-            }
             c
         };
         self.place(p, c);
@@ -1350,6 +1431,7 @@ impl Flat<'_> {
     fn outer(&mut self, o: OuterJoin, out: &mut Problem, n: &mut usize) {
         let OuterJoin {
             jointype,
+            ojrelid,
             left,
             right,
             on,
@@ -1404,6 +1486,7 @@ impl Flat<'_> {
         if !flat {
             out.items.push(Item::Outer(Box::new(OuterJoin {
                 jointype,
+                ojrelid,
                 left: l,
                 right: r,
                 on,
@@ -1473,6 +1556,7 @@ impl Flat<'_> {
             min_r = syn_r.clone();
         }
         let sj = Sj {
+            ojrelid,
             lhs_strict: !strict_rels.is_disjoint(&syn_l),
             syn_l,
             syn_r,
@@ -1612,20 +1696,24 @@ impl Members {
     }
 
     /// The members reading join PlaceHolderVars read their `ph_eval_at`.
-    fn phv_relids(&mut self, phvs: &[JoinPhv]) {
+    /// (A nulled member's: the relations its outer joins need too.)
+    fn phv_relids(&mut self, phvs: &[JoinPhv], scopes: &HashMap<usize, BTreeSet<usize>>) {
         for m in &mut self.0 {
-            m.relids = phv_varnos(&m.expr, phvs);
+            m.relids = &phv_varnos(&m.expr, phvs) | &nulled_rels(&m.expr, scopes);
         }
     }
 }
 
-/// `equal()` of two members: Vars by their column.
+/// `equal()` of two members: Vars by their column and nulling.
 fn same_member(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Var(x), Expr::Var(y)) => {
-            x.varno == y.varno && x.varattno == y.varattno && x.varlevelsup == y.varlevelsup
+            x.varno == y.varno
+                && x.varattno == y.varattno
+                && x.varlevelsup == y.varlevelsup
+                && x.varnullingrels.0 == y.varnullingrels.0
         }
-        (x, y) => x == y,
+        (x, y) => crate::nodes::nullingrels::equal(x, y),
     }
 }
 
@@ -3306,8 +3394,8 @@ impl<'a> Solver<'_, 'a> {
                 varnos(a) == rels
                     && matches!(cost::strip(a), Expr::Var(v)
                         // (ctid: a TID scan's, ec_member_matches_ctid)
-                        if v.varattno == -1 || v.varattno > 0
-                        && indexed_col(self.est.cat, sr.relid, v.varattno, &self.ec.ecs[k].families))
+                        if v.varnullingrels.is_empty() && (v.varattno == -1 || v.varattno > 0
+                        && indexed_col(self.est.cat, sr.relid, v.varattno, &self.ec.ecs[k].families)))
             })
         };
         let plain = |c: usize, e: &Expr, k: usize| -> Expr {
@@ -7126,6 +7214,7 @@ impl Planner<'_, '_> {
             later: Vec::new(),
             top_consts: Vec::new(),
             const_scope: HashMap::new(),
+            null_scope: null_scopes(q),
         };
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let mut top = b.problem(&nodes, pool, true);
@@ -7672,8 +7761,14 @@ impl Planner<'_, '_> {
                     FkCol::Ec((cm, rm, fams)) => (info.ecs.iter())
                         .position(|ec| {
                             ec.families == fams
-                                && ec.members.iter().any(|m| equivclass::same(&m.expr, &cm))
-                                && ec.members.iter().any(|m| equivclass::same(&m.expr, &rm))
+                                && ec
+                                    .members
+                                    .iter()
+                                    .any(|m| equivclass::same_col(&m.expr, &cm))
+                                && ec
+                                    .members
+                                    .iter()
+                                    .any(|m| equivclass::same_col(&m.expr, &rm))
                         })
                         .map(FkCol::Ec),
                     FkCol::Const(e) => Some(FkCol::Const(e)),
@@ -7729,7 +7824,9 @@ impl Planner<'_, '_> {
             &srels,
             !phvs.is_empty() || !lateral.is_empty(),
         );
-        members.phv_relids(&phvs);
+        let mut nscopes = null_scopes(self.q);
+        sj_null_scopes(&top, &mut nscopes);
+        members.phv_relids(&phvs, &nscopes);
         for &r in &srels {
             // query_pathkeys: a grouped or DISTINCT query's
             // (standard_qp_callback)
@@ -8781,7 +8878,9 @@ fn index_made(
     lateral: &HashMap<usize, BTreeSet<usize>>,
 ) -> HashMap<usize, bool> {
     let col = |e: &Expr| match cost::strip(e) {
-        Expr::Var(v) if v.varlevelsup == 0 && v.varattno > 0 => Some((v.varno, v.varattno)),
+        Expr::Var(v) if v.varlevelsup == 0 && v.varattno > 0 && v.varnullingrels.is_empty() => {
+            Some((v.varno, v.varattno))
+        }
         _ => None,
     };
     let indexed = |(r, a): (usize, i16), ec: &equivclass::Ec| {

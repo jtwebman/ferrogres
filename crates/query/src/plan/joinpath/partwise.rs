@@ -267,6 +267,7 @@ impl Kid {
     pub(super) fn child_sjs(&self, sjs: &[Sj]) -> Vec<Sj> {
         (sjs.iter())
             .map(|sj| Sj {
+                ojrelid: sj.ojrelid,
                 syn_l: self.child_rels(&sj.syn_l),
                 syn_r: self.child_rels(&sj.syn_r),
                 min_l: self.child_rels(&sj.min_l),
@@ -1113,16 +1114,21 @@ impl<'s, 'a> Solver<'s, 'a> {
         let n = key.cols.len();
         let mut known = vec![false; n];
         let cat = self.est.cat;
-        // match_expr_to_partition_keys
+        // match_expr_to_partition_keys (a strict operator's sides match
+        // with their nulling stripped: the keys have none)
         let find = |e: &Expr, p: &PwJoin, strict: bool| {
             let mut e = e;
             while let Expr::Relabel(r) = e {
                 e = &r.arg;
             }
-            (0..n).find(|&k| {
-                p.keys[k].iter().any(|x| same_member(x, e))
-                    || strict && p.nkeys[k].iter().any(|x| same_member(x, e))
-            })
+            let same = |x: &Expr| match (x, e) {
+                (Expr::Var(a), Expr::Var(b)) if strict => {
+                    (a.varno, a.varattno, a.varlevelsup) == (b.varno, b.varattno, b.varlevelsup)
+                }
+                (x, e) if strict => x == e,
+                (x, e) => same_member(x, e),
+            };
+            (0..n).find(|&k| p.keys[k].iter().any(same) || strict && p.nkeys[k].iter().any(same))
         };
         // (and the join clauses a LATERAL TABLESAMPLE's scan enforces)
         let both = &a.relids | &b.relids;

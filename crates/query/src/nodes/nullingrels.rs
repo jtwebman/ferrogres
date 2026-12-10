@@ -61,6 +61,20 @@ impl NullingRels {
     }
 }
 
+/// `equal()` of two expressions with their Vars' marks compared (the
+/// derived `==` ignores them).
+pub fn equal(a: &Expr, b: &Expr) -> bool {
+    a == b
+        && (a.vars().iter())
+            .zip(b.vars())
+            .all(|(x, y)| x.varnullingrels.0 == y.varnullingrels.0)
+}
+
+/// Whether a Var of `e` reading the current query level is marked nulled.
+pub fn nulled(e: &Expr) -> bool {
+    (e.vars().iter()).any(|v| v.varlevelsup == 0 && !v.varnullingrels.is_empty())
+}
+
 /// Per range table index of `q`, the outer joins nulling it above the
 /// join tree (prepjointree.c `get_nullingrels`).
 pub fn top_nulling(q: &Query) -> Vec<BTreeSet<usize>> {
