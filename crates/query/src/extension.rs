@@ -37,10 +37,48 @@ pub fn handles(stmt: &Stmt) -> bool {
     }
 }
 
-/// The share directory's `extension` directory.
-fn extension_dir(ctx: &QueryCtx) -> PathBuf {
-    let share = ctx.guc.guc().share_dir().map(Path::to_path_buf);
-    extension_dir_from(share)
+/// One `extension_control_path` entry: the macro (`$system`) or None, and
+/// the directory holding the control files.
+type Loc = (Option<String>, PathBuf);
+
+/// The directories of the session's `extension_control_path`.
+fn extension_dirs(ctx: &QueryCtx) -> Vec<Loc> {
+    dirs_of(&ctx.guc.guc())
+}
+
+/// `get_extension_control_directories`.
+pub(crate) fn dirs_of(g: &guc::Guc) -> Vec<Loc> {
+    let system = dir_of(g);
+    let ecp = g.get("extension_control_path").unwrap_or_default();
+    if ecp.is_empty() {
+        return vec![(Some("$system".into()), system)];
+    }
+    ecp.split(':')
+        .map(|piece| {
+            if piece == "$system" {
+                (Some(piece.to_string()), system.clone())
+            } else {
+                (None, Path::new(piece).join("extension"))
+            }
+        })
+        .collect()
+}
+
+/// `find_extension_control_filename`: the first directory with `name.control`
+/// (the first one when there is none, so the read reports it).
+fn find_control_dir(dirs: &[Loc], name: &str) -> Result<PathBuf> {
+    for (_, d) in dirs {
+        if !d.is_absolute() {
+            return Err(error!(
+                sqlstate::INVALID_NAME,
+                "component in parameter \"%s\" is not an absolute path", "extension_control_path"
+            ));
+        }
+        if d.join(format!("{name}.control")).is_file() {
+            return Ok(d.clone());
+        }
+    }
+    Ok(dirs.first().map(|l| l.1.clone()).unwrap_or_default())
 }
 
 fn extension_dir_from(share: Option<PathBuf>) -> PathBuf {
@@ -232,10 +270,10 @@ impl Control {
     }
 
     /// `read_extension_control_file`.
-    fn read(dir: PathBuf, name: &str) -> Result<Control> {
+    fn read(dirs: &[Loc], name: &str) -> Result<Control> {
         let mut c = Control {
             name: name.into(),
-            control_dir: dir,
+            control_dir: find_control_dir(dirs, name)?,
             directory: None,
             default_version: None,
             module_pathname: None,
@@ -419,7 +457,7 @@ impl Versions {
 struct Run<'a, 'b> {
     ctx: &'a QueryCtx<'b>,
     sql: &'a str,
-    dir: PathBuf,
+    dirs: Vec<Loc>,
     notices: Vec<PgError>,
 }
 
@@ -438,7 +476,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let mut r = Run {
         ctx,
         sql,
-        dir: extension_dir(ctx),
+        dirs: extension_dirs(ctx),
         notices: Vec::new(),
     };
     match stmt {
@@ -581,7 +619,7 @@ impl Run<'_, '_> {
         parents: &[String],
         is_create: bool,
     ) -> Result<Oid> {
-        let pcontrol = Control::read(self.dir.clone(), name)?;
+        let pcontrol = Control::read(&self.dirs, name)?;
         let version = match version_opt.or(pcontrol.default_version.as_deref()) {
             Some(v) => v.to_string(),
             None => {
@@ -1053,7 +1091,7 @@ impl Run<'_, '_> {
             })?
             .clone();
         self.owner_check(&ext)?;
-        let control = Control::read(self.dir.clone(), &stmt.extname)?;
+        let control = Control::read(&self.dirs, &stmt.extname)?;
         let mut newv: Option<&DefElem> = None;
         for d in &stmt.options {
             if d.defname != "new_version" {
@@ -1287,28 +1325,46 @@ fn name_d(s: &str) -> Option<types::Datum> {
 }
 
 /// The names of the extensions with a control file in `dir`, sorted.
-fn control_names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter_map(|f| f.strip_suffix(".control").map(str::to_string))
-        .filter(|n| !n.contains("--"))
-        .collect();
+fn control_names(dirs: &[Loc]) -> Vec<(String, usize)> {
+    // (name, index of the first directory having it)
+    let mut v: Vec<(String, usize)> = Vec::new();
+    for (i, (_, dir)) in dirs.iter().enumerate() {
+        let mut here: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|f| f.strip_suffix(".control").map(str::to_string))
+            .filter(|n| !n.contains("--"))
+            .collect();
+        here.sort();
+        for n in here {
+            if !v.iter().any(|(m, _)| *m == n) {
+                v.push((n, i));
+            }
+        }
+    }
     v.sort();
     v
 }
 
+/// The `location` column: the macro, else the directory.
+fn location_d(l: &Loc) -> Option<types::Datum> {
+    match &l.0 {
+        Some(m) => text_d(m),
+        None => text_d(&l.1.to_string_lossy()),
+    }
+}
+
 /// `pg_available_extensions()`: (name, default_version, comment).
-pub(crate) fn available_extensions(dir: &Path) -> Result<Vec<Row>> {
+pub(crate) fn available_extensions(dirs: &[Loc]) -> Result<Vec<Row>> {
     let mut out = Vec::new();
-    for n in control_names(dir) {
-        let c = Control::read(dir.to_path_buf(), &n)?;
+    for (n, i) in control_names(dirs) {
+        let c = Control::read(&dirs[i..=i], &n)?;
         out.push(vec![
             name_d(&n),
             c.default_version.as_deref().and_then(text_d),
-            text_d("$system"),
+            location_d(&dirs[i]),
             c.comment.as_deref().and_then(text_d),
         ]);
     }
@@ -1317,10 +1373,10 @@ pub(crate) fn available_extensions(dir: &Path) -> Result<Vec<Row>> {
 
 /// `pg_available_extension_versions()`: (name, version, superuser, trusted,
 /// relocatable, schema, requires, comment), one row per installable version.
-pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
+pub(crate) fn available_extension_versions(dirs: &[Loc]) -> Result<Vec<Row>> {
     let mut out = Vec::new();
-    for n in control_names(dir) {
-        let p = Control::read(dir.to_path_buf(), &n)?;
+    for (n, i) in control_names(dirs) {
+        let p = Control::read(&dirs[i..=i], &n)?;
         let vs = Versions::read(&p);
         // the versions that can be installed, directly or by updating
         for (i, v) in vs.0.iter().enumerate() {
@@ -1344,7 +1400,7 @@ pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
                 Some(types::Datum::from_bool(c.relocatable)),
                 c.schema.as_deref().and_then(name_d),
                 requires,
-                text_d("$system"),
+                location_d(&dirs[i]),
                 c.comment.as_deref().and_then(text_d),
             ]);
         }
@@ -1353,8 +1409,8 @@ pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
 }
 
 /// `pg_extension_update_paths(name)`: (source, target, path).
-pub(crate) fn extension_update_paths(dir: &Path, name: &str) -> Result<Vec<Row>> {
-    let c = Control::read(dir.to_path_buf(), name)?;
+pub(crate) fn extension_update_paths(dirs: &[Loc], name: &str) -> Result<Vec<Row>> {
+    let c = Control::read(dirs, name)?;
     let vs = Versions::read(&c);
     let mut out = Vec::new();
     for (i, a) in vs.0.iter().enumerate() {

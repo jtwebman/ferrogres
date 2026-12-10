@@ -123,9 +123,19 @@ fn drop_casts(
         let lookup = |t: &TypeName| {
             let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
             cat.lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), s.missing_ok)
-                .map_err(|e| cx.pos(e, t.location))
         };
         let (a, b) = (lookup(src)?, lookup(tgt)?);
+        if !s.missing_ok {
+            for (t, id) in [(src, a), (tgt, b)] {
+                if id.is_none() {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "type \"%s\" does not exist",
+                        t.names.join(".")
+                    ));
+                }
+            }
+        }
         let cast = match (a, b) {
             (Some(a), Some(b)) => match cat.cast(a, b) {
                 Some(c) => Some(c.oid),

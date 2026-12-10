@@ -7123,6 +7123,27 @@ fn xmlmap_exec() {
     }
 }
 
+/// `sql/ext_cast_agg.sql` (P1-92): ALTER EXTENSION SET SCHEMA, membership,
+/// pg_init_privs, extension_control_path, DROP CAST / DROP AGGREGATE,
+/// CREATE AGGREGATE variants and operator class validation against stock.
+#[test]
+fn ext_cast_agg() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/ext_cast_agg.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "ext_cast_agg.sql", &opts, &mut out).unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(sum.differ, 0, "{out}");
+    assert!(sum.statements > 60, "{sum:?}");
+}
+
 /// `sql/xml2.sql` (P1-355e): contrib xml2 on the extension API's XML entry
 /// points: xpath_nodeset/list/string/number/bool (node dumps, casts, not
 /// well-formed documents, XPath errors), xpath_table and an expression
