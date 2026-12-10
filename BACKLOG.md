@@ -3426,7 +3426,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: a test AM in ext's tests exercises gettuple + ordered scan through the planner; bloom unchanged.
 
 ### P8-7 procedural-language API in ext + src/pl test runner
-- status: todo
+- status: doing (p8-7)
 - deps: P8-5
 - owns: crates/ext (language handler API), host glue in crates/query (function call / trigger / DO dispatch to ext languages)
 - do: owner decision Q6 (a): PL/Perl and PL/Python are not shipped; the language API is, on the one public ext API (no internal tier), so a PL/Python extension can come later. Add what a language needs: handler/validator/inline (DO) entry points registered per language, calling a function with its pg_proc row (source, arg names/types/modes, return type, SETOF, volatility), triggers and event triggers (TriggerData exists), SPI through Cx::query incl. prepared plans and cursors, subtransactions, errors with CONTEXT lines, TRANSFORM FOR TYPE (pg_transform lookup + from/to-SQL functions), per-session interpreter state owned by the extension (no global mutable state in the server; the interpreter itself is per-session or per-thread). Look at how plpgsql hooks in for the call/trigger paths, but don't move plpgsql.
