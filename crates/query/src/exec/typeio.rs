@@ -57,13 +57,31 @@ pub struct IoCx<'a> {
     pub env: Option<Env<'a>>,
 }
 
-impl IoCx<'_> {
+impl<'a> IoCx<'a> {
     /// The catalogs a name lookup at execution sees (RangeVarGetRelid reads
     /// the syscache): the session's current ones, not the plan's, which
     /// keep an older snapshot when the plan survived DDL or a function
     /// running it made DDL.
     pub fn current_catalog(&self) -> Option<std::sync::Arc<CatalogSnapshot>> {
         self.env.and_then(|e| e.session.catalog.borrow().clone())
+    }
+
+    /// `self` over the session's current catalogs `now` (from
+    /// [`Self::current_catalog`]) when they differ from `self.cat`, else
+    /// `None`: output and catalog-reading functions see DDL run earlier in
+    /// the transaction, as stock's syscache does.
+    pub fn refreshed<'x>(&self, now: Option<&'x CatalogSnapshot>) -> Option<IoCx<'x>>
+    where
+        'a: 'x,
+    {
+        let c = now.filter(|c| !std::ptr::eq(*c, self.cat))?;
+        Some(IoCx {
+            cat: c,
+            sp: self.sp,
+            cfg: self.cfg,
+            dt: self.dt,
+            env: self.env,
+        })
     }
 }
 
@@ -130,6 +148,12 @@ pub(crate) fn no_xml_support() -> errors::PgError {
 /// The input function (`typinput`) of `typ` applied to `s`.
 pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
     use oid::*;
+    if is_reg(typ) {
+        let now = cx.current_catalog();
+        if let Some(fresh) = cx.refreshed(now.as_deref()) {
+            return input(&fresh, typ, s, typmod);
+        }
+    }
     // domain_in: the base type's input, then the domain's constraints
     if let Some(t) = cx.cat.typ(typ).filter(|t| t.typtype == b'd') {
         let d = input(cx, t.typbasetype, s, t.typtypmod)?;
@@ -284,9 +308,35 @@ pub fn input_null(cx: &IoCx, typ: Oid) -> Result<()> {
     Ok(())
 }
 
+/// The reg* types: their I/O reads the syscache.
+fn is_reg(typ: Oid) -> bool {
+    use oid::*;
+    matches!(
+        typ,
+        REGPROC
+            | REGPROCEDURE
+            | REGOPER
+            | REGOPERATOR
+            | REGCLASS
+            | REGTYPE
+            | REGCOLLATION
+            | REGCONFIG
+            | REGDICTIONARY
+            | REGROLE
+            | REGNAMESPACE
+    )
+}
+
 /// The output function (`typoutput`) of `typ`.
 pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
     use oid::*;
+    // reg* output looks names up in the syscache: the current catalogs
+    if is_reg(typ) {
+        let now = cx.current_catalog();
+        if let Some(fresh) = cx.refreshed(now.as_deref()) {
+            return output(&fresh, typ, d);
+        }
+    }
     // a domain prints as its base type
     if cx.cat.typ(typ).is_some_and(|t| t.typtype == b'd') {
         return output(cx, cx.cat.base_type(typ), d);
