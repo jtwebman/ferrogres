@@ -112,6 +112,7 @@ impl FdwRoutine for PostgresFdw {
         rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        _rows: f64,
         retrieved: f64,
         cp: &Params,
         scan: &ForeignScan,

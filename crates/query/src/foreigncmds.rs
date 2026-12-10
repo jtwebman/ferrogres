@@ -138,7 +138,7 @@ fn untransform(opts: &[String]) -> Vec<(String, Option<String>)> {
 }
 
 /// `defGetString` of a generic option's value.
-fn def_string(d: &DefElem) -> String {
+pub(crate) fn def_string(d: &DefElem) -> String {
     match &d.arg {
         Some(Node::String(s)) => s.clone(),
         Some(Node::Integer(i)) => i.to_string(),
@@ -218,9 +218,8 @@ pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Resu
 
 /// Call a validator function (`OidFunctionCall2(fdwvalidator, options, catalog)`).
 fn call_validator(
+    ctx: &QueryCtx,
     cat: &CatalogSnapshot,
-    role: Oid,
-    session: &crate::Session,
     validator: Oid,
     options: &[String],
     class: Oid,
@@ -231,10 +230,28 @@ fn call_validator(
     if p.prosrc == "postgresql_fdw_validator" {
         return postgresql_fdw_validator(options, class);
     }
-    if p.prolang == 13
+    if p.prolang == catalog::C_LANGUAGE_ID
+        && let Some(ext::Function::WithCx(f)) =
+            crate::funccmds::ext_function(cat, p.probin.as_deref().unwrap_or_default(), &p.prosrc)
+    {
+        // a validator on the extension API: (text[], oid)
+        let items = (options.iter())
+            .map(|o| Some(ext::Datum::from_bytes(o.as_bytes())))
+            .collect();
+        let arr = ext::array::Array::from_items(ext::typoid::TEXT, items);
+        let args = [
+            Some(arr.encode(&ext::array::TEXT)),
+            Some(ext::Datum::from_oid(class)),
+        ];
+        let spi = crate::spi::Spi::from_ctx(ctx);
+        let io = spi.io(cat);
+        let ecx = crate::funccmds::ExtCx::statement(ctx, &io, validator);
+        return ext::host::host_result(f(&ecx, &args)).map(|_| ());
+    }
+    if p.prolang == catalog::C_LANGUAGE_ID
         && let Some(v) = crate::fdw::validator(&p.prosrc)
     {
-        return v(cat, role, session, options, class);
+        return v(cat, ctx.role, ctx.session, options, class);
     }
     // ponytail: only the built-in validator can run; others are not called
     // (C and PL validators need the fmgr, which DDL has no access to).
@@ -245,9 +262,8 @@ fn call_validator(
 /// (`None` or empty if there are none), validate the result with
 /// `validator` and return the new `name=value` items.
 pub(crate) fn transform_generic_options(
+    ctx: &QueryCtx,
     cat: &CatalogSnapshot,
-    role: Oid,
-    session: &crate::Session,
     class: Oid,
     old: Option<&[String]>,
     options: &[DefElem],
@@ -291,7 +307,7 @@ pub(crate) fn transform_generic_options(
         items.push(format!("{n}={}", v.as_deref().unwrap_or("")));
     }
     if validator != 0 {
-        call_validator(cat, role, session, validator, &items, class)?;
+        call_validator(ctx, cat, validator, &items, class)?;
     }
     Ok(items)
 }
@@ -496,9 +512,8 @@ fn create_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateFdwStmt) -> Result<Catalog
     let f = parse_func_options(cx, &s.func_options)?;
     let validator = f.validator.unwrap_or(0);
     let options = transform_generic_options(
+        ctx,
         cat,
-        ctx.role,
-        ctx.session,
         PG_FOREIGN_DATA_WRAPPER,
         None,
         &s.options,
@@ -559,9 +574,8 @@ fn alter_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::AlterFdwStmt) -> Result<CatalogSn
     if !s.options.is_empty() {
         let validator = f.validator.unwrap_or(fdw.fdwvalidator);
         alter.options = Some(transform_generic_options(
+            ctx,
             cat,
-            ctx.role,
-            ctx.session,
             PG_FOREIGN_DATA_WRAPPER,
             fdw.fdwoptions.as_deref(),
             &s.options,
@@ -604,9 +618,8 @@ fn create_server(
         return Err(crate::aclchk::aclcheck_error(ObjectType::Fdw, &fdw.fdwname));
     }
     let options = transform_generic_options(
+        ctx,
         cat,
-        ctx.role,
-        ctx.session,
         PG_FOREIGN_SERVER,
         None,
         &s.options,
@@ -646,9 +659,8 @@ fn alter_server(
     } else {
         let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
         Some(transform_generic_options(
+            ctx,
             cat,
-            ctx.role,
-            ctx.session,
             PG_FOREIGN_SERVER,
             srv.srvoptions.as_deref(),
             &s.options,
@@ -713,9 +725,8 @@ fn create_user_mapping(
     }
     let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
+        ctx,
         cat,
-        ctx.role,
-        ctx.session,
         PG_USER_MAPPING,
         None,
         &s.options,
@@ -748,9 +759,8 @@ fn alter_user_mapping(
     user_mapping_aclcheck(ctx, user, srv.oid, &s.servername)?;
     let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
+        ctx,
         cat,
-        ctx.role,
-        ctx.session,
         PG_USER_MAPPING,
         um.umoptions.as_deref(),
         &s.options,
@@ -1035,9 +1045,8 @@ pub(crate) fn create_foreign_table(
     }
     let fdw = snap.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
+        ctx,
         &snap,
-        ctx.role,
-        ctx.session,
         catalog::PG_FOREIGN_TABLE,
         None,
         &ft.options,
@@ -1074,9 +1083,8 @@ pub(crate) fn alter_foreign_table_options(
     let srv = cat.server_by_oid(ft.ftserver).expect("table's server");
     let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
     let options = transform_generic_options(
+        ctx,
         cat,
-        ctx.role,
-        ctx.session,
         catalog::PG_FOREIGN_TABLE,
         ft.ftoptions.as_deref(),
         defs,
@@ -1115,9 +1123,8 @@ pub(crate) fn alter_column_fdw_options(
     }
     let old = cat.attribute_options(ctx.xact, relid, att.attnum, "attfdwoptions")?;
     let options = transform_generic_options(
+        ctx,
         cat,
-        ctx.role,
-        ctx.session,
         1249,
         Some(&old),
         defs,

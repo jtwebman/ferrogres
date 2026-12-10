@@ -1,6 +1,7 @@
 //! Hooks: what a library adds to the server besides SQL-callable symbols
-//! (its `_PG_init`): parameters ([`GucDef`]), EXPLAIN options, and the
-//! executor and EXPLAIN hooks. Registered on the [`Registry`] like
+//! (its `_PG_init`): parameters ([`GucDef`]), EXPLAIN options, the
+//! executor, EXPLAIN and planner hooks, and transaction callbacks
+//! ([`XactHook`]). Registered on the [`Registry`] like
 //! symbols; active in a session once the library is loaded (`LOAD`,
 //! `*_preload_libraries`, or the first call of one of its functions), in
 //! load order (upstream's hook chain). Hooks and parameters must not
@@ -36,6 +37,7 @@ pub struct Hooks {
     /// `GUCCheckBooleanExplainOption`).
     pub explain_options: Vec<&'static str>,
     pub planner: Vec<&'static dyn PlannerHook>,
+    pub xact: Vec<&'static dyn XactHook>,
     /// Libraries loaded first (`_PG_init`'s `load_external_function`).
     pub requires: Vec<&'static str>,
 }
@@ -67,6 +69,11 @@ impl Registry {
         self.hooks.planner.push(h);
     }
 
+    /// `RegisterXactCallback` + `RegisterSubXactCallback`.
+    pub fn xact_hook(&mut self, h: &'static dyn XactHook) {
+        self.hooks.xact.push(h);
+    }
+
     /// Load library `lib` before this one (`_PG_init` calling
     /// `load_external_function`: a library relying on another's hooks).
     pub fn requires(&mut self, lib: &'static str) {
@@ -89,6 +96,47 @@ pub fn hooks(lib: &Library) -> Hooks {
     };
     (lib.register)(&mut r);
     r.hooks
+}
+
+// --- transaction events ---
+
+/// `XactEvent`: where the top-level transaction is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XactEvent {
+    /// Before the commit (an error here aborts the transaction instead).
+    PreCommit,
+    /// After the commit.
+    Commit,
+    Abort,
+    /// Before `PREPARE TRANSACTION` (an error refuses it).
+    PrePrepare,
+    Prepare,
+    /// The same in a parallel worker (not sent yet: no extension code runs
+    /// in parallel workers here).
+    ParallelPreCommit,
+    ParallelCommit,
+    ParallelAbort,
+}
+
+/// `SubXactEvent`: where a subtransaction (savepoint) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubXactEvent {
+    Start,
+    PreCommit,
+    Commit,
+    Abort,
+}
+
+/// Transaction callbacks (`XactCallback`, `SubXactCallback`), called in
+/// load order. `level` is the subtransaction's nesting level (2: the
+/// first savepoint), whose parent is `level - 1`.
+pub trait XactHook: Sync {
+    fn xact(&self, _cx: &dyn Cx, _event: XactEvent) -> Result<()> {
+        Ok(())
+    }
+    fn subxact(&self, _cx: &dyn Cx, _event: SubXactEvent, _level: u32) -> Result<()> {
+        Ok(())
+    }
 }
 
 // --- parameters ---
@@ -311,6 +359,8 @@ impl Default for ExplainOptions {
 pub trait ExplainState {
     fn format(&self) -> ExplainFormat;
     fn verbose(&self) -> bool;
+    /// `es->costs`.
+    fn costs(&self) -> bool;
     /// An extension option's value (`GetExplainExtensionState`): false
     /// when not given.
     fn option(&self, name: &str) -> bool;

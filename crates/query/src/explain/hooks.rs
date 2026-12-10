@@ -37,6 +37,9 @@ impl eh::ExplainState for HostEs<'_> {
     fn verbose(&self) -> bool {
         self.opts.verbose
     }
+    fn costs(&self) -> bool {
+        self.opts.costs
+    }
     fn option(&self, name: &str) -> bool {
         self.opts.ext_option(name)
     }
@@ -83,6 +86,23 @@ fn sorted(mut v: Vec<usize>) -> Vec<usize> {
 }
 
 impl<'a> Ex<'a> {
+    /// `ExplainForeignScan` of a wrapper on the extension API. ponytail:
+    /// its errors are dropped (EXPLAIN's node output can't fail here).
+    pub(super) fn ext_fdw_explain(
+        &mut self,
+        f: &'static dyn ext::fdw::Fdw,
+        relid: storage::Oid,
+        scan: &crate::nodes::ForeignScan,
+    ) {
+        let (io, cat) = (crate::io_cx(self.ctx), self.cat);
+        let cx = crate::funccmds::ExtCx::new(Some(&io));
+        let mut es = HostEs {
+            out: &mut self.out,
+            opts: &self.opts,
+        };
+        let _ = crate::fdw::api::explain_scan(f, &cx, cat, relid, scan, &mut es);
+    }
+
     /// explain_per_node_hook of the loaded libraries: `p` at level `lvl`,
     /// shown for `raw` at level `folded_level`.
     pub(super) fn per_node_hooks(
@@ -908,6 +928,9 @@ impl eh::ExplainState for Print<'_> {
     }
     fn verbose(&self) -> bool {
         self.ex.opts.verbose
+    }
+    fn costs(&self) -> bool {
+        self.ex.opts.costs
     }
     fn option(&self, name: &str) -> bool {
         self.ex.opts.ext_option(name)

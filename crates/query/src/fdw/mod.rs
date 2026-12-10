@@ -3,7 +3,10 @@
 //! EXPLAIN and ANALYZE call to scan a foreign table.
 //!
 //! A wrapper's handler function (`LANGUAGE C`, bound by its contrib
-//! module's script) maps to a static [`FdwRoutine`] ([`routine`]). A scan
+//! module's script) maps to a [`Routine`] ([`routine`]): an extension's
+//! [`ext::fdw::Fdw`] (file_fdw), through [`api::ExtRoutine`], or, until
+//! it moves onto the extension API (P8-3c2), postgres_fdw's server-side
+//! [`FdwRoutine`]. A scan
 //! of a foreign table is a [`Plan::SeqScan`](crate::nodes::Plan::SeqScan)
 //! with [`ForeignScan`] set: the Estimator costs it with
 //! [`FdwRoutine::get_rel_size`] and [`FdwRoutine::get_paths`], the planner
@@ -16,7 +19,7 @@
 //! ([`check_valid_result_rel`]). `ReScanForeignScan`: the executor
 //! re-initializes a rescanned node, so a rescan is a new `begin_scan`.
 
-pub(crate) mod file_fdw;
+pub(crate) mod api;
 pub(crate) mod postgres_fdw;
 
 use crate::exec::ExecCx;
@@ -302,11 +305,13 @@ pub(crate) trait FdwRoutine: Sync {
     /// first (the wrappers have one, unparameterized and unsorted).
     /// `retrieved`: the rows it fetches (before the local quals); `scan`:
     /// the path's plan (sorted: one of [`Self::sorted_scan`]'s).
+    #[allow(clippy::too_many_arguments)]
     fn get_paths(
         &self,
         rel: &ForeignRel,
         size: &RelSize,
         restrict: QualCost,
+        rows: f64,
         retrieved: f64,
         cp: &Params,
         scan: &ForeignScan,
@@ -538,29 +543,50 @@ pub(crate) trait FdwRoutine: Sync {
     }
 }
 
-/// `GetFdwRoutine`: the routine of handler function `handler`.
-pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<&'static dyn FdwRoutine> {
-    match cat.proc(handler) {
-        Some(p)
-            if p.prolang == 13
-                && p.probin
-                    .as_deref()
-                    .is_some_and(|l| contrib::library_stem(l) == "file_fdw")
-                && p.prosrc == "file_fdw_handler" =>
-        {
-            Ok(&file_fdw::FileFdw)
+/// A wrapper's routine: on the extension API, or postgres_fdw's own
+/// (server-side until P8-3c2).
+#[derive(Clone, Copy)]
+pub(crate) enum Routine {
+    Host(&'static dyn FdwRoutine),
+    Ext(api::ExtRoutine),
+}
+
+impl std::ops::Deref for Routine {
+    type Target = dyn FdwRoutine;
+    fn deref(&self) -> &(dyn FdwRoutine + 'static) {
+        match self {
+            Routine::Host(r) => *r,
+            Routine::Ext(e) => e,
         }
-        Some(p)
-            if p.prolang == 13
-                && p.probin
-                    .as_deref()
-                    .is_some_and(|l| contrib::library_stem(l) == "postgres_fdw")
-                && p.prosrc == "postgres_fdw_handler" =>
-        {
-            Ok(&postgres_fdw::PostgresFdw)
-        }
-        _ => Err(crate::foreigncmds::call_handler(cat, handler)),
     }
+}
+
+impl Routine {
+    /// The extension's wrapper, if it is on the extension API.
+    pub(crate) fn ext(&self) -> Option<&'static dyn ext::fdw::Fdw> {
+        match self {
+            Routine::Ext(e) => Some(e.0),
+            Routine::Host(_) => None,
+        }
+    }
+}
+
+/// `GetFdwRoutine`: the routine of handler function `handler`.
+pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<Routine> {
+    let Some(p) = cat
+        .proc(handler)
+        .filter(|p| p.prolang == catalog::C_LANGUAGE_ID)
+    else {
+        return Err(crate::foreigncmds::call_handler(cat, handler));
+    };
+    let probin = p.probin.as_deref().unwrap_or_default();
+    if let Some(ext::Function::Fdw(f)) = crate::funccmds::ext_function(cat, probin, &p.prosrc) {
+        return Ok(Routine::Ext(api::ExtRoutine(f)));
+    }
+    if contrib::library_stem(probin) == "postgres_fdw" && p.prosrc == "postgres_fdw_handler" {
+        return Ok(Routine::Host(&postgres_fdw::PostgresFdw));
+    }
+    Err(crate::foreigncmds::call_handler(cat, handler))
 }
 
 /// createplan.c create_append_plan's async part, over the plan of one
@@ -643,10 +669,7 @@ pub(crate) fn param_paths(cat: &CatalogSnapshot, relid: Oid) -> bool {
 }
 
 /// `GetFdwRoutineByRelId`.
-pub(crate) fn routine_by_relid(
-    cat: &CatalogSnapshot,
-    relid: Oid,
-) -> Result<&'static dyn FdwRoutine> {
+pub(crate) fn routine_by_relid(cat: &CatalogSnapshot, relid: Oid) -> Result<Routine> {
     let fdw = cat
         .foreign_table(relid)
         .and_then(|f| cat.server_by_oid(f.ftserver))
@@ -666,10 +689,10 @@ pub(crate) fn routine_by_relid(
 pub(crate) type Validator =
     fn(&CatalogSnapshot, Oid, &crate::Session, &[String], Oid) -> Result<()>;
 
-/// The validator function `prosrc` of a wrapper we implement, if it is one.
+/// The validator function `prosrc` of a server-side wrapper, if it is one
+/// (validators on the extension API are its functions).
 pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
     match prosrc {
-        "file_fdw_validator" => Some(file_fdw::validator as _),
         "postgres_fdw_validator" => Some(postgres_fdw::option::validator as _),
         "dblink_fdw_validator" => Some(crate::dblink::fdw_validator as _),
         _ => None,
@@ -840,30 +863,6 @@ pub(crate) fn truncate_error(cat: &CatalogSnapshot, relid: Oid) -> PgError {
             cat.rel(relid).map_or("", |r| r.relname.as_str())
         ),
     }
-}
-
-/// The options of foreign table `relid`, its server's and its wrapper's
-/// (`GetForeignTable`, `GetForeignServer`, `GetForeignDataWrapper`),
-/// wrapper's first, as (name, value).
-pub(crate) fn table_options(cat: &CatalogSnapshot, relid: Oid) -> Vec<(String, String)> {
-    let ft = cat.foreign_table(relid);
-    let srv = ft.and_then(|f| cat.server_by_oid(f.ftserver));
-    let fdw = srv.and_then(|s| cat.fdw_by_oid(s.srvfdw));
-    let items = (fdw
-        .and_then(|f| f.fdwoptions.as_deref())
-        .into_iter()
-        .flatten())
-    .chain(
-        srv.and_then(|s| s.srvoptions.as_deref())
-            .into_iter()
-            .flatten(),
-    )
-    .chain(
-        ft.and_then(|f| f.ftoptions.as_deref())
-            .into_iter()
-            .flatten(),
-    );
-    items.map(|s| untransform(s)).collect()
 }
 
 /// One `name=value` option item (`untransformRelOptions`).
