@@ -119,6 +119,7 @@ pub(super) struct Grouped {
 pub(super) fn setup(
     p: &Planner,
     clauses: &[Expr],
+    scopes: [&HashMap<usize, BTreeSet<usize>>; 2],
     info: &EcInfo,
     members: &mut Members,
     srels: &[usize],
@@ -231,8 +232,14 @@ pub(super) fn setup(
             need(v, true, &BTreeSet::new());
         }
     }
-    for c in clauses {
-        let by = varnos(c);
+    // (an outer join clause's at its join's scope, as attr_needed)
+    // matches src/backend/optimizer/plan/initsplan.c distribute_qual_to_rels
+    for (i, c) in clauses.iter().enumerate() {
+        let mut by = varnos(c);
+        scopes
+            .iter()
+            .filter_map(|m| m.get(&i))
+            .for_each(|r| by.extend(r));
         for v in c.vars() {
             need(v, false, &by);
         }

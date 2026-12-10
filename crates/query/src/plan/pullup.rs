@@ -640,6 +640,33 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         .fromlist
         .iter()
         .for_each(|n| rels_of(n, &mut subrels));
+    // (an empty RESULT entry beside another item of an inner join is
+    // stock's FromExpr holding a WHERE, no relation: the join search skips
+    // it, so no join's relids cover it)
+    // matches src/backend/optimizer/prep/prepjointree.c pull_up_simple_subquery
+    fn skipped(q: &Query, n: &JoinNode, out: &mut BTreeSet<usize>) {
+        if let JoinNode::Join(j) = n {
+            let empty = |n: &JoinNode| matches!(n, JoinNode::Rel(r) if empty_result(q.rte(*r)));
+            if j.jointype == JoinType::Inner {
+                for (a, b) in [(&j.larg, &j.rarg), (&j.rarg, &j.larg)] {
+                    if let JoinNode::Rel(r) = a
+                        && empty(a)
+                        && !empty(b)
+                    {
+                        out.insert(*r);
+                    }
+                }
+            }
+            skipped(q, &j.larg, out);
+            skipped(q, &j.rarg, out);
+        }
+    }
+    let mut skip = BTreeSet::new();
+    sub.jointree
+        .fromlist
+        .iter()
+        .for_each(|n| skipped(&sub, n, &mut skip));
+    subrels.retain(|r| !skip.contains(r));
     for &a in &phv_cols {
         let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
         // a lateral one (`ph_lateral`): evaluated at one plain table of the

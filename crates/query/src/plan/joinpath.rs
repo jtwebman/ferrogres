@@ -5394,6 +5394,14 @@ impl<'a> Solver<'_, 'a> {
         for rs in self.const_ecs {
             pairing.push((NO_CLAUSE, item_mask(rs)));
         }
+        // (likewise one whose clauses relate neither: `x = ANY (SELECT
+        // NULL ...)` folds to a constant)
+        // matches src/backend/optimizer/path/joinrels.c have_join_order_restriction
+        for &(k, _, lhs) in &semis {
+            if !(pairing.iter()).any(|&(_, m)| m & 1 << k != 0 && m & lhs != 0) {
+                pairing.push((NO_CLAUSE, lhs | 1 << k));
+            }
+        }
         // the items of each direct LATERAL reference: they may be joined
         // whatever else (have_join_order_restriction)
         let mut lat_pairs = Vec::new();
@@ -7670,6 +7678,7 @@ impl Planner<'_, '_> {
         let eager_setup = eager::setup(
             self,
             &clauses,
+            [&req, &scopes],
             &info,
             &mut members,
             &srels,
