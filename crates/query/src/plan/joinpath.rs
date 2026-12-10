@@ -4831,6 +4831,7 @@ impl<'a> Solver<'_, 'a> {
                 let rows = cheapest(&list).est.rows;
                 let made = self.fdw_join_rel(
                     (&o, &i),
+                    (&sides.0.1, &sides.1.1),
                     &jrels,
                     jt,
                     restrict,
@@ -5775,6 +5776,7 @@ impl<'a> Solver<'_, 'a> {
         let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
         let Some((fr, path)) = self.fdw_join_rel(
             (o, i),
+            (&rels[a].relids, &rels[b].relids),
             &rels[j].relids,
             jointype,
             restrict,
@@ -5825,6 +5827,7 @@ impl<'a> Solver<'_, 'a> {
     fn fdw_join_rel(
         &self,
         (o, i): (&FdwRel, &FdwRel),
+        (o_rels, i_rels): (&BTreeSet<usize>, &BTreeSet<usize>),
         jrels: &BTreeSet<usize>,
         jointype: JoinType,
         restrict: Vec<(usize, bool)>,
@@ -5836,6 +5839,27 @@ impl<'a> Solver<'_, 'a> {
         }
         let cat = self.est.cat;
         let routine = crate::fdw::routine_by_relid(cat, o.relid).ok()?;
+        // (a class-made clause as whichever made it first built it, as
+        // Builder::joined orients it)
+        let first = |s: &BTreeSet<usize>| s.first().copied();
+        let lower = if first(o_rels) < first(i_rels) {
+            o_rels
+        } else {
+            i_rels
+        };
+        let oriented: Vec<Expr> = (restrict.iter())
+            .map(|&(c, _)| {
+                let e = &self.clauses[c];
+                let (Some(_), Expr::Op(op)) = (self.ec.of.get(&c), e) else {
+                    return e.clone();
+                };
+                let left = match self.ec_made.borrow().index.get(&c) {
+                    Some(&l) => l,
+                    None => varnos(&op.args[0]).is_subset(lower),
+                };
+                if left { e.clone() } else { commute(cat, e) }
+            })
+            .collect();
         let jin = crate::fdw::JoinRel {
             cat,
             est: self.est,
@@ -5843,8 +5867,8 @@ impl<'a> Solver<'_, 'a> {
             jointype,
             outer: &o.private,
             inner: &i.private,
-            restrict: (restrict.iter())
-                .map(|&(c, pushed)| (&self.clauses[c], pushed))
+            restrict: (restrict.iter().zip(&oriented))
+                .map(|(&(_, pushed), e)| (e, pushed))
                 .collect(),
             rows,
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
@@ -8302,6 +8326,10 @@ fn index_made(
         let RteKind::Relation { relid, .. } = q.rte(r).kind else {
             return false;
         };
+        // (a foreign table's parameterized paths: postgresGetForeignPaths)
+        if crate::fdw::param_paths(cat, relid) {
+            return true;
+        }
         cat.indexes_of(relid).any(|ind| {
             ind.indisvalid
                 && ind.indpred.is_none()

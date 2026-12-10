@@ -225,6 +225,12 @@ impl FdwRoutine for PostgresFdw {
         Some((rows, r.width, path))
     }
 
+    /// `postgresGetForeignPaths` builds parameterized paths with
+    /// `use_remote_estimate` only.
+    fn param_paths(&self, cat: &CatalogSnapshot, relid: Oid) -> bool {
+        rel_options(cat, relid).use_remote_estimate
+    }
+
     /// `postgresIsForeignPathAsyncCapable`. ponytail: a join's or upper
     /// relation's is its first table's (stock: any of its tables', which
     /// differs only where their table-level `async_capable` options do).

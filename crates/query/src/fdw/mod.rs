@@ -391,6 +391,13 @@ pub(crate) trait FdwRoutine: Sync {
         unreachable!("get_join_paths returned no path")
     }
 
+    /// Whether `GetForeignPaths` of `relid` builds parameterized paths
+    /// (making its class-made join clauses, its member first:
+    /// `generate_implied_equalities_for_column`).
+    fn param_paths(&self, _cat: &CatalogSnapshot, _relid: Oid) -> bool {
+        false
+    }
+
     /// `IsForeignPathAsyncCapable` of a scan of `relid` (or a join or
     /// upper relation over it).
     fn is_async_capable(&self, _cat: &CatalogSnapshot, _relid: Oid) -> bool {
@@ -594,6 +601,12 @@ fn same_level_children_mut(p: &mut Plan) -> Vec<&mut Plan> {
         Plan::RecursiveUnion { nonrec, rec, .. } => vec![&mut **nonrec, &mut **rec],
         _ => Vec::new(),
     }
+}
+
+/// [`FdwRoutine::param_paths`] of foreign table `relid` (false: not one).
+pub(crate) fn param_paths(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    cat.rel(relid).is_some_and(|r| r.relkind == b'f')
+        && routine_by_relid(cat, relid).is_ok_and(|r| r.param_paths(cat, relid))
 }
 
 /// `GetFdwRoutineByRelId`.
