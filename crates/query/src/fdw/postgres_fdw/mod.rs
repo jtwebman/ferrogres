@@ -298,7 +298,7 @@ impl FdwRoutine for PostgresFdw {
         &self,
         j: &super::JoinRel,
         private: &super::RelPrivate,
-        keys: &[crate::fdw::SortSpec],
+        keys: &[(Vec<&Expr>, Oid, bool)],
     ) -> Option<(super::RelPrivate, ForeignPath)> {
         join::sorted_join(j, private, keys)
     }

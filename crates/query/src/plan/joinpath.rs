@@ -5972,22 +5972,17 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         'lists: for keys in lists {
+            // (each key's members: the wrapper picks one, find_em_for_rel)
             let mut specs = Vec::new();
             for pk in &keys {
-                let e = &self.members.0[pk.vars[0]].expr;
+                let ems: Vec<&Expr> = pk.vars.iter().map(|&v| &self.members.0[v].expr).collect();
+                let t = ems[0].typ();
                 let strategy = if pk.reverse { 5 } else { 1 };
-                let Some(op) = cat.amop(pk.opfamily, e.typ(), e.typ(), strategy) else {
+                let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
                     continue 'lists;
                 };
-                specs.push((e, op.amopopr, pk.nulls_first));
+                specs.push((ems, op.amopopr, pk.nulls_first));
             }
-            let specs: Vec<crate::fdw::SortSpec> = (specs.into_iter())
-                .map(|(expr, sortop, nulls_first)| crate::fdw::SortSpec {
-                    expr,
-                    sortop,
-                    nulls_first,
-                })
-                .collect();
             if let Some((private, fp)) = routine.sorted_join(&jin, &fr.private, &specs) {
                 paths.push(path_of(private, fp, keys).1);
             }

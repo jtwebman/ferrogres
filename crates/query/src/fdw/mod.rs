@@ -395,12 +395,14 @@ pub(crate) trait FdwRoutine: Sync {
     }
 
     /// `GetForeignJoinPaths`' paths with pathkeys: the join relation's
-    /// (`private`, from [`Self::get_join_paths`]) sorted on `keys`.
+    /// (`private`, from [`Self::get_join_paths`]) sorted on `keys` (each
+    /// key: its equivalence class's members there, sort operator, NULLS
+    /// FIRST).
     fn sorted_join(
         &self,
         _j: &JoinRel,
         _private: &RelPrivate,
-        _keys: &[SortSpec],
+        _keys: &[(Vec<&Expr>, Oid, bool)],
     ) -> Option<(RelPrivate, ForeignPath)> {
         None
     }

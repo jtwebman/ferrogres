@@ -145,7 +145,11 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
     if jt == JoinType::Semi {
         let all: BTreeSet<usize> = o.relids.union(&i.relids).copied().collect();
         let target = (j.target)(&all);
-        if target.iter().flat_map(|e| e.vars()).any(|v| i.relids.contains(&v.varno)) {
+        if target
+            .iter()
+            .flat_map(|e| e.vars())
+            .any(|v| i.relids.contains(&v.varno))
+        {
             return None;
         }
     }
@@ -313,7 +317,7 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
 pub(super) fn sorted_join(
     j: &JoinRel,
     private: &RelPrivate,
-    keys: &[crate::fdw::SortSpec],
+    keys: &[(Vec<&Expr>, Oid, bool)],
 ) -> Option<(RelPrivate, ForeignPath)> {
     let info: &RelInfo = private.downcast_ref()?;
     let mut rels = Vec::new();
@@ -328,17 +332,19 @@ pub(super) fn sorted_join(
         subqs: &[],
         upper: false,
     };
-    // is_foreign_pathkey
-    if keys
-        .iter()
-        .any(|k| !deparse::is_foreign_expr(&cx, k.expr) || k.sortop >= 10000)
-    {
-        return None;
-    }
+    // is_foreign_pathkey: a shippable member outside the semi joins'
+    // inner sides (find_em_for_rel), a built-in sort operator
     let mut sorted = info.clone();
-    sorted.order = (keys.iter())
-        .map(|k| (k.expr.clone(), k.sortop, k.nulls_first))
-        .collect();
+    for (ems, sortop, nulls_first) in keys {
+        let em = ems.iter().find(|e| {
+            (e.vars().iter()).all(|v| !info.hidden_subquery_rels.contains(&v.varno))
+                && deparse::is_foreign_expr(&cx, e)
+        })?;
+        if *sortop >= 10000 {
+            return None;
+        }
+        sorted.order.push(((*em).clone(), *sortop, *nulls_first));
+    }
     let path = match j.est.fdw.as_deref().filter(|_| info.o.use_remote_estimate) {
         Some(pcx) => {
             let sql = select_sql(j.cat, &sorted, j.target, None).sql;
