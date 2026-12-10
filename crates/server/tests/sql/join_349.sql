@@ -373,3 +373,22 @@ select * from j9_emp t2 left join
 select * from j9_emp t2 left join
     lateral (select t2.code as c, * from generate_series(1,2) with ordinality t3(a,b)) s on true
 where s.c is null order by 1, 3;
+-- grouping sets: a RESULT entry inside an inner join under an outer join's
+-- nullable side goes (prepjointree.c remove_useless_result_rtes), its PHV
+-- evaluated at the table's scan; the FROM-less LATERAL subquery reading
+-- the nulled whole-row join reference goes too
+explain (verbose, costs off)
+select ss.x, count(*) from
+  j9_i8 a left join (j9_i4 b cross join (select 1 as c) s) j
+  on a.q1 = j.f1
+  cross join lateral (select j as x) ss
+where ss.x::text is not null
+group by rollup (ss.x);
+select ss.x, count(*) from
+  j9_i8 a left join (j9_i4 b cross join (select 1 as c) s) j
+  on a.q1 = j.f1
+  cross join lateral (select j as x) ss
+where ss.x::text is not null
+group by rollup (ss.x) order by 1;
+select x, count(*) from j9_i4 a left join ((select 1 as x) s cross join j9_i4 b)
+  on a.f1 = b.f1 group by rollup(x) order by 1;
