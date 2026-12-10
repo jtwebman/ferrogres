@@ -288,6 +288,35 @@ pub(crate) fn mblen_at(s: &[u8], i: usize) -> usize {
     }
 }
 
+/// The database's character classification for the default parser
+/// (`pg_database_locale()` plus the encoding's `charmaxlen`, wparser_def.c p_iswhat).
+#[derive(Clone, Copy, Debug)]
+pub struct ParseCtx {
+    pub mode: crate::CaseMode,
+    pub multibyte: bool,
+}
+impl Default for ParseCtx {
+    /// UTF-8 database, C ctype.
+    fn default() -> ParseCtx {
+        ParseCtx {
+            mode: crate::CaseMode::C,
+            multibyte: true,
+        }
+    }
+}
+impl ParseCtx {
+    /// `enc` is the database encoding name.
+    pub fn new(mode: crate::CaseMode, enc: &str) -> ParseCtx {
+        let single = ["LATIN", "WIN", "ISO_8859", "KOI8", "SQL_ASCII"]
+            .iter()
+            .any(|p| enc.starts_with(p));
+        ParseCtx {
+            mode,
+            multibyte: !single,
+        }
+    }
+}
+
 /// `t_isalpha` in the C locale: ASCII letters only.
 pub(crate) fn t_isalpha(s: &[u8]) -> bool {
     s.first().is_some_and(|c| c.is_ascii_alphabetic())

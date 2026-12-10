@@ -94,8 +94,11 @@ impl CatalogSnapshot {
     /// so a new snapshot (after DDL) starts with empty ones. `tsearch_data`
     /// is only used by the first call.
     pub fn ts_cache(&self, tsearch_data: &Path) -> &TsCache {
-        self.ts
-            .get_or_init(|| TsCache::new(self.ts_catalog_data(), tsearch_data.to_path_buf()))
+        self.ts.get_or_init(|| {
+            let mut c = TsCache::new(self.ts_catalog_data(), tsearch_data.to_path_buf());
+            c.ctx = types::tsearch::ParseCtx::new(self.case_mode(100), self.encoding());
+            c
+        })
     }
 
     /// `get_ts_config_oid` / `get_ts_dict_oid` with `missing_ok`: `names`

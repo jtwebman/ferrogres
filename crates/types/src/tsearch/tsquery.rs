@@ -158,6 +158,37 @@ impl TsQuery {
     }
 }
 
+/// A tsquery with its operand strings passed through `f` (UTF8 to or from
+/// the database encoding, P1-350c); each operand's crc follows its bytes.
+pub fn transcode(b: &[u8], f: &dyn Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut q = TsQuery::from_bytes(b);
+    let mut operands = Vec::new();
+    // the operand area keeps its order (not the items')
+    let mut vals: Vec<&mut Item> = q.items.iter_mut().filter(|i| i.is_val()).collect();
+    vals.sort_by_key(|i| match i {
+        Item::Val(o) => o.distance,
+        _ => 0,
+    });
+    for it in vals {
+        if let Item::Val(o) = it {
+            let w = f(&q.operands[o.distance as usize..(o.distance + o.length) as usize])?;
+            if w.len() > 0xfff {
+                return Err(internal("tsquery operand too long"));
+            }
+            *o = Operand {
+                valcrc: legacy_crc32(&w) as i32,
+                length: w.len() as u32,
+                distance: operands.len() as u32,
+                ..*o
+            };
+            operands.extend_from_slice(&w);
+            operands.push(0);
+        }
+    }
+    q.operands = operands;
+    Ok(q.to_bytes())
+}
+
 fn internal(msg: &'static str) -> PgError {
     PgError::new(
         errors::Severity::Error,

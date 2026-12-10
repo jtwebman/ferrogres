@@ -143,6 +143,7 @@ struct TParser<'a> {
     lenbytetoken: usize,
     lenchartoken: usize,
     typ: i32,
+    ctx: super::ParseCtx,
 }
 
 fn to_wide(s: &[u8]) -> Vec<u32> {
@@ -195,7 +196,7 @@ fn zero_width(ucs: u32) -> bool {
 }
 
 impl<'a> TParser<'a> {
-    fn new(s: &'a [u8], w: &'a [u32]) -> TParser<'a> {
+    fn new(s: &'a [u8], w: &'a [u32], ctx: super::ParseCtx) -> TParser<'a> {
         TParser {
             s,
             w,
@@ -215,12 +216,13 @@ impl<'a> TParser<'a> {
             lenbytetoken: 0,
             lenchartoken: 0,
             typ: 0,
+            ctx,
         }
     }
     /// `TParserCopyInit`: a parser starting at our current position.
     fn copy(&self) -> TParser<'a> {
         let st = self.top();
-        TParser::new(&self.s[st.posbyte..], &self.w[st.poschar..])
+        TParser::new(&self.s[st.posbyte..], &self.w[st.poschar..], self.ctx)
     }
     fn top(&self) -> &Position {
         self.stack.last().unwrap()
@@ -322,24 +324,24 @@ impl<'a> TParser<'a> {
     }
 }
 
-// character classes (C locale: non-ASCII is alpha/alnum only)
+// character classes (p_iswhat): in a C ctype with a multibyte encoding any
+// non-ASCII character is alpha/alnum; otherwise the database ctype decides.
 
-fn p_isalnum(p: &mut TParser) -> bool {
+fn p_isw(p: &TParser, cls: usize) -> bool {
     let wc = p.wc();
-    if wc > 0x7f {
+    if p.ctx.multibyte && p.ctx.mode == crate::CaseMode::C && wc > 0x7f {
         return true;
     }
-    (wc as u8).is_ascii_alphanumeric()
+    (crate::regexp::mode_ctype(p.ctx.mode).is)(cls, wc)
+}
+fn p_isalnum(p: &mut TParser) -> bool {
+    p_isw(p, regex::locale::CC_ALNUM)
 }
 fn p_isnotalnum(p: &mut TParser) -> bool {
     !p_isalnum(p)
 }
 fn p_isalpha(p: &mut TParser) -> bool {
-    let wc = p.wc();
-    if wc > 0x7f {
-        return true;
-    }
-    (wc as u8).is_ascii_alphabetic()
+    p_isw(p, regex::locale::CC_ALPHA)
 }
 fn p_isdigit(p: &mut TParser) -> bool {
     let wc = p.wc();
@@ -466,9 +468,9 @@ fn SpecialVerVersion(p: &mut TParser) {
 
 /// The default parser over a text: yields (token type, token bytes)
 /// (`prsd_start` / `prsd_nexttoken`; also `ts_parse`).
-pub fn parse(text: &[u8]) -> Vec<(i32, &[u8])> {
+pub fn parse(text: &[u8], ctx: super::ParseCtx) -> Vec<(i32, &[u8])> {
     let w = to_wide(text);
-    let mut p = TParser::new(text, &w);
+    let mut p = TParser::new(text, &w, ctx);
     let mut out = Vec::new();
     while p.get() {
         out.push((p.typ, &text[p.token..p.token + p.lenbytetoken]));
@@ -4933,7 +4935,7 @@ static NONSPACING: &[(u32, u32)] = &[
 mod tests {
     #[test]
     fn tokens() {
-        let t = super::parse(b"345 qwe@efd.r ' http://www.com/ wow");
+        let t = super::parse(b"345 qwe@efd.r ' http://www.com/ wow", Default::default());
         let ty: Vec<i32> = t.iter().map(|x| x.0).collect();
         assert_eq!(ty, vec![22, 12, 1, 12, 19, 12, 14, 6, 12, 1]);
     }

@@ -7945,6 +7945,25 @@ fn single_byte_server_encoding() {
         assert_eq!(sum.differ, 0, "{name}:\n{}", String::from_utf8_lossy(&out));
         assert!(sum.statements > 8, "{name}: {sum:?}");
     }
+    // text search character classes by ctype in a UTF8 database (p_iswhat)
+    let create = difftest::split::split(
+        "CREATE DATABASE sb_cutf8 TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER builtin LOCALE 'C.UTF-8';\n",
+    );
+    let (mut a, mut b) = (session(&stock, "postgres"), session(&ours, "postgres"));
+    let mut out = Vec::new();
+    let sum = difftest::compare(&mut a, &mut b, &create, "create", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    let ts = difftest::split::split(
+        "SELECT to_tsvector('simple', 'éa 1٣ ñandú 語'), to_tsvector('simple', 'é');\n\
+         SELECT * FROM ts_parse('default', 'café éa naïve 語 a1é');\n",
+    );
+    {
+        let name = "sb_cutf8";
+        let (mut a, mut b) = (session(&stock, name), session(&ours, name));
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &ts, name, &opts, &mut out).unwrap();
+        assert_eq!(sum.differ, 0, "{name}:\n{}", String::from_utf8_lossy(&out));
+    }
     // raw messages for UTF8 and LATIN1 clients (SQL_ASCII: UTF8 bytes only,
     // without functions of characters)
     let runs = dbs[..2]
