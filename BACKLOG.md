@@ -2394,7 +2394,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: all five repros match stock; stock test; seeds 38,40,43,51,60 clean at 200.
 
 ### P1-363 EXCEPT result typmod
-- status: doing (p1-363)
+- status: done (cause: planner-side setop_plan_typmods read a subquery leaf's parser typmod (-1) instead of the inner setop's planned typmod (generate_setop_tlist); CTAS took typmods from the parser tlist; fix: setop_plan_typmods recurses into setop subquery leaves, query_plan_typmods feeds RowDescription and create_table_as; matviews keep -1 like stock; typmod_exprs stock test +5 RowDescription cases + CTAS/matview/view; qfuzz seed 49 clean)
 - deps: none
 - owns: crates/query/src/analyze (setops)
 - do: from P0-12 49-184: `((SELECT x1.n AS c0 FROM e AS x1) EXCEPT (SELECT 1.00 ...) ORDER BY 1) EXCEPT (SELECT 10.00 ...)`: stock reports numeric(10,2) (typmod 655366) for c0, we report -1. parse_clause/analyze.c transformSetOperationTree: result typmod kept when all inputs agree (select_common_typmod); check nested setops with ORDER BY.
