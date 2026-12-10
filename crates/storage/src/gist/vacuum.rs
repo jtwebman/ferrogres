@@ -32,7 +32,7 @@ pub struct Stats {
 
 /// `GistVacState`.
 struct Vac<'g> {
-    gone: Option<&'g HashSet<Tid>>,
+    gone: Option<&'g dyn Fn(Tid) -> bool>,
     stats: Stats,
     start_nsn: u64,
     internal: BTreeSet<u32>,
@@ -42,6 +42,19 @@ struct Vac<'g> {
 /// `gistvacuumscan` with `gone` as the callback (`None`: the cleanup
 /// pass's count only).
 pub fn vacuum_scan(c: &Cluster, ix: &GistIndex, gone: Option<&HashSet<Tid>>) -> Result<Stats> {
+    match gone {
+        Some(g) => vacuum_scan_by(c, ix, Some(&|t| g.contains(&t))),
+        None => vacuum_scan_by(c, ix, None),
+    }
+}
+
+/// [`vacuum_scan`] dropping the entries whose heap TID `gone` picks
+/// (index.c `validate_index` passes one that picks none and keeps them all).
+pub fn vacuum_scan_by(
+    c: &Cluster,
+    ix: &GistIndex,
+    gone: Option<&dyn Fn(Tid) -> bool>,
+) -> Result<Stats> {
     let mut pool = c.buffers.write();
     let mut r = Rel::new(&mut pool, c, ix);
     let start_nsn = if r.pool.needs_wal(&c.smgr, ix.loc, Fork::Main) {
@@ -106,11 +119,7 @@ fn vacuum_page(r: &mut Rel, v: &mut Vac, orig: u32) -> Result<()> {
             }
             let items = page_items(&p[..]);
             let keep: Vec<Vec<u8>> = match v.gone {
-                Some(g) => items
-                    .iter()
-                    .filter(|t| !g.contains(&heap_tid(t)))
-                    .cloned()
-                    .collect(),
+                Some(g) => items.iter().filter(|t| !g(heap_tid(t))).cloned().collect(),
                 None => items.clone(),
             };
             if keep.len() != items.len() {
