@@ -6,6 +6,7 @@
 //! mapping functions.
 
 use super::funcs::{FnCx, Native, Rows};
+#[cfg(not(feature = "xml"))]
 use super::typeio::no_xml_support;
 use errors::{Result, error, sqlstate};
 use types::Datum;
@@ -376,7 +377,17 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "schema_to_xml_and_xmlschema"
         | "database_to_xml"
         | "database_to_xmlschema"
-        | "database_to_xml_and_xmlschema" => Native::Scalar(|_, _| Err(no_xml_support())),
+        | "database_to_xml_and_xmlschema" => return xmlmap(prosrc),
         _ => return None,
     })
+}
+
+#[cfg(feature = "xml")]
+fn xmlmap(prosrc: &str) -> Option<Native> {
+    super::xmlmapfuncs::native(prosrc)
+}
+
+#[cfg(not(feature = "xml"))]
+fn xmlmap(_: &str) -> Option<Native> {
+    Some(Native::Scalar(|_, _| Err(no_xml_support())))
 }
