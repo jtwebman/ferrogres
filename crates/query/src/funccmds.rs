@@ -1947,7 +1947,7 @@ fn check_owner_generic(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
 }
 
 /// `IsThereFunctionInNamespace`.
-fn check_no_conflict(cx: &Cx, name: &str, argtypes: &[Oid], nsp: Oid) -> Result<()> {
+pub(crate) fn check_no_conflict(cx: &Cx, name: &str, argtypes: &[Oid], nsp: Oid) -> Result<()> {
     if cx.cat.proc_by_signature(name, argtypes, nsp).is_some() {
         let nspname = cx.cat.namespace(nsp).map_or("", |n| n.nspname.as_str());
         let sig = func_signature(cx, &[name.to_string()], argtypes);

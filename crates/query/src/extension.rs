@@ -24,6 +24,9 @@ use std::sync::Arc;
 use storage::Oid;
 
 const PG_NAMESPACE: Oid = 2615;
+const PG_PROC: Oid = 1255;
+const PG_TYPE: Oid = 1247;
+const PG_CLASS: Oid = 1259;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
 
 pub fn handles(stmt: &Stmt) -> bool {
@@ -110,6 +113,7 @@ struct Control {
     superuser: bool,
     trusted: bool,
     requires: Vec<String>,
+    no_relocate: Vec<String>,
 }
 
 /// `check_valid_extension_name` (`ext`) and `check_valid_version_name`.
@@ -247,9 +251,7 @@ impl Control {
                     }
                 }
                 "requires" => self.requires = name_list(n, v)?,
-                "no_relocate" => {
-                    name_list(n, v)?;
-                }
+                "no_relocate" => self.no_relocate = name_list(n, v)?,
                 _ => {
                     return Err(error!(
                         sqlstate::SYNTAX_ERROR,
@@ -283,6 +285,7 @@ impl Control {
             superuser: true,
             trusted: false,
             requires: Vec::new(),
+            no_relocate: Vec::new(),
         };
         c.parse(None)?;
         Ok(c)
@@ -1247,10 +1250,136 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    /// `ALTER EXTENSION name SET SCHEMA`.
+    /// `ALTER EXTENSION name SET SCHEMA` (`AlterExtensionNamespace`).
     fn set_schema(&mut self, stmt: &ast::AlterObjectSchemaStmt) -> Result<()> {
-        let _ = stmt;
-        Err(crate::analyze::not_supported("ALTER EXTENSION SET SCHEMA"))
+        let name = match &stmt.object {
+            Some(Node::String(s)) => s.clone(),
+            Some(Node::List(l)) if l.len() == 1 => match &l[0] {
+                Node::String(s) => s.clone(),
+                _ => return Err(crate::analyze::not_supported("this ALTER")),
+            },
+            _ => return Err(crate::analyze::not_supported("this ALTER")),
+        };
+        let ctx = self.ctx;
+        let cat = self.cat();
+        let ext = cat
+            .extension_by_name(&name)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "extension \"%s\" does not exist",
+                    name.as_str()
+                )
+            })?
+            .clone();
+        let new = cat
+            .lookup_explicit_namespace(ctx.search_path, &stmt.newschema, false)?
+            .unwrap();
+        self.owner_check(&ext)?;
+        crate::opcmds::check_schema_create(&cat, ctx, new)?;
+        let x = ctx.xact;
+        if cat.extension_of_object(x, (PG_NAMESPACE, new, 0))? == Some(ext.oid) {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot move extension \"%s\" into schema \"%s\" because the extension contains the schema",
+                name.as_str(),
+                stmt.newschema.as_str()
+            ));
+        }
+        let old = ext.extnamespace;
+        if old == new {
+            return Ok(());
+        }
+        if !ext.extrelocatable {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "extension \"%s\" does not support SET SCHEMA",
+                name.as_str()
+            ));
+        }
+        // extensions that asked for no relocation of this one
+        for (dep, refd, ty) in cat.all_deps(x)? {
+            if ty == b'n' && dep.0 == PG_EXTENSION && refd == (PG_EXTENSION, ext.oid, 0) {
+                let Some(dn) = cat.extension_by_oid(dep.1).map(|e| e.extname.clone()) else {
+                    continue;
+                };
+                if Control::read(&self.dirs, &dn)?.no_relocate.contains(&name) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot SET SCHEMA of extension \"%s\" because other extensions prevent it",
+                        name.as_str()
+                    )
+                    .detail(
+                        "Extension \"%s\" requests no relocation of extension \"%s\".",
+                        args![dn.as_str(), name.as_str()],
+                    ));
+                }
+            }
+        }
+        let mut snap = cat.clone();
+        for m in cat.extension_members(x, ext.oid)? {
+            let (class, id, _) = m;
+            // the namespace the member lives in; None: not schema-qualified
+            // or a dependent object (array type, index, TOAST table, sequence
+            // that moves with its table)
+            let cur = snap.clone();
+            let ns = match class {
+                PG_PROC => cur.proc(id).map(|p| p.pronamespace),
+                PG_TYPE => cur
+                    .typ(id)
+                    .filter(|t| {
+                        t.typelem == 0 || t.typlen != -1 || t.typcategory != b'A'
+                    })
+                    .filter(|t| {
+                        t.typtype != b'c' || cur.rel(t.typrelid).is_none_or(|r| r.relkind == b'c')
+                    })
+                    .map(|t| t.typnamespace),
+                PG_CLASS => cur
+                    .rel(id)
+                    .filter(|r| !matches!(r.relkind, b'i' | b'I' | b't'))
+                    .map(|r| r.relnamespace),
+                _ => crate::opcmds::member_namespace(&cur, class, id),
+            };
+            // None: not in a schema, or moved along with another member
+            let Some(ns) = ns.filter(|&n| n != new) else {
+                continue;
+            };
+            if ns != old {
+                let cx = self.cx(&cur);
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "extension \"%s\" does not support SET SCHEMA",
+                    name.as_str()
+                )
+                .detail(
+                    "%s is not in the extension's schema \"%s\".",
+                    args![
+                        Arg::Msg(describe(&cx, m)),
+                        cur.namespace(old).map_or("", |n| n.nspname.as_str())
+                    ],
+                ));
+            }
+            let cx = self.cx(&cur);
+            snap = Arc::new(match class {
+                PG_PROC => {
+                    let p = cur.proc(id).unwrap();
+                    crate::funccmds::check_no_conflict(&cx, &p.proname, &p.proargtypes, new)?;
+                    cur.alter_proc(
+                        x,
+                        id,
+                        &vec![("pronamespace", Some(types::Datum::from_oid(new)))],
+                    )?
+                }
+                PG_TYPE => cur.set_type_namespace(x, id, new)?,
+                PG_CLASS => cur.set_namespace(x, id, new)?,
+                _ => crate::opcmds::move_member(&cur, x, class, id, new)?,
+            });
+            x.command_counter_increment()?;
+        }
+        let snap = snap.extension_set_schema(x, ext.oid, new)?;
+        self.set_cat(snap);
+        x.command_counter_increment()?;
+        Ok(())
     }
 
     // --- DROP EXTENSION ---
