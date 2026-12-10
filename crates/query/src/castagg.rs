@@ -79,9 +79,29 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 
 fn type_id(cx: &Cx, t: &TypeName) -> Result<Oid> {
     let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+    // typenameTypeId(NULL, ...): no error position
     cx.cat
         .typename_type_id(cx.sp, &names, !t.array_bounds.is_empty())
-        .map_err(|e| cx.pos(e, t.location))
+}
+
+/// An argument type of CREATE AGGREGATE (`interpret_function_parameter_list`).
+fn arg_type_id(cx: &Cx, t: &TypeName) -> Result<Oid> {
+    let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+    if cx
+        .cat
+        .lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), false)?
+        .is_none()
+    {
+        return Err(cx.pos(
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "type %s does not exist",
+                type_str(t)
+            ),
+            t.location,
+        ));
+    }
+    type_id(cx, t).map_err(|e| cx.pos(e, t.location))
 }
 
 fn type_str(t: &TypeName) -> String {
@@ -872,7 +892,7 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
                     ));
                 }
             };
-            let t = type_id(cx, &a.arg_type)?;
+            let t = arg_type_id(cx, &a.arg_type)?;
             if mode == b'v' {
                 variadic = match t {
                     ANY => ANY,
@@ -888,7 +908,12 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         v
     };
     let type_of = |e: &DefElem| -> Result<Oid> {
-        let t = type_id(cx, &type_name_of(e)?)?;
+        let tn = type_name_of(e)?;
+        let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
+        // typenameTypeId(NULL, ...): no error position
+        let t = cx
+            .cat
+            .typename_type_id(cx.sp, &names, !tn.array_bounds.is_empty())?;
         if cat.typ(t).is_some_and(|t| t.typtype == b'p')
             && !crate::analyze::is_polymorphic(t)
             && !(t == INTERNAL && ctx.superuser)
