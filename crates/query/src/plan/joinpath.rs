@@ -6031,7 +6031,14 @@ impl<'a> Solver<'_, 'a> {
         (rows, width): (f64, i32),
         j: usize,
     ) -> Option<(FdwRel, Vec<Path>)> {
-        if o.server != i.server || !self.req(jrels).is_empty() || self.covers_scope(jrels) {
+        // (a unique-ified side's join: stock passes JOIN_UNIQUE_INNER /
+        // OUTER, which postgres_fdw's foreign_join_ok refuses)
+        let plain = !matches!(
+            jointype,
+            JoinType::UniqueInner | JoinType::UniqueOuter | JoinType::UniqueInnerPartial
+        );
+        if !plain || o.server != i.server || !self.req(jrels).is_empty() || self.covers_scope(jrels)
+        {
             return None;
         }
         // postgres_fdw's GetExistingLocalJoinPath: the cheapest local join
