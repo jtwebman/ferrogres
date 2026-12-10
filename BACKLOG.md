@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-371 (NOTIFY wakes idle listeners), P8-11 (plpgsql on ext::lang).
+- In flight: P1-371 (NOTIFY wakes idle listeners).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -3674,11 +3674,60 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: src/pl/plperl 17/17, the *_plperl contrib tests pass.
 
 ### P8-11 PL/pgSQL on the public language API (ext::lang)
-- status: doing (p8-11)
+- status: done (part 1 only: spi.rs dispatches by call-handler library not lanname (CREATE LANGUAGE x HANDLER plpgsql_call_handler runs plpgsql like stock; unimplemented handlers fail at call time); plpgsql dropped guc/storage deps. Rest split into P8-11b..P8-11h; funccmds.rs DO default 'plpgsql' stays (= ExecuteDoStmt))
 - deps: none
 - owns: crates/plpgsql, crates/query/src/spi.rs, crates/ext/src/lang.rs
 - do: (2026-12-10 audit) one-public-API rule: plpgsql uses a private trait query::spi::ProcLanguage (spi.rs:34) instead of ext::lang::Language, with "plpgsql" name special cases at spi.rs:105,115, modules.rs:83, funccmds.rs:104, and crates/plpgsql depends on query/storage/catalog. Move it onto ext::lang (extend the public API with what's missing: that is the point), delete ProcLanguage and the name checks.
 - done when: crates/plpgsql depends only on ext (+ small shared crates); no 'plpgsql' string in query/server code paths except catalog data; plpgsql stock/regress tests unchanged.
+
+### P8-11b plpgsql registered as an ext::Library
+- status: todo
+- deps: P8-14
+- owns: crates/plpgsql, crates/ext, crates/query (modules.rs, funccmds.rs library_loadable, exec/parallel.rs), crates/server (Session::pl, pl_state)
+- do: plpgsql as an ext::Library with its three handler symbols, reserve_guc_prefix("plpgsql") and its GUCs; drop the 'plpgsql' name checks in modules.rs:83 (LOAD) and funccmds.rs:104, Session::pl/pl_state and the pl copy in parallel.rs.
+- done when: no 'plpgsql' string in query/server code except DO's default language; plpgsql stock tests green.
+
+### P8-11c ext::lang: prepare with a variable resolver and plan introspection
+- status: todo
+- deps: none
+- owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
+- do: Cx::prepare variant taking a resolver for column refs (pre/post normal lookup), $n, fields of composite params, unknown-param coercion, transition-table names (today's query::analyze::ParamHooks). Kept plan reports kind (SELECT/DML/utility/xact/CALL + OUT args), command tag, simple-expression flag, column typmods. Only add the API + a test extension using it; plpgsql moves in P8-11h.
+- done when: ext tests cover each resolver hook; plpgsql tests unchanged.
+
+### P8-11d ext::lang: execution (on-demand params, cast, cursors)
+- status: todo
+- deps: P8-11c
+- owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
+- do: run a plan with params fetched on demand; keep the simple-expression fast path host-side (perf risk otherwise); Cx::cast (exec_cast_value), cursor options (scroll/hold), fetch/move directions, cursor_exists.
+- done when: ext tests; no slowdown on plpgsql-heavy stock tests.
+
+### P8-11e ext::lang: transaction control and compile-time lookups
+- status: todo
+- deps: none
+- owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
+- do: nonatomic flag on calls + Cx::end_transaction(commit, chain) (closes P8-7's testpl gap); type name -> (oid, typmod), %TYPE/%ROWTYPE, composite columns, format_procedure, array/element info; error position mapping for validator/DO syntax errors (today funccmds::transpose).
+- done when: testpl covers COMMIT/ROLLBACK in a procedure; ext tests for lookups.
+
+### P8-11f ext::lang: trigger transition tables
+- status: todo
+- deps: none
+- owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
+- do: REFERENCING transition-table names on ext TriggerData.
+- done when: an ext test trigger reads its transition tables.
+
+### P8-11g plpgsql values on ext::Datum
+- status: todo
+- deps: P8-11c, P8-11d
+- owns: crates/plpgsql
+- do: ~113 types::Datum uses (mostly exec.rs) to ext::Datum; records via Cx::form/deform.
+- done when: plpgsql builds without types::Datum; plpgsql stock tests green, no slowdown.
+
+### P8-11h plpgsql port onto Cx; delete ProcLanguage
+- status: todo
+- deps: P8-11b, P8-11c, P8-11d, P8-11e, P8-11f, P8-11g
+- owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs, crates/query (Handler::Pl, FnCall, TriggerCall)
+- do: comp.rs/exec.rs onto Cx, per-session state via ext::lang::session_state; delete ProcLanguage, Handler::Pl, FnCall, TriggerCall and plpgsql-only spi.rs parts.
+- done when: crates/plpgsql depends only on ext, errors, parser (+ maybe types); plpgsql stock + regress files unchanged.
 
 ### P8-12 tablesample + check_password hooks in ext; passwordcheck and tsm_system_rows/time to contrib
 - status: todo
@@ -3869,6 +3918,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P8-11 part 1: language dispatch by handler library, plpgsql drops guc/storage deps; rest split into P8-11b..h (multi-day).
 - 2026-12-10 P1-19: binary-format Bind parameters (typreceive), stock errors; stock test bind_binary_params.
 - 2026-12-10 P2-73: rewriteheap port, CLUSTER/VACUUM FULL keep xmin and update chains; stock test rewrite_keeps_headers; mapped-catalog crash test -> P2-77.
 - 2026-12-10 P1-372: errors::stack::spawn_server_thread for every server thread; stack depth errors in parallel workers instead of a crash.
