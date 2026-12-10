@@ -208,7 +208,7 @@ fn utf8_mblen(c: u8) -> usize {
 
 /// `pg_verifymbstr` for UTF8: reject NULs and invalid sequences.
 // matches src/backend/utils/mb/mbutils.c pg_verify_mbstr_len / report_invalid_encoding
-fn verify_utf8(lit: &[u8]) -> Result<()> {
+fn verify_utf8(lit: &[u8], enc: &str) -> Result<()> {
     let nul = lit.iter().position(|&b| b == 0);
     let bad = match std::str::from_utf8(lit) {
         Ok(_) => nul,
@@ -217,11 +217,14 @@ fn verify_utf8(lit: &[u8]) -> Result<()> {
     let Some(i) = bad else { return Ok(()) };
     let rest = &lit[i..];
     let len = utf8_mblen(rest[0]).min(rest.len()).min(8);
+    // SQL_ASCII has no check of its own: bytes that are not UTF8 fail in the
+    // conversion to the client's
+    let enc = if enc == "SQL_ASCII" && rest[0] != 0 { "UTF8" } else { enc };
     let bytes: Vec<String> = rest[..len].iter().map(|b| format!("0x{b:02x}")).collect();
     Err(error!(
         sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
         "invalid byte sequence for encoding \"%s\": %s",
-        "UTF8",
+        enc,
         bytes.join(" ")
     ))
 }
@@ -398,7 +401,7 @@ impl<'a> Lexer<'a> {
             }
         };
         if saw_non_ascii {
-            verify_utf8(&lit)?;
+            verify_utf8(&lit, self.opts.server_encoding.map_or("UTF8", |e| e.name))?;
         }
         let s = into_string(lit);
         let kind = match q {

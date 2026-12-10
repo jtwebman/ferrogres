@@ -8137,8 +8137,8 @@ fn single_byte_server_encoding() {
     let create = difftest::split::split(&create);
     let sum = difftest::compare(&mut a, &mut b, &create, "create", &opts, &mut out).unwrap();
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    // SQL_ASCII: bytes as given (stock's per-byte character semantics
-    // aren't ours, see storage::dbenc)
+    // SQL_ASCII: bytes as given, character functions count bytes (substr,
+    // LIKE and regexes still count characters: see storage::dbenc)
     let ascii = "CREATE EXTENSION pageinspect;\n\
         CREATE TABLE t (a text, d name);\n\
         INSERT INTO t VALUES ('café €', 'naïve');\n\
@@ -8146,6 +8146,9 @@ fn single_byte_server_encoding() {
         SELECT a, d, octet_length(a), md5(a), convert_to(a, 'UTF8') FROM t;\n\
         SELECT t_data FROM heap_page_items(get_raw_page('t', 0));\n\
         SELECT data FROM bt_page_items('ti', 1);\n\
+        SELECT length(a), char_length(a), length(a::char(10)), position('é' in a), strpos(a, '€'), ascii(a), ascii(d) FROM t;\n\
+        SELECT length('é'), length(repeat('é', 3)), length('é' || 'é'), octet_length('é'), upper('é'), lower('É'), 'é'::varchar(2);\n\
+        SELECT E'a\\x00b';\n\
         SET client_encoding = 'LATIN1';\nSET client_encoding = 'UTF8';\n";
     for (name, script) in [
         ("sb_l1", include_str!("sql/single_byte_enc.sql")),

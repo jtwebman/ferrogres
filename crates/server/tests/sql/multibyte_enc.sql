@@ -259,3 +259,20 @@ RESET enable_bitmapscan;
 INSERT INTO ix SELECT ARRAY[pk(ARRAY['あ','い','う','え','お','ｱ','ｲ','漢'], i)], jsonb_build_object('k' || i, pk(ARRAY['あ','い','ｱ'], i)), pk(ARRAY['あ','い','う','ｱ','漢'], i)::tsvector, pk(ARRAY['ｱ','ｲ','あ'], i) || i, pk(ARRAY['あ','い','う'], i) FROM generate_series(1, 100) i;
 SELECT gin_clean_pending_list('gin_ta'::regclass), gin_clean_pending_list('gin_v'::regclass);
 SELECT c.relname, n, md5(substring(get_raw_page(c.relname, n) from 9)) FROM pg_class c, generate_series(0, 60) n WHERE c.relname IN ('gin_ta', 'gin_j', 'gin_jp', 'gin_v', 'gin_vc', 'gist_x', 'spg_s', 'brin_s') AND n < pg_relation_size(c.oid) / 8192 ORDER BY 1, 2;
+
+-- P1-350e: identifiers and names are clipped at 63 bytes of the database encoding
+SET client_encoding TO 'UTF8';
+CREATE TABLE "éééééééééééééééééééééééééééééééééééééééé" (a int, "ééééééééééééééééééééééééééééééééééééééééx" int);
+CREATE TABLE "éééééééééééééééééééééééééééééééééééééééééz" (a int);
+CREATE INDEX "ééééééééééééééééééééééééééééééééééééééééi" ON "éééééééééééééééééééééééééééééééééééééééé" (a);
+CREATE TABLE "xéééééééééééééééééééééééééééééééééééééééé" (a serial);
+CREATE TABLE tn1 (id serial PRIMARY KEY, "éééééééééééééééééééééééééééééééééééééééé" int);
+SELECT relname, length(relname), octet_length(relname) FROM pg_class WHERE relname LIKE '%éé%' ORDER BY 1;
+SELECT conname FROM pg_constraint WHERE conname LIKE '%éé%' ORDER BY 1;
+SELECT attname, octet_length(attname) FROM pg_attribute WHERE attrelid = '"ééééééééééééééééééééééééééééééé"'::regclass AND attnum > 0;
+SELECT 'éééééééééééééééééééééééééééééééééééééééé'::name, octet_length('éééééééééééééééééééééééééééééééééééééééé'::name), octet_length('éééééééééééééééééééééééééééééééééééééééé'::text::name::text), octet_length('éééééééééééééééééééééééééééééééééééééééé'::char(70)::name::text);
+SELECT 'ééééééééééééééééééééééééééééééééééééééééxéééééééééééééééééééééééééééééééééééééééé'::name::text = 'ééééééééééééééééééééééééééééééééééééééééxéééééééééééééééééééééééééééééééééééééééé', 'é'::name = 'é', 'ééééééééééééééééééééééééééééééééééééééééxéééééééééééééééééééééééééééééééééééééééé'::name > 'éééééééééééééééééééééééééééééééééééééééé'::name;
+CREATE TABLE "ｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱ" (a int);
+CREATE TABLE "aｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱ" (a int);
+SELECT relname, octet_length(relname) FROM pg_class WHERE relname LIKE '%ｱ%' ORDER BY 1;
+SELECT 'ｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱ'::regclass, 'aｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱ'::regclass::oid = 'aｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱｱ'::regclass::oid;
