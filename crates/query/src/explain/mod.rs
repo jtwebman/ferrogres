@@ -5652,7 +5652,7 @@ impl<'a> Estimator<'a> {
                 // retrieved_rows: before the local conditions
                 let retrieved = rows / local_sel;
                 let path = routine.and_then(|r| {
-                    (r.get_paths(&rel, &size, qc, retrieved, &cp).into_iter()).next()
+                    (r.get_paths(&rel, &size, qc, retrieved, &cp, f).into_iter()).next()
                 });
                 // (one doing the ORDER BY or LIMIT too)
                 if let Some((startup, total, rows)) = f.cost {

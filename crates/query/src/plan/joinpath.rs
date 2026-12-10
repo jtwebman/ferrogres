@@ -6597,6 +6597,102 @@ impl<'a> Solver<'_, 'a> {
 }
 
 impl Planner<'_, '_> {
+    /// postgres_fdw.c `add_paths_with_pathkeys_for_rel` of foreign table
+    /// `r` (`get_useful_pathkeys_for_rel`): its scans sorted on the query
+    /// pathkeys, if all are of `r`, and on each class a merge join could
+    /// use where the wrapper asks the remote server for estimates.
+    fn foreign_sorted_paths(
+        &self,
+        r: usize,
+        paths: &mut super::indxpath::ScanPaths,
+        members: &Members,
+        info: &EcInfo,
+    ) {
+        let cat = self.cat;
+        let Some((
+            Plan::SeqScan {
+                relid,
+                qual,
+                fdw: Some(f),
+                ..
+            },
+            ..,
+        )) = paths.first()
+        else {
+            return;
+        };
+        let (Ok(routine), Some(w)) = (
+            crate::fdw::routine_by_relid(cat, *relid),
+            self.join_wants.get(&r),
+        ) else {
+            return;
+        };
+        let rel = BTreeSet::from([r]);
+        // the query pathkeys as expressions of `r` (find_em_for_rel)
+        let own: Option<Vec<super::indxpath::PathKey>> = (w.pathkeys.iter())
+            .map(|pk| {
+                let m = members.find(&pk.expr)?;
+                let e = (info.closure(members, &[m], Some(&rel), pk.opfamily, pk.collation))
+                    .into_iter()
+                    .map(|k| &members.0[k])
+                    .find(|k| k.relids == rel)?
+                    .expr
+                    .clone();
+                Some(super::indxpath::PathKey {
+                    expr: e,
+                    ..pk.clone()
+                })
+            })
+            .collect();
+        let mut lists: Vec<Vec<super::indxpath::PathKey>> =
+            own.into_iter().filter(|l| !l.is_empty()).collect();
+        if crate::fdw::param_paths(cat, *relid) {
+            for (e, family, _) in &w.merge {
+                let pk = super::indxpath::PathKey {
+                    expr: e.clone(),
+                    opfamily: *family,
+                    collation: e.collation(),
+                    reverse: false,
+                    nulls_first: false,
+                };
+                let same = |l: &Vec<super::indxpath::PathKey>| {
+                    l.len() == 1 && l[0].expr == pk.expr && l[0].opfamily == pk.opfamily
+                };
+                if !lists.iter().any(same) {
+                    lists.push(vec![pk]);
+                }
+            }
+        }
+        let mut sorted = Vec::new();
+        'lists: for keys in lists {
+            let mut specs = Vec::new();
+            for pk in &keys {
+                let t = pk.expr.typ();
+                let strategy = if pk.reverse { 5 } else { 1 };
+                let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
+                    continue 'lists;
+                };
+                specs.push((op.amopopr, pk.nulls_first));
+            }
+            let specs: Vec<crate::fdw::SortSpec> = (keys.iter().zip(&specs))
+                .map(|(pk, &(sortop, nulls_first))| crate::fdw::SortSpec {
+                    expr: &pk.expr,
+                    sortop,
+                    nulls_first,
+                })
+                .collect();
+            let Some(scan) = routine.sorted_scan(cat, *relid, f, !qual.is_empty(), &specs) else {
+                continue;
+            };
+            let mut plan = paths[0].0.clone();
+            if let Plan::SeqScan { fdw: Some(f), .. } = &mut plan {
+                **f = scan;
+            }
+            sorted.push((plan, keys, paths[0].2));
+        }
+        paths.extend(sorted);
+    }
+
     /// The join problem of this level, if costs choose its joins: the
     /// WHERE conjuncts go into it (their scan quals into `pushed`), the
     /// variable-free ones into `top_quals`.
@@ -7396,10 +7492,11 @@ impl Planner<'_, '_> {
             if !params.is_empty() {
                 lparams.insert(r, params);
             }
-            let paths = self
+            let mut paths = self
                 .scan_paths
                 .remove(&r)
                 .unwrap_or_else(|| vec![(plan, Vec::new(), 0)]);
+            self.foreign_sorted_paths(r, &mut paths, &members, &info);
             plans.insert(r, paths);
         }
         let env = self.g.env.expect("join search needs costs");

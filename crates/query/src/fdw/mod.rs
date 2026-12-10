@@ -296,7 +296,8 @@ pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignPaths`: the scan's paths, `rows` its rows after the
     /// quals, `restrict` their cost. ponytail: the planner takes the
     /// first (the wrappers have one, unparameterized and unsorted).
-    /// `retrieved`: the rows it fetches (before the local quals).
+    /// `retrieved`: the rows it fetches (before the local quals); `scan`:
+    /// the path's plan (sorted: one of [`Self::sorted_scan`]'s).
     fn get_paths(
         &self,
         rel: &ForeignRel,
@@ -304,7 +305,22 @@ pub(crate) trait FdwRoutine: Sync {
         restrict: QualCost,
         retrieved: f64,
         cp: &Params,
+        scan: &ForeignScan,
     ) -> Vec<ForeignPath>;
+
+    /// `GetForeignPaths`' paths with pathkeys: `scan` returning its rows
+    /// sorted on `keys`, if the wrapper can (costed by [`Self::get_paths`]
+    /// or [`Self::remote_paths`]).
+    fn sorted_scan(
+        &self,
+        _cat: &CatalogSnapshot,
+        _relid: Oid,
+        _scan: &ForeignScan,
+        _local: bool,
+        _keys: &[SortSpec],
+    ) -> Option<ForeignScan> {
+        None
+    }
 
     /// `GetForeignRelSize` and `GetForeignPaths` from the remote server's
     /// estimates of `scan` (postgres_fdw's `use_remote_estimate`): the

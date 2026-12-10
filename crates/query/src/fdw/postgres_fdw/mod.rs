@@ -114,12 +114,18 @@ impl FdwRoutine for PostgresFdw {
         restrict: QualCost,
         retrieved: f64,
         cp: &Params,
+        scan: &ForeignScan,
     ) -> Vec<ForeignPath> {
         let o = rel_options(rel.cat, rel.relid);
         let retrieved = clamp_row_est(retrieved).min(size.tuples.max(1.0));
         let mut startup = restrict.startup;
-        let run =
+        let mut run =
             cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + restrict.per_tuple) * size.tuples;
+        // (a path with pathkeys: DEFAULT_FDW_SORT_MULTIPLIER)
+        if scan.sorted {
+            startup *= upper::SORT_MULTIPLIER;
+            run *= upper::SORT_MULTIPLIER;
+        }
         let mut total = startup + run;
         startup += o.fdw_startup_cost;
         total += o.fdw_startup_cost + o.fdw_tuple_cost * retrieved + cp.cpu_tuple_cost * retrieved;
@@ -128,6 +134,39 @@ impl FdwRoutine for PostgresFdw {
             total,
             rows: None,
         }]
+    }
+
+    /// `add_paths_with_pathkeys_for_rel` of a base relation: its remote
+    /// query with an ORDER BY.
+    fn sorted_scan(
+        &self,
+        cat: &CatalogSnapshot,
+        relid: Oid,
+        scan: &ForeignScan,
+        local: bool,
+        keys: &[crate::fdw::SortSpec],
+    ) -> Option<ForeignScan> {
+        let f = crate::fdw::FinalRel {
+            cat,
+            cp: &Params::default(),
+            relid,
+            rels: &[],
+            scan,
+            cost: (0.0, 0.0, 0.0),
+            width: 0,
+            group_sorted: None,
+            local,
+            sort: (keys.iter())
+                .map(|s| crate::fdw::SortSpec { ..*s })
+                .collect(),
+            limit: None,
+            limit_est: (0.0, 0.0),
+            ties: false,
+        };
+        let (mut s, _) = upper::push_final(&f)?;
+        // (costed as a sorted path: get_paths, remote_paths)
+        s.cost = None;
+        Some(s)
     }
 
     /// `postgresGetForeignPlan` of a base relation: the conditions that
