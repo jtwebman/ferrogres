@@ -797,6 +797,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let b = types::mb::to_server(cx.io.cat.encoding(), bytes(&a[0]))?;
             Ok(Some(Datum::from_i32(b.len() as i32)))
         }),
+        // hashes of the stored bytes (P1-350a, types::encoded_hash)
+        "hashtext" => Scalar(|cx, a| enc_hash(cx, "hashtext", a)),
+        "hashtextextended" => Scalar(|cx, a| enc_hash(cx, "hashtextextended", a)),
+        "hashbpchar" => Scalar(|cx, a| enc_hash(cx, "hashbpchar", a)),
+        "hashbpcharextended" => Scalar(|cx, a| enc_hash(cx, "hashbpcharextended", a)),
+        "hashname" => Scalar(|cx, a| enc_hash(cx, "hashname", a)),
+        "hashnameextended" => Scalar(|cx, a| enc_hash(cx, "hashnameextended", a)),
         // matches src/backend/utils/adt/varlena.c md5_text
         "md5_text" => Scalar(|cx, a| {
             let b = types::mb::to_server(cx.io.cat.encoding(), bytes(&a[0]))?;
@@ -1102,6 +1109,12 @@ fn name(s: &str) -> Datum {
 }
 
 /// The bytes of a strict function's argument.
+fn enc_hash(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let s = types::encoded_hash(name, cx.io.cat.encoding()).expect("hash function");
+    let args: Vec<Datum> = a.iter().flatten().cloned().collect();
+    s.call(&args).map(Some)
+}
+
 fn bytes(d: &Option<Datum>) -> &[u8] {
     d.as_ref().unwrap().as_bytes()
 }

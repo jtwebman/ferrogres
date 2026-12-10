@@ -350,6 +350,37 @@ pub fn libc_builtin(prosrc: &str) -> Option<Support> {
     cmp_support(prosrc, true, crate::libc_collate::compare_bytes)
 }
 
+/// hashtext, hashbpchar, hashname (and their extended forms) in a database
+/// that stores text in encoding `enc` (not UTF8): stock hashes the stored
+/// bytes, so hash indexes and hash partitions of text need those, not our
+/// in-memory UTF8 (P1-350a). `None` for other functions.
+pub fn encoded_hash(prosrc: &str, enc: &'static str) -> Option<Support> {
+    use crate::text::{bpchartruelen, name_str};
+    type Part = fn(&[u8]) -> &[u8];
+    fn tx(a: &[u8]) -> &[u8] {
+        a
+    }
+    fn bp(a: &[u8]) -> &[u8] {
+        &a[..bpchartruelen(a)]
+    }
+    let part: Part = match prosrc.trim_end_matches("extended") {
+        "hashtext" => tx,
+        "hashbpchar" => bp,
+        "hashname" => name_str,
+        _ => return None,
+    };
+    let ext = prosrc.ends_with("extended");
+    Some(Support::new(move |d: &[Datum]| {
+        let b = crate::mb::to_server(enc, part(Arg::get(&d[0])))?;
+        if ext {
+            let seed: i64 = Arg::get(&d[1]);
+            (hashfn::hash_bytes_extended(&b, seed as u64) as i64).ret()
+        } else {
+            (hashfn::hash_bytes(&b) as i32).ret()
+        }
+    }))
+}
+
 /// The string comparisons of `prosrc` under the C collation in a database
 /// whose encoding `enc` orders bytes unlike UTF8 (memcmp of the stored
 /// bytes, P1-346b). `None` for other functions.

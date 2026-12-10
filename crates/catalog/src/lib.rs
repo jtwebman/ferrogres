@@ -1668,6 +1668,15 @@ impl CatalogSnapshot {
 
     /// [`CatalogSnapshot::builtin`] or [`CatalogSnapshot::ext_strict`].
     pub fn support(&self, proc: Oid) -> Option<Support> {
+        // text hashes of the bytes stored (P1-350a, types::encoded_hash)
+        let enc = self.encoding();
+        if types::mb::stored_differently(enc)
+            && let Some(s) = self
+                .proc(proc)
+                .and_then(|p| types::encoded_hash(&p.prosrc, enc))
+        {
+            return Some(s);
+        }
         (self.builtin(proc).map(Support::from)).or_else(|| self.ext_strict(proc))
     }
 

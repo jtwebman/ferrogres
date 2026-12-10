@@ -594,7 +594,17 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     // functions of text's bytes in a database that stores other bytes than UTF8
     if matches!(
         p.prosrc.as_str(),
-        "textoctetlen" | "bpcharoctetlen" | "md5_text" | "ascii" | "chr"
+        "textoctetlen"
+            | "bpcharoctetlen"
+            | "md5_text"
+            | "ascii"
+            | "chr"
+            | "hashtext"
+            | "hashtextextended"
+            | "hashbpchar"
+            | "hashbpcharextended"
+            | "hashname"
+            | "hashnameextended"
     ) && types::mb::stored_differently(cat.encoding())
         && let Some(n) = super::funcs::native(&p.prosrc)
     {
@@ -687,6 +697,14 @@ pub fn collated_support(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result
 /// [`function`], with the comparison and hash functions of records (and
 /// arrays of them) resolved against the catalog's record directory.
 pub fn function_support(cat: &CatalogSnapshot, funcid: Oid) -> Result<(types::Support, bool)> {
+    // text hashes of the bytes stored (P1-350a, types::encoded_hash)
+    let enc = cat.encoding();
+    if types::mb::stored_differently(enc)
+        && let Some(p) = cat.proc(funcid)
+        && let Some(s) = types::encoded_hash(&p.prosrc, enc)
+    {
+        return Ok((s, p.proisstrict));
+    }
     if let Some(p) = cat.proc(funcid)
         && p.prolang == catalog::INTERNAL_LANGUAGE_ID
         && let Some(s) = super::record::record_support(cat, &p.prosrc)

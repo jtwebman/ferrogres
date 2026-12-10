@@ -116,7 +116,7 @@ pub mod xid;
 pub use boolean::*;
 pub use builtins::{
     Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, encoded_builtin,
-    icu_builtin, libc_builtin, regexp_call,
+    encoded_hash, icu_builtin, libc_builtin, regexp_call,
 };
 pub use bytea::*;
 pub use datetime::DateTimeConfig;
