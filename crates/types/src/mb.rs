@@ -417,7 +417,6 @@ pub fn valid_prefix(enc: &str, s: &[u8]) -> usize {
 /// `pg_verify_mbstr`: Ok if `s` is valid in `enc`.
 pub fn verify(enc: &str, s: &[u8]) -> Result<()> {
     match enc {
-        "SQL_ASCII" | "LATIN1" => {}
         "UTF8" => {
             crate::verify_utf8(s)?;
         }
@@ -440,6 +439,13 @@ pub fn verify(enc: &str, s: &[u8]) -> Result<()> {
                     None => return Err(invalid(enc, &s[p..])),
                 }
             }
+        }
+        // pg_verify_mbstr for a single-byte encoding: only NUL is invalid
+        _ if s.contains(&0) => {
+            return Err(error!(
+                sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+                "invalid byte sequence for encoding \"%s\": 0x00", enc
+            ));
         }
         _ => {}
     }

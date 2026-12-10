@@ -1736,6 +1736,11 @@ fn convert_checked(src: &str, dst: &str, b: &[u8]) -> Result<Vec<u8>> {
             "default conversion function for encoding \"%s\" to \"%s\" does not exist", src, dst
         ));
     }
+    // pg_do_encoding_conversion: no conversion from SQL_ASCII, but the
+    // result must be valid in the destination encoding
+    if src == "SQL_ASCII" && dst != src {
+        types::mb::verify(dst, b)?;
+    }
     types::mb::convert(src, dst, b)
 }
 
