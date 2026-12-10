@@ -142,6 +142,7 @@ oidjoins
 opr_sanity
 partition_aggregate
 partition_info
+partition_join
 partition_prune
 password
 path

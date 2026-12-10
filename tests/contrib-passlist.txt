@@ -97,6 +97,8 @@ passwordcheck/passwordcheck
 pg_buffercache/pg_buffercache
 pg_buffercache/pg_buffercache_numa
 pg_overexplain/pg_overexplain
+pg_plan_advice/alternatives
+pg_plan_advice/gather
 pg_plan_advice/join_order
 pg_plan_advice/join_strategy
 pg_plan_advice/partitionwise
@@ -149,3 +151,4 @@ tablefunc/tablefunc
 tsm_system_rows/tsm_system_rows
 tsm_system_time/tsm_system_time
 unaccent/unaccent
+xml2/xml2
