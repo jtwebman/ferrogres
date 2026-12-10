@@ -274,3 +274,22 @@ from j9_x t1
   inner join (j9_q t2
               left join (select current_database() as c, a.f1 from j9_x a, j9_x b) s on null)
   on null;
+-- (a parallel-restricted one: no partial paths of the relations it gates)
+create table j9_big (a int, b int);
+insert into j9_big select g, g % 100 from generate_series(1, 2000) g;
+analyze j9_big;
+begin;
+set local parallel_setup_cost = 0;
+set local parallel_tuple_cost = 0;
+set local min_parallel_table_scan_size = 0;
+set local max_parallel_workers_per_gather = 2;
+explain (costs off)
+select x0.f1, (select count(*) from j9_big t1 left join
+    (j9_big t2 inner join j9_q t3 on x0.f1 = 1
+     left join j9_q t4 on t2.a = t4.q2)
+  on t1.a = t2.b) from j9_x x0;
+select x0.f1, (select count(*) from j9_big t1 left join
+    (j9_big t2 inner join j9_q t3 on x0.f1 = 1
+     left join j9_q t4 on t2.a = t4.q2)
+  on t1.a = t2.b) from j9_x x0 order by 1;
+rollback;

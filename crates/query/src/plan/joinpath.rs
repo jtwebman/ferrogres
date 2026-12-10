@@ -4545,7 +4545,7 @@ impl<'a> Solver<'_, 'a> {
             return;
         };
         // (partial paths can't be parameterized)
-        if !self.req(s.jrels).is_empty() {
+        if !self.req(s.jrels).is_empty() || self.gate_unsafe(s.jrels) {
             return;
         }
         let cp = self.est.cp;
@@ -4852,6 +4852,9 @@ impl<'a> Solver<'_, 'a> {
             paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
         for p in partial {
             add_path(&mut plist, p, false);
+        }
+        if self.gate_unsafe(&rels) {
+            plist.clear();
         }
         Ok((paths, plist, rels))
     }
@@ -5761,6 +5764,14 @@ impl<'a> Solver<'_, 'a> {
     // ponytail: no partitionwise or foreign join of them then
     fn covers_scope(&self, relids: &BTreeSet<usize>) -> bool {
         self.scoped.iter().any(|(_, s)| s.is_subset(relids))
+    }
+
+    /// `relids`' paths check a parallel-restricted pseudoconstant
+    /// ([`Builder::gate`]): the relation isn't `consider_parallel`.
+    fn gate_unsafe(&self, relids: &BTreeSet<usize>) -> bool {
+        (self.scoped.iter()).any(|(c, s)| {
+            s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
+        })
     }
 
     /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
