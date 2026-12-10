@@ -6775,6 +6775,31 @@ fn xmlmap_exec() {
     }
 }
 
+/// `sql/xml2.sql` (P1-355e): contrib xml2 on the extension API's XML entry
+/// points: xpath_nodeset/list/string/number/bool (node dumps, casts, not
+/// well-formed documents, XPath errors), xpath_table and an expression
+/// index, through `difftest`: zero differences but xslt_process (stock has
+/// libxslt; we error as stock without it until P1-355d). Needs `--features xml`.
+#[cfg(feature = "xml")]
+#[test]
+fn extension_xml2() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/xml2.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "xml2.sql", &opts, &mut out).unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(sum.differ, 1, "{out}");
+    assert!(out.contains("xslt_process"), "{out}");
+    assert!(sum.statements > 30, "{sum:?}");
+}
+
 /// `sql/triggers.sql` (P1-65 slice 1: trigger DDL, firing in INSERT,
 /// UPDATE, DELETE, COPY and TRUNCATE, INSTEAD OF on views, PL/pgSQL
 /// trigger functions) through `difftest`, simple and extended protocol: zero differences.

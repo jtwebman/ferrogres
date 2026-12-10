@@ -314,6 +314,57 @@ impl XDoc {
         }
     }
 
+    /// `xmlNodeDump(buf, doc, node, 1, 0)` of the node in place (contrib
+    /// xml2): no namespace reconciliation, an attribute as ` name="value"`,
+    /// the document node with its XML declaration, a namespace node as its
+    /// URI (xml2 casts those to string).
+    pub fn node_dump(&self, n: XNode) -> String {
+        let doc = &self.doc;
+        let mut s = Saver {
+            doc,
+            out: String::new(),
+            format: false,
+            level: 1,
+            // no output encoding: attributes get non-ASCII as `&#x..;`
+            esc: Escape {
+                text_entities: false,
+                attr_non_ascii: true,
+            },
+        };
+        match n {
+            XNode::Ns(..) => return self.node_string(n),
+            XNode::Attr(e, i) => {
+                let a = &self.element(e).expect("attribute of an element").attrs[i];
+                s.out.push(' ');
+                s.out
+                    .push_str(&crate::tree::qname(a.prefix.as_deref(), &a.name));
+                s.out.push_str("=\"");
+                crate::tree::escape_attr(&mut s.out, &a.value, s.esc.attr_non_ascii);
+                s.out.push('"');
+            }
+            XNode::Node(0) => {
+                // xmlDocContentDumpOutput; xmlSAX2EndDocument gave the
+                // document an encoding (UTF-8 when none was declared)
+                s.out.push_str("<?xml version=");
+                crate::tree::quoted(&mut s.out, doc.version.as_deref().unwrap_or("1.0"));
+                s.out.push_str(" encoding=");
+                crate::tree::quoted(&mut s.out, doc.encoding.as_deref().unwrap_or("UTF-8"));
+                match doc.standalone {
+                    0 => s.out.push_str(" standalone=\"no\""),
+                    1 => s.out.push_str(" standalone=\"yes\""),
+                    _ => {}
+                }
+                s.out.push_str("?>\n");
+                for &c in &doc.nodes[0].children {
+                    s.node(c, true);
+                    s.out.push('\n');
+                }
+            }
+            XNode::Node(id) => s.node(id, true),
+        }
+        s.out
+    }
+
     /// xml.c xml_xmlnodetoxmltype: attributes, text and namespace nodes as
     /// their escaped string-value, anything else dumped (xmlCopyNode +
     /// xmlNodeDump, so an element carries the namespace declarations its

@@ -34,7 +34,8 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -z "$stock" ]; then
-  cargo build -q --release -p server --manifest-path "$root/Cargo.toml" || exit 1
+  # with XML support, as stock is built (--with-libxml): xml2 needs it, no other module's tests touch XML
+  cargo build -q --release -p server --features xml --manifest-path "$root/Cargo.toml" || exit 1
   data="$build/cferro-$port"; sock="$build/csock-$port"
   export PGHOST="$sock" PGUSER=postgres  # dblink/postgres_fdw connect back via libpq defaults
   rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"

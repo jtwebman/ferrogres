@@ -38,6 +38,7 @@ mod tablefunc;
 #[cfg(any(test, feature = "testpl"))]
 mod testpl;
 mod unaccent;
+mod xml2;
 
 pub use ext::library_stem;
 
@@ -77,6 +78,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     #[cfg(any(test, feature = "testpl"))]
     testpl::LIBRARY,
     unaccent::LIBRARY,
+    xml2::LIBRARY,
 ];
 
 /// Whether `symbol` of library `module` (the file name of `probin` without
