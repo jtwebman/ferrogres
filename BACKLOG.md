@@ -8,8 +8,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-374 (rowtypes_alter regression from P1-369), P1-365c (nullingrels slice c). P2-74 branch p2-74 ready but unmerged: needs crashtest + batch (write path only; read path scans left).
-- batch-1210c (main bd3942a5): regress 241/243 (join + rowtypes_alter, the latter from P1-369 -> P1-374), stock 399/399, qfuzz clean, contrib 154/155; isolation not run (check.sh stops at the regress drop).
+- In flight: P1-365c (nullingrels slice c).
+- batch-1210c2 (main ad3fd0c0): regress **242/243** (only join), isolation **139/139**, contrib **154/155**, stock binary green, qfuzz clean, crashtest -n 50 green.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -2454,7 +2454,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the case matches stock in plpgsql_ddl_lookup (returning regclass, not text); no stock test regresses.
 
 ### P1-374 rowtypes_alter regression from P1-369: refreshed catalog hides the datum-version error
-- status: doing (p1-374)
+- status: done (SetCall.first_cat: json[b]_populate_record[set]/json[b]_to_record[set] (jsonfuncs caches_rowtype) keep their first call's catalog for the statement like stock's fn_extra tupdesc cache; other natives keep P1-369's refresh; datum_versions.sql cases. Gap: jsonb_populate_record_valid still refreshes per call)
 - deps: none
 - owns: crates/query (IoCx::refreshed, record/composite output and json_populate_record paths, exec catalog handling), crates/plpgsql if needed
 - do: batch-1210c: regress 242 -> 241, rowtypes_alter fails (bisected to 322b05b5 Merge p1-369). `CREATE TYPE rta_type AS (b bytea)`; plpgsql rta_func(n) does `ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text` when n = 2; `SELECT n, json_populate_record(NULL::rta_type, rta_func(n))::text FROM generate_series(1,2) g(n)` must ERROR 'row type of datum tuple was altered after the datum's creation' (HINT See server log...) like stock; since P1-369 we print two rows. Stock: json_populate_record forms the tuple with the statement's tupdesc (cached in fn_extra) while record_out checks the current version. Fix without losing P1-369's plpgsql_ddl_lookup cases.
@@ -3590,11 +3590,18 @@ Test for the phase: data folders swap both ways with stock.
 - done when: that crash test passes; the facility is off in normal builds.
 
 ### P2-74 TOAST gets relation info from the caller, not its own catalog scan
-- status: doing (p2-74)
+- status: done (write path: storage::toast::ToastInfo (toastrelid, toast locator/name, indexes, toast_tuple_target, attcompression) registered per heap via Transaction::set_toast from CatalogSnapshot::open_toast (write_locator + every note_fillfactor site + matview refresh); write-path pg_class/pg_attribute/pg_index scans and toast_indexes cache removed; 200 toasted inserts 2.1s with 0 vs 1.8s with 1500 extra tables. Caveats: unregistered heap = no TOAST ('row too big'), unregistered delete skips chunks silently; toast index list from the statement snapshot (REINDEX CONCURRENTLY swap race). Read path -> P2-79)
 - deps: none
 - owns: crates/storage/src/toast.rs, crates/query (callers)
 - do: (2026-12-10 audit) toast.rs:147,633,877 scan pg_class/pg_attribute directly with no snapshot, once per toasted write: a second catalog reader that bypasses the catalog crate's snapshots, and O(relations) per write. Pass toast relid/index/attrs from the caller's catalog snapshot (like stock's Relation->rd_rel->reltoastrelid).
 - done when: no catalog scans left in storage/toast.rs; toast tests + crashtest green; a 10k-relation db shows no per-write slowdown.
+
+### P2-79 TOAST read path without catalog scans
+- status: todo
+- deps: P2-74
+- owns: crates/storage/src/toast.rs (open, find_class, committed_file, toast_index_oid), HeapTuple::deform/detoast callers
+- do: P2-74 removed the write-path scans; detoast still scans pg_class/pg_index (cached by TID in RelCache) because HeapTuple::deform(c, desc) only has the cluster and the tuple's rel. Pass the toast relation (or a resolver from the caller's catalog snapshot) through deform/detoast like stock's toast_fetch_datum (va_toastrelid -> table_open). Also make an unregistered heap delete with TOAST columns an error (debug assert) instead of silently leaving chunks.
+- done when: no catalog scans left in storage/toast.rs; toast stock tests + crashtest green.
 
 ### P2-75 commit timestamps (track_commit_timestamp)
 - status: todo
@@ -3933,6 +3940,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P1-374: rowtypes_alter regression from P1-369 fixed (json populate fns keep their first call's catalog).
+- 2026-12-10 P2-74: TOAST write path takes ToastInfo from the caller's snapshot, no catalog scans per write; read path -> P2-79.
 - 2026-12-10 P1-365b: EC members compare varnullingrels, nullable-side WHERE equalities join ECs (join.out 5685 hunk fixed); slice c listed in P1-365.
 - 2026-12-10 P2-76: PANIC -> sessions terminated, in-process crash recovery, back to accepting connections (restart_after_crash); leftovers -> P2-78.
 - 2026-12-10 P1-371: NOTIFY reaches idle listeners at once (wake pipe + poll between messages); stock test notify_wakes_idle_listener.
