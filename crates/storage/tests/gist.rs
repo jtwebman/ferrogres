@@ -549,13 +549,13 @@ fn concurrent_writers() {
                 let mut tids = Vec::new();
                 for k in 0..150 {
                     let id = 1000 + t * 100_000 + round * 1000 + k;
-                    // the rounds rolled back have x 200..300 to
-                    // themselves: VACUUM empties and deletes those
-                    // leaves, splits reuse them
-                    let x0 = if round % 4 == 3 { 200 } else { 0 };
+                    // the rounds rolled back have x 200..300, y
+                    // 20_000..30_000 to themselves: VACUUM empties and
+                    // deletes those leaves, splits reuse them
+                    let off = if round % 4 == 3 { 1 } else { 0 };
                     let p = Point {
-                        x: (x0 + (id * 37) % 100) as f64,
-                        y: ((id * 91) % 10_000) as f64,
+                        x: (off * 200 + (id * 37) % 100) as f64,
+                        y: (off * 20_000 + (id * 91) % 10_000) as f64,
                     };
                     let row = vec![Some(p.datum()), Some(Datum::from_i32(id))];
                     let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
