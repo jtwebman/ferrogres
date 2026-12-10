@@ -14,6 +14,7 @@ Done means:
 ## Decisions
 
 - **Blank page, not a line-by-line port.** We write the code the Rust way. Upstream C is only a reference to read, plus a running server to compare against.
+- **XML in Rust (decided 2026-12-09).** The xml type, XPath 1.0, XMLTABLE, the xmlmap functions and an XSLT subset (for contrib xml2) are our own code in a `xml` crate, matching the stock build with libxml (`xml.out`), not linked libxml2/libxslt. libxml's error texts are matched where feasible; the rest go in DEVIATIONS.md.
 - **Target Postgres 19, the latest stable release.** `upstream/` is pinned to the `REL_19_0` tag, and we move to each 19.x minor release as it ships (bug fixes only, same on-disk format). Postgres 20 support comes later, once 19 is done.
 - **Only Postgres 19.** We don't read older data folders, and there's no pg_upgrade from older versions. To move from an older version, upgrade with stock Postgres first, then open the folder with ours.
 - **Keep the wire protocol, drop the libpq C API.** Every driver (JDBC, psycopg, node-postgres, sqlx) talks the wire protocol, and so do upstream's tests, so the protocol stays, both versions 3.0 and 3.2. The libpq C library and its API go away. We'll write our own Rust client.

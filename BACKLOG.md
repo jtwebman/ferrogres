@@ -19,9 +19,9 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
-- Q8. XML support. Found by P1-354: the server has no XML at all (xml_in and every XML function raise "unsupported XML feature"); the `xml` regress test passes only against upstream's no-libxml variant `xml_1.out`. Our stock reference build has libxml + libxslt, so check-world there expects the full `xml.out`, `xmlmap`, and contrib xml2. Real XML means: the xml type (parse/serialize/validate, xmlparse/xmlserialize/xmlelement/xmlagg/xmlforest...), XPath 1.0 (xpath(), xmlexists, XMLTABLE), query_to_xml & friends, and for xml2 an XSLT 1.0 subset. Hard part: xml.out contains libxml's own parser error texts (e.g. "line 1: Couldn't find end of Start Tag"), so the parser must reproduce libxml's errors. Options: (a) implement XML in Rust on an existing parser crate (roxmltree / quick-xml are already in Cargo.lock transitively), hand-written XPath and XSLT subset, libxml error texts matched or listed in DEVIATIONS.md; (b) link libxml2/libxslt via FFI like stock (exact behaviour, system C dependency, unsafe, harder for WASM); (c) stay a no-XML build (keep xml_1.out, list xml.out/xmlmap/xml2 in DEVIATIONS.md). Lead suggests (a), with `xml` kept green on xml_1.out until xml.out matches, behind a Cargo feature.
 
 Answered:
+- Q8. XML support: (a) in Rust (owner 2026-12-09): new `xml` crate (parser on an existing crate from Cargo.lock such as roxmltree/quick-xml, or hand-written if libxml's error texts need it), hand-written XPath 1.0 and an XSLT 1.0 subset; libxml's error texts matched where feasible, the rest in DEVIATIONS.md; behind a Cargo feature `xml`, default off until `xml.out` matches (until then `xml` keeps passing on xml_1.out). Tasks P1-355a..e.
 - Q7. TLS library (P9-3): `rustls` (owner 2026-12-09). Crypto provider: aws-lc-rs or ring natively; ring (or rustls-rustcrypto) for WASM, to verify when P9-3 starts. TLS behind a default-on Cargo feature so a WASM build can leave it out (host supplies the transport). Map ssl_* GUCs where rustls has an equivalent; DEVIATIONS.md entries where not (e.g. OpenSSL cipher strings in ssl_ciphers).
 - Q6. PL/Perl and PL/Python: (a) not shipped (owner 2026-12-09). Their upstream tests check Postgres's glue to the interpreters, which only exists if we embed them. DEVIATIONS.md lists src/pl/plperl, src/pl/plpython and the 6 transform contrib modules (contrib-regress.sh: "not shipped", total 165 -> 155). The language API gets our own Rust tests (P8-7). P8-8/P8-9 deferred.
 - Q5. pgcrypto: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, cast5, rsa, miniz_oxide etc.), small pure-Rust deps. Task P1-318.
@@ -2408,11 +2408,46 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join passes; stock test.
 
 ### P1-354 xml2 contrib (xpath_*, xpath_table, xslt_process)
-- status: blocked (Q8: the server has no XML support; xml2 needs the xml type, XPath, XSLT subset)
+- status: blocked (deps P1-355a..c; done as P1-355e)
 - deps: none
 - owns: crates/contrib (xml2 module), XML helpers it needs via the public ext API
 - do: contrib xml2 0/1: `function xpath_table(...) does not exist`, `xslt_process(...) does not exist`, `unsupported XML feature`. Stock build has libxml and libxslt, so expected is xml2.out (not xml2_1.out). Port contrib/xml2 (xpath.c, xslt_proc.c) onto the public ext API (one public API, no internal tier).
 - done when: contrib xml2 1/1.
+
+### P1-355a XML: xml type, parser, constructors (crates/xml, feature `xml`)
+- status: todo
+- deps: none
+- owns: crates/xml (new), crates/types (xml type I/O hookup), crates/query (XML expression nodes: XmlExpr, xmlparse/xmlserialize/IS DOCUMENT, xmlagg), Cargo features in server/query/types
+- do: Q8 (a). Today every XML path raises "unsupported XML feature" (typeio.rs, sysviewfuncs.rs, exec/expr.rs, analyze/expr.rs) and `xml` passes on xml_1.out. New crate `xml` with a well-formedness parser (DOCUMENT and CONTENT, xmloption, DTD/entity handling as libxml does for these tests), serialization, and libxml-compatible error reporting (xml.c xml_ereport / libxml messages such as "line 1: Couldn't find end of Start Tag", with the DETAIL line structure stock prints). Then the xml type in/out/send/recv, casts, xmlcomment, xmlconcat, xmlelement/xmlattributes/xmlforest/xmlpi/xmlroot, xmlparse/xmlserialize (INDENT), IS DOCUMENT, xmlagg, xml_is_well_formed*, escaping rules (map_sql_value_to_xml_value). Behind Cargo feature `xml` (default off). Upstream: src/backend/utils/adt/xml.c. Measure with the feature on: run src/test/regress/sql/xml.sql directly and diff against expected/xml.out (not xml_1.out); count hunks.
+- done when: with `xml` on, every non-XPath/non-XMLTABLE/non-xmlmap section of xml.sql matches xml.out; with it off, `xml` still matches xml_1.out; stock test (feature on).
+
+### P1-355b XML: XPath 1.0, xpath(), xmlexists, XMLTABLE
+- status: todo
+- deps: P1-355a
+- owns: crates/xml (xpath), crates/query (XMLTABLE table function, xpath functions)
+- do: hand-written XPath 1.0 (axes incl. namespace::, predicates, unions, functions, number/string/boolean results, node-set serialization as libxml does), namespaces arrays in xpath(), xpath_exists/xmlexists (PASSING BY REF/VALUE), XMLTABLE (COLUMNS ... PATH, FOR ORDINALITY, DEFAULT, NOT NULL, namespaces) with EXPLAIN output as stock. Error texts as stock.
+- done when: with `xml` on, the XPath/XMLTABLE sections of xml.sql match xml.out; stock test.
+
+### P1-355c XML: query_to_xml family (xmlmap)
+- status: todo
+- deps: P1-355a
+- owns: crates/query/src/exec/sysviewfuncs.rs (XML mapping functions), crates/xml
+- do: table_to_xml/query_to_xml/cursor_to_xml (+ _and_xmlschema, xmlschema variants), schema_to_xml*, database_to_xml*, SQL-to-XML name escaping (map_sql_identifier_to_xml_name), XML Schema type mapping, as xml.c does.
+- done when: with `xml` on, xmlmap.sql matches xmlmap.out; stock test. Then flip `xml` to default on once xml.out and xmlmap.out both match (check regress count doesn't drop).
+
+### P1-355d XML: XSLT 1.0 subset
+- status: todo
+- deps: P1-355b
+- owns: crates/xml (xslt)
+- do: the subset contrib/xml2's tests use: xsl:template/apply-templates/copy/copy-of/element/value-of/param (string params from xslt_process's param list)/strip-space/output (method, indent, omit-xml-declaration), plus the error path for unsupported extension elements ("failed to apply stylesheet"). Hand-written on the crate's tree.
+- done when: unit tests per instruction; contrib xml2's xslt_process cases produce xml2.out's output in a direct psql run.
+
+### P1-355e XML: contrib xml2 on the public ext API
+- status: todo
+- deps: P1-355b, P1-355d
+- owns: crates/contrib (xml2), crates/ext (XML additions to the one public API: parse/serialize/xpath/xslt entry points with ext-owned types), host glue in query funccmds.rs
+- do: xml_valid, xml_encode_special_chars, xpath_nodeset/list/string/number/bool, xpath_table (through Cx::query), xslt_process. One public extension API, no internal tier (owner rule).
+- done when: contrib xml2 1/1 (supersedes P1-354).
 
 ### P1-345 join/partition_join leftovers from P1-343
 - status: done (parameterized Append under sub-partitioned partitions, scan PHVs without extra outputs (3e94a95c retried), EXISTS over GROUP BY simplified, reconsider_outer_join_clause for nullable = const, LATERAL subquery reading an outer join's nullable side pulled up; stock test join_pullup_345; join 62 -> 53, partition_join 9 -> 7; rest -> P1-347)
