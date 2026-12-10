@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-353 (partition_join last hunk + enable_gathermerge), P8-4b (pageinspect + amcheck on ext).
+- In flight: P2-72 (fsync failure PANIC), P2-73 (rewriteheap).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -3547,14 +3547,14 @@ Test for the phase: data folders swap both ways with stock.
 - P2-12 Our own initdb (bootstrap from `postgres.bki` data + the SQL scripts initdb runs).
 
 ### P2-72 fsync/write failure = PANIC like stock (silent data loss today)
-- status: todo
+- status: doing (p2-72)
 - deps: none
 - owns: crates/storage (bufmgr.rs write_dirty / eviction, xact.rs checkpoint, smgr)
 - do: (2026-12-10 audit) TOP PRIORITY (data loss). bufmgr.rs write_dirty mem::takes the whole unsynced set before syncing: if one sync_rel fails, that file and every later one drop out, the next checkpoint succeeds without them, moves the redo point and recycles the WAL that covered them. Stock PANICs (data_sync_retry=off, never read by us). Also bufmgr.rs ~1325 (ponytail): a dirty page with no frame whose WAL flush or write fails is dropped (`let _ = sh.write_page`), the next read gets the old page. Fix: a failed fsync/write of a dirty buffer is a PANIC (crash -> WAL replay) like stock's data_sync_retry=off, or keep the file/page and fail the checkpoint; never forget a dirty page. xlog.rs:336 already does the right thing for WAL.
 - done when: a fault-injection test (smgr failing sync/write once) shows no data loss after restart: either PANIC + recovery reproduces the rows, or the checkpoint fails and retries; crashtest -n 50 green.
 
 ### P2-73 rewriteheap: CLUSTER / VACUUM FULL keep tuple headers and update chains
-- status: todo
+- status: doing (p2-73)
 - deps: none
 - owns: crates/query/src/cluster.rs, crates/storage (heapam insert_rewrite, rewriteheap, logical mapping)
 - do: (2026-12-10 audit) cluster.rs:463 -> heapam::insert_rewrite (heapam.rs:625) is a plain insert under the current xid (comment at xact.rs:1749; ponytail note in P1-119): every copied row gets a new xmin. Breaks apps using xmin as a row version (Npgsql/EF Core concurrency tokens), loses rows for snapshots taken before the rewrite, and a crash between the pg_filenode.map write and the commit can leave mapped catalogs unreadable. Port rewriteheap.c: keep xmin/xmax/infomask/cmin, rebuild t_ctid chains (unresolved tups), freeze by cutoffs like stock, logical rewrite mappings; check relmapper crash ordering.
