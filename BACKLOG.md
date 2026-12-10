@@ -2373,7 +2373,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: vacuum_wal_records_match_stock without the fillfactor workaround and a btree page-bytes case after splits/dedup match stock; crashtest -n 10 passes.
 
 ### P1-360 heap_update: LOCK record before a cross-page non-HOT update
-- status: todo
+- status: doing (p1-360)
 - deps: none
 - owns: crates/storage (heapam update)
 - do: from P1-359: stock heap_update, when the new version goes to another page and it must release the old page's lock (heapam.c: 'we're about to release the buffer lock... set xmax and infomask on the old tuple first' -> log_heap_lock / XLOG_HEAP_LOCK with XLH_LOCK_ALL_FROZEN_CLEARED as applicable), writes a Heap LOCK record before the UPDATE record; we don't. Match it (WAL byte-compat for crash/replay with stock) and add Heap records to vacuum_wal_records_match_stock's comparison for that case.
