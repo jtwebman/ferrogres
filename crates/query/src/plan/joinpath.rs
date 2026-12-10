@@ -5136,7 +5136,12 @@ impl<'a> Solver<'_, 'a> {
         for (k, ((paths, partial, relids), opw, fdw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
             levels[1].push(rels.len());
-            let safe = matches!(p.items[k], Item::Rel(r) if self.rel_safe(r));
+            // (a semi join's RHS with partial paths is parallel safe)
+            let safe = match p.items[k] {
+                Item::Rel(r) => self.rel_safe(r),
+                Item::Semi(_) => !partial.is_empty(),
+                _ => false,
+            };
             let pw = match (&p.items[k], opw) {
                 (Item::Outer(_), Some(mut pw)) => {
                     for c in pw.kids.iter_mut().flatten() {
@@ -6199,6 +6204,8 @@ impl<'a> Solver<'_, 'a> {
             JoinType::Semi => JoinType::RightSemi,
             _ => JoinType::RightAnti,
         };
+        let mut plist = std::mem::take(&mut rels[j].partial);
+        let rhs = &rels[b].relids;
         let mut sides = Vec::new();
         if full {
             sides.push((sj.jointype, &rels[a], &rels[b].paths[..], rhs, false));
@@ -6243,7 +6250,13 @@ impl<'a> Solver<'_, 'a> {
             };
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
+            // (a SEMI or ANTI join of a partial LHS: add_paths_to_joinrel's
+            // partial paths)
+            if !swap && s.safe && matches!(jointype, JoinType::Semi | JoinType::Anti) {
+                self.add_partial(&mut plist, &s, &other.partial, &rels[b].partial);
+            }
         }
+        rels[j].partial = plist;
         let jt = match full {
             true => sj.jointype,
             false => JoinType::UniqueInner,
