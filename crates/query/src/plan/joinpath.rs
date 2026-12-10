@@ -8809,8 +8809,9 @@ impl Builder<'_> {
         p
     }
 
-    fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
+    fn sort(&self, mut child: Plan, keys: &[Pk]) -> Plan {
         let (sk, exprs) = self.sort_keys(&child.layout(), keys, |_| true);
+        super::mark_sort_input(&mut child, &exprs);
         Plan::Sort {
             keys: sk,
             exprs,

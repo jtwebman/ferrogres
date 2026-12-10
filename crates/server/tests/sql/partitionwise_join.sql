@@ -136,4 +136,28 @@ RESET enable_partitionwise_aggregate;
 DROP TABLE prt1_l, prt2_l;
 RESET enable_partitionwise_join;
 EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a;
+-- P1-353: a Sort computing keys over an input that can't project gets a
+-- Result (inject_projection_plan); over a Subquery Scan the scan computes
+-- them and stays
+SET enable_partitionwise_join to true;
+SET enable_hashjoin TO off;
+SET enable_nestloop TO off;
+EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1::text = t2::text AND t1.a = t2.b ORDER BY t1.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1::text = t2::text AND t1.a = t2.b ORDER BY t1.a;
+EXPLAIN SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1::text = t2::text AND t1.a = t2.b ORDER BY t1.a;
+EXPLAIN (COSTS OFF, FORMAT JSON) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1::text = t2::text AND t1.a = t2.b ORDER BY t1.a;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1::text = t2::text AND t1.a = t2.b ORDER BY t1.a;
+SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1::text = t2::text AND t1.a = t2.b ORDER BY t1.a;
+RESET enable_partitionwise_join;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1 JOIN prt2 t2 ON t1.a + 1 = t2.b + 1 WHERE t1.a < 100;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.a, t2.b FROM (SELECT a FROM prt1 LIMIT 10) s JOIN prt2 t2 ON s.a + 1 = t2.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.a, t2.b FROM (SELECT a FROM prt1 UNION ALL SELECT b FROM prt2) s JOIN prt2 t2 ON s.a + 1 = t2.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.a, t2.b FROM (SELECT DISTINCT a FROM prt1) s JOIN prt2 t2 ON s.a + 1 = t2.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.a, t2.b FROM (SELECT a FROM prt1 FOR UPDATE) s JOIN prt2 t2 ON s.a + 1 = t2.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.a, t2.b FROM (SELECT a FROM prt1 INTERSECT SELECT b FROM prt2) s JOIN prt2 t2 ON s.a + 1 = t2.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.c, t2.b FROM (SELECT a, count(*) c FROM prt1 GROUP BY a) s JOIN prt2 t2 ON s.c + 1 = t2.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.x, t2.b FROM generate_series(1,10) s(x) JOIN prt2 t2 ON s.x + 1 = t2.b;
+SELECT s.a, t2.b FROM (SELECT a FROM prt1 ORDER BY a LIMIT 10) s JOIN prt2 t2 ON s.a + 1 = t2.b ORDER BY 1;
+RESET enable_hashjoin;
+RESET enable_nestloop;
 DROP TABLE prt1, prt2;
