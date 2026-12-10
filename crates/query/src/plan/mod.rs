@@ -7765,6 +7765,11 @@ impl Planner<'_, '_> {
             }
             let ret = self.target_returning(e);
             let phv = self.join_placeholder_expr(e);
+            // a foreign table's whole row: its whole-row Var
+            if let Some(r) = joinpath::foreign_whole_row(cat, q, e) {
+                uses.push(((r, 0), true));
+                return;
+            }
             // a ROW_MARK_COPY junk column: stock's is the whole-row Var
             // (preprocess_rowmarks), in the reltarget as such
             if let Expr::Row(r) = e
@@ -8342,6 +8347,10 @@ impl Planner<'_, '_> {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         for e in self.q.exprs() {
             if self.placeholder_expr(e) {
+                continue;
+            }
+            if let Some(r) = joinpath::foreign_whole_row(self.cat, self.q, e) {
+                needed.push((r, 0));
                 continue;
             }
             let ret = self.target_returning(e);

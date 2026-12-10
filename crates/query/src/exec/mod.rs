@@ -699,9 +699,8 @@ pub struct ForeignNode {
     cols: Vec<i16>,
     qual: Vec<ExprState>,
     ended: bool,
-    /// A join's columns past those the wrapper returns, read out of a
-    /// whole row it returns: (position, the whole row's position, attno).
-    from_rows: Vec<(usize, usize, usize)>,
+    /// A table's whole row (column 0), formed from its columns.
+    whole: Option<(record::Stamp, Vec<storage::heap::Attr>)>,
 }
 
 impl ForeignNode {
@@ -721,6 +720,12 @@ impl ForeignNode {
             let row: Row = (self.cols.iter())
                 .map(|&a| match a {
                     a if a > 0 => Ok(full.get(a as usize - 1).cloned().flatten()),
+                    0 if let Some((stamp, desc)) = &self.whole => {
+                        let vals: Vec<_> = (0..desc.len())
+                            .map(|i| full.get(i).cloned().flatten())
+                            .collect();
+                        record::form(stamp, desc, &vals).map(Some)
+                    }
                     -1 => Ok(Some(
                         self.state
                             .ctid()
@@ -732,13 +737,7 @@ impl ForeignNode {
                         "cannot retrieve a system column in this context"
                     )),
                 })
-                .collect::<Result<Row>>()?;
-            let mut row = row;
-            for &(i, w, a) in self.from_rows.iter().filter(|f| f.0 >= full.len()) {
-                if let Some(d) = row[w].clone() {
-                    row[i] = record::deform_io(&cx.io, &d)?.vals.get(a - 1).cloned().flatten();
-                }
-            }
+                .collect::<Result<_>>()?;
             if qual(&self.qual, &row, cx)? {
                 return Ok(Some(row));
             }
@@ -1236,13 +1235,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols,
                 qual: quals(qual, &layout_of(layout))?,
                 ended: false,
-                from_rows: (layout.iter().enumerate())
-                    .filter(|(_, c)| c.1 > 0)
-                    .filter_map(|(i, &(r, a))| {
-                        let w = layout.iter().position(|&c| c == (r, 0))?;
-                        Some((i, w, a as usize))
-                    })
-                    .collect(),
+                whole: None,
             }))
         }
         Plan::SeqScan {
@@ -1262,7 +1255,14 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols: cols.clone(),
                 qual: quals(qual, &layout_of(&plan.layout()))?,
                 ended: false,
-                from_rows: Vec::new(),
+                whole: match cols.contains(&0) {
+                    true => {
+                        let t = cat.rel(*relid).map_or(0, |r| r.reltype);
+                        let desc = record::named_desc(cat, t)?;
+                        Some((record::stamp(cat, t, &desc)?, desc))
+                    }
+                    false => None,
+                },
             }))
         }
         Plan::SeqScan {
