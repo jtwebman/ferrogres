@@ -175,9 +175,19 @@ pub(super) fn reduce_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
     forced_null_vars(cat, q, w, &mut forced);
     let mut anti = BTreeSet::new();
     let mut fromlist = std::mem::take(&mut q.jointree.fromlist);
+    let mut before = Vec::new();
+    fromlist.iter().for_each(|n| jointypes(n, &mut before));
     for n in &mut fromlist {
         pass2(cat, q, n, &nonnull, &forced, &mut anti);
     }
+    // the reduced joins null nothing now (a FULL join made one-sided
+    // still nulls its other side)
+    let mut after = Vec::new();
+    fromlist.iter().for_each(|n| jointypes(n, &mut after));
+    let reduced: Vec<_> = (before.into_iter().zip(after))
+        .filter(|(b, a)| b.1 != a.1 && a.1 != JoinType::Anti)
+        .map(|(b, a)| (b.0, a.2))
+        .collect();
     if !anti.is_empty() {
         for n in &mut fromlist {
             strip_redundant(n);
@@ -185,6 +195,9 @@ pub(super) fn reduce_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
         q.jointree.quals = strip_quals(q.jointree.quals.take(), &anti);
     }
     q.jointree.fromlist = fromlist;
+    for (rti, still) in reduced {
+        crate::nodes::nullingrels::remove_nulling(q, &BTreeSet::from([rti]), &still);
+    }
     // matches initsplan.c restriction_is_always_true: `x IS NOT NULL` of a
     // NOT NULL column no outer join nulls any more
     fn on_quals(cat: &CatalogSnapshot, q: &Query, n: &mut JoinNode) {
@@ -205,6 +218,22 @@ pub(super) fn reduce_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
     let w = q.jointree.quals.take();
     q.jointree.quals = drop_true_nulltests(cat, q, &nulled, w);
     q.jointree.fromlist = fromlist;
+}
+
+/// Each join's rtindex, type, and the relations of its nullable side
+/// (FULL: none).
+fn jointypes(n: &JoinNode, out: &mut Vec<(usize, JoinType, BTreeSet<usize>)>) {
+    if let JoinNode::Join(j) = n {
+        jointypes(&j.larg, out);
+        jointypes(&j.rarg, out);
+        let mut side = BTreeSet::new();
+        match j.jointype {
+            JoinType::Left => rels_of(&j.rarg, &mut side),
+            JoinType::Right => rels_of(&j.larg, &mut side),
+            _ => {}
+        }
+        out.push((j.rtindex, j.jointype, side));
+    }
 }
 
 /// A NOT NULL column (or a system column) of a table without inheritance

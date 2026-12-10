@@ -468,6 +468,8 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Level>) {
         }
         let mut r = t.clone();
         retarget(&mut r, v.varno, v.varlevelsup);
+        // (nulled where the Var was: prepjointree.c pullup_replace_vars_callback)
+        crate::nodes::nullingrels::add_nulling(&mut r, v.varlevelsup, &v.varnullingrels);
         // RETURNING old.v / new.v: the expression reads the same row, and
         // is NULL when that row doesn't exist
         if v.varreturningtype != ReturningType::Default {

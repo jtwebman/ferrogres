@@ -161,6 +161,14 @@ pub(super) fn merge_join(q: &mut Query) {
         }))],
         quals: None,
     };
+    // the join nulls the source's (LEFT, FULL) or the target's (RIGHT,
+    // FULL) Vars above it, prepjointree.c transform_MERGE_to_join
+    // (ponytail: positionally, so the target's in the actions and RETURNING
+    // are marked and the source's in the join condition are not, unlike
+    // stock; fine while marks don't steer planning)
+    if jointype != JoinType::Inner {
+        crate::nodes::nullingrels::mark_positional(q, &|v| v.varno != joinrti);
+    }
 }
 
 /// The rest of `transform_MERGE_to_join` and preprocess_targetlist, after
@@ -241,6 +249,17 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         tl.push(junk(ctid, tl.len() + 1, "ctid"));
     }
     q.target_list = tl;
+    // (the view's columns and the source marker, nulled by the join like
+    // stock's whole-row Var of the view and source Vars)
+    let mk = match &marker {
+        Some(Expr::Var(v)) => Some((v.varno, v.varattno)),
+        _ => None,
+    };
+    if !table || mk.is_some() {
+        crate::nodes::nullingrels::mark_positional(q, &|v| {
+            (!table && v.varno == rti) || Some((v.varno, v.varattno)) == mk
+        });
+    }
     MergePlan {
         actions,
         cols,

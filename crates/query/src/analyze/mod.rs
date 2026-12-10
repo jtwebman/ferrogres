@@ -711,9 +711,43 @@ pub(crate) struct ParseState<'a> {
     /// The UPDATE/DELETE/MERGE target's range table index
     /// (`p_target_nsitem`), for check_lateral_ref_ok's hint.
     pub target_rti: Option<usize>,
+    /// Per range table index, the outer joins finished so far that null
+    /// its columns (`p_nullingrels`, see [`crate::nodes::nullingrels`]).
+    pub nullingrels: Vec<std::collections::BTreeSet<usize>>,
 }
 
 impl ParseState<'_> {
+    /// `markNullableIfNeeded` for the Vars of this level in `e` (a
+    /// namespace column's expression, before any level adjustment).
+    pub fn mark_nullable(&self, e: &mut Expr) {
+        crate::nodes::read::map_exprs(e, 0, &mut |e, d| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == d
+                && let Some(n) = self.nullingrels.get(v.varno)
+            {
+                v.varnullingrels.extend(n);
+            }
+            true
+        });
+    }
+
+    /// `markRelsAsNulledBy`: the relations and joins under `n` are nulled
+    /// by join `jindex`.
+    pub fn mark_rels_as_nulled_by(&mut self, n: &JoinNode, jindex: usize) {
+        let varno = match n {
+            JoinNode::Rel(r) => *r,
+            JoinNode::Join(j) => {
+                self.mark_rels_as_nulled_by(&j.larg, jindex);
+                self.mark_rels_as_nulled_by(&j.rarg, jindex);
+                j.rtindex
+            }
+        };
+        if self.nullingrels.len() <= varno {
+            self.nullingrels.resize(varno + 1, Default::default());
+        }
+        self.nullingrels[varno].insert(jindex);
+    }
+
     /// The error when a set-returning call seen since `before` sits inside
     /// a construct that can't run sets (CASE, COALESCE, ...).
     pub fn check_no_srf(&self, before: usize, what: &str) -> Result<()> {
@@ -852,6 +886,7 @@ impl<'a> ParseState<'a> {
             rule_action: false,
             keep_default_marker: false,
             target_rti: None,
+            nullingrels: Vec::new(),
         }
     }
 
@@ -1979,6 +2014,7 @@ pub(crate) fn var(
         vartype,
         vartypmod,
         varcollid,
+        varnullingrels: Default::default(),
         varlevelsup: 0,
         varreturningtype: Default::default(),
         varsyn: Default::default(),

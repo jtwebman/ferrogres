@@ -2,8 +2,8 @@
 //! `nodeRead`) and readfuncs.c / the generated `readfuncs.funcs.c` (field
 //! order). Stricter than upstream: field names are checked, and fields
 //! whose meaning we don't keep must have their default value. Fields that
-//! don't change what a tree means (`varnullingrels`, `varnosyn`,
-//! permission info) are skipped.
+//! don't change what a tree means (`varnosyn`, permission info) are
+//! skipped.
 
 use super::*;
 use errors::{PgError, Result, error, sqlstate};
@@ -370,8 +370,9 @@ impl<'a> Reader<'a> {
                 let vartype = self.oid("vartype")?;
                 let vartypmod = self.int("vartypmod")?;
                 let varcollid = self.oid("varcollid")?;
-                // Nulling relids and the syntactic referent: not kept.
-                self.skip_field("varnullingrels")?;
+                self.expect(":varnullingrels")?;
+                let nulling = self.bitmapset()?;
+                let varnullingrels = NullingRels(nulling.into_iter().map(|r| r as usize).collect());
                 let varlevelsup = self.num("varlevelsup")?;
                 let varreturningtype = match self.num::<u8>("varreturningtype")? {
                     0 => ReturningType::Default,
@@ -389,6 +390,7 @@ impl<'a> Reader<'a> {
                 };
                 Expr::Var(Var {
                     varsyn,
+                    varnullingrels,
                     varno,
                     varattno,
                     vartype,
@@ -2126,6 +2128,9 @@ fn flatten_join_vars(q: &mut Query) {
         }
         let j = joins.get(v.varno)?.as_ref()?;
         let mut e = level_copy(j.get(v.varattno as usize - 1)?, d);
+        // matches src/backend/optimizer/util/var.c add_nullingrels_if_needed
+        // (a stored alias expression is a standard one)
+        super::nullingrels::add_nulling(&mut e, d, &v.varnullingrels);
         // A column of an aliased join prints as `alias.col`; a merged
         // FULL JOIN column as the join's column name.
         match &mut e {
@@ -2243,6 +2248,14 @@ mod tests {
     fn round_trip(s: &str) {
         let e = string_to_node(s).unwrap_or_else(|e| panic!("{s}: {}", e.message.render()));
         assert_eq!(node_to_string(&e), s);
+    }
+
+    /// A Var's outer-join marks round trip.
+    #[test]
+    fn varnullingrels_round_trip() {
+        round_trip(
+            "{VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b 3 5) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1}",
+        );
     }
 
     /// RETURNING old/new: `varreturningtype` and `ReturningExpr` round trip.

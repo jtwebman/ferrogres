@@ -1077,6 +1077,11 @@ impl Check<'_> {
             crate::analyze::var(self.grti, i as i16 + 1, g.typ(), g.typmod(), g.collation());
         if let Expr::Var(v) = &mut v {
             v.varlevelsup = depth;
+            // a column some grouping set leaves out is nulled by grouping
+            if !self.q.grouping_sets.is_empty() && !self.common.iter().any(|c| std::ptr::eq(*c, g))
+            {
+                v.varnullingrels.insert(self.grti);
+            }
         }
         v
     }

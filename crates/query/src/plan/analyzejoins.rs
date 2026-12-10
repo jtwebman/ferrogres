@@ -404,15 +404,16 @@ fn removable_left_join(cat: &CatalogSnapshot, q: &Query, n: &JoinNode) -> Option
 
 /// `remove_join_from_jointree`: the left join with righthand side `inner`
 /// becomes its lefthand input (its ON quals can only have chosen which
-/// righthand rows join).
-fn remove_join(n: &mut JoinNode, inner: usize) -> bool {
-    let JoinNode::Join(j) = n else { return false };
+/// righthand rows join). The join's rtindex.
+fn remove_join(n: &mut JoinNode, inner: usize) -> Option<usize> {
+    let JoinNode::Join(j) = n else { return None };
     if j.jointype == JoinType::Left && j.rarg == JoinNode::Rel(inner) {
+        let rti = j.rtindex;
         let larg = std::mem::replace(&mut j.larg, JoinNode::Rel(0));
         *n = larg;
-        return true;
+        return Some(rti);
     }
-    remove_join(&mut j.larg, inner) || remove_join(&mut j.rarg, inner)
+    remove_join(&mut j.larg, inner).or_else(|| remove_join(&mut j.rarg, inner))
 }
 
 /// A semi join whose righthand side is one relation distinct for the join
@@ -479,9 +480,11 @@ fn remove_useless_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
     while let Some(inner) =
         (q.jointree.fromlist.iter()).find_map(|n| removable_left_join(cat, q, n))
     {
-        if !(q.jointree.fromlist.iter_mut()).any(|n| remove_join(n, inner)) {
+        let Some(oj) = (q.jointree.fromlist.iter_mut()).find_map(|n| remove_join(n, inner)) else {
             break;
-        }
+        };
+        // (nothing reads the removed side above it: only its marks go)
+        crate::nodes::nullingrels::remove_nulling(q, &BTreeSet::from([oj]), &BTreeSet::new());
         q.placeholders.retain(|p| p.rti != inner);
         for p in &mut q.placeholders {
             p.eval_at.remove(&inner);

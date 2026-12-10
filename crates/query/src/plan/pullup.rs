@@ -754,6 +754,8 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         dead.target_list.clear();
     }
     let off = merge_level(q, &mut sub);
+    let own = off + 1..=q.rtable.len();
+    let top_nulling = crate::nodes::nullingrels::top_nulling(q);
     // the join PlaceHolderVars' scopes have its relations now
     for p in &mut q.placeholders {
         if p.eval_at.remove(&s.rti) {
@@ -815,7 +817,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     return None;
                 }
                 let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
-                Some(level_copy(p, d))
+                Some(replaced_nulling(level_copy(p, d), v, d, &own, &top_nulling))
             })
         });
         *node_at(q, n) = inside;
@@ -825,7 +827,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     return None;
                 }
                 let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
-                Some(level_copy(p, d))
+                Some(replaced_nulling(level_copy(p, d), v, d, &own, &top_nulling))
             });
         }
         map_query_vars(q, 0, &mut |v, d| renumber(v, d, HIDE_ALIAS, rti));
@@ -836,7 +838,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 return None;
             }
             let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
-            Some(level_copy(p, d))
+            Some(replaced_nulling(level_copy(p, d), v, d, &own, &top_nulling))
         });
     }
     map_query_vars(q, 0, &mut |v, d| {
@@ -844,7 +846,13 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return None;
         }
         let t = tlist.iter().find(|t| t.resno == v.varattno)?;
-        Some(level_copy(&t.expr, d))
+        Some(replaced_nulling(
+            level_copy(&t.expr, d),
+            v,
+            d,
+            &own,
+            &top_nulling,
+        ))
     });
     super::clauses::expand_whole_row_null_tests(q, 0, rti);
     // A relabeled output under a relabeling of the Var collapses, as the
@@ -1083,6 +1091,42 @@ fn reads_of(q: &Query, rti: usize) -> Option<BTreeSet<i16>> {
         true
     });
     out
+}
+
+/// `e` replacing Var `v` (at depth `d`) of a subquery pulled up, whose
+/// entries are `own` now, with `v`'s nullingrels: on `e` if it is a Var
+/// or PlaceHolderVar, else on its Vars, a LATERAL reference's only those
+/// that can null it (`top`: each entry's nulling above the join tree).
+// matches src/backend/optimizer/prep/prepjointree.c pullup_replace_vars_callback
+fn replaced_nulling(
+    mut e: Expr,
+    v: &Var,
+    d: u32,
+    own: &std::ops::RangeInclusive<usize>,
+    top: &[BTreeSet<usize>],
+) -> Expr {
+    if v.varnullingrels.is_empty() {
+        return e;
+    }
+    if let Expr::Var(x) = &mut e
+        && x.varlevelsup == d
+    {
+        x.varnullingrels.extend(v.varnullingrels.iter());
+        return e;
+    }
+    crate::nodes::read::map_exprs(&mut e, d, &mut |e, dd| {
+        if let Expr::Var(x) = e
+            && x.varlevelsup == dd
+        {
+            if own.contains(&x.varno) {
+                x.varnullingrels.extend(v.varnullingrels.iter());
+            } else if let Some(t) = top.get(x.varno) {
+                x.varnullingrels.extend(v.varnullingrels.intersection(t));
+            }
+        }
+        true
+    });
+    e
 }
 
 /// `v` (at depth `d`) of entry `from` as one of entry `to`.
@@ -1366,7 +1410,13 @@ pub(super) fn result_column(q: &mut Query, r: usize, rti: usize, attno: i16, i: 
         resjunk: false,
     });
     map_query_vars(q, 0, &mut |w, d| {
-        (w.varno == rti && w.varattno == attno && w.varlevelsup == d).then(|| level_copy(&v, d))
+        (w.varno == rti && w.varattno == attno && w.varlevelsup == d).then(|| {
+            let mut x = level_copy(&v, d);
+            if let Expr::Var(x) = &mut x {
+                x.varnullingrels = w.varnullingrels.clone();
+            }
+            x
+        })
     });
     compact_result(q, r);
     true
@@ -1656,6 +1706,11 @@ fn remove_from_join(q: &mut Query, p: &Path, side: bool) {
             (JoinType::Left, true) | (JoinType::Right, false)
         );
     remove_result_refs(q, r, &keep, nl);
+    // the outer join is gone
+    if matches!(j.jointype, JoinType::Left | JoinType::Right) {
+        let none = BTreeSet::new();
+        crate::nodes::nullingrels::remove_nulling(q, &BTreeSet::from([j.rtindex]), &none);
+    }
 }
 
 /// `remove_result_refs`: RESULT entry `r`'s columns (PlaceHolderVars) are
@@ -1760,7 +1815,11 @@ fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
             return None;
         }
         let (_, n) = new.iter().find(|n| n.0 == v.varattno)?;
-        Some(level_copy(n, d))
+        let mut n = level_copy(n, d);
+        if let Expr::Var(x) = &mut n {
+            x.varnullingrels.extend(v.varnullingrels.iter());
+        }
+        Some(n)
     });
 }
 
@@ -2163,6 +2222,7 @@ pub(super) fn alias_placeholders(q: &mut Query) {
         };
         nulled(n, p, None, &mut joins);
     }
+    let mut ids = BTreeSet::new();
     for (jrti, jpath, nulling) in joins {
         let mut scope = BTreeSet::new();
         rels_of(node_at(q, &jpath), &mut scope);
@@ -2200,6 +2260,11 @@ pub(super) fn alias_placeholders(q: &mut Query) {
             })
         });
         *node_at(q, &nulling) = inside;
+        for p in &made {
+            ids.insert((p.rti, p.attno));
+            ids.extend(super::wholerow::var_ids(&[&p.expr]));
+        }
         q.placeholders.extend(made);
     }
+    super::wholerow::remark(q, &ids);
 }
