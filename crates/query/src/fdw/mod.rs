@@ -562,11 +562,3 @@ pub(crate) fn truncate_error(cat: &CatalogSnapshot, relid: Oid) -> PgError {
         ),
     }
 }
-
-/// One `name=value` option item (`untransformRelOptions`).
-pub(crate) fn untransform(s: &str) -> (String, String) {
-    match s.split_once('=') {
-        Some((n, v)) => (n.to_string(), v.to_string()),
-        None => (s.to_string(), String::new()),
-    }
-}

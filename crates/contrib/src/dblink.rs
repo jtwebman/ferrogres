@@ -1,25 +1,63 @@
-//! contrib/dblink: queries on other servers through [`pgclient`].
+//! contrib/dblink: queries on other servers through [`pgclient`], on the
+//! extension API.
 //!
-//! The persistent connections (the unnamed one and the named ones) live in
-//! the session ([`State`]). Rows come back as text and are converted with
-//! the input functions of the FROM clause's column definitions, under the
-//! remote DateStyle/IntervalStyle (`applyRemoteGucs`).
+//! The persistent connections (the unnamed one and the named ones) are the
+//! session's state of the library ([`Cx::session_state`]). Rows come back as
+//! text and are converted with the input functions of the FROM clause's
+//! column definitions ([`Cx::result_columns`]), under the remote DateStyle
+//! and IntervalStyle (`applyRemoteGucs`).
 // matches contrib/dblink/dblink.c
 
-use crate::exec::expr::Row;
-use crate::exec::funcs::{FnCx, Native, Rows};
-use crate::exec::typeio::{self, IoCx};
-use errors::{Msg, PgError, Result, Severity, SqlState, error, sqlstate};
+use ext::typoid::{BOOL, OID, TEXT};
+use ext::{
+    Cx, Datum, Error, Function, Level, Library, Oid, Registry, Result, Rows, SqlState, args, error,
+    report, sqlstate,
+};
 use pgclient::{Conn, PgResult, Status};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use storage::Oid;
-use types::Datum;
-use types::typoid::{BOOL, TEXT};
+
+const REGCLASS: Oid = 2205;
+const INT2VECTOR: Oid = 22;
+
+pub const LIBRARY: Library = Library {
+    name: "dblink",
+    register,
+};
+
+fn register(r: &mut Registry) {
+    r.with_cx(&[
+        ("dblink_connect", dblink_connect),
+        ("dblink_disconnect", dblink_disconnect),
+        ("dblink_open", dblink_open),
+        ("dblink_close", dblink_close),
+        ("dblink_exec", dblink_exec),
+        ("dblink_build_sql_insert", build_sql_insert),
+        ("dblink_build_sql_delete", build_sql_delete),
+        ("dblink_build_sql_update", build_sql_update),
+        ("dblink_send_query", dblink_send_query),
+        ("dblink_get_connections", dblink_get_connections),
+        ("dblink_is_busy", dblink_is_busy),
+        ("dblink_cancel_query", dblink_cancel_query),
+        ("dblink_error_message", dblink_error_message),
+        // ponytail: current_query() is not tracked; NULL like a caller with no query text
+        ("dblink_current_query", |_, _| Ok(None)),
+        ("dblink_fdw_validator", fdw_validator),
+    ]);
+    for (s, f) in [
+        ("dblink_fetch", dblink_fetch as ext::CxSetFn),
+        ("dblink_record", dblink_record),
+        ("dblink_get_pkey", dblink_get_pkey),
+        ("dblink_get_result", dblink_get_result),
+        ("dblink_get_notify", dblink_get_notify),
+    ] {
+        r.add(s, Function::WithCxSet(f));
+    }
+}
 
 /// A persistent connection (`remoteConn`).
-pub(crate) struct RConn {
+struct RConn {
     conn: RefCell<Conn>,
     open_cursors: Cell<i32>,
     new_xact: Cell<bool>,
@@ -29,7 +67,7 @@ pub(crate) struct RConn {
 
 /// The session's connections (`pconn`, `remoteConnHash`).
 #[derive(Default)]
-pub(crate) struct State {
+struct State {
     unnamed: Option<Rc<RConn>>,
     named: BTreeMap<String, Rc<RConn>>,
     /// The unnamed connection is in use even while not connected (the
@@ -37,15 +75,14 @@ pub(crate) struct State {
     unnamed_in_use: Rc<Cell<bool>>,
 }
 
-/// Environment variables set by the session (regress.c `regress_setenv`),
-/// what libpq reads before the process environment.
-pub(crate) fn session_env(cx: &FnCx) -> impl Fn(&str) -> Option<String> {
-    let vars = cx
-        .io
-        .env
-        .map(|e| e.session.env_vars.borrow().clone())
-        .unwrap_or_default();
-    move |k: &str| vars.get(k).cloned()
+fn state(cx: &dyn Cx) -> Result<Rc<RefCell<State>>> {
+    let st = cx.session_state("dblink", &mut || Rc::new(RefCell::new(State::default())))?;
+    st.downcast::<RefCell<State>>().map_err(|_| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "dblink session state has the wrong type"
+        )
+    })
 }
 
 fn text(d: &Option<Datum>) -> String {
@@ -55,11 +92,11 @@ fn text(d: &Option<Datum>) -> String {
 }
 
 fn text_datum(s: &str) -> Datum {
-    Datum::from_bytes(s.as_bytes().to_vec())
+    Datum::from_bytes(s.as_bytes())
 }
 
-fn state<'a>(cx: &'a FnCx) -> Result<&'a RefCell<State>> {
-    Ok(&cx.env()?.session.dblink)
+fn flag(d: &Option<Datum>) -> bool {
+    d.as_ref().is_some_and(|d| d.as_bool())
 }
 
 /// `truncate_identifier`.
@@ -75,12 +112,12 @@ fn key(name: &str) -> String {
     n
 }
 
-fn by_name(cx: &FnCx, name: &str) -> Result<Option<Rc<RConn>>> {
+fn by_name(cx: &dyn Cx, name: &str) -> Result<Option<Rc<RConn>>> {
     Ok(state(cx)?.borrow().named.get(&key(name)).cloned())
 }
 
 /// `dblink_conn_not_avail`.
-fn not_avail(conname: Option<&str>) -> PgError {
+fn not_avail(conname: Option<&str>) -> Error {
     match conname {
         Some(c) => error!(
             sqlstate::CONNECTION_DOES_NOT_EXIST,
@@ -108,8 +145,9 @@ fn check_not_in_use(in_use: bool, conname: Option<&str>) -> Result<()> {
 }
 
 /// The unnamed connection, if connected, and whether it's in use.
-fn unnamed(cx: &FnCx) -> Result<(Option<Rc<RConn>>, bool)> {
-    let st = state(cx)?.borrow();
+fn unnamed(cx: &dyn Cx) -> Result<(Option<Rc<RConn>>, bool)> {
+    let st = state(cx)?;
+    let st = st.borrow();
     Ok((st.unnamed.clone(), st.unnamed_in_use.get()))
 }
 
@@ -131,7 +169,7 @@ impl Target {
 
 /// Resolve `conname_or_str` (`dblink_get_conn`): a named connection, or a
 /// new one from a server name or connection string.
-fn get_conn(cx: &FnCx, conname_or_str: &str) -> Result<(Target, Option<String>)> {
+fn get_conn(cx: &dyn Cx, conname_or_str: &str) -> Result<(Target, Option<String>)> {
     if let Some(r) = by_name(cx, conname_or_str)? {
         check_not_in_use(r.in_use.get(), Some(conname_or_str))?;
         return Ok((
@@ -149,7 +187,7 @@ fn get_conn(cx: &FnCx, conname_or_str: &str) -> Result<(Target, Option<String>)>
 
 /// Run `f`, which converts rows read from `t`, with `t` marked in use
 /// (`materializingResult`).
-fn converting<T>(cx: &FnCx, t: &Target, f: impl FnOnce() -> Result<T>) -> Result<T> {
+fn converting<T>(cx: &dyn Cx, t: &Target, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mark: Rc<Cell<bool>> = match t {
         Target::Persistent(_, true) => state(cx)?.borrow().unnamed_in_use.clone(),
         Target::Persistent(r, false) => {
@@ -167,31 +205,25 @@ fn converting<T>(cx: &FnCx, t: &Target, f: impl FnOnce() -> Result<T>) -> Result
 }
 
 /// `libpqsrv_connect` + the could-not-establish error.
-fn connect(cx: &FnCx, connstr: &str) -> Result<Conn> {
-    let env = session_env(cx);
-    Conn::connect(connstr, &env).map_err(|msg| {
+fn connect(cx: &dyn Cx, connstr: &str) -> Result<Conn> {
+    Conn::connect(connstr, &|k: &str| cx.env_var(k)).map_err(|msg| {
         error!(
             sqlstate::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
             "could not establish connection"
         )
-        .detail("%s", errors::args![msg.trim_end()])
+        .detail("%s", args![msg.trim_end()])
     })
 }
 
-/// `libpqsrv_check_proxy_conninfo`.
+/// `libpqsrv_check_proxy_conninfo`, in libpq's option order.
 fn check_proxy_conninfo(connstr: &str) -> Result<()> {
     let opts = pgclient::conninfo::parse(connstr).map_err(|e| {
         error!(
             sqlstate::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
             "could not establish connection"
         )
-        .detail("%s", errors::args![e.trim_end()])
+        .detail("%s", args![e.trim_end()])
     })?;
-    check_proxy_opts(&opts)
-}
-
-/// `libpqsrv_check_proxy_conninfo_opts`, in libpq's option order.
-pub(crate) fn check_proxy_opts(opts: &[(String, String)]) -> Result<()> {
     for o in pgclient::conninfo::OPTIONS {
         if opts.iter().any(|(k, _)| k == o.keyword) && !is_valid_proxy_option(o.keyword) {
             return Err(error!(
@@ -214,23 +246,9 @@ fn connstr_has_pw(connstr: &str) -> bool {
         .is_ok_and(|o| o.iter().any(|(k, v)| k == "password" && !v.is_empty()))
 }
 
-/// Whether the caller counts as superuser: `dblink_connect_u` is SECURITY
-/// DEFINER, so it runs as its (superuser) owner.
-fn superuser(cx: &FnCx) -> Result<bool> {
-    let env = cx.env()?;
-    Ok(env.superuser || DEFINER.with(Cell::get))
-}
-
-thread_local! {
-    /// Set while a SECURITY DEFINER dblink function runs as its owner.
-    // ponytail: the executor doesn't switch users for C functions; the
-    // definer variants set this for their call.
-    static DEFINER: Cell<bool> = const { Cell::new(false) };
-}
-
 /// `dblink_connstr_check`.
-fn connstr_check(cx: &FnCx, connstr: &str) -> Result<()> {
-    if superuser(cx)? || connstr_has_pw(connstr) {
+fn connstr_check(cx: &dyn Cx, connstr: &str) -> Result<()> {
+    if cx.superuser() || connstr_has_pw(connstr) {
         return Ok(());
     }
     Err(error!(
@@ -244,8 +262,8 @@ fn connstr_check(cx: &FnCx, connstr: &str) -> Result<()> {
 }
 
 /// `dblink_security_check`.
-fn security_check(cx: &FnCx, conn: &Conn, connstr: &str) -> Result<()> {
-    if superuser(cx)? || (conn.used_password() && connstr_has_pw(connstr)) {
+fn security_check(cx: &dyn Cx, conn: &Conn, connstr: &str) -> Result<()> {
+    if cx.superuser() || (conn.used_password() && connstr_has_pw(connstr)) {
         return Ok(());
     }
     Err(error!(
@@ -264,52 +282,41 @@ fn security_check(cx: &FnCx, conn: &Conn, connstr: &str) -> Result<()> {
 
 /// `get_connect_string`: the connection string of foreign server
 /// `servername`, if there is one.
-fn connect_string(cx: &FnCx, servername: &str) -> Result<Option<String>> {
-    let cat = cx.io.cat;
-    let Some(srv) = cat.server_by_name(&key(servername)) else {
+fn connect_string(cx: &dyn Cx, servername: &str) -> Result<Option<String>> {
+    let Some(srv) = cx.foreign_server_by_name(&key(servername))? else {
         return Ok(None);
     };
-    let env = cx.env()?;
-    let um = cat
-        .user_mapping(env.role, srv.oid)
-        .or_else(|| cat.user_mapping(0, srv.oid));
-    let Some(um) = um else {
+    let user = cx.current_user();
+    let Some(um) = cx.user_mapping_for(user, srv.oid)? else {
         return Err(error!(
             sqlstate::UNDEFINED_OBJECT,
             "user mapping not found for user \"%s\", server \"%s\"",
-            crate::foreigncmds::mapping_user_name(cat, env.role),
-            srv.srvname.as_str()
+            match user {
+                0 => "public".to_string(),
+                u => cx.role_name(u).unwrap_or_default(),
+            },
+            srv.name.as_str()
         ));
     };
-    if !cat.is_superuser(env.role)
-        && !cat.object_aclcheck(
-            catalog::PG_FOREIGN_SERVER_RELID,
-            srv.oid,
-            env.role,
-            catalog::ACL_USAGE,
-        )
-    {
+    let usage = cx.query(
+        "SELECT has_server_privilege($1, 'USAGE')",
+        &[(OID, Some(Datum::from_oid(srv.oid)))],
+        true,
+        0,
+    )?;
+    if usage.text(cx, 0, 0)?.as_deref() != Some("t") {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for foreign server %s",
-            srv.srvname.as_str()
+            srv.name.as_str()
         ));
     }
-    let fdw = cat.fdw_by_oid(srv.srvfdw);
+    // (the foreign-data wrapper's options are never valid here)
     let mut buf = String::new();
-    let lists = [
-        (
-            fdw.and_then(|f| f.fdwoptions.clone()),
-            catalog::PG_FOREIGN_DATA_WRAPPER,
-        ),
-        (srv.srvoptions.clone(), catalog::PG_FOREIGN_SERVER_RELID),
-        (um.umoptions.clone(), catalog::PG_USER_MAPPING),
-    ];
-    for (opts, context) in lists {
-        for o in opts.unwrap_or_default() {
-            let (k, v) = crate::fdw::untransform(&o);
-            if is_valid_option(&k, context) {
-                buf.push_str(&format!("{k}='{}' ", escape_param_str(&v)));
+    for (opts, mapping) in [(&srv.options, false), (&um.options, true)] {
+        for (k, v) in opts {
+            if is_valid_option(k, mapping) {
+                buf.push_str(&format!("{k}='{}' ", escape_param_str(v)));
             }
         }
     }
@@ -317,7 +324,7 @@ fn connect_string(cx: &FnCx, servername: &str) -> Result<Option<String>> {
 }
 
 /// `escape_param_str`.
-pub(crate) fn escape_param_str(s: &str) -> String {
+fn escape_param_str(s: &str) -> String {
     let mut o = String::new();
     for c in s.chars() {
         if c == '\\' || c == '\'' {
@@ -328,8 +335,9 @@ pub(crate) fn escape_param_str(s: &str) -> String {
     o
 }
 
-/// `is_valid_dblink_option`.
-fn is_valid_option(kw: &str, context: Oid) -> bool {
+/// `is_valid_dblink_option` of a server's (`mapping` false) or user
+/// mapping's option.
+fn is_valid_option(kw: &str, mapping: bool) -> bool {
     let Some(o) = pgclient::conninfo::option(kw) else {
         return false;
     };
@@ -337,46 +345,53 @@ fn is_valid_option(kw: &str, context: Oid) -> bool {
         return false;
     }
     if kw == "user" || o.dispchar.contains('*') {
-        context == catalog::PG_USER_MAPPING
+        mapping
     } else {
-        context == catalog::PG_FOREIGN_SERVER_RELID
+        !mapping
     }
 }
 
-/// `dblink_fdw_validator`.
-pub(crate) fn fdw_validator(
-    cat: &catalog::CatalogSnapshot,
-    _user: Oid,
-    _session: &crate::Session,
-    options: &[String],
-    context: Oid,
-) -> Result<()> {
-    let _ = cat;
-    for o in options {
-        let (k, v) = crate::fdw::untransform(o);
-        let scram = k == "use_scram_passthrough"
-            && (context == catalog::PG_FOREIGN_SERVER_RELID || context == catalog::PG_USER_MAPPING);
-        if !scram && !is_valid_option(&k, context) {
-            let valid: Vec<&str> = pgclient::conninfo::OPTIONS
+/// `dblink_fdw_validator(text[], oid)`: `context` is the class of the
+/// object the options are for (`pg_user_mapping` or `pg_foreign_server`;
+/// a foreign data wrapper's accept none).
+fn fdw_validator(_cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    const FOREIGN_SERVER: Oid = 1417;
+    const USER_MAPPING: Oid = 1418;
+    let items = match a.first().cloned().flatten() {
+        Some(d) => ext::array::Array::decode(d.as_bytes(), &ext::array::TEXT)?.items,
+        None => Vec::new(),
+    };
+    let context = a.get(1).cloned().flatten().map_or(0, |d| d.as_oid());
+    let items: Vec<String> = (items.iter().flatten())
+        .map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned())
+        .collect();
+    let valid = |k: &str| match context {
+        FOREIGN_SERVER => is_valid_option(k, false),
+        USER_MAPPING => is_valid_option(k, true),
+        _ => false,
+    };
+    for (k, v) in ext::fdw::parse_options(items.iter().map(String::as_str)) {
+        let scram =
+            k == "use_scram_passthrough" && (context == FOREIGN_SERVER || context == USER_MAPPING);
+        if !scram && !valid(&k) {
+            let names: Vec<&str> = pgclient::conninfo::OPTIONS
                 .iter()
                 .map(|o| o.keyword)
-                .filter(|k| is_valid_option(k, context))
+                .filter(|k| valid(k))
                 .collect();
-            return Err(crate::foreigncmds::invalid_option(
-                sqlstate::FDW_OPTION_NAME_NOT_FOUND,
-                &k,
-                &valid,
-            ));
+            let mut e = ext::fdw::invalid_option(&k, &names);
+            e.code = sqlstate::FDW_OPTION_NAME_NOT_FOUND;
+            return Err(e);
         }
         if scram {
             def_get_boolean(&k, &v)?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// `defGetBoolean` of a string option.
-pub(crate) fn def_get_boolean(name: &str, v: &str) -> Result<bool> {
+fn def_get_boolean(name: &str, v: &str) -> Result<bool> {
     match v.to_ascii_lowercase().as_str() {
         "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
         "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
@@ -390,7 +405,7 @@ pub(crate) fn def_get_boolean(name: &str, v: &str) -> Result<bool> {
 /// `dblink_res_error`: report remote error `res` as an ERROR (`fail`) or
 /// a NOTICE, with context "`what` on ... connection".
 fn res_error(
-    cx: &FnCx,
+    cx: &dyn Cx,
     conn: &Conn,
     conname: Option<&str>,
     res: &PgResult,
@@ -408,16 +423,16 @@ fn res_error(
     let mut e = if primary.is_empty() {
         error!(code, "could not obtain message string for remote error")
     } else {
-        error!(code, "%s", primary)
+        error!(code, "%s", primary.as_str())
     };
     if !fail {
-        e.severity = Severity::Notice;
+        e.level = Level::Notice;
     }
     if let Some(d) = res.field(b'D') {
-        e = e.detail("%s", errors::args![d]);
+        e = e.detail("%s", args![d]);
     }
     if let Some(h) = res.field(b'H') {
-        e = e.hint("%s", errors::args![h]);
+        e = e.hint("%s", args![h]);
     }
     let ours = match conname {
         Some(c) => format!("{what} on dblink connection named \"{c}\""),
@@ -427,19 +442,16 @@ fn res_error(
         Some(w) => format!("{w}\n{ours}"),
         None => ours,
     };
-    e.context = Some(Msg {
-        id: "%s",
-        args: errors::args![ctx],
-    });
+    e = e.context("%s", args![ctx]);
     if fail {
         return Err(e);
     }
-    cx.env()?.session.notices.borrow_mut().push(e);
+    cx.notice(e);
     Ok(())
 }
 
 /// `dblink_res_internalerror`.
-fn internal_error(conn: &Conn, what: &str) -> PgError {
+fn internal_error(conn: &Conn, what: &str) -> Error {
     error!(
         sqlstate::INTERNAL_ERROR,
         "%s: %s",
@@ -448,20 +460,37 @@ fn internal_error(conn: &Conn, what: &str) -> PgError {
     )
 }
 
+/// Run `f` with the remote session's DateStyle and IntervalStyle set
+/// (`applyRemoteGucs`), restoring them afterwards.
+fn with_remote_gucs<T>(cx: &dyn Cx, conn: &Conn, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut saved = Vec::new();
+    for name in ["DateStyle", "IntervalStyle"] {
+        let (Some(remote), Some(local)) = (conn.parameter_status(name), cx.guc(name)?) else {
+            continue;
+        };
+        if remote != local {
+            cx.set_guc(name, remote)?;
+            saved.push((name, local));
+        }
+    }
+    let r = f();
+    for (name, local) in saved.into_iter().rev() {
+        let _ = cx.set_guc(name, &local);
+    }
+    r
+}
+
+type Row = Vec<Option<Datum>>;
+
 /// The rows of `res` as values of the FROM clause's columns
 /// (`materializeResult`).
-fn materialize(cx: &FnCx, conn: &RefCell<Conn>, res: &PgResult) -> Result<Vec<Row>> {
+fn materialize(cx: &dyn Cx, conn: &RefCell<Conn>, res: &PgResult) -> Result<Vec<Row>> {
     if res.status == Status::CommandOk {
         // one text column with the command status
         return Ok(vec![vec![Some(text_datum(&res.tag))]]);
     }
-    if cx.coldefs.is_empty() && cx.rettype == catalog::pseudo::RECORD {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "function returning record called in context that cannot accept type record"
-        ));
-    }
-    if res.fields.len() != cx.coldefs.len() {
+    let cols = cx.result_columns()?;
+    if res.fields.len() != cols.len() {
         return Err(error!(
             sqlstate::DATATYPE_MISMATCH,
             "remote query result rowtype does not match the specified FROM clause rowtype"
@@ -470,65 +499,38 @@ fn materialize(cx: &FnCx, conn: &RefCell<Conn>, res: &PgResult) -> Result<Vec<Ro
     if res.rows.is_empty() {
         return Ok(Vec::new());
     }
-    let dt = remote_dt(cx.io.dt, &conn.borrow());
-    let io = IoCx {
-        cat: cx.io.cat,
-        sp: cx.io.sp,
-        cfg: cx.io.cfg,
-        dt: dt.as_ref().unwrap_or(cx.io.dt),
-        env: cx.io.env,
-    };
-    let mut out = Vec::with_capacity(res.rows.len());
-    for (r, row) in res.rows.iter().enumerate() {
-        let mut vals = Vec::with_capacity(row.len());
-        for (i, (_, typ, typmod)) in cx.coldefs.iter().enumerate() {
-            vals.push(match res.value(r, i) {
-                Some(s) => Some(typeio::input(&io, *typ, s, *typmod)?),
-                None => {
-                    typeio::input_null(&io, *typ)?;
-                    None
-                }
-            });
+    with_remote_gucs(cx, &conn.borrow(), || {
+        let mut out = Vec::with_capacity(res.rows.len());
+        for r in 0..res.rows.len() {
+            let mut vals = Vec::with_capacity(cols.len());
+            for (i, c) in cols.iter().enumerate() {
+                vals.push(match res.value(r, i) {
+                    Some(s) => Some(cx.type_input(c.typid, s, c.typmod)?),
+                    None => {
+                        cx.type_input_null(c.typid)?;
+                        None
+                    }
+                });
+            }
+            out.push(vals);
         }
-        out.push(vals);
-    }
-    Ok(out)
-}
-
-/// `applyRemoteGucs`: the local DateTimeConfig with the remote session's
-/// DateStyle and IntervalStyle, if they differ.
-fn remote_dt(dt: &types::DateTimeConfig, conn: &Conn) -> Option<types::DateTimeConfig> {
-    let ds = conn.parameter_status("DateStyle");
-    let is = conn.parameter_status("IntervalStyle");
-    let mut new = dt.clone();
-    if let Some(ds) = ds
-        && let Ok((s, o, _)) =
-            types::datetime::check_datestyle(ds, (dt.date_style, dt.date_order), "ISO, MDY")
-    {
-        new.date_style = s;
-        new.date_order = o;
-    }
-    if let Some(i) = is.and_then(types::datetime::interval_style) {
-        new.interval_style = i;
-    }
-    (new.date_style != dt.date_style
-        || new.date_order != dt.date_order
-        || new.interval_style != dt.interval_style)
-        .then_some(new)
+        Ok(out)
+    })
 }
 
 fn rows(v: Vec<Row>) -> Result<Rows> {
     Ok(Box::new(v.into_iter().map(Ok)))
 }
 
-fn is_bool(cx: &FnCx, i: usize) -> bool {
-    cx.argtypes.get(i) == Some(&BOOL)
+fn is_bool(cx: &dyn Cx, i: usize) -> bool {
+    cx.arg_type(i) == BOOL
 }
 
 // --- the SQL functions -----------------------------------------------------------------------
 
-/// `dblink_connect(text[, text])`.
-fn dblink_connect(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+/// `dblink_connect(text[, text])` (and `dblink_connect_u`, SECURITY DEFINER
+/// as its superuser owner).
+fn dblink_connect(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (connname, conname_or_str) = match a.len() {
         2 => (Some(text(&a[0])), text(&a[1])),
         _ => (None, text(&a[0])),
@@ -558,7 +560,8 @@ fn dblink_connect(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         new_xact: Cell::new(false),
         in_use: Cell::new(false),
     });
-    let mut st = state(cx)?.borrow_mut();
+    let st = state(cx)?;
+    let mut st = st.borrow_mut();
     match connname {
         Some(n) => {
             st.named.insert(key(&n), rc);
@@ -568,16 +571,8 @@ fn dblink_connect(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     Ok(Some(text_datum("OK")))
 }
 
-/// `dblink_connect_u`: as its SECURITY DEFINER owner.
-fn dblink_connect_u(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    DEFINER.with(|d| d.set(true));
-    let r = dblink_connect(cx, a);
-    DEFINER.with(|d| d.set(false));
-    r
-}
-
 /// `dblink_disconnect([text])`.
-fn dblink_disconnect(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_disconnect(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     if a.len() == 1 {
         let n = text(&a[0]);
         let r = by_name(cx, &n)?.ok_or_else(|| not_avail(Some(&n)))?;
@@ -596,7 +591,7 @@ fn dblink_disconnect(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 
 /// A persistent connection by name, or the unnamed one (`conname` None),
 /// checked available and not in use.
-fn persistent_conn(cx: &FnCx, conname: Option<&str>) -> Result<(Rc<RConn>, bool)> {
+fn persistent_conn(cx: &dyn Cx, conname: Option<&str>) -> Result<(Rc<RConn>, bool)> {
     match conname {
         Some(n) => {
             let r = by_name(cx, n)?.ok_or_else(|| not_avail(Some(n)))?;
@@ -613,22 +608,12 @@ fn persistent_conn(cx: &FnCx, conname: Option<&str>) -> Result<(Rc<RConn>, bool)
 }
 
 /// `dblink_open`.
-fn dblink_open(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_open(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (conname, curname, sql, fail) = match a.len() {
         2 => (None, text(&a[0]), text(&a[1]), true),
-        3 if is_bool(cx, 2) => (
-            None,
-            text(&a[0]),
-            text(&a[1]),
-            a[2].as_ref().unwrap().as_bool(),
-        ),
+        3 if is_bool(cx, 2) => (None, text(&a[0]), text(&a[1]), flag(&a[2])),
         3 => (Some(text(&a[0])), text(&a[1]), text(&a[2]), true),
-        _ => (
-            Some(text(&a[0])),
-            text(&a[1]),
-            text(&a[2]),
-            a[3].as_ref().unwrap().as_bool(),
-        ),
+        _ => (Some(text(&a[0])), text(&a[1]), text(&a[2]), flag(&a[3])),
     };
     let (rc, _) = persistent_conn(cx, conname.as_deref())?;
     let mut conn = rc.conn.borrow_mut();
@@ -653,16 +638,12 @@ fn dblink_open(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 /// `dblink_close`.
-fn dblink_close(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_close(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (conname, curname, fail) = match a.len() {
         1 => (None, text(&a[0]), true),
-        2 if is_bool(cx, 1) => (None, text(&a[0]), a[1].as_ref().unwrap().as_bool()),
+        2 if is_bool(cx, 1) => (None, text(&a[0]), flag(&a[1])),
         2 => (Some(text(&a[0])), text(&a[1]), true),
-        _ => (
-            Some(text(&a[0])),
-            text(&a[1]),
-            a[2].as_ref().unwrap().as_bool(),
-        ),
+        _ => (Some(text(&a[0])), text(&a[1]), flag(&a[2])),
     };
     let (rc, _) = persistent_conn(cx, conname.as_deref())?;
     let mut conn = rc.conn.borrow_mut();
@@ -686,21 +667,11 @@ fn dblink_close(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 /// `dblink_fetch`.
-fn dblink_fetch(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn dblink_fetch(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let int = |d: &Option<Datum>| d.as_ref().unwrap().as_i32();
     let (conname, curname, howmany, fail) = match a.len() {
-        4 => (
-            Some(text(&a[0])),
-            text(&a[1]),
-            int(&a[2]),
-            a[3].as_ref().unwrap().as_bool(),
-        ),
-        3 if is_bool(cx, 2) => (
-            None,
-            text(&a[0]),
-            int(&a[1]),
-            a[2].as_ref().unwrap().as_bool(),
-        ),
+        4 => (Some(text(&a[0])), text(&a[1]), int(&a[2]), flag(&a[3])),
+        3 if is_bool(cx, 2) => (None, text(&a[0]), int(&a[1]), flag(&a[2])),
         3 => (Some(text(&a[0])), text(&a[1]), int(&a[2]), true),
         _ => (None, text(&a[0]), int(&a[1]), true),
     };
@@ -726,14 +697,10 @@ fn dblink_fetch(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 }
 
 /// `dblink(...)`: `dblink_record_internal` synchronous.
-fn dblink_record(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn dblink_record(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let (first, sql, fail) = match a.len() {
-        3 => (
-            Some(text(&a[0])),
-            text(&a[1]),
-            a[2].as_ref().unwrap().as_bool(),
-        ),
-        2 if is_bool(cx, 1) => (None, text(&a[0]), a[1].as_ref().unwrap().as_bool()),
+        3 => (Some(text(&a[0])), text(&a[1]), flag(&a[2])),
+        2 if is_bool(cx, 1) => (None, text(&a[0]), flag(&a[1])),
         2 => (Some(text(&a[0])), text(&a[1]), true),
         _ => (None, text(&a[0]), true),
     };
@@ -759,27 +726,26 @@ fn dblink_record(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 }
 
 /// `dblink_send_query`.
-fn dblink_send_query(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_send_query(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let n = text(&a[0]);
     let (rc, _) = persistent_conn(cx, Some(&n))?;
     let mut conn = rc.conn.borrow_mut();
     let ok = conn.send_query(&text(&a[1]));
     if !ok {
-        let e = errors::report!(
+        cx.notice(report!(
             Notice,
             sqlstate::INTERNAL_ERROR,
             "could not send query: %s",
             conn.error_message().trim_end()
-        );
-        cx.env()?.session.notices.borrow_mut().push(e);
+        ));
     }
     Ok(Some(Datum::from_i32(ok as i32)))
 }
 
 /// `dblink_get_result`.
-fn dblink_get_result(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn dblink_get_result(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let n = text(&a[0]);
-    let fail = a.get(1).is_none_or(|d| d.as_ref().unwrap().as_bool());
+    let fail = a.get(1).is_none_or(flag);
     let (rc, _) = persistent_conn(cx, Some(&n))?;
     let t = Target::Persistent(rc.clone(), false);
     let Some(res) = rc.conn.borrow_mut().get_result() else {
@@ -800,7 +766,7 @@ fn dblink_get_result(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 }
 
 /// `dblink_get_connections`.
-fn dblink_get_connections(cx: &FnCx, _: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_get_connections(cx: &dyn Cx, _: &[Option<Datum>]) -> Result<Option<Datum>> {
     let names: Vec<Option<Datum>> = state(cx)?
         .borrow()
         .named
@@ -810,14 +776,13 @@ fn dblink_get_connections(cx: &FnCx, _: &[Option<Datum>]) -> Result<Option<Datum
     if names.is_empty() {
         return Ok(None);
     }
-    let e = typeio::elem_info(cx.io.cat, TEXT)?;
     Ok(Some(
-        types::array::Array::from_items(TEXT, names).encode(&e),
+        ext::array::Array::from_items(TEXT, names).encode(&ext::array::TEXT),
     ))
 }
 
 /// `dblink_is_busy`.
-fn dblink_is_busy(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_is_busy(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (rc, _) = persistent_conn(cx, Some(&text(&a[0])))?;
     let mut conn = rc.conn.borrow_mut();
     conn.consume_input();
@@ -825,7 +790,7 @@ fn dblink_is_busy(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 /// `dblink_cancel_query`.
-fn dblink_cancel_query(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_cancel_query(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (rc, _) = persistent_conn(cx, Some(&text(&a[0])))?;
     let msg = match rc.conn.borrow().cancel() {
         Ok(()) => "OK".to_string(),
@@ -835,7 +800,7 @@ fn dblink_cancel_query(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
 }
 
 /// `dblink_error_message`.
-fn dblink_error_message(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_error_message(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (rc, _) = persistent_conn(cx, Some(&text(&a[0])))?;
     let conn = rc.conn.borrow();
     let m = conn.error_message().trim_end();
@@ -843,14 +808,10 @@ fn dblink_error_message(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>>
 }
 
 /// `dblink_exec`.
-fn dblink_exec(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn dblink_exec(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (first, sql, fail) = match a.len() {
-        3 => (
-            Some(text(&a[0])),
-            text(&a[1]),
-            a[2].as_ref().unwrap().as_bool(),
-        ),
-        2 if is_bool(cx, 1) => (None, text(&a[0]), a[1].as_ref().unwrap().as_bool()),
+        3 => (Some(text(&a[0])), text(&a[1]), flag(&a[2])),
+        2 if is_bool(cx, 1) => (None, text(&a[0]), flag(&a[1])),
         2 => (Some(text(&a[0])), text(&a[1]), true),
         _ => (None, text(&a[0]), true),
     };
@@ -880,7 +841,7 @@ fn dblink_exec(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 /// `dblink_get_notify([text])`.
-fn dblink_get_notify(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn dblink_get_notify(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let conname = a.first().map(text);
     let (rc, _) = persistent_conn(cx, conname.as_deref())?;
     let mut conn = rc.conn.borrow_mut();
@@ -902,68 +863,61 @@ fn dblink_get_notify(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 // --- the local-table helpers -----------------------------------------------------------------
 
 /// `get_rel_from_relname`: the relation named by `name`.
-fn rel_from_name(cx: &FnCx, name: &str) -> Result<Oid> {
-    Ok(typeio::input(cx.io, typeio::oid::REGCLASS, name, -1)?.as_oid())
+fn rel_from_name(cx: &dyn Cx, name: &str) -> Result<Oid> {
+    Ok(cx.type_input(REGCLASS, name, -1)?.as_oid())
 }
 
 /// `generate_relation_name`.
-fn relation_name(cx: &FnCx, relid: Oid) -> Result<String> {
-    typeio::output(cx.io, typeio::oid::REGCLASS, &Datum::from_oid(relid))
+fn relation_name(cx: &dyn Cx, relid: Oid) -> Result<String> {
+    cx.type_output(REGCLASS, &Datum::from_oid(relid))
 }
 
 fn quote_ident(s: &str) -> String {
-    guc::quote_identifier(s, false)
+    ext::hooks::quote_identifier(s)
 }
 
 fn quote_literal(s: &str) -> String {
-    String::from_utf8_lossy(&types::quote_literal(s.as_bytes())).into_owned()
+    String::from_utf8_lossy(&ext::util::quote_literal(s.as_bytes())).into_owned()
 }
 
 /// `dblink_get_pkey`.
-fn dblink_get_pkey(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn dblink_get_pkey(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let relid = rel_from_name(cx, &text(&a[0]))?;
-    let cat = cx.io.cat;
-    let attrs = cat.attributes(relid);
-    let Some(ix) = cat.indexes_of(relid).into_iter().find(|i| i.indisprimary) else {
-        return rows(Vec::new());
-    };
-    let out = ix
-        .indkey
-        .iter()
-        .take(ix.indnkeyatts as usize)
-        .enumerate()
-        .map(|(i, k)| {
-            let name = attrs
-                .iter()
-                .find(|at| at.attnum == *k)
-                .map_or(String::new(), |at| at.attname.clone());
-            vec![Some(Datum::from_i32(i as i32 + 1)), Some(text_datum(&name))]
-        })
-        .collect();
-    rows(out)
+    let r = cx.query(
+        "SELECT k.ord::int4, a.attname::text \
+         FROM pg_index x, unnest(x.indkey::int2[]) WITH ORDINALITY k(attnum, ord) \
+         JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum \
+         WHERE x.indrelid = $1 AND x.indisprimary AND k.ord <= x.indnkeyatts \
+         ORDER BY k.ord",
+        &[(OID, Some(Datum::from_oid(relid)))],
+        true,
+        0,
+    )?;
+    rows(r.rows)
 }
 
-/// Columns by physical position: (name, type), `None` if dropped.
-type Columns = Vec<Option<(String, Oid)>>;
+/// The table's columns by physical position, `None` if dropped.
+type Columns = Vec<Option<String>>;
 
-/// The table's columns.
-fn columns(cx: &FnCx, relid: Oid) -> Columns {
-    let mut atts: Vec<_> = cx
-        .io
-        .cat
-        .attributes(relid)
-        .iter()
-        .filter(|a| a.attnum > 0)
-        .collect();
-    atts.sort_by_key(|a| a.attnum);
-    atts.into_iter()
-        .map(|a| (!a.attisdropped).then(|| (a.attname.clone(), a.atttypid)))
+fn columns(cx: &dyn Cx, relid: Oid) -> Result<Columns> {
+    let r = cx.query(
+        "SELECT attname::text, attisdropped FROM pg_attribute \
+         WHERE attrelid = $1 AND attnum > 0 ORDER BY attnum",
+        &[(OID, Some(Datum::from_oid(relid)))],
+        true,
+        0,
+    )?;
+    (0..r.rows.len())
+        .map(|i| {
+            let dropped = r.text(cx, i, 1)?.as_deref() == Some("t");
+            Ok(if dropped { None } else { r.text(cx, i, 0)? })
+        })
         .collect()
 }
 
 /// `validate_pkattnums`: 0-based physical columns.
-fn pkattnums(cx: &FnCx, cols: &[Option<(String, Oid)>], vec: &Datum, n: i32) -> Result<Vec<usize>> {
-    let s = typeio::output(cx.io, typeio::oid::INT2VECTOR, vec)?;
+fn pkattnums(cx: &dyn Cx, cols: &Columns, vec: &Datum, n: i32) -> Result<Vec<usize>> {
+    let s = cx.type_output(INT2VECTOR, vec)?;
     let given: Vec<i32> = s
         .split_whitespace()
         .filter_map(|x| x.parse().ok())
@@ -998,9 +952,8 @@ fn pkattnums(cx: &FnCx, cols: &[Option<(String, Oid)>], vec: &Datum, n: i32) -> 
 }
 
 /// `get_text_array_contents`.
-fn text_array(cx: &FnCx, d: &Datum) -> Result<Vec<Option<String>>> {
-    let e = typeio::elem_info(cx.io.cat, TEXT)?;
-    let a = types::array::Array::decode(d.as_bytes(), &e)?;
+fn text_array(d: &Datum) -> Result<Vec<Option<String>>> {
+    let a = ext::array::Array::decode(d.as_bytes(), &ext::array::TEXT)?;
     Ok(a.items
         .iter()
         .map(|i| {
@@ -1010,7 +963,7 @@ fn text_array(cx: &FnCx, d: &Datum) -> Result<Vec<Option<String>>> {
         .collect())
 }
 
-fn key_count_error(source: bool) -> PgError {
+fn key_count_error(source: bool) -> Error {
     if source {
         error!(
             sqlstate::ARRAY_SUBSCRIPT_ERROR,
@@ -1025,11 +978,11 @@ fn key_count_error(source: bool) -> PgError {
 }
 
 /// `col = 'v'` / `col IS NULL` joined by AND.
-fn key_quals(cols: &[Option<(String, Oid)>], pk: &[usize], vals: &[Option<String>]) -> String {
+fn key_quals(cols: &Columns, pk: &[usize], vals: &[Option<String>]) -> String {
     pk.iter()
         .zip(vals)
         .map(|(&k, v)| {
-            let name = quote_ident(&cols[k].as_ref().unwrap().0);
+            let name = quote_ident(cols[k].as_ref().unwrap());
             match v {
                 Some(v) => format!("{name} = {}", quote_literal(v)),
                 None => format!("{name} IS NULL"),
@@ -1041,16 +994,16 @@ fn key_quals(cols: &[Option<(String, Oid)>], pk: &[usize], vals: &[Option<String
 
 /// `get_tuple_of_interest`: the row's columns as text, by physical
 /// position.
-fn tuple_of_interest(
-    cx: &FnCx,
+fn source_row(
+    cx: &dyn Cx,
     relid: Oid,
-    cols: &[Option<(String, Oid)>],
+    cols: &Columns,
     pk: &[usize],
     src: &[Option<String>],
-) -> Result<Option<Vec<Option<String>>>> {
+) -> Result<Vec<Option<String>>> {
     let list: Vec<String> = cols
         .iter()
-        .map(|c| c.as_ref().map_or("NULL".into(), |(n, _)| quote_ident(n)))
+        .map(|c| c.as_ref().map_or("NULL".into(), |n| quote_ident(n)))
         .collect();
     let sql = format!(
         "SELECT {} FROM {} WHERE {}",
@@ -1058,46 +1011,20 @@ fn tuple_of_interest(
         relation_name(cx, relid)?,
         key_quals(cols, pk, src)
     );
-    let spi = crate::spi::Spi::from_io(cx.io).ok_or_else(|| {
-        error!(
-            sqlstate::INTERNAL_ERROR,
-            "function needs a session but has none"
-        )
-    })?;
-    let r = spi.execute_oneshot(
-        &sql,
-        parser::RawParseMode::Default,
-        None,
-        &[],
-        0,
-        &mut |_, _| Ok(()),
-    )?;
+    let r = cx.query(&sql, &[], true, 0)?;
     if r.rows.len() > 1 {
         return Err(error!(
             sqlstate::CARDINALITY_VIOLATION,
             "source criteria matched more than one record"
         ));
     }
-    let Some(row) = r.rows.into_iter().next() else {
-        return Ok(None);
-    };
-    let cat = spi.catalog()?;
-    row.iter()
-        .zip(&r.columns)
-        .map(|(v, c)| v.as_ref().map(|d| spi.output(&cat, c.typ, d)).transpose())
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
-}
-
-fn source_row(
-    cx: &FnCx,
-    relid: Oid,
-    cols: &[Option<(String, Oid)>],
-    pk: &[usize],
-    src: &[Option<String>],
-) -> Result<Vec<Option<String>>> {
-    tuple_of_interest(cx, relid, cols, pk, src)?
-        .ok_or_else(|| error!(sqlstate::CARDINALITY_VIOLATION, "source row not found"))
+    if r.rows.is_empty() {
+        return Err(error!(
+            sqlstate::CARDINALITY_VIOLATION,
+            "source row not found"
+        ));
+    }
+    (0..r.columns.len()).map(|c| r.text(cx, 0, c)).collect()
 }
 
 /// The value of physical column `i`: the target key value for key
@@ -1111,9 +1038,9 @@ fn value_of(i: usize, pk: &[usize], tgt: &[Option<String>], row: &[Option<String
 }
 
 /// The common arguments of the build_sql functions.
-fn build_args(cx: &FnCx, a: &[Option<Datum>]) -> Result<(Oid, Columns, Vec<usize>)> {
+fn build_args(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<(Oid, Columns, Vec<usize>)> {
     let relid = rel_from_name(cx, &text(&a[0]))?;
-    let cols = columns(cx, relid);
+    let cols = columns(cx, relid)?;
     let pk = pkattnums(
         cx,
         &cols,
@@ -1123,19 +1050,27 @@ fn build_args(cx: &FnCx, a: &[Option<Datum>]) -> Result<(Oid, Columns, Vec<usize
     Ok((relid, cols, pk))
 }
 
-/// `dblink_build_sql_insert`.
-fn build_sql_insert(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let (relid, cols, pk) = build_args(cx, a)?;
-    let src = text_array(cx, a[3].as_ref().unwrap())?;
+type Vals = Vec<Option<String>>;
+
+/// The source and target key arrays, checked against the key length.
+fn key_arrays(a: &[Option<Datum>], pk: &[usize]) -> Result<(Vals, Vals)> {
+    let src = text_array(a[3].as_ref().unwrap())?;
     if src.len() != pk.len() {
         return Err(key_count_error(true));
     }
-    let tgt = text_array(cx, a[4].as_ref().unwrap())?;
+    let tgt = text_array(a[4].as_ref().unwrap())?;
     if tgt.len() != pk.len() {
         return Err(key_count_error(false));
     }
+    Ok((src, tgt))
+}
+
+/// `dblink_build_sql_insert`.
+fn build_sql_insert(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let (relid, cols, pk) = build_args(cx, a)?;
+    let (src, tgt) = key_arrays(a, &pk)?;
     let row = source_row(cx, relid, &cols, &pk, &src)?;
-    let names: Vec<String> = cols.iter().flatten().map(|(n, _)| quote_ident(n)).collect();
+    let names: Vec<String> = cols.iter().flatten().map(|n| quote_ident(n)).collect();
     let vals: Vec<String> = (0..cols.len())
         .filter(|&i| cols[i].is_some())
         .map(|i| value_of(i, &pk, &tgt, &row))
@@ -1150,9 +1085,9 @@ fn build_sql_insert(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 /// `dblink_build_sql_delete`.
-fn build_sql_delete(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn build_sql_delete(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (relid, cols, pk) = build_args(cx, a)?;
-    let tgt = text_array(cx, a[3].as_ref().unwrap())?;
+    let tgt = text_array(a[3].as_ref().unwrap())?;
     if tgt.len() != pk.len() {
         return Err(key_count_error(false));
     }
@@ -1165,20 +1100,13 @@ fn build_sql_delete(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 /// `dblink_build_sql_update`.
-fn build_sql_update(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+fn build_sql_update(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (relid, cols, pk) = build_args(cx, a)?;
-    let src = text_array(cx, a[3].as_ref().unwrap())?;
-    if src.len() != pk.len() {
-        return Err(key_count_error(true));
-    }
-    let tgt = text_array(cx, a[4].as_ref().unwrap())?;
-    if tgt.len() != pk.len() {
-        return Err(key_count_error(false));
-    }
+    let (src, tgt) = key_arrays(a, &pk)?;
     let row = source_row(cx, relid, &cols, &pk, &src)?;
     let sets: Vec<String> = (0..cols.len())
         .filter_map(|i| {
-            let (n, _) = cols[i].as_ref()?;
+            let n = cols[i].as_ref()?;
             Some(format!(
                 "{} = {}",
                 quote_ident(n),
@@ -1193,33 +1121,4 @@ fn build_sql_update(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         key_quals(&cols, &pk, &tgt)
     );
     Ok(Some(text_datum(&sql)))
-}
-
-/// The function for C symbol `prosrc` of the dblink library; `secdef`:
-/// declared SECURITY DEFINER.
-pub(crate) fn native(prosrc: &str, secdef: bool) -> Option<Native> {
-    Some(match prosrc {
-        "dblink_connect" if secdef => Native::Scalar(dblink_connect_u),
-        "dblink_connect" => Native::Scalar(dblink_connect),
-        "dblink_disconnect" => Native::Scalar(dblink_disconnect),
-        "dblink_open" => Native::Scalar(dblink_open),
-        "dblink_close" => Native::Scalar(dblink_close),
-        "dblink_fetch" => Native::Set(dblink_fetch),
-        "dblink_record" => Native::Set(dblink_record),
-        "dblink_exec" => Native::Scalar(dblink_exec),
-        "dblink_get_pkey" => Native::Set(dblink_get_pkey),
-        "dblink_build_sql_insert" => Native::Scalar(build_sql_insert),
-        "dblink_build_sql_delete" => Native::Scalar(build_sql_delete),
-        "dblink_build_sql_update" => Native::Scalar(build_sql_update),
-        "dblink_send_query" => Native::Scalar(dblink_send_query),
-        "dblink_get_result" => Native::Set(dblink_get_result),
-        "dblink_get_connections" => Native::Scalar(dblink_get_connections),
-        "dblink_is_busy" => Native::Scalar(dblink_is_busy),
-        "dblink_cancel_query" => Native::Scalar(dblink_cancel_query),
-        "dblink_error_message" => Native::Scalar(dblink_error_message),
-        "dblink_get_notify" => Native::Set(dblink_get_notify),
-        // ponytail: current_query() is not tracked; NULL like a caller with no query text
-        "dblink_current_query" => Native::Scalar(|_, _| Ok(None)),
-        _ => return None,
-    })
 }

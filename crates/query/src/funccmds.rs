@@ -545,7 +545,16 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn superuser(&self) -> bool {
-        self.env().is_ok_and(|e| e.superuser)
+        // a SECURITY DEFINER function runs as its owner (the executor does
+        // not switch users for extension functions)
+        self.env().is_ok_and(|e| {
+            e.superuser
+                || self.io().is_ok_and(|io| {
+                    io.cat
+                        .proc(self.funcid)
+                        .is_some_and(|p| p.prosecdef && io.cat.is_superuser(p.proowner))
+                })
+        })
     }
 
     fn storage(&self) -> ext::Result<&dyn ext::storage::Storage> {
@@ -3307,7 +3316,6 @@ fn validate(
             } else if contrib::is_module(module) {
                 contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()
-                    || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

@@ -89,7 +89,6 @@ mod comment;
 mod constraints;
 mod conversioncmds;
 mod crypt;
-mod dblink;
 mod extstats_build;
 mod locmds;
 pub mod modules;
@@ -478,8 +477,6 @@ pub struct Session {
     /// A parallel worker's session (`IsParallelWorker`): it starts no
     /// workers of its own.
     pub(crate) parallel_worker: bool,
-    /// contrib/dblink's connections.
-    pub(crate) dblink: RefCell<dblink::State>,
     /// Environment variables the session set (regress.c `regress_setenv`):
     /// what its libpq connections see.
     pub(crate) env_vars: RefCell<std::collections::HashMap<String, String>>,
