@@ -460,26 +460,6 @@ fn internal_error(conn: &Conn, what: &str) -> Error {
     )
 }
 
-/// Run `f` with the remote session's DateStyle and IntervalStyle set
-/// (`applyRemoteGucs`), restoring them afterwards.
-fn with_remote_gucs<T>(cx: &dyn Cx, conn: &Conn, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let mut saved = Vec::new();
-    for name in ["DateStyle", "IntervalStyle"] {
-        let (Some(remote), Some(local)) = (conn.parameter_status(name), cx.guc(name)?) else {
-            continue;
-        };
-        if remote != local {
-            cx.set_guc(name, remote)?;
-            saved.push((name, local));
-        }
-    }
-    let r = f();
-    for (name, local) in saved.into_iter().rev() {
-        let _ = cx.set_guc(name, &local);
-    }
-    r
-}
-
 type Row = Vec<Option<Datum>>;
 
 /// The rows of `res` as values of the FROM clause's columns
@@ -499,13 +479,22 @@ fn materialize(cx: &dyn Cx, conn: &RefCell<Conn>, res: &PgResult) -> Result<Vec<
     if res.rows.is_empty() {
         return Ok(Vec::new());
     }
-    with_remote_gucs(cx, &conn.borrow(), || {
+    // applyRemoteGucs: the values read under the remote DateStyle and IntervalStyle
+    let owned: Vec<(&str, String)> = {
+        let conn = conn.borrow();
+        ["DateStyle", "IntervalStyle"]
+            .into_iter()
+            .filter_map(|n| Some((n, conn.parameter_status(n)?.to_string())))
+            .collect()
+    };
+    let settings: Vec<(&str, &str)> = owned.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    {
         let mut out = Vec::with_capacity(res.rows.len());
         for r in 0..res.rows.len() {
             let mut vals = Vec::with_capacity(cols.len());
             for (i, c) in cols.iter().enumerate() {
                 vals.push(match res.value(r, i) {
-                    Some(s) => Some(cx.type_input(c.typid, s, c.typmod)?),
+                    Some(s) => Some(cx.type_input_under(c.typid, s, c.typmod, &settings)?),
                     None => {
                         cx.type_input_null(c.typid)?;
                         None
@@ -515,7 +504,7 @@ fn materialize(cx: &dyn Cx, conn: &RefCell<Conn>, res: &PgResult) -> Result<Vec<
             out.push(vals);
         }
         Ok(out)
-    })
+    }
 }
 
 fn rows(v: Vec<Row>) -> Result<Rows> {

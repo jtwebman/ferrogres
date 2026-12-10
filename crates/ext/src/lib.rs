@@ -860,6 +860,18 @@ pub trait Cx {
     fn type_input(&self, _typ: Oid, _s: &str, _typmod: i32) -> Result<Datum> {
         Err(needs_session())
     }
+    /// [`Cx::type_input`] with some date/time settings changed for the
+    /// conversion only (`applyRemoteGucs`): `settings` are `(name, value)`
+    /// of `DateStyle` and `IntervalStyle` (others are ignored).
+    fn type_input_under(
+        &self,
+        _typ: Oid,
+        _s: &str,
+        _typmod: i32,
+        _settings: &[(&str, &str)],
+    ) -> Result<Datum> {
+        Err(needs_session())
+    }
     /// What `typ`'s input function does with NULL (a domain's NOT NULL).
     fn type_input_null(&self, _typ: Oid) -> Result<()> {
         Err(needs_session())

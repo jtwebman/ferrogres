@@ -460,6 +460,44 @@ impl ext::Cx for ExtCx<'_, '_> {
             .map(|d| ext::host::datum(&d))
     }
 
+    fn type_input_under(
+        &self,
+        typ: Oid,
+        s: &str,
+        typmod: i32,
+        settings: &[(&str, &str)],
+    ) -> ext::Result<ext::Datum> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let mut dt = io.dt.clone();
+            for (name, v) in settings {
+                if name.eq_ignore_ascii_case("DateStyle") {
+                    if let Ok((st, o, _)) = types::datetime::check_datestyle(
+                        v,
+                        (io.dt.date_style, io.dt.date_order),
+                        "ISO, MDY",
+                    ) {
+                        dt.date_style = st;
+                        dt.date_order = o;
+                    }
+                } else if name.eq_ignore_ascii_case("IntervalStyle")
+                    && let Some(i) = types::datetime::interval_style(v)
+                {
+                    dt.interval_style = i;
+                }
+            }
+            let under = crate::exec::typeio::IoCx {
+                cat: io.cat,
+                sp: io.sp,
+                cfg: io.cfg,
+                dt: &dt,
+                env: io.env,
+            };
+            crate::exec::typeio::input(&under, typ, s, typmod)
+        })())
+        .map(|d| ext::host::datum(&d))
+    }
+
     fn type_input_null(&self, typ: Oid) -> ext::Result<()> {
         ext::host::result(
             self.io()
