@@ -1095,7 +1095,8 @@ fn on_conflict_update(
         };
     let hot = hot_ok && newtid.0 == tid.0;
     cx.stat(|s, n| s.count_update(t.rel.oid, n, hot, newtid.0 != tid.0));
-    crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &new, newtid, (hot, summarized))?;
+    let set = &c.set_cols;
+    crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &new, newtid, (hot, summarized), set)?;
     if let Some(rt) = &t.trigs {
         after.add(
             cx,
@@ -3034,7 +3035,11 @@ impl<'c> Mt<'c, '_> {
             self.mine.insert((t.rel.oid, o));
         }
         if operation != CmdType::Delete && spec.is_none() {
-            crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &wrow, tid, hot)?;
+            let set = match operation {
+                CmdType::Update => upd.unwrap_or(&[]),
+                _ => &[],
+            };
+            crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &wrow, tid, hot, set)?;
         }
         if let Some(rt) = trig {
             let new = (operation != CmdType::Delete).then_some(&wrow);

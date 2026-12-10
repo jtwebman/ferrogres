@@ -711,7 +711,7 @@ fn plan(
 }
 
 /// `HeapTupleHeaderAdvanceConflictHorizon`.
-fn advance_horizon(c: &Cluster, t: &HeapTuple, h: &mut TransactionId) -> Result<()> {
+pub(crate) fn advance_horizon(c: &Cluster, t: &HeapTuple, h: &mut TransactionId) -> Result<()> {
     let xmin = xmin_of(t);
     let xmax = heap::update_xid(t, c)?;
     let committed = t.infomask & crate::heap::HEAP_XMIN_COMMITTED != 0
@@ -917,7 +917,6 @@ pub(crate) fn set_hints(
     rel: RelFileLocator,
     blk: u32,
 ) -> Result<bool> {
-    const XLOG_FPI_FOR_HINT: u8 = 0xA0;
     let p = pool.lock_page(&c.smgr, rel, Fork::Main, blk)?;
     let mut sets = Vec::new();
     for off in 1..=page::max_offset(&p[..]) {
@@ -939,6 +938,21 @@ pub(crate) fn set_hints(
     for (s, m) in sets {
         p[s + 20..s + 22].copy_from_slice(&m.to_le_bytes());
     }
+    mark_dirty_hint(pool, c, rel, blk)
+}
+
+/// `MarkBufferDirtyHint` of block `blk` of `rel`, held for change and
+/// changed only by hints: with checksums, the first hint after a
+/// checkpoint logs the page (`XLogSaveBufferForHint`, `FPI_FOR_HINT`);
+/// otherwise hints aren't logged. Whether it logged.
+pub(crate) fn mark_dirty_hint(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+) -> Result<bool> {
+    const XLOG_FPI_FOR_HINT: u8 = 0xA0;
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     if c.checksums() && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))? {
         let mut r = Record::new(xlog::RM_XLOG_ID, XLOG_FPI_FOR_HINT, 0);
         r.block(

@@ -4803,6 +4803,7 @@ fn vacuum_files() {
         want.contains("1733 | 2765633")
             && deleted
             && want.contains(" d_id |")
+            && want.contains(" bp_k  |     2 |")
             && !want.contains("ERROR"),
         "{want}"
     );
@@ -10142,11 +10143,17 @@ fn vacuum_wal_records_match_stock() {
         "-c",
         "insert into vm select g, md5(g::text) from generate_series(1, 1000) g",
         "-c",
-        "create table vr (a int4, b text) with (fillfactor = 70, autovacuum_enabled = off)",
+        "create table vr (a int4, b text) with (autovacuum_enabled = off)",
         "-c",
         "insert into vr select g, md5(g::text) from generate_series(1, 3000) g",
         "-c",
         "create index vr_a on vr (a)",
+        "-c",
+        "create table vb (a int4, b int4, t text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vb select g, 0, md5(g::text) from generate_series(1, 2000) g",
+        "-c",
+        "create index vb_a on vb (a)",
     ];
     // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
     // so VACUUM freezes them too. vw's and vn's deletes come after the
@@ -10211,6 +10218,25 @@ fn vacuum_wal_records_match_stock() {
         "update vr set b = 'y' where a % 13 = 0",
         "-c",
         "select count(*) from vr where b <> ''",
+        // P1-359: non-HOT updates leaving vb_a unchanged delete the old
+        // versions bottom-up before a split (Btree DELETE); LP_DEAD entries
+        // an index scan set go with the dead entries of their heap blocks
+        // (simple deletion)
+        "-c",
+        "update vb set b = b + 1 where a <= 300",
+        "-c",
+        "update vb set b = b + 1 where a <= 300",
+        "-c",
+        "update vb set b = b + 1 where a <= 300",
+        "-c",
+        "update vb set b = b + 1 where a <= 300",
+        "-c",
+        "delete from vb where a between 1200 and 1300",
+        "-c",
+        "set enable_seqscan = off; set enable_bitmapscan = off; \
+         select count(*) from vb where a between 1200 and 1300",
+        "-c",
+        "insert into vb select g, 1, 'z' from generate_series(1200, 1400) g",
     ];
     let mut dumps = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
@@ -10266,6 +10292,10 @@ fn vacuum_wal_records_match_stock() {
             dumps[0]
         );
     }
+    assert!(
+        (dumps[0].lines()).any(|l| l.starts_with("Btree ") && l.ends_with(" DELETE")),
+        "stock has no Btree DELETE"
+    );
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
     restart(&bin, &mut stock, true);
     start_stock_on(&bin, &ours);

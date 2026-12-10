@@ -1585,18 +1585,17 @@ impl Transaction {
     }
 
     /// `heap_hot_search_buffer`'s `all_dead` for an index entry pointing
-    /// at `tid`: the tuple there is dead to every transaction
-    /// (`HeapTupleIsSurelyDead`), so the entry can be killed.
+    /// at `tid` (none of whose HOT chain is visible): every member of the
+    /// chain is dead to every transaction (`HeapTupleIsSurelyDead`), or
+    /// pruned away, so the entry can be killed.
     pub fn surely_dead(&self, rel: RelFileLocator, tid: heap::Tid) -> Result<bool> {
-        let Some(t) = crate::heapam::read_tuple(&self.cluster, rel, tid)? else {
-            return Ok(false);
-        };
-        if t.infomask2 & heap::HEAP_HOT_UPDATED != 0 {
-            return Ok(false); // a later chain member may be live
-        }
         // HeapTupleIsSurelyDead with GlobalVisTestFor(rel)
         let oldest = (self.cluster).removable_horizon(rel, self.top_xid_if_any().unwrap_or(0));
-        Ok(heap::satisfies_vacuum(&t, &self.cluster, oldest)? == heap::VacStatus::Dead)
+        let c = &self.cluster;
+        let not_dead = |t: &heap::HeapTuple| {
+            Ok(heap::satisfies_vacuum(t, c, oldest)? != heap::VacStatus::Dead)
+        };
+        Ok(crate::heapam::hot_search(c, rel, tid, not_dead)?.is_none())
     }
 
     /// Create a relation's main fork, removed again if we abort

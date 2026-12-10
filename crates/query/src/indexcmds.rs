@@ -1812,6 +1812,9 @@ pub(crate) struct IndexInfo {
     /// The heap columns the index reads (key and INCLUDE columns, those
     /// of its expressions and predicate; 0: the whole row).
     cols: Vec<i16>,
+    /// Key, INCLUDE and expression columns (not the predicate's): an
+    /// UPDATE setting none of them hints `indexUnchanged`.
+    hint_cols: Vec<i16>,
 }
 
 /// `ii_ExclusionOps` / `ii_ExclusionStrats` / `ii_WithoutOverlaps`.
@@ -1946,7 +1949,11 @@ fn index_info(
         None => None,
     };
     let mut ix_cols: Vec<i16> = ind.indkey.iter().copied().filter(|&a| a != 0).collect();
-    for e in exprs.iter().chain(&pred_node) {
+    for e in &exprs {
+        var_attnos(e, &mut ix_cols);
+    }
+    let hint_cols = ix_cols.clone();
+    if let Some(e) = &pred_node {
         var_attnos(e, &mut ix_cols);
     }
     let heap = ind.indrelid;
@@ -2049,6 +2056,7 @@ fn index_info(
         schema,
         deferred: !ind.indimmediate,
         cols: ix_cols,
+        hint_cols,
     })
 }
 
@@ -2356,7 +2364,7 @@ pub(crate) fn insert_entries(
     row: &Row,
     tid: Tid,
 ) -> Result<()> {
-    insert_entries_of(cx, heap, indexes.iter(), row, tid, None).map(drop)
+    insert_entries_of(cx, heap, indexes.iter(), row, tid, None, None).map(drop)
 }
 
 /// `ExecInsertIndexTuples` with `EIIT_NO_DUPE_ERROR` (a speculative
@@ -2370,12 +2378,13 @@ pub(crate) fn insert_entries_spec(
     tid: Tid,
     arbiters: &[Oid],
 ) -> Result<bool> {
-    insert_entries_of(cx, heap, indexes.iter(), row, tid, Some(arbiters))
+    insert_entries_of(cx, heap, indexes.iter(), row, tid, Some(arbiters), None)
 }
 
 /// The index entries of an updated row's new version `tid`: none if the
 /// update was HOT, but in the summarizing indexes if `summarized` (their
-/// columns changed); else all (`TU_UpdateIndexes`).
+/// columns changed); else all (`TU_UpdateIndexes`). `updated`: the
+/// columns the UPDATE sets, by attno - 1 (`ExecGetAllUpdatedCols`).
 pub(crate) fn update_entries(
     cx: &ExecCx,
     heap: RelFileLocator,
@@ -2383,12 +2392,19 @@ pub(crate) fn update_entries(
     row: &Row,
     tid: Tid,
     (hot, summarized): (bool, bool),
+    updated: &[bool],
 ) -> Result<()> {
     let all = !hot;
     let ixs = indexes
         .iter()
         .filter(|ix| all || summarized && ix.brin.is_some());
-    insert_entries_of(cx, heap, ixs, row, tid, None).map(drop)
+    insert_entries_of(cx, heap, ixs, row, tid, None, Some(updated)).map(drop)
+}
+
+/// `index_unchanged_by_update`: the UPDATE sets none of the columns the
+/// index's keys, INCLUDE columns or expressions read.
+fn index_unchanged_by_update(ix: &IndexInfo, updated: &[bool]) -> bool {
+    !(ix.hint_cols.iter()).any(|&a| a > 0 && updated.get(a as usize - 1) == Some(&true))
 }
 
 fn insert_entries_of<'i>(
@@ -2398,6 +2414,7 @@ fn insert_entries_of<'i>(
     row: &Row,
     tid: Tid,
     arbiters: Option<&[Oid]>,
+    updated: Option<&[bool]>,
 ) -> Result<bool> {
     let mut spec_conflict = false;
     for ix in indexes {
@@ -2464,6 +2481,7 @@ fn insert_entries_of<'i>(
                 &values,
                 tid,
                 ix.bt.unique && !ix.deferred,
+                updated.is_some_and(|u| index_unchanged_by_update(ix, u)),
                 &dup,
             )?;
         }

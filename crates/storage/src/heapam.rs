@@ -123,17 +123,28 @@ pub fn hot_search(
     c: &Cluster,
     rel: RelFileLocator,
     (blk, off): Tid,
-    mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
+    visible: impl FnMut(&HeapTuple) -> Result<bool>,
 ) -> Result<Option<HeapTuple>> {
     if blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
     let mut p = Box::new([0u8; BLCKSZ]);
     c.buffers.read(&c.smgr, rel, Fork::Main, blk, &mut p)?;
-    let max = if page::is_new(&p[..]) {
+    hot_search_page(c, rel, &p[..], (blk, off), visible)
+}
+
+/// [`hot_search`] on a copy `p` of block `blk`.
+pub(crate) fn hot_search_page(
+    c: &Cluster,
+    rel: RelFileLocator,
+    p: &[u8],
+    (blk, off): Tid,
+    mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
+) -> Result<Option<HeapTuple>> {
+    let max = if page::is_new(p) {
         0
     } else {
-        page::max_offset(&p[..])
+        page::max_offset(p)
     };
     let mut off = off;
     let mut at_chain_start = true;
@@ -143,7 +154,7 @@ pub fn hot_search(
         if off == 0 || off > max {
             break;
         }
-        let lp = page::item_id(&p[..], off);
+        let lp = page::item_id(p, off);
         if lp.flags == page::LP_REDIRECT && at_chain_start {
             off = lp.off;
             at_chain_start = false;
