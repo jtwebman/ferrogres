@@ -8374,10 +8374,13 @@ impl Planner<'_, '_> {
             }
         }
         for (&rti, set) in &mut self.needed {
-            let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
-                continue;
+            let mut cols = match self.q.rte(rti).kind {
+                RteKind::Relation { relid, .. } => {
+                    crate::generated::virtual_columns(self.cat, relid).unwrap_or_default()
+                }
+                RteKind::Function { .. } => Vec::new(),
+                _ => continue,
             };
-            let mut cols = crate::generated::virtual_columns(self.cat, relid).unwrap_or_default();
             for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
                 cols.push((p.attno, p.expr.clone()));
             }
@@ -8487,8 +8490,11 @@ impl Planner<'_, '_> {
         let Some((out, exprs)) = self.virt.get(&rti) else {
             return scan;
         };
-        let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
-            return scan;
+        // (a function scan's too: set_function_size_estimates' reltarget)
+        let relid = match self.q.rte(rti).kind {
+            RteKind::Relation { relid, .. } => relid,
+            RteKind::Function { .. } => 0,
+            _ => return scan,
         };
         // the reltarget: Vars (whole-row ones too) in order of appearance
         // (build_base_rel_tlists), then the PlaceHolderVars
@@ -8520,7 +8526,7 @@ impl Planner<'_, '_> {
             .map(|&a| match exprs.iter().find(|e| e.0 == a) {
                 Some((_, e)) => e.clone(),
                 None => {
-                    let att = self.cat.attribute(relid, a);
+                    let att = (relid != 0).then(|| self.cat.attribute(relid, a)).flatten();
                     crate::analyze::var(
                         rti,
                         a,

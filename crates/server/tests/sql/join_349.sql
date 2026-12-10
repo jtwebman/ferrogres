@@ -355,3 +355,21 @@ from j9_q i8
   right join (select false as z) ss3 on true,
   lateral (select i8.q2 as q2l where x limit 1) ss4
 where i8.q2 = 123;
+-- a lateral PlaceHolderVar evaluated at a function scan: the LATERAL
+-- subquery is pulled up, the PHV follows the scan's columns
+create table j9_emp (id int, code int);
+insert into j9_emp values (1, 10), (2, 20), (3, null);
+analyze j9_emp;
+explain (verbose, costs off)
+select * from j9_emp t2 left join
+    lateral (select t2.id as t1id, * from generate_series(1,1) t3) s on true;
+select * from j9_emp t2 left join
+    lateral (select t2.id as t1id, * from generate_series(1,1) t3) s on true order by 1;
+explain (verbose, costs off)
+select * from j9_emp t2 left join
+    lateral (select t2.id + t3 as x, * from generate_series(t2.id,3) t3) s on true;
+select * from j9_emp t2 left join
+    lateral (select t2.id + t3 as x, * from generate_series(t2.id,3) t3) s on true order by 1, 3;
+select * from j9_emp t2 left join
+    lateral (select t2.code as c, * from generate_series(1,2) with ordinality t3(a,b)) s on true
+where s.c is null order by 1, 3;
