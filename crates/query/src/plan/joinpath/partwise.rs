@@ -849,6 +849,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             distinct: self.distinct,
             req: &kd.req,
             top_partial: RefCell::default(),
+            outer_prels: RefCell::default(),
+            top_param: RefCell::default(),
             eager: kd.eager.as_ref(),
             top_grouped: RefCell::default(),
             limit: self.limit,

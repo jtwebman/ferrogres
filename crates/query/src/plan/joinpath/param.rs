@@ -152,6 +152,8 @@ impl<'a> Solver<'_, 'a> {
         sjs: &[Sj],
     ) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
+        // (a semi join's RHS: the relations outside it)
+        out.extend(self.outer_prels.borrow().iter().copied());
         for sj in sjs {
             if !jrels.is_disjoint(&sj.min_r) && jrels.is_disjoint(&sj.min_l) {
                 out.extend(prels - &sj.min_r);
@@ -181,7 +183,7 @@ impl<'a> Solver<'_, 'a> {
             || s.grouped_inner
             || !matches!(
                 s.jointype,
-                JoinType::Inner | JoinType::Left | JoinType::Right
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Semi
             )
         {
             return;
@@ -463,7 +465,7 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         let mut qual = s.filter.to_vec();
         match s.jointype {
-            JoinType::Inner => joinqual.extend(pcl),
+            JoinType::Inner | JoinType::Semi => joinqual.extend(pcl),
             _ => qual.extend(pcl),
         }
         Path {
