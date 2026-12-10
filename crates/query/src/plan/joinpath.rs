@@ -2448,7 +2448,11 @@ impl<'a> Solver<'_, 'a> {
             let Expr::Op(o) = &self.clauses[i] else {
                 continue;
             };
-            let (l, r) = (varnos(&o.args[0]), varnos(&o.args[1]));
+            // (a join PlaceHolderVar reads its ph_eval_at)
+            let (l, r) = (
+                phv_varnos(&o.args[0], self.phvs),
+                phv_varnos(&o.args[1], self.phvs),
+            );
             // matches util/restrictinfo.c make_restrictinfo_internal
             // can_join: both sides read relations, different ones (else
             // `t1.a = 1` would pass clause_sides_match_join as a hash clause)
