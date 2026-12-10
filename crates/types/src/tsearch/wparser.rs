@@ -4935,7 +4935,7 @@ static NONSPACING: &[(u32, u32)] = &[
 mod tests {
     #[test]
     fn tokens() {
-        let t = super::parse(b"345 qwe@efd.r ' http://www.com/ wow");
+        let t = super::parse(b"345 qwe@efd.r ' http://www.com/ wow", Default::default());
         let ty: Vec<i32> = t.iter().map(|x| x.0).collect();
         assert_eq!(ty, vec![22, 12, 1, 12, 19, 12, 14, 6, 12, 1]);
     }

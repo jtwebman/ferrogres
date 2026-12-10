@@ -942,10 +942,7 @@ impl TsCache {
                 dict: self.dictionary(m.dict)?,
             });
         }
-        Ok(TsConfig {
-            map,
-            ctx: self.ctx,
-        })
+        Ok(TsConfig { map, ctx: self.ctx })
     }
 }
 

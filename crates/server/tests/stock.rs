@@ -7957,7 +7957,8 @@ fn single_byte_server_encoding() {
         "SELECT to_tsvector('simple', 'éa 1٣ ñandú 語'), to_tsvector('simple', 'é');\n\
          SELECT * FROM ts_parse('default', 'café éa naïve 語 a1é');\n",
     );
-    for name in ["sb_cutf8"] {
+    {
+        let name = "sb_cutf8";
         let (mut a, mut b) = (session(&stock, name), session(&ours, name));
         let mut out = Vec::new();
         let sum = difftest::compare(&mut a, &mut b, &ts, name, &opts, &mut out).unwrap();
