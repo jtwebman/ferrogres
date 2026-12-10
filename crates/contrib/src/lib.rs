@@ -15,6 +15,7 @@ mod dict_int;
 mod dict_xsyn;
 mod dmetaphone;
 mod earthdistance;
+mod file_fdw;
 mod fuzzystrmatch;
 mod hstore;
 mod inspect;
@@ -56,6 +57,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     dict_int::LIBRARY,
     dict_xsyn::LIBRARY,
     earthdistance::LIBRARY,
+    file_fdw::LIBRARY,
     fuzzystrmatch::LIBRARY,
     hstore::LIBRARY,
     intarray::LIBRARY,
@@ -93,7 +95,6 @@ pub fn server_symbol(module: &str, symbol: &str) -> bool {
         "tsm_system_rows" => symbol == "tsm_system_rows_handler",
         "tsm_system_time" => symbol == "tsm_system_time_handler",
         // foreign-data wrappers: crates/query/src/fdw
-        "file_fdw" => matches!(symbol, "file_fdw_handler" | "file_fdw_validator"),
         "postgres_fdw" => symbol == "postgres_fdw_handler",
         _ => false,
     }
@@ -112,11 +113,6 @@ pub fn is_module(module: &str) -> bool {
     matches!(
         module,
         // others that run queries or hook the server live in crates/query
-        "passwordcheck"
-            | "tsm_system_rows"
-            | "tsm_system_time"
-            | "file_fdw"
-            | "dblink"
-            | "postgres_fdw"
+        "passwordcheck" | "tsm_system_rows" | "tsm_system_time" | "dblink" | "postgres_fdw"
     )
 }

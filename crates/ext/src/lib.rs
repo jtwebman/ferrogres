@@ -278,14 +278,36 @@
 //! (`RETURNS record` without OUT parameters, called with a column
 //! definition list), backward/absolute cursor moves.
 //!
+//! **Transaction events** ([`Registry::xact_hook`], a
+//! [`hooks::XactHook`]): upstream's `RegisterXactCallback` and
+//! `RegisterSubXactCallback`, active once the library is loaded.
+//! [`hooks::XactEvent`] (`PreCommit`, `Commit`, `Abort`, `PrePrepare`,
+//! `Prepare`, `Parallel*`) and [`hooks::SubXactEvent`] (`Start`,
+//! `PreCommit`, `Commit`, `Abort`, with the nesting level) come with a
+//! [`Cx`] that has the session's [`Cx::session_state`] (a connection
+//! cache), GUCs and notices (logged, as at transaction end there is no
+//! client to send them to). An error at `PreCommit`/`PrePrepare` fails
+//! the commit; later ones are logged as WARNINGs.
+//!
+//! **Foreign-data wrappers** ([`fdw`]): upstream's `FdwRoutine` as the
+//! [`fdw::Fdw`] trait, registered as [`Function::Fdw`] under the handler
+//! symbol (`CREATE FOREIGN DATA WRAPPER ... HANDLER`); the validator is a
+//! plain `WithCx` function of `(text[], oid)`. The wrapper sees a table as
+//! a [`fdw::ForeignTable`] (columns, its, its server's and its wrapper's
+//! options; column options and the user mapping through the [`Cx`]),
+//! quals as [`fdw::Expr`] views (growing node by node, unmodelled ones as
+//! `Other` with their columns), and plans with [`fdw::RelSize`],
+//! [`fdw::ForeignPath`] (costs, pathkeys, parameterization) and
+//! [`fdw::ForeignPlan`] (local quals, `fdw_private`); a scan is a
+//! [`fdw::ForeignScan`] of rows of [`Datum`]s. Modify, direct modify,
+//! truncate, join and upper pushdown are part of the trait. The COPY FROM
+//! machinery is [`Cx::copy_from`] & co (file_fdw). The module's docs say
+//! which entry points the server calls so far.
+//!
 //! # Not yet (P8-3, P8-4, sketch)
-//! - More hooks and FDWs: `PlannerHook` (advice in/out: pg_plan_advice,
-//!   pg_stash_advice), `PasswordCheckHook` (passwordcheck), executor
-//!   hooks for nested statements (SPI, SQL functions), and `trait Fdw` (handler +
-//!   validator: plan a foreign scan, iterate rows, modify, `IMPORT FOREIGN
-//!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
-//!   too; they will want its cursors and a client connection kept per
-//!   session).
+//! - More hooks: `PasswordCheckHook` (passwordcheck), executor hooks for
+//!   nested statements (SPI, SQL functions); postgres_fdw and dblink on
+//!   [`fdw`] and the query runner (a client connection kept per session).
 //! - More storage: table-sample methods (tsm_system_rows/time); for
 //!   index AMs, `amgettuple` (index and index-only scans), ordering
 //!   operators and the planner reading the AM's flags (ivfflat/hnsw).
@@ -295,6 +317,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub mod datetime;
+pub mod fdw;
 pub mod hooks;
 #[doc(hidden)]
 pub mod host;
@@ -1008,6 +1031,52 @@ pub trait Cx {
     ) -> Result<std::sync::Arc<dyn Any + Send + Sync>> {
         Err(needs_session())
     }
+
+    // Foreign-data wrappers ([`fdw`]).
+
+    /// The options of column `attnum` of foreign table `relid`
+    /// (`GetForeignColumnOptions`).
+    fn fdw_column_options(&self, _relid: Oid, _attnum: i16) -> Result<fdw::Options> {
+        Err(needs_session())
+    }
+    /// `GetUserMapping` of the current user (or PUBLIC) on `server`;
+    /// `None`: there is none.
+    fn user_mapping(&self, _server: Oid) -> Result<Option<fdw::UserMapping>> {
+        Err(needs_session())
+    }
+    /// `has_privs_of_role(GetUserId(), role)` of the role named `role`.
+    fn has_privs_of_role(&self, _role: &str) -> Result<bool> {
+        Err(needs_session())
+    }
+    /// `ProcessCopyOptions(is_from = true)`: COPY FROM's checks of
+    /// `options` (a validator's), without a relation.
+    fn check_copy_options(&self, _options: &[fdw::CopyOption]) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `BeginCopyFrom` of table `relid`'s columns (generated ones left out)
+    /// from `source` with COPY's `options` (and `convert_selectively`).
+    fn copy_from(
+        &self,
+        _relid: Oid,
+        _source: &fdw::CopySource,
+        _options: &[fdw::CopyOption],
+    ) -> Result<fdw::CopyFrom> {
+        Err(needs_session())
+    }
+    /// `NextCopyFrom` (checking for interrupts); an error carries COPY's
+    /// line context.
+    fn copy_from_next(&self, _rd: &mut fdw::CopyFrom) -> Result<fdw::CopyNext> {
+        Err(needs_session())
+    }
+    /// The `REJECT_LIMIT` check after a skipped row.
+    fn copy_from_check_reject_limit(&self, _rd: &mut fdw::CopyFrom) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `EndCopyFrom`: the NOTICE of rows `ON_ERROR ignore` skipped, a
+    /// failed program's error.
+    fn copy_from_end(&self, _rd: fdw::CopyFrom) -> Result<()> {
+        Err(needs_session())
+    }
 }
 
 // --- value helpers ---
@@ -1139,6 +1208,28 @@ pub mod util {
     use crate::{Datum, Result, host};
     use std::cmp::Ordering;
 
+    /// `errcode_for_file_access`: the SQLSTATE of a file error.
+    pub fn errcode_for_file_access(e: &std::io::Error) -> crate::SqlState {
+        use crate::sqlstate;
+        use std::io::ErrorKind as K;
+        if matches!(e.raw_os_error(), Some(20 | 21)) {
+            return sqlstate::WRONG_OBJECT_TYPE;
+        }
+        match e.kind() {
+            K::NotFound => sqlstate::UNDEFINED_FILE,
+            K::PermissionDenied => sqlstate::INSUFFICIENT_PRIVILEGE,
+            K::AlreadyExists => sqlstate::DUPLICATE_FILE,
+            _ => sqlstate::IO_ERROR,
+        }
+    }
+    /// `strerror` of a file error (the `%m` argument).
+    pub fn strerror(e: &std::io::Error) -> String {
+        let s = e.to_string();
+        match s.find(" (os error") {
+            Some(i) => s[..i].to_string(),
+            None => s,
+        }
+    }
     /// `hash_bytes`.
     pub fn hash_bytes(k: &[u8]) -> u32 {
         types::hashfn::hash_bytes(k)
@@ -1583,6 +1674,8 @@ pub enum Function {
     /// A procedural language, under the symbols of its call handler
     /// (`RETURNS language_handler`), inline handler and validator.
     Language(&'static dyn lang::Language),
+    /// A foreign-data wrapper's handler (`RETURNS fdw_handler`).
+    Fdw(&'static dyn fdw::Fdw),
     /// A transform's from-SQL function (`(internal) RETURNS internal`).
     FromSql(lang::FromSqlFn),
     /// A transform's to-SQL function (`(internal) RETURNS type`).

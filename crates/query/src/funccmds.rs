@@ -299,6 +299,16 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         })
     }
 
+    /// The executor's context (a foreign scan, ANALYZE's sampling).
+    fn exec_cx(&self) -> Result<&crate::exec::ExecCx<'b>> {
+        self.exec.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })
+    }
+
     fn io(&self) -> Result<&crate::exec::typeio::IoCx<'b>> {
         self.io.ok_or_else(|| {
             error!(
@@ -750,6 +760,72 @@ impl ext::Cx for ExtCx<'_, '_> {
         let env = ext::host::result(self.env())?;
         let mut m = env.session.ext_shared.lock().unwrap();
         Ok(m.entry(key.to_string()).or_insert_with(init).clone())
+    }
+
+    fn fdw_column_options(&self, relid: Oid, attnum: i16) -> ext::Result<ext::fdw::Options> {
+        ext::host::result((|| {
+            let (io, env) = (self.io()?, self.env()?);
+            let items = io
+                .cat
+                .attribute_options(env.xact, relid, attnum, "attfdwoptions")?;
+            Ok(ext::fdw::parse_options(items.iter().map(String::as_str)))
+        })())
+    }
+
+    fn user_mapping(&self, server: Oid) -> ext::Result<Option<ext::fdw::UserMapping>> {
+        let (io, env) = ext::host::result(self.io().and_then(|io| Ok((io, self.env()?))))?;
+        let um = (io.cat.user_mapping(env.role, server)).or_else(|| io.cat.user_mapping(0, server));
+        Ok(um.map(|u| ext::fdw::UserMapping {
+            umid: u.oid,
+            user: u.umuser,
+            options: ext::fdw::parse_options(
+                u.umoptions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(String::as_str),
+            ),
+        }))
+    }
+
+    fn has_privs_of_role(&self, role: &str) -> ext::Result<bool> {
+        let (io, env) = ext::host::result(self.io().and_then(|io| Ok((io, self.env()?))))?;
+        match io.cat.authid_by_name(role) {
+            Some(a) => Ok(io.cat.has_privs_of_role(env.role, a.oid)),
+            None => Err(ext::error!(
+                ext::sqlstate::UNDEFINED_OBJECT,
+                "role \"%s\" does not exist",
+                role
+            )),
+        }
+    }
+
+    fn check_copy_options(&self, options: &[ext::fdw::CopyOption]) -> ext::Result<()> {
+        crate::fdw::api::check_copy_options(options)
+    }
+
+    fn copy_from(
+        &self,
+        relid: Oid,
+        source: &ext::fdw::CopySource,
+        options: &[ext::fdw::CopyOption],
+    ) -> ext::Result<ext::fdw::CopyFrom> {
+        let cx = ext::host::result(self.exec_cx())?;
+        ext::host::result(crate::fdw::api::copy_from(cx, relid, source, options))
+    }
+
+    fn copy_from_next(&self, rd: &mut ext::fdw::CopyFrom) -> ext::Result<ext::fdw::CopyNext> {
+        let cx = ext::host::result(self.exec_cx())?;
+        ext::host::result(crate::fdw::api::copy_from_next(cx, rd))
+    }
+
+    fn copy_from_check_reject_limit(&self, rd: &mut ext::fdw::CopyFrom) -> ext::Result<()> {
+        ext::host::result(crate::fdw::api::copy_from_check_reject_limit(rd))
+    }
+
+    fn copy_from_end(&self, rd: ext::fdw::CopyFrom) -> ext::Result<()> {
+        let cx = ext::host::result(self.exec_cx())?;
+        ext::host::result(crate::fdw::api::copy_from_end(cx, rd))
     }
 }
 
