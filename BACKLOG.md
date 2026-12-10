@@ -2359,7 +2359,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: both files pass again without losing pg_plan_advice 9/9, join hunks, partition_join; stock test for each.
 
 ### P1-357 one-time filter (gating Result) per Append child
-- status: doing (p1-357)
+- status: done (plan/mod.rs: pseudoconstant WHERE conjuncts on a single-appendrel FROM go to Planner.gates; inherit.rs gated() wraps each child (plain/ordered/partial/UNION ALL subquery; RESULT child takes the filter), gate quals in partial_append's parallel-safety check, push_target keeps gate quals; explain: gated appendrel child plans with exact tlist (use_physical_tlist refuses child rels). postgres_fdw 3540 -> 3480 (async_pt CURRENT_USER hunk gone, foreign partitions show plain Foreign Scan under the gate). Stock test gating_append. Left: EXISTS with pseudoconstant (join search: stock gates at top + unique-ified parallel inner), child Subquery Scan with resjunk columns misses Output: in VERBOSE)
 - deps: none
 - owns: crates/query/src/plan
 - do: from P1-340f: for a pseudoconstant qual like CURRENT_USER = SESSION_USER on a partitioned/inheritance parent, stock puts a gating Result on each Append child (the qual is pushed to each child rel and create_gating_plan wraps each child scan); we put one Result above the Append. General planner behaviour (plain partitions too). Upstream: allpaths.c set_append_rel_size (childquals), createplan.c create_gating_plan.
