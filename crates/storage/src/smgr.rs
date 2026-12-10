@@ -168,6 +168,8 @@ pub struct Smgr {
     fds: Arc<Mutex<Fds>>,
     /// Tests' fault injection ([`Smgr::fail_once`]).
     fault: Arc<Mutex<Option<(String, bool)>>>,
+    /// [`Smgr::stop`] was called.
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Smgr {
@@ -176,7 +178,16 @@ impl Smgr {
             root: root.into(),
             fds: Arc::default(),
             fault: Arc::default(),
+            stopped: Arc::default(),
         }
+    }
+
+    /// No more writes, fsyncs or new files through this `Smgr` or its
+    /// clones (they fail with EIO): a crashed cluster's, while a new one
+    /// recovers the folder, so a straggling thread can't write an old page
+    /// over a replayed one.
+    pub fn stop(&self) {
+        (self.stopped).store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Tests: the next write (`sync` false) or fsync (`sync` true) of
@@ -187,6 +198,9 @@ impl Smgr {
 
     /// The error [`Smgr::fail_once`] set up for this write or fsync.
     fn injected(&self, path: &str, sync: bool) -> io::Result<()> {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(5)); // EIO
+        }
         let mut f = self.fault.lock().unwrap_or_else(|e| e.into_inner());
         if f.as_ref().is_some_and(|(p, s)| p == path && *s == sync) {
             *f = None;
@@ -291,6 +305,8 @@ impl Smgr {
 
     /// Make the file at `path` at least `len` bytes (new bytes read as zeros).
     pub fn extend_file(&self, path: &str, len: u64) -> Result<()> {
+        self.injected("", false)
+            .map_err(|e| write_error(path, &e))?;
         let f = self.file(path, true).map_err(|e| open_error(path, &e))?;
         let cur = f.metadata().map_err(|e| open_error(path, &e))?.len();
         if cur < len {
@@ -302,6 +318,7 @@ impl Smgr {
     /// Replace the small file `path` by `buf`, crash-safely: write and
     /// fsync `tmp`, then `durable_rename` it over `path` (fd.c).
     pub fn replace_file(&self, tmp: &str, path: &str, buf: &[u8]) -> Result<()> {
+        self.injected("", false).map_err(|e| write_error(tmp, &e))?;
         let f = File::create(self.root.join(tmp)).map_err(|e| open_error(tmp, &e))?;
         (&f).write_all(buf).map_err(|e| write_error(tmp, &e))?;
         crate::fsync::fsync_file(&f).map_err(|e| fsync_error(tmp, &e))?;

@@ -657,6 +657,11 @@ impl Wal {
         self.failed.get_or_insert(e);
     }
 
+    /// Stopped by a PANIC or a failed WAL write ([`Wal::fail`]).
+    pub fn failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
     /// Start of the last record inserted (`ProcLastRecPtr`).
     pub fn prev(&self) -> Lsn {
         self.prev

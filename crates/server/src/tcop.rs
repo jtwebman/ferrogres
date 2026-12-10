@@ -1845,7 +1845,7 @@ impl Session {
     fn sync_local_buffers(&mut self, force: bool) {
         let n = self.guc.int("temp_buffers");
         if force || n != self.temp_buffers {
-            let c = &self.shared.cluster;
+            let c = &self.shared.cluster();
             self.guc.nloc_buffer = c.local_buffers(self.query.proc_number, n);
             self.temp_buffers = n;
         }

@@ -750,6 +750,14 @@ impl Cluster {
         Ok(())
     }
 
+    /// A PANIC (or a failed WAL write) stopped the WAL: nothing more can
+    /// be written or checkpointed; the server must restart into crash
+    /// recovery (stock's postmaster does on a backend's PANIC).
+    pub fn crashed(&self) -> bool {
+        self.buffers.wal_open()
+            && (self.buffers.with_wal(false, |w, _| Ok(w.failed()))).unwrap_or(false)
+    }
+
     /// The `pg_control` bytes we last wrote (`ControlFile.raw` layout), if
     /// we wrote one.
     pub fn written_control(&self) -> Option<Vec<u8>> {
