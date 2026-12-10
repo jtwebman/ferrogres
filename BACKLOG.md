@@ -2415,7 +2415,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: contrib xml2 1/1.
 
 ### P1-355a XML: xml type, parser, constructors (crates/xml, feature `xml`)
-- status: todo
+- status: doing (p1-355a)
 - deps: none
 - owns: crates/xml (new), crates/types (xml type I/O hookup), crates/query (XML expression nodes: XmlExpr, xmlparse/xmlserialize/IS DOCUMENT, xmlagg), Cargo features in server/query/types
 - do: Q8 (a). Today every XML path raises "unsupported XML feature" (typeio.rs, sysviewfuncs.rs, exec/expr.rs, analyze/expr.rs) and `xml` passes on xml_1.out. New crate `xml` with a well-formedness parser (DOCUMENT and CONTENT, xmloption, DTD/entity handling as libxml does for these tests), serialization, and libxml-compatible error reporting (xml.c xml_ereport / libxml messages such as "line 1: Couldn't find end of Start Tag", with the DETAIL line structure stock prints). Then the xml type in/out/send/recv, casts, xmlcomment, xmlconcat, xmlelement/xmlattributes/xmlforest/xmlpi/xmlroot, xmlparse/xmlserialize (INDENT), IS DOCUMENT, xmlagg, xml_is_well_formed*, escaping rules (map_sql_value_to_xml_value). Behind Cargo feature `xml` (default off). Upstream: src/backend/utils/adt/xml.c. Measure with the feature on: run src/test/regress/sql/xml.sql directly and diff against expected/xml.out (not xml_1.out); count hunks.
