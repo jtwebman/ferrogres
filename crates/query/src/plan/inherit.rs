@@ -1238,6 +1238,13 @@ impl Planner<'_, '_> {
                 continue;
             }
             let mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
+            // its columns' LATERAL references (a pulled-up leaf's
+            // expressions over the subquery)
+            let lat = super::lateral_params(self.g, c.exprs.iter_mut(), c.rti);
+            if !lat.is_empty() {
+                self.inh.get_mut(&rti).expect("appendrel")[k].exprs = c.exprs.clone();
+                params.extend(lat.iter().cloned());
+            }
             let (sub, mq, run_conds) = super::push_into_subquery(
                 self.cat,
                 c.rti,
@@ -1268,7 +1275,7 @@ impl Planner<'_, '_> {
                 let mut pp: Vec<(usize, Expr)> = pp.into_iter().map(|(e, id)| (id, e)).collect();
                 let mut mq = mq.clone();
                 for (id, e) in super::lateral_params(self.g, mq.iter_mut(), c.rti) {
-                    match pp.iter().find(|(_, x)| *x == e) {
+                    match pp.iter().chain(&lat).find(|(_, x)| *x == e) {
                         Some(&(same, _)) => {
                             (mq.iter_mut()).for_each(|q| super::renumber_param(q, id, same))
                         }

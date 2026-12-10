@@ -5482,12 +5482,14 @@ impl<'a> Estimator<'a> {
         if partial_workers(p) == 0 {
             return e.rows;
         }
-        match shown(p, lvl).p {
+        // (a set operation leaf's scan: its subquery's level)
+        let s = shown(p, lvl);
+        match s.p {
             Plan::SeqScan { scanrelid, .. }
             | Plan::TidScan { scanrelid, .. }
             | Plan::IndexScan { scanrelid, .. }
             | Plan::BitmapHeapScan { scanrelid, .. } => {
-                (self.rels.borrow().get(&(lvl, *scanrelid))).map_or(e.rows, |r| r.1)
+                (self.rels.borrow().get(&(s.lvl, *scanrelid))).map_or(e.rows, |r| r.1)
             }
             Plan::Hash { child, .. }
             | Plan::Sort { child, .. }

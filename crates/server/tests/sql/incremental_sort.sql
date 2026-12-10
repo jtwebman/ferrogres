@@ -128,3 +128,21 @@ EXPLAIN SELECT * FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a A
 RESET enable_incremental_sort;
 RESET enable_hashjoin;
 RESET enable_nestloop;
+-- a UNION over parallel scans: the Gather of their Parallel Append has
+-- the scans' total rows (P1-358), the Merge Append of Gather Merges wins
+SET min_parallel_table_scan_size = '1kB';
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET max_parallel_workers_per_gather = 2;
+SET enable_hashagg = off;
+CREATE TABLE incu (a int, b int, c int);
+INSERT INTO incu SELECT mod(i, 10), mod(i, 10), i FROM generate_series(1, 10000) s(i);
+CREATE INDEX ON incu (a);
+ANALYZE incu;
+EXPLAIN SELECT * FROM incu UNION SELECT * FROM incu ORDER BY 1, 3;
+DROP TABLE incu;
+RESET enable_hashagg;
+RESET max_parallel_workers_per_gather;
+RESET parallel_tuple_cost;
+RESET parallel_setup_cost;
+RESET min_parallel_table_scan_size;

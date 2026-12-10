@@ -2049,11 +2049,17 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
                     e
                 })
                 .collect();
-            Some(lift(vec![UnionLeaf {
-                rte: rte.clone(),
+            // (its entry comes up a level, its expressions are the
+            // leaf's already)
+            let mut rte = rte.clone();
+            if let RteKind::Subquery(q) = &mut rte.kind {
+                adjust_query_levels(q, -1, 1);
+            }
+            Some(vec![UnionLeaf {
+                rte,
                 exprs,
                 member: None,
-            }]))
+            }])
         }
         _ => None,
     }
