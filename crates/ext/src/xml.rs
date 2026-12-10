@@ -16,6 +16,7 @@ use crate::Result;
 pub struct Node(Repr);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(feature = "xml"), allow(dead_code))]
 enum Repr {
     Node(usize),
     Attr(usize, usize),
