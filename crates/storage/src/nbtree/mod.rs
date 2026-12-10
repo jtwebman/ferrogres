@@ -978,6 +978,8 @@ pub(crate) struct Rel<'a> {
     pub ix: &'a BtIndex,
     /// `xl_xid` of the WAL records written.
     pub xid: crate::TransactionId,
+    /// Our top xid (0: none), for a temporary index's horizon.
+    pub top_xid: crate::TransactionId,
 }
 
 impl Rel<'_> {
@@ -1051,7 +1053,10 @@ impl Rel<'_> {
             let mut p = new_page();
             p.copy_from_slice(&lp[..]);
             if !page::is_new(&p[..]) {
-                if !vacuum::recyclable(c, &p[..], c.oldest_nonremovable(Some(loc), None)) {
+                // BTPageIsRecyclable: GlobalVisCheckRemovableFullXid on
+                // the relation's horizon (a temporary one's: ours)
+                let horizon = c.removable_horizon(loc, self.top_xid);
+                if !vacuum::recyclable(c, &p[..], horizon) {
                     if !held {
                         self.unlock(blk)?;
                     }
@@ -1065,7 +1070,9 @@ impl Rel<'_> {
                     r.main.u32(loc.spc).u32(loc.db).u32(loc.rel).u32(blk);
                     r.main
                         .extend_from_slice(&p[page::HEADER_SIZE..page::HEADER_SIZE + 8]);
-                    r.main.u8(0); // ponytail: isCatalogRel always false
+                    // isCatalogRel: RelationIsAccessibleInLogicalDecoding, false until
+                    // effective_wal_level can be logical (no logical slots yet)
+                    r.main.u8(0);
                     self.c.buffers.log(self.pool, &r)?;
                 }
             }

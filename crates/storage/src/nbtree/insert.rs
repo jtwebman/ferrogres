@@ -68,9 +68,8 @@ struct InsertState {
     /// `UNIQUE_CHECK_PARTIAL`: an equal live or in-progress key is noted
     /// in `conflict`, never waited for or an error.
     partial: bool,
-    /// The heap the entries point into, and our top xid (0: none).
+    /// The heap the entries point into.
     heap: RelFileLocator,
-    top_xid: TransactionId,
 }
 
 /// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
@@ -194,6 +193,7 @@ fn insert_once(
         c,
         ix,
         xid,
+        top_xid: x.top_xid_if_any().unwrap_or(0),
     };
     let (_, meta) = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
@@ -229,7 +229,6 @@ fn insert_once(
         partial,
         unchanged,
         heap,
-        top_xid: x.top_xid_if_any().unwrap_or(0),
     };
     if checkingunique {
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
@@ -348,6 +347,7 @@ fn find_once(
         c,
         ix,
         xid: 0,
+        top_xid: 0,
     };
     let (_, meta) = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
@@ -374,7 +374,6 @@ fn find_once(
         partial: false,
         unchanged: false,
         heap,
-        top_xid: 0,
     };
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
@@ -807,7 +806,7 @@ impl Rel<'_> {
         let dead: Vec<u16> = (first_data_key(p)..=page::max_offset(p))
             .filter(|&o| item_is_dead(p, o))
             .collect();
-        let (hloc, top) = (st.heap, st.top_xid);
+        let (hloc, top) = (st.heap, self.top_xid);
         let heap = |c: &Cluster| super::delete::HeapRef {
             loc: hloc,
             horizon: c.removable_horizon(hloc, top),

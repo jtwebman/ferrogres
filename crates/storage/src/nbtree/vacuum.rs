@@ -105,6 +105,7 @@ fn rel<'a>(x: &'a Transaction, pool: &'a mut Pool, ix: &'a BtIndex) -> Rel<'a> {
         c: x.cluster(),
         ix,
         xid: x.xid_if_any().unwrap_or(0),
+        top_xid: x.top_xid_if_any().unwrap_or(0),
     }
 }
 

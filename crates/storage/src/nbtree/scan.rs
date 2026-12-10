@@ -401,6 +401,7 @@ impl<'a> BtScan<'a> {
                 c: &self.c,
                 ix: &self.ix,
                 xid: 0,
+                top_xid: 0,
             };
             let mut found = r.search(&key, false)?;
             if let Some((blk, p, _)) = &mut found {
