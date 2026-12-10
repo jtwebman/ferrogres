@@ -3354,7 +3354,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: modules live outside query, contrib pass count unchanged.
 
 ### P8-4 unstable internals API; port pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_buffercache, pg_prewarm, bloom
-- status: todo
+- status: doing (p8-4a: unstable API + pg_buffercache, pg_prewarm, pg_surgery, pg_visibility, pgstattuple (query/src/exec/*.rs); next b: pageinspect (1644 lines) + amcheck (2804); c: bloom index-AM trait (storage/bloom.rs, query/bloomutil.rs))
 - deps: P8-1
 - owns: crates/ext (unstable module), the listed modules
 - do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) as an explicitly unstable part of the API; move modules out of query/storage.
