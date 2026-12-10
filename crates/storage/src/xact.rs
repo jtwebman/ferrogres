@@ -1108,7 +1108,10 @@ impl Transaction {
         };
     }
 
-    pub(crate) fn toast_info(&self, rel: RelFileLocator) -> Option<std::rc::Rc<crate::toast::ToastInfo>> {
+    pub(crate) fn toast_info(
+        &self,
+        rel: RelFileLocator,
+    ) -> Option<std::rc::Rc<crate::toast::ToastInfo>> {
         self.toast_infos.borrow().get(&rel).cloned()
     }
 

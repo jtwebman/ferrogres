@@ -1177,7 +1177,12 @@ impl CatalogSnapshot {
     /// and its indexes, `attcompression`, `toast_tuple_target`). Every
     /// writer of a heap with possibly big values calls it after opening the
     /// relation; without it values stay inline.
-    pub fn open_toast(&self, x: &storage::Transaction, loc: RelFileLocator, relid: Oid) -> Result<()> {
+    pub fn open_toast(
+        &self,
+        x: &storage::Transaction,
+        loc: RelFileLocator,
+        relid: Oid,
+    ) -> Result<()> {
         let info = match self.rel(relid) {
             Some(r) if r.reltoastrelid != 0 => self.toast_info(x.cluster(), r)?,
             _ => None,

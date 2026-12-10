@@ -1042,7 +1042,10 @@ pub(crate) fn toast_tuple(
         })
         .collect();
     let opened: std::cell::OnceCell<ToastRelAndIndex> = Default::default();
-    let comp_of = |i: usize| match tgt.as_ref().map_or(0, |t| t.compression.get(i).copied().unwrap_or(0)) {
+    let comp_of = |i: usize| match tgt
+        .as_ref()
+        .map_or(0, |t| t.compression.get(i).copied().unwrap_or(0))
+    {
         0 => x.default_toast_compression(),
         m => m,
     };
@@ -1109,12 +1112,9 @@ pub(crate) fn toast_tuple(
     let has_toast = tgt.is_some();
     let size = |cols: &[Col]| data_size(desc, values, cols);
 
-    let mut max_data = tgt
-        .as_ref()
-        .map_or(TOAST_TUPLE_THRESHOLD, |t| {
-            t.tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD)
-        })
-        - hoff;
+    let mut max_data = tgt.as_ref().map_or(TOAST_TUPLE_THRESHOLD, |t| {
+        t.tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD)
+    }) - hoff;
     // First: compress inline and externalize, biggest first, EXTENDED and
     // EXTERNAL columns.
     while size(&cols) > max_data {

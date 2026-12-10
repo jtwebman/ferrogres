@@ -300,8 +300,14 @@ fn stock_reads_our_toast_writes() {
             oid: db,
             tablespace: 1663,
         };
-        c.locator(Some(db), tf[i].parse().unwrap(), name, node.parse().unwrap(), 0)
-            .unwrap()
+        c.locator(
+            Some(db),
+            tf[i].parse().unwrap(),
+            name,
+            node.parse().unwrap(),
+            0,
+        )
+        .unwrap()
     };
     let toast = at(0, tf[2], tf[1]);
     let index = at(3, tf[5], tf[4]);
