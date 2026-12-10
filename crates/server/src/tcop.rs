@@ -2159,16 +2159,10 @@ impl Session {
                 cols.len()
             ));
         }
-        // ponytail: text-format parameters only
         let mut params = Vec::new();
         let conv = self.conv();
         for (i, v) in values.iter().enumerate() {
-            if format(param_formats, i) != 0 {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "binary parameters are not supported yet"
-                ));
-            }
+            let fmt = format(param_formats, i);
             params.push(match v {
                 None => None,
                 Some(b) => {
@@ -2201,13 +2195,29 @@ impl Session {
                             e
                         }
                     };
-                    let b = conv.to_server(b).map_err(at(false))?;
-                    let s = utf8(&b).map_err(at(false))?;
-                    let at = at(true);
-                    Some(
-                        self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
-                            .map_err(at)?,
-                    )
+                    match fmt {
+                        0 => {
+                            let b = conv.to_server(b).map_err(at(false))?;
+                            let s = utf8(&b).map_err(at(false))?;
+                            let at = at(true);
+                            Some(
+                                self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
+                                    .map_err(at)?,
+                            )
+                        }
+                        1 => Some(
+                            self.with_query_ctx(|ctx| {
+                                query::bind_param_binary(ctx, t, b, (i + 1) as i32)
+                            })
+                            .map_err(at(false))?,
+                        ),
+                        f => {
+                            return Err(error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "unsupported format code: %d", f as i32
+                            ));
+                        }
+                    }
                 }
             });
         }

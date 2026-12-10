@@ -1046,6 +1046,12 @@ pub fn bind_param(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<types::Datum> 
     typeio::input(&cx.io, typ, text, -1)
 }
 
+/// [`bind_param`] for a binary-format value.
+pub fn bind_param_binary(ctx: &QueryCtx, typ: Oid, data: &[u8], n: i32) -> Result<types::Datum> {
+    let cx = copy::bare_cx(ctx);
+    copy::bind_recv(&cx.io, typ, data, n)
+}
+
 /// [`prepare`] for the extended protocol's Parse: analysis errors are
 /// raised, planning's are kept for Bind ([`Prepared::check_planned`]).
 pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {

@@ -3279,6 +3279,20 @@ fn bin_recv(cx: &IoCx, typ: storage::Oid, typmod: i32, buf: &mut &[u8]) -> Resul
     Ok(d)
 }
 
+/// A binary Bind parameter (`exec_bind_message`): `typreceive`, which must
+/// use up the whole value.
+pub(crate) fn bind_recv(cx: &IoCx, typ: storage::Oid, b: &[u8], n: i32) -> Result<types::Datum> {
+    let mut buf = b;
+    let d = bin_recv(cx, typ, -1, &mut buf)?;
+    if !buf.is_empty() {
+        return Err(error!(
+            sqlstate::INVALID_BINARY_REPRESENTATION,
+            "incorrect binary data format in bind parameter %d", n
+        ));
+    }
+    Ok(d)
+}
+
 /// `bin_recv` that must use up the field (`incorrect binary data format`).
 fn bin_recv_full(cx: &IoCx, typ: storage::Oid, typmod: i32, b: &[u8]) -> Result<types::Datum> {
     let mut buf = b;
