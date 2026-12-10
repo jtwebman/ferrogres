@@ -463,11 +463,15 @@ pub fn record_support(cat: &CatalogSnapshot, prosrc: &str) -> Option<types::Supp
         "array_eq" | "array_ne" | "array_lt" | "array_le" | "array_gt" | "array_ge"
         | "btarraycmp" | "hash_array" => {
             let dir = cat.record_dir();
-            let builtin = types::builtin(prosrc)?;
+            // strings and jsonb order by their stored bytes (P1-350b)
+            let builtin = Some(cat.encoding())
+                .filter(|e| types::mb::stored_differently(e))
+                .and_then(|e| types::encoded_array(prosrc, e))
+                .unwrap_or(Support::from(types::builtin(prosrc)?));
             let name = prosrc.to_string();
             return Some(Support::new(move |a| {
                 if dir.row_elem(&a[0]).is_none() {
-                    return builtin(a);
+                    return builtin.call(a);
                 }
                 if name == "hash_array" {
                     return Ok(Datum::from_i32(dir.hash_row_array(&a[0])? as i32));

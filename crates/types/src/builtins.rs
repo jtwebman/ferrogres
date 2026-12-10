@@ -363,6 +363,9 @@ pub fn encoded_hash(prosrc: &str, enc: &'static str) -> Option<Support> {
     fn bp(a: &[u8]) -> &[u8] {
         &a[..bpchartruelen(a)]
     }
+    if let Some(s) = encoded_jsonb(prosrc, enc) {
+        return Some(s);
+    }
     let part: Part = match prosrc.trim_end_matches("extended") {
         "hashtext" => tx,
         "hashbpchar" => bp,
@@ -378,6 +381,82 @@ pub fn encoded_hash(prosrc: &str, enc: &'static str) -> Option<Support> {
         } else {
             (hashfn::hash_bytes(&b) as i32).ret()
         }
+    }))
+}
+
+/// jsonb's ordering comparisons and hashes in a database storing text in
+/// encoding `enc` (not UTF8): of the stored bytes, keys in their stored order
+/// ([`jsonb::stored_image`], P1-350b). `None` for other functions.
+fn encoded_jsonb(prosrc: &str, enc: &'static str) -> Option<Support> {
+    use crate::jsonb::{self, Jv};
+    fn cmp(v: &[Jv]) -> i32 {
+        jsonb::compare_int_image(&v[0], &v[1])
+    }
+    let f: fn(&[Jv], &[Datum]) -> Result<Datum> = match prosrc {
+        "jsonb_lt" => |v, _| (cmp(v) < 0).ret(),
+        "jsonb_le" => |v, _| (cmp(v) <= 0).ret(),
+        "jsonb_gt" => |v, _| (cmp(v) > 0).ret(),
+        "jsonb_ge" => |v, _| (cmp(v) >= 0).ret(),
+        "jsonb_cmp" => |v, _| cmp(v).ret(),
+        "jsonb_hash" => |v, _| jsonb::jsonb_hash_image(&v[0]).ret(),
+        "jsonb_hash_extended" => {
+            |v, d| jsonb::jsonb_hash_extended_image(&v[0], Arg::get(&d[1])).ret()
+        }
+        _ => return None,
+    };
+    let n = if prosrc.starts_with("jsonb_hash") {
+        1
+    } else {
+        2
+    };
+    Some(Support::new(move |d: &[Datum]| {
+        let deep = d[..n].iter().any(|x| jsonb::deep_bytes(x.as_bytes().len()));
+        crate::json::lex::maybe_deep(deep, || {
+            let to = |s: &str| crate::mb::to_server(enc, s.as_bytes());
+            let v = (d[..n].iter())
+                .map(|x| jsonb::stored_image(&jsonb::from_datum(x)?, &to))
+                .collect::<Result<Vec<_>>>()?;
+            f(&v, d)
+        })
+    }))
+}
+
+/// The array orderings (`btarraycmp`, `array_lt`, ...) in a database storing
+/// text in encoding `enc` (not UTF8): string and jsonb elements compare by
+/// their stored bytes ([`encoded_builtin`], [`encoded_jsonb`], P1-350b),
+/// other element types as built in. `None` for other functions.
+pub fn encoded_array(prosrc: &str, enc: &'static str) -> Option<Support> {
+    use crate::array::{self, Array};
+    let f: fn(Ordering) -> Datum = match prosrc {
+        "array_lt" => |o| Datum::from_bool(o.is_lt()),
+        "array_le" => |o| Datum::from_bool(o.is_le()),
+        "array_gt" => |o| Datum::from_bool(o.is_gt()),
+        "array_ge" => |o| Datum::from_bool(o.is_ge()),
+        "btarraycmp" => |o| Datum::from_i32(o as i32),
+        _ => return None,
+    };
+    let plain = crate::builtin(prosrc)?;
+    Some(Support::new(move |d: &[Datum]| {
+        let t = array::elemtype(d[0].as_bytes());
+        let name = match t {
+            typoid::TEXT | typoid::VARCHAR => "bttextcmp",
+            typoid::BPCHAR => "bpcharcmp",
+            typoid::NAME => "btnamecmp",
+            typoid::JSONB => "jsonb_cmp",
+            _ => return plain(d),
+        };
+        let cmp = encoded_builtin(name, enc).or_else(|| encoded_jsonb(name, enc));
+        let (Some(cmp), Some(ops)) = (cmp, array::elem_ops(t)) else {
+            return plain(d);
+        };
+        if array::elemtype(d[1].as_bytes()) != t {
+            return plain(d);
+        }
+        let (x, y) = (
+            Array::decode(d[0].as_bytes(), &ops.elem)?,
+            Array::decode(d[1].as_bytes(), &ops.elem)?,
+        );
+        Ok(f(array::cmp_items(&x, &y, &|p, q| cmp.compare(p, q))?))
     }))
 }
 

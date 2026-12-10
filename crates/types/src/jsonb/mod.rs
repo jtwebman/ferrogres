@@ -671,6 +671,33 @@ pub fn transcode(
     err.into_inner().unwrap().map_or(Ok(out), Err)
 }
 
+/// `v` as a database storing text in another encoding compares and hashes
+/// it (P1-350b): each string holds its stored bytes `to(s)`, one char per
+/// byte (U+0000..U+00FF order like the bytes; [`jsonb_hash_image`] hashes
+/// the bytes), object keys in the stored (length, bytes) order.
+pub fn stored_image(v: &Jv, to: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<Jv> {
+    let img = |x: &str| -> Result<(usize, String)> {
+        let b = to(x)?;
+        Ok((b.len(), b.iter().map(|&c| c as char).collect()))
+    };
+    Ok(match v {
+        Jv::String(x) => Jv::String(img(x)?.1),
+        Jv::Array(a) => Jv::Array(
+            a.iter()
+                .map(|e| stored_image(e, to))
+                .collect::<Result<_>>()?,
+        ),
+        Jv::Object(p) => {
+            let mut q = (p.iter())
+                .map(|(k, e)| Ok((img(k)?, stored_image(e, to)?)))
+                .collect::<Result<Vec<_>>>()?;
+            q.sort_by(|a, b| a.0.cmp(&b.0));
+            Jv::Object(q.into_iter().map(|((_, k), e)| (k, e)).collect())
+        }
+        o => o.clone(),
+    })
+}
+
 /// Decodes datum bytes; a raw scalar comes back as the scalar.
 pub fn decode(b: &[u8]) -> Result<Jv> {
     crate::json::lex::maybe_deep(deep_bytes(b.len()), || decode_container(b, 0))
@@ -862,9 +889,9 @@ pub fn to_string_indent(v: &Jv) -> String {
 
 /// `compareJsonbScalarValue` (C collation: strings give the raw `memcmp`
 /// difference, like stock on macOS).
-fn cmp_scalar(a: &Jv, b: &Jv) -> i32 {
+fn cmp_scalar(a: &Jv, b: &Jv, sb: Sb) -> i32 {
     match (a, b) {
-        (Jv::String(x), Jv::String(y)) => crate::memcmp(x.as_bytes(), y.as_bytes()),
+        (Jv::String(x), Jv::String(y)) => crate::memcmp(&sb(x), &sb(y)),
         (Jv::Numeric(x), Jv::Numeric(y)) => crate::numeric_cmp(x, y) as i32,
         (Jv::Bool(x), Jv::Bool(y)) => x.cmp(y) as i32,
         _ => 0,
@@ -875,7 +902,7 @@ fn sign(a: usize, b: usize) -> i32 {
     if a > b { 1 } else { -1 }
 }
 
-fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool) -> i32 {
+fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool, sb: Sb) -> i32 {
     let (ta, tb) = (a.type_code(), b.type_code());
     if ta != tb {
         return if ta > tb { 1 } else { -1 };
@@ -893,7 +920,7 @@ fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool) -> i32 {
                 return res;
             }
             for (e, f) in x.iter().zip(y) {
-                let r = cmp_value(e, false, f, false);
+                let r = cmp_value(e, false, f, false, sb);
                 if r != 0 {
                     return r;
                 }
@@ -905,18 +932,18 @@ fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool) -> i32 {
                 return sign(x.len(), y.len());
             }
             for ((k1, v1), (k2, v2)) in x.iter().zip(y) {
-                let r = crate::memcmp(k1.as_bytes(), k2.as_bytes());
+                let r = crate::memcmp(&sb(k1), &sb(k2));
                 if r != 0 {
                     return r;
                 }
-                let r = cmp_value(v1, false, v2, false);
+                let r = cmp_value(v1, false, v2, false, sb);
                 if r != 0 {
                     return r;
                 }
             }
             0
         }
-        _ => cmp_scalar(a, b),
+        _ => cmp_scalar(a, b, sb),
     }
 }
 
@@ -930,7 +957,12 @@ fn wrap_raw(v: &Jv) -> (std::borrow::Cow<'_, Jv>, bool) {
 
 /// `compareJsonbContainers` of two root values (`jsonb_cmp`'s result).
 pub fn compare_int(a: &Jv, b: &Jv) -> i32 {
-    deep2(a, b, || compare_shallow(a, b))
+    deep2(a, b, || compare_shallow(a, b, &as_is))
+}
+
+/// [`compare_int`] of two [`stored_image`]s.
+pub fn compare_int_image(a: &Jv, b: &Jv) -> i32 {
+    deep2(a, b, || compare_shallow(a, b, &image_bytes))
 }
 
 /// `f` on a big stack if either value nests deeply.
@@ -939,10 +971,10 @@ fn deep2<T: Send>(a: &Jv, b: &Jv, f: impl FnOnce() -> T + Send) -> T {
     crate::json::lex::maybe_deep(deep, f)
 }
 
-fn compare_shallow(a: &Jv, b: &Jv) -> i32 {
+fn compare_shallow(a: &Jv, b: &Jv, sb: Sb) -> i32 {
     let (a, ar) = wrap_raw(a);
     let (b, br) = wrap_raw(b);
-    cmp_value(&a, ar, &b, br)
+    cmp_value(&a, ar, &b, br, sb)
 }
 
 /// [`compare_int`] as an ordering.
@@ -961,11 +993,26 @@ pub fn scalar_eq(a: &Jv, b: &Jv) -> bool {
     }
 }
 
+/// The bytes of a string as hashed: as is, or those of a [`stored_image`].
+type Sb<'a> = &'a dyn Fn(&str) -> std::borrow::Cow<'_, [u8]>;
+
+fn as_is(s: &str) -> std::borrow::Cow<'_, [u8]> {
+    s.as_bytes().into()
+}
+
+fn image_bytes(s: &str) -> std::borrow::Cow<'_, [u8]> {
+    s.chars().map(|c| c as u8).collect::<Vec<u8>>().into()
+}
+
 /// `JsonbHashScalarValue`.
 pub fn hash_scalar(v: &Jv, hash: &mut u32) {
+    hash_scalar_sb(v, hash, &as_is)
+}
+
+fn hash_scalar_sb(v: &Jv, hash: &mut u32, sb: Sb) {
     let tmp = match v {
         Jv::Null => 0x01,
-        Jv::String(s) => hashfn::hash_bytes(s.as_bytes()),
+        Jv::String(s) => hashfn::hash_bytes(&sb(s)),
         Jv::Numeric(n) => crate::hash_numeric(n) as u32,
         Jv::Bool(b) => {
             if *b {
@@ -979,10 +1026,10 @@ pub fn hash_scalar(v: &Jv, hash: &mut u32) {
     *hash = hash.rotate_left(1) ^ tmp;
 }
 
-fn hash_scalar_ext(v: &Jv, hash: &mut u64, seed: u64) {
+fn hash_scalar_ext(v: &Jv, hash: &mut u64, seed: u64, sb: Sb) {
     let tmp = match v {
         Jv::Null => seed.wrapping_add(0x01),
-        Jv::String(s) => hashfn::hash_bytes_extended(s.as_bytes(), seed),
+        Jv::String(s) => hashfn::hash_bytes_extended(&sb(s), seed),
         Jv::Numeric(n) => crate::hash_numeric_extended(n, seed as i64) as u64,
         Jv::Bool(b) => {
             if seed != 0 {
@@ -1001,41 +1048,41 @@ fn hash_scalar_ext(v: &Jv, hash: &mut u64, seed: u64) {
     *hash = rot ^ tmp;
 }
 
-fn hash_walk(v: &Jv, hash: &mut u32) {
+fn hash_walk(v: &Jv, hash: &mut u32, sb: Sb) {
     match v {
         Jv::Array(a) => {
             *hash ^= JB_FARRAY;
             for e in a {
-                hash_walk(e, hash);
+                hash_walk(e, hash, sb);
             }
         }
         Jv::Object(p) => {
             *hash ^= JB_FOBJECT;
             for (k, val) in p {
-                hash_scalar(&Jv::String(k.clone()), hash);
-                hash_walk(val, hash);
+                hash_scalar_sb(&Jv::String(k.clone()), hash, sb);
+                hash_walk(val, hash, sb);
             }
         }
-        s => hash_scalar(s, hash),
+        s => hash_scalar_sb(s, hash, sb),
     }
 }
 
-fn hash_walk_ext(v: &Jv, hash: &mut u64, seed: u64) {
+fn hash_walk_ext(v: &Jv, hash: &mut u64, seed: u64, sb: Sb) {
     match v {
         Jv::Array(a) => {
             *hash ^= ((JB_FARRAY as u64) << 32) | JB_FARRAY as u64;
             for e in a {
-                hash_walk_ext(e, hash, seed);
+                hash_walk_ext(e, hash, seed, sb);
             }
         }
         Jv::Object(p) => {
             *hash ^= ((JB_FOBJECT as u64) << 32) | JB_FOBJECT as u64;
             for (k, val) in p {
-                hash_scalar_ext(&Jv::String(k.clone()), hash, seed);
-                hash_walk_ext(val, hash, seed);
+                hash_scalar_ext(&Jv::String(k.clone()), hash, seed, sb);
+                hash_walk_ext(val, hash, seed, sb);
             }
         }
-        s => hash_scalar_ext(s, hash, seed),
+        s => hash_scalar_ext(s, hash, seed, sb),
     }
 }
 
@@ -1049,31 +1096,41 @@ fn root_count(v: &Jv) -> usize {
 
 /// `jsonb_hash`.
 pub fn jsonb_hash(v: &Jv) -> i32 {
-    deep2(v, &Jv::Null, || hash_shallow(v))
+    deep2(v, &Jv::Null, || hash_shallow(v, &as_is))
 }
 
-fn hash_shallow(v: &Jv) -> i32 {
+/// `jsonb_hash` of a [`stored_image`]: of the stored bytes.
+pub fn jsonb_hash_image(v: &Jv) -> i32 {
+    deep2(v, &Jv::Null, || hash_shallow(v, &image_bytes))
+}
+
+fn hash_shallow(v: &Jv, sb: Sb) -> i32 {
     if root_count(v) == 0 {
         return 0;
     }
     let mut h = 0u32;
     let (w, _) = wrap_raw(v);
-    hash_walk(&w, &mut h);
+    hash_walk(&w, &mut h, sb);
     h as i32
 }
 
 /// `jsonb_hash_extended`.
 pub fn jsonb_hash_extended(v: &Jv, seed: i64) -> i64 {
-    deep2(v, &Jv::Null, || hash_ext_shallow(v, seed))
+    deep2(v, &Jv::Null, || hash_ext_shallow(v, seed, &as_is))
 }
 
-fn hash_ext_shallow(v: &Jv, seed: i64) -> i64 {
+/// `jsonb_hash_extended` of a [`stored_image`].
+pub fn jsonb_hash_extended_image(v: &Jv, seed: i64) -> i64 {
+    deep2(v, &Jv::Null, || hash_ext_shallow(v, seed, &image_bytes))
+}
+
+fn hash_ext_shallow(v: &Jv, seed: i64, sb: Sb) -> i64 {
     if root_count(v) == 0 {
         return seed;
     }
     let mut h = 0u64;
     let (w, _) = wrap_raw(v);
-    hash_walk_ext(&w, &mut h, seed as u64);
+    hash_walk_ext(&w, &mut h, seed as u64, sb);
     h as i64
 }
 
