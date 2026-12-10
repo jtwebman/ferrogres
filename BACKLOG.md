@@ -2415,7 +2415,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join.sql matches join.out (regress 243/243) with no other file regressing.
 
 ### P1-366 GiST tsvector tree shape differs from stock (UTF-8 too)
-- status: doing (p1-366)
+- status: done (no bug: stock gistchoose breaks ties with pg_prng_bool on a seeded global PRNG, so stock differs from itself past the first split (3 runs, 3 page sets at 400 rows); our gtsvector compress/union/penalty/picksplit/same, qsort and choose match upstream. Comparison must blank NSN (real LSN in stock) and use fillfactor=100 for build vs insert. New stock test gist_tsvector_pages: 8 datasets, insert + build, page md5 = stock at first root-leaf split. Encoding tests keep the single-page gx table)
 - deps: none
 - owns: crates/storage/src/gist, crates/types (tsgistidx)
 - do: from P1-350d: a GiST index on tsvector over ~1500 rows has a different tree (page splits / unions) than stock even in a UTF-8 db, so page bytes differ. Compare gtsvector picksplit (tsgistidx.c gtsvector_picksplit: cost by hemdist over signatures, ALLISTRUE handling, SIGLEN from siglen opclass option), penalty, union and compress against ours; then gistsplit.c/gistutil.c choices (gistchoose tie-breaking, gistSplitByKey). 
@@ -2427,6 +2427,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/contrib/src/postgres_fdw, crates/ext/src/fdw.rs, crates/query/src/fdw/api.rs, crates/query/src/exec (EPQ)
 - do: from P1-340g: (1) wrong result: `DELETE ... RETURNING old.c1` on a foreign table returns NULL (stock returns the deleted value). (2) direct modify of joins: UPDATE ... FROM / DELETE ... USING sent as one remote statement (Foreign Update/Delete over a join; needs a join form of DirectRel in ext::fdw and UPDATE ... FROM deparse: postgres_fdw.c postgresPlanDirectModify, deparse.c deparseDirectUpdateSql with from list) (~70 diff lines). (3) executor runs the EPQ outer plan (RecheckForeignScan / fdw_recheck_quals in the API) for concurrent-update rechecks on foreign joins; local EPQ join orders vs stock.
 - done when: (1) matches stock in a stock test; postgres_fdw diff shrinks; an isolation-style test shows EPQ recheck on a foreign join behaves like stock.
+
+### P1-368 plpgsql: second call can't see an index the function just created
+- status: doing (p1-368)
+- deps: none
+- owns: crates/query (plpgsql plan cache / invalidation), crates/catalog (syscache inval if needed)
+- do: from P1-366: in a plpgsql function that does CREATE INDEX <t>_ii and then evaluates `pg_relation_size(t || '_ii')` (text -> regclass), the first call works but the second call (other table name) fails `relation "ts2_ii" does not exist`; stock works. Suspect: cached plan / regclass resolution or catalog snapshot not refreshed after DDL inside the same function (plancache invalidation, CommandCounterIncrement between statements, or regclassin using a stale snapshot). Repro: crates/server/tests/sql/gist_tsvector.sql's helper before its EXECUTE ... INTO workaround (git log -p on that file, branch p1-366).
+- done when: the repro matches stock in a stock test (plpgsql-related); root cause fixed for all DDL-then-lookup in one function.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
