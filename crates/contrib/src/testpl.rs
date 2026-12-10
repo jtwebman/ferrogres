@@ -41,11 +41,38 @@ pub const LIBRARY: Library = Library {
         }
         r.add("testpl_from_bool", Function::FromSql(from_bool));
         r.add("testpl_to_bool", Function::ToSql(to_bool));
+        r.xact_hook(&TESTPL);
     },
 };
 
 struct TestPl;
 static TESTPL: TestPl = TestPl;
+
+/// The transaction events seen (the last 32), in session state
+/// `testpl.xact` (a `RefCell<Vec<String>>`): the server's tests check
+/// the callbacks with it.
+impl ext::hooks::XactHook for TestPl {
+    fn xact(&self, cx: &dyn Cx, event: ext::hooks::XactEvent) -> Result<()> {
+        record(cx, format!("{event:?}"))
+    }
+    fn subxact(&self, cx: &dyn Cx, event: ext::hooks::SubXactEvent, level: u32) -> Result<()> {
+        record(cx, format!("{event:?} {level}"))
+    }
+}
+
+fn record(cx: &dyn Cx, event: String) -> Result<()> {
+    let st = cx.session_state("testpl.xact", &mut || {
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()))
+    })?;
+    if let Some(log) = st.downcast_ref::<std::cell::RefCell<Vec<String>>>() {
+        let mut log = log.borrow_mut();
+        if log.len() == 32 {
+            log.remove(0);
+        }
+        log.push(event);
+    }
+    Ok(())
+}
 
 /// A value in the language.
 #[derive(Debug, PartialEq)]

@@ -503,3 +503,98 @@ pub(crate) fn disabled_nodes(
         .filter_map(|id| ptrs.get(id).copied())
         .collect()
 }
+
+// --- transaction callbacks ---
+
+pub use eh::{SubXactEvent, XactEvent};
+
+/// Extensions' per-session state ([`ext::Cx::session_state`]), shared
+/// with the session's transaction state for its callbacks.
+pub type ExtState =
+    Rc<std::cell::RefCell<std::collections::HashMap<String, Rc<dyn std::any::Any>>>>;
+
+/// A transaction event for [`xact_event`].
+#[derive(Clone, Copy, Debug)]
+pub enum XactEv {
+    Top(eh::XactEvent),
+    /// A subtransaction event and its nesting level.
+    Sub(eh::SubXactEvent, u32),
+}
+
+/// The session as a transaction callback sees it: GUCs, its extension
+/// state, notices to log.
+struct XactCx<'a> {
+    guc: &'a Guc,
+    state: &'a ExtState,
+    notices: std::cell::RefCell<Vec<errors::PgError>>,
+}
+
+fn no_session() -> ext::Error {
+    ext::error!(
+        ext::sqlstate::INTERNAL_ERROR,
+        "function needs a session but has none"
+    )
+}
+
+impl ext::Cx for XactCx<'_> {
+    fn guc(&self, name: &str) -> ext::Result<Option<String>> {
+        Ok(self.guc.get(name))
+    }
+    fn set_guc(&self, _name: &str, _value: &str) -> ext::Result<()> {
+        Err(no_session())
+    }
+    fn notice(&self, notice: ext::Error) {
+        (self.notices.borrow_mut()).push(ext::host::host_error(notice));
+    }
+    fn session_state(
+        &self,
+        key: &str,
+        init: &mut dyn FnMut() -> Rc<dyn std::any::Any>,
+    ) -> ext::Result<Rc<dyn std::any::Any>> {
+        let mut m = self.state.borrow_mut();
+        Ok(m.entry(key.to_string()).or_insert_with(init).clone())
+    }
+    fn library_loaded(&self, name: &str) -> bool {
+        self.guc.is_loaded(name)
+    }
+}
+
+/// `CallXactCallbacks` / `CallSubXactCallbacks` of the loaded libraries,
+/// in load order. An error before a commit or prepare is returned (the
+/// transaction aborts); later ones, and notices, go to `log` as WARNINGs.
+pub fn xact_event(
+    g: &Guc,
+    state: &ExtState,
+    ev: XactEv,
+    log: &mut Vec<errors::PgError>,
+) -> errors::Result<()> {
+    if g.loaded_libraries().is_empty() {
+        return Ok(());
+    }
+    let cx = XactCx {
+        guc: g,
+        state,
+        notices: Default::default(),
+    };
+    let fatal = matches!(
+        ev,
+        XactEv::Top(eh::XactEvent::PreCommit | eh::XactEvent::PrePrepare)
+    );
+    let mut first = Ok(());
+    for h in loaded(g).into_iter().flat_map(|(_, h)| h.xact) {
+        let r = match ev {
+            XactEv::Top(e) => h.xact(&cx, e),
+            XactEv::Sub(e, level) => h.subxact(&cx, e, level),
+        };
+        if let Err(mut e) = ext::host::host_result(r) {
+            if fatal {
+                first = Err(e);
+                break;
+            }
+            e.severity = errors::Severity::Warning;
+            log.push(e);
+        }
+    }
+    log.append(&mut cx.notices.borrow_mut());
+    first
+}

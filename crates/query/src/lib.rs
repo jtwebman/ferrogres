@@ -401,9 +401,9 @@ pub struct Session {
     /// Its per-session state (compiled functions, cursors).
     pub pl_state: RefCell<Option<Box<dyn std::any::Any>>>,
     /// Extensions' per-session state by key (`ext::Cx::session_state`:
-    /// procedural languages on the extension API).
-    pub(crate) ext_state:
-        RefCell<std::collections::HashMap<String, std::rc::Rc<dyn std::any::Any>>>,
+    /// procedural languages, wrappers' connections), shared with the
+    /// transaction callbacks ([`modules::xact_event`]).
+    pub ext_state: modules::ExtState,
     /// `unnamed_portal_count` for cursors opened through the extension API.
     // ponytail: PL/pgSQL counts its own in its state; one counter once it uses this.
     pub(crate) unnamed_portals: Cell<u32>,

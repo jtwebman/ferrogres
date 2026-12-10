@@ -24,6 +24,8 @@ use crate::Catalogs;
 use catalog::CatalogSnapshot;
 use errors::{PgError, error, report, sqlstate};
 use guc::{Action, Context, Guc, Source};
+use query::modules::XactEv::{Sub, Top};
+use query::modules::{SubXactEvent, XactEvent};
 use std::sync::Arc;
 use storage::{Cluster, Oid, Snapshot, Transaction};
 use wire::TransactionStatus;
@@ -142,6 +144,8 @@ pub struct Xact {
     pub notify: Option<Notify>,
     /// postgres_fdw's connections, told of (sub)transaction ends.
     pub pgfdw: Option<std::rc::Rc<std::cell::RefCell<query::FdwConnCache>>>,
+    /// Extensions' session state, for their transaction callbacks.
+    pub ext_state: Option<query::modules::ExtState>,
     /// PREPARE TRANSACTION's gid and the user preparing.
     prepare: Option<(String, Oid)>,
 }
@@ -242,6 +246,7 @@ impl Xact {
             stats: None,
             notify: None,
             pgfdw: None,
+            ext_state: None,
             notices: Vec::new(),
             storage,
             targets: std::rc::Rc::default(),
@@ -470,7 +475,7 @@ impl Xact {
                     self.set(Default);
                 }
                 SubBegin => {
-                    self.start_subtransaction();
+                    self.start_subtransaction(guc);
                     self.set(SubInProgress);
                 }
                 SubRelease => {
@@ -513,7 +518,7 @@ impl Xact {
                     }
                     self.cleanup_subtransaction();
                     self.push_transaction(guc, name);
-                    self.start_subtransaction();
+                    self.start_subtransaction(guc);
                     self.set(SubInProgress);
                 }
             }
@@ -840,6 +845,7 @@ impl Xact {
     /// catalog changes.
     fn commit_transaction(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         self.fdw_event(query::FdwXactEvent::PreCommit, 1)?;
+        self.ext_event(guc, Top(XactEvent::PreCommit))?;
         guc.end_nest_level(true, 1);
         self.generation += 1;
         self.snapshot = None;
@@ -873,6 +879,23 @@ impl Xact {
                 }
                 Err(_) => n.borrow_mut().abort(),
             }
+        }
+        if r.is_ok() {
+            let _ = self.ext_event(guc, Top(XactEvent::Commit));
+        }
+        r
+    }
+
+    /// The loaded extensions' transaction callbacks
+    /// ([`query::modules::xact_event`]); what they report is logged.
+    fn ext_event(&self, guc: &Guc, ev: query::modules::XactEv) -> Result<(), PgError> {
+        let Some(st) = &self.ext_state else {
+            return Ok(());
+        };
+        let mut log = Vec::new();
+        let r = query::modules::xact_event(guc, st, ev, &mut log);
+        for w in &log {
+            crate::session::log(w);
         }
         r
     }
@@ -929,6 +952,7 @@ impl Xact {
     /// committed catalogs.
     fn abort_transaction(&mut self, guc: &mut Guc) {
         let _ = self.fdw_event(query::FdwXactEvent::Abort, 1);
+        let _ = self.ext_event(guc, Top(XactEvent::Abort));
         guc.end_nest_level(false, 1);
         self.inplace_done();
         if let Some((n, _, _)) = &self.notify {
@@ -961,6 +985,7 @@ impl Xact {
     /// COMMIT PREPARED commits it ([`Xact::finish_prepared`]).
     fn prepare_transaction(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         // matches src/backend/access/transam/xact.c PrepareTransaction
+        self.ext_event(guc, Top(XactEvent::PrePrepare))?;
         let (gid, owner) = self.prepare.take().unwrap_or_default();
         if self.tx.as_ref().is_some_and(|t| t.accessed_temp()) {
             return Err(error!(
@@ -1029,6 +1054,7 @@ impl Xact {
         if let Some((l, _)) = &self.stats {
             l.borrow_mut().post_prepare();
         }
+        let _ = self.ext_event(guc, Top(XactEvent::Prepare));
         Ok(())
     }
 
@@ -1076,11 +1102,13 @@ impl Xact {
     }
 
     /// `StartSubTransaction`.
-    fn start_subtransaction(&mut self) {
+    fn start_subtransaction(&mut self, guc: &Guc) {
         if let Some(tx) = &self.tx {
             self.notify_sub(None);
             tx.begin_sub();
             self.stack.last_mut().unwrap().started = true;
+            let level = tx.nest_level() as u32 + 1;
+            let _ = self.ext_event(guc, Sub(SubXactEvent::Start, level));
         }
     }
 
@@ -1088,10 +1116,13 @@ impl Xact {
     fn commit_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(true, self.cur().guc_level);
         if let (Some(tx), true) = (&self.tx, self.cur().started) {
-            let _ = self.fdw_event(query::FdwXactEvent::SubPreCommit, tx.nest_level() + 1);
+            let level = tx.nest_level() + 1;
+            let _ = self.fdw_event(query::FdwXactEvent::SubPreCommit, level);
+            let _ = self.ext_event(guc, Sub(SubXactEvent::PreCommit, level as u32));
             self.stats_sub_end(true);
             self.notify_sub(Some(true));
             tx.commit_sub();
+            let _ = self.ext_event(guc, Sub(SubXactEvent::Commit, level as u32));
         }
         let l = self.stack.pop().unwrap();
         // CommitSubTransaction: `XactReadOnly = s->prevXactReadOnly`.
@@ -1113,7 +1144,9 @@ impl Xact {
         self.inplace_done();
         if self.cur().started {
             if let Some(tx) = &self.tx {
-                let _ = self.fdw_event(query::FdwXactEvent::SubAbort, tx.nest_level() + 1);
+                let level = tx.nest_level() + 1;
+                let _ = self.fdw_event(query::FdwXactEvent::SubAbort, level);
+                let _ = self.ext_event(guc, Sub(SubXactEvent::Abort, level as u32));
             }
             self.stats_sub_end(false);
             self.notify_sub(Some(false));
@@ -1194,5 +1227,25 @@ mod tests {
         stmt(&mut x, &mut g, |x, _| x.end_block(false).map(|_| ()));
         assert_eq!(x.notices.len(), 1);
         assert_eq!(x.status(), TransactionStatus::Idle);
+    }
+
+    /// A loaded library's transaction callbacks (testpl records them).
+    #[test]
+    fn extension_xact_callbacks() {
+        let (mut x, mut g) = (Xact::default(), Guc::new());
+        let st = query::modules::ExtState::default();
+        x.ext_state = Some(st.clone());
+        stmt(&mut x, &mut g, |_, _| Ok(()));
+        assert!(st.borrow().is_empty(), "not loaded: no callbacks");
+        query::modules::load(&mut g, "testpl");
+        stmt(&mut x, &mut g, |_, _| Ok(()));
+        stmt(&mut x, &mut g, |_, _| {
+            Err(error!(sqlstate::DIVISION_BY_ZERO, "division by zero"))
+        });
+        let log = st.borrow()["testpl.xact"].clone();
+        let log = log
+            .downcast_ref::<std::cell::RefCell<Vec<String>>>()
+            .unwrap();
+        assert_eq!(*log.borrow(), ["PreCommit", "Commit", "Abort"]);
     }
 }
