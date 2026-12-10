@@ -1327,9 +1327,7 @@ impl Run<'_, '_> {
                 PG_PROC => cur.proc(id).map(|p| p.pronamespace),
                 PG_TYPE => cur
                     .typ(id)
-                    .filter(|t| {
-                        t.typelem == 0 || t.typlen != -1 || t.typcategory != b'A'
-                    })
+                    .filter(|t| t.typelem == 0 || t.typlen != -1 || t.typcategory != b'A')
                     .filter(|t| {
                         t.typtype != b'c' || cur.rel(t.typrelid).is_none_or(|r| r.relkind == b'c')
                     })

@@ -923,14 +923,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(text(convert_checked(db, enc, &b)?)))
         }),
         // matches src/backend/access/index/amapi.c amvalidate
-        // ponytail: every existing operator class validates (btvalidate,
-        // hashvalidate, ... aren't ported); port them for opr_sanity.
+        // btree and hash: crate::amvalidate; the other built-in methods' classes validate
         "amvalidate" => Scalar(|cx, a| {
             let id = a[0].as_ref().unwrap().as_oid();
             let Some(o) = cx.io.cat.opclass(id) else {
                 return Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "operator class with OID %u does not exist", id
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for operator class %u", id
                 ));
             };
             // an extension's access method validates its own opclasses
@@ -939,7 +938,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 let ok = ext::host::host_result(am.validate(&ecx, id))?;
                 return Ok(Some(Datum::from_bool(ok)));
             }
-            amvalidate_cross_type(cx, id).map(|ok| Some(Datum::from_bool(ok)))
+            let Some((ok, infos)) = crate::amvalidate::validate(cx.io, id) else {
+                // ponytail: gist, gin, spgist and brin classes count as valid
+                return Ok(Some(Datum::from_bool(true)));
+            };
+            cx.env()?.session.notices.borrow_mut().extend(infos);
+            Ok(Some(Datum::from_bool(ok)))
         }),
         "drandom" => Scalar(|cx, _| Ok(Some(Datum::from_f64(prng(cx, |s| s.double())?)))),
         "drandom_normal" => Scalar(|cx, a| {
@@ -2724,59 +2728,6 @@ fn canonicalize_paths() {
     ] {
         assert_eq!(canonicalize_path(i), o, "{i}");
     }
-}
-
-/// `amvalidate` for the btree and hash opclasses created by extensions:
-/// only the last check of btvalidate/hashvalidate, that the opfamily has
-/// an operator group for every pair of its types ("missing cross-type
-/// operator(s)", an INFO). The built-in opclasses are taken as valid.
-// ponytail: the other checks (signatures, strategy numbers) aren't ported.
-fn amvalidate_cross_type(cx: &FnCx, id: Oid) -> Result<bool> {
-    use std::collections::HashSet;
-    let cat = cx.io.cat;
-    let o = cat.opclass(id).expect("checked by the caller");
-    if id < storage::xact::FIRST_NORMAL_OBJECT_ID || !matches!(o.opcmethod, 403 | 405) {
-        return Ok(true);
-    }
-    let btree = o.opcmethod == 403;
-    let mut groups: HashSet<(Oid, Oid)> = HashSet::new();
-    let mut ops = HashSet::new();
-    let mut hashable = HashSet::new();
-    for a in cat.family_amops(o.opcfamily) {
-        groups.insert((a.amoplefttype, a.amoprighttype));
-        ops.insert((a.amoplefttype, a.amoprighttype));
-    }
-    for p in cat.family_amprocs(o.opcfamily) {
-        // (btree's in_range-only groups don't count)
-        if btree && p.amprocnum == 3 && !ops.contains(&(p.amproclefttype, p.amprocrighttype)) {
-            continue;
-        }
-        groups.insert((p.amproclefttype, p.amprocrighttype));
-        // hashvalidate: types with a hash (or extended hash) function, by amproclefttype
-        if !btree && matches!(p.amprocnum, 1 | 2) {
-            hashable.insert(p.amproclefttype);
-        }
-    }
-    let types: HashSet<Oid> = if btree {
-        groups.iter().flat_map(|&(l, r)| [l, r]).collect()
-    } else {
-        hashable
-    };
-    if groups.len() == types.len() * types.len() {
-        return Ok(true);
-    }
-    let fam = cat.opfamily(o.opcfamily).map_or("", |f| f.opfname.as_str());
-    cx.env()?
-        .session
-        .notices
-        .borrow_mut()
-        .push(errors::PgError::new(
-            errors::Severity::Info,
-            sqlstate::INVALID_OBJECT_DEFINITION,
-            "operator family \"%s\" of access method %s is missing cross-type operator(s)",
-            errors::args![fam, if btree { "btree" } else { "hash" }],
-        ));
-    Ok(false)
 }
 
 #[cfg(test)]

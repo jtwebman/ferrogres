@@ -79,6 +79,7 @@
 //! knows. Writes: see [`exec::modify`] for what is refused.
 
 pub mod aclchk;
+mod amvalidate;
 pub mod analyze;
 mod analyzestats;
 mod basetype;
