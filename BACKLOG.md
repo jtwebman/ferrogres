@@ -2436,7 +2436,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the repro matches stock in a stock test (plpgsql-related); root cause fixed for all DDL-then-lookup in one function.
 
 ### P1-369 executor: outer statement's catalog snapshot predates DDL done inside a called function
-- status: todo
+- status: doing (p1-369)
 - deps: none
 - owns: crates/query (exec catalog handling, regclass/regtype output), crates/server (statement catalog snapshot)
 - do: from P1-368: `SELECT f()` where f (plpgsql) creates or renames a relation and returns a regclass prints the OID instead of the name: the outer statement's output functions use the catalog snapshot taken before f's DDL. Stock's syscache sees catalog changes made by the current transaction at the time output runs (CommandCounterIncrement + AcceptInvalidationMessages). Find every place output/IO functions read the statement's catalog and make them see the transaction's current catalog (like IoCx::current_catalog from P1-368); also the P1-368 workaround `CatalogSnapshot::composite_attrs_changed` in plpgsql (stale datum-version error) should be revisited.
