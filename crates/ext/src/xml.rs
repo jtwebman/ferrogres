@@ -1,7 +1,8 @@
-//! XML documents and XPath 1.0 on the server's XML engine (what stock
-//! links libxml2 for): parse a document, compile and evaluate an XPath
-//! expression, take the result as nodes, a string, a number or a boolean,
-//! and serialize nodes. contrib xml2 uses it.
+//! XML documents, XPath 1.0 and XSLT 1.0 on the server's XML engine (what
+//! stock links libxml2 and libxslt for): parse a document, compile and
+//! evaluate an XPath expression, take the result as nodes, a string, a
+//! number or a boolean, serialize nodes, and transform a document with a
+//! stylesheet. contrib xml2 uses it.
 //!
 //! A server built without XML support (Cargo feature `xml` off, like stock
 //! without `--with-libxml`) fails [`Document::parse`] and [`XPath::compile`]
@@ -51,14 +52,21 @@ pub struct Document(Host);
 /// A compiled XPath 1.0 expression.
 pub struct XPath(HostXPath);
 
+/// A compiled XSLT 1.0 stylesheet.
+pub struct Stylesheet(HostSheet);
+
 #[cfg(feature = "xml")]
 type Host = ::xml::xpath::XDoc;
 #[cfg(feature = "xml")]
 type HostXPath = ::xml::xpath::XPath;
+#[cfg(feature = "xml")]
+type HostSheet = ::xml::xslt::Stylesheet;
 #[cfg(not(feature = "xml"))]
 enum Host {}
 #[cfg(not(feature = "xml"))]
 enum HostXPath {}
+#[cfg(not(feature = "xml"))]
+enum HostSheet {}
 
 /// xml.c `NO_XML_SUPPORT()`.
 #[cfg(not(feature = "xml"))]
@@ -219,6 +227,35 @@ impl XPath {
     }
 }
 
+impl Stylesheet {
+    /// Compile `doc` as an XSLT 1.0 stylesheet (`xsltParseStylesheetDoc`);
+    /// not one: `failed to parse stylesheet` (`INVALID_ARGUMENT_FOR_XQUERY`),
+    /// with libxml's message as the DETAIL when an XPath expression in it
+    /// is invalid.
+    pub fn compile(doc: &Document) -> Result<Stylesheet> {
+        #[cfg(feature = "xml")]
+        return crate::host::result(::xml::xslt::Stylesheet::compile(&doc.0)).map(Stylesheet);
+        #[cfg(not(feature = "xml"))]
+        match doc.0 {}
+    }
+
+    /// Transform `doc` and serialize the result as the stylesheet's
+    /// `xsl:output` says (`xsltApplyStylesheetUser` +
+    /// `xsltSaveResultToString`; an empty result is ""). `params` are
+    /// top-level parameters (name, XPath expression). Failure: `failed to
+    /// apply stylesheet` (`INVALID_ARGUMENT_FOR_XQUERY`), with libxml's
+    /// message as the DETAIL for an XPath error.
+    pub fn apply(&self, doc: &Document, params: &[(&str, &str)]) -> Result<String> {
+        #[cfg(feature = "xml")]
+        return crate::host::result(self.0.apply(&doc.0, params));
+        #[cfg(not(feature = "xml"))]
+        {
+            let _ = (doc, params);
+            match self.0 {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +294,26 @@ mod tests {
         assert_eq!(e.message.id, "could not parse XML document");
         let e = XPath::compile("/a[").err().unwrap();
         assert_eq!(e.message.id, "invalid XPath expression");
+    }
+
+    #[cfg(feature = "xml")]
+    #[test]
+    fn xslt() {
+        let ss = Document::parse(
+            r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:param name="p"/><xsl:template match="/"><r><xsl:value-of select="$p"/></r></xsl:template>
+            </xsl:stylesheet>"#,
+        )
+        .unwrap();
+        let ss = Stylesheet::compile(&ss).unwrap();
+        let doc = Document::parse("<a/>").unwrap();
+        assert_eq!(
+            ss.apply(&doc, &[("p", "'v'")]).unwrap(),
+            "<?xml version=\"1.0\"?>\n<r>v</r>\n"
+        );
+        let e = ss.apply(&doc, &[("p", "1+")]).err().unwrap();
+        assert_eq!(e.message.id, "failed to apply stylesheet");
+        let e = Stylesheet::compile(&doc).err().unwrap();
+        assert_eq!(e.message.id, "failed to parse stylesheet");
     }
 }

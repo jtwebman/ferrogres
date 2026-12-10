@@ -1,13 +1,13 @@
 //! contrib/xml2 (`$libdir/pgxml`): xpath.c's `xml_encode_special_chars`,
 //! `xpath_nodeset`/`xpath_list`/`xpath_string`/`xpath_number`/`xpath_bool`
 //! and `xpath_table` on [`ext::xml`], and xslt_proc.c's `xslt_process` as
-//! stock builds it without libxslt (an error; XSLT is P1-355d).
+//! stock builds it with libxslt.
 //!
 //! xml2 parses under `PG_XML_STRICTNESS_LEGACY`: a document that is not
 //! well-formed gives NULL (an all-NULL row in `xpath_table`), not an error,
 //! and an XPath run-time error a NULL result.
 
-use ext::xml::{Document, Value, XPath};
+use ext::xml::{Document, Stylesheet, Value, XPath};
 use ext::{
     Command, Cx, Datum, Function, Library, Registry, Result, Rows, args, error, report, sqlstate,
 };
@@ -268,12 +268,48 @@ fn build(cx: &dyn Cx, desc: &[ext::Column], vals: &[Option<String>]) -> Result<V
         .collect()
 }
 
-/// xslt_proc.c built without libxslt (XSLT: P1-355d).
-fn xslt_process(_: &[Datum]) -> Result<Datum> {
-    Err(error!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "xslt_process() is not available without libxslt"
-    ))
+/// xslt_proc.c `parse_params`: `name=value,...`, each value an XPath
+/// expression; a name without `=` ends the list.
+fn parse_params(s: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let Some((name, after)) = rest.split_once('=') else {
+            break;
+        };
+        let (value, more) = after.split_once(',').unwrap_or((after, ""));
+        out.push((name, value));
+        rest = more;
+    }
+    out
+}
+
+/// `xslt_process(document, stylesheet [, params])`.
+fn xslt_process(a: &[Datum]) -> Result<Datum> {
+    let t: Vec<String> = a.iter().map(text).collect();
+    // xml_ereport: the parse errors keep libxml's messages as the DETAIL
+    let reparse = |e: ext::Error, doc: bool| {
+        if e.code != sqlstate::INVALID_XML_DOCUMENT {
+            return e;
+        }
+        let err = if doc {
+            error!(sqlstate::INVALID_XML_DOCUMENT, "error parsing XML document")
+        } else {
+            error!(
+                sqlstate::INVALID_XML_DOCUMENT,
+                "error parsing stylesheet as XML document"
+            )
+        };
+        match e.detail.map(|m| m.render()) {
+            Some(d) => err.detail("%s", args![d]),
+            None => err,
+        }
+    };
+    let doc = Document::parse(&t[0]).map_err(|e| reparse(e, true))?;
+    let ss = Document::parse(&t[1]).map_err(|e| reparse(e, false))?;
+    let params = t.get(2).map_or(Vec::new(), |p| parse_params(p));
+    let out = Stylesheet::compile(&ss)?.apply(&doc, &params)?;
+    Ok(Datum::from_bytes(out.as_bytes()))
 }
 
 #[cfg(test)]
@@ -288,6 +324,15 @@ mod tests {
             d.as_bytes(),
             b"&lt;a href=&quot;x&quot;&gt;&amp;&#13;'&lt;/a&gt;"
         );
-        assert!(xslt_process(&[]).is_err());
+    }
+
+    #[test]
+    fn params() {
+        assert_eq!(
+            parse_params("n1=\"v1\",n2='x',bad"),
+            [("n1", "\"v1\""), ("n2", "'x'")]
+        );
+        assert_eq!(parse_params("a=1"), [("a", "1")]);
+        assert!(parse_params("").is_empty());
     }
 }
