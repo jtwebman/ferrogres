@@ -36,8 +36,9 @@ pub(crate) struct ForeignRel<'a> {
     pub rti: usize,
     /// `reltarget->width`.
     pub width: i32,
-    /// The target of an UPDATE/DELETE: its rows are read FOR UPDATE.
-    pub for_update: bool,
+    /// The locking clause of its rows (`" FOR UPDATE"`, `" FOR SHARE"` or
+    /// empty; an UPDATE/DELETE target: FOR UPDATE).
+    pub lock: &'static str,
 }
 
 /// What the planner knows of a foreign result relation
@@ -163,17 +164,13 @@ pub(crate) type RelPrivate = std::rc::Rc<dyn std::any::Any>;
 /// `fdw_private`).
 pub(crate) struct BaseRel<'a> {
     pub rel: ForeignRel<'a>,
-    pub rti: usize,
     /// The scan's quals the wrapper checks, and the ones left to the
     /// executor (`remote_conds`, `local_conds`).
     pub remote: &'a [Expr],
     pub local: &'a [Expr],
-    /// The scan's plan node part.
-    pub scan: &'a ForeignScan,
     /// The scan's rows (after all its quals), and its quals' cost.
     pub rows: f64,
     pub restrict: QualCost,
-    pub cp: &'a Params,
 }
 
 /// What `GetForeignJoinPaths` is given: one join relation, from its first
@@ -416,7 +413,7 @@ pub(crate) fn scan_node(
         rti,
         cols,
         width: 0,
-        for_update: !lock.is_empty(),
+        lock,
     };
     let (local, private, exprs) = r.get_plan(&rel, qual.clone(), pcx)?;
     let remote = qual.into_iter().filter(|q| !local.contains(q)).collect();
@@ -430,7 +427,7 @@ pub(crate) fn scan_node(
             cost: None,
             sorted: false,
             keys: Vec::new(),
-            for_update: !lock.is_empty(),
+            lock,
             async_capable: false,
         })),
     ))

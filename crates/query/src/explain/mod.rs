@@ -4136,7 +4136,7 @@ impl<'a> Ex<'a> {
                 cost: None,
                 sorted: false,
                 keys: Vec::new(),
-                for_update: false,
+                lock: "",
                 async_capable: false,
             };
             self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
@@ -5568,7 +5568,7 @@ impl<'a> Estimator<'a> {
                     rti: *scanrelid,
                     cols,
                     width,
-                    for_update: f.for_update,
+                    lock: f.lock,
                 };
                 let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
                 let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))
@@ -5585,7 +5585,8 @@ impl<'a> Estimator<'a> {
                 let qc = self.qual_cost(quals.iter().copied());
                 let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
                 let planner = crate::fdw::api::HostPlanner::of(self, lvl);
-                let path = routine.and_then(|r| r.scan_path(&rel, &quals, &size, qc, rows, f, &planner));
+                let path =
+                    routine.and_then(|r| r.scan_path(&rel, &quals, &size, qc, rows, f, &planner));
                 // (use_remote_estimate: the remote server's rows and width)
                 let (rows, width) = path.as_ref().and_then(|p| p.rows).unwrap_or((rows, width));
                 insert(rows);

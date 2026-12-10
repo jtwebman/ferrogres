@@ -4871,7 +4871,7 @@ fn foreign_direct_plan(
             cost: None,
             sorted: false,
             keys: Vec::new(),
-            for_update: false,
+            lock: "",
             async_capable: false,
         })),
     }))
@@ -9275,15 +9275,14 @@ impl Planner<'_, '_> {
                             let target: Vec<i16> = (cols.iter().copied())
                                 .filter(|&a| !self.scan_only.contains(&(rti, a)))
                                 .collect();
-                            let (qual, fdw) =
-                                crate::fdw::scan_node(
-                                    self.cat,
-                                    self.g.env.and_then(|e| e.fdw.as_deref()),
-                                    (rti, *relid),
-                                    &target,
-                                    qual,
-                                    lock,
-                                )?;
+                            let (qual, fdw) = crate::fdw::scan_node(
+                                self.cat,
+                                self.g.env.and_then(|e| e.fdw.as_deref()),
+                                (rti, *relid),
+                                &target,
+                                qual,
+                                lock,
+                            )?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,

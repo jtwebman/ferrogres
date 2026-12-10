@@ -5876,15 +5876,12 @@ impl<'a> Solver<'_, 'a> {
                 rti: r,
                 cols,
                 width: self.est.est(plan, LVL).width,
-                for_update: f.for_update,
+                lock: f.lock,
             },
-            rti: r,
             remote: &f.remote,
             local: qual,
-            scan: f,
             rows,
             restrict,
-            cp: &self.est.cp,
         };
         let private = routine.base_private(&base, &planner)?;
         Some(FdwRel {
@@ -6919,7 +6916,7 @@ impl Planner<'_, '_> {
                 rti: r,
                 cols,
                 width: 0,
-                for_update: f.for_update,
+                lock: f.lock,
             };
             let quals: Vec<&Expr> = qual.iter().chain(&f.remote).collect();
             let env = self.g.env;
@@ -9257,7 +9254,7 @@ impl Builder<'_> {
                 cost: None,
                 sorted: fr.sorted,
                 keys: Vec::new(),
-                for_update: false,
+                lock: "",
                 async_capable: false,
             }),
             cost: (est.startup, est.total, est.rows),

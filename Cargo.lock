@@ -72,6 +72,7 @@ dependencies = [
  "ext",
  "miniz_oxide",
  "num-bigint",
+ "pgclient",
  "sha1",
 ]
 

@@ -570,8 +570,18 @@ pub struct ForeignRel<'a> {
     pub quals: &'a [Expr],
     /// `reltarget->width` (0 while the plan is built).
     pub width: i32,
-    /// The table is the target of UPDATE/DELETE: rows are read FOR UPDATE.
-    pub for_update: bool,
+    /// How it locks the rows it reads.
+    pub lock: RowLock,
+}
+
+/// A scan's row locking (`FOR SHARE`/`FOR UPDATE`; the target of an
+/// UPDATE/DELETE: [`RowLock::Update`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowLock {
+    #[default]
+    None,
+    Share,
+    Update,
 }
 
 /// `GetForeignRelSize`'s estimate: the rows the scan reads before its

@@ -22,7 +22,7 @@ use crate::funccmds::ExtCx;
 use crate::nodes::{CmdType, Expr, ForeignScan};
 use crate::plan::cost::{Params, QualCost};
 use catalog::CatalogSnapshot;
-use errors::{PgError, Result, error, sqlstate};
+use errors::{Result, error, sqlstate};
 use ext::fdw as api;
 use ext::host::{host_result, opt_datums, result};
 use std::any::Any;
@@ -256,7 +256,9 @@ pub(crate) fn expr(e: &Expr) -> api::Expr {
             variadic: a.aggvariadic,
             distinct: !a.aggdistinct.is_empty(),
             direct_args: all(&a.aggdirectargs),
-            args: (a.args.iter()).map(|t| (expr(&t.expr), t.resjunk)).collect(),
+            args: (a.args.iter())
+                .map(|t| (expr(&t.expr), t.resjunk))
+                .collect(),
             order: (a.aggorder.iter())
                 .map(|sc| api::AggSort {
                     arg: crate::plan::sort_group_col(&a.args, sc),
@@ -358,11 +360,7 @@ fn pg_catalog_path() -> catalog::SearchPath {
 
 /// A planning call's [`ext::Cx`]: the session of `pcx`, if any (remote
 /// estimates, the wrapper's session state).
-fn with_plan_cx<R>(
-    cat: &CatalogSnapshot,
-    pcx: Option<&PlanCx>,
-    f: impl FnOnce(&ExtCx) -> R,
-) -> R {
+fn with_plan_cx<R>(cat: &CatalogSnapshot, pcx: Option<&PlanCx>, f: impl FnOnce(&ExtCx) -> R) -> R {
     let sp = pg_catalog_path();
     let io = crate::exec::typeio::IoCx {
         cat,
@@ -382,9 +380,12 @@ pub(crate) struct HostPlanner<'a> {
     pub lvl: usize,
     pub cp: Params,
     pub pcx: Option<&'a PlanCx<'a>>,
-    pub target: Option<&'a dyn Fn(&BTreeSet<usize>) -> Vec<Expr>>,
+    pub target: Option<&'a TargetFn<'a>>,
     pub roots: RefCell<Vec<Expr>>,
 }
+
+/// The target list of a set of range table indexes (a join's).
+pub(crate) type TargetFn<'a> = dyn Fn(&BTreeSet<usize>) -> Vec<Expr> + 'a;
 
 impl<'a> HostPlanner<'a> {
     pub(crate) fn new(cat: &'a CatalogSnapshot, cp: Params, pcx: Option<&'a PlanCx<'a>>) -> Self {
@@ -534,7 +535,11 @@ impl Routine {
             attrs: rel.cols,
             quals,
             width: rel.width,
-            for_update: rel.for_update,
+            lock: match rel.lock {
+                " FOR UPDATE" => api::RowLock::Update,
+                " FOR SHARE" => api::RowLock::Share,
+                _ => api::RowLock::None,
+            },
         }
     }
 
@@ -637,7 +642,16 @@ impl Routine {
         let views = planner.view(quals.iter().copied());
         let pk = sort_keys(keys, |e| planner.view([e]).remove(0));
         let size = RelSize::default();
-        let path = self.paths(rel, &t, &views, &size, QualCost::default(), 0.0, &pk, planner)?;
+        let path = self.paths(
+            rel,
+            &t,
+            &views,
+            &size,
+            QualCost::default(),
+            0.0,
+            &pk,
+            planner,
+        )?;
         let plan = with_plan_cx(rel.cat, planner.pcx, |cx| {
             (self.0).get_plan(cx, &Self::view_rel(&t, rel, &views), Some(&path), &views)
         });
@@ -874,7 +888,7 @@ impl Routine {
                 cost: None,
                 sorted: false,
                 keys: Vec::new(),
-                for_update: false,
+                lock: "",
                 async_capable: false,
             },
             tlist: unview_all(&plan.tlist, &roots).ok()?,
@@ -899,9 +913,12 @@ impl Routine {
             rels.iter().map(|(r, t)| (*r, t)).collect();
         let input_exprs = planner.view(&f.scan.exprs);
         let sort = sort_keys(&f.sort, |e| planner.view([e]).remove(0));
-        let limit_views: Option<(Option<api::Expr>, Option<api::Expr>)> = f
-            .limit
-            .map(|(o, c)| (o.map(|e| planner.view([e]).remove(0)), c.map(|e| planner.view([e]).remove(0))));
+        let limit_views: Option<(Option<api::Expr>, Option<api::Expr>)> = f.limit.map(|(o, c)| {
+            (
+                o.map(|e| planner.view([e]).remove(0)),
+                c.map(|e| planner.view([e]).remove(0)),
+            )
+        });
         let input = api::ForeignPath {
             startup_cost: f.cost.0,
             total_cost: f.cost.1,

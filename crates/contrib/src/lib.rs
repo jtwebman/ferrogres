@@ -35,6 +35,7 @@ mod pg_trgm;
 mod pg_visibility;
 mod pgcrypto;
 mod pgstattuple;
+mod postgres_fdw;
 mod seg;
 mod spi;
 mod tablefunc;
@@ -74,6 +75,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_visibility::LIBRARY,
     pgcrypto::LIBRARY,
     pgstattuple::LIBRARY,
+    postgres_fdw::LIBRARY,
     seg::LIBRARY,
     spi::AUTOINC,
     spi::INSERT_USERNAME,
@@ -94,8 +96,6 @@ pub fn server_symbol(module: &str, symbol: &str) -> bool {
         // sampling methods: crates/query/src/exec/sample.rs
         "tsm_system_rows" => symbol == "tsm_system_rows_handler",
         "tsm_system_time" => symbol == "tsm_system_time_handler",
-        // foreign-data wrappers: crates/query/src/fdw
-        "postgres_fdw" => symbol == "postgres_fdw_handler",
         _ => false,
     }
 }
@@ -113,6 +113,6 @@ pub fn is_module(module: &str) -> bool {
     matches!(
         module,
         // others that run queries or hook the server live in crates/query
-        "passwordcheck" | "tsm_system_rows" | "tsm_system_time" | "dblink" | "postgres_fdw"
+        "passwordcheck" | "tsm_system_rows" | "tsm_system_time" | "dblink"
     )
 }

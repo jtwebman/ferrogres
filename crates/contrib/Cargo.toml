@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 ext = { path = "../ext" }
+pgclient = { path = "../pgclient" }
 aes = "0.8"
 des = "0.8"
 sha1 = "0.10"
