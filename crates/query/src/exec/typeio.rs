@@ -74,6 +74,11 @@ impl<'a> IoCx<'a> {
     where
         'a: 'x,
     {
+        // only after procedural code changed the catalogs: otherwise `self`
+        // may hold newer ones than the session (a utility statement's own)
+        if !self.env?.session.catalog_changed.get() {
+            return None;
+        }
         let c = now.filter(|c| !std::ptr::eq(*c, self.cat))?;
         Some(IoCx {
             cat: c,
