@@ -174,6 +174,12 @@
 //! extension's, as for pageinspect.
 //! [`Cx::superuser`] is `superuser()`.
 //!
+//! **XML** ([`xml`](mod@xml)): [`xml::Document::parse`], [`xml::XPath::compile`],
+//! `eval` to an [`xml::Value`] (nodes, boolean, number, string) with
+//! libxml's casts, node string-values and in-place dumps (contrib xml2).
+//! A server built without XML support fails parse/compile with stock's
+//! `unsupported XML feature`.
+//!
 //! **Index access methods** ([`indexam`]): upstream's `IndexAmRoutine` as
 //! the [`indexam::IndexAm`] trait, registered as [`Function::IndexAm`]
 //! under the handler symbol (`blhandler`; `CREATE ACCESS METHOD ... TYPE
@@ -265,6 +271,7 @@ pub mod indexam;
 pub mod lang;
 pub mod storage;
 pub mod tsearch;
+pub mod xml;
 
 // --- values ---
 

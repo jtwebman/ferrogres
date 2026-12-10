@@ -8,6 +8,11 @@ publish.workspace = true
 [dependencies]
 errors = { path = "../errors" }
 types = { path = "../types" }
+xml = { path = "../xml", optional = true }
+
+[features]
+# the XML API on the server's engine (crates/xml); off: "unsupported XML feature"
+xml = ["dep:xml"]
 
 [lints]
 workspace = true
