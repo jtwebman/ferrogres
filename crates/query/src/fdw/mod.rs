@@ -67,6 +67,7 @@ pub(crate) struct ModifyRel<'a> {
 pub(crate) struct DirectRel<'a> {
     pub cat: &'a CatalogSnapshot,
     pub relid: Oid,
+    pub rti: usize,
     pub operation: CmdType,
     /// UPDATE: the columns SET and their new values.
     pub set: Vec<(i16, &'a Expr)>,
@@ -76,7 +77,13 @@ pub(crate) struct DirectRel<'a> {
     /// the quals it does.
     pub scan: &'a [String],
     pub quals: &'a [Expr],
+    /// The rows come from a join of the wrapper's.
+    pub join: Option<DirectJoin>,
 }
+
+/// A direct modify's join: its base relations (range table index, table),
+/// and the other relations' Vars RETURNING reads (column 0: a whole row).
+pub(crate) type DirectJoin = (Vec<(usize, Oid)>, Vec<Expr>);
 
 /// `ForeignModifyState`: a foreign result relation's wrapper state
 /// (`ri_FdwState`).
@@ -481,9 +488,53 @@ pub(crate) fn drop_outer(p: &mut crate::nodes::Plan) {
     }
 }
 
-/// Is `child`, the input of a ModifyTable, a direct modify scan?
+/// Is `child`, the input of a ModifyTable, a direct modify scan (of a
+/// table or a join)?
 pub(crate) fn is_direct(child: &crate::nodes::Plan) -> bool {
-    matches!(child, crate::nodes::Plan::SeqScan { fdw: Some(f), .. } if f.operation.is_some())
+    use crate::nodes::Plan;
+    matches!(child, Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. }
+        if f.operation.is_some())
+}
+
+/// The other relations' Vars the RETURNING list of a direct modify of a
+/// join reads, as the wrapper fetches them (postgres_fdw.c
+/// `build_remote_returning`): in order of appearance, a whole row as its
+/// column 0 (a record of the table's row type).
+/// `reltype`: the row type of a range table entry.
+pub(crate) fn direct_others(
+    reltype: &dyn Fn(usize) -> Oid,
+    rti: usize,
+    returning: &[Expr],
+) -> Vec<Expr> {
+    let mut out: Vec<Expr> = Vec::new();
+    let mut keys: Vec<(usize, i16)> = Vec::new();
+    for e in returning {
+        crate::nodes::walk_expr(e, 0, &mut |e, depth| {
+            let (v, whole) = match e {
+                Expr::Row(r)
+                    if depth == 0
+                        && r.wholerow.0 != 0
+                        && r.wholerow.0 != rti
+                        && r.wholerow.2 == 0 =>
+                {
+                    let r = r.wholerow.0;
+                    (crate::analyze::var(r, 0, reltype(r), -1, 0), true)
+                }
+                Expr::Var(v) if depth == 0 && v.varno != rti && v.varlevelsup == 0 => {
+                    (e.clone(), false)
+                }
+                _ => return true,
+            };
+            let Expr::Var(var) = &v else { return true };
+            let k = (var.varno, var.varattno);
+            if !keys.contains(&k) {
+                keys.push(k);
+                out.push(v);
+            }
+            !whole
+        });
+    }
+    out
 }
 
 /// `BeginForeignInsert` (COPY and tuple routing): the wrapper's state for

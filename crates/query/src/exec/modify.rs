@@ -1679,20 +1679,85 @@ fn start_rows<'c, 'p>(
         fdw: Some(f),
         relid: srel,
         ..
+    }
+    | Plan::ForeignRel {
+        fdw: f,
+        relid: srel,
+        ..
     } = &**child
         && f.operation.is_some()
     {
         // ExecInitForeignScan, ExecForeignScan of a direct modify: the
         // wrapper changes the rows, RETURNING reads what it sends back
+        // (of a join: the table's columns, then the other relations'
+        // ones, `direct_others`)
         crate::fdw::check_restricted(cx, *srel)?;
         let args = super::fdw_args(cx, f)?;
         let (n, got) =
             crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private, &args)?;
+        let join = matches!(&**child, Plan::ForeignRel { .. });
+        let others = match join {
+            true => crate::fdw::direct_others(&|_| 0, *rti, returning),
+            false => Vec::new(),
+        };
+        let at = |k: (usize, i16)| {
+            (others.iter()).position(|o| matches!(o, Expr::Var(o) if (o.varno, o.varattno) == k))
+        };
+        // the other relations' whole rows the wrapper sent (NULL where an
+        // outer join nulls them) after the columns; RETURNING's ROWs of
+        // them read those
+        let mut layout = layout.clone();
+        let width = layout.values().max().map_or(0, |m| m + 1);
+        let wholes: Vec<usize> = (others.iter())
+            .filter_map(|o| match o {
+                Expr::Var(v) if v.varattno == 0 => Some(v.varno),
+                _ => None,
+            })
+            .collect();
+        for (k, &r) in wholes.iter().enumerate() {
+            layout.insert((r, 0), width + k);
+        }
+        let ret: Vec<ExprState> = match wholes.is_empty() {
+            true => ret,
+            false => (returning.iter())
+                .map(|e| {
+                    let mut e = e.clone();
+                    whole_row_vars(&mut e, &wholes);
+                    compile(cat, &e, &layout)
+                })
+                .collect::<Result<_>>()?,
+        };
         let mut rows = Vec::new();
+        // (a wrapper that fetched no columns: each row changed reads as
+        // all NULL, get_returning_data's ExecStoreAllNullTuple)
+        let mut got = got;
+        if !ret.is_empty() && got.is_empty() {
+            got = vec![Row::new(); n as usize];
+        }
         for mut r in got {
+            let vals = r.split_off(attrs.len().min(r.len()));
+            r.resize(attrs.len(), None);
             r.push(None);
-            r.push(Some(Datum::from_oid(*srel)));
-            r.extend(std::iter::repeat_n(None, 2 * attrs.len() + 6));
+            // (stock's join scan slot has no table OID)
+            r.push(Some(Datum::from_oid(if join { 0 } else { *srel })));
+            for v in &extras {
+                let val = match (at((v.varno, v.varattno)), at((v.varno, 0))) {
+                    (Some(i), _) => vals.get(i).cloned().flatten(),
+                    (None, Some(i)) => match vals.get(i).cloned().flatten() {
+                        Some(w) => (super::record::deform_io(&cx.io, &w)?.vals)
+                            .get(v.varattno as usize - 1)
+                            .cloned()
+                            .flatten(),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                r.push(val);
+            }
+            r.resize(width, None);
+            for &w in &wholes {
+                r.push(at((w, 0)).and_then(|i| vals.get(i).cloned().flatten()));
+            }
             rows.push(
                 ret.iter()
                     .map(|e| e.eval(&r, cx, None))
@@ -1897,6 +1962,21 @@ impl<'c> Plain<'c, '_> {
             )?;
         }
         Ok(None)
+    }
+}
+
+/// The whole-row ROWs of relations `wholes` in `e` as their whole-row
+/// Vars (a direct modify of a join reads them as the wrapper sent them).
+fn whole_row_vars(e: &mut Expr, wholes: &[usize]) {
+    if let Expr::Row(r) = e
+        && r.wholerow.2 == 0
+        && wholes.contains(&r.wholerow.0)
+    {
+        *e = crate::analyze::var(r.wholerow.0, 0, r.row_typeid, -1, 0);
+        return;
+    }
+    for c in e.children_mut() {
+        whole_row_vars(c, wholes);
     }
 }
 
@@ -3179,7 +3259,12 @@ impl<'c> Mt<'c, '_> {
         }
         oldrow = None;
         let _ = (oldrow, &main);
-        Ok(Some((in_main(t, &res), INVALID_TID, toid)))
+        let res = in_main(t, &res);
+        // ExecDelete: the row the wrapper deleted is RETURNING's old row
+        if self.want_old && operation == CmdType::Delete && old_whole.is_none() {
+            self.old = Some((res.clone(), INVALID_TID, toid));
+        }
+        Ok(Some((res, INVALID_TID, toid)))
     }
 }
 

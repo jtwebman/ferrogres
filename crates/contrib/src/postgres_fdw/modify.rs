@@ -10,7 +10,7 @@ use super::connection::{self, PgConn};
 use super::deparse::{self, Ctx};
 use super::{TID, csv, make_row, parse_csv, process_query_params, rel_options};
 use ext::fdw::{self, Expr, ForeignTable, Operation};
-use ext::{Cx, Datum, Result, error, sqlstate};
+use ext::{Cx, Datum, Oid, Result, error, sqlstate};
 use pgclient::Status;
 
 // pg_trigger.tgtype bits (trigger.h TRIGGER_TYPE_*)
@@ -373,6 +373,9 @@ fn needs_param(e: &Expr) -> bool {
 /// `postgresPlanDirectModify` of a base relation: `fdw_private` is (SQL,
 /// retrieved attnums). The WHERE clause is the scan's own.
 pub(super) fn plan_direct(cx: &dyn Cx, d: &fdw::DirectRel) -> Option<Vec<String>> {
+    if let Some(j) = &d.join {
+        return plan_direct_join(cx, d, j);
+    }
     let t = d.table;
     let o = rel_options(cx, t);
     let dcx = Ctx::new(cx, t, &o.extensions);
@@ -404,6 +407,88 @@ pub(super) fn plan_direct(cx: &dyn Cx, d: &fdw::DirectRel) -> Option<Vec<String>
     Some(vec![buf, csv(&retrieved)])
 }
 
+/// `postgresPlanDirectModify` of a join (`scanrelid == 0`,
+/// `deparseDirectUpdateSql`/`deparseDirectDeleteSql` with the join's FROM
+/// list): `fdw_private` is (SQL, retrieved attnums, the other relations'
+/// RETURNING columns' types). The join's FROM list and WHERE clause were
+/// deparsed with its plan (`join::plan`).
+fn plan_direct_join(cx: &dyn Cx, d: &fdw::DirectRel, j: &fdw::DirectJoin) -> Option<Vec<String>> {
+    let p = d.scan_private;
+    if p.get(9)?.parse::<usize>().ok()? != d.rti {
+        return None;
+    }
+    let (from, wh) = (p.get(10)?, p.get(11)?);
+    let t = d.table;
+    let o = rel_options(cx, t);
+    let rels: Vec<(usize, ForeignTable)> = (j.relations.iter())
+        .map(|(r, t)| (*r, (*t).clone()))
+        .collect();
+    let subqs = super::join::decode_subqs(p.get(8).map_or("", String::as_str));
+    let dcx = Ctx {
+        rels: &rels,
+        subqs: &subqs,
+        ..Ctx::new(cx, t, &o.extensions)
+    };
+    // (the other relations' Vars RETURNING reads are the join's own)
+    if (d.set.iter()).any(|(_, e)| needs_param(e) || !deparse::is_foreign_expr(&dcx, e)) {
+        return None;
+    }
+    let mut buf = String::new();
+    let alias = format!(" r{}", d.rti);
+    if d.operation == Operation::Update {
+        buf.push_str("UPDATE ");
+        buf.push_str(&deparse::relation(t));
+        buf.push_str(&alias);
+        buf.push_str(" SET ");
+        let mut e2s = deparse::Expr2Sql::new(&dcx, buf, None);
+        for (i, (a, e)) in d.set.iter().enumerate() {
+            if i > 0 {
+                e2s.buf.push_str(", ");
+            }
+            e2s.buf
+                .push_str(&deparse::quote_ident(&deparse::column_name(t, *a)));
+            e2s.buf.push_str(" = ");
+            e2s.expr(e);
+        }
+        buf = e2s.buf;
+        buf.push_str(" FROM ");
+    } else {
+        buf.push_str("DELETE FROM ");
+        buf.push_str(&deparse::relation(t));
+        buf.push_str(&alias);
+        buf.push_str(" USING ");
+    }
+    buf.push_str(from);
+    buf.push_str(wh);
+    // deparseExplicitTargetList of build_remote_returning's list: the
+    // target's columns, then the other relations' (ponytail: the target's
+    // first, where stock keeps RETURNING's order)
+    let tcx = Ctx {
+        qualify: d.rti,
+        ..Ctx::new(cx, t, &o.extensions)
+    };
+    let retrieved = returning(&tcx, &mut buf, d.returning, false);
+    if !j.others.is_empty() {
+        buf.push_str(if retrieved.is_empty() {
+            " RETURNING "
+        } else {
+            ", "
+        });
+        let mut e2s = deparse::Expr2Sql::new(&dcx, buf, None);
+        for (k, e) in j.others.iter().enumerate() {
+            if k > 0 {
+                e2s.buf.push_str(", ");
+            }
+            e2s.expr(e);
+        }
+        buf = e2s.buf;
+    }
+    let types: Vec<String> = (j.others.iter())
+        .map(|e| format!("{}:{}", e.typ(), e.typmod()))
+        .collect();
+    Some(vec![buf, csv(&retrieved), types.join(",")])
+}
+
 /// `postgresBeginDirectModify` and `postgresIterateDirectModify`: run the
 /// remote UPDATE or DELETE, and read what RETURNING sends back.
 pub(super) fn exec_direct(
@@ -429,11 +514,27 @@ pub(super) fn exec_direct(
             r => return Err(connection::report(&c, r.as_ref(), Some(sql))),
         }
     };
-    if retrieved.is_empty() {
+    // (a join's: the other relations' RETURNING columns follow)
+    let others: Vec<(Oid, i32)> = (scan.private.get(2).map_or("", String::as_str).split(','))
+        .filter_map(|s| {
+            let (t, m) = s.split_once(':')?;
+            Some((t.parse().ok()?, m.parse().ok()?))
+        })
+        .collect();
+    if retrieved.is_empty() && others.is_empty() {
         return Ok((res.cmd_tuples(), Vec::new()));
     }
     let rows = (0..res.rows.len())
-        .map(|r| Ok(make_row(cx, t, &retrieved, &res, r)?.0))
+        .map(|r| {
+            let mut row = make_row(cx, t, &retrieved, &res, r)?.0;
+            for (k, &(typ, typmod)) in others.iter().enumerate() {
+                row.push(match res.value(r, retrieved.len() + k) {
+                    Some(s) => Some(cx.type_input(typ, s, typmod)?),
+                    None => None,
+                });
+            }
+            Ok(row)
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok((rows.len() as u64, rows))
 }

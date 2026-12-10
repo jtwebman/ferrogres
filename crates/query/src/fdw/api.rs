@@ -1126,13 +1126,29 @@ impl Routine {
         let t = table(d.cat, d.relid)?;
         let set: Vec<(i16, api::Expr)> = d.set.iter().map(|(a, e)| (*a, expr(e))).collect();
         let quals: Vec<api::Expr> = d.quals.iter().map(expr).collect();
+        let (rels, others) = match &d.join {
+            Some((rels, others)) => (
+                (rels.iter())
+                    .map(|&(r, o)| Ok((r, table(d.cat, o)?)))
+                    .collect::<Result<Vec<_>>>()?,
+                others.iter().map(expr).collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let relations: Vec<(usize, &api::ForeignTable)> =
+            rels.iter().map(|(r, t)| (*r, t)).collect();
         let dr = api::DirectRel {
             table: &t,
+            rti: d.rti,
             operation: operation(d.operation),
             set: &set,
             returning: &d.returning,
             scan_private: d.scan,
             quals: &quals,
+            join: d.join.as_ref().map(|_| api::DirectJoin {
+                relations: &relations,
+                others: &others,
+            }),
         };
         with_plan_cx(d.cat, None, |cx| {
             host_result(self.0.plan_direct_modify(cx, &dr))
