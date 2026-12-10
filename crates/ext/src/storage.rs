@@ -57,6 +57,11 @@ pub struct Relation {
     pub relkind: u8,
     /// `pg_class.relam` (heap is 2).
     pub relam: Oid,
+    /// `relfrozenxid`, `relminmxid`.
+    pub frozenxid: u32,
+    pub minmxid: u32,
+    /// `reltoastrelid` (0: none).
+    pub toastrelid: Oid,
     /// For an index, its `pg_index` facts.
     pub index: Option<Index>,
     /// `None` for a relation without storage.
@@ -107,6 +112,26 @@ pub enum VacStatus {
     DeleteInProgress,
 }
 
+/// The transaction ID counters (`ReadNextFullTransactionId`,
+/// `TransamVariables->oldestXid`, `ReadMultiXactIdRange`).
+#[derive(Clone, Copy, Debug)]
+pub struct XidRange {
+    pub next_full_xid: u64,
+    pub oldest_xid: u32,
+    pub oldest_mxid: u32,
+    pub next_mxid: u32,
+}
+
+/// What became of a transaction (`TransactionIdIsCurrentTransactionId`,
+/// `TransactionIdIsInProgress`, `TransactionIdDidCommit`, in that order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XidStatus {
+    Current,
+    InProgress,
+    Committed,
+    Aborted,
+}
+
 /// The server's storage. Methods taking a
 /// [`Relation`] fail for one without storage.
 pub trait Storage {
@@ -132,6 +157,11 @@ pub trait Storage {
 
     /// `pg_checksum_page` of a page image as block `blk`.
     fn page_checksum(&self, page: &[u8], blk: u32) -> u16;
+
+    /// `GetAccessStrategy(BAS_BULKREAD)`: while the returned guard lives,
+    /// [`Storage::read_page`] reads through a 256 kB ring of buffers instead
+    /// of filling the pool.
+    fn bulk_read(&self) -> Box<dyn std::any::Any>;
 
     /// Every shared buffer's descriptor, in buffer order (`NBuffers` of them).
     fn buffers(&self) -> Result<Vec<BufferInfo>>;
@@ -165,4 +195,19 @@ pub trait Storage {
     /// pg_surgery's `heap_force_kill` (`kill`) / `heap_force_freeze` of the
     /// tuples at `tids` (block, offset), with its notices and errors.
     fn heap_force(&self, rel: &Relation, kill: bool, tids: Vec<(u32, u16)>) -> Result<()>;
+
+    // Transactions (amcheck's verify_heapam).
+
+    /// The `xmin` of the statement's snapshot.
+    fn snapshot_xmin(&self) -> Result<u32>;
+    fn xid_range(&self) -> Result<XidRange>;
+    /// The status of a normal transaction ID (past the clog horizon:
+    /// whatever the clog says).
+    fn xid_status(&self, xid: u32) -> Result<XidStatus>;
+    /// `MultiXactIdGetUpdateXid`: the updating member of `multi` (0: none).
+    fn multixact_update_xid(&self, multi: u32) -> Result<u32>;
+    /// The TOAST chunks of value `valueid` in `rel`'s TOAST table, in its
+    /// index's order, those `SnapshotToast` sees: each tuple as stored
+    /// (header and data).
+    fn toast_chunks(&self, rel: &Relation, valueid: Oid) -> Result<Vec<Vec<u8>>>;
 }

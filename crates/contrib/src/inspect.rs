@@ -1,7 +1,7 @@
 //! What the page-inspection modules share: page layout readers (bufpage.h,
 //! itemid.h), datum builders, relation checks.
 
-use ext::storage::{Attribute, BLCKSZ, Relation, Storage};
+use ext::storage::{Attribute, BLCKSZ, Fork, Relation, Storage};
 use ext::{Cx, Datum, Oid, Result, Rows, error, sqlstate};
 
 pub(crate) type Row = Vec<Option<Datum>>;
@@ -143,6 +143,20 @@ pub(crate) fn xid_precedes(a: u32, b: u32) -> bool {
         return a < b;
     }
     (a.wrapping_sub(b) as i32) < 0
+}
+
+// ---- visibilitymap.c ----
+
+/// `visibilitymap_get_status`: `VISIBILITYMAP_ALL_VISIBLE` (1) and
+/// `VISIBILITYMAP_ALL_FROZEN` (2) bits of heap block `blk`.
+pub(crate) fn vm_status(i: &dyn Storage, r: &Relation, blk: u32) -> Result<u8> {
+    const PER_PAGE: u32 = (BLCKSZ - HEADER_SIZE) as u32 * 4;
+    let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
+    if map_blk >= i.nblocks(r, Fork::Vm)? {
+        return Ok(0);
+    }
+    let p = i.read_page(r, Fork::Vm, map_blk)?;
+    Ok((p[HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)) & 3)
 }
 
 // ---- nbtree.h ----

@@ -2,6 +2,7 @@
 //! by `CREATE FUNCTION ... AS 'MODULE_PATHNAME', 'symbol' LANGUAGE C` in
 //! an extension's script. One module per extension.
 
+mod amcheck;
 mod btree_gin;
 mod btree_gist;
 mod citext;
@@ -37,6 +38,7 @@ pub use ext::library_stem;
 
 /// The libraries on the extension API ([`ext`]); [`is_module`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
+    amcheck::LIBRARY,
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,
     citext::LIBRARY,

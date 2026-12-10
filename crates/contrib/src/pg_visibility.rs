@@ -1,10 +1,10 @@
 //! contrib/pg_visibility (pg_visibility.c).
 
 use crate::inspect::{
-    HEADER_SIZE, LP_DEAD, LP_REDIRECT, LP_UNUSED, PD_ALL_VISIBLE, boold, i64d, is_new, item_id,
-    max_off, open, pd_flags, relkind_detail, rows, tid, u16_at, u32_at, xid_precedes,
+    LP_DEAD, LP_REDIRECT, LP_UNUSED, PD_ALL_VISIBLE, boold, i64d, is_new, item_id, max_off, open,
+    pd_flags, relkind_detail, rows, tid, u16_at, u32_at, vm_status, xid_precedes,
 };
-use ext::storage::{BLCKSZ, Fork, Relation, Storage, VacStatus};
+use ext::storage::{Fork, Relation, Storage, VacStatus};
 use ext::{Cx, Datum, Function, Library, Registry, Result, Rows, error, sqlstate};
 
 pub const LIBRARY: Library = Library {
@@ -29,8 +29,6 @@ fn register(r: &mut Registry) {
 
 const VM_ALL_VISIBLE: u8 = 1;
 const VM_ALL_FROZEN: u8 = 2;
-/// Heap blocks per map page.
-const PER_PAGE: u32 = (BLCKSZ - HEADER_SIZE) as u32 * 4;
 
 /// `check_relation_relkind`: `RELKIND_HAS_TABLE_AM`.
 fn open_table<'a>(cx: &'a dyn Cx, a: &[Option<Datum>]) -> Result<(&'a dyn Storage, Relation)> {
@@ -44,16 +42,6 @@ fn open_table<'a>(cx: &'a dyn Cx, a: &[Option<Datum>]) -> Result<(&'a dyn Storag
         .detail(relkind_detail(r.relkind), vec![]));
     }
     Ok((i, r))
-}
-
-/// `visibilitymap_get_status`.
-fn vm_status(i: &dyn Storage, r: &Relation, blk: u32) -> Result<u8> {
-    let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
-    if map_blk >= i.nblocks(r, Fork::Vm)? {
-        return Ok(0);
-    }
-    let p = i.read_page(r, Fork::Vm, map_blk)?;
-    Ok((p[HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)) & 3)
 }
 
 fn check_blk(blk: i64) -> Result<u32> {

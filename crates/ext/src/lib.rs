@@ -130,7 +130,12 @@
 //! pg_visibility and pgstattuple. For decoding tuples (pageinspect): a
 //! relation's tuple descriptor ([`storage::Attribute`]: type, attlen,
 //! attbyval, attalign), a BRIN index's stored value types, `detoast` of a
-//! compressed or out-of-line varlena, and the page checksum.
+//! compressed or out-of-line varlena, and the page checksum. For
+//! checking heaps (amcheck's verify_heapam): `relfrozenxid`/`relminmxid`
+//! and the TOAST table on [`storage::Relation`], the xid counters
+//! ([`storage::XidRange`]), a transaction's status ([`storage::XidStatus`]),
+//! a multixact's updater, the statement snapshot's xmin, a value's TOAST
+//! chunks as stored, and a bulk-read buffer ring for long scans.
 //! [`Cx::superuser`] is `superuser()`.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
@@ -143,9 +148,10 @@
 //!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
 //!   too; they will want its cursors and a client connection kept per
 //!   session).
-//! - More storage: what amcheck needs (btree comparisons, xid horizons
-//!   and status, snapshots), index-AM trait for bloom, table-sample
-//!   methods (tsm_system_rows/time).
+//! - More storage: what amcheck's btree and GIN checks need (index key
+//!   comparisons, the index build scan, heap visibility for unique
+//!   checks), index-AM trait for bloom, table-sample methods
+//!   (tsm_system_rows/time).
 
 use std::any::Any;
 use std::fmt;
