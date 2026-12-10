@@ -2442,6 +2442,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-368: `SELECT f()` where f (plpgsql) creates or renames a relation and returns a regclass prints the OID instead of the name: the outer statement's output functions use the catalog snapshot taken before f's DDL. Stock's syscache sees catalog changes made by the current transaction at the time output runs (CommandCounterIncrement + AcceptInvalidationMessages). Find every place output/IO functions read the statement's catalog and make them see the transaction's current catalog (like IoCx::current_catalog from P1-368); also the P1-368 workaround `CatalogSnapshot::composite_attrs_changed` in plpgsql (stale datum-version error) should be revisited.
 - done when: the case matches stock in plpgsql_ddl_lookup (returning regclass, not text); no stock test regresses.
 
+### P1-370 wrong result: whole row of an outer-join-nulled relation is '(,)' instead of NULL in UPDATE/DELETE ... FROM
+- status: todo
+- deps: none
+- owns: crates/query (exec whole-row Vars, modify paths)
+- do: from P1-367a: with ferrogres as the remote server, `UPDATE t ... FROM a LEFT JOIN b ... RETURNING b::text` (or a whole-row of a relation nulled by an outer join, cast to text, inside UPDATE/DELETE ... FROM) gives '(,)' where stock gives NULL. A whole-row Var of a NULL-extended row must be NULL, not a row of NULLs (stock: ExecEvalWholeRowVar on a null slot / the join's null-extension sets the whole-row column NULL). Check plain SELECT too (`select b from a left join b on false`), subquery/CTE/view cases, and ModifyTable paths; may relate to P1-365 nullingrels.
+- done when: a stock test with these cases matches stock.
+
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
