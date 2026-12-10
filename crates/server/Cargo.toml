@@ -22,6 +22,8 @@ wire = { path = "../wire" }
 
 [dev-dependencies]
 difftest = { path = "../difftest" }
+# the test-only procedural language for the stock tests (testpl*.sql)
+contrib = { path = "../contrib", features = ["testpl"] }
 
 [lints]
 workspace = true

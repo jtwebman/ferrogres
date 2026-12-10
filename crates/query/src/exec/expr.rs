@@ -539,11 +539,7 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             "cache lookup failed for function %u", funcid
         )
     })?;
-    if p.prolang == catalog::SQL_LANGUAGE_ID
-        || cat
-            .language(p.prolang)
-            .is_some_and(|l| l.lanname == "plpgsql")
-    {
+    if p.prolang == catalog::SQL_LANGUAGE_ID || crate::spi::is_proc_language(cat, p.prolang) {
         return Ok((Impl::Sql, p.proisstrict));
     }
     if p.prolang == catalog::C_LANGUAGE_ID {

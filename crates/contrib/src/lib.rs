@@ -33,6 +33,8 @@ mod pgstattuple;
 mod seg;
 mod spi;
 mod tablefunc;
+#[cfg(any(test, feature = "testpl"))]
+mod testpl;
 mod unaccent;
 
 pub use ext::library_stem;
@@ -68,6 +70,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    testpl::LIBRARY,
     unaccent::LIBRARY,
 ];
 

@@ -1,0 +1,95 @@
+-- testpl cases with no stock counterpart (CONTEXT lines, DO, the
+-- validator, transforms, session state), after testpl_setup.sql; the
+-- expected replies are testpl_only.out. Ported from src/pl/plpython/sql
+-- and src/pl/plperl/sql.
+\set VERBOSITY verbose
+
+-- plpython_do
+DO $$ notice This is testpl. $$ LANGUAGE testpl;
+DO $$
+query CREATE TABLE do_tbl AS SELECT 1 AS a
+notice made do_tbl
+$$ LANGUAGE testpl;
+SELECT * FROM do_tbl;
+DO $$ error oops $$ LANGUAGE testpl;
+DO $$ query SELECT nosuchcol $$ LANGUAGE testpl;
+
+-- the validator (plpython_error's syntax errors at CREATE FUNCTION)
+CREATE FUNCTION bad_body() RETURNS int AS 'nosuchcommand 1' LANGUAGE testpl;
+SET check_function_bodies = off;
+CREATE FUNCTION bad_body() RETURNS int AS 'nosuchcommand 1' LANGUAGE testpl;
+RESET check_function_bodies;
+SELECT bad_body();
+
+-- plpython_error / plpython_ereport: CONTEXT lines, error fields
+SELECT nested_error_1();
+SELECT raise_full('stop on error', 'some detail', 'some hint', 'XX987');
+SELECT raise_full('only a message');
+CREATE FUNCTION elog_test() RETURNS void AS $$
+elog info info message
+elog notice notice message
+elog warning warning message
+elog error error message
+$$ LANGUAGE testpl;
+SELECT elog_test();
+CREATE FUNCTION spi_syntax() RETURNS void AS 'query SELECT * FRO users' LANGUAGE testpl;
+SELECT spi_syntax();
+CREATE FUNCTION catch(q text) RETURNS text AS 'catch INSERT INTO subtransaction_tbl VALUES (1/0)' LANGUAGE testpl;
+SELECT catch(NULL);
+SELECT * FROM subtransaction_tbl;
+
+-- plpython_subtransaction: misuse
+CREATE FUNCTION subtransaction_enter_without_exit() RETURNS void AS 'subxact_unclosed' LANGUAGE testpl;
+SELECT subtransaction_enter_without_exit();
+SELECT * FROM subtransaction_tbl;
+CREATE FUNCTION subtransaction_wrong_order() RETURNS void AS 'subxact_wrong_order' LANGUAGE testpl;
+SELECT subtransaction_wrong_order();
+SELECT 1 AS test;
+
+-- plpython_spi: result metadata
+CREATE FUNCTION result_meta() RETURNS int AS 'result_meta SELECT fname, userid, userid::numeric(5,2) AS n FROM users WHERE lname = ''doe''' LANGUAGE testpl;
+SELECT result_meta();
+CREATE FUNCTION result_meta_dml() RETURNS int AS 'result_meta UPDATE users SET username = username WHERE lname = ''doe''' LANGUAGE testpl;
+SELECT result_meta_dml();
+-- a stable function's queries are read-only
+CREATE FUNCTION stable_write() RETURNS void STABLE AS 'query INSERT INTO subtransaction_tbl VALUES (1)' LANGUAGE testpl;
+SELECT stable_write();
+-- plans are kept for the session: prepared once per function and line
+CREATE FUNCTION prepares() RETURNS int AS 'prepares' LANGUAGE testpl;
+SELECT spi_prepared_plan_test_one('doe'), spi_prepared_plan_test_one('smith');
+SELECT prepares();
+SELECT spi_prepared_plan_test_one('doe');
+SELECT prepares();
+
+-- plpython_global: per-session state
+CREATE FUNCTION gd_set(k text, v text) RETURNS void AS 'gd_set' LANGUAGE testpl;
+CREATE FUNCTION gd_get(k text) RETURNS text AS 'gd_get' LANGUAGE testpl;
+CREATE FUNCTION sd_calls() RETURNS int AS 'sd_calls' LANGUAGE testpl;
+CREATE FUNCTION sd_calls2() RETURNS int AS 'sd_calls' LANGUAGE testpl;
+SELECT gd_set('a', 'one'), gd_get('a'), gd_get('b');
+SELECT sd_calls(), sd_calls(), sd_calls2();
+\c
+SELECT gd_get('a'), sd_calls();
+
+-- bool_plperl: TRANSFORM FOR TYPE bool
+CREATE FUNCTION testpl_from_bool(internal) RETURNS internal IMMUTABLE STRICT AS '$libdir/testpl' LANGUAGE C;
+CREATE FUNCTION testpl_to_bool(internal) RETURNS bool IMMUTABLE STRICT AS '$libdir/testpl' LANGUAGE C;
+CREATE TRANSFORM FOR bool LANGUAGE testpl (FROM SQL WITH FUNCTION testpl_from_bool(internal), TO SQL WITH FUNCTION testpl_to_bool(internal));
+CREATE FUNCTION show_args(a bool, b bool, c int) RETURNS void TRANSFORM FOR TYPE bool AS 'show_args' LANGUAGE testpl;
+CREATE FUNCTION show_args_plain(a bool, c int) RETURNS void AS 'show_args' LANGUAGE testpl;
+SELECT show_args(true, NULL, 3);
+SELECT show_args_plain(true, 3);
+CREATE FUNCTION ret_bool() RETURNS bool TRANSFORM FOR TYPE bool AS 'ret_bool' LANGUAGE testpl;
+CREATE FUNCTION ret_bool_plain() RETURNS bool AS 'ret_bool' LANGUAGE testpl;
+SELECT ret_bool(), ret_bool_plain();
+CREATE FUNCTION missing_transform(a int) RETURNS void TRANSFORM FOR TYPE int AS 'show_args' LANGUAGE testpl;
+SELECT show_args(true, false, 1);
+DROP TRANSFORM FOR bool LANGUAGE testpl;
+DROP TRANSFORM FOR bool LANGUAGE testpl CASCADE;
+SELECT show_args_plain(false, 1);
+
+-- a language without INLINE: no DO
+CREATE LANGUAGE testpl2 HANDLER testpl_call_handler;
+DO $$ notice x $$ LANGUAGE testpl2;
+CREATE FUNCTION no_validator() RETURNS int AS 'nosuchcommand' LANGUAGE testpl2;
+SELECT no_validator();

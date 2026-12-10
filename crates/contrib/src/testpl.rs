@@ -1,0 +1,749 @@
+//! `testpl`: a tiny procedural language on the extension API's language
+//! API ([`ext::lang`]), for tests only (the `testpl` feature; the server's
+//! tests turn it on). It stands in for PL/Python and PL/Perl, which are
+//! not shipped: the server-side cases of their regression tests run on it
+//! (crates/server/tests/sql/testpl*.sql).
+//!
+//! A body is lines of `command rest`; the function returns what the last
+//! command gave. Commands:
+//! - `query SQL`: run SQL with the input arguments as `$1`, ...; the
+//!   result is the rows (SETOF), the first row (a row type or OUT
+//!   parameters) or the first value.
+//! - `plan SQL`: like `query`, through a plan kept per function and line
+//!   for the session.
+//! - `notice TEXT`, `elog LEVEL TEXT` (info, notice, warning, error),
+//!   `error TEXT`.
+//! - a routine of [`ROUTINES`] by name (the ported PL/Python and PL/Perl
+//!   function bodies), taking the rest of the line as its text.
+//!
+//! Errors get a `testpl function "name"` CONTEXT line (DO blocks: `testpl
+//! anonymous code block`). Values are text in the language, except types
+//! with a transform: `bool` with [`from_bool`] is a [`Val::Bool`].
+
+use ext::lang::{EventTriggerData, Language, Plan, Proc, Return, SubXact, session_state};
+use ext::typoid::TEXT;
+use ext::{
+    Cx, Datum, Error, Function, Library, Oid, QueryResult, Registry, Result, SqlState, TriggerData,
+    args, error, report, sqlstate,
+};
+use std::any::Any;
+use std::collections::HashMap;
+
+pub const LIBRARY: Library = Library {
+    name: "testpl",
+    register: |r: &mut Registry| {
+        for s in [
+            "testpl_call_handler",
+            "testpl_inline_handler",
+            "testpl_validator",
+        ] {
+            r.add(s, Function::Language(&TESTPL));
+        }
+        r.add("testpl_from_bool", Function::FromSql(from_bool));
+        r.add("testpl_to_bool", Function::ToSql(to_bool));
+    },
+};
+
+struct TestPl;
+static TESTPL: TestPl = TestPl;
+
+/// A value in the language.
+#[derive(Debug, PartialEq)]
+pub enum Val {
+    Text(String),
+    Bool(bool),
+}
+
+fn from_bool(_: &dyn Cx, d: &Datum) -> Result<Box<dyn Any>> {
+    Ok(Box::new(Val::Bool(d.as_bool())))
+}
+
+fn to_bool(cx: &dyn Cx, v: &dyn Any) -> Result<Datum> {
+    match v.downcast_ref::<Val>() {
+        Some(Val::Bool(b)) => {
+            cx.notice(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "%s",
+                format!("testpl_to_bool({b})")
+            ));
+            Ok(Datum::from_bool(*b))
+        }
+        _ => Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "testpl value is not a boolean"
+        )),
+    }
+}
+
+/// The session's state (plpython's `GD` and `SD`, kept plans).
+#[derive(Default)]
+struct State {
+    gd: HashMap<String, String>,
+    /// Calls per function (`SD`).
+    calls: HashMap<Oid, i32>,
+    /// Kept plans per function and line.
+    plans: HashMap<(Oid, usize), Plan>,
+    prepares: i32,
+}
+
+/// One run of a body.
+struct Run<'a> {
+    cx: &'a dyn Cx,
+    /// `None` in a DO block.
+    f: Option<&'a Proc>,
+    args: &'a [Option<Datum>],
+    trigger: Option<&'a TriggerData<'a>>,
+    event: Option<&'a EventTriggerData<'a>>,
+}
+
+type Routine = fn(&Run, &str) -> Result<Out>;
+
+/// What a command gives.
+enum Out {
+    Rows(QueryResult),
+    Return(Return),
+    Trigger(Option<Vec<Option<Datum>>>),
+    Nothing,
+}
+
+/// The ported function bodies.
+const ROUTINES: &[(&str, Routine)] = &[
+    ("fields", fields),
+    ("make_row", make_row),
+    ("trig_show", trig_show),
+    ("trig_modify", trig_modify),
+    ("trig_skip", |_, _| Ok(Out::Trigger(None))),
+    ("snitch", snitch),
+    ("prepares", |r, _| {
+        let st = session_state::<State>(r.cx, "testpl")?;
+        let n = st.borrow().prepares;
+        r.value_int(n)
+    }),
+    ("cursor_sum", cursor_sum),
+    ("cursor_open", cursor_open),
+    ("result_meta", result_meta),
+    ("subxact_ctx", subxact_ctx),
+    ("subxact_nested", subxact_nested),
+    ("subxact_unclosed", subxact_unclosed),
+    ("subxact_wrong_order", subxact_wrong_order),
+    ("catch", catch),
+    ("raise_full", raise_full),
+    ("gd_set", gd_set),
+    ("gd_get", gd_get),
+    ("sd_calls", sd_calls),
+    ("show_args", show_args),
+    ("ret_bool", ret_bool),
+];
+
+fn routine(name: &str) -> Option<Routine> {
+    ROUTINES.iter().find(|r| r.0 == name).map(|r| r.1)
+}
+
+fn split(line: &str) -> (&str, &str) {
+    let line = line.trim();
+    match line.split_once(char::is_whitespace) {
+        Some((c, rest)) => (c, rest.trim()),
+        None => (line, ""),
+    }
+}
+
+fn lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
+    src.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("--"))
+}
+
+fn known(cmd: &str) -> bool {
+    matches!(cmd, "query" | "plan" | "notice" | "elog" | "error") || routine(cmd).is_some()
+}
+
+fn no_command(cmd: &str) -> Error {
+    error!(
+        sqlstate::SYNTAX_ERROR,
+        "testpl command \"%s\" does not exist", cmd
+    )
+}
+
+impl Run<'_> {
+    fn read_only(&self) -> bool {
+        self.f.is_some_and(Proc::read_only)
+    }
+
+    /// The input arguments as query parameters.
+    fn params(&self) -> Vec<(Oid, Option<Datum>)> {
+        let types: Vec<Oid> = self
+            .f
+            .map_or(vec![], |f| f.inputs().map(|a| a.typid).collect());
+        (self.args.iter().enumerate())
+            .map(|(i, v)| {
+                let t = match self.cx.arg_type(i) {
+                    0 => types.get(i).copied().unwrap_or(TEXT),
+                    t => t,
+                };
+                (t, v.clone())
+            })
+            .collect()
+    }
+
+    fn query(&self, sql: &str) -> Result<QueryResult> {
+        self.cx.query(sql, &self.params(), self.read_only(), 0)
+    }
+
+    /// Argument `i` as the language sees it.
+    fn arg(&self, i: usize) -> Result<Option<Val>> {
+        let Some(d) = self.args.get(i).cloned().flatten() else {
+            return Ok(None);
+        };
+        let typ = self.params()[i].0;
+        if let Some(from) = self.cx.transform(typ)?.and_then(|t| t.from_sql) {
+            let v = from(self.cx, &d)?;
+            return match v.downcast::<Val>() {
+                Ok(v) => Ok(Some(*v)),
+                Err(_) => Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "transform did not return a testpl value"
+                )),
+            };
+        }
+        Ok(Some(Val::Text(self.cx.type_output(typ, &d)?)))
+    }
+
+    fn arg_text(&self, i: usize) -> Result<Option<String>> {
+        Ok(self.arg(i)?.map(|v| match v {
+            Val::Text(s) => s,
+            Val::Bool(b) => b.to_string(),
+        }))
+    }
+
+    fn text(&self, s: &str) -> Result<Datum> {
+        self.cx.type_input(TEXT, s, -1)
+    }
+
+    fn value_text(&self, s: &str) -> Result<Out> {
+        Ok(Out::Return(Return::Value(Some(self.text(s)?))))
+    }
+
+    fn value_int(&self, n: i32) -> Result<Out> {
+        Ok(Out::Return(Return::Value(Some(Datum::from_i32(n)))))
+    }
+
+    fn notice(&self, msg: String) {
+        self.cx
+            .notice(report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "%s", msg));
+    }
+
+    /// Run the body; the last command's output.
+    fn body(&self, src: &str) -> Result<Out> {
+        let mut out = Out::Nothing;
+        for (n, line) in lines(src) {
+            out = self.command(n, line)?;
+        }
+        Ok(out)
+    }
+
+    fn command(&self, n: usize, line: &str) -> Result<Out> {
+        let (cmd, rest) = split(line);
+        Ok(match cmd {
+            "query" => Out::Rows(self.query(rest)?),
+            "plan" => Out::Rows(self.plan(n, rest)?),
+            "notice" => {
+                self.notice(rest.to_string());
+                Out::Nothing
+            }
+            "error" => return Err(error!(sqlstate::RAISE_EXCEPTION, "%s", rest)),
+            "elog" => {
+                let (level, msg) = split(rest);
+                let e = match level {
+                    "info" => report!(Info, sqlstate::SUCCESSFUL_COMPLETION, "%s", msg),
+                    "notice" => report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "%s", msg),
+                    "warning" => report!(Warning, sqlstate::WARNING, "%s", msg),
+                    _ => return Err(error!(sqlstate::RAISE_EXCEPTION, "%s", msg)),
+                };
+                self.cx.notice(e);
+                Out::Nothing
+            }
+            _ => match routine(cmd) {
+                Some(r) => r(self, rest)?,
+                None => return Err(no_command(cmd)),
+            },
+        })
+    }
+
+    /// `plan SQL` (plpython's `SD["plan"] = plpy.prepare(...)`).
+    fn plan(&self, n: usize, sql: &str) -> Result<QueryResult> {
+        let st = session_state::<State>(self.cx, "testpl")?;
+        let key = (self.f.map_or(0, |f| f.oid), n);
+        let cached = st.borrow().plans.get(&key).cloned();
+        let plan = match cached {
+            Some(p) => p,
+            None => {
+                let types: Vec<Oid> = self.params().iter().map(|p| p.0).collect();
+                let p = self.cx.prepare(sql, &types)?;
+                let mut st = st.borrow_mut();
+                st.prepares += 1;
+                st.plans.insert(key, p.clone());
+                p
+            }
+        };
+        self.cx.execute_plan(&plan, self.args, self.read_only(), 0)
+    }
+
+    /// A query's rows as the function's result.
+    fn result(&self, r: QueryResult) -> Result<Return> {
+        let Some(f) = self.f else {
+            return Ok(Return::Value(None));
+        };
+        let rowtype = f.outputs().next().is_some()
+            || (f.rettype != ext::typoid::RECORD && self.cx.is_rowtype(f.rettype));
+        if f.retset {
+            let rows: Vec<_> = (r.rows.into_iter())
+                .map(|mut row| {
+                    if !rowtype {
+                        row.truncate(1);
+                    }
+                    Ok(row)
+                })
+                .collect();
+            return Ok(Return::Set(Box::new(rows.into_iter())));
+        }
+        let first = r.rows.into_iter().next();
+        if rowtype {
+            return Ok(match first {
+                Some(row) => Return::Row(row),
+                None => Return::Value(None),
+            });
+        }
+        Ok(Return::Value(
+            first.and_then(|r| r.into_iter().next().flatten()),
+        ))
+    }
+}
+
+fn context(f: Option<&Proc>, e: Error) -> Error {
+    match f {
+        Some(f) => e.context("testpl function \"%s\"", args![&f.name]),
+        None => e.context("testpl anonymous code block", args![]),
+    }
+}
+
+impl Language for TestPl {
+    fn call(&self, cx: &dyn Cx, f: &Proc, args: &[Option<Datum>]) -> Result<Return> {
+        let run = Run {
+            cx,
+            f: Some(f),
+            args,
+            trigger: None,
+            event: None,
+        };
+        let out = run.body(&f.source).map_err(|e| context(Some(f), e))?;
+        match out {
+            Out::Rows(r) => run.result(r),
+            Out::Return(r) => Ok(r),
+            Out::Trigger(_) | Out::Nothing => Ok(Return::Value(None)),
+        }
+    }
+
+    fn trigger(
+        &self,
+        cx: &dyn Cx,
+        f: &Proc,
+        t: &TriggerData,
+    ) -> Result<Option<Vec<Option<Datum>>>> {
+        let run = Run {
+            cx,
+            f: Some(f),
+            args: &[],
+            trigger: Some(t),
+            event: None,
+        };
+        match run.body(&f.source).map_err(|e| context(Some(f), e))? {
+            Out::Trigger(row) => Ok(row),
+            // like plpython's `return None`: the row as it is
+            _ if t.for_row() && !t.after() => Ok(t.new.clone().or_else(|| t.old.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    fn event_trigger(&self, cx: &dyn Cx, f: &Proc, e: &EventTriggerData) -> Result<()> {
+        let run = Run {
+            cx,
+            f: Some(f),
+            args: &[],
+            trigger: None,
+            event: Some(e),
+        };
+        run.body(&f.source)
+            .map(drop)
+            .map_err(|e| context(Some(f), e))
+    }
+
+    fn inline(&self, cx: &dyn Cx, source: &str) -> Result<()> {
+        let run = Run {
+            cx,
+            f: None,
+            args: &[],
+            trigger: None,
+            event: None,
+        };
+        run.body(source).map(drop).map_err(|e| context(None, e))
+    }
+
+    fn validate(&self, cx: &dyn Cx, f: &Proc) -> Result<()> {
+        if cx.guc("check_function_bodies")?.as_deref() == Some("off") {
+            return Ok(());
+        }
+        for (_, line) in lines(&f.source) {
+            let (cmd, _) = split(line);
+            if !known(cmd) {
+                return Err(context(Some(f), no_command(cmd)));
+            }
+        }
+        Ok(())
+    }
+}
+
+// --- the routines ---
+
+/// A row as `name=value` pairs.
+fn row_text(cx: &dyn Cx, cols: &[ext::Column], row: &[Option<Datum>]) -> Result<String> {
+    let mut parts = Vec::new();
+    for (c, v) in cols.iter().zip(row) {
+        if c.typid == 0 {
+            continue;
+        }
+        let v = match v {
+            Some(d) => cx.type_output(c.typid, d)?,
+            None => "NULL".into(),
+        };
+        parts.push(format!("{}={}", c.name, v));
+    }
+    Ok(parts.join(" "))
+}
+
+/// plpython_composite: a composite argument taken apart.
+fn fields(r: &Run, _: &str) -> Result<Out> {
+    let Some(d) = r.args.first().cloned().flatten() else {
+        return Ok(Out::Return(Return::Value(None)));
+    };
+    let rec = r.cx.deform(&d)?;
+    r.value_text(&row_text(r.cx, &rec.columns, &rec.values)?)
+}
+
+/// plpython_composite: a composite result built in the language from the
+/// arguments, in order.
+fn make_row(r: &Run, _: &str) -> Result<Out> {
+    let mut rec = r.cx.null_record(r.cx.result_type())?;
+    for (i, v) in r.args.iter().enumerate() {
+        if let Some(slot) = rec.values.get_mut(i) {
+            *slot = v.clone();
+        }
+    }
+    Ok(Out::Return(Return::Value(Some(r.cx.form(&rec)?))))
+}
+
+fn trigger<'a>(r: &'a Run) -> Result<&'a TriggerData<'a>> {
+    r.trigger.ok_or_else(|| {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "testpl trigger routine called outside a trigger"
+        )
+    })
+}
+
+/// plpython_trigger's `trigger_data()`: what the trigger fired for.
+fn trig_show(r: &Run, _: &str) -> Result<Out> {
+    let t = trigger(r)?;
+    let when = if t.before() {
+        "BEFORE"
+    } else if t.instead() {
+        "INSTEAD OF"
+    } else {
+        "AFTER"
+    };
+    let event = if t.insert() {
+        "INSERT"
+    } else if t.update() {
+        "UPDATE"
+    } else if t.delete() {
+        "DELETE"
+    } else {
+        "TRUNCATE"
+    };
+    r.notice(format!("TD[name] => {}", t.name));
+    r.notice(format!("TD[when] => {when}"));
+    r.notice(format!(
+        "TD[level] => {}",
+        if t.for_row() { "ROW" } else { "STATEMENT" }
+    ));
+    r.notice(format!("TD[event] => {event}"));
+    r.notice(format!("TD[table] => {}.{}", t.schema, t.relname));
+    r.notice(format!("TD[args] => {}", t.args.join(", ")));
+    if t.relid == 0 {
+        r.notice("TD[relid] is 0".into());
+    }
+    if let Some(old) = &t.old {
+        r.notice(format!("TD[old] => {}", row_text(r.cx, t.columns, old)?));
+    }
+    if let Some(new) = &t.new {
+        r.notice(format!("TD[new] => {}", row_text(r.cx, t.columns, new)?));
+    }
+    Ok(Out::Nothing)
+}
+
+/// plpython_trigger: `TD["new"][col] = value; return "MODIFY"`.
+fn trig_modify(r: &Run, rest: &str) -> Result<Out> {
+    let t = trigger(r)?;
+    let (col, value) = split(rest);
+    let Some(mut new) = t.new.clone() else {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "testpl trigger has no new row"
+        ));
+    };
+    let i = t.fnumber(col).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"%s\" does not exist", col
+        )
+    })?;
+    let c = &t.columns[i];
+    new[i] = Some(r.cx.type_input(c.typid, value, c.typmod)?);
+    Ok(Out::Trigger(Some(new)))
+}
+
+/// plperl_trigger's `perlsnitch`.
+fn snitch(r: &Run, _: &str) -> Result<Out> {
+    let e = r.event.ok_or_else(|| {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "testpl event trigger routine called outside an event trigger"
+        )
+    })?;
+    r.notice(format!("testpl snitch: {} {}", e.event, e.tag));
+    Ok(Out::Nothing)
+}
+
+/// plpython_spi's `cursor_fetch`: sum the first column in batches of 2.
+fn cursor_sum(r: &Run, sql: &str) -> Result<Out> {
+    let cx = r.cx;
+    let plan = cx.prepare(sql, &[])?;
+    let c = cx.cursor_open(&plan, &[], r.read_only())?;
+    let (mut sum, mut batches) = (0i64, 0);
+    loop {
+        let rows = cx.cursor_fetch(&c, 2)?;
+        if rows.rows.is_empty() {
+            break;
+        }
+        batches += 1;
+        for i in 0..rows.rows.len() {
+            if let Some(v) = rows.text(cx, i, 0)? {
+                sum += v.parse::<i64>().unwrap_or(0);
+            }
+        }
+    }
+    cx.cursor_close(c)?;
+    r.value_text(&format!("sum={sum} batches={batches}"))
+}
+
+/// A cursor left open for the caller (plpgsql's unbound refcursor).
+fn cursor_open(r: &Run, sql: &str) -> Result<Out> {
+    let types: Vec<Oid> = r.params().iter().map(|p| p.0).collect();
+    let plan = r.cx.prepare(sql, &types)?;
+    let c = r.cx.cursor_open(&plan, r.args, r.read_only())?;
+    r.value_text(&c.name)
+}
+
+/// plpython_spi's `result_metadata_test` / `result_nrows_test`.
+fn result_meta(r: &Run, sql: &str) -> Result<Out> {
+    let q = r.query(sql)?;
+    let cols: Vec<String> = (q.columns.iter())
+        .map(|c| format!("{} {}", c.name, r.cx.format_type(c.typid, c.typmod)))
+        .collect();
+    r.notice(format!("command: {:?}", q.command));
+    r.notice(format!("columns: {}", cols.join(", ")));
+    r.notice(format!("processed: {}", q.processed));
+    r.value_int(q.processed as i32)
+}
+
+/// Run `body` in a subtransaction: committed if it succeeds, else rolled
+/// back and its error returned (plpython's `with plpy.subtransaction()`).
+fn in_subxact<T>(cx: &dyn Cx, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    let s = cx.begin_subxact()?;
+    match body() {
+        Ok(v) => {
+            cx.commit_subxact(s)?;
+            Ok(v)
+        }
+        Err(e) => {
+            cx.rollback_subxact(s)?;
+            Err(e)
+        }
+    }
+}
+
+/// plpython_subtransaction's `subtransaction_ctx_test(what_error)`.
+fn subxact_ctx(r: &Run, _: &str) -> Result<Out> {
+    let what = r.arg_text(0)?;
+    in_subxact(r.cx, || {
+        r.query("INSERT INTO subtransaction_tbl VALUES (1)")?;
+        r.query("INSERT INTO subtransaction_tbl VALUES (2)")?;
+        match what.as_deref() {
+            Some("SPI") => {
+                r.query("INSERT INTO subtransaction_tbl VALUES ('oops')")?;
+            }
+            Some("language") => {
+                return Err(error!(
+                    sqlstate::RAISE_EXCEPTION,
+                    "%s", "language exception"
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(Out::Return(Return::Value(None)))
+}
+
+/// plpython_subtransaction's `subtransaction_nested_test(swallow)`.
+fn subxact_nested(r: &Run, _: &str) -> Result<Out> {
+    let swallow = r.arg_text(0)?.as_deref() == Some("t");
+    r.query("INSERT INTO subtransaction_tbl VALUES (1)")?;
+    in_subxact(r.cx, || {
+        r.query("INSERT INTO subtransaction_tbl VALUES (2)")?;
+        let inner = in_subxact(r.cx, || {
+            r.query("INSERT INTO subtransaction_tbl VALUES (3)")?;
+            r.query("error")
+        });
+        match inner {
+            Err(e) if swallow => r.notice(format!("Swallowed {}", e.message.render())),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        Ok(())
+    })?;
+    r.value_text("ok")
+}
+
+/// plpython_subtransaction's `subtransaction_enter_without_exit`: the
+/// host rolls back what the call leaves open.
+fn subxact_unclosed(r: &Run, _: &str) -> Result<Out> {
+    let s = r.cx.begin_subxact()?;
+    r.query("INSERT INTO subtransaction_tbl VALUES (100)")?;
+    let _: SubXact = s; // never ended
+    r.cx.notice(report!(
+        Warning,
+        sqlstate::WARNING,
+        "forcibly aborting a subtransaction that has not been exited"
+    ));
+    Ok(Out::Return(Return::Value(None)))
+}
+
+/// Ending an outer subtransaction before the inner one is an error.
+fn subxact_wrong_order(r: &Run, _: &str) -> Result<Out> {
+    let outer = r.cx.begin_subxact()?;
+    let _inner = r.cx.begin_subxact()?;
+    r.cx.commit_subxact(outer)?;
+    Ok(Out::Return(Return::Value(None)))
+}
+
+/// plpython_error's `specific_exception`: run SQL in a subtransaction and
+/// report its error instead of failing.
+fn catch(r: &Run, sql: &str) -> Result<Out> {
+    match in_subxact(r.cx, || r.query(sql)) {
+        Ok(q) => r.value_text(&format!("ok: {} rows", q.processed)),
+        Err(e) => {
+            r.notice(format!(
+                "caught {}: {}",
+                e.code.as_str(),
+                e.message.render()
+            ));
+            r.value_text("caught")
+        }
+    }
+}
+
+/// plpython_ereport: `plpy.error(message, detail=, hint=, sqlstate=)` from
+/// the arguments.
+fn raise_full(r: &Run, _: &str) -> Result<Out> {
+    let msg = r.arg_text(0)?.unwrap_or_default();
+    let mut e = error!(sqlstate::RAISE_EXCEPTION, "%s", msg);
+    if let Some(d) = r.arg_text(1)? {
+        e = e.detail("%s", args![d]);
+    }
+    if let Some(h) = r.arg_text(2)? {
+        e = e.hint("%s", args![h]);
+    }
+    if let Some(s) = r.arg_text(3)?.filter(|s| s.len() == 5) {
+        let b = s.as_bytes();
+        e.code = SqlState([b[0], b[1], b[2], b[3], b[4]]);
+    }
+    Err(e)
+}
+
+/// plpython_global: `GD[key] = value`.
+fn gd_set(r: &Run, _: &str) -> Result<Out> {
+    let (k, v) = (r.arg_text(0)?, r.arg_text(1)?);
+    let st = session_state::<State>(r.cx, "testpl")?;
+    st.borrow_mut()
+        .gd
+        .insert(k.unwrap_or_default(), v.unwrap_or_default());
+    Ok(Out::Return(Return::Value(None)))
+}
+
+/// plpython_global: `GD.get(key)`.
+fn gd_get(r: &Run, _: &str) -> Result<Out> {
+    let k = r.arg_text(0)?.unwrap_or_default();
+    let st = session_state::<State>(r.cx, "testpl")?;
+    let v = st.borrow().gd.get(&k).cloned();
+    match v {
+        Some(v) => r.value_text(&v),
+        None => Ok(Out::Return(Return::Value(None))),
+    }
+}
+
+/// plpython_global: `SD["calls"] += 1`, per function.
+fn sd_calls(r: &Run, _: &str) -> Result<Out> {
+    let st = session_state::<State>(r.cx, "testpl")?;
+    let oid = r.f.map_or(0, |f| f.oid);
+    let n = {
+        let mut st = st.borrow_mut();
+        let n = st.calls.entry(oid).or_insert(0);
+        *n += 1;
+        *n
+    };
+    r.value_int(n)
+}
+
+/// bool_plperl: how each argument looks in the language.
+fn show_args(r: &Run, _: &str) -> Result<Out> {
+    for i in 0..r.args.len() {
+        r.notice(format!("arg {}: {:?}", i + 1, r.arg(i)?));
+    }
+    Ok(Out::Return(Return::Value(None)))
+}
+
+/// bool_plperl: return the language's `true`, through the result type's
+/// to-SQL transform if the function has one, else as text.
+fn ret_bool(r: &Run, _: &str) -> Result<Out> {
+    let v = Val::Bool(true);
+    let rt = r.cx.result_type();
+    if let Some(to) = r.cx.transform(rt)?.and_then(|t| t.to_sql) {
+        return Ok(Out::Return(Return::Value(Some(to(r.cx, &v)?))));
+    }
+    let d = r.cx.type_input(rt, "true", -1)?;
+    Ok(Out::Return(Return::Value(Some(d))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies() {
+        let src = "-- comment\nquery SELECT 1\n\n  notice hi there\n";
+        let l: Vec<_> = lines(src).map(|(n, l)| (n, split(l))).collect();
+        assert_eq!(l, [(1, ("query", "SELECT 1")), (3, ("notice", "hi there"))]);
+        assert!(known("subxact_ctx") && known("elog") && !known("nope"));
+    }
+}

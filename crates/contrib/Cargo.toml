@@ -13,5 +13,9 @@ sha1 = "0.10"
 num-bigint = "0.4"
 miniz_oxide = "0.8"
 
+[features]
+# The test-only procedural language (crates/contrib/src/testpl.rs).
+testpl = []
+
 [lints]
 workspace = true

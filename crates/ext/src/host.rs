@@ -74,6 +74,7 @@ pub fn error(e: PgError) -> Error {
         message: msg(&e.message),
         detail: e.detail.as_ref().map(msg),
         hint: e.hint.as_ref().map(msg),
+        context: Vec::new(),
         host: Some(Arc::new(e)),
     }
 }
@@ -96,6 +97,22 @@ fn msg(m: &errors::Msg) -> Msg {
 
 /// The server's error for an API one.
 pub fn host_error(e: Error) -> PgError {
+    let context = e.context.clone();
+    let mut p = host_error_only(e);
+    for m in context {
+        let m = host_msg(m);
+        p.context = Some(match p.context.take() {
+            None => m,
+            Some(old) => errors::Msg {
+                id: "%s\n%s",
+                args: vec![errors::Arg::Msg(old), errors::Arg::Msg(m)],
+            },
+        });
+    }
+    p
+}
+
+fn host_error_only(e: Error) -> PgError {
     if let Some(h) = e.host.and_then(|h| h.downcast::<PgError>().ok()) {
         return Arc::try_unwrap(h).unwrap_or_else(|h| (*h).clone());
     }
@@ -114,6 +131,10 @@ pub fn host_error(e: Error) -> PgError {
     p.detail = e.detail.map(host_msg);
     p.hint = e.hint.map(host_msg);
     p
+}
+
+pub(crate) fn render(m: &Msg) -> String {
+    host_msg(m.clone()).render()
 }
 
 fn host_msg(m: Msg) -> errors::Msg {
@@ -220,4 +241,28 @@ impl types::tsearch::dict::TemplateDict for HostDict {
 /// The session's date/time settings as the API's.
 pub fn datetime_config(c: &types::DateTimeConfig) -> crate::datetime::Config {
     crate::datetime::Config(c.clone())
+}
+
+/// A kept plan whose host state is `host` ([`plan_host`]).
+pub fn plan(
+    types: Vec<Oid>,
+    columns: Option<Vec<Column>>,
+    host: std::rc::Rc<dyn Any>,
+) -> crate::lang::Plan {
+    crate::lang::plan(types, columns, host)
+}
+
+/// The host state passed to [`plan`].
+pub fn plan_host(p: &crate::lang::Plan) -> &std::rc::Rc<dyn Any> {
+    crate::lang::plan_host(p)
+}
+
+/// The handle of the subtransaction at nesting `level` (1: the call's first).
+pub fn subxact(level: u32) -> crate::lang::SubXact {
+    crate::lang::subxact(level)
+}
+
+/// The level passed to [`subxact`].
+pub fn subxact_level(s: crate::lang::SubXact) -> u32 {
+    crate::lang::subxact_level(s)
 }
