@@ -2249,6 +2249,10 @@ struct Solver<'s, 'a> {
     top_param: RefCell<Vec<PPath>>,
     /// [`JoinSearch::scoped`].
     scoped: &'s [(usize, BTreeSet<usize>)],
+    /// The relations of the problem being searched when a variable-free
+    /// conjunct of it is parallel restricted: that join relation isn't
+    /// `consider_parallel` (no partial paths).
+    restricted: RefCell<BTreeSet<usize>>,
     /// Eager aggregation's setup, and the top grouped relation's paths.
     eager: Option<&'s eager::Setup>,
     top_grouped: RefCell<Vec<Path>>,
@@ -5183,6 +5187,11 @@ impl<'a> Solver<'_, 'a> {
             })
             .collect::<Result<_>>()?;
         *self.outer_prels.borrow_mut() = outer.clone();
+        // (after the items' own searches)
+        *self.restricted.borrow_mut() = match self.consts_parallel_ok(p) {
+            true => BTreeSet::new(),
+            false => &all - &outer,
+        };
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<Mask, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
@@ -5620,7 +5629,20 @@ impl<'a> Solver<'_, 'a> {
         *self.top_pw.borrow_mut() = rels[top].pw.take().filter(|_| no_consts);
         *self.top_fdw.borrow_mut() = rels[top].fdw.clone().filter(|_| no_consts);
         let top = &rels[top];
-        *self.top_partial.borrow_mut() = top.partial.clone();
+        // the partial paths check the variable-free conjuncts too, under
+        // the Gather (a parallel-restricted one left none: restricted)
+        *self.top_partial.borrow_mut() = if p.consts.is_empty() {
+            top.partial.clone()
+        } else if self.consts_parallel_ok(p) {
+            (top.partial.iter())
+                .map(|pp| Path {
+                    shape: Rc::new(Shape::Gate(pp.shape.clone(), p.consts.clone())),
+                    ..pp.clone()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !outer.is_empty() && no_consts {
             *self.top_param.borrow_mut() = top.param.paths.clone();
         }
@@ -5716,10 +5738,25 @@ impl<'a> Solver<'_, 'a> {
         self.scoped.iter().any(|(_, s)| s.is_subset(relids))
     }
 
+    /// `p`'s variable-free conjuncts can be checked under a Gather: a
+    /// parallel-restricted one (an outer level's Param) makes the join
+    /// relation not `consider_parallel` (build_join_rel's
+    /// is_parallel_safe of its restrictlist); a volatile one is a join
+    /// qual ([`Self::search`]'s end), kept out of partial paths.
+    // matches src/backend/optimizer/util/relnode.c build_join_rel
+    fn consts_parallel_ok(&self, p: &Problem) -> bool {
+        let cat = self.est.cat;
+        (p.consts.iter()).all(|&c| {
+            let e = &self.clauses[c];
+            super::parallel::safe(cat, [e]) && !func_volatility(cat, e, b'v')
+        })
+    }
+
     /// `relids`' paths check a parallel-restricted pseudoconstant
     /// ([`Builder::gate`]): the relation isn't `consider_parallel`.
     fn gate_unsafe(&self, relids: &BTreeSet<usize>) -> bool {
-        (self.scoped.iter()).any(|(c, s)| {
+        *self.restricted.borrow() == *relids
+            || (self.scoped.iter()).any(|(c, s)| {
             s.is_subset(relids) && !super::parallel::safe(self.est.cat, [&self.clauses[*c]])
         })
     }
@@ -7937,6 +7974,7 @@ impl Planner<'_, '_> {
                     outer_prels: RefCell::default(),
                     top_param: RefCell::default(),
                     scoped: &scoped,
+                    restricted: RefCell::default(),
                     eager: eager_setup.as_ref(),
                     top_grouped: RefCell::default(),
                     limit: match (q.limit_count.is_some() || q.limit_offset.is_some())
