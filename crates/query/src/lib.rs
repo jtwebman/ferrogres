@@ -112,6 +112,7 @@ pub mod exec;
 pub mod explain;
 mod extam;
 mod extension;
+mod extlang;
 pub(crate) mod fdw;
 mod fkeys;
 mod foreigncmds;
@@ -344,6 +345,9 @@ pub struct Session {
     pub pl: Option<&'static dyn spi::ProcLanguage>,
     /// Its per-session state (compiled functions, cursors).
     pub pl_state: RefCell<Option<Box<dyn std::any::Any>>>,
+    /// Extensions' per-session state by key (`ext::Cx::session_state`:
+    /// procedural languages on the extension API).
+    pub(crate) ext_state: RefCell<std::collections::HashMap<String, std::rc::Rc<dyn std::any::Any>>>,
     /// Notices raised by procedural code (RAISE), to send to the client
     /// when the statement ends, also if it fails.
     pub notices: std::rc::Rc<RefCell<Vec<PgError>>>,

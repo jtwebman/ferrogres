@@ -140,6 +140,19 @@ pub(crate) struct ExtCx<'a, 'b> {
     /// In FROM, the column count of a function returning one record: its
     /// NULL result (a `[None]` row) becomes a row of NULLs.
     null_row: Option<usize>,
+    /// The statement a DO block, event trigger or validator runs for
+    /// (queries run as its own, [`crate::spi::Spi::from_ctx`]).
+    ctx: Option<&'a QueryCtx<'b>>,
+    /// The subtransactions the call opened, innermost last.
+    subxacts: std::cell::RefCell<Vec<crate::spi::SubXact>>,
+}
+
+/// A kept plan ([`ext::Cx::prepare`]): planned again when the catalogs it
+/// used change.
+struct HostPlan {
+    sql: String,
+    types: Vec<Oid>,
+    plan: std::cell::RefCell<crate::spi::SpiPlan>,
 }
 
 impl<'a, 'b> ExtCx<'a, 'b> {
@@ -152,7 +165,88 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             funcid: 0,
             coldefs: &[],
             null_row: None,
+            ctx: None,
+            subxacts: Default::default(),
         }
+    }
+
+    /// For a call of function `funcid` in a procedural language on the
+    /// extension API, from the executor.
+    pub fn language(
+        cx: &'a crate::exec::ExecCx<'b>,
+        funcid: Oid,
+        argtypes: &'a [Oid],
+        rettype: Oid,
+    ) -> Self {
+        ExtCx {
+            exec: Some(cx),
+            funcid,
+            ..ExtCx::call(&cx.io, argtypes, rettype)
+        }
+    }
+
+    /// For a statement of the session (a DO block, an event trigger
+    /// function `funcid`, a validator of `funcid`).
+    pub fn statement(
+        ctx: &'a QueryCtx<'b>,
+        io: &'a crate::exec::typeio::IoCx<'b>,
+        funcid: Oid,
+    ) -> Self {
+        ExtCx {
+            ctx: Some(ctx),
+            funcid,
+            ..ExtCx::new(Some(io))
+        }
+    }
+
+    pub fn set_rettype(&mut self, rettype: Oid) {
+        self.rettype = rettype;
+    }
+
+    /// Roll back the subtransactions the call left open (innermost first).
+    pub fn end_subxacts(&self) -> Result<()> {
+        let open = std::mem::take(&mut *self.subxacts.borrow_mut());
+        if open.is_empty() {
+            return Ok(());
+        }
+        let spi = self.spi(false)?;
+        for s in open.into_iter().rev() {
+            spi.rollback_subxact(s)?;
+        }
+        Ok(())
+    }
+
+    /// The innermost open subtransaction, which `s` must be.
+    fn pop_subxact(&self, s: ext::lang::SubXact) -> Result<crate::spi::SubXact> {
+        let level = ext::host::subxact_level(s) as usize;
+        let mut open = self.subxacts.borrow_mut();
+        if level == 0 || level != open.len() {
+            return Err(error!(
+                sqlstate::INVALID_TRANSACTION_STATE,
+                "subtransaction is not the innermost one"
+            ));
+        }
+        Ok(open.pop().unwrap())
+    }
+
+    /// `plan`'s statement, planned again if the catalogs it used changed.
+    fn current_plan<'p>(
+        &self,
+        spi: &crate::spi::Spi,
+        plan: &'p ext::lang::Plan,
+    ) -> Result<&'p HostPlan> {
+        let h = ext::host::plan_host(plan)
+            .downcast_ref::<HostPlan>()
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "plan is not from this server"))?;
+        let now = spi.catalog()?;
+        let stale = {
+            let p = h.plan.borrow();
+            !p.catalog_valid(&p.catalog, &now)
+        };
+        if stale {
+            *h.plan.borrow_mut() = spi.prepare_with_args(&h.sql, &h.types)?;
+        }
+        Ok(h)
     }
 
     /// For a call of a function with these argument and result types.
@@ -187,6 +281,11 @@ impl<'a, 'b> ExtCx<'a, 'b> {
     /// (read-only only) the transaction's.
     fn spi(&self, read_only: bool) -> Result<crate::spi::Spi<'b>> {
         use crate::spi::Spi;
+        if let Some(ctx) = self.ctx {
+            let mut s = Spi::from_ctx(ctx);
+            s.readonly_func = read_only;
+            return Ok(s);
+        }
         match self.exec {
             Some(cx) => Spi::from_exec(cx, read_only),
             None if read_only => Spi::from_io(self.io()?),
@@ -462,37 +561,213 @@ impl ext::Cx for ExtCx<'_, '_> {
         read_only: bool,
         limit: u64,
     ) -> ext::Result<ext::QueryResult> {
-        use crate::spi::SpiKind;
         let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = (params.iter().cloned())
             .map(|(t, v)| (t, v.map(ext::host::host_datum)))
             .unzip();
         let r = ext::host::result(
             (self.spi(read_only)).and_then(|s| s.execute_with_args(sql, &types, &vals, limit)),
         )?;
-        Ok(ext::QueryResult {
-            command: match r.kind {
-                SpiKind::Select => ext::Command::Select,
-                SpiKind::Insert => ext::Command::Insert,
-                SpiKind::Update => ext::Command::Update,
-                SpiKind::Delete => ext::Command::Delete,
-                SpiKind::Merge => ext::Command::Merge,
-                SpiKind::Utility => ext::Command::Utility,
-            },
-            columns: (r.columns.into_iter())
-                .map(|c| ext::Column {
-                    name: c.name,
-                    typid: c.typ,
-                    typmod: c.typmod,
-                })
-                .collect(),
-            rows: r.rows.iter().map(|r| ext::host::opt_datums(r)).collect(),
-            processed: r.processed,
-        })
+        Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
     }
 
     fn check_query(&self, sql: &str, types: &[Oid]) -> ext::Result<()> {
         ext::host::result((self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)))
     }
+
+    fn prepare(&self, sql: &str, types: &[Oid]) -> ext::Result<ext::lang::Plan> {
+        ext::host::result((|| {
+            let plan = self.spi(true)?.prepare_with_args(sql, types)?;
+            let columns = plan.columns().map(|c| c.iter().map(ext_column).collect());
+            let h = HostPlan {
+                sql: sql.into(),
+                types: types.to_vec(),
+                plan: std::cell::RefCell::new(plan),
+            };
+            Ok(ext::host::plan(types.to_vec(), columns, std::rc::Rc::new(h)))
+        })())
+    }
+
+    fn execute_plan(
+        &self,
+        plan: &ext::lang::Plan,
+        params: &[Option<ext::Datum>],
+        read_only: bool,
+        limit: u64,
+    ) -> ext::Result<ext::QueryResult> {
+        ext::host::result((|| {
+            check_param_count(plan, params)?;
+            let spi = self.spi(read_only)?;
+            let h = self.current_plan(&spi, plan)?;
+            let vals = ext::host::host_opt_datums(params.to_vec());
+            let r = spi
+                .execute(&h.plan.borrow(), &vals, limit)
+                .map_err(|e| crate::spi::sql_statement_context(e, &h.sql))?;
+            Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
+        })())
+    }
+
+    fn cursor_open(
+        &self,
+        plan: &ext::lang::Plan,
+        params: &[Option<ext::Datum>],
+        read_only: bool,
+    ) -> ext::Result<ext::lang::Cursor> {
+        ext::host::result((|| {
+            check_param_count(plan, params)?;
+            let spi = self.spi(read_only)?;
+            let h = self.current_plan(&spi, plan)?;
+            // matches src/backend/utils/mmgr/portalmem.c CreateNewPortal
+            let mut n = 1;
+            let name = loop {
+                let name = format!("<unnamed portal {n}>");
+                if !spi.cursor_exists(&name)? {
+                    break name;
+                }
+                n += 1;
+            };
+            let vals = ext::host::host_opt_datums(params.to_vec());
+            spi.cursor_open(&name, &h.plan.borrow(), &vals, 0)
+                .map_err(|e| crate::spi::sql_statement_context(e, &h.sql))?;
+            Ok(ext::lang::Cursor { name })
+        })())
+    }
+
+    fn cursor_fetch(&self, c: &ext::lang::Cursor, count: u64) -> ext::Result<ext::QueryResult> {
+        ext::host::result((|| {
+            let spi = self.spi(true)?;
+            let dir = parser::ast::FetchDirection::Forward;
+            let (cols, rows, n) =
+                spi.cursor_fetch(&c.name, dir, count.min(i64::MAX as u64) as i64, false)?;
+            Ok(query_result(crate::spi::SpiKind::Select, cols, &rows, n))
+        })())
+    }
+
+    fn cursor_close(&self, c: ext::lang::Cursor) -> ext::Result<()> {
+        ext::host::result(self.spi(true).and_then(|s| s.cursor_close(&c.name)))
+    }
+
+    fn begin_subxact(&self) -> ext::Result<ext::lang::SubXact> {
+        let spi = ext::host::result(self.spi(false))?;
+        let mut open = self.subxacts.borrow_mut();
+        open.push(spi.begin_subxact());
+        Ok(ext::host::subxact(open.len() as u32))
+    }
+
+    fn commit_subxact(&self, s: ext::lang::SubXact) -> ext::Result<()> {
+        ext::host::result((|| {
+            let sub = self.pop_subxact(s)?;
+            self.spi(false)?.release_subxact(sub);
+            Ok(())
+        })())
+    }
+
+    fn rollback_subxact(&self, s: ext::lang::SubXact) -> ext::Result<()> {
+        ext::host::result((|| {
+            let sub = self.pop_subxact(s)?;
+            self.spi(false)?.rollback_subxact(sub)
+        })())
+    }
+
+    fn transform(&self, typ: Oid) -> ext::Result<Option<ext::lang::Transform>> {
+        ext::host::result((|| {
+            // matches src/backend/utils/cache/lsyscache.c get_transform_fromsql
+            let cat = self.io()?.cat;
+            let Some(p) = cat.proc(self.funcid) else {
+                return Ok(None);
+            };
+            if !p.protrftypes.as_ref().is_some_and(|t| t.contains(&typ)) {
+                return Ok(None);
+            }
+            let Some(t) = (cat.rows.transform.iter())
+                .find(|t| t.trftype == typ && t.trflang == p.prolang)
+            else {
+                return Ok(None);
+            };
+            let func = |oid: Oid| -> Result<Option<ext::Function>> {
+                if oid == 0 {
+                    return Ok(None);
+                }
+                let f = cat.proc(oid).and_then(|f| {
+                    let lib = f.probin.as_deref().filter(|_| f.prolang == catalog::C_LANGUAGE_ID)?;
+                    ext_function(cat, lib, &f.prosrc)
+                });
+                match f {
+                    Some(f) => Ok(Some(f)),
+                    None => Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "C-language function %s is not implemented",
+                        cat.proc(oid).map_or("?", |f| f.proname.as_str())
+                    )),
+                }
+            };
+            Ok(Some(ext::lang::Transform {
+                from_sql: match func(t.trffromsql)? {
+                    Some(ext::Function::FromSql(f)) => Some(f),
+                    _ => None,
+                },
+                to_sql: match func(t.trftosql)? {
+                    Some(ext::Function::ToSql(f)) => Some(f),
+                    _ => None,
+                },
+            }))
+        })())
+    }
+
+    fn session_state(
+        &self,
+        key: &str,
+        init: &mut dyn FnMut() -> std::rc::Rc<dyn std::any::Any>,
+    ) -> ext::Result<std::rc::Rc<dyn std::any::Any>> {
+        let env = ext::host::result(self.env())?;
+        let mut m = env.session.ext_state.borrow_mut();
+        Ok(m.entry(key.to_string()).or_insert_with(init).clone())
+    }
+}
+
+fn ext_column(c: &crate::spi::SpiColumn) -> ext::Column {
+    ext::Column {
+        name: c.name.clone(),
+        typid: c.typ,
+        typmod: c.typmod,
+    }
+}
+
+/// A finished statement as the extension API has it.
+fn query_result(
+    kind: crate::spi::SpiKind,
+    columns: Vec<crate::spi::SpiColumn>,
+    rows: &[crate::exec::expr::Row],
+    processed: u64,
+) -> ext::QueryResult {
+    use crate::spi::SpiKind;
+    ext::QueryResult {
+        command: match kind {
+            SpiKind::Select => ext::Command::Select,
+            SpiKind::Insert => ext::Command::Insert,
+            SpiKind::Update => ext::Command::Update,
+            SpiKind::Delete => ext::Command::Delete,
+            SpiKind::Merge => ext::Command::Merge,
+            SpiKind::Utility => ext::Command::Utility,
+        },
+        columns: columns.iter().map(ext_column).collect(),
+        rows: rows.iter().map(|r| ext::host::opt_datums(r)).collect(),
+        processed,
+    }
+}
+
+/// `SPI_execute_plan`'s argument count check.
+fn check_param_count(plan: &ext::lang::Plan, params: &[Option<ext::Datum>]) -> Result<()> {
+    if plan.types.len() != params.len() {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "wrong number of parameters for prepared statement \"%s\"", "plan"
+        )
+        .detail(
+            "Expected %d parameters but got %d.",
+            vec![Arg::from(plan.types.len()), Arg::from(params.len())],
+        ));
+    }
+    Ok(())
 }
 
 // ext::storage: relations, pages, buffers.

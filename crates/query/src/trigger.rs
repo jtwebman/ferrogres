@@ -1220,6 +1220,10 @@ impl RelTriggers {
                 args: &t.args,
                 event,
                 relname: &self.rel.relname,
+                relid: self.rel.oid,
+                schema: cat
+                    .namespace(self.rel.relnamespace)
+                    .map_or("", |n| n.nspname.as_str()),
                 columns: &columns,
                 old: old.map(|r| ext::host::opt_datums(&pick(r))),
                 new: new.map(|r| ext::host::opt_datums(&pick(r))),

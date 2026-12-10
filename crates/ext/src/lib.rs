@@ -197,6 +197,7 @@ pub mod datetime;
 #[doc(hidden)]
 pub mod host;
 pub mod indexam;
+pub mod lang;
 pub mod storage;
 pub mod tsearch;
 
@@ -403,6 +404,9 @@ pub struct Error {
     pub message: Msg,
     pub detail: Option<Msg>,
     pub hint: Option<Msg>,
+    /// CONTEXT lines the extension added ([`Error::context`]), innermost
+    /// first; they follow the server's own when the error came from it.
+    pub context: Vec<Msg>,
     /// The server's error this one came from, returned as is.
     host: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -417,6 +421,7 @@ impl Error {
             message: Msg { id, args },
             detail: None,
             hint: None,
+            context: Vec::new(),
             host: None,
         }
     }
@@ -431,6 +436,12 @@ impl Error {
     pub fn hint(mut self, id: &'static str, args: Vec<Arg>) -> Self {
         self.hint = Some(Msg { id, args });
         self.host = None;
+        self
+    }
+    /// `errcontext`: add a CONTEXT line (a language's `PL/Python function
+    /// "f"`). An error from the server keeps everything else.
+    pub fn context(mut self, id: &'static str, args: Vec<Arg>) -> Self {
+        self.context.push(Msg { id, args });
         self
     }
 }
@@ -580,8 +591,10 @@ pub struct TriggerData<'a> {
     pub args: &'a [String],
     /// `tg_event` as `pg_trigger.tgtype` bits (see the methods).
     pub event: i16,
-    /// The table's name.
+    /// The table's name, OID and schema.
     pub relname: &'a str,
+    pub relid: Oid,
+    pub schema: &'a str,
     /// The table's columns (dropped ones left out); rows have one value
     /// per column, in this order.
     pub columns: &'a [Column],
@@ -780,6 +793,78 @@ pub trait Cx {
     /// for its errors (with [`Cx::query`]'s context line), without running
     /// it. (No plan is kept: [`Cx::query`] prepares again.)
     fn check_query(&self, _sql: &str, _types: &[Oid]) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `SPI_prepare` + `SPI_keepplan`: a plan of `sql` with parameters of
+    /// `types` to run many times, in this call or later ones.
+    fn prepare(&self, _sql: &str, _types: &[Oid]) -> Result<lang::Plan> {
+        Err(needs_session())
+    }
+    /// `SPI_execute_plan`: run `plan` with `params` (one per parameter
+    /// type), as [`Cx::query`].
+    fn execute_plan(
+        &self,
+        _plan: &lang::Plan,
+        _params: &[Option<Datum>],
+        _read_only: bool,
+        _limit: u64,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// `SPI_cursor_open` of `plan` (a single SELECT, or DML with
+    /// RETURNING) with `params`: a new cursor of the session.
+    fn cursor_open(
+        &self,
+        _plan: &lang::Plan,
+        _params: &[Option<Datum>],
+        _read_only: bool,
+    ) -> Result<lang::Cursor> {
+        Err(needs_session())
+    }
+    /// `SPI_cursor_fetch` forward: up to `count` rows (fewer at the end).
+    fn cursor_fetch(&self, _c: &lang::Cursor, _count: u64) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// `SPI_cursor_close`.
+    fn cursor_close(&self, _c: lang::Cursor) -> Result<()> {
+        Err(needs_session())
+    }
+
+    // Subtransactions (`BeginInternalSubTransaction`).
+
+    /// Start a subtransaction. To catch an error of a query (as PL/Python
+    /// and PL/Perl do around each one), run the query in a subtransaction
+    /// and roll it back on error; an error caught outside one leaves the
+    /// transaction to fail.
+    fn begin_subxact(&self) -> Result<lang::SubXact> {
+        Err(needs_session())
+    }
+    /// `ReleaseCurrentSubTransaction`: `s` must be the innermost one.
+    fn commit_subxact(&self, _s: lang::SubXact) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `RollbackAndReleaseCurrentSubTransaction`: its writes, settings and
+    /// catalog changes are undone. `s` must be the innermost one.
+    fn rollback_subxact(&self, _s: lang::SubXact) -> Result<()> {
+        Err(needs_session())
+    }
+
+    // Procedural languages.
+
+    /// The transform for type `typ` the called function uses (`TRANSFORM
+    /// FOR TYPE`, `get_transform_fromsql`/`get_transform_tosql`): `None`
+    /// when it lists no transform for `typ` (and in DO blocks).
+    fn transform(&self, _typ: Oid) -> Result<Option<lang::Transform>> {
+        Ok(None)
+    }
+    /// The session's state under `key` (made by `init` on first use; kept
+    /// until the session ends): a language's interpreter and caches. Use
+    /// [`lang::session_state`].
+    fn session_state(
+        &self,
+        _key: &str,
+        _init: &mut dyn FnMut() -> std::rc::Rc<dyn Any>,
+    ) -> Result<std::rc::Rc<dyn Any>> {
         Err(needs_session())
     }
 }
@@ -1354,6 +1439,13 @@ pub enum Function {
     Trigger(TriggerFn),
     /// An index access method's handler (`RETURNS index_am_handler`).
     IndexAm(&'static dyn indexam::IndexAm),
+    /// A procedural language, under the symbols of its call handler
+    /// (`RETURNS language_handler`), inline handler and validator.
+    Language(&'static dyn lang::Language),
+    /// A transform's from-SQL function (`(internal) RETURNS internal`).
+    FromSql(lang::FromSqlFn),
+    /// A transform's to-SQL function (`(internal) RETURNS type`).
+    ToSql(lang::ToSqlFn),
 }
 
 /// The symbols of one library, for one database.

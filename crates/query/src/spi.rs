@@ -77,14 +77,42 @@ pub struct FnCall<'a> {
     pub nonatomic: bool,
 }
 
+/// A language's [`ProcLanguage`] hooks: PL/pgSQL's, or those of a
+/// language on the extension API ([`crate::extlang`]).
+pub(crate) enum Handler {
+    Pl(&'static dyn ProcLanguage),
+    Ext(crate::extlang::ExtLanguage),
+}
+
+impl std::ops::Deref for Handler {
+    type Target = dyn ProcLanguage;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Handler::Pl(p) => *p,
+            Handler::Ext(e) => e,
+        }
+    }
+}
+
 /// The handler for `prolang`, if it is a language the session has one for.
 pub(crate) fn language_handler(
     cat: &CatalogSnapshot,
     session: Option<&Session>,
     prolang: Oid,
-) -> Option<&'static dyn ProcLanguage> {
-    let pl = session?.pl?;
-    (cat.language(prolang)?.lanname == "plpgsql").then_some(pl)
+) -> Option<Handler> {
+    let s = session?;
+    let l = cat.language(prolang)?;
+    if l.lanname == "plpgsql" {
+        return s.pl.map(Handler::Pl);
+    }
+    crate::extlang::ExtLanguage::of(cat, l).map(Handler::Ext)
+}
+
+/// Whether functions in `prolang` run through a [`ProcLanguage`]
+/// (PL/pgSQL or a language on the extension API).
+pub(crate) fn is_proc_language(cat: &CatalogSnapshot, prolang: Oid) -> bool {
+    cat.language(prolang)
+        .is_some_and(|l| l.lanname == "plpgsql" || crate::extlang::ExtLanguage::of(cat, l).is_some())
 }
 
 /// One output column of a statement.
@@ -291,7 +319,7 @@ pub struct SubXact {
 }
 
 /// `_SPI_error_callback`: `SQL statement "..."`.
-fn sql_statement_context(e: PgError, sql: &str) -> PgError {
+pub(crate) fn sql_statement_context(e: PgError, sql: &str) -> PgError {
     exec::sqlfunc::add_context(
         e,
         errors::Msg {
