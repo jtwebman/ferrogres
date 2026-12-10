@@ -210,6 +210,7 @@ fn gist_index(db: u32, rel: u32, n: usize, name: &str) -> GistIndex {
         nkey: atts.len(),
         atts,
         ops,
+        enc: "UTF8",
     }
 }
 

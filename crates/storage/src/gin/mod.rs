@@ -115,6 +115,8 @@ pub struct GinIndex {
     pub keys: Vec<Attr>,
     /// Per index column: the opclass's compare proc (support 1).
     pub cmp: Vec<Support>,
+    /// The encoding its text keys are stored in ([`crate::dbenc`]).
+    pub enc: &'static str,
 }
 
 impl GinIndex {
@@ -258,6 +260,7 @@ pub fn form_tuple(
     } else {
         vec![Some(Datum::from_i16(key.attnum as i16)), kd]
     };
+    let values = crate::dbenc::to_disk(|| ix.enc, None, &crate::dbenc::no_types, &atts, &values)?;
     let mut t = nbtree::form_tuple(&atts, &values, (0, 0))?;
     let mut newsize = tuple_size(&t);
     if has_nulls(&t) {
@@ -321,6 +324,7 @@ pub fn tuple_key(ix: &GinIndex, t: &[u8]) -> Result<Key> {
     let atts = ix.tupdesc(attnum);
     let n = atts.len();
     let mut v = nbtree::deform(t, &atts, n)?;
+    crate::dbenc::from_disk(|| ix.enc, None, &crate::dbenc::no_types, &atts, &mut v)?;
     let datum = v.pop().flatten();
     let cat = match datum {
         Some(_) => GIN_CAT_NORM_KEY,

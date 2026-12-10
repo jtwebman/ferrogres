@@ -1279,6 +1279,7 @@ impl Rel<'_, '_> {
                     name: cat.rel(id).map_or(String::new(), |r| r.relname.clone()),
                     keys: Vec::new(),
                     cmp: Vec::new(),
+                    enc: "UTF8",
                 };
                 let cols = cat.columns(id);
                 Some(GinPlan {

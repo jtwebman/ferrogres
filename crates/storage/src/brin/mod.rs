@@ -119,32 +119,38 @@ fn bitmaplen(n: usize) -> usize {
 /// `brin_form_tuple`: `stored[i]` are column i's stored value types
 /// (`oi_typcache`). Large varlenas are compressed (`TOAST_INDEX_HACK`)
 /// with `method` (`default_toast_compression`).
-pub fn form_tuple(stored: &[Vec<Attr>], blkno: u32, mt: &MemTuple, method: u8) -> Result<Vec<u8>> {
+pub fn form_tuple(
+    stored: &[Vec<Attr>],
+    blkno: u32,
+    mt: &MemTuple,
+    method: u8,
+    enc: &'static str,
+) -> Result<Vec<u8>> {
     let natts = stored.len();
     let mut atts = Vec::new();
-    let mut values = Vec::new();
+    let mut values: Vec<Option<Datum>> = Vec::new();
     let mut raw = Vec::new();
     let mut anynulls = false;
     for (col, st) in mt.cols.iter().zip(stored) {
         anynulls |= col.allnulls || col.hasnulls;
         for (i, a) in st.iter().enumerate() {
             atts.push(a.clone());
-            if col.allnulls {
-                values.push(None);
-                raw.push(None);
-                continue;
-            }
-            let v = col.values[i].clone();
-            let mut r = None;
-            if a.len == -1
-                && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
-                && matches!(a.storage, b'x' | b'm')
-            {
-                r = crate::toast::compress_datum(v.as_bytes(), method)?;
-            }
-            values.push(Some(v));
-            raw.push(r);
+            values.push((!col.allnulls).then(|| col.values[i].clone()));
         }
+    }
+    // text in the database encoding (P1-350d), then compressed
+    let values =
+        crate::dbenc::to_disk(|| enc, None, &crate::dbenc::no_types, &atts, &values)?.into_owned();
+    for (a, v) in atts.iter().zip(&values) {
+        let mut r = None;
+        if let Some(v) = v
+            && a.len == -1
+            && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
+            && matches!(a.storage, b'x' | b'm')
+        {
+            r = crate::toast::compress_datum(v.as_bytes(), method)?;
+        }
+        raw.push(r);
     }
     let mut len = TUPLE_HDR;
     if anynulls {
@@ -196,7 +202,7 @@ pub fn tuple_blkno(t: &[u8]) -> u32 {
 }
 
 /// `brin_deform_tuple`.
-pub fn deform_tuple(stored: &[Vec<Attr>], t: &[u8]) -> Result<MemTuple> {
+pub fn deform_tuple(stored: &[Vec<Attr>], t: &[u8], enc: &'static str) -> Result<MemTuple> {
     let natts = stored.len();
     let info = t[4];
     let nulls = info & NULLS_MASK != 0;
@@ -215,7 +221,9 @@ pub fn deform_tuple(stored: &[Vec<Attr>], t: &[u8]) -> Result<MemTuple> {
             atts.extend(st.iter().cloned());
         }
     }
-    let mut vals = nbtree::deform(&it, &atts, atts.len())?.into_iter();
+    let mut vals = nbtree::deform(&it, &atts, atts.len())?;
+    crate::dbenc::from_disk(|| enc, None, &crate::dbenc::no_types, &atts, &mut vals)?;
+    let mut vals = vals.into_iter();
     for (k, st) in stored.iter().enumerate() {
         let col = &mut mt.cols[k];
         if nulls && bit(k) {
@@ -984,7 +992,13 @@ pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork, ppr: u32) -> Re
 /// tuple of range 0 (`brin_fill_empty_ranges`).
 pub fn build_empty_table(x: &Transaction, ix: &BrinIndex, ppr: u32, natts: usize) -> Result<()> {
     create(x, ix, ppr)?;
-    let t = form_tuple(&vec![Vec::new(); natts], 0, &MemTuple::new(natts), b'p')?;
+    let t = form_tuple(
+        &vec![Vec::new(); natts],
+        0,
+        &MemTuple::new(natts),
+        b'p',
+        "UTF8",
+    )?;
     insert_tuple(x, ix, 0, &t).map(|_| ())
 }
 
@@ -1125,17 +1139,17 @@ mod tests {
             values: vec![Datum::from_i32(1), Datum::from_i32(9)],
             mem: None,
         };
-        let t = form_tuple(&stored, 7, &mt, b'p').unwrap();
+        let t = form_tuple(&stored, 7, &mt, b'p', "UTF8").unwrap();
         // 5-byte header + 1 bitmap byte, MAXALIGNed; two int4s
         assert_eq!(t.len(), 16);
         assert_eq!(t[4], 8 | NULLS_MASK);
         assert_eq!(t[5], 0b0110);
-        let mut back = deform_tuple(&stored, &t).unwrap();
+        let mut back = deform_tuple(&stored, &t, "UTF8").unwrap();
         back.blkno = 7;
         mt.blkno = 7;
         assert_eq!(back, mt);
         let ph = form_placeholder(2, 3);
-        let m = deform_tuple(&stored, &ph).unwrap();
+        let m = deform_tuple(&stored, &ph, "UTF8").unwrap();
         assert!(m.placeholder && m.empty_range && m.cols[1].allnulls);
     }
 

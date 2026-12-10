@@ -101,6 +101,8 @@ pub(crate) struct BrinDesc {
     cols: Vec<Col>,
     /// Per column, the stored values' types (`oi_typcache`).
     stored: Vec<Vec<Attr>>,
+    /// The encoding text summaries are stored in (P1-350d).
+    enc: &'static str,
 }
 
 impl BrinDesc {
@@ -224,6 +226,7 @@ pub(crate) fn brin_index(
         ppr: pages_per_range(rel.reloptions.as_ref()),
         cols,
         stored,
+        enc: cat.encoding(),
     })
 }
 
@@ -680,11 +683,17 @@ impl BrinDesc {
                 )?];
             }
         }
-        brin::form_tuple(&self.stored, blk, mt, cx.xact.default_toast_compression())
+        brin::form_tuple(
+            &self.stored,
+            blk,
+            mt,
+            cx.xact.default_toast_compression(),
+            self.enc,
+        )
     }
 
     pub(crate) fn deform(&self, t: &[u8]) -> Result<MemTuple> {
-        brin::deform_tuple(&self.stored, t)
+        brin::deform_tuple(&self.stored, t, self.enc)
     }
 
     /// `add_values_to_range`: whether the summary changed.

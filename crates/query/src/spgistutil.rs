@@ -40,6 +40,10 @@ pub(crate) fn spgist_index(
         Arc::new(types::spgist_range::RangeQuad {
             t: crate::gistutil::range_type(cat, cat.base_type(vt[0]))?,
         })
+    } else if config.prosrc == "spg_text_config" && types::mb::stored_differently(cat.encoding()) {
+        Arc::new(types::spgist_text::StoredTextOps {
+            enc: cat.encoding(),
+        })
     } else {
         types::spgist::opclass(&config.prosrc)
             .ok_or_else(|| unsupported(&o.opcname))?

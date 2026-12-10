@@ -209,6 +209,7 @@ pub(crate) fn column_opclass(
         "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
             Arc::new(types::gist::TsvectorOps {
                 siglen: siglen.unwrap_or(types::gist::SIGLEN_DEFAULT),
+                enc: cat.encoding(),
             })
         }
         "range_gist_consistent" => Arc::new(RangeOps {
@@ -288,6 +289,7 @@ fn gist_index_in(
         atts: cat.columns(index).iter().map(|a| a.attr()).collect(),
         nkey,
         ops,
+        enc: cat.encoding(),
     })
 }
 

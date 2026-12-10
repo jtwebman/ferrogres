@@ -149,7 +149,8 @@ pub(crate) fn column_opclass(
         Box::new(ExtGin(ext::host::host_result(f(ecx))?))
     } else {
         let elem = crate::exec::typeio::elem_info(cat, keytype).ok();
-        types::gin::opclass(&p.prosrc, elem).ok_or_else(|| unsupported(&o.opcname))?
+        types::gin::opclass(&p.prosrc, elem, cat.encoding())
+            .ok_or_else(|| unsupported(&o.opcname))?
     };
     Ok((ops, cat.amproc(fam, t, t, 5).is_some()))
 }
@@ -183,21 +184,31 @@ pub(crate) fn gin_info(
         let o = cat.opclass(opc).ok_or_else(|| unsupported("?"))?;
         let (fam, t) = (o.opcfamily, o.opcintype);
         let kt = a.atttypid;
-        let f = match cat.amproc(fam, t, t, 1) {
-            Some(p) => cat.support(p.amproc),
+        let proc = match cat.amproc(fam, t, t, 1) {
+            Some(p) => Some(p.amproc),
             None => cat
                 .default_opclass(kt, BTREE_AM_OID)?
                 .and_then(|bo| cat.opclass(bo))
                 .and_then(|bo| cat.amproc(bo.opcfamily, kt, kt, 1))
-                .and_then(|p| cat.support(p.amproc)),
-        }
-        .ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_FUNCTION,
-                "could not identify a comparison function for type %s",
-                cat.typ(kt).map_or(String::new(), |t| t.typname.clone())
-            )
-        })?;
+                .map(|p| p.amproc),
+        };
+        // text keys order by the stored bytes in a non-UTF8 database (P1-350d)
+        let enc = cat.encoding();
+        let coll = ind.indcollation.get(i).copied().filter(|&c| c != 0);
+        let f = proc
+            .filter(|_| types::mb::stored_differently(enc))
+            .and_then(|p| {
+                types::encoded_gin(&cat.proc(p)?.prosrc, enc)
+                    .or_else(|| cat.collated_builtin(p, coll.unwrap_or(100)))
+            })
+            .or_else(|| proc.and_then(|p| cat.support(p)))
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify a comparison function for type %s",
+                    cat.typ(kt).map_or(String::new(), |t| t.typname.clone())
+                )
+            })?;
         let (op, partial) = column_opclass(cat, opc, kt, ecx)?;
         keys.push(a.attr());
         cmp.push(f);
@@ -218,6 +229,7 @@ pub(crate) fn gin_info(
             name: rel.relname.clone(),
             keys,
             cmp,
+            enc: cat.encoding(),
         },
         ops,
         can_partial,

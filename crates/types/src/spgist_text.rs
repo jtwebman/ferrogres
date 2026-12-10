@@ -257,6 +257,70 @@ impl SpgOpclass for TextOps {
     }
 }
 
+/// [`TextOps`] in a database storing text in `enc` (not UTF8, P1-350d): the
+/// radix tree is of the stored bytes (prefixes, node labels, leaf strings), so
+/// the key is converted on the way in (`compress`, `choose`'s datum, query
+/// arguments) and a returned leaf value on the way out.
+pub struct StoredTextOps {
+    pub enc: &'static str,
+}
+
+impl StoredTextOps {
+    fn to(&self, d: &Datum) -> Datum {
+        match crate::mb::to_server(self.enc, d.as_bytes()) {
+            Ok(b) => Datum::from_bytes(b),
+            Err(_) => d.clone(),
+        }
+    }
+    fn keys(&self, k: &[crate::spgist::Key]) -> Vec<crate::spgist::Key> {
+        k.iter()
+            .map(|k| crate::spgist::Key {
+                arg: self.to(&k.arg),
+                ..k.clone()
+            })
+            .collect()
+    }
+}
+
+impl SpgOpclass for StoredTextOps {
+    fn config(&self) -> Config {
+        TextOps.config()
+    }
+    fn compress(&self, v: &Datum) -> Result<Option<Datum>> {
+        Ok(Some(Datum::from_bytes(crate::mb::to_server(
+            self.enc,
+            v.as_bytes(),
+        )?)))
+    }
+    fn choose(&self, i: &ChooseIn) -> Result<Choose> {
+        TextOps.choose(&ChooseIn {
+            datum: &self.to(i.datum),
+            ..*i
+        })
+    }
+    fn picksplit(&self, datums: &[Datum], level: u32) -> Result<PickSplit> {
+        TextOps.picksplit(datums, level)
+    }
+    fn inner_consistent(&self, i: &InnerIn) -> Result<Vec<InnerNode>> {
+        TextOps.inner_consistent(&InnerIn {
+            keys: &self.keys(i.keys),
+            ..*i
+        })
+    }
+    fn leaf_consistent(&self, i: &LeafIn) -> Result<LeafOut> {
+        let mut out = TextOps.leaf_consistent(&LeafIn {
+            keys: &self.keys(i.keys),
+            ..*i
+        })?;
+        if let Some(v) = &out.leaf_value
+            && let Ok(b) = crate::mb::from_server(self.enc, v.as_bytes())
+        {
+            out.leaf_value = Some(Datum::from_bytes(b));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
