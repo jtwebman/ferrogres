@@ -5831,6 +5831,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// [`Self::foreign_join`] of `outer` and `inner` into `jrels` (`rows`
     /// and `width` its estimates; `j`: its position, for its alias).
+    #[allow(clippy::too_many_arguments)]
     fn fdw_join_rel(
         &self,
         (o, i): (&FdwRel, &FdwRel),
