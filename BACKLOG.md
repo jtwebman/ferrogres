@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-72 (fsync failure PANIC), P2-73 (rewriteheap).
+- In flight: P2-73 (rewriteheap), P1-372 (thread-spawn helper).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -3385,7 +3385,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test: A LISTENs and blocks idle, B NOTIFYs, A receives it without sending anything; also inside/outside a transaction like stock.
 
 ### P1-372 one server thread-spawn helper: stack size, stack-depth guard, session settings
-- status: todo
+- status: doing (p1-372)
 - deps: none
 - owns: crates/query/src/exec/parallel.rs, crates/server (thread spawns), crates/errors/src/stack.rs
 - do: (2026-12-10 audit) parallel workers spawn with Rust's default 2 MB stack and never call set_stack_base, so stack_is_too_deep is always false there: deep recursion in a worker overflows and kills the whole process (every connection). Autovacuum/other threads don't copy the db encoding either. One helper that every server thread goes through: stack size from max_stack_depth, set_stack_base, per-session settings handed over explicitly.
@@ -3547,11 +3547,18 @@ Test for the phase: data folders swap both ways with stock.
 - P2-12 Our own initdb (bootstrap from `postgres.bki` data + the SQL scripts initdb runs).
 
 ### P2-72 fsync/write failure = PANIC like stock (silent data loss today)
-- status: doing (p2-72)
+- status: done (failed fsync = PANIC (exact stock msgid) that stops the WAL via Wal::fail, so no later checkpoint/shutdown completes and the next start replays; failed sync_rel/page writes keep files/pages dirty; same fix in clog/multixact/subtrans flushes; Smgr::fail_once test hook; storage test failed_write_or_fsync_loses_nothing; crashtest 50/50. Gaps -> P2-76)
 - deps: none
 - owns: crates/storage (bufmgr.rs write_dirty / eviction, xact.rs checkpoint, smgr)
 - do: (2026-12-10 audit) TOP PRIORITY (data loss). bufmgr.rs write_dirty mem::takes the whole unsynced set before syncing: if one sync_rel fails, that file and every later one drop out, the next checkpoint succeeds without them, moves the redo point and recycles the WAL that covered them. Stock PANICs (data_sync_retry=off, never read by us). Also bufmgr.rs ~1325 (ponytail): a dirty page with no frame whose WAL flush or write fails is dropped (`let _ = sh.write_page`), the next read gets the old page. Fix: a failed fsync/write of a dirty buffer is a PANIC (crash -> WAL replay) like stock's data_sync_retry=off, or keep the file/page and fail the checkpoint; never forget a dirty page. xlog.rs:336 already does the right thing for WAL.
 - done when: a fault-injection test (smgr failing sync/write once) shows no data loss after restart: either PANIC + recovery reproduces the rows, or the checkpoint fails and retries; crashtest -n 50 green.
+
+### P2-76 PANIC restarts the server into crash recovery like the postmaster
+- status: todo
+- deps: P2-72
+- owns: crates/server (main.rs checkpointer, crash-restart path), crates/storage (Wal stopped state)
+- do: after P2-72 a PANIC stops the WAL but the server keeps running: every write gets the PANIC error, the checkpointer (server main.rs ~704) downgrades it to LOG and retries each checkpoint_timeout, readers see the old disk page for a frameless dirty page whose write failed (ponytail note in bufmgr.rs), and recovery waits for a manual restart. Stock's postmaster kills all backends and restarts into crash recovery at once (postmaster.c HandleChildCrash / PM_WAIT_BACKENDS -> StartupProcess). Do the same: on a PANIC terminate sessions, run recovery in-process (or exit nonzero if in-process restart is too big; say which), checkpointer stops retrying once the WAL is stopped. Also review fsync failures outside checkpoints (CREATE DATABASE copy_dir/sync_dir, relmap, control file) for whether they must stop the WAL.
+- done when: stock-style test: fault-inject an fsync failure, the server restarts into recovery by itself and the rows are there; new connections during the restart get stock's 'the database system is in recovery mode'/'is starting up' errors.
 
 ### P2-73 rewriteheap: CLUSTER / VACUUM FULL keep tuple headers and update chains
 - status: doing (p2-73)
@@ -3855,6 +3862,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P2-72: failed fsync = PANIC that stops the WAL (recovery replays on next start); failed writes keep pages/files dirty in bufmgr/clog/multixact/subtrans; fault-injection test; crashtest 50/50. Auto crash-restart on PANIC -> P2-76.
 - 2026-12-06 batch-1207b: P2-65 autovacuum follow-ups, P1-320b/c contrib (seg/isn/intarray/ltree) + amvalidate fix, P1-315 lateral PHV paths, P1-330 planner errors, P1-331 typmods. Contrib 91/165, regress 241/243, isolation 139/139, stock 344/344.
 - 2026-12-06 batch-1207c: P1-316 collapse limits, P1-329 planner wrong results, P1-332 tablefunc, P1-334 CTE test, P1-327 ctype leftovers, P1-322a pageinspect/amcheck/pgstattuple/pg_visibility, P2-66 COPY FREEZE, tcop: DO/CALL not retried after a lock wait. Contrib 106/165, regress 241/243, isolation 139/139, unit 347 ok.
 - 2026-12-06 batch-1207d: P1-323a FDW API + file_fdw, P1-322b pg_surgery/pg_prewarm/pg_buffercache/bloom, P1-338 join search, P1-336 amcheck, P1-335 plan-shape, P1-324 EXPLAIN extensions/auto_explain. Contrib 114/165 (pg_visibility flaked, passes alone -> P1-342), regress 241/243, isolation 139/139, unit 350 ok.
