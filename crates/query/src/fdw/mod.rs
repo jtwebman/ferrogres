@@ -56,6 +56,10 @@ pub(crate) struct ModifyRel<'a> {
     pub do_nothing: bool,
     /// No RETURNING and no check options (a batch of rows may go at once).
     pub plain: bool,
+    /// UPDATE: the executor has the old row whole (`wholerow`), so the
+    /// new row's other columns are the old values. ponytail: not for an
+    /// inheritance member (no per-member `wholerow` row identity yet).
+    pub old_row: bool,
 }
 
 /// What `PlanDirectModify` is given: an UPDATE or DELETE of one foreign
@@ -98,10 +102,51 @@ pub(crate) struct RelSize {
     pub pages: f64,
 }
 
+/// The session a statement is planned in, for wrappers that ask the
+/// remote server for estimates while planning (postgres_fdw's
+/// `use_remote_estimate`): its connections, and the estimates got so far
+/// by remote query (`None`: the query failed).
+pub struct PlanCx<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub env: crate::exec::typeio::Env<'a>,
+    pub cache: std::cell::RefCell<std::collections::HashMap<String, Option<RemoteEst>>>,
+    /// The first error asking failed with (the planner raises it).
+    pub error: std::cell::RefCell<Option<PgError>>,
+}
+
+/// A remote server's estimates of a query: rows, width, startup and
+/// total cost.
+#[derive(Clone, Copy)]
+pub struct RemoteEst {
+    pub rows: f64,
+    pub width: i32,
+    pub startup: f64,
+    pub total: f64,
+}
+
+impl<'a> PlanCx<'a> {
+    pub(crate) fn new(cat: &'a CatalogSnapshot, env: crate::exec::typeio::Env<'a>) -> Self {
+        PlanCx {
+            cat,
+            env,
+            cache: Default::default(),
+            error: Default::default(),
+        }
+    }
+
+    /// The error a remote estimate failed with, if any.
+    pub(crate) fn take_error(&self) -> Result<()> {
+        self.error.borrow_mut().take().map_or(Ok(()), Err)
+    }
+}
+
 /// A `ForeignPath`'s costs.
 pub(crate) struct ForeignPath {
     pub startup: f64,
     pub total: f64,
+    /// The rows and width it returns where the wrapper knows them (the
+    /// remote server's estimates); else the planner's.
+    pub rows: Option<(f64, i32)>,
 }
 
 /// `ForeignScanState`'s wrapper part (`fdw_state`).
@@ -158,6 +203,9 @@ pub(crate) struct JoinRel<'a> {
     pub phv_inside: bool,
     /// `relation_index` (subquery aliases).
     pub index: usize,
+    /// The columns a relation (by its base relations) returns, as for
+    /// [`FdwRoutine::get_join_plan`].
+    pub target: &'a dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
     /// The query level for `est`.
     pub lvl: usize,
 }
@@ -252,7 +300,8 @@ pub(crate) trait FdwRoutine: Sync {
     /// `GetForeignPaths`: the scan's paths, `rows` its rows after the
     /// quals, `restrict` their cost. ponytail: the planner takes the
     /// first (the wrappers have one, unparameterized and unsorted).
-    /// `retrieved`: the rows it fetches (before the local quals).
+    /// `retrieved`: the rows it fetches (before the local quals); `scan`:
+    /// the path's plan (sorted: one of [`Self::sorted_scan`]'s).
     fn get_paths(
         &self,
         rel: &ForeignRel,
@@ -260,7 +309,37 @@ pub(crate) trait FdwRoutine: Sync {
         restrict: QualCost,
         retrieved: f64,
         cp: &Params,
+        scan: &ForeignScan,
     ) -> Vec<ForeignPath>;
+
+    /// `GetForeignPaths`' paths with pathkeys: `scan` returning its rows
+    /// sorted on `keys`, if the wrapper can (costed by [`Self::get_paths`]
+    /// or [`Self::remote_paths`]).
+    fn sorted_scan(
+        &self,
+        _cat: &CatalogSnapshot,
+        _relid: Oid,
+        _scan: &ForeignScan,
+        _local: bool,
+        _keys: &[SortSpec],
+    ) -> Option<ForeignScan> {
+        None
+    }
+
+    /// `GetForeignRelSize` and `GetForeignPaths` from the remote server's
+    /// estimates of `scan` (postgres_fdw's `use_remote_estimate`): the
+    /// rows, width and path; `local`: the selectivity and cost of the
+    /// quals the executor checks. `None`: use [`Self::get_paths`].
+    fn remote_paths(
+        &self,
+        _pcx: &PlanCx,
+        _rel: &ForeignRel,
+        _scan: &ForeignScan,
+        _local: (f64, QualCost),
+        _cp: &Params,
+    ) -> Option<(f64, i32, ForeignPath)> {
+        None
+    }
 
     /// `GetForeignPlan`: the quals the executor checks on the wrapper's
     /// rows (the rest are the wrapper's), its `fdw_private` and `fdw_exprs`.
@@ -319,6 +398,19 @@ pub(crate) trait FdwRoutine: Sync {
         None
     }
 
+    /// `GetForeignJoinPaths`' paths with pathkeys: the join relation's
+    /// (`private`, from [`Self::get_join_paths`]) sorted on `keys` (each
+    /// key: its equivalence class's members there, sort operator, NULLS
+    /// FIRST).
+    fn sorted_join(
+        &self,
+        _j: &JoinRel,
+        _private: &RelPrivate,
+        _keys: &[(Vec<&Expr>, Oid, bool)],
+    ) -> Option<(RelPrivate, ForeignPath)> {
+        None
+    }
+
     /// `GetForeignPlan` of a join relation: its quals the executor checks,
     /// `fdw_private` and `fdw_exprs`; `target` gives the columns a
     /// relation (by its base relations) returns, the join's first.
@@ -330,6 +422,13 @@ pub(crate) trait FdwRoutine: Sync {
         _target: &dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
     ) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
         unreachable!("get_join_paths returned no path")
+    }
+
+    /// Whether `GetForeignPaths` of `relid` builds parameterized paths
+    /// (making its class-made join clauses, its member first:
+    /// `generate_implied_equalities_for_column`).
+    fn param_paths(&self, _cat: &CatalogSnapshot, _relid: Oid) -> bool {
+        false
     }
 
     /// `IsForeignPathAsyncCapable` of a scan of `relid` (or a join or
@@ -537,6 +636,12 @@ fn same_level_children_mut(p: &mut Plan) -> Vec<&mut Plan> {
     }
 }
 
+/// [`FdwRoutine::param_paths`] of foreign table `relid` (false: not one).
+pub(crate) fn param_paths(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    cat.rel(relid).is_some_and(|r| r.relkind == b'f')
+        && routine_by_relid(cat, relid).is_ok_and(|r| r.param_paths(cat, relid))
+}
+
 /// `GetFdwRoutineByRelId`.
 pub(crate) fn routine_by_relid(
     cat: &CatalogSnapshot,
@@ -661,6 +766,7 @@ pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignMod
         returning: Vec::new(),
         do_nothing: false,
         plain: true,
+        old_row: true,
     };
     match r.plan_modify(&m)? {
         Some(private) => r.begin_modify(cx, relid, CmdType::Insert, &private),

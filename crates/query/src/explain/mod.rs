@@ -1544,6 +1544,8 @@ pub struct Estimator<'a> {
     /// Join PlaceHolderVars over a plain column: that column (statistics
     /// look through them, selfuncs.c examine_variable).
     pub(crate) phv_vars: HashMap<(usize, i16), Var>,
+    /// The session, for foreign tables' remote estimates.
+    pub(crate) fdw: Option<std::rc::Rc<crate::fdw::PlanCx<'a>>>,
 }
 
 impl<'a> Estimator<'a> {
@@ -1571,6 +1573,7 @@ impl<'a> Estimator<'a> {
             expr_stats_denied: &[],
             phv_params: HashMap::new(),
             phv_vars: HashMap::new(),
+            fdw: None,
         }
     }
 }
@@ -1737,6 +1740,8 @@ impl<'a> Ex<'a> {
         e.group_keys = p.levels.iter().map(|l| l.group_keys).collect();
         e.members = p.levels.iter().map(|l| &l.members).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
+        e.fdw = (crate::copy::bare_cx(ctx).io.env)
+            .map(|env| std::rc::Rc::new(crate::fdw::PlanCx::new(ctx.catalog, env)));
         let mut ex = Ex {
             e,
             sp: ctx.search_path,
@@ -5625,13 +5630,29 @@ impl<'a> Estimator<'a> {
                     .chain(merged.iter().copied())
                     .collect();
                 let qc = self.qual_cost(quals.iter().copied());
+                let local: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
+                let local_sel = self.selectivity(&local, lvl);
+                // (use_remote_estimate: the remote server's)
+                let remote = (self.fdw.as_deref().zip(routine)).and_then(|(pcx, r)| {
+                    let local_cost = self.qual_cost(local.iter().copied());
+                    r.remote_paths(pcx, &rel, f, (local_sel, local_cost), &cp)
+                });
+                if let Some((rows, width, path)) = remote {
+                    insert(rows);
+                    let (startup, total, rows) = f.cost.unwrap_or((path.startup, path.total, rows));
+                    return Est {
+                        startup,
+                        total,
+                        rows,
+                        width,
+                    };
+                }
                 let rows = clamp_row_est(size.tuples * self.selectivity(&quals, lvl));
                 insert(rows);
                 // retrieved_rows: before the local conditions
-                let local: Vec<&Expr> = qual.iter().chain(merged.iter().copied()).collect();
-                let retrieved = rows / self.selectivity(&local, lvl);
+                let retrieved = rows / local_sel;
                 let path = routine.and_then(|r| {
-                    (r.get_paths(&rel, &size, qc, retrieved, &cp).into_iter()).next()
+                    (r.get_paths(&rel, &size, qc, retrieved, &cp, f).into_iter()).next()
                 });
                 // (one doing the ORDER BY or LIMIT too)
                 if let Some((startup, total, rows)) = f.cost {

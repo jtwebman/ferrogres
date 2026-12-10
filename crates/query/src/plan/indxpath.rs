@@ -167,6 +167,9 @@ pub struct Env<'a> {
     /// The feedback flags planning set on `join_advice`'s entries
     /// (`plan_advice::FB_*`; shared by the clones of the planning).
     pub advice_fb: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    /// The session, for foreign tables' remote estimates
+    /// (postgres_fdw's `use_remote_estimate`).
+    pub fdw: Option<std::rc::Rc<crate::fdw::PlanCx<'a>>>,
 }
 
 impl Env<'_> {
@@ -274,6 +277,7 @@ impl<'a> Env<'a> {
             scan_entries: Vec::new(),
             join_advice: Vec::new(),
             advice_fb: Default::default(),
+            fdw: None,
         }
     }
 }

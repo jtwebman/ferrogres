@@ -2398,6 +2398,13 @@ fn copy_from(
                         {
                             continue;
                         }
+                        // matches commands/trigger.c ExecARInsertTriggers
+                        if trigs.as_ref().is_some_and(|rt| rt.wants_transition(INSERT)) {
+                            return Err(error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "cannot collect transition tuples from child foreign tables"
+                            ));
+                        }
                         (u32::MAX, 0)
                     }
                     None => {

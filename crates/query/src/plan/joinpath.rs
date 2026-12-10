@@ -2060,6 +2060,8 @@ struct FdwRel {
     private: crate::fdw::RelPrivate,
     /// A join's: its foreign path's estimates.
     est: Option<Est>,
+    /// A join's path with pathkeys: its remote query sorts.
+    sorted: bool,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -2213,6 +2215,10 @@ struct Solver<'s, 'a> {
     /// (joinpath.c `extract_lateral_vars_from_PHVs`).
     lkeys: &'s HashMap<usize, Vec<Expr>>,
     phvs: &'s [JoinPhv],
+    /// [`super::Level::attr_needed`] and the columns only their scans'
+    /// quals read (a foreign join's remote EXPLAIN's target list).
+    attr_needed: &'s super::AttrNeeded,
+    scan_only: &'s std::collections::HashSet<(usize, i16)>,
     /// The query's PlaceHolderVars (scan and join ones).
     placeholders: &'a [PlaceHolder],
     /// A table's scan computing PlaceHolderVars (`Planner::virtual_scan`).
@@ -4827,14 +4833,17 @@ impl<'a> Solver<'_, 'a> {
                 let rows = cheapest(&list).est.rows;
                 let made = self.fdw_join_rel(
                     (&o, &i),
+                    (&sides.0.1, &sides.1.1),
                     &jrels,
                     jt,
                     restrict,
                     (rows, widths.0 + widths.1),
                     jrels.len(),
                 );
-                made.map(|(fr, path)| {
-                    self.add_path(&mut list, path);
+                made.map(|(fr, paths)| {
+                    for path in paths {
+                        self.add_path(&mut list, path);
+                    }
                     fr
                 })
             }
@@ -5748,6 +5757,7 @@ impl<'a> Solver<'_, 'a> {
             server: cat.foreign_table(*relid)?.ftserver,
             private,
             est: None,
+            sorted: false,
         })
     }
 
@@ -5769,8 +5779,9 @@ impl<'a> Solver<'_, 'a> {
             return;
         };
         let width = cheapest(&rels[a].paths).est.width + cheapest(&rels[b].paths).est.width;
-        let Some((fr, path)) = self.fdw_join_rel(
+        let Some((fr, paths)) = self.fdw_join_rel(
             (o, i),
+            (&rels[a].relids, &rels[b].relids),
             &rels[j].relids,
             jointype,
             restrict,
@@ -5780,25 +5791,83 @@ impl<'a> Solver<'_, 'a> {
             return;
         };
         rels[j].fdw = Some(fr);
-        self.add_path(list, path);
+        for path in paths {
+            self.add_path(list, path);
+        }
+    }
+
+    /// The columns of `s`'s base relations needed above their join: a
+    /// foreign join's remote EXPLAIN's (`build_tlist_to_deparse`).
+    /// ponytail: by relation, not in the join's column order (the
+    /// estimate doesn't depend on it).
+    fn fdw_target(&self, s: &BTreeSet<usize>) -> Vec<Expr> {
+        let mut out = Vec::new();
+        for &r in s {
+            let scan = self.plans.get(&r).and_then(|ps| ps.first()).map(|p| &p.0);
+            let Some(Plan::SeqScan { relid, cols, .. }) = scan else {
+                continue;
+            };
+            for &a in cols {
+                let c = (r, a);
+                let needed = !self.scan_only.contains(&c)
+                    && (self.attr_needed.get(&c))
+                        .is_none_or(|at| at.iter().any(|x| x.is_empty() || !x.is_subset(s)));
+                if !needed {
+                    continue;
+                }
+                out.push(match self.phvs.iter().find(|p| (p.0, p.1) == c) {
+                    Some(p) => crate::analyze::var(r, a, p.2.typ(), p.2.typmod(), p.2.collation()),
+                    None => match self.est.cat.attribute(*relid, a) {
+                        Some(at) => {
+                            crate::analyze::var(r, a, at.atttypid, at.atttypmod, at.attcollation)
+                        }
+                        None => crate::analyze::var(r, a, 0, -1, 0),
+                    },
+                });
+            }
+        }
+        out
     }
 
     /// [`Self::foreign_join`] of `outer` and `inner` into `jrels` (`rows`
     /// and `width` its estimates; `j`: its position, for its alias).
+    #[allow(clippy::too_many_arguments)]
     fn fdw_join_rel(
         &self,
         (o, i): (&FdwRel, &FdwRel),
+        (o_rels, i_rels): (&BTreeSet<usize>, &BTreeSet<usize>),
         jrels: &BTreeSet<usize>,
         jointype: JoinType,
         restrict: Vec<(usize, bool)>,
         (rows, width): (f64, i32),
         j: usize,
-    ) -> Option<(FdwRel, Path)> {
+    ) -> Option<(FdwRel, Vec<Path>)> {
         if o.server != i.server || !self.req(jrels).is_empty() {
             return None;
         }
         let cat = self.est.cat;
         let routine = crate::fdw::routine_by_relid(cat, o.relid).ok()?;
+        // (a class-made clause as whichever made it first built it, as
+        // Builder::joined orients it)
+        let first = |s: &BTreeSet<usize>| s.first().copied();
+        let lower = if first(o_rels) < first(i_rels) {
+            o_rels
+        } else {
+            i_rels
+        };
+        let oriented: Vec<Expr> = (restrict.iter())
+            .map(|&(c, _)| {
+                let e = &self.clauses[c];
+                let (Some(_), Expr::Op(op)) = (self.ec.of.get(&c), e) else {
+                    return e.clone();
+                };
+                let left = match self.ec_made.borrow().index.get(&c) {
+                    Some(&l) => l,
+                    None => varnos(&op.args[0]).is_subset(lower),
+                };
+                if left { e.clone() } else { commute(cat, e) }
+            })
+            .collect();
         let jin = crate::fdw::JoinRel {
             cat,
             est: self.est,
@@ -5806,36 +5875,120 @@ impl<'a> Solver<'_, 'a> {
             jointype,
             outer: &o.private,
             inner: &i.private,
-            restrict: (restrict.iter())
-                .map(|&(c, pushed)| (&self.clauses[c], pushed))
+            restrict: (restrict.iter().zip(&oriented))
+                .map(|(&(_, pushed), e)| (e, pushed))
                 .collect(),
             rows,
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
             index: jrels.last().copied().unwrap_or(0) + j,
             lvl: LVL,
+            target: &|s| self.fdw_target(s),
         };
         let (private, fp) = routine.get_join_paths(&jin)?;
-        let est = Est {
-            startup: fp.startup,
-            total: fp.total,
-            rows,
-            width,
+        let path_of =
+            |private: crate::fdw::RelPrivate, fp: crate::fdw::ForeignPath, keys: Vec<Pk>| {
+                // (the wrapper's rows: the remote server's estimate)
+                let (rows, width) = fp.rows.unwrap_or((rows, width));
+                let est = Est {
+                    startup: fp.startup,
+                    total: fp.total,
+                    rows,
+                    width,
+                };
+                let fr = FdwRel {
+                    relid: o.relid,
+                    server: o.server,
+                    private,
+                    est: Some(est),
+                    sorted: !keys.is_empty(),
+                };
+                let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
+                let path = Path {
+                    par_unsafe: true,
+                    disabled: 0,
+                    est,
+                    shape: Rc::new(shape),
+                    pathkeys: keys,
+                };
+                (fr, path)
+            };
+        let (fr, path) = path_of(private, fp, Vec::new());
+        let mut paths = vec![path];
+        // add_paths_with_pathkeys_for_rel (get_useful_pathkeys_for_rel):
+        // sorted on the query pathkeys, if all are the join's; with
+        // remote estimates on each class joining it to another relation
+        let inside = |v: &VarKey| {
+            let r = self.member_rels(*v);
+            !r.is_empty() && r.is_subset(jrels)
         };
-        let fr = FdwRel {
-            relid: o.relid,
-            server: o.server,
-            private,
-            est: Some(est),
+        let own = |pk: &Pk| Pk {
+            vars: pk.vars.iter().copied().filter(inside).collect(),
+            ..pk.clone()
         };
-        let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
-        let path = Path {
-            par_unsafe: true,
-            disabled: 0,
-            est,
-            shape: Rc::new(shape),
-            pathkeys: Vec::new(),
-        };
-        Some((fr, path))
+        let mut lists: Vec<Vec<Pk>> = Vec::new();
+        if !self.query.is_empty() && self.query.iter().all(|pk| pk.vars.iter().any(inside)) {
+            lists.push(self.query.iter().map(own).collect());
+        }
+        if crate::fdw::param_paths(cat, o.relid) || crate::fdw::param_paths(cat, i.relid) {
+            for (k, keys) in self.ec.keys.iter().enumerate() {
+                let ec = &self.ec.ecs[k];
+                let outside = keys.iter().any(|v| {
+                    let r = self.member_rels(*v);
+                    !r.is_empty() && r.is_disjoint(jrels)
+                });
+                let vars: Vec<VarKey> = keys.iter().copied().filter(inside).collect();
+                if vars.is_empty() || !outside {
+                    continue;
+                }
+                let pk = Pk {
+                    vars,
+                    opfamily: ec.family(),
+                    coll: ec.coll,
+                    reverse: false,
+                    nulls_first: false,
+                };
+                if !lists.iter().any(|l| l.len() == 1 && same_ec(&l[0], &pk)) {
+                    lists.push(vec![pk]);
+                }
+            }
+            // (and its merge-joinable join clauses' sides: joininfo)
+            for m in self.mclause.iter().flatten() {
+                let (l, r) = (self.member_rels(m.l), self.member_rels(m.r));
+                let side = match () {
+                    _ if inside(&m.l) && !r.is_empty() && r.is_disjoint(jrels) => m.l,
+                    _ if inside(&m.r) && !l.is_empty() && l.is_disjoint(jrels) => m.r,
+                    _ => continue,
+                };
+                let pk = Pk {
+                    vars: self.closure(&[side], Some(jrels), m.family, m.coll),
+                    opfamily: m.family,
+                    coll: m.coll,
+                    reverse: false,
+                    nulls_first: false,
+                };
+                if !pk.vars.is_empty() && !lists.iter().any(|l| l.len() == 1 && same_ec(&l[0], &pk))
+                {
+                    lists.push(vec![pk]);
+                }
+            }
+        }
+        'lists: for keys in lists {
+            // (each key's members: the wrapper picks one, find_em_for_rel)
+            let mut specs = Vec::new();
+            for pk in &keys {
+                let ems: Vec<&Expr> = pk.vars.iter().map(|&v| &self.members.0[v].expr).collect();
+                let t = ems[0].typ();
+                let strategy = if pk.reverse { 5 } else { 1 };
+                let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
+                    continue 'lists;
+                };
+                specs.push((ems, op.amopopr, pk.nulls_first));
+            }
+            if let Some((private, fp)) = routine.sorted_join(&jin, &fr.private, &specs) {
+                paths.push(path_of(private, fp, keys).1);
+            }
+        }
+        Some((fr, paths))
     }
 
     /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
@@ -6533,6 +6686,102 @@ impl<'a> Solver<'_, 'a> {
 }
 
 impl Planner<'_, '_> {
+    /// postgres_fdw.c `add_paths_with_pathkeys_for_rel` of foreign table
+    /// `r` (`get_useful_pathkeys_for_rel`): its scans sorted on the query
+    /// pathkeys, if all are of `r`, and on each class a merge join could
+    /// use where the wrapper asks the remote server for estimates.
+    fn foreign_sorted_paths(
+        &self,
+        r: usize,
+        paths: &mut super::indxpath::ScanPaths,
+        members: &Members,
+        info: &EcInfo,
+    ) {
+        let cat = self.cat;
+        let Some((
+            Plan::SeqScan {
+                relid,
+                qual,
+                fdw: Some(f),
+                ..
+            },
+            ..,
+        )) = paths.first()
+        else {
+            return;
+        };
+        let (Ok(routine), Some(w)) = (
+            crate::fdw::routine_by_relid(cat, *relid),
+            self.join_wants.get(&r),
+        ) else {
+            return;
+        };
+        let rel = BTreeSet::from([r]);
+        // the query pathkeys as expressions of `r` (find_em_for_rel)
+        let own: Option<Vec<super::indxpath::PathKey>> = (w.pathkeys.iter())
+            .map(|pk| {
+                let m = members.find(&pk.expr)?;
+                let e = (info.closure(members, &[m], Some(&rel), pk.opfamily, pk.collation))
+                    .into_iter()
+                    .map(|k| &members.0[k])
+                    .find(|k| k.relids == rel)?
+                    .expr
+                    .clone();
+                Some(super::indxpath::PathKey {
+                    expr: e,
+                    ..pk.clone()
+                })
+            })
+            .collect();
+        let mut lists: Vec<Vec<super::indxpath::PathKey>> =
+            own.into_iter().filter(|l| !l.is_empty()).collect();
+        if crate::fdw::param_paths(cat, *relid) {
+            for (e, family, _) in &w.merge {
+                let pk = super::indxpath::PathKey {
+                    expr: e.clone(),
+                    opfamily: *family,
+                    collation: e.collation(),
+                    reverse: false,
+                    nulls_first: false,
+                };
+                let same = |l: &Vec<super::indxpath::PathKey>| {
+                    l.len() == 1 && l[0].expr == pk.expr && l[0].opfamily == pk.opfamily
+                };
+                if !lists.iter().any(same) {
+                    lists.push(vec![pk]);
+                }
+            }
+        }
+        let mut sorted = Vec::new();
+        'lists: for keys in lists {
+            let mut specs = Vec::new();
+            for pk in &keys {
+                let t = pk.expr.typ();
+                let strategy = if pk.reverse { 5 } else { 1 };
+                let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
+                    continue 'lists;
+                };
+                specs.push((op.amopopr, pk.nulls_first));
+            }
+            let specs: Vec<crate::fdw::SortSpec> = (keys.iter().zip(&specs))
+                .map(|(pk, &(sortop, nulls_first))| crate::fdw::SortSpec {
+                    expr: &pk.expr,
+                    sortop,
+                    nulls_first,
+                })
+                .collect();
+            let Some(scan) = routine.sorted_scan(cat, *relid, f, !qual.is_empty(), &specs) else {
+                continue;
+            };
+            let mut plan = paths[0].0.clone();
+            if let Plan::SeqScan { fdw: Some(f), .. } = &mut plan {
+                **f = scan;
+            }
+            sorted.push((plan, keys, paths[0].2));
+        }
+        paths.extend(sorted);
+    }
+
     /// The join problem of this level, if costs choose its joins: the
     /// WHERE conjuncts go into it (their scan quals into `pushed`), the
     /// variable-free ones into `top_quals`.
@@ -7332,10 +7581,11 @@ impl Planner<'_, '_> {
             if !params.is_empty() {
                 lparams.insert(r, params);
             }
-            let paths = self
+            let mut paths = self
                 .scan_paths
                 .remove(&r)
                 .unwrap_or_else(|| vec![(plan, Vec::new(), 0)]);
+            self.foreign_sorted_paths(r, &mut paths, &members, &info);
             plans.insert(r, paths);
         }
         let env = self.g.env.expect("join search needs costs");
@@ -7504,6 +7754,7 @@ impl Planner<'_, '_> {
             }
             let mut est = Estimator::new(cat, env.cluster, env.cp);
             est.expr_stats_denied = &env.expr_stats_denied;
+            est.fdw = env.fdw.clone();
             for (&r, qs) in &self.phv_quals {
                 for q in qs {
                     walk_expr(q, 0, &mut |e, _| {
@@ -7546,6 +7797,8 @@ impl Planner<'_, '_> {
             let mut pass = 0;
             loop {
                 let mut solver = Solver {
+                    attr_needed: &self.attr_needed,
+                    scan_only: &self.scan_only,
                     est: &est,
                     plans: &plans,
                     clauses: &clauses,
@@ -8259,6 +8512,10 @@ fn index_made(
         let RteKind::Relation { relid, .. } = q.rte(r).kind else {
             return false;
         };
+        // (a foreign table's parameterized paths: postgresGetForeignPaths)
+        if crate::fdw::param_paths(cat, relid) {
+            return true;
+        }
         cat.indexes_of(relid).any(|ind| {
             ind.indisvalid
                 && ind.indpred.is_none()
@@ -8745,7 +9002,7 @@ impl Builder<'_> {
                 operation: None,
                 remote: Vec::new(),
                 cost: None,
-                sorted: false,
+                sorted: fr.sorted,
                 async_capable: false,
             }),
             cost: (est.startup, est.total, est.rows),

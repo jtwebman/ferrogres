@@ -1856,6 +1856,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
     let env = g.env?;
     let mut est = crate::explain::Estimator::new(g.cat, env.cluster, env.cp);
     est.expr_stats_denied = &env.expr_stats_denied;
+    est.fdw = env.fdw.clone();
     est.ctes = (g.ctes.iter().enumerate())
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
@@ -2359,10 +2360,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             q.target_list.push(match at {
                 Some(i) => old.remove(i),
                 None => TargetEntry {
-                    expr: if a.attisdropped {
-                        crate::analyze::null_const(23)
-                    } else {
-                        crate::analyze::null_const(a.atttypid)
+                    expr: match crate::analyze::null_const(a.atttypid) {
+                        _ if a.attisdropped => crate::analyze::null_const(23),
+                        // coerce_null_to_domain: the column's typmod and
+                        // collation (a domain's are the analyzer's)
+                        Expr::Const(c) if g.cat.base_type(a.atttypid) == a.atttypid => {
+                            Expr::Const(Const {
+                                consttypmod: a.atttypmod,
+                                constcollid: a.attcollation,
+                                ..c
+                            })
+                        }
+                        e => e,
                     },
                     resno: a.attnum,
                     resname: Some(a.attname.clone()),
@@ -4682,6 +4691,7 @@ fn foreign_modify_plans(
                 .as_ref()
                 .is_some_and(|oc| oc.action == OnConflictKind::Nothing),
             plain: q.returning_list.is_empty() && q.with_check_options.is_empty(),
+            old_row: map.is_none(),
         };
         if let Some(p) = crate::fdw::routine_by_relid(cat, oid)?.plan_modify(&m)? {
             out.push((oid, p));
@@ -4703,7 +4713,22 @@ fn foreign_direct_plan(
     use parser::ast::{TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
     let rti = q.result_relation;
     let ev = crate::trigger::event_of(q.command_type);
-    if !matches!(q.command_type, CmdType::Update | CmdType::Delete)
+    // contain_vars_returning_old_or_new
+    let mut old_or_new = false;
+    for t in &q.returning_list {
+        crate::nodes::walk_expr(&t.expr, 0, &mut |e, depth| {
+            old_or_new |= match e {
+                Expr::Var(v) => {
+                    v.varlevelsup == depth && v.varreturningtype != ReturningType::Default
+                }
+                Expr::Returning(r) => r.retlevelsup == depth,
+                _ => false,
+            };
+            !old_or_new
+        });
+    }
+    if old_or_new
+        || !matches!(q.command_type, CmdType::Update | CmdType::Delete)
         || !children.is_empty()
         || cat.rel(relid).is_none_or(|r| r.relkind != b'f')
         || !q.with_check_options.is_empty()
@@ -7077,7 +7102,17 @@ impl Planner<'_, '_> {
             Plan::Sort { .. } => return Vec::new(),
             p => (false, p),
         };
-        if !sorted && (limit.is_none() || !order.is_empty()) {
+        // (a foreign scan its path sorted already: the ordered relation's,
+        // only the LIMIT left to push)
+        let mut fdw_sorted = false;
+        if !sorted && !order.is_empty() {
+            swap_foreign_leaf(input, &mut |l| {
+                fdw_sorted = matches!(l, Plan::SeqScan { fdw: Some(f), .. }
+                    | Plan::ForeignRel { fdw: f, .. } if f.sorted);
+                None
+            });
+        }
+        if !sorted && !fdw_sorted && (limit.is_none() || !order.is_empty()) {
             return Vec::new();
         }
         let sort: Vec<crate::fdw::SortSpec> = (order.iter())
@@ -7561,6 +7596,7 @@ impl Planner<'_, '_> {
         let g = &*self.g;
         let mut est = crate::explain::Estimator::new(self.cat, env.cluster, env.cp);
         est.expr_stats_denied = &env.expr_stats_denied;
+        est.fdw = env.fdw.clone();
         est.ctes = (g.ctes.iter().enumerate())
             .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
             .collect();

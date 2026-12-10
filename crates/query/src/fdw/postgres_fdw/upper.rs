@@ -9,7 +9,7 @@ use crate::nodes::ForeignScan;
 use crate::plan::cost::clamp_row_est;
 
 /// `DEFAULT_FDW_SORT_MULTIPLIER`.
-const SORT_MULTIPLIER: f64 = 1.2;
+pub(super) const SORT_MULTIPLIER: f64 = 1.2;
 
 /// The scan doing `f`'s ORDER BY and LIMIT too, and its costs; `None` if
 /// it can't.
@@ -57,32 +57,38 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
             Some((o.parse().ok()?, n.parse().ok()?))
         })
         .collect();
-    let mut d = Expr2Sql {
-        cx: &cx,
-        buf: body.to_string(),
-        params: Some(&mut params),
-        marks: Vec::new(),
+    // appendOrderByClause, appendLimitClause after `body`, then `lock`
+    let tail = |body: &str, lock: &str, params: Option<&mut Vec<crate::nodes::Expr>>| {
+        let mut d = Expr2Sql {
+            cx: &cx,
+            buf: body.to_string(),
+            params,
+            marks: Vec::new(),
+        };
+        for (k, s) in f.sort.iter().enumerate() {
+            d.buf.push_str(if k == 0 { " ORDER BY " } else { ", " });
+            d.expr(s.expr);
+            d.order_suffix(s.sortop, s.expr.typ(), s.nulls_first);
+        }
+        if let Some((off, count)) = limit {
+            if let Some(c) = count {
+                d.buf.push_str(" LIMIT ");
+                d.expr(c);
+            }
+            if let Some(o) = off {
+                d.buf.push_str(" OFFSET ");
+                d.expr(o);
+            }
+        }
+        d.buf.push_str(lock);
+        (d.buf, d.marks)
     };
-    // appendOrderByClause
-    for (k, s) in f.sort.iter().enumerate() {
-        d.buf.push_str(if k == 0 { " ORDER BY " } else { ", " });
-        d.expr(s.expr);
-        d.order_suffix(s.sortop, s.expr.typ(), s.nulls_first);
-    }
-    // appendLimitClause
-    if let Some((off, count)) = limit {
-        if let Some(c) = count {
-            d.buf.push_str(" LIMIT ");
-            d.expr(c);
-        }
-        if let Some(o) = off {
-            d.buf.push_str(" OFFSET ");
-            d.expr(o);
-        }
-    }
-    d.buf.push_str(lock);
-    let new_sql = d.buf;
-    marks.extend(d.marks);
+    let (new_sql, new_marks) = tail(body, lock, Some(&mut params));
+    marks.extend(new_marks);
+    // (a base relation scan's EXPLAIN for use_remote_estimate, with
+    // placeholders for the `$n`: the Estimator asks for its costs)
+    let explain = (p.get(9).filter(|e| !e.is_empty() && f.rels.is_empty()))
+        .map(|e| tail(&e[..e.len() - lock_len], lock, None).0);
     // estimate_path_cost_size: the costs before the transfer, sorted
     let cp = f.cp;
     let (startup, total, rows) = f.cost;
@@ -169,6 +175,10 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
     }
     let mut private = p.clone();
     private[0] = new_sql;
+    if let Some(e) = explain {
+        private[9] = e;
+    }
+    let remote = o.use_remote_estimate && f.rels.is_empty() && f.group_sorted.is_none();
     if private.len() > 4 {
         private[4] = (marks.iter())
             .map(|(o, n)| format!("{o}:{n}"))
@@ -181,7 +191,7 @@ pub(super) fn push_final(f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))>
             exprs: params,
             operation: None,
             remote: scan.remote.clone(),
-            cost: Some((new_startup, new_total, out_rows)),
+            cost: (!remote).then_some((new_startup, new_total, out_rows)),
             sorted: scan.sorted || !f.sort.is_empty(),
             async_capable: false,
         },

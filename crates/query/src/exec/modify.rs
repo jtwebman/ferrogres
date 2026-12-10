@@ -3136,6 +3136,7 @@ impl<'c> Mt<'c, '_> {
                     .as_ref()
                     .is_some_and(|c| c.plan.action == OnConflictKind::Nothing),
                 plain: !self.want_returning,
+                old_row: true,
             };
             let Some(private) = r.plan_modify(&m)? else {
                 return Err(crate::fdw::result_rel_error(cat, toid, operation));
@@ -3147,6 +3148,15 @@ impl<'c> Mt<'c, '_> {
         let Some(res) = state.exec(cx, operation, ctid.as_ref(), &wrow)? else {
             return Ok(None);
         };
+        // matches commands/trigger.c ExecARInsertTriggers (and the UPDATE
+        // and DELETE ones): a foreign member of a statement whose table
+        // has transition tables
+        if (main.trigs.as_ref()).is_some_and(|m| m.wants_transition(event)) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot collect transition tuples from child foreign tables"
+            ));
+        }
         if let Some(rt) = t.trigs.as_ref() {
             let new = (operation != CmdType::Delete).then_some(&res);
             self.after

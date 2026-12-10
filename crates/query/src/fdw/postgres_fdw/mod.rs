@@ -46,6 +46,7 @@ pub(super) struct RelOptions {
     pub(super) batch_size: usize,
     pub(super) extensions: Vec<Oid>,
     pub(super) async_capable: bool,
+    pub(super) use_remote_estimate: bool,
 }
 
 pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
@@ -58,6 +59,7 @@ pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
         batch_size: 1,
         extensions: Vec::new(),
         async_capable: false,
+        use_remote_estimate: false,
     };
     let lists = [
         srv.and_then(|s| s.srvoptions.as_ref()),
@@ -72,6 +74,9 @@ pub(super) fn rel_options(cat: &CatalogSnapshot, relid: Oid) -> RelOptions {
             "batch_size" => o.batch_size = v.parse().unwrap_or(o.batch_size),
             "async_capable" => {
                 o.async_capable = crate::dblink::def_get_boolean(&k, &v).unwrap_or(false)
+            }
+            "use_remote_estimate" => {
+                o.use_remote_estimate = crate::dblink::def_get_boolean(&k, &v).unwrap_or(false)
             }
             "extensions" => {
                 o.extensions = option::extension_list(cat, &v).map_or_else(|_| Vec::new(), |x| x.0)
@@ -109,16 +114,59 @@ impl FdwRoutine for PostgresFdw {
         restrict: QualCost,
         retrieved: f64,
         cp: &Params,
+        scan: &ForeignScan,
     ) -> Vec<ForeignPath> {
         let o = rel_options(rel.cat, rel.relid);
         let retrieved = clamp_row_est(retrieved).min(size.tuples.max(1.0));
         let mut startup = restrict.startup;
-        let run =
+        let mut run =
             cp.seq_page_cost * size.pages + (cp.cpu_tuple_cost + restrict.per_tuple) * size.tuples;
+        // (a path with pathkeys: DEFAULT_FDW_SORT_MULTIPLIER)
+        if scan.sorted {
+            startup *= upper::SORT_MULTIPLIER;
+            run *= upper::SORT_MULTIPLIER;
+        }
         let mut total = startup + run;
         startup += o.fdw_startup_cost;
         total += o.fdw_startup_cost + o.fdw_tuple_cost * retrieved + cp.cpu_tuple_cost * retrieved;
-        vec![ForeignPath { startup, total }]
+        vec![ForeignPath {
+            startup,
+            total,
+            rows: None,
+        }]
+    }
+
+    /// `add_paths_with_pathkeys_for_rel` of a base relation: its remote
+    /// query with an ORDER BY.
+    fn sorted_scan(
+        &self,
+        cat: &CatalogSnapshot,
+        relid: Oid,
+        scan: &ForeignScan,
+        local: bool,
+        keys: &[crate::fdw::SortSpec],
+    ) -> Option<ForeignScan> {
+        let f = crate::fdw::FinalRel {
+            cat,
+            cp: &Params::default(),
+            relid,
+            rels: &[],
+            scan,
+            cost: (0.0, 0.0, 0.0),
+            width: 0,
+            group_sorted: None,
+            local,
+            sort: (keys.iter())
+                .map(|s| crate::fdw::SortSpec { ..*s })
+                .collect(),
+            limit: None,
+            limit_est: (0.0, 0.0),
+            ties: false,
+        };
+        let (mut s, _) = upper::push_final(&f)?;
+        // (costed as a sorted path: get_paths, remote_paths)
+        s.cost = None;
+        Some(s)
     }
 
     /// `postgresGetForeignPlan` of a base relation: the conditions that
@@ -189,6 +237,39 @@ impl FdwRoutine for PostgresFdw {
         }))
     }
 
+    /// `postgresGetForeignRelSize` and `estimate_path_cost_size` of a base
+    /// relation with `use_remote_estimate`.
+    fn remote_paths(
+        &self,
+        pcx: &crate::fdw::PlanCx,
+        rel: &ForeignRel,
+        scan: &ForeignScan,
+        (local_sel, local_cost): (f64, QualCost),
+        cp: &Params,
+    ) -> Option<(f64, i32, ForeignPath)> {
+        let o = rel_options(rel.cat, rel.relid);
+        if !o.use_remote_estimate {
+            return None;
+        }
+        let sql = (scan.private.get(9).filter(|s| !s.is_empty())).or(scan.private.first())?;
+        let r = remote_estimate(pcx, rel.relid, sql)?;
+        let rows = clamp_row_est(r.rows * local_sel);
+        let path = add_transfer(
+            &o,
+            cp,
+            r.rows,
+            r.startup + local_cost.startup,
+            r.total + local_cost.per_tuple * r.rows,
+        );
+        Some((rows, r.width, path))
+    }
+
+    /// `postgresGetForeignPaths` builds parameterized paths with
+    /// `use_remote_estimate` only.
+    fn param_paths(&self, cat: &CatalogSnapshot, relid: Oid) -> bool {
+        rel_options(cat, relid).use_remote_estimate
+    }
+
     /// `postgresIsForeignPathAsyncCapable`. ponytail: a join's or upper
     /// relation's is its first table's (stock: any of its tables', which
     /// differs only where their table-level `async_capable` options do).
@@ -211,6 +292,15 @@ impl FdwRoutine for PostgresFdw {
     /// `postgresGetForeignJoinPaths`.
     fn get_join_paths(&self, j: &super::JoinRel) -> Option<(super::RelPrivate, ForeignPath)> {
         join::join_paths(j)
+    }
+
+    fn sorted_join(
+        &self,
+        j: &super::JoinRel,
+        private: &super::RelPrivate,
+        keys: &[(Vec<&Expr>, Oid, bool)],
+    ) -> Option<(super::RelPrivate, ForeignPath)> {
+        join::sorted_join(j, private, keys)
     }
 
     fn get_join_plan(
@@ -425,6 +515,89 @@ fn connect_server(cx: &ExecCx, serverid: Oid, will_prep_stmt: bool) -> Result<Pg
     connection::get_connection(&user, will_prep_stmt)
 }
 
+/// `estimate_path_cost_size`'s last step: the connection overhead, the
+/// transfer of `retrieved` rows and their local handling.
+pub(super) fn add_transfer(
+    o: &RelOptions,
+    cp: &Params,
+    retrieved: f64,
+    startup: f64,
+    total: f64,
+) -> ForeignPath {
+    ForeignPath {
+        startup: startup + o.fdw_startup_cost,
+        total: total
+            + o.fdw_startup_cost
+            + o.fdw_tuple_cost * retrieved
+            + cp.cpu_tuple_cost * retrieved,
+        rows: None,
+    }
+}
+
+/// `get_remote_estimate`: the remote server's EXPLAIN of `sql` (on the
+/// connection of `relid`'s server), once per statement planned. An error
+/// is kept for the planner to raise.
+// matches contrib/postgres_fdw/postgres_fdw.c get_remote_estimate
+pub(super) fn remote_estimate(
+    pcx: &crate::fdw::PlanCx,
+    relid: Oid,
+    sql: &str,
+) -> Option<crate::fdw::RemoteEst> {
+    let sql = format!("EXPLAIN {sql}");
+    if let Some(r) = pcx.cache.borrow().get(&sql) {
+        return *r;
+    }
+    let ask = || -> Result<crate::fdw::RemoteEst> {
+        let cat = pcx.cat;
+        let serverid = cat.foreign_table(relid).map_or(0, |f| f.ftserver);
+        let um = connection::user_mapping(cat, pcx.env.role, serverid)?;
+        let user = connection::User {
+            cat,
+            env: pcx.env,
+            um,
+            userid: pcx.env.role,
+        };
+        let conn = connection::get_connection(&user, false)?;
+        let mut c = conn.borrow_mut();
+        let res = connection::exec_query(&mut c, &sql, Some(pcx.env.cancel))?;
+        if res.status != Status::TuplesOk {
+            return Err(connection::report(&c, Some(&res), Some(&sql)));
+        }
+        // the topmost plan node's numbers: the last "(" of the first line
+        let line = (!res.rows.is_empty())
+            .then(|| res.value(0, 0))
+            .flatten()
+            .unwrap_or_default();
+        let parsed = line.rfind('(').and_then(|i| {
+            let s = line[i..].strip_prefix("(cost=")?.strip_suffix(')')?;
+            let (cost, rest) = s.split_once(" rows=")?;
+            let (rows, width) = rest.split_once(" width=")?;
+            let (startup, total) = cost.split_once("..")?;
+            Some(crate::fdw::RemoteEst {
+                rows: rows.parse().ok()?,
+                width: width.parse().ok()?,
+                startup: startup.parse().ok()?,
+                total: total.parse().ok()?,
+            })
+        });
+        parsed.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "could not interpret EXPLAIN output: \"%s\"", line
+            )
+        })
+    };
+    let r = match ask() {
+        Ok(r) => Some(r),
+        Err(e) => {
+            pcx.error.borrow_mut().get_or_insert(e);
+            None
+        }
+    };
+    pcx.cache.borrow_mut().insert(sql, r);
+    r
+}
+
 /// `process_query_params`: the parameters' text (the types' output, as the
 /// remote's `$n::type` casts read them).
 pub(super) fn process_query_params(
@@ -478,6 +651,8 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
     let retrieved = deparse::target_list(&cx, &mut buf, &attrs, false);
     buf.push_str(" FROM ");
     buf.push_str(&deparse::relation(rel.cat, rel.relid));
+    // (use_remote_estimate's EXPLAIN: placeholders for the `$n`)
+    let mut explain = String::new();
     if !remote.is_empty() {
         let mut d = deparse::Expr2Sql {
             cx: &cx,
@@ -489,6 +664,17 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         d.conditions(&remote);
         buf = d.buf;
         marks = d.marks;
+        if !params.is_empty() {
+            let at = buf.find(" WHERE ").unwrap_or(buf.len());
+            let mut d = deparse::Expr2Sql {
+                cx: &cx,
+                buf: format!("{} WHERE ", &buf[..at]),
+                params: None,
+                marks: Vec::new(),
+            };
+            d.conditions(&remote);
+            explain = d.buf + rel.lock;
+        }
     }
     let where_sql = match buf.find(" WHERE ") {
         Some(i) if !remote.is_empty() => buf[i..].to_string(),
@@ -498,7 +684,8 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
     let attrs: Vec<String> = retrieved.iter().map(|a| a.to_string()).collect();
     let marks: Vec<String> = marks.iter().map(|(o, n)| format!("{o}:{n}")).collect();
     // (SQL, retrieved attnums, fetch_size, WHERE clause, `$n` marks, a
-    // join's relations and output types, the locking clause's length)
+    // join's relations and output types, the locking clause's length, a
+    // join's subqueries, the SQL with placeholders for the `$n` if any)
     let private = vec![
         buf,
         attrs.join(","),
@@ -508,6 +695,8 @@ fn plan_scan(rel: &ForeignRel, quals: Vec<Expr>) -> Result<(Vec<String>, Vec<Exp
         String::new(),
         String::new(),
         rel.lock.len().to_string(),
+        String::new(),
+        explain,
     ];
     Ok((private, local, params))
 }

@@ -243,6 +243,7 @@ impl FdwRoutine for FileFdw {
         restrict: QualCost,
         _retrieved: f64,
         cp: &Params,
+        _scan: &ForeignScan,
     ) -> Vec<ForeignPath> {
         let startup = restrict.startup;
         let cpu_per_tuple = cp.cpu_tuple_cost * 10.0 + restrict.per_tuple;
@@ -250,6 +251,7 @@ impl FdwRoutine for FileFdw {
         vec![ForeignPath {
             startup,
             total: startup + run,
+            rows: None,
         }]
     }
 
