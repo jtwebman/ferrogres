@@ -2436,7 +2436,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: with `xml` on, every non-XPath/non-XMLTABLE/non-xmlmap section of xml.sql matches xml.out; with it off, `xml` still matches xml_1.out; stock test (feature on).
 
 ### P1-355b XML: XPath 1.0, xpath(), xmlexists, XMLTABLE
-- status: doing (p1-355b)
+- status: done (crates/xml/src/xpath.rs: hand-written XPath 1.0 on the node tree (13 axes incl. namespace::, predicates, unions, function library, libxml number formatting, namespace decls on copied nodes); exec/xpathfuncs.rs xpath/xpath_exists/XMLEXISTS; XMLTABLE: TableFunc.plan enum (JSON|XML), analyze/xmltable.rs, executor order/errors, EXPLAIN + deparse; SQL-function warnings carry the 'SQL function "%s" statement %d' CONTEXT (exec/sqlfunc.rs). With feature on xml.sql matches xml.out, off matches xml_1.out; xml_exec extended. Gaps: id() only xml:id, DOCTYPE node not on child axis, unexpanded entities empty in string values, no libxml extension functions; extended-protocol plan-time warning order (we plan at Parse))
 - deps: P1-355a
 - owns: crates/xml (xpath), crates/query (XMLTABLE table function, xpath functions)
 - do: hand-written XPath 1.0 (axes incl. namespace::, predicates, unions, functions, number/string/boolean results, node-set serialization as libxml does), namespaces arrays in xpath(), xpath_exists/xmlexists (PASSING BY REF/VALUE), XMLTABLE (COLUMNS ... PATH, FOR ORDINALITY, DEFAULT, NOT NULL, namespaces) with EXPLAIN output as stock. Error texts as stock.
@@ -2457,7 +2457,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: unit tests per instruction; contrib xml2's xslt_process cases produce xml2.out's output in a direct psql run.
 
 ### P1-355e XML: contrib xml2 on the public ext API
-- status: todo
+- status: doing (p1-355e)
 - deps: P1-355b, P1-355d
 - owns: crates/contrib (xml2), crates/ext (XML additions to the one public API: parse/serialize/xpath/xslt entry points with ext-owned types), host glue in query funccmds.rs
 - do: xml_valid, xml_encode_special_chars, xpath_nodeset/list/string/number/bool, xpath_table (through Cx::query), xslt_process. One public extension API, no internal tier (owner rule).
