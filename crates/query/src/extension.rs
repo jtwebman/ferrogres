@@ -5,7 +5,7 @@
 //! statement through [`crate::spi::Spi`] with the extension's schema first
 //! in the search path; the C functions it declares are bound to Rust
 //! implementations by the `contrib` crate (see `exec::expr::implementation`).
-//! Membership (`pg_depend` type `e`) is recorded when the script ends, see
+//! Membership (`pg_depend` type `e`) is recorded after each statement, see
 //! [`catalog::CatalogSnapshot::adopt_extension_members`].
 //!
 //! Not here: `ALTER EXTENSION ... SET SCHEMA`, `pg_extension_config_dump`,
@@ -24,6 +24,9 @@ use std::sync::Arc;
 use storage::Oid;
 
 const PG_NAMESPACE: Oid = 2615;
+const PG_PROC: Oid = 1255;
+const PG_TYPE: Oid = 1247;
+const PG_CLASS: Oid = 1259;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
 
 pub fn handles(stmt: &Stmt) -> bool {
@@ -37,10 +40,48 @@ pub fn handles(stmt: &Stmt) -> bool {
     }
 }
 
-/// The share directory's `extension` directory.
-fn extension_dir(ctx: &QueryCtx) -> PathBuf {
-    let share = ctx.guc.guc().share_dir().map(Path::to_path_buf);
-    extension_dir_from(share)
+/// One `extension_control_path` entry: the macro (`$system`) or None, and
+/// the directory holding the control files.
+type Loc = (Option<String>, PathBuf);
+
+/// The directories of the session's `extension_control_path`.
+fn extension_dirs(ctx: &QueryCtx) -> Vec<Loc> {
+    dirs_of(&ctx.guc.guc())
+}
+
+/// `get_extension_control_directories`.
+pub(crate) fn dirs_of(g: &guc::Guc) -> Vec<Loc> {
+    let system = dir_of(g);
+    let ecp = g.get("extension_control_path").unwrap_or_default();
+    if ecp.is_empty() {
+        return vec![(Some("$system".into()), system)];
+    }
+    ecp.split(':')
+        .map(|piece| {
+            if piece == "$system" {
+                (Some(piece.to_string()), system.clone())
+            } else {
+                (None, Path::new(piece).join("extension"))
+            }
+        })
+        .collect()
+}
+
+/// `find_extension_control_filename`: the first directory with `name.control`
+/// (the first one when there is none, so the read reports it).
+fn find_control_dir(dirs: &[Loc], name: &str) -> Result<PathBuf> {
+    for (_, d) in dirs {
+        if !d.is_absolute() {
+            return Err(error!(
+                sqlstate::INVALID_NAME,
+                "component in parameter \"%s\" is not an absolute path", "extension_control_path"
+            ));
+        }
+        if d.join(format!("{name}.control")).is_file() {
+            return Ok(d.clone());
+        }
+    }
+    Ok(dirs.first().map(|l| l.1.clone()).unwrap_or_default())
 }
 
 fn extension_dir_from(share: Option<PathBuf>) -> PathBuf {
@@ -72,6 +113,7 @@ struct Control {
     superuser: bool,
     trusted: bool,
     requires: Vec<String>,
+    no_relocate: Vec<String>,
 }
 
 /// `check_valid_extension_name` (`ext`) and `check_valid_version_name`.
@@ -209,9 +251,7 @@ impl Control {
                     }
                 }
                 "requires" => self.requires = name_list(n, v)?,
-                "no_relocate" => {
-                    name_list(n, v)?;
-                }
+                "no_relocate" => self.no_relocate = name_list(n, v)?,
                 _ => {
                     return Err(error!(
                         sqlstate::SYNTAX_ERROR,
@@ -232,10 +272,10 @@ impl Control {
     }
 
     /// `read_extension_control_file`.
-    fn read(dir: PathBuf, name: &str) -> Result<Control> {
+    fn read(dirs: &[Loc], name: &str) -> Result<Control> {
         let mut c = Control {
             name: name.into(),
-            control_dir: dir,
+            control_dir: find_control_dir(dirs, name)?,
             directory: None,
             default_version: None,
             module_pathname: None,
@@ -245,6 +285,7 @@ impl Control {
             superuser: true,
             trusted: false,
             requires: Vec::new(),
+            no_relocate: Vec::new(),
         };
         c.parse(None)?;
         Ok(c)
@@ -419,7 +460,7 @@ impl Versions {
 struct Run<'a, 'b> {
     ctx: &'a QueryCtx<'b>,
     sql: &'a str,
-    dir: PathBuf,
+    dirs: Vec<Loc>,
     notices: Vec<PgError>,
 }
 
@@ -438,7 +479,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let mut r = Run {
         ctx,
         sql,
-        dir: extension_dir(ctx),
+        dirs: extension_dirs(ctx),
         notices: Vec::new(),
     };
     match stmt {
@@ -581,7 +622,7 @@ impl Run<'_, '_> {
         parents: &[String],
         is_create: bool,
     ) -> Result<Oid> {
-        let pcontrol = Control::read(self.dir.clone(), name)?;
+        let pcontrol = Control::read(&self.dirs, name)?;
         let version = match version_opt.or(pcontrol.default_version.as_deref()) {
             Some(v) => v.to_string(),
             None => {
@@ -940,7 +981,7 @@ impl Run<'_, '_> {
         let before = self.cat().extension_baseline(ctx.xact)?;
         let nnotices = ctx.session.notices.borrow().len();
         ctx.session.creating_extension.set(ext);
-        let r = self.run_statements(&text, &path, role, superuser, &file);
+        let r = self.run_statements(&text, &path, role, superuser, &file, &before);
         ctx.session.creating_extension.set(0);
         ctx.guc.guc().end_nest_level(r.is_ok(), level);
         {
@@ -956,7 +997,6 @@ impl Run<'_, '_> {
             }
         }
         r?;
-        self.cat().adopt_extension_members(ctx.xact, ext, &before)?;
         self.cci()?;
         Ok(())
     }
@@ -968,6 +1008,7 @@ impl Run<'_, '_> {
         role: Oid,
         superuser: bool,
         file: &Path,
+        before: &std::collections::HashSet<catalog::ObjAddr>,
     ) -> Result<()> {
         let ctx = self.ctx;
         let cat = self.cat();
@@ -1009,9 +1050,13 @@ impl Run<'_, '_> {
                     "transaction control statements are not allowed within an extension script"
                 ));
             }
+            let ext = ctx.session.creating_extension.get();
             let run = || -> Result<()> {
                 let plan = spi.prepare(stmt_text, parser::RawParseMode::Default, None)?;
                 spi.execute(&plan, &[], 0)?;
+                // recordDependencyOnCurrentExtension, per statement
+                self.cat().adopt_extension_members(ctx.xact, ext, before)?;
+                self.cci()?;
                 Ok(())
             };
             if let Err(mut e) = run() {
@@ -1053,7 +1098,7 @@ impl Run<'_, '_> {
             })?
             .clone();
         self.owner_check(&ext)?;
-        let control = Control::read(self.dir.clone(), &stmt.extname)?;
+        let control = Control::read(&self.dirs, &stmt.extname)?;
         let mut newv: Option<&DefElem> = None;
         for d in &stmt.options {
             if d.defname != "new_version" {
@@ -1209,10 +1254,134 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    /// `ALTER EXTENSION name SET SCHEMA`.
+    /// `ALTER EXTENSION name SET SCHEMA` (`AlterExtensionNamespace`).
     fn set_schema(&mut self, stmt: &ast::AlterObjectSchemaStmt) -> Result<()> {
-        let _ = stmt;
-        Err(crate::analyze::not_supported("ALTER EXTENSION SET SCHEMA"))
+        let name = match &stmt.object {
+            Some(Node::String(s)) => s.clone(),
+            Some(Node::List(l)) if l.len() == 1 => match &l[0] {
+                Node::String(s) => s.clone(),
+                _ => return Err(crate::analyze::not_supported("this ALTER")),
+            },
+            _ => return Err(crate::analyze::not_supported("this ALTER")),
+        };
+        let ctx = self.ctx;
+        let cat = self.cat();
+        let ext = cat
+            .extension_by_name(&name)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "extension \"%s\" does not exist",
+                    name.as_str()
+                )
+            })?
+            .clone();
+        let new = cat
+            .lookup_explicit_namespace(ctx.search_path, &stmt.newschema, false)?
+            .unwrap();
+        self.owner_check(&ext)?;
+        crate::opcmds::check_schema_create(&cat, ctx, new)?;
+        let x = ctx.xact;
+        if cat.extension_of_object(x, (PG_NAMESPACE, new, 0))? == Some(ext.oid) {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot move extension \"%s\" into schema \"%s\" because the extension contains the schema",
+                name.as_str(),
+                stmt.newschema.as_str()
+            ));
+        }
+        let old = ext.extnamespace;
+        if old == new {
+            return Ok(());
+        }
+        if !ext.extrelocatable {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "extension \"%s\" does not support SET SCHEMA",
+                name.as_str()
+            ));
+        }
+        // extensions that asked for no relocation of this one
+        for (dep, refd, ty) in cat.all_deps(x)? {
+            if ty == b'n' && dep.0 == PG_EXTENSION && refd == (PG_EXTENSION, ext.oid, 0) {
+                let Some(dn) = cat.extension_by_oid(dep.1).map(|e| e.extname.clone()) else {
+                    continue;
+                };
+                if Control::read(&self.dirs, &dn)?.no_relocate.contains(&name) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot SET SCHEMA of extension \"%s\" because other extensions prevent it",
+                        name.as_str()
+                    )
+                    .detail(
+                        "Extension \"%s\" requests no relocation of extension \"%s\".",
+                        args![dn.as_str(), name.as_str()],
+                    ));
+                }
+            }
+        }
+        let mut snap = cat.clone();
+        for m in cat.extension_members(x, ext.oid)? {
+            let (class, id, _) = m;
+            // the namespace the member lives in; None: not schema-qualified
+            // or a dependent object (array type, index, TOAST table, sequence
+            // that moves with its table)
+            let cur = snap.clone();
+            let ns = match class {
+                PG_PROC => cur.proc(id).map(|p| p.pronamespace),
+                PG_TYPE => cur
+                    .typ(id)
+                    .filter(|t| t.typelem == 0 || t.typlen != -1 || t.typcategory != b'A')
+                    .filter(|t| {
+                        t.typtype != b'c' || cur.rel(t.typrelid).is_none_or(|r| r.relkind == b'c')
+                    })
+                    .map(|t| t.typnamespace),
+                PG_CLASS => cur
+                    .rel(id)
+                    .filter(|r| !matches!(r.relkind, b'i' | b'I' | b't'))
+                    .map(|r| r.relnamespace),
+                _ => crate::opcmds::member_namespace(&cur, class, id),
+            };
+            // None: not in a schema, or moved along with another member
+            let Some(ns) = ns.filter(|&n| n != new) else {
+                continue;
+            };
+            if ns != old {
+                let cx = self.cx(&cur);
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "extension \"%s\" does not support SET SCHEMA",
+                    name.as_str()
+                )
+                .detail(
+                    "%s is not in the extension's schema \"%s\".",
+                    args![
+                        Arg::Msg(describe(&cx, m)),
+                        cur.namespace(old).map_or("", |n| n.nspname.as_str())
+                    ],
+                ));
+            }
+            let cx = self.cx(&cur);
+            snap = Arc::new(match class {
+                PG_PROC => {
+                    let p = cur.proc(id).unwrap();
+                    crate::funccmds::check_no_conflict(&cx, &p.proname, &p.proargtypes, new)?;
+                    cur.alter_proc(
+                        x,
+                        id,
+                        &vec![("pronamespace", Some(types::Datum::from_oid(new)))],
+                    )?
+                }
+                PG_TYPE => cur.set_type_namespace(x, id, new)?,
+                PG_CLASS => cur.set_namespace(x, id, new)?,
+                _ => crate::opcmds::move_member(&cur, x, class, id, new)?,
+            });
+            x.command_counter_increment()?;
+        }
+        let snap = snap.extension_set_schema(x, ext.oid, new)?;
+        self.set_cat(snap);
+        x.command_counter_increment()?;
+        Ok(())
     }
 
     // --- DROP EXTENSION ---
@@ -1287,28 +1456,46 @@ fn name_d(s: &str) -> Option<types::Datum> {
 }
 
 /// The names of the extensions with a control file in `dir`, sorted.
-fn control_names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter_map(|f| f.strip_suffix(".control").map(str::to_string))
-        .filter(|n| !n.contains("--"))
-        .collect();
+fn control_names(dirs: &[Loc]) -> Vec<(String, usize)> {
+    // (name, index of the first directory having it)
+    let mut v: Vec<(String, usize)> = Vec::new();
+    for (i, (_, dir)) in dirs.iter().enumerate() {
+        let mut here: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|f| f.strip_suffix(".control").map(str::to_string))
+            .filter(|n| !n.contains("--"))
+            .collect();
+        here.sort();
+        for n in here {
+            if !v.iter().any(|(m, _)| *m == n) {
+                v.push((n, i));
+            }
+        }
+    }
     v.sort();
     v
 }
 
+/// The `location` column: the macro, else the directory.
+fn location_d(l: &Loc) -> Option<types::Datum> {
+    match &l.0 {
+        Some(m) => text_d(m),
+        None => text_d(&l.1.to_string_lossy()),
+    }
+}
+
 /// `pg_available_extensions()`: (name, default_version, comment).
-pub(crate) fn available_extensions(dir: &Path) -> Result<Vec<Row>> {
+pub(crate) fn available_extensions(dirs: &[Loc]) -> Result<Vec<Row>> {
     let mut out = Vec::new();
-    for n in control_names(dir) {
-        let c = Control::read(dir.to_path_buf(), &n)?;
+    for (n, i) in control_names(dirs) {
+        let c = Control::read(&dirs[i..=i], &n)?;
         out.push(vec![
             name_d(&n),
             c.default_version.as_deref().and_then(text_d),
-            text_d("$system"),
+            location_d(&dirs[i]),
             c.comment.as_deref().and_then(text_d),
         ]);
     }
@@ -1317,10 +1504,10 @@ pub(crate) fn available_extensions(dir: &Path) -> Result<Vec<Row>> {
 
 /// `pg_available_extension_versions()`: (name, version, superuser, trusted,
 /// relocatable, schema, requires, comment), one row per installable version.
-pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
+pub(crate) fn available_extension_versions(dirs: &[Loc]) -> Result<Vec<Row>> {
     let mut out = Vec::new();
-    for n in control_names(dir) {
-        let p = Control::read(dir.to_path_buf(), &n)?;
+    for (n, di) in control_names(dirs) {
+        let p = Control::read(&dirs[di..=di], &n)?;
         let vs = Versions::read(&p);
         // the versions that can be installed, directly or by updating
         for (i, v) in vs.0.iter().enumerate() {
@@ -1344,7 +1531,7 @@ pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
                 Some(types::Datum::from_bool(c.relocatable)),
                 c.schema.as_deref().and_then(name_d),
                 requires,
-                text_d("$system"),
+                location_d(&dirs[di]),
                 c.comment.as_deref().and_then(text_d),
             ]);
         }
@@ -1353,8 +1540,8 @@ pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
 }
 
 /// `pg_extension_update_paths(name)`: (source, target, path).
-pub(crate) fn extension_update_paths(dir: &Path, name: &str) -> Result<Vec<Row>> {
-    let c = Control::read(dir.to_path_buf(), name)?;
+pub(crate) fn extension_update_paths(dirs: &[Loc], name: &str) -> Result<Vec<Row>> {
+    let c = Control::read(dirs, name)?;
     let vs = Versions::read(&c);
     let mut out = Vec::new();
     for (i, a) in vs.0.iter().enumerate() {
@@ -1400,9 +1587,21 @@ pub(crate) fn config_dump(
             "relation with OID %u does not exist", table
         ));
     }
-    // ponytail: no check that the table is a member of the extension being
-    // created (membership is recorded when the script ends).
+    if cat.extension_of_object(env.xact, (1259, table, 0))? != Some(ext) {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "table \"%s\" is not a member of the extension being created",
+            cat.rel(table).map_or("", |r| r.relname.as_str())
+        ));
+    }
     cat.extension_config_dump(env.xact, ext, table, condition)
+}
+
+/// `extension_file_exists`: a control file of that name is on the path.
+pub(crate) fn file_exists(g: &guc::Guc, name: &str) -> bool {
+    dirs_of(g)
+        .iter()
+        .any(|(_, d)| d.join(format!("{name}.control")).is_file())
 }
 
 /// The share directory's `extension` directory for a session's settings.

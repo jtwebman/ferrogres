@@ -1204,6 +1204,16 @@ fn am_props(cx: &Cx, am: Oid) -> Result<AmProps> {
             storage: true,
             ..p(0, 7, 7, false, false)
         }),
+        // spgutils.c, brin.c
+        4000 => Ok(AmProps {
+            canorderbyop: true,
+            storage: true,
+            ..p(0, 7, 7, false, false)
+        }),
+        3580 => Ok(AmProps {
+            storage: true,
+            ..p(0, 15, 5, false, false)
+        }),
         catalog::EXT_AM_KIND => {
             let f = (cx.cat.index_am(am).map(|a| a.flags())).unwrap_or_default();
             Ok(AmProps {
@@ -2460,6 +2470,39 @@ fn alter_schema(
         t.id,
         &vec![(col, oid_datum(new))],
     )?))
+}
+
+/// The schema of an operator, operator class or family, collation or
+/// conversion (None: another kind of object).
+pub(crate) fn member_namespace(cat: &CatalogSnapshot, class: Oid, id: Oid) -> Option<Oid> {
+    match class {
+        PG_OPERATOR => cat.oper(id).map(|o| o.oprnamespace),
+        PG_OPCLASS => cat.opclass(id).map(|o| o.opcnamespace),
+        catalog::PG_OPFAMILY => cat.opfamily(id).map(|o| o.opfnamespace),
+        catalog::PG_COLLATION => cat.collation(id).map(|o| o.collnamespace),
+        catalog::PG_CONVERSION => cat.conversion(id).map(|o| o.connamespace),
+        _ => None,
+    }
+}
+
+/// `AlterObjectNamespace_internal` for [`member_namespace`]'s kinds
+/// (`ALTER EXTENSION ... SET SCHEMA`: no name conflict check beyond
+/// the catalogs' own).
+pub(crate) fn move_member(
+    cat: &CatalogSnapshot,
+    x: &storage::Transaction,
+    class: Oid,
+    id: Oid,
+    new: Oid,
+) -> Result<CatalogSnapshot> {
+    let col = match class {
+        PG_OPERATOR => "oprnamespace",
+        PG_OPCLASS => "opcnamespace",
+        catalog::PG_OPFAMILY => "opfnamespace",
+        catalog::PG_COLLATION => "collnamespace",
+        _ => "connamespace",
+    };
+    alter_any(cat, x, class, id, &vec![(col, oid_datum(new))])
 }
 
 // --- descriptions -------------------------------------------------------------------

@@ -191,8 +191,9 @@ impl CatalogSnapshot {
         Ok(out)
     }
 
-    /// `recordDependencyOnCurrentExtension` for everything a script made:
-    /// the objects not in `before`, of the classes the creating commands
+    /// `recordDependencyOnCurrentExtension` for everything a script made
+    /// (run after each statement, so a later statement sees the members):
+    /// the objects not in `before` and not yet members, of the classes the creating commands
     /// record membership for (pg_type.c, heap.c, pg_proc.c, pg_operator.c,
     /// opclasscmds.c, pg_cast.c, tsearchcmds.c, ...).
     pub fn adopt_extension_members(
@@ -228,13 +229,27 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut seen: HashSet<ObjAddr> = HashSet::new();
         let mut found: Vec<ObjAddr> = Vec::new();
+        let mut deps = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(x.cluster(), &desc)?;
+            deps.push(t?.deform(x.cluster(), &desc)?);
+        }
+        // already members (an earlier statement of the script made them)
+        let members: HashSet<(Oid, Oid)> = deps
+            .iter()
+            .filter(|v| {
+                o(v, 3) == PG_EXTENSION
+                    && o(v, 4) == ext
+                    && v[6].as_ref().map(|d| d.as_char()) == Some(b'e')
+            })
+            .map(|v| (o(v, 0), o(v, 1)))
+            .collect();
+        for v in deps {
             let (class, id) = (o(&v, 0), o(&v, 1));
             let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
             if sub == 0
                 && eligible(class, id)
                 && !before.contains(&(class, id, 0))
+                && !members.contains(&(class, id))
                 && seen.insert((class, id, 0))
             {
                 found.push((class, id, 0));
@@ -242,13 +257,15 @@ impl CatalogSnapshot {
         }
         // schemas record no pg_depend row of their own
         for n in &self.rows.namespace {
-            if !before.contains(&(PG_NAMESPACE, n.oid, 0)) && seen.insert((PG_NAMESPACE, n.oid, 0))
+            if !before.contains(&(PG_NAMESPACE, n.oid, 0))
+                && !members.contains(&(PG_NAMESPACE, n.oid))
+                && seen.insert((PG_NAMESPACE, n.oid, 0))
             {
                 found.push((PG_NAMESPACE, n.oid, 0));
             }
         }
         let w = Writer { snap: self, x };
-        for obj in found {
+        for &obj in &found {
             w.depend(obj, (PG_EXTENSION, ext, 0), b'e')?;
         }
         Ok(())

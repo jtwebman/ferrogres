@@ -92,9 +92,11 @@ impl CatalogSnapshot {
         // the shell becomes the type: keep its OID, rebuild its dependencies
         let new: Vals = vals.into_iter().filter(|(k, _)| *k != "oid").collect();
         let row: PgType = self.update_catalog_row(x, PG_TYPE, shell, &new)?;
-        self.delete_where(x, PG_DEPEND, 3, |v| {
+        // (an extension's membership of the shell stays)
+        self.delete_where(x, PG_DEPEND, 7, |v| {
             v[0].as_ref().map(|d| d.as_oid()) == Some(PG_TYPE)
                 && v[1].as_ref().map(|d| d.as_oid()) == Some(shell)
+                && v[6].as_ref().map(|d| d.as_char()) != Some(b'e')
         })?;
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
             v[0].as_ref().map(|d| d.as_oid()) == Some(self.db.oid)

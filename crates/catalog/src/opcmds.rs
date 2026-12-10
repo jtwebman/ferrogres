@@ -349,6 +349,32 @@ impl CatalogSnapshot {
                 })
                 .collect();
         }
+        // spgadjustmembers: like gist/gin, with functions 1..5 required;
+        // brin has no amadjustmembers: everything hangs on the opclass
+        if am == 4000 || am == 3580 {
+            return members
+                .iter()
+                .map(|m| {
+                    let hard = if am == 4000 {
+                        m.is_func && (1..=5).contains(&m.number)
+                    } else {
+                        opclass != 0
+                    };
+                    match (hard, opclass) {
+                        (true, 0) => MemberRef {
+                            hard: true,
+                            ..loose
+                        },
+                        (true, c) => MemberRef {
+                            hard: true,
+                            family: false,
+                            refobj: c,
+                        },
+                        _ => loose,
+                    }
+                })
+                .collect();
+        }
         members
             .iter()
             .map(|m| {
