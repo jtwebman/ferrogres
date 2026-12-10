@@ -1325,7 +1325,8 @@ fn acl_login() {
             .collect();
         c
     };
-    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+    type Params<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(&str, &str, Params)] = &[
         ("ag_l", "agdb", &[]),
         ("ag_m", "agdb", &[]),
         ("ag_nologin", "postgres", &[]),
