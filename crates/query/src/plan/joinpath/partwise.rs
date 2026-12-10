@@ -851,6 +851,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             top_partial: RefCell::default(),
             outer_prels: RefCell::default(),
             top_param: RefCell::default(),
+            scoped: &[],
             eager: kd.eager.as_ref(),
             top_grouped: RefCell::default(),
             limit: self.limit,
@@ -1940,6 +1941,7 @@ impl Builder<'_> {
             lparams: &kd.lparams,
             phvs: &kd.phvs,
             kids: &kd.sub,
+            scoped: &[],
             ..*self
         };
         if at.len() > 1
@@ -1995,6 +1997,7 @@ impl Builder<'_> {
                     lparams: &kd.lparams,
                     phvs: &kd.phvs,
                     kids: &kd.sub,
+                    scoped: &[],
                     ..*self
                 };
                 let p = b.build(s);
