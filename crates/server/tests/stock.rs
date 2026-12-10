@@ -6778,8 +6778,8 @@ fn xmlmap_exec() {
 /// `sql/xml2.sql` (P1-355e): contrib xml2 on the extension API's XML entry
 /// points: xpath_nodeset/list/string/number/bool (node dumps, casts, not
 /// well-formed documents, XPath errors), xpath_table and an expression
-/// index, through `difftest`: zero differences but xslt_process (stock has
-/// libxslt; we error as stock without it until P1-355d). Needs `--features xml`.
+/// index, and xslt_process (P1-355d: XSLT output, parameters, namespaces,
+/// errors) through `difftest`: zero differences. Needs `--features xml`.
 #[cfg(feature = "xml")]
 #[test]
 fn extension_xml2() {
@@ -6795,9 +6795,8 @@ fn extension_xml2() {
     let opts = difftest::Options::default();
     let sum = difftest::compare(&mut a, &mut b, &script, "xml2.sql", &opts, &mut out).unwrap();
     let out = String::from_utf8_lossy(&out);
-    assert_eq!(sum.differ, 1, "{out}");
-    assert!(out.contains("xslt_process"), "{out}");
-    assert!(sum.statements > 30, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{out}");
+    assert!(sum.statements > 70, "{sum:?}");
 }
 
 /// `sql/triggers.sql` (P1-65 slice 1: trigger DDL, firing in INSERT,
