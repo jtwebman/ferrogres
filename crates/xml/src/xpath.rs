@@ -37,7 +37,7 @@ pub struct XDoc {
 /// The XPath error messages of libxml's xmlXPathErrorMessages.
 type Fail = &'static str;
 const EXPR_ERR: Fail = "Invalid expression";
-const RECURSION_ERR: Fail = "Recursion limit exceeded";
+pub(crate) const RECURSION_ERR: Fail = "Recursion limit exceeded";
 const TYPE_ERR: Fail = "Invalid type";
 const ARITY_ERR: Fail = "Invalid number of arguments";
 type R<T> = std::result::Result<T, Fail>;
