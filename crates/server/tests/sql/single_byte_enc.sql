@@ -91,6 +91,20 @@ SELECT * FROM ncomp;
 SELECT ar[2], octet_length(ar[2]), octet_length(dm), js->>'é', js->'z'->1->>'éé', ts @@ 'café'::tsquery, dar[1] FROM n WHERE id = 1;
 SELECT octet_length((cp).a), octet_length((cp).d::text), (nca[1]).c, octet_length((nca[1]).a), (dd).a FROM ncomp;
 SELECT jsonb_object_keys(js) FROM n WHERE id = 1;
+-- P1-350e: object keys in the stored (length, bytes) order
+CREATE TABLE jk (id int, js jsonb);
+INSERT INTO jk VALUES (1, '{"é": 1, "ab": 2, "z": [3], "ü": {"éé": 4, "b": 5, "à": 6}}'), (2, '{"ab": 1, "é": 2, "x": null, "z": 3}');
+SELECT js, js::text, js::json FROM jk ORDER BY id;
+SELECT id, jsonb_object_keys(js) FROM jk ORDER BY id;
+SELECT id, key, value FROM jk, jsonb_each(js) ORDER BY id, 1;
+SELECT id, jsonb_each_text(js) FROM jk;
+SELECT jsonb_pretty(js), js -> 'é', js ->> 'ab', js ? 'é', js ?| ARRAY['é', 'q'], js @> '{"ab": 2}', js @> '{"é": 1}' FROM jk ORDER BY id;
+SELECT jsonb_path_query(js, '$.*'), jsonb_path_query_array(js, '$.keyvalue()') FROM jk WHERE id = 1;
+SELECT js || '{"é": 9, "zz": 0}', jsonb_set(js, '{ab}', '5'), js - 'é', jsonb_strip_nulls(js), jsonb_build_object('é', 1, 'ab', 2, 'x', 3), to_jsonb(js) FROM jk ORDER BY id;
+SELECT jsonb_agg(js), jsonb_object_agg(id, js), jsonb_object(ARRAY['é', 'ab', 'x'], ARRAY['1', '2', '3']) FROM jk;
+SELECT lp, t_data FROM heap_page_items(get_raw_page('jk', 0));
+SELECT * FROM jsonb_to_record('{"é": 1, "ab": 2, "z": [3], "ü": {"éé": 4, "b": 5, "à": 6}}') AS r("é" int, ab int);
+SELECT js, js = '{"é": 1, "ab": 2, "z": [3], "ü": {"éé": 4, "b": 5, "à": 6}}', js < '{"ab": 1, "é": 2, "x": null, "z": 3}' FROM jk ORDER BY js;
 SELECT lexeme, positions FROM n, unnest(ts) WHERE id = 1;
 SELECT ar, js FROM n WHERE ar @> ARRAY['café'] AND js ? 'é';
 UPDATE n SET ar = ar || 'ß', js = js || '{"ß": "ö"}', ts = ts || '''ß''' WHERE id = 1;
@@ -265,3 +279,16 @@ RESET enable_bitmapscan;
 INSERT INTO ix SELECT ARRAY[chr(225 + i % 20)], jsonb_build_object('k' || i, chr(224 + i % 30)), chr(230 + i % 20)::tsvector, chr(224 + i % 30) || i, chr(224 + i % 30) FROM generate_series(1, 100) i;
 SELECT gin_clean_pending_list('gin_ta'::regclass), gin_clean_pending_list('gin_v'::regclass);
 SELECT c.relname, n, md5(substring(get_raw_page(c.relname, n) from 9)) FROM pg_class c, generate_series(0, 60) n WHERE c.relname IN ('gin_ta', 'gin_j', 'gin_jp', 'gin_v', 'gin_vc', 'gist_x', 'spg_s', 'brin_s') AND n < pg_relation_size(c.oid) / 8192 ORDER BY 1, 2;
+
+-- P1-350e: identifiers and names are clipped at 63 bytes of the database encoding
+SET client_encoding TO 'UTF8';
+CREATE TABLE "éééééééééééééééééééééééééééééééééééééééé" (a int, "ééééééééééééééééééééééééééééééééééééééééx" int);
+CREATE TABLE "éééééééééééééééééééééééééééééééééééééééééz" (a int);
+CREATE INDEX "ééééééééééééééééééééééééééééééééééééééééi" ON "éééééééééééééééééééééééééééééééééééééééé" (a);
+CREATE TABLE "xéééééééééééééééééééééééééééééééééééééééé" (a serial);
+CREATE TABLE tn1 (id serial PRIMARY KEY, "éééééééééééééééééééééééééééééééééééééééé" int);
+SELECT relname, length(relname), octet_length(relname) FROM pg_class WHERE relname LIKE '%éé%' ORDER BY 1;
+SELECT conname FROM pg_constraint WHERE conname LIKE '%éé%' ORDER BY 1;
+SELECT attname, octet_length(attname) FROM pg_attribute WHERE attrelid = '"ééééééééééééééééééééééééééééééé"'::regclass AND attnum > 0;
+SELECT 'éééééééééééééééééééééééééééééééééééééééé'::name, octet_length('éééééééééééééééééééééééééééééééééééééééé'::name), octet_length('éééééééééééééééééééééééééééééééééééééééé'::text::name::text), octet_length('éééééééééééééééééééééééééééééééééééééééé'::char(70)::name::text);
+SELECT 'ééééééééééééééééééééééééééééééééééééééééxéééééééééééééééééééééééééééééééééééééééé'::name::text = 'ééééééééééééééééééééééééééééééééééééééééxéééééééééééééééééééééééééééééééééééééééé', 'é'::name = 'é', 'ééééééééééééééééééééééééééééééééééééééééxéééééééééééééééééééééééééééééééééééééééé'::name > 'éééééééééééééééééééééééééééééééééééééééé'::name;

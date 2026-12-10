@@ -208,7 +208,7 @@ fn utf8_mblen(c: u8) -> usize {
 
 /// `pg_verifymbstr` for UTF8: reject NULs and invalid sequences.
 // matches src/backend/utils/mb/mbutils.c pg_verify_mbstr_len / report_invalid_encoding
-fn verify_utf8(lit: &[u8]) -> Result<()> {
+fn verify_utf8(lit: &[u8], enc: &str) -> Result<()> {
     let nul = lit.iter().position(|&b| b == 0);
     let bad = match std::str::from_utf8(lit) {
         Ok(_) => nul,
@@ -217,11 +217,18 @@ fn verify_utf8(lit: &[u8]) -> Result<()> {
     let Some(i) = bad else { return Ok(()) };
     let rest = &lit[i..];
     let len = utf8_mblen(rest[0]).min(rest.len()).min(8);
+    // SQL_ASCII has no check of its own: bytes that are not UTF8 fail in the
+    // conversion to the client's
+    let enc = if enc == "SQL_ASCII" && rest[0] != 0 {
+        "UTF8"
+    } else {
+        enc
+    };
     let bytes: Vec<String> = rest[..len].iter().map(|b| format!("0x{b:02x}")).collect();
     Err(error!(
         sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
         "invalid byte sequence for encoding \"%s\": %s",
-        "UTF8",
+        enc,
         bytes.join(" ")
     ))
 }
@@ -398,7 +405,7 @@ impl<'a> Lexer<'a> {
             }
         };
         if saw_non_ascii {
-            verify_utf8(&lit)?;
+            verify_utf8(&lit, self.opts.server_encoding.map_or("UTF8", |e| e.name))?;
         }
         let s = into_string(lit);
         let kind = match q {
@@ -812,12 +819,27 @@ impl<'a> Lexer<'a> {
 
     /// scansup.c truncate_identifier, with the NOTICE.
     pub(crate) fn truncate_identifier(&mut self, s: &mut String) {
-        if s.len() < NAMEDATALEN {
+        // P1-350e: the limit counts bytes of the database encoding (stored
+        // text), a character at a time (every supported encoding is stateless)
+        let stored = |c: char| match self.opts.server_encoding {
+            Some(e) if e.name != "SQL_ASCII" && !c.is_ascii() => {
+                (e.from_utf8)(e.name, c.encode_utf8(&mut [0; 4]).as_bytes())
+                    .map_or(c.len_utf8(), |b| b.len())
+            }
+            _ => c.len_utf8(),
+        };
+        if s.is_ascii() && s.len() < NAMEDATALEN {
             return;
         }
-        let mut n = NAMEDATALEN - 1;
-        while !s.is_char_boundary(n) {
-            n -= 1;
+        let (mut n, mut total) = (s.len(), 0);
+        for (i, c) in s.char_indices() {
+            total += stored(c);
+            if total > NAMEDATALEN - 1 && n == s.len() {
+                n = i;
+            }
+        }
+        if total < NAMEDATALEN {
+            return;
         }
         self.notices.push(report!(
             Notice,

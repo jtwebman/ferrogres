@@ -396,14 +396,11 @@ fn enum_hint(options: &[EnumOpt]) -> String {
     format!("Available values: {}.", names.join(", "))
 }
 
-/// `truncate_identifier` for UTF-8: at most NAMEDATALEN-1 bytes.
+/// `truncate_identifier`: at most NAMEDATALEN-1 bytes of the database encoding.
 pub(crate) fn truncate_identifier(s: &mut String) -> bool {
-    if s.len() < 64 {
+    let n = types::mb::clip_stored(s, 63).0.len();
+    if n == s.len() {
         return false;
-    }
-    let mut n = 63;
-    while !s.is_char_boundary(n) {
-        n -= 1;
     }
     s.truncate(n);
     true

@@ -817,9 +817,38 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let b = types::mb::to_server(cx.io.cat.encoding(), bytes(&a[0]))?;
             Ok(Some(text(types::md5_hex(&b))))
         }),
+        // SQL_ASCII counts bytes, not UTF8 characters (stock: single-byte
+        // semantics; text that is not UTF8 can't be held in memory, so
+        // substr/left/right/reverse/LIKE/regex stay per character)
+        // matches src/backend/utils/adt/varlena.c textlen, bpcharlen, textpos
+        "textlen" => Scalar(|_, a| {
+            let b = bytes(&a[0]);
+            Ok(Some(Datum::from_i32(
+                b.iter().position(|&c| c == 0).unwrap_or(b.len()) as i32,
+            )))
+        }),
+        "bpcharlen" => Scalar(|_, a| {
+            let b = bytes(&a[0]);
+            let n = b.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+            Ok(Some(Datum::from_i32(n as i32)))
+        }),
+        "textpos" => Scalar(|_, a| {
+            let (s, n) = (bytes(&a[0]), bytes(&a[1]));
+            let at = if n.is_empty() {
+                Some(0)
+            } else {
+                s.windows(n.len()).position(|w| w == n)
+            };
+            Ok(Some(Datum::from_i32(at.map_or(0, |i| i as i32 + 1))))
+        }),
         // matches src/backend/utils/adt/oracle_compat.c ascii
         "ascii" => Scalar(|cx, a| {
             let enc = cx.io.cat.encoding();
+            if enc == "SQL_ASCII" {
+                return Ok(Some(Datum::from_i32(
+                    bytes(&a[0]).first().map_or(0, |&c| i32::from(c)),
+                )));
+            }
             if !types::mb::stored_differently(enc) {
                 return Ok(Some(Datum::from_i32(types::ascii(bytes(&a[0]))?)));
             }

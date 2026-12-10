@@ -302,12 +302,10 @@ pub(crate) fn needs_toast_table(atts: &[Attr], typmods: &[i32], enc: i32) -> boo
             > TOAST_TUPLE_THRESHOLD
 }
 
-/// `pg_mbcliplen` for UTF8: the longest prefix of at most `n` bytes.
-pub(crate) fn clip(s: &str, mut n: usize) -> &str {
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    &s[..n]
+/// `pg_mbcliplen`: the longest prefix of at most `n` bytes of the database
+/// encoding.
+pub(crate) fn clip(s: &str, n: usize) -> &str {
+    types::mb::clip_stored(s, n).0
 }
 
 /// indexcmds.c `makeObjectName`.
@@ -315,7 +313,7 @@ pub(crate) fn make_object_name(name1: &str, name2: &str, label: &str) -> String 
     let overhead =
         if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
     let avail = NAMEDATALEN - 1 - overhead;
-    let (mut n1, mut n2) = (name1.len(), name2.len());
+    let (mut n1, mut n2) = (types::mb::stored_len(name1), types::mb::stored_len(name2));
     while n1 + n2 > avail {
         if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
     }

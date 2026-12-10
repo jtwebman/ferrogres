@@ -138,6 +138,13 @@ impl Jv {
 
 /// `lengthCompareJsonbString`: the storage order of keys.
 pub fn key_cmp(a: &str, b: &str) -> Ordering {
+    if let Some(enc) = crate::mb::db_encoding()
+        && !(a.is_ascii() && b.is_ascii())
+    {
+        let st = |s: &str| crate::mb::to_server(enc, s.as_bytes()).unwrap_or_else(|_| s.into());
+        let (x, y) = (st(a), st(b));
+        return x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+    }
     a.len()
         .cmp(&b.len())
         .then_with(|| a.as_bytes().cmp(b.as_bytes()))

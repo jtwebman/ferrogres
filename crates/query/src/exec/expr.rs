@@ -615,6 +615,15 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     {
         return Ok((Impl::Native(n), p.proisstrict));
     }
+    // SQL_ASCII: a character is a byte (P1-350e)
+    if matches!(
+        p.prosrc.as_str(),
+        "textlen" | "bpcharlen" | "textpos" | "ascii"
+    ) && cat.encoding() == "SQL_ASCII"
+        && let Some(n) = super::funcs::native(&p.prosrc)
+    {
+        return Ok((Impl::Native(n), p.proisstrict));
+    }
     // comparisons of types whose ordering needs the catalog
     if ctx {
         let n = (super::record::cmp_native(&p.prosrc))

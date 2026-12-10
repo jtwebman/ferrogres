@@ -79,6 +79,52 @@ pub fn stored_differently(enc: &str) -> bool {
     !matches!(enc, "UTF8" | "SQL_ASCII" | "")
 }
 
+thread_local! {
+    static DB_ENC: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells this thread's text functions the database encoding when it stores
+/// text in another than UTF8 (P1-350e): jsonb object keys are ordered by
+/// their stored (length, bytes), names are clipped at 63 stored bytes. Set by
+/// the connection thread (and handed to its helper threads); this is
+/// per-connection state, a connection being a thread.
+pub fn set_db_encoding(enc: Option<&'static str>) {
+    DB_ENC.set(enc.filter(|e| stored_differently(e)));
+}
+
+/// The encoding set by [`set_db_encoding`].
+pub fn db_encoding() -> Option<&'static str> {
+    DB_ENC.get()
+}
+
+/// The length of `s` in the database's stored form (P1-350e; `s.len()` in a
+/// UTF8 or SQL_ASCII database), for NAMEDATALEN limits.
+pub fn stored_len(s: &str) -> usize {
+    clip_stored(s, usize::MAX).1
+}
+
+/// The longest prefix of `s` that fits `limit` stored bytes (`pg_mbcliplen`
+/// of the stored form, every encoding being stateless) and its stored length.
+pub fn clip_stored(s: &str, limit: usize) -> (&str, usize) {
+    let Some(enc) = db_encoding().filter(|_| !s.is_ascii()) else {
+        let mut n = limit.min(s.len());
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        return (&s[..n], n);
+    };
+    let mut stored = 0;
+    for (i, c) in s.char_indices() {
+        let l =
+            from_utf8(enc, c.encode_utf8(&mut [0; 4]).as_bytes()).map_or(c.len_utf8(), |b| b.len());
+        if stored + l > limit {
+            return (&s[..i], stored);
+        }
+        stored += l;
+    }
+    (s, stored)
+}
+
 /// Whether pg_conversion.dat has a default conversion from `a` to `b`
 /// (`FindDefaultConversionProc`): every encoding to and from UTF8, plus
 /// these pairs both ways. Not SQL_ASCII, which needs none.
