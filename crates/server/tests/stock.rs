@@ -5964,7 +5964,8 @@ fn gin_pending() {
 }
 
 /// P2-67: `sql/gin_fsm.sql` (a fastupdate GIN index: inserts, cleanups,
-/// VACUUM) leaves the same index size, page types and amcheck result on
+/// VACUUM; autovacuum off) leaves the same index size, page types, amcheck
+/// result and index-vs-seqscan counts on
 /// ferrogres as on stock: deleted pending-list pages are reused.
 #[test]
 fn gin_pending_reuse() {
