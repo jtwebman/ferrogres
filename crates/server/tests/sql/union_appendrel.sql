@@ -106,3 +106,16 @@ EXPLAIN (COSTS OFF) SELECT a, b FROM ua1 UNION ALL SELECT 42, 42 FROM ua1 ORDER 
 EXPLAIN (COSTS OFF) SELECT a, b FROM ua1 UNION ALL SELECT a, (random() * 0)::int FROM ua1 ORDER BY a, b;
 SELECT a, b FROM ua1 UNION ALL SELECT a, a FROM ua1 ORDER BY a, b;
 DROP TABLE ua1, ua2, ua2c, ua3, uo;
+-- a LATERAL UNION ALL leaf over a kept subquery (P1-358): its LATERAL
+-- references stay one level up, nested loop parameters of the member
+CREATE TABLE ul4 (f1 int);
+INSERT INTO ul4 VALUES (0), (123456), (-123456), (2147483647), (-2147483647);
+ANALYZE ul4;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT * FROM ul4 i4, LATERAL (SELECT i4.f1 > 1 AS b, 1 AS id FROM (SELECT random() ORDER BY 1) AS t1
+  UNION ALL SELECT true AS b, 2 AS id) AS t2 WHERE b AND f1 >= 0;
+SELECT * FROM ul4 i4, LATERAL (SELECT i4.f1 > 1 AS b, 1 AS id FROM (SELECT random() ORDER BY 1) AS t1
+  UNION ALL SELECT true AS b, 2 AS id) AS t2 WHERE b AND f1 >= 0 ORDER BY 1, 3;
+SELECT * FROM ul4 i4, LATERAL (SELECT i4.f1 AS b, 1 AS id FROM (SELECT random() ORDER BY 1 OFFSET 0) AS t1
+  UNION ALL SELECT i4.f1 - 1, 2 FROM (SELECT random() ORDER BY 1) AS t3) AS t2 ORDER BY 1, 3;
+DROP TABLE ul4;
