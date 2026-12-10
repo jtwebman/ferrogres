@@ -194,3 +194,54 @@ CREATE INDEX cii ON ci (a);
 SELECT a, b, c, d FROM ci ORDER BY a;
 SELECT lp, t_data FROM heap_page_items(get_raw_page('ci', 0));
 SELECT data FROM bt_page_items('cii', 1);
+-- P1-350d: GIN, GiST, SP-GiST and BRIN keys in the database encoding (EUC_JP
+-- orders ｱ < あ < 漢, UTF8 the other way round)
+SET client_encoding TO 'UTF8';
+CREATE TABLE ix (ta text[], j jsonb, v tsvector, s text, vc varchar(20));
+INSERT INTO ix VALUES
+  (ARRAY['あい', 'zebra'], '{"漢": "ｱｲ", "k": ["う", 1]}', 'あい 漢字 zebra'::tsvector, 'あいう', 'ｱｲｳ'),
+  (ARRAY['漢字', 'abc', NULL], '{"ｱ": "か", "abc": {"き": true}}', 'abc ｱ ん'::tsvector, '漢字かな', 'zebra'),
+  (ARRAY['ｱ'], '["あ", "ｱ", null]', 'あ:2 ｱ:1 plain'::tsvector, 'abc', '漢'),
+  (ARRAY['あ', '漢', 'ｱ'], '"漢字"', 'ｱｲ zzz'::tsvector, 'ｱ', 'あ'),
+  (NULL, NULL, NULL, NULL, NULL);
+CREATE FUNCTION pk(a text[], i int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a[1 + i % array_length(a, 1)]';
+INSERT INTO ix SELECT ARRAY[h, k, 'k' || i], jsonb_build_object(h, i, k, repeat('漢', i % 70)), (h || ' ' || k || ' w' || i)::tsvector, k || h || i, h
+  FROM generate_series(1, 1500) i, LATERAL (SELECT pk(ARRAY['あ','い','う','え','お','か','き','く','け','こ','さ','し','す','せ','そ','た','ち','つ','て','と'], i) h, pk(ARRAY['ｱ','ｲ','ｳ','ｴ','ｵ','ｶ','ｷ','ｸ','ｹ','ｺ','漢','字','語','日','本'], i) k) x;
+INSERT INTO ix VALUES (NULL, NULL, (SELECT string_agg(pk(ARRAY['あ','い','う','え','お','ｱ','ｲ','ｳ','漢','字'], i) || i, ' ') FROM generate_series(1, 200) i)::tsvector, NULL, NULL);
+CREATE INDEX gin_ta ON ix USING gin (ta);
+CREATE INDEX gin_j ON ix USING gin (j);
+CREATE INDEX gin_jp ON ix USING gin (j jsonb_path_ops);
+CREATE INDEX gin_v ON ix USING gin (v);
+CREATE INDEX gin_vc ON ix USING gin (ta, v);
+CREATE TABLE gx AS SELECT v, vc FROM ix WHERE v IS NOT NULL AND s IS NOT NULL ORDER BY s, ctid LIMIT 80;
+INSERT INTO gx SELECT v, 'big' FROM ix WHERE s IS NULL AND v IS NOT NULL;
+CREATE INDEX gist_x ON gx USING gist (v);
+CREATE INDEX gist_xi ON gx USING gist (v) INCLUDE (vc);
+CREATE INDEX spg_s ON ix USING spgist (s);
+CREATE INDEX brin_s ON ix USING brin (s, vc) WITH (pages_per_range = 1);
+CREATE INDEX brin_b ON ix USING brin (s text_bloom_ops, vc text_bloom_ops) WITH (pages_per_range = 1);
+SELECT c.relname, n, md5(substring(get_raw_page(c.relname, n) from 9)) FROM pg_class c, generate_series(0, 60) n WHERE c.relname IN ('gin_ta', 'gin_j', 'gin_jp', 'gin_v', 'gin_vc', 'gist_x', 'gist_xi', 'spg_s', 'brin_s', 'brin_b') AND n < pg_relation_size(c.oid) / 8192 ORDER BY 1, 2;
+SELECT itemoffset, ctid, itemlen, key_data FROM gist_page_items_bytea(get_raw_page('gist_x', 0)) ORDER BY 1;
+SELECT itemoffset, ctid, itemlen, key_data FROM gist_page_items_bytea(get_raw_page('gist_xi', 0)) ORDER BY 1;
+SELECT itemoffset, blknum, attnum, allnulls, hasnulls, placeholder, value FROM brin_page_items(get_raw_page('brin_s', 2), 'brin_s') ORDER BY 1, 3 LIMIT 12;
+SET enable_seqscan = off;
+SET enable_bitmapscan = on;
+SELECT count(*) FROM ix WHERE ta @> ARRAY['漢字'];
+SELECT s FROM ix WHERE ta && ARRAY['ｱ', 'abc'] ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE j @> '{"漢": "ｱｲ"}' ORDER BY s;
+SELECT s FROM ix WHERE j ? 'ｱ' OR j ? 'abc' ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE j ?| ARRAY['き', 'あ'] ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE v @@ 'ｱ'::tsquery ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE v @@ 'あ:*'::tsquery ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE v @@ '漢字 | zzz'::tsquery ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE s = 'ｱあ1' ORDER BY s;
+SELECT s FROM ix WHERE s ^@ 'ｱあ' ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE s >= 'あ' ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE s BETWEEN 'ｱ' AND 'ｲ' ORDER BY s LIMIT 5;
+SELECT vc FROM ix WHERE vc = 'ｱｲｳ';
+SELECT s FROM ix WHERE s > 'あ' AND vc >= 'あ' ORDER BY s LIMIT 5;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+INSERT INTO ix SELECT ARRAY[pk(ARRAY['あ','い','う','え','お','ｱ','ｲ','漢'], i)], jsonb_build_object('k' || i, pk(ARRAY['あ','い','ｱ'], i)), pk(ARRAY['あ','い','う','ｱ','漢'], i)::tsvector, pk(ARRAY['ｱ','ｲ','あ'], i) || i, pk(ARRAY['あ','い','う'], i) FROM generate_series(1, 100) i;
+SELECT gin_clean_pending_list('gin_ta'::regclass), gin_clean_pending_list('gin_v'::regclass);
+SELECT c.relname, n, md5(substring(get_raw_page(c.relname, n) from 9)) FROM pg_class c, generate_series(0, 60) n WHERE c.relname IN ('gin_ta', 'gin_j', 'gin_jp', 'gin_v', 'gin_vc', 'gist_x', 'spg_s', 'brin_s') AND n < pg_relation_size(c.oid) / 8192 ORDER BY 1, 2;

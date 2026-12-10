@@ -217,3 +217,51 @@ SELECT a, b, c, d, a = 'CAFÉ' FROM ci ORDER BY a;
 SELECT b FROM ci WHERE b = 'a <-> ñ'::tsquery;
 SELECT lp, t_data FROM heap_page_items(get_raw_page('ci', 0));
 SELECT data FROM bt_page_items('cii', 1);
+-- P1-350d: GIN, GiST, SP-GiST and BRIN keys in the database encoding
+SET client_encoding TO 'UTF8';
+CREATE TABLE ix (ta text[], j jsonb, v tsvector, s text, vc varchar(20));
+INSERT INTO ix VALUES
+  (ARRAY['café', 'zebra'], '{"é": "ñandú", "k": ["ü", 1]}', 'café ünï zebra'::tsvector, 'café', 'ñandú'),
+  (ARRAY['Ünï', 'abc', NULL], '{"ø": "å", "abc": {"ß": true}}', 'abc ÿ ü'::tsvector, 'Ünïcødé', 'zebra'),
+  (ARRAY['ñ'], '["é", "ü", null]', 'é:2 ü:1 plain'::tsvector, 'cafe', 'ü'),
+  (ARRAY['é', 'ü', 'ñ'], '"é"', 'ñ zzz'::tsvector, 'ñ', 'é'),
+  (NULL, NULL, NULL, NULL, NULL);
+INSERT INTO ix SELECT ARRAY[chr(224 + i % 30), 'k' || i], jsonb_build_object(chr(224 + i % 30), i), (chr(224 + i % 30) || ' w' || i)::tsvector, chr(224 + i % 30) || i, chr(224 + i % 30) FROM generate_series(1, 1500) i;
+INSERT INTO ix VALUES (NULL, NULL, (SELECT string_agg(chr(224 + i % 30) || i, ' ') FROM generate_series(1, 200) i)::tsvector, NULL, NULL);
+CREATE INDEX gin_ta ON ix USING gin (ta);
+CREATE INDEX gin_j ON ix USING gin (j);
+CREATE INDEX gin_jp ON ix USING gin (j jsonb_path_ops);
+CREATE INDEX gin_v ON ix USING gin (v);
+CREATE INDEX gin_vc ON ix USING gin (ta, v);
+CREATE TABLE gx AS SELECT v, vc FROM ix WHERE v IS NOT NULL AND s IS NOT NULL ORDER BY s, ctid LIMIT 80;
+INSERT INTO gx SELECT v, 'big' FROM ix WHERE s IS NULL AND v IS NOT NULL;
+CREATE INDEX gist_x ON gx USING gist (v);
+CREATE INDEX gist_xi ON gx USING gist (v) INCLUDE (vc);
+CREATE INDEX spg_s ON ix USING spgist (s);
+CREATE INDEX brin_s ON ix USING brin (s, vc) WITH (pages_per_range = 1);
+CREATE INDEX brin_b ON ix USING brin (s text_bloom_ops, vc text_bloom_ops) WITH (pages_per_range = 1);
+SELECT c.relname, n, md5(substring(get_raw_page(c.relname, n) from 9)) FROM pg_class c, generate_series(0, 60) n WHERE c.relname IN ('gin_ta', 'gin_j', 'gin_jp', 'gin_v', 'gin_vc', 'gist_x', 'gist_xi', 'spg_s', 'brin_s', 'brin_b') AND n < pg_relation_size(c.oid) / 8192 ORDER BY 1, 2;
+SELECT itemoffset, ctid, itemlen, key_data FROM gist_page_items_bytea(get_raw_page('gist_x', 0)) ORDER BY 1;
+SELECT itemoffset, ctid, itemlen, key_data FROM gist_page_items_bytea(get_raw_page('gist_xi', 0)) ORDER BY 1;
+SELECT itemoffset, blknum, attnum, allnulls, hasnulls, placeholder, value FROM brin_page_items(get_raw_page('brin_s', 2), 'brin_s') ORDER BY 1, 3 LIMIT 12;
+SET enable_seqscan = off;
+SET enable_bitmapscan = on;
+SELECT count(*) FROM ix WHERE ta @> ARRAY['é'];
+SELECT s FROM ix WHERE ta && ARRAY['ü', 'abc'] ORDER BY s;
+SELECT s FROM ix WHERE j @> '{"é": "ñandú"}' ORDER BY s;
+SELECT s FROM ix WHERE j ? 'é' OR j ? 'abc' ORDER BY s;
+SELECT s FROM ix WHERE j ?| ARRAY['ø', 'ß'] ORDER BY s;
+SELECT s FROM ix WHERE v @@ 'ü' ORDER BY s;
+SELECT s FROM ix WHERE v @@ 'caf:*' ORDER BY s;
+SELECT s FROM ix WHERE v @@ 'ñ | zzz'::tsquery ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE s = 'ñ' ORDER BY s;
+SELECT s FROM ix WHERE s ^@ 'Ün' ORDER BY s;
+SELECT s FROM ix WHERE s >= 'ñ' ORDER BY s LIMIT 5;
+SELECT s FROM ix WHERE s BETWEEN 'à' AND 'á' ORDER BY s LIMIT 5;
+SELECT vc FROM ix WHERE vc = 'ñandú';
+SELECT s FROM ix WHERE s > 'é' AND vc >= 'ü' ORDER BY s LIMIT 5;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+INSERT INTO ix SELECT ARRAY[chr(225 + i % 20)], jsonb_build_object('k' || i, chr(224 + i % 30)), chr(230 + i % 20)::tsvector, chr(224 + i % 30) || i, chr(224 + i % 30) FROM generate_series(1, 100) i;
+SELECT gin_clean_pending_list('gin_ta'::regclass), gin_clean_pending_list('gin_v'::regclass);
+SELECT c.relname, n, md5(substring(get_raw_page(c.relname, n) from 9)) FROM pg_class c, generate_series(0, 60) n WHERE c.relname IN ('gin_ta', 'gin_j', 'gin_jp', 'gin_v', 'gin_vc', 'gist_x', 'spg_s', 'brin_s') AND n < pg_relation_size(c.oid) / 8192 ORDER BY 1, 2;
