@@ -168,3 +168,18 @@ CREATE TABLE jp0 PARTITION OF jp FOR VALUES WITH (MODULUS 2, REMAINDER 0);
 CREATE TABLE jp1 PARTITION OF jp FOR VALUES WITH (MODULUS 2, REMAINDER 1);
 INSERT INTO jp SELECT js FROM jo;
 SELECT tableoid::regclass, jsonb_hash(js) FROM jp ORDER BY js;
+-- P1-350b: a composite type altered or created in the same transaction
+SET client_encoding TO 'UTF8';
+CREATE TYPE c2 AS (a text);
+CREATE TABLE tc (x c2);
+INSERT INTO tc VALUES (ROW('漢'));
+ALTER TYPE c2 ADD ATTRIBUTE b text;
+INSERT INTO tc VALUES (ROW('あ', 'ｱ'));
+SELECT * FROM tc;
+BEGIN;
+CREATE TYPE c3 AS (a text, n int);
+CREATE TABLE tc3 (x c3);
+INSERT INTO tc3 VALUES (ROW('語', 1));
+SELECT * FROM tc3;
+COMMIT;
+SELECT * FROM tc3;

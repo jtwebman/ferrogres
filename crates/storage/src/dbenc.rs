@@ -8,8 +8,10 @@
 //! (records) and domains over text, and jsonb and tsvector values. What a
 //! column's type holds is a [`Shape`], read from `pg_type` / `pg_attribute`
 //! of the relation's database through the cluster (cached in
-//! `Cluster::type_shapes`; a type created and used in the same transaction
-//! resolves too, a missing row is simply left UTF8).
+//! `Cluster::type_shapes`; a missing row is simply left UTF8).
+//! P1-350b: catalog rows of a running transaction count (a type created or
+//! altered in an open transaction: only that one has values of it); a
+//! composite datum with more columns than its cached shape re-reads it.
 //
 // P1-350b: btree keys of such columns too ([`index_shapes`]).
 // ponytail: extension types (citext) and tsquery stay UTF8.
@@ -53,12 +55,12 @@ pub struct Shape {
     pub align: u8,
 }
 
-/// Looks up the [`Shape`] of a type of the relation's database; `None`:
-/// unknown (left as is).
-pub type Types<'a> = &'a dyn Fn(Oid) -> Option<Arc<Shape>>;
+/// Looks up the [`Shape`] of a type of the relation's database (`true`:
+/// re-read, not cached); `None`: unknown (left as is).
+pub type Types<'a> = &'a dyn Fn(Oid, bool) -> Option<Arc<Shape>>;
 
-/// For callers whose values have no nested types (index tuples).
-pub fn no_types(_: Oid) -> Option<Arc<Shape>> {
+/// For callers whose values have no nested types.
+pub fn no_types(_: Oid, _: bool) -> Option<Arc<Shape>> {
     None
 }
 
@@ -82,7 +84,9 @@ pub fn index_shapes(c: &Cluster, db: Oid, atts: &[Attr]) -> Shapes {
         if m.contains_key(&t) {
             continue;
         }
-        let Some(s) = shape(c, db, t) else { continue };
+        let Some(s) = shape(c, db, t, false) else {
+            continue;
+        };
         match &s.kind {
             Kind::Array(e) => todo.push(*e),
             Kind::Row(Some(a)) => todo.extend(a.iter().map(|a| a.typid).filter(|&t| t != 0)),
@@ -96,20 +100,20 @@ pub fn index_shapes(c: &Cluster, db: Oid, atts: &[Attr]) -> Shapes {
 }
 
 /// The type resolver of [`Shapes`].
-pub fn shapes_types(s: &Shapes) -> impl Fn(Oid) -> Option<Arc<Shape>> + '_ {
-    move |t| s.as_ref()?.get(&t).cloned()
+pub fn shapes_types(s: &Shapes) -> impl Fn(Oid, bool) -> Option<Arc<Shape>> + '_ {
+    move |t, _| s.as_ref()?.get(&t).cloned()
 }
 
 /// The type resolver for database `db`.
-pub fn types(c: &Cluster, db: Oid) -> impl Fn(Oid) -> Option<Arc<Shape>> + '_ {
-    move |t| shape(c, db, t)
+pub fn types(c: &Cluster, db: Oid) -> impl Fn(Oid, bool) -> Option<Arc<Shape>> + '_ {
+    move |t, fresh| shape(c, db, t, fresh)
 }
 
-fn shape(c: &Cluster, db: Oid, typid: Oid) -> Option<Arc<Shape>> {
+fn shape(c: &Cluster, db: Oid, typid: Oid, fresh: bool) -> Option<Arc<Shape>> {
     if db == 0 {
         return None;
     }
-    if let Some(s) = c.type_shapes.read().unwrap().get(&(db, typid)) {
+    if !fresh && let Some(s) = c.type_shapes.read().unwrap().get(&(db, typid)) {
         return Some(s.clone());
     }
     let s = Arc::new(read_shape(c, db, typid, 0)?);
@@ -154,8 +158,12 @@ fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
         let loc = c.locator(Some(dbrow), relid, name, 0, 0).ok()?;
         let desc = bootstrap::desc(relid)?;
         let mut out = Vec::new();
-        for t in c.scan(loc).ok()? {
-            let v = t.ok()?.deform_with(&desc, &mut |_| Ok(Vec::new())).ok()?;
+        for t in crate::heap::HeapScan::new(c, loc, crate::heap::Vis::Raw).ok()? {
+            let t = t.ok()?;
+            if !live(&t, c).ok()? {
+                continue;
+            }
+            let v = t.deform_with(&desc, &mut |_| Ok(Vec::new())).ok()?;
             if pick(&desc, &v) {
                 out.push(v);
             }
@@ -224,6 +232,37 @@ fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
     })
 }
 
+/// A catalog row as values being converted see it: inserted by a committed
+/// or still running transaction (a type created or altered in an open
+/// transaction: only that one has values of it), deleted by neither.
+fn live(t: &HeapTuple, c: &Cluster) -> Result<bool> {
+    use crate::clog::{FIRST_NORMAL_XID, INVALID_XID, XidStatus};
+    use crate::heap::{HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID};
+    let counts = |x| -> Result<bool> {
+        if x < FIRST_NORMAL_XID {
+            return Ok(x != INVALID_XID);
+        }
+        Ok(match c.clog.status(&c.smgr, x)? {
+            XidStatus::Committed => true,
+            XidStatus::Aborted => false,
+            _ => c.xid_in_progress(x),
+        })
+    };
+    let m = t.infomask;
+    let xmin = if m & HEAP_XMIN_COMMITTED != 0 {
+        true
+    } else {
+        m & HEAP_XMIN_INVALID == 0 && counts(t.xmin)?
+    };
+    if !xmin {
+        return Ok(false);
+    }
+    if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || crate::heap::xmax_locked_only(m) {
+        return Ok(true);
+    }
+    Ok(!counts(crate::heap::update_xid(t, c)?)?)
+}
+
 /// Conversion state: one direction, one database encoding.
 struct Cx<'a> {
     c: Option<&'a Cluster>,
@@ -251,7 +290,7 @@ impl Cx<'_> {
         if is_text(typid) {
             return self.string(len, b).map(Some);
         }
-        let Some(sh) = (self.ty)(typid) else {
+        let Some(sh) = (self.ty)(typid, false) else {
             return Ok(None);
         };
         Ok(Some(match &sh.kind {
@@ -303,7 +342,7 @@ impl Cx<'_> {
             return Ok(None);
         }
         let et = types::array::elemtype(b);
-        let Some(es) = (self.ty)(et) else {
+        let Some(es) = (self.ty)(et, false) else {
             return Ok(None);
         };
         if matches!(es.kind, Kind::Plain) {
@@ -331,6 +370,14 @@ impl Cx<'_> {
             return Ok(None);
         }
         let typid = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        let natts = (u16::from_le_bytes([b[14], b[15]]) & 0x07FF) as usize;
+        let row_of = |fresh| match (self.ty)(typid, fresh).as_deref() {
+            Some(Shape {
+                kind: Kind::Row(Some(a)),
+                ..
+            }) => Some(a.clone()),
+            _ => None,
+        };
         let owned: Arc<[Attr]>;
         let desc: &[Attr] = if typid == RECORD {
             let typmod = i32::from_le_bytes(b[0..4].try_into().unwrap());
@@ -340,12 +387,13 @@ impl Cx<'_> {
             owned = d;
             &owned
         } else {
-            match (self.ty)(typid).as_deref() {
-                Some(Shape {
-                    kind: Kind::Row(Some(a)),
-                    ..
-                }) => {
-                    owned = a.clone();
+            // more columns than cached: ALTER TYPE ADD ATTRIBUTE since
+            match row_of(false)
+                .filter(|a| a.len() >= natts)
+                .or_else(|| row_of(true))
+            {
+                Some(a) => {
+                    owned = a;
                     &owned
                 }
                 _ => match attrs {
@@ -353,6 +401,10 @@ impl Cx<'_> {
                     None => return Ok(None),
                 },
             }
+        };
+        // never drop columns the datum has (left as is), never add any
+        let Some(desc) = desc.get(..natts) else {
+            return Ok(None);
         };
         let mut tup = vec![0u8; 4];
         tup.extend_from_slice(b);
