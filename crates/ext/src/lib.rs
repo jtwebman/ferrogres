@@ -10,7 +10,7 @@
 //! for `$libdir/citext`) and `fn register(&mut Registry)`, which adds one
 //! [`Function`] per C symbol its SQL script binds (`AS 'MODULE_PATHNAME',
 //! 'symbol'`). The host resolves `pg_proc.probin`/`prosrc` with
-//! [`lookup`]; `CREATE FUNCTION`'s validator and `LOAD` use the same.
+//! [`Libraries::lookup`]; `CREATE FUNCTION`'s validator and `LOAD` use the same.
 //! A registry is built for one database ([`Registry::database`]): what
 //! depends on fixed per-database facts (the ctype's case mapping, a libc
 //! collation) is chosen there, so plain functions stay `fn` pointers the
