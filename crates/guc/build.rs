@@ -143,7 +143,7 @@ fn main() {
                 let bootv = canon(&bootc)
                     .unwrap_or_else(|| panic!("{name}: boot {boot} not among {arr} options"));
                 format!(
-                    "Kind::Enum {{ boot: {bootv}, options: OPT_{} }}",
+                    "Kind::Enum {{ boot: {bootv}, options: Cow::Borrowed(OPT_{}) }}",
                     key.to_uppercase()
                 )
             }

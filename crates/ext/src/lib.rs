@@ -239,6 +239,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub mod datetime;
+pub mod hooks;
 #[doc(hidden)]
 pub mod host;
 pub mod indexam;
@@ -390,6 +391,13 @@ pub mod sqlstate {
 /// How bad a report is (`elevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    Debug5,
+    Debug4,
+    Debug3,
+    Debug2,
+    Debug1,
+    /// Server log (`LOG`): to the client only under `client_min_messages`.
+    Log,
     Info,
     Notice,
     Warning,
@@ -1504,6 +1512,7 @@ pub enum Function {
 pub struct Registry {
     db: Database,
     funcs: Vec<(&'static str, Function)>,
+    hooks: hooks::Hooks,
 }
 
 impl Registry {
@@ -1558,6 +1567,7 @@ pub fn lookup(libs: &[Library], db: Database, probin: &str, symbol: &str) -> Opt
     let mut r = Registry {
         db,
         funcs: Vec::new(),
+        hooks: hooks::Hooks::default(),
     };
     (lib.register)(&mut r);
     r.funcs

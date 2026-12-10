@@ -15,8 +15,9 @@
 //! "hashed SubPlan".
 
 mod deparse;
-mod overexplain;
+mod hooks;
 pub(crate) use deparse::member_rti;
+pub(crate) use hooks::query_explain;
 pub mod format;
 
 use crate::exec::instr::{Extra, Instr, Instrumentation};
@@ -52,11 +53,22 @@ pub struct Opts {
     pub serialize_binary: bool,
     pub io: bool,
     pub format: Format,
-    /// pg_overexplain's DEBUG and RANGE_TABLE.
-    pub debug: bool,
-    pub range_table: bool,
+    /// The extension options (`ApplyExtensionExplainOption`), all Boolean.
+    pub ext: Vec<(String, bool)>,
     /// pg_plan_advice's PLAN_ADVICE.
     pub plan_advice: bool,
+}
+
+impl Opts {
+    /// An extension option's value (false: not given).
+    pub fn ext_option(&self, name: &str) -> bool {
+        self.ext.iter().any(|(n, v)| n == name && *v)
+    }
+
+    pub fn set_ext_option(&mut self, name: &str, on: bool) {
+        self.ext.retain(|(n, _)| n != name);
+        self.ext.push((name.to_string(), on));
+    }
 }
 
 /// define.c `defGetString`.
@@ -131,8 +143,7 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
         serialize_binary: false,
         io: false,
         format: Format::Text,
-        debug: false,
-        range_table: false,
+        ext: Vec::new(),
         plan_advice: false,
     };
     let (mut timing, mut buffers, mut summary) = (None, None, None);
@@ -182,13 +193,10 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
                 }
             }
             // ApplyExtensionExplainOption
-            "debug" if crate::modules::explain_option(g, "debug") => o.debug = def_bool(d)?,
-            "range_table" if crate::modules::explain_option(g, "range_table") => {
-                o.range_table = def_bool(d)?
-            }
             "plan_advice" if crate::modules::explain_option(g, "plan_advice") => {
                 o.plan_advice = def_bool(d)?
             }
+            name if crate::modules::explain_option(g, name) => o.set_ext_option(name, def_bool(d)?),
             _ => {
                 return Err(pos(
                     error!(
@@ -426,9 +434,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     ex.advice_off = crate::plan_advice::disabled_nodes(ctx, &prepared.plan, sql);
     ex.result_relation = prepared.query.result_relation;
-    ex.no_rtable = prepared.query.command_type == CmdType::Insert
-        && prepared.query.jointree.fromlist.is_empty()
-        && prepared.query.set_operations.is_none();
+    ex.no_rtable = no_rtable(&prepared.query);
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     let mut ser_blocks = (0i64, 0i64);
     // ExecutorStart checks permissions also for a plain EXPLAIN
@@ -477,7 +483,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             }
             ser_ms = ser.as_secs_f64() * 1000.0;
         }
-        ex.stats = cx.instr.take();
+        ex.stats = cx.instr.take().map(std::rc::Rc::new);
         // (the executor's: e.g. file_fdw's skipped rows)
         notices.extend(cx.notices.take());
         exec_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -523,20 +529,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ex.out.buf.push_str(&parts.join("\n"));
         }
     }
-    // ExplainPrintSettings
     if opts.settings {
-        let g = ctx.guc.guc();
-        let set = g.explain_options();
-        if opts.format != Format::Text {
-            ex.out.open_group("Settings", Some("Settings"), true);
-            for (n, v) in &set {
-                ex.out.text(n, v);
-            }
-            ex.out.close_group("Settings", true);
-        } else if !set.is_empty() {
-            let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
-            ex.out.text("Settings", &v.join(", "));
-        }
+        print_settings(&mut ex.out, &ctx.guc.guc());
+    }
+    if let Some(e) = ex.hook_error.take() {
+        return Err(e);
     }
     // ExplainPrintPlan: the query id (compute_query_id = on only; `auto`
     // needs a module that asks for it and `regress` hides it).
@@ -626,8 +623,12 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let libs = ctx.guc.guc().loaded_libraries().to_vec();
     for lib in libs {
         match lib.as_str() {
-            "pg_overexplain" => ex.overexplain_plan(&prepared, sql),
-            "pg_plan_advice" => {
+            l if l != "pg_plan_advice" => {
+                if let Some(l) = ext::library(contrib::LIBRARIES, l) {
+                    ex.per_plan_hooks(&ext::hooks::hooks(l).explain, &prepared)?;
+                }
+            }
+            _ => {
                 let top = prepared.plan.levels.len().saturating_sub(1);
                 let subs = ex.all_subplans(&prepared.plan.plan, top);
                 let (fb, generated) = crate::plan_advice::explain(
@@ -646,7 +647,6 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                     text_multiline(&mut ex.out, "Generated Plan Advice", &g);
                 }
             }
-            _ => {}
         }
     }
     if opts.summary && opts.analyze {
@@ -695,52 +695,27 @@ fn text_multiline(out: &mut Out, label: &str, value: &str) {
     out.indent -= 1;
 }
 
-/// auto_explain's plan text (explain_ExecutorEnd): the query text, then
-/// `ExplainPrintPlan` (with `stats` for ANALYZE), the triggers and the
-/// per-plan hooks, without the trailing newline.
-pub(crate) fn auto_explain_text(
-    ctx: &QueryCtx,
-    p: &Planned,
-    opts: &Opts,
-    ext: &[Option<types::Datum>],
-    stats: Option<Instrumentation>,
-    triggers: bool,
-) -> String {
-    let mut ex = Ex::with_params(ctx, p, opts, Params::from_guc(&ctx.guc.guc()), ext.to_vec());
-    ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
-    ex.stats = stats;
-    ex.out.begin();
-    // ExplainQueryText
-    let sql = ctx.session.debug_query_string.borrow().clone();
-    ex.out.text("Query Text", &sql);
-    let top = p.levels.len().saturating_sub(1);
-    let mut trivial = HashSet::new();
-    let root = shown_root(&p.plan);
-    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
-    ex.trivial = trivial;
-    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
-    if opts.settings {
-        let set = ctx.guc.guc().explain_options();
-        if opts.format != Format::Text {
-            ex.out.open_group("Settings", Some("Settings"), true);
-            for (n, v) in &set {
-                ex.out.text(n, v);
-            }
-            ex.out.close_group("Settings", true);
-        } else if !set.is_empty() {
-            let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
-            ex.out.text("Settings", &v.join(", "));
+/// ExplainPrintSettings.
+fn print_settings(out: &mut Out, g: &guc::Guc) {
+    let set = g.explain_options();
+    if out.format != Format::Text {
+        out.open_group("Settings", Some("Settings"), true);
+        for (n, v) in &set {
+            out.text(n, v);
         }
+        out.close_group("Settings", true);
+    } else if !set.is_empty() {
+        let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
+        out.text("Settings", &v.join(", "));
     }
-    if triggers {
-        ex.triggers();
-    }
-    ex.out.end();
-    let mut s = std::mem::take(&mut ex.out.buf);
-    if s.ends_with('\n') {
-        s.pop();
-    }
-    s
+}
+
+/// The statement's range table is empty: an INSERT without FROM gets an
+/// RTE_RESULT (pg_overexplain).
+fn no_rtable(q: &Query) -> bool {
+    q.command_type == CmdType::Insert
+        && q.jointree.fromlist.is_empty()
+        && q.set_operations.is_none()
 }
 
 /// The plan nodes below `p`, across query levels.
@@ -1638,7 +1613,7 @@ pub(crate) struct Ex<'a> {
     sp: &'a SearchPath,
     io: IoCx<'a>,
     p: &'a Planned,
-    opts: &'a Opts,
+    opts: Opts,
     /// The enable_* settings planning used.
     enable: crate::plan::indxpath::Enable,
     out: Out,
@@ -1689,9 +1664,13 @@ pub(crate) struct Ex<'a> {
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
-    stats: Option<Instrumentation>,
-    /// pg_overexplain: the next `plan_node_id`; the statement's result
-    /// relation; and whether its range table is empty (an RTE_RESULT).
+    stats: Option<std::rc::Rc<Instrumentation>>,
+    /// The loaded libraries' EXPLAIN hooks, and the first error of a
+    /// per-node one.
+    hooks: Vec<&'static dyn ext::hooks::ExplainHook>,
+    hook_error: Option<errors::PgError>,
+    /// The next `plan_node_id`; the statement's result relation; and
+    /// whether its range table is empty (an RTE_RESULT).
     plan_node_id: std::cell::Cell<usize>,
     result_relation: usize,
     no_rtable: bool,
@@ -1716,7 +1695,7 @@ impl std::ops::DerefMut for Ex<'_> {
 
 impl<'a> Ex<'a> {
     #[allow(dead_code)]
-    fn new(ctx: &'a QueryCtx, p: &'a Planned, opts: &'a Opts, cp: Params) -> Ex<'a> {
+    fn new(ctx: &'a QueryCtx, p: &'a Planned, opts: &Opts, cp: Params) -> Ex<'a> {
         Self::with_params(ctx, p, opts, cp, Vec::new())
     }
 
@@ -1724,7 +1703,7 @@ impl<'a> Ex<'a> {
     fn with_params(
         ctx: &'a QueryCtx,
         p: &'a Planned,
-        opts: &'a Opts,
+        opts: &Opts,
         cp: Params,
         ext_params: Vec<Option<types::Datum>>,
     ) -> Ex<'a> {
@@ -1753,7 +1732,7 @@ impl<'a> Ex<'a> {
                 env: None,
             },
             p,
-            opts,
+            opts: opts.clone(),
             enable: Default::default(),
             out: Out::new(opts.format),
             names: HashMap::new(),
@@ -1792,6 +1771,8 @@ impl<'a> Ex<'a> {
             windows: HashMap::new(),
             ctx,
             stats: None,
+            hooks: crate::modules::explain_hooks(&ctx.guc.guc()),
+            hook_error: None,
             plan_node_id: Default::default(),
             result_relation: 0,
             no_rtable: false,
@@ -3017,9 +2998,7 @@ impl<'a> Ex<'a> {
         }
         self.show_workers(&sh);
         // explain_per_node_hook
-        if self.opts.debug || self.opts.range_table {
-            self.overexplain_node(p, lvl, sh.raw, sh.folded.first().map_or(lvl, |f| f.1));
-        }
+        self.per_node_hooks(p, lvl, sh.raw, sh.folded.first().map_or(lvl, |f| f.1));
         // ExplainMissingMembers (after the hook, a property of the parent)
         if let Plan::Append { .. } = p {
             let removed = self

@@ -1204,7 +1204,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     cx
 }
 
-fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
+pub(crate) fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
     IoCx {
         cat: ctx.catalog,
         sp: ctx.search_path,
@@ -1454,14 +1454,14 @@ fn execute_params_ex(
             sink(out, n)?;
         }
     } else {
-        let ae = modules::auto_explain_start(ctx);
+        let watch = modules::executor_start(ctx, p, ext)?;
         let mut cx = exec_cx(p, ctx);
         cx.snapshot = &snap;
         cx.ext_params = ext.to_vec();
-        if let Some(a) = &ae
-            && a.analyze
+        if let Some(i) = watch.as_ref().map(|w| w.instrument)
+            && (i.rows || i.timer)
         {
-            cx.instr = Some(exec::instr::Instrumentation::new(a.timing));
+            cx.instr = Some(exec::instr::Instrumentation::new(i.timer));
             cx.instrument_ctes()?;
         }
         count = run_datums(&cx, p, early_rows, &mut |r| {
@@ -1476,8 +1476,8 @@ fn execute_params_ex(
             sink(out, n)
         })?;
         pending.extend(cx.notices.take());
-        if let Some(a) = ae {
-            modules::auto_explain_end(ctx, p, a, cx.instr.take(), ext);
+        if let Some(w) = watch {
+            modules::executor_end(ctx, p, ext, w, cx.instr.take())?;
         }
     }
     if p.query.command_type != CmdType::Select && p.query.returning_list.is_empty() {

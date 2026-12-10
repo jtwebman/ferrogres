@@ -7267,6 +7267,57 @@ fn extension_pg_plan_advice() {
     assert!(sum.statements > 30, "{sum:?}");
 }
 
+/// P8-3a: auto_explain (on the extension API's executor hooks) logs each
+/// statement's plan as stock does: text and JSON, ANALYZE without timing,
+/// pg_overexplain's DEBUG through log_extension_options, sampling off
+/// (durations masked).
+#[test]
+fn extension_auto_explain() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let notices = |s: &Server| {
+        let mut c = difftest::Session::connect(config(s)).unwrap();
+        let mut out = Vec::new();
+        for sql in [
+            "LOAD 'auto_explain'",
+            "SET auto_explain.log_min_duration = 0",
+            "SET auto_explain.log_level = notice",
+            "SELECT 1 AS x",
+            "SET auto_explain.log_format = json",
+            "SELECT 1 AS x",
+            "LOAD 'pg_overexplain'",
+            "SET auto_explain.log_format = text",
+            "SET auto_explain.log_extension_options = 'debug'",
+            "SELECT 1 AS x",
+            "SET auto_explain.log_extension_options = ''",
+            "SET auto_explain.log_analyze = on",
+            "SET auto_explain.log_timing = off",
+            "SELECT count(*) FROM generate_series(1, 3)",
+            "SET auto_explain.sample_rate = 0",
+            "SELECT 2 AS y",
+        ] {
+            let o = c.run(sql, None, false, false);
+            assert!(o.lost.is_none(), "{sql}: {o:?}");
+            for m in o.msgs.iter().filter(|m| matches!(m, B::NoticeResponse(_))) {
+                let t = field(m, b'M').unwrap_or_default();
+                // duration: <ms> ms  plan: ...
+                let t = match t.split_once(" ms  plan:") {
+                    Some((_, rest)) => format!("duration: X ms  plan:{rest}"),
+                    None => t,
+                };
+                out.push(format!("{sql}: {t}"));
+            }
+        }
+        out
+    };
+    let (a, b) = (notices(&stock), notices(&ours));
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 4, "{a:#?}");
+}
+
 /// `sql/pgcrypto.sql` (P1-318a): contrib/pgcrypto's digest, hmac, encrypt,
 /// crypt, gen_salt and PGP round trips through `difftest`: zero differences.
 #[test]
