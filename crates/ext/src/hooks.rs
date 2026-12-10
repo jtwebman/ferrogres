@@ -10,8 +10,15 @@
 //! with upstream's field names, computed by the server on demand; output
 //! goes through an [`ExplainState`], which formats properties and groups
 //! as stock does in text, XML, JSON and YAML.
+//!
+//! Planner hooks ([`PlannerHook`], PG19's `planner_setup_hook` & co.) see
+//! the planner's state as views ([`QueryLevel`], a finished [`PlanTree`])
+//! and restrict it by clearing [`pgs`] strategy bits; what they keep for
+//! EXPLAIN is the [`Planning`] state, kept with the plan
+//! ([`PlannedStmt::extension_state`]).
 
 use crate::{Arg, Cx, Database, Library, Msg, Oid, Registry, Result};
+use std::any::Any;
 use std::time::Duration;
 
 // --- registration ---
@@ -28,6 +35,9 @@ pub struct Hooks {
     /// Boolean EXPLAIN options (`RegisterExtensionExplainOption` with
     /// `GUCCheckBooleanExplainOption`).
     pub explain_options: Vec<&'static str>,
+    pub planner: Vec<&'static dyn PlannerHook>,
+    /// Libraries loaded first (`_PG_init`'s `load_external_function`).
+    pub requires: Vec<&'static str>,
 }
 
 impl Registry {
@@ -49,6 +59,18 @@ impl Registry {
 
     pub fn explain_hook(&mut self, h: &'static dyn ExplainHook) {
         self.hooks.explain.push(h);
+    }
+
+    /// `planner_setup_hook` and the planner hooks of the [`Planning`] it
+    /// starts.
+    pub fn planner_hook(&mut self, h: &'static dyn PlannerHook) {
+        self.hooks.planner.push(h);
+    }
+
+    /// Load library `lib` before this one (`_PG_init` calling
+    /// `load_external_function`: a library relying on another's hooks).
+    pub fn requires(&mut self, lib: &'static str) {
+        self.hooks.requires.push(lib);
     }
 
     /// A Boolean EXPLAIN option (`EXPLAIN (name [value])`, `defGetBoolean`
@@ -447,6 +469,11 @@ pub enum JoinType {
     Anti,
     RightSemi,
     RightAnti,
+    /// Planner-only (join paths): an inner join whose outer (inner) side
+    /// is a semi join's inner side made unique (`JOIN_UNIQUE_OUTER`,
+    /// `JOIN_UNIQUE_INNER`).
+    UniqueOuter,
+    UniqueInner,
 }
 
 /// `Alias`.
@@ -504,6 +531,15 @@ pub trait PlannedStmt {
     fn rtable(&self) -> Vec<RangeTblEntry>;
     fn unprunable_relids(&self) -> Vec<usize>;
     fn result_relation_relids(&self) -> Vec<usize>;
+    /// The [`Planning`] library `lib`'s planner hook kept for this plan
+    /// (`pstmt->extension_state`); downcast it to the library's type.
+    fn extension_state(&self, _lib: &str) -> Option<&dyn Planning> {
+        None
+    }
+    /// The plan as planner hooks see it.
+    fn plan_tree(&self) -> Option<PlanTree> {
+        None
+    }
 }
 
 /// EXPLAIN hooks; each defaults to doing nothing.
@@ -563,6 +599,244 @@ pub trait ExecutorHook: Send + Sync {
     fn start(&self, cx: &dyn Cx, q: &dyn QueryDesc) -> Result<Option<InstrumentOptions>>;
     /// After it ran (only if `start` watched it).
     fn end(&self, cx: &dyn Cx, q: &dyn QueryDesc) -> Result<()>;
+}
+
+// --- planner ---
+
+/// `PGS_*` (pathnodes.h): a relation's path-generation strategies
+/// (`pgs_mask`). A planner hook clears bits; paths of a cleared strategy
+/// count a disabled node (as with `enable_*`), so the planner avoids them
+/// when it can. `CONSIDER_NONPARTIAL` cleared: only partial paths (below
+/// a Gather) are enabled.
+pub mod pgs {
+    pub const SEQSCAN: u64 = 0x1;
+    pub const INDEXSCAN: u64 = 0x2;
+    pub const INDEXONLYSCAN: u64 = 0x4;
+    pub const BITMAPSCAN: u64 = 0x8;
+    pub const TIDSCAN: u64 = 0x10;
+    pub const FOREIGNJOIN: u64 = 0x20;
+    pub const MERGEJOIN_PLAIN: u64 = 0x40;
+    pub const MERGEJOIN_MATERIALIZE: u64 = 0x80;
+    pub const NESTLOOP_PLAIN: u64 = 0x100;
+    pub const NESTLOOP_MATERIALIZE: u64 = 0x200;
+    pub const NESTLOOP_MEMOIZE: u64 = 0x400;
+    pub const HASHJOIN: u64 = 0x800;
+    pub const APPEND: u64 = 0x1000;
+    pub const MERGE_APPEND: u64 = 0x2000;
+    pub const GATHER: u64 = 0x4000;
+    pub const GATHER_MERGE: u64 = 0x8000;
+    pub const CONSIDER_INDEXONLY: u64 = 0x10000;
+    pub const CONSIDER_PARTITIONWISE: u64 = 0x20000;
+    pub const CONSIDER_NONPARTIAL: u64 = 0x40000;
+    pub const SCAN_ANY: u64 = SEQSCAN | INDEXSCAN | INDEXONLYSCAN | BITMAPSCAN | TIDSCAN;
+    pub const MERGEJOIN_ANY: u64 = MERGEJOIN_PLAIN | MERGEJOIN_MATERIALIZE;
+    pub const NESTLOOP_ANY: u64 = NESTLOOP_PLAIN | NESTLOOP_MATERIALIZE | NESTLOOP_MEMOIZE;
+    pub const JOIN_ANY: u64 = FOREIGNJOIN | MERGEJOIN_ANY | NESTLOOP_ANY | HASHJOIN;
+    /// Every strategy (no restriction).
+    pub const ALL: u64 = 0x7ffff;
+}
+
+/// An index of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelIndex {
+    pub oid: Oid,
+    pub nspname: String,
+    pub relname: String,
+}
+
+/// A range table entry of a query level as planner hooks see it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelRte {
+    pub kind: RteKind,
+    /// The alias, else `eref`'s name (`None`: an unnamed join).
+    pub name: Option<String>,
+    /// A relation's table (0: none), its name and schema
+    /// (`get_namespace_name_or_temp`).
+    pub relid: Oid,
+    pub relname: String,
+    pub nspname: String,
+    /// An inheritance parent the planner expands (`inh`, with children).
+    pub inh: bool,
+    /// An inheritance child or partition (`AppendRelInfo`): its parent's
+    /// range table index.
+    pub parent: Option<usize>,
+    /// A partitioned table that is itself a partition, expanded.
+    pub mid: bool,
+    /// The table's ancestors by partitioning, nearest first
+    /// (`get_partition_ancestors`).
+    pub ancestors: Vec<Oid>,
+    /// The table's indexes (`RelOptInfo.indexlist`).
+    pub indexes: Vec<RelIndex>,
+}
+
+/// A query level (`PlannerInfo`) as planner hooks see it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryLevel {
+    /// `plan_name` (`None`: the statement's own level).
+    pub plan_name: Option<String>,
+    /// `alternative_plan_name`: levels sharing one are alternatives for
+    /// the same work (an EXISTS and its hashed form, MIN/MAX InitPlans);
+    /// its own plan name otherwise.
+    pub alternative: Option<String>,
+    /// The range table (index `i` is RTI `i + 1`).
+    pub rtable: Vec<LevelRte>,
+}
+
+impl QueryLevel {
+    /// Entry `rti` (1-based).
+    pub fn rte(&self, rti: usize) -> Option<&LevelRte> {
+        self.rtable.get(rti.checked_sub(1)?)
+    }
+}
+
+/// A node of a finished plan as planner hooks see it, with the children
+/// at its query level (a join's: outer, inner).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// Set by the server; what [`Planning::disabled_nodes`] reports.
+    pub id: usize,
+    pub tag: NodeTag,
+    /// A scan's range table index in its level (0: none).
+    pub scanrelid: usize,
+    /// The table a scan reads (0: none).
+    pub relid: Oid,
+    /// An index scan's index.
+    pub index: Option<RelIndex>,
+    pub parallel_aware: bool,
+    pub jointype: Option<JoinType>,
+    /// A Gather's `single_copy` (`debug_parallel_query`'s).
+    pub single_copy: bool,
+    /// A Result replacing a scan or join proven empty (a dummy path): the
+    /// relations it replaces (`RESULT_TYPE_SCAN`/`_JOIN`).
+    pub dummy: Option<Vec<usize>>,
+    /// A Result replacing an empty set operation (`RESULT_TYPE_UPPER`).
+    pub upper: bool,
+    /// An Append's (MergeAppend's) appendrel parent (0: none).
+    pub apprelid: usize,
+    /// A partitionwise join's Append: the relations it joins.
+    pub joinrelids: Vec<usize>,
+    /// A Parallel Append's `first_partial_plan`.
+    pub first_partial_plan: Option<usize>,
+    /// An Agg's split is `AGGSPLIT_SIMPLE`.
+    pub simple_agg: bool,
+    /// A SubqueryScan's subquery level (`None`: a set operation's input,
+    /// this level).
+    pub subquery_level: Option<usize>,
+    pub children: Vec<Plan>,
+}
+
+impl Plan {
+    /// A node with no details.
+    pub fn new(tag: NodeTag) -> Plan {
+        Plan {
+            id: 0,
+            tag,
+            scanrelid: 0,
+            relid: 0,
+            index: None,
+            parallel_aware: false,
+            jointype: None,
+            single_copy: false,
+            dummy: None,
+            upper: false,
+            apprelid: 0,
+            joinrelids: Vec::new(),
+            first_partial_plan: None,
+            simple_agg: false,
+            subquery_level: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+/// A finished plan with the query levels its relations belong to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanTree {
+    pub levels: Vec<QueryLevel>,
+    /// The statement's own level (`None`: still being planned; the tree
+    /// is a finished subquery's).
+    pub top: Option<usize>,
+    pub plan: Plan,
+    /// `plan`'s level.
+    pub level: usize,
+    /// The SubPlans' plans and levels, by plan id.
+    pub subplans: Vec<(Plan, usize)>,
+}
+
+/// What a planner hook leaves a base relation (`build_simple_rel_hook`,
+/// `set_rel_pathlist_hook`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelStrategy {
+    /// Its `pgs_mask` (scan, Gather and Append strategies).
+    pub pgs_mask: u64,
+    /// Indexes whose paths are disabled (`IndexOptInfo.disabled`).
+    pub disabled_indexes: Vec<Oid>,
+    /// Drop its partial paths.
+    pub discard_partial_paths: bool,
+}
+
+impl Default for RelStrategy {
+    fn default() -> Self {
+        RelStrategy {
+            pgs_mask: pgs::ALL,
+            disabled_indexes: Vec::new(),
+            discard_partial_paths: false,
+        }
+    }
+}
+
+/// The statement a planning is for (`planner_setup_hook`'s arguments).
+#[derive(Clone, Debug)]
+pub struct PlannerSetup<'a> {
+    /// The client's statement text.
+    pub query_string: &'a str,
+    /// `Query.queryId` (0: not computed, `compute_query_id = off`).
+    pub query_id: i64,
+    /// Planned for an EXPLAIN (`es` is set): not for a prepared statement
+    /// EXPLAIN EXECUTE runs.
+    pub explain: bool,
+}
+
+/// `planner_setup_hook`: starts a [`Planning`] per statement planned.
+pub trait PlannerHook: Send + Sync {
+    /// `None`: nothing to do for this statement.
+    fn setup(&self, cx: &dyn Cx, s: &PlannerSetup) -> Result<Option<Box<dyn Planning>>>;
+}
+
+/// A planner hook's state for one planning (`PlannerGlobal`'s extension
+/// state), called back as the planner builds relations and paths, and
+/// kept with the plan ([`PlannedStmt::extension_state`]). Range table
+/// indexes are into `level`. Each callback defaults to restricting
+/// nothing; the server ANDs the masks of all hooks.
+pub trait Planning: Any {
+    /// `build_simple_rel_hook`: base relation `rti`.
+    fn base_rel(&self, _level: &QueryLevel, _rti: usize) -> RelStrategy {
+        RelStrategy::default()
+    }
+    /// `joinrel_setup_hook`: the join relation of `relids` (an
+    /// inheritance child join's: the children's); its `pgs_mask` (Gather,
+    /// Append and join strategies: [`pgs::JOIN_ANY`] cleared forces a
+    /// partitionwise join, `APPEND`/`MERGE_APPEND` cleared forbids it).
+    fn join_rel(&self, _level: &QueryLevel, _relids: &[usize]) -> u64 {
+        pgs::ALL
+    }
+    /// `join_path_setup_hook`: paths joining `outer` and `inner` with
+    /// `jointype`; the join strategies left.
+    fn join_path(
+        &self,
+        _level: &QueryLevel,
+        _outer: &[usize],
+        _inner: &[usize],
+        _jointype: JoinType,
+    ) -> u64 {
+        pgs::ALL
+    }
+    /// The nodes of `tree.plan` (ids) whose paths this planning disabled:
+    /// the server's plans don't carry `disabled_nodes`, so EXPLAIN's
+    /// `Disabled: true` and the choice between alternative SubPlans ask.
+    fn disabled_nodes(&self, _tree: &PlanTree) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 // --- helpers ---

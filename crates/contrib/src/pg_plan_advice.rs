@@ -1,14 +1,86 @@
 //! contrib/pg_plan_advice: the plan advice mini-language (pgpa_scanner.l,
-//! pgpa_parser.y, pgpa_ast.c), the trove of supplied advice with its
-//! EXPLAIN feedback (pgpa_trove.c, pg_plan_advice.c), and advice generated
-//! from a finished plan (pgpa_walker.c, pgpa_output.c).
+//! pgpa_parser.y, pgpa_ast.c), the trove of supplied advice enforced
+//! through the planner hooks (pgpa_trove.c, pgpa_planner.c), its EXPLAIN
+//! feedback and advice generated from a finished plan (pgpa_walker.c,
+//! pgpa_output.c, pg_plan_advice.c).
 //!
-//! ponytail: advice is reported, not enforced: the planner doesn't consult
-//! it, and an entry counts as matched when the plan has its relations
-//! (stock's planner sets the flag where it applies the advice); a matched
-//! entry the generated advice doesn't repeat is "failed".
+//! ponytail: an entry counts as matched when the plan has its relations
+//! (stock's planner sets the flag where it applies the advice), except
+//! join advice, which the join search marks; a matched entry the
+//! generated advice doesn't repeat is "failed".
 
-use crate::nodes::Plan;
+use ext::hooks::{
+    ExplainFormat, ExplainHook, ExplainState, GucCheck, GucCheckError, GucContext, GucDef, GucKind,
+    GucUnit, JoinType, LevelRte, NodeTag, Plan, PlanTree, PlannedStmt, PlannerHook, PlannerSetup,
+    Planning, QueryLevel, RelIndex, RelStrategy, RteKind, pgs, quote_identifier,
+};
+use ext::{Cx, Library, Oid};
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+pub const LIBRARY: Library = Library {
+    name: "pg_plan_advice",
+    register: |r| {
+        for g in GUCS {
+            r.guc(g);
+        }
+        r.reserve_guc_prefix("pg_plan_advice");
+        r.explain_option("plan_advice");
+        r.planner_hook(&PLAN_ADVICE);
+        r.explain_hook(&PLAN_ADVICE);
+    },
+};
+
+// matches contrib/pg_plan_advice/pg_plan_advice.c _PG_init
+const fn userset(name: &'static str, short_desc: &'static str, kind: GucKind) -> GucDef {
+    GucDef {
+        name,
+        short_desc,
+        long_desc: None,
+        context: GucContext::Userset,
+        unit: GucUnit::None,
+        kind,
+    }
+}
+
+static GUCS: &[&GucDef] = &[
+    &userset(
+        "pg_plan_advice.advice",
+        "advice to apply during query planning",
+        GucKind::Str {
+            boot: None,
+            check: Some(check_advice),
+        },
+    ),
+    &userset(
+        "pg_plan_advice.always_explain_supplied_advice",
+        "EXPLAIN output includes supplied advice even without EXPLAIN (PLAN_ADVICE)",
+        GucKind::Bool { boot: true },
+    ),
+    &GucDef {
+        long_desc: Some("Use this option to see generated advice for prepared queries."),
+        ..userset(
+            "pg_plan_advice.always_store_advice_details",
+            "Generate advice strings even when seemingly not required",
+            GucKind::Bool { boot: false },
+        )
+    },
+    &userset(
+        "pg_plan_advice.feedback_warnings",
+        "Warn when supplied advice does not apply cleanly",
+        GucKind::Bool { boot: false },
+    ),
+    &userset(
+        "pg_plan_advice.trace_mask",
+        "Emit debugging messages showing the computed strategy mask for each relation",
+        GucKind::Bool { boot: false },
+    ),
+];
+
+fn guc_on(cx: &dyn Cx, name: &str) -> ext::Result<bool> {
+    Ok(cx.guc(name)?.as_deref() == Some("on"))
+}
 
 /// `pgpa_advice_tag_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +171,7 @@ pub struct Rid {
 impl std::fmt::Display for Rid {
     /// `pgpa_identifier_string`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let q = |s: &str| guc::quote_identifier(s, false);
+        let q = quote_identifier;
         write!(f, "{}", q(&self.alias))?;
         if self.occurrence > 1 {
             write!(f, "#{}", self.occurrence)?;
@@ -136,9 +208,9 @@ impl std::fmt::Display for Target {
                 if let Some((nsp, name)) = idx {
                     f.write_str(" ")?;
                     if let Some(n) = nsp {
-                        write!(f, "{}.", guc::quote_identifier(n, false))?;
+                        write!(f, "{}.", quote_identifier(n))?;
                     }
-                    f.write_str(&guc::quote_identifier(name, false))?;
+                    f.write_str(&quote_identifier(name))?;
                 }
                 return Ok(());
             }
@@ -535,7 +607,7 @@ pub struct Entry {
 impl Entry {
     /// Made to name no relation (advice not enforced; it keeps its place,
     /// so feedback indexes hold).
-    pub(crate) fn disable(&mut self) {
+    fn disable(&mut self) {
         let none = Rid {
             alias: String::new(),
             occurrence: 0,
@@ -586,16 +658,15 @@ pub fn trove(items: Vec<Item>) -> Vec<Entry> {
 }
 
 /// The supplied advice in effect (`pg_plan_advice_get_supplied_query_advice`):
-/// pg_stash_advice's stash entry for the query, else `pg_plan_advice.advice`.
-pub(crate) fn supplied(ctx: &crate::QueryCtx, sql: &str) -> Option<String> {
-    let g = ctx.guc.guc();
-    if !g.is_loaded("pg_plan_advice") {
-        return None;
+/// the advisors' (pg_stash_advice's stash entry for the query), else
+/// `pg_plan_advice.advice`.
+fn supplied(cx: &dyn Cx, query_id: i64) -> ext::Result<Option<String>> {
+    if cx.library_loaded("pg_stash_advice")
+        && let Some(s) = crate::pg_stash_advice::advice_for(cx, query_id)?
+    {
+        return Ok(Some(s));
     }
-    if let Some(s) = crate::stash_advice::advice_for(ctx, &g, sql) {
-        return Some(s);
-    }
-    g.get("pg_plan_advice.advice").filter(|s| !s.is_empty())
+    Ok(cx.guc("pg_plan_advice.advice")?.filter(|s| !s.is_empty()))
 }
 
 /// `pgpa_planner_apply_scan_advice`'s scan type for `rid` among the scan
@@ -620,60 +691,35 @@ fn scan_choice<'e>(entries: &'e [Entry], rid: &Rid) -> Option<(Tag, Option<&'e I
     found
 }
 
-/// The index of `relid` an index target names.
-fn find_index(
-    cat: &catalog::CatalogSnapshot,
-    relid: storage::Oid,
-    (nsp, name): &IndexName,
-) -> Option<storage::Oid> {
-    cat.indexes_of(relid).map(|i| i.indexrelid).find(|&o| {
-        cat.rel(o).is_some_and(|c| {
-            c.relname == *name
-                && nsp
-                    .as_ref()
-                    .is_none_or(|n| *n == nspname(cat, c.relnamespace))
-        })
-    })
-}
-
-/// The supplied scan advice (the trove's scan slice), for the planner.
-pub(crate) fn scan_entries(ctx: &crate::QueryCtx) -> Vec<Entry> {
-    let sql = ctx.session.debug_query_string.borrow().clone();
-    let Some(items) = supplied(ctx, &sql).and_then(|s| parse(&s).ok()) else {
-        return Vec::new();
-    };
-    trove(items)
-        .into_iter()
-        .filter(|e| e.tag.is_scan())
-        .collect()
+/// The index among `indexes` an index target names.
+fn find_index(indexes: &[RelIndex], (nsp, name): &IndexName) -> Option<Oid> {
+    (indexes.iter())
+        .find(|i| i.relname == *name && nsp.as_ref().is_none_or(|n| *n == i.nspname))
+        .map(|i| i.oid)
 }
 
 /// `pgpa_planner_apply_scan_advice`'s scan type for base relation `rid`
-/// (table `relid`): none when the advice conflicts or names an index
-/// that isn't there (inapplicable).
-pub(crate) fn scan_advice_for(
-    cat: &catalog::CatalogSnapshot,
-    entries: &[Entry],
-    rid: &Rid,
-    relid: storage::Oid,
-) -> Option<crate::plan::indxpath::ScanAdvice> {
-    use crate::plan::indxpath::ScanAdvice as A;
+/// (with `indexes`): the scan bits left and the indexes disabled; none
+/// when the advice conflicts or names an index that isn't there
+/// (inapplicable).
+fn scan_advice_for(entries: &[Entry], rid: &Rid, indexes: &[RelIndex]) -> Option<(u64, Vec<Oid>)> {
     let (tag, index) = scan_choice(entries, rid)?;
-    let idx = || index.and_then(|i| find_index(cat, relid, i));
+    let only = |o: Oid| indexes.iter().map(|i| i.oid).filter(|&x| x != o).collect();
+    let idx = || index.and_then(|i| find_index(indexes, i));
     Some(match tag {
-        Tag::SeqScan => A::Seq,
-        Tag::BitmapHeapScan => A::Bitmap,
-        Tag::TidScan => A::Tid,
-        Tag::DoNotScan => A::None,
-        Tag::IndexScan => A::Index(idx()?),
-        Tag::IndexOnlyScan => A::IndexOnly(idx()?),
+        Tag::SeqScan => (pgs::SEQSCAN, Vec::new()),
+        Tag::BitmapHeapScan => (pgs::BITMAPSCAN, Vec::new()),
+        Tag::TidScan => (pgs::TIDSCAN, Vec::new()),
+        Tag::DoNotScan => (0, Vec::new()),
+        Tag::IndexScan => (pgs::INDEXSCAN, only(idx()?)),
+        Tag::IndexOnlyScan => (pgs::INDEXONLYSCAN, only(idx()?)),
         _ => return None,
     })
 }
 
 /// The join strategies advice can pick (`PGS_MERGEJOIN_PLAIN` ...).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Jm {
+enum Jm {
     Foreign,
     Merge,
     MergeMat,
@@ -687,19 +733,19 @@ pub(crate) enum Jm {
 /// (`pgpa_planner_apply_join_path_advice`): every strategy off (`deny`),
 /// or all but `only`.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Effect {
-    pub deny: bool,
-    pub only: Option<Jm>,
+struct Effect {
+    deny: bool,
+    only: Option<Jm>,
     /// Feedback for the entries (index into the entries, `FB_*` flags).
-    pub flags: Vec<(usize, u8)>,
+    flags: Vec<(usize, u8)>,
 }
 
 /// `PGPA_FB_INAPPLICABLE`, `PGPA_FB_CONFLICTING`: the feedback the
 /// planner records (matching and failure are found from the plan).
-pub(crate) const FB_PARTIAL: u8 = 1;
-pub(crate) const FB_FULL: u8 = 2;
-pub(crate) const FB_INAPPLICABLE: u8 = 4;
-pub(crate) const FB_CONFLICTING: u8 = 8;
+const FB_PARTIAL: u8 = 1;
+const FB_FULL: u8 = 2;
+const FB_INAPPLICABLE: u8 = 4;
+const FB_CONFLICTING: u8 = 8;
 
 /// `pgpa_itm_type`.
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -873,55 +919,76 @@ fn semijoin_permits(
     )
 }
 
-/// The supplied join order, join method, semijoin, gather and
-/// partitionwise advice, for the planner.
-pub(crate) fn join_advice(ctx: &crate::QueryCtx) -> Vec<Entry> {
-    let sql = ctx.session.debug_query_string.borrow().clone();
-    let Some(items) = supplied(ctx, &sql).and_then(|s| parse(&s).ok()) else {
-        return Vec::new();
-    };
-    trove(items)
-        .into_iter()
-        .filter(|e| !e.tag.is_scan())
-        .collect()
-}
-
 /// The identifiers of a query level's relations by range table index
-/// (`pgpa_compute_identifier_by_rti`), the level planned as `plan`.
-pub(crate) fn level_rids(
-    q: &crate::nodes::Query,
-    plan: Option<&str>,
-) -> std::collections::HashMap<usize, Rid> {
-    let mut rids = std::collections::HashMap::new();
-    let mut seen: std::collections::HashMap<&str, i32> = Default::default();
-    for (i, rte) in q.rtable.iter().enumerate() {
-        if matches!(rte.kind, crate::nodes::RteKind::Join { .. }) {
+/// (`pgpa_compute_identifier_by_rti`): alias and occurrence, the level's
+/// plan name.
+fn level_rids(level: &QueryLevel) -> HashMap<usize, Rid> {
+    let mut rids = HashMap::new();
+    let mut seen: HashMap<&str, i32> = Default::default();
+    for (i, rte) in level.rtable.iter().enumerate() {
+        if rte.kind == RteKind::Join {
             continue;
         }
-        let n = seen.entry(&rte.eref.aliasname).or_insert(0);
+        let alias = rte.name.as_deref().unwrap_or_default();
+        let n = seen.entry(alias).or_insert(0);
         *n += 1;
         rids.insert(
             i + 1,
             Rid {
-                alias: rte.eref.aliasname.clone(),
+                alias: alias.to_string(),
                 occurrence: *n,
                 part: None,
-                plan: plan.map(str::to_string),
+                plan: level.plan_name.clone(),
             },
         );
     }
     rids
 }
 
+/// [`level_rids`] with partitions (child joins join them): their table's
+/// identifier with the partition's name.
+fn join_rids(level: &QueryLevel) -> HashMap<usize, Rid> {
+    let mut rids = level_rids(level);
+    // (parents before their children: a sub-partition gets the top table's)
+    for (i, rte) in level.rtable.iter().enumerate() {
+        let Some(parent) = rte.parent else { continue };
+        let Some(pr) = rids.get(&parent).cloned() else {
+            continue;
+        };
+        if level
+            .rte(parent)
+            .is_none_or(|p| p.kind != RteKind::Relation)
+            || rte.relid == 0
+        {
+            continue;
+        }
+        let part = Some((rte.nspname.clone(), rte.relname.clone()));
+        rids.insert(i + 1, Rid { part, ..pr });
+    }
+    rids
+}
+
+/// `entries` with PARTITIONWISE advice naming a relation that is no
+/// inheritance parent made inapplicable (not enforced).
+fn join_entries(entries: &[Entry], level: &QueryLevel, rids: &HashMap<usize, Rid>) -> Vec<Entry> {
+    let mut entries = entries.to_vec();
+    for (&rti, rid) in rids {
+        let parent = level
+            .rte(rti)
+            .is_none_or(|r| r.kind != RteKind::Relation || r.inh);
+        if rid.part.is_none() && !parent {
+            for (k, _) in pw_inapplicable(&entries, rid) {
+                entries[k].disable();
+            }
+        }
+    }
+    entries
+}
+
 /// `pgpa_planner_apply_join_path_advice` for one proposed join of `outer`
 /// and `inner` (identifiers in range table order).
-pub(crate) fn join_effect(
-    entries: &[Entry],
-    outer: &[Rid],
-    inner: &[Rid],
-    jt: parser::ast::JoinType,
-) -> Effect {
-    use parser::ast::JoinType as J;
+fn join_effect(entries: &[Entry], outer: &[Rid], inner: &[Rid], jt: JoinType) -> Effect {
+    use JoinType as J;
     let all: Vec<Rid> = outer.iter().chain(inner).cloned().collect();
     // (the entries that permit, deny, restrict the method, permit and
     // deny the semijoin strategy)
@@ -977,8 +1044,7 @@ pub(crate) fn join_effect(
                 if !ok {
                     deny.push(k);
                 } else if restrict {
-                    let unique =
-                        matches!(jt, J::UniqueInner | J::UniqueOuter | J::UniqueInnerPartial);
+                    let unique = matches!(jt, J::UniqueInner | J::UniqueOuter);
                     let non_unique = matches!(jt, J::Semi | J::RightSemi);
                     if !unique && !non_unique {
                         flags.push((k, FB_INAPPLICABLE));
@@ -1030,10 +1096,10 @@ pub(crate) fn join_effect(
 
 /// `PGS_GATHER`, `PGS_GATHER_MERGE`, `PGS_CONSIDER_NONPARTIAL`: the bits
 /// of a relation's `pgs_mask` gather advice can clear.
-pub(crate) const PGS_GATHER: u8 = 1;
-pub(crate) const PGS_GATHER_MERGE: u8 = 2;
-pub(crate) const PGS_NONPARTIAL: u8 = 4;
-const PGS_ALL_GATHER: u8 = 7;
+const PGS_GATHER: u64 = pgs::GATHER;
+const PGS_GATHER_MERGE: u64 = pgs::GATHER_MERGE;
+const PGS_NONPARTIAL: u64 = pgs::CONSIDER_NONPARTIAL;
+const PGS_ALL_GATHER: u64 = PGS_GATHER | PGS_GATHER_MERGE | PGS_NONPARTIAL;
 
 fn just_one_rel(t: &Target) -> bool {
     match t {
@@ -1045,7 +1111,7 @@ fn just_one_rel(t: &Target) -> bool {
 /// The gather part of `pgpa_planner_apply_scan_advice` for a base
 /// relation: the gather bits the advice clears, and whether NO_GATHER
 /// discards its partial paths.
-pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool, Vec<(usize, u8)>) {
+fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u64, bool, Vec<(usize, u8)>) {
     let (mut mask, mut conflict, mut saw_gather, mut saw_no) = (0, false, false, false);
     let mut seen = Vec::new();
     for (k, e) in entries.iter().enumerate() {
@@ -1088,7 +1154,7 @@ pub(crate) fn scan_gather_deny(entries: &[Entry], rid: &Rid) -> (u8, bool, Vec<(
 /// PARTITIONWISE advice naming base relation `rid`, which is no
 /// inheritance parent: inapplicable, fully matched if it names only it
 /// (`pgpa_planner_apply_scan_advice`).
-pub(crate) fn pw_inapplicable(entries: &[Entry], rid: &Rid) -> Vec<(usize, u8)> {
+fn pw_inapplicable(entries: &[Entry], rid: &Rid) -> Vec<(usize, u8)> {
     let one = std::slice::from_ref(rid);
     (entries.iter().enumerate())
         .filter(|(_, e)| e.tag == Tag::Partitionwise && itm(one, &e.target) != Itm::Disjoint)
@@ -1102,7 +1168,7 @@ pub(crate) fn pw_inapplicable(entries: &[Entry], rid: &Rid) -> Vec<(usize, u8)> 
 /// `pgpa_planner_apply_joinrel_advice` for a join relation of `rids`: the
 /// gather bits the advice clears, and the partitionwise outcome (1: only
 /// partitionwise, -1: no Append, 0: either).
-pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8, Vec<(usize, u8)>) {
+fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u64, i8, Vec<(usize, u8)>) {
     let (mut gmask, mut gconflict, mut pw, mut pconflict) = (0, false, 0i8, false);
     let (mut gseen, mut pseen) = (Vec::new(), Vec::new());
     for (k, e) in entries.iter().enumerate() {
@@ -1160,45 +1226,38 @@ pub(crate) fn joinrel_deny(entries: &[Entry], rids: &[Rid]) -> (u8, i8, Vec<(usi
 
 /// The parent of entry `r` that is a table (a UNION ALL member's
 /// relations are their own), through sub-partitioned partitions.
-fn table_step(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, r: usize) -> Option<usize> {
-    let rte = |r: usize| lev.rtes.get(r - 1);
+fn table_step(lev: &QueryLevel, r: usize) -> Option<usize> {
+    let rte = |r: usize| lev.rte(r);
     // a sub-partitioned partition: its table's nearest entry before it
     // (expanded depth first, after its parent)
     if rte(r)?.mid {
-        let mut relid = rte(r)?.relid;
-        while let Some(up) = cat.partition_parent(relid) {
+        for &up in &rte(r)?.ancestors {
             if let Some(t) = (1..r)
                 .rev()
                 .find(|&t| rte(t).is_some_and(|x| x.relid == up))
             {
                 return Some(t);
             }
-            relid = up;
         }
         return None;
     }
-    let (parent, _, _) = lev.members.get(&r)?;
+    let parent = rte(r)?.parent?;
     // (a member's direct parent, if a sub-partitioned partition scanned,
     // or a UNION ALL leaf's partitioned table)
-    let up = cat.partition_parent(rte(r)?.relid);
-    let direct = (*parent + 1..r)
+    let up = rte(r)?.ancestors.first().copied();
+    let direct = (parent + 1..r)
         .rev()
         .find(|&t| rte(t).is_some_and(|x| Some(x.relid) == up));
-    let p = direct.unwrap_or(*parent);
+    let p = direct.unwrap_or(parent);
     rte(p).is_some_and(|x| x.relid != 0).then_some(p)
 }
 
 /// Entry `rti`'s parents that are tables, from the topmost down (none
 /// at or above `upto`).
-fn table_chain(
-    cat: &catalog::CatalogSnapshot,
-    lev: &crate::plan::Level,
-    rti: usize,
-    upto: usize,
-) -> Vec<usize> {
+fn table_chain(lev: &QueryLevel, rti: usize, upto: usize) -> Vec<usize> {
     let mut chain = Vec::new();
     let mut r = rti;
-    while let Some(p) = table_step(cat, lev, r) {
+    while let Some(p) = table_step(lev, r) {
         if p == upto {
             break;
         }
@@ -1211,11 +1270,8 @@ fn table_chain(
 
 /// The topmost parent of entry `rti` that is a table; `rti` itself if
 /// none.
-fn table_top(cat: &catalog::CatalogSnapshot, lev: &crate::plan::Level, rti: usize) -> usize {
-    table_chain(cat, lev, rti, 0)
-        .first()
-        .copied()
-        .unwrap_or(rti)
+fn table_top(lev: &QueryLevel, rti: usize) -> usize {
+    table_chain(lev, rti, 0).first().copied().unwrap_or(rti)
 }
 
 /// The plan's relation identifiers, by query level and range table index.
@@ -1225,34 +1281,29 @@ struct Ids {
 }
 
 impl Ids {
-    /// `pgpa_create_identifiers_for_planned_stmt`, over our levels: alias
-    /// (`eref`), occurrence among the level's entries of that alias, the
-    /// partition for inheritance members, and the level's plan name.
-    fn of(cat: &catalog::CatalogSnapshot, p: &crate::plan::Planned) -> Ids {
-        Ids::of_levels(cat, &p.levels, p.levels.len().saturating_sub(1))
-    }
-
-    /// [`Ids::of`] over `levels`, the statement's own level `top`.
-    fn of_levels(cat: &catalog::CatalogSnapshot, levels: &[crate::plan::Level], top: usize) -> Ids {
+    /// `pgpa_create_identifiers_for_planned_stmt`, over the tree's levels:
+    /// alias, occurrence among the level's entries of that alias, the
+    /// partition for inheritance members, and the level's plan name (none
+    /// for the statement's own).
+    fn of(tree: &PlanTree) -> Ids {
         let mut rids = Vec::new();
-        for (l, lev) in levels.iter().enumerate() {
+        for (l, lev) in tree.levels.iter().enumerate() {
             let mut seen: Vec<(String, i32)> = Vec::new();
-            for (i, rte) in lev.rtes.iter().enumerate() {
+            for (i, rte) in lev.rtable.iter().enumerate() {
                 let rti = i + 1;
-                let result = rte.result.then(|| "*RESULT*".to_string());
-                let Some(name) = rte.refname.as_ref().or(result.as_ref()) else {
+                let result = (rte.kind == RteKind::Result).then(|| "*RESULT*".to_string());
+                let Some(name) = rte.name.as_ref().or(result.as_ref()) else {
                     continue;
                 };
-                if rte.group {
+                if rte.kind == RteKind::Group {
                     continue;
                 }
-                let top_rti = table_top(cat, lev, rti);
+                let top_rti = table_top(lev, rti);
                 let (alias, part) = match (top_rti != rti).then_some(top_rti) {
                     Some(parent) => {
-                        let pn = lev.rtes.get(parent - 1).and_then(|r| r.refname.clone());
-                        let part = cat
-                            .rel(rte.relid)
-                            .map(|c| (nspname(cat, c.relnamespace), c.relname.clone()));
+                        let pn = lev.rte(parent).and_then(|r| r.name.clone());
+                        let part =
+                            (rte.relid != 0).then(|| (rte.nspname.clone(), rte.relname.clone()));
                         (pn.unwrap_or_else(|| name.clone()), part)
                     }
                     None => (name.clone(), None),
@@ -1277,7 +1328,9 @@ impl Ids {
                         alias,
                         occurrence,
                         part,
-                        plan: (l != top).then(|| lev.plan_name.clone()).flatten(),
+                        plan: (Some(l) != tree.top)
+                            .then(|| lev.plan_name.clone())
+                            .flatten(),
                     },
                 ));
             }
@@ -1296,16 +1349,11 @@ impl Ids {
         self.rids.iter().any(|(_, x)| x == r)
     }
 
-    /// The table of a relation identifier.
-    fn relid(&self, p: &crate::plan::Planned, r: &Rid) -> Option<storage::Oid> {
+    /// The range table entry of a relation identifier.
+    fn rte<'t>(&self, tree: &'t PlanTree, r: &Rid) -> Option<&'t LevelRte> {
         let ((l, rti), _) = self.rids.iter().find(|(_, x)| x == r)?;
-        Some(p.levels.get(*l)?.rtes.get(rti - 1)?.relid)
+        tree.levels.get(*l)?.rte(*rti)
     }
-}
-
-fn nspname(cat: &catalog::CatalogSnapshot, nsp: storage::Oid) -> String {
-    cat.namespace(nsp)
-        .map_or(String::new(), |n| n.nspname.clone())
 }
 
 /// What the generator found in the plan, per level.
@@ -1333,8 +1381,7 @@ struct Walk {
 }
 
 struct Gen<'a> {
-    cat: &'a catalog::CatalogSnapshot,
-    levels: &'a [crate::plan::Level],
+    levels: &'a [QueryLevel],
     ids: &'a Ids,
     w: Walk,
     /// Below an unflattened set operation of this level
@@ -1344,16 +1391,43 @@ struct Gen<'a> {
     append: Option<usize>,
 }
 
+fn is_append(p: &Plan) -> bool {
+    matches!(p.tag, NodeTag::Append | NodeTag::MergeAppend)
+}
+
+/// A scan of a table (what an inheritance member's scan can be).
+fn table_scan(p: &Plan) -> bool {
+    use NodeTag as N;
+    matches!(
+        p.tag,
+        N::SeqScan
+            | N::SampleScan
+            | N::IndexScan
+            | N::IndexOnlyScan
+            | N::BitmapHeapScan
+            | N::TidScan
+    ) || p.tag == N::ForeignScan && p.scanrelid > 0
+}
+
+/// A scan of one range table entry.
+fn rel_scan(p: &Plan) -> bool {
+    use NodeTag as N;
+    table_scan(p)
+        || matches!(
+            p.tag,
+            N::ValuesScan | N::FunctionScan | N::TableFuncScan | N::CteScan | N::WorkTableScan
+        )
+}
+
 /// An unflattened set operation's node (`pgpa_is_setop_parent`): a
 /// SetOp, RecursiveUnion, the Append of a UNION (no appendrel parent, no
 /// join relations) or its dummy.
 // ponytail: a partitionwise aggregate's Append passes too (stock tells
 // it by its empty relids); add a marker on Append if that case matters.
 fn setop_parent(p: &Plan) -> bool {
-    matches!(
-        p,
-        Plan::SetOp { .. } | Plan::RecursiveUnion { .. } | Plan::Dummy { upper: true, .. }
-    ) || matches!(p, Plan::Append { apprelid: 0, cols, .. } if cols.is_empty())
+    matches!(p.tag, NodeTag::SetOp | NodeTag::RecursiveUnion)
+        || p.tag == NodeTag::Result && p.upper
+        || is_append(p) && p.apprelid == 0 && p.joinrelids.is_empty()
 }
 
 /// A join tree node seen by the generator: a base relation or a join.
@@ -1375,25 +1449,10 @@ impl Jt {
 }
 
 impl Gen<'_> {
-    fn scan_rid(&self, p: &Plan, lvl: usize) -> Option<Rid> {
-        let rti = match p {
-            Plan::SeqScan { scanrelid, .. }
-            | Plan::IndexScan { scanrelid, .. }
-            | Plan::BitmapHeapScan { scanrelid, .. }
-            | Plan::TidScan { scanrelid, .. }
-            | Plan::ValuesScan { scanrelid, .. }
-            | Plan::FunctionScan { scanrelid, .. }
-            | Plan::TableFuncScan { scanrelid, .. }
-            | Plan::CteScan { scanrelid, .. }
-            | Plan::WorkTableScan { scanrelid, .. } => *scanrelid,
-            _ => return None,
-        };
-        self.ids.get(lvl, rti).cloned()
-    }
-
     /// Walk below a join (or at a level's top), returning the join tree
     /// of the relations it joins.
     fn tree(&mut self, p: &Plan, lvl: usize, under_gather: bool) -> Option<Jt> {
+        use NodeTag as N;
         if !self.setop && setop_parent(p) {
             self.setop = true;
             self.tree(p, lvl, under_gather);
@@ -1402,36 +1461,18 @@ impl Gen<'_> {
         }
         // (nothing to advise within a set operation, not even NO_GATHER)
         let gathered = under_gather || self.setop;
-        match p {
-            Plan::SeqScan { .. }
-            | Plan::IndexScan { .. }
-            | Plan::BitmapHeapScan { .. }
-            | Plan::TidScan { .. }
-            | Plan::ValuesScan { .. }
-            | Plan::FunctionScan { .. }
-            | Plan::TableFuncScan { .. }
-            | Plan::CteScan { .. }
-            | Plan::WorkTableScan { .. } => {
-                let r = self.scan_rid(p, lvl)?;
+        match p.tag {
+            _ if rel_scan(p) => {
+                let r = self.ids.get(lvl, p.scanrelid).cloned()?;
                 self.w.scanned.insert(lvl);
-                let (tag, idx) = match p {
-                    Plan::SeqScan { sample: None, .. } => (Some(Tag::SeqScan), None),
-                    Plan::IndexScan {
-                        index, index_only, ..
-                    } => {
-                        let idx = (self.cat.rel(index.indexid))
-                            .map(|c| (Some(nspname(self.cat, c.relnamespace)), c.relname.clone()));
-                        (
-                            Some(if *index_only {
-                                Tag::IndexOnlyScan
-                            } else {
-                                Tag::IndexScan
-                            }),
-                            idx,
-                        )
-                    }
-                    Plan::BitmapHeapScan { .. } => (Some(Tag::BitmapHeapScan), None),
-                    Plan::TidScan { .. } => (Some(Tag::TidScan), None),
+                let index =
+                    || (p.index.as_ref()).map(|i| (Some(i.nspname.clone()), i.relname.clone()));
+                let (tag, idx) = match p.tag {
+                    N::SeqScan => (Some(Tag::SeqScan), None),
+                    N::IndexScan => (Some(Tag::IndexScan), index()),
+                    N::IndexOnlyScan => (Some(Tag::IndexOnlyScan), index()),
+                    N::BitmapHeapScan => (Some(Tag::BitmapHeapScan), None),
+                    N::TidScan => (Some(Tag::TidScan), None),
                     _ => (None, None),
                 };
                 if let Some(t) = tag {
@@ -1455,26 +1496,11 @@ impl Gen<'_> {
                 }
                 Some(Jt::Rel(r))
             }
-            Plan::NestLoop {
-                outer,
-                inner,
-                jointype,
-                ..
-            }
-            | Plan::HashJoin {
-                outer,
-                inner,
-                jointype,
-                ..
-            }
-            | Plan::MergeJoin {
-                outer,
-                inner,
-                jointype,
-                ..
-            } => {
-                use parser::ast::JoinType as J;
-                let (tag, inner_plan) = self.join_method(p, inner);
+            N::NestLoop | N::HashJoin | N::MergeJoin => {
+                let [outer, inner] = &p.children[..] else {
+                    return None;
+                };
+                let (tag, inner_plan) = join_method(p, inner);
                 // pgpa_decompose_join: a semijoin made an inner join by
                 // making one side unique, or done as a semijoin
                 let feature = |unique: bool, semi: bool| match (unique, semi) {
@@ -1483,17 +1509,19 @@ impl Gen<'_> {
                     _ => None,
                 };
                 let o = self.tree(outer, lvl, gathered);
-                if let (Some(t), Some(o)) =
-                    (feature(sj_unique(outer), *jointype == J::RightSemi), &o)
-                {
+                if let (Some(t), Some(o)) = (
+                    feature(sj_unique(outer), p.jointype == Some(JoinType::RightSemi)),
+                    &o,
+                ) {
                     let mut rs = Vec::new();
                     flatten(o, &mut rs);
                     self.w.features.push((t, rs));
                 }
                 let i = self.tree(inner_plan, lvl, gathered);
-                if let (Some(t), Some(i)) =
-                    (feature(sj_unique(inner_plan), *jointype == J::Semi), &i)
-                {
+                if let (Some(t), Some(i)) = (
+                    feature(sj_unique(inner_plan), p.jointype == Some(JoinType::Semi)),
+                    &i,
+                ) {
                     let mut rs = Vec::new();
                     flatten(i, &mut rs);
                     self.w.features.push((t, rs));
@@ -1509,25 +1537,22 @@ impl Gen<'_> {
                 kids.push(i);
                 Some(Jt::Join(kids))
             }
-            Plan::Gather {
-                child,
-                single_copy,
-                merge,
-                ..
-            } => {
-                let t = self.tree(child, lvl, true);
+            N::Gather | N::GatherMerge => {
+                let t = self.tree(p.children.first()?, lvl, true);
                 // (single copy Gathers come from debug_parallel_query)
-                if !single_copy && let Some(t) = &t {
+                if !p.single_copy
+                    && let Some(t) = &t
+                {
                     let mut rs = Vec::new();
                     flatten(t, &mut rs);
-                    self.w.gathers.push((!merge.is_empty(), rs));
+                    self.w.gathers.push((p.tag == N::GatherMerge, rs));
                 }
                 t
             }
             // the scan of a level without FROM (its RTE_RESULT)
-            Plan::Result { child: None, .. } => {
+            N::Result if p.dummy.is_none() && !p.upper && p.children.is_empty() => {
                 let lev = self.levels.get(lvl)?;
-                let rti = lev.rtes.iter().position(|r| r.result)? + 1;
+                let rti = lev.rtable.iter().position(|r| r.kind == RteKind::Result)? + 1;
                 let r = self.ids.get(lvl, rti)?.clone();
                 if !gathered {
                     self.w.no_gather.push(r.clone());
@@ -1535,12 +1560,8 @@ impl Gen<'_> {
                 Some(Jt::Rel(r))
             }
             // a Result replacing a scan or join (no rows)
-            Plan::Dummy {
-                relids,
-                upper: false,
-                ..
-            } => {
-                let rs: Vec<Rid> = (relids.iter())
+            N::Result if p.dummy.is_some() => {
+                let rs: Vec<Rid> = (p.dummy.iter().flatten())
                     .filter_map(|&r| self.ids.get(lvl, r).cloned())
                     .collect();
                 if !gathered {
@@ -1556,26 +1577,21 @@ impl Gen<'_> {
             // the join problem above; each child its own problem, with no
             // query features from above (pgpa_walk_recursively's
             // extraplans)
-            Plan::Append {
-                children,
-                apprelid,
-                cols,
-                aware,
-                ..
-            } => {
-                let rs: Vec<Rid> = if *apprelid > 0 {
-                    self.ids.get(lvl, *apprelid).cloned().into_iter().collect()
+            N::Append | N::MergeAppend => {
+                let apprelid = p.apprelid;
+                let rs: Vec<Rid> = if apprelid > 0 {
+                    self.ids.get(lvl, apprelid).cloned().into_iter().collect()
                 } else {
-                    (cols.iter())
-                        .filter_map(|&r| self.ids.get(lvl, r as usize).cloned())
+                    (p.joinrelids.iter())
+                        .filter_map(|&r| self.ids.get(lvl, r).cloned())
                         .collect()
                 };
-                let table = *apprelid == 0
+                let table = apprelid == 0
                     || (self.levels.get(lvl))
-                        .and_then(|l| l.rtes.get(apprelid - 1))
+                        .and_then(|l| l.rte(apprelid))
                         .is_some_and(|r| r.relid != 0);
-                if *apprelid > 0 {
-                    self.merged_appends(children, lvl, *apprelid);
+                if apprelid > 0 {
+                    self.merged_appends(&p.children, lvl, apprelid);
                 }
                 if table && !rs.is_empty() {
                     self.w.partitionwise.push(rs.clone());
@@ -1584,8 +1600,8 @@ impl Gen<'_> {
                     self.w.no_gather.extend(rs.iter().cloned());
                 }
                 let saved = self.append.replace(lvl);
-                let first_partial = aware.unwrap_or(0);
-                for (i, c) in children.iter().enumerate() {
+                let first_partial = p.first_partial_plan.unwrap_or(0);
+                for (i, c) in p.children.iter().enumerate() {
                     // (a Parallel Append's non-partial children aren't
                     // partial paths: NO_GATHER for them too)
                     self.level(c, lvl, under_gather && i >= first_partial);
@@ -1598,27 +1614,22 @@ impl Gen<'_> {
                 }
             }
             // a set operation's output (no relation of its own)
-            Plan::SubqueryScan {
-                child, level: None, ..
-            } => self.tree(child, lvl, under_gather),
-            Plan::SubqueryScan {
-                child,
-                level,
-                scanrelid,
-                ..
-            } => {
+            N::SubqueryScan if p.subquery_level.is_none() => {
+                self.tree(p.children.first()?, lvl, under_gather)
+            }
+            N::SubqueryScan => {
                 // (a RESULT entry is our FROM-less subquery: stock's
                 // RTE_RESULT, no query level of its own)
                 let result = (self.levels.get(lvl))
-                    .and_then(|l| l.rtes.get(scanrelid - 1))
-                    .is_some_and(|r| r.refname.as_deref() == Some("*RESULT*"));
-                if !result {
+                    .and_then(|l| l.rte(p.scanrelid))
+                    .is_some_and(|r| r.name.as_deref() == Some("*RESULT*"));
+                if !result && let Some(child) = p.children.first() {
                     // (a set operation doesn't span a query level)
                     let setop = std::mem::take(&mut self.setop);
-                    self.level(child, level.unwrap_or(lvl), under_gather);
+                    self.level(child, p.subquery_level.unwrap_or(lvl), under_gather);
                     self.setop = setop;
                 }
-                let r = self.ids.get(lvl, *scanrelid)?.clone();
+                let r = self.ids.get(lvl, p.scanrelid)?.clone();
                 if !gathered {
                     self.w.no_gather.push(r.clone());
                 }
@@ -1626,7 +1637,7 @@ impl Gen<'_> {
             }
             _ => {
                 let mut found = None;
-                for c in crate::explain::same_level_children(p) {
+                for c in &p.children {
                     let t = self.tree(c, lvl, under_gather);
                     if found.is_none() {
                         found = t;
@@ -1635,22 +1646,6 @@ impl Gen<'_> {
                 found
             }
         }
-    }
-
-    /// A join's method tag and the plan of its inner relation (below any
-    /// Hash, Material or Memoize).
-    fn join_method<'p>(&self, j: &Plan, inner: &'p Plan) -> (Tag, &'p Plan) {
-        let (m, p) = join_tag(j, inner);
-        let tag = match m {
-            Jm::Merge => Tag::MergeJoinPlain,
-            Jm::MergeMat => Tag::MergeJoinMaterialize,
-            Jm::Nest => Tag::NestedLoopPlain,
-            Jm::NestMat => Tag::NestedLoopMaterialize,
-            Jm::NestMemoize => Tag::NestedLoopMemoize,
-            Jm::Hash => Tag::HashJoin,
-            Jm::Foreign => Tag::ForeignJoin,
-        };
-        (tag, p)
     }
 
     fn level(&mut self, p: &Plan, lvl: usize, gathered: bool) {
@@ -1667,15 +1662,8 @@ impl Gen<'_> {
             return;
         };
         let mut seen = Vec::new();
-        for c in children {
-            let rti = match c {
-                Plan::SeqScan { scanrelid, .. }
-                | Plan::IndexScan { scanrelid, .. }
-                | Plan::BitmapHeapScan { scanrelid, .. }
-                | Plan::TidScan { scanrelid, .. } => *scanrelid,
-                _ => continue,
-            };
-            for t in table_chain(self.cat, lev, rti, upto) {
+        for c in children.iter().filter(|c| table_scan(c)) {
+            for t in table_chain(lev, c.scanrelid, upto) {
                 if !seen.contains(&t) {
                     seen.push(t);
                 }
@@ -1691,26 +1679,42 @@ impl Gen<'_> {
     /// A partition's (or inheritance child's) topmost parent that is a
     /// table, for a scan.
     fn table_parent(&self, p: &Plan, lvl: usize) -> Option<usize> {
-        let rti = match p {
-            Plan::SeqScan { scanrelid, .. }
-            | Plan::IndexScan { scanrelid, .. }
-            | Plan::BitmapHeapScan { scanrelid, .. }
-            | Plan::TidScan { scanrelid, .. } => *scanrelid,
-            _ => return None,
-        };
-        let top = table_top(self.cat, self.levels.get(lvl)?, rti);
-        (top != rti).then_some(top)
+        if !table_scan(p) {
+            return None;
+        }
+        let top = table_top(self.levels.get(lvl)?, p.scanrelid);
+        (top != p.scanrelid).then_some(top)
     }
+}
+
+/// A join's method tag and the plan of its inner relation (below any
+/// Hash, Material or Memoize).
+fn join_method<'p>(j: &Plan, inner: &'p Plan) -> (Tag, &'p Plan) {
+    let (m, p) = join_tag(j, inner);
+    let tag = match m {
+        Jm::Merge => Tag::MergeJoinPlain,
+        Jm::MergeMat => Tag::MergeJoinMaterialize,
+        Jm::Nest => Tag::NestedLoopPlain,
+        Jm::NestMat => Tag::NestedLoopMaterialize,
+        Jm::NestMemoize => Tag::NestedLoopMemoize,
+        Jm::Hash => Tag::HashJoin,
+        Jm::Foreign => Tag::ForeignJoin,
+    };
+    (tag, p)
 }
 
 /// `pgpa_descend_any_unique` (through a merge join's Sort or a Gather):
 /// the side is made unique for a semijoin.
 fn sj_unique(mut p: &Plan) -> bool {
+    use NodeTag as N;
     loop {
-        p = match p {
-            Plan::Sort { child, .. } | Plan::Gather { child, .. } => child,
-            Plan::Unique { .. } => return true,
-            Plan::Agg { split, .. } => return *split == crate::nodes::AggSplit::Simple,
+        p = match p.tag {
+            N::Sort | N::IncrementalSort | N::Gather | N::GatherMerge => match p.children.first() {
+                Some(c) => c,
+                None => return false,
+            },
+            N::Unique => return true,
+            N::Agg => return p.simple_agg,
             _ => return false,
         }
     }
@@ -1819,45 +1823,30 @@ fn generate(w: &Walk) -> String {
 
 /// What EXPLAIN shows for pg_plan_advice (pg_plan_advice_explain_per_plan_hook):
 /// the supplied advice's feedback, and with PLAN_ADVICE the generated advice.
-pub(crate) fn explain(
-    ctx: &crate::QueryCtx,
-    p: &crate::plan::Planned,
-    subs: &[&crate::nodes::SubPlan],
-    sql: &str,
+fn explain(
+    tree: &PlanTree,
+    st: &State,
     plan_advice: bool,
-    executing: bool,
-    fb: &[u8],
+    always: bool,
 ) -> (Option<String>, Option<String>) {
-    let g = ctx.guc.guc();
-    if !g.is_loaded("pg_plan_advice") {
-        return (None, None);
-    }
-    // a prepared statement was planned outside EXPLAIN: no details kept
-    // unless always_store_advice_details (pgpa_planner_setup)
-    if executing && !g.bool("pg_plan_advice.always_store_advice_details") {
-        return (None, None);
-    }
-    let always = g.bool("pg_plan_advice.always_explain_supplied_advice");
-    drop(g);
-    let ids = Ids::of(ctx.catalog, p);
+    let ids = Ids::of(tree);
     let mut walker = Gen {
-        cat: ctx.catalog,
-        levels: &p.levels,
+        levels: &tree.levels,
         ids: &ids,
         w: Walk::default(),
         setop: false,
         append: None,
     };
-    let top = p.levels.len().saturating_sub(1);
-    walker.level(&p.plan, top, false);
-    for sp in subs {
-        walker.level(&sp.plan, sp.level, false);
+    let top = tree.top.unwrap_or(tree.level);
+    walker.level(&tree.plan, tree.level, false);
+    for (sp, l) in &tree.subplans {
+        walker.level(sp, *l, false);
     }
     // pgpa_classify_alternative_subplans: of plans (by name: a level we
     // planned twice is one) that are alternatives to one another, those
     // with no relation scanned were discarded; DO_NOT_SCAN their
     // relations when another one was chosen
-    let lv = &p.levels;
+    let lv = &tree.levels;
     let chosen = |name: &Option<String>| {
         (0..lv.len()).any(|l| lv[l].plan_name == *name && walker.w.scanned.contains(&l))
     };
@@ -1883,26 +1872,19 @@ pub(crate) fn explain(
             })
     };
     walker.w.no_gather.sort_by_key(pos);
-    walker
-        .w
-        .gathers
-        .iter_mut()
-        .for_each(|g| g.1.sort_by_key(pos));
+    (walker.w.gathers.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
     (walker.w.features.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
     (walker.w.joins.iter_mut()).for_each(|g| g.1.sort_by_key(pos));
     (walker.w.partitionwise.iter_mut()).for_each(|g| g.sort_by_key(pos));
     let generated = generate(&walker.w);
     let mut feedback = None;
-    if let Some(s) = supplied(ctx, sql)
-        && (always || plan_advice)
-        && let Ok(items) = parse(&s)
-        && !items.is_empty()
-    {
+    if (always || plan_advice) && st.supplied {
+        let fb = st.fb.borrow();
         let mut buf = String::new();
         let lines: Vec<&str> = generated.lines().collect();
-        let entries = trove(items);
+        let entries = &st.entries;
         let mut k = 0;
-        for e in &entries {
+        for e in entries {
             let mut rids = Vec::new();
             e.target.rids(&mut rids);
             // what planning found (scan advice: from the plan's relations)
@@ -1910,11 +1892,10 @@ pub(crate) fn explain(
                 match &e.target {
                     Target::Id(r, idx) if ids.has(r) => {
                         let inapplicable = idx.as_ref().is_some_and(|i| {
-                            ids.relid(p, r)
-                                .is_some_and(|rel| find_index(ctx.catalog, rel, i).is_none())
+                            (ids.rte(tree, r)).is_some_and(|x| find_index(&x.indexes, i).is_none())
                         });
                         (inapplicable as u8 * FB_INAPPLICABLE)
-                            | (scan_choice(&entries, r).is_none() as u8 * FB_CONFLICTING)
+                            | (scan_choice(entries, r).is_none() as u8 * FB_CONFLICTING)
                     }
                     _ => 0,
                 }
@@ -1963,6 +1944,27 @@ pub(crate) fn explain(
     (feedback, plan_advice.then_some(wrap(&generated)))
 }
 
+/// pg_plan_advice_explain_text_multiline: each line of `value` indented
+/// below the label in text format (nothing if empty).
+fn text_multiline(es: &mut dyn ExplainState, label: &str, value: &str) {
+    if es.format() != ExplainFormat::Text {
+        es.property_text(label, value);
+        return;
+    }
+    if value.is_empty() {
+        return;
+    }
+    es.indent_text();
+    es.append(&format!("{label}:\n"));
+    es.set_indent(es.indent() + 1);
+    for l in value.strip_suffix('\n').unwrap_or(value).split('\n') {
+        es.indent_text();
+        es.append(l);
+        es.append("\n");
+    }
+    es.set_indent(es.indent() - 1);
+}
+
 /// The generated advice wrapped as stock's output (`pgpa_maybe_linebreak`,
 /// wrap column 76): a possible break before each space between targets
 /// and after an item's closing parenthesis (not NO_GATHER's or
@@ -2005,77 +2007,48 @@ fn wrap(generated: &str) -> String {
     buf
 }
 
-/// The plan nodes the supplied advice disabled (their path's own
-/// `disabled_nodes`, for EXPLAIN's "Disabled: true"), found again from
-/// the finished plan with the planner's own tests: a scan not of the
-/// advised type, a join its order/method/semijoin advice denies, a
-/// Gather or Gather Merge the relation's gather advice forbids, and a
-/// non-partial scan or join of a relation that must be gathered.
-/// ponytail: recomputed, not carried on `Plan` (no per-node field).
-/// The nodes of `plan` (query level `level` among `levels`, the
-/// statement's own still being planned) the advice `entries` disables:
-/// a SubPlan's `disabled_nodes`.
-pub(crate) fn plan_disabled(
-    cat: &catalog::CatalogSnapshot,
-    levels: &[crate::plan::Level],
-    entries: &[Entry],
-    plan: &Plan,
-    level: usize,
-) -> u32 {
-    let ids = Ids::of_levels(cat, levels, usize::MAX);
-    let mut out = std::collections::HashSet::new();
-    let mut w = Off {
-        cat,
-        ids: &ids,
-        entries,
-        out: &mut out,
-        kid: false,
-    };
-    w.walk(plan, level, false);
-    out.len() as u32
-}
-
-pub(crate) fn disabled_nodes(
-    ctx: &crate::QueryCtx,
-    p: &crate::plan::Planned,
-    sql: &str,
-) -> std::collections::HashSet<*const Plan> {
-    let mut out = std::collections::HashSet::new();
-    if !ctx.guc.guc().is_loaded("pg_plan_advice") {
-        return out;
-    }
-    let Some(items) = supplied(ctx, sql).and_then(|s| parse(&s).ok()) else {
-        return out;
-    };
-    let mut entries = trove(items);
-    let ids = Ids::of(ctx.catalog, p);
-    let top = p.levels.len().saturating_sub(1);
-    // (inapplicable PARTITIONWISE advice, as the planner neutralized it:
-    // naming a relation that is no inheritance parent)
-    for ((l, rti), rid) in &ids.rids {
-        let parent = (p.levels[*l].members.values()).any(|(parent, _, _)| parent == rti);
-        if rid.part.is_none() && !parent {
-            for (k, _) in pw_inapplicable(&entries, rid) {
-                entries[k].disable();
+/// The plan nodes the supplied advice `entries` disabled (their path's
+/// own `disabled_nodes`, for EXPLAIN's "Disabled: true" and a SubPlan's
+/// count), found again from the finished plan with the planner's own
+/// tests: a scan not of the advised type, a join its order/method/semijoin
+/// advice denies, a Gather or Gather Merge the relation's gather advice
+/// forbids, and a non-partial scan or join of a relation that must be
+/// gathered.
+fn disabled_nodes(tree: &PlanTree, entries: &[Entry]) -> Vec<usize> {
+    let ids = Ids::of(tree);
+    let mut entries = entries.to_vec();
+    // (the statement's: inapplicable PARTITIONWISE advice, as the planner
+    // neutralized it, naming a relation that is no inheritance parent)
+    if tree.top.is_some() {
+        for ((l, rti), rid) in &ids.rids {
+            let parent = tree.levels[*l]
+                .rtable
+                .iter()
+                .any(|r| r.parent == Some(*rti));
+            if rid.part.is_none() && !parent {
+                for (k, _) in pw_inapplicable(&entries, rid) {
+                    entries[k].disable();
+                }
             }
         }
     }
+    let mut out = HashSet::new();
     let mut w = Off {
-        cat: ctx.catalog,
+        tree,
         ids: &ids,
         entries: &entries,
         out: &mut out,
         kid: false,
     };
-    w.walk(&p.plan, top, false);
-    out
+    w.walk(&tree.plan, tree.level, false);
+    out.into_iter().collect()
 }
 
 struct Off<'a> {
-    cat: &'a catalog::CatalogSnapshot,
+    tree: &'a PlanTree,
     ids: &'a Ids,
     entries: &'a [Entry],
-    out: &'a mut std::collections::HashSet<*const Plan>,
+    out: &'a mut HashSet<usize>,
     /// Below a partitionwise join's Append: its child joins join
     /// partitions.
     kid: bool,
@@ -2085,125 +2058,95 @@ impl Off<'_> {
     /// The relations below `p` at its level (inheritance members as
     /// their parent), marking the disabled nodes.
     fn walk(&mut self, p: &Plan, lvl: usize, gathered: bool) -> Vec<Rid> {
-        match p {
-            Plan::SeqScan {
-                scanrelid,
-                parallel,
-                ..
+        use NodeTag as N;
+        match p.tag {
+            N::SeqScan | N::SampleScan | N::TidScan => self.scan(p, lvl, p.parallel_aware),
+            N::ForeignScan if p.scanrelid > 0 => self.scan(p, lvl, p.parallel_aware),
+            N::IndexScan | N::IndexOnlyScan | N::BitmapHeapScan => self.scan(p, lvl, gathered),
+            N::ValuesScan | N::FunctionScan | N::TableFuncScan | N::CteScan | N::WorkTableScan => {
+                self.ids
+                    .get(lvl, p.scanrelid)
+                    .cloned()
+                    .into_iter()
+                    .collect()
             }
-            | Plan::TidScan {
-                scanrelid,
-                parallel,
-                ..
-            } => self.scan(p, lvl, *scanrelid, *parallel > 0),
-            Plan::IndexScan { scanrelid, .. } | Plan::BitmapHeapScan { scanrelid, .. } => {
-                self.scan(p, lvl, *scanrelid, gathered)
-            }
-            Plan::ValuesScan { scanrelid, .. }
-            | Plan::FunctionScan { scanrelid, .. }
-            | Plan::TableFuncScan { scanrelid, .. }
-            | Plan::CteScan { scanrelid, .. }
-            | Plan::WorkTableScan { scanrelid, .. } => {
-                self.ids.get(lvl, *scanrelid).cloned().into_iter().collect()
-            }
-            Plan::NestLoop {
-                outer,
-                inner,
-                jointype,
-                ..
-            }
-            | Plan::HashJoin {
-                outer,
-                inner,
-                jointype,
-                ..
-            }
-            | Plan::MergeJoin {
-                outer,
-                inner,
-                jointype,
-                ..
-            } => {
+            N::NestLoop | N::HashJoin | N::MergeJoin => {
+                let [outer, inner] = &p.children[..] else {
+                    return Vec::new();
+                };
                 let o = self.walk(outer, lvl, gathered);
                 let (m, ip) = join_tag(p, inner);
                 let i = self.walk(ip, lvl, gathered);
                 let all: Vec<Rid> = o.iter().chain(&i).cloned().collect();
                 if !o.is_empty() && !i.is_empty() {
-                    let e = join_effect(self.entries, &o, &i, *jointype);
+                    let jt = p.jointype.unwrap_or(JoinType::Inner);
+                    let e = join_effect(self.entries, &o, &i, jt);
                     let (gdeny, pw, _) = joinrel_deny(self.entries, &all);
                     let nonpartial = !gathered && gdeny & PGS_NONPARTIAL != 0;
                     if e.deny || e.only.is_some_and(|j| j != m) || nonpartial || pw > 0 {
-                        self.out.insert(p);
+                        self.out.insert(p.id);
                     }
                 }
                 all
             }
-            Plan::Gather {
-                child,
-                merge,
-                single_copy,
-                ..
-            } => {
+            N::Gather | N::GatherMerge => {
+                let Some(child) = p.children.first() else {
+                    return Vec::new();
+                };
                 let rs = self.walk(child, lvl, true);
-                if !single_copy && !rs.is_empty() {
+                if !p.single_copy && !rs.is_empty() {
                     let deny = match &rs[..] {
                         [r] => scan_gather_deny(self.entries, r).0,
                         _ => joinrel_deny(self.entries, &rs).0,
                     };
-                    let bit = if merge.is_empty() {
+                    let bit = if p.tag == N::Gather {
                         PGS_GATHER
                     } else {
                         PGS_GATHER_MERGE
                     };
                     if deny & bit != 0 {
-                        self.out.insert(p);
+                        self.out.insert(p.id);
                     }
                 }
                 rs
             }
-            Plan::SubqueryScan {
-                child,
-                level,
-                scanrelid,
-                ..
-            } => {
+            N::SubqueryScan => {
                 let kid = std::mem::take(&mut self.kid);
-                self.walk(child, level.unwrap_or(lvl), false);
+                if let Some(c) = p.children.first() {
+                    self.walk(c, p.subquery_level.unwrap_or(lvl), false);
+                }
                 self.kid = kid;
-                self.ids.get(lvl, *scanrelid).cloned().into_iter().collect()
+                self.ids
+                    .get(lvl, p.scanrelid)
+                    .cloned()
+                    .into_iter()
+                    .collect()
             }
             // an appendrel's scan: the parent's relation
-            Plan::Append {
-                children, apprelid, ..
-            } if *apprelid > 0 => {
-                for c in children {
+            N::Append | N::MergeAppend if p.apprelid > 0 => {
+                for c in &p.children {
                     self.walk(c, lvl, gathered);
                 }
-                self.ids.get(lvl, *apprelid).cloned().into_iter().collect()
+                self.ids.get(lvl, p.apprelid).cloned().into_iter().collect()
             }
             // a partitionwise join: disabled by advice against it
-            Plan::Append {
-                children,
-                apprelid: 0,
-                cols,
-                ..
-            } if !cols.is_empty() => {
+            N::Append | N::MergeAppend if !p.joinrelids.is_empty() => {
                 let kid = std::mem::replace(&mut self.kid, true);
-                for c in children {
+                for c in &p.children {
                     self.walk(c, lvl, gathered);
                 }
                 self.kid = kid;
-                let rs: Vec<Rid> = (cols.iter())
-                    .filter_map(|&r| self.ids.get(lvl, r as usize).cloned())
+                let rs: Vec<Rid> = (p.joinrelids.iter())
+                    .filter_map(|&r| self.ids.get(lvl, r).cloned())
                     .collect();
                 if !kid && joinrel_deny(self.entries, &rs).1 < 0 {
-                    self.out.insert(p);
+                    self.out.insert(p.id);
                 }
                 rs
             }
             _ => {
                 let mut rs: Vec<Rid> = Vec::new();
-                for c in crate::explain::same_level_children(p) {
+                for c in &p.children {
                     for r in self.walk(c, lvl, gathered) {
                         if !rs.contains(&r) {
                             rs.push(r);
@@ -2215,40 +2158,30 @@ impl Off<'_> {
         }
     }
 
-    fn scan(&mut self, p: &Plan, lvl: usize, rti: usize, partial: bool) -> Vec<Rid> {
-        let Some(rid) = self.ids.get(lvl, rti) else {
+    fn scan(&mut self, p: &Plan, lvl: usize, partial: bool) -> Vec<Rid> {
+        use NodeTag as N;
+        let Some(rid) = self.ids.get(lvl, p.scanrelid) else {
             return Vec::new();
         };
         if let Some((tag, index)) = scan_choice(self.entries, rid) {
-            let relid = match p {
-                Plan::SeqScan { relid, .. }
-                | Plan::IndexScan { relid, .. }
-                | Plan::BitmapHeapScan { relid, .. }
-                | Plan::TidScan { relid, .. } => *relid,
-                _ => 0,
-            };
-            let follows = match (tag, p) {
-                (Tag::SeqScan, Plan::SeqScan { .. })
-                | (Tag::BitmapHeapScan, Plan::BitmapHeapScan { .. })
-                | (Tag::TidScan, Plan::TidScan { .. }) => true,
-                (
-                    Tag::IndexScan | Tag::IndexOnlyScan,
-                    Plan::IndexScan {
-                        index: spec,
-                        index_only,
-                        ..
-                    },
-                ) => {
-                    *index_only == (tag == Tag::IndexOnlyScan)
-                        && index.and_then(|i| find_index(self.cat, relid, i)) == Some(spec.indexid)
+            let indexes = (self.tree.levels.get(lvl))
+                .and_then(|l| l.rte(p.scanrelid))
+                .map_or(&[][..], |r| &r.indexes[..]);
+            let found = index.and_then(|i| find_index(indexes, i));
+            let follows = match (tag, p.tag) {
+                (Tag::SeqScan, N::SeqScan | N::SampleScan | N::ForeignScan)
+                | (Tag::BitmapHeapScan, N::BitmapHeapScan)
+                | (Tag::TidScan, N::TidScan) => true,
+                (Tag::IndexScan | Tag::IndexOnlyScan, N::IndexScan | N::IndexOnlyScan) => {
+                    (p.tag == N::IndexOnlyScan) == (tag == Tag::IndexOnlyScan)
+                        && found.is_some_and(|o| p.index.as_ref().is_some_and(|i| i.oid == o))
                 }
                 _ => false,
             };
             // (a missing index: inapplicable, not enforced)
-            let applies = !matches!(tag, Tag::IndexScan | Tag::IndexOnlyScan)
-                || index.is_some_and(|i| find_index(self.cat, relid, i).is_some());
+            let applies = !matches!(tag, Tag::IndexScan | Tag::IndexOnlyScan) || found.is_some();
             if applies && !follows {
-                self.out.insert(p);
+                self.out.insert(p.id);
             }
         }
         // the identifier joins and gathers know it by: the parent's (a
@@ -2258,7 +2191,7 @@ impl Off<'_> {
             ..rid.clone()
         };
         if !partial && scan_gather_deny(self.entries, &rid).0 & PGS_NONPARTIAL != 0 {
-            self.out.insert(p);
+            self.out.insert(p.id);
         }
         vec![rid]
     }
@@ -2269,30 +2202,23 @@ impl Off<'_> {
 /// (`pgpa_is_scan_level_materialize`: the planner adds one only for a
 /// sampling method not repeatable across scans).
 fn join_tag<'p>(j: &Plan, inner: &'p Plan) -> (Jm, &'p Plan) {
-    if let Plan::Material { child, .. } = inner
-        && matches!(
-            &**child,
-            Plan::SeqScan {
-                sample: Some(_),
-                ..
-            }
-        )
-    {
-        return (
-            match j {
-                Plan::MergeJoin { .. } => Jm::Merge,
-                _ => Jm::Nest,
-            },
-            inner,
-        );
+    use NodeTag as N;
+    let child = inner.children.first();
+    if inner.tag == N::Material && child.is_some_and(|c| c.tag == N::SampleScan) {
+        let m = if j.tag == N::MergeJoin {
+            Jm::Merge
+        } else {
+            Jm::Nest
+        };
+        return (m, inner);
     }
-    match (j, inner) {
-        (Plan::HashJoin { .. }, Plan::Hash { child, .. }) => (Jm::Hash, child),
-        (Plan::HashJoin { .. }, _) => (Jm::Hash, inner),
-        (Plan::MergeJoin { .. }, Plan::Material { child, .. }) => (Jm::MergeMat, child),
-        (Plan::MergeJoin { .. }, _) => (Jm::Merge, inner),
-        (_, Plan::Material { child, .. }) => (Jm::NestMat, child),
-        (_, Plan::Memoize { child, .. }) => (Jm::NestMemoize, child),
+    match (j.tag, inner.tag, child) {
+        (N::HashJoin, N::Hash, Some(c)) => (Jm::Hash, c),
+        (N::HashJoin, _, _) => (Jm::Hash, inner),
+        (N::MergeJoin, N::Material, Some(c)) => (Jm::MergeMat, c),
+        (N::MergeJoin, _, _) => (Jm::Merge, inner),
+        (_, N::Material, Some(c)) => (Jm::NestMat, c),
+        (_, N::Memoize, Some(c)) => (Jm::NestMemoize, c),
         _ => (Jm::Nest, inner),
     }
 }
@@ -2400,16 +2326,201 @@ fn would_advise(lines: &[&str], e: &Entry) -> bool {
 }
 
 /// `pg_plan_advice.advice`'s check hook.
-pub(crate) fn check_advice(_: &guc::Guc, v: &mut guc::Val) -> Result<(), guc::HookErr> {
-    let guc::Val::Str(Some(s)) = v else {
-        return Ok(());
-    };
-    match parse(s) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(guc::HookErr::detail(errors::Msg {
-            id: "Could not parse advice: %s",
-            args: errors::args![e],
-        })),
+fn check_advice(_: &GucCheck, s: &str) -> std::result::Result<(), GucCheckError> {
+    parse(s)
+        .map(|_| ())
+        .map_err(|e| GucCheckError::detail("Could not parse advice: %s", ext::args![e]))
+}
+
+// --- the hooks (pgpa_planner.c, pg_plan_advice.c) ---
+
+struct PlanAdvice;
+static PLAN_ADVICE: PlanAdvice = PlanAdvice;
+
+/// A planning's state (`pgpa_planner_state`), kept with the plan.
+struct State {
+    /// The trove: the scan entries (`nscan` of them), then join and rel
+    /// entries.
+    entries: Vec<Entry>,
+    nscan: usize,
+    /// The feedback the planner recorded on the join and rel entries
+    /// (`FB_*`).
+    fb: RefCell<Vec<u8>>,
+    /// Keep the details for EXPLAIN (`generate_advice_feedback`).
+    store: bool,
+    /// Advice was supplied (items, even ones the trove drops).
+    supplied: bool,
+}
+
+impl State {
+    fn scan(&self) -> &[Entry] {
+        &self.entries[..self.nscan]
+    }
+
+    fn join(&self) -> &[Entry] {
+        &self.entries[self.nscan..]
+    }
+
+    fn note(&self, flags: &[(usize, u8)]) {
+        let mut fb = self.fb.borrow_mut();
+        for &(k, f) in flags {
+            fb[k] |= f;
+        }
+    }
+
+    /// The join entries as the join search of `level` applies them, and
+    /// the identifiers of each set of relations.
+    #[allow(clippy::type_complexity)]
+    fn join_search(
+        &self,
+        level: &QueryLevel,
+        sets: &[&[usize]],
+    ) -> (Vec<Entry>, Vec<Vec<Option<Rid>>>) {
+        let rids = join_rids(level);
+        let entries = join_entries(self.join(), level, &rids);
+        let ids = (sets.iter())
+            .map(|s| s.iter().map(|x| rids.get(x).cloned()).collect())
+            .collect();
+        (entries, ids)
+    }
+}
+
+/// `PGS_*` of a join method.
+fn jm_mask(m: Jm) -> u64 {
+    match m {
+        Jm::Foreign => pgs::FOREIGNJOIN,
+        Jm::Merge => pgs::MERGEJOIN_PLAIN,
+        Jm::MergeMat => pgs::MERGEJOIN_MATERIALIZE,
+        Jm::Nest => pgs::NESTLOOP_PLAIN,
+        Jm::NestMat => pgs::NESTLOOP_MATERIALIZE,
+        Jm::NestMemoize => pgs::NESTLOOP_MEMOIZE,
+        Jm::Hash => pgs::HASHJOIN,
+    }
+}
+
+impl PlannerHook for PlanAdvice {
+    // matches contrib/pg_plan_advice/pgpa_planner.c pgpa_planner_setup
+    fn setup(&self, cx: &dyn Cx, s: &PlannerSetup) -> ext::Result<Option<Box<dyn Planning>>> {
+        let store = s.explain || guc_on(cx, "pg_plan_advice.always_store_advice_details")?;
+        let items = (supplied(cx, s.query_id)?)
+            .and_then(|a| parse(&a).ok())
+            .unwrap_or_default();
+        if items.is_empty() && !store {
+            return Ok(None);
+        }
+        let supplied = !items.is_empty();
+        let entries = trove(items);
+        let nscan = entries.iter().filter(|e| e.tag.is_scan()).count();
+        let fb = RefCell::new(vec![0; entries.len() - nscan]);
+        Ok(Some(Box::new(State {
+            entries,
+            nscan,
+            fb,
+            store,
+            supplied,
+        })))
+    }
+}
+
+impl Planning for State {
+    // matches contrib/pg_plan_advice/pgpa_planner.c pgpa_planner_apply_scan_advice
+    fn base_rel(&self, level: &QueryLevel, rti: usize) -> RelStrategy {
+        let mut st = RelStrategy::default();
+        let Some(rid) = level_rids(level).remove(&rti) else {
+            return st;
+        };
+        let rte = level.rte(rti);
+        let indexes = rte.map_or(&[][..], |r| &r.indexes[..]);
+        if let Some((scan, off)) = scan_advice_for(self.scan(), &rid, indexes) {
+            st.pgs_mask = (pgs::ALL & !pgs::SCAN_ANY) | scan;
+            st.disabled_indexes = off;
+        }
+        if !self.join().is_empty() {
+            let (deny, discard, flags) = scan_gather_deny(self.join(), &rid);
+            self.note(&flags);
+            if rte.is_some_and(|r| !r.inh) {
+                self.note(&pw_inapplicable(self.join(), &rid));
+            }
+            st.pgs_mask &= !deny;
+            st.discard_partial_paths = discard;
+        }
+        st
+    }
+
+    // matches contrib/pg_plan_advice/pgpa_planner.c pgpa_planner_apply_joinrel_advice
+    fn join_rel(&self, level: &QueryLevel, relids: &[usize]) -> u64 {
+        if self.join().is_empty() {
+            return pgs::ALL;
+        }
+        let (entries, ids) = self.join_search(level, &[relids]);
+        let rids: Vec<Rid> = ids[0].iter().flatten().cloned().collect();
+        let (deny, pw, flags) = joinrel_deny(&entries, &rids);
+        self.note(&flags);
+        let mask = pgs::ALL & !deny;
+        match pw {
+            1 => mask & !pgs::JOIN_ANY,
+            -1 => mask & !(pgs::APPEND | pgs::MERGE_APPEND),
+            _ => mask,
+        }
+    }
+
+    // matches contrib/pg_plan_advice/pgpa_planner.c pgpa_planner_apply_join_path_advice
+    fn join_path(&self, level: &QueryLevel, outer: &[usize], inner: &[usize], jt: JoinType) -> u64 {
+        if self.join().is_empty() {
+            return pgs::ALL;
+        }
+        let (entries, ids) = self.join_search(level, &[outer, inner]);
+        let mut ids = ids
+            .into_iter()
+            .map(|v| v.into_iter().collect::<Option<Vec<_>>>());
+        let (Some(Some(o)), Some(Some(i))) = (ids.next(), ids.next()) else {
+            return pgs::ALL;
+        };
+        let e = join_effect(&entries, &o, &i, jt);
+        self.note(&e.flags);
+        match (e.deny, e.only) {
+            (true, _) => pgs::ALL & !pgs::JOIN_ANY,
+            (_, Some(m)) => pgs::ALL & !(pgs::JOIN_ANY & !jm_mask(m)),
+            _ => pgs::ALL,
+        }
+    }
+
+    fn disabled_nodes(&self, tree: &PlanTree) -> Vec<usize> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        disabled_nodes(tree, &self.entries)
+    }
+}
+
+impl ExplainHook for PlanAdvice {
+    // matches contrib/pg_plan_advice/pg_plan_advice.c pg_plan_advice_explain_per_plan_hook
+    fn per_plan(
+        &self,
+        cx: &dyn Cx,
+        es: &mut dyn ExplainState,
+        stmt: &dyn PlannedStmt,
+    ) -> ext::Result<()> {
+        // (a prepared statement planned outside EXPLAIN keeps no details
+        // unless always_store_advice_details)
+        let Some(st) = (stmt.extension_state("pg_plan_advice"))
+            .and_then(|s| (s as &dyn Any).downcast_ref::<State>())
+            .filter(|s| s.store)
+        else {
+            return Ok(());
+        };
+        let Some(tree) = stmt.plan_tree() else {
+            return Ok(());
+        };
+        let always = guc_on(cx, "pg_plan_advice.always_explain_supplied_advice")?;
+        let (fb, generated) = explain(&tree, st, es.option("plan_advice"), always);
+        if let Some(fb) = fb {
+            text_multiline(es, "Supplied Plan Advice", &fb);
+        }
+        if let Some(g) = generated {
+            text_multiline(es, "Generated Plan Advice", &g);
+        }
+        Ok(())
     }
 }
 

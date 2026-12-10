@@ -159,44 +159,19 @@ pub struct Env<'a> {
     /// Inheritance children lists kept from before a lock wait
     /// (`lockcmds::inh_members`).
     pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
-    /// pg_plan_advice scan advice (`pgpa_planner_apply_scan_advice`).
-    pub scan_entries: Vec<crate::plan_advice::Entry>,
-    /// pg_plan_advice join order, join method, semijoin, gather and
-    /// partitionwise advice.
-    pub join_advice: Vec<crate::plan_advice::Entry>,
-    /// The feedback flags planning set on `join_advice`'s entries
-    /// (`plan_advice::FB_*`; shared by the clones of the planning).
-    pub advice_fb: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    /// The planner hooks of this planning (`planner_setup_hook`'s).
+    pub planner_hooks: crate::modules::PlannerState,
     /// The session, for foreign tables' remote estimates
     /// (postgres_fdw's `use_remote_estimate`).
     pub fdw: Option<std::rc::Rc<crate::fdw::PlanCx<'a>>>,
 }
 
-impl Env<'_> {
-    /// Record planner feedback on `join_advice` entries.
-    pub(crate) fn note_advice(&self, flags: &[(usize, u8)]) {
-        if flags.is_empty() {
-            return;
-        }
-        let mut fb = self.advice_fb.borrow_mut();
-        fb.resize(self.join_advice.len(), 0);
-        for &(k, f) in flags {
-            fb[k] |= f;
-        }
-    }
-}
-
-/// The scan a pg_plan_advice scan tag asks for: other paths of the table
-/// get a disabled node.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ScanAdvice {
-    Seq,
-    Index(Oid),
-    IndexOnly(Oid),
-    Bitmap,
-    Tid,
-    /// DO_NOT_SCAN: every path is disabled.
-    None,
+/// The scan strategies planner hooks leave a table (`pgs_mask`'s scan
+/// bits, `IndexOptInfo.disabled`): other paths get a disabled node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanAdvice {
+    pub mask: u64,
+    pub disabled_indexes: Vec<Oid>,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -274,9 +249,7 @@ impl<'a> Env<'a> {
             fold: None,
             temp_nsp: None,
             inh_pins: Default::default(),
-            scan_entries: Vec::new(),
-            join_advice: Vec::new(),
-            advice_fb: Default::default(),
+            planner_hooks: Default::default(),
             fdw: None,
         }
     }
@@ -344,9 +317,9 @@ pub(crate) struct Want {
     /// query pathkeys it can sort on, as its own equivalence class
     /// members (`generate_useful_gather_paths`); `None`: `pathkeys`.
     pub gather: Option<Vec<PathKey>>,
-    /// The gather bits pg_plan_advice clears from the relation's
-    /// `pgs_mask` (`plan_advice::PGS_GATHER` ...).
-    pub advice_deny: u8,
+    /// The Gather bits planner hooks clear from the relation's
+    /// `pgs_mask` (`pgs::GATHER` ...).
+    pub advice_deny: u64,
 }
 
 /// The table to scan (a `RelOptInfo`'s inputs).
@@ -367,7 +340,7 @@ pub(crate) struct ScanRel<'q> {
     /// the security level of the query's own quals.
     pub security: &'q [Expr],
     pub qual_level: usize,
-    /// Its pg_plan_advice scan advice.
+    /// The scan strategies planner hooks leave it.
     pub advice: Option<ScanAdvice>,
     /// The quals that compute this relation's PlaceHolderVars (see
     /// `Planner::phv_quals`): no index or TID conditions.
@@ -541,7 +514,7 @@ struct Rel<'a, 'q> {
     /// `ppi_clauses` are index conditions only).
     ec_clauses: Vec<(Expr, usize)>,
     par: Parallel,
-    /// The table's pg_plan_advice scan advice.
+    /// The scan strategies planner hooks leave the table.
     advice: Option<ScanAdvice>,
     /// Its expression index statistics are usable (`Env::expr_stats_denied`).
     expr_stats: bool,
@@ -667,7 +640,7 @@ fn rel_paths_ex<T>(
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
         par: env.par,
-        advice: r.advice,
+        advice: r.advice.clone(),
         expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
     };
@@ -721,7 +694,7 @@ pub(crate) fn param_path(
         security: r.security,
         qual_level: r.qual_level,
         phv_quals: r.phv_quals.clone(),
-        advice: r.advice,
+        advice: r.advice.clone(),
     };
     let want = Want::default();
     rel_paths_ex(
@@ -767,7 +740,7 @@ pub(crate) fn child_param_path(
         security: r.security,
         qual_level: r.qual_level,
         phv_quals: r.phv_quals.clone(),
-        advice: r.advice,
+        advice: r.advice.clone(),
     };
     let want = Want::default();
     rel_paths_ex(
@@ -1600,15 +1573,15 @@ impl Rel<'_, '_> {
     }
 
     fn add_path(&self, list: &mut Vec<Path>, mut p: Path) {
-        use crate::plan_advice::{PGS_GATHER, PGS_GATHER_MERGE, PGS_NONPARTIAL};
+        use ext::hooks::pgs::{CONSIDER_NONPARTIAL as PGS_NONPARTIAL, GATHER, GATHER_MERGE};
         let deny = self.want.advice_deny;
         let gather_off = match &p.kind {
-            Kind::Gather(_) => deny & PGS_GATHER != 0,
-            Kind::GatherMerge(_) => deny & PGS_GATHER_MERGE != 0 || !self.en.gathermerge,
+            Kind::Gather(_) => deny & GATHER != 0,
+            Kind::GatherMerge(_) => deny & GATHER_MERGE != 0 || !self.en.gathermerge,
             _ => p.workers == 0 && deny & PGS_NONPARTIAL != 0,
         };
         // (a Gather's own bit, plus its partial scan's)
-        let scan_off = self.advice.is_some_and(|a| !self.follows(&p.kind, a));
+        let scan_off = (self.advice.as_ref()).is_some_and(|a| !self.follows(&p.kind, a));
         p.disabled += match p.kind {
             Kind::Gather(_) | Kind::GatherMerge(_) => gather_off as u32 + scan_off as u32,
             _ => (gather_off || scan_off) as u32,
@@ -1616,18 +1589,22 @@ impl Rel<'_, '_> {
         add_path(list, p, self.consider_startup);
     }
 
-    /// The path is the scan `a` asks for (pgpa_planner.c).
-    fn follows(&self, k: &Kind, a: ScanAdvice) -> bool {
-        match (k, a) {
-            (Kind::Gather(p) | Kind::GatherMerge(p), _) => self.follows(&p.kind, a),
-            (Kind::Seq, ScanAdvice::Seq)
-            | (Kind::Bitmap(_), ScanAdvice::Bitmap)
-            | (Kind::Tid(..), ScanAdvice::Tid) => true,
-            (Kind::Index(ip), ScanAdvice::Index(o)) => !ip.only && self.indexes[ip.index].oid == o,
-            (Kind::Index(ip), ScanAdvice::IndexOnly(o)) => {
-                ip.only && self.indexes[ip.index].oid == o
+    /// The path is of a strategy `a` leaves.
+    fn follows(&self, k: &Kind, a: &ScanAdvice) -> bool {
+        use ext::hooks::pgs;
+        let on = |bit: u64| a.mask & bit != 0;
+        match k {
+            Kind::Gather(p) | Kind::GatherMerge(p) => self.follows(&p.kind, a),
+            Kind::Seq => on(pgs::SEQSCAN),
+            Kind::Bitmap(_) => on(pgs::BITMAPSCAN),
+            Kind::Tid(..) => on(pgs::TIDSCAN),
+            Kind::Index(ip) => {
+                on(if ip.only {
+                    pgs::INDEXONLYSCAN
+                } else {
+                    pgs::INDEXSCAN
+                }) && !a.disabled_indexes.contains(&self.indexes[ip.index].oid)
             }
-            _ => false,
         }
     }
 

@@ -1800,7 +1800,7 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
     if let Some(est) = glob_estimator(g) {
         sp.cost = est.subplan_cost(&sp);
     }
-    sp.disabled = advice_disabled(g, &sp.plan, level);
+    sp.disabled = hooks_disabled(g, &sp.plan, level);
     // a correlated EXISTS: also as a hashed ANY, if it converts and its
     // rows fit in hash_mem; setrefs picks one (choose_alternatives)
     if let Some(sub) = simple
@@ -1834,21 +1834,15 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>, top: bool) -> Re
     Ok(())
 }
 
-/// The nodes of finished level `level`'s plan pg_plan_advice disables
-/// (a SubPlan's `disabled_nodes`). ponytail: advice only, not the
+/// The nodes of finished level `level`'s plan the planner hooks disabled
+/// (a SubPlan's `disabled_nodes`). ponytail: the hooks' only, not the
 /// enable_* GUCs'; add `tree_disabled` if an alternative choice needs them.
-fn advice_disabled(g: &Glob, plan: &Plan, level: usize) -> u32 {
-    let Some(env) = g
-        .env
-        .filter(|e| !e.scan_entries.is_empty() || !e.join_advice.is_empty())
-    else {
+fn hooks_disabled(g: &Glob, plan: &Plan, level: usize) -> u32 {
+    let Some(env) = g.env.filter(|e| !e.planner_hooks.is_empty()) else {
         return 0;
     };
-    let entries: Vec<_> = (env.scan_entries.iter())
-        .chain(&env.join_advice)
-        .cloned()
-        .collect();
-    crate::plan_advice::plan_disabled(g.cat, &g.done_levels, &entries, plan, level)
+    let (tree, ptrs) = crate::explain::plan_tree(g.cat, &g.done_levels, None, plan, level, &[]);
+    crate::modules::disabled_nodes(&env.planner_hooks, &tree, &ptrs).len() as u32
 }
 
 /// An estimator of the finished query levels' plans (with costs only).
@@ -8775,8 +8769,8 @@ impl Planner<'_, '_> {
             scans.as_mut(),
         )?;
         // generate_useful_gather_paths: a Gather over the cheapest partial
-        // path, if cheaper than the plain Append (pg_plan_advice: none
-        // for NO_GATHER; the one its gather advice leaves enabled)
+        // path, if cheaper than the plain Append (planner hooks: none
+        // when they discard partial paths; the one they leave enabled)
         let (deny, discard) = self.gather_advice(rti, false);
         if let Some(p) = partial.filter(|_| !discard) {
             if matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti) {
@@ -8791,8 +8785,8 @@ impl Planner<'_, '_> {
             };
             let pair = [cands[0].clone(), gather];
             let off = (
-                deny & crate::plan_advice::PGS_NONPARTIAL != 0,
-                deny & crate::plan_advice::PGS_GATHER != 0,
+                deny & ext::hooks::pgs::CONSIDER_NONPARTIAL != 0,
+                deny & ext::hooks::pgs::GATHER != 0,
             );
             let pick = match off {
                 (a, g) if a != g => a as usize,
@@ -9142,8 +9136,8 @@ impl Planner<'_, '_> {
                                 phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
                                 advice: self.scan_advice(rti, *relid),
                             };
-                            // pg_plan_advice's gather advice; NO_GATHER
-                            // discards the partial paths
+                            // the planner hooks' Gather strategies and
+                            // partial paths
                             let (deny, discard) = self.gather_advice(rti, true);
                             let consider = consider && !discard;
                             let mut w = want.clone().unwrap_or_default();
@@ -10926,34 +10920,42 @@ pub(crate) fn setop_plan_typmods(op: &SetOperationStmt) -> Vec<i32> {
 }
 
 impl Planner<'_, '_> {
-    /// pg_plan_advice's gather advice for base relation `rti` of this
-    /// level: the gather bits it clears, whether its partial paths go
-    /// (NO_GATHER). `plain`: no inheritance parent (PARTITIONWISE advice
-    /// naming it is inapplicable).
-    pub(super) fn gather_advice(&self, rti: usize, plain: bool) -> (u8, bool) {
-        let Some(env) = self.g.env.filter(|e| !e.join_advice.is_empty()) else {
-            return (0, false);
-        };
-        let Some(rid) = crate::plan_advice::level_rids(self.q, self.g.plan_name()).remove(&rti)
-        else {
-            return (0, false);
-        };
-        let (d, discard, flags) = crate::plan_advice::scan_gather_deny(&env.join_advice, &rid);
-        env.note_advice(&flags);
-        if plain {
-            env.note_advice(&crate::plan_advice::pw_inapplicable(&env.join_advice, &rid));
-        }
-        (d, discard)
+    /// What the planner hooks leave base relation `rti` of this level
+    /// (`build_simple_rel_hook`); `inh`: whether it is expanded as an
+    /// inheritance parent, if known.
+    fn rel_strategy(&self, rti: usize, inh: Option<bool>) -> Option<ext::hooks::RelStrategy> {
+        let env = self.g.env.filter(|e| !e.planner_hooks.is_empty())?;
+        let mut level =
+            crate::modules::planning_level(self.cat, self.q, self.g.plan_name(), &self.inh);
+        Some(crate::modules::rel_strategy(
+            &env.planner_hooks,
+            &mut level,
+            rti,
+            inh,
+        ))
     }
 
-    /// pg_plan_advice's scan advice for base relation `rti` (table
-    /// `relid`) of this level.
-    pub(super) fn scan_advice(&self, rti: usize, relid: Oid) -> Option<indxpath::ScanAdvice> {
-        let env = self.g.env?;
-        if env.scan_entries.is_empty() {
-            return None;
-        }
-        let rid = crate::plan_advice::level_rids(self.q, self.g.plan_name()).remove(&rti)?;
-        crate::plan_advice::scan_advice_for(self.cat, &env.scan_entries, &rid, relid)
+    /// The Gather bits the planner hooks clear for base relation `rti` of
+    /// this level, and whether its partial paths go. `plain`: no
+    /// inheritance parent.
+    pub(super) fn gather_advice(&self, rti: usize, plain: bool) -> (u64, bool) {
+        use ext::hooks::pgs;
+        let Some(st) = self.rel_strategy(rti, Some(!plain)) else {
+            return (0, false);
+        };
+        let gather = pgs::GATHER | pgs::GATHER_MERGE | pgs::CONSIDER_NONPARTIAL;
+        (!st.pgs_mask & gather, st.discard_partial_paths)
+    }
+
+    /// The scan strategies the planner hooks leave base relation `rti`
+    /// (`None`: all).
+    pub(super) fn scan_advice(&self, rti: usize, _relid: Oid) -> Option<indxpath::ScanAdvice> {
+        use ext::hooks::pgs;
+        let st = self.rel_strategy(rti, None)?;
+        let mask = st.pgs_mask & pgs::SCAN_ANY;
+        (mask != pgs::SCAN_ANY || !st.disabled_indexes.is_empty()).then_some(indxpath::ScanAdvice {
+            mask,
+            disabled_indexes: st.disabled_indexes,
+        })
     }
 }

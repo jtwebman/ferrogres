@@ -1917,7 +1917,7 @@ impl Planner<'_, '_> {
         };
         if !self.g.parallel_ok
             || !super::parallel::rel_consider_parallel(self.cat, self.q.rte(c.rti), qual)
-            // (pg_plan_advice: NO_GATHER of the member)
+            // (planner hooks: the member's partial paths discarded)
             || self.gather_advice(c.rti, false).1
         {
             return Ok(None);

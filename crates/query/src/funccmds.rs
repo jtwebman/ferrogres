@@ -731,6 +731,26 @@ impl ext::Cx for ExtCx<'_, '_> {
         let mut m = env.session.ext_state.borrow_mut();
         Ok(m.entry(key.to_string()).or_insert_with(init).clone())
     }
+
+    fn library_loaded(&self, name: &str) -> bool {
+        self.env().is_ok_and(|e| e.guc.guc().is_loaded(name))
+    }
+
+    fn load_library(&self, name: &str) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        crate::modules::load(&mut env.guc.guc(), name);
+        Ok(())
+    }
+
+    fn shared_state(
+        &self,
+        key: &str,
+        init: &mut dyn FnMut() -> std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> ext::Result<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        let env = ext::host::result(self.env())?;
+        let mut m = env.session.ext_shared.lock().unwrap();
+        Ok(m.entry(key.to_string()).or_insert_with(init).clone())
+    }
 }
 
 fn ext_column(c: &crate::spi::SpiColumn) -> ext::Column {
