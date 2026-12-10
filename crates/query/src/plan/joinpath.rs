@@ -7670,6 +7670,7 @@ impl Planner<'_, '_> {
         let eager_setup = eager::setup(
             self,
             &clauses,
+            [&req, &scopes],
             &info,
             &mut members,
             &srels,
