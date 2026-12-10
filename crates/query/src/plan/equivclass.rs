@@ -9,9 +9,12 @@
 //! (`generate_join_implied_equalities`).
 //!
 //! A class belongs to a join domain (the nullable side of an outer join is
-//! a domain of its own, PG 16's `JoinDomain`): our Vars have no
-//! `varnullingrels`, so a Var above an outer join and below it would be the
-//! same member; keeping classes per domain keeps them apart.
+//! a domain of its own, PG 16's `JoinDomain`). Members compare with their
+//! Vars' `varnullingrels` ([`same`]): a WHERE equality reading a nullable
+//! side above its outer join has nulled members, other than the Vars below
+//! the join, and the join search computes them above it.
+//! ponytail: classes are still kept per domain too (P1-365 slice b drops
+//! that once nothing else relies on it).
 //!
 //! `reconsider_outer_join_clauses` (constants through outer-join clauses)
 //! is the join search's ([`super::joinpath`]).
