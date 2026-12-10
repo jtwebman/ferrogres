@@ -3078,7 +3078,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each fixed file matches expected run individually through psql (or its remaining diff is noted here); stock test covering the fixes 0 diffs; regress count ≥ 60.
 
 ### P1-141 VACUUM/heap leftovers from P1-137
-- status: todo (slice 1 done: freezing, relfrozenxid/relminmxid/datfrozenxid advancement, multixact freezing, freeze GUCs, wraparound limits; the rest of the list below remains)
+- status: doing (p1-141b: heap_page_prune_opt on reads + hint bits by index build + fillfactor in rewrites + per-session insert target block) (slice 1 done: freezing, relfrozenxid/relminmxid/datfrozenxid advancement, multixact freezing, freeze GUCs, wraparound limits; the rest of the list below remains)
 - deps: P1-137
 - owns: crates/storage (heapam, pruneheap/vacuumlazy, nbtree vacuum), crates/query (COPY/rewrite fillfactor wiring)
 - do: heap_page_prune_opt + visibility map setting during ordinary reads (pruneheap.c; read-only pages after VACUUM differ from stock until then); hint bits set by index build like stock; relfrozenxid/relminmxid/datfrozenxid advancement, multixact xmax freezing, vacuum_freeze_min_age/table_age GUCs; fillfactor in COPY, CLUSTER/VACUUM FULL/ALTER TABLE rewrites, matviews, CTAS; per-session insert target block; btree: finish incomplete splits, isCatalogRel in recycle check, parent page item layout byte-identical; index tuple compression honouring column COMPRESSION/default_toast_compression; GIN/GiST VACUUM with stock's record types.
