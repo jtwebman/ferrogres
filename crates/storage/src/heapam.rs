@@ -41,10 +41,13 @@ use types::Datum;
 
 /// `heap_form_tuple` + the size check of `RelationGetBufferForTuple`, with
 /// the header `heap_prepare_insert` gives: xmin, cmin, invalid xmax.
-/// `rewrite`: see [`insert_rewrite`]. `reuse`: an UPDATE's
+/// `rewrite`: a CLUSTER / VACUUM FULL copy ([`crate::rewriteheap`]):
+/// values that were out of line keep their TOAST value IDs (`rd_toastoid`
+/// set in cluster.c copy_table_data; see toast_internals.c
+/// toast_save_datum). `reuse`: an UPDATE's
 /// [`crate::toast::unchanged_externals`].
 #[allow(clippy::too_many_arguments)]
-fn prepare(
+pub(crate) fn prepare(
     x: &Transaction,
     rel: RelFileLocator,
     desc: &[Attr],
@@ -214,7 +217,7 @@ fn store_header(p: &mut [u8], t: &HeapTuple) {
     p[at + 20..at + 22].copy_from_slice(&t.infomask.to_le_bytes());
 }
 
-fn put_ctid(t: &mut [u8], tid: Tid) {
+pub(crate) fn put_ctid(t: &mut [u8], tid: Tid) {
     t[12..14].copy_from_slice(&((tid.0 >> 16) as u16).to_le_bytes());
     t[14..16].copy_from_slice(&(tid.0 as u16).to_le_bytes());
     t[16..18].copy_from_slice(&tid.1.to_le_bytes());
@@ -302,43 +305,6 @@ fn put(
         cleared,
         vm,
     }))
-}
-
-/// rewriteheap.c `raw_heap_insert`'s page choice for a CLUSTER / VACUUM
-/// FULL rewrite's new file: the last page if the tuple leaves `save` bytes
-/// (fillfactor) free, enforced unconditionally, else a new page. No FSM,
-/// no prune hint, no map to clear (the file is new).
-fn put_rewrite(
-    pool: &mut Pool,
-    c: &Cluster,
-    rel: RelFileLocator,
-    t: &[u8],
-    save: usize,
-) -> Result<Placed> {
-    let len = t.len().next_multiple_of(8);
-    let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
-    let fits = n > 0
-        && len + save <= page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, n - 1)?);
-    let blk = if fits {
-        n - 1
-    } else {
-        if n > 0 {
-            c.buffers.unlock(pool, rel, Fork::Main, n - 1)?;
-        }
-        pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?
-            .0
-    };
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    let Some(off) = page::add_heap_item(&mut p[..], t) else {
-        return Err(error!(sqlstate::INTERNAL_ERROR, "failed to add tuple"));
-    };
-    let at = page::item_id(&p[..], off).off as usize;
-    put_ctid(&mut p[at..], (blk, off));
-    Ok(Placed {
-        tid: (blk, off),
-        cleared: false,
-        vm: None,
-    })
 }
 
 /// `BulkInsertState` (heapam.c GetBulkInsertState) plus the statement's
@@ -604,7 +570,7 @@ pub fn insert(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, false, None, 0)
+    insert_opts(x, rel, desc, values, None, 0)
 }
 
 /// [`insert`] with a [`BulkInsert`] state carried across the statement's
@@ -616,19 +582,7 @@ pub fn insert_bulk(
     values: &[Option<Datum>],
     bi: &mut BulkInsert,
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, false, Some(bi), 0)
-}
-
-/// [`insert`] into the new file of a CLUSTER / VACUUM FULL rewrite: values
-/// that were out of line keep their TOAST value IDs (`rd_toastoid` set in
-/// cluster.c copy_table_data; see toast_internals.c toast_save_datum).
-pub fn insert_rewrite(
-    x: &Transaction,
-    rel: RelFileLocator,
-    desc: &[Attr],
-    values: &[Option<Datum>],
-) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, true, None, 0)
+    insert_opts(x, rel, desc, values, Some(bi), 0)
 }
 
 /// `heap_insert` with `HEAP_INSERT_SPECULATIVE`: the new tuple's ctid
@@ -642,7 +596,7 @@ pub fn insert_speculative(
     values: &[Option<Datum>],
     token: u32,
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, false, None, token)
+    insert_opts(x, rel, desc, values, None, token)
 }
 
 /// `token`: 0, or a speculative insertion's.
@@ -651,7 +605,6 @@ fn insert_opts(
     rel: RelFileLocator,
     desc: &[Attr],
     values: &[Option<Datum>],
-    rewrite: bool,
     bi: Option<&mut BulkInsert>,
     token: u32,
 ) -> Result<Tid> {
@@ -663,17 +616,13 @@ fn insert_opts(
         values,
         (xid, x.command_id(true)),
         0,
-        rewrite,
+        false,
         &[],
     )?;
     let c = x.cluster();
     let mut pool = c.buffers.write();
     let save = x.target_page_free_space(rel);
-    let at = if rewrite {
-        put_rewrite(&mut pool, c, rel, &t, save)?
-    } else {
-        put_anywhere(&mut pool, x, rel, &t, xid, save, bi, 1, None, true, true)?
-    };
+    let at = put_anywhere(&mut pool, x, rel, &t, xid, save, bi, 1, None, true, true)?;
     if token != 0 {
         // RelationPutHeapTuple leaves the token in place
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, at.tid.0)?;
@@ -1216,7 +1165,7 @@ fn xmax_changed(t: &HeapTuple, xwait: TransactionId, infomask: u16) -> bool {
 
 /// `HeapTupleHeaderIsOnlyLocked`: no xmax, a locker, or a multixact whose
 /// updater aborted.
-fn only_locked(x: &Transaction, t: &HeapTuple) -> Result<bool> {
+pub(crate) fn only_locked(x: &Transaction, t: &HeapTuple) -> Result<bool> {
     if t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_LOCK_ONLY) != 0 || t.xmax == 0 {
         return Ok(true);
     }
