@@ -7,8 +7,9 @@
 //! outer relations its join clauses read (indxpath.c
 //! `consider_index_join_outer_rels`, unions included).
 //!
-//! ponytail: inner joins and flattened LEFT joins only (no semi / anti
-//! joins, FULL joins, LATERAL problems, partitionwise child joins or
+//! ponytail: inner joins, flattened LEFT joins and semi joins (a nested
+//! loop over the RHS's parameterized paths) only (no anti joins, FULL
+//! joins, LATERAL problems, partitionwise child joins or
 //! grouped relations); no parameterized merge joins (an outer
 //! parameterized path under a merge join, generate_mergejoin_paths), no
 //! parameterized partial paths.
