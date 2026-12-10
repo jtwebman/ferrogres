@@ -2392,11 +2392,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_plan_advice 9/9, pg_overexplain 1/1.
 
 ### P1-352 plan advice leftovers from P1-344
-- status: todo
+- status: doing (p1-353 does item 1)
 - deps: P1-344
 - owns: crates/query/src/plan, crates/query/src/plan_advice.rs, crates/query/src/explain
 - do: (1) with enable_gathermerge = off we still pick Gather Merge where stock puts Sort over Gather (wrong plan, check first); (2) SubPlan disabled count covers advice only, not enable_* (stock counts both); (3) pulled-up UNION ALL leaf: stock keeps the dead RTE so later leaves are numbered unnamed_subquery#2 (we print unnamed_subquery; PLAN_ADVICE removed from that query in the stock test); FROM-less inner subquery under a UNION ALL leaf keeps the leaf as member (stock uses its RESULT RTE); (4) from p1-344b: nestloop param ids renumbered for display only, extParam via leave-one-out parallel safety, overexplain RTE in-from-clause guessed / lateral always false, Append width over partitioned table 68 vs 22.
 - done when: (1) matches stock in a stock test; the rest as cheap.
+
+### P1-353 Result over a non-projecting Append for computed sort keys (partition_join last hunk)
+- status: doing (p1-353)
+- deps: none
+- owns: crates/query/src/plan (createplan / sort tlist)
+- do: partition_join.out:1710: `ORDER BY` over a merge join with sort key ((t1.*)::prt1)::text: stock puts `Result` over the `Append` (Append is not projection-capable: createplan.c is_projection_capable_path/plan, prepare_sort_from_pathkeys adding a tlist entry -> inject_projection_plan); we compute the expression in the Append's tlist. Last hunk of partition_join.
+- done when: partition_join passes; stock test.
 
 ### P1-345 join/partition_join leftovers from P1-343
 - status: done (parameterized Append under sub-partitioned partitions, scan PHVs without extra outputs (3e94a95c retried), EXISTS over GROUP BY simplified, reconsider_outer_join_clause for nullable = const, LATERAL subquery reading an outer join's nullable side pulled up; stock test join_pullup_345; join 62 -> 53, partition_join 9 -> 7; rest -> P1-347)
