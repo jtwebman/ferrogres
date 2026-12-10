@@ -32,6 +32,11 @@ use types::{Datum, OutputConfig};
 /// A procedural language's entry points (its call handler, validator and
 /// inline handler).
 pub trait ProcLanguage: std::fmt::Debug + Sync {
+    /// The C library its handler symbols live in (`$libdir/<library>`): a
+    /// language whose `lanplcallfoid` is a C function there is this one.
+    fn library(&self) -> &'static str {
+        ""
+    }
     /// Call function `f` with `args` (evaluated, in parameter order). The
     /// rows (one row of one value for a scalar result; all rows for a set
     /// unless `!set`, when the first will do) and whether they are whole
@@ -94,7 +99,10 @@ impl std::ops::Deref for Handler {
     }
 }
 
-/// The handler for `prolang`, if it is a language the session has one for.
+/// The handler for `prolang`, if it is a language the session has one for:
+/// the session's built-in language ([`Session::pl`]) when the language's
+/// call handler is a C function in its library, else one on the extension
+/// API.
 pub(crate) fn language_handler(
     cat: &CatalogSnapshot,
     session: Option<&Session>,
@@ -102,18 +110,21 @@ pub(crate) fn language_handler(
 ) -> Option<Handler> {
     let s = session?;
     let l = cat.language(prolang)?;
-    if l.lanname == "plpgsql" {
-        return s.pl.map(Handler::Pl);
+    if let Some(pl) = s.pl
+        && cat.proc(l.lanplcallfoid).is_some_and(|h| {
+            h.prolang == catalog::C_LANGUAGE_ID
+                && h.probin.as_deref().map(crate::funccmds::library_stem) == Some(pl.library())
+        })
+    {
+        return Some(Handler::Pl(pl));
     }
     crate::extlang::ExtLanguage::of(cat, l).map(Handler::Ext)
 }
 
-/// Whether functions in `prolang` run through a [`ProcLanguage`]
-/// (PL/pgSQL or a language on the extension API).
+/// Whether functions in `prolang` run through a call handler
+/// (`fmgr_info_other_lang`: every language but internal, C and SQL).
 pub(crate) fn is_proc_language(cat: &CatalogSnapshot, prolang: Oid) -> bool {
-    cat.language(prolang).is_some_and(|l| {
-        l.lanname == "plpgsql" || crate::extlang::ExtLanguage::of(cat, l).is_some()
-    })
+    cat.language(prolang).is_some_and(|l| l.lanplcallfoid != 0)
 }
 
 /// One output column of a statement.
