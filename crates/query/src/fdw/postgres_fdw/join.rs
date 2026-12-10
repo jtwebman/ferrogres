@@ -140,6 +140,15 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
     if j.phv_inside {
         return None;
     }
+    // semijoin_target_ok: a semi join deparses as EXISTS, so its target
+    // can't read the inner side
+    if jt == JoinType::Semi {
+        let all: BTreeSet<usize> = o.relids.union(&i.relids).copied().collect();
+        let target = (j.target)(&all);
+        if target.iter().flat_map(|e| e.vars()).any(|v| i.relids.contains(&v.varno)) {
+            return None;
+        }
+    }
     let mut rels = Vec::new();
     base_rels(o, &mut rels);
     base_rels(i, &mut rels);
