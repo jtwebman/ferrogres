@@ -583,6 +583,14 @@ fn fk_enforceability_rec(
         .cloned()
         .collect();
     if changed {
+        // the referenced table's triggers come or go: CreateTrigger's
+        // ShareRowExclusiveLock (so its writers can't slip past the
+        // validation), RemoveTriggerById's AccessExclusiveLock
+        let mode = match enforced {
+            true => storage::lmgr::SHARE_ROW_EXCLUSIVE,
+            false => storage::lmgr::ACCESS_EXCLUSIVE,
+        };
+        crate::lockcmds::lock_rel(ctx, con.confrelid, mode)?;
         tab.cur = tab.cur.alter_constraint_entry(
             x,
             con.oid,

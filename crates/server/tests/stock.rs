@@ -7590,6 +7590,30 @@ fn fkeys() {
     }
 }
 
+/// `sql/fk_audit.sql` (P1-89a): foreign key integrity edge cases: MATCH
+/// FULL/SIMPLE partial keys, self references, deferred events with
+/// savepoints, exception blocks and procedure COMMIT/ROLLBACK, TRUNCATE,
+/// replica role, [NOT] ENFORCED, NOT VALID, ALTER COLUMN TYPE, DROP INDEX
+/// a foreign key uses, partitioned tables on either side (attach, detach,
+/// rows moving between partitions), RLS and owners in RI actions, rewrites
+/// with pending events. Zero differences from stock.
+#[test]
+fn fk_audit() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/fk_audit.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(&mut a, &mut b, &script, "fk_audit.sql", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 600, "{sum:?}");
+}
+
 /// `sql/extension.sql` (P1-85: CREATE/ALTER/DROP EXTENSION, membership,
 /// errors) and `sql/citext.sql` (contrib/citext's own regression script)
 /// through `difftest`, simple protocol: zero differences.
@@ -13723,6 +13747,526 @@ fn concurrent_fk_checks() {
         "{}",
         a.join("\n")
     );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
+/// P1-89a: foreign keys under concurrency: REPEATABLE READ/SERIALIZABLE
+/// checks after a concurrent delete or key update (serialization
+/// failures), deferred checks at commit, cascades/SET NULL/SET DEFAULT vs
+/// concurrent child inserts and updates (also of partitioned children),
+/// row lock strengths (KEY SHARE vs non-key updates, FOR UPDATE), ADD
+/// FOREIGN KEY / VALIDATE / ALTER CONSTRAINT ENFORCED / ATTACH / DETACH
+/// [CONCURRENTLY] vs uncommitted writes. Same replies as stock.
+#[test]
+fn fk_audit_concurrent() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        // c1
+        (0, Run("create schema c1")),
+        (0, Run("set search_path = c1")),
+        (1, Run("set search_path = c1")),
+        (0, Run("create table pk (id int primary key, v int)")),
+        (0, Run("create table fk (id int references pk)")),
+        (
+            0,
+            Run("insert into pk select g, g from generate_series(1,10) g"),
+        ),
+        // RR: parent deleted by concurrent committed xact after snapshot
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from pk")),
+        (0, Run("delete from pk where id = 1")),
+        (1, Run("insert into fk values (1)")),
+        (1, Run("rollback")),
+        // RR: parent key updated concurrently
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from pk")),
+        (0, Run("update pk set id = 11 where id = 2")),
+        (1, Run("insert into fk values (2)")),
+        (1, Run("rollback")),
+        // RR: parent non-key update concurrently
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from pk")),
+        (0, Run("update pk set v = 0 where id = 3")),
+        (1, Run("insert into fk values (3)")),
+        (1, Run("commit")),
+        // serializable
+        (1, Run("begin isolation level serializable")),
+        (1, Run("select count(*) from pk")),
+        (0, Run("delete from pk where id = 4")),
+        (1, Run("insert into fk values (4)")),
+        (1, Run("rollback")),
+        // RC: child insert then parent delete in other session waits
+        (1, Run("begin")),
+        (1, Run("insert into fk values (5)")),
+        (0, Blocks("delete from pk where id = 5")),
+        (1, Run("commit")),
+        (0, Await),
+        // RC: parent delete pending, child insert waits, delete rolls back
+        (0, Run("begin")),
+        (0, Run("delete from pk where id = 6")),
+        (1, Blocks("insert into fk values (6)")),
+        (0, Run("rollback")),
+        (1, Await),
+        // update fk to reference a concurrently deleted row
+        (0, Run("begin")),
+        (0, Run("delete from pk where id = 7")),
+        (1, Blocks("update fk set id = 7 where id = 3")),
+        (0, Run("commit")),
+        (1, Await),
+        // RR: parent row inserted concurrently, child refers (not visible in snapshot)
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from pk")),
+        (0, Run("insert into pk values (20, 20)")),
+        (1, Run("insert into fk values (20)")),
+        (1, Run("commit")),
+        // RR delete parent while child inserted by concurrent committed xact (not visible)
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("select count(*) from fk")),
+        (1, Run("insert into fk values (8)")),
+        (0, Run("delete from pk where id = 8")),
+        (0, Run("commit")),
+        (0, Run("select * from fk order by 1")),
+        (0, Run("select * from pk order by 1")),
+        // c2
+        (0, Run("create schema c2")),
+        (0, Run("set search_path = c2")),
+        (1, Run("set search_path = c2")),
+        (0, Run("create table pk (id int primary key, v int)")),
+        (
+            0,
+            Run(
+                "create table fc (id int references pk on delete cascade on update cascade, n int)",
+            ),
+        ),
+        (
+            0,
+            Run(
+                "create table fn (id int references pk on delete set null on update set null, n int)",
+            ),
+        ),
+        (
+            0,
+            Run("create table fd (id int default 0 references pk on delete set default, n int)"),
+        ),
+        (
+            0,
+            Run("insert into pk select g, g from generate_series(0,10) g"),
+        ),
+        // child insert in flight, cascade delete waits, then removes it
+        (1, Run("begin")),
+        (1, Run("insert into fc values (1, 1)")),
+        (1, Run("insert into fn values (1, 1)")),
+        (1, Run("insert into fd values (1, 1)")),
+        (0, Blocks("delete from pk where id = 1")),
+        (1, Run("commit")),
+        (0, Await),
+        (
+            0,
+            Run("select * from fc union all select * from fn union all select * from fd"),
+        ),
+        // cascade delete pending, child insert waits then fails
+        (0, Run("insert into fc values (3, 3)")),
+        (0, Run("begin")),
+        (0, Run("delete from pk where id = 2")),
+        (1, Blocks("insert into fc values (2, 2)")),
+        (0, Run("commit")),
+        (1, Await),
+        // child moved away to another parent concurrently: survives
+        (0, Run("insert into fc values (4, 4), (5, 5)")),
+        (1, Run("begin")),
+        (1, Run("update fc set id = 6 where n = 4")),
+        (0, Blocks("delete from pk where id = 4")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from fc order by n")),
+        // child moved onto the parent being deleted
+        (1, Run("begin")),
+        (1, Run("update fc set id = 7 where n = 5")),
+        (0, Blocks("delete from pk where id = 7")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from fc order by n")),
+        // cascade update with concurrent child insert
+        (1, Run("begin")),
+        (1, Run("insert into fc values (8, 8)")),
+        (0, Blocks("update pk set id = 108 where id = 8")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from fc order by n")),
+        // RR cascade update, child inserted concurrently
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("select count(*) from fc")),
+        (1, Run("insert into fc values (9, 9)")),
+        (0, Run("update pk set id = 109 where id = 9")),
+        (0, Run("rollback")),
+        // RR set null delete with concurrent child insert
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("select count(*) from fn")),
+        (1, Run("insert into fn values (10, 10)")),
+        (0, Run("delete from pk where id = 10")),
+        (0, Run("rollback")),
+        (
+            0,
+            Run(
+                "select * from fc union all select * from fn union all select * from fd order by 1, 2",
+            ),
+        ),
+        // set default where default parent gets deleted concurrently
+        (0, Run("insert into fd values (3, 33)")),
+        (1, Run("begin")),
+        (1, Run("delete from pk where id = 0")),
+        (0, Run("delete from pk where id = 3")),
+        (1, Run("commit")),
+        (0, Run("select * from fd order by n")),
+        // c3
+        (0, Run("create schema c3")),
+        (0, Run("set search_path = c3")),
+        (1, Run("set search_path = c3")),
+        (0, Run("create table pk (id int primary key)")),
+        (0, Run("create table fk (id int)")),
+        (0, Run("insert into pk values (1), (2), (3)")),
+        // ADD FOREIGN KEY vs uncommitted orphan insert
+        (1, Run("begin")),
+        (1, Run("insert into fk values (9)")),
+        (
+            0,
+            Blocks("alter table fk add constraint f foreign key (id) references pk"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from fk")),
+        (0, Run("delete from fk")),
+        // ADD FOREIGN KEY vs uncommitted parent delete
+        (1, Run("begin")),
+        (0, Run("insert into fk values (1)")),
+        (1, Run("delete from pk where id = 1")),
+        (
+            0,
+            Blocks("alter table fk add constraint f foreign key (id) references pk"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("insert into pk values (1)")),
+        (
+            0,
+            Run("alter table fk add constraint f foreign key (id) references pk"),
+        ),
+        // VALIDATE vs uncommitted parent delete
+        (0, Run("alter table fk drop constraint f")),
+        (
+            0,
+            Run("alter table fk add constraint f foreign key (id) references pk not valid"),
+        ),
+        (1, Run("begin")),
+        (1, Run("delete from pk where id = 1")),
+        (0, Run("alter table fk validate constraint f")),
+        (1, Run("commit")),
+        (0, Run("select * from fk")),
+        (0, Run("insert into pk values (1)")),
+        (0, Run("alter table fk validate constraint f")),
+        // ENFORCED vs uncommitted orphan insert while NOT ENFORCED
+        (0, Run("alter table fk alter constraint f not enforced")),
+        (1, Run("begin")),
+        (1, Run("insert into fk values (8)")),
+        (0, Blocks("alter table fk alter constraint f enforced")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from fk order by 1")),
+        (
+            0,
+            Run("select convalidated, conenforced from pg_constraint where conname = 'f'"),
+        ),
+        (0, Run("delete from fk where id = 8")),
+        // ENFORCED vs uncommitted parent delete
+        (0, Run("alter table fk alter constraint f not enforced")),
+        (1, Run("begin")),
+        (1, Run("delete from pk where id = 1")),
+        (0, Blocks("alter table fk alter constraint f enforced")),
+        (1, Run("commit")),
+        (0, Await),
+        (
+            0,
+            Run("select convalidated, conenforced from pg_constraint where conname = 'f'"),
+        ),
+        (0, Run("insert into pk values (1)")),
+        // VALIDATE with a concurrent orphan insert after VALIDATE started (trigger checks)
+        (0, Run("alter table fk alter constraint f enforced")),
+        (0, Run("begin")),
+        (0, Run("alter table fk validate constraint f")),
+        (1, Run("insert into fk values (7)")),
+        (0, Run("commit")),
+        // ALTER COLUMN TYPE rechecks under lock
+        (0, Run("insert into fk values (2)")),
+        (1, Run("begin")),
+        (1, Run("delete from pk where id = 2")),
+        (0, Run("alter table fk alter column id type bigint")),
+        (1, Run("rollback")),
+        // ATTACH PARTITION on the referencing side vs uncommitted orphan in the new partition
+        (
+            0,
+            Run("create table rc (id int references pk, k int) partition by list (k)"),
+        ),
+        (0, Run("create table rc2 (id int, k int)")),
+        (1, Run("begin")),
+        (1, Run("insert into rc2 values (99, 2)")),
+        (
+            0,
+            Blocks("alter table rc attach partition rc2 for values in (2)"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from rc")),
+        // DETACH a referenced partition vs uncommitted child insert
+        (
+            0,
+            Run("create table pp (id int primary key) partition by list (id)"),
+        ),
+        (0, Run("create table pp1 partition of pp for values in (1)")),
+        (0, Run("create table pp2 partition of pp for values in (2)")),
+        (0, Run("insert into pp values (1), (2)")),
+        (0, Run("create table pc (id int references pp)")),
+        (1, Run("begin")),
+        (1, Run("insert into pc values (2)")),
+        (0, Blocks("alter table pp detach partition pp2")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pc")),
+        (0, Run("select * from pp")),
+        // detach concurrently vs child insert
+        (0, Run("delete from pc")),
+        (0, Run("insert into pc values (1)")),
+        (1, Run("begin")),
+        (1, Run("insert into pc values (2)")),
+        (
+            0,
+            Blocks("alter table pp detach partition pp2 concurrently"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pc")),
+        (0, Run("select * from pp")),
+        // c4
+        (0, Run("create schema c4")),
+        (0, Run("set search_path = c4")),
+        (1, Run("set search_path = c4")),
+        (2, Run("set search_path = c4")),
+        (
+            0,
+            Run("create table pk (id int primary key, u int unique, v int)"),
+        ),
+        (0, Run("create table fk (id int references pk)")),
+        (
+            0,
+            Run("insert into pk select g, g, g from generate_series(1,10) g"),
+        ),
+        // child insert holds KEY SHARE: non-key update passes, key-ish update waits
+        (1, Run("begin")),
+        (1, Run("insert into fk values (1)")),
+        (0, Run("update pk set v = 100 where id = 1")),
+        (0, Blocks("update pk set u = 100 where id = 1")),
+        (1, Run("commit")),
+        (0, Await),
+        // two children of one parent, parent delete waits for both
+        (1, Run("begin")),
+        (1, Run("insert into fk values (2)")),
+        (2, Run("begin")),
+        (2, Run("insert into fk values (2)")),
+        (0, Blocks("delete from pk where id = 2")),
+        (1, Run("commit")),
+        (2, Run("rollback")),
+        (0, Await),
+        // FOR UPDATE on parent blocks child insert, FOR NO KEY UPDATE does not
+        (0, Run("begin")),
+        (0, Run("select id from pk where id = 3 for no key update")),
+        (1, Run("insert into fk values (3)")),
+        (0, Run("rollback")),
+        (0, Run("begin")),
+        (0, Run("select id from pk where id = 3 for update")),
+        (1, Blocks("insert into fk values (3)")),
+        (0, Run("commit")),
+        (1, Await),
+        // deferred check sees concurrent delete at commit
+        (
+            0,
+            Run("create table dfk (id int references pk deferrable initially deferred)"),
+        ),
+        (1, Run("begin")),
+        (1, Run("insert into dfk values (4)")),
+        (0, Run("delete from pk where id = 4")),
+        (1, Run("commit")),
+        (0, Run("select * from dfk")),
+        // deferred: parent deleted after child insert but before commit
+        (1, Run("begin")),
+        (1, Run("insert into dfk values (5)")),
+        (1, Run("select 1")),
+        (0, Run("begin")),
+        (0, Run("delete from pk where id = 6")),
+        (1, Run("insert into dfk values (6)")),
+        (0, Run("commit")),
+        (1, Run("commit")),
+        // update that moves a pk row to another partition vs child insert
+        (
+            0,
+            Run("create table ppk (id int primary key) partition by range (id)"),
+        ),
+        (
+            0,
+            Run("create table ppk1 partition of ppk for values from (0) to (10)"),
+        ),
+        (
+            0,
+            Run("create table ppk2 partition of ppk for values from (10) to (20)"),
+        ),
+        (0, Run("insert into ppk values (1), (2)")),
+        (
+            0,
+            Run("create table pfk (id int references ppk on update cascade)"),
+        ),
+        (0, Run("begin")),
+        (0, Run("update ppk set id = 11 where id = 1")),
+        (1, Blocks("insert into pfk values (1)")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("insert into pfk values (2)")),
+        (1, Run("begin")),
+        (1, Run("insert into pfk values (2)")),
+        (0, Blocks("update ppk set id = 12 where id = 2")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pfk order by 1")),
+        // RC: partitioned pk delete vs child insert
+        (0, Run("insert into ppk values (3)")),
+        (0, Run("begin")),
+        (0, Run("delete from ppk where id = 3")),
+        (1, Blocks("insert into pfk values (3)")),
+        (0, Run("commit")),
+        (1, Await),
+        // self reference concurrency
+        (
+            0,
+            Run("create table t (id int primary key, p int references t on delete cascade)"),
+        ),
+        (0, Run("insert into t values (1, null)")),
+        (1, Run("begin")),
+        (1, Run("insert into t values (2, 1)")),
+        (0, Blocks("delete from t where id = 1")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from t")),
+        // c5
+        (0, Run("create schema c5")),
+        (0, Run("set search_path = c5")),
+        (1, Run("set search_path = c5")),
+        (0, Run("create table pk (id int primary key)")),
+        (
+            0,
+            Run("create table dfk (id int references pk deferrable initially deferred)"),
+        ),
+        (0, Run("insert into pk values (1), (2), (3), (4)")),
+        // RR deferred check at commit after concurrent delete
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("insert into dfk values (1)")),
+        (0, Run("delete from pk where id = 1")),
+        (1, Run("commit")),
+        // serializable deferred
+        (1, Run("begin isolation level serializable")),
+        (1, Run("insert into dfk values (2)")),
+        (0, Run("delete from pk where id = 2")),
+        (1, Run("commit")),
+        // RR referencing partitioned table
+        (
+            0,
+            Run("create table pfk (id int references pk, k int) partition by list (k)"),
+        ),
+        (
+            0,
+            Run("create table pfk1 partition of pfk for values in (1)"),
+        ),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select 1")),
+        (0, Run("delete from pk where id = 3")),
+        (1, Run("insert into pfk values (3, 1)")),
+        (1, Run("rollback")),
+        // RR delete of parent whose child was deleted concurrently (not visible)
+        (0, Run("insert into pfk values (4, 1)")),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from pfk")),
+        (0, Run("delete from pfk")),
+        (1, Run("delete from pk where id = 4")),
+        (1, Run("commit")),
+        // serializable write skew: child insert vs parent delete in two serializable xacts
+        (0, Run("insert into pk values (5)")),
+        (0, Run("begin isolation level serializable")),
+        (0, Run("select count(*) from dfk")),
+        (1, Run("begin isolation level serializable")),
+        (1, Run("insert into dfk values (5)")),
+        (0, Run("delete from pk where id = 5")),
+        (1, Blocks("commit")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select * from pk order by 1")),
+        (0, Run("select * from dfk order by 1")),
+        // c6
+        (0, Run("create schema c6")),
+        (0, Run("set search_path = c6")),
+        (1, Run("set search_path = c6")),
+        (0, Run("create table pk (id int primary key)")),
+        (0, Run("insert into pk values (1), (2), (3), (4)")),
+        (
+            0,
+            Run("create table pf (id int, k int) partition by list (k)"),
+        ),
+        (0, Run("create table pf1 partition of pf for values in (1)")),
+        (0, Run("create table pf2 partition of pf for values in (2)")),
+        // ADD FK on a partitioned table vs uncommitted orphan in a partition
+        (1, Run("begin")),
+        (1, Run("insert into pf2 values (9, 2)")),
+        (
+            0,
+            Blocks(
+                "alter table pf add constraint f foreign key (id) references pk on delete set null",
+            ),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("delete from pf")),
+        (
+            0,
+            Run(
+                "alter table pf add constraint f foreign key (id) references pk on delete set null",
+            ),
+        ),
+        // cascade set null into partitions vs concurrent update of the child row
+        (0, Run("insert into pf values (1, 1), (1, 2)")),
+        (1, Run("begin")),
+        (1, Run("update pf set id = 2 where k = 2")),
+        (0, Blocks("delete from pk where id = 1")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pf order by k")),
+        // child row moved to the other partition concurrently
+        (0, Run("insert into pf values (3, 1)")),
+        (1, Run("begin")),
+        (1, Run("update pf set k = 2 where id = 3")),
+        (0, Blocks("delete from pk where id = 3")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pf order by k, id")),
+        // RR: set null reaching a row moved concurrently
+        (0, Run("insert into pf values (4, 1)")),
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("select count(*) from pf")),
+        (1, Run("update pf set k = 2 where id = 4")),
+        (0, Run("delete from pk where id = 4")),
+        (0, Run("rollback")),
+        (0, Run("select * from pf order by k, id")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 

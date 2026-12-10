@@ -1501,6 +1501,10 @@ impl Session {
                     "%s can only be used in transaction blocks", "DECLARE CURSOR"
                 ))
             }
+            Stmt::ConstraintsSet(_) => {
+                self.warn_no_block("SET CONSTRAINTS");
+                self.run_utility(sql, stmt)
+            }
             Stmt::Lock(_) if !self.xact.in_block() => Err(error!(
                 sqlstate::NO_ACTIVE_SQL_TRANSACTION,
                 "%s can only be used in transaction blocks", "LOCK TABLE"

@@ -86,9 +86,7 @@ fn null_check(row: &Row, attnums: &[i16]) -> Nulls {
     }
 }
 
-/// `ri_KeysEqual` (binary equality of the key columns).
-// ponytail: binary image equality on the FK side too (stock compares
-// with the FK = FK operator there), so `1.0` vs `1.00` counts as a change.
+/// `ri_KeysEqual` of the referenced side (binary image equality).
 fn keys_equal(old: &Row, new: &Row, attnums: &[i16]) -> bool {
     attnums
         .iter()
@@ -176,22 +174,22 @@ pub(crate) fn needed(
                 }
             }
             // ri_KeysEqual -> ri_CompareWithCast: the FK column's cast function
-            // to the equality operator's input type needs EXECUTE for the user.
-            // ponytail: the comparison itself stays binary equality.
+            // to the equality operator's input type needs EXECUTE for the user;
+            // the values compare with the FK = FK operator.
+            // ponytail: binary equality where a cast function would be needed
+            // or the operator's function isn't callable natively.
             let (role, su) = cx.io.env.map_or((0, true), |e| (e.role, e.superuser));
             for (n, &a) in i.fk.iter().enumerate() {
                 let (_, ft) = att(cat, relid, a);
-                let left = i
-                    .con
-                    .conffeqop
-                    .as_ref()
+                let op = (i.con.conffeqop.as_ref())
                     .and_then(|o| o.get(n))
-                    .and_then(|&o| cat.oper(o))
-                    .map(|o| o.oprleft);
-                if let Some(left) = left
+                    .and_then(|&o| cat.oper(o));
+                let mut eq = op.and_then(|o| exec::expr::function_support(cat, o.oprcode).ok());
+                if let Some(left) = op.map(|o| o.oprleft)
                     && left != ft
                     && let Some(c) = cat.cast(ft, left).filter(|c| c.castfunc != 0)
                 {
+                    eq = None;
                     let funcs = vec![(c.castfunc, false)];
                     crate::aclchk::check_as(
                         cat,
@@ -203,7 +201,13 @@ pub(crate) fn needed(
                         },
                     )?;
                 }
-                if old.get(a as usize - 1) != new.get(a as usize - 1) {
+                let (o, v) = (old.get(a as usize - 1), new.get(a as usize - 1));
+                let same = match (o.cloned().flatten(), v.cloned().flatten(), eq) {
+                    (Some(o), Some(v), Some((f, _))) => f.call(&[o, v])?.as_bool(),
+                    (None, _, _) => false,
+                    _ => o == v,
+                };
+                if !same {
                     return Ok(true);
                 }
             }
@@ -320,14 +324,18 @@ pub(crate) fn run(
     who: Who,
     spill: &mut AfterQueue,
 ) -> Result<(u64, Vec<Row>)> {
-    let wrap = |e| {
-        crate::exec::sqlfunc::add_context(
+    // the fast path (ri_FastPathCheck) runs no SQL: its errors have no
+    // SPI context
+    let fast = matches!(who, Who::Owner(_, true));
+    let wrap = |e| match fast {
+        true => e,
+        false => crate::exec::sqlfunc::add_context(
             e,
             Msg {
                 id: "SQL statement \"%s\"",
                 args: vec![Arg::from(sql)],
             },
-        )
+        ),
     };
     let cat = cx.io.cat;
     let (q, stmt) = analyze(cx, sql, types).map_err(wrap)?;
@@ -341,15 +349,10 @@ pub(crate) fn run(
             })
         })
     {
-        let e = error!(
+        return Err(wrap(error!(
             sqlstate::READ_ONLY_SQL_TRANSACTION,
             "cannot execute %s in a read-only transaction", tag
-        );
-        // the fast path (ri_FastPathCheck) reports it without SPI's context
-        return Err(match who {
-            Who::Owner(_, true) => e,
-            _ => wrap(e),
-        });
+        )));
     }
     if who != Who::Scan {
         let mut perms = crate::aclchk::collect(cat, &q, Some(&stmt));
@@ -370,16 +373,8 @@ pub(crate) fn run(
             rels: std::mem::take(&mut perms.rels),
             ..Default::default()
         };
-        let r = crate::aclchk::check_as(cat, role, su, &rels);
-        match who {
-            Who::Owner(_, true) => r?,
-            _ => r.map_err(wrap)?,
-        }
-        let r = crate::aclchk::check_as(cat, role, su, &perms);
-        match who {
-            Who::Owner(_, true) => r?,
-            _ => r.map_err(wrap)?,
-        }
+        crate::aclchk::check_as(cat, role, su, &rels).map_err(wrap)?;
+        crate::aclchk::check_as(cat, role, su, &perms).map_err(wrap)?;
     }
     execute(cx, q, vals, fresh, who == Who::Scan, spill).map_err(wrap)
 }
