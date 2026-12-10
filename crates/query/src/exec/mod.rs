@@ -3,7 +3,6 @@
 
 pub mod aclfuncs;
 pub mod agg;
-pub mod amcheck;
 pub mod amutils;
 pub mod arrayfuncs;
 pub mod dbsizefuncs;

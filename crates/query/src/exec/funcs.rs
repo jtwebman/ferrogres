@@ -2038,9 +2038,6 @@ fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 /// the regression suite's `regress.so` symbols we have (regress.c).
 pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     let lib = p.probin.as_deref()?;
-    if super::super::funccmds::library_stem(lib) == "amcheck" {
-        return super::amcheck::native(&p.prosrc);
-    }
     if super::super::funccmds::library_stem(lib) == "pg_stash_advice" {
         return crate::stash_advice::native(&p.prosrc);
     }

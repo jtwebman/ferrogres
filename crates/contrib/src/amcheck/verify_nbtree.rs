@@ -1,156 +1,120 @@
-//! contrib/amcheck (verify_common.c, verify_nbtree.c, verify_gin.c);
-//! verify_heapam is in crates/contrib on the extension API.
+//! verify_nbtree.c: `bt_index_check`, `bt_index_parent_check`, with the
+//! btree layout (nbtree.h, itup.h) and the key comparisons they need
+//! (`_bt_mkscankey`, `_bt_compare`, `_bt_binsrch`, `_bt_check_natts`).
 //!
-//! ponytail: no heavyweight locks (a check sees whatever pages are on disk at
-//! each read); heapallindexed fingerprints in a HashSet, not a Bloom filter.
+//! ponytail: no heavyweight locks (a check sees whatever pages are on disk
+//! at each read; bt_index_parent_check under concurrent writes can report a
+//! false positive); heapallindexed fingerprints in a HashSet, not a Bloom
+//! filter (lib/bloomfilter.c): exact, 8 bytes per index tuple.
 
-use super::funcs::{FnCx, Native};
-use errors::{PgError, Result, args, error, sqlstate};
+use super::open_index;
+use crate::inspect::{
+    BtOpaque, HEADER_SIZE, LP_DEAD, LP_REDIRECT, LP_UNUSED, bt_opaque, is_new, item_id, max_off,
+    page_lsn, u16_at, u32_at,
+};
+use ext::storage::{Attribute, BLCKSZ, Fork, KeyOrder, Page, Relation, Storage};
+use ext::{Cx, Datum, Result, args, error, sqlstate};
 use std::collections::HashSet;
-use storage::nbtree::{self, BtIndex, ScanInsert};
-use storage::{BLCKSZ, Fork, RelFileLocator, Snapshot, Tid, gin, page};
-use types::Datum;
 
-// ---- relation and page access ----
-
-fn max_off(p: &[u8]) -> u16 {
-    page::max_offset(p)
-}
-
-struct BtOpaque {
-    prev: u32,
-    next: u32,
-    level: u32,
-    flags: u16,
-}
-
-fn bt_opaque(p: &[u8]) -> BtOpaque {
-    let o = BLCKSZ - 16;
-    let u32_at = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
-    BtOpaque {
-        prev: u32_at(o),
-        next: u32_at(o + 4),
-        level: u32_at(o + 8),
-        flags: u16::from_le_bytes([p[o + 12], p[o + 13]]),
-    }
-}
-
-struct Rel<'a> {
-    relid: storage::Oid,
-    /// `None` for a relation without storage.
-    loc: Option<RelFileLocator>,
-    cluster: &'a storage::Cluster,
-    name: String,
-    relkind: u8,
-    relam: storage::Oid,
-}
-
-fn open<'a>(cx: &'a FnCx, relid: storage::Oid) -> Result<Rel<'a>> {
-    let cat = cx.io.cat;
-    let r = cat.rel(relid).ok_or_else(|| {
-        error!(
-            sqlstate::INTERNAL_ERROR,
-            "could not open relation with OID %u", relid
-        )
-    })?;
-    let c = cx.env()?.xact.cluster();
-    Ok(Rel {
-        relid,
-        loc: if matches!(r.relkind, b'r' | b'i' | b'S' | b't' | b'm') {
-            Some(cat.locator(c, relid)?)
-        } else {
-            None
-        },
-        cluster: c,
-        name: r.relname.clone(),
-        relkind: r.relkind,
-        relam: r.relam,
-    })
-}
-
-impl Rel<'_> {
-    fn nblocks(&self, f: Fork) -> Result<u32> {
-        self.cluster.fork_nblocks(self.loc.unwrap(), f)
-    }
-    fn page(&self, f: Fork, blk: u32) -> Result<Box<[u8; BLCKSZ]>> {
-        self.cluster.read_page(self.loc.unwrap(), f, blk)
-    }
-}
+type Tid = (u32, u16);
 
 const BTREE_AM_OID: u32 = 403;
-const GIN_AM_OID: u32 = 2742;
+const BTREE_MAGIC: u32 = 0x053162;
 const BTP_LEAF: u16 = 1;
+const BTP_ROOT: u16 = 2;
 const BTP_DELETED: u16 = 4;
 const BTP_META: u16 = 8;
-
-fn am_name(am: u32) -> &'static str {
-    match am {
-        403 => "btree",
-        405 => "hash",
-        783 => "gist",
-        2742 => "gin",
-        3580 => "brin",
-        4000 => "spgist",
-        _ => "unknown",
-    }
-}
-
-/// `amcheck_index_mainfork_expected` and the checks before it in verify_common.c.
-fn open_index<'a>(cx: &'a FnCx, a: &[Option<Datum>], am: u32) -> Result<Rel<'a>> {
-    let r = open(cx, a[0].as_ref().unwrap().as_oid())?;
-    if !matches!(r.relkind, b'i' | b'I') {
-        return Err(error!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "\"%s\" is not an index",
-            r.name.as_str()
-        ));
-    }
-    if r.relkind == b'I' {
-        return Err(error!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "expected index as targets for verification"
-        )
-        .detail(crate::tablecmds::relkind_detail(r.relkind), vec![]));
-    }
-    if r.relam != am {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "expected \"%s\" index as targets for verification",
-            am_name(am)
-        )
-        .detail(
-            "Relation \"%s\" is a %s index.",
-            args![r.name.as_str(), am_name(r.relam)],
-        ));
-    }
-    if !cx.io.cat.index(r.relid).is_some_and(|i| i.indisvalid) {
-        return Err(error!(
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "cannot check index \"%s\"",
-            r.name.as_str()
-        )
-        .detail("Index is not valid.", vec![]));
-    }
-    Ok(r)
-}
-
-// ---- verify_nbtree.c ----
-
-const INVALID_BLOCK: u32 = u32::MAX;
-const P_NONE: u32 = 0;
-const P_HIKEY: u16 = 1;
-const BTP_ROOT: u16 = 2;
 const BTP_HALF_DEAD: u16 = 16;
 const BTP_HAS_GARBAGE: u16 = 64;
 const BTP_INCOMPLETE_SPLIT: u16 = 128;
 const BTP_HAS_FULLXID: u16 = 256;
+const INVALID_BLOCK: u32 = u32::MAX;
+const P_NONE: u32 = 0;
+const P_HIKEY: u16 = 1;
 const BT_SPECIAL: usize = BLCKSZ - 16;
 /// `MaxIndexTuplesPerPage`.
-const MAX_INDEX_TUPLES_PER_PAGE: u16 = ((BLCKSZ - page::HEADER_SIZE) / (8 + 4)) as u16;
-/// `MaxTIDsPerBTreePage`.
-const MAX_TIDS_PER_BTREE_PAGE: i64 = ((BLCKSZ - page::HEADER_SIZE - 16) / 6) as i64;
+pub(super) const MAX_INDEX_TUPLES_PER_PAGE: u16 = ((BLCKSZ - HEADER_SIZE) / (8 + 4)) as u16;
+/// `BTMaxItemSizeNoHeapTid` and `BTMaxItemSize` for 8 kB pages.
+const MAX_ITEM_SIZE_NO_HEAP_TID: usize =
+    ((BLCKSZ - (HEADER_SIZE + 12).next_multiple_of(8) - 16) / 3) & !7;
+const MAX_ITEM_SIZE: usize = MAX_ITEM_SIZE_NO_HEAP_TID - 8;
 
-type Page = Box<[u8; BLCKSZ]>;
+// ---- itup.h, nbtree.h ----
+
+const INDEX_SIZE_MASK: u16 = 0x1FFF;
+const INDEX_ALT_TID_MASK: u16 = 0x2000;
+const BT_OFFSET_MASK: u16 = 0x0FFF;
+const BT_PIVOT_HEAP_TID_ATTR: u16 = 0x1000;
+const BT_IS_POSTING: u16 = 0x2000;
+
+/// The `ItemPointerData` at `b[at..]`.
+fn read_tid(b: &[u8], at: usize) -> Tid {
+    (
+        (u16_at(b, at) as u32) << 16 | u16_at(b, at + 2) as u32,
+        u16_at(b, at + 4),
+    )
+}
+fn t_info(t: &[u8]) -> u16 {
+    u16_at(t, 6)
+}
+/// `IndexTupleSize`.
+fn tuple_size(t: &[u8]) -> usize {
+    (t_info(t) & INDEX_SIZE_MASK) as usize
+}
+fn tid_off(t: &[u8]) -> u16 {
+    u16_at(t, 4)
+}
+/// `BTreeTupleIsPivot`.
+fn is_pivot(t: &[u8]) -> bool {
+    t_info(t) & INDEX_ALT_TID_MASK != 0 && tid_off(t) & BT_IS_POSTING == 0
+}
+/// `BTreeTupleIsPosting`.
+fn is_posting(t: &[u8]) -> bool {
+    t_info(t) & INDEX_ALT_TID_MASK != 0 && tid_off(t) & BT_IS_POSTING != 0
+}
+/// `BTreeTupleGetNPosting`.
+fn nposting(t: &[u8]) -> usize {
+    (tid_off(t) & BT_OFFSET_MASK) as usize
+}
+/// `BTreeTupleGetPostingN`.
+fn posting_tid(t: &[u8], n: usize) -> Tid {
+    read_tid(t, read_tid(t, 0).0 as usize + n * 6)
+}
+/// `BTreeTupleGetHeapTID`.
+fn heap_tid(t: &[u8]) -> Option<Tid> {
+    if is_pivot(t) {
+        (tid_off(t) & BT_PIVOT_HEAP_TID_ATTR != 0).then(|| read_tid(t, tuple_size(t) - 6))
+    } else if is_posting(t) {
+        Some(posting_tid(t, 0))
+    } else {
+        Some(read_tid(t, 0))
+    }
+}
+/// `BTreeTupleGetMaxHeapTID`.
+fn max_heap_tid(t: &[u8]) -> Tid {
+    if is_posting(t) {
+        posting_tid(t, nposting(t) - 1)
+    } else {
+        read_tid(t, 0)
+    }
+}
+/// The heap TIDs of a leaf tuple.
+fn heap_tids(t: &[u8]) -> Vec<Tid> {
+    if is_posting(t) {
+        (0..nposting(t)).map(|n| posting_tid(t, n)).collect()
+    } else {
+        vec![read_tid(t, 0)]
+    }
+}
+/// `BTreeTupleGetDownLink`.
+fn downlink(t: &[u8]) -> u32 {
+    read_tid(t, 0).0
+}
+/// `PageGetItem` (`lp_len` bytes).
+fn item(p: &[u8], off: u16) -> &[u8] {
+    let id = item_id(p, off);
+    &p[id.off as usize..id.off as usize + id.len as usize]
+}
 
 fn first_data_key(o: &BtOpaque) -> u16 {
     if o.next == P_NONE { 1 } else { 2 }
@@ -172,28 +136,190 @@ fn neg_inf(o: &BtOpaque, off: u16) -> bool {
     !is_leaf(o) && off == first_data_key(o)
 }
 fn lsn(p: &[u8]) -> (u32, u32) {
-    let l = page::header(p).lsn;
+    let l = page_lsn(p);
     ((l >> 32) as u32, l as u32)
 }
 /// The raw `t_tid` (`BTreeTupleGetPointsToTID` of a pivot tuple).
 fn raw_tid(t: &[u8]) -> (u32, u16) {
-    (
-        u32::from_le_bytes([t[2], t[3], t[0], t[1]]),
-        u16::from_le_bytes([t[4], t[5]]),
-    )
+    read_tid(t, 0)
 }
 /// `BTreeTupleGetPointsToTID`, formatted.
 fn points_to(t: &[u8]) -> String {
-    let (b, o) = if nbtree::is_pivot(t) {
+    let (b, o) = if is_pivot(t) {
         raw_tid(t)
     } else {
-        nbtree::heap_tid(t).unwrap()
+        heap_tid(t).unwrap()
     };
     format!("({b},{o})")
 }
 fn heap_or_index(o: &BtOpaque) -> &'static str {
     if is_leaf(o) { "heap" } else { "index" }
 }
+
+/// The metapage fields (`BTMetaPageData`).
+struct Meta {
+    root: u32,
+    level: u32,
+    fastroot: u32,
+    allequalimage: bool,
+}
+
+/// `_bt_getmeta` (version 4 only).
+fn read_meta(p: &[u8], name: &str) -> Result<Meta> {
+    const META: usize = HEADER_SIZE;
+    if bt_opaque(p).flags & BTP_META == 0 || u32_at(p, META) != BTREE_MAGIC {
+        return Err(error!(
+            sqlstate::INDEX_CORRUPTED,
+            "index \"%s\" is not a btree", name
+        ));
+    }
+    let version = u32_at(p, META + 4);
+    if version != 4 {
+        return Err(error!(
+            sqlstate::INDEX_CORRUPTED,
+            "version mismatch in index \"%s\": file version %d, current version %d, minimal supported version %d",
+            name,
+            version as i32,
+            4,
+            4
+        ));
+    }
+    Ok(Meta {
+        root: u32_at(p, META + 8),
+        level: u32_at(p, META + 12),
+        fastroot: u32_at(p, META + 16),
+        allequalimage: p[META + 40] != 0,
+    })
+}
+
+// ---- insertion scan keys and comparisons (nbtsearch.c, nbtutils.c) ----
+
+/// `BTScanInsertData`: one value per key column (`None` = NULL).
+#[derive(Clone)]
+struct ScanInsert {
+    keys: Vec<Option<Datum>>,
+    scantid: Option<Tid>,
+    backward: bool,
+    anynullkeys: bool,
+}
+
+/// What comparisons need of the index (its relcache entry).
+struct BtIndex<'a> {
+    st: &'a dyn Storage,
+    rel: Relation,
+    /// All columns, key columns first.
+    atts: Vec<Attribute>,
+    keys: Vec<KeyOrder>,
+    nulls_not_distinct: bool,
+}
+
+impl BtIndex<'_> {
+    /// `BTreeTupleGetNAtts`.
+    fn natts(&self, t: &[u8]) -> usize {
+        if is_pivot(t) {
+            (tid_off(t) & BT_OFFSET_MASK) as usize
+        } else {
+            self.atts.len()
+        }
+    }
+
+    /// `index_deform_tuple` of the first `n` columns.
+    fn deform(&self, t: &[u8], n: usize) -> Result<Vec<Option<Datum>>> {
+        self.st.index_deform(&self.rel, t, &self.atts[..n])
+    }
+
+    /// `_bt_mkscankey` for an index tuple.
+    fn mkscankey(&self, t: &[u8]) -> Result<ScanInsert> {
+        let n = self.keys.len().min(self.natts(t));
+        let keys = self.deform(t, n)?;
+        let anynullkeys = keys.iter().any(Option::is_none) && !self.nulls_not_distinct;
+        Ok(ScanInsert {
+            keys,
+            scantid: heap_tid(t),
+            backward: false,
+            anynullkeys,
+        })
+    }
+
+    /// `_bt_compare`: the key against the item at `off` (< 0, 0, > 0).
+    fn compare(&self, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32> {
+        let o = bt_opaque(p);
+        if !is_leaf(&o) && off == first_data_key(&o) {
+            return Ok(1); // minus infinity
+        }
+        let t = item(p, off);
+        let ntupatts = self.natts(t);
+        let ncmp = ntupatts.min(key.keys.len());
+        let vals = self.deform(t, ncmp)?;
+        for (i, (k, v)) in self.keys.iter().zip(&vals).enumerate().take(ncmp) {
+            let r = match (&key.keys[i], v) {
+                (None, None) => 0,
+                (None, Some(_)) => {
+                    if k.nulls_first {
+                        -1
+                    } else {
+                        1
+                    }
+                }
+                (Some(_), None) => {
+                    if k.nulls_first {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+                (Some(arg), Some(d)) => {
+                    let r = k.cmp.compare(d, arg)?;
+                    if k.desc { r.signum() } else { -r.signum() }
+                }
+            };
+            if r != 0 {
+                return Ok(r);
+            }
+        }
+        if key.keys.len() > ntupatts {
+            return Ok(1);
+        }
+        let htid = heap_tid(t);
+        let Some(scantid) = key.scantid else {
+            if !key.backward && key.keys.len() == ntupatts && htid.is_none() {
+                return Ok(1);
+            }
+            return Ok(0);
+        };
+        let Some(htid) = htid else { return Ok(1) };
+        let r = scantid.cmp(&htid) as i32;
+        if r <= 0 || !is_posting(t) {
+            return Ok(r);
+        }
+        Ok(if scantid > max_heap_tid(t) { 1 } else { 0 })
+    }
+
+    /// `_bt_binsrch` (not `nextkey`).
+    fn binsrch(&self, key: &ScanInsert, p: &[u8]) -> Result<u16> {
+        let o = bt_opaque(p);
+        let mut low = first_data_key(&o);
+        let mut high = max_off(p);
+        if high < low {
+            return Ok(low);
+        }
+        high += 1;
+        while high > low {
+            let mid = low + (high - low) / 2;
+            if self.compare(key, p, mid)? >= 1 {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if is_leaf(&o) {
+            return Ok(if key.backward { low - 1 } else { low });
+        }
+        Ok(low - 1)
+    }
+}
+
+// ---- verify_nbtree.c ----
 
 /// `BtreeLastVisibleEntry`.
 struct LastVisible {
@@ -216,18 +342,14 @@ impl LastVisible {
 
 /// `BtreeCheckState`.
 struct BtCheck<'a> {
-    r: Rel<'a>,
-    ix: BtIndex,
+    ix: BtIndex<'a>,
     heap_name: String,
     allequalimage: bool,
     readonly: bool,
     heapallindexed: bool,
     rootdescend: bool,
-    /// `checkunique` on a unique index: the heap and the snapshot to check
-    /// visibility with.
-    unique: Option<(RelFileLocator, Snapshot, &'a storage::Transaction)>,
-    /// ponytail: a set of 64-bit fingerprints instead of the Bloom filter
-    /// (lib/bloomfilter.c); exact but 8 bytes per index tuple.
+    /// `checkunique` on a unique index: the heap.
+    unique: Option<Relation>,
     filter: HashSet<u64>,
     target: Page,
     targetblock: u32,
@@ -237,65 +359,55 @@ struct BtCheck<'a> {
     lowkey: Option<Vec<u8>>,
 }
 
-fn bt_index_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let flag = |i: usize| {
-        a.get(i)
-            .and_then(|d| d.as_ref())
-            .is_some_and(|d| d.as_bool())
-    };
-    bt_check(cx, a, false, flag(1), false, flag(2))
+fn flag(a: &[Option<Datum>], i: usize) -> bool {
+    a.get(i)
+        .and_then(|d| d.as_ref())
+        .is_some_and(|d| d.as_bool())
 }
 
-fn bt_index_parent_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let flag = |i: usize| {
-        a.get(i)
-            .and_then(|d| d.as_ref())
-            .is_some_and(|d| d.as_bool())
-    };
-    bt_check(cx, a, true, flag(1), flag(2), flag(3))
+pub(super) fn bt_index_check(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    bt_check(cx, a, false, flag(a, 1), false, flag(a, 2))
+}
+
+pub(super) fn bt_index_parent_check(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    bt_check(cx, a, true, flag(a, 1), flag(a, 2), flag(a, 3))
 }
 
 /// `bt_index_check_callback` + `bt_check_every_level`.
 // matches contrib/amcheck/verify_nbtree.c bt_index_check_callback
 fn bt_check(
-    cx: &FnCx,
+    cx: &dyn Cx,
     a: &[Option<Datum>],
     readonly: bool,
     heapallindexed: bool,
     rootdescend: bool,
     checkunique: bool,
 ) -> Result<Option<Datum>> {
-    // ponytail: no heavyweight lock (AccessShareLock / ShareLock on the
-    // table and index); bt_index_parent_check under concurrent writes can
-    // report a false positive.
-    let r = open_index(cx, a, BTREE_AM_OID)?;
-    let cat = cx.io.cat;
-    let ind = cat.index(r.relid).unwrap();
-    let heap = ind.indrelid;
-    if r.nblocks(Fork::Main)? == 0 {
+    let (st, r) = open_index(cx, a, BTREE_AM_OID)?;
+    let ind = r.index.unwrap();
+    if st.nblocks(&r, Fork::Main)? == 0 {
         return Err(error!(
             sqlstate::INDEX_CORRUPTED,
             "index \"%s\" lacks a main relation fork",
             r.name.as_str()
         ));
     }
-    let ix = crate::partsupport::btree(cat, r.cluster, r.relid)?;
-    let heap_name = cat.rel(heap).map_or(String::new(), |h| h.relname.clone());
-    let mut ecx = crate::brinutil::fn_cx(cx)?;
-    let _restricted = restrict(&mut ecx, heap);
-    let x = ecx.xact;
-    let unique = (checkunique && ind.indisunique)
-        .then(|| Ok::<_, errors::PgError>((cat.locator(r.cluster, heap)?, x.snapshot(), x)))
-        .transpose()?;
-    let mut st = BtCheck {
-        r,
+    let heap = st.relation(ind.heap)?;
+    let ix = BtIndex {
+        st,
+        atts: st.attributes(&r)?,
+        keys: st.index_key_order(&r)?,
+        nulls_not_distinct: ind.nulls_not_distinct,
+        rel: r,
+    };
+    let mut c = BtCheck {
         ix,
-        heap_name,
+        heap_name: heap.name.clone(),
         allequalimage: false,
         readonly,
         heapallindexed,
         rootdescend,
-        unique,
+        unique: (checkunique && ind.unique).then(|| heap.clone()),
         filter: HashSet::new(),
         target: Box::new([0; BLCKSZ]),
         targetblock: 0,
@@ -304,55 +416,44 @@ fn bt_check(
         previncompletesplit: false,
         lowkey: None,
     };
-    let metapage = st.page(0)?;
-    // (_bt_metaversion: version 4 only, see storage::nbtree::read_meta)
-    let meta = nbtree::read_meta(&metapage[..], &st.ix.name)?;
-    st.allequalimage = meta.allequalimage;
-    if meta.allequalimage && !cat.index_allequalimage(st.r.relid) {
+    let metapage = c.page(0)?;
+    let meta = read_meta(&metapage[..], c.name())?;
+    c.allequalimage = meta.allequalimage;
+    if meta.allequalimage && !st.btree_allequalimage(&c.ix.rel)? {
         return Err(error!(
             sqlstate::INDEX_CORRUPTED,
             "index \"%s\" metapage incorrectly indicates that deduplication is safe",
-            st.r.name.as_str()
+            c.name()
         ));
-    }
-    let snap = heapallindexed.then(|| x.snapshot());
-    if heapallindexed {
-        let n = st.r.nblocks(Fork::Main)? as i64;
-        let reltuples = cat.rel(st.r.relid).map_or(0.0, |r| r.reltuples) as i64;
-        st.filter.reserve(
-            (n * (MAX_TIDS_PER_BTREE_PAGE / 3))
-                .max(reltuples)
-                .min(1 << 20) as usize,
-        );
     }
     // Start from the true root, not the fast root.
     let mut previouslevel = INVALID_BLOCK;
     let (mut leftmost, mut level, mut istrueroot) = (meta.root, meta.level, true);
     while leftmost != P_NONE {
-        (leftmost, level) = st.check_level_from_leftmost(leftmost, level, istrueroot)?;
+        (leftmost, level) = c.check_level_from_leftmost(leftmost, level, istrueroot)?;
         if leftmost == INVALID_BLOCK {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
                 "index \"%s\" has no valid pages on level below %u or first level",
-                st.r.name.as_str(),
+                c.name(),
                 previouslevel
             ));
         }
         previouslevel = level;
         istrueroot = false;
     }
-    if let Some(snap) = &snap {
-        for (tid, values) in crate::indexcmds::index_rows(&ecx, st.r.relid, Some(snap))? {
-            if !st.filter.contains(&fingerprint(&st.ix.atts, tid, &values)) {
+    if heapallindexed {
+        for (tid, values) in st.index_build_scan(&c.ix.rel)? {
+            if !c.filter.contains(&fingerprint(&c.ix.atts, tid, &values)) {
                 let mut e = error!(
                     sqlstate::DATA_CORRUPTED,
                     "heap tuple (%u,%u) from table \"%s\" lacks matching index tuple within index \"%s\"",
                     tid.0,
                     tid.1 as u32,
-                    st.heap_name.as_str(),
-                    st.r.name.as_str()
+                    c.heap_name.as_str(),
+                    c.name()
                 );
-                if !st.readonly {
+                if !c.readonly {
                     e = e.hint(
                         "Retrying verification using the function bt_index_parent_check() might provide a more specific error.",
                         vec![],
@@ -362,57 +463,26 @@ fn bt_check(
             }
         }
     }
-    Ok(Some(Datum::ByVal(0))) // PG_RETURN_VOID, not NULL
-}
-
-/// Index expressions and predicates run as the table's owner in a
-/// security-restricted operation with `search_path = pg_catalog, pg_temp`
-/// (`amcheck_lock_relation_and_check`); hold the guard while checking.
-// matches contrib/amcheck/verify_common.c amcheck_lock_relation_and_check
-fn restrict<'a>(ecx: &mut super::ExecCx<'a>, heap: u32) -> Option<crate::SecRestricted<'a>> {
-    let cat = ecx.io.cat;
-    let owner = cat.rel(heap)?.relowner;
-    let env = ecx.io.env.as_mut()?;
-    env.role = owner;
-    env.superuser = cat.is_superuser(owner);
-    let mut guard = env.session.restricted();
-    let level = {
-        let mut g = env.guc.guc();
-        let level = g.new_nest_level();
-        let _ = g.set(
-            "search_path",
-            Some("pg_catalog, pg_temp"),
-            guc::Context::Userset,
-            guc::Source::Session,
-            guc::Action::Save,
-        );
-        level
-    };
-    guard.guc = Some((env.guc, level));
-    let temp = env.session.temp_namespace(env.xact);
-    if let Ok(sp) = cat.search_path("pg_catalog, pg_temp", owner, temp) {
-        ecx.io.sp = env.session.intern_search_path(sp);
-    }
-    Some(guard)
+    Ok(Some(Datum::from_word(0))) // PG_RETURN_VOID, not NULL
 }
 
 /// The fingerprint `bt_normalize_tuple` + `bloom_add_element` take of a
 /// plain index tuple: its heap TID and its detoasted values, so the
 /// compressed/short-header representation doesn't matter.
-fn fingerprint(atts: &[storage::Attr], tid: Tid, values: &[Option<Datum>]) -> u64 {
+fn fingerprint(atts: &[Attribute], tid: Tid, values: &[Option<Datum>]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     tid.hash(&mut h);
     for (a, v) in atts.iter().zip(values) {
-        match v {
+        match v.as_ref().map(|d| (d, d.as_arc())) {
             None => 0u8.hash(&mut h),
-            Some(Datum::ByVal(x)) => {
+            Some((d, None)) => {
                 let bits = 8 * (a.len.clamp(1, 8) as u32);
                 let mask = if bits == 64 { !0 } else { (1u64 << bits) - 1 };
-                (1u8, x & mask).hash(&mut h)
+                (1u8, d.word() & mask).hash(&mut h)
             }
-            Some(d) => {
-                let mut b = d.as_bytes();
+            Some((_, Some(b))) => {
+                let mut b = &b[..];
                 if a.len == -2 {
                     // a cstring key (name_ops) is the name up to its NUL
                     b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
@@ -426,13 +496,13 @@ fn fingerprint(atts: &[storage::Attr], tid: Tid, values: &[Option<Datum>]) -> u6
 
 impl BtCheck<'_> {
     fn name(&self) -> &str {
-        self.r.name.as_str()
+        self.ix.rel.name.as_str()
     }
 
     /// `ReadBufferExtended` + `_bt_checkpage`.
     fn read(&self, blk: u32) -> Result<Page> {
-        let p = self.r.page(Fork::Main, blk)?;
-        if page::is_new(&p[..]) {
+        let p = self.ix.st.read_page(&self.ix.rel, Fork::Main, blk)?;
+        if is_new(&p[..]) {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
                 "index \"%s\" contains unexpected zero page at block %u",
@@ -441,7 +511,7 @@ impl BtCheck<'_> {
             )
             .hint("Please REINDEX it.", vec![]));
         }
-        if page::header(&p[..]).special as usize != BT_SPECIAL {
+        if u16_at(&p[..], 16) as usize != BT_SPECIAL {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
                 "index \"%s\" contains corrupted page at block %u",
@@ -465,10 +535,8 @@ impl BtCheck<'_> {
             ));
         }
         if blk == 0 {
-            let version = u32::from_le_bytes(p[28..32].try_into().unwrap());
-            if o.flags & BTP_META == 0
-                || u32::from_le_bytes(p[24..28].try_into().unwrap()) != nbtree::BTREE_MAGIC
-            {
+            let version = u32_at(&p[..], 28);
+            if o.flags & BTP_META == 0 || u32_at(&p[..], 24) != BTREE_MAGIC {
                 return Err(error!(
                     sqlstate::INDEX_CORRUPTED,
                     "index \"%s\" meta page is corrupt", name
@@ -561,7 +629,7 @@ impl BtCheck<'_> {
 
     /// `PageGetItemIdCareful` + `PageGetItem`.
     fn item<'p>(&self, blk: u32, p: &'p [u8], off: u16) -> Result<&'p [u8]> {
-        let id = page::item_id(p, off);
+        let id = item_id(p, off);
         let bad = |msg| {
             let e = match msg {
                 0 => error!(
@@ -589,7 +657,7 @@ impl BtCheck<'_> {
         if id.off as usize + id.len as usize > BT_SPECIAL {
             return bad(0);
         }
-        if id.flags == page::LP_REDIRECT || id.flags == page::LP_UNUSED || id.len == 0 {
+        if id.flags == LP_REDIRECT || id.flags == LP_UNUSED || id.len == 0 {
             return bad(1);
         }
         Ok(&p[id.off as usize..id.off as usize + id.len as usize])
@@ -656,7 +724,7 @@ impl BtCheck<'_> {
                         (P_NONE, INVALID_BLOCK)
                     } else {
                         let t = self.item(current, &self.target[..], first_data_key(&o))?;
-                        (nbtree::downlink(t), o.level.wrapping_sub(1))
+                        (downlink(t), o.level.wrapping_sub(1))
                     };
                 }
                 if o.prev != leftcurrent && leftcurrent != P_NONE {
@@ -752,10 +820,10 @@ impl BtCheck<'_> {
             return true;
         }
         let (natts, nkeyatts) = (self.ix.atts.len(), self.ix.keys.len());
-        let t = nbtree::item(p, off);
-        let tupnatts = nbtree::tuple_natts(t, &self.ix);
-        let posting = nbtree::is_posting(t);
-        if posting && raw_tid(t).1 & 0x1000 != 0 {
+        let t = item(p, off);
+        let tupnatts = self.ix.natts(t);
+        let posting = is_posting(t);
+        if posting && raw_tid(t).1 & BT_PIVOT_HEAP_TID_ATTR != 0 {
             return false;
         }
         if natts != nkeyatts && posting {
@@ -763,15 +831,15 @@ impl BtCheck<'_> {
         }
         if is_leaf(&o) {
             if off >= first_data_key(&o) {
-                return !nbtree::is_pivot(t) && tupnatts == natts;
+                return !is_pivot(t) && tupnatts == natts;
             }
         } else if off == first_data_key(&o) {
             return tupnatts == 0;
         }
-        if !nbtree::is_pivot(t) || posting {
+        if !is_pivot(t) || posting {
             return false;
         }
-        if nbtree::heap_tid(t).is_some() && tupnatts != nkeyatts {
+        if heap_tid(t).is_some() && tupnatts != nkeyatts {
             return false;
         }
         tupnatts > 0 && tupnatts <= nkeyatts
@@ -779,14 +847,14 @@ impl BtCheck<'_> {
 
     /// `bt_mkscankey_pivotsearch`.
     fn scankey(&self, t: &[u8]) -> Result<ScanInsert> {
-        let mut k = nbtree::mkscankey(&self.ix, t, self.allequalimage)?;
+        let mut k = self.ix.mkscankey(t)?;
         k.backward = true;
         Ok(k)
     }
 
     /// `BTreeTupleGetHeapTIDCareful`.
     fn heap_tid_careful(&self, t: &[u8], nonpivot: bool) -> Result<Option<Tid>> {
-        let pivot = nbtree::is_pivot(t);
+        let pivot = is_pivot(t);
         if pivot && nonpivot {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
@@ -803,7 +871,7 @@ impl BtCheck<'_> {
                 self.name()
             ));
         }
-        let htid = nbtree::heap_tid(t);
+        let htid = heap_tid(t);
         if nonpivot && htid.is_none_or(|t| t.1 == 0) {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
@@ -819,11 +887,11 @@ impl BtCheck<'_> {
     /// strictly less than the item at `upper` of `p`.
     fn invariant_l(&self, key: &ScanInsert, blk: u32, p: &[u8], upper: u16) -> Result<bool> {
         let t = self.item(blk, p, upper)?;
-        let cmp = nbtree::compare(&self.ix, key, p, upper)?;
+        let cmp = self.ix.compare(key, p, upper)?;
         if cmp == 0 {
             let o = bt_opaque(p);
             let nonpivot = is_leaf(&o) && upper >= first_data_key(&o);
-            let uppnkeyatts = self.ix.keys.len().min(nbtree::tuple_natts(t, &self.ix));
+            let uppnkeyatts = self.ix.keys.len().min(self.ix.natts(t));
             let rheaptid = self.heap_tid_careful(t, nonpivot)?;
             if key.keys.len() == uppnkeyatts {
                 return Ok(key.scantid.is_none() && rheaptid.is_some());
@@ -851,22 +919,16 @@ impl BtCheck<'_> {
                 )
                 .detail(
                     "Index block=%u natts=%u block type=%s page lsn=%X/%08X.",
-                    args![
-                        tb,
-                        nbtree::tuple_natts(t, &self.ix) as u32,
-                        heap_or_index(&o),
-                        lh,
-                        ll
-                    ],
+                    args![tb, self.ix.natts(t) as u32, heap_or_index(&o), lh, ll],
                 ));
             }
         }
         let mut lvis = LastVisible::new();
         let mut off = first_data_key(&o);
         while off <= max {
-            let id = page::item_id(p, off);
+            let id = item_id(p, off);
             let t = self.item(tb, p, off)?;
-            let tupsize = nbtree::tuple_size(t);
+            let tupsize = tuple_size(t);
             let itid = format!("({tb},{off})");
             let mut unique_checked = false;
             if tupsize != id.len as usize {
@@ -891,7 +953,7 @@ impl BtCheck<'_> {
                     "Index tid=%s natts=%u points to %s tid=%s page lsn=%X/%08X.",
                     args![
                         itid,
-                        nbtree::tuple_natts(t, &self.ix) as u32,
+                        self.ix.natts(t) as u32,
                         heap_or_index(&o),
                         points_to(t),
                         lh,
@@ -917,8 +979,8 @@ impl BtCheck<'_> {
                     args![itid, points_to(t), lh, ll],
                 ));
             }
-            if nbtree::is_posting(t) {
-                let tids = nbtree::heap_tids(t);
+            if is_posting(t) {
+                let tids = heap_tids(t);
                 for i in 1..tids.len() {
                     if tids[i] <= tids[i - 1] {
                         return Err(error!(
@@ -934,11 +996,11 @@ impl BtCheck<'_> {
                 }
             }
             let mut skey = self.scankey(t)?;
-            let lowersizelimit = is_leaf(&o) || nbtree::heap_tid(t).is_none();
+            let lowersizelimit = is_leaf(&o) || heap_tid(t).is_none();
             let limit = if lowersizelimit {
-                nbtree::MAX_ITEM_SIZE
+                MAX_ITEM_SIZE
             } else {
-                nbtree::MAX_ITEM_SIZE_NO_HEAP_TID
+                MAX_ITEM_SIZE_NO_HEAP_TID
             };
             if tupsize > limit {
                 return Err(error!(
@@ -953,21 +1015,21 @@ impl BtCheck<'_> {
                 ));
             }
             // Fingerprint leaf page tuples (those that point to the heap).
-            if self.heapallindexed && is_leaf(&o) && id.flags != page::LP_DEAD {
+            if self.heapallindexed && is_leaf(&o) && id.flags != LP_DEAD {
                 let vals = self.ix.deform(t, self.ix.atts.len())?;
-                for tid in nbtree::heap_tids(t) {
+                for tid in heap_tids(t) {
                     self.filter.insert(fingerprint(&self.ix.atts, tid, &vals));
                 }
             }
             // High key check.
             let scantid = skey.scantid;
-            if nbtree::is_posting(t) {
-                skey.scantid = Some(nbtree::max_heap_tid(t));
+            if is_posting(t) {
+                skey.scantid = Some(max_heap_tid(t));
             }
             if o.next != P_NONE
                 && !(if is_leaf(&o) {
                     self.item(tb, p, P_HIKEY)?;
-                    nbtree::compare(&self.ix, &skey, p, P_HIKEY)? <= 0
+                    self.ix.compare(&skey, p, P_HIKEY)? <= 0
                 } else {
                     self.invariant_l(&skey, tb, p, P_HIKEY)?
                 })
@@ -1006,13 +1068,13 @@ impl BtCheck<'_> {
                 ));
             }
             let unique = self.unique.is_some() && is_leaf(&o);
-            if unique && !skey.anynullkeys && (nbtree::is_posting(t) || lvis.tid.is_some()) {
+            if unique && !skey.anynullkeys && (is_posting(t) || lvis.tid.is_some()) {
                 self.entry_unique_check(t, tb, off, &mut lvis)?;
                 unique_checked = true;
             }
             if unique && off < max {
                 let scantid = skey.scantid.take();
-                if nbtree::compare(&self.ix, &skey, p, off + 1)? != 0 || skey.anynullkeys {
+                if self.ix.compare(&skey, p, off + 1)? != 0 || skey.anynullkeys {
                     lvis = LastVisible::new();
                 } else if !unique_checked {
                     self.entry_unique_check(t, tb, off, &mut lvis)?;
@@ -1023,7 +1085,7 @@ impl BtCheck<'_> {
             if off == max {
                 let right = self.right_page_check_scankey()?;
                 if let Some((rightkey, _, _)) = &right
-                    && nbtree::compare(&self.ix, rightkey, p, max)? <= 0
+                    && self.ix.compare(rightkey, p, max)? <= 0
                 {
                     if !self.readonly {
                         let p2 = self.page(tb)?;
@@ -1047,7 +1109,7 @@ impl BtCheck<'_> {
                     && o.next != P_NONE
                 {
                     rightkey.scantid = None;
-                    if nbtree::compare(&self.ix, &rightkey, p, max)? == 0 && !rightkey.anynullkeys {
+                    if self.ix.compare(&rightkey, p, max)? == 0 && !rightkey.anynullkeys {
                         if !unique_checked {
                             self.entry_unique_check(t, tb, off, &mut lvis)?;
                         }
@@ -1121,7 +1183,7 @@ impl BtCheck<'_> {
         let mut rightsplit = self.previncompletesplit;
         let mut first = true;
         let downlink = match target_downlinkoffnum {
-            Some(off) => nbtree::downlink(self.item(self.targetblock, &target[..], off)?),
+            Some(off) => downlink(self.item(self.targetblock, &target[..], off)?),
             None => P_NONE,
         };
         if blkno == INVALID_BLOCK {
@@ -1232,8 +1294,8 @@ impl BtCheck<'_> {
                     }
                 };
                 // bt_pivot_tuple_identical (heapkeyspace: from ip_posid on)
-                let n = nbtree::tuple_size(highkey);
-                if n != nbtree::tuple_size(itup) || highkey[4..n] != itup[4..n] {
+                let n = tuple_size(highkey);
+                if n != tuple_size(itup) || highkey[4..n] != itup[4..n] {
                     return Err(error!(
                         sqlstate::INDEX_CORRUPTED,
                         "mismatch between parent key and child high key in index \"%s\"",
@@ -1260,8 +1322,7 @@ impl BtCheck<'_> {
         let target = self.target.clone();
         let (lh, ll) = self.targetlsn;
         let to = bt_opaque(&target[..]);
-        let childblock =
-            nbtree::downlink(self.item(self.targetblock, &target[..], downlinkoffnum)?);
+        let childblock = downlink(self.item(self.targetblock, &target[..], downlinkoffnum)?);
         let child = self.page(childblock)?;
         let co = bt_opaque(&child[..]);
         let maxoff = max_off(&child[..]);
@@ -1312,7 +1373,7 @@ impl BtCheck<'_> {
             .detail("Block=%u page lsn=%X/%08X.", args![blkno, ph, pl]));
         }
         let mut level = o.level;
-        let mut childblk = nbtree::downlink(self.item(blkno, p, first_data_key(&o))?);
+        let mut childblk = downlink(self.item(blkno, p, first_data_key(&o))?);
         let (child, co) = loop {
             let child = self.page(childblk)?;
             let co = bt_opaque(&child[..]);
@@ -1331,7 +1392,7 @@ impl BtCheck<'_> {
                 ));
             }
             level = co.level;
-            childblk = nbtree::downlink(self.item(childblk, &child[..], first_data_key(&co))?);
+            childblk = downlink(self.item(childblk, &child[..], first_data_key(&co))?);
         };
         if is_deleted(&co) {
             return Err(error!(
@@ -1346,7 +1407,7 @@ impl BtCheck<'_> {
         }
         if is_half_dead(&co)
             && co.next != P_NONE
-            && nbtree::downlink(self.item(childblk, &child[..], P_HIKEY)?) == blkno
+            && downlink(self.item(childblk, &child[..], P_HIKEY)?) == blkno
         {
             return Ok(());
         }
@@ -1364,8 +1425,8 @@ impl BtCheck<'_> {
     /// `bt_rootdescend`: `t` can be found by a search from the root
     /// (`_bt_search` + `_bt_binsrch_insert`).
     fn root_descend(&self, t: &[u8]) -> Result<bool> {
-        let key = nbtree::mkscankey(&self.ix, t, self.allequalimage)?;
-        let meta = nbtree::read_meta(&self.read(0)?[..], &self.ix.name)?;
+        let key = self.ix.mkscankey(t)?;
+        let meta = read_meta(&self.read(0)?[..], self.name())?;
         if meta.root == P_NONE {
             return Ok(false);
         }
@@ -1376,7 +1437,7 @@ impl BtCheck<'_> {
             loop {
                 let o = bt_opaque(&p[..]);
                 if o.next == P_NONE
-                    || !(p_ignore(&o) || nbtree::compare(&self.ix, &key, &p[..], P_HIKEY)? >= 1)
+                    || !(p_ignore(&o) || self.ix.compare(&key, &p[..], P_HIKEY)? >= 1)
                 {
                     break;
                 }
@@ -1386,20 +1447,20 @@ impl BtCheck<'_> {
             if is_leaf(&bt_opaque(&p[..])) {
                 break;
             }
-            let off = nbtree::binsrch(&self.ix, &key, &p[..])?;
-            blk = nbtree::downlink(nbtree::item(&p[..], off));
+            let off = self.ix.binsrch(&key, &p[..])?;
+            blk = downlink(item(&p[..], off));
             p = self.read(blk)?;
         }
-        let off = nbtree::binsrch(&self.ix, &key, &p[..])?;
-        if off > max_off(&p[..]) || nbtree::compare(&self.ix, &key, &p[..], off)? != 0 {
+        let off = self.ix.binsrch(&key, &p[..])?;
+        if off > max_off(&p[..]) || self.ix.compare(&key, &p[..], off)? != 0 {
             return Ok(false);
         }
         // _bt_binsrch_posting: found only as the posting list's first TID
-        let it = nbtree::item(&p[..], off);
-        if !nbtree::is_posting(it) || page::item_id(&p[..], off).flags == page::LP_DEAD {
+        let it = item(&p[..], off);
+        if !is_posting(it) || item_id(&p[..], off).flags == LP_DEAD {
             return Ok(true);
         }
-        let (scantid, tids) = (key.scantid.unwrap(), nbtree::heap_tids(it));
+        let (scantid, tids) = (key.scantid.unwrap(), heap_tids(it));
         let (mut low, mut high) = (0, tids.len());
         while high > low {
             let mid = low + (high - low) / 2;
@@ -1414,11 +1475,9 @@ impl BtCheck<'_> {
 
     /// `heap_entry_is_visible`.
     fn visible(&self, tid: Tid) -> Result<bool> {
-        let (heap, snap, x) = self.unique.as_ref().unwrap();
-        match storage::heapam::read_tuple(self.r.cluster, *heap, tid)? {
-            Some(t) => storage::heap::satisfies_mvcc(&t, snap, x),
-            None => Ok(false),
-        }
+        self.ix
+            .st
+            .heap_tid_visible(self.unique.as_ref().unwrap(), tid)
     }
 
     /// `bt_report_duplicate`.
@@ -1429,7 +1488,7 @@ impl BtCheck<'_> {
         nblock: u32,
         noffset: u16,
         nposting: i32,
-    ) -> PgError {
+    ) -> ext::Error {
         let (lh, ll) = self.targetlsn;
         let t = lvis.tid.unwrap();
         let htid = format!("tid=({},{})", t.0, t.1);
@@ -1469,14 +1528,11 @@ impl BtCheck<'_> {
         off: u16,
         lvis: &mut LastVisible,
     ) -> Result<()> {
-        if nbtree::is_posting(t) {
-            for (i, tid) in nbtree::heap_tids(t).into_iter().enumerate() {
+        if is_posting(t) {
+            for (i, tid) in heap_tids(t).into_iter().enumerate() {
                 if self.visible(tid)? {
                     if lvis.tid.is_some() {
                         return Err(self.report_duplicate(lvis, tid, blk, off, i as i32));
-                    }
-                    if lvis.blkno != blk && lvis.tid.is_some() {
-                        return Ok(());
                     }
                     *lvis = LastVisible {
                         blkno: blk,
@@ -1487,7 +1543,7 @@ impl BtCheck<'_> {
                 }
             }
         } else {
-            let tid = nbtree::heap_tid(t).unwrap();
+            let tid = heap_tid(t).unwrap();
             if self.visible(tid)? {
                 if lvis.tid.is_some() {
                     return Err(self.report_duplicate(lvis, tid, blk, off, -1));
@@ -1502,351 +1558,4 @@ impl BtCheck<'_> {
         }
         Ok(())
     }
-}
-
-/// `GinScanItem` / `GinPostingTreeScanItem`.
-struct GinItem<K> {
-    depth: i32,
-    parent: Option<K>,
-    parentblk: u32,
-    blkno: u32,
-}
-
-/// `PageGetItemIdCareful` (verify_gin.c): the item's bytes.
-fn gin_item<'p>(r: &Rel, blk: u32, p: &'p [u8], off: u16) -> Result<&'p [u8]> {
-    let id = page::item_id(p, off);
-    let bad = |msg: &'static str| {
-        PgError::new(
-            errors::Severity::Error,
-            sqlstate::INDEX_CORRUPTED,
-            msg,
-            args![r.name.as_str()],
-        )
-        .detail(
-            "Index tid=(%u,%u) lp_off=%u, lp_len=%u lp_flags=%u.",
-            args![
-                blk,
-                off as u32,
-                id.off as u32,
-                id.len as u32,
-                id.flags as u32
-            ],
-        )
-    };
-    if id.off as usize + id.len as usize > BLCKSZ - 8 {
-        return Err(bad(
-            "line pointer points past end of tuple space in index \"%s\"",
-        ));
-    }
-    if id.flags != page::LP_NORMAL || id.len == 0 {
-        return Err(bad("invalid line pointer storage in index \"%s\""));
-    }
-    Ok(&p[id.off as usize..id.off as usize + id.len as usize])
-}
-
-/// `check_index_page`.
-fn gin_check_page(r: &Rel, p: &[u8], blk: u32) -> Result<()> {
-    let err = |msg: &'static str| {
-        PgError::new(
-            errors::Severity::Error,
-            sqlstate::INDEX_CORRUPTED,
-            msg,
-            args![r.name.as_str(), blk],
-        )
-    };
-    let corrupt = |msg| Err(err(msg).hint("Please REINDEX it.", vec![]));
-    if page::is_new(p) {
-        return corrupt("index \"%s\" contains unexpected zero page at block %u");
-    }
-    if page::header(p).special as usize != BLCKSZ - 8 {
-        return corrupt("index \"%s\" contains corrupted page at block %u");
-    }
-    let flags = gin::flags(p);
-    let msg = if flags & gin::GIN_DELETED != 0 {
-        if flags & gin::GIN_LEAF == 0 {
-            Some("index \"%s\" has deleted internal page %u")
-        } else if max_off(p) > 0 {
-            Some("index \"%s\" has deleted page %u with tuples")
-        } else {
-            None
-        }
-    } else if max_off(p) > MAX_INDEX_TUPLES_PER_PAGE {
-        Some("index \"%s\" has page %u with exceeding count of tuples")
-    } else {
-        None
-    };
-    match msg {
-        Some(m) => Err(err(m)),
-        None => Ok(()),
-    }
-}
-
-/// `gin_check_posting_tree_parent_keys_consistency`.
-fn gin_check_posting_tree(r: &Rel, root: u32) -> Result<()> {
-    let name = r.name.as_str();
-    let mut leafdepth = -1;
-    let mut stack = vec![GinItem::<Tid> {
-        depth: 0,
-        parent: None,
-        parentblk: INVALID_BLOCK,
-        blkno: root,
-    }];
-    while let Some(it) = stack.pop() {
-        let p = r.page(Fork::Main, it.blkno)?;
-        let p = &p[..];
-        // ItemPointerIsValid: the rightmost downlink's key is (0, 0)
-        let parentkey = it.parent.filter(|k| k.1 != 0);
-        if gin::flags(p) & gin::GIN_LEAF != 0 {
-            if leafdepth == -1 {
-                leafdepth = it.depth;
-            } else if it.depth != leafdepth {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\": internal pages traversal encountered leaf page unexpectedly on block %u",
-                    name,
-                    it.blkno
-                ));
-            }
-            let list = gin::btree::leaf_items(p);
-            if let (Some(k), Some(last)) = (parentkey, list.last())
-                && k < *last
-            {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\": tid exceeds parent's high key in postingTree leaf on block %u",
-                    name,
-                    it.blkno
-                ));
-            }
-            continue;
-        }
-        let maxoff = gin::opaque_maxoff(p);
-        let rightlink = gin::rightlink(p);
-        let pd_lower = page::header(p).lower;
-        // the C divides in size_t, so a short pd_lower wraps around
-        let lowersize = pd_lower as i64 - page::HEADER_SIZE as i64;
-        if (lowersize - 8) as u64 / 10 != maxoff as u64 {
-            return Err(error!(
-                sqlstate::INDEX_CORRUPTED,
-                "index \"%s\" has unexpected pd_lower %u in posting tree block %u with maxoff %u)",
-                name,
-                pd_lower as u32,
-                it.blkno,
-                maxoff as u32
-            ));
-        }
-        let bound = gin::btree::right_bound(p);
-        if let Some(k) = parentkey
-            && rightlink != INVALID_BLOCK
-            && k != bound
-        {
-            return Err(error!(
-                sqlstate::INDEX_CORRUPTED,
-                "index \"%s\": posting tree page's high key (%u, %u) doesn't match the downlink on block %u (parent blk %u, key (%u, %u))",
-                name,
-                bound.0,
-                bound.1 as u32,
-                it.blkno,
-                it.parentblk,
-                k.0,
-                k.1 as u32
-            ));
-        }
-        for i in 1..=maxoff {
-            let (child, key) = gin::btree::posting_item(p, i);
-            if i == maxoff && rightlink == INVALID_BLOCK {
-                if key != (0, 0) {
-                    return Err(error!(
-                        sqlstate::INDEX_CORRUPTED,
-                        "index \"%s\": rightmost posting tree page (blk %u) has unexpected last key (%u, %u)",
-                        name,
-                        it.blkno,
-                        key.0,
-                        key.1 as u32
-                    ));
-                }
-            } else if i != 1 && key < gin::btree::posting_item(p, i - 1).1 {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\" has wrong tuple order in posting tree, block %u, offset %u",
-                    name,
-                    it.blkno,
-                    i as u32
-                ));
-            }
-            if i == maxoff
-                && let Some(k) = parentkey
-                && k < key
-            {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\": posting item exceeds parent's high key in postingTree internal page on block %u offset %u",
-                    name,
-                    it.blkno,
-                    i as u32
-                ));
-            }
-            stack.push(GinItem {
-                depth: it.depth + 1,
-                parent: Some(key),
-                parentblk: it.blkno,
-                blkno: child,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// `gin_refind_parent`.
-fn gin_refind_parent(r: &Rel, parentblk: u32, child: u32) -> Result<Option<Vec<u8>>> {
-    let p = r.page(Fork::Main, parentblk)?;
-    if gin::flags(&p[..]) & gin::GIN_LEAF != 0 {
-        return Ok(None);
-    }
-    for o in 1..=max_off(&p[..]) {
-        let t = gin_item(r, parentblk, &p[..], o)?;
-        if gin::tuple_block(t) == child {
-            return Ok(Some(t.to_vec()));
-        }
-    }
-    Ok(None)
-}
-
-/// `gin_index_check` (`gin_check_parent_keys_consistency`). The stack is a
-/// Vec popped from the end, which visits pages in the C's order.
-fn gin_check(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let r = open_index(cx, a, GIN_AM_OID)?;
-    let name = r.name.as_str();
-    let g = crate::ginutil::gin_info(
-        cx.io.cat,
-        r.cluster,
-        r.relid,
-        &crate::funccmds::ExtCx::new(None),
-    )?;
-    let ix = &g.ix;
-    let mut leafdepth = -1;
-    let mut stack = vec![GinItem::<Vec<u8>> {
-        depth: 0,
-        parent: None,
-        parentblk: INVALID_BLOCK,
-        blkno: gin::GIN_ROOT_BLKNO,
-    }];
-    while let Some(mut it) = stack.pop() {
-        let p = r.page(Fork::Main, it.blkno)?;
-        let p = &p[..];
-        let maxoff = max_off(p);
-        let rightlink = gin::rightlink(p);
-        let leaf = gin::flags(p) & gin::GIN_LEAF != 0;
-        gin_check_page(&r, p, it.blkno)?;
-        // the page split since we read the parent: visit the right sibling too
-        if let Some(pt) = &it.parent {
-            let pk = gin::tuple_key(ix, pt)?;
-            let mk = gin::tuple_key(ix, gin_item(&r, it.blkno, p, maxoff)?)?;
-            if rightlink != INVALID_BLOCK && gin::compare_att_entries(ix, &mk, &pk)? < 0 {
-                stack.push(GinItem {
-                    depth: it.depth,
-                    parent: it.parent.clone(),
-                    parentblk: it.parentblk,
-                    blkno: rightlink,
-                });
-            }
-        }
-        if leaf {
-            if leafdepth == -1 {
-                leafdepth = it.depth;
-            } else if it.depth != leafdepth {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\": internal pages traversal encountered leaf page unexpectedly on block %u",
-                    name,
-                    it.blkno
-                ));
-            }
-        }
-        let mut prev: Option<gin::Key> = None;
-        for i in 1..=maxoff {
-            let id = page::item_id(p, i);
-            let t = gin_item(&r, it.blkno, p, i)?;
-            if (id.len as usize).next_multiple_of(8) != gin::tuple_size(t).next_multiple_of(8) {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\" has inconsistent tuple sizes, block %u, offset %u",
-                    name,
-                    it.blkno,
-                    i as u32
-                ));
-            }
-            let cur = gin::tuple_key(ix, t)?;
-            if let Some(pk) = &prev
-                && !(i == maxoff && rightlink == INVALID_BLOCK && !leaf)
-                && gin::compare_att_entries(ix, pk, &cur)? >= 0
-            {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\" has wrong tuple order on entry tree page, block %u, offset %u, rightlink %u",
-                    name,
-                    it.blkno,
-                    i as u32,
-                    rightlink
-                ));
-            }
-            if i == maxoff
-                && let Some(pt) = &it.parent
-                && gin::compare_att_entries(ix, &cur, &gin::tuple_key(ix, pt)?)? > 0
-            {
-                // maybe a concurrent split: re-read the parent's downlink
-                it.parent = gin_refind_parent(&r, it.parentblk, it.blkno)?;
-                match &it.parent {
-                    None => cx.env()?.session.notices.borrow_mut().push(errors::report!(
-                        Notice,
-                        sqlstate::SUCCESSFUL_COMPLETION,
-                        "Unable to find parent tuple for block %u on block %u due to concurrent split",
-                        it.blkno,
-                        it.parentblk
-                    )),
-                    Some(pt) => {
-                        if gin::compare_att_entries(ix, &cur, &gin::tuple_key(ix, pt)?)? > 0 {
-                            return Err(error!(
-                                sqlstate::INDEX_CORRUPTED,
-                                "index \"%s\" has inconsistent records on page %u offset %u",
-                                name,
-                                it.blkno,
-                                i as u32
-                            ));
-                        }
-                    }
-                }
-            }
-            if !leaf {
-                stack.push(GinItem {
-                    depth: it.depth + 1,
-                    // the last tuple of a level has no high key
-                    parent: (i != maxoff || rightlink != INVALID_BLOCK).then(|| t.to_vec()),
-                    parentblk: it.blkno,
-                    blkno: gin::tuple_block(t),
-                });
-            } else if gin::is_posting_tree(t) {
-                gin_check_posting_tree(&r, gin::tuple_block(t))?;
-            } else if gin::read_posting(ix, t)?.iter().any(|tid| tid.1 == 0) {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "index \"%s\": posting list contains invalid heap pointer on block %u",
-                    name,
-                    it.blkno
-                ));
-            }
-            prev = Some(cur);
-        }
-    }
-    Ok(Some(Datum::ByVal(0)))
-}
-
-pub fn native(prosrc: &str) -> Option<Native> {
-    use Native::Scalar;
-    Some(match prosrc {
-        "bt_index_check" => Scalar(bt_index_check),
-        "bt_index_parent_check" => Scalar(bt_index_parent_check),
-        "gin_index_check" => Scalar(gin_check),
-        _ => return None,
-    })
 }
