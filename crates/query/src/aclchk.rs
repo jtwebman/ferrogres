@@ -222,6 +222,9 @@ pub struct Perms {
     /// Relations named by regclass constants (`nextval('seq')`): not
     /// checked, but the plan depends on them.
     pub const_rels: Vec<Oid>,
+    /// Domains coerced to (`ExecInitCoerceToDomain`): EXECUTE needed on
+    /// the functions their CHECK constraints call.
+    pub domains: Vec<Oid>,
 }
 
 impl Perms {
@@ -356,6 +359,12 @@ pub fn collect_funcs(q: &Query, p: &mut Perms) {
             Expr::ScalarArrayOp(o) => (o.opfuncid, false),
             Expr::Aggref(a) => (a.aggfnoid, true),
             Expr::WindowFunc(w) => (w.winfnoid, false),
+            Expr::CoerceToDomain(d) => {
+                if !p.domains.contains(&d.resulttype) {
+                    p.domains.push(d.resulttype);
+                }
+                return true;
+            }
             _ => return true,
         };
         if !p.funcs.contains(&f) {
@@ -377,6 +386,12 @@ pub fn check_expr_funcs(cat: &CatalogSnapshot, role: Oid, superuser: bool, e: &E
             Expr::Func(f) => (f.funcid, false),
             Expr::Op(o) => (o.opfuncid, false),
             Expr::ScalarArrayOp(o) => (o.opfuncid, false),
+            Expr::CoerceToDomain(d) => {
+                if !p.domains.contains(&d.resulttype) {
+                    p.domains.push(d.resulttype);
+                }
+                return true;
+            }
             _ => return true,
         };
         if !p.funcs.contains(&f) {
@@ -388,6 +403,17 @@ pub fn check_expr_funcs(cat: &CatalogSnapshot, role: Oid, superuser: bool, e: &E
         if !cat.object_aclcheck(PG_PROC_RELID, f, role, ACL_EXECUTE) {
             let name = cat.proc(f).map_or("", |p| p.proname.as_str());
             return Err(aclcheck_error(ObjectType::Function, name));
+        }
+    }
+    check_domain_funcs(cat, role, &p.domains)
+}
+
+/// EXECUTE on the functions the CHECK constraints of `domains` call
+/// (`ExecInitCoerceToDomain` compiles them as the current user).
+fn check_domain_funcs(cat: &CatalogSnapshot, role: Oid, domains: &[Oid]) -> Result<()> {
+    for &d in domains {
+        for (_, e) in crate::exec::expr::domain_constraints(cat, d)?.1 {
+            check_expr_funcs(cat, role, false, &e)?;
         }
     }
     Ok(())
@@ -636,7 +662,7 @@ pub fn check_as(cat: &CatalogSnapshot, role: Oid, superuser: bool, p: &Perms) ->
             ));
         }
     }
-    Ok(())
+    check_domain_funcs(cat, role, &p.domains)
 }
 
 /// COPY FROM: INSERT on the relation or on each listed column.

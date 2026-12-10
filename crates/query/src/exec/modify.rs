@@ -16,7 +16,7 @@
 //! P2-5), and so is one updated by a committed transaction under READ
 //! COMMITTED (EvalPlanQual, P2-5).
 
-use super::expr::{ExprState, Layout, Row, compile};
+use super::expr::{ExprState, Layout, Row, compile, compile_checked};
 use super::{ExecCx, init, typeio};
 use crate::nodes::{
     CmdType, Expr, OnConflictKind, OnConflictPlan, Plan, ReturningType, WcoKind, WithCheckOption,
@@ -192,7 +192,7 @@ pub(crate) fn check_constraints(
             let mut e = crate::nodes::read::string_to_node(bin)?;
             crate::generated::expand_in_expr(cat, rel.oid, &mut e);
             tableoid_const(&mut e, rel.oid);
-            Ok((c.conname.clone(), compile(cat, &e, &layout)?))
+            Ok((c.conname.clone(), compile_checked(cx, &e, &layout)?))
         })
         .collect()
 }
@@ -606,7 +606,7 @@ fn target<'c>(
     let attrs = cat.columns(relid);
     let part_check = match operation {
         CmdType::Delete => None,
-        _ if rel.relispartition => crate::partition::partition_check(cat, relid)?,
+        _ if rel.relispartition => crate::partition::partition_check_as(cx, relid)?,
         _ => None,
     };
     if rel.relkind == b'p' {
@@ -680,7 +680,7 @@ fn target<'c>(
         map,
         indexes: match operation {
             CmdType::Delete => Vec::new(),
-            _ => crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+            _ => crate::indexcmds::open_indexes_as(cx, relid)?,
         },
         unready: match operation {
             CmdType::Delete => Vec::new(),

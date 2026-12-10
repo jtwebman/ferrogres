@@ -1861,6 +1861,21 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
             "language \"%s\" does not exist", language
         ));
     };
+    // trusted: USAGE; untrusted: superuser
+    if !ctx.superuser
+        && (!lang.lanpltrusted
+            || !cx.cat.object_aclcheck(
+                catalog::PG_LANGUAGE_RELID,
+                lang.oid,
+                ctx.role,
+                catalog::ACL_USAGE,
+            ))
+    {
+        return Err(crate::aclchk::aclcheck_error(
+            ObjectType::Language,
+            &lang.lanname,
+        ));
+    }
     if lang.laninline == 0 {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,

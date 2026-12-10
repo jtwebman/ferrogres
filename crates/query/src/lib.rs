@@ -1106,7 +1106,7 @@ pub(crate) fn prepare_full(
     let mut plan_error = None;
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
-        inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
+        inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, Some(ctx.role), &mut query)?;
         let mut mine = aclchk::Perms::default();
         aclchk::gather(&query, &mut mine);
         // subquery_planner checks the views first thing (stock plans at

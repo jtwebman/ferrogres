@@ -528,8 +528,8 @@ pub(crate) fn creation_namespace_only(
 ) -> Result<Oid> {
     let nsp = creation_namespace_unchecked(cx, ctx, rv, made)?;
     let cat = made.as_ref().unwrap_or(cx.cat);
-    if ctx.session.temp_namespace(ctx.xact) != Some(nsp)
-        && !ctx.superuser
+    // (a temp namespace: TEMP on the database, pg_namespace_aclmask)
+    if !ctx.superuser
         && !cat.object_aclcheck(
             catalog::PG_NAMESPACE_RELID,
             nsp,

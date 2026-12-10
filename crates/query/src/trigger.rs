@@ -17,7 +17,7 @@
 use crate::QueryCtx;
 use crate::analyze::{Cx, ExprKind, ParseState, collate::assign_expr_collations, not_supported};
 use crate::exec::ExecCx;
-use crate::exec::expr::{ExprState, Layout, Row, compile};
+use crate::exec::expr::{ExprState, Layout, Row, compile_checked};
 use crate::spi::{SpiColumn, TriggerCall};
 use crate::utility::UtilityResult;
 use catalog::{CatalogSnapshot, FuncOpts, NewTrigger, PG_TRIGGER, PgClass, PgTrigger};
@@ -1018,7 +1018,7 @@ impl RelTriggers {
                     // OLD and NEW are range table entries 1 and 2
                     crate::generated::expand_in_expr_at(cat, rel.oid, &mut e, 1);
                     crate::generated::expand_in_expr_at(cat, rel.oid, &mut e, 2);
-                    Some(compile(cat, &e, &layout))
+                    Some(compile_checked(cx, &e, &layout))
                 }
                 None => None,
             };

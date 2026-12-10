@@ -71,7 +71,7 @@ pub(crate) fn query_rewrite(
         q.has_row_security = r.used;
         q.rls_perms = r.perms;
         crate::generated::expand_virtual(cat, &mut q);
-        crate::inline::inline_query(cat, sp, dt, &mut q)?;
+        crate::inline::inline_query(cat, sp, dt, rls.map(|e| e.user), &mut q)?;
         match src {
             Source::Original => tag = Some(i),
             Source::Instead | Source::QualInstead
