@@ -5335,12 +5335,12 @@ impl<'a> Solver<'_, 'a> {
             for &c in &sj.on {
                 pairing.push((c, item_mask(&self.req_rels(c)) | 1 << k));
             }
-            // one without join clauses (they all went to its LHS) still
-            // relates its min_lefthand and RHS: has_join_restriction and
-            // have_join_order_restriction of its SpecialJoinInfo (an RHS
-            // of more items is only joined bushy)
+            // one without join clauses (they all went to its LHS, none to
+            // classes) still relates its min_lefthand and RHS:
+            // has_join_restriction and have_join_order_restriction of its
+            // SpecialJoinInfo (an RHS of more items is only joined bushy)
             // matches src/backend/optimizer/path/joinrels.c have_join_order_restriction
-            if sj.on.is_empty() {
+            if sj.uniq.is_empty() {
                 pairing.push((NO_CLAUSE, lhs | 1 << k));
             }
         }
