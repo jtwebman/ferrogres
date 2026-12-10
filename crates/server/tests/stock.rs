@@ -10404,6 +10404,10 @@ fn vacuum_wal_records_match_stock() {
         "update vu set a = a + 5000 where a % 50 = 0",
         "-c",
         "update vu set b = b || 'x' where a % 50 = 1",
+        // P1-364: a plain INSERT carries no indexUnchanged hint: a full
+        // leaf with old versions is deduplicated, not deleted bottom-up
+        "-c",
+        "insert into vu select g, md5(g::text) from generate_series(1001, 2000) g",
         "-c",
         "insert into vt select g, repeat(md5(g::text), 80) from generate_series(1, 20) g",
         "-c",
@@ -10472,6 +10476,7 @@ fn vacuum_wal_records_match_stock() {
     }
     for kind in [
         "FPI_FOR_HINT",
+        "DEDUP",
         "PRUNE_VACUUM_SCAN",
         "PRUNE_VACUUM_CLEANUP",
         "PRUNE_ON_ACCESS",
