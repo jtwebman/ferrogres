@@ -640,6 +640,9 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         .fromlist
         .iter()
         .for_each(|n| rels_of(n, &mut subrels));
+    // (an empty RESULT entry holding a WHERE is stock's FromExpr, no
+    // relation: the join search skips it, so no join's relids cover it)
+    subrels.retain(|&r| !empty_result(sub.rte(r)));
     for &a in &phv_cols {
         let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
         // a lateral one (`ph_lateral`): evaluated at one plain table of the
