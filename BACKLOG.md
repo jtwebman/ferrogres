@@ -581,7 +581,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `explain (analyze, costs off, timing off, summary off, buffers off)` blocks in the suite match for plan shapes we produce.
 
 ### P1-69 flaky `types::json_diff::random_against_stock`
-- status: todo
+- status: doing (p1-69)
 - deps: —
 - owns: crates/types (tests)
 - do: fails occasionally when several agents share the stock server (seen twice); find why (timeouts? connection limits? nondeterministic generator?) and fix.
