@@ -3412,7 +3412,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: contribdict.rs gone; contrib unaccent, dict_int, dict_xsyn still pass (FERRO_CONTRIB_ONLY='unaccent|dict_int|dict_xsyn' scripts/contrib-regress.sh).
 
 ### P8-3 hooks and FDW in the extension API; port postgres_fdw, file_fdw, dblink, auto_explain, pg_overexplain, plan advice
-- status: todo
+- status: doing (p8-3a: hooks API + auto_explain, pg_overexplain; next b: plan advice (pg_plan_advice, pg_stash_advice); c: FdwRoutine trait + file_fdw, postgres_fdw, dblink)
 - deps: P8-1
 - owns: crates/ext, the listed modules (move out of crates/query)
 - do: executor/planner/explain hooks and FdwRoutine as API traits; move the modules out of query into extension crates.
