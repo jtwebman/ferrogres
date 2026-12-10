@@ -914,11 +914,34 @@ fn json_table_plan(s: &mut Out, p: &JsonTablePlan) {
     }
 }
 
-/// `_outTableFunc` for JSON_TABLE.
+/// `_outTableFunc`.
 fn table_func(s: &mut Out, tf: &TableFunc) {
-    s.push_str("{TABLEFUNC :functype 1 :ns_uris <> :ns_names <> :docexpr ");
+    use std::fmt::Write;
+    let xml = match &tf.plan {
+        TableFuncPlan::Xml(x) => Some(&**x),
+        TableFuncPlan::Json(_) => None,
+    };
+    s.push_str(if xml.is_some() {
+        "{TABLEFUNC :functype 0 :ns_uris "
+    } else {
+        "{TABLEFUNC :functype 1 :ns_uris "
+    });
+    match xml {
+        Some(x) => {
+            list(s, &x.ns_uris, node);
+            s.push_str(" :ns_names ");
+            list(s, &x.ns_names, |s, n| match n {
+                Some(n) => string_node(s, n),
+                None => s.push_str("<>"),
+            });
+        }
+        None => s.push_str("<> :ns_names <>"),
+    }
+    s.push_str(" :docexpr ");
     node(s, &tf.docexpr);
-    s.push_str(" :rowexpr <> :colnames ");
+    s.push_str(" :rowexpr ");
+    opt(s, xml.map(|x| &x.rowexpr));
+    s.push_str(" :colnames ");
     list(s, &tf.colnames, |s, n| string_node(s, n));
     s.push_str(" :coltypes ");
     oids(s, 'o', &tf.coltypes);
@@ -926,16 +949,38 @@ fn table_func(s: &mut Out, tf: &TableFunc) {
     oids(s, 'i', &tf.coltypmods);
     s.push_str(" :colcollations ");
     oids(s, 'o', &tf.colcollations);
-    s.push_str(" :colexprs <> :coldefexprs <> :colvalexprs ");
+    s.push_str(" :colexprs ");
+    match xml {
+        Some(x) => {
+            list(s, &x.colexprs, |s, e| opt(s, e.as_ref()));
+            s.push_str(" :coldefexprs ");
+            list(s, &x.coldefexprs, |s, e| opt(s, e.as_ref()));
+        }
+        None => s.push_str("<> :coldefexprs <>"),
+    }
+    s.push_str(" :colvalexprs ");
     list(s, &tf.colvalexprs, |s, e| opt(s, e.as_ref()));
     s.push_str(" :passingvalexprs ");
     match &tf.docexpr {
         Expr::JsonExpr(j) => list(s, &j.passing_values, node),
         _ => s.push_str("<>"),
     }
-    s.push_str(" :notnulls (b) :plan ");
-    json_table_plan(s, &tf.plan);
-    s.push_str(" :ordinalitycol -1 :location -1}");
+    s.push_str(" :notnulls (b");
+    if let Some(x) = xml {
+        for (i, _) in x.notnulls.iter().enumerate().filter(|(_, n)| **n) {
+            let _ = write!(s, " {i}");
+        }
+    }
+    s.push_str(") :plan ");
+    match &tf.plan {
+        TableFuncPlan::Json(p) => json_table_plan(s, p),
+        TableFuncPlan::Xml(_) => s.push_str("<>"),
+    }
+    let _ = write!(
+        s,
+        " :ordinalitycol {} :location -1}}",
+        xml.map_or(-1, |x| x.ordinalitycol)
+    );
 }
 
 fn oids<T: std::fmt::Display>(s: &mut Out, tag: char, l: &[T]) {

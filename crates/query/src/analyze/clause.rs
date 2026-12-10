@@ -126,6 +126,7 @@ impl ParseState<'_> {
                 r
             }
             TableRef::JsonTable(jt) => self.transform_json_table(jt),
+            TableRef::RangeTableFunc(rtf) => self.transform_range_table_func(rtf),
             TableRef::JoinExpr(j) => self.transform_join(j),
             TableRef::RangeTableSample(rts) => {
                 let (node, top, ns) = self.transform_from_item(&rts.relation)?;
@@ -153,7 +154,6 @@ impl ParseState<'_> {
                 self.rtable[top.rtindex - 1].tablesample = Some(Box::new(ts));
                 Ok((node, top, ns))
             }
-            _ => Err(not_supported("this FROM item")),
         }
     }
 

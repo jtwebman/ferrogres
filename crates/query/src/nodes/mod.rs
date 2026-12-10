@@ -1477,7 +1477,7 @@ pub struct SetOperationStmt {
     pub rarg_tlist: Vec<Expr>,
 }
 
-/// `TableFunc` for JSON_TABLE. `docexpr` is a `JsonExpr` with op `Table`
+/// `TableFunc` (JSON_TABLE, XMLTABLE). For JSON_TABLE `docexpr` is a `JsonExpr` with op `Table`
 /// (the context item and PASSING arguments); `colvalexprs` has one entry per
 /// column, `None` for FOR ORDINALITY. `passingvalexprs` of stock is
 /// `docexpr`'s `passing_values`.
@@ -1489,10 +1489,49 @@ pub struct TableFunc {
     pub coltypmods: Vec<i32>,
     pub colcollations: Vec<Oid>,
     pub colvalexprs: Vec<Option<Expr>>,
-    pub plan: JsonTablePlan,
+    pub plan: TableFuncPlan,
     /// LATERAL written, or the expressions read other FROM items.
     pub lateral: bool,
     pub location: Loc,
+}
+
+/// What a [`TableFunc`] is (`functype`): JSON_TABLE's path plan, or
+/// XMLTABLE's parts (`docexpr` is then the PASSING value, an `xml`, and
+/// `colvalexprs` is empty).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableFuncPlan {
+    Json(JsonTablePlan),
+    Xml(Box<XmlTable>),
+}
+
+/// XMLTABLE's fields of stock's `TableFunc`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XmlTable {
+    pub ns_uris: Vec<Expr>,
+    /// `None` for DEFAULT.
+    pub ns_names: Vec<Option<String>>,
+    pub rowexpr: Expr,
+    /// PATH, one per column (`None`: none given, or FOR ORDINALITY).
+    pub colexprs: Vec<Option<Expr>>,
+    pub coldefexprs: Vec<Option<Expr>>,
+    pub notnulls: Vec<bool>,
+    /// The FOR ORDINALITY column, -1 for none.
+    pub ordinalitycol: i32,
+}
+
+impl XmlTable {
+    fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        (self.ns_uris.iter())
+            .chain(std::iter::once(&self.rowexpr))
+            .chain(self.colexprs.iter().flatten())
+            .chain(self.coldefexprs.iter().flatten())
+    }
+    fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        (self.ns_uris.iter_mut())
+            .chain(std::iter::once(&mut self.rowexpr))
+            .chain(self.colexprs.iter_mut().flatten())
+            .chain(self.coldefexprs.iter_mut().flatten())
+    }
 }
 
 /// `JsonTablePlan`.
@@ -1518,7 +1557,13 @@ pub struct JsonTablePathScan {
 impl TableFunc {
     /// Every expression, for walkers.
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
-        std::iter::once(&self.docexpr).chain(self.colvalexprs.iter().flatten())
+        let xml = match &self.plan {
+            TableFuncPlan::Xml(x) => Some(x.exprs()),
+            TableFuncPlan::Json(_) => None,
+        };
+        std::iter::once(&self.docexpr)
+            .chain(self.colvalexprs.iter().flatten())
+            .chain(xml.into_iter().flatten())
     }
 
     /// Reads columns of other FROM items.
@@ -1528,7 +1573,13 @@ impl TableFunc {
     }
 
     pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
-        std::iter::once(&mut self.docexpr).chain(self.colvalexprs.iter_mut().flatten())
+        let xml = match &mut self.plan {
+            TableFuncPlan::Xml(x) => Some(x.exprs_mut()),
+            TableFuncPlan::Json(_) => None,
+        };
+        std::iter::once(&mut self.docexpr)
+            .chain(self.colvalexprs.iter_mut().flatten())
+            .chain(xml.into_iter().flatten())
     }
 }
 

@@ -1409,30 +1409,52 @@ impl Reader<'_> {
         ))
     }
 
-    /// `_readTableFunc` (JSON_TABLE).
+    /// `_readTableFunc`.
     fn table_func(&mut self) -> Result<TableFunc> {
         self.expect("{")?;
         self.expect("TABLEFUNC")?;
-        self.int("functype")?;
-        self.skip_field("ns_uris")?;
-        self.skip_field("ns_names")?;
+        let functype = self.int("functype")?;
+        let ns_uris = self.list_field("ns_uris", Reader::expr)?;
+        self.expect(":ns_names")?;
+        let ns_names = self.opt_strings()?;
         let docexpr = *self.expr_field("docexpr")?;
-        self.skip_field("rowexpr")?;
+        let rowexpr = self.node_field("rowexpr")?;
         self.expect(":colnames")?;
         let colnames = self.strings()?;
         let coltypes = self.num_list("coltypes")?;
         let coltypmods = self.num_list("coltypmods")?;
         let colcollations = self.num_list("colcollations")?;
-        self.skip_field("colexprs")?;
-        self.skip_field("coldefexprs")?;
+        let colexprs = self.list_field("colexprs", Reader::node)?;
+        let coldefexprs = self.list_field("coldefexprs", Reader::node)?;
         let colvalexprs = self.list_field("colvalexprs", Reader::node)?;
         self.skip_field("passingvalexprs")?;
-        self.skip_field("notnulls")?;
+        self.expect(":notnulls")?;
+        let notnull_cols = self.bitmapset()?;
         self.expect(":plan")?;
-        let plan = self.json_table_plan()?;
-        self.int("ordinalitycol")?;
+        let plan = if functype == 0 {
+            self.expect("<>")?;
+            let notnulls = (0..colnames.len() as i32)
+                .map(|i| notnull_cols.contains(&i))
+                .collect();
+            TableFuncPlan::Xml(Box::new(XmlTable {
+                ns_uris,
+                ns_names,
+                rowexpr: rowexpr.ok_or_else(|| self.bad())?,
+                colexprs,
+                coldefexprs,
+                notnulls,
+                ordinalitycol: 0,
+            }))
+        } else {
+            TableFuncPlan::Json(self.json_table_plan()?)
+        };
+        let ordinalitycol = self.int("ordinalitycol")?;
         let location = self.location()?;
         self.expect("}")?;
+        let mut plan = plan;
+        if let TableFuncPlan::Xml(x) = &mut plan {
+            x.ordinalitycol = ordinalitycol;
+        }
         Ok(TableFunc {
             docexpr,
             colnames,
@@ -1444,6 +1466,53 @@ impl Reader<'_> {
             lateral: false,
             location,
         })
+    }
+
+    /// A Bitmapset: `(b 1 2)`.
+    fn bitmapset(&mut self) -> Result<Vec<i32>> {
+        if self.token() != Some("(") || self.token() != Some("b") {
+            return Err(self.bad());
+        }
+        let mut out = Vec::new();
+        loop {
+            match self.token().ok_or_else(|| self.bad())? {
+                ")" => return Ok(out),
+                t => out.push(t.parse().map_err(|_| self.bad())?),
+            }
+        }
+    }
+
+    /// A list of String nodes, `<>` for a NULL entry.
+    fn opt_strings(&mut self) -> Result<Vec<Option<String>>> {
+        let mut out = Vec::new();
+        match self.token() {
+            Some("<>") => return Ok(out),
+            Some("(") => {}
+            _ => return Err(self.bad()),
+        }
+        loop {
+            match self.token().ok_or_else(|| self.bad())? {
+                ")" => return Ok(out),
+                "<>" => out.push(None),
+                t => {
+                    let t = t
+                        .strip_prefix('"')
+                        .and_then(|t| t.strip_suffix('"'))
+                        .ok_or_else(|| self.bad())?;
+                    let mut s = String::new();
+                    let mut esc = false;
+                    for c in t.chars() {
+                        if c == '\\' && !esc {
+                            esc = true;
+                        } else {
+                            s.push(c);
+                            esc = false;
+                        }
+                    }
+                    out.push(Some(s));
+                }
+            }
+        }
     }
 
     fn json_table_plan(&mut self) -> Result<JsonTablePlan> {

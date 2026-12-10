@@ -59,14 +59,14 @@ impl ParseState<'_> {
                 coltypmods: Vec::new(),
                 colcollations: Vec::new(),
                 colvalexprs: Vec::new(),
-                plan: JsonTablePlan::PathScan(JsonTablePathScan {
+                plan: TableFuncPlan::Json(JsonTablePlan::PathScan(JsonTablePathScan {
                     path: null_const(),
                     name: String::new(),
                     error_on_error: false,
                     child: None,
                     col_min: -1,
                     col_max: -1,
-                }),
+                })),
                 lateral: false,
                 location: Loc(jt.location),
             },
@@ -175,7 +175,7 @@ impl ParseState<'_> {
         };
         jtx.tf.docexpr = doc;
         let plan = self.transform_json_table_columns(jtx, &jt.columns, root)?;
-        jtx.tf.plan = plan;
+        jtx.tf.plan = TableFuncPlan::Json(plan);
         Ok(())
     }
 

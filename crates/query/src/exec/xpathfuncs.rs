@@ -1,10 +1,14 @@
-//! xpath(), xpath_exists() and xmlexists() (src/backend/utils/adt/xml.c
-//! xpath_internal) on the xml crate's XPath engine. Without the `xml`
-//! feature they fail as a server built without libxml does.
+//! xpath(), xpath_exists(), xmlexists() (src/backend/utils/adt/xml.c
+//! xpath_internal) and XMLTABLE's row builder (xml.c XmlTableRoutine) on the
+//! xml crate's XPath engine. Without the `xml` feature they fail as a server
+//! built without libxml does.
 
+use super::ExecCx;
+use super::expr::{ExprState, Layout, Row, compile};
 #[cfg(feature = "xml")]
 use super::funcs::FnCx;
 use super::funcs::Native;
+use crate::nodes::{Expr, TableFunc, XmlTable};
 #[cfg(feature = "xml")]
 use errors::{Result, error, sqlstate};
 #[cfg(feature = "xml")]
@@ -127,4 +131,209 @@ fn to_xml_array(
         )?),
         V::Str(s) => one(xml::escape_xml(&s)),
     }
+}
+
+/// One XMLTABLE column.
+pub struct XmlCol {
+    name: String,
+    #[cfg_attr(not(feature = "xml"), allow(dead_code))]
+    typ: storage::Oid,
+    #[cfg_attr(not(feature = "xml"), allow(dead_code))]
+    typmod: i32,
+    path: Option<ExprState>,
+    def: Option<ExprState>,
+    notnull: bool,
+}
+
+/// A compiled XMLTABLE (the XmlTableRoutine of xml.c driven as
+/// nodeTableFuncscan.c does).
+#[cfg_attr(not(feature = "xml"), allow(dead_code))]
+pub struct XmlTableState {
+    doc: ExprState,
+    ns: Vec<(Option<String>, ExprState)>,
+    row: ExprState,
+    cols: Vec<XmlCol>,
+    ordinalitycol: i32,
+}
+
+pub fn compile_xmltable(
+    cat: &catalog::CatalogSnapshot,
+    tf: &TableFunc,
+    x: &XmlTable,
+    layout: &Layout,
+) -> errors::Result<XmlTableState> {
+    let c = |e: &Expr| compile(cat, e, layout);
+    let opt = |e: &Option<Expr>| e.as_ref().map(c).transpose();
+    Ok(XmlTableState {
+        doc: c(&tf.docexpr)?,
+        ns: (x.ns_names.iter().cloned())
+            .zip(x.ns_uris.iter().map(c))
+            .map(|(n, e)| Ok((n, e?)))
+            .collect::<errors::Result<_>>()?,
+        row: c(&x.rowexpr)?,
+        cols: (0..tf.colnames.len())
+            .map(|i| {
+                Ok(XmlCol {
+                    name: tf.colnames[i].clone(),
+                    typ: tf.coltypes[i],
+                    typmod: tf.coltypmods[i],
+                    path: opt(&x.colexprs[i])?,
+                    def: opt(&x.coldefexprs[i])?,
+                    notnull: x.notnulls[i],
+                })
+            })
+            .collect::<errors::Result<_>>()?,
+        ordinalitycol: x.ordinalitycol,
+    })
+}
+
+impl XmlTableState {
+    #[cfg(not(feature = "xml"))]
+    pub fn rows(&self, _: &Row, _: &ExecCx) -> errors::Result<Vec<Row>> {
+        // XmlTableInitOpaque runs before anything is evaluated
+        Err(super::typeio::no_xml_support())
+    }
+
+    /// matches nodeTableFuncscan.c tfuncFetchRows, tfuncInitialize and
+    /// tfuncLoadRows with xml.c's XmlTable* routines
+    #[cfg(feature = "xml")]
+    pub fn rows(&self, input: &Row, cx: &ExecCx) -> Result<Vec<Row>> {
+        use xml::xpath::{self as xp, XNode};
+        let mut out = Vec::new();
+        let Some(doc) = self.doc.eval(input, cx, None)? else {
+            return Ok(out);
+        };
+        let io = &cx.io;
+        // XmlTableSetDocument: the value as xml_out writes it
+        let s = xml::out(&String::from_utf8_lossy(doc.as_bytes()));
+        let d = super::xmlfuncs::warn(io, |w| xp::parse_document(&s, w))?;
+        let mut ns = Vec::new();
+        for (name, e) in &self.ns {
+            let Some(uri) = e.eval(input, cx, None)? else {
+                return Err(error!(
+                    sqlstate::NULL_VALUE_NOT_ALLOWED,
+                    "namespace URI must not be null"
+                ));
+            };
+            let Some(name) = name else {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "DEFAULT namespace is not supported"
+                ));
+            };
+            ns.push((name.clone(), text(&Some(uri))));
+        }
+        let Some(row) = self.row.eval(input, cx, None)? else {
+            return Err(error!(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                "row filter expression must not be null"
+            ));
+        };
+        let row = text(&Some(row));
+        if row.is_empty() {
+            return Err(error!(
+                sqlstate::INVALID_ARGUMENT_FOR_XQUERY,
+                "row path filter must not be empty string"
+            ));
+        }
+        let rowpath = xp::compile(&row)?;
+        let mut paths = Vec::with_capacity(self.cols.len());
+        for (i, col) in self.cols.iter().enumerate() {
+            if i as i32 == self.ordinalitycol {
+                paths.push(None);
+                continue;
+            }
+            let filter = match &col.path {
+                Some(e) => match e.eval(input, cx, None)? {
+                    Some(v) => text(&Some(v)),
+                    None => {
+                        return Err(error!(
+                            sqlstate::NULL_VALUE_NOT_ALLOWED,
+                            "column filter expression must not be null"
+                        )
+                        .detail(
+                            "Filter for column \"%s\" is null.",
+                            errors::args![&col.name],
+                        ));
+                    }
+                },
+                None => col.name.clone(),
+            };
+            if filter.is_empty() {
+                return Err(error!(
+                    sqlstate::INVALID_ARGUMENT_FOR_XQUERY,
+                    "column path filter must not be empty string"
+                ));
+            }
+            paths.push(Some(xp::compile(&filter)?));
+        }
+        // XmlTableFetchRow: the row nodes (none unless a node-set)
+        let xp::Value::Nodes(nodes) = rowpath.eval(&d, &ns, XNode::Node(0))? else {
+            return Ok(out);
+        };
+        let mut ordinal = 1;
+        for node in nodes {
+            cx.check_cancel()?;
+            let mut r = input.clone();
+            for (i, col) in self.cols.iter().enumerate() {
+                let Some(path) = &paths[i] else {
+                    r.push(Some(Datum::from_i32(ordinal)));
+                    ordinal += 1;
+                    continue;
+                };
+                let mut v = value(io, &d, &ns, node, path, col)?;
+                if v.is_none()
+                    && let Some(def) = &col.def
+                {
+                    v = def.eval(input, cx, None)?;
+                }
+                if v.is_none() && col.notnull {
+                    return Err(error!(
+                        sqlstate::NULL_VALUE_NOT_ALLOWED,
+                        "null is not allowed in column \"%s\"",
+                        &col.name
+                    ));
+                }
+                r.push(v);
+            }
+            out.push(r);
+        }
+        Ok(out)
+    }
+}
+
+/// matches xml.c XmlTableGetValue
+#[cfg(feature = "xml")]
+fn value(
+    io: &super::typeio::IoCx,
+    d: &xml::xpath::XDoc,
+    ns: &[(String, String)],
+    node: xml::xpath::XNode,
+    path: &xml::xpath::XPath,
+    col: &XmlCol,
+) -> Result<Option<Datum>> {
+    use xml::xpath::{Value as V, number_to_string};
+    let is_xml = col.typ == types::typoid::XML;
+    let s = match path.eval(d, ns, node)? {
+        V::Nodes(n) if n.is_empty() => return Ok(None),
+        V::Nodes(n) if is_xml => n.iter().map(|&m| d.node_xml(m)).collect(),
+        V::Nodes(n) => {
+            if n.len() > 1 {
+                return Err(error!(
+                    sqlstate::CARDINALITY_VIOLATION,
+                    "more than one value returned by column XPath expression"
+                ));
+            }
+            d.node_string(n[0])
+        }
+        V::Str(s) if is_xml => xml::escape_xml(&s),
+        V::Str(s) => s,
+        // implicit casts from boolean to numbers
+        V::Bool(b) if io.cat.typ(col.typ).is_some_and(|t| t.typcategory == b'N') => {
+            number_to_string(f64::from(u8::from(b)))
+        }
+        V::Bool(b) => if b { "true" } else { "false" }.into(),
+        V::Num(n) => number_to_string(n),
+    };
+    super::typeio::input(io, col.typ, &s, col.typmod).map(Some)
 }

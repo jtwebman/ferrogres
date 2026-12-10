@@ -2465,8 +2465,12 @@ impl<'a> Ex<'a> {
                 };
                 (*scanrelid, name, "Function Name")
             }
-            Plan::TableFuncScan { scanrelid, .. } => {
-                (*scanrelid, Some("json_table".into()), "Table Function Name")
+            Plan::TableFuncScan { scanrelid, tf, .. } => {
+                let name = match tf.plan {
+                    crate::nodes::TableFuncPlan::Xml(_) => "xmltable",
+                    crate::nodes::TableFuncPlan::Json(_) => "json_table",
+                };
+                (*scanrelid, Some(name.into()), "Table Function Name")
             }
             Plan::ValuesScan { scanrelid, .. } | Plan::SubqueryScan { scanrelid, .. } => {
                 (*scanrelid, None, "")
