@@ -14,13 +14,19 @@ mod dmetaphone;
 mod earthdistance;
 mod fuzzystrmatch;
 mod hstore;
+mod inspect;
 mod intarray;
 mod isn;
 mod isn_tables;
 mod lo;
 mod ltree;
+mod pg_buffercache;
+mod pg_prewarm;
+mod pg_surgery;
 mod pg_trgm;
+mod pg_visibility;
 mod pgcrypto;
+mod pgstattuple;
 mod seg;
 mod spi;
 mod tablefunc;
@@ -42,8 +48,13 @@ pub const LIBRARIES: &[ext::Library] = &[
     intarray::LIBRARY,
     isn::LIBRARY,
     ltree::LIBRARY,
+    pg_buffercache::LIBRARY,
+    pg_prewarm::LIBRARY,
+    pg_surgery::LIBRARY,
     pg_trgm::LIBRARY,
+    pg_visibility::LIBRARY,
     pgcrypto::LIBRARY,
+    pgstattuple::LIBRARY,
     seg::LIBRARY,
     spi::AUTOINC,
     spi::INSERT_USERNAME,
@@ -82,15 +93,10 @@ pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
+        // page readers: crates/query/src/exec/{pageinspect,amcheck}.rs
         "pageinspect"
             | "amcheck"
-            | "pgstattuple"
-            | "pg_visibility"
-            | "pg_surgery"
             | "bloom"
-            | "pg_prewarm"
-            | "pg_buffercache"
             // others that run queries or hook the server live in crates/query
             | "passwordcheck"
             | "tsm_system_rows"

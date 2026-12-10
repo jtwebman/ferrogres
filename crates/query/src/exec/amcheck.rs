@@ -2779,7 +2779,7 @@ fn verify_heapam(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     hc.relfrozenfxid = hc.fxid(hc.relfrozenxid);
     let _ring = storage::bufmgr::bulkread_ring();
     for blk in first..=last {
-        if skip_bits != 0 && super::pgvisibility::vm_status(&r, blk)? & skip_bits != 0 {
+        if skip_bits != 0 && vm_status(&r, blk)? & skip_bits != 0 {
             continue;
         }
         hc.blkno = blk;
@@ -2801,4 +2801,15 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "verify_heapam" => Set(verify_heapam),
         _ => return None,
     })
+}
+
+/// `visibilitymap_get_status` (contrib pg_visibility has its own on ext).
+fn vm_status(r: &Rel, blk: u32) -> Result<u8> {
+    const PER_PAGE: u32 = (BLCKSZ - page::HEADER_SIZE) as u32 * 4;
+    let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
+    if map_blk >= r.nblocks(Fork::Vm)? {
+        return Ok(0);
+    }
+    let p = r.page(Fork::Vm, map_blk)?;
+    Ok((p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)) & 3)
 }

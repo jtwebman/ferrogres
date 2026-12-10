@@ -1,18 +1,35 @@
 //! contrib/pg_surgery (heap_surgery.c).
 
-use super::funcs::{FnCx, Native};
-use super::pageinspect::{Rel, open};
-use errors::{Result, error, sqlstate};
-use types::Datum;
-use types::array::Array;
+use crate::inspect::{open, relkind_detail};
+use ext::array::{Array, Elem};
+use ext::{Cx, Datum, Function, Library, Registry, Result, error, sqlstate};
 
-const TID: u32 = 27;
-const HEAP_TABLE_AM_OID: u32 = 2;
+pub const LIBRARY: Library = Library {
+    name: "pg_surgery",
+    register: |r: &mut Registry| {
+        r.add(
+            "heap_force_kill",
+            Function::WithCx(|cx, a| force(cx, a, true)),
+        );
+        r.add(
+            "heap_force_freeze",
+            Function::WithCx(|cx, a| force(cx, a, false)),
+        );
+    },
+};
+
+const TID: Elem = Elem {
+    typ: 27,
+    len: 6,
+    byval: false,
+    align: b's',
+    delim: b',',
+};
+const HEAP_TABLE_AM_OID: ext::Oid = 2;
 
 // matches contrib/pg_surgery/heap_surgery.c heap_force_common
-fn force(cx: &FnCx, a: &[Option<Datum>], kill: bool) -> Result<Option<Datum>> {
-    let e = cx.io.cat.elem_of(TID)?;
-    let arr = Array::decode(a[1].as_ref().unwrap().as_bytes(), &e)?;
+fn force(cx: &dyn Cx, a: &[Option<Datum>], kill: bool) -> Result<Option<Datum>> {
+    let arr = Array::decode(a[1].as_ref().unwrap().as_bytes(), &TID)?;
     if arr.items.iter().any(|i| i.is_none()) {
         return Err(error!(
             sqlstate::NULL_VALUE_NOT_ALLOWED,
@@ -25,14 +42,14 @@ fn force(cx: &FnCx, a: &[Option<Datum>], kill: bool) -> Result<Option<Datum>> {
             "argument must be empty or one-dimensional array"
         ));
     }
-    let r: Rel = open(cx, a[0].as_ref().unwrap().as_oid())?;
+    let (i, r) = open(cx, a[0].as_ref().unwrap().as_oid())?;
     if !matches!(r.relkind, b'r' | b'm' | b't') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "cannot operate on relation \"%s\"",
             r.name.as_str()
         )
-        .detail(crate::tablecmds::relkind_detail(r.relkind), vec![]));
+        .detail(relkind_detail(r.relkind), vec![]));
     }
     if r.relam != HEAP_TABLE_AM_OID {
         return Err(error!(
@@ -42,23 +59,13 @@ fn force(cx: &FnCx, a: &[Option<Datum>], kill: bool) -> Result<Option<Datum>> {
     }
     // ponytail: no RecoveryInProgress check nor object_ownercheck; the
     // functions are revoked from PUBLIC.
-    let tids = arr
-        .items
-        .iter()
+    let tids = (arr.items.iter())
         .map(|d| {
             let b = d.as_ref().unwrap().as_bytes();
             let u = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
             (((u(0) as u32) << 16) | u(2) as u32, u(4))
         })
         .collect();
-    storage::heapam::force_surgery(cx.env()?.xact, r.loc.unwrap(), &r.name, kill, tids)?;
-    Ok(Some(Datum::ByVal(0)))
-}
-
-pub fn native(prosrc: &str) -> Option<Native> {
-    Some(match prosrc {
-        "heap_force_kill" => Native::Scalar(|cx, a| force(cx, a, true)),
-        "heap_force_freeze" => Native::Scalar(|cx, a| force(cx, a, false)),
-        _ => return None,
-    })
+    i.heap_force(&r, kill, tids)?;
+    Ok(Some(Datum::from_word(0)))
 }
