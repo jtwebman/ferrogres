@@ -295,7 +295,8 @@ fn put_rewrite(
         if n > 0 {
             c.buffers.unlock(pool, rel, Fork::Main, n - 1)?;
         }
-        pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?.0
+        pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?
+            .0
     };
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     let Some(off) = page::add_heap_item(&mut p[..], t) else {

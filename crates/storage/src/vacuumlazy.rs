@@ -939,9 +939,7 @@ pub(crate) fn set_hints(
     for (s, m) in sets {
         p[s + 20..s + 22].copy_from_slice(&m.to_le_bytes());
     }
-    if c.checksums()
-        && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?
-    {
+    if c.checksums() && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))? {
         let mut r = Record::new(xlog::RM_XLOG_ID, XLOG_FPI_FOR_HINT, 0);
         r.block(
             0,
