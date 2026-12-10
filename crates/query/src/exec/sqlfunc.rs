@@ -238,6 +238,32 @@ pub(crate) fn check_retval(
 }
 
 /// Add a `CONTEXT` line (errcontext stacks them, innermost first).
+/// Adds a statement's context to the notices raised while it runs (the
+/// error context callback applies to every report, not just errors).
+struct NoticeContext<'a> {
+    session: Option<&'a crate::Session>,
+    mark: usize,
+    msg: Msg,
+}
+
+impl Drop for NoticeContext<'_> {
+    fn drop(&mut self) {
+        let Some(s) = self.session else { return };
+        for n in s.notices.borrow_mut().iter_mut().skip(self.mark) {
+            let e = std::mem::replace(
+                n,
+                PgError::new(
+                    errors::Severity::Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "",
+                    vec![],
+                ),
+            );
+            *n = add_context(e, self.msg.clone());
+        }
+    }
+}
+
 pub(crate) fn add_context(mut e: PgError, m: Msg) -> PgError {
     e.context = Some(match e.context.take() {
         None => m,
@@ -1040,6 +1066,11 @@ impl SqlFnCall {
         let mut out = (Vec::new(), false);
         for i in 0..n {
             let ctx = |e| add_context(e, body.statement_context(i));
+            let _notices = NoticeContext {
+                session,
+                mark: session.map_or(0, |s| s.notices.borrow().len()),
+                msg: body.statement_context(i),
+            };
             let mut io = io_at!(newcat.as_deref().unwrap_or(cx.io.cat));
             let mut p = body.prepare(i, &io).map_err(ctx)?;
             // GetCachedPlan: lock what the plan uses; DDL committed

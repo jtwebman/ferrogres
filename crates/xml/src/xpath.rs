@@ -323,21 +323,29 @@ impl XDoc {
             XNode::Node(id) if !matches!(self.kind(id), Kind::Text(_)) => id,
             _ => return crate::escape_xml(&self.node_string(n)),
         };
+        // xmlNodeDumpOutput saves as "UTF-8": text escaped by
+        // xmlEscapeContent; attributes of a node without a document (the
+        // copy) get non-ASCII as character references
         let esc = Escape {
-            text_entities: true,
+            text_entities: false,
             attr_non_ascii: true,
         };
         if id == 0 {
-            // xmlDocContentDumpOutput
+            // xmlDocContentDumpOutput: the copied document takes the
+            // encoding, so its attributes keep non-ASCII as is
             let doc = &self.doc;
             let mut s = Saver {
                 doc,
                 out: String::from("<?xml version="),
                 format: false,
                 level: 0,
-                esc,
+                esc: Escape {
+                    text_entities: false,
+                    attr_non_ascii: false,
+                },
             };
             crate::tree::quoted(&mut s.out, doc.version.as_deref().unwrap_or("1.0"));
+            s.out.push_str(" encoding=\"UTF-8\"");
             match doc.standalone {
                 0 => s.out.push_str(" standalone=\"no\""),
                 1 => s.out.push_str(" standalone=\"yes\""),
@@ -1697,7 +1705,7 @@ mod tests {
         );
         assert_eq!(
             run("<e>pre<n/></e>", "/"),
-            ["<?xml version=\"1.0\"?>\n<e>pre<n/></e>\n"]
+            ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<e>pre<n/></e>\n"]
         );
         assert_eq!(
             run("<a x='1' y='2'/>", "sum(/a/@*) * 2 div 4"),

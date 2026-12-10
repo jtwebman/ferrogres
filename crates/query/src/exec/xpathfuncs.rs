@@ -134,11 +134,10 @@ fn to_xml_array(
 }
 
 /// One XMLTABLE column.
+#[cfg_attr(not(feature = "xml"), allow(dead_code))]
 pub struct XmlCol {
     name: String,
-    #[cfg_attr(not(feature = "xml"), allow(dead_code))]
     typ: storage::Oid,
-    #[cfg_attr(not(feature = "xml"), allow(dead_code))]
     typmod: i32,
     path: Option<ExprState>,
     def: Option<ExprState>,
@@ -290,8 +289,7 @@ impl XmlTableState {
                 if v.is_none() && col.notnull {
                     return Err(error!(
                         sqlstate::NULL_VALUE_NOT_ALLOWED,
-                        "null is not allowed in column \"%s\"",
-                        &col.name
+                        "null is not allowed in column \"%s\"", &col.name
                     ));
                 }
                 r.push(v);

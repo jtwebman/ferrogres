@@ -147,8 +147,7 @@ impl ParseState<'_> {
                     return Err(self.pos(
                         error!(
                             sqlstate::INVALID_TABLE_DEFINITION,
-                            "column \"%s\" cannot be declared SETOF",
-                            &rawc.colname
+                            "column \"%s\" cannot be declared SETOF", &rawc.colname
                         ),
                         rawc.location,
                     ));
@@ -176,8 +175,7 @@ impl ParseState<'_> {
                 return Err(self.pos(
                     error!(
                         sqlstate::SYNTAX_ERROR,
-                        "column name \"%s\" is not unique",
-                        &rawc.colname
+                        "column name \"%s\" is not unique", &rawc.colname
                     ),
                     rawc.location,
                 ));
@@ -193,8 +191,7 @@ impl ParseState<'_> {
                         return Err(self.pos(
                             error!(
                                 sqlstate::SYNTAX_ERROR,
-                                "namespace name \"%s\" is not unique",
-                                name
+                                "namespace name \"%s\" is not unique", name
                             ),
                             r.location,
                         ));

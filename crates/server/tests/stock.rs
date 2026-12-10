@@ -6710,7 +6710,8 @@ fn json_exec() {
 }
 
 /// `sql/xml_exec.sql` (P1-355a: the xml type, XMLELEMENT and friends,
-/// XMLSERIALIZE INDENT, libxml's error DETAILs) through `difftest`, simple
+/// XMLSERIALIZE INDENT, libxml's error DETAILs; P1-355b: XPath, xpath(),
+/// XMLEXISTS, XMLTABLE with its EXPLAIN and deparse) through `difftest`, simple
 /// and extended protocol: zero differences. Needs `--features xml` (stock
 /// is built with libxml).
 #[cfg(feature = "xml")]
