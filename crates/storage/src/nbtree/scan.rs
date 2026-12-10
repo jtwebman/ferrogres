@@ -583,13 +583,17 @@ impl<'a> BtScan<'a> {
         if dead.is_empty() {
             return Ok(());
         }
-        let dst = pool.page(&c.smgr, c.checksums(), ix.loc, Fork::Main, self.cur)?;
-        for off in dead {
-            set_item_flags(dst, off, page::LP_DEAD);
-        }
-        let f = opaque_flags(dst);
-        set_flags(dst, f | BTP_HAS_GARBAGE);
-        crate::vacuumlazy::mark_dirty_hint(&mut pool, c, ix.loc, self.cur).map(drop)
+        let hint = |dst: &mut [u8; crate::BLCKSZ]| {
+            for &off in &dead {
+                set_item_flags(dst, off, page::LP_DEAD);
+            }
+            let f = opaque_flags(dst);
+            set_flags(dst, f | BTP_HAS_GARBAGE);
+            true
+        };
+        (c.buffers)
+            .hint_held(&mut pool, ix.loc, Fork::Main, self.cur, true, hint)
+            .map(drop)
     }
 
     /// `_bt_lock_and_validate_left`: the page left of `lastcurr`, which

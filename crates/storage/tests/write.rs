@@ -934,6 +934,8 @@ fn we_recover_stock_crash() {
     );
     let want = "after|308\nbefore|232\nupdated|90\n";
     assert_eq!(name_counts(&c, &t), want);
+    // (reads set hint bits: with checksums, logged)
+    c.shutdown().unwrap();
     drop(c);
     s.start();
     assert_eq!(
@@ -969,6 +971,8 @@ fn we_recover_through_a_small_pool() {
     let c = Cluster::startup(&s.dir, Default::default(), 16, &mut |_| {}).unwrap();
     let c = Arc::new(c);
     assert_eq!(name_counts(&c, &t), want);
+    // (reads set hint bits: with checksums, logged)
+    c.shutdown().unwrap();
     drop(c);
     s.start();
     s.psql("create extension if not exists amcheck");

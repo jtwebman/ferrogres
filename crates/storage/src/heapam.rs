@@ -1246,9 +1246,42 @@ fn locked_tuple<'c>(
     tid: Tid,
 ) -> Result<(PoolGuard<'c>, HeapTuple)> {
     let mut pool = c.buffers.write();
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?;
     let t = tuple_on(&p[..], tid)?;
     Ok((pool, t))
+}
+
+/// Set hint bits `bits` on tuple `t`, on its page `pool` holds, and in
+/// `t` (`HeapTupleSetHintBits`).
+fn hint_locked(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    t: &mut HeapTuple,
+    bits: u16,
+) -> Result<()> {
+    if bits & !t.infomask != 0 {
+        let hint = |p: &mut [u8; BLCKSZ]| heap::hint_tuple(p, t, bits);
+        c.buffers
+            .hint_held(pool, rel, Fork::Main, t.tid.0, true, hint)?;
+        t.infomask |= bits;
+    }
+    Ok(())
+}
+
+/// `HeapTupleSatisfiesUpdate` of `t`, on its page `pool` holds, setting
+/// its hint bits.
+fn satisfies_update(
+    pool: &mut Pool,
+    rel: RelFileLocator,
+    t: &mut HeapTuple,
+    cid: CommandId,
+    x: &Transaction,
+) -> Result<Result<(), TmFailure>> {
+    let mut hint = 0;
+    let r = heap::satisfies_update(t, cid, x, &mut hint);
+    hint_locked(pool, x.cluster(), rel, t, hint)?;
+    r
 }
 
 /// `HeapTupleHeaderAdjustCmax`: the cmax to store in `t` for command
@@ -1301,7 +1334,7 @@ fn lock_for_change<'c>(
     let mut tuplock = TupLock::of(x, rel, tid, mode);
     loop {
         let (mut pool, mut t) = locked_tuple(c, rel, tid)?;
-        let xwait = match heap::satisfies_update(&t, cid, x)? {
+        let xwait = match satisfies_update(&mut pool, rel, &mut t, cid, x)? {
             Ok(()) => return Ok(Ok((pool, t, false))),
             Err(TmFailure::BeingModified { xmax }) => xmax,
             Err(f) => return Ok(Err(f)),
@@ -1353,6 +1386,14 @@ fn lock_for_change<'c>(
             // updater.
             (checked, remains) = (true, false);
             go_on = heap::xmax_locked_only(t.infomask) || !c.xid_did_commit(xwait)?;
+            if t.infomask & (HEAP_XMAX_COMMITTED | HEAP_XMAX_INVALID) == 0 {
+                let bits = if go_on {
+                    HEAP_XMAX_INVALID
+                } else {
+                    HEAP_XMAX_COMMITTED
+                };
+                hint_locked(&mut pool, c, rel, &mut t, bits)?;
+            }
         }
         if !go_on {
             return Ok(Err(gone(c, &t)?));
@@ -1451,7 +1492,7 @@ pub fn lock_tuple(
     };
     'l3: loop {
         let (mut pool, mut t) = locked_tuple(c, rel, tid)?;
-        let f = match heap::satisfies_update(&t, cid, x)? {
+        let f = match satisfies_update(&mut pool, rel, &mut t, cid, x)? {
             Ok(()) => None,
             Err(f @ TmFailure::SelfModified { .. }) => return Ok(Err(f)),
             Err(f) => Some(f),
@@ -2083,10 +2124,10 @@ pub fn inplace_update(
     let mut tuplock = TupLock::new(x, rel, tid, crate::lmgr::EXCLUSIVE);
     tuplock.acquire(WaitPolicy::Block, relname)?;
     let mut pool = c.buffers.write();
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    let old = tuple_on(&p[..], tid)?;
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?;
+    let mut old = tuple_on(&p[..], tid)?;
     // matches src/backend/access/heap/heapam.c heap_inplace_lock
-    match heap::satisfies_update(&old, x.command_id(false), x)? {
+    match satisfies_update(&mut pool, rel, &mut old, x.command_id(false), x)? {
         // ponytail: stock errors on SelfModified; we keep overwriting as
         // before, in case a caller of ours skips a CommandCounterIncrement
         // stock has. Error here once callers are audited.
@@ -2130,13 +2171,14 @@ pub fn inplace_update(
     if old.hoff as usize != hoff || old.data.len() != new.len() {
         return Ok(Inplace::LengthDiffers);
     }
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?;
     let at = page::item_id(&p[..], tid.1).off as usize;
     if p[at + hoff..at + new.len()] == new[hoff..] {
         // the callers' `systable_inplace_update_cancel` when nothing
         // changed (after the wait above, as stock's)
-        pool.skip_wal(rel, Fork::Main, tid.0);
         return Ok(Inplace::Done);
     }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     p[at + hoff..at + new.len()].copy_from_slice(&new[hoff..]);
     // xl_heap_inplace: offnum, dbId, tsId, relcacheInitFileInval, nmsgs.
     // ponytail: no invalidation messages (only a hot standby's backends

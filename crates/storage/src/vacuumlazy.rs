@@ -907,10 +907,8 @@ fn execute(p: &mut [u8], st: &Plan, lp_truncate_only: bool) {
 }
 
 /// The hint bits checking each tuple sets (`HeapTupleSatisfiesVacuum`'s
-/// `SetHintBits`), and `MarkBufferDirtyHint`'s WAL: with checksums, the
-/// first hint after a checkpoint logs the page (`XLogSaveBufferForHint`,
-/// `FPI_FOR_HINT`); otherwise hints aren't logged. Whether it logged.
-/// The page is left locked; dirtied only if a hint changed.
+/// `SetHintBits`), through [`crate::bufmgr::Buffers::hint_held`]: whether
+/// it logged the page (`FPI_FOR_HINT`). The page is left locked.
 pub(crate) fn set_hints(
     pool: &mut crate::bufmgr::Pool,
     c: &Cluster,
@@ -928,45 +926,19 @@ pub(crate) fn set_hints(
         let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
         let bits = heap::vacuum_hints(&t, c)?;
         if bits & !t.infomask != 0 {
-            sets.push((s, t.infomask | bits));
+            sets.push((s, bits));
         }
     }
     if sets.is_empty() {
         return Ok(false);
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    for (s, m) in sets {
-        p[s + 20..s + 22].copy_from_slice(&m.to_le_bytes());
-    }
-    mark_dirty_hint(pool, c, rel, blk)
-}
-
-/// `MarkBufferDirtyHint` of block `blk` of `rel`, held for change and
-/// changed only by hints: with checksums, the first hint after a
-/// checkpoint logs the page (`XLogSaveBufferForHint`, `FPI_FOR_HINT`);
-/// otherwise hints aren't logged. Whether it logged.
-pub(crate) fn mark_dirty_hint(
-    pool: &mut crate::bufmgr::Pool,
-    c: &Cluster,
-    rel: RelFileLocator,
-    blk: u32,
-) -> Result<bool> {
-    const XLOG_FPI_FOR_HINT: u8 = 0xA0;
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    if c.checksums() && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))? {
-        let mut r = Record::new(xlog::RM_XLOG_ID, XLOG_FPI_FOR_HINT, 0);
-        r.block(
-            0,
-            rel,
-            Fork::Main,
-            blk,
-            xlog::REGBUF_FORCE_IMAGE | xlog::REGBUF_STANDARD,
-        );
-        // (0: a relation without WAL)
-        return Ok(c.buffers.log(pool, &r)? != 0);
-    }
-    pool.skip_wal(rel, Fork::Main, blk);
-    Ok(false)
+    c.buffers.hint_held(pool, rel, Fork::Main, blk, true, |p| {
+        for &(s, bits) in &sets {
+            let m = u16::from_le_bytes([p[s + 20], p[s + 21]]);
+            p[s + 20..s + 22].copy_from_slice(&(m | bits).to_le_bytes());
+        }
+        true
+    })
 }
 
 /// `log_heap_prune_and_freeze` (no freeze plans).
@@ -1146,13 +1118,21 @@ fn prune_and_freeze(
     if do_prune && follows(st.latest_xid_removed, conflict_xid) {
         conflict_xid = st.latest_xid_removed;
     }
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    if do_hint_prune {
+    let hint_prune = |p: &mut [u8; BLCKSZ]| {
         p[20..24].copy_from_slice(&st.new_prune_xid.to_le_bytes());
         let f = page::header(&p[..]).flags;
         page::set_flags(&mut p[..], f & !PD_PAGE_FULL);
+        true
+    };
+    if do_hint_prune && !(do_prune || do_freeze || do_set_vm) {
+        // only a hint: MarkBufferDirtyHint
+        (c.buffers).hint_held(pool, rel, Fork::Main, blk, true, hint_prune)?;
     }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     if do_prune || do_freeze || do_set_vm {
+        if do_hint_prune {
+            hint_prune(p);
+        }
         if do_prune {
             execute(&mut p[..], &st, false);
         }
@@ -1187,11 +1167,25 @@ fn prune_and_freeze(
             pp.xid,
         )?;
     } else {
-        // MarkBufferDirtyHint, or nothing changed
         pool.skip_wal(rel, Fork::Main, blk);
     }
     st.set_all_visible = do_set_vm && old_vmbits & VM_ALL_VISIBLE == 0;
     Ok(st)
+}
+
+/// `prune_freeze_fast_path`'s "clear any stale prune hint" (a hint:
+/// `MarkBufferDirtyHint`).
+fn clear_prune_hint(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+) -> Result<bool> {
+    (c.buffers).hint_held(pool, rel, Fork::Main, blk, true, |p| {
+        let had = page::header(&p[..]).prune_xid != 0;
+        p[20..24].fill(0);
+        had
+    })
 }
 
 /// How a scan prunes the pages it reads (`heap_page_prune_opt`'s
@@ -1258,9 +1252,7 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
     let old_vmbits = pool_vm_status(&mut pool, c, rel, blk)?;
     if old_vmbits & VM_ALL_VISIBLE != 0 {
         // prune_freeze_fast_path: clear the stale hint
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-        p[20..24].fill(0);
-        pool.skip_wal(rel, Fork::Main, blk);
+        clear_prune_hint(&mut pool, c, rel, blk)?;
         return Ok(Some(0));
     }
     let pp = PruneParams {
@@ -1423,14 +1415,11 @@ pub fn vacuum_heap(
         }
         // lazy_scan_prune
         let old_vmbits = pool_vm_status(&mut pool, c, rel, blk)?;
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         let mut has_lpdead = false;
         if skipwithvm && old_vmbits & VM_ALL_FROZEN != 0 {
             // prune_freeze_fast_path
-            if page::header(&p[..]).prune_xid != 0 {
-                p[20..24].fill(0);
-            }
             pool.skip_wal(rel, Fork::Main, blk);
+            clear_prune_hint(&mut pool, c, rel, blk)?;
             let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
             for off in 1..=page::max_offset(&p[..]) {
                 let lp = page::item_id(&p[..], off);

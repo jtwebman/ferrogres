@@ -2425,7 +2425,8 @@ pub(crate) fn insert_entries_spec(
 /// The index entries of an updated row's new version `tid`: none if the
 /// update was HOT, but in the summarizing indexes if `summarized` (their
 /// columns changed); else all (`TU_UpdateIndexes`). `updated`: the
-/// columns the UPDATE sets, by attno - 1 (`ExecGetAllUpdatedCols`).
+/// columns the UPDATE sets, by attno - 1 (`ExecGetAllUpdatedCols`);
+/// empty for an INSERT (no `indexUnchanged` hint).
 pub(crate) fn update_entries(
     cx: &ExecCx,
     heap: RelFileLocator,
@@ -2439,7 +2440,8 @@ pub(crate) fn update_entries(
     let ixs = indexes
         .iter()
         .filter(|ix| all || summarized && ix.brin.is_some());
-    insert_entries_of(cx, heap, ixs, row, tid, None, Some(updated)).map(drop)
+    let updated = (!updated.is_empty()).then_some(updated);
+    insert_entries_of(cx, heap, ixs, row, tid, None, updated).map(drop)
 }
 
 /// `index_unchanged_by_update`: the UPDATE sets none of the columns the

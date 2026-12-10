@@ -502,10 +502,58 @@ fn xmin_invalid(m: u16) -> bool {
     m & HEAP_XMIN_FROZEN == HEAP_XMIN_INVALID
 }
 
-/// `HeapTupleSatisfiesMVCC`, without setting hint bits (ponytail: stock
-/// sets them on read; ours would need the page dirtied, add with the
-/// buffer manager).
+/// The hint bits (`HEAP_XMIN_COMMITTED` .. `HEAP_XMAX_INVALID`).
+const HINT_BITS: u16 = 0x0F00;
+
+/// `SetHintBits` on `t` in its relation's buffer, for a tuple a scan or
+/// fetch read (`t.rel` set) whose page isn't held for change: see
+/// [`crate::bufmgr::Buffers::set_hint`].
+pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple, bits: u16) -> Result<()> {
+    let Some(rel) = t.rel else {
+        return Ok(());
+    };
+    if bits & !t.infomask == 0 {
+        return Ok(());
+    }
+    (c.buffers)
+        .set_hint(rel, Fork::Main, t.tid.0, true, |p| hint_tuple(p, t, bits))
+        .map(drop)
+}
+
+/// Set `bits` in the header of `t` on its page `p`, if it's still there
+/// (same line pointer, xmin, xmax and infomask but for hints): whether
+/// that changed the page.
+pub(crate) fn hint_tuple(p: &mut [u8; BLCKSZ], t: &HeapTuple, bits: u16) -> bool {
+    let s = t.lp_off as usize;
+    if page::is_new(&p[..]) || t.tid.1 == 0 || page::max_offset(&p[..]) < t.tid.1 {
+        return false;
+    }
+    let lp = page::item_id(&p[..], t.tid.1);
+    if lp.flags != LP_NORMAL || lp.off != t.lp_off || s + HEADER_LEN > BLCKSZ {
+        return false;
+    }
+    let m = u16_at(&p[..], s + 20);
+    if u32_at(&p[..], s) != t.xmin
+        || u32_at(&p[..], s + 4) != t.xmax
+        || (m ^ t.infomask) & !HINT_BITS != 0
+        || m | bits == m
+    {
+        return false;
+    }
+    p[s + 20..s + 22].copy_from_slice(&(m | bits).to_le_bytes());
+    true
+}
+
+/// `HeapTupleSatisfiesMVCC`, setting its hint bits.
 pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result<bool> {
+    let mut hint = 0;
+    let r = mvcc(t, snap, x, &mut hint)?;
+    set_hint_bits(x.cluster(), t, hint)?;
+    Ok(r)
+}
+
+// matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesMVCC
+fn mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction, hint: &mut u16) -> Result<bool> {
     let m = t.infomask;
     let c = x.cluster();
     if !xmin_committed(m) {
@@ -520,13 +568,21 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
                 return Ok(true);
             }
             if !x.is_current(update_xid(t, c)?) {
+                if m & HEAP_XMAX_IS_MULTI == 0 {
+                    *hint |= HEAP_XMAX_INVALID;
+                }
                 return Ok(true); // deleting subtransaction aborted
             }
             return Ok(t.cmax(x) >= snap.curcid); // deleted after scan started?
         }
-        if snap.xid_in_snapshot(c, t.xmin) || !c.xid_did_commit(t.xmin)? {
+        if snap.xid_in_snapshot(c, t.xmin) {
             return Ok(false);
         }
+        if !c.xid_did_commit(t.xmin)? {
+            *hint |= HEAP_XMIN_INVALID;
+            return Ok(false);
+        }
+        *hint |= HEAP_XMIN_COMMITTED;
     } else if m & HEAP_XMIN_FROZEN != HEAP_XMIN_FROZEN && snap.xid_in_snapshot(c, t.xmin) {
         return Ok(false);
     }
@@ -542,7 +598,15 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
         if snap.xid_in_snapshot(c, xmax) {
             return Ok(true);
         }
-        return Ok(!c.xid_did_commit(xmax)?); // aborted or crashed deleter
+        let committed = c.xid_did_commit(xmax)?;
+        if m & HEAP_XMAX_IS_MULTI == 0 {
+            *hint |= if committed {
+                HEAP_XMAX_COMMITTED
+            } else {
+                HEAP_XMAX_INVALID
+            };
+        }
+        return Ok(!committed); // aborted or crashed deleter
     }
     Ok(snap.xid_in_snapshot(c, t.xmax))
 }
@@ -568,11 +632,14 @@ pub enum TmFailure {
 
 /// `HeapTupleSatisfiesUpdate` for `curcid`: `Ok(Ok(()))` = free to update.
 /// A running locker (this transaction included) is `BeingModified`, as in
-/// stock: the caller decides whether its lock conflicts.
-pub fn satisfies_update(
+/// stock: the caller decides whether its lock conflicts. `hint`: the hint
+/// bits it sets, for the caller holding the page to set.
+// matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesUpdate
+pub(crate) fn satisfies_update(
     t: &HeapTuple,
     curcid: CommandId,
     x: &Transaction,
+    hint: &mut u16,
 ) -> Result<Result<(), TmFailure>> {
     let m = t.infomask;
     let c = x.cluster();
@@ -614,13 +681,21 @@ pub fn satisfies_update(
                 if multi && c.multi_is_running(t.xmax)? {
                     return being();
                 }
+                if !multi {
+                    *hint |= HEAP_XMAX_INVALID;
+                }
                 return Ok(Ok(()));
             }
             return self_modified(t.cmax(x));
         }
-        if c.xid_in_progress(t.xmin) || !c.xid_did_commit(t.xmin)? {
+        if c.xid_in_progress(t.xmin) {
             return Err(invisible());
         }
+        if !c.xid_did_commit(t.xmin)? {
+            *hint |= HEAP_XMIN_INVALID;
+            return Err(invisible());
+        }
+        *hint |= HEAP_XMIN_COMMITTED;
     }
     if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID {
         return Ok(Ok(()));
@@ -640,11 +715,11 @@ pub fn satisfies_update(
     }
     if m & HEAP_XMAX_IS_MULTI != 0 {
         if xmax_locked_only(m) {
-            return if c.multi_is_running(t.xmax)? {
-                being()
-            } else {
-                Ok(Ok(()))
-            };
+            if c.multi_is_running(t.xmax)? {
+                return being();
+            }
+            *hint |= HEAP_XMAX_INVALID;
+            return Ok(Ok(()));
         }
         let xmax = update_xid(t, c)?;
         if x.is_current(xmax) {
@@ -656,6 +731,7 @@ pub fn satisfies_update(
         if c.xid_did_commit(xmax)? {
             return Ok(Err(gone(xmax)));
         }
+        *hint |= HEAP_XMAX_INVALID;
         return Ok(Ok(())); // updater aborted, lockers gone
     }
     if x.is_current(t.xmax) {
@@ -668,8 +744,10 @@ pub fn satisfies_update(
         return being();
     }
     if !c.xid_did_commit(t.xmax)? || xmax_locked_only(m) {
+        *hint |= HEAP_XMAX_INVALID;
         return Ok(Ok(())); // deleter aborted, or a locker that's gone
     }
+    *hint |= HEAP_XMAX_COMMITTED;
     Ok(Err(gone(t.xmax)))
 }
 
@@ -683,12 +761,16 @@ pub enum VacStatus {
     DeleteInProgress,
 }
 
-/// `HeapTupleSatisfiesVacuum` against `oldest_xmin` (no hint bits set).
+/// `HeapTupleSatisfiesVacuum` against `oldest_xmin`, setting its hint
+/// bits ([`vacuum_hints`]) on a tuple a scan or fetch read.
 pub fn satisfies_vacuum(
     t: &HeapTuple,
     c: &Cluster,
     oldest_xmin: TransactionId,
 ) -> Result<VacStatus> {
+    if t.rel.is_some() {
+        set_hint_bits(c, t, vacuum_hints(t, c)?)?;
+    }
     let m = t.infomask;
     let xmax_live = m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m);
     if !xmin_committed(m) {
@@ -757,12 +839,16 @@ pub fn vacuum_hints(t: &HeapTuple, c: &Cluster) -> Result<u16> {
 
 /// `HeapTupleSatisfiesDirty`: `None` if invisible, else the xids of a
 /// still-running inserter and deleter (`SnapshotDirty.xmin`/`.xmax`).
+/// Its hint bits are [`vacuum_hints`]' (the same checks).
 pub fn satisfies_dirty(
     t: &HeapTuple,
     x: &Transaction,
 ) -> Result<Option<(Option<TransactionId>, Option<TransactionId>)>> {
     let m = t.infomask;
     let c = x.cluster();
+    if t.rel.is_some() {
+        set_hint_bits(c, t, vacuum_hints(t, c)?)?;
+    }
     let xmax_live = m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m);
     let mut xmin_wait = None;
     if !xmin_committed(m) {
