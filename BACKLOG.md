@@ -595,7 +595,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: timestamp/timestamptz/timetz regress diffs have no date/time-caused hunks left.
 
 ### P1-71 VACUUM FULL, ALTER TABLESPACE, tablespace dependencies
-- status: doing (p1-71)
+- status: done (audit: VACUUM FULL, SET TABLESPACE (incl. ALL IN, partitioned, toast, WAL-logged crash-safe copy), ALTER TABLESPACE, shdepend, DROP TABLESPACE refusal, parent VACUUM already matched. Fixed: CREATE DATABASE ... TABLESPACE (always failed), temp_tablespaces checks + temp table/index placement, pg_tablespace_size/pg_database_size, ALTER TABLESPACE seq/random_page_cost in plans, option validation, DROP OWNED skips tablespaces/dbs, VACUUM VERBOSE truncate INFO, default_tablespace SET check. Stock tests tablespace_vacuum, tablespace_deps, tablespace_other_db, set_tablespace_crash. Left (low): old files unlinked at commit (stock keeps zero-length until checkpoint), size functions lag until checkpoint, index page costs from heap's tablespace, no per-tablespace effective_io_concurrency, temp_tablespaces not round-robin, ALTER DATABASE/ROLE SET temp_tablespaces missing NOTICE)
 - deps: P1-60
 - owns: crates/query (vacuum, tablespace), crates/catalog
 - do: VACUUM FULL (rewrite via `catalog::rewrite_table`, reset stats), ALTER TABLE … SET TABLESPACE, ALTER TABLESPACE (rename/owner/options), `temp_tablespaces`, pg_shdepend 't'/'o' rows so DROP TABLESPACE / DROP OWNED see dependents, VACUUM of an inheritance parent includes children, one transaction per table.
