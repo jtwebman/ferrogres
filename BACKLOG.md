@@ -2401,7 +2401,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: repro's RowDescription matches stock; seed 49 clean.
 
 ### P1-364 hint-bit FPI logging and nbtree dead-entry deletion vs stock (from P1-360)
-- status: todo
+- status: doing (p1-364)
 - deps: none
 - owns: crates/storage (hint bits / MarkBufferDirtyHint, nbtree delete)
 - do: (1) with checksums/wal_log_hints, stock writes FPI_FOR_HINT images much earlier than we do (197 vs 40 in vacuum_wal_records_match_stock's older tables), which changes which DELETE/LOCK records carry FPIs; match bufmgr.c MarkBufferDirtyHint (first hint-bit change after a checkpoint on a page not yet dirtied logs an FPI) everywhere hint bits are set (heapam_visibility.c SetHintBits callers: seq scans, index fetches, vacuum). (2) a second insert batch into a table after updates: we delete index entries previously flagged LP_DEAD where stock dedups the page (nbtinsert.c _bt_delete_or_dedup_one_page order / which items count as LP_DEAD at that point). Extend vacuum_wal_records_match_stock to compare Heap records on all tables once (1) holds.
