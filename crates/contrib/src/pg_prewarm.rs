@@ -73,7 +73,7 @@ fn prewarm(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     })?;
     let (i, r) = open(cx, relid)?;
     let priv_oid = match r.relkind {
-        b'i' | b'I' => r.index.map(|x| x.0).filter(|&o| o != 0),
+        b'i' | b'I' => r.index.map(|x| x.heap).filter(|&o| o != 0),
         _ => Some(relid),
     };
     let Some(priv_oid) = priv_oid else {

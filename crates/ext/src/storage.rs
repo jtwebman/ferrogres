@@ -57,10 +57,39 @@ pub struct Relation {
     pub relkind: u8,
     /// `pg_class.relam` (heap is 2).
     pub relam: Oid,
-    /// For an index: `pg_index.indrelid` and `indisvalid`.
-    pub index: Option<(Oid, bool)>,
+    /// `relfrozenxid`, `relminmxid`.
+    pub frozenxid: u32,
+    pub minmxid: u32,
+    /// `reltoastrelid` (0: none).
+    pub toastrelid: Oid,
+    /// For an index, its `pg_index` facts.
+    pub index: Option<Index>,
     /// `None` for a relation without storage.
     pub locator: Option<Locator>,
+}
+
+/// An index's `pg_index` facts.
+#[derive(Clone, Copy, Debug)]
+pub struct Index {
+    /// `indrelid`: the table.
+    pub heap: Oid,
+    /// `indisvalid`.
+    pub valid: bool,
+    /// `indnkeyatts`: the key columns (the rest are INCLUDE columns).
+    pub nkeyatts: usize,
+}
+
+/// One column of a tuple descriptor (`pg_attribute`): what decoding a
+/// stored value needs.
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    pub name: String,
+    pub typid: Oid,
+    /// `attlen`: > 0 fixed, -1 varlena, -2 cstring.
+    pub len: i16,
+    pub byval: bool,
+    /// `attalign`: `c`, `s`, `i` or `d`.
+    pub align: u8,
 }
 
 /// One shared buffer's descriptor (`BufferDesc`).
@@ -83,6 +112,26 @@ pub enum VacStatus {
     DeleteInProgress,
 }
 
+/// The transaction ID counters (`ReadNextFullTransactionId`,
+/// `TransamVariables->oldestXid`, `ReadMultiXactIdRange`).
+#[derive(Clone, Copy, Debug)]
+pub struct XidRange {
+    pub next_full_xid: u64,
+    pub oldest_xid: u32,
+    pub oldest_mxid: u32,
+    pub next_mxid: u32,
+}
+
+/// What became of a transaction (`TransactionIdIsCurrentTransactionId`,
+/// `TransactionIdIsInProgress`, `TransactionIdDidCommit`, in that order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XidStatus {
+    Current,
+    InProgress,
+    Committed,
+    Aborted,
+}
+
 /// The server's storage. Methods taking a
 /// [`Relation`] fail for one without storage.
 pub trait Storage {
@@ -90,11 +139,29 @@ pub trait Storage {
     fn relation(&self, oid: Oid) -> Result<Relation>;
     /// `smgrexists`.
     fn fork_exists(&self, rel: &Relation, fork: Fork) -> Result<bool>;
+    /// The relation's tuple descriptor (`RelationGetDescr`: every column,
+    /// dropped ones included, in `attnum` order).
+    fn attributes(&self, rel: &Relation) -> Result<Vec<Attribute>>;
+    /// A BRIN index's stored value types per key column (`brin_build_desc`'s
+    /// `oi_typcache`: minmax stores two of the column's type, inclusion the
+    /// union and two booleans).
+    fn brin_stored(&self, rel: &Relation) -> Result<Vec<Vec<Attribute>>>;
+    /// `detoast_attr` of a varlena found in `rel` (header included:
+    /// compressed inline, or an on-disk TOAST pointer): the plain value.
+    fn detoast(&self, rel: &Relation, value: &[u8]) -> Result<Vec<u8>>;
     /// `RelationGetNumberOfBlocksInFork` (0 for a missing fork).
     fn nblocks(&self, rel: &Relation, fork: Fork) -> Result<u32>;
     /// A copy of block `blk` as the buffer pool has it (read in if needed,
     /// which is also what prewarming is).
     fn read_page(&self, rel: &Relation, fork: Fork, blk: u32) -> Result<Page>;
+
+    /// `pg_checksum_page` of a page image as block `blk`.
+    fn page_checksum(&self, page: &[u8], blk: u32) -> u16;
+
+    /// `GetAccessStrategy(BAS_BULKREAD)`: while the returned guard lives,
+    /// [`Storage::read_page`] reads through a 256 kB ring of buffers instead
+    /// of filling the pool.
+    fn bulk_read(&self) -> Box<dyn std::any::Any>;
 
     /// Every shared buffer's descriptor, in buffer order (`NBuffers` of them).
     fn buffers(&self) -> Result<Vec<BufferInfo>>;
@@ -128,4 +195,19 @@ pub trait Storage {
     /// pg_surgery's `heap_force_kill` (`kill`) / `heap_force_freeze` of the
     /// tuples at `tids` (block, offset), with its notices and errors.
     fn heap_force(&self, rel: &Relation, kill: bool, tids: Vec<(u32, u16)>) -> Result<()>;
+
+    // Transactions (amcheck's verify_heapam).
+
+    /// The `xmin` of the statement's snapshot.
+    fn snapshot_xmin(&self) -> Result<u32>;
+    fn xid_range(&self) -> Result<XidRange>;
+    /// The status of a normal transaction ID (past the clog horizon:
+    /// whatever the clog says).
+    fn xid_status(&self, xid: u32) -> Result<XidStatus>;
+    /// `MultiXactIdGetUpdateXid`: the updating member of `multi` (0: none).
+    fn multixact_update_xid(&self, multi: u32) -> Result<u32>;
+    /// The TOAST chunks of value `valueid` in `rel`'s TOAST table, in its
+    /// index's order, those `SnapshotToast` sees: each tuple as stored
+    /// (header and data).
+    fn toast_chunks(&self, rel: &Relation, valueid: Oid) -> Result<Vec<Vec<u8>>>;
 }

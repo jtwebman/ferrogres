@@ -137,6 +137,9 @@ pub(crate) struct ExtCx<'a, 'b> {
     funcid: Oid,
     /// The FROM item's column definition list.
     coldefs: &'a [(String, Oid, i32)],
+    /// In FROM, the column count of a function returning one record: its
+    /// NULL result (a `[None]` row) becomes a row of NULLs.
+    null_row: Option<usize>,
 }
 
 impl<'a, 'b> ExtCx<'a, 'b> {
@@ -148,6 +151,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             rettype: 0,
             funcid: 0,
             coldefs: &[],
+            null_row: None,
         }
     }
 
@@ -166,6 +170,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             exec: Some(cx),
             funcid: call.funcid,
             coldefs: &call.coldefs,
+            null_row: call.null_row.filter(|_| !call.scalar),
             ..ExtCx::call(&cx.io, &call.argtypes, call.rettype)
         }
     }
@@ -522,6 +527,16 @@ fn host_locator(r: &ext::storage::Relation) -> Result<storage::RelFileLocator> {
     })
 }
 
+fn attribute(a: &storage::Attr) -> ext::storage::Attribute {
+    ext::storage::Attribute {
+        name: a.name.clone(),
+        typid: a.typid,
+        len: a.len,
+        byval: a.byval,
+        align: a.align,
+    }
+}
+
 /// The heap tuple at line pointer `off` of `page`.
 fn page_tuple(page: &[u8], blk: u32, off: u16) -> Result<storage::heap::HeapTuple> {
     let id = storage::page::item_id(page, off);
@@ -566,10 +581,56 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
                 name: r.relname.clone(),
                 relkind: r.relkind,
                 relam: r.relam,
-                index: cat.index(oid).map(|i| (i.indrelid, i.indisvalid)),
+                frozenxid: r.relfrozenxid,
+                minmxid: r.relminmxid,
+                toastrelid: r.reltoastrelid,
+                index: cat.index(oid).map(|i| ext::storage::Index {
+                    heap: i.indrelid,
+                    valid: i.indisvalid,
+                    nkeyatts: i.indnkeyatts as usize,
+                }),
                 locator: loc,
             })
         })())
+    }
+
+    fn attributes(
+        &self,
+        rel: &ext::storage::Relation,
+    ) -> ext::Result<Vec<ext::storage::Attribute>> {
+        let cat = ext::host::result(self.io())?.cat;
+        Ok(cat.tuple_desc(rel.oid).iter().map(attribute).collect())
+    }
+
+    fn brin_stored(
+        &self,
+        rel: &ext::storage::Relation,
+    ) -> ext::Result<Vec<Vec<ext::storage::Attribute>>> {
+        ext::host::result((|| {
+            let d = crate::brinutil::brin_index(self.io()?.cat, self.cluster()?, rel.oid)?;
+            Ok((d.stored().iter())
+                .map(|c| c.iter().map(attribute).collect())
+                .collect())
+        })())
+    }
+
+    fn detoast(&self, rel: &ext::storage::Relation, value: &[u8]) -> ext::Result<Vec<u8>> {
+        use types::varlena::{Varlena, decompress, parse};
+        ext::host::result((|| match parse(value)?.0 {
+            Varlena::Plain(b) => Ok(b.to_vec()),
+            Varlena::Compressed { tcinfo, data } => decompress(tcinfo, data),
+            Varlena::External(ptr) => {
+                storage::toast::detoast(self.cluster()?, host_locator(rel)?, &ptr)
+            }
+        })())
+    }
+
+    fn page_checksum(&self, page: &[u8], blk: u32) -> u16 {
+        storage::page::checksum(page, blk)
+    }
+
+    fn bulk_read(&self) -> Box<dyn std::any::Any> {
+        Box::new(storage::bufmgr::bulkread_ring())
     }
 
     fn fork_exists(
@@ -698,6 +759,83 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
             storage::heapam::force_surgery(x, host_locator(rel)?, &rel.name, kill, tids)
         })())
     }
+
+    fn snapshot_xmin(&self) -> ext::Result<u32> {
+        ext::host::result(self.env()).map(|e| e.xact.snapshot().xmin)
+    }
+
+    fn xid_range(&self) -> ext::Result<ext::storage::XidRange> {
+        let c = ext::host::result(self.cluster())?;
+        let m = c.multixact_counters();
+        Ok(ext::storage::XidRange {
+            next_full_xid: c.next_full_xid(),
+            oldest_xid: c.xid_limits().oldest,
+            oldest_mxid: m.oldest,
+            next_mxid: m.next,
+        })
+    }
+
+    fn xid_status(&self, xid: u32) -> ext::Result<ext::storage::XidStatus> {
+        use ext::storage::XidStatus as S;
+        ext::host::result((|| {
+            let x = self.env()?.xact;
+            let c = x.cluster();
+            // ponytail: the clog horizon is oldestXid (pg_xact is truncated
+            // to it), not TransamVariables->oldestClogXid.
+            Ok(if x.is_current(xid) {
+                S::Current
+            } else if c.xid_in_progress(xid) {
+                S::InProgress
+            } else if c.xid_did_commit(xid)? {
+                S::Committed
+            } else {
+                S::Aborted
+            })
+        })())
+    }
+
+    fn multixact_update_xid(&self, multi: u32) -> ext::Result<u32> {
+        ext::host::result((|| storage::heap::multi_update_xid(self.cluster()?, multi))())
+    }
+
+    fn toast_chunks(
+        &self,
+        rel: &ext::storage::Relation,
+        valueid: Oid,
+    ) -> ext::Result<Vec<Vec<u8>>> {
+        use storage::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
+        ext::host::result((|| {
+            let (cat, c) = (self.io()?.cat, self.cluster()?);
+            let t = rel.toastrelid;
+            let ix = cat
+                .indexes_of(t)
+                .next()
+                .map(|i| i.indexrelid)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "no valid index found for toast relation with Oid %u", t
+                    )
+                })?;
+            let (loc, ix) = (cat.locator(c, t)?, crate::partsupport::btree(cat, c, ix)?);
+            let key = ScanKey {
+                attno: 1,
+                strategy: BT_EQUAL,
+                arg: Some(Datum::from_oid(valueid)),
+                cmp: types::builtin("btoidcmp").expect("btoidcmp").into(),
+            };
+            let mut out = Vec::new();
+            for r in BtScan::new(c, &ix, vec![key], false) {
+                let (tid, _) = r?;
+                if let Some(t) = storage::heapam::read_tuple(c, loc, tid)?
+                    && storage::heap::satisfies_toast(&t)
+                {
+                    out.push(t.data);
+                }
+            }
+            Ok(out)
+        })())
+    }
 }
 
 /// An extension's function with the session.
@@ -721,8 +859,13 @@ pub struct ExtSetFn(pub ext::CxSetFn);
 impl ExtSetFn {
     pub(crate) fn call(self, cx: &ExtCx, args: &[Option<Datum>]) -> Result<ExtRows> {
         let rows = ext::host::host_result((self.0)(cx, &ext::host::opt_datums(args)))?;
-        Ok(Box::new(rows.map(|r| {
-            ext::host::host_result(r).map(ext::host::host_opt_datums)
+        let null_row = cx.null_row;
+        Ok(Box::new(rows.map(move |r| {
+            let r = ext::host::host_result(r).map(ext::host::host_opt_datums)?;
+            Ok(match null_row {
+                Some(n) if r.len() == 1 && r[0].is_none() => vec![None; n],
+                _ => r,
+            })
         })))
     }
 }
@@ -2447,7 +2590,9 @@ fn validate(
             let found = if is_regress_library(lib) {
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
             } else if is_ext_library(lib) {
+                // amcheck's btree and GIN checks are still in crates/query
                 ext_function(cat, lib, &p.prosrc).is_some()
+                    || crate::exec::funcs::c_function(p).is_some()
             } else if contrib::is_module(module) {
                 contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()

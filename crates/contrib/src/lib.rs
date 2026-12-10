@@ -2,6 +2,7 @@
 //! by `CREATE FUNCTION ... AS 'MODULE_PATHNAME', 'symbol' LANGUAGE C` in
 //! an extension's script. One module per extension.
 
+mod amcheck;
 mod btree_gin;
 mod btree_gist;
 mod citext;
@@ -20,6 +21,7 @@ mod isn;
 mod isn_tables;
 mod lo;
 mod ltree;
+mod pageinspect;
 mod pg_buffercache;
 mod pg_prewarm;
 mod pg_surgery;
@@ -36,6 +38,7 @@ pub use ext::library_stem;
 
 /// The libraries on the extension API ([`ext`]); [`is_module`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
+    amcheck::LIBRARY,
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,
     citext::LIBRARY,
@@ -48,6 +51,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     intarray::LIBRARY,
     isn::LIBRARY,
     ltree::LIBRARY,
+    pageinspect::LIBRARY,
     pg_buffercache::LIBRARY,
     pg_prewarm::LIBRARY,
     pg_surgery::LIBRARY,
@@ -93,9 +97,8 @@ pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        // page readers: crates/query/src/exec/{pageinspect,amcheck}.rs
-        "pageinspect"
-            | "amcheck"
+        // amcheck btree/GIN checks: crates/query/src/exec/amcheck.rs
+        "amcheck"
             | "bloom"
             // others that run queries or hook the server live in crates/query
             | "passwordcheck"
