@@ -14990,6 +14990,17 @@ fn pullup() {
     difftest_file("pullup.sql", include_str!("sql/pullup.sql"), 20);
 }
 
+/// `sql/pullup_lone_join.sql` (P1-356: a pulled-up subquery of one join
+/// whose WHERE has a variable-free conjunct keeps the join's ON clause).
+#[test]
+fn pullup_lone_join() {
+    difftest_file(
+        "pullup_lone_join.sql",
+        include_str!("sql/pullup_lone_join.sql"),
+        20,
+    );
+}
+
 /// `sql/pullup_guards.sql` (P1-181: subqueries is_simple_subquery keeps
 /// whole, results compared; tlist SRFs and volatile columns after the
 /// Sort / Unique, make_sort_input_target).

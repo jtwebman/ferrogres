@@ -827,19 +827,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     if own_where {
         let at = s.path.top;
         let n = match items.len() {
-            1 => {
-                // (an inner join with an empty RESULT entry, which the
-                // join search skips)
-                q.rtable.push(RangeTblEntry::new(
-                    RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
-                    None,
-                    Alias {
-                        aliasname: "*RESULT*".into(),
-                        colnames: Vec::new(),
-                    },
-                ));
-                from_node(vec![items.pop().unwrap(), JoinNode::Rel(q.rtable.len())])
-            }
+            1 => one_item_from(q, items.pop().unwrap()),
             _ => from_node(items),
         };
         let mut n = n;
@@ -885,18 +873,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             j.quals = Some(and_of(wq));
             *node_at(q, &s.path) = items.pop().unwrap();
         } else {
-            // a FromExpr of one item: an inner join with an empty RESULT
-            // entry, which the join search skips
-            q.rtable.push(RangeTblEntry::new(
-                RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
-                None,
-                Alias {
-                    aliasname: "*RESULT*".into(),
-                    colnames: Vec::new(),
-                },
-            ));
-            let r = JoinNode::Rel(q.rtable.len());
-            let mut n = from_node(vec![items.pop().unwrap(), r]);
+            let mut n = one_item_from(q, items.pop().unwrap());
             if let JoinNode::Join(j) = &mut n {
                 j.quals = Some(and_of(wq));
             }
@@ -907,15 +884,23 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let mut pp = s.path.clone();
     let side = pp.steps.pop().unwrap();
     if !empty {
-        let mut n = from_node(items);
         // (a variable-free conjunct stays the FROM list's gating qual:
         // distribute_qual_to_rels' qualscope)
+        let is_const = |e: &Expr| {
+            level_varnos(e, 0).is_empty()
+                && !matches!(e, Expr::SubLink(_))
+                && !super::cost::func_volatility(cat, e, b'v')
+        };
+        let mut n = match items.len() {
+            // a lone join's quals are its ON's, not the WHERE's: a
+            // FromExpr of its own holds those
+            1 if matches!(items[0], JoinNode::Join(_)) && wq.iter().any(is_const) => {
+                one_item_from(q, items.pop().unwrap())
+            }
+            _ => from_node(items),
+        };
         if let JoinNode::Join(j) = &mut n {
-            let (consts, rest): (Vec<Expr>, Vec<Expr>) = wq.into_iter().partition(|e| {
-                level_varnos(e, 0).is_empty()
-                    && !matches!(e, Expr::SubLink(_))
-                    && !super::cost::func_volatility(cat, e, b'v')
-            });
+            let (consts, rest): (Vec<Expr>, Vec<Expr>) = wq.into_iter().partition(is_const);
             wq = rest;
             if !consts.is_empty() {
                 j.quals = Some(and_of(consts));
@@ -1106,6 +1091,22 @@ fn collapse_relabels(e: &mut Expr) {
             Expr::Relabel(r.clone())
         };
     }
+}
+
+/// A FromExpr of one item (to hold a pulled-up subquery's WHERE): an
+/// inner join with an empty RESULT entry, which the join search skips.
+// matches src/backend/optimizer/prep/prepjointree.c pull_up_simple_subquery
+// (the subquery's FromExpr replaces its RangeTblRef whole)
+fn one_item_from(q: &mut Query, item: JoinNode) -> JoinNode {
+    q.rtable.push(RangeTblEntry::new(
+        RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
+        None,
+        Alias {
+            aliasname: "*RESULT*".into(),
+            colnames: Vec::new(),
+        },
+    ));
+    from_node(vec![item, JoinNode::Rel(q.rtable.len())])
 }
 
 fn prepend(quals: &mut Option<Expr>, mut wq: Vec<Expr>) {
