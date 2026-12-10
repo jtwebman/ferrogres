@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 catalog = { path = "../catalog" }
+contrib = { path = "../contrib", optional = true }
 errors = { path = "../errors" }
+ext = { path = "../ext" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
 plpgsql = { path = "../plpgsql" }
@@ -22,7 +24,9 @@ wire = { path = "../wire" }
 
 [features]
 # xml is on by default (stock is built --with-libxml); embedded/WASM builds pass --no-default-features
-default = ["xml"]
+default = ["xml", "contrib"]
+# the contrib extensions (crates/contrib)
+contrib = ["dep:contrib"]
 # the xml type and SQL/XML functions
 xml = ["query/xml"]
 
@@ -30,6 +34,8 @@ xml = ["query/xml"]
 difftest = { path = "../difftest" }
 # the test-only procedural language for the stock tests (testpl*.sql)
 contrib = { path = "../contrib", features = ["testpl"] }
+# an out-of-tree-style extension a test links in (main.rs)
+hello_ext = { path = "../ext/hello" }
 
 [lints]
 workspace = true

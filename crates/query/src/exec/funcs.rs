@@ -1593,7 +1593,7 @@ fn has_c_input(cat: &catalog::CatalogSnapshot, typ: Oid, depth: u8) -> bool {
             && !p
                 .probin
                 .as_deref()
-                .is_some_and(crate::funccmds::is_contrib_library)
+                .is_some_and(|l| crate::funccmds::is_contrib_library(&cat.rows.libraries, l))
     })
 }
 

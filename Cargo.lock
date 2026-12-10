@@ -38,7 +38,6 @@ dependencies = [
 name = "catalog"
 version = "0.1.0"
 dependencies = [
- "contrib",
  "errors",
  "ext",
  "guc",
@@ -163,6 +162,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hello_ext"
+version = "0.1.0"
+dependencies = [
+ "ext",
+]
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -245,7 +251,6 @@ name = "query"
 version = "0.1.0"
 dependencies = [
  "catalog",
- "contrib",
  "errors",
  "ext",
  "guc",
@@ -279,7 +284,9 @@ dependencies = [
  "contrib",
  "difftest",
  "errors",
+ "ext",
  "guc",
+ "hello_ext",
  "parser",
  "plpgsql",
  "query",

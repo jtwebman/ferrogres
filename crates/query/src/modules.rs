@@ -12,34 +12,34 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 /// What the loaded libraries on the extension API register, in load order.
-// ponytail: registers each library per call (a few entries); keep them in
-// the session if it shows in profiles.
-fn loaded(g: &Guc) -> Vec<(&'static str, eh::Hooks)> {
+fn loaded<'a>(
+    libs: &'a ext::Libraries,
+    g: &Guc,
+) -> impl Iterator<Item = (&'static str, &'a eh::Hooks)> {
     (g.loaded_libraries().iter())
-        .filter_map(|l| ext::library(contrib::LIBRARIES, l))
-        .map(|l| (l.name, eh::hooks(l)))
-        .collect()
+        .filter_map(|l| libs.hooks(l))
+        .map(|(l, h)| (l.name, h))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// The EXPLAIN options of the loaded libraries.
-fn loaded_explain_options(g: &Guc) -> Vec<&'static str> {
-    loaded(g)
-        .into_iter()
-        .flat_map(|(_, h)| h.explain_options)
+fn loaded_explain_options(libs: &ext::Libraries, g: &Guc) -> Vec<&'static str> {
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.explain_options.iter().copied())
         .collect()
 }
 
 /// Whether `name` is an EXPLAIN option of a loaded library.
-pub fn explain_option(g: &Guc, name: &str) -> bool {
-    loaded_explain_options(g).contains(&name)
+pub fn explain_option(libs: &ext::Libraries, g: &Guc, name: &str) -> bool {
+    loaded_explain_options(libs, g).contains(&name)
 }
 
 /// The EXPLAIN hooks of the loaded libraries.
-pub(crate) fn explain_hooks(g: &Guc) -> Vec<&'static dyn eh::ExplainHook> {
-    if g.loaded_libraries().is_empty() {
-        return Vec::new();
-    }
-    loaded(g).into_iter().flat_map(|(_, h)| h.explain).collect()
+pub(crate) fn explain_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::ExplainHook> {
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.explain.iter().copied())
+        .collect()
 }
 
 const fn def(
@@ -60,22 +60,21 @@ const fn def(
     }
 }
 
-/// Load library `file` into the session: `_PG_init` of the modules that
-/// have one.
-pub fn load(g: &mut Guc, file: &str) {
-    let lib = contrib::library_stem(file);
-    if let Some(l) = ext::library(contrib::LIBRARIES, lib) {
-        let h = eh::hooks(l);
+/// Load library `file` of `libs` into the session: `_PG_init` of the
+/// modules that have one.
+pub fn load(libs: &Arc<ext::Libraries>, g: &mut Guc, file: &str) {
+    let lib = ext::library_stem(file);
+    if let Some((_, h)) = libs.hooks(lib) {
         for r in &h.requires {
-            load(g, r);
+            load(libs, g, r);
         }
         if !g.mark_loaded(lib) {
             return;
         }
-        for d in h.gucs {
-            g.define_custom(custom_def(d));
+        for d in &h.gucs {
+            g.define_custom(custom_def(libs, d));
         }
-        for p in h.reserved_prefixes {
+        for p in &h.reserved_prefixes {
             g.mark_prefix_reserved(p);
         }
         return;
@@ -86,7 +85,7 @@ pub fn load(g: &mut Guc, file: &str) {
 }
 
 /// An extension's parameter as the server's.
-fn custom_def(d: &'static eh::GucDef) -> CustomDef {
+fn custom_def(libs: &Arc<ext::Libraries>, d: &'static eh::GucDef) -> CustomDef {
     let context = match d.context {
         GucContext::Internal => Context::Internal,
         GucContext::Postmaster => Context::Postmaster,
@@ -111,7 +110,10 @@ fn custom_def(d: &'static eh::GucDef) -> CustomDef {
         GucKind::Int { boot, min, max } => (Kind::Int { boot, min, max }, None),
         GucKind::Real { boot, min, max } => (Kind::Real { boot, min, max }, None),
         GucKind::Str { boot, check } => {
-            let check = check.map(|f| -> CheckHook { Arc::new(move |g, v| str_check(f, g, v)) });
+            let check = check.map(|f| -> CheckHook {
+                let libs = libs.clone();
+                Arc::new(move |g, v| str_check(&libs, f, g, v))
+            });
             (Kind::Str { boot }, check)
         }
         GucKind::Enum { boot, options } => {
@@ -142,11 +144,16 @@ fn custom_def(d: &'static eh::GucDef) -> CustomDef {
 
 /// An extension's string check hook, with the loaded libraries' EXPLAIN
 /// options.
-fn str_check(f: eh::GucStrCheck, g: &Guc, v: &mut Val) -> Result<(), HookErr> {
+fn str_check(
+    libs: &ext::Libraries,
+    f: eh::GucStrCheck,
+    g: &Guc,
+    v: &mut Val,
+) -> Result<(), HookErr> {
     let Val::Str(Some(s)) = v else {
         return Ok(());
     };
-    let opts = loaded_explain_options(g);
+    let opts = loaded_explain_options(libs, g);
     f(&eh::GucCheck::new(&opts), s).map_err(|e| HookErr {
         code: errors::sqlstate::INVALID_PARAMETER_VALUE,
         msg: e.message.map(ext::host::host_msg),
@@ -223,9 +230,8 @@ pub(crate) fn executor_start<'a>(
         if g.loaded_libraries().is_empty() {
             return Ok(None);
         }
-        loaded(&g)
-            .into_iter()
-            .flat_map(|(_, h)| h.executor)
+        (loaded(&ctx.catalog.rows.libraries, &g))
+            .flat_map(|(_, h)| h.executor.iter().copied())
             .collect()
     };
     if hooks.is_empty() {
@@ -306,8 +312,8 @@ pub(crate) fn planner_setup(ctx: &crate::QueryCtx) -> errors::Result<PlannerStat
         if g.loaded_libraries().is_empty() {
             return Ok(PlannerState::default());
         }
-        let hooks: Vec<_> = (loaded(&g).into_iter())
-            .flat_map(|(lib, h)| h.planner.into_iter().map(move |p| (lib, p)))
+        let hooks: Vec<_> = (loaded(&ctx.catalog.rows.libraries, &g))
+            .flat_map(|(lib, h)| h.planner.iter().map(move |p| (lib, *p)))
             .collect();
         (
             hooks,
@@ -563,6 +569,7 @@ impl ext::Cx for XactCx<'_> {
 /// in load order. An error before a commit or prepare is returned (the
 /// transaction aborts); later ones, and notices, go to `log` as WARNINGs.
 pub fn xact_event(
+    libs: &ext::Libraries,
     g: &Guc,
     state: &ExtState,
     ev: XactEv,
@@ -581,7 +588,7 @@ pub fn xact_event(
         XactEv::Top(eh::XactEvent::PreCommit | eh::XactEvent::PrePrepare)
     );
     let mut first = Ok(());
-    for h in loaded(g).into_iter().flat_map(|(_, h)| h.xact) {
+    for h in loaded(libs, g).flat_map(|(_, h)| h.xact.iter().copied()) {
         let r = match ev {
             XactEv::Top(e) => h.xact(&cx, e),
             XactEv::Sub(e, level) => h.subxact(&cx, e, level),

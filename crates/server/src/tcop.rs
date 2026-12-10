@@ -1537,14 +1537,15 @@ impl Session {
                         "access to library \"%s\" is not allowed", f
                     ));
                 }
-                if !query::funccmds::library_loadable(&l.filename) {
+                let libs = &self.shared.libraries;
+                if !query::funccmds::library_loadable(libs, &l.filename) {
                     return Err(error!(
                         sqlstate::UNDEFINED_FILE,
                         "could not access file \"%s\": No such file or directory",
                         l.filename.as_str()
                     ));
                 }
-                query::modules::load(&mut self.guc, &l.filename);
+                query::modules::load(libs, &mut self.guc, &l.filename);
                 // ponytail: passwordcheck's GUC stays a placeholder (no range check,
                 // prefix not reserved)
                 if l.filename
@@ -2054,7 +2055,8 @@ impl Session {
             } else if let Stmt::Fetch(f) = &raw.stmt {
                 result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
             } else if let Stmt::Explain(e) = &raw.stmt {
-                result = Some(query::explain::result_columns(sql, e, &self.guc)?);
+                let libs = &self.shared.libraries;
+                result = Some(query::explain::result_columns(sql, e, &self.guc, libs)?);
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
                 // (the first Bind uses this plan while it is good)

@@ -18,7 +18,7 @@
 //! EXPLAIN is the [`Planning`] state, kept with the plan
 //! ([`PlannedStmt::extension_state`]).
 
-use crate::{Arg, Cx, Database, Library, Msg, Oid, Registry, Result};
+use crate::{Arg, Cx, Msg, Oid, Registry, Result};
 use std::any::Any;
 use std::time::Duration;
 
@@ -85,17 +85,6 @@ impl Registry {
     pub fn explain_option(&mut self, name: &'static str) {
         self.hooks.explain_options.push(name);
     }
-}
-
-/// What library `lib` registers besides its symbols.
-pub fn hooks(lib: &Library) -> Hooks {
-    let mut r = Registry {
-        db: Database::default(),
-        funcs: Vec::new(),
-        hooks: Hooks::default(),
-    };
-    (lib.register)(&mut r);
-    r.hooks
 }
 
 // --- transaction events ---
@@ -919,7 +908,7 @@ mod tests {
 
     #[test]
     fn hooks_of_a_library() {
-        let lib = Library {
+        let lib = crate::Library {
             name: "demo",
             register: |r| {
                 r.guc(&G);
@@ -928,7 +917,8 @@ mod tests {
                 r.explain_option("opt");
             },
         };
-        let h = hooks(&lib);
+        let libs = crate::Libraries::new([lib]);
+        let (_, h) = libs.hooks("demo").unwrap();
         assert_eq!(h.gucs[0].name, "demo.x");
         assert_eq!(h.reserved_prefixes, ["demo"]);
         assert_eq!(h.explain.len(), 1);

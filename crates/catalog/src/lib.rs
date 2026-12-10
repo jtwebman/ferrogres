@@ -199,6 +199,9 @@ pub struct Rows {
     pub relmap_xid: storage::TransactionId,
     /// The blessed anonymous row types (`Cluster::record_types`).
     pub record_types: std::sync::Arc<storage::heap::RecordTypes>,
+    /// The extension libraries linked into the server, shared by all
+    /// snapshots (the server's list; none in [`CatalogSnapshot::load`]).
+    pub libraries: std::sync::Arc<ext::Libraries>,
     /// Indexes of a relation just rewritten (VACUUM FULL, CLUSTER) that
     /// aren't rebuilt yet: catalog writes skip them (index.c
     /// `SetReindexPending`, `ReindexIsProcessingIndex`).
@@ -455,6 +458,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         identity_seqs: _,
         relmap_xid: _,
         record_types: _,
+        libraries: _,
         pending_reindex: _,
     } = rows;
     macro_rules! changed {
@@ -586,8 +590,18 @@ fn db_case_mode(d: &PgDatabase) -> types::CaseMode {
 pub const EXT_AM_KIND: Oid = 9990;
 
 impl CatalogSnapshot {
-    /// Load the catalogs of database `dbname` from a data folder.
+    /// Load the catalogs of database `dbname` from a data folder, with no
+    /// extension libraries.
     pub fn load(c: &Cluster, dbname: &str) -> Result<CatalogSnapshot> {
+        Self::load_with(c, dbname, Default::default())
+    }
+
+    /// [`Self::load`] with the extension libraries linked into the server.
+    pub fn load_with(
+        c: &Cluster,
+        dbname: &str,
+        libraries: std::sync::Arc<ext::Libraries>,
+    ) -> Result<CatalogSnapshot> {
         let boot = |relid| bootstrap::desc(relid).expect("bootstrap catalog");
         let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
         let database: Vec<PgDatabase> = read(c, loc, &boot(bootstrap::PG_DATABASE), "pg_database")?;
@@ -607,6 +621,7 @@ impl CatalogSnapshot {
         let mut rows = Rows {
             database,
             record_types: c.record_types.clone(),
+            libraries,
             ..Rows::default()
         };
         fill(c, db, &mut rows, None)?;
@@ -928,8 +943,8 @@ impl CatalogSnapshot {
             } else if p.prolang == C_LANGUAGE_ID
                 && let Some(probin) = p.probin.as_deref()
             {
-                // an extension's C symbol: the extension API, else crates/contrib
-                match ext::lookup(contrib::LIBRARIES, ext_db, probin, &p.prosrc) {
+                // an extension's C symbol (the extension API)
+                match r.libraries.lookup(ext_db, probin, &p.prosrc) {
                     Some(ext::Function::Strict(f)) => {
                         ext_strict.insert(p.oid, ext_strict_support(f));
                         None
@@ -1731,6 +1746,12 @@ impl CatalogSnapshot {
             return Some(s);
         }
         (self.builtin(proc).map(Support::from)).or_else(|| self.ext_strict(proc))
+    }
+
+    /// Symbol `symbol` of the extension library `probin` names, for this
+    /// database.
+    pub fn ext_function(&self, probin: &str, symbol: &str) -> Option<ext::Function> {
+        (self.rows.libraries).lookup(self.ext_database(), probin, symbol)
     }
 
     /// The database as the extension API's registries see it.

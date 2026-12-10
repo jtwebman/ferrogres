@@ -142,8 +142,9 @@ pub struct Xact {
     )>,
     /// The session's pending NOTIFYs and LISTENs, told of subtransactions.
     pub notify: Option<Notify>,
-    /// Extensions' session state, for their transaction callbacks.
-    pub ext_state: Option<query::modules::ExtState>,
+    /// Extensions' session state and the linked libraries, for their
+    /// transaction callbacks.
+    pub ext_state: Option<(query::modules::ExtState, Arc<ext::Libraries>)>,
     /// PREPARE TRANSACTION's gid and the user preparing.
     prepare: Option<(String, Oid)>,
 }
@@ -885,11 +886,11 @@ impl Xact {
     /// The loaded extensions' transaction callbacks
     /// ([`query::modules::xact_event`]); what they report is logged.
     fn ext_event(&self, guc: &Guc, ev: query::modules::XactEv) -> Result<(), PgError> {
-        let Some(st) = &self.ext_state else {
+        let Some((st, libs)) = &self.ext_state else {
             return Ok(());
         };
         let mut log = Vec::new();
-        let r = query::modules::xact_event(guc, st, ev, &mut log);
+        let r = query::modules::xact_event(libs, guc, st, ev, &mut log);
         for w in &log {
             crate::session::log(w);
         }
@@ -1214,10 +1215,11 @@ mod tests {
     fn extension_xact_callbacks() {
         let (mut x, mut g) = (Xact::default(), Guc::new());
         let st = query::modules::ExtState::default();
-        x.ext_state = Some(st.clone());
+        let libs = Arc::new(ext::Libraries::new(contrib::LIBRARIES.iter().copied()));
+        x.ext_state = Some((st.clone(), libs.clone()));
         stmt(&mut x, &mut g, |_, _| Ok(()));
         assert!(st.borrow().is_empty(), "not loaded: no callbacks");
-        query::modules::load(&mut g, "testpl");
+        query::modules::load(&libs, &mut g, "testpl");
         stmt(&mut x, &mut g, |_, _| Ok(()));
         stmt(&mut x, &mut g, |_, _| {
             Err(error!(sqlstate::DIVISION_BY_ZERO, "division by zero"))

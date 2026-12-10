@@ -118,7 +118,7 @@ fn def_bool(d: &DefElem) -> Result<bool> {
 }
 
 /// `ParseExplainOptionList`.
-pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
+pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc, libs: &ext::Libraries) -> Result<Opts> {
     let pos = |e: errors::PgError, loc: i32| {
         if loc >= 0 {
             e.position(parser::char_position(sql, loc as usize))
@@ -190,7 +190,9 @@ pub fn options(sql: &str, list: &[DefElem], g: &guc::Guc) -> Result<Opts> {
                 }
             }
             // ApplyExtensionExplainOption
-            name if crate::modules::explain_option(g, name) => o.set_ext_option(name, def_bool(d)?),
+            name if crate::modules::explain_option(libs, g, name) => {
+                o.set_ext_option(name, def_bool(d)?)
+            }
             _ => {
                 return Err(pos(
                     error!(
@@ -317,7 +319,12 @@ fn show_scan_io(out: &mut Out, (hits, reads): (i64, i64)) {
 
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    let opts = options(sql, &stmt.options, &ctx.guc.guc())?;
+    let opts = options(
+        sql,
+        &stmt.options,
+        &ctx.guc.guc(),
+        &ctx.catalog.rows.libraries,
+    )?;
     let start = std::time::Instant::now();
     let blocks = || {
         let l = ctx.session.stats.borrow();
@@ -618,7 +625,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         ex.out.close_group("Serialization", true);
     }
     // explain_per_plan_hook of the loaded modules, in load order
-    let hooks = crate::modules::explain_hooks(&ctx.guc.guc());
+    let hooks = crate::modules::explain_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc());
     ex.per_plan_hooks(&hooks, &prepared)?;
     if opts.summary && opts.analyze {
         ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
@@ -717,8 +724,13 @@ pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
 }
 
 /// `ExplainResultDesc` of a parsed EXPLAIN (for Describe).
-pub fn result_columns(sql: &str, stmt: &ExplainStmt, g: &guc::Guc) -> Result<Vec<Column>> {
-    Ok(vec![result_column(&options(sql, &stmt.options, g)?)])
+pub fn result_columns(
+    sql: &str,
+    stmt: &ExplainStmt,
+    g: &guc::Guc,
+    libs: &ext::Libraries,
+) -> Result<Vec<Column>> {
+    Ok(vec![result_column(&options(sql, &stmt.options, g, libs)?)])
 }
 
 /// `ExplainResultDesc`.
@@ -1749,7 +1761,7 @@ impl<'a> Ex<'a> {
             windows: HashMap::new(),
             ctx,
             stats: None,
-            hooks: crate::modules::explain_hooks(&ctx.guc.guc()),
+            hooks: crate::modules::explain_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc()),
             hook_error: None,
             plan_node_id: Default::default(),
             result_relation: 0,

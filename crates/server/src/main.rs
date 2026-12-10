@@ -84,6 +84,8 @@ pub struct Shared {
     pub stats: Arc<query::pgstat::StatsHub>,
     /// The running autovacuum workers (`AutoVacuumShmem->av_runningWorkers`).
     pub autovac: Mutex<Vec<autovacuum::Worker>>,
+    /// The extension libraries linked into this build ([`libraries`]).
+    pub libraries: Arc<ext::Libraries>,
 }
 
 impl Shared {
@@ -102,6 +104,8 @@ impl Shared {
 /// connect and replaced when a transaction that did DDL commits.
 pub struct Catalogs {
     cluster: Arc<Cluster>,
+    /// The extension libraries every snapshot gets ([`Shared::libraries`]).
+    libraries: Arc<ext::Libraries>,
     map: Mutex<HashMap<Oid, Arc<CatalogSnapshot>>>,
     /// Bumped, under `map`'s lock, by every change of the catalogs on
     /// disk that `map` takes up: a snapshot loaded without the lock is
@@ -142,14 +146,15 @@ impl Catalogs {
             }
             self.generation.load(Ordering::Relaxed)
         };
-        let c = Arc::new(CatalogSnapshot::load(&self.cluster, name)?);
+        let load = || CatalogSnapshot::load_with(&self.cluster, name, self.libraries.clone());
+        let c = Arc::new(load()?);
         let mut m = self.map.lock().unwrap();
         if let Some(c) = pick(&m) {
             return Ok(c);
         }
         let c = match self.generation.load(Ordering::Relaxed) == start {
             true => c,
-            false => Arc::new(CatalogSnapshot::load(&self.cluster, name)?),
+            false => Arc::new(load()?),
         };
         m.insert(key.unwrap_or(c.db.oid), c.clone());
         Ok(c)
@@ -376,7 +381,8 @@ fn start() -> Result<(), PgError> {
     let lock = LockFile::create(&data_dir, &guc)?;
     // postmaster.c PostmasterMain: "Remove old temporary files."
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
-    let catalogs = startup(&data_dir, &guc).map_err(fatal)?;
+    let libraries = Arc::new(ext::Libraries::new(libraries()));
+    let catalogs = startup(&data_dir, &guc, &libraries).map_err(fatal)?;
     test_faults(&catalogs.cluster);
     runtime_gucs(&mut guc, &data_dir, &catalogs.cluster);
     let port = guc.int("port") as u16;
@@ -394,6 +400,7 @@ fn start() -> Result<(), PgError> {
         ext_shared: Default::default(),
         stats: Arc::new(query::pgstat::StatsHub::default()),
         autovac: Mutex::new(Vec::new()),
+        libraries,
     });
     {
         let shared = shared.clone();
@@ -499,9 +506,24 @@ fn start() -> Result<(), PgError> {
     Ok(())
 }
 
+/// The extension libraries linked into this build, by Cargo feature. An
+/// extension crate on the public API (crates/ext) is added here the same
+/// way contrib is: an optional dependency, a feature, one line.
+fn libraries() -> Vec<ext::Library> {
+    let lists: &[&[ext::Library]] = &[
+        #[cfg(feature = "contrib")]
+        contrib::LIBRARIES,
+    ];
+    lists.concat()
+}
+
 /// `StartupXLOG` (crash recovery if needed) on `data_dir` and the state the
 /// server keeps of it: the cluster and template1's catalogs.
-fn startup(data_dir: &Path, guc: &Guc) -> Result<Arc<Catalogs>, PgError> {
+fn startup(
+    data_dir: &Path,
+    guc: &Guc,
+    libraries: &Arc<ext::Libraries>,
+) -> Result<Arc<Catalogs>, PgError> {
     let wal = storage::xlog::WalSettings {
         max_wal_size_mb: guc.int("max_wal_size") as u64,
         min_wal_size_mb: guc.int("min_wal_size") as u64,
@@ -513,13 +535,14 @@ fn startup(data_dir: &Path, guc: &Guc) -> Result<Arc<Catalogs>, PgError> {
     let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
-    let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1")?);
+    let load = |name: &str| CatalogSnapshot::load_with(&cluster, name, libraries.clone());
+    let template1 = Arc::new(load("template1")?);
     // restored prepared transactions' SIREAD locks name relations by OID
     for db in cluster.restored_predicate_dbs() {
         let Some(name) = template1.database(db).map(|d| d.datname.clone()) else {
             continue;
         };
-        let cat = CatalogSnapshot::load(&cluster, &name)?;
+        let cat = load(&name)?;
         let by_oid: HashMap<Oid, Oid> = (cat.rows.class.iter())
             .filter(|r| r.relfilenode != 0)
             .map(|r| (r.oid, r.relfilenode))
@@ -528,6 +551,7 @@ fn startup(data_dir: &Path, guc: &Guc) -> Result<Arc<Catalogs>, PgError> {
     }
     Ok(Arc::new(Catalogs {
         cluster,
+        libraries: libraries.clone(),
         map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
         generation: AtomicU64::new(0),
         committing: Mutex::new(()),
@@ -574,7 +598,7 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
     // ponytail: statistics, the NOTIFY queue and extensions' shared state
     // survive the restart (stock resets its shared memory); reset them if
     // anything trips over stale entries.
-    let new = match startup(data_dir, &shared.guc) {
+    let new = match startup(data_dir, &shared.guc, &shared.libraries) {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Log;
@@ -1028,4 +1052,28 @@ fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
         );
     }
     set(g, "huge_pages_status", "off".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An extension crate outside contrib (crates/ext/hello, on the public
+    /// API only) registers by being listed with the build's libraries.
+    #[test]
+    fn linked_extension_registers() {
+        let libs = [libraries(), vec![hello_ext::LIBRARY]].concat();
+        let libs = Arc::new(ext::Libraries::new(libs));
+        let db = ext::Database::default();
+        let Some(ext::Function::Strict(f)) = libs.lookup(db, "$libdir/hello", "hello_add_one")
+        else {
+            panic!("hello_add_one not registered");
+        };
+        assert_eq!(f(&[ext::Datum::from_i32(41)]).unwrap().as_i32(), 42);
+        assert!(query::funccmds::library_loadable(&libs, "$libdir/hello"));
+        let mut g = Guc::new();
+        query::modules::load(&libs, &mut g, "hello");
+        assert!(g.is_loaded("hello"));
+        assert_eq!(g.show("hello.step").unwrap().1, "1");
+    }
 }

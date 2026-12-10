@@ -144,7 +144,7 @@ impl Session {
         };
         sess.query.pl = Some(&plpgsql::HANDLER);
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
-        sess.xact.ext_state = Some(sess.query.ext_state.clone());
+        sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
         sess.xact.notify = Some((
             sess.query.notify.clone(),
             shared.hub.clone(),
@@ -548,8 +548,8 @@ fn run<S: Read + Write>(
     // the postmaster (no module here needs shared memory set up first).
     for p in ["shared_preload_libraries", "session_preload_libraries"] {
         for lib in guc::split_guc_list(guc.str(p), b',').unwrap_or_default() {
-            if query::funccmds::library_loadable(&lib) {
-                query::modules::load(&mut guc, &lib);
+            if query::funccmds::library_loadable(&shared.libraries, &lib) {
+                query::modules::load(&shared.libraries, &mut guc, &lib);
             }
         }
     }
