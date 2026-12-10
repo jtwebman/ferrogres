@@ -429,8 +429,8 @@ fn plan_direct_join(cx: &dyn Cx, d: &fdw::DirectRel, j: &fdw::DirectJoin) -> Opt
         subqs: &subqs,
         ..Ctx::new(cx, t, &o.extensions)
     };
-    let needs = |e: &Expr| needs_param(e) || !deparse::is_foreign_expr(&dcx, e);
-    if d.set.iter().any(|(_, e)| needs(e)) || j.others.iter().any(needs) {
+    // (the other relations' Vars RETURNING reads are the join's own)
+    if (d.set.iter()).any(|(_, e)| needs_param(e) || !deparse::is_foreign_expr(&dcx, e)) {
         return None;
     }
     let mut buf = String::new();

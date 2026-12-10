@@ -1695,13 +1695,38 @@ fn start_rows<'c, 'p>(
         let args = super::fdw_args(cx, f)?;
         let (n, got) =
             crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private, &args)?;
-        let others = match &**child {
-            Plan::ForeignRel { .. } => {
-                crate::fdw::direct_others(&|_| 0, *rti, returning)
-            }
-            _ => Vec::new(),
+        let join = matches!(&**child, Plan::ForeignRel { .. });
+        let others = match join {
+            true => crate::fdw::direct_others(&|_| 0, *rti, returning),
+            false => Vec::new(),
         };
+        let at = |k: (usize, i16)| {
+            (others.iter()).position(|o| matches!(o, Expr::Var(o) if (o.varno, o.varattno) == k))
+        };
+        // the other relations' whole rows the wrapper sent (NULL where an
+        // outer join nulls them) after the columns; RETURNING's ROWs of
+        // them read those
+        let mut layout = layout.clone();
         let width = layout.values().max().map_or(0, |m| m + 1);
+        let wholes: Vec<usize> = (others.iter())
+            .filter_map(|o| match o {
+                Expr::Var(v) if v.varattno == 0 => Some(v.varno),
+                _ => None,
+            })
+            .collect();
+        for (k, &r) in wholes.iter().enumerate() {
+            layout.insert((r, 0), width + k);
+        }
+        let ret: Vec<ExprState> = match wholes.is_empty() {
+            true => ret,
+            false => (returning.iter())
+                .map(|e| {
+                    let mut e = e.clone();
+                    whole_row_vars(&mut e, &wholes);
+                    compile(cat, &e, &layout)
+                })
+                .collect::<Result<_>>()?,
+        };
         let mut rows = Vec::new();
         // (a wrapper that fetched no columns: each row changed reads as
         // all NULL, get_returning_data's ExecStoreAllNullTuple)
@@ -1713,18 +1738,13 @@ fn start_rows<'c, 'p>(
             let vals = r.split_off(attrs.len().min(r.len()));
             r.resize(attrs.len(), None);
             r.push(None);
-            r.push(Some(Datum::from_oid(*srel)));
+            // (stock's join scan slot has no table OID)
+            r.push(Some(Datum::from_oid(if join { 0 } else { *srel })));
             for v in &extras {
-                let at = |k: (usize, i16)| {
-                    others.iter().position(|o| {
-                        matches!(o, Expr::Var(o) if (o.varno, o.varattno) == k)
-                    })
-                };
                 let val = match (at((v.varno, v.varattno)), at((v.varno, 0))) {
                     (Some(i), _) => vals.get(i).cloned().flatten(),
                     (None, Some(i)) => match vals.get(i).cloned().flatten() {
-                        Some(w) => super::record::deform_io(&cx.io, &w)?
-                            .vals
+                        Some(w) => (super::record::deform_io(&cx.io, &w)?.vals)
                             .get(v.varattno as usize - 1)
                             .cloned()
                             .flatten(),
@@ -1734,7 +1754,10 @@ fn start_rows<'c, 'p>(
                 };
                 r.push(val);
             }
-            r.resize(width.max(r.len()), None);
+            r.resize(width, None);
+            for &w in &wholes {
+                r.push(at((w, 0)).and_then(|i| vals.get(i).cloned().flatten()));
+            }
             rows.push(
                 ret.iter()
                     .map(|e| e.eval(&r, cx, None))
@@ -1939,6 +1962,21 @@ impl<'c> Plain<'c, '_> {
             )?;
         }
         Ok(None)
+    }
+}
+
+/// The whole-row ROWs of relations `wholes` in `e` as their whole-row
+/// Vars (a direct modify of a join reads them as the wrapper sent them).
+fn whole_row_vars(e: &mut Expr, wholes: &[usize]) {
+    if let Expr::Row(r) = e
+        && r.wholerow.2 == 0
+        && wholes.contains(&r.wholerow.0)
+    {
+        *e = crate::analyze::var(r.wholerow.0, 0, r.row_typeid, -1, 0);
+        return;
+    }
+    for c in e.children_mut() {
+        whole_row_vars(c, wholes);
     }
 }
 
