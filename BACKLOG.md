@@ -2379,6 +2379,27 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-359: stock heap_update, when the new version goes to another page and it must release the old page's lock (heapam.c: 'we're about to release the buffer lock... set xmax and infomask on the old tuple first' -> log_heap_lock / XLOG_HEAP_LOCK with XLH_LOCK_ALL_FROZEN_CLEARED as applicable), writes a Heap LOCK record before the UPDATE record; we don't. Match it (WAL byte-compat for crash/replay with stock) and add Heap records to vacuum_wal_records_match_stock's comparison for that case.
 - done when: the WAL record sequence of a cross-page non-HOT update matches stock in a stock test; crashtest -n 10 passes.
 
+### P1-361 qfuzz wrong results: LEFT JOIN LATERAL row counts, LIMIT-1 scalar subquery in WHERE, parallel NOT EXISTS
+- status: doing (p1-361)
+- deps: none
+- owns: crates/query/src/plan, crates/query/src/exec
+- do: from P0-12 (repros in tests/qfuzz-repros/, schema qf from difftest's qfuzz setup; default settings unless noted). (a) 46-131, 59-0: LEFT JOIN LATERAL whose inner join has a subquery referencing the outer row returns 0 rows (stock 80 / 1200): `SELECT 1.00 AS c0 FROM (p AS x9 LEFT JOIN LATERAL (SELECT x10.s AS c0 FROM (t2 AS x10 JOIN (SELECT 5 AS c0 FROM e AS x11 WHERE (x9.d <= x11.d)) AS q13 ON true)) AS q17 ON true);` (b) 23-103: LEFT JOIN LATERAL joined to a CTE returns 2880 rows, stock 1922. (c) 36-121: correlated scalar subquery with ORDER BY .. LIMIT 1 over an inner join in WHERE counts 141 vs stock 133 (NoREC). (d) 19-52: NOT EXISTS over a correlated aggregate subquery returns 0 rows vs 53, only with max_parallel_workers_per_gather=4, parallel_setup_cost=0, parallel_tuple_cost=0, min_parallel_table_scan_size=0, min_parallel_index_scan_size=0.
+- done when: each repro matches stock; stock test with each; qfuzz seeds 23,36,46,59,19 clean at 200.
+
+### P1-362 qfuzz: "variable not found in subplan target list" (EXISTS/NOT IN over UNION ALL arm with outer ref; CUBE over left join)
+- status: todo
+- deps: none
+- owns: crates/query/src/plan
+- do: from P0-12: 38-190, 43-158, 51-144, 60-27: outer column referenced inside a UNION ALL arm of EXISTS / NOT IN: `SELECT 1::int8 AS c0 FROM t1 AS x1 WHERE (EXISTS ((SELECT x1.f AS c0 FROM e AS x4) UNION ALL (SELECT true AS c0 FROM t4 AS x5)));` (XX000; stock returns rows). 40-17: CUBE over a left join with a constant-only subquery, same error (maybe a second bug). Also seen by P1-340f in postgres_fdw.out. Repros in tests/qfuzz-repros/.
+- done when: all five repros match stock; stock test; seeds 38,40,43,51,60 clean at 200.
+
+### P1-363 EXCEPT result typmod
+- status: todo
+- deps: none
+- owns: crates/query/src/analyze (setops)
+- do: from P0-12 49-184: `((SELECT x1.n AS c0 FROM e AS x1) EXCEPT (SELECT 1.00 ...) ORDER BY 1) EXCEPT (SELECT 10.00 ...)`: stock reports numeric(10,2) (typmod 655366) for c0, we report -1. parse_clause/analyze.c transformSetOperationTree: result typmod kept when all inputs agree (select_common_typmod); check nested setops with ORDER BY.
+- done when: repro's RowDescription matches stock; seed 49 clean.
+
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
 - deps: P1-324
@@ -2568,7 +2589,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: matches stock; stock test; qfuzz seed 10 clean (add 10 to the check.sh seed list if it stays fast).
 
 ### P0-12 qfuzz sweep: seeds 11-60, triage mismatches
-- status: doing (p0-12)
+- status: done (seeds 11-60 x 200 = 10,000 queries: 11 mismatches in 11 seeds, all real ferrogres bugs, 6 distinct -> P1-361..P1-364; repros in tests/qfuzz-repros/; no generator nondeterminism; --qfuzz-long now seeds 1-6,11-14 x 200 (~5 min); noise: ~1/400 queries rejected by both with 42804 (untyped literal in polymorphic window fn))
 - deps: P0-10
 - owns: crates/difftest (generator fixes only), build/qfuzz repros
 - do: P0-10's seed 10 found a real wrong-result bug (P1-356) right away. Run scripts/qfuzz.sh over seeds 11-60 (200 queries each), minimize every mismatch, classify (real ferrogres bug vs generator nondeterminism), fix generator issues in difftest, report real bugs with minimized repro + both outputs so the lead files P1 tasks.
