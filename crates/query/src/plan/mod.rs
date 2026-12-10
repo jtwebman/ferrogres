@@ -1596,6 +1596,29 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         }
         true
     });
+    // (and, for the LATERAL subqueries, once more per copy after the
+    // level's expressions: the RTE pass's preprocess_subquery_phvs; the
+    // nested loop parameter reads the placeholder_list's version
+    // (paramassign.c identify_current_nestloop_params), so these SubPlans
+    // are shown but unused)
+    let mut lat_copies: Vec<Expr> = Vec::new();
+    for rte in &q.rtable {
+        let RteKind::Subquery(sq) = &rte.kind else {
+            continue;
+        };
+        walk_query(sq, 1, &mut |e, d| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == d
+                && v.varattno >= PHV_ATTNO
+                && let Some(p) =
+                    (q.placeholders.iter()).find(|p| (p.rti, p.attno) == (v.varno, v.varattno))
+                && has_sublink(&p.expr)
+            {
+                lat_copies.push(p.expr.clone());
+            }
+            true
+        });
+    }
     for i in first {
         convert_sublinks(g, &mut q.placeholders[i].expr, false)?;
     }
@@ -1603,6 +1626,10 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         for e in q.exprs_mut() {
             let t = top(e);
             convert_sublinks(g, e, t)?;
+        }
+        for mut c in lat_copies {
+            convert_sublinks(g, &mut c, false)?;
+            init_plans_shown(g, &c);
         }
         return Ok(());
     }
@@ -1637,6 +1664,10 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         i = j;
     }
     drop(es);
+    for mut c in lat_copies {
+        convert_sublinks(g, &mut c, false)?;
+        init_plans_shown(g, &c);
+    }
     for (_, r, a, _, mut copies) in g.phv_cols.split_off(base) {
         for c in &copies {
             init_plans_shown(g, c);

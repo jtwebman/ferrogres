@@ -630,7 +630,11 @@ impl<'a> Ex<'a> {
         prefix: bool,
     ) -> Option<String> {
         let Expr::Var(v) = e else { return None };
-        if !matches!(own, Plan::Result { child: None, .. }) {
+        // (or the projection of a join computing PlaceHolderVars folded
+        // into it: the join's own target list computes them)
+        if !matches!(own, Plan::Result { child: None, .. })
+            && !matches!(ctx, Plan::Project { child, .. } if std::ptr::eq(&**child, own))
+        {
             return None;
         }
         match self.resolve(v.varno, v.varattno, ctx, lvl) {

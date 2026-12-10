@@ -9350,8 +9350,13 @@ impl Builder<'_> {
         );
         // (a lateral PlaceHolderVar's references: parameters the nested
         // loop above supplies, replace_nestloop_params)
-        if let Plan::Project { tlist, .. } = &mut p {
-            for e in tlist {
+        if let Plan::Project { tlist, layout, .. } = &mut p {
+            for (e, k) in tlist.iter_mut().zip(layout.iter()) {
+                // (a PlaceHolderVar over another one first computable
+                // here: its expression, setrefs.c fix_join_expr)
+                if !matches!(e, Expr::Var(v) if (v.varno, v.varattno) == *k) {
+                    self.inline_phvs(e, o, i);
+                }
                 let outside: BTreeSet<usize> = &phv_varnos(e, self.phvs) - &rels;
                 if !outside.is_empty() {
                     self.parameterize(e, &outside);
@@ -9825,6 +9830,9 @@ impl Builder<'_> {
                                 }
                             }
                         }
+                        // (not returned above the join unless all of
+                        // ph_eval_at is in it: build_joinrel_tlist)
+                        let mut hidden = Vec::new();
                         let outer = if outer_phvs.is_empty() {
                             outer
                         } else {
@@ -9833,6 +9841,9 @@ impl Builder<'_> {
                             for ph in outer_phvs {
                                 if layout0.contains(&(ph.0, ph.1)) {
                                     continue;
+                                }
+                                if !ph.3.is_subset(&(&o | &irels)) {
+                                    hidden.push((ph.0, ph.1));
                                 }
                                 let mut x = ph.2.clone();
                                 let outside = &phv_varnos(&x, self.phvs) - &o;
@@ -9897,7 +9908,7 @@ impl Builder<'_> {
                                 &mut params,
                             );
                         }
-                        Plan::NestLoop {
+                        let nl = Plan::NestLoop {
                             jointype: *jointype,
                             outer: Box::new(outer),
                             inner: Box::new(if *method == Method::NestMat {
@@ -9916,6 +9927,20 @@ impl Builder<'_> {
                                 _ => None,
                             },
                             inner_unique: *unique,
+                        };
+                        if hidden.is_empty() {
+                            nl
+                        } else {
+                            let layout: Vec<(usize, i16)> = (nl.layout().into_iter())
+                                .filter(|c| !hidden.contains(c))
+                                .collect();
+                            Plan::Project {
+                                tlist: (layout.iter())
+                                    .map(|&(r, a)| crate::analyze::var(r, a, 0, -1, 0))
+                                    .collect(),
+                                layout,
+                                child: Box::new(nl),
+                            }
                         }
                     }
                 };

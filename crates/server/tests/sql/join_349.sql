@@ -323,3 +323,35 @@ select v.k, g from (select 1) d
   left join lateral (select s.y from j9_one t4) v(k) on true,
   lateral generate_series(v.k, 1) g
 where v.k > s.x order by 2;
+-- PHVs containing SubLinks: each copy in a LATERAL subquery gets its own
+-- (unused) InitPlan; the PHV is computed at the nestloop's left scan and
+-- again where all of ph_eval_at is joined
+explain (verbose, costs off)
+select *
+from j9_q i8
+  inner join
+    (select (select true) as x
+       from j9_i4 i4, lateral (select i4.f1 as y limit 1) ss1
+       where i4.f1 = 0) ss2 on true
+  right join (select false as z) ss3 on true,
+  lateral (select i8.q2 as q2l where x limit 1) ss4
+where i8.q2 = 123;
+select *
+from j9_q i8
+  inner join
+    (select (select true) as x
+       from j9_i4 i4, lateral (select i4.f1 as y limit 1) ss1
+       where i4.f1 = 0) ss2 on true
+  right join (select false as z) ss3 on true,
+  lateral (select i8.q2 as q2l where x limit 1) ss4
+where i8.q2 = 123;
+explain (verbose, costs off)
+select *
+from j9_q i8
+  inner join
+    (select (select true) as x
+       from j9_i4 i4, lateral (select 1 as y limit 1) ss1
+       where i4.f1 = 0) ss2 on true
+  right join (select false as z) ss3 on true,
+  lateral (select i8.q2 as q2l where x limit 1) ss4
+where i8.q2 = 123;
