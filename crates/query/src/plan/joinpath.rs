@@ -5334,9 +5334,18 @@ impl<'a> Solver<'_, 'a> {
                 || lat_restricted(m)
                 || phv_restricted(m)
         };
+        // (a join computing a PlaceHolderVar has its LATERAL references
+        // as direct ones: add_placeholders_to_joinrel)
+        let phv_lat = |a: Mask, b: Mask| {
+            let (ra, rb) = (mask_rels(a), mask_rels(b));
+            (self.phvs.iter())
+                .any(|p| p.3.len() > 1 && p.3.is_subset(&ra) && !varnos(&p.2).is_disjoint(&rb))
+        };
         let relevant = |a: Mask, b: Mask| {
             joinclause(a, b)
                 || lat_pairs.iter().any(|&pm| pm & a != 0 && pm & b != 0)
+                || phv_lat(a, b)
+                || phv_lat(b, a)
                 || phv_pair(a, b)
                 || have_join_order_restriction(&ojs, a, b)
                     && !legal_joinclause(a)
@@ -7123,6 +7132,18 @@ impl Planner<'_, '_> {
                     if disjoint {
                         inner.push(c);
                     }
+                    let src = ec.sources.iter().find(|q| {
+                        matches!(q, Expr::Op(o) if o.args.len() == 2
+                            && (equivclass::same(&o.args[0], &ms[i].expr)
+                                && equivclass::same(&o.args[1], &ms[j].expr)
+                                || equivclass::same(&o.args[0], &ms[j].expr)
+                                    && equivclass::same(&o.args[1], &ms[i].expr)))
+                    });
+                    if let Some(q) = src {
+                        mclause[c] = merge_clause(cat, q, &mut members);
+                        clauses[c] = q.clone();
+                        info.kept.insert(c);
+                    }
                 }
             }
             info.keys.push(keys);
@@ -8062,6 +8083,10 @@ struct EcInfo {
     of: HashMap<usize, usize>,
     /// The two members a made join clause equates.
     ems: HashMap<usize, (VarKey, VarKey)>,
+    /// The made join clauses of two members a source clause equates: as
+    /// written there (a join's new member reuses it: create_join_clause
+    /// with no parent class finds it in `ec_sources`).
+    kept: std::collections::HashSet<usize>,
     /// The foreign keys the join quals match (class indexes).
     fks: Vec<Fk<usize>>,
 }
@@ -8796,6 +8821,16 @@ impl Builder<'_> {
                 };
                 if !ordered && let Some(first) = self.ec_made.borrow().first.get(&c) {
                     return self.made_first(e, first);
+                }
+                // (a new member's clause: the source clause as written)
+                if !ordered
+                    && self.ec.kept.contains(&c)
+                    && op.args.iter().any(|a| {
+                        let r = phv_varnos(a, self.phvs);
+                        !r.is_subset(o) && !r.is_subset(i)
+                    })
+                {
+                    return e.clone();
                 }
                 let mut left_in_a = varnos(&op.args[0]).is_subset(a);
                 // check_index_predicates of the lower relation, when it
