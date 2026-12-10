@@ -81,6 +81,15 @@ pub fn db_path(spc: Oid, db: Oid) -> String {
     }
 }
 
+/// A tablespace's version directory (`calculate_tablespace_size`'s path).
+pub fn tablespace_path(spc: Oid) -> String {
+    match spc {
+        GLOBAL_TABLESPACE => "global".into(),
+        DEFAULT_TABLESPACE => "base".into(),
+        _ => format!("pg_tblspc/{spc}/{TABLESPACE_VERSION_DIRECTORY}"),
+    }
+}
+
 /// Upstream `errcode_for_file_access()` plus the `%m` text.
 pub fn file_error(e: &io::Error) -> (errors::SqlState, String) {
     let code = match e.kind() {
@@ -301,6 +310,13 @@ impl Smgr {
             out.push((ent.file_name().to_string_lossy().into_owned(), regular));
         }
         Ok(out)
+    }
+
+    /// `st_size` of a file or directory (`None` if it is gone).
+    pub fn stat_len(&self, path: &str) -> Option<u64> {
+        std::fs::metadata(self.root.join(path))
+            .ok()
+            .map(|m| m.len())
     }
 
     /// Rename a file (not synced: see [`Smgr::sync`] on its directory),

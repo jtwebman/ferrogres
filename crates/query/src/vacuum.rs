@@ -1145,6 +1145,7 @@ fn lazy_vacuum_rel(
     }
     // lazy_truncate_heap: only if AccessExclusiveLock is free right now
     let mut pages = out.rel_pages;
+    let orig_pages = pages;
     if out.failsafe {
         // lazy_check_wraparound_failsafe
         let nsp = cat
@@ -1207,6 +1208,24 @@ fn lazy_vacuum_rel(
             "%s",
             m.render()
         ));
+        if pages < orig_pages {
+            // lazy_truncate_heap's INFO, with vacuum_error_callback's context
+            let (db, nsp) = names_of(cat, r);
+            let _ = db;
+            let mut e = report!(
+                Info,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "table \"%s\": truncated %u to %u pages",
+                r.relname.clone(),
+                orig_pages,
+                pages
+            );
+            e.context = Some(errors::Msg {
+                id: "while truncating relation \"%s.%s\" to %u blocks",
+                args: args![nsp, r.relname.clone(), pages],
+            });
+            ctx.xact.notice(e);
+        }
     }
     // ponytail: the dead-item store's size is estimated (stock's is a
     // TidStore's allocation); one reset per index scan, or one for dead
@@ -1363,13 +1382,60 @@ fn create_tablespace(
                     "unrecognized parameter \"%s\"", &d.defname
                 ));
             }
-            v.push(format!("{}={}", d.defname, def_string(d)?));
+            let value = def_string(d)?;
+            check_tablespace_option(&d.defname, &value)?;
+            v.push(format!("{}={}", d.defname, value));
         }
         Ok(v)
     };
     cx.cat
         .create_tablespace(ctx.xact, name, owner, &location, options)?;
     ctx.xact.command_counter_increment()?;
+    Ok(())
+}
+
+/// `tablespace_reloptions` validation (reloptions.c `parse_one_reloption`)
+/// of one `name=value`: reals 0..DBL_MAX, the IO concurrencies 0..1000.
+pub(crate) fn check_tablespace_option(name: &str, value: &str) -> Result<()> {
+    let real = name.ends_with("_page_cost");
+    let (lo, hi) = if real { (0.0, f64::MAX) } else { (0.0, 1000.0) };
+    let v = if real {
+        value.trim().parse::<f64>().ok()
+    } else {
+        // parse_int: a fraction rounds (rint)
+        let t = value.trim();
+        t.parse::<i64>().map(|i| i as f64).ok().or_else(|| {
+            let f = t.parse::<f64>().ok()?;
+            (f.abs() < 2147483648.0).then(|| f.round_ties_even())
+        })
+    };
+    let Some(v) = v else {
+        return Err(if real {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid value for floating point option \"%s\": %s", name, value
+            )
+        } else {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid value for integer option \"%s\": %s", name, value
+            )
+        });
+    };
+    if v < lo || v > hi {
+        let e = error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "value %s out of bounds for option \"%s\"", value, name
+        );
+        return Err(if real {
+            e.detail("Valid values are between \"%f\" and \"%f\".", args![lo, hi])
+        } else {
+            e.detail(
+                "Valid values are between \"%d\" and \"%d\".",
+                args![lo as i64, hi as i64],
+            )
+        });
+    }
     Ok(())
 }
 

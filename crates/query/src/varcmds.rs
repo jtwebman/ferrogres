@@ -214,6 +214,46 @@ pub fn check_table_am_setting(cat: &CatalogSnapshot, name: &str, v: &str) -> Res
     }
 }
 
+/// `check_default_tablespace` and `check_temp_tablespaces`
+/// (tablespace.c) for an interactive SET: the tablespaces must exist
+/// (temp_tablespaces: and `role` may create in them).
+pub fn check_tablespace_setting(
+    cat: &CatalogSnapshot,
+    x: &storage::Transaction,
+    role: u32,
+    name: &str,
+    v: &str,
+) -> Result<()> {
+    if name.eq_ignore_ascii_case("default_tablespace") {
+        if !v.is_empty() && cat.tablespace_by_name(x, v)?.is_none() {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid value for parameter \"%s\": \"%s\"", "default_tablespace", v
+            )
+            .detail("Tablespace \"%s\" does not exist.", errors::args![v]));
+        }
+    } else if name.eq_ignore_ascii_case("temp_tablespaces") {
+        for n in guc::split_identifier_string(v, b',').unwrap_or_default() {
+            if n.is_empty() {
+                continue;
+            }
+            let Some(t) = cat.tablespace_by_name(x, &n)? else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace \"%s\" does not exist", &n
+                ));
+            };
+            if t.oid != cat.db.tablespace && !cat.tablespace_create_ok(&t, role) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for tablespace %s", &n
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `ExecSetVariableStmt` for procedural code. `snap`: a snapshot was
 /// taken in this transaction. SET ROLE and SESSION AUTHORIZATION change
 /// what the running statement is, which only the server can do.
@@ -234,6 +274,7 @@ pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
             Some(v) => {
                 check_transaction_setting(&g, sub, snap, name, v)?;
                 check_table_am_setting(ctx.catalog, name, v)?;
+                check_tablespace_setting(ctx.catalog, ctx.xact, ctx.role, name, v)?;
                 check_ts_config_setting(ctx.catalog, ctx.search_path, name, v)?
             }
             None => None,

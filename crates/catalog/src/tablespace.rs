@@ -20,6 +20,9 @@ const PG_AUTHID: Oid = 1260;
 const PG_SHDEPEND: Oid = 1214;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
 
+/// A tablespace with its own `seq_page_cost` / `random_page_cost`: `(oid, seq, random)`.
+pub type SpcCosts = (Oid, Option<f64>, Option<f64>);
+
 impl CatalogSnapshot {
     /// `get_tablespace_oid` / TABLESPACEOID lookups by name.
     pub fn tablespace_by_name(&self, x: &Transaction, spc: &str) -> Result<Option<PgTablespace>> {
@@ -249,6 +252,28 @@ impl CatalogSnapshot {
             .find(|v| v[0].as_ref().map(|d| d.as_oid()) == Some(spc))
             .and_then(|v| <Vec<String>>::from_datum(v[4].as_ref()))
             .unwrap_or_default())
+    }
+
+    /// `get_tablespace_page_costs`' source: every tablespace's
+    /// `(oid, seq_page_cost, random_page_cost)` that sets one of them.
+    pub fn tablespace_page_costs(&self, x: &Transaction) -> Result<Vec<SpcCosts>> {
+        use crate::rows::FromDatum;
+        let mut out = Vec::new();
+        for v in self.scan_raw(x, PG_TABLESPACE, 5)? {
+            let items = <Vec<String>>::from_datum(v[4].as_ref()).unwrap_or_default();
+            let get = |k: &str| {
+                items.iter().rev().find_map(|i| {
+                    i.strip_prefix(k)
+                        .and_then(|r| r.strip_prefix('='))
+                        .and_then(|n| n.parse::<f64>().ok())
+                })
+            };
+            let (seq, rnd) = (get("seq_page_cost"), get("random_page_cost"));
+            if seq.is_some() || rnd.is_some() {
+                out.push((v[0].as_ref().map_or(0, |d| d.as_oid()), seq, rnd));
+            }
+        }
+        Ok(out)
     }
 
     /// Replace a tablespace's `spcoptions` (ALTER TABLESPACE SET/RESET,

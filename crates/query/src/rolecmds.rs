@@ -1451,7 +1451,8 @@ impl St<'_, '_> {
                         }
                     }
                     // shared objects are not dropped here
-                    (b'o', catalog::PG_SUBSCRIPTION) => {}
+                    // (tablespaces and databases too: dbid is not ours)
+                    (b'o', catalog::PG_SUBSCRIPTION | 1213 | 1262) => {}
                     (b'o', catalog::PG_LARGEOBJECT) => {
                         if !large_objects.contains(&d.2) {
                             large_objects.push(d.2);

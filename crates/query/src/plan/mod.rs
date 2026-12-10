@@ -1880,6 +1880,7 @@ fn hooks_disabled(g: &Glob, plan: &Plan, level: usize) -> u32 {
 fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
     let env = g.env?;
     let mut est = crate::explain::Estimator::new(g.cat, env.cluster, env.cp);
+    est.spc_costs = env.spc_costs.clone();
     est.expr_stats_denied = &env.expr_stats_denied;
     est.fdw = env.fdw.clone();
     est.ctes = (g.ctes.iter().enumerate())
@@ -7671,6 +7672,7 @@ impl Planner<'_, '_> {
         let env = self.g.env?;
         let g = &*self.g;
         let mut est = crate::explain::Estimator::new(self.cat, env.cluster, env.cp);
+        est.spc_costs = env.spc_costs.clone();
         est.expr_stats_denied = &env.expr_stats_denied;
         est.fdw = env.fdw.clone();
         est.ctes = (g.ctes.iter().enumerate())
