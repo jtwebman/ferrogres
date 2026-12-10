@@ -12,6 +12,11 @@ WITH w1 AS (SELECT 1::int8 AS c0 FROM p AS x4) SELECT count(*), count(q15.c0) FR
 SELECT count(*) AS c0 FROM (t2 AS x4 JOIN t2 AS x5 ON (x4.b = x5.b)) WHERE (x4.a <> (SELECT x5.id AS c0 FROM p AS x8 WHERE (x4.ts <> TIMESTAMP '2000-01-01 00:00:00') ORDER BY 1 LIMIT 1));
 SELECT coalesce(sum(CASE WHEN (x4.a <> (SELECT x5.id AS c0 FROM p AS x8 WHERE (x4.ts <> TIMESTAMP '2000-01-01 00:00:00') ORDER BY 1 LIMIT 1)) THEN 1 ELSE 0 END), 0::int8) AS c0 FROM (t2 AS x4 JOIN t2 AS x5 ON (x4.b = x5.b));
 EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) AS c0 FROM (t2 AS x4 JOIN t2 AS x5 ON (x4.b = x5.b)) WHERE (x4.a <> (SELECT x5.id AS c0 FROM p AS x8 WHERE (x4.ts <> TIMESTAMP '2000-01-01 00:00:00') ORDER BY 1 LIMIT 1));
+-- a semi join whose quals all go to its LHS (IN over a subquery reading
+-- only the outer level) with an RHS of two tables: still joined (23-131)
+SELECT count(*) FROM (t4 AS x1 JOIN LATERAL (SELECT 'a' AS c0 FROM t4 AS x2, t1 AS x3 WHERE (((x1.d - x3.d))::numeric(12,2) IN (SELECT (x2.a)::numeric(12,2) AS c0 FROM (t2 AS x7 JOIN t4 AS x8 ON true)))) AS q12 ON true);
+EXPLAIN (COSTS OFF) SELECT DATE '2024-01-01' AS c0 FROM (t4 AS x1 JOIN LATERAL (SELECT 'a' AS c0 FROM t4 AS x2, t1 AS x3 WHERE (((x1.d - x3.d))::numeric(12,2) IN (SELECT (x2.a)::numeric(12,2) AS c0 FROM (t2 AS x7 JOIN t4 AS x8 ON true)))) AS q12 ON true);
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t4 x2, t1 x3 WHERE (DATE '2024-03-01' - x3.d)::numeric(12,2) IN (SELECT x2.a::numeric(12,2) FROM t2 x7 JOIN t4 x8 ON true);
 -- (d): a parallel-restricted gating qual (outer Param) leaves its join
 -- relation no partial paths; a safe one gates them under the Gather
 SET max_parallel_workers_per_gather = 4;
