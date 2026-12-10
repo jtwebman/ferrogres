@@ -630,7 +630,7 @@ fn subxact_nested(r: &Run, _: &str) -> Result<Out> {
 fn subxact_unclosed(r: &Run, _: &str) -> Result<Out> {
     let s = r.cx.begin_subxact()?;
     r.query("INSERT INTO subtransaction_tbl VALUES (100)")?;
-    std::mem::forget::<SubXact>(s);
+    let _: SubXact = s; // never ended
     r.cx.notice(report!(
         Warning,
         sqlstate::WARNING,

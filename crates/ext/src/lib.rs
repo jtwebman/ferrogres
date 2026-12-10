@@ -33,7 +33,9 @@
 //!   from the exact upstream msgid, printf style, and a [`SqlState`]
 //!   ([`sqlstate`] has upstream's codes), so upstream's translations apply.
 //!   An error the server hands an extension (from a [`Cx`] call) converts
-//!   back unchanged when the extension returns it.
+//!   back unchanged when the extension returns it; `.context(...)` adds a
+//!   CONTEXT line (a language's `PL/Python function "f"`) after the
+//!   server's own, keeping the rest. [`Msg::render`] gives a message's text.
 //! - [`CaseMode`]: the database ctype's case mapping (`lower`, `isalnum`).
 //! - Value helpers: [`array`](mod@array) (decode/encode), [`digest`], [`uuid`]
 //!   (strong random bytes), [`mb`], [`util`].
@@ -99,8 +101,9 @@
 //! ([`Cx::query`], `SPI_execute_with_args`: a SQL string with typed
 //! parameters, run in the calling transaction, SPI's
 //! read-only/snapshot/limit semantics, errors with a `SQL statement "..."`
-//! context line; [`Cx::check_query`] is `SPI_prepare` for its errors only;
-//! not yet: kept plans, cursors, subtransactions).
+//! context line, or a syntax error position as the internal query;
+//! [`Cx::check_query`] is `SPI_prepare` for its errors only; kept plans,
+//! cursors and subtransactions: see procedural languages below).
 //!
 //! **Other symbols**: triggers ([`Function::Trigger`], [`TriggerData`]
 //! with the `TG_*` tests, the row to use as the result: lo, autoinc,
@@ -174,6 +177,48 @@
 //! Page helpers: [`storage::page_init`] and friends. The server runs bitmap
 //! scans only (no `amgettuple`, ordered or index-only scans, array or NULL
 //! keys, parallelism): enough for bloom, the shape for ivfflat/hnsw later.
+//!
+//! **Procedural languages** ([`lang`]): a [`lang::Language`] registered as
+//! [`Function::Language`] under the symbols of its call handler, inline
+//! handler and validator (`CREATE LANGUAGE ... HANDLER ... INLINE ...
+//! VALIDATOR`); the host reaches each through its own `pg_language`
+//! column, so a language without INLINE has no DO and one without
+//! VALIDATOR is not validated. Entry points: `call` gets the function as
+//! a [`lang::Proc`] (name, schema, source, every parameter with its name,
+//! type and [`lang::ArgMode`], declared result type, SETOF, volatility,
+//! strict, procedure, `protrftypes`) and the input arguments, and returns
+//! a [`lang::Return`]: a value (a composite as a datum), a row (one value
+//! per result column: OUT parameters, a composite type, a procedure's
+//! INOUT values) or a set (rows of columns for a row type, else of one
+//! value); a `void` function's result is the host's. `trigger` gets the
+//! [`TriggerData`] (name, `TG_*` event bits, table name/OID/schema,
+//! columns, OLD/NEW) and returns the row to use or `None` to skip;
+//! `event_trigger` gets a [`lang::EventTriggerData`] (event, tag);
+//! `inline` a DO block's code; `validate` the new function (reading
+//! `check_function_bodies` is the language's). The language's [`Cx`] has
+//! the call's actual argument and result types and its result columns,
+//! and adds: kept plans ([`Cx::prepare`] -> [`lang::Plan`], usable in
+//! later calls of the session, planned again by the host when the
+//! catalogs they use change; [`Cx::execute_plan`]); cursors
+//! ([`Cx::cursor_open`] of a plan as a session portal `<unnamed portal
+//! N>`, [`Cx::cursor_fetch`] forward, [`Cx::cursor_close`]);
+//! subtransactions ([`Cx::begin_subxact`] -> [`lang::SubXact`],
+//! [`Cx::commit_subxact`], [`Cx::rollback_subxact`], innermost first; an
+//! error from a query inside one comes back as an ext [`Error`] and the
+//! rollback undoes its writes, settings and catalog changes; the host
+//! rolls back what a call leaves open); transforms ([`Cx::transform`]:
+//! the `pg_transform` entry for a type the function lists in `TRANSFORM
+//! FOR TYPE`, its functions registered as [`Function::FromSql`] (SQL value
+//! to the language's object, a `Box<dyn Any>`) and [`Function::ToSql`]);
+//! and per-session state ([`lang::session_state`]: the interpreter,
+//! compiled code, plpython's `GD`/`SD`, held by the session until it
+//! ends; the server keeps no global state). CONTEXT lines are the
+//! language's to add ([`Error::context`]). Tested with `testpl`
+//! (crates/contrib/src/testpl.rs, the `testpl` feature) and the
+//! server-side cases of src/pl/plpython and src/pl/plperl ported to it.
+//! Not yet: transaction control (`plpy.commit()`), anonymous records
+//! (`RETURNS record` without OUT parameters, called with a column
+//! definition list), backward/absolute cursor moves.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
@@ -786,7 +831,7 @@ pub trait Cx {
     /// last one's result) in the calling transaction with `params` as
     /// `$1`, `$2`, ..., read-only or not, at most `limit` rows (0: all),
     /// with SPI's snapshot semantics. Errors get a `SQL statement "..."`
-    /// context line. Not yet: kept plans, cursors, subtransactions.
+    /// context line (a syntax error: the internal query and position).
     fn query(
         &self,
         _sql: &str,
@@ -1569,6 +1614,20 @@ mod tests {
         assert_eq!(e.code, errors::sqlstate::SYNTAX_ERROR);
         assert_eq!(e.message.render(), "at \"a\" 3");
         assert_eq!(e.hint.unwrap().render(), "Try b.");
+        // context lines follow the server's own; the rest is kept
+        let mut s = errors::error!(errors::sqlstate::DIVISION_BY_ZERO, "division by zero");
+        s.context = Some(errors::Msg::new("SQL statement \"x\""));
+        s.position = Some(3);
+        let x = host::error(s).context("lang function \"%s\"", args!["f"]);
+        assert_eq!(x.message.render(), "division by zero");
+        let e = host::host_error(x);
+        assert_eq!(e.position, Some(3));
+        let ctx = e.context.unwrap().render();
+        assert_eq!(ctx, "SQL statement \"x\"\nlang function \"f\"");
+        let x = error!(sqlstate::RAISE_EXCEPTION, "boom")
+            .context("a", args![])
+            .context("b", args![]);
+        assert_eq!(host::host_error(x).context.unwrap().render(), "a\nb");
     }
 
     #[test]
