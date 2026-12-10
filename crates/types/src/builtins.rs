@@ -1308,7 +1308,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         // short cstring, a heap value is NUL-padded)
         "btnamecmp" => f2!(|x: &[u8], y: &[u8]| {
             let mut r = 0;
-            for i in 0..64 {
+            // (longer than 64 bytes in memory in a non-UTF8 database, P1-350e)
+            for i in 0..x.len().max(y.len()).max(64) {
                 let (a, b) = (*x.get(i).unwrap_or(&0), *y.get(i).unwrap_or(&0));
                 if a != b {
                     r = i32::from(a) - i32::from(b);

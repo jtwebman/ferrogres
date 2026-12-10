@@ -812,12 +812,27 @@ impl<'a> Lexer<'a> {
 
     /// scansup.c truncate_identifier, with the NOTICE.
     pub(crate) fn truncate_identifier(&mut self, s: &mut String) {
-        if s.len() < NAMEDATALEN {
+        // P1-350e: the limit counts bytes of the database encoding (stored
+        // text), a character at a time (every supported encoding is stateless)
+        let stored = |c: char| match self.opts.server_encoding {
+            Some(e) if e.name != "SQL_ASCII" && !c.is_ascii() => {
+                (e.from_utf8)(e.name, c.encode_utf8(&mut [0; 4]).as_bytes())
+                    .map_or(c.len_utf8(), |b| b.len())
+            }
+            _ => c.len_utf8(),
+        };
+        if s.is_ascii() && s.len() < NAMEDATALEN {
             return;
         }
-        let mut n = NAMEDATALEN - 1;
-        while !s.is_char_boundary(n) {
-            n -= 1;
+        let (mut n, mut total) = (s.len(), 0);
+        for (i, c) in s.char_indices() {
+            total += stored(c);
+            if total > NAMEDATALEN - 1 && n == s.len() {
+                n = i;
+            }
+        }
+        if total < NAMEDATALEN {
+            return;
         }
         self.notices.push(report!(
             Notice,

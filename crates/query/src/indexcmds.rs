@@ -153,16 +153,11 @@ pub(crate) fn choose_relation_name(
 
 /// `makeObjectName`.
 pub(crate) fn catalog_make_object_name(name1: &str, name2: &str, label: &str) -> String {
-    let clip = |s: &str, mut n: usize| -> String {
-        while !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s[..n].to_string()
-    };
+    let clip = |s: &str, n: usize| types::mb::clip_stored(s, n).0.to_string();
     let overhead =
         if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
     let avail = NAMEDATALEN - 1 - overhead;
-    let (mut n1, mut n2) = (name1.len(), name2.len());
+    let (mut n1, mut n2) = (types::mb::stored_len(name1), types::mb::stored_len(name2));
     while n1 + n2 > avail {
         if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
     }
@@ -185,12 +180,8 @@ fn index_name_addition(colnames: &[String]) -> String {
         if !buf.is_empty() {
             buf.push('_');
         }
-        let mut take = n.len().min(NAMEDATALEN - 1);
-        while !n.is_char_boundary(take) {
-            take -= 1;
-        }
-        buf.push_str(&n[..take]);
-        if buf.len() >= NAMEDATALEN {
+        buf.push_str(types::mb::clip_stored(n, NAMEDATALEN - 1).0);
+        if types::mb::stored_len(&buf) >= NAMEDATALEN {
             break;
         }
     }
@@ -215,11 +206,8 @@ fn index_column_names(elems: &[&ast::IndexElem]) -> Vec<String> {
         let mut i = 1;
         while out.contains(&cur) {
             let nbuf = i.to_string();
-            let mut n = orig.len().min(NAMEDATALEN - 1 - nbuf.len());
-            while !orig.is_char_boundary(n) {
-                n -= 1;
-            }
-            cur = format!("{}{nbuf}", &orig[..n]);
+            let head = types::mb::clip_stored(&orig, NAMEDATALEN - 1 - nbuf.len()).0;
+            cur = format!("{head}{nbuf}");
             i += 1;
         }
         out.push(cur);

@@ -36,17 +36,13 @@ fn mbcharcliplen(s: &[u8], limit: usize) -> usize {
     s.len()
 }
 
-/// `pg_mbcliplen`: longest prefix of at most `limit` bytes that ends on a
-/// character boundary.
+/// `pg_mbcliplen`: longest prefix of at most `limit` bytes (of the stored
+/// form in a non-UTF8 database) that ends on a character boundary.
 fn mbcliplen(s: &[u8], limit: usize) -> usize {
-    if s.len() <= limit {
-        return s.len();
+    match std::str::from_utf8(s) {
+        Ok(u) => crate::mb::clip_stored(u, limit).0.len(),
+        Err(_) => s.len().min(limit),
     }
-    let mut n = limit;
-    while n > 0 && s[n] & 0xC0 == 0x80 {
-        n -= 1;
-    }
-    n
 }
 
 // text
@@ -301,10 +297,13 @@ pub fn name_str(n: &[u8]) -> &[u8] {
 }
 
 /// A `name` datum: `s` clipped to 63 bytes on a character boundary, then
-/// NUL-padded to 64 bytes.
+/// NUL-padded to 64 bytes (longer in memory when the database encoding makes
+/// the UTF8 form longer than 63 bytes, P1-350e).
 fn make_name(s: &[u8]) -> Vec<u8> {
     let mut v = s[..mbcliplen(s, NAMEDATALEN - 1)].to_vec();
-    v.resize(NAMEDATALEN, 0);
+    if v.len() < NAMEDATALEN {
+        v.resize(NAMEDATALEN, 0);
+    }
     v
 }
 
@@ -488,6 +487,15 @@ mod tests {
         let s = format!("{}é", "a".repeat(62));
         assert_eq!(nameout(&namein(&s)), "a".repeat(62));
         assert_eq!(name_cmp(&namein("ab"), &namein("abc")), Ordering::Less);
+        // P1-350e: 63 bytes of the database encoding, not of UTF8
+        crate::mb::set_db_encoding(Some("LATIN1"));
+        let e = "é".repeat(70);
+        let n = namein(&e);
+        assert_eq!(nameout(&n), "é".repeat(63));
+        assert_eq!(nameout(&namein(&"é".repeat(40))), "é".repeat(40));
+        crate::mb::set_db_encoding(Some("EUC_JP"));
+        assert_eq!(nameout(&namein(&"é".repeat(40))), "é".repeat(21)); // 3 bytes each
+        crate::mb::set_db_encoding(None);
         let mut buf: &[u8] = long.as_bytes();
         let e = namerecv(&mut buf).unwrap_err();
         assert_eq!(e.message.render(), "identifier too long");
