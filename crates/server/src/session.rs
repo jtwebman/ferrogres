@@ -108,7 +108,7 @@ impl Session {
         }));
         query.stats.borrow_mut().db = db;
         query.xact_end = Some(std::rc::Rc::new(crate::EndHook {
-            catalogs: shared.catalogs().clone(),
+            catalogs: shared.catalogs(),
             db,
             dbname: dbname.into(),
         }));
@@ -120,8 +120,8 @@ impl Session {
             search_path: None,
             guc,
             xact: Xact::new(Some(crate::xact::Storage {
-                cluster: shared.cluster().clone(),
-                catalogs: shared.catalogs().clone(),
+                cluster: shared.cluster(),
+                catalogs: shared.catalogs(),
                 db,
                 dbname: dbname.into(),
                 pid,
