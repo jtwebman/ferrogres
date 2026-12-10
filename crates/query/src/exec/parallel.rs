@@ -458,9 +458,11 @@ impl Gather {
             };
             let stop = stop.clone();
             let cluster = s.cluster.clone();
+            let key_enc = types::jsonb::key_encoding(); // jsonb key order, P1-350e
             let spawned = std::thread::Builder::new()
                 .name("parallel worker".into())
                 .spawn(move || {
+                    types::jsonb::set_key_encoding(key_enc);
                     worker_main(s, n, tx, &stop);
                     cluster.parallel_workers.fetch_sub(1, Ordering::Relaxed);
                 });

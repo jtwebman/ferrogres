@@ -136,8 +136,33 @@ impl Jv {
     }
 }
 
+thread_local! {
+    /// The database encoding when it stores text in another than UTF8: keys
+    /// are ordered by their stored (length, bytes) like stock (P1-350e). Set per
+    /// connection thread (and its helper threads) by [`set_key_encoding`].
+    static KEY_ENC: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Orders object keys of this thread's jsonb values as a database in `enc`
+/// stores them (`None` or UTF8: by UTF8 bytes).
+pub fn set_key_encoding(enc: Option<&'static str>) {
+    KEY_ENC.set(enc.filter(|e| crate::mb::stored_differently(e)));
+}
+
+/// The encoding set by [`set_key_encoding`], to hand to a helper thread.
+pub fn key_encoding() -> Option<&'static str> {
+    KEY_ENC.get()
+}
+
 /// `lengthCompareJsonbString`: the storage order of keys.
 pub fn key_cmp(a: &str, b: &str) -> Ordering {
+    if let Some(enc) = KEY_ENC.get()
+        && !(a.is_ascii() && b.is_ascii())
+    {
+        let st = |s: &str| crate::mb::to_server(enc, s.as_bytes()).unwrap_or_else(|_| s.into());
+        let (x, y) = (st(a), st(b));
+        return x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+    }
     a.len()
         .cmp(&b.len())
         .then_with(|| a.as_bytes().cmp(b.as_bytes()))

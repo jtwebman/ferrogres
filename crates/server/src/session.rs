@@ -428,6 +428,7 @@ fn run<S: Read + Write>(
     }
     let superuser = role.rolsuper;
     let encoding = encoding_name(db.encoding);
+    types::jsonb::set_key_encoding(Some(encoding)); // jsonb key order, P1-350e
     let catalog = match shared.catalogs.get(db.oid, &database) {
         Ok(c) => c,
         Err(mut e) => {
