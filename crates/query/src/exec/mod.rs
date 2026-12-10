@@ -699,6 +699,9 @@ pub struct ForeignNode {
     cols: Vec<i16>,
     qual: Vec<ExprState>,
     ended: bool,
+    /// A join's columns past those the wrapper returns, read out of a
+    /// whole row it returns: (position, the whole row's position, attno).
+    from_rows: Vec<(usize, usize, usize)>,
 }
 
 impl ForeignNode {
@@ -729,7 +732,13 @@ impl ForeignNode {
                         "cannot retrieve a system column in this context"
                     )),
                 })
-                .collect::<Result<_>>()?;
+                .collect::<Result<Row>>()?;
+            let mut row = row;
+            for &(i, w, a) in self.from_rows.iter().filter(|f| f.0 >= full.len()) {
+                if let Some(d) = row[w].clone() {
+                    row[i] = record::deform_io(&cx.io, &d)?.vals.get(a - 1).cloned().flatten();
+                }
+            }
             if qual(&self.qual, &row, cx)? {
                 return Ok(Some(row));
             }
@@ -1227,6 +1236,13 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols,
                 qual: quals(qual, &layout_of(layout))?,
                 ended: false,
+                from_rows: (layout.iter().enumerate())
+                    .filter(|(_, c)| c.1 > 0)
+                    .filter_map(|(i, &(r, a))| {
+                        let w = layout.iter().position(|&c| c == (r, 0))?;
+                        Some((i, w, a as usize))
+                    })
+                    .collect(),
             }))
         }
         Plan::SeqScan {
@@ -1246,6 +1262,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols: cols.clone(),
                 qual: quals(qual, &layout_of(&plan.layout()))?,
                 ended: false,
+                from_rows: Vec::new(),
             }))
         }
         Plan::SeqScan {

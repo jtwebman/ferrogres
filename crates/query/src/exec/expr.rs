@@ -1663,6 +1663,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         Expr::NullTest(n) if n.argisrow => {
             ExprState::RowNullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
         }
+        // a whole row its input returns whole (a foreign join's)
+        Expr::Row(r)
+            if r.wholerow.0 > 0
+                && r.wholerow.2 == 0
+                && let Some(&k) = layout.get(&(r.wholerow.0, 0)) =>
+        {
+            ExprState::Slot(k)
+        }
         Expr::Row(r) => {
             let desc: Vec<_> = if r.row_typeid == catalog::pseudo::RECORD {
                 // ExecTypeFromExprList + ExecTypeSetColNames

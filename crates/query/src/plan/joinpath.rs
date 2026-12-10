@@ -5981,12 +5981,15 @@ impl<'a> Solver<'_, 'a> {
             let Some(Plan::SeqScan { relid, cols, .. }) = scan else {
                 continue;
             };
-            for &a in cols {
+            for &a in cols.iter().chain(self.attr_needed.contains_key(&(r, 0)).then_some(&0)) {
                 let c = (r, a);
-                let needed = !self.scan_only.contains(&c)
-                    && (self.attr_needed.get(&c))
-                        .is_none_or(|at| at.iter().any(|x| x.is_empty() || !x.is_subset(s)));
+                let needed = !self.scan_only.contains(&c) && fdw_needed(self.attr_needed, &c, s);
                 if !needed {
+                    continue;
+                }
+                if a == 0 {
+                    let t = self.est.cat.rel(*relid).map_or(0, |r| r.reltype);
+                    out.push(crate::analyze::var(r, 0, t, -1, 0));
                     continue;
                 }
                 out.push(match self.phvs.iter().find(|p| (p.0, p.1) == c) {
@@ -7320,8 +7323,20 @@ impl Planner<'_, '_> {
             }
         };
         let top = BTreeSet::new();
+        // (a row mark's whole row: the relation's whole-row Var at the
+        // top, its columns needed there only inside it)
+        let row_only = row_only_set();
+        let mut upper: Vec<&Expr> = Vec::new();
+        for t in &q.target_list {
+            match junk_whole_row(t) {
+                Some(r) => {
+                    add(&crate::analyze::var(r, 0, 0, -1, 0), &top);
+                    add(&t.expr, &row_only);
+                }
+                None => upper.push(&t.expr),
+            }
+        }
         // (everything but the FROM items' quals, which are the clauses)
-        let mut upper: Vec<&Expr> = q.target_list.iter().map(|t| &t.expr).collect();
         upper.extend(q.with_check_options.iter().flat_map(|w| &w.qual));
         upper.extend(q.returning_list.iter().map(|t| &t.expr));
         for a in &q.merge_action_list {
@@ -8268,6 +8283,10 @@ impl Planner<'_, '_> {
             && !q.has_window_funcs
         {
             for t in &q.target_list {
+                // (a row mark's whole row: a foreign join's whole-row column)
+                if let Some(r) = junk_whole_row(t) {
+                    top_order.push((r, 0));
+                }
                 for v in t.expr.vars() {
                     let k = (v.varno, v.varattno);
                     if v.varlevelsup == 0 && srels.contains(&v.varno) && !top_order.contains(&k) {
@@ -8842,6 +8861,36 @@ struct Builder<'b> {
     scoped: &'b [(usize, BTreeSet<usize>)],
 }
 
+/// Column `c` is needed above a foreign join of `s` (`needed_above`, but
+/// not for a column only a whole row reads: the join returns that row).
+fn fdw_needed(attr_needed: &super::AttrNeeded, c: &(usize, i16), s: &BTreeSet<usize>) -> bool {
+    let row_only = row_only_set();
+    (attr_needed.get(c))
+        .is_none_or(|at| at.iter().any(|x| x.is_empty() || *x != row_only && !x.is_subset(s)))
+}
+
+/// The relation whose whole row junk column `t` is (a `ROW_MARK_COPY`
+/// row mark's, preprocess_rowmarks' whole-row Var).
+pub(super) fn junk_whole_row(t: &TargetEntry) -> Option<usize> {
+    match &t.expr {
+        Expr::Row(r)
+            if t.resjunk
+                && r.wholerow.0 > 0
+                && r.wholerow.2 == 0
+                && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow")) =>
+        {
+            Some(r.wholerow.0)
+        }
+        _ => None,
+    }
+}
+
+/// The `attr_needed` entry of a column read above the joins only inside a
+/// row mark's whole row (a foreign join returns that row whole instead).
+fn row_only_set() -> BTreeSet<usize> {
+    BTreeSet::from([usize::MAX])
+}
+
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
 /// expression and `ph_eval_at`.
 pub(super) type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
@@ -9266,11 +9315,32 @@ impl Builder<'_> {
         out
     }
 
+    /// The columns a foreign join of `s` returns (its `reltarget`): a row
+    /// mark's whole row as a whole-row column (after its relation's
+    /// columns; the top join's in the final target list's order), not the
+    /// columns only it reads.
+    fn fdw_cols(&self, s: &BTreeSet<usize>) -> Vec<(usize, i16)> {
+        let mut out: Vec<(usize, i16)> = (self.reltarget(s).into_iter())
+            .filter(|c| fdw_needed(self.attr_needed, c, s))
+            .collect();
+        for &r in s {
+            if !self.attr_needed.contains_key(&(r, 0)) {
+                continue;
+            }
+            let at = (out.iter().rposition(|c| c.0 == r)).map_or(out.len(), |k| k + 1);
+            out.insert(at, (r, 0));
+        }
+        if s == self.top.0 && !self.top.1.is_empty() {
+            out.sort_by_key(|k| self.top.1.iter().position(|t| t == k).unwrap_or(usize::MAX));
+        }
+        out
+    }
+
     /// The Foreign Scan of a join its wrapper does
     /// (`create_foreignscan_plan` of a join relation).
     fn foreign_join(&self, fr: &FdwRel, relids: &BTreeSet<usize>, est: &Est) -> Plan {
         let target = |s: &BTreeSet<usize>| -> Vec<Expr> {
-            (self.reltarget(s).into_iter())
+            (self.fdw_cols(s).into_iter())
                 .map(|(r, a)| self.col_var(r, a))
                 .collect()
         };
@@ -9279,11 +9349,17 @@ impl Builder<'_> {
         let (qual, private, exprs) = routine
             .get_join_plan(self.cat, Default::default(), None, &fr.private, &target)
             .expect("the wrapper planned the join");
-        // (the columns returned, then the ones the local quals read)
-        let mut layout = self.reltarget(relids);
+        // (the columns returned, then the ones the local quals read; then
+        // those the executor reads out of the whole rows)
+        let mut layout = self.fdw_cols(relids);
         for v in qual.iter().flat_map(|q| q.vars()) {
             if v.varlevelsup == 0 && !layout.contains(&(v.varno, v.varattno)) {
                 layout.push((v.varno, v.varattno));
+            }
+        }
+        for c in self.reltarget(relids) {
+            if !layout.contains(&c) {
+                layout.push(c);
             }
         }
         Plan::ForeignRel {
@@ -9318,6 +9394,10 @@ impl Builder<'_> {
             | Plan::TidScan { relid, .. } => Some(*relid),
             _ => None,
         });
+        if a == 0 {
+            let t = relid.and_then(|r| self.cat.rel(r)).map_or(0, |r| r.reltype);
+            return crate::analyze::var(r, 0, t, -1, 0);
+        }
         match relid.and_then(|relid| self.cat.attribute(relid, a)) {
             Some(at) => crate::analyze::var(r, a, at.atttypid, at.atttypmod, at.attcollation),
             None => crate::analyze::var(r, a, 0, -1, 0),

@@ -2592,7 +2592,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 marked.push(r);
                 let name = format!("ctid{}", marked.len());
                 q.target_list.push(junk(r, -1, tid, name));
-            } else if let Some(expr) = copy_mark(cat, &q, r) {
+            } else if let Some(expr) = match q.rte(r).kind {
+                // (a foreign table's: select_rowmark_type's ROW_MARK_COPY)
+                RteKind::Relation {
+                    relkind: b'f',
+                    relid,
+                    ..
+                } => Some(foreign_copy_mark(cat, relid, r)),
+                _ => copy_mark(cat, &q, r),
+            } {
                 marked.push(r);
                 q.target_list.push(TargetEntry {
                     expr,
