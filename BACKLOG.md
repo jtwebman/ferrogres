@@ -2520,10 +2520,17 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join hunks < 20.
 
 ### P0-10 qfuzz in check.sh once clean
-- status: doing (p0-10)
+- status: done (check.sh runs `scripts/qfuzz.sh "1 2 3 4 5" 40` (~20 s, fails on any mismatch, repros in build/qfuzz/); `check.sh --qfuzz-long` seeds 1-6 x 300; qgen: WITH RECURSIVE (terminating shape, reducer leaves bodies alone), ntile, lag/lead fully ordered. Seeds 1-9 clean on the old generator, 1-6 on the new; seed 10 found P1-356)
 - deps: P1-328, P1-329, P1-330, P1-331
 - owns: scripts/check.sh, scripts/qfuzz.sh
 - do: once the P0-9 findings are fixed, run qfuzz over seeds that are clean as a short check.sh step (fixed seeds, ~200 queries); keep a longer run for the lead's batch runs. Extend qgen with recursive CTEs, ntile, lag/lead.
+
+### P1-356 wrong result: HAVING NOT EXISTS over an empty self-joined CTE (qfuzz seed 10)
+- status: doing (p1-356)
+- deps: none
+- owns: crates/query (wherever the cause is: plan for subplan/empty-rel handling, exec for EXISTS/HAVING)
+- do: correctness bug found by qfuzz seed 10 query 164 (`scripts/qfuzz.sh 10 200` reproduces; tables from difftest's qfuzz schema). With `SET enable_nestloop = off`: `WITH w0 AS NOT MATERIALIZED (SELECT DATE '2024-01-01' AS c0 FROM (t1 AS x1 LEFT JOIN LATERAL (SELECT x1.d AS c0 FROM t3 AS x2) AS q4 ON true) WHERE false) SELECT 'a' AS c0 FROM e AS x6 HAVING (NOT EXISTS (SELECT 1.00 AS c0 FROM (w0 AS x12 JOIN w0 AS x13 ON true)));` stock returns 1 row ('a'), ferrogres 0 rows.
+- done when: matches stock; stock test; qfuzz seed 10 clean (add 10 to the check.sh seed list if it stays fast).
 
 ### P1-332 tablefunc contrib (crosstab, crosstab_hash, connectby, normal_rand)
 - status: done (normal_rand, crosstab, crosstab_hash, connectby; P1-319 leftovers (tsm random sampling, passwordcheck GUC, dictionary WARNINGs) still open)
