@@ -81,7 +81,7 @@ impl XDoc {
     }
 
     /// The namespace `prefix` stands for at element `id` (xmlSearchNs).
-    fn lookup_ns(&self, id: NodeId, prefix: Option<&str>) -> Option<&str> {
+    pub(crate) fn lookup_ns(&self, id: NodeId, prefix: Option<&str>) -> Option<&str> {
         if prefix == Some("xml") {
             return Some(XML_NS);
         }
@@ -154,7 +154,7 @@ impl XDoc {
         }
     }
 
-    fn parent(&self, n: XNode) -> Option<NodeId> {
+    pub(crate) fn parent(&self, n: XNode) -> Option<NodeId> {
         match n {
             XNode::Node(id) => self.doc.nodes[id].parent,
             XNode::Attr(e, _) | XNode::Ns(e, _) => Some(e),
@@ -603,7 +603,8 @@ enum Ex {
     Union(Box<Ex>, Box<Ex>),
     Lit(String),
     Num(f64),
-    Var,
+    /// `$name` (the QName as written).
+    Var(String),
     Func(Option<String>, String, Vec<Ex>),
     Filter(Box<Ex>, Vec<Ex>),
     /// A location path from the root, from `base`'s nodes, or from the
@@ -649,7 +650,7 @@ enum Tok {
     QName(Option<String>, String),
     Lit(String),
     Num(f64),
-    Var,
+    Var(String),
 }
 
 fn ncname_at(s: &[char], i: usize) -> usize {
@@ -773,7 +774,7 @@ fn lex(src: &str) -> R<Vec<Tok>> {
                 if k < s.len() && s[k] == ':' && ncname_at(&s, k + 1) > k + 1 {
                     k = ncname_at(&s, k + 1);
                 }
-                (Tok::Var, k - i)
+                (Tok::Var(s[i + 1..k].iter().collect()), k - i)
             }
             _ => {
                 let j = ncname_at(&s, i);
@@ -948,7 +949,7 @@ impl P {
                     steps,
                 })
             }
-            Some(Tok::LParen | Tok::Lit(_) | Tok::Num(_) | Tok::Var) => self.filter_path(),
+            Some(Tok::LParen | Tok::Lit(_) | Tok::Num(_) | Tok::Var(_)) => self.filter_path(),
             Some(Tok::QName(..)) if !self.starts_step() => self.filter_path(),
             _ => Ok(Ex::Path {
                 abs: false,
@@ -999,7 +1000,7 @@ impl P {
             }
             Tok::Lit(s) => Ok(Ex::Lit(s)),
             Tok::Num(n) => Ok(Ex::Num(n)),
-            Tok::Var => Ok(Ex::Var),
+            Tok::Var(v) => Ok(Ex::Var(v)),
             Tok::QName(p, n) => {
                 self.expect(&Tok::LParen)?;
                 let mut args = Vec::new();
@@ -1118,21 +1119,162 @@ pub struct XPath(Ex);
 /// xmlXPathCtxtCompile: errors as xml.c reports them ("invalid XPath
 /// expression" with libxml's message as the detail).
 pub fn compile(src: &str) -> Result<XPath> {
-    let r = lex(src).and_then(|toks| {
-        let mut p = P { toks, i: 0 };
-        let e = p.expr()?;
-        if p.i != p.toks.len() {
-            return Err(EXPR_ERR);
-        }
-        Ok(e)
-    });
-    r.map(XPath).map_err(|m| {
+    compile_msg(src).map_err(|m| {
         error!(
             sqlstate::INVALID_ARGUMENT_FOR_XQUERY,
             "invalid XPath expression"
         )
         .detail("%s", args![m])
     })
+}
+
+/// xmlXPathCtxtCompile, failing with libxml's message.
+pub(crate) fn compile_msg(src: &str) -> R<XPath> {
+    let toks = lex(src)?;
+    let mut p = P { toks, i: 0 };
+    let e = p.expr()?;
+    if p.i != p.toks.len() {
+        return Err(EXPR_ERR);
+    }
+    Ok(XPath(e))
+}
+
+// ---- XSLT patterns ----
+
+/// One alternative of an XSLT pattern: a location path of child and
+/// attribute steps (`//` as a descendant-or-self::node() step).
+#[derive(Clone, Debug)]
+pub(crate) struct Pattern {
+    abs: bool,
+    steps: Vec<Step>,
+}
+
+impl XPath {
+    /// The expression as XSLT pattern alternatives with their default
+    /// priorities (XSLT 1.0 5.5); `None` when it is not a pattern.
+    pub(crate) fn patterns(&self) -> Option<Vec<(Pattern, f64)>> {
+        fn split(e: &Ex, out: &mut Vec<(Pattern, f64)>) -> Option<()> {
+            match e {
+                Ex::Union(a, b) => {
+                    split(a, out)?;
+                    split(b, out)
+                }
+                Ex::Path {
+                    abs,
+                    base: None,
+                    steps,
+                } => {
+                    let dos = descendant_or_self();
+                    for (i, st) in steps.iter().enumerate() {
+                        let ok = matches!(st.axis, Axis::Child | Axis::Attribute)
+                            || (*st == dos && i + 1 < steps.len());
+                        if !ok {
+                            return None;
+                        }
+                    }
+                    let prio = match &steps[..] {
+                        [st] if !abs && st.preds.is_empty() => match &st.test {
+                            Test::Name(..) | Test::Pi(Some(_)) => 0.0,
+                            Test::Any(Some(_)) => -0.25,
+                            _ => -0.5,
+                        },
+                        _ => 0.5,
+                    };
+                    out.push((
+                        Pattern {
+                            abs: *abs,
+                            steps: steps.clone(),
+                        },
+                        prio,
+                    ));
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        let mut out = Vec::new();
+        split(&self.0, &mut out)?;
+        Some(out)
+    }
+
+    /// The variable name when the expression is just `$name`.
+    pub(crate) fn var_name(&self) -> Option<&str> {
+        match &self.0 {
+            Ex::Var(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Evaluation for XSLT: context position and size, variables and
+    /// current(); errors as libxml's message.
+    pub(crate) fn eval_env(
+        &self,
+        d: &XDoc,
+        ns: &[(String, String)],
+        c: (XNode, usize, usize),
+        env: &Env,
+    ) -> R<Value> {
+        let ev = Ev {
+            d,
+            ns,
+            env: Some(env),
+        };
+        ev.eval(
+            &self.0,
+            Cx {
+                node: c.0,
+                pos: c.1,
+                size: c.2,
+            },
+        )
+    }
+}
+
+impl Pattern {
+    /// Whether `n` matches: walk the steps backwards from `n` up its
+    /// ancestors (libxslt's xsltTestCompMatch).
+    pub(crate) fn matches(
+        &self,
+        d: &XDoc,
+        ns: &[(String, String)],
+        env: &Env,
+        n: XNode,
+    ) -> R<bool> {
+        let ev = Ev {
+            d,
+            ns,
+            env: Some(env),
+        };
+        ev.match_steps(self.abs, &self.steps, n)
+    }
+}
+
+/// What XSLT adds to an XPath evaluation.
+pub(crate) struct Env<'a> {
+    /// A variable's value by QName.
+    pub vars: &'a dyn Fn(&str) -> Option<Value>,
+    /// current().
+    pub current: XNode,
+}
+
+/// xmlXPathCastToString of a result.
+pub(crate) fn value_string(d: &XDoc, v: &Value) -> String {
+    let ev = Ev {
+        d,
+        ns: &[],
+        env: None,
+    };
+    ev.to_str(v)
+}
+
+/// xmlXPathCastToBoolean.
+pub(crate) fn value_bool(v: &Value) -> bool {
+    match v {
+        Value::Nodes(n) => !n.is_empty(),
+        Value::Bool(b) => *b,
+        Value::Num(n) => *n != 0.0 && !n.is_nan(),
+        Value::Str(s) => !s.is_empty(),
+    }
 }
 
 // ---- evaluation ----
@@ -1147,6 +1289,7 @@ struct Cx {
 struct Ev<'a> {
     d: &'a XDoc,
     ns: &'a [(String, String)],
+    env: Option<&'a Env<'a>>,
 }
 
 impl XPath {
@@ -1154,7 +1297,7 @@ impl XPath {
     /// namespaces `ns` (prefix, URI); errors as "could not create XPath
     /// object".
     pub fn eval(&self, d: &XDoc, ns: &[(String, String)], node: XNode) -> Result<Value> {
-        let ev = Ev { d, ns };
+        let ev = Ev { d, ns, env: None };
         ev.eval(
             &self.0,
             Cx {
@@ -1257,12 +1400,46 @@ fn fmod(a: f64, b: f64) -> f64 {
 
 impl Ev<'_> {
     fn to_bool(&self, v: &Value) -> bool {
-        match v {
-            Value::Nodes(n) => !n.is_empty(),
-            Value::Bool(b) => *b,
-            Value::Num(n) => *n != 0.0 && !n.is_nan(),
-            Value::Str(s) => !s.is_empty(),
+        value_bool(v)
+    }
+
+    /// Pattern matching: `n` against `steps` (the last step first).
+    fn match_steps(&self, abs: bool, steps: &[Step], n: XNode) -> R<bool> {
+        let Some((st, rest)) = steps.split_last() else {
+            return Ok(!abs || n == XNode::Node(0));
+        };
+        if *st == descendant_or_self() {
+            // some ancestor-or-self of n matches the rest
+            let mut cur = Some(n);
+            while let Some(m) = cur {
+                if self.match_steps(abs, rest, m)? {
+                    return Ok(true);
+                }
+                cur = self.d.parent(m).map(XNode::Node);
+            }
+            return Ok(false);
         }
+        let fits = match (st.axis, n) {
+            (Axis::Attribute, XNode::Attr(..)) => true,
+            (Axis::Child, XNode::Node(id)) => id != 0,
+            _ => false,
+        };
+        let Some(parent) = self.d.parent(n) else {
+            return Ok(false);
+        };
+        if !fits {
+            return Ok(false);
+        }
+        let ok = if st.preds.is_empty() {
+            let uri = match &st.test {
+                Test::Any(Some(p)) | Test::Name(Some(p), _) => Some(self.resolve(p)?),
+                _ => None,
+            };
+            self.test(st, n, uri.as_deref())
+        } else {
+            self.step(st, &[XNode::Node(parent)])?.contains(&n)
+        };
+        Ok(ok && self.match_steps(abs, rest, XNode::Node(parent))?)
     }
     fn to_str(&self, v: &Value) -> String {
         match v {
@@ -1319,7 +1496,12 @@ impl Ev<'_> {
             }
             Ex::Lit(s) => Value::Str(s.clone()),
             Ex::Num(n) => Value::Num(*n),
-            Ex::Var => return Err("Undefined variable"),
+            Ex::Var(name) => {
+                return self
+                    .env
+                    .and_then(|env| (env.vars)(name))
+                    .ok_or("Undefined variable");
+            }
             Ex::Func(p, name, args) => {
                 if p.is_some() {
                     return Err("Unregistered function");
@@ -1516,6 +1698,10 @@ impl Ev<'_> {
             Ok(self.nodes(arg(0)?)?.first().copied())
         };
         Ok(match name {
+            "current" if let Some(env) = self.env => {
+                arity(n == 0)?;
+                Value::Nodes(vec![env.current])
+            }
             "last" => {
                 arity(n == 0)?;
                 Value::Num(c.size as f64)
