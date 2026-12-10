@@ -2387,7 +2387,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each repro matches stock; stock test with each; qfuzz seeds 23,36,46,59,19 clean at 200.
 
 ### P1-362 qfuzz: "variable not found in subplan target list" (EXISTS/NOT IN over UNION ALL arm with outer ref; CUBE over left join)
-- status: doing (p1-362)
+- status: done (4 bugs: (1) outer Vars in pulled-up UNION ALL arms weren't turned into Params: replace_correlation on appendrel member exprs after expand_inherited_tables (subquery_planner); (2) empty *RESULT* entry beside another inner-join item counted in PHV eval sets (CUBE over left join): left out (narrowed so join.out's lone-RESULT case keeps it); (3) wrong results: eager aggregation below an outer join didn't group by columns in the join's ON clause (distribute_qual_to_rels scope); (4) semi join whose only clause folds to a constant never paired its sides ('failed to build any 4-way joins', have_join_order_restriction). qfuzz 38,40,43,51,60 clean; cases in qfuzz_regress.sql. Not checked: postgres_fdw.out occurrence seen by P1-340f)
 - deps: none
 - owns: crates/query/src/plan
 - do: from P0-12: 38-190, 43-158, 51-144, 60-27: outer column referenced inside a UNION ALL arm of EXISTS / NOT IN: `SELECT 1::int8 AS c0 FROM t1 AS x1 WHERE (EXISTS ((SELECT x1.f AS c0 FROM e AS x4) UNION ALL (SELECT true AS c0 FROM t4 AS x5)));` (XX000; stock returns rows). 40-17: CUBE over a left join with a constant-only subquery, same error (maybe a second bug). Also seen by P1-340f in postgres_fdw.out. Repros in tests/qfuzz-repros/.
