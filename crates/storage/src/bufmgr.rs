@@ -2441,7 +2441,10 @@ impl Buffers {
             .page
             .as_mut()
             .expect("a frame holding a block has its page");
-        if !f(p) || sh.state[i].fetch_or(BM_DIRTY, Ordering::AcqRel) & BM_DIRTY != 0 {
+        if !f(p)
+            || self.no_hint_wal(sh, tag)
+            || sh.state[i].fetch_or(BM_DIRTY, Ordering::AcqRel) & BM_DIRTY != 0
+        {
             return Ok(false);
         }
         count_usage(|u| u.dirtied += 1);
@@ -2486,13 +2489,23 @@ impl Buffers {
         // (`h.dirty` also says the page was handed out for change, maybe
         // unchanged: a change logged since the checkpoint shows in the
         // LSN [`Self::save_for_hint`] checks)
-        if !dirty || h.idx.is_some_and(|i| sh.dirty(i)) {
+        if !dirty || h.idx.is_some_and(|i| sh.dirty(i)) || self.no_hint_wal(&sh, tag) {
             return Ok(false);
         }
         if !std::mem::replace(&mut h.dirty, true) {
             count_usage(|u| u.dirtied += 1);
         }
         self.save_for_hint(&sh, tag, std, &mut h.page)
+    }
+
+    /// `MarkBufferDirtyHint`'s `RecoveryInProgress()`: a hint that would
+    /// need WAL in a folder not shut down cleanly and not recovered yet
+    /// (no WAL to write: [`Self::with_wal`]) leaves the page clean.
+    fn no_hint_wal(&self, sh: &Shared, tag: Tag) -> bool {
+        sh.checksums
+            && !self.shut_down
+            && !self.wal_open()
+            && sh.needs_wal(&self.smgr, tag.0, tag.1)
     }
 
     /// `MarkBufferDirtyHint`'s WAL for a page just dirtied by a hint: with
