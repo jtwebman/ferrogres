@@ -72,3 +72,34 @@ SELECT obj_description('t'::regclass);
 CREATE TABLE "表" ("列" text);
 SELECT relname FROM pg_class WHERE relname = '表';
 SELECT attname FROM pg_attribute WHERE attrelid = '"表"'::regclass AND attnum > 0;
+-- P1-350a: text nested in arrays, composites, domains, jsonb, tsvector
+-- (composite rows are compared by length and by the bytes of their text:
+-- a composite datum carries a per-server attribute version)
+SET client_encoding TO 'UTF8';
+CREATE TYPE nc AS (a text, b int, c varchar, d name);
+CREATE DOMAIN dt AS text;
+CREATE DOMAIN dnc AS nc;
+CREATE TABLE n (id int, ar text[], nm name[], vc varchar[], dm dt, js jsonb, ts tsvector, dar dt[]);
+CREATE TABLE ncomp (id int, cp nc, nca nc[], dd dnc);
+INSERT INTO n VALUES (1, ARRAY['日本語', '漢字', NULL, 'x'], ARRAY['あい'::name, 'ｱｲ'], ARRAY['字'::varchar], 'あ',
+  '{"あ": "漢", "z": ["字", {"漢字": "x", "b": null}], "漢": "い"}', '''あ'':1 ''い'':2 ''漢'':3 ''え'':4 ''zebra'':5', ARRAY['あ'::dt, '漢']);
+INSERT INTO n VALUES (2, ARRAY[['あ', '漢'], ['a', 'b']], NULL, NULL, NULL, '"あ"', NULL, NULL);
+INSERT INTO ncomp VALUES (1, ROW('あ', 1, '漢', 'ｱ'), ARRAY[ROW('字', 2, 'い', 'う')::nc, NULL, ROW('plain', 3, 'x', 'y')::nc], ROW('漢', 4, 'あ', 'い')::dnc);
+SELECT lp, t_data FROM heap_page_items(get_raw_page('n', 0));
+SELECT lp, length(t_data), position('\xa4a2'::bytea in t_data) > 0, position('\xe38182'::bytea in t_data) > 0, position('\xb4c1'::bytea in t_data) > 0, position('\xe6bca2'::bytea in t_data) > 0, position('\x8eb1'::bytea in t_data) > 0 FROM heap_page_items(get_raw_page('ncomp', 0));
+SELECT * FROM n ORDER BY id;
+SELECT * FROM ncomp;
+SELECT ar[2], octet_length(ar[2]), length(ar[1]), octet_length(dm), js->>'あ', js->'z'->1->>'漢字', ts @@ 'あ'::tsquery, dar[1] FROM n WHERE id = 1;
+SELECT octet_length((cp).a), octet_length((cp).d::text), (nca[1]).c, octet_length((nca[1]).a), (dd).a FROM ncomp;
+SELECT jsonb_object_keys(js) FROM n WHERE id = 1;
+SELECT lexeme, positions FROM n, unnest(ts) WHERE id = 1;
+SELECT ar, js FROM n WHERE ar @> ARRAY['漢字'] AND js ? 'あ';
+UPDATE n SET ar = ar || '語', js = js || '{"語": "ｱ"}', ts = ts || '''語''' WHERE id = 1;
+UPDATE ncomp SET cp = ROW('語', 5, '語', '語'), nca = nca || ROW('語', 1, '語', '語')::nc;
+SELECT lp, t_data FROM heap_page_items(get_raw_page('n', 0));
+SELECT lp, length(t_data), position('\xb8ec'::bytea in t_data) > 0, position('\xe8aa9e'::bytea in t_data) > 0 FROM heap_page_items(get_raw_page('ncomp', 0));
+SELECT ar, js, ts FROM n WHERE id = 1;
+SELECT cp, nca FROM ncomp;
+INSERT INTO n (id, ar) VALUES (3, ARRAY['€']);
+INSERT INTO n (id, js) VALUES (4, '{"€": 1}');
+INSERT INTO ncomp (id, cp) VALUES (2, ROW('€', 1, 'x', 'y'));
