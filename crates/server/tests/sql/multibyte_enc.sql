@@ -183,3 +183,7 @@ INSERT INTO tc3 VALUES (ROW('語', 1));
 SELECT * FROM tc3;
 COMMIT;
 SELECT * FROM tc3;
+SELECT to_tsvector('simple', 'éa'), to_tsvector('simple', 'é'), to_tsvector('simple', 'naïve café 語 €uro');
+SELECT * FROM ts_parse('default', 'café éa naïve 語 a1é');
+SELECT to_tsquery('simple', 'éa & b'), plainto_tsquery('simple', 'ñandú x'), ts_headline('simple', 'un café là', to_tsquery('simple', 'caf'));
+SELECT alias, token FROM ts_debug('simple', 'é1 ü');

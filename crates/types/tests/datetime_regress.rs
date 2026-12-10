@@ -3650,7 +3650,7 @@ impl Db {
             }
             "ts_parse_byname" | "ts_parse_byid" => {
                 check_parser(0)?;
-                let rows = types::tsearch::wparser::parse(d(1).as_bytes())
+                let rows = types::tsearch::wparser::parse(d(1).as_bytes(), Default::default())
                     .into_iter()
                     .map(|(ty, tok)| vec![int4(ty), t(tok)])
                     .collect();

@@ -35,6 +35,7 @@ pub struct DictRef {
 #[derive(Clone, Debug, Default)]
 pub struct TsConfig {
     pub map: Vec<Vec<DictRef>>,
+    pub ctx: super::ParseCtx,
 }
 
 impl TsConfig {
@@ -244,8 +245,8 @@ pub struct ParsedText {
 }
 
 /// The default parser's tokens plus the end marker (type 0).
-fn tokens(text: &[u8]) -> Vec<(i32, &[u8])> {
-    let mut t = super::wparser::parse(text);
+fn tokens(text: &[u8], ctx: super::ParseCtx) -> Vec<(i32, &[u8])> {
+    let mut t = super::wparser::parse(text, ctx);
     t.push((0, &[]));
     t
 }
@@ -258,7 +259,7 @@ pub fn parsetext(
     notices: &mut Vec<PgError>,
 ) -> Result<()> {
     let mut ld = LexizeData::new(cfg);
-    for (typ, lemm) in tokens(text) {
+    for (typ, lemm) in tokens(text, cfg.ctx) {
         if typ > 0 && lemm.len() > MAXSTRLEN {
             notices.push(too_long_notice());
             continue;
@@ -547,7 +548,7 @@ pub fn hlparsetext(
     notices: &mut Vec<PgError>,
 ) -> Result<()> {
     let mut ld = LexizeData::new(cfg);
-    for (typ, lemm) in tokens(text) {
+    for (typ, lemm) in tokens(text, cfg.ctx) {
         if typ > 0 && lemm.len() > MAXSTRLEN {
             notices.push(too_long_notice());
             continue;
@@ -612,7 +613,7 @@ pub fn ts_debug(
     name: &dyn Fn(u32) -> String,
 ) -> Result<Vec<DebugRow>> {
     let mut rows = Vec::new();
-    for (typ, tok) in super::wparser::parse(text) {
+    for (typ, tok) in super::wparser::parse(text, cfg.ctx) {
         let dicts = cfg.dicts(typ);
         let mut dictionary = None;
         let mut lexemes = None;
@@ -842,6 +843,8 @@ impl TsCatalogData {
 pub struct TsCache {
     pub data: TsCatalogData,
     pub tsearch_data: std::path::PathBuf,
+    /// The database's ctype and encoding (default parser character classes).
+    pub ctx: super::ParseCtx,
     dicts: std::sync::Mutex<std::collections::HashMap<u32, Arc<Dictionary>>>,
 }
 
@@ -850,6 +853,7 @@ impl TsCache {
         TsCache {
             data,
             tsearch_data,
+            ctx: Default::default(),
             dicts: Default::default(),
         }
     }
@@ -938,7 +942,10 @@ impl TsCache {
                 dict: self.dictionary(m.dict)?,
             });
         }
-        Ok(TsConfig { map })
+        Ok(TsConfig {
+            map,
+            ctx: self.ctx,
+        })
     }
 }
 

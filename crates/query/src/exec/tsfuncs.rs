@@ -162,10 +162,10 @@ fn unnest(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     rows(out)
 }
 
-fn ts_parse(a: &[Option<Datum>], by_id: bool) -> Result<Rows> {
+fn ts_parse(cx: &FnCx, a: &[Option<Datum>], by_id: bool) -> Result<Rows> {
     check_parser(&a[0], by_id)?;
     rows(
-        wparser::parse(bytes(&a[1]))
+        wparser::parse(bytes(&a[1]), cache_io(cx.io).ctx)
             .into_iter()
             .map(|(ty, tok)| vec![Some(Datum::from_i32(ty)), text(tok)])
             .collect(),
@@ -270,8 +270,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         })),
         "tsquery_rewrite_query" => Some(Scalar(ts_rewrite)),
         "tsvector_unnest" => Some(Set(unnest)),
-        "ts_parse_byname" => Some(Set(|_, a| ts_parse(a, false))),
-        "ts_parse_byid" => Some(Set(|_, a| ts_parse(a, true))),
+        "ts_parse_byname" => Some(Set(|cx, a| ts_parse(cx, a, false))),
+        "ts_parse_byid" => Some(Set(|cx, a| ts_parse(cx, a, true))),
         "ts_token_type_byname" => Some(Set(|_, a| ts_token_type(a, false))),
         "ts_token_type_byid" => Some(Set(|_, a| ts_token_type(a, true))),
         "ts_stat1" | "ts_stat2" => Some(Set(ts_stat)),
