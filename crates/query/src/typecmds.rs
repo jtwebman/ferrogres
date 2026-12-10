@@ -926,7 +926,8 @@ pub(crate) fn perform_deletion(
     if let Some((o, _, _)) = plan
         .objects
         .iter()
-        .find(|(o, _, _)| catalog::object_is_pinned(o.0, o.1))
+        // (a named object has its own permission and pinned checks first)
+        .find(|(o, _, _)| !roots.contains(o) && catalog::object_is_pinned(o.0, o.1))
     {
         return Err(error!(
             sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
