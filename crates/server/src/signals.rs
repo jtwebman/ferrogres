@@ -47,8 +47,9 @@ type NFds = u64;
 #[cfg(not(target_os = "linux"))]
 type NFds = u32;
 
-/// Waits until `a` or `b` is readable (or closed); returns which are.
-pub fn wait_readable(a: i32, b: i32) -> io::Result<(bool, bool)> {
+/// Waits until `a` or `b` is readable (or closed), at most `ms`
+/// milliseconds (-1: no limit); returns which are.
+pub fn wait_readable(a: i32, b: i32, ms: i32) -> io::Result<(bool, bool)> {
     const POLLIN: i16 = 1;
     let mut fds = [a, b].map(|fd| PollFd {
         fd,
@@ -57,7 +58,7 @@ pub fn wait_readable(a: i32, b: i32) -> io::Result<(bool, bool)> {
     });
     loop {
         // SAFETY: `fds` is a live array of two pollfds for the whole call.
-        if unsafe { poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+        if unsafe { poll(fds.as_mut_ptr(), 2, ms) } >= 0 {
             return Ok((fds[0].revents != 0, fds[1].revents != 0));
         }
         let e = io::Error::last_os_error();

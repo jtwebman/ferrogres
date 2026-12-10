@@ -17,6 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use wire::{
     Authentication, BackendMessage as B, FrontendMessage as F, PROTOCOL_3_2, PROTOCOL_LATEST,
     Startup,
@@ -56,8 +57,12 @@ pub struct Session {
     pub query: query::Session,
     /// What all sessions share (other sessions, for DROP DATABASE).
     pub shared: Arc<Shared>,
-    /// The armed `statement_timeout`: set the flag to disarm it.
-    pub timer: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    /// The armed `statement_timeout`.
+    pub stmt_timer: Option<crate::timer::Key>,
+    /// `transaction_timeout`: the transaction it belongs to
+    /// ([`crate::xact::Xact::live`]), its timer (`None`: not armed or
+    /// disabled by an error), and the setting as last seen.
+    pub xact_timer: (Option<u64>, Option<crate::timer::Key>, i32),
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
     /// temp_buffers as last handed to the local buffers.
@@ -136,7 +141,8 @@ impl Session {
             flags,
             query,
             shared: shared.clone(),
-            timer: None,
+            stmt_timer: None,
+            xact_timer: (None, None, 0),
             abbrevs: None,
             temp_buffers: 0,
             sock: None,
@@ -848,15 +854,34 @@ fn deliver_notifies<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> bool {
 /// Waits for the next client message; notifications that arrive
 /// meanwhile go out right away (ProcessClientReadInterrupt). Only
 /// between messages: bytes already buffered mean one is under way.
-fn wait_for_message<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Result<()> {
+/// `Some(FATAL)`: `idle`'s timeout (its deadline and error) or
+/// `transaction_timeout` ended the wait.
+fn wait_for_message<S: Read + Write>(
+    c: &mut Conn<S>,
+    sess: &Session,
+    mut idle: Option<(Instant, PgError)>,
+) -> io::Result<Option<PgError>> {
     let Some(rx) = c.wake_rx.as_ref().map(|r| r.as_raw_fd()) else {
-        return Ok(());
+        return Ok(None);
     };
     if !c.r.buffer().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     loop {
-        let (msg, woken) = crate::signals::wait_readable(c.fd, rx)?;
+        if sess.flags.xact_timeout.load(Ordering::SeqCst) {
+            return Ok(Some(xact_timeout()));
+        }
+        let ms = match &idle {
+            Some((at, _)) => {
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(idle.take().map(|i| i.1));
+                }
+                left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+            }
+            None => -1,
+        };
+        let (msg, woken) = crate::signals::wait_readable(c.fd, rx, ms)?;
         if woken {
             let mut b = [0; 64];
             while matches!(c.wake_rx.as_ref().map(|mut r| r.read(&mut b)), Some(Ok(n)) if n > 0) {}
@@ -865,9 +890,45 @@ fn wait_for_message<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Res
             }
         }
         if msg {
-            return Ok(());
+            return Ok(None);
         }
     }
+}
+
+/// ProcessInterrupts' TransactionTimeoutPending.
+fn xact_timeout() -> PgError {
+    report!(
+        Fatal,
+        sqlstate::TRANSACTION_TIMEOUT,
+        "terminating connection due to transaction timeout"
+    )
+}
+
+/// The idle timeout PostgresMain arms before ReadyForQuery: its
+/// deadline and the FATAL it ends the session with.
+fn idle_timeout(sess: &Session, status: wire::TransactionStatus) -> Option<(Instant, PgError)> {
+    let tt = sess.guc.int("transaction_timeout");
+    let in_xact = status != wire::TransactionStatus::Idle;
+    let ms = match in_xact {
+        true => sess.guc.int("idle_in_transaction_session_timeout"),
+        false => sess.guc.int("idle_session_timeout"),
+    };
+    if ms <= 0 || (in_xact && tt > 0 && ms >= tt) {
+        return None;
+    }
+    let e = match in_xact {
+        true => report!(
+            Fatal,
+            sqlstate::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+            "terminating connection due to idle-in-transaction timeout"
+        ),
+        false => report!(
+            Fatal,
+            sqlstate::IDLE_SESSION_TIMEOUT,
+            "terminating connection due to idle-session timeout"
+        ),
+    };
+    Some((Instant::now() + Duration::from_millis(ms as u64), e))
 }
 
 /// `PostgresMain`'s loop.
@@ -909,6 +970,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
     let mut send_ready = true;
     // After an error in an extended-protocol message, skip until Sync.
     let mut ignore_till_sync = false;
+    let mut idle = None;
     loop {
         if send_ready {
             let conv = sess.conv();
@@ -927,11 +989,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             }
             deliver_notifies(c, sess);
             report_idle(sess, status);
+            idle = idle_timeout(sess, status);
             c.send(B::ReadyForQuery(status));
             c.flush()?;
             send_ready = false;
         }
-        wait_for_message(c, sess)?;
+        if let Some(e) = wait_for_message(c, sess, idle.take())? {
+            return c.report(&e);
+        }
         // The type byte decides whether an error starts skip-till-Sync.
         let tag = match c.r.fill_buf() {
             Ok(b) => b.first().copied(),
@@ -1060,6 +1125,9 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // then ends the session with this FATAL, not the cancel ERROR.
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
                 return c.report(&terminated(&sess.shared));
+            }
+            if e.code == sqlstate::QUERY_CANCELED && sess.flags.xact_timeout.load(Ordering::SeqCst) {
+                return c.report(&xact_timeout());
             }
             // errfinish's PANIC: the client gets it, then the process
             // aborts and the postmaster restarts into crash recovery.
