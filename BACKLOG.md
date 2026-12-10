@@ -9,7 +9,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 - main (batch-1209a): regress **241/243** (join, partition_join), isolation **139/139**, contrib **151/155** (165 minus 10 not-shipped PL transform tests) (tests/contrib-passcount.txt, tests/contrib-passlist.txt), stock binary ~370 tests green. Since the batch: P1-349 (join 34 -> 20 hunks), P8-5 done (contrib on ext-owned types only), P8-4a (ext::storage). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
 - In flight: P1-353 (partition_join last hunk + enable_gathermerge), P8-4b (pageinspect + amcheck on ext).
 - Owner rules 2026-12-09: max 2 agents; ONE public extension API for every extension, ours included (no unstable/internal tier).
-- Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers). Q6 (PL/Perl, PL/Python) open.
+- Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
 - Worktrees cleaned 2026-12-07: only agent-a219d0e2da5ac97f1 (p1-340e) and agent-a611ab49a5ad06d6d (p1-348) remain under .claude/worktrees. Merged task/batch branches still exist (refs only).
@@ -19,9 +19,9 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 Decisions that need a human. Agents: add here, then work on something else.
 
 Open:
-- Q7. TLS (P9-3): which TLS library? (a) `rustls` (pure Rust, small, no OpenSSL; needs `ring` or `aws-lc-rs` for crypto), (b) link the system OpenSSL via FFI like stock (matches stock's cipher/GUC behaviour, e.g. ssl_ciphers strings, more unsafe), (c) `native-tls`. Lead suggests (a) rustls, with GUCs mapped where they have an equivalent and DEVIATIONS.md entries where not.
 
 Answered:
+- Q7. TLS library (P9-3): `rustls` (owner 2026-12-09). Crypto provider: aws-lc-rs or ring natively; ring (or rustls-rustcrypto) for WASM, to verify when P9-3 starts. TLS behind a default-on Cargo feature so a WASM build can leave it out (host supplies the transport). Map ssl_* GUCs where rustls has an equivalent; DEVIATIONS.md entries where not (e.g. OpenSSL cipher strings in ssl_ciphers).
 - Q6. PL/Perl and PL/Python: (a) not shipped (owner 2026-12-09). Their upstream tests check Postgres's glue to the interpreters, which only exists if we embed them. DEVIATIONS.md lists src/pl/plperl, src/pl/plpython and the 6 transform contrib modules (contrib-regress.sh: "not shipped", total 165 -> 155). The language API gets our own Rust tests (P8-7). P8-8/P8-9 deferred.
 - Q5. pgcrypto: (a) RustCrypto crates (md-5, sha1, sha2, hmac, aes, blowfish, des, cast5, rsa, miniz_oxide etc.), small pure-Rust deps. Task P1-318.
 - Q4. zstd FPIs in WAL: (b) `ruzstd` (pure-Rust decoder). Task P2-3b.
@@ -3409,9 +3409,9 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 
 ### P9-3 TLS
 - status: todo
-- deps: P9-2, Q7
+- deps: P9-2
 - owns: crates/server (SSL negotiation), crates/wire
-- do: SSLRequest and direct SSL (ALPN), ssl/ssl_cert_file/ssl_key_file/ssl_ca_file/ssl_crl_file/ssl_min_protocol_version GUCs, clientcert/hostssl in pg_hba, pg_stat_ssl, sslinfo contrib. Library per Q7.
+- do: SSLRequest and direct SSL (ALPN), ssl/ssl_cert_file/ssl_key_file/ssl_ca_file/ssl_crl_file/ssl_min_protocol_version GUCs, clientcert/hostssl in pg_hba, pg_stat_ssl, sslinfo contrib. Library: rustls (Q7), behind a default-on Cargo feature; check the crypto provider builds for the WASM target.
 - done when: src/test/ssl TAP tests pass (PG_TEST_EXTRA=ssl) or each difference is in DEVIATIONS.md.
 
 ### P9-4 physical streaming replication and hot standby
