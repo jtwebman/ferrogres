@@ -455,7 +455,7 @@ impl Out<'_> {
         self.exprs(buf, info, tlist, false);
         buf.push_str(" FROM ");
         let mut additional = Vec::new();
-        self.from(buf, info, info.relids.len() > 1, &mut additional);
+        self.from(buf, info, info.relids.len() > 1, &mut additional, None);
         if !info.remote_conds.is_empty() || !additional.is_empty() {
             buf.push_str(" WHERE ");
             self.exprs(buf, info, &info.remote_conds, true);
@@ -468,13 +468,15 @@ impl Out<'_> {
         }
     }
 
-    /// `deparseFromExprForRel`.
+    /// `deparseFromExprForRel`; `ig`: the target of a direct UPDATE or
+    /// DELETE (`ignore_rel`), left out with its join conditions.
     fn from(
         &mut self,
         buf: &mut String,
         info: &RelInfo,
         alias: bool,
         additional: &mut Vec<String>,
+        mut ig: Option<&mut Ignore>,
     ) {
         let (jointype, outer, inner, joinclauses, outer_sub, inner_sub) = match &info.kind {
             Kind::Base { table } => {
@@ -493,19 +495,53 @@ impl Out<'_> {
                 inner_sub,
             } => (*jointype, outer, inner, joinclauses, *outer_sub, *inner_sub),
         };
+        let mut clauses: &[Expr] = joinclauses;
+        let (mut o_target, mut i_target) = (false, false);
+        if let Some(g) = ig.as_deref_mut()
+            && info.relids.contains(&g.rti)
+        {
+            // the target's inner joins' conditions go to the WHERE clause;
+            // an outer join's non-nullable side it may be in (it can be
+            // swapped with the inner join below)
+            let is = |r: &RelInfo| matches!(r.kind, Kind::Base { .. }) && r.relids.contains(&g.rti);
+            o_target = is(outer);
+            i_target = is(inner);
+            let in_outer = outer.relids.contains(&g.rti);
+            match jointype {
+                JoinType::Inner => {
+                    g.conds.extend(clauses.iter().cloned());
+                    clauses = &[];
+                }
+                JoinType::Left | JoinType::Semi if in_outer && !o_target => {}
+                JoinType::Right if !in_outer && !i_target => {}
+                _ => g.ok = false,
+            }
+        }
         let mut add_o = Vec::new();
         let mut add_i = Vec::new();
         let mut o_sql = String::new();
-        self.range_tbl_ref(&mut o_sql, outer, outer_sub, &mut add_o);
+        if !o_target {
+            self.range_tbl_ref(&mut o_sql, outer, outer_sub, &mut add_o, ig.as_deref_mut());
+            if i_target {
+                buf.push_str(&o_sql);
+                additional.append(&mut add_o);
+                return;
+            }
+        }
         let mut i_sql = String::new();
-        self.range_tbl_ref(&mut i_sql, inner, inner_sub, &mut add_i);
+        self.range_tbl_ref(&mut i_sql, inner, inner_sub, &mut add_i, ig.as_deref_mut());
+        if o_target {
+            buf.push_str(&i_sql);
+            additional.append(&mut add_i);
+            return;
+        }
         if jointype == JoinType::Semi {
             let mut s = format!("EXISTS (SELECT NULL FROM {i_sql}");
-            if !joinclauses.is_empty() || !add_i.is_empty() {
+            if !clauses.is_empty() || !add_i.is_empty() {
                 s.push_str(" WHERE ");
-                self.exprs(&mut s, info, joinclauses, true);
+                self.exprs(&mut s, info, clauses, true);
                 for (k, c) in add_i.drain(..).enumerate() {
-                    if k > 0 || !joinclauses.is_empty() {
+                    if k > 0 || !clauses.is_empty() {
                         s.push_str(" AND ");
                     }
                     s.push_str(&c);
@@ -519,11 +555,11 @@ impl Out<'_> {
                 "({o_sql} {} JOIN {i_sql} ON ",
                 jointype_name(jointype)
             ));
-            if joinclauses.is_empty() {
+            if clauses.is_empty() {
                 buf.push_str("(TRUE)");
             } else {
                 buf.push('(');
-                self.exprs(buf, info, joinclauses, true);
+                self.exprs(buf, info, clauses, true);
                 buf.push(')');
             }
             buf.push(')');
@@ -539,9 +575,15 @@ impl Out<'_> {
         info: &RelInfo,
         sub: bool,
         add: &mut Vec<String>,
+        ig: Option<&mut Ignore>,
     ) {
         if !sub {
-            return self.from(buf, info, true, add);
+            return self.from(buf, info, true, add, ig);
+        }
+        if let Some(g) = ig
+            && info.relids.contains(&g.rti)
+        {
+            g.ok = false;
         }
         let cols = self.target(&info.relids);
         buf.push('(');
@@ -555,16 +597,73 @@ impl Out<'_> {
     }
 }
 
+/// The target of a direct UPDATE or DELETE over a join, as
+/// `deparseFromExprForRel` leaves it out: its range table index, the join
+/// conditions it moves to the WHERE clause (`ignore_conds`), and whether
+/// the join can be deparsed so (the target only inner-joined, not in a
+/// subquery).
+struct Ignore {
+    rti: usize,
+    conds: Vec<Expr>,
+    ok: bool,
+}
+
+/// `deparseDirectUpdateSql`/`deparseDirectDeleteSql`'s FROM (USING) list
+/// and WHERE clause of a direct modify of `rti` over join `info`; `None`
+/// if it can't be done so. ponytail: not with `$n` parameters.
+fn direct_from_where(
+    cx: &dyn Cx,
+    info: &RelInfo,
+    planner: &dyn Planner,
+    rti: usize,
+) -> Option<(String, String)> {
+    let mut params = Vec::new();
+    let mut out = Out {
+        cx,
+        exts: &info.o.extensions,
+        params: Some(&mut params),
+        marks: Vec::new(),
+        planner,
+    };
+    let mut g = Ignore {
+        rti,
+        conds: Vec::new(),
+        ok: true,
+    };
+    let mut from = String::new();
+    let mut additional = Vec::new();
+    out.from(&mut from, info, true, &mut additional, Some(&mut g));
+    if !g.ok {
+        return None;
+    }
+    let mut conds = info.remote_conds.clone();
+    conds.extend(g.conds);
+    let mut wh = String::new();
+    if !conds.is_empty() || !additional.is_empty() {
+        wh.push_str(" WHERE ");
+        out.exprs(&mut wh, info, &conds, true);
+        for (k, c) in additional.iter().enumerate() {
+            if k > 0 || !conds.is_empty() {
+                wh.push_str(" AND ");
+            }
+            wh.push_str(c);
+        }
+    }
+    params.is_empty().then_some((from, wh))
+}
+
 /// `postgresGetForeignPlan` of a join relation: `fdw_private` is (SQL,
 /// retrieved attnums (none), fetch_size, "", `$n` marks, relations, the
-/// output columns' types, the locking clause's length, subqueries).
+/// output columns' types, the locking clause's length, subqueries), then
+/// for a direct modify of the join's UPDATE/DELETE target: its range
+/// table index, FROM list and WHERE clause ([`direct_from_where`]).
 pub(super) fn plan(cx: &dyn Cx, info: &RelInfo, planner: &dyn Planner) -> fdw::RelPlan {
     let mut params = Vec::new();
     let d = select_sql(cx, info, planner, Some(&mut params));
     let types: Vec<String> = (d.tlist.iter())
         .map(|e| format!("{}:{}", e.typ(), e.typmod()))
         .collect();
-    let private = vec![
+    let mut private = vec![
         d.sql,
         String::new(),
         info.o.fetch_size.to_string(),
@@ -575,6 +674,14 @@ pub(super) fn plan(cx: &dyn Cx, info: &RelInfo, planner: &dyn Planner) -> fdw::R
         d.lock_len.to_string(),
         encode_subqs(&d.subqs),
     ];
+    // the target of an UPDATE or DELETE (locked FOR UPDATE): what a direct
+    // modify over this join sends (`postgresPlanDirectModify`)
+    let target = (info.locks.iter()).find(|l| l.1 == lock_clause(fdw::RowLock::Update));
+    if let Some(&(rti, _)) = target.filter(|_| info.relids.len() > 1 && params.is_empty())
+        && let Some((from, wh)) = direct_from_where(cx, info, planner, rti)
+    {
+        private.extend([rti.to_string(), from, wh]);
+    }
     fdw::RelPlan {
         local_quals: info.local_conds.clone(),
         private,

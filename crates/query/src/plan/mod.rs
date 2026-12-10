@@ -4816,20 +4816,43 @@ fn foreign_direct_plan(
     {
         p = c;
     }
-    let Plan::SeqScan {
-        scanrelid,
-        relid: srel,
-        qual,
-        sample: None,
-        fdw: Some(f),
-        ..
-    } = p
-    else {
-        return Ok(None);
+    // find_modifytable_subplan: the scan of the table, or a join of the
+    // wrapper's (scanrelid 0) including it
+    let (f, relids) = match p {
+        Plan::SeqScan {
+            scanrelid,
+            relid: srel,
+            qual,
+            sample: None,
+            fdw: Some(f),
+            ..
+        } if *scanrelid == rti && *srel == relid && qual.is_empty() => (f, None),
+        Plan::ForeignRel {
+            relids, qual, fdw, ..
+        } if relids.contains(&rti) && qual.is_empty() => (fdw, Some(relids)),
+        _ => return Ok(None),
     };
-    if *scanrelid != rti || *srel != relid || !qual.is_empty() || f.operation.is_some() {
+    if f.operation.is_some() {
         return Ok(None);
     }
+    let join = match relids {
+        Some(relids) => {
+            let mut rels = Vec::new();
+            for &r in relids {
+                let RteKind::Relation { relid, .. } = q.rte(r).kind else {
+                    return Ok(None);
+                };
+                rels.push((r, relid));
+            }
+            let ret: Vec<Expr> = q.returning_list.iter().map(|t| t.expr.clone()).collect();
+            let reltype = |r: usize| match q.rte(r).kind {
+                RteKind::Relation { relid, .. } => cat.rel(relid).map_or(0, |c| c.reltype),
+                _ => 0,
+            };
+            Some((rels, crate::fdw::direct_others(&reltype, rti, &ret)))
+        }
+        None => None,
+    };
     let attrs = cat.columns(relid);
     let set: Vec<(i16, &Expr)> = if q.command_type == CmdType::Update {
         (q.target_list.iter())
@@ -4861,18 +4884,44 @@ fn foreign_direct_plan(
     }
     used.sort_unstable();
     used.dedup();
+    let is_join = join.is_some();
     let d = crate::fdw::DirectRel {
         cat,
         relid,
+        rti,
         operation: q.command_type,
         set,
         returning: used,
         scan: &f.private,
         quals: &f.remote,
+        join,
     };
     let Some(private) = crate::fdw::routine_by_relid(cat, relid)?.plan_direct(&d)? else {
         return Ok(None);
     };
+    if let (true, Plan::ForeignRel { relids, cost, .. }) = (is_join, p) {
+        // (no local join plan: nothing is rechecked)
+        return Ok(Some(Plan::ForeignRel {
+            relid,
+            relids: relids.clone(),
+            layout: Vec::new(),
+            tlist: Vec::new(),
+            qual: Vec::new(),
+            fdw: Box::new(ForeignScan {
+                private,
+                exprs: f.exprs.clone(),
+                operation: Some(q.command_type),
+                remote: Vec::new(),
+                cost: None,
+                sorted: false,
+                keys: Vec::new(),
+                lock: "",
+                async_capable: false,
+            }),
+            cost: *cost,
+            outer: None,
+        }));
+    }
     Ok(Some(Plan::SeqScan {
         parallel: 0,
         scanrelid: rti,

@@ -1679,20 +1679,62 @@ fn start_rows<'c, 'p>(
         fdw: Some(f),
         relid: srel,
         ..
+    }
+    | Plan::ForeignRel {
+        fdw: f,
+        relid: srel,
+        ..
     } = &**child
         && f.operation.is_some()
     {
         // ExecInitForeignScan, ExecForeignScan of a direct modify: the
         // wrapper changes the rows, RETURNING reads what it sends back
+        // (of a join: the table's columns, then the other relations'
+        // ones, `direct_others`)
         crate::fdw::check_restricted(cx, *srel)?;
         let args = super::fdw_args(cx, f)?;
         let (n, got) =
             crate::fdw::routine_by_relid(cat, *srel)?.exec_direct(cx, *srel, &f.private, &args)?;
+        let others = match &**child {
+            Plan::ForeignRel { .. } => {
+                crate::fdw::direct_others(&|_| 0, *rti, returning)
+            }
+            _ => Vec::new(),
+        };
+        let width = layout.values().max().map_or(0, |m| m + 1);
         let mut rows = Vec::new();
+        // (a wrapper that fetched no columns: each row changed reads as
+        // all NULL, get_returning_data's ExecStoreAllNullTuple)
+        let mut got = got;
+        if !ret.is_empty() && got.is_empty() {
+            got = vec![Row::new(); n as usize];
+        }
         for mut r in got {
+            let vals = r.split_off(attrs.len().min(r.len()));
+            r.resize(attrs.len(), None);
             r.push(None);
             r.push(Some(Datum::from_oid(*srel)));
-            r.extend(std::iter::repeat_n(None, 2 * attrs.len() + 6));
+            for v in &extras {
+                let at = |k: (usize, i16)| {
+                    others.iter().position(|o| {
+                        matches!(o, Expr::Var(o) if (o.varno, o.varattno) == k)
+                    })
+                };
+                let val = match (at((v.varno, v.varattno)), at((v.varno, 0))) {
+                    (Some(i), _) => vals.get(i).cloned().flatten(),
+                    (None, Some(i)) => match vals.get(i).cloned().flatten() {
+                        Some(w) => super::record::deform_io(&cx.io, &w)?
+                            .vals
+                            .get(v.varattno as usize - 1)
+                            .cloned()
+                            .flatten(),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                r.push(val);
+            }
+            r.resize(width.max(r.len()), None);
             rows.push(
                 ret.iter()
                     .map(|e| e.eval(&r, cx, None))

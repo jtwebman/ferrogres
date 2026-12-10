@@ -835,16 +835,39 @@ pub struct ModifyRel<'a> {
 }
 
 /// An UPDATE or DELETE the wrapper may do itself (`PlanDirectModify`):
-/// one foreign table, its rows from one scan of it.
+/// one foreign table, its rows from one scan of it, or from one join the
+/// wrapper does ([`DirectRel::join`]: `UPDATE .. FROM`, `DELETE ..
+/// USING`).
 pub struct DirectRel<'a> {
     pub table: &'a ForeignTable,
+    /// The table's range table index (its [`Var::rti`]).
+    pub rti: usize,
     pub operation: Operation,
-    /// UPDATE: the columns SET and their new values.
+    /// UPDATE: the columns SET and their new values (of a join: they may
+    /// read the other relations' columns).
     pub set: &'a [(i16, Expr)],
+    /// The table's columns RETURNING reads (0: the whole row).
     pub returning: &'a [i16],
-    /// The scan's [`ForeignPlan::private`].
+    /// The scan's [`ForeignPlan::private`] (a join's: its
+    /// [`RelPlan::private`]).
     pub scan_private: &'a [String],
+    /// The scan's quals the wrapper checks (a join's conditions are the
+    /// wrapper's own, kept in its [`RelPlan::private`]).
     pub quals: &'a [Expr],
+    /// The rows come from a join of the wrapper's (`scanrelid == 0`).
+    pub join: Option<DirectJoin<'a>>,
+}
+
+/// The join a [`DirectRel`]'s rows come from.
+pub struct DirectJoin<'a> {
+    /// Its base relations (range table index, table), the target's
+    /// included.
+    pub relations: &'a [(usize, &'a ForeignTable)],
+    /// The other relations' columns RETURNING reads ([`Expr::Var`]s;
+    /// column 0: the whole row, a record). The rows
+    /// [`Fdw::begin_direct_modify`] returns have the table's columns, then
+    /// one value per entry of this (`fdw_scan_tlist`).
+    pub others: &'a [Expr],
 }
 
 /// `ForeignModifyState` (`ri_FdwState`). With a [`Self::batch_size`]
@@ -1005,7 +1028,9 @@ pub trait Fdw: Sync {
         Ok(None)
     }
     /// `BeginDirectModify` + `IterateDirectModify`: run it; the rows
-    /// changed and the rows RETURNING reads.
+    /// changed and the rows RETURNING reads (the table's columns; of a
+    /// join, then [`DirectJoin::others`]' values). No rows: none were
+    /// fetched, each row changed reads as all NULL.
     fn begin_direct_modify(
         &self,
         _cx: &dyn Cx,
