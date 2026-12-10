@@ -913,11 +913,13 @@ impl CatalogSnapshot {
             )
         });
         let loc = self.locator(c, index)?;
+        let atts: Vec<_> = self.columns(index).iter().map(|a| a.attr()).collect();
         Ok(BtIndex {
             loc,
             name: rel.relname.clone(),
             heap_name: heap.relname.clone(),
-            atts: self.columns(index).iter().map(|a| a.attr()).collect(),
+            shapes: storage::dbenc::index_shapes(c, loc.db, &atts),
+            atts,
             keys,
             unique: ind.indisunique,
             nulls_not_distinct: ind.indnullsnotdistinct,

@@ -353,7 +353,12 @@ impl CatalogSnapshot {
         // recurses through composite, array and range column types
         errors::check_stack_depth()?;
         let t = self.base_type(typid);
-        if let Some(o) = array::elem_ops(t) {
+        // strings and jsonb nested in arrays and rows compare like top-level
+        // ones in a database storing another encoding (P1-350b: the stored
+        // bytes, through collated_builtin / support)
+        let enc = types::mb::stored_differently(self.encoding());
+        let coll = (self.typ(t).filter(|_| enc)).map_or(0, |ty| ty.typcollation);
+        if let Some(o) = array::elem_ops(t).filter(|_| !enc) {
             return Ok(Support::from(o.cmp));
         }
         let none = || {
@@ -370,6 +375,9 @@ impl CatalogSnapshot {
         let p = self
             .amproc(opc.opcfamily, opc.opcintype, opc.opcintype, 1)
             .ok_or_else(none)?;
+        if let Some(s) = self.collated_builtin(p.amproc, coll) {
+            return Ok(s);
+        }
         self.cmp_support(p.amproc, t)?.ok_or_else(none)
     }
 
@@ -539,6 +547,10 @@ impl CatalogSnapshot {
             }
         }
         let dir = rows.then(|| self.record_dir());
+        // strings and jsonb by their stored bytes (P1-350b)
+        let enc = Some(self.encoding())
+            .filter(|e| types::mb::stored_differently(e))
+            .and_then(|e| types::encoded_array("btarraycmp", e));
         Support::cmp(move |a, b| {
             if let Some(d) = &dir
                 && d.row_elem(a).is_some()
@@ -549,7 +561,10 @@ impl CatalogSnapshot {
             }
             match tab.get(&array::elemtype(a.as_bytes())) {
                 Some(s) => s.compare(a, b),
-                None => array::array_cmp(a, b).map(|o| o as i32),
+                None => match &enc {
+                    Some(e) => e.compare(a, b),
+                    None => array::array_cmp(a, b).map(|o| o as i32),
+                },
             }
         })
     }

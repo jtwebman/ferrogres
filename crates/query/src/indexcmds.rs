@@ -1953,6 +1953,7 @@ fn index_info(
             fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
             deduplicate: true,
             enc: "UTF8",
+            shapes: None,
         };
         (bt, None)
     } else if is_gin {
@@ -1970,6 +1971,7 @@ fn index_info(
             fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
             deduplicate: true,
             enc: "UTF8",
+            shapes: None,
         };
         (bt, Some(g))
     } else {

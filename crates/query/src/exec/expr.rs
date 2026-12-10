@@ -602,6 +602,13 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             | "hashbpcharextended"
             | "hashname"
             | "hashnameextended"
+            | "jsonb_lt"
+            | "jsonb_le"
+            | "jsonb_gt"
+            | "jsonb_ge"
+            | "jsonb_cmp"
+            | "jsonb_hash"
+            | "jsonb_hash_extended"
     ) && types::mb::stored_differently(cat.encoding())
         && let Some(n) = super::funcs::native(&p.prosrc)
     {

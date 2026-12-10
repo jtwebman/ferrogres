@@ -49,7 +49,11 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
                 f(arr::cmp_items(&p, &q, &cmp)?)
             }));
         }
-        if arr::elem_ops(t).is_some() {
+        // orderings of strings and jsonb in a database storing another
+        // encoding: by the stored bytes (type_cmp, P1-350b)
+        let bytes_order =
+            !eq && contain.is_none() && types::mb::stored_differently(cx.io.cat.encoding());
+        if arr::elem_ops(t).is_some() && !bytes_order {
             if let Some((swap, all)) = contain {
                 let (p, q) = if swap { (y, x) } else { (x, y) };
                 return Ok(Some(Datum::from_bool(arr::array_contain_compare(

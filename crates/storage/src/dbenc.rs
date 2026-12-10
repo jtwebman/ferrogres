@@ -10,9 +10,9 @@
 //! of the relation's database through the cluster (cached in
 //! `Cluster::type_shapes`; a type created and used in the same transaction
 //! resolves too, a missing row is simply left UTF8).
-// ponytail: btree keys convert only the top-level text types (index tuples
-// of array/composite/jsonb columns stay UTF8), as do extension types
-// (citext) and tsquery.
+//
+// P1-350b: btree keys of such columns too ([`index_shapes`]).
+// ponytail: extension types (citext) and tsquery stay UTF8.
 
 use crate::heap::{HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple};
 use crate::{Attr, Cluster, Oid, Result};
@@ -38,8 +38,8 @@ pub enum Kind {
     Text,
     Jsonb,
     TsVector,
-    /// An array (element type in its header).
-    Array,
+    /// An array of this element type (also in its header).
+    Array(Oid),
     /// A composite: its columns, or `None` for `record` (blessed typmod).
     Row(Option<Arc<[Attr]>>),
 }
@@ -60,6 +60,44 @@ pub type Types<'a> = &'a dyn Fn(Oid) -> Option<Arc<Shape>>;
 /// For callers whose values have no nested types (index tuples).
 pub fn no_types(_: Oid) -> Option<Arc<Shape>> {
     None
+}
+
+/// The shapes of the index columns `atts` of database `db` and of the
+/// types nested in them, for [`index_types`]; `None` when no column needs
+/// them (top-level text converts without).
+pub type Shapes = Option<Arc<std::collections::HashMap<Oid, Arc<Shape>>>>;
+
+/// [`Shapes`] for an index of database `db` (P1-350b: btree keys of
+/// array/composite/jsonb columns stored in the database encoding).
+pub fn index_shapes(c: &Cluster, db: Oid, atts: &[Attr]) -> Shapes {
+    if !types::mb::stored_differently(of(c, db)) {
+        return None;
+    }
+    let mut m = std::collections::HashMap::new();
+    let mut todo: Vec<Oid> = (atts.iter())
+        .filter(|a| !a.byval && !is_text(a.typid) && a.typid != 0)
+        .map(|a| a.typid)
+        .collect();
+    while let Some(t) = todo.pop() {
+        if m.contains_key(&t) {
+            continue;
+        }
+        let Some(s) = shape(c, db, t) else { continue };
+        match &s.kind {
+            Kind::Array(e) => todo.push(*e),
+            Kind::Row(Some(a)) => todo.extend(a.iter().map(|a| a.typid).filter(|&t| t != 0)),
+            _ => {}
+        }
+        m.insert(t, s);
+    }
+    m.values()
+        .any(|s| !matches!(s.kind, Kind::Plain))
+        .then(|| Arc::new(m))
+}
+
+/// The type resolver of [`Shapes`].
+pub fn shapes_types(s: &Shapes) -> impl Fn(Oid) -> Option<Arc<Shape>> + '_ {
+    move |t| s.as_ref()?.get(&t).cloned()
 }
 
 /// The type resolver for database `db`.
@@ -180,7 +218,7 @@ fn read_shape(c: &Cluster, db: Oid, typid: Oid, depth: u32) -> Option<Shape> {
         _ => {}
     }
     base(if len == -1 && elem != 0 && typtype == b'b' {
-        Kind::Array
+        Kind::Array(elem)
     } else {
         Kind::Plain
     })
@@ -230,7 +268,7 @@ impl Cx<'_> {
                 },
             )?,
             Kind::TsVector => types::tsearch::tsvector::transcode(b, &|w| self.text(w))?,
-            Kind::Array => return self.array(b),
+            Kind::Array(_) => return self.array(b),
             Kind::Row(attrs) => return self.row(b, attrs.as_deref()),
         }))
     }

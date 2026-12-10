@@ -804,6 +804,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "hashbpcharextended" => Scalar(|cx, a| enc_hash(cx, "hashbpcharextended", a)),
         "hashname" => Scalar(|cx, a| enc_hash(cx, "hashname", a)),
         "hashnameextended" => Scalar(|cx, a| enc_hash(cx, "hashnameextended", a)),
+        // jsonb ordering and hashes of the stored bytes (P1-350b)
+        "jsonb_lt" => Scalar(|cx, a| enc_hash(cx, "jsonb_lt", a)),
+        "jsonb_le" => Scalar(|cx, a| enc_hash(cx, "jsonb_le", a)),
+        "jsonb_gt" => Scalar(|cx, a| enc_hash(cx, "jsonb_gt", a)),
+        "jsonb_ge" => Scalar(|cx, a| enc_hash(cx, "jsonb_ge", a)),
+        "jsonb_cmp" => Scalar(|cx, a| enc_hash(cx, "jsonb_cmp", a)),
+        "jsonb_hash" => Scalar(|cx, a| enc_hash(cx, "jsonb_hash", a)),
+        "jsonb_hash_extended" => Scalar(|cx, a| enc_hash(cx, "jsonb_hash_extended", a)),
         // matches src/backend/utils/adt/varlena.c md5_text
         "md5_text" => Scalar(|cx, a| {
             let b = types::mb::to_server(cx.io.cat.encoding(), bytes(&a[0]))?;

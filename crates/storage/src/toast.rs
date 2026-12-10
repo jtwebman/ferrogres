@@ -809,6 +809,7 @@ fn toast_btindex(
         fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
         deduplicate: true,
         enc: "UTF8",
+        shapes: None,
     })
 }
 

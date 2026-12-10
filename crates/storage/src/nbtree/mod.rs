@@ -135,6 +135,8 @@ pub struct BtIndex {
     pub deduplicate: bool,
     /// The encoding its text is stored in ([`crate::dbenc`], [`Cluster::db_encoding`]).
     pub enc: &'static str,
+    /// Types nested in its columns ([`crate::dbenc::index_shapes`]).
+    pub shapes: crate::dbenc::Shapes,
 }
 
 impl BtIndex {
@@ -145,7 +147,7 @@ impl BtIndex {
             &crate::dbenc::to_disk(
                 || self.enc,
                 None,
-                &crate::dbenc::no_types,
+                &crate::dbenc::shapes_types(&self.shapes),
                 &self.atts,
                 values,
             )?,
@@ -159,7 +161,7 @@ impl BtIndex {
         crate::dbenc::from_disk(
             || self.enc,
             None,
-            &crate::dbenc::no_types,
+            &crate::dbenc::shapes_types(&self.shapes),
             &self.atts,
             &mut v,
         )?;
