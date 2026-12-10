@@ -67,6 +67,7 @@ pub fn error(e: PgError) -> Error {
         level: match e.severity {
             Severity::Error | Severity::Fatal | Severity::Panic => Level::Error,
             Severity::Warning => Level::Warning,
+            Severity::Info => Level::Info,
             _ => Level::Notice,
         },
         code: SqlState(e.code.0),
@@ -99,6 +100,7 @@ pub fn host_error(e: Error) -> PgError {
         return Arc::try_unwrap(h).unwrap_or_else(|h| (*h).clone());
     }
     let severity = match e.level {
+        Level::Info => Severity::Info,
         Level::Notice => Severity::Notice,
         Level::Warning => Severity::Warning,
         Level::Error => Severity::Error,

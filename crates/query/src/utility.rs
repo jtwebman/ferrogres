@@ -698,7 +698,7 @@ pub(crate) fn reloptions(
         .filter(|d| d.defnamespace.is_none())
         .cloned()
         .collect();
-    reloptions_for(old, &main, reset, heap_option)
+    reloptions_for(old, &main, reset, &heap_option)
 }
 
 /// transformRelOptions' `validnsps` check for a table: only `toast`.
@@ -732,7 +732,7 @@ pub(crate) fn toast_reloptions(
             ..d.clone()
         })
         .collect();
-    reloptions_for(old, &toast, reset, |n| {
+    reloptions_for(old, &toast, reset, &|n| {
         heap_option(n).filter(|_| {
             !matches!(
                 n,
@@ -768,12 +768,15 @@ pub(crate) fn reloptions_create(defs: &[ast::DefElem]) -> Result<Vec<String>> {
     reloptions(&[], &rest, false)
 }
 
+/// What a relation kind knows of an option name: (kind, bounds).
+pub(crate) type OptionKind = dyn Fn(&str) -> Option<(u8, f64, f64)>;
+
 /// [`reloptions`] for the options `kind` knows (kind, bounds).
 pub(crate) fn reloptions_for(
     old: &[String],
     defs: &[ast::DefElem],
     reset: bool,
-    kind: fn(&str) -> Option<(u8, f64, f64)>,
+    kind: &OptionKind,
 ) -> Result<Vec<String>> {
     let mut out: Vec<String> = (old.iter())
         .filter(|o| {

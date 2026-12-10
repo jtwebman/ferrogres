@@ -266,6 +266,8 @@ pub struct CatalogSnapshot {
     builtins: HashMap<Oid, Builtin>,
     /// Strict functions on the extension API (not plain [`Builtin`]s).
     ext_strict: HashMap<Oid, Support>,
+    /// Index access method handlers on the extension API, by function OID.
+    ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm>,
     type_io: HashMap<Oid, TypeIo>,
     io_procs: HashMap<Oid, Oid>,
     /// Text search dictionaries and configurations, built on first use.
@@ -578,9 +580,9 @@ fn db_case_mode(d: &PgDatabase) -> types::CaseMode {
     }
 }
 
-/// Stands for contrib/bloom's access method in [`CatalogSnapshot::am_kind`]
-/// (it has no built-in OID).
-pub const BLOOM_AM_KIND: Oid = 9990;
+/// Stands for an access method of an extension (its handler is an
+/// [`ext::Function::IndexAm`]) in [`CatalogSnapshot::am_kind`].
+pub const EXT_AM_KIND: Oid = 9990;
 
 impl CatalogSnapshot {
     /// Load the catalogs of database `dbname` from a data folder.
@@ -918,6 +920,7 @@ impl CatalogSnapshot {
         };
         let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
         let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
+        let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm> = HashMap::new();
         for p in &r.proc {
             let f = if p.prolang == INTERNAL_LANGUAGE_ID {
                 types::builtin(&p.prosrc)
@@ -928,6 +931,10 @@ impl CatalogSnapshot {
                 match ext::lookup(contrib::LIBRARIES, ext_db, probin, &p.prosrc) {
                     Some(ext::Function::Strict(f)) => {
                         ext_strict.insert(p.oid, ext_strict_support(f));
+                        None
+                    }
+                    Some(ext::Function::IndexAm(a)) => {
+                        ext_am.insert(p.oid, a);
                         None
                     }
                     _ => None,
@@ -1075,6 +1082,7 @@ impl CatalogSnapshot {
             }),
             builtins,
             ext_strict,
+            ext_am,
             type_io,
             io_procs,
             ts: Default::default(),
@@ -1588,16 +1596,19 @@ impl CatalogSnapshot {
         let Some(a) = self.am(am).filter(|a| a.oid >= 16384) else {
             return am;
         };
-        // contrib/bloom's handler (a C function in the module)
-        if self
-            .proc(a.amhandler)
-            .is_some_and(|p| p.prosrc == "blhandler")
-        {
-            return BLOOM_AM_KIND;
+        if self.ext_am.contains_key(&a.amhandler) {
+            return EXT_AM_KIND;
         }
         (self.rows.am.iter())
             .find(|b| b.oid < 16384 && b.amhandler == a.amhandler)
             .map_or(am, |b| b.oid)
+    }
+    /// The extension's index access method `am` is (`GetIndexAmRoutineByAmId`
+    /// of an [`EXT_AM_KIND`]).
+    pub fn index_am(&self, am: Oid) -> Option<&'static dyn ext::indexam::IndexAm> {
+        self.am(am)
+            .and_then(|a| self.ext_am.get(&a.amhandler))
+            .copied()
     }
     /// [`Self::am_kind`] of a relation's `relam` (0 when the relation is gone).
     pub fn rel_am(&self, relid: Oid) -> Oid {

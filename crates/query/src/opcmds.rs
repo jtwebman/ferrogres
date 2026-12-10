@@ -1204,8 +1204,20 @@ fn am_props(cx: &Cx, am: Oid) -> Result<AmProps> {
             storage: true,
             ..p(0, 7, 7, false, false)
         }),
-        // bloom: BLOOM_NSTRATEGIES, BLOOM_NPROC, BLOOM_OPTIONS_PROC
-        catalog::BLOOM_AM_KIND => Ok(p(1, 2, 2, false, false)),
+        catalog::EXT_AM_KIND => {
+            let f = (cx.cat.index_am(am).map(|a| a.flags())).unwrap_or_default();
+            Ok(AmProps {
+                canorderbyop: f.canorderbyop,
+                storage: f.storage,
+                ..p(
+                    f.strategies.into(),
+                    f.support.into(),
+                    f.optsprocnum.into(),
+                    f.canorder,
+                    f.canhash,
+                )
+            })
+        }
         _ => Err(not_supported("operator classes for this access method")),
     }
 }

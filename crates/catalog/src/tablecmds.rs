@@ -1607,11 +1607,8 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::brin::build_empty(x.cluster(), new, storage::Fork::Init, ppr)?;
             }
-        } else if index && am == crate::BLOOM_AM_KIND {
-            self.bloom_build_empty(x, relid, new, storage::Fork::Main)?;
-            if rel.relpersistence == b'u' {
-                self.bloom_build_empty(x, relid, new, storage::Fork::Init)?;
-            }
+        } else if index && am == crate::EXT_AM_KIND {
+            // an extension's: the caller builds it (ambuild, ambuildempty)
         } else if index && am == storage::spgist::SPGIST_AM_OID {
             storage::spgist::insert::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {
@@ -1736,6 +1733,10 @@ impl CatalogSnapshot {
         for i in self.indexes_of(relid) {
             let loc = self.locator(c, i.indexrelid)?;
             x.truncate_storage(loc)?;
+            // an extension's access method: the caller builds it (ambuild)
+            if self.rel_am(i.indexrelid) == crate::EXT_AM_KIND {
+                continue;
+            }
             let all = self.index_allequalimage(i.indexrelid);
             heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, all))?;
         }

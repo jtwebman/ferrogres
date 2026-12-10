@@ -150,6 +150,31 @@
 //! extension's, as for pageinspect.
 //! [`Cx::superuser`] is `superuser()`.
 //!
+//! **Index access methods** ([`indexam`]): upstream's `IndexAmRoutine` as
+//! the [`indexam::IndexAm`] trait, registered as [`Function::IndexAm`]
+//! under the handler symbol (`blhandler`; `CREATE ACCESS METHOD ... TYPE
+//! INDEX HANDLER` binds it). [`indexam::Flags`] are the counts and
+//! capability flags (`amstrategies`, `amcanunique`, `amcanmulticol`,
+//! `ampredlocks`, ...), read by `CREATE INDEX`, `CREATE OPERATOR CLASS`,
+//! `pg_index*_has_property` and SSI. Methods: `options` (int reloptions:
+//! `add_int_reloption`, checked by the server), `build` (the heap rows'
+//! TIDs and column values), `build_empty` (the init fork), `insert`,
+//! `bulk_delete`/`vacuum_cleanup` ([`indexam::VacuumStats`]),
+//! `cost_estimate` (the planner's `genericcostestimate` through
+//! [`indexam::CostCx`]), `validate` (`amvalidate`: INFO reports, catalogs
+//! read with [`Cx::query`], [`Cx::is_binary_coercible`]) and `begin_scan`
+//! to an [`indexam::IndexScan`] (`rescan` with [`indexam::ScanKey`]s,
+//! `get_bitmap`; dropping it ends the scan). Each call gets an
+//! [`indexam::IndexRelation`]: the relation, its reloptions,
+//! `index_getprocinfo` ([`indexam::Procedure`]), the buffers (read a copy,
+//! lock/unlock, extend, the free space map, a bulk-read ring, interrupts)
+//! and page writes as stock's generic WAL ([`indexam::GenericXLog`]:
+//! deltas or full images, replayed by stock and by us), so an AM with
+//! the original's page layout keeps the data folder stock-compatible.
+//! Page helpers: [`storage::page_init`] and friends. The server runs bitmap
+//! scans only (no `amgettuple`, ordered or index-only scans, array or NULL
+//! keys, parallelism): enough for bloom, the shape for ivfflat/hnsw later.
+//!
 //! # Not yet (P8-3, P8-4, sketch)
 //! - Hooks and FDWs: traits registered on the [`Registry`]: `ExplainHook`
 //!   (per-node extra lines, `EXPLAIN (option)` handlers: pg_overexplain),
@@ -160,8 +185,9 @@
 //!   SCHEMA`) for file_fdw and postgres_fdw, on the query runner (dblink
 //!   too; they will want its cursors and a client connection kept per
 //!   session).
-//! - More storage: an index-AM trait for bloom, table-sample methods
-//!   (tsm_system_rows/time).
+//! - More storage: table-sample methods (tsm_system_rows/time); for
+//!   index AMs, `amgettuple` (index and index-only scans), ordering
+//!   operators and the planner reading the AM's flags (ivfflat/hnsw).
 
 use std::any::Any;
 use std::fmt;
@@ -170,6 +196,7 @@ use std::sync::Arc;
 pub mod datetime;
 #[doc(hidden)]
 pub mod host;
+pub mod indexam;
 pub mod storage;
 pub mod tsearch;
 
@@ -317,6 +344,7 @@ pub mod sqlstate {
 /// How bad a report is (`elevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    Info,
     Notice,
     Warning,
     Error,
@@ -689,6 +717,10 @@ pub trait Cx {
     /// `format_type_with_typemod` (`-1`: no typmod), for messages.
     fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
         "???".into()
+    }
+    /// `IsBinaryCoercible` (amvalidate's signature checks).
+    fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
+        src == target
     }
 
     // The calling set-returning function.
@@ -1320,6 +1352,8 @@ pub enum Function {
     TsInit(tsearch::TemplateInit),
     /// A trigger function (`RETURNS trigger`).
     Trigger(TriggerFn),
+    /// An index access method's handler (`RETURNS index_am_handler`).
+    IndexAm(&'static dyn indexam::IndexAm),
 }
 
 /// The symbols of one library, for one database.

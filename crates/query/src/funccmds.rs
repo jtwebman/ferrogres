@@ -377,6 +377,13 @@ impl ext::Cx for ExtCx<'_, '_> {
         crate::analyze::format_type_with_typemod(&acx, typ, typmod)
     }
 
+    fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
+        match self.io {
+            Some(io) => io.cat.is_binary_coercible(src, target),
+            None => src == target,
+        }
+    }
+
     fn result_columns(&self) -> ext::Result<Vec<ext::Column>> {
         let col = |(name, typid, typmod)| ext::Column {
             name,
@@ -492,7 +499,7 @@ impl ext::Cx for ExtCx<'_, '_> {
 
 const _: () = assert!(storage::BLCKSZ == ext::storage::BLCKSZ);
 
-fn fork(f: ext::storage::Fork) -> storage::Fork {
+pub(crate) fn fork(f: ext::storage::Fork) -> storage::Fork {
     use ext::storage::Fork as F;
     match f {
         F::Main => storage::Fork::Main,
@@ -561,39 +568,45 @@ impl<'b> ExtCx<'_, 'b> {
     }
 }
 
+/// `relation_open(oid)` as the extension API has it.
+pub(crate) fn relation(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    oid: Oid,
+) -> Result<ext::storage::Relation> {
+    let r = cat.rel(oid).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "could not open relation with OID %u", oid
+        )
+    })?;
+    let loc = if matches!(r.relkind, b'r' | b'i' | b'S' | b't' | b'm') {
+        Some(locator(&cat.locator(c, oid)?))
+    } else {
+        None
+    };
+    Ok(ext::storage::Relation {
+        oid,
+        name: r.relname.clone(),
+        relkind: r.relkind,
+        relam: r.relam,
+        frozenxid: r.relfrozenxid,
+        minmxid: r.relminmxid,
+        toastrelid: r.reltoastrelid,
+        index: cat.index(oid).map(|i| ext::storage::Index {
+            heap: i.indrelid,
+            valid: i.indisvalid,
+            nkeyatts: i.indnkeyatts as usize,
+            unique: i.indisunique,
+            nulls_not_distinct: i.indnullsnotdistinct,
+        }),
+        locator: loc,
+    })
+}
+
 impl ext::storage::Storage for ExtCx<'_, '_> {
     fn relation(&self, oid: Oid) -> ext::Result<ext::storage::Relation> {
-        ext::host::result((|| {
-            let cat = self.io()?.cat;
-            let r = cat.rel(oid).ok_or_else(|| {
-                error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "could not open relation with OID %u", oid
-                )
-            })?;
-            let loc = if matches!(r.relkind, b'r' | b'i' | b'S' | b't' | b'm') {
-                Some(locator(&cat.locator(self.cluster()?, oid)?))
-            } else {
-                None
-            };
-            Ok(ext::storage::Relation {
-                oid,
-                name: r.relname.clone(),
-                relkind: r.relkind,
-                relam: r.relam,
-                frozenxid: r.relfrozenxid,
-                minmxid: r.relminmxid,
-                toastrelid: r.reltoastrelid,
-                index: cat.index(oid).map(|i| ext::storage::Index {
-                    heap: i.indrelid,
-                    valid: i.indisvalid,
-                    nkeyatts: i.indnkeyatts as usize,
-                    unique: i.indisunique,
-                    nulls_not_distinct: i.indnullsnotdistinct,
-                }),
-                locator: loc,
-            })
-        })())
+        ext::host::result((|| relation(self.io()?.cat, self.cluster()?, oid))())
     }
 
     fn attributes(

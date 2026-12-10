@@ -2803,7 +2803,7 @@ fn exec_cmd<'a>(
                 .filter(|o| !o.starts_with("pg_attver="))
                 .cloned()
                 .collect();
-            crate::utility::reloptions_for(&user, &[], false, |n| match n {
+            crate::utility::reloptions_for(&user, &[], false, &|n| match n {
                 "n_distinct" | "n_distinct_inherited" => Some((b'r', -1.0, f64::MAX)),
                 _ => None,
             })?;
@@ -2879,19 +2879,20 @@ fn exec_cmd<'a>(
                 b'i' | b'I' => {
                     use storage::{brin, gin, gist, hash, spgist};
                     let am = tab.cur.rel_am(relid);
+                    let ext = crate::extam::am_of(&tab.cur, relid).map(crate::extam::option_kind);
                     crate::utility::reloptions_for(
                         &have,
                         &defs,
                         reset,
-                        match am {
-                            gin::GIN_AM_OID => crate::indexcmds::gin_option,
-                            gist::GIST_AM_OID => crate::indexcmds::gist_option,
-                            hash::HASH_AM_OID | spgist::SPGIST_AM_OID => {
-                                crate::indexcmds::hash_option
+                        match (am, &ext) {
+                            (_, Some(o)) => o,
+                            (gin::GIN_AM_OID, _) => &crate::indexcmds::gin_option,
+                            (gist::GIST_AM_OID, _) => &crate::indexcmds::gist_option,
+                            (hash::HASH_AM_OID | spgist::SPGIST_AM_OID, _) => {
+                                &crate::indexcmds::hash_option
                             }
-                            brin::BRIN_AM_OID => crate::indexcmds::brin_option,
-                            catalog::BLOOM_AM_KIND => crate::indexcmds::bloom_option,
-                            _ => crate::indexcmds::btree_option,
+                            (brin::BRIN_AM_OID, _) => &crate::indexcmds::brin_option,
+                            _ => &crate::indexcmds::btree_option,
                         },
                     )?
                 }
@@ -4045,10 +4046,12 @@ pub(crate) fn truncate(
         (ctx.session.stats.borrow_mut()).count_truncate(relid, ctx.xact.nest_level() + 1);
         if files_are_new(ctx, relid) {
             cur.truncate_in_place(ctx.xact, relid)?;
+            crate::extam::truncate(&cur, ctx.xact, relid)?;
         } else {
             let loc = cur.locator(ctx.xact.cluster(), relid)?;
             storage::predicate::check_table_conflict_in(ctx.xact, &loc)?;
             cur = cur.truncate_new_files(ctx.xact, relid)?;
+            crate::extam::truncate(&cur, ctx.xact, relid)?;
             note_new_files(ctx, relid)?;
         }
         ctx.xact.command_counter_increment()?;
@@ -4374,6 +4377,7 @@ pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
         heap_truncate_check_fks(ctx.catalog, &truncate, true)?;
         for &relid in &truncate {
             ctx.catalog.truncate_in_place(x, relid)?;
+            crate::extam::truncate(ctx.catalog, x, relid)?;
         }
         x.command_counter_increment()?;
     }

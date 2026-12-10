@@ -70,7 +70,7 @@ pub(crate) fn alter_view_options(
     if !reset {
         view_options(defs)?;
     }
-    let opts = crate::utility::reloptions_for(have, defs, reset, |n| {
+    let opts = crate::utility::reloptions_for(have, defs, reset, &|n| {
         matches!(n, "security_barrier" | "security_invoker" | "check_option")
             .then_some((b's', 0.0, 0.0))
     })?;

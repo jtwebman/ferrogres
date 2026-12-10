@@ -113,15 +113,6 @@ pub(crate) fn hash_option(name: &str) -> Option<(u8, f64, f64)> {
     (name == "fillfactor").then_some((b'i', 10.0, 100.0))
 }
 
-/// contrib/bloom's reloptions (blutils.c `_PG_init`): `length`, `col1`..`col32`.
-pub(crate) fn bloom_option(name: &str) -> Option<(u8, f64, f64)> {
-    if name == "length" {
-        return Some((b'i', 1.0, 4096.0));
-    }
-    let n: usize = name.strip_prefix("col")?.parse().ok()?;
-    ((1..=32).contains(&n) && name == format!("col{n}")).then_some((b'i', 1.0, 4095.0))
-}
-
 /// GIN reloptions (reloptions.c, `RELOPT_KIND_GIN`).
 pub(crate) fn gin_option(name: &str) -> Option<(u8, f64, f64)> {
     Some(match name {
@@ -537,7 +528,10 @@ pub(crate) fn define_index_with(
     let hash = kind == storage::hash::HASH_AM_OID;
     let spgist = kind == storage::spgist::SPGIST_AM_OID;
     let brin = kind == crate::brinutil::BRIN_AM_OID;
-    let bloom = kind == catalog::BLOOM_AM_KIND;
+    // an extension's access method: its IndexAmRoutine
+    let ext_am = cat.index_am(am_oid);
+    let ext = ext_am.map(|a| a.flags());
+    let bloom = ext.is_some();
     if kind != crate::analyze::BTREE_AM_OID && !gin && !gist && !hash && !spgist && !brin && !bloom
     {
         return Err(not_supported(
@@ -552,7 +546,8 @@ pub(crate) fn define_index_with(
             errors::args![am],
         )
     };
-    if exclusion && gin {
+    // DefineIndex: exclusion needs amgettuple
+    if exclusion && (gin || bloom) {
         return Err(no_support(
             "access method \"%s\" does not support exclusion constraints",
         ));
@@ -581,13 +576,13 @@ pub(crate) fn define_index_with(
                 errors::args![am],
             )
         };
-        if stmt.unique {
+        if stmt.unique && ext.is_none_or(|f| !f.canunique) {
             return Err(no("access method \"%s\" does not support unique indexes"));
         }
-        if !spgist && !stmt.index_including_params.is_empty() {
+        if !spgist && ext.is_none_or(|f| !f.caninclude) && !stmt.index_including_params.is_empty() {
             return Err(no("access method \"%s\" does not support included columns"));
         }
-        if (hash || spgist) && nkey > 1 {
+        if (hash || spgist || ext.is_some_and(|f| !f.canmulticol)) && nkey > 1 {
             return Err(no(
                 "access method \"%s\" does not support multicolumn indexes",
             ));
@@ -624,22 +619,23 @@ pub(crate) fn define_index_with(
         }
         None => None,
     };
+    let ext_option = ext_am.map(crate::extam::option_kind);
     let options = reloptions_for(
         &[],
         &stmt.options,
         false,
-        if gin {
-            gin_option
+        if let Some(o) = &ext_option {
+            o
+        } else if gin {
+            &gin_option
         } else if gist {
-            gist_option
+            &gist_option
         } else if hash || spgist {
-            hash_option
+            &hash_option
         } else if brin {
-            brin_option
-        } else if bloom {
-            bloom_option
+            &brin_option
         } else {
-            btree_option
+            &btree_option
         },
     )?;
     // ComputeIndexAttrs
@@ -852,7 +848,7 @@ pub(crate) fn define_index_with(
                     o.opcname.as_str()
                 ));
             }
-            if gin || gist || hash || spgist || brin || bloom {
+            if gin || gist || hash || spgist || brin || ext.is_some_and(|f| !f.canorder) {
                 let no = |m: &'static str| {
                     let e = PgError::new(
                         errors::Severity::Error,
@@ -1233,7 +1229,7 @@ fn opclass_options(
             ));
         }
     }
-    let out = crate::utility::reloptions_for(&[], defs, false, kind)?;
+    let out = crate::utility::reloptions_for(&[], defs, false, &kind)?;
     if proc == "ltree_gist_options" {
         // ltree_gist_relopts_validator
         let bad = out.iter().any(|o| {
@@ -1790,8 +1786,8 @@ pub(crate) struct IndexInfo {
     pub spgist: Option<storage::spgist::SpgIndex>,
     /// A BRIN index's state (`bt` then only names the index).
     pub brin: Option<crate::brinutil::BrinDesc>,
-    /// A bloom index's state (`bt` then only names the index).
-    pub bloom: Option<crate::bloomutil::BloomInfo>,
+    /// An extension access method's index (`bt` then only names the index).
+    pub ext: Option<&'static dyn ext::indexam::IndexAm>,
     /// An exclusion constraint's operators (`ii_ExclusionOps`).
     excl: Option<Excl>,
     /// The index's pg_class OID.
@@ -1886,15 +1882,18 @@ fn index_info(
     } else {
         None
     };
-    let bloom = if cat.rel_am(index) == catalog::BLOOM_AM_KIND {
-        Some(crate::bloomutil::bloom_index(cat, c, index)?)
-    } else {
-        None
+    let ext = crate::extam::am_of(cat, index);
+    let ext_named = match ext {
+        Some(_) => Some((
+            cat.locator(c, index)?,
+            cat.rel(index).map_or(String::new(), |r| r.relname.clone()),
+        )),
+        None => None,
     };
     let named = gist
         .as_ref()
         .map(|g| (g.loc, g.name.clone()))
-        .or_else(|| bloom.as_ref().map(|b| (b.ix.loc, b.ix.name.clone())))
+        .or(ext_named)
         .or_else(|| brin.as_ref().map(|b| (b.ix.loc, b.ix.name.clone())))
         .or_else(|| hash.as_ref().map(|h| (h.ix.loc, h.ix.name.clone())))
         .or_else(|| spgist.as_ref().map(|s| (s.loc, s.name.clone())));
@@ -2046,7 +2045,7 @@ fn index_info(
         hash,
         spgist,
         brin,
-        bloom,
+        ext,
         schema,
         deferred: !ind.indimmediate,
         cols: ix_cols,
@@ -2429,10 +2428,8 @@ fn insert_entries_of<'i>(
             b.insert(cx, &values, tid)?;
             continue;
         }
-        if let Some(b) = &ix.bloom {
-            let sign = crate::bloomutil::signature(b, &values)?;
-            storage::predicate::check_conflict_in(cx.xact, &b.ix.loc, None, None)?;
-            storage::bloom::insert(cx.xact, &b.ix, &sign, tid)?;
+        if let Some(am) = ix.ext {
+            crate::extam::insert(cx, am, ix.oid, &values, tid)?;
             continue;
         }
         if let Some(h) = &ix.hash {
@@ -2753,7 +2750,7 @@ pub(crate) fn build_index(
     let mut gin_rows = Vec::new();
     let mut gist_rows = Vec::new();
     let mut hash_rows = Vec::new();
-    let mut bloom_rows = Vec::new();
+    let mut ext_rows = Vec::new();
     let mut spgist_rows = Vec::new();
     let mut brin_rows = Vec::new();
     let mut live = Vec::new();
@@ -2781,10 +2778,7 @@ pub(crate) fn build_index(
                     }),
                     None if info.spgist.is_some() => spgist_rows.push((tid, values)),
                     None if info.brin.is_some() => brin_rows.push((tid, values)),
-                    None if info.bloom.is_some() => {
-                        let b = info.bloom.as_ref().unwrap();
-                        bloom_rows.push((tid, crate::bloomutil::signature(b, &values)?));
-                    }
+                    None if info.ext.is_some() => ext_rows.push((tid, values)),
                     None if info.hash.is_some() => {
                         if let Some(Some(v)) = values.first() {
                             let h = &info.hash.as_ref().unwrap().hash;
@@ -2825,10 +2819,7 @@ pub(crate) fn build_index(
             let n = c.nblocks(heap_loc)?;
             info.brin.as_ref().unwrap().build(&ecx, brin_rows, n)?
         }
-        _ if info.bloom.is_some() => {
-            let b = info.bloom.as_ref().unwrap();
-            storage::bloom::build(x, &b.ix, &b.opts, bloom_rows.into_iter())? as f64
-        }
+        _ if info.ext.is_some() => crate::extam::build(cat, x, info.ext.unwrap(), index, ext_rows)?,
         _ if info.spgist.is_some() => {
             storage::spgist::insert::build(x, info.spgist.as_ref().unwrap(), spgist_rows)?
         }

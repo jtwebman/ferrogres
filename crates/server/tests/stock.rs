@@ -10818,6 +10818,93 @@ fn brin_wal_recovery() {
     }
 }
 
+/// P8-4d: contrib/bloom on the extension API (`sql/bloom_wal.sql`) after a
+/// checkpoint, then a crash: stock recovers ferrogres's generic WAL and
+/// ferrogres stock's (`-m immediate`), and both scan
+/// (`sql/bloom_wal_check.sql`) as a stock that ran cleanly. The generic
+/// records (deltas and images) are stock's, as `pg_waldump` shows them.
+#[test]
+fn bloom_wal_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut ours, stock_crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, false, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let c = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+    });
+    let mut stock_crashed = stock_crashed;
+    let mut starts = Vec::new();
+    for s in [&ours, &stock_crashed, &clean] {
+        let out = s.psql(&[
+            "-q",
+            "-c",
+            "create extension bloom",
+            "-c",
+            "create unlogged table blu (i int4, t text)",
+            "-c",
+            "create index blu_idx on blu using bloom (i, t)",
+            "-c",
+            "checkpoint",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let data = s.dir.join("data");
+        starts.push(controldata(&bin, &data, "Latest checkpoint location"));
+        let out = s.psql(&["-q", "-f", "bloom_wal.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    // the generic records of the same work, stock's and ours
+    let generic = |s: &Server, start: &str| -> String {
+        (waldump(&bin, &s.dir.join("data"), start).lines())
+            .filter(|l| l.split_whitespace().nth(1) == Some("Generic"))
+            .map(|l| {
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                format!("{lens}\n")
+            })
+            .collect()
+    };
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock_crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let (want, got) = (
+        generic(&stock_crashed, &starts[1]),
+        generic(&ours, &starts[0]),
+    );
+    assert!(want.lines().count() > 20, "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    restart(&bin, &mut stock_crashed, false);
+    let check = |s: &Server| s.psql(&["-f", "bloom_wal_check.sql"]);
+    let want = check(&clean);
+    assert!(
+        !want.contains("ERROR") && want.contains("Bitmap Index Scan on bl_idx"),
+        "{want}"
+    );
+    for s in [&ours, &stock_crashed] {
+        let got = check(s);
+        assert!(
+            want == got,
+            "{}: {}",
+            s.dir.display(),
+            first_diff(&want, &got)
+        );
+    }
+}
+
 /// `sql/wal_check.sql` without its amcheck part (which creates the
 /// extension), and that part followed by `drop extension amcheck`.
 fn wal_check_ours() -> (String, String) {

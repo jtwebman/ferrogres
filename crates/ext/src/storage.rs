@@ -20,6 +20,36 @@ pub const BLCKSZ: usize = 8192;
 /// A copy of one block.
 pub type Page = Box<[u8; BLCKSZ]>;
 
+/// `SizeOfPageHeaderData`.
+pub const PAGE_HEADER_SIZE: usize = 24;
+
+/// `PageInit`: an empty page with `special` bytes (MAXALIGNed) of special
+/// space at its end.
+pub fn page_init(p: &mut [u8], special: usize) {
+    let upper = (BLCKSZ - special.next_multiple_of(8)) as u16;
+    p[..BLCKSZ].fill(0);
+    p[12..14].copy_from_slice(&(PAGE_HEADER_SIZE as u16).to_le_bytes());
+    p[14..16].copy_from_slice(&upper.to_le_bytes());
+    p[16..18].copy_from_slice(&upper.to_le_bytes());
+    // PageSetPageSizeAndVersion(BLCKSZ, PG_PAGE_LAYOUT_VERSION)
+    p[18..20].copy_from_slice(&(BLCKSZ as u16 | 4).to_le_bytes());
+}
+
+/// `PageIsNew`: never initialized (`pd_upper` 0).
+pub fn page_is_new(p: &[u8]) -> bool {
+    p[14..16] == [0, 0]
+}
+
+/// `pd_lower`.
+pub fn page_lower(p: &[u8]) -> u16 {
+    u16::from_le_bytes([p[12], p[13]])
+}
+
+/// Set `pd_lower`.
+pub fn set_page_lower(p: &mut [u8], lower: u16) {
+    p[12..14].copy_from_slice(&lower.to_le_bytes());
+}
+
 /// A relation fork (`ForkNumber`; `as u8` is upstream's number).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fork {
