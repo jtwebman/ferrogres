@@ -9314,6 +9314,120 @@ fn limited_execute() {
     assert_eq!(a, run(&ours));
 }
 
+/// P1-19: binary-format Bind parameters (int2/4/8, float8, numeric, text,
+/// bytea, bool, date, timestamptz, uuid, int4[], a domain, NULL, mixed text
+/// and binary formats) and the error cases: messages like stock's.
+#[test]
+fn bind_binary_params() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        F::Query("CREATE DOMAIN posint AS int4 CHECK (VALUE > 0)".into())
+            .write(&mut s)
+            .unwrap();
+        until_ready(&mut r);
+        let arr: Vec<u8> = [1i32, 0, 23, 3, 1]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .chain(
+                [4i32, 10, 4, 20, -1, 4, 30]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes()),
+            )
+            .collect();
+        // (parameter types, formats, values)
+        type Case<'a> = (&'a [u32], Vec<i16>, Vec<Option<Vec<u8>>>);
+        let v = |b: &[u8]| Some(b.to_vec());
+        let cases: Vec<Case> = vec![
+            (&[21], vec![1], vec![v(&(-7i16).to_be_bytes())]),
+            (&[23], vec![1], vec![v(&123456i32.to_be_bytes())]),
+            (&[20], vec![1], vec![v(&(-(1i64 << 40)).to_be_bytes())]),
+            (&[701], vec![1], vec![v(&1.5f64.to_be_bytes())]),
+            (
+                &[1700],
+                vec![1],
+                vec![v(&[0, 2, 0, 0, 0, 0, 0, 2, 0, 123, 0x11, 0x94])],
+            ),
+            (&[25], vec![1], vec![v("héllo".as_bytes())]),
+            (&[17], vec![1], vec![v(&[0, 1, 0xff, 0x5c])]),
+            (&[16], vec![1], vec![v(&[1])]),
+            (&[1082], vec![1], vec![v(&366i32.to_be_bytes())]),
+            (&[1184], vec![1], vec![v(&86400000000i64.to_be_bytes())]),
+            (&[2950], vec![1], vec![v(&(0..16).collect::<Vec<u8>>())]),
+            (&[1007], vec![1], vec![v(&arr)]),
+            (&[0], vec![1], vec![v(b"text")]),
+            // domains: recv of the base type, then the constraint
+            (&[0], vec![1], vec![v(&5i32.to_be_bytes())]),
+            (&[0], vec![1], vec![v(&(-5i32).to_be_bytes())]),
+            (&[23], vec![1], vec![None]),
+            (
+                &[23, 25, 701],
+                vec![1, 0, 1],
+                vec![v(&5i32.to_be_bytes()), v(b"txt"), v(&2.5f64.to_be_bytes())],
+            ),
+            (&[23, 25, 23], vec![0, 1], vec![v(b"1"), v(b"a"), v(b"2")]),
+            (&[23, 25, 23], vec![1, 0], vec![None, None, None]),
+            (&[23, 25], vec![1], vec![v(&1i32.to_be_bytes()), v(b"x")]),
+            (&[23], vec![2], vec![v(b"1")]),
+            // bad lengths and contents
+            (&[23], vec![1], vec![v(&[0, 0, 1])]),
+            (&[23], vec![1], vec![v(&[0, 0, 0, 0, 1])]),
+            (&[16], vec![1], vec![v(&[1, 1])]),
+            (&[1007], vec![1], vec![v(&[0, 0])]),
+            (&[2950], vec![1], vec![v(&[1, 2, 3])]),
+            (&[25], vec![1], vec![v(&[0xff, 0xfe])]),
+            (&[23, 23], vec![0, 1], vec![v(b"1"), v(&[1])]),
+        ];
+        let mut out = Vec::new();
+        for (types, fmts, vals) in cases {
+            let n = vals.len().max(types.len());
+            let dom = vals.len() == 1
+                && types == [0]
+                && fmts == [1]
+                && vals[0].as_ref().is_some_and(|b| b.len() == 4);
+            let q = (1..=n)
+                .map(|i| format!("${i}{}", if dom { "::posint" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msgs = [
+                F::Parse {
+                    name: vec![],
+                    query: format!("SELECT {q}").into_bytes(),
+                    param_types: types.to_vec(),
+                },
+                F::Bind {
+                    portal: vec![],
+                    statement: vec![],
+                    param_formats: fmts,
+                    params: vals,
+                    result_formats: vec![],
+                },
+                F::Execute {
+                    portal: vec![],
+                    max_rows: 0,
+                },
+                F::Sync,
+            ];
+            for m in msgs {
+                m.write(&mut s).unwrap();
+            }
+            out.extend(until_ready(&mut r).into_iter().map(comparable));
+        }
+        out
+    };
+    let a = run(&stock);
+    assert!(
+        a.iter().filter(|m| matches!(m, B::DataRow(_))).count() > 12,
+        "{a:?}"
+    );
+    assert_eq!(a, run(&ours));
+}
+
 /// P1-98: protocol portals and SQL cursors share one name space (Bind and
 /// DECLARE collide, CLOSE ALL and CLOSE name reach protocol portals), and
 /// binary results of reg* types are sent through the extended protocol,
