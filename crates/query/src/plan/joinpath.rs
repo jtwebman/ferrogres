@@ -7328,7 +7328,7 @@ impl Planner<'_, '_> {
         let row_only = row_only_set();
         let mut upper: Vec<&Expr> = Vec::new();
         for t in &q.target_list {
-            match junk_whole_row(t) {
+            match whole_row_entry(t) {
                 Some(r) => {
                     add(&crate::analyze::var(r, 0, 0, -1, 0), &top);
                     add(&t.expr, &row_only);
@@ -8283,9 +8283,10 @@ impl Planner<'_, '_> {
             && !q.has_window_funcs
         {
             for t in &q.target_list {
-                // (a row mark's whole row: a foreign join's whole-row column)
-                if let Some(r) = junk_whole_row(t) {
+                // (a whole row: a foreign join's whole-row column)
+                if let Some(r) = whole_row_entry(t) {
                     top_order.push((r, 0));
+                    continue;
                 }
                 for v in t.expr.vars() {
                     let k = (v.varno, v.varattno);
@@ -8869,15 +8870,18 @@ fn fdw_needed(attr_needed: &super::AttrNeeded, c: &(usize, i16), s: &BTreeSet<us
         .is_none_or(|at| at.iter().any(|x| x.is_empty() || *x != row_only && !x.is_subset(s)))
 }
 
-/// The relation whose whole row junk column `t` is (a `ROW_MARK_COPY`
-/// row mark's, preprocess_rowmarks' whole-row Var).
-pub(super) fn junk_whole_row(t: &TargetEntry) -> Option<usize> {
+/// The relation whose whole row target entry `t` is (a whole-row Var, a
+/// `ROW_MARK_COPY` row mark's included).
+pub(super) fn whole_row_entry(t: &TargetEntry) -> Option<usize> {
     match &t.expr {
         Expr::Row(r)
-            if t.resjunk
-                && r.wholerow.0 > 0
+            if r.wholerow.0 > 0
                 && r.wholerow.2 == 0
-                && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow")) =>
+                && r.args.iter().enumerate().all(|(i, a)| match a {
+                    Expr::Var(v) => (v.varno, v.varattno as usize, v.varlevelsup) == (r.wholerow.0, i + 1, 0),
+                    Expr::Const(c) => c.value.is_none(),
+                    _ => false,
+                }) =>
         {
             Some(r.wholerow.0)
         }
