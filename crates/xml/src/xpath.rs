@@ -692,6 +692,19 @@ fn lex(src: &str) -> R<Vec<Tok>> {
                         j += 1;
                     }
                 }
+                // libxml's xmlXPathCompNumber takes an exponent too
+                if j < s.len() && (s[j] == 'e' || s[j] == 'E') {
+                    let mut k = j + 1;
+                    if k < s.len() && (s[k] == '+' || s[k] == '-') {
+                        k += 1;
+                    }
+                    if k < s.len() && s[k].is_ascii_digit() {
+                        while k < s.len() && s[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        j = k;
+                    }
+                }
                 let text: String = s[i..j].iter().collect();
                 let v = if text == "." {
                     0.0
