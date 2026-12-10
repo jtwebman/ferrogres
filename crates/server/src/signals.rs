@@ -1,8 +1,9 @@
 //! Shutdown signals without a handler: block SIGINT/SIGTERM in every thread,
 //! then one thread waits for them with `sigwait`. No async-signal-safety
 //! rules apply, because no code runs inside a signal handler. Also
-//! [`process_alive`] for the lock file.
-// unsafe-ffi-only: libc calls on a local sigset and kill(pid, 0); no input data to fuzz.
+//! [`process_alive`] for the lock file, and [`wait_readable`] for a
+//! session's idle wait.
+// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0) and poll on two fds; no input data to fuzz.
 
 use std::io;
 
@@ -26,6 +27,39 @@ unsafe extern "C" {
     fn sigwait(set: *const Signals, sig: *mut i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(target_os = "linux")]
+type NFds = u64;
+#[cfg(not(target_os = "linux"))]
+type NFds = u32;
+
+/// Waits until `a` or `b` is readable (or closed); returns which are.
+pub fn wait_readable(a: i32, b: i32) -> io::Result<(bool, bool)> {
+    const POLLIN: i16 = 1;
+    let mut fds = [a, b].map(|fd| PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: `fds` is a live array of two pollfds for the whole call.
+        if unsafe { poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok((fds[0].revents != 0, fds[1].revents != 0));
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 /// Whether process `pid` exists (`kill(pid, 0)`). No permission to signal

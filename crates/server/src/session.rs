@@ -12,6 +12,8 @@ use guc::Guc;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -158,6 +160,10 @@ struct Conn<S> {
     /// `FrontendProtocol`: decides the error format and cancel key length.
     proto: u32,
     sock: Option<Rc<RefCell<Box<dyn Write>>>>,
+    /// The client socket, and the read end of the session's wake pipe
+    /// (its latch): waited on together while idle.
+    fd: RawFd,
+    wake_rx: Option<UnixStream>,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -204,13 +210,15 @@ pub fn log(e: &PgError) {
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
-pub fn serve<S: Read + Write>(
+pub fn serve<S: Read + Write + AsRawFd>(
     stream: S,
     sock: Box<dyn Write>,
     wake: Box<dyn Fn() + Send + Sync>,
     shared: Arc<Shared>,
 ) {
     let mut c = Conn {
+        fd: stream.as_raw_fd(),
+        wake_rx: None,
         r: BufReader::new(stream),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
@@ -324,6 +332,7 @@ struct Unlisten<'a>(&'a Shared, i32);
 impl Drop for Unlisten<'_> {
     fn drop(&mut self) {
         self.0.hub.unlisten(self.1, None);
+        self.0.hub.set_waker(self.1, None);
     }
 }
 
@@ -517,6 +526,18 @@ fn run<S: Read + Write>(
     };
     let _proc = ProcSlot(shared, proc);
     let _listener = Unlisten(shared, pid);
+    // A NOTIFY for us writes a byte here (SendProcSignal + SetLatch).
+    let (tx, rx) = UnixStream::pair()?;
+    tx.set_nonblocking(true)?;
+    rx.set_nonblocking(true)?;
+    shared.hub.set_waker(
+        pid,
+        Some(Box::new(move || {
+            // Full means a wake is already pending.
+            let _ = (&tx).write(&[0]);
+        })),
+    );
+    c.wake_rx = Some(rx);
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
     shared.sessions.lock().unwrap().insert(
@@ -761,18 +782,48 @@ fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Sends the NotificationResponses waiting for an idle session.
-fn deliver_notifies<S: Read + Write>(c: &mut Conn<S>, sess: &Session) {
-    if sess.xact.status() != wire::TransactionStatus::Idle {
-        return;
+/// Sends the NotificationResponses waiting for an idle session; whether
+/// there were any.
+fn deliver_notifies<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> bool {
+    // ProcessNotifyInterrupt: not while a transaction is open.
+    if sess.xact.status() != wire::TransactionStatus::Idle || sess.xact_started {
+        return false;
     }
     let conv = sess.conv();
-    for (pid, channel, payload) in sess.query.take_notifies() {
+    let n = sess.query.take_notifies();
+    let sent = !n.is_empty();
+    for (pid, channel, payload) in n {
         c.send(conv.backend_or_ascii(B::NotificationResponse {
             pid,
             channel: channel.into_bytes(),
             payload: payload.into_bytes(),
         }));
+    }
+    sent
+}
+
+/// Waits for the next client message; notifications that arrive
+/// meanwhile go out right away (ProcessClientReadInterrupt). Only
+/// between messages: bytes already buffered mean one is under way.
+fn wait_for_message<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Result<()> {
+    let Some(rx) = c.wake_rx.as_ref().map(|r| r.as_raw_fd()) else {
+        return Ok(());
+    };
+    if !c.r.buffer().is_empty() {
+        return Ok(());
+    }
+    loop {
+        let (msg, woken) = crate::signals::wait_readable(c.fd, rx)?;
+        if woken {
+            let mut b = [0; 64];
+            while matches!(c.wake_rx.as_ref().map(|mut r| r.read(&mut b)), Some(Ok(n)) if n > 0) {}
+            if deliver_notifies(c, sess) {
+                c.flush()?;
+            }
+        }
+        if msg {
+            return Ok(());
+        }
     }
 }
 
@@ -837,6 +888,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             c.flush()?;
             send_ready = false;
         }
+        wait_for_message(c, sess)?;
         // The type byte decides whether an error starts skip-till-Sync.
         let tag = match c.r.fill_buf() {
             Ok(b) => b.first().copied(),

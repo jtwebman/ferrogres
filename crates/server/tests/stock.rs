@@ -16386,6 +16386,82 @@ fn row_convert() {
     difftest_file("row_convert.sql", include_str!("sql/row_convert.sql"), 40);
 }
 
+/// P1-371: a NOTIFY reaches an idle listener without it sending anything
+/// (ProcessClientReadInterrupt); inside its transaction block delivery
+/// waits for the commit, and a LISTEN counts from its commit on.
+#[test]
+fn notify_wakes_idle_listener() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let (mut a, mut ra) = srv.connect();
+        until_ready(&mut ra);
+        let (mut b, mut rb) = srv.connect();
+        until_ready(&mut rb);
+        let mask = |m: B| match m {
+            B::NotificationResponse {
+                channel, payload, ..
+            } => B::NotificationResponse {
+                pid: 0,
+                channel,
+                payload,
+            },
+            m => comparable(m),
+        };
+        let mut out = Vec::new();
+        let mut step = |w: &mut UnixStream, r: &mut BufReader<UnixStream>, q: &str| {
+            F::Query(q.into()).write(w).unwrap();
+            out.extend(until_ready(r).into_iter().map(mask));
+            out.len()
+        };
+        // What A got without asking: one message, or `None` if nothing
+        // came within a moment.
+        let idle = |r: &mut BufReader<UnixStream>, wait: bool| {
+            let t = Duration::from_millis(if wait { 10_000 } else { 300 });
+            r.get_ref().set_read_timeout(Some(t)).unwrap();
+            let m = match wire::read_backend(r) {
+                Ok(m) => Some(mask(m)),
+                Err(_) if !wait => None,
+                Err(e) => panic!("{e:?}"),
+            };
+            r.get_ref()
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            m
+        };
+        let mut got = Vec::new();
+        step(&mut a, &mut ra, "listen c1");
+        step(&mut b, &mut rb, "notify c1, 'outside'");
+        got.push(idle(&mut ra, true));
+        step(&mut b, &mut rb, "begin; notify c1, 'inside'");
+        got.push(idle(&mut ra, false));
+        step(&mut b, &mut rb, "notify c1, 'inside 2'; commit");
+        got.push(idle(&mut ra, true));
+        got.push(idle(&mut ra, true));
+        step(&mut b, &mut rb, "select pg_notify('c1', 'via fn')");
+        got.push(idle(&mut ra, true));
+        // A's own transaction block: held until it commits.
+        step(&mut a, &mut ra, "begin; notify c1, 'self'");
+        step(&mut b, &mut rb, "notify c1, 'held'");
+        got.push(idle(&mut ra, false));
+        step(&mut a, &mut ra, "commit");
+        // LISTEN takes effect at commit.
+        step(&mut a, &mut ra, "begin; listen c2");
+        step(&mut b, &mut rb, "notify c2, 'early'");
+        step(&mut a, &mut ra, "commit");
+        step(&mut b, &mut rb, "notify c2, 'late'");
+        got.push(idle(&mut ra, true));
+        got.push(idle(&mut ra, false));
+        step(&mut a, &mut ra, "select 1");
+        (out, got)
+    };
+    let (sa, oa) = (run(&stock), run(&ours));
+    assert!(sa == oa, "{sa:?}\nvs\n{oa:?}");
+}
+
 /// LISTEN/NOTIFY across two sessions (P1-134): delivery at commit, nothing
 /// for a rolled-back NOTIFY, dedupe, `pg_notify`, `pg_listening_channels`.
 /// Same messages as stock (the sender's pid masked).

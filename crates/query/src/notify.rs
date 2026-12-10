@@ -1,8 +1,8 @@
 //! LISTEN/NOTIFY delivery between sessions (matches src/backend/commands/async.c,
 //! with the shared queue replaced by one inbox per listening session).
 //! LISTEN/UNLISTEN and NOTIFY wait for commit and follow subtransactions
-//! (`pendingActions`, `pendingNotifies`). ponytail: an idle session gets
-//! its notifications at its next command, not when they arrive.
+//! (`pendingActions`, `pendingNotifies`). A commit wakes each listener it
+//! queued for (`SignalBackends`); an idle one sends them right away.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -63,6 +63,10 @@ const QUEUE_MAX_PAGE: f64 = 2_097_120.0;
 
 pub type Notification = (i32, String, String);
 
+/// Wakes a session blocked reading its client (`SendProcSignal` +
+/// `PROCSIG_NOTIFY_INTERRUPT`).
+pub type Waker = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct Listener {
     db: u32,
@@ -76,6 +80,7 @@ pub struct NotifyHub {
     l: Mutex<HashMap<i32, Listener>>,
     /// Bytes used on the queue's head page (`QUEUE_POS_OFFSET`).
     head_off: Mutex<usize>,
+    wakers: Mutex<HashMap<i32, Waker>>,
 }
 
 impl NotifyHub {
@@ -98,6 +103,15 @@ impl NotifyHub {
                 m.remove(&pid);
             }
         }
+    }
+
+    /// How to wake session `pid` (`None`: it ended).
+    pub fn set_waker(&self, pid: i32, w: Option<Waker>) {
+        let mut m = self.wakers.lock().unwrap();
+        match w {
+            Some(w) => m.insert(pid, w),
+            None => m.remove(&pid),
+        };
     }
 
     /// `asyncQueueUsage`: the pages between the head of the queue and the
@@ -132,13 +146,19 @@ impl NotifyHub {
         }
         drop(off);
         let mut m = self.l.lock().unwrap();
+        let mut woken = BTreeSet::new();
         for (chan, payload) in items {
-            for e in m.values_mut().filter(|e| e.db == db) {
+            for (&p, e) in m.iter_mut().filter(|e| e.1.db == db) {
                 if e.channels.contains(&chan) {
                     e.inbox.push((pid, chan.clone(), payload.clone()));
+                    woken.insert(p);
                 }
             }
         }
+        drop(m);
+        // SignalBackends
+        let w = self.wakers.lock().unwrap();
+        woken.iter().filter_map(|p| w.get(p)).for_each(|f| f());
         zeroed
     }
 
