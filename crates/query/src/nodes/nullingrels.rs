@@ -310,6 +310,8 @@ impl Checker<'_> {
         tops.extend(q.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
         tops.extend(q.returning_list.iter_mut().map(|t| &mut t.expr));
         tops.extend(&mut q.jointree.quals);
+        // (MERGE's copy of its join condition is read above the join)
+        tops.extend(&mut q.merge_join_condition);
         for a in &mut q.merge_action_list {
             tops.extend(a.target_list.iter_mut().map(|t| &mut t.expr));
             tops.extend(&mut a.qual);

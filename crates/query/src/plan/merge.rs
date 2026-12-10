@@ -249,6 +249,17 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         tl.push(junk(ctid, tl.len() + 1, "ctid"));
     }
     q.target_list = tl;
+    // (the view's columns and the source marker, nulled by the join like
+    // stock's whole-row Var of the view and source Vars)
+    let mk = match &marker {
+        Some(Expr::Var(v)) => Some((v.varno, v.varattno)),
+        _ => None,
+    };
+    if !table || mk.is_some() {
+        crate::nodes::nullingrels::mark_positional(q, &|v| {
+            (!table && v.varno == rti) || Some((v.varno, v.varattno)) == mk
+        });
+    }
     MergePlan {
         actions,
         cols,
