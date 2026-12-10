@@ -74,8 +74,9 @@ fn spi<'a>(io: &IoCx<'a>) -> Result<Spi<'a>> {
 }
 
 fn run(spi: &Spi, sql: &str) -> Result<SpiResult> {
-    let plan = spi.prepare(sql, RawParseMode::Default, None)?;
-    spi.execute(&plan, &[], 0)
+    let ctx = |e| crate::spi::sql_statement_context(e, sql);
+    let plan = spi.prepare(sql, RawParseMode::Default, None).map_err(ctx)?;
+    spi.execute(&plan, &[], 0).map_err(ctx)
 }
 
 /// xml.c query_to_oid_list
@@ -259,7 +260,10 @@ fn cols_xmlschema(io: &IoCx, cols: &[SpiColumn], o: &Opts) -> String {
 
 /// The columns of `query` (SPI_prepare + SPI_cursor_open).
 fn query_columns(spi: &Spi, query: &str) -> Result<Vec<SpiColumn>> {
-    let plan = spi.prepare(query, RawParseMode::Default, None)?;
+    let ctx = |e| crate::spi::sql_statement_context(e, query);
+    let plan = spi
+        .prepare(query, RawParseMode::Default, None)
+        .map_err(ctx)?;
     Spi::check_cursor_plan(&plan)?;
     Ok(plan.columns().unwrap_or_default().to_vec())
 }
