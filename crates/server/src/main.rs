@@ -511,6 +511,7 @@ fn start() -> Result<(), PgError> {
 /// way contrib is: an optional dependency, a feature, one line.
 fn libraries() -> Vec<ext::Library> {
     let lists: &[&[ext::Library]] = &[
+        &[plpgsql::LIBRARY],
         #[cfg(feature = "contrib")]
         contrib::LIBRARIES,
     ];

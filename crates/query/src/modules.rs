@@ -77,10 +77,6 @@ pub fn load(libs: &Arc<ext::Libraries>, g: &mut Guc, file: &str) {
         for p in &h.reserved_prefixes {
             g.mark_prefix_reserved(p);
         }
-        return;
-    }
-    if lib == "plpgsql" && g.mark_loaded(lib) {
-        g.mark_prefix_reserved(lib);
     }
 }
 

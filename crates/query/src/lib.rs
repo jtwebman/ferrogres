@@ -399,8 +399,6 @@ pub struct Session {
     pub(crate) rels_open: RefCell<Vec<Oid>>,
     /// The procedural language (PL/pgSQL) handler, if the server has one.
     pub pl: Option<&'static dyn spi::ProcLanguage>,
-    /// Its per-session state (compiled functions, cursors).
-    pub pl_state: RefCell<Option<Box<dyn std::any::Any>>>,
     /// Extensions' per-session state by key (`ext::Cx::session_state`:
     /// procedural languages, wrappers' connections), shared with the
     /// transaction callbacks ([`modules::xact_event`]).
