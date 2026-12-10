@@ -394,6 +394,17 @@ pub(crate) trait FdwRoutine: Sync {
         None
     }
 
+    /// `GetForeignJoinPaths`' paths with pathkeys: the join relation's
+    /// (`private`, from [`Self::get_join_paths`]) sorted on `keys`.
+    fn sorted_join(
+        &self,
+        _j: &JoinRel,
+        _private: &RelPrivate,
+        _keys: &[SortSpec],
+    ) -> Option<(RelPrivate, ForeignPath)> {
+        None
+    }
+
     /// `GetForeignPlan` of a join relation: its quals the executor checks,
     /// `fdw_private` and `fdw_exprs`; `target` gives the columns a
     /// relation (by its base relations) returns, the join's first.

@@ -294,6 +294,15 @@ impl FdwRoutine for PostgresFdw {
         join::join_paths(j)
     }
 
+    fn sorted_join(
+        &self,
+        j: &super::JoinRel,
+        private: &super::RelPrivate,
+        keys: &[crate::fdw::SortSpec],
+    ) -> Option<(super::RelPrivate, ForeignPath)> {
+        join::sorted_join(j, private, keys)
+    }
+
     fn get_join_plan(
         &self,
         cat: &CatalogSnapshot,

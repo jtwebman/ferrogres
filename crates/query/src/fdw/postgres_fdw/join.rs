@@ -20,6 +20,7 @@ use storage::Oid;
 
 /// `PgFdwRelationInfo` of a base or join relation the remote server can
 /// do.
+#[derive(Clone)]
 pub(super) struct RelInfo {
     server: Oid,
     relids: BTreeSet<usize>,
@@ -40,8 +41,13 @@ pub(super) struct RelInfo {
     /// The locking clause of each base relation (`deparseLockingClause`).
     locks: Vec<(usize, &'static str)>,
     o: RelOptions,
+    /// The rows fetched before the local conditions (`retrieved_rows`).
+    retrieved: f64,
+    /// A sorted path's ORDER BY: expression, sort operator, NULLS FIRST.
+    order: Vec<(Expr, Oid, bool)>,
 }
 
+#[derive(Clone)]
 enum Kind {
     Base {
         relid: Oid,
@@ -90,6 +96,8 @@ pub(super) fn base(b: &BaseRel) -> RelPrivate {
         hidden_subquery_rels: BTreeSet::new(),
         locks,
         o: super::rel_options(cat, rel.relid),
+        retrieved: b.rows,
+        order: Vec::new(),
     })
 }
 
@@ -275,6 +283,8 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         hidden_subquery_rels: hidden,
         locks,
         o: opts,
+        retrieved,
+        order: Vec::new(),
     };
     // use_remote_estimate: the remote server's EXPLAIN of the join
     if let Some(pcx) = (j.est.fdw.as_deref()).filter(|_| info.o.use_remote_estimate) {
@@ -282,11 +292,69 @@ pub(super) fn join_paths(j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
         let r = super::remote_estimate(pcx, rels[0].1, &sql)?;
         let startup = r.startup + local_cost.startup;
         let total = r.total + local_cost.per_tuple * r.rows;
-        (info.rel_startup, info.rel_total) = (startup, total);
+        (info.rel_startup, info.rel_total, info.retrieved) = (startup, total, r.rows);
         path = super::add_transfer(&info.o, cp, r.rows, startup, total);
         path.rows = Some((clamp_row_est(r.rows * local_sel), r.width));
     }
     Some((Rc::new(info), path))
+}
+
+/// `add_paths_with_pathkeys_for_rel` of a join relation: its path sorted
+/// on `keys` (`estimate_path_cost_size` with pathkeys).
+pub(super) fn sorted_join(
+    j: &JoinRel,
+    private: &RelPrivate,
+    keys: &[crate::fdw::SortSpec],
+) -> Option<(RelPrivate, ForeignPath)> {
+    let info: &RelInfo = private.downcast_ref()?;
+    let mut rels = Vec::new();
+    base_rels(info, &mut rels);
+    let cx = Ctx {
+        cat: j.cat,
+        xact: None,
+        relid: 0,
+        exts: &info.o.extensions,
+        qualify: 0,
+        rels: &rels,
+        subqs: &[],
+        upper: false,
+    };
+    // is_foreign_pathkey
+    if keys
+        .iter()
+        .any(|k| !deparse::is_foreign_expr(&cx, k.expr) || k.sortop >= 10000)
+    {
+        return None;
+    }
+    let mut sorted = info.clone();
+    sorted.order = (keys.iter())
+        .map(|k| (k.expr.clone(), k.sortop, k.nulls_first))
+        .collect();
+    let path = match j.est.fdw.as_deref().filter(|_| info.o.use_remote_estimate) {
+        Some(pcx) => {
+            let sql = select_sql(j.cat, &sorted, j.target, None).sql;
+            let r = super::remote_estimate(pcx, rels[0].1, &sql)?;
+            let local =
+                j.cp.qual_cost(j.cat, &info.local_conds, &|_| Default::default());
+            let mut p = super::add_transfer(
+                &info.o,
+                j.cp,
+                r.rows,
+                r.startup + local.startup,
+                r.total + local.per_tuple * r.rows,
+            );
+            let sel = (j.est).selectivity(&info.local_conds.iter().collect::<Vec<_>>(), j.lvl);
+            p.rows = Some((clamp_row_est(r.rows * sel), r.width));
+            p
+        }
+        None => {
+            let m = super::upper::SORT_MULTIPLIER;
+            let startup = info.rel_startup * m;
+            let total = startup + (info.rel_total - info.rel_startup) * m;
+            super::add_transfer(&info.o, j.cp, info.retrieved, startup, total)
+        }
+    };
+    Some((Rc::new(sorted), path))
 }
 
 /// What deparsing a statement collects: parameters and their `$n` marks.
@@ -548,6 +616,29 @@ fn select_sql(
     };
     let mut sql = String::new();
     out.select(&mut sql, info, &tlist);
+    // appendOrderByClause
+    for (k, (e, sortop, nulls_first)) in info.order.iter().enumerate() {
+        sql.push_str(if k == 0 { " ORDER BY " } else { ", " });
+        out.exprs(&mut sql, info, std::slice::from_ref(e), false);
+        let cx = Ctx {
+            cat,
+            xact: None,
+            relid: 0,
+            exts: &[],
+            qualify: 0,
+            rels: &[],
+            subqs: &[],
+            upper: false,
+        };
+        let mut d = Expr2Sql {
+            cx: &cx,
+            buf: std::mem::take(&mut sql),
+            params: None,
+            marks: Vec::new(),
+        };
+        d.order_suffix(*sortop, e.typ(), *nulls_first);
+        sql = d.buf;
+    }
     // deparseLockingClause
     let lock_at = sql.len();
     let multiple = info.relids.len() > 1;

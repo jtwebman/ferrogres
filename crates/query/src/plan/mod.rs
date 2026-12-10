@@ -7078,7 +7078,17 @@ impl Planner<'_, '_> {
             Plan::Sort { .. } => return Vec::new(),
             p => (false, p),
         };
-        if !sorted && (limit.is_none() || !order.is_empty()) {
+        // (a foreign scan its path sorted already: the ordered relation's,
+        // only the LIMIT left to push)
+        let mut fdw_sorted = false;
+        if !sorted && !order.is_empty() {
+            swap_foreign_leaf(input, &mut |l| {
+                fdw_sorted = matches!(l, Plan::SeqScan { fdw: Some(f), .. }
+                    | Plan::ForeignRel { fdw: f, .. } if f.sorted);
+                None
+            });
+        }
+        if !sorted && !fdw_sorted && (limit.is_none() || !order.is_empty()) {
             return Vec::new();
         }
         let sort: Vec<crate::fdw::SortSpec> = (order.iter())
