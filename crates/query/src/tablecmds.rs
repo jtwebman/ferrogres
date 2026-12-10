@@ -3257,6 +3257,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             .collect();
         if let Some(rel) = tab.cur.rel(relid) {
             crate::exec::modify::note_fillfactor(x, st.new, rel);
+            tab.cur.open_toast(x, st.new, relid)?;
         }
         // ATRewriteTable: TABLE_INSERT_SKIP_FSM with a BulkInsertState
         let mut bi = heapam::BulkInsert::new(true);
@@ -4301,6 +4302,7 @@ pub(crate) fn create_table_as(
     let n = desc.len();
     if let Some(rel) = snap.rel(relid) {
         crate::exec::modify::note_fillfactor(ctx.xact, loc, rel);
+        snap.open_toast(ctx.xact, loc, relid)?;
     }
     // createas.c: TABLE_INSERT_SKIP_FSM with a BulkInsertState
     let mut bi = heapam::BulkInsert::new(true);

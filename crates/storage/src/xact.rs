@@ -857,10 +857,9 @@ pub struct Transaction {
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
     /// The session's heap insert target blocks.
     targets: RefCell<std::rc::Rc<crate::TargetBlocks>>,
-    /// TOAST tables' index lists (`(indexrelid, indisready, indisvalid)`)
-    /// by `(db, toastrelid)`, read while holding the TOAST table's lock
-    /// ([`crate::toast`]).
-    pub(crate) toast_indexes: crate::toast::IndexLists,
+    /// The TOAST tables of the heaps written, as their callers' catalog
+    /// snapshots had them ([`Transaction::set_toast`]).
+    toast_infos: RefCell<HashMap<RelFileLocator, std::rc::Rc<crate::toast::ToastInfo>>>,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
     start_time: Cell<i64>,
     /// Who holds this transaction's relation locks in the shared table.
@@ -975,7 +974,7 @@ impl Transaction {
             toast_compression: Cell::new(b'l'),
             fillfactors: RefCell::default(),
             targets: RefCell::default(),
-            toast_indexes: RefCell::default(),
+            toast_infos: RefCell::default(),
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
             rel_locks: RefCell::default(),
@@ -1095,6 +1094,22 @@ impl Transaction {
         if fillfactor < 100 {
             f.push((rel, fillfactor));
         }
+    }
+
+    /// Heap `rel`'s TOAST table for this transaction's writes (`None`: it
+    /// has none); the caller passes it in when it opens the relation, like
+    /// [`Transaction::set_fillfactor`]. A heap never set stores big values
+    /// inline only.
+    pub fn set_toast(&self, rel: RelFileLocator, info: Option<crate::toast::ToastInfo>) {
+        let mut m = self.toast_infos.borrow_mut();
+        match info {
+            Some(i) => m.insert(rel, std::rc::Rc::new(i)),
+            None => m.remove(&rel),
+        };
+    }
+
+    pub(crate) fn toast_info(&self, rel: RelFileLocator) -> Option<std::rc::Rc<crate::toast::ToastInfo>> {
+        self.toast_infos.borrow().get(&rel).cloned()
     }
 
     /// The session's insert target blocks, kept across its transactions

@@ -358,6 +358,7 @@ fn refresh_data(
     let desc = cur.tuple_desc(relid);
     if let Some(rel) = cur.rel(relid) {
         crate::exec::modify::note_fillfactor(x, st.new, rel);
+        cur.open_toast(x, st.new, relid)?;
     }
     // matview.c: TABLE_INSERT_SKIP_FSM with a BulkInsertState
     let mut bi = storage::heapam::BulkInsert::new(true);
@@ -435,6 +436,7 @@ fn refresh_concurrently(
     keys.dedup();
     let matchable = |r: &Row| keys.iter().all(|&k| r.get(k).is_some_and(|v| v.is_some()));
     let loc = cat.locator(c, relid)?;
+    cat.open_toast(x, loc, relid)?;
     let desc = cat.tuple_desc(relid);
     let snap = x.snapshot();
     let mut old: Vec<(storage::Tid, Row)> = Vec::new();

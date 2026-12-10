@@ -546,6 +546,7 @@ fn rebuild_relation(
     let desc = cur.tuple_desc(relid);
     if let Some(rel) = cur.rel(relid) {
         crate::exec::modify::note_fillfactor(x, st.new, rel);
+        cur.open_toast(x, st.new, relid)?;
     }
     let mut rw = storage::rewriteheap::Rewrite::begin(x, st.new, &desc, k)?;
     let mut num_tuples = 0;

@@ -663,6 +663,7 @@ fn target<'c>(
         cx.xact.note_shared_catalogs();
     }
     note_fillfactor(cx.xact, loc, rel);
+    cat.open_toast(cx.xact, loc, relid)?;
     Ok(Target {
         part_check,
         rel,

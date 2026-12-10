@@ -2179,6 +2179,7 @@ fn copy_from(
     };
     if let Some(l) = loc {
         modify::note_fillfactor(ctx.xact, l, rel);
+        cat.open_toast(ctx.xact, l, relid)?;
     }
     let trigs = crate::trigger::RelTriggers::load(&ecx, relid)?;
     let mut after = crate::trigger::AfterQueue::default();
@@ -2635,6 +2636,7 @@ impl<'c> LeafRel<'c> {
         };
         if !foreign {
             modify::note_fillfactor(cx.xact, loc, rel);
+            cat.open_toast(cx.xact, loc, relid)?;
         }
         Ok(LeafRel {
             rel,
