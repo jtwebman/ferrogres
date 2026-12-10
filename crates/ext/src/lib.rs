@@ -170,6 +170,7 @@ use std::sync::Arc;
 pub mod datetime;
 #[doc(hidden)]
 pub mod host;
+pub mod indexam;
 pub mod storage;
 pub mod tsearch;
 
@@ -317,6 +318,7 @@ pub mod sqlstate {
 /// How bad a report is (`elevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    Info,
     Notice,
     Warning,
     Error,
@@ -689,6 +691,10 @@ pub trait Cx {
     /// `format_type_with_typemod` (`-1`: no typmod), for messages.
     fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
         "???".into()
+    }
+    /// `IsBinaryCoercible` (amvalidate's signature checks).
+    fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
+        src == target
     }
 
     // The calling set-returning function.
@@ -1320,6 +1326,8 @@ pub enum Function {
     TsInit(tsearch::TemplateInit),
     /// A trigger function (`RETURNS trigger`).
     Trigger(TriggerFn),
+    /// An index access method's handler (`RETURNS index_am_handler`).
+    IndexAm(&'static dyn indexam::IndexAm),
 }
 
 /// The symbols of one library, for one database.

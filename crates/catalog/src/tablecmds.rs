@@ -1607,11 +1607,8 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::brin::build_empty(x.cluster(), new, storage::Fork::Init, ppr)?;
             }
-        } else if index && am == crate::BLOOM_AM_KIND {
-            self.bloom_build_empty(x, relid, new, storage::Fork::Main)?;
-            if rel.relpersistence == b'u' {
-                self.bloom_build_empty(x, relid, new, storage::Fork::Init)?;
-            }
+        } else if index && am == crate::EXT_AM_KIND {
+            // an extension's: the caller builds it (ambuild, ambuildempty)
         } else if index && am == storage::spgist::SPGIST_AM_OID {
             storage::spgist::insert::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {

@@ -483,6 +483,30 @@ impl ScanQuals {
         Ok(ScanQuals { quals, orderbys })
     }
 
+    /// The operator conditions as extension-API scan keys (a NULL
+    /// comparison value stays: `SK_ISNULL`).
+    pub fn ext_keys(&self, cx: &ExecCx) -> Result<Vec<ext::indexam::ScanKey>> {
+        (self.quals.iter())
+            .map(|q| match q {
+                Qual::Op {
+                    col,
+                    strategy,
+                    subtype,
+                    arg,
+                } => Ok(ext::indexam::ScanKey {
+                    attno: *col,
+                    strategy: *strategy,
+                    subtype: *subtype,
+                    arg: arg.eval(&[], cx, None)?.as_ref().map(ext::host::datum),
+                }),
+                Qual::Null(..) => Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unsupported indexqual type: %d", 0
+                )),
+            })
+            .collect()
+    }
+
     /// The scan keys (`None`: a NULL comparison value, nothing matches).
     pub fn keys(&self, cx: &ExecCx) -> Result<Option<(Vec<ScanKey>, Vec<OrderBy>)>> {
         let mut keys = Vec::new();

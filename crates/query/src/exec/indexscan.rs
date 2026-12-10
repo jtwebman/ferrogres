@@ -856,7 +856,7 @@ enum BitmapTree {
     Gist(usize, Oid, crate::gistutil::GistKeys),
     Hash(usize, Oid, crate::hashutil::HashKeys),
     Brin(usize, Oid, crate::brinutil::BrinKeys),
-    Bloom(usize, Oid, crate::bloomutil::BloomKeys),
+    Ext(usize, Oid, crate::extam::ExtKeys),
     And(usize, Vec<BitmapTree>),
     Or(usize, Vec<BitmapTree>),
 }
@@ -909,14 +909,14 @@ impl BitmapTree {
                 )
             }
             Plan::BitmapIndexScan { index, .. }
-                if cx.io.cat.rel_am(index.indexid) == catalog::BLOOM_AM_KIND =>
+                if cx.io.cat.rel_am(index.indexid) == catalog::EXT_AM_KIND =>
             {
-                BitmapTree::Bloom(
+                BitmapTree::Ext(
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
                     index.indexid,
-                    crate::bloomutil::BloomKeys::new(cx, index)?,
+                    crate::extam::ExtKeys::new(cx, index)?,
                 )
             }
             Plan::BitmapIndexScan { index, .. } => BitmapTree::Index(
@@ -979,7 +979,7 @@ impl BitmapTree {
                 count_bitmap(cx, *id, n, t.len());
                 (*k, n, t.into_iter().collect())
             }
-            BitmapTree::Bloom(k, id, b) => {
+            BitmapTree::Ext(k, id, b) => {
                 let t = b.tids(cx)?;
                 count_bitmap(cx, *id, 1, t.len());
                 (*k, 1, t.into_iter().collect())

@@ -62,6 +62,24 @@ fn routine(name: &str) -> Option<Am> {
     })
 }
 
+/// An extension access method's flags (bitmap scans only: no
+/// `amgettuple` on the extension API).
+fn ext_routine(f: ext::indexam::Flags) -> Am {
+    Am {
+        canorder: f.canorder,
+        canorderbyop: f.canorderbyop,
+        canbackward: f.canbackward,
+        canunique: f.canunique,
+        canmulticol: f.canmulticol,
+        searcharray: f.searcharray,
+        searchnulls: f.searchnulls,
+        clusterable: f.clusterable,
+        caninclude: f.caninclude,
+        gettuple: false,
+        getbitmap: true,
+    }
+}
+
 const PROPS: [&str; 18] = [
     "asc",
     "desc",
@@ -103,8 +121,13 @@ fn property(cx: &FnCx, prop: &str, amoid: Oid, index_oid: Oid, attno: i32) -> Op
     if attno < 0 || attno > natts {
         return None;
     }
-    let am = cat.am(cat.am_kind(amoid))?;
-    let r = routine(&am.amname)?;
+    let (am, r) = match cat.index_am(amoid) {
+        Some(x) => (cat.am(amoid)?, ext_routine(x.flags())),
+        None => {
+            let am = cat.am(cat.am_kind(amoid))?;
+            (am, routine(&am.amname)?)
+        }
+    };
     let p = p?;
     if attno > 0 {
         let ix = cat.index(index_oid)?;

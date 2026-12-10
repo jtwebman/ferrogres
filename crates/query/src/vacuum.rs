@@ -974,7 +974,7 @@ fn lazy_vacuum_rel(
         GIN_AM_OID,
         SPGIST_AM_OID,
         BRIN_AM_OID,
-        catalog::BLOOM_AM_KIND,
+        catalog::EXT_AM_KIND,
     ];
     if indexes.iter().any(|(_, am)| !known.contains(am)) {
         index_cleanup = Some(false);
@@ -1015,6 +1015,8 @@ fn lazy_vacuum_rel(
     let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
     // btree: all of btbulkdelete's stats, for btvacuumcleanup
     let mut btstats: Vec<Option<storage::nbtree::vacuum::Stats>> = vec![None; indexes.len()];
+    // an extension's access method: ambulkdelete's stats, for amvacuumcleanup
+    let mut extstats: Vec<Option<ext::indexam::VacuumStats>> = vec![None; indexes.len()];
     // GetAccessStrategy(BAS_VACUUM): BUFFER_USAGE_LIMIT, else the GUC
     let ring_kb = if o.ring_kb >= 0 {
         o.ring_kb
@@ -1056,9 +1058,13 @@ fn lazy_vacuum_rel(
                         let s = storage::gist::vacuum::vacuum_scan(c, &g, Some(gone))?;
                         Some((s.num_pages, s.num_index_tuples))
                     }
-                    catalog::BLOOM_AM_KIND => {
-                        let b = crate::bloomutil::bloom_index(cat, c, i)?;
-                        storage::bloom::bulkdelete(ctx.xact, &b.ix, &mut |t| gone.contains(&t))?;
+                    catalog::EXT_AM_KIND => {
+                        if let Some(a) = crate::extam::am_of(cat, i) {
+                            let dead = &mut |t| gone.contains(&t);
+                            let s =
+                                crate::extam::bulk_delete(cat, ctx.xact, a, i, extstats[k], dead)?;
+                            extstats[k] = Some(s);
+                        }
                         None
                     }
                     _ => None,
@@ -1124,12 +1130,12 @@ fn lazy_vacuum_rel(
                     let s = storage::gist::vacuum::cleanup(c, &g, prior, heap_tuples, estimated)?;
                     Some((s.num_pages, s.num_index_tuples))
                 }
-                catalog::BLOOM_AM_KIND => {
-                    // blvacuumcleanup
-                    let b = crate::bloomutil::bloom_index(cat, c, i)?;
-                    let (p, _, n) = storage::bloom::vacuumcleanup(ctx.xact, &b.ix)?;
-                    Some((p, n as f64))
-                }
+                catalog::EXT_AM_KIND => match crate::extam::am_of(cat, i) {
+                    Some(a) => crate::extam::vacuum_cleanup(cat, ctx.xact, a, i, extstats[k])?
+                        .filter(|s| !s.estimated_count)
+                        .map(|s| (s.num_pages, s.num_index_tuples)),
+                    None => None,
+                },
                 _ => None,
             };
             if let Some((p, n)) = s {

@@ -3,6 +3,7 @@
 //! an extension's script. One module per extension.
 
 mod amcheck;
+mod bloom;
 mod btree_gin;
 mod btree_gist;
 mod citext;
@@ -39,6 +40,7 @@ pub use ext::library_stem;
 /// The libraries on the extension API ([`ext`]); [`is_module`] has the rest.
 pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
+    bloom::LIBRARY,
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,
     citext::LIBRARY,
@@ -73,8 +75,6 @@ pub const LIBRARIES: &[ext::Library] = &[
 /// directory and extension) is a handler the server implements.
 pub fn server_symbol(module: &str, symbol: &str) -> bool {
     match module {
-        // index AM handler: crates/query/src/bloomutil.rs
-        "bloom" => symbol == "blhandler",
         // sampling methods: crates/query/src/exec/sample.rs
         "tsm_system_rows" => symbol == "tsm_system_rows_handler",
         "tsm_system_time" => symbol == "tsm_system_time_handler",
@@ -97,9 +97,8 @@ pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        "bloom"
-            // others that run queries or hook the server live in crates/query
-            | "passwordcheck"
+        // others that run queries or hook the server live in crates/query
+        "passwordcheck"
             | "tsm_system_rows"
             | "tsm_system_time"
             | "file_fdw"

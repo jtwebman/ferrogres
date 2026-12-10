@@ -1205,7 +1205,7 @@ impl Rel<'_, '_> {
             let is_gist = is_spgist || cat.rel_am(id) == crate::gistutil::GIST_AM_OID;
             let is_hash = cat.rel_am(id) == storage::hash::HASH_AM_OID;
             let is_brin = cat.rel_am(id) == crate::brinutil::BRIN_AM_OID;
-            let is_bloom = cat.rel_am(id) == catalog::BLOOM_AM_KIND;
+            let is_bloom = cat.rel_am(id) == catalog::EXT_AM_KIND;
             if !ind.indisvalid
                 || cat.rel(id).is_none_or(|_| {
                     cat.rel_am(id) != BTREE_AM_OID
@@ -2792,7 +2792,8 @@ impl Rel<'_, '_> {
         } else if ix.hash {
             self.hashcostestimate(ix, &clauses)
         } else if ix.bloom {
-            self.bloomcostestimate(ix, &clauses)
+            let generic = |n| self.genericcostestimate(ix, &clauses, n);
+            crate::extam::cost_estimate(self.cat, ix.oid, ix.pages, ix.tuples, &generic)
         } else {
             let (s, t, sel, pages) = self.btcostestimate(ix, &clauses);
             index_pages = pages;
@@ -3247,15 +3248,14 @@ impl Rel<'_, '_> {
         (arg_cost, total, isel)
     }
 
-    /// contrib/bloom blcost.c `blcostestimate`: genericcostestimate with
-    /// every index tuple visited and the metapage as the non-leaf page.
-    fn bloomcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
+    /// `genericcostestimate` with `numIndexTuples` preset, for an
+    /// extension's `amcostestimate`.
+    fn genericcostestimate(&self, ix: &IndexOpt, clauses: &[IClause], nit: f64) -> (f64, f64, f64) {
         let cp = &self.cp;
         let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
-        let nit = ix.tuples;
         let num_pages = if ix.pages > 1.0 && ix.tuples > 0.0 {
             (nit * ix.pages / ix.tuples).ceil()
         } else {

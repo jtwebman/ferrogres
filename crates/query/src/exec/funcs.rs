@@ -883,11 +883,17 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // hashvalidate, ... aren't ported); port them for opr_sanity.
         "amvalidate" => Scalar(|cx, a| {
             let id = a[0].as_ref().unwrap().as_oid();
-            if cx.io.cat.opclass(id).is_none() {
+            let Some(o) = cx.io.cat.opclass(id) else {
                 return Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
                     "operator class with OID %u does not exist", id
                 ));
+            };
+            // an extension's access method validates its own opclasses
+            if let Some(am) = cx.io.cat.index_am(o.opcmethod) {
+                let ecx = crate::funccmds::ExtCx::new(Some(cx.io));
+                let ok = ext::host::host_result(am.validate(&ecx, id))?;
+                return Ok(Some(Datum::from_bool(ok)));
             }
             amvalidate_cross_type(cx, id).map(|ok| Some(Datum::from_bool(ok)))
         }),
