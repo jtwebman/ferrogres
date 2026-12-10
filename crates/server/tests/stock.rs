@@ -4803,6 +4803,7 @@ fn vacuum_files() {
         want.contains("1733 | 2765633")
             && deleted
             && want.contains(" d_id |")
+            && want.contains(" bp_k  |     2 |")
             && !want.contains("ERROR"),
         "{want}"
     );

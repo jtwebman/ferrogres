@@ -124,3 +124,13 @@ begin;
 insert into hb select g, 'x' from generate_series(1, 300) g;
 rollback;
 create index hb_a on hb (a);
+-- P1-359: btree pages after leaf and internal splits (random text keys,
+-- three levels; suffix truncation with INCLUDE), deduplication (few
+-- distinct keys) and non-HOT updates
+-- leaving the keys unchanged (bottom-up deletion)
+create table bp (id int4, k text, d int4) with (autovacuum_enabled = off);
+create index bp_k on bp (k);
+create index bp_d on bp (d);
+create index bp_di on bp (d, id) include (k);
+insert into bp select g, md5(g::text), g % 37 from generate_series(1, 40000) g;
+update bp set id = -id where id % 5 = 0;

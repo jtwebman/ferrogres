@@ -97,3 +97,9 @@ select t, b as blkno, (h).flags, (h).lower, (h).upper, (h).special, md5(string_a
        page_header(get_raw_page(t, b)) h,
        heap_page_items(get_raw_page(t, b))
   group by 1, 2, 3, 4, 5, 6 order by 1, 2;
+-- P1-359: btree page bytes after splits and deduplication (not the LSN
+-- and checksum)
+select i, level, md5(string_agg(md5(substr(get_raw_page(i, b), 11)), ',' order by b))
+  from (values ('bp_k'), ('bp_d'), ('bp_di')) v(i), bt_metap(i),
+       generate_series(0, pg_relation_size(i) / 8192 - 1) b
+ group by i, level order by i;
