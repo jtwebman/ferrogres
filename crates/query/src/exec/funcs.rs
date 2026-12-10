@@ -923,7 +923,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(text(convert_checked(db, enc, &b)?)))
         }),
         // matches src/backend/access/index/amapi.c amvalidate
-        // btree and hash: crate::amvalidate; the other built-in methods' classes validate
+        // the built-in access methods: crate::amvalidate
         "amvalidate" => Scalar(|cx, a| {
             let id = a[0].as_ref().unwrap().as_oid();
             let Some(o) = cx.io.cat.opclass(id) else {
@@ -939,7 +939,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 return Ok(Some(Datum::from_bool(ok)));
             }
             let Some((ok, infos)) = crate::amvalidate::validate(cx.io, id) else {
-                // ponytail: gist, gin, spgist and brin classes count as valid
                 return Ok(Some(Datum::from_bool(true)));
             };
             cx.env()?.session.notices.borrow_mut().extend(infos);

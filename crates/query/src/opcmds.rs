@@ -1204,6 +1204,16 @@ fn am_props(cx: &Cx, am: Oid) -> Result<AmProps> {
             storage: true,
             ..p(0, 7, 7, false, false)
         }),
+        // spgutils.c, brin.c
+        4000 => Ok(AmProps {
+            canorderbyop: true,
+            storage: true,
+            ..p(0, 7, 7, false, false)
+        }),
+        3580 => Ok(AmProps {
+            storage: true,
+            ..p(0, 15, 5, false, false)
+        }),
         catalog::EXT_AM_KIND => {
             let f = (cx.cat.index_am(am).map(|a| a.flags())).unwrap_or_default();
             Ok(AmProps {

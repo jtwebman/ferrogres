@@ -1,10 +1,9 @@
-//! `amvalidate` of the built-in btree and hash operator classes: problems
+//! `amvalidate` of the built-in operator classes: problems
 //! are INFO notices, the result is false when there were any.
 //!
 //! matches src/backend/access/nbtree/nbtvalidate.c btvalidate,
 //! src/backend/access/hash/hashvalidate.c hashvalidate and
 //! src/backend/access/index/amvalidate.c.
-// ponytail: gist, gin, spgist and brin classes still count as valid.
 
 use crate::exec::regproc::{format_operator, format_procedure};
 use crate::exec::typeio::IoCx;
@@ -81,7 +80,7 @@ fn groups(ops: &[PgAmop], procs: &[PgAmproc]) -> BTreeMap<(Oid, Oid), (u64, u64)
     g
 }
 
-/// The result and the INFO messages (None: not a btree or hash class).
+/// The result and the INFO messages (None: not a built-in access method's class).
 pub(crate) fn validate(cx: &IoCx, opclass: Oid) -> Option<(bool, Vec<PgError>)> {
     let cat = cx.cat;
     let o = cat.opclass(opclass)?;
@@ -89,6 +88,7 @@ pub(crate) fn validate(cx: &IoCx, opclass: Oid) -> Option<(bool, Vec<PgError>)> 
         403 => ("btree", true),
         405 => ("hash", false),
         783 | 2742 => return Some(validate_gist_gin(cx, opclass)),
+        4000 | 3580 => return Some(validate_spg_brin(cx, opclass)),
         _ => return None,
     };
     let fam = cat.opfamily(o.opcfamily).map_or("", |f| f.opfname.as_str());
@@ -435,6 +435,222 @@ fn validate_gist_gin(cx: &IoCx, opclass: Oid) -> (bool, Vec<PgError>) {
             vec![(&o.opcname).into(), am.into(), 4.into(), 6.into()],
         );
         result = false;
+    }
+    (result, out)
+}
+
+/// spgvalidate and brinvalidate.
+// matches src/backend/access/spgist/spgvalidate.c, src/backend/access/brin/brin_validate.c
+// ponytail: spgvalidate calls the config function to learn the leaf type;
+// here the leaf type is the declared one (opckeytype or the input type).
+fn validate_spg_brin(cx: &IoCx, opclass: Oid) -> (bool, Vec<PgError>) {
+    let cat = cx.cat;
+    let o = cat.opclass(opclass).unwrap();
+    let spg = o.opcmethod == 4000;
+    let am = if spg { "spgist" } else { "brin" };
+    let opcintype = o.opcintype;
+    let fam = cat.opfamily(o.opcfamily).map_or("", |f| f.opfname.as_str());
+    let mut ops: Vec<PgAmop> = cat.family_amops(o.opcfamily).cloned().collect();
+    ops.sort_by_key(|a| (a.amoplefttype, a.amoprighttype, a.amopstrategy));
+    let mut procs: Vec<PgAmproc> = cat.family_amprocs(o.opcfamily).cloned().collect();
+    procs.sort_by_key(|a| (a.amproclefttype, a.amprocrighttype, a.amprocnum));
+    let mut out = Vec::new();
+    let mut info = |id: &'static str, args: Vec<Arg>| {
+        out.push(PgError::new(
+            Severity::Info,
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            id,
+            args,
+        ));
+    };
+    let ty = |t: Oid| crate::analyze::format_type_be(cat, cx.sp, t);
+    let mut result = true;
+    let mut grouplist = groups(&ops, &procs);
+    let (mut allfuncs, mut allops) = (0u64, 0u64);
+    // spgist: the (left, right, leaf type) of the config function seen
+    let mut config: Option<(Oid, Oid, Oid)> = None;
+    for p in &procs {
+        let (l, r) = (p.amproclefttype, p.amprocrighttype);
+        let func = || Arg::from(format_procedure(cx, p.amproc));
+        let f = p.amproc;
+        if spg && l != r {
+            info(
+                "operator family \"%s\" of access method %s contains support function %s with different left and right input types",
+                vec![fam.into(), am.into(), func()],
+            );
+            result = false;
+        }
+        let ok = if spg {
+            match p.amprocnum {
+                1 => {
+                    let leaf = if o.opckeytype != 0 { o.opckeytype } else { l };
+                    config = Some((l, r, leaf));
+                    // compress isn't needed when the leaf type is the input type
+                    if leaf == l {
+                        grouplist.entry((l, r)).or_default().1 |= 1 << 6;
+                    }
+                    check_amproc(cx, f, VOID, 2, &[INTERNAL, INTERNAL])
+                }
+                2..=4 => check_amproc(cx, f, VOID, 2, &[INTERNAL, INTERNAL]),
+                5 => check_amproc(cx, f, BOOL, 2, &[INTERNAL, INTERNAL]),
+                6 => match config {
+                    Some((cl, cr, leaf)) if cl == l && cr == r => {
+                        check_amproc(cx, f, leaf, 1, &[l])
+                    }
+                    _ => false,
+                },
+                7 => check_amproc(cx, f, VOID, 1, &[INTERNAL]),
+                _ => {
+                    info(
+                        "operator family \"%s\" of access method %s contains function %s with invalid support number %d",
+                        vec![fam.into(), am.into(), func(), p.amprocnum.into()],
+                    );
+                    result = false;
+                    continue;
+                }
+            }
+        } else {
+            match p.amprocnum {
+                1 => check_amproc(cx, f, INTERNAL, 1, &[INTERNAL]),
+                2 => check_amproc(cx, f, BOOL, 4, &[INTERNAL; 4]),
+                3 => check_amproc(cx, f, BOOL, 3, &[INTERNAL, INTERNAL, INTERNAL, INT4]),
+                4 => check_amproc(cx, f, BOOL, 3, &[INTERNAL; 3]),
+                5 => check_amproc(cx, f, VOID, 1, &[INTERNAL]),
+                11..=15 => true,
+                _ => {
+                    info(
+                        "operator family \"%s\" of access method %s contains function %s with invalid support number %d",
+                        vec![fam.into(), am.into(), func(), p.amprocnum.into()],
+                    );
+                    result = false;
+                    continue;
+                }
+            }
+        };
+        if !ok {
+            info(
+                "operator family \"%s\" of access method %s contains function %s with wrong signature for support number %d",
+                vec![fam.into(), am.into(), func(), p.amprocnum.into()],
+            );
+            result = false;
+        }
+        allfuncs |= 1 << p.amprocnum;
+    }
+    for a in &ops {
+        let opname = || Arg::from(format_operator(cx, a.amopopr));
+        if a.amopstrategy < 1 || a.amopstrategy > 63 {
+            info(
+                "operator family \"%s\" of access method %s contains operator %s with invalid strategy number %d",
+                vec![fam.into(), am.into(), opname(), a.amopstrategy.into()],
+            );
+            result = false;
+        } else if a.amoplefttype == a.amoprighttype {
+            allops |= 1 << a.amopstrategy;
+        }
+        let mut rettype = BOOL;
+        let bad_order = if spg && a.amoppurpose != b's' {
+            rettype = cat.oper(a.amopopr).map_or(0, |o| o.oprresult);
+            !cat.rows.opclass.iter().any(|c| {
+                c.opcmethod == 403 && c.opcfamily == a.amopsortfamily && c.opcintype == rettype
+            })
+        } else {
+            !spg && (a.amoppurpose != b's' || a.amopsortfamily != 0)
+        };
+        if bad_order {
+            info(
+                "operator family \"%s\" of access method %s contains invalid ORDER BY specification for operator %s",
+                vec![fam.into(), am.into(), opname()],
+            );
+            result = false;
+        }
+        let sig = cat.oper(a.amopopr).is_some_and(|op| {
+            op.oprresult == rettype
+                && op.oprkind == b'b'
+                && op.oprleft == a.amoplefttype
+                && op.oprright == a.amoprighttype
+        });
+        if !sig {
+            info(
+                "operator family \"%s\" of access method %s contains operator %s with wrong signature",
+                vec![fam.into(), am.into(), opname()],
+            );
+            result = false;
+        }
+    }
+    let mut opclassgroup = None;
+    for (&(l, r), &(opset, funcset)) in &grouplist {
+        if l == opcintype && r == opcintype {
+            opclassgroup = Some((opset, funcset));
+        }
+        if spg {
+            if opset == 0 {
+                info(
+                    "operator family \"%s\" of access method %s is missing operator(s) for types %s and %s",
+                    vec![fam.into(), am.into(), ty(l).into(), ty(r).into()],
+                );
+                result = false;
+            }
+            // SP-GiST has no cross-type support functions
+            if l != r {
+                continue;
+            }
+            for i in 1..=7u32 {
+                if funcset & (1 << i) != 0 || i == 7 {
+                    continue;
+                }
+                info(
+                    "operator family \"%s\" of access method %s is missing support function %d for type %s",
+                    vec![fam.into(), am.into(), (i as i32).into(), ty(l).into()],
+                );
+                result = false;
+            }
+        } else {
+            // cross-type operators with no support functions at all pass
+            if funcset == 0 && l != r {
+                continue;
+            }
+            if opset != allops {
+                info(
+                    "operator family \"%s\" of access method %s is missing operator(s) for types %s and %s",
+                    vec![fam.into(), am.into(), ty(l).into(), ty(r).into()],
+                );
+                result = false;
+            }
+            if funcset != allfuncs {
+                info(
+                    "operator family \"%s\" of access method %s is missing support function(s) for types %s and %s",
+                    vec![fam.into(), am.into(), ty(l).into(), ty(r).into()],
+                );
+                result = false;
+            }
+        }
+    }
+    if spg {
+        if opclassgroup.is_none() {
+            info(
+                "operator class \"%s\" of access method %s is missing operator(s)",
+                vec![(&o.opcname).into(), am.into()],
+            );
+            result = false;
+        }
+    } else {
+        if opclassgroup.is_none_or(|g| g.0 != allops) {
+            info(
+                "operator class \"%s\" of access method %s is missing operator(s)",
+                vec![(&o.opcname).into(), am.into()],
+            );
+            result = false;
+        }
+        for i in 1..=4u32 {
+            if opclassgroup.is_some_and(|g| g.1 & (1 << i) != 0) {
+                continue;
+            }
+            info(
+                "operator class \"%s\" of access method %s is missing support function %d",
+                vec![(&o.opcname).into(), am.into(), (i as i32).into()],
+            );
+            result = false;
+        }
     }
     (result, out)
 }
