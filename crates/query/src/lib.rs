@@ -1193,9 +1193,10 @@ pub(crate) fn prepare_full(
         _ => rule_tl(),
     };
     // A set operation's columns have the planner's typmods, not the parser's.
-    let setop_tms = match (&query.set_operations, query.command_type) {
-        (Some(op), CmdType::Select) if !none => plan::setop_plan_typmods(op),
-        _ => Vec::new(),
+    let setop_tms = if none {
+        Vec::new()
+    } else {
+        plan::query_plan_typmods(&query)
     };
     let columns = tl.map(|tl| {
         tl.iter()
