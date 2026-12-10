@@ -55,6 +55,7 @@ pub enum ExprState {
     /// An extension's function with the session ([`ext::Function::WithCx`]).
     Ext {
         f: crate::funccmds::ExtFn,
+        funcid: Oid,
         strict: bool,
         args: Vec<ExprState>,
         argtypes: Vec<Oid>,
@@ -1233,6 +1234,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 ));
             }
             let (imp, strict) = implementation(cat, f.funcid)?;
+            let f_funcid = f.funcid;
             let (args, mut argtypes) = call_args(cat, f, layout)?;
             let mut rettype = f.funcresulttype;
             if matches!(imp, Impl::Native(Native::Scalar(_))) {
@@ -1260,6 +1262,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
                 Impl::Ext(f) => ExprState::Ext {
                     f,
+                    funcid: f_funcid,
                     strict,
                     args,
                     argtypes,
@@ -1347,6 +1350,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     (Impl::Ext(f), strict) => {
                         return Ok(ExprState::Ext {
                             f,
+                            funcid: o.opfuncid,
                             strict,
                             args: all(&o.args)?,
                             argtypes: o.args.iter().map(Expr::typ).collect(),
@@ -1901,6 +1905,7 @@ impl ExprState {
             }
             ExprState::Ext {
                 f,
+                funcid,
                 strict,
                 args,
                 argtypes,
@@ -1914,7 +1919,10 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
-                f.call(&crate::funccmds::ExtCx::call(io, argtypes, *rettype), &vals)?
+                f.call(
+                    &crate::funccmds::ExtCx::call(io, argtypes, *rettype).for_func(*funcid),
+                    &vals,
+                )?
             }
             ExprState::Distinct(f, ab) => match (ev(&ab[0])?, ev(&ab[1])?) {
                 (None, None) => Some(Datum::from_bool(false)),

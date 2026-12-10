@@ -258,6 +258,11 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         }
     }
 
+    /// The call is of function `funcid` (its SECURITY DEFINER owner).
+    pub fn for_func(self, funcid: Oid) -> Self {
+        ExtCx { funcid, ..self }
+    }
+
     /// For a set-returning call `call` the executor runs.
     pub fn set_call(cx: &'a crate::exec::ExecCx<'b>, call: &'a crate::exec::expr::SetCall) -> Self {
         ExtCx {

@@ -885,7 +885,7 @@ fn dblink_get_pkey(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Rows> {
     let relid = rel_from_name(cx, &text(&a[0]))?;
     let r = cx.query(
         "SELECT k.ord::int4, a.attname::text \
-         FROM pg_index x, unnest(x.indkey::int2[]) WITH ORDINALITY k(attnum, ord) \
+         FROM pg_index x CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY k(attnum, ord) \
          JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum \
          WHERE x.indrelid = $1 AND x.indisprimary AND k.ord <= x.indnkeyatts \
          ORDER BY k.ord",
