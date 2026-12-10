@@ -3361,7 +3361,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: modules live outside query, contrib pass count unchanged.
 
 ### P8-4 page/buffer/index-AM access in the public extension API; port pageinspect, amcheck, pgstattuple, pg_visibility, pg_surgery, pg_buffercache, pg_prewarm, bloom
-- status: doing (p8-4a: public API for page/buffer/fork/VM access + pg_buffercache, pg_prewarm, pg_surgery, pg_visibility, pgstattuple (query/src/exec/*.rs); next b: pageinspect (1644 lines) + amcheck (2804); c: bloom index-AM trait (storage/bloom.rs, query/bloomutil.rs))
+- status: todo (p8-4a merged: public ext::storage (Storage trait via Cx::storage(): relation, fork_exists, nblocks, read_page, buffers/evict/mark_dirty, oldest_nonremovable, heap_tuple_dirty/vacuum, vm_count/truncate_vm, heap_force; Page, Fork, Locator, Relation, BufferInfo, VacStatus) + Cx::superuser; pg_buffercache, pg_prewarm, pg_surgery, pg_visibility, pgstattuple in contrib (shared contrib/src/inspect.rs). Next b: pageinspect + amcheck (need heap tuple decoding attlen/align/byval, checksums, btree internals, xid horizons, TOAST fetch, snapshots as small trait methods; then drop amcheck's vm_status copy); c: bloom index-AM trait)
 - deps: P8-1
 - owns: crates/ext, the listed modules
 - do: read access to pages, buffers, relation forks, and an index-AM trait (bloom) in the one public extension API (no separate unstable/internal API: every extension, ours included, uses the public API; owner decision 2026-12-09); move modules out of query/storage.
