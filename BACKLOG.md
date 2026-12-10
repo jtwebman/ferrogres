@@ -2394,11 +2394,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: all five repros match stock; stock test; seeds 38,40,43,51,60 clean at 200.
 
 ### P1-363 EXCEPT result typmod
-- status: todo
+- status: doing (p1-363)
 - deps: none
 - owns: crates/query/src/analyze (setops)
 - do: from P0-12 49-184: `((SELECT x1.n AS c0 FROM e AS x1) EXCEPT (SELECT 1.00 ...) ORDER BY 1) EXCEPT (SELECT 10.00 ...)`: stock reports numeric(10,2) (typmod 655366) for c0, we report -1. parse_clause/analyze.c transformSetOperationTree: result typmod kept when all inputs agree (select_common_typmod); check nested setops with ORDER BY.
 - done when: repro's RowDescription matches stock; seed 49 clean.
+
+### P1-364 hint-bit FPI logging and nbtree dead-entry deletion vs stock (from P1-360)
+- status: todo
+- deps: none
+- owns: crates/storage (hint bits / MarkBufferDirtyHint, nbtree delete)
+- do: (1) with checksums/wal_log_hints, stock writes FPI_FOR_HINT images much earlier than we do (197 vs 40 in vacuum_wal_records_match_stock's older tables), which changes which DELETE/LOCK records carry FPIs; match bufmgr.c MarkBufferDirtyHint (first hint-bit change after a checkpoint on a page not yet dirtied logs an FPI) everywhere hint bits are set (heapam_visibility.c SetHintBits callers: seq scans, index fetches, vacuum). (2) a second insert batch into a table after updates: we delete index entries previously flagged LP_DEAD where stock dedups the page (nbtinsert.c _bt_delete_or_dedup_one_page order / which items count as LP_DEAD at that point). Extend vacuum_wal_records_match_stock to compare Heap records on all tables once (1) holds.
+- done when: Heap record FPI layout matches on all of vacuum_wal_records_match_stock's tables; the vu second-batch sequence matches.
 
 ### P1-341 pg_plan_advice, pg_stash_advice, pg_overexplain leftovers
 - status: done (join advice enforced (JOIN_ORDER, join methods, SEMIJOIN_*), JOIN_ORDER feedback via pgpa_walker_join_order_matches, GATHER/GATHER_MERGE generated, prepared-statement advice; pg_plan_advice 2/9, pg_stash_advice 2/2, pg_overexplain 0/1; rest -> P1-344)
