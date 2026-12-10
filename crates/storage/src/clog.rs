@@ -296,9 +296,13 @@ impl Clog {
         let mut p = self.lock();
         let mut dirty: Vec<u32> = p.dirty.drain().collect();
         dirty.sort();
-        for &pageno in &dirty {
+        for (k, &pageno) in dirty.iter().enumerate() {
             let (path, off) = page_file(pageno);
-            smgr.write_at(&path, off, &p.pages[&pageno][..])?;
+            if let Err(e) = smgr.write_at(&path, off, &p.pages[&pageno][..]) {
+                // still dirty: the next checkpoint writes them
+                p.dirty.extend(&dirty[k..]);
+                return Err(e);
+            }
         }
         dirty.dedup_by_key(|n| *n / SLRU_PAGES_PER_SEGMENT);
         for &pageno in &dirty {

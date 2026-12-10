@@ -6,7 +6,7 @@
 //! src/backend/storage/smgr/md.c (`<path>.<segno>`, `RELSEG_SIZE` blocks each).
 
 use crate::{BLCKSZ, Oid, RELSEG_SIZE};
-use errors::{PgError, Result, error, sqlstate};
+use errors::{PgError, Result, error, report, sqlstate};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -116,9 +116,12 @@ fn write_error(path: &str, e: &io::Error) -> PgError {
     error!(code, "could not write to file \"%s\": %m", path, m)
 }
 
+/// A failed fsync is a PANIC, as stock's `data_sync_elevel` with
+/// `data_sync_retry` off: the kernel may have dropped the dirty data, so
+/// a later fsync that succeeds proves nothing (src/backend/storage/file/fd.c).
 fn fsync_error(path: &str, e: &io::Error) -> PgError {
     let (code, m) = file_error(e);
-    error!(code, "could not fsync file \"%s\": %m", path, m)
+    report!(Panic, code, "could not fsync file \"%s\": %m", path, m)
 }
 
 /// `max_files_per_process`: how many files [`Smgr`] keeps open.
@@ -163,6 +166,8 @@ impl Fds {
 pub struct Smgr {
     root: PathBuf,
     fds: Arc<Mutex<Fds>>,
+    /// Tests' fault injection ([`Smgr::fail_once`]).
+    fault: Arc<Mutex<Option<(String, bool)>>>,
 }
 
 impl Smgr {
@@ -170,7 +175,24 @@ impl Smgr {
         Smgr {
             root: root.into(),
             fds: Arc::default(),
+            fault: Arc::default(),
         }
+    }
+
+    /// Tests: the next write (`sync` false) or fsync (`sync` true) of
+    /// `path` fails with EIO, once.
+    pub fn fail_once(&self, path: &str, sync: bool) {
+        *self.fault.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_string(), sync));
+    }
+
+    /// The error [`Smgr::fail_once`] set up for this write or fsync.
+    fn injected(&self, path: &str, sync: bool) -> io::Result<()> {
+        let mut f = self.fault.lock().unwrap_or_else(|e| e.into_inner());
+        if f.as_ref().is_some_and(|(p, s)| p == path && *s == sync) {
+            *f = None;
+            return Err(io::Error::from_raw_os_error(5)); // EIO
+        }
+        Ok(())
     }
 
     fn fds(&self) -> std::sync::MutexGuard<'_, Fds> {
@@ -262,7 +284,8 @@ impl Smgr {
     /// directory) if missing. Not synced; see [`Smgr::sync`].
     pub fn write_at(&self, path: &str, offset: u64, buf: &[u8]) -> Result<()> {
         let f = self.file(path, true).map_err(|e| open_error(path, &e))?;
-        f.write_all_at(buf, offset)
+        (self.injected(path, false))
+            .and_then(|()| f.write_all_at(buf, offset))
             .map_err(|e| write_error(path, &e))
     }
 
@@ -338,7 +361,9 @@ impl Smgr {
     /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
     pub fn sync(&self, path: &str) -> Result<()> {
         match File::open(self.root.join(path)) {
-            Ok(f) => crate::fsync::fsync_file(&f).map_err(|e| fsync_error(path, &e)),
+            Ok(f) => (self.injected(path, true))
+                .and_then(|()| crate::fsync::fsync_file(&f))
+                .map_err(|e| fsync_error(path, &e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(open_error(path, &e)),
         }

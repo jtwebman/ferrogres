@@ -626,7 +626,12 @@ impl Cluster {
     /// After this, stock `postgres` starts on the folder without recovery.
     /// Fails if a transaction is still running. Does nothing if we never
     /// wrote. The cluster stays usable (the next write starts over).
+    /// A PANIC (a failed fsync) stops the WAL ([`crate::xlog::Wal::fail`]).
     pub fn shutdown(&self) -> Result<()> {
+        (self.shutdown_checkpoint()).map_err(|e| self.buffers.stop_wal_on_panic(e))
+    }
+
+    fn shutdown_checkpoint(&self) -> Result<()> {
         let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
@@ -676,8 +681,13 @@ impl Cluster {
     /// `pg_xact` written, `XLOG_RUNNING_XACTS`, then the
     /// `XLOG_CHECKPOINT_ONLINE` record and `pg_control` pointing at it.
     /// Crash recovery then starts at the redo point. Does nothing if we
-    /// haven't written since the last checkpoint.
+    /// haven't written since the last checkpoint. A PANIC (a failed
+    /// fsync) stops the WAL, so no later checkpoint passes what it lost.
     pub fn checkpoint(&self) -> Result<()> {
+        (self.online_checkpoint()).map_err(|e| self.buffers.stop_wal_on_panic(e))
+    }
+
+    fn online_checkpoint(&self) -> Result<()> {
         let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());

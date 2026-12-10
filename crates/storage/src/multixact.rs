@@ -186,8 +186,12 @@ impl Pages {
     /// Write and fsync the changed pages (`SimpleLruWriteAll`).
     pub fn flush(&mut self, smgr: &Smgr) -> Result<()> {
         let dirty = std::mem::take(&mut self.dirty);
-        for at in &dirty {
-            smgr.write_at(&at.0, at.1, &self.pages[at][..])?;
+        for (k, at) in dirty.iter().enumerate() {
+            if let Err(e) = smgr.write_at(&at.0, at.1, &self.pages[at][..]) {
+                // still dirty: the next checkpoint writes them
+                self.dirty.extend(dirty.iter().skip(k).cloned());
+                return Err(e);
+            }
         }
         let mut files: Vec<_> = dirty.into_iter().map(|a| a.0).collect();
         files.dedup();
