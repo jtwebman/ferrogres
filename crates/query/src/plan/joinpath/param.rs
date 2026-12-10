@@ -7,8 +7,9 @@
 //! outer relations its join clauses read (indxpath.c
 //! `consider_index_join_outer_rels`, unions included).
 //!
-//! ponytail: inner joins and flattened LEFT joins only (no semi / anti
-//! joins, FULL joins, LATERAL problems, partitionwise child joins or
+//! ponytail: inner joins, flattened LEFT joins and semi joins (a nested
+//! loop over the RHS's parameterized paths) only (no anti joins, FULL
+//! joins, LATERAL problems, partitionwise child joins or
 //! grouped relations); no parameterized merge joins (an outer
 //! parameterized path under a merge join, generate_mergejoin_paths), no
 //! parameterized partial paths.
@@ -152,6 +153,8 @@ impl<'a> Solver<'_, 'a> {
         sjs: &[Sj],
     ) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
+        // (a semi join's RHS: the relations outside it)
+        out.extend(self.outer_prels.borrow().iter().copied());
         for sj in sjs {
             if !jrels.is_disjoint(&sj.min_r) && jrels.is_disjoint(&sj.min_l) {
                 out.extend(prels - &sj.min_r);
@@ -181,7 +184,7 @@ impl<'a> Solver<'_, 'a> {
             || s.grouped_inner
             || !matches!(
                 s.jointype,
-                JoinType::Inner | JoinType::Left | JoinType::Right
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Semi
             )
         {
             return;
@@ -463,7 +466,7 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         let mut qual = s.filter.to_vec();
         match s.jointype {
-            JoinType::Inner => joinqual.extend(pcl),
+            JoinType::Inner | JoinType::Semi => joinqual.extend(pcl),
             _ => qual.extend(pcl),
         }
         Path {

@@ -219,3 +219,77 @@ select count(*) from j9_tk5 t1
 where exists (select 1 from j9_tk5 t2 where fivethous = t1.fivethous)
 and t1.fivethous < 5;
 rollback;
+-- a semi join's RHS joined at its own level, by the outer relations'
+-- parameterized paths (joinrels.c join_search_one_level, joinpath.c
+-- match_unsorted_outer)
+create table j9_s1 (id serial, a int);
+create table j9_s2 (id serial, a int);
+create table j9_s3 (id serial, a int);
+create table j9_s4 (id serial, a int);
+create unique index on j9_s3 using btree (a, id);
+create unique index on j9_s2 using btree (id);
+begin;
+set local enable_hashjoin to off;
+set local enable_mergejoin to off;
+explain (costs off)
+select * from j9_s1
+join (select j9_s2.id as id from j9_s2
+      where exists (select true from j9_s3, j9_s4
+                    where j9_s3.a = 1 and j9_s3.id = j9_s2.id)) a
+on j9_s1.id = a.id
+join (select j9_s2.id as id from j9_s2
+      where exists (select true from j9_s3, j9_s4
+                    where j9_s3.a = 1 and j9_s3.id = j9_s2.id)) b
+on j9_s1.id = b.id;
+rollback;
+-- a pseudoconstant ON conjunct gates the join of its inner join's
+-- relations, inside an outer join (initsplan.c qualscope,
+-- createplan.c create_gating_plan)
+create table j9_q (q1 int8, q2 int8);
+insert into j9_q values (123, 456), (123, 4567890123456789),
+  (4567890123456789, 123), (4567890123456789, 4567890123456789),
+  (4567890123456789, -4567890123456789);
+analyze j9_q;
+create table j9_x (f1 int);
+insert into j9_x values (0), (1), (-1);
+analyze j9_x;
+explain (costs off)
+select exists(
+  select * from j9_q t1 left join
+    (j9_q t2 inner join j9_q t3 on x0.f1 = 1
+     left join j9_q t4 on t2.q2 = t4.q2)
+  on t1.q1 = t2.q1
+) from j9_x x0;
+select x0.f1, exists(
+  select * from j9_q t1 left join
+    (j9_q t2 inner join j9_q t3 on x0.f1 = 1
+     left join j9_q t4 on t2.q2 = t4.q2)
+  on t1.q1 = t2.q1 where t2.q1 is not null
+) from j9_x x0 order by 1;
+-- an empty join relation's Result computes its PlaceHolderVars
+-- (setrefs.c fix_scan_expr)
+explain (verbose, costs off)
+select s.c, s.f1
+from j9_x t1
+  inner join (j9_q t2
+              left join (select current_database() as c, a.f1 from j9_x a, j9_x b) s on null)
+  on null;
+-- (a parallel-restricted one: no partial paths of the relations it gates)
+create table j9_big (a int, b int);
+insert into j9_big select g, g % 100 from generate_series(1, 2000) g;
+analyze j9_big;
+begin;
+set local parallel_setup_cost = 0;
+set local parallel_tuple_cost = 0;
+set local min_parallel_table_scan_size = 0;
+set local max_parallel_workers_per_gather = 2;
+explain (costs off)
+select x0.f1, (select count(*) from j9_big t1 left join
+    (j9_big t2 inner join j9_q t3 on x0.f1 = 1
+     left join j9_q t4 on t2.a = t4.q2)
+  on t1.a = t2.b) from j9_x x0;
+select x0.f1, (select count(*) from j9_big t1 left join
+    (j9_big t2 inner join j9_q t3 on x0.f1 = 1
+     left join j9_q t4 on t2.a = t4.q2)
+  on t1.a = t2.b) from j9_x x0 order by 1;
+rollback;

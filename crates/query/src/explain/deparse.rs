@@ -1012,6 +1012,16 @@ impl<'a> Ex<'a> {
             Def::Expr(c) if self.phv_const(lvl, ctx, &c) => {
                 buf.push_str(&self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
             }
+            // a PlaceHolderVar an empty join relation's Result computes
+            // (setrefs.c fix_scan_expr: its expression, a childless
+            // Result's own)
+            Def::Expr(c)
+                if attno >= PHV_ATTNO
+                    && matches!(c.ctx, Plan::Dummy { .. })
+                    && matches!(ctx, Plan::Project { child, .. } if std::ptr::eq(&**child, c.ctx)) =>
+            {
+                buf.push_str(&self.deparse(&c.expr, c.ctx, c.lvl, prefix, true))
+            }
             // get_variable: a reference to a child's computed output
             // column is parenthesized.
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, true)),
