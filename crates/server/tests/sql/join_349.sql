@@ -144,3 +144,78 @@ select j9_d.* from j9_d left join (select 1 as x from j9_b group by grouping set
 select 1 as x from j9_b group by grouping sets((), ());
 explain (costs off) select 1 as x from j9_b group by grouping sets((), ()) order by 1;
 select count(*) from (select 1 as x from j9_b group by grouping sets((), (), ())) s;
+
+-- P1-349b: a LEFT join's ON clause moves into the LATERAL-parameterized
+-- inner join below it (restrictinfo.c join_clause_is_movable_into)
+explain (costs off)
+select count(*) from j9_i4 t1 left join
+  (select b.q1 as bx, 1 as one from j9_i4 a left join j9_i8 b on a.f1 = b.q2) t2
+    on true
+  left join
+    (lateral (select c.f1 as cnt from j9_i4 c where c.f1 = t2.one offset 0) t3
+     join j9_i4 t4 on t3.cnt = t4.f1)
+    on t2.bx = t3.cnt + t4.f1;
+select count(*) from j9_i4 t1 left join
+  (select b.q1 as bx, 1 as one from j9_i4 a left join j9_i8 b on a.f1 = b.q2) t2
+    on true
+  left join
+    (lateral (select c.f1 as cnt from j9_i4 c where c.f1 = t2.one offset 0) t3
+     join j9_i4 t4 on t3.cnt = t4.f1)
+    on t2.bx = t3.cnt + t4.f1;
+-- a PlaceHolderVar needed at a join only (joinrels.c
+-- have_join_order_restriction: its computing join may join its references)
+explain (costs off)
+select * from
+  j9_i4 as i41,
+  lateral
+    (select 1 as x from
+      (select i41.f1 as lat,
+              i42.f1 as loc from
+         j9_i8 as i81, j9_i4 as i42) as ss1
+      right join j9_i4 as i43 on (i43.f1 > 1)
+      where ss1.loc = ss1.lat) as ss2
+where i41.f1 > 0;
+-- a hash clause over a join PlaceHolderVar is placed by its ph_eval_at
+-- (restrictinfo.c clause_sides_match_join)
+create table j9_txt (f1 text);
+insert into j9_txt values ('doh!'), ('hi de ho neighbor');
+analyze j9_txt;
+explain (verbose, costs off)
+select t1.* from
+  j9_txt t1
+  left join (select *, '***'::text as d1 from j9_i8 i8b1) b1
+    left join j9_i8 i8
+      left join (select *, null::int as d2 from j9_i8 i8b2, j9_i4 i4b2) b2
+      on (i8.q1 = b2.q1)
+    on (b2.d2 = b1.q2)
+  on (t1.f1 = b1.d1)
+  left join j9_i4 i4
+  on (i8.q2 = i4.f1);
+select t1.* from
+  j9_txt t1
+  left join (select *, '***'::text as d1 from j9_i8 i8b1) b1
+    left join j9_i8 i8
+      left join (select *, null::int as d2 from j9_i8 i8b2, j9_i4 i4b2) b2
+      on (i8.q1 = b2.q1)
+    on (b2.d2 = b1.q2)
+  on (t1.f1 = b1.d1)
+  left join j9_i4 i4
+  on (i8.q2 = i4.f1) order by 1;
+-- a semi join of a partial LHS: Parallel Hash Semi Join (joinpath.c
+-- hash_inner_and_outer)
+create table j9_tk5 (fivethous int, pad text);
+insert into j9_tk5 select g % 5000, repeat('x', 200) from generate_series(0, 9999) g;
+analyze j9_tk5;
+begin;
+set local parallel_setup_cost=0;
+set local parallel_tuple_cost=0;
+set local min_parallel_table_scan_size=0;
+set local max_parallel_workers_per_gather=4;
+explain (costs off)
+select * from j9_tk5 t1
+where exists (select 1 from j9_tk5 t2 where fivethous = t1.fivethous)
+and t1.fivethous < 5;
+select count(*) from j9_tk5 t1
+where exists (select 1 from j9_tk5 t2 where fivethous = t1.fivethous)
+and t1.fivethous < 5;
+rollback;

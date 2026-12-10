@@ -54,6 +54,7 @@ pub(in crate::plan) type Lat<'x> = (
     &'x [BTreeSet<usize>],
     &'x [JoinPhv],
     &'x [Expr],
+    &'x HashMap<usize, Expr>,
 );
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
@@ -97,6 +98,8 @@ pub(in crate::plan) struct Kid {
     pub phvs: Vec<JoinPhv>,
     /// The join clauses its LATERAL scans enforce.
     pub lat_quals: Vec<Expr>,
+    /// [`EcInfo::kept`](super::EcInfo)'s source clauses over its partitions.
+    pub kept: HashMap<usize, Expr>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
     /// Its sub-partitioned partitions' positions (their child joins'
@@ -177,6 +180,7 @@ impl Kid {
                 .collect(),
             phvs,
             lat_quals: lat.5.iter().map(tr).collect(),
+            kept: lat.6.iter().map(|(&c, e)| (c, tr(e))).collect(),
             map,
             sub: Vec::new(),
             eager: None,
@@ -200,6 +204,7 @@ impl Kid {
                     &kid.const_ecs[..],
                     &kid.phvs[..],
                     &kid.lat_quals[..],
+                    &kid.kept,
                 );
                 Kid::with_map(setup, m, &kid.clauses, &kid.members, &kid.req, lat)
             })
@@ -1926,6 +1931,7 @@ impl Builder<'_> {
         let kd = &self.kids[at[0]];
         let b = Builder {
             clauses: &kd.clauses,
+            kept: &kd.kept,
             members: &kd.members,
             lparams: &kd.lparams,
             phvs: &kd.phvs,
@@ -1980,6 +1986,7 @@ impl Builder<'_> {
                 let kd = &self.kids[*i];
                 let b = Builder {
                     clauses: &kd.clauses,
+                    kept: &kd.kept,
                     members: &kd.members,
                     lparams: &kd.lparams,
                     phvs: &kd.phvs,

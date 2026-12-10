@@ -1322,15 +1322,11 @@ impl Flat<'_> {
             && size <= self.join_limit
             && *n + size - 1 <= self.join_limit
             // (a LATERAL reference out of the nullable side only into the
-            // LHS, from a nullable side that is one relation)
-            // ponytail: stock flattens the others too, joining the LATERAL
-            // relation's other partners inside the nullable side first
+            // LHS: join_is_legal keeps the referencer inside the nullable
+            // side until that joins its LHS)
             && (syn_r.iter())
                 .filter_map(|x| self.lateral.get(x))
-                .all(|refs| {
-                    refs.is_subset(&syn_r)
-                        || r.items.len() == 1 && refs.iter().all(|x| syn_l.contains(x) || syn_r.contains(x))
-                });
+                .all(|refs| refs.iter().all(|x| syn_l.contains(x) || syn_r.contains(x)));
         if !flat {
             out.items.push(Item::Outer(Box::new(OuterJoin {
                 jointype,
@@ -2452,7 +2448,11 @@ impl<'a> Solver<'_, 'a> {
             let Expr::Op(o) = &self.clauses[i] else {
                 continue;
             };
-            let (l, r) = (varnos(&o.args[0]), varnos(&o.args[1]));
+            // (a join PlaceHolderVar reads its ph_eval_at)
+            let (l, r) = (
+                phv_varnos(&o.args[0], self.phvs),
+                phv_varnos(&o.args[1], self.phvs),
+            );
             // matches util/restrictinfo.c make_restrictinfo_internal
             // can_join: both sides read relations, different ones (else
             // `t1.a = 1` would pass clause_sides_match_join as a hash clause)
@@ -2915,6 +2915,12 @@ impl<'a> Solver<'_, 'a> {
     /// (`get_joinrel_parampathinfo`, `join_clause_is_movable_into`); the
     /// path, and the clauses left to the join of `s`.
     fn push_into_lateral_join(&self, s: &JoinSides, ci: Path) -> (Path, Vec<usize>) {
+        // (not those the inner join took already: make_join_rel)
+        let mut inside = Vec::new();
+        self.outside_clauses(&ci.shape, &mut inside);
+        let quals: Vec<usize> = (s.quals.iter().copied())
+            .filter(|c| !inside.contains(c))
+            .collect();
         let Shape::Join {
             method,
             jointype,
@@ -2927,10 +2933,15 @@ impl<'a> Solver<'_, 'a> {
             req,
         } = &*ci.shape
         else {
-            return (ci, s.quals.to_vec());
+            return (ci, quals);
         };
-        if !matches!(s.jointype, JoinType::Inner | JoinType::Semi) {
-            return (ci, s.quals.to_vec());
+        // (a LEFT join's ON clauses too: an outer-join clause only can't go
+        // into the join's outer side)
+        if !matches!(
+            s.jointype,
+            JoinType::Inner | JoinType::Semi | JoinType::Left
+        ) {
+            return (ci, quals);
         }
         let need = self.req(s.irels);
         // (not one movable into a parameterized input of the inner join:
@@ -2950,7 +2961,7 @@ impl<'a> Solver<'_, 'a> {
         // drops those, get_param_path_clause_serials)
         let mut done = Vec::new();
         param_clauses(&ci.shape, &mut done);
-        let (moved, rest): (Vec<usize>, Vec<usize>) = (s.quals.iter())
+        let (moved, rest): (Vec<usize>, Vec<usize>) = (quals.iter())
             .filter(|c| !done.contains(c))
             .partition(|&&c| {
                 let v = self.req_rels(c);
@@ -2986,6 +2997,34 @@ impl<'a> Solver<'_, 'a> {
             },
             rest,
         )
+    }
+
+    /// The clauses joins within `s` evaluate that read relations outside
+    /// them (moved into a LATERAL join: make_join_rel).
+    fn outside_clauses(&self, s: &Shape, out: &mut Vec<usize>) {
+        match s {
+            Shape::Join {
+                outer,
+                inner,
+                conds,
+                joinqual,
+                qual,
+                ..
+            } => {
+                let rels = shape_rels(s);
+                out.extend(
+                    (conds.iter().map(|c| c.0))
+                        .chain(joinqual.iter().chain(qual).copied())
+                        .filter(|&c| !self.req_rels(c).is_subset(&rels)),
+                );
+                self.outside_clauses(outer, out);
+                self.outside_clauses(inner, out);
+            }
+            Shape::Memo(c, _) | Shape::Unique { child: c, .. } | Shape::Gate(c, _) => {
+                self.outside_clauses(c, out)
+            }
+            _ => {}
+        }
     }
 
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
@@ -3576,7 +3615,15 @@ impl<'a> Solver<'_, 'a> {
                     .collect(),
                 qual: s.filter.to_vec(),
                 unique: if s.unique { s.factors } else { None },
-                req: BTreeSet::new(),
+                // (clauses moved into a LATERAL join read the nested loop's
+                // parameters: make_join_rel)
+                req: match self.req(s.jrels) {
+                    need if need.is_empty() => need,
+                    need => (s.quals.iter().chain(s.filter))
+                        .flat_map(|&c| self.req_rels(c))
+                        .filter(|r| need.contains(r))
+                        .collect(),
+                },
             }),
         }
     }
@@ -5092,7 +5139,12 @@ impl<'a> Solver<'_, 'a> {
         for (k, ((paths, partial, relids), opw, fdw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
             levels[1].push(rels.len());
-            let safe = matches!(p.items[k], Item::Rel(r) if self.rel_safe(r));
+            // (a semi join's RHS with partial paths is parallel safe)
+            let safe = match p.items[k] {
+                Item::Rel(r) => self.rel_safe(r),
+                Item::Semi(_) => !partial.is_empty(),
+                _ => false,
+            };
             let pw = match (&p.items[k], opw) {
                 (Item::Outer(_), Some(mut pw)) => {
                     for c in pw.kids.iter_mut().flatten() {
@@ -5294,9 +5346,18 @@ impl<'a> Solver<'_, 'a> {
                 || lat_restricted(m)
                 || phv_restricted(m)
         };
+        // (a join computing a PlaceHolderVar has its LATERAL references
+        // as direct ones: add_placeholders_to_joinrel)
+        let phv_lat = |a: Mask, b: Mask| {
+            let (ra, rb) = (mask_rels(a), mask_rels(b));
+            (self.phvs.iter())
+                .any(|p| p.3.len() > 1 && p.3.is_subset(&ra) && !varnos(&p.2).is_disjoint(&rb))
+        };
         let relevant = |a: Mask, b: Mask| {
             joinclause(a, b)
                 || lat_pairs.iter().any(|&pm| pm & a != 0 && pm & b != 0)
+                || phv_lat(a, b)
+                || phv_lat(b, a)
                 || phv_pair(a, b)
                 || have_join_order_restriction(&ojs, a, b)
                     && !legal_joinclause(a)
@@ -5982,6 +6043,32 @@ impl<'a> Solver<'_, 'a> {
         if self.pw.is_some() {
             self.try_partitionwise_join(rels, pw_l, pw_r, j, pw_jt, masks, semis, (sjs, ojs));
         }
+        // an inner join left parameterized by LATERAL references: the join
+        // clauses movable into it (and into neither input) are its own
+        // (get_joinrel_parampathinfo's pclauses; the joinrel's rows don't
+        // count them)
+        let need = self.req(&rels[j].relids);
+        if special.is_none()
+            && lj.is_none()
+            && !need.is_empty()
+            && let Some(ji) = self.joininfo.borrow().as_ref()
+        {
+            let jrels = &rels[j].relids;
+            let into = |x: &BTreeSet<usize>, cl: (usize, Option<usize>)| {
+                self.movable(cl, x, &(&self.req(x) | &need), psjs)
+            };
+            for &(c, on) in ji {
+                if !restrict.contains(&c)
+                    && !self.ec.of.contains_key(&c)
+                    && !self.req_rels(c).is_subset(jrels)
+                    && into(jrels, (c, on))
+                    && !into(&rels[r1].relids, (c, on))
+                    && !into(&rels[r2].relids, (c, on))
+                {
+                    restrict.push(c);
+                }
+            }
+        }
         // a semi or anti join's variable-free quals are its join's
         if let Some((_, _, sj, _)) = special {
             restrict.extend(
@@ -6120,6 +6207,8 @@ impl<'a> Solver<'_, 'a> {
             JoinType::Semi => JoinType::RightSemi,
             _ => JoinType::RightAnti,
         };
+        let mut plist = std::mem::take(&mut rels[j].partial);
+        let rhs = &rels[b].relids;
         let mut sides = Vec::new();
         if full {
             sides.push((sj.jointype, &rels[a], &rels[b].paths[..], rhs, false));
@@ -6164,7 +6253,13 @@ impl<'a> Solver<'_, 'a> {
             };
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
+            // (a SEMI or ANTI join of a partial LHS: add_paths_to_joinrel's
+            // partial paths)
+            if !swap && s.safe && matches!(jointype, JoinType::Semi | JoinType::Anti) {
+                self.add_partial(&mut plist, &s, &other.partial, &rels[b].partial);
+            }
         }
+        rels[j].partial = plist;
         let jt = match full {
             true => sj.jointype,
             false => JoinType::UniqueInner,
@@ -7057,6 +7152,16 @@ impl Planner<'_, '_> {
                     if disjoint {
                         inner.push(c);
                     }
+                    let src = ec.sources.iter().find(|q| {
+                        matches!(q, Expr::Op(o) if o.args.len() == 2
+                            && (equivclass::same(&o.args[0], &ms[i].expr)
+                                && equivclass::same(&o.args[1], &ms[j].expr)
+                                || equivclass::same(&o.args[0], &ms[j].expr)
+                                    && equivclass::same(&o.args[1], &ms[i].expr)))
+                    });
+                    if let Some(q) = src {
+                        info.kept.insert(c, q.clone());
+                    }
                 }
             }
             info.keys.push(keys);
@@ -7333,6 +7438,7 @@ impl Planner<'_, '_> {
                 &const_ecs[..],
                 &phvs[..],
                 &lat_quals[..],
+                &info.kept,
             );
             // (eager aggregation's setup over each position's partitions)
             let with_eager = |mut k: partwise::Kid| {
@@ -7713,6 +7819,7 @@ impl Planner<'_, '_> {
             cat,
             plans: &plans,
             clauses: &clauses,
+            kept: &info.kept,
             members: &members,
             ec: &info,
             lparams: &lparams,
@@ -7996,6 +8103,10 @@ struct EcInfo {
     of: HashMap<usize, usize>,
     /// The two members a made join clause equates.
     ems: HashMap<usize, (VarKey, VarKey)>,
+    /// The source clauses equating a made join clause's two members, as
+    /// written (a join's new member reuses one: create_join_clause
+    /// with no parent class finds it in `ec_sources`).
+    kept: HashMap<usize, Expr>,
     /// The foreign keys the join quals match (class indexes).
     fks: Vec<Fk<usize>>,
 }
@@ -8212,6 +8323,8 @@ struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
     plans: &'b HashMap<usize, ScanPaths>,
     clauses: &'b [Expr],
+    /// [`EcInfo::kept`] over these clauses' relations.
+    kept: &'b HashMap<usize, Expr>,
     members: &'b Members,
     ec: &'b EcInfo,
     /// The parameters of the LATERAL relations' scans.
@@ -8730,6 +8843,16 @@ impl Builder<'_> {
                 };
                 if !ordered && let Some(first) = self.ec_made.borrow().first.get(&c) {
                     return self.made_first(e, first);
+                }
+                // (a new member's clause: the source clause as written)
+                if !ordered
+                    && let Some(src) = self.kept.get(&c)
+                    && op.args.iter().any(|a| {
+                        let r = phv_varnos(a, self.phvs);
+                        !r.is_subset(o) && !r.is_subset(i)
+                    })
+                {
+                    return src.clone();
                 }
                 let mut left_in_a = varnos(&op.args[0]).is_subset(a);
                 // check_index_predicates of the lower relation, when it
