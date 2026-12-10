@@ -3249,6 +3249,15 @@ impl<'a> Ex<'a> {
                 flags | label(right, keys.iter().map(|k| k.col).collect()),
             ],
             Plan::WindowAgg { .. } => vec![CP_LABEL_TLIST | CP_SMALL_TLIST],
+            // a gating Result over an appendrel member: use_physical_tlist
+            // refuses a member (not RELOPT_BASEREL), so its path's tlist
+            Plan::Result { child: Some(c), .. }
+                if deparse::scanrelid(shown(c, lvl).p).is_some_and(|r| {
+                    (self.p.levels.get(lvl)).is_some_and(|l| l.members.contains_key(&r))
+                }) =>
+            {
+                vec![CP_EXACT_TLIST]
+            }
             // a gating Result (`create_scan_plan` resets the flags) or one
             // over a ProjectSet (`create_projection_plan`)
             Plan::Result { .. }

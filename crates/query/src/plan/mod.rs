@@ -2682,6 +2682,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         g,
         needed: HashMap::new(),
         pushed: HashMap::new(),
+        gates: HashMap::new(),
         phv_quals: HashMap::new(),
         phv_keys: HashMap::new(),
         members: (inh.iter())
@@ -2793,6 +2794,24 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     }
                     _ => None,
                 };
+                // matches initsplan.c distribute_qual_to_rels: a
+                // pseudoconstant of a lone FROM item is its restriction; an
+                // appendrel's members each check it (set_append_rel_size)
+                let gate = match q.jointree.fromlist.as_slice() {
+                    [JoinNode::Rel(r)]
+                        if rels.is_empty()
+                            && lone.is_none()
+                            && !is_const_false(&c)
+                            && p.inh.contains_key(r) =>
+                    {
+                        Some(*r)
+                    }
+                    _ => None,
+                };
+                if let Some(r) = gate {
+                    p.gates.entry(r).or_default().push(c);
+                    continue;
+                }
                 match rels.iter().next().or(lone.as_ref()) {
                     Some(&r) if (rels.len() == 1 || lone.is_some()) && !nulls.contains(&r) => {
                         p.pushed.entry(r).or_default().push(c)
@@ -3444,6 +3463,10 @@ struct Planner<'a, 'g> {
     needed: HashMap<usize, BTreeSet<i16>>,
     /// WHERE conjuncts pushed into each base relation's scan.
     pushed: HashMap<usize, Vec<Expr>>,
+    /// An appendrel's pseudoconstant WHERE conjuncts (its
+    /// `baserestrictinfo`'s): checked by a gating Result over each member
+    /// (`set_append_rel_size` → `create_scan_plan`'s `create_gating_plan`).
+    gates: HashMap<usize, Vec<Expr>>,
     /// The `pushed` quals that compute the relation's own PlaceHolderVars
     /// (expanded): never index conditions, since the PHV references the
     /// relation itself (`right_relids` includes `ph_eval_at`).

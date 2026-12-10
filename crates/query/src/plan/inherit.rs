@@ -1072,8 +1072,10 @@ impl Planner<'_, '_> {
                         e
                     })
                     .collect();
-                let scan = match scan {
-                    Plan::Result { child: Some(s), .. } => *s,
+                // (a gating Result's quals stay: create_projection_plan
+                // gives it the target)
+                let (scan, gate) = match scan {
+                    s @ Plan::Result { child: Some(_), .. } => strip_results(s),
                     // a member sorted for the Merge Append or ordered
                     // Append: projected below its Sort, which then sorts on
                     // the projected columns (the target is applied to the
@@ -1109,26 +1111,23 @@ impl Planner<'_, '_> {
                                 })),
                             };
                         };
-                        let child = match *child {
-                            Plan::Result { child: Some(s), .. } => *s,
-                            s => s,
-                        };
+                        let (child, gate) = strip_results(*child);
                         return Plan::Sort {
                             keys,
                             exprs: Vec::new(),
                             presorted,
                             child: Box::new(Plan::Result {
                                 tlist,
-                                qual: Vec::new(),
+                                qual: gate,
                                 child: Some(Box::new(child)),
                             }),
                         };
                     }
-                    s => s,
+                    s => (s, Vec::new()),
                 };
                 Plan::Result {
                     tlist,
-                    qual: Vec::new(),
+                    qual: gate,
                     child: Some(Box::new(scan)),
                 }
             })
@@ -1615,10 +1614,22 @@ impl Planner<'_, '_> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        // the pseudoconstants: a gating Result over each member's paths
+        let gate = self.gates.get(&rti).map_or(&[][..], |g| &g[..]);
+        let members: Vec<_> = (members.into_iter().zip(&self.inh[&rti]))
+            .map(|((paths, partial), c)| {
+                let paths = (paths.into_iter())
+                    .map(|(p, k)| (self.gated(c, p, gate), k))
+                    .collect::<Vec<_>>();
+                (paths, partial.map(|p| self.gated(c, p, gate)))
+            })
+            .collect();
         let (members, partials): (Vec<_>, Vec<_>) = members.into_iter().unzip();
+        // (set_rel_consider_parallel: they're the parent's restrictions)
+        let par_qual: Vec<Expr> = qual.iter().chain(gate).cloned().collect();
         let partial = self.partial_append(
             rti,
-            &qual,
+            &par_qual,
             members.iter().map(|m| &m[0].0).collect(),
             partials,
             &cols,
@@ -1716,6 +1727,63 @@ impl Planner<'_, '_> {
             }
         }
         Ok((out, partial))
+    }
+
+    /// matches createplan.c create_gating_plan: member plan `p` of `c`
+    /// under a Result checking pseudoconstants `gate`, returning `p`'s
+    /// columns (a childless Result takes them itself).
+    fn gated(&self, c: &InhChild, p: Plan, gate: &[Expr]) -> Plan {
+        if gate.is_empty() {
+            return p;
+        }
+        let tlist = match p {
+            Plan::Result {
+                tlist,
+                qual,
+                child: None,
+            } => {
+                // (a RESULT member's own one-time quals stay under it)
+                let child = (!qual.is_empty()).then(|| {
+                    Box::new(Plan::Result {
+                        tlist: Vec::new(),
+                        qual,
+                        child: None,
+                    })
+                });
+                return Plan::Result {
+                    tlist,
+                    qual: gate.to_vec(),
+                    child,
+                };
+            }
+            // (a projection's columns)
+            Plan::Result { ref tlist, .. } => (tlist.iter().zip(1..))
+                .map(|(e, a)| var(RESULT_VARNO, a, e.typ(), e.typmod(), e.collation()))
+                .collect(),
+            _ => (p.layout().into_iter())
+                .map(|(r, a)| match &self.q.rte(r).kind {
+                    RteKind::Subquery(sub) => {
+                        let e = &sub.target_list[a as usize - 1].expr;
+                        var(r, a, e.typ(), e.typmod(), e.collation())
+                    }
+                    _ => {
+                        let att = self.cat.attribute(c.relid, a);
+                        var(
+                            r,
+                            a,
+                            att.map_or(0, |a| a.atttypid),
+                            att.map_or(-1, |a| a.atttypmod),
+                            att.map_or(0, |a| a.attcollation),
+                        )
+                    }
+                })
+                .collect(),
+        };
+        Plan::Result {
+            tlist,
+            qual: gate.to_vec(),
+            child: Some(Box::new(p)),
+        }
     }
 
     /// Each member's cheapest total and cheapest startup plan sorted on
@@ -2228,6 +2296,22 @@ impl Planner<'_, '_> {
 type PartitionOrder = (Vec<super::indxpath::PathKey>, bool, Vec<storage::Oid>);
 
 /// A plan whose rows come out of a sorted Unique (under projections).
+/// Member plan `p` without the projection and gating Results over it,
+/// and their quals.
+fn strip_results(mut p: Plan) -> (Plan, Vec<Expr>) {
+    let mut quals = Vec::new();
+    while let Plan::Result {
+        child: Some(c),
+        qual,
+        ..
+    } = p
+    {
+        quals.extend(qual);
+        p = *c;
+    }
+    (p, quals)
+}
+
 fn is_unique(mut p: &Plan) -> bool {
     loop {
         match p {
