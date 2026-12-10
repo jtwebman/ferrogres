@@ -37,6 +37,7 @@ pub struct XDoc {
 /// The XPath error messages of libxml's xmlXPathErrorMessages.
 type Fail = &'static str;
 const EXPR_ERR: Fail = "Invalid expression";
+pub(crate) const RECURSION_ERR: Fail = "Recursion limit exceeded";
 const TYPE_ERR: Fail = "Invalid type";
 const ARITY_ERR: Fail = "Invalid number of arguments";
 type R<T> = std::result::Result<T, Fail>;
@@ -814,7 +815,12 @@ fn lex(src: &str) -> R<Vec<Tok>> {
 struct P {
     toks: Vec<Tok>,
     i: usize,
+    /// sub-expressions and operators so far: bounds the depth of the tree
+    /// (libxml: XPATH_MAX_RECURSION_DEPTH)
+    ops: usize,
 }
+
+const MAX_OPS: usize = 5000;
 
 const NODE_TYPES: [&str; 4] = ["comment", "text", "processing-instruction", "node"];
 
@@ -837,9 +843,21 @@ impl P {
         if self.eat(t) { Ok(()) } else { Err(EXPR_ERR) }
     }
 
+    /// Refuse expressions nested or chained deeper than libxml allows, and
+    /// those that would overflow the stack.
+    fn tick(&mut self) -> R<()> {
+        self.ops += 1;
+        if self.ops > MAX_OPS || errors::stack::stack_is_too_deep() {
+            return Err(RECURSION_ERR);
+        }
+        Ok(())
+    }
+
     fn expr(&mut self) -> R<Ex> {
+        self.tick()?;
         let mut l = self.and()?;
         while self.eat(&Tok::Or) {
+            self.tick()?;
             l = Ex::Or(Box::new(l), Box::new(self.and()?));
         }
         Ok(l)
@@ -847,6 +865,7 @@ impl P {
     fn and(&mut self) -> R<Ex> {
         let mut l = self.equality()?;
         while self.eat(&Tok::And) {
+            self.tick()?;
             l = Ex::And(Box::new(l), Box::new(self.equality()?));
         }
         Ok(l)
@@ -860,6 +879,7 @@ impl P {
                 _ => return Ok(l),
             };
             self.i += 1;
+            self.tick()?;
             l = Ex::Cmp(op, Box::new(l), Box::new(self.relational()?));
         }
     }
@@ -874,6 +894,7 @@ impl P {
                 _ => return Ok(l),
             };
             self.i += 1;
+            self.tick()?;
             l = Ex::Cmp(op, Box::new(l), Box::new(self.additive()?));
         }
     }
@@ -886,6 +907,7 @@ impl P {
                 _ => return Ok(l),
             };
             self.i += 1;
+            self.tick()?;
             l = Ex::Arith(op, Box::new(l), Box::new(self.multiplicative()?));
         }
     }
@@ -899,15 +921,18 @@ impl P {
                 _ => return Ok(l),
             };
             self.i += 1;
+            self.tick()?;
             l = Ex::Arith(op, Box::new(l), Box::new(self.unary()?));
         }
     }
     fn unary(&mut self) -> R<Ex> {
         if self.eat(&Tok::Minus) {
+            self.tick()?;
             return Ok(Ex::Neg(Box::new(self.unary()?)));
         }
         let mut l = self.path()?;
         while self.eat(&Tok::Pipe) {
+            self.tick()?;
             l = Ex::Union(Box::new(l), Box::new(self.path()?));
         }
         Ok(l)
@@ -1131,7 +1156,7 @@ pub fn compile(src: &str) -> Result<XPath> {
 /// xmlXPathCtxtCompile, failing with libxml's message.
 pub(crate) fn compile_msg(src: &str) -> R<XPath> {
     let toks = lex(src)?;
-    let mut p = P { toks, i: 0 };
+    let mut p = P { toks, i: 0, ops: 0 };
     let e = p.expr()?;
     if p.i != p.toks.len() {
         return Err(EXPR_ERR);
@@ -1465,6 +1490,9 @@ impl Ev<'_> {
     }
 
     fn eval(&self, e: &Ex, c: Cx) -> R<Value> {
+        if errors::stack::stack_is_too_deep() {
+            return Err(RECURSION_ERR);
+        }
         Ok(match e {
             Ex::Or(a, b) => {
                 Value::Bool(self.to_bool(&self.eval(a, c)?) || self.to_bool(&self.eval(b, c)?))
@@ -1913,6 +1941,31 @@ mod tests {
             Value::Nodes(n) => n.into_iter().map(|m| d.node_xml(m)).collect(),
             v => vec![format!("{v:?}")],
         }
+    }
+
+    /// fuzz: deeply nested or chained expressions overflowed the stack.
+    #[test]
+    fn deep_expressions_are_refused() {
+        const SIZE: usize = 16 << 20;
+        std::thread::Builder::new()
+            .stack_size(SIZE)
+            .spawn(|| {
+                errors::stack::set_stack_base(SIZE);
+                for e in [
+                    format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000)),
+                    "-".repeat(100_000) + "1",
+                    "1+".repeat(100_000) + "1",
+                    "a|".repeat(100_000) + "a",
+                    "a[".repeat(100_000) + "a" + &"]".repeat(100_000),
+                ] {
+                    let m = compile_msg(&e).err();
+                    assert_eq!(m, Some(RECURSION_ERR), "{}", &e[..20]);
+                }
+                assert!(compile_msg(&format!("{}1{}", "(".repeat(100), ")".repeat(100))).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

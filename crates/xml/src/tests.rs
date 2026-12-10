@@ -159,3 +159,31 @@ fn helpers() {
     assert_eq!(base64(b"abcd"), "YWJjZA==");
     assert_eq!(binhex(&[0xab, 1]), "AB01");
 }
+
+/// fuzz: the line number of each error and element used to be counted from
+/// the start of the input (quadratic in errors/elements).
+#[test]
+fn many_errors_and_elements_are_linear() {
+    let t = std::time::Instant::now();
+    let s = format!("<r>{}</r>", "&e;".repeat(40_000));
+    assert!(parse(&s, C, true, &mut Vec::new()).is_err());
+    let s = format!("<r>{}</r>", "<a/>".repeat(100_000));
+    assert!(parse(&s, C, true, &mut Vec::new()).is_ok());
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    // the cached line count stays right across lines
+    assert_eq!(
+        detail("<a>\n&x;\n</b>\n", C),
+        "line 2: Entity 'x' not defined\n&x;\n   ^\n\
+line 3: Opening and ending tag mismatch: a line 1 and b\n</b>\n    ^"
+    );
+}
+
+/// fuzz: a looping entity with several self-references in an attribute value
+/// took exponential time to give up.
+#[test]
+fn attr_entity_loop_is_fast() {
+    let t = std::time::Instant::now();
+    let s = "<!DOCTYPE r [<!ENTITY b \"&b;&b;&b;&b;&b;&b;&b;&b;\">]><r a=\"&b;\"/>";
+    assert!(parse(s, D, true, &mut Vec::new()).is_err());
+    assert!(t.elapsed().as_secs() < 2, "{:?}", t.elapsed());
+}

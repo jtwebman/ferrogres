@@ -1,0 +1,284 @@
+@@xml
+<value>one</value>
+@@xml
+<value>two</value>
+@@xml
+<value>three</wrong>  
+@@xml
+<value>one</
+@@xml
+<?xml version="1.0" standalone="y"?><foo/>
+@@xml
+<wrong></syntax>  
+@@xml
+<foo/>
+@@xml
+<?xml version="1.1" standalone="no"?><bar/>
+@@xml
+<?xml version="1.1"?><foo/>
+@@xml
+b<a/>r
+@@xml
+<>&"'
+@@xml
+<abc>x</abc>
+@@xml
+<invalidentity>&</invalidentity>
+@@xml
+<undefinedentity>&idontexist;</undefinedentity>
+@@xml
+<invalidns xmlns='&lt;'/>
+@@xml
+<relativens xmlns='relative'/>
+@@xml
+<twoerrors>&idontexist;</unbalanced>  
+@@xml
+<nosuchprefix:tag/>
+@@xml
+<invalidentity>&</abc>  
+@@xml
+<undefinedentity>&idontexist;</abc>  
+@@xml
+<?xml version="1.1" standalone="yes"?><foo/>
+@@xml
+<foo><bar><val x="y">42</val></bar></foo>
+@@xml
+<foo>73</foo><bar><val x="y">42</val></bar>
+@@xml
+text node<foo>73</foo>text node<bar><val x="y">42</val></bar>
+@@xml
+<foo><bar><val x="y">42</val><val x="y">text node<val>73</val></val></bar></foo>
+@@xml
+<?xml version="1.0" encoding="UTF-8"?><foo><bar><val>73</val></bar></foo>
+@@xml
+<!DOCTYPE a><a/>
+@@xml
+<foo><bar></bar></foo>
+@@xml
+<foo>   <bar></bar>    </foo>
+@@xml
+text node<foo>    <bar></bar>   </foo>
+@@xml
+<foo>bar</foo>
+@@xml
+<foo>bar</foo><bar>foo</bar>
+@@xml
+<abc/>
+@@xml
+<!DOCTYPE chapter PUBLIC "-//OASIS//DTD DocBook XML V4.1.2//EN" "http://www.oasis-open.org/docbook/xml/4.1.2/docbookx.dtd"><chapter>&nbsp;</chapter>
+@@xml
+<ROWS>
+<ROW id="1">
+  <COUNTRY_ID>AU</COUNTRY_ID>
+  <COUNTRY_NAME>Australia</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="2">
+  <COUNTRY_ID>CN</COUNTRY_ID>
+  <COUNTRY_NAME>China</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="3">
+  <COUNTRY_ID>HK</COUNTRY_ID>
+  <COUNTRY_NAME>HongKong</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="4">
+  <COUNTRY_ID>IN</COUNTRY_ID>
+  <COUNTRY_NAME>India</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="5">
+  <COUNTRY_ID>JP</COUNTRY_ID>
+  <COUNTRY_NAME>Japan</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID><PREMIER_NAME>Sinzo Abe</PREMIER_NAME>
+</ROW>
+<ROW id="6">
+  <COUNTRY_ID>SG</COUNTRY_ID>
+  <COUNTRY_NAME>Singapore</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID><SIZE unit="km">791</SIZE>
+</ROW>
+</ROWS>
+@@xml
+<rows xmlns="http://x.y"><row><a>10</a></row></rows>
+@@xml
+<root><element>a1a<!-- aaaa -->a2a<?aaaaa?> <!--z-->  bbbb<x>xxx</x>cccc</element></root>
+@@xml
+<d><r><c><![CDATA[<hello> &"<>!<a>foo</a>]]></c></r><r><c>2</c></r></d>
+@@xml
+<x><a><ent>&apos;</ent></a><a><ent>&quot;</ent></a><a><ent>&amp;</ent></a><a><ent>&lt;</ent></a><a><ent>&gt;</ent></a></x>
+@@xml
+<ROWS>
+<ROW id="10">
+  <COUNTRY_ID>CZ</COUNTRY_ID>
+  <COUNTRY_NAME>Czech Republic</COUNTRY_NAME>
+  <REGION_ID>2</REGION_ID><PREMIER_NAME>Milos Zeman</PREMIER_NAME>
+</ROW>
+<ROW id="11">
+  <COUNTRY_ID>DE</COUNTRY_ID>
+  <COUNTRY_NAME>Germany</COUNTRY_NAME>
+  <REGION_ID>2</REGION_ID>
+</ROW>
+<ROW id="12">
+  <COUNTRY_ID>FR</COUNTRY_ID>
+  <COUNTRY_NAME>France</COUNTRY_NAME>
+  <REGION_ID>2</REGION_ID>
+</ROW>
+</ROWS>
+@@xml
+<ROWS>
+<ROW id="20">
+  <COUNTRY_ID>EG</COUNTRY_ID>
+  <COUNTRY_NAME>Egypt</COUNTRY_NAME>
+  <REGION_ID>1</REGION_ID>
+</ROW>
+<ROW id="21">
+  <COUNTRY_ID>SD</COUNTRY_ID>
+  <COUNTRY_NAME>Sudan</COUNTRY_NAME>
+  <REGION_ID>1</REGION_ID>
+</ROW>
+</ROWS>
+@@xml
+<d><r><ac>1</ac></r></d>
+@@xml
+<d><r><bc>2</bc></r></d>
+@@xml
+<d><r><cc>3</cc></r></d>
+@@xml
+<d><r><dc>2</dc></r></d>
+@@xml
+<a>a</a>
+@@xml
+<e>pre<!--c1--><?pi arg?><![CDATA[&ent1]]><n2>&amp;deep</n2>post</e>
+@@xml
+<P>73</P>
+@@xml
+<doc><int>1</int></doc>
+@@xml
+<article><author>test</author><pages>37</pages></article>
+@@xml
+<aaa/>
+@@xml
+<attributes><attribute name="attr_1">Some
+Value</attribute></attributes>
+@@xml
+<employee><name>cim</name><age>30</age><pay>400</pay></employee>
+@@xml
+<root xmlns:foo="http://icl.com/saxon"/>
+@@xml
+<xml><foo>Hello from XML</foo></xml>
+@@xml
+<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "x"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;"><!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]><r>&c;</r>
+@@xml
+<!DOCTYPE r [<!ELEMENT r (#PCDATA)><!ATTLIST r a CDATA "d"><!NOTATION n SYSTEM "x"><!ENTITY e SYSTEM "file:///etc/passwd">]><r a="&e;">&e;</r>
+@@xml
+<a xmlns:p="u" p:x="1"><p:b xmlns:p="v"/><?pi x?><!--c--></a>
+@@xml
+<r>&#65;&#x42;&#0;&#xD800;&#1114112;</r>
+@@xpath
+/value
+@@xpath
+//text()
+@@xpath
+//loc:piece/@id
+@@xpath
+count(//*)=3
+@@xpath
+name(/*)
+@@xpath
+//namespace::foo
+@@xpath
+//town[text() = 'Toronto']
+@@xpath
+/article/author|/article/pages
+@@xpath
+/menu/beers/name[text() = 'Molson']
+@@xpath
+/ROWS/ROW
+@@xpath
+COUNTRY_NAME/text()
+@@xpath
+@id
+@@xpath
+SIZE/@unit
+@@xpath
+string-length(//*)
+@@xpath
+sum(//*) div count(//*)
+@@xpath
+//*[position() mod 2 = 1][last()]
+@@xpath
+substring-before(concat(/*, 'a'), 'a')
+@@xpath
+translate(//text(), 'abc', 'ABC')
+@@xpath
+//a/following-sibling::*/preceding::node()
+@@xpath
+ancestor-or-self::*[@id and not(@x)]
+@@xpath
+id('a')/self::node()
+@@xpath
+normalize-space(' a  b ')
+@@xpath
+floor(-1.5) + ceiling(2.1) - round(3.5)
+@@xpath
+boolean(//x) or false() and true()
+@@xpath
+1 div 0
+@@xpath
+-(1 - -2)
+@@xpath
+//*[local-name()='b' and namespace-uri()='v']
+@@xpath
+//processing-instruction('pi')|//comment()
+@@xpath
+lang('en')
+@@xpath
+'<<invalid>>'
+@@xpath
+//*[1][2][3]
+@@xpath
+(//a)[1]
+@@xpath
+$v
+@@xslt
+<xsl:stylesheet version="1.0"
+               xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:output method="xml" indent="yes" />
+<xsl:template match="*">
+  <xsl:copy>
+     <xsl:copy-of select="@*" />
+     <xsl:apply-templates />
+  </xsl:copy>
+</xsl:template>
+<xsl:template match="comment()|processing-instruction()">
+  <xsl:copy />
+</xsl:template>
+</xsl:stylesheet>
+
+@@xslt
+<xsl:stylesheet version="1.0"
+xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:template match="@*|node()">
+      <xsl:copy>
+         <xsl:apply-templates select="@*|node()"/>
+      </xsl:copy>
+   </xsl:template>
+</xsl:stylesheet>
+@@xslt
+<xsl:stylesheet version="1.0"
+      xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+      xmlns:sax="http://icl.com/saxon"
+      extension-element-prefixes="sax">
+
+  <xsl:template match="//foo">
+    <sax:output href="0wn3d.txt" method="text">
+      <xsl:value-of select="'0wn3d via xml2 extension and libxslt'"/>
+      <xsl:apply-templates/>
+    </sax:output>
+  </xsl:template>
+</xsl:stylesheet>
+@@xslt
+<xsl:stylesheet version="1.0"
+      xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+</xsl:stylesheet>

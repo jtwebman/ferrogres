@@ -85,6 +85,8 @@ pub(crate) struct Parser<'a> {
     in_subset: bool,
     depth: usize,
     entity_loop: bool,
+    /// (position, line) of the last line() answer
+    line_cache: std::cell::Cell<(usize, usize)>,
 }
 
 fn is_blank(c: u8) -> bool {
@@ -182,11 +184,7 @@ fn chop(s: &mut String) {
 }
 
 /// One error as xml_errorHandler formats it.
-pub(crate) fn format_diag(s: &[u8], pos: usize, msg: &str) -> String {
-    let line = 1 + s[..pos.min(s.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
+pub(crate) fn format_diag(s: &[u8], pos: usize, line: usize, msg: &str) -> String {
     let mut b = format!("line {line}: {msg}");
     chop(&mut b);
     b.push('\n');
@@ -249,6 +247,7 @@ impl<'a> Parser<'a> {
             in_subset: false,
             depth: 0,
             entity_loop: false,
+            line_cache: std::cell::Cell::new((0, 1)),
         }
     }
 
@@ -300,11 +299,17 @@ impl<'a> Parser<'a> {
         }
         self.pos - start
     }
+    /// The 1-based line of `pos`, counted from the last answer (not from the
+    /// start each time, which made many errors or elements quadratic).
     fn line(&self) -> usize {
-        1 + self.s[..self.pos.min(self.s.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
+        let pos = self.pos.min(self.s.len());
+        let (from, n) = match self.line_cache.get() {
+            (p, n) if p <= pos => (p, n),
+            _ => (0, 1),
+        };
+        let n = n + self.s[from..pos].iter().filter(|&&b| b == b'\n').count();
+        self.line_cache.set((pos, n));
+        n
     }
     fn halt(&mut self) {
         self.halted = true;
@@ -317,7 +322,7 @@ impl<'a> Parser<'a> {
         if self.disable_sax && self.halted {
             return false;
         }
-        let text = format_diag(self.s, self.pos, msg);
+        let text = format_diag(self.s, self.pos, self.line(), msg);
         self.diags.push(Diag { kind, text });
         true
     }
@@ -563,9 +568,13 @@ impl<'a> Parser<'a> {
     /// xmlStringDecodeEntities for an attribute value: expands references,
     /// whitespace to spaces.
     fn decode_attr_entity(&mut self, name: &str, out: &mut String, depth: usize) {
-        if depth > 40 {
-            self.fatal("Detected an entity reference loop\n");
+        if self.halted {
             return;
+        }
+        if depth > 40 {
+            // halts, so the levels above stop too (they used to go on with
+            // their next references: exponential in the fan-out)
+            return self.entity_loop();
         }
         let Some(Entity { value, .. }) = self.entities.get(name).cloned() else {
             return;

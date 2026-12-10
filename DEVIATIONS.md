@@ -99,3 +99,54 @@ the transform modules as "not shipped" and leaves them out of the total.
 A PL/Python extension can come later on the public extension API (P8-8).
 
 No expected-file overrides: the tests are not run.
+
+
+## XML: our own parser, XPath 1.0 and XSLT 1.0 subset instead of libxml2/libxslt
+
+The xml type, `xpath()`, `XMLTABLE`, the `*_to_xml` family and contrib
+xml2's `xslt_process` run on the `xml` crate (plan.md, "XML in Rust"), not on
+libxml2/libxslt. It is a default feature of the server crate (`xml`;
+`--no-default-features` drops it and the type reports "unsupported XML
+feature", as a stock build without libxml does). Output and error texts match a
+stock server built with libxml2 2.9.13 and libxslt 1.1 for everything the
+regression tests (`xml.sql`, `xmlmap.sql`, contrib `xml2`) exercise. What still
+differs:
+
+- **DTD declarations.** `<!ELEMENT>`, `<!ATTLIST>` and `<!NOTATION>` are skipped,
+  so attribute defaults from an internal subset are not added to elements,
+  attributes are not normalized by their declared type, and content models are
+  not validated. `<!ENTITY>` is honoured (internal general entities, with
+  libxml's expansion limits); external entities and DTDs are never loaded.
+  Non-ASCII name-character tables are approximate.
+- **`xml_recv`** (binary input) assumes the document is UTF-8 and parsed as
+  CONTENT; it does not transcode from the declared `encoding`.
+- **`xml_out`** skips the WARNING stock raises when a stored value is not
+  well-formed under the current `xmloption`.
+- **Extended protocol.** Constant XML expressions are folded, and their
+  warnings raised, when we plan at Parse; stock does it at Bind/Execute, so
+  such a warning can arrive before ParseComplete instead of after BindComplete.
+- **XPath.** `id()` only knows `xml:id`; the DOCTYPE node is not on the child
+  axis; unexpanded entity references have an empty string value; libxml's
+  extension functions are absent. Expressions nested or chained deeper than
+  5000 levels fail with "Recursion limit exceeded" (libxml 2.9.13's limit; the
+  stack-depth check can trigger it earlier), and a document nested deeper than
+  256 levels fails as with libxml ("Excessive depth in document").
+- **XSLT (contrib xml2 `xslt_process` only).** A subset: templates, modes,
+  priorities, apply-templates/call-template/with-param/param/variable,
+  value-of/copy/copy-of, element/attribute/text/comment/processing-instruction,
+  for-each/sort/if/choose, attribute value templates, strip/preserve-space and
+  `xsl:output` method xml or text. Not implemented: `xsl:import`/`include`,
+  `xsl:key`/`key()`, `xsl:number`, attribute sets, `namespace-alias`,
+  `decimal-format`, `document()`, `disable-output-escaping`, HTML output, any
+  output encoding other than UTF-8, equal-priority conflict tie rules,
+  `xsl:attribute` namespaces without a prefix. Such stylesheets either fail
+  ("failed to parse stylesheet") or have the instruction ignored, as libxslt
+  does for unknown instructions. Template recursion stops at 3000 levels (or
+  the stack-depth limit) with "failed to apply stylesheet".
+- **contrib xml2** with a namespace error in a document returns NULL
+  (not well-formed) where libxml's lax parser would keep the tree; the XPath
+  syntax-error DETAIL lacks earlier libxml warnings.
+- **`cursor_to_xmlschema`** detects non-row cursors by an empty column list;
+  a missing type gives an empty name instead of a cache lookup error.
+
+No expected-file overrides: `xml.out`, `xmlmap.out` and `xml2.out` match.

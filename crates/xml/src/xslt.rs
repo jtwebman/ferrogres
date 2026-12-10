@@ -766,7 +766,10 @@ impl Run<'_> {
             vars: &vars,
             current: c.node,
         };
-        (e.xp.eval_env(self.d, &e.ns, (c.node, c.pos, c.size), &env)).map_err(Some)
+        (e.xp.eval_env(self.d, &e.ns, (c.node, c.pos, c.size), &env)).map_err(|m| {
+            // the stack ran out inside the expression: no detail, as in enter()
+            (m != crate::xpath::RECURSION_ERR).then_some(m)
+        })
     }
 
     fn string(&self, e: &Expr, c: Ctx, f: &Frame) -> R<String> {
