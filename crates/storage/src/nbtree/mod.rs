@@ -26,6 +26,7 @@
 //! metapage last.
 
 pub mod build;
+mod delete;
 pub mod insert;
 pub mod scan;
 mod splitloc;

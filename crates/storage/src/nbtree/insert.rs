@@ -68,6 +68,9 @@ struct InsertState {
     /// `UNIQUE_CHECK_PARTIAL`: an equal live or in-progress key is noted
     /// in `conflict`, never waited for or an error.
     partial: bool,
+    /// The heap the entries point into, and our top xid (0: none).
+    heap: RelFileLocator,
+    top_xid: TransactionId,
 }
 
 /// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
@@ -225,6 +228,8 @@ fn insert_once(
         writing: true,
         partial,
         unchanged,
+        heap,
+        top_xid: x.top_xid_if_any().unwrap_or(0),
     };
     if checkingunique {
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
@@ -368,6 +373,8 @@ fn find_once(
         writing: false,
         partial: false,
         unchanged: false,
+        heap,
+        top_xid: 0,
     };
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
@@ -786,8 +793,9 @@ impl Rel<'_> {
         Ok(newitemoff)
     }
 
-    /// `_bt_delete_or_dedup_one_page`, without the heap-checking parts:
-    /// LP_DEAD items go, then deduplication.
+    /// `_bt_delete_or_dedup_one_page`: LP_DEAD items go (with other dead
+    /// entries of their heap blocks), then old versions (bottom-up), then
+    /// deduplication, until the new item fits.
     fn delete_or_dedup(
         &mut self,
         st: &mut InsertState,
@@ -795,13 +803,18 @@ impl Rel<'_> {
         checkingunique: bool,
         mut uniquedup: bool,
     ) -> Result<()> {
-        let p = &mut st.page[..];
+        let p = &st.page[..];
         let dead: Vec<u16> = (first_data_key(p)..=page::max_offset(p))
             .filter(|&o| item_is_dead(p, o))
             .collect();
+        let (hloc, top) = (st.heap, st.top_xid);
+        let heap = |c: &Cluster| super::delete::HeapRef {
+            loc: hloc,
+            horizon: c.removable_horizon(hloc, top),
+        };
         if !dead.is_empty() {
-            delete_items(p, &dead);
-            self.write(st.blk, &st.page[..])?;
+            let h = heap(self.c);
+            super::delete::simpledel_pass(self, st.blk, &mut st.page[..], &h, &dead, &st.itup)?;
             st.bounds_valid = false;
             if free_space(&st.page[..]) >= st.itemsz {
                 return Ok(());
@@ -812,9 +825,13 @@ impl Rel<'_> {
             return Ok(());
         }
         st.bounds_valid = false;
-        // ponytail: no _bt_bottomupdel_pass (it asks the heap which
-        // versions are dead); stock would try it first here.
         let bottomup = st.unchanged || uniquedup;
+        if bottomup {
+            let h = heap(self.c);
+            if super::delete::bottomupdel_pass(self, st.blk, &mut st.page[..], &h, st.itemsz)? {
+                return Ok(());
+            }
+        }
         if self.ix.deduplicate
             && st.key.allequalimage
             && let Some(intervals) =

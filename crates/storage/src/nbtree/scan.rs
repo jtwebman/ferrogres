@@ -54,6 +54,9 @@ pub struct BtScan<'a> {
     last: Option<(u16, Tid)>,
     killed: Vec<(u16, Tid)>,
     cur: u32,
+    /// Page `cur`'s LSN when read (`currPos.lsn`): no pin is held, so
+    /// items are only killed if it hasn't changed since.
+    lsn: u64,
     next: u32,
     started: bool,
     done: bool,
@@ -209,6 +212,7 @@ impl<'a> BtScan<'a> {
             last: None,
             killed: Vec::new(),
             cur: P_NONE,
+            lsn: 0,
             next: P_NONE,
             started: false,
             done: false,
@@ -495,6 +499,7 @@ impl<'a> BtScan<'a> {
     /// on, in scan order.
     fn readpage(&mut self, blk: u32, p: &[u8], off: u16) -> Result<()> {
         self.cur = blk;
+        self.lsn = crate::xlog::page_lsn(p);
         self.next = if self.backward {
             opaque_prev(p)
         } else {
@@ -548,7 +553,7 @@ impl<'a> BtScan<'a> {
     /// `_bt_killitems`: mark the killed items of page `cur` LP_DEAD (and
     /// the page BTP_HAS_GARBAGE), if they are still there: an item counts
     /// when it still points at the TIDs we saw (a posting list only when
-    /// all of its TIDs were killed). The pool logs the page at unlock.
+    /// all of its TIDs were killed). A hint (`MarkBufferDirtyHint`).
     fn killitems(&mut self) -> Result<()> {
         self.last = None;
         if self.killed.is_empty() {
@@ -559,8 +564,8 @@ impl<'a> BtScan<'a> {
         let mut pool = c.buffers.write();
         pool.lock_page(&c.smgr, ix.loc, Fork::Main, self.cur)?;
         let p = read_page(&pool, c, ix, self.cur)?;
-        if ignore(&p[..]) {
-            // deleted (or about to be) since we read it
+        // (so->dropPin: changed since we read it, or deleted)
+        if crate::xlog::page_lsn(&p[..]) != self.lsn || ignore(&p[..]) {
             return Ok(());
         }
         let maxoff = page::max_offset(&p[..]);
@@ -583,7 +588,7 @@ impl<'a> BtScan<'a> {
         }
         let f = opaque_flags(dst);
         set_flags(dst, f | BTP_HAS_GARBAGE);
-        Ok(())
+        crate::vacuumlazy::mark_dirty_hint(&mut pool, c, ix.loc, self.cur).map(drop)
     }
 
     /// `_bt_lock_and_validate_left`: the page left of `lastcurr`, which

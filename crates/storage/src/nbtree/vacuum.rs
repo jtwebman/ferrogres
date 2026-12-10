@@ -23,6 +23,7 @@ const XLOG_BTREE_UNLINK_PAGE: u8 = 0x80;
 const XLOG_BTREE_UNLINK_PAGE_META: u8 = 0x90;
 const XLOG_BTREE_MARK_PAGE_HALFDEAD: u8 = 0xB0;
 const XLOG_BTREE_VACUUM: u8 = 0xC0;
+const XLOG_BTREE_DELETE: u8 = 0x70;
 const XLOG_BTREE_META_CLEANUP: u8 = 0xE0;
 const INVALID_BLOCK: u32 = u32::MAX;
 /// `FirstNormalFullTransactionId`: a deleted page without a full xid.
@@ -321,7 +322,7 @@ fn vacuum_page(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
                     }
                 }
                 if !deletable.is_empty() || !updatable.is_empty() {
-                    delitems_vacuum(r, blk, &p[..], &deletable, &updatable)?;
+                    delitems(r, blk, &p[..], &deletable, &updatable, None)?;
                 }
             } else {
                 live = (minoff..=maxoff).count();
@@ -344,14 +345,17 @@ fn vacuum_page(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
     }
 }
 
-/// `_bt_delitems_vacuum`, as `btree_xlog_vacuum` replays it.
-fn delitems_vacuum(
+/// `_bt_delitems_vacuum`, as `btree_xlog_vacuum` replays it, or with
+/// `delete`'s snapshotConflictHorizon `_bt_delitems_delete` (as
+/// `btree_xlog_delete` does): the page as changed.
+pub(super) fn delitems(
     r: &mut Rel,
     blk: u32,
     p: &[u8],
     deletable: &[u16],
     updatable: &[(u16, Vec<u16>, Vec<Tid>)],
-) -> Result<()> {
+    delete: Option<crate::TransactionId>,
+) -> Result<Vec<u8>> {
     let mut np = p.to_vec();
     for (off, _, keep) in updatable {
         let t = form_posting(item(p, *off), keep);
@@ -367,10 +371,22 @@ fn delitems_vacuum(
     }
     let f = opaque_flags(&np[..]);
     set_flags(&mut np[..], f & !BTP_HAS_GARBAGE);
-    set_cycleid(&mut np[..], 0);
+    if delete.is_none() {
+        set_cycleid(&mut np[..], 0);
+    }
     r.write(blk, &np[..])?;
+    // xl_btree_vacuum {ndeleted, nupdated}; xl_btree_delete
+    // {snapshotConflictHorizon, ndeleted, nupdated, isCatalogRel}
     let mut main = Vec::new();
+    if let Some(h) = delete {
+        main.u32(h);
+    }
     main.u16(deletable.len() as u16).u16(updatable.len() as u16);
+    if delete.is_some() {
+        // ponytail: isCatalogRel false (RelationIsAccessibleInLogicalDecoding
+        // needs wal_level logical)
+        main.u8(0);
+    }
     let mut d = Vec::new();
     for &o in deletable {
         d.u16(o);
@@ -384,11 +400,13 @@ fn delitems_vacuum(
             d.u16(g);
         }
     }
-    r.log(
-        XLOG_BTREE_VACUUM,
-        main,
-        vec![(0, blk, crate::xlog::REGBUF_STANDARD, d)],
-    )
+    let info = if delete.is_some() {
+        XLOG_BTREE_DELETE
+    } else {
+        XLOG_BTREE_VACUUM
+    };
+    r.log(info, main, vec![(0, blk, crate::xlog::REGBUF_STANDARD, d)])?;
+    Ok(np)
 }
 
 /// `_bt_leftsib_splitflag`.
