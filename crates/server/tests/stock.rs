@@ -10142,7 +10142,7 @@ fn vacuum_wal_records_match_stock() {
         "-c",
         "insert into vm select g, md5(g::text) from generate_series(1, 1000) g",
         "-c",
-        "create table vr (a int4, b text) with (fillfactor = 70, autovacuum_enabled = off)",
+        "create table vr (a int4, b text) with (autovacuum_enabled = off)",
         "-c",
         "insert into vr select g, md5(g::text) from generate_series(1, 3000) g",
         "-c",

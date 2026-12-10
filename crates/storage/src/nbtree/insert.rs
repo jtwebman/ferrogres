@@ -15,6 +15,7 @@ const XLOG_BTREE_INSERT_META: u8 = 0x20;
 const XLOG_BTREE_SPLIT_L: u8 = 0x30;
 const XLOG_BTREE_SPLIT_R: u8 = 0x40;
 const XLOG_BTREE_INSERT_POST: u8 = 0x50;
+const XLOG_BTREE_DEDUP: u8 = 0x60;
 const XLOG_BTREE_NEWROOT: u8 = 0xA0;
 
 /// `xl_btree_metadata` from a metapage (padded to its 28 bytes).
@@ -61,6 +62,9 @@ struct InsertState {
     /// A real insert (not an ON CONFLICT probe): a unique violation is
     /// checked for SSI conflicts first, as a write would be.
     writing: bool,
+    /// The executor's `indexUnchanged` hint: an UPDATE's new version
+    /// whose indexed columns weren't changed (bottom-up deletion first).
+    unchanged: bool,
     /// `UNIQUE_CHECK_PARTIAL`: an equal live or in-progress key is noted
     /// in `conflict`, never waited for or an error.
     partial: bool,
@@ -78,12 +82,13 @@ pub fn insert(
     check_unique: bool,
     dup: &dyn Fn() -> PgError,
 ) -> Result<()> {
-    insert_wait(x, None, ix, heap, values, htid, check_unique, dup)
+    insert_wait(x, None, ix, heap, values, htid, check_unique, false, dup)
 }
 
 /// [`insert`]; an equal key of a transaction still running is waited for
 /// with `w` (then the search starts over, as `_bt_doinsert`), or without
-/// one is an error.
+/// one is an error. `unchanged`: the executor's `indexUnchanged` hint
+/// (`index_unchanged_by_update`).
 #[allow(clippy::too_many_arguments)]
 pub fn insert_wait(
     x: &Transaction,
@@ -93,11 +98,21 @@ pub fn insert_wait(
     values: &[Option<Datum>],
     htid: Tid,
     check_unique: bool,
+    unchanged: bool,
     dup: &dyn Fn() -> PgError,
 ) -> Result<()> {
     loop {
-        let Err((xwait, token, _)) =
-            insert_once(x, ix, heap, values, htid, check_unique, false, dup)?
+        let Err((xwait, token, _)) = insert_once(
+            x,
+            ix,
+            heap,
+            values,
+            htid,
+            check_unique,
+            false,
+            unchanged,
+            dup,
+        )?
         else {
             return Ok(());
         };
@@ -127,7 +142,7 @@ pub fn insert_partial(
     htid: Tid,
 ) -> Result<bool> {
     let dup = || error!(sqlstate::UNIQUE_VIOLATION, "conflict");
-    match insert_once(x, ix, heap, values, htid, true, true, &dup)? {
+    match insert_once(x, ix, heap, values, htid, true, true, false, &dup)? {
         Ok(unique) => Ok(unique),
         Err(_) => unreachable!("a partial check doesn't wait"),
     }
@@ -162,6 +177,7 @@ fn insert_once(
     htid: Tid,
     check_unique: bool,
     partial: bool,
+    unchanged: bool,
     dup: &dyn Fn() -> PgError,
 ) -> Result<Result<bool, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
@@ -208,6 +224,7 @@ fn insert_once(
         own: None,
         writing: true,
         partial,
+        unchanged,
     };
     if checkingunique {
         if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
@@ -350,6 +367,7 @@ fn find_once(
         own,
         writing: false,
         partial: false,
+        unchanged: false,
     };
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
@@ -795,12 +813,24 @@ impl Rel<'_> {
         }
         st.bounds_valid = false;
         // ponytail: no _bt_bottomupdel_pass (it asks the heap which
-        // versions are dead); stock would try it first when `uniquedup`.
+        // versions are dead); stock would try it first here.
+        let bottomup = st.unchanged || uniquedup;
         if self.ix.deduplicate
             && st.key.allequalimage
-            && dedup_pass(self.ix, &mut st.page[..], &st.itup, st.itemsz, uniquedup)?
+            && let Some(intervals) =
+                dedup_pass(self.ix, &mut st.page[..], &st.itup, st.itemsz, bottomup)?
         {
             self.write(st.blk, &st.page[..])?;
+            // xl_btree_dedup {nintervals}; the intervals (baseoff, nitems)
+            // on the page's block
+            let mut main = Vec::new();
+            main.u16(intervals.len() as u16);
+            let mut data = Vec::new();
+            for (baseoff, nitems) in intervals {
+                data.u16(baseoff).u16(nitems);
+            }
+            let blocks = vec![(0, st.blk, REGBUF_STANDARD, data)];
+            self.log(XLOG_BTREE_DEDUP, main, blocks)?;
         }
         Ok(())
     }
@@ -1488,14 +1518,15 @@ fn dedup_failed() -> PgError {
 }
 
 /// `_bt_dedup_pass`: merge duplicates on a full leaf page into posting
-/// lists. `true` if the page changed.
+/// lists. The merged intervals (`BTDedupInterval` baseoff, nitems) if the
+/// page changed.
 fn dedup_pass(
     ix: &BtIndex,
     page: &mut [u8],
     newitem: &[u8],
     newitemsz: usize,
     bottomupdedup: bool,
-) -> Result<bool> {
+) -> Result<Option<Vec<(u16, u16)>>> {
     let newitemsz = newitemsz + ITEMID;
     let nkeyatts = ix.nkeyatts();
     let mut st = Dedup::new((MAX_ITEM_SIZE / 2).min(INDEX_SIZE_MASK as usize));
@@ -1520,6 +1551,8 @@ fn dedup_pass(
             ));
         }
     }
+    let mut intervals = Vec::new();
+    let mut baseoff = minoff;
     for off in minoff..=maxoff {
         let t = item(page, off);
         if off == minoff {
@@ -1527,6 +1560,9 @@ fn dedup_pass(
         } else if st.deduplicate && keep_natts_fast(ix, &st.base, t)? > nkeyatts && st.save_htid(t)
         {
         } else {
+            if st.nitems > 1 {
+                intervals.push((baseoff, st.nitems as u16));
+            }
             st.finish_pending(&mut newpage[..])?;
             if singlevalstrat {
                 if st.nmaxitems == 5 {
@@ -1537,16 +1573,20 @@ fn dedup_pass(
                 }
             }
             st.start_pending(t);
+            baseoff = off;
         }
     }
+    if st.nitems > 1 {
+        intervals.push((baseoff, st.nitems as u16));
+    }
     st.finish_pending(&mut newpage[..])?;
-    if st.nintervals == 0 {
-        return Ok(false);
+    if intervals.is_empty() {
+        return Ok(None);
     }
     let f = opaque_flags(&newpage[..]);
     set_flags(&mut newpage[..], f & !BTP_HAS_GARBAGE);
     page.copy_from_slice(&newpage[..]);
-    Ok(true)
+    Ok(Some(intervals))
 }
 
 /// `_bt_do_singleval`.
