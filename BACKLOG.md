@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-19 (binary Bind params), P8-11 (plpgsql on ext::lang).
+- In flight: P1-371 (NOTIFY wakes idle listeners), P8-11 (plpgsql on ext::lang).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -246,7 +246,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests match.
 
 ### P1-19 query — `$n` parameters and extended-protocol typing
-- status: doing (p1-19)
+- status: done (binary Bind params via query::bind_param_binary -> copy::bind_recv (COPY BINARY recv path: arrays, domains, aliases), 'incorrect binary data format in bind parameter %d', 'unsupported format code: %d'; stock test bind_binary_params. Gaps: record/composite binary params untested; test's comparable() drops the error context field)
 - deps: P1-8c
 - owns: crates/query, crates/server
 - do: parse_param.c (fixed and variable param types, `could not determine data type of parameter $%d`), Bind parameter conversion (text and binary via typinput/typreceive), parameter-count checks, ParameterDescription.
@@ -3378,7 +3378,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: get the first files passing. pg_regress runs every file even if `test_setup` fails, and files like `boolean` make their own tables, so aim at those first; `test_setup` itself needs GRANT, tablespaces, COPY, VACUUM ANALYZE, INHERITS, enums, ranges, C functions from `regress.so`, SQL functions, operator classes. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
 
 ### P1-371 NOTIFY wakes idle listeners
-- status: todo
+- status: doing (p1-371)
 - deps: none
 - owns: crates/server (session.rs, tcop), crates/query/src/notify.rs
 - do: (2026-12-10 audit) notify.rs:4 ponytail: an idle session only gets notifications at its next command (deliver_notifies runs before ReadyForQuery / after the next message; wake fires only on Terminate). LISTEN job queues (pg-boss, Graphile Worker, framework adapters) hang. On enqueue wake each listener's blocked read and send NotificationResponse while idle (async.c ProcessNotifyInterrupt / ProcessClientReadInterrupt); LISTEN takes effect at commit; real pg_notification_queue_usage.
@@ -3869,6 +3869,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P1-19: binary-format Bind parameters (typreceive), stock errors; stock test bind_binary_params.
 - 2026-12-10 P2-73: rewriteheap port, CLUSTER/VACUUM FULL keep xmin and update chains; stock test rewrite_keeps_headers; mapped-catalog crash test -> P2-77.
 - 2026-12-10 P1-372: errors::stack::spawn_server_thread for every server thread; stack depth errors in parallel workers instead of a crash.
 - 2026-12-10 P2-72: failed fsync = PANIC that stops the WAL (recovery replays on next start); failed writes keep pages/files dirty in bufmgr/clog/multixact/subtrans; fault-injection test; crashtest 50/50. Auto crash-restart on PANIC -> P2-76.
