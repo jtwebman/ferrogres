@@ -1215,8 +1215,16 @@ impl<'f, 'a> Estate<'f, 'a> {
         if simple {
             e.simple_in_use.set(true);
         }
+        // Catalogs as of now, so lookups (regclass, relation sizes) see DDL
+        // this function ran; a changed composite type keeps the plan's.
+        let valid = p.valid_for.borrow().clone();
+        let cat = if p.plan.catalog.composite_attrs_changed(&valid) {
+            p.plan.catalog.clone()
+        } else {
+            valid
+        };
         let r = self.spi_call(mode, &q, spi_ctx, |s| {
-            s.spi.execute(&p.plan, &params, limit)
+            s.spi.execute_in(&p.plan, &cat, &params, limit)
         });
         if simple {
             e.simple_in_use.set(false);
