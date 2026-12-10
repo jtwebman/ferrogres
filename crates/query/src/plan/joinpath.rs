@@ -9498,18 +9498,42 @@ impl Builder<'_> {
             },
             Shape::Gate(c, qs) => self.gate(self.build(c), qs),
             // (the PlaceHolderVars stay computed above it, for EXPLAIN)
-            Shape::Dummy(inner, relids) => match self.build(inner) {
-                Plan::Project {
-                    tlist,
-                    layout,
-                    child,
-                } => Plan::Project {
-                    tlist,
-                    layout,
-                    child: Box::new(dummy(&child, relids.clone())),
-                },
-                p => dummy(&p, relids.clone()),
-            },
+            Shape::Dummy(inner, relids) => {
+                let (mut tlist, layout, child, proj) = match self.build(inner) {
+                    Plan::Project {
+                        tlist,
+                        layout,
+                        child,
+                    } => (tlist, layout, dummy(&child, relids.clone()), true),
+                    p => {
+                        let layout = p.layout();
+                        let tlist = (layout.iter())
+                            .map(|&(r, a)| crate::analyze::var(r, a, 0, -1, 0))
+                            .collect();
+                        (tlist, layout, dummy(&p, relids.clone()), false)
+                    }
+                };
+                // setrefs.c fix_scan_expr: a PlaceHolderVar computed within
+                // the empty relation is its expression in the Result
+                let mut phv = false;
+                for e in &mut tlist {
+                    if let Expr::Var(v) = e
+                        && let Some(p) = (self.phvs.iter())
+                            .find(|p| (p.0, p.1) == (v.varno, v.varattno) && p.3.is_subset(relids))
+                    {
+                        *e = p.2.clone();
+                        phv = true;
+                    }
+                }
+                match phv || proj {
+                    false => child,
+                    true => Plan::Project {
+                        tlist,
+                        layout,
+                        child: Box::new(child),
+                    },
+                }
+            }
             Shape::PartialAgg {
                 child,
                 info,
