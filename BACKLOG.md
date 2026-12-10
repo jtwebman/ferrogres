@@ -2443,7 +2443,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: with `xml` on, the XPath/XMLTABLE sections of xml.sql match xml.out; stock test.
 
 ### P1-355c XML: query_to_xml family (xmlmap)
-- status: doing (p1-355c)
+- status: done (crates/xml/src/xmlmap.rs (name mapping, XML Schema generation, tableforest/nulls/targetns) + query/exec/xmlmapfuncs.rs (14 functions via Spi, cursors, catalog lookups; feature xml); with feature on xmlmap.sql matches xmlmap.out, off matches xmlmap_1.out; stock test xmlmap_exec (feature xml). Gaps: missing type -> empty name instead of cache lookup error; cursor_to_xmlschema detects non-row cursors by empty column list)
 - deps: P1-355a
 - owns: crates/query/src/exec/sysviewfuncs.rs (XML mapping functions), crates/xml
 - do: table_to_xml/query_to_xml/cursor_to_xml (+ _and_xmlschema, xmlschema variants), schema_to_xml*, database_to_xml*, SQL-to-XML name escaping (map_sql_identifier_to_xml_name), XML Schema type mapping, as xml.c does.
