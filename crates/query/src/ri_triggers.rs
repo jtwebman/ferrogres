@@ -320,14 +320,18 @@ pub(crate) fn run(
     who: Who,
     spill: &mut AfterQueue,
 ) -> Result<(u64, Vec<Row>)> {
-    let wrap = |e| {
-        crate::exec::sqlfunc::add_context(
+    // the fast path (ri_FastPathCheck) runs no SQL: its errors have no
+    // SPI context
+    let fast = matches!(who, Who::Owner(_, true));
+    let wrap = |e| match fast {
+        true => e,
+        false => crate::exec::sqlfunc::add_context(
             e,
             Msg {
                 id: "SQL statement \"%s\"",
                 args: vec![Arg::from(sql)],
             },
-        )
+        ),
     };
     let cat = cx.io.cat;
     let (q, stmt) = analyze(cx, sql, types).map_err(wrap)?;
@@ -341,15 +345,10 @@ pub(crate) fn run(
             })
         })
     {
-        let e = error!(
+        return Err(wrap(error!(
             sqlstate::READ_ONLY_SQL_TRANSACTION,
             "cannot execute %s in a read-only transaction", tag
-        );
-        // the fast path (ri_FastPathCheck) reports it without SPI's context
-        return Err(match who {
-            Who::Owner(_, true) => e,
-            _ => wrap(e),
-        });
+        )));
     }
     if who != Who::Scan {
         let mut perms = crate::aclchk::collect(cat, &q, Some(&stmt));
@@ -370,16 +369,8 @@ pub(crate) fn run(
             rels: std::mem::take(&mut perms.rels),
             ..Default::default()
         };
-        let r = crate::aclchk::check_as(cat, role, su, &rels);
-        match who {
-            Who::Owner(_, true) => r?,
-            _ => r.map_err(wrap)?,
-        }
-        let r = crate::aclchk::check_as(cat, role, su, &perms);
-        match who {
-            Who::Owner(_, true) => r?,
-            _ => r.map_err(wrap)?,
-        }
+        crate::aclchk::check_as(cat, role, su, &rels).map_err(wrap)?;
+        crate::aclchk::check_as(cat, role, su, &perms).map_err(wrap)?;
     }
     execute(cx, q, vals, fresh, who == Who::Scan, spill).map_err(wrap)
 }

@@ -3195,6 +3195,18 @@ fn drop_index(
     for relid in targets {
         // index_drop
         crate::trigger::check_not_in_use(ctx, relid, "DROP INDEX")?;
+        // Foreign keys referencing through a plain unique index depend on
+        // it (CreateConstraintEntry's dependency on indexRelId).
+        let cur = snap.as_ref().unwrap_or(cat);
+        let fks = crate::fkeys::dependent_fks(cur, |f| f.conindid == relid);
+        let cascade = stmt.behavior == ast::DropBehavior::Cascade;
+        let root = (1259, relid, 0);
+        let ccx = cx.with_cat(cur);
+        if let Some(c) =
+            crate::fkeys::drop_dependent_fks(&ccx, ctx, root, root, &fks, cascade, notices)?
+        {
+            snap = Some(c);
+        }
         if concurrent {
             drop_concurrently(ctx, cat, relid)?;
             return Ok(None);
