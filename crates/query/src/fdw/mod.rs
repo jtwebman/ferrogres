@@ -1,26 +1,21 @@
 //! The foreign-data wrapper API (src/include/foreign/fdwapi.h,
 //! foreign/foreign.c `GetFdwRoutine*`): what the planner, the executor,
-//! EXPLAIN and ANALYZE call to scan a foreign table.
+//! EXPLAIN and ANALYZE call to scan and modify a foreign table.
 //!
 //! A wrapper's handler function (`LANGUAGE C`, bound by its contrib
-//! module's script) maps to a [`Routine`] ([`routine`]): an extension's
-//! [`ext::fdw::Fdw`] (file_fdw), through [`api::ExtRoutine`], or, until
-//! it moves onto the extension API (P8-3c2), postgres_fdw's server-side
-//! [`FdwRoutine`]. A scan
-//! of a foreign table is a [`Plan::SeqScan`](crate::nodes::Plan::SeqScan)
-//! with [`ForeignScan`] set: the Estimator costs it with
-//! [`FdwRoutine::get_rel_size`] and [`FdwRoutine::get_paths`], the planner
-//! makes it with [`FdwRoutine::get_plan`], the executor reads its rows
-//! from [`FdwRoutine::begin_scan`]'s state.
-//!
-//! The scan subset only: the update, join and upper-relation pushdown
-//! callbacks (postgres_fdw's) are methods to add with default bodies;
-//! without them a foreign table can't be a result relation
-//! ([`check_valid_result_rel`]). `ReScanForeignScan`: the executor
-//! re-initializes a rescanned node, so a rescan is a new `begin_scan`.
+//! module's script) is an extension's [`ext::fdw::Fdw`]; [`routine`]
+//! finds it, and [`api::Routine`]'s methods call it. A scan of a foreign
+//! table is a [`Plan::SeqScan`](crate::nodes::Plan::SeqScan) with
+//! [`ForeignScan`] set (a join or upper relation done by the wrapper: a
+//! [`Plan::ForeignRel`](crate::nodes::Plan::ForeignRel)): the planner
+//! makes it with [`api::Routine::get_plan`], the Estimator costs it with
+//! [`api::Routine::get_rel_size`] and [`api::Routine::scan_path`], the
+//! executor reads its rows from [`api::Routine::begin_scan`]'s state.
+//! `ReScanForeignScan`: the executor re-initializes a rescanned node, so a
+//! rescan is a new `begin_scan`.
 
 pub(crate) mod api;
-pub(crate) mod postgres_fdw;
+pub(crate) use api::{Routine, flush_pending};
 
 use crate::exec::ExecCx;
 use crate::exec::expr::Row;
@@ -37,11 +32,12 @@ pub(crate) struct ForeignRel<'a> {
     /// The columns the scan returns ([`crate::nodes::Plan::SeqScan`]'s
     /// `cols`: those used above it and by its quals).
     pub cols: &'a [i16],
+    /// Its range table index.
+    pub rti: usize,
     /// `reltarget->width`.
     pub width: i32,
-    /// The locking clause of the remote query: `" FOR UPDATE"` for the
-    /// target of an UPDATE/DELETE (`deparseLockingClause`), or empty.
-    pub lock: &'static str,
+    /// The target of an UPDATE/DELETE: its rows are read FOR UPDATE.
+    pub for_update: bool,
 }
 
 /// What the planner knows of a foreign result relation
@@ -75,8 +71,10 @@ pub(crate) struct DirectRel<'a> {
     pub set: Vec<(i16, &'a Expr)>,
     /// The columns RETURNING reads (0: the whole row).
     pub returning: Vec<i16>,
-    /// The scan's `fdw_private` (from [`FdwRoutine::get_plan`]).
+    /// The scan's `fdw_private` (from [`api::Routine::get_plan`]) and
+    /// the quals it does.
     pub scan: &'a [String],
+    pub quals: &'a [Expr],
 }
 
 /// `ForeignModifyState`: a foreign result relation's wrapper state
@@ -100,6 +98,7 @@ pub(crate) trait ForeignModifyState {
 /// `GetForeignRelSize`'s estimates: the rows the scan reads before its
 /// quals (the planner applies their selectivity) and what the wrapper
 /// keeps for costing its paths.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct RelSize {
     pub tuples: f64,
     pub pages: f64,
@@ -107,24 +106,14 @@ pub(crate) struct RelSize {
 
 /// The session a statement is planned in, for wrappers that ask the
 /// remote server for estimates while planning (postgres_fdw's
-/// `use_remote_estimate`): its connections, and the estimates got so far
-/// by remote query (`None`: the query failed).
+/// `use_remote_estimate`): the wrappers' state for the planning
+/// ([`ext::fdw::Planner::state`]) and the first error a planning call
+/// failed with (the planner raises it).
 pub struct PlanCx<'a> {
     pub cat: &'a CatalogSnapshot,
     pub env: crate::exec::typeio::Env<'a>,
-    pub cache: std::cell::RefCell<std::collections::HashMap<String, Option<RemoteEst>>>,
-    /// The first error asking failed with (the planner raises it).
+    pub memo: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<dyn std::any::Any>>>,
     pub error: std::cell::RefCell<Option<PgError>>,
-}
-
-/// A remote server's estimates of a query: rows, width, startup and
-/// total cost.
-#[derive(Clone, Copy)]
-pub struct RemoteEst {
-    pub rows: f64,
-    pub width: i32,
-    pub startup: f64,
-    pub total: f64,
 }
 
 impl<'a> PlanCx<'a> {
@@ -132,12 +121,12 @@ impl<'a> PlanCx<'a> {
         PlanCx {
             cat,
             env,
-            cache: Default::default(),
+            memo: Default::default(),
             error: Default::default(),
         }
     }
 
-    /// The error a remote estimate failed with, if any.
+    /// The error a planning call failed with, if any.
     pub(crate) fn take_error(&self) -> Result<()> {
         self.error.borrow_mut().take().map_or(Ok(()), Err)
     }
@@ -200,14 +189,15 @@ pub(crate) struct JoinRel<'a> {
     /// down to the join (`RINFO_IS_PUSHED_DOWN`: not an outer join's ON
     /// clause).
     pub restrict: Vec<(&'a Expr, bool)>,
-    /// The join relation's rows.
+    /// The join relation's rows and width.
     pub rows: f64,
+    pub width: i32,
     /// A PlaceHolderVar is evaluated inside the join (not at its top).
     pub phv_inside: bool,
     /// `relation_index` (subquery aliases).
     pub index: usize,
     /// The columns a relation (by its base relations) returns, as for
-    /// [`FdwRoutine::get_join_plan`].
+    /// [`api::Routine::get_join_plan`].
     pub target: &'a dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
     /// The query level for `est`.
     pub lvl: usize,
@@ -226,6 +216,7 @@ pub(crate) struct SortSpec<'a> {
 pub(crate) struct FinalRel<'a> {
     pub cat: &'a CatalogSnapshot,
     pub cp: &'a Params,
+    pub pcx: Option<&'a PlanCx<'a>>,
     /// One of its foreign tables, and a join's base relations (empty: a
     /// scan of `relid`).
     pub relid: Oid,
@@ -234,7 +225,7 @@ pub(crate) struct FinalRel<'a> {
     /// Its estimates: startup and total cost, rows; its width.
     pub cost: (f64, f64, f64),
     pub width: i32,
-    /// A grouping's ([`FdwRoutine::push_group`]'s scan): whether it is
+    /// A grouping's ([`api::Routine::push_group`]'s scan): whether it is
     /// sortable by GROUP BY with the ORDER BY a prefix of its keys.
     pub group_sorted: Option<bool>,
     /// It has quals the executor checks (`local_conds`).
@@ -284,7 +275,7 @@ pub(crate) struct GroupRel<'a> {
     pub target_cost: QualCost,
 }
 
-/// The wrapper's scan of a grouping ([`FdwRoutine::push_group`]).
+/// The wrapper's scan of a grouping ([`api::Routine::push_group`]).
 pub(crate) struct GroupPlan {
     pub scan: ForeignScan,
     /// `fdw_scan_tlist`: what each output column is.
@@ -293,282 +284,6 @@ pub(crate) struct GroupPlan {
     pub local: Vec<Expr>,
     /// Startup and total cost, rows.
     pub cost: (f64, f64, f64),
-}
-
-/// `FdwRoutine`: a wrapper's callbacks.
-pub(crate) trait FdwRoutine: Sync {
-    /// `GetForeignRelSize`.
-    fn get_rel_size(&self, rel: &ForeignRel) -> RelSize;
-
-    /// `GetForeignPaths`: the scan's paths, `rows` its rows after the
-    /// quals, `restrict` their cost. ponytail: the planner takes the
-    /// first (the wrappers have one, unparameterized and unsorted).
-    /// `retrieved`: the rows it fetches (before the local quals); `scan`:
-    /// the path's plan (sorted: one of [`Self::sorted_scan`]'s).
-    #[allow(clippy::too_many_arguments)]
-    fn get_paths(
-        &self,
-        rel: &ForeignRel,
-        size: &RelSize,
-        restrict: QualCost,
-        rows: f64,
-        retrieved: f64,
-        cp: &Params,
-        scan: &ForeignScan,
-    ) -> Vec<ForeignPath>;
-
-    /// `GetForeignPaths`' paths with pathkeys: `scan` returning its rows
-    /// sorted on `keys`, if the wrapper can (costed by [`Self::get_paths`]
-    /// or [`Self::remote_paths`]).
-    fn sorted_scan(
-        &self,
-        _cat: &CatalogSnapshot,
-        _relid: Oid,
-        _scan: &ForeignScan,
-        _local: bool,
-        _keys: &[SortSpec],
-    ) -> Option<ForeignScan> {
-        None
-    }
-
-    /// `GetForeignRelSize` and `GetForeignPaths` from the remote server's
-    /// estimates of `scan` (postgres_fdw's `use_remote_estimate`): the
-    /// rows, width and path; `local`: the selectivity and cost of the
-    /// quals the executor checks. `None`: use [`Self::get_paths`].
-    fn remote_paths(
-        &self,
-        _pcx: &PlanCx,
-        _rel: &ForeignRel,
-        _scan: &ForeignScan,
-        _local: (f64, QualCost),
-        _cp: &Params,
-    ) -> Option<(f64, i32, ForeignPath)> {
-        None
-    }
-
-    /// `GetForeignPlan`: the quals the executor checks on the wrapper's
-    /// rows (the rest are the wrapper's), its `fdw_private` and `fdw_exprs`.
-    #[allow(clippy::type_complexity)]
-    fn get_plan(
-        &self,
-        rel: &ForeignRel,
-        quals: Vec<Expr>,
-    ) -> Result<(Vec<Expr>, Vec<String>, Vec<Expr>)>;
-
-    /// `BeginForeignScan` (never for EXPLAIN without ANALYZE).
-    fn begin_scan(
-        &self,
-        cx: &ExecCx,
-        relid: Oid,
-        cols: &[i16],
-        scan: &ForeignScan,
-        args: &[(Oid, Option<types::Datum>)],
-    ) -> Result<Box<dyn ForeignScanState>>;
-
-    /// `ExplainForeignScan`: its extra lines; `names` gives a range table
-    /// index's table and EXPLAIN's name for it (a join's `Relations`).
-    #[allow(clippy::too_many_arguments)]
-    fn explain_scan(
-        &self,
-        cat: &CatalogSnapshot,
-        relid: Oid,
-        scan: &ForeignScan,
-        costs: bool,
-        verbose: bool,
-        names: &dyn Fn(usize) -> (Oid, String),
-        out: &mut crate::explain::format::Out,
-    );
-
-    /// The `fdw_private` of a base relation's scan for join pushdown
-    /// (`None`: it can't be joined remotely).
-    fn base_private(&self, _b: &BaseRel) -> Option<RelPrivate> {
-        None
-    }
-
-    /// `GetForeignUpperPaths` of the ORDER BY and LIMIT stages: the scan
-    /// doing them too, and its estimates (startup and total cost, rows).
-    fn push_final(&self, _f: &FinalRel) -> Option<(ForeignScan, (f64, f64, f64))> {
-        None
-    }
-
-    /// `GetForeignUpperPaths` of the grouping stage: the scan doing the
-    /// grouping and aggregation too.
-    fn push_group(&self, _g: &GroupRel) -> Option<GroupPlan> {
-        None
-    }
-
-    /// `GetForeignJoinPaths`: the join relation's `fdw_private` and its
-    /// path, if the wrapper can do the join.
-    fn get_join_paths(&self, _j: &JoinRel) -> Option<(RelPrivate, ForeignPath)> {
-        None
-    }
-
-    /// `GetForeignJoinPaths`' paths with pathkeys: the join relation's
-    /// (`private`, from [`Self::get_join_paths`]) sorted on `keys` (each
-    /// key: its equivalence class's members there, sort operator, NULLS
-    /// FIRST).
-    fn sorted_join(
-        &self,
-        _j: &JoinRel,
-        _private: &RelPrivate,
-        _keys: &[(Vec<&Expr>, Oid, bool)],
-    ) -> Option<(RelPrivate, ForeignPath)> {
-        None
-    }
-
-    /// `GetForeignPlan` of a join relation: its quals the executor checks,
-    /// `fdw_private` and `fdw_exprs`; `target` gives the columns a
-    /// relation (by its base relations) returns, the join's first.
-    #[allow(clippy::type_complexity)]
-    fn get_join_plan(
-        &self,
-        _cat: &CatalogSnapshot,
-        _private: &RelPrivate,
-        _target: &dyn Fn(&std::collections::BTreeSet<usize>) -> Vec<Expr>,
-    ) -> (Vec<Expr>, Vec<String>, Vec<Expr>) {
-        unreachable!("get_join_paths returned no path")
-    }
-
-    /// Whether `GetForeignPaths` of `relid` builds parameterized paths
-    /// (making its class-made join clauses, its member first:
-    /// `generate_implied_equalities_for_column`).
-    fn param_paths(&self, _cat: &CatalogSnapshot, _relid: Oid) -> bool {
-        false
-    }
-
-    /// `IsForeignPathAsyncCapable` of a scan of `relid` (or a join or
-    /// upper relation over it).
-    fn is_async_capable(&self, _cat: &CatalogSnapshot, _relid: Oid) -> bool {
-        false
-    }
-
-    /// `ImportForeignSchema`: the CREATE FOREIGN TABLE commands for the
-    /// remote schema; `None` where the wrapper can't.
-    fn import_schema(
-        &self,
-        _cx: &ExecCx,
-        _stmt: &parser::ast::ImportForeignSchemaStmt,
-        _serverid: Oid,
-    ) -> Option<Result<Vec<String>>> {
-        None
-    }
-
-    /// Whether the wrapper has `ExecForeignTruncate`.
-    fn can_truncate(&self) -> bool {
-        false
-    }
-
-    /// `ExecForeignTruncate`: truncate `relids`, all of one server.
-    fn exec_truncate(
-        &self,
-        _cx: &ExecCx,
-        _relids: &[Oid],
-        _cascade: bool,
-        _restart_seqs: bool,
-    ) -> Result<()> {
-        unreachable!("can_truncate returned false")
-    }
-
-    /// `PlanForeignModify`: the `fdw_private` of a result relation of the
-    /// statement; `None` where the wrapper can't write (`CheckValidResultRel`
-    /// then refuses the statement).
-    fn plan_modify(&self, _m: &ModifyRel) -> Result<Option<Vec<String>>> {
-        Ok(None)
-    }
-
-    /// Whether the wrapper has `ExecForeignInsert`/`Update`/`Delete`.
-    fn can_modify(&self) -> bool {
-        false
-    }
-
-    /// `PlanDirectModify`: the `fdw_private` of a scan that does the
-    /// UPDATE or DELETE itself, or `None` if the wrapper can't.
-    fn plan_direct(&self, _d: &DirectRel) -> Option<Vec<String>> {
-        None
-    }
-
-    /// `BeginDirectModify`, `IterateDirectModify`: run the statement; the
-    /// rows changed and the rows RETURNING reads (every column by
-    /// attnum - 1; the ones not returned NULL).
-    fn exec_direct(
-        &self,
-        _cx: &ExecCx,
-        _relid: Oid,
-        _private: &[String],
-        _args: &[(Oid, Option<types::Datum>)],
-    ) -> Result<(u64, Vec<Row>)> {
-        unreachable!("plan_direct returned no plan")
-    }
-
-    /// `BeginForeignModify` (never for EXPLAIN without ANALYZE).
-    fn begin_modify(
-        &self,
-        _cx: &ExecCx,
-        _relid: Oid,
-        _op: CmdType,
-        _private: &[String],
-    ) -> Result<Box<dyn ForeignModifyState>> {
-        unreachable!("plan_modify returned no plan")
-    }
-
-    /// `ExplainForeignModify`.
-    fn explain_modify(
-        &self,
-        _private: &[String],
-        _verbose: bool,
-        _out: &mut crate::explain::format::Out,
-    ) {
-    }
-
-    /// `AnalyzeForeignTable`: the table's pages if it can be analyzed.
-    fn analyze_table(&self, _cat: &CatalogSnapshot, _relid: Oid) -> Result<Option<u32>> {
-        Ok(None)
-    }
-
-    /// The table's pages where [`FdwRoutine::analyze_table`] can't tell
-    /// without a session (postgres_fdw asks the remote server).
-    fn analyze_pages(&self, _cx: &ExecCx, _relid: Oid) -> Result<Option<u32>> {
-        Ok(None)
-    }
-
-    /// The `AcquireSampleRowsFunc` [`FdwRoutine::analyze_table`] stands
-    /// for: up to `targrows` rows at random, and the table's rows.
-    fn acquire_sample_rows(
-        &self,
-        _cx: &ExecCx,
-        _relid: Oid,
-        _targrows: usize,
-    ) -> Result<(Vec<Row>, f64)> {
-        Ok((Vec::new(), 0.0))
-    }
-}
-
-/// A wrapper's routine: on the extension API, or postgres_fdw's own
-/// (server-side until P8-3c2).
-#[derive(Clone, Copy)]
-pub(crate) enum Routine {
-    Host(&'static dyn FdwRoutine),
-    Ext(api::ExtRoutine),
-}
-
-impl std::ops::Deref for Routine {
-    type Target = dyn FdwRoutine;
-    fn deref(&self) -> &(dyn FdwRoutine + 'static) {
-        match self {
-            Routine::Host(r) => *r,
-            Routine::Ext(e) => e,
-        }
-    }
-}
-
-impl Routine {
-    /// The extension's wrapper, if it is on the extension API.
-    pub(crate) fn ext(&self) -> Option<&'static dyn ext::fdw::Fdw> {
-        match self {
-            Routine::Ext(e) => Some(e.0),
-            Routine::Host(_) => None,
-        }
-    }
 }
 
 /// `GetFdwRoutine`: the routine of handler function `handler`.
@@ -581,10 +296,7 @@ pub(crate) fn routine(cat: &CatalogSnapshot, handler: Oid) -> Result<Routine> {
     };
     let probin = p.probin.as_deref().unwrap_or_default();
     if let Some(ext::Function::Fdw(f)) = crate::funccmds::ext_function(cat, probin, &p.prosrc) {
-        return Ok(Routine::Ext(api::ExtRoutine(f)));
-    }
-    if contrib::library_stem(probin) == "postgres_fdw" && p.prosrc == "postgres_fdw_handler" {
-        return Ok(Routine::Host(&postgres_fdw::PostgresFdw));
+        return Ok(Routine(f));
     }
     Err(crate::foreigncmds::call_handler(cat, handler))
 }
@@ -684,26 +396,12 @@ pub(crate) fn routine_by_relid(cat: &CatalogSnapshot, relid: Oid) -> Result<Rout
     }
 }
 
-/// A validator: (catalogs, user, session (for WARNINGs), options, the
-/// catalog they are for).
-pub(crate) type Validator =
-    fn(&CatalogSnapshot, Oid, &crate::Session, &[String], Oid) -> Result<()>;
-
-/// The validator function `prosrc` of a server-side wrapper, if it is one
-/// (validators on the extension API are its functions).
-pub(crate) fn validator(prosrc: &str) -> Option<Validator> {
-    match prosrc {
-        "postgres_fdw_validator" => Some(postgres_fdw::option::validator as _),
-        "dblink_fdw_validator" => Some(crate::dblink::fdw_validator as _),
-        _ => None,
-    }
-}
-
 /// A scan of `relid` with quals `qual`: for a foreign table, its plan
 /// node's quals and [`ForeignScan`] (`create_foreignscan_plan`).
 pub(crate) fn scan_node(
     cat: &CatalogSnapshot,
-    relid: Oid,
+    pcx: Option<&PlanCx>,
+    (rti, relid): (usize, Oid),
     cols: &[i16],
     qual: Vec<Expr>,
     lock: &'static str,
@@ -715,11 +413,12 @@ pub(crate) fn scan_node(
     let rel = ForeignRel {
         cat,
         relid,
+        rti,
         cols,
         width: 0,
-        lock,
+        for_update: !lock.is_empty(),
     };
-    let (local, private, exprs) = r.get_plan(&rel, qual.clone())?;
+    let (local, private, exprs) = r.get_plan(&rel, qual.clone(), pcx)?;
     let remote = qual.into_iter().filter(|q| !local.contains(q)).collect();
     Ok((
         local,
@@ -730,6 +429,8 @@ pub(crate) fn scan_node(
             remote,
             cost: None,
             sorted: false,
+            keys: Vec::new(),
+            for_update: !lock.is_empty(),
             async_capable: false,
         })),
     ))

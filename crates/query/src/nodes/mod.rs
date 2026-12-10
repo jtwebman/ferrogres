@@ -1673,6 +1673,11 @@ pub struct ForeignScan {
     pub cost: Option<(f64, f64, f64)>,
     /// The remote query has an ORDER BY (the scan's pathkeys).
     pub sorted: bool,
+    /// A sorted scan of a table: its sort keys (expression, sort
+    /// operator, NULLS FIRST), the wrapper's path's pathkeys.
+    pub keys: Vec<(Expr, Oid, bool)>,
+    /// It reads the target of an UPDATE/DELETE, FOR UPDATE.
+    pub for_update: bool,
     /// `Plan.async_capable`: an Append runs it asynchronously ("Async
     /// Foreign Scan"; [`crate::fdw::mark_async_append`]).
     pub async_capable: bool,

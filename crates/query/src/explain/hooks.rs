@@ -19,6 +19,8 @@ use std::rc::Rc;
 pub(super) struct HostEs<'o> {
     pub out: &'o mut Out,
     pub opts: &'o Opts,
+    /// The range table entries' relations and names, where known.
+    pub rtes: Option<&'o dyn Fn(usize) -> (storage::Oid, String)>,
 }
 
 fn ext_format(f: Format) -> eh::ExplainFormat {
@@ -42,6 +44,9 @@ impl eh::ExplainState for HostEs<'_> {
     }
     fn option(&self, name: &str) -> bool {
         self.opts.ext_option(name)
+    }
+    fn rte(&self, rti: usize) -> Option<(storage::Oid, String)> {
+        self.rtes.map(|f| f(rti))
     }
     fn property_text(&mut self, label: &str, value: &str) {
         self.out.text(label, value)
@@ -86,21 +91,28 @@ fn sorted(mut v: Vec<usize>) -> Vec<usize> {
 }
 
 impl<'a> Ex<'a> {
-    /// `ExplainForeignScan` of a wrapper on the extension API. ponytail:
-    /// its errors are dropped (EXPLAIN's node output can't fail here).
+    /// `ExplainForeignScan` (`modify`: `ExplainForeignModify` of
+    /// `fdw_private` `scan.private`). ponytail: its errors are dropped
+    /// (EXPLAIN's node output can't fail here).
     pub(super) fn ext_fdw_explain(
         &mut self,
-        f: &'static dyn ext::fdw::Fdw,
+        r: crate::fdw::Routine,
         relid: storage::Oid,
         scan: &crate::nodes::ForeignScan,
+        modify: bool,
+        rtes: &dyn Fn(usize) -> (storage::Oid, String),
     ) {
         let (io, cat) = (crate::io_cx(self.ctx), self.cat);
         let cx = crate::funccmds::ExtCx::new(Some(&io));
         let mut es = HostEs {
             out: &mut self.out,
             opts: &self.opts,
+            rtes: Some(rtes),
         };
-        let _ = crate::fdw::api::explain_scan(f, &cx, cat, relid, scan, &mut es);
+        let _ = match modify {
+            true => r.explain_modify(&cx, &scan.private, &mut es),
+            false => r.explain_scan(&cx, cat, relid, scan, &mut es),
+        };
     }
 
     /// explain_per_node_hook of the loaded libraries: `p` at level `lvl`,
@@ -131,6 +143,7 @@ impl<'a> Ex<'a> {
         let mut es = HostEs {
             out: &mut out,
             opts: &self.opts,
+            rtes: None,
         };
         let r = (self.hooks.iter()).try_for_each(|h| h.per_node(&cx, &mut es, &view));
         self.out = out;
@@ -155,6 +168,7 @@ impl<'a> Ex<'a> {
         let mut es = HostEs {
             out: &mut out,
             opts: &self.opts,
+            rtes: None,
         };
         let r = (hooks.iter()).try_for_each(|h| h.per_plan(&cx, &mut es, &view));
         self.out = out;

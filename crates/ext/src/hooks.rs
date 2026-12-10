@@ -364,6 +364,11 @@ pub trait ExplainState {
     /// An extension option's value (`GetExplainExtensionState`): false
     /// when not given.
     fn option(&self, name: &str) -> bool;
+    /// Range table entry `rti` of the plan shown: its relation and the
+    /// name EXPLAIN gives it (`es->rtable`, `es->rtable_names`).
+    fn rte(&self, _rti: usize) -> Option<(crate::Oid, String)> {
+        None
+    }
     /// `ExplainPropertyText`.
     fn property_text(&mut self, label: &str, value: &str);
     /// `ExplainPropertyInteger`.

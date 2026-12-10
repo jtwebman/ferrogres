@@ -1355,7 +1355,7 @@ impl RelTriggers {
         if timing == BEFORE {
             // ExecInsert, ExecUpdate, ExecDelete: pending foreign inserts are
             // visible to the triggers
-            crate::fdw::postgres_fdw::flush_pending(cx)?;
+            crate::fdw::flush_pending(cx)?;
         }
         for t in &self.trigs {
             if !matches(t.row.tgtype, ROW, timing, event)

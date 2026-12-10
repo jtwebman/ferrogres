@@ -5868,13 +5868,15 @@ impl<'a> Solver<'_, 'a> {
         let routine = crate::fdw::routine_by_relid(cat, *relid).ok()?;
         let restrict =
             (self.est.cp).qual_cost(cat, qual.iter().chain(&f.remote), &|_| Default::default());
-        let private = routine.base_private(&crate::fdw::BaseRel {
+        let planner = crate::fdw::api::HostPlanner::of(self.est, LVL);
+        let base = crate::fdw::BaseRel {
             rel: crate::fdw::ForeignRel {
                 cat,
                 relid: *relid,
+                rti: r,
                 cols,
                 width: self.est.est(plan, LVL).width,
-                lock: "",
+                for_update: f.for_update,
             },
             rti: r,
             remote: &f.remote,
@@ -5883,7 +5885,8 @@ impl<'a> Solver<'_, 'a> {
             rows,
             restrict,
             cp: &self.est.cp,
-        })?;
+        };
+        let private = routine.base_private(&base, &planner)?;
         Some(FdwRel {
             relid: *relid,
             server: cat.foreign_table(*relid)?.ftserver,
@@ -6011,12 +6014,12 @@ impl<'a> Solver<'_, 'a> {
                 .map(|(&(_, pushed), e)| (e, pushed))
                 .collect(),
             rows,
+            width,
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
             index: jrels.last().copied().unwrap_or(0) + j,
             lvl: LVL,
             target: &|s| self.fdw_target(s),
         };
-        let (private, fp) = routine.get_join_paths(&jin)?;
         let path_of =
             |private: crate::fdw::RelPrivate, fp: crate::fdw::ForeignPath, keys: Vec<Pk>| {
                 // (the wrapper's rows: the remote server's estimate)
@@ -6044,8 +6047,6 @@ impl<'a> Solver<'_, 'a> {
                 };
                 (fr, path)
             };
-        let (fr, path) = path_of(private, fp, Vec::new());
-        let mut paths = vec![path];
         // add_paths_with_pathkeys_for_rel (get_useful_pathkeys_for_rel):
         // sorted on the query pathkeys, if all are the join's; with
         // remote estimates on each class joining it to another relation
@@ -6104,9 +6105,10 @@ impl<'a> Solver<'_, 'a> {
                 }
             }
         }
+        // (each key's members: the wrapper picks one, find_em_for_rel)
+        let (mut kept, mut specs) = (Vec::new(), Vec::new());
         'lists: for keys in lists {
-            // (each key's members: the wrapper picks one, find_em_for_rel)
-            let mut specs = Vec::new();
+            let mut spec = Vec::new();
             for pk in &keys {
                 let ems: Vec<&Expr> = pk.vars.iter().map(|&v| &self.members.0[v].expr).collect();
                 let t = ems[0].typ();
@@ -6114,13 +6116,22 @@ impl<'a> Solver<'_, 'a> {
                 let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
                     continue 'lists;
                 };
-                specs.push((ems, op.amopopr, pk.nulls_first));
+                spec.push((ems, op.amopopr, pk.nulls_first));
             }
-            if let Some((private, fp)) = routine.sorted_join(&jin, &fr.private, &specs) {
-                paths.push(path_of(private, fp, keys).1);
-            }
+            kept.push(keys);
+            specs.push(spec);
         }
-        Some((fr, paths))
+        let mut fr = None;
+        let mut paths = Vec::new();
+        for (private, fp, list) in routine.get_join_paths(&jin, &specs) {
+            let keys = list.map_or_else(Vec::new, |l| kept[l].clone());
+            let (r, path) = path_of(private, fp, keys);
+            if list.is_none() && fr.is_none() {
+                fr = Some(r);
+            }
+            paths.push(path);
+        }
+        Some((fr?, paths))
     }
 
     /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
@@ -6832,6 +6843,7 @@ impl Planner<'_, '_> {
         let Some((
             Plan::SeqScan {
                 relid,
+                cols,
                 qual,
                 fdw: Some(f),
                 ..
@@ -6901,7 +6913,22 @@ impl Planner<'_, '_> {
                     nulls_first,
                 })
                 .collect();
-            let Some(scan) = routine.sorted_scan(cat, *relid, f, !qual.is_empty(), &specs) else {
+            let rel = crate::fdw::ForeignRel {
+                cat,
+                relid: *relid,
+                rti: r,
+                cols,
+                width: 0,
+                for_update: f.for_update,
+            };
+            let quals: Vec<&Expr> = qual.iter().chain(&f.remote).collect();
+            let env = self.g.env;
+            let planner = crate::fdw::api::HostPlanner::new(
+                cat,
+                env.map_or_else(Default::default, |e| e.cp),
+                env.and_then(|e| e.fdw.as_deref()),
+            );
+            let Some(scan) = routine.sorted_scan(&rel, &quals, f, &specs, &planner) else {
                 continue;
             };
             let mut plan = paths[0].0.clone();
@@ -9206,7 +9233,9 @@ impl Builder<'_> {
         };
         let routine =
             crate::fdw::routine_by_relid(self.cat, fr.relid).expect("the wrapper made the path");
-        let (qual, private, exprs) = routine.get_join_plan(self.cat, &fr.private, &target);
+        let (qual, private, exprs) = routine
+            .get_join_plan(self.cat, Default::default(), None, &fr.private, &target)
+            .expect("the wrapper planned the join");
         // (the columns returned, then the ones the local quals read)
         let mut layout = self.reltarget(relids);
         for v in qual.iter().flat_map(|q| q.vars()) {
@@ -9227,6 +9256,8 @@ impl Builder<'_> {
                 remote: Vec::new(),
                 cost: None,
                 sorted: fr.sorted,
+                keys: Vec::new(),
+                for_update: false,
                 async_capable: false,
             }),
             cost: (est.startup, est.total, est.rows),

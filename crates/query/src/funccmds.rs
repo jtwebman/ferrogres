@@ -777,6 +777,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         let um = (io.cat.user_mapping(env.role, server)).or_else(|| io.cat.user_mapping(0, server));
         Ok(um.map(|u| ext::fdw::UserMapping {
             umid: u.oid,
+            server: u.umserver,
             user: u.umuser,
             options: ext::fdw::parse_options(
                 u.umoptions
@@ -3134,7 +3135,6 @@ fn validate(
                 contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()
                     || (module == "dblink" && p.prosrc == "dblink_fdw_validator")
-                    || (module == "postgres_fdw" && crate::fdw::postgres_fdw::is_symbol(&p.prosrc))
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

@@ -63,6 +63,7 @@
 use crate::hooks::{ExplainState, JoinType};
 use crate::{Cx, Datum, Oid, Result};
 use std::any::Any;
+use std::rc::Rc;
 
 /// Options as `(name, value)`, in catalog order (`untransformRelOptions`).
 pub type Options = Vec<(String, String)>;
@@ -109,7 +110,7 @@ pub struct Wrapper {
 }
 
 /// `ForeignServer`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Server {
     pub oid: Oid,
     pub name: String,
@@ -118,10 +119,11 @@ pub struct Server {
     pub options: Options,
 }
 
-/// `UserMapping`: the options for the current user (or PUBLIC) on a server.
-#[derive(Clone, Debug)]
+/// `UserMapping`: a user's (or PUBLIC's) options on a server.
+#[derive(Clone, Debug, PartialEq)]
 pub struct UserMapping {
     pub umid: Oid,
+    pub server: Oid,
     /// The user it is for (0: PUBLIC).
     pub user: Oid,
     pub options: Options,
@@ -139,6 +141,8 @@ pub struct Attr {
     pub dropped: bool,
     /// `attgenerated` is set (a generated column).
     pub generated: bool,
+    /// Its options (`attfdwoptions`).
+    pub options: Options,
 }
 
 /// `ForeignTable` with its relation's facts.
@@ -156,6 +160,8 @@ pub struct ForeignTable {
     /// `pg_class.relpages`/`reltuples` (-1: never analyzed).
     pub relpages: u32,
     pub reltuples: f64,
+    /// `pg_trigger.tgtype` of each of its triggers (`trigdesc`).
+    pub triggers: Vec<i16>,
 }
 
 impl ForeignTable {
@@ -166,6 +172,26 @@ impl ForeignTable {
             .chain(&self.server.options)
             .chain(&self.options)
     }
+}
+
+/// `pg_proc` as deparsing needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proc {
+    pub name: String,
+    pub namespace: Oid,
+    pub schema: String,
+    /// `provolatile`: `i`, `s` or `v`.
+    pub volatility: u8,
+}
+
+/// `pg_operator` as deparsing needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Operator {
+    pub name: String,
+    pub namespace: Oid,
+    pub schema: String,
+    /// `oprcode`.
+    pub code: Oid,
 }
 
 // --- expressions ---
@@ -201,9 +227,57 @@ pub enum BoolOp {
     Not,
 }
 
+/// `CoercionForm`: how a function call or cast was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoercionForm {
+    /// `f(x)`.
+    Call,
+    /// `x::t`, `CAST(x AS t)`.
+    ExplicitCast,
+    /// Added by the parser (not written).
+    ImplicitCast,
+}
+
+/// An aggregate's `ORDER BY` item (`SortGroupClause`): the argument it
+/// sorts by (an index into [`Aggref::args`]), the sort operator, NULLS
+/// FIRST.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggSort {
+    pub arg: usize,
+    pub sortop: Oid,
+    pub nulls_first: bool,
+}
+
+/// `Aggref`: an aggregate call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aggref {
+    pub aggfnoid: Oid,
+    pub result: Oid,
+    pub collation: Oid,
+    pub input_collation: Oid,
+    /// Query levels up the aggregate belongs to (`agglevelsup`).
+    pub levelsup: u32,
+    /// `aggkind`: `n` normal, `o` ordered-set, `h` hypothetical-set.
+    pub kind: u8,
+    /// `count(*)`.
+    pub star: bool,
+    /// The last argument is `VARIADIC`.
+    pub variadic: bool,
+    /// `agg(DISTINCT ...)`.
+    pub distinct: bool,
+    /// An ordered-set aggregate's direct arguments.
+    pub direct_args: Vec<Expr>,
+    /// The arguments, each with whether it is only an ORDER BY key
+    /// (`resjunk`).
+    pub args: Vec<(Expr, bool)>,
+    pub order: Vec<AggSort>,
+    pub filter: Option<Expr>,
+}
+
 /// The planner's expression, as a wrapper sees it (quals, sort keys,
 /// targets). Grows with the nodes wrappers need (postgres_fdw's deparser);
-/// match with a `_` arm.
+/// match with a `_` arm. [`Expr::typ`] and [`Expr::typmod`] are
+/// `exprType`/`exprTypmod`.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -221,7 +295,15 @@ pub enum Expr {
         typmod: i32,
         collation: Oid,
     },
-    /// `OpExpr` (and `DistinctExpr`/`NullIfExpr` are `Other` for now).
+    /// An uncorrelated scalar subquery run once before the plan (an
+    /// initplan's output): to a wrapper a value like a [`Expr::Param`].
+    InitPlan {
+        id: i32,
+        typid: Oid,
+        typmod: i32,
+        collation: Oid,
+    },
+    /// `OpExpr`.
     Op {
         opno: Oid,
         funcid: Oid,
@@ -230,22 +312,32 @@ pub enum Expr {
         input_collation: Oid,
         args: Vec<Expr>,
     },
+    /// `a IS DISTINCT FROM b` (`DistinctExpr`, over the `=` operator).
+    Distinct {
+        opno: Oid,
+        funcid: Oid,
+        input_collation: Oid,
+        args: Vec<Expr>,
+    },
     Func {
         funcid: Oid,
         result: Oid,
+        typmod: i32,
         collation: Oid,
         input_collation: Oid,
         variadic: bool,
+        format: CoercionForm,
         args: Vec<Expr>,
     },
     Bool {
         op: BoolOp,
         args: Vec<Expr>,
     },
-    /// `x IS [NOT] NULL`.
+    /// `x IS [NOT] NULL` (`arg_is_row`: the row test of a row value).
     NullTest {
         arg: Box<Expr>,
         is_null: bool,
+        arg_is_row: bool,
     },
     /// `x op ANY/ALL (array)`.
     ScalarArrayOp {
@@ -261,15 +353,155 @@ pub enum Expr {
         result: Oid,
         typmod: i32,
         collation: Oid,
+        implicit: bool,
     },
-    /// A node not modelled yet: its result type and the columns it reads.
+    /// An array cast applying `elem` to each element (`ArrayCoerceExpr`;
+    /// its input element is [`Expr::CaseTest`]).
+    ArrayCoerce {
+        arg: Box<Expr>,
+        elem: Box<Expr>,
+        result: Oid,
+        typmod: i32,
+        collation: Oid,
+        implicit: bool,
+    },
+    /// `CASE [arg] WHEN .. THEN .. ELSE .. END` (with `arg`, each WHEN is
+    /// `CaseTest = value`).
+    Case {
+        result: Oid,
+        typmod: i32,
+        collation: Oid,
+        arg: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        default: Box<Expr>,
+    },
+    /// The value a [`Expr::Case`]'s WHENs or an [`Expr::ArrayCoerce`]'s
+    /// element cast test (`CaseTestExpr`).
+    CaseTest {
+        typid: Oid,
+        typmod: i32,
+        collation: Oid,
+    },
+    /// `ARRAY[...]`.
+    Array {
+        typid: Oid,
+        element: Oid,
+        typmod: i32,
+        collation: Oid,
+        elements: Vec<Expr>,
+        multidims: bool,
+    },
+    /// `container[upper]` / `container[lower:upper]` (`SubscriptingRef`;
+    /// `assign`: an assignment's).
+    Subscript {
+        result: Oid,
+        typmod: i32,
+        collation: Oid,
+        container: Box<Expr>,
+        upper: Vec<Option<Expr>>,
+        lower: Vec<Option<Expr>>,
+        assign: bool,
+    },
+    Aggref(Box<Aggref>),
+    /// `GROUPING(...)`.
+    Grouping,
+    /// A node not modelled yet: its type and its input expressions.
     Other {
         typid: Oid,
-        vars: Vec<Var>,
+        typmod: i32,
+        collation: Oid,
+        args: Vec<Expr>,
     },
 }
 
 impl Expr {
+    /// `exprType`.
+    pub fn typ(&self) -> Oid {
+        match self {
+            Expr::Var(v) => v.typid,
+            Expr::Const { typid, .. }
+            | Expr::Param { typid, .. }
+            | Expr::InitPlan { typid, .. }
+            | Expr::CaseTest { typid, .. }
+            | Expr::Array { typid, .. }
+            | Expr::Other { typid, .. } => *typid,
+            Expr::Op { result, .. }
+            | Expr::Func { result, .. }
+            | Expr::Relabel { result, .. }
+            | Expr::ArrayCoerce { result, .. }
+            | Expr::Case { result, .. }
+            | Expr::Subscript { result, .. } => *result,
+            Expr::Aggref(a) => a.result,
+            Expr::Distinct { .. }
+            | Expr::Bool { .. }
+            | Expr::NullTest { .. }
+            | Expr::ScalarArrayOp { .. } => crate::typoid::BOOL,
+            Expr::Grouping => crate::typoid::INT4,
+        }
+    }
+
+    /// `exprTypmod`.
+    pub fn typmod(&self) -> i32 {
+        match self {
+            Expr::Var(v) => v.typmod,
+            Expr::Const { typmod, .. }
+            | Expr::Param { typmod, .. }
+            | Expr::InitPlan { typmod, .. }
+            | Expr::Func { typmod, .. }
+            | Expr::Relabel { typmod, .. }
+            | Expr::ArrayCoerce { typmod, .. }
+            | Expr::Case { typmod, .. }
+            | Expr::CaseTest { typmod, .. }
+            | Expr::Array { typmod, .. }
+            | Expr::Subscript { typmod, .. }
+            | Expr::Other { typmod, .. } => *typmod,
+            _ => -1,
+        }
+    }
+
+    /// The direct inputs (`expression_tree_walker`'s children).
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Var(_)
+            | Expr::Const { .. }
+            | Expr::Param { .. }
+            | Expr::InitPlan { .. }
+            | Expr::CaseTest { .. }
+            | Expr::Grouping => Vec::new(),
+            Expr::Op { args, .. }
+            | Expr::Distinct { args, .. }
+            | Expr::Func { args, .. }
+            | Expr::Bool { args, .. }
+            | Expr::ScalarArrayOp { args, .. }
+            | Expr::Other { args, .. }
+            | Expr::Array { elements: args, .. } => args.iter().collect(),
+            Expr::NullTest { arg, .. } | Expr::Relabel { arg, .. } => vec![arg],
+            Expr::ArrayCoerce { arg, elem, .. } => vec![arg, elem],
+            Expr::Case {
+                arg,
+                whens,
+                default,
+                ..
+            } => (arg.iter().map(|a| &**a))
+                .chain(whens.iter().flat_map(|(w, t)| [w, t]))
+                .chain([&**default])
+                .collect(),
+            Expr::Subscript {
+                container,
+                upper,
+                lower,
+                ..
+            } => (upper.iter().flatten())
+                .chain(lower.iter().flatten())
+                .chain([&**container])
+                .collect(),
+            Expr::Aggref(a) => (a.direct_args.iter())
+                .chain(a.args.iter().map(|(e, _)| e))
+                .chain(&a.filter)
+                .collect(),
+        }
+    }
+
     /// The columns the expression reads (`pull_varattnos` & co).
     pub fn vars(&self) -> Vec<&Var> {
         let mut out = Vec::new();
@@ -280,13 +512,7 @@ impl Expr {
     fn walk_vars<'a>(&'a self, out: &mut Vec<&'a Var>) {
         match self {
             Expr::Var(v) => out.push(v),
-            Expr::Const { .. } | Expr::Param { .. } => {}
-            Expr::Op { args, .. }
-            | Expr::Func { args, .. }
-            | Expr::Bool { args, .. }
-            | Expr::ScalarArrayOp { args, .. } => args.iter().for_each(|a| a.walk_vars(out)),
-            Expr::NullTest { arg, .. } | Expr::Relabel { arg, .. } => arg.walk_vars(out),
-            Expr::Other { vars, .. } => out.extend(vars),
+            e => e.children().into_iter().for_each(|c| c.walk_vars(out)),
         }
     }
 }
@@ -312,12 +538,36 @@ pub struct CostParams {
     pub parallel_tuple_cost: f64,
 }
 
+/// The planner as a wrapper's planning calls see it: the estimates
+/// upstream wrappers compute from `PlannerInfo` (`clauselist_selectivity`,
+/// `cost_qual_eval`, a relation's `reltarget`, `cost_sort`), on the
+/// expressions the call was given.
+pub trait Planner {
+    /// `clauselist_selectivity` of ANDed quals.
+    fn selectivity(&self, quals: &[Expr]) -> f64;
+    /// `cost_qual_eval`.
+    fn qual_cost(&self, quals: &[Expr]) -> QualCost;
+    /// The columns the relation of base relations `rels` (range table
+    /// indexes) returns (`reltarget`): what a join scan must fetch.
+    fn target(&self, rels: &[usize]) -> Vec<Expr>;
+    /// `cost_sort` of `rows` rows of `width` bytes whose input costs
+    /// `input_cost` (`limit`: a bounded sort's rows): startup and total.
+    fn sort_cost(&self, input_cost: f64, rows: f64, width: i32, limit: Option<f64>) -> (f64, f64);
+    /// State kept while one statement is planned (made by `init` on first
+    /// use): what a wrapper caches across its planning calls (remote
+    /// estimates).
+    fn state(&self, key: &str, init: &mut dyn FnMut() -> Rc<dyn Any>) -> Rc<dyn Any>;
+}
+
 /// A scan of a foreign table as the planner has it (its `RelOptInfo`).
 pub struct ForeignRel<'a> {
     pub table: &'a ForeignTable,
-    /// The columns the scan returns (`attrs_used` of the reltarget; the
-    /// quals' columns are in [`Fdw::get_plan`]'s quals).
+    /// Its range table index.
+    pub rti: usize,
+    /// The columns the scan returns (`attrs_used` of the reltarget).
     pub attrs: &'a [i16],
+    /// The scan's quals (`baserestrictinfo`).
+    pub quals: &'a [Expr],
     /// `reltarget->width` (0 while the plan is built).
     pub width: i32,
     /// The table is the target of UPDATE/DELETE: rows are read FOR UPDATE.
@@ -341,15 +591,40 @@ pub struct PathCx<'a> {
     /// The cost of the quals (`baserel->baserestrictcost`).
     pub restrict_cost: QualCost,
     pub costs: CostParams,
+    pub planner: &'a dyn Planner,
+    /// The orders worth a sorted path (`get_useful_pathkeys_for_rel`: the
+    /// query's ORDER BY, merge-join keys): a wrapper that can sort
+    /// remotely adds a path for each it can do, with these pathkeys.
+    pub useful_pathkeys: &'a [Vec<PathKey>],
 }
 
-/// A sort key of a path (a `PathKey`): an expression, its sort operator,
-/// NULLS FIRST.
+/// A sort key of a path (a `PathKey`): an equivalence class's members
+/// that this relation can compute (any of them sorts the same), its sort
+/// operator, NULLS FIRST.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathKey {
-    pub expr: Expr,
+    pub members: Vec<Expr>,
     pub sortop: Oid,
     pub nulls_first: bool,
+}
+
+/// A wrapper's own planning state of a path (upstream's `fdw_private` of
+/// the `RelOptInfo`): handed back with the path to the stages above it
+/// ([`JoinRel`]) and to [`Fdw::get_rel_plan`]. Downcast with
+/// `downcast_ref`.
+#[derive(Clone)]
+pub struct PathState(pub Rc<dyn Any>);
+
+impl std::fmt::Debug for PathState {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("PathState")
+    }
+}
+
+impl PartialEq for PathState {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// `ForeignPath`.
@@ -361,16 +636,18 @@ pub struct ForeignPath {
     /// (a remote server's estimate).
     pub rows: Option<f64>,
     pub width: Option<i32>,
-    /// The order its rows come in (empty: none).
+    /// The order its rows come in (empty: none): one of
+    /// [`PathCx::useful_pathkeys`] (or [`JoinRel::useful_pathkeys`]).
     pub pathkeys: Vec<PathKey>,
     /// The range table indexes whose columns it needs as parameters
     /// (`required_outer`; empty: unparameterized).
     pub required_outer: Vec<usize>,
     /// `fdw_private` of the path, for [`Fdw::get_plan`].
     pub private: Vec<String>,
+    pub state: Option<PathState>,
 }
 
-/// `GetForeignPlan`'s result.
+/// `GetForeignPlan`'s result for a scan of a table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ForeignPlan {
     /// The indexes of the quals the executor checks on the wrapper's rows
@@ -379,8 +656,24 @@ pub struct ForeignPlan {
     /// `fdw_private`, given back at execution ([`ScanDesc::private`]).
     pub private: Vec<String>,
     /// `fdw_exprs`: expressions evaluated when the scan begins, their
-    /// values in [`ScanDesc::params`].
+    /// values in [`ScanDesc::params`]. Only expressions the wrapper was
+    /// given (or parts of them, or [`Expr::Var`]s/[`Expr::Param`]s).
     pub exprs: Vec<Expr>,
+}
+
+/// `GetForeignPlan`'s result for a join or upper relation
+/// ([`Fdw::get_rel_plan`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelPlan {
+    /// The quals the executor checks on its rows (from the ones the
+    /// wrapper was given).
+    pub local_quals: Vec<Expr>,
+    pub private: Vec<String>,
+    pub exprs: Vec<Expr>,
+    /// `fdw_scan_tlist`: what each column of its rows is (a join's:
+    /// [`Expr::Var`]s of its tables; empty: the relation's
+    /// [`Planner::target`]).
+    pub tlist: Vec<Expr>,
 }
 
 /// `UpperRelationKind`.
@@ -397,41 +690,81 @@ pub enum UpperStage {
 }
 
 /// What `GetForeignJoinPaths` is given: the join of two relations the
-/// wrapper's paths exist for (their [`ForeignPath::private`]).
+/// wrapper has paths for.
 pub struct JoinRel<'a> {
     pub jointype: JoinType,
-    /// The base relations (range table index, table) on each side.
-    pub outer: &'a [(usize, &'a ForeignTable)],
-    pub inner: &'a [(usize, &'a ForeignTable)],
-    pub outer_private: &'a [String],
-    pub inner_private: &'a [String],
+    /// The wrapper's paths of the two sides (their [`ForeignPath::state`]).
+    pub outer: &'a ForeignPath,
+    pub inner: &'a ForeignPath,
     /// The join's clauses, each with whether it is pushed down to the
-    /// join (not an outer join's ON clause).
+    /// join (`RINFO_IS_PUSHED_DOWN`: not an outer join's ON clause).
     pub clauses: &'a [(Expr, bool)],
     pub rows: f64,
+    pub width: i32,
+    /// A placeholder (`PlaceHolderVar`) is evaluated inside the join, not
+    /// at its top.
+    pub phv_inside: bool,
+    /// A number for the join's subquery alias (`relation_index`).
+    pub alias_index: usize,
+    pub useful_pathkeys: &'a [Vec<PathKey>],
     pub costs: CostParams,
+    pub planner: &'a dyn Planner,
 }
 
-/// What `GetForeignUpperPaths` is given: the stage, the path of the
-/// relation below it (the wrapper's scan or join), and the stage's
-/// expressions (grouping keys, aggregates, HAVING, sort keys, LIMIT).
+/// A grouping's estimates (`GetForeignUpperPaths(UPPERREL_GROUP_AGG)`'s
+/// `GroupPathExtraData` and what postgres_fdw computes from it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroupEst {
+    /// `estimate_num_groups` of the GROUP BY keys, and how many keys.
+    pub groups: f64,
+    pub keys: usize,
+    /// The aggregates' transition and final costs (`get_agg_clause_costs`).
+    pub trans: QualCost,
+    pub fin: QualCost,
+    /// The costs of the GROUP BY expressions and of the grouping's target.
+    pub input_target: QualCost,
+    pub target: QualCost,
+}
+
+/// What `GetForeignUpperPaths` is given: the stage and the relation below
+/// it (a scan or join the wrapper does). This server plans the relation
+/// below before the stages above it, so `input` is that plan: its
+/// estimates (startup, total, rows, width) and its `fdw_private`, with
+/// `input_exprs` (`fdw_exprs`).
 pub struct UpperRel<'a> {
     pub stage: UpperStage,
     pub input: &'a ForeignPath,
-    /// The output target (`reltarget`), each with its `ressortgroupref`.
+    pub input_exprs: &'a [Expr],
+    /// The tables below (range table index, table); a join's base
+    /// relations, or one.
+    pub relations: &'a [(usize, &'a ForeignTable)],
+    /// The relation below has quals the executor checks.
+    pub input_local_quals: bool,
+    /// The output target (`reltarget`), each with its GROUP BY item's
+    /// `ressortgroupref` (0: not one).
     pub target: &'a [(Expr, u32)],
     pub having: &'a [Expr],
+    /// The GROUP BY items as written, by `ressortgroupref`.
+    pub group: &'a [u32],
+    pub group_est: GroupEst,
     pub sort: &'a [PathKey],
-    /// OFFSET and LIMIT.
+    /// OFFSET and LIMIT, and their estimates (`offset_est`, `count_est`:
+    /// 0 none, -1 unknown).
     pub limit: Option<(Option<&'a Expr>, Option<&'a Expr>)>,
-    pub rows: f64,
+    pub limit_est: (f64, f64),
+    /// ORDER BY/LIMIT over a grouping: whether the grouping is sortable on
+    /// GROUP BY with the ORDER BY a prefix of it (`None`: not over a
+    /// grouping).
+    pub group_sorted: Option<bool>,
     pub costs: CostParams,
+    pub planner: &'a dyn Planner,
 }
 
 // --- execution ---
 
 /// A foreign scan as the executor starts it.
 pub struct ScanDesc<'a> {
+    /// The table (a join's or upper relation's: its first).
     pub table: &'a ForeignTable,
     /// The columns it returns (the others may be NULL).
     pub attrs: &'a [i16],
@@ -444,8 +777,14 @@ pub struct ScanDesc<'a> {
 /// `ForeignScanState`'s wrapper part (`fdw_state`).
 pub trait ForeignScan {
     /// `IterateForeignScan`: the next row (one value per column of the
-    /// table), `None` at the end.
+    /// table; a join's or upper relation's: per [`RelPlan::tlist`]
+    /// entry), `None` at the end.
     fn iterate(&mut self, cx: &dyn Cx) -> Result<Option<Vec<Option<Datum>>>>;
+    /// The `ctid` of the row [`Self::iterate`] returned last (`tts_tid`),
+    /// if the wrapper fetches it: the row identity of an UPDATE/DELETE.
+    fn ctid(&self) -> Option<Datum> {
+        None
+    }
     /// `ReScanForeignScan`, with new parameter values.
     fn rescan(&mut self, cx: &dyn Cx, params: &[(Oid, Option<Datum>)]) -> Result<()>;
     /// `EndForeignScan`.
@@ -477,6 +816,11 @@ pub struct ModifyRel<'a> {
     pub returning: &'a [i16],
     /// INSERT ... ON CONFLICT DO NOTHING.
     pub do_nothing: bool,
+    /// No RETURNING and no check options (rows may go in batches).
+    pub plain: bool,
+    /// UPDATE: the executor passes the old row whole, so the new row's
+    /// other columns are the old values (not for an inheritance member).
+    pub old_row: bool,
 }
 
 /// An UPDATE or DELETE the wrapper may do itself (`PlanDirectModify`):
@@ -492,7 +836,10 @@ pub struct DirectRel<'a> {
     pub quals: &'a [Expr],
 }
 
-/// `ForeignModifyState` (`ri_FdwState`).
+/// `ForeignModifyState` (`ri_FdwState`). With a [`Self::batch_size`]
+/// above 1, the server collects plain INSERT rows and sends them with
+/// [`Self::insert_batch`] (`ExecForeignBatchInsert`): when the batch is
+/// full, at the end, and before a row trigger fires (`ExecPendingInserts`).
 pub trait ForeignModify {
     /// `GetForeignModifyBatchSize`: rows per [`Self::insert_batch`].
     fn batch_size(&self) -> usize {
@@ -502,15 +849,12 @@ pub trait ForeignModify {
     /// none was.
     fn insert(&mut self, cx: &dyn Cx, row: &[Option<Datum>]) -> Result<Option<Vec<Option<Datum>>>>;
     /// `ExecForeignBatchInsert`.
-    fn insert_batch(
-        &mut self,
-        cx: &dyn Cx,
-        rows: &[Vec<Option<Datum>>],
-    ) -> Result<Vec<Option<Vec<Option<Datum>>>>> {
-        rows.iter().map(|r| self.insert(cx, r)).collect()
+    fn insert_batch(&mut self, cx: &dyn Cx, rows: &[Vec<Option<Datum>>]) -> Result<()> {
+        rows.iter().try_for_each(|r| self.insert(cx, r).map(|_| ()))
     }
-    /// `ExecForeignUpdate`: `junk` is the row identity
-    /// [`Fdw::add_update_targets`] asked for.
+    /// `ExecForeignUpdate`: `junk` is the row identity (the scan's
+    /// [`ForeignScan::ctid`]), `row` the new row (columns not SET may be
+    /// NULL unless [`ModifyRel::old_row`]).
     fn update(
         &mut self,
         cx: &dyn Cx,
@@ -542,9 +886,12 @@ pub trait Fdw: Sync {
 
     /// `GetForeignRelSize`.
     fn get_rel_size(&self, cx: &dyn Cx, rel: &ForeignRel) -> Result<RelSize>;
-    /// `GetForeignPaths`: the scan's paths (the cheapest first).
+    /// `GetForeignPaths`: the scan's paths (the cheapest unsorted one
+    /// first).
     fn get_paths(&self, cx: &dyn Cx, rel: &ForeignRel, p: &PathCx) -> Result<Vec<ForeignPath>>;
-    /// `GetForeignPlan` of `path` with the scan's quals.
+    /// `GetForeignPlan` of `path` (`None`: the unsorted, unparameterized
+    /// one, which this server plans before costing it) with the scan's
+    /// quals.
     fn get_plan(
         &self,
         cx: &dyn Cx,
@@ -602,6 +949,11 @@ pub trait Fdw: Sync {
 
     // modify
 
+    /// The wrapper has `ExecForeignInsert`/`Update`/`Delete` (a foreign
+    /// table of a wrapper without is not a result relation).
+    fn can_modify(&self) -> bool {
+        false
+    }
     /// `AddForeignUpdateTargets`: the junk columns that identify a row to
     /// update or delete (postgres_fdw: `ctid`), as (name, column).
     fn add_update_targets(&self, _table: &ForeignTable, _op: Operation) -> Vec<(String, i16)> {
@@ -652,30 +1004,55 @@ pub trait Fdw: Sync {
             "direct modification is not supported by this foreign-data wrapper"
         ))
     }
-    /// `ExecForeignTruncate` of tables of one server; `None`: not
-    /// supported (`cannot truncate foreign table`).
+    /// The wrapper has `ExecForeignTruncate`.
+    fn can_truncate(&self) -> bool {
+        false
+    }
+    /// `ExecForeignTruncate` of tables of one server.
     fn exec_truncate(
         &self,
         _cx: &dyn Cx,
         _tables: &[&ForeignTable],
         _cascade: bool,
         _restart_seqs: bool,
-    ) -> Option<Result<()>> {
-        None
+    ) -> Result<()> {
+        Ok(())
     }
 
     // pushdown
 
-    /// `GetForeignJoinPaths`: a path doing the join remotely.
-    fn get_join_paths(&self, _cx: &dyn Cx, _j: &JoinRel) -> Result<Option<ForeignPath>> {
-        Ok(None)
+    /// `GetForeignJoinPaths`: paths doing the join remotely (sorted ones
+    /// for [`JoinRel::useful_pathkeys`]).
+    fn get_join_paths(&self, _cx: &dyn Cx, _j: &JoinRel) -> Result<Vec<ForeignPath>> {
+        Ok(Vec::new())
     }
-    /// `GetForeignUpperPaths`: a path doing the stage remotely too.
-    fn get_upper_paths(&self, _cx: &dyn Cx, _u: &UpperRel) -> Result<Option<ForeignPath>> {
-        Ok(None)
+    /// `GetForeignUpperPaths`: paths doing the stage remotely too.
+    fn get_upper_paths(&self, _cx: &dyn Cx, _u: &UpperRel) -> Result<Vec<ForeignPath>> {
+        Ok(Vec::new())
     }
-    /// `IsForeignPathAsyncCapable`.
-    fn is_async_capable(&self, _path: &ForeignPath) -> bool {
+    /// `GetForeignPlan` of a join's or upper relation's path (one of
+    /// [`Self::get_join_paths`]' or [`Self::get_upper_paths`]').
+    fn get_rel_plan(
+        &self,
+        _cx: &dyn Cx,
+        _path: &ForeignPath,
+        _planner: &dyn Planner,
+    ) -> Result<RelPlan> {
+        Err(crate::error!(
+            crate::sqlstate::INTERNAL_ERROR,
+            "foreign-data wrapper has no join or upper relation plans"
+        ))
+    }
+    /// This server's planner considers parameterized scans of `table` (a
+    /// nested loop passing join columns as parameters), as upstream's does
+    /// for a wrapper making parameterized paths (postgres_fdw: with
+    /// `use_remote_estimate`).
+    fn param_paths(&self, _cx: &dyn Cx, _table: &ForeignTable) -> bool {
+        false
+    }
+    /// `IsForeignPathAsyncCapable` of a scan of `table` (or a join or upper
+    /// relation over it): an Append runs it asynchronously.
+    fn is_async_capable(&self, _cx: &dyn Cx, _table: &ForeignTable) -> bool {
         false
     }
 }
@@ -796,14 +1173,9 @@ mod tests {
         };
         let other = Expr::Other {
             typid: 16,
-            vars: vec![Var {
-                rti: 1,
-                attno: 2,
-                typid: 23,
-                typmod: -1,
-                collation: 0,
-                levelsup: 0,
-            }],
+            typmod: -1,
+            collation: 0,
+            args: vec![v(2)],
         };
         let q = Expr::Bool {
             op: BoolOp::And,

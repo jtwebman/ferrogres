@@ -95,9 +95,6 @@ mod locmds;
 pub mod modules;
 mod notify;
 mod passwordcheck;
-pub use fdw::postgres_fdw::connection::{
-    Cache as FdwConnCache, XactEvent as FdwXactEvent, xact_callback as fdw_xact_callback,
-};
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -486,8 +483,8 @@ pub struct Session {
     /// Environment variables the session set (regress.c `regress_setenv`):
     /// what its libpq connections see.
     pub(crate) env_vars: RefCell<std::collections::HashMap<String, String>>,
-    /// postgres_fdw's connection cache.
-    pub pgfdw: std::rc::Rc<RefCell<FdwConnCache>>,
+    /// Foreign INSERT batches holding rows (`es_insert_pending_result_relations`).
+    pub(crate) fdw_pending: RefCell<Vec<std::rc::Weak<RefCell<fdw::api::Batch>>>>,
 }
 
 /// What `pg_signal_backend` sends.
