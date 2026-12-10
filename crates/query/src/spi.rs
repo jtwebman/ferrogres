@@ -878,19 +878,7 @@ impl<'a> Spi<'a> {
         params: &[Option<Datum>],
         limit: u64,
     ) -> Result<SpiResult> {
-        self.execute_in(plan, &plan.catalog, params, limit)
-    }
-
-    /// [`Self::execute`] with the catalogs `cat` the plan was last found
-    /// still valid with ([`Self::recheck`]): the plan's own may predate DDL
-    /// it survived (or a function ran), which run-time lookups must see.
-    pub fn execute_in(
-        &self,
-        plan: &SpiPlan,
-        cat: &CatalogSnapshot,
-        params: &[Option<Datum>],
-        limit: u64,
-    ) -> Result<SpiResult> {
+        let cat = &plan.catalog;
         let mut last = None;
         for s in &plan.stmts {
             last = Some(self.execute_one(cat, &plan.sql, s, params, limit)?);

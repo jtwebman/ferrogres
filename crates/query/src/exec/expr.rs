@@ -252,6 +252,10 @@ pub struct NativeCall {
     pub rettype: Oid,
     pub variadic: bool,
     pub collation: Oid,
+    /// Reads the catalogs through SPI with the statement's snapshot, so
+    /// not DDL a function earlier in the statement ran (pg_get_viewdef,
+    /// pg_get_ruledef): runs with the statement's catalogs.
+    pub stale: bool,
 }
 
 /// A compiled set-returning (or record-returning) call: ProjectSet and
@@ -351,6 +355,9 @@ impl SetCall {
         }
         let rows: super::funcs::Rows = match &self.f {
             SetImpl::Native(f) => {
+                let now = io.current_catalog();
+                let fresh = io.refreshed(now.as_deref());
+                let io = fresh.as_ref().unwrap_or(io);
                 let cx = FnCx {
                     io,
                     argtypes: &self.argtypes,
@@ -1317,6 +1324,10 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     rettype,
                     variadic: f.funcvariadic,
                     collation: f.inputcollid,
+                    stale: cat.proc(f.funcid).is_some_and(|p| {
+                        p.prosrc.starts_with("pg_get_viewdef")
+                            || p.prosrc.starts_with("pg_get_ruledef")
+                    }),
                 })),
                 Impl::Native(Native::Set(_) | Native::ExtSet(_)) => {
                     let mut call = compile_set_call(cat, f, layout)?;
@@ -1359,6 +1370,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     rettype: o.opresulttype,
                     variadic: false,
                     collation: o.inputcollid,
+                    stale: false,
                 })));
             }
             if o.kind == OpKind::Op {
@@ -1632,6 +1644,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 rettype: 0,
                 variadic: false,
                 collation: 0,
+                stale: false,
             })),
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
@@ -1663,6 +1676,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 rettype: types::typoid::BOOL,
                 variadic: false,
                 collation: 0,
+                stale: false,
             }))
         }
         // The ModifyTable puts the action's name in the row (key (0, 0)).
@@ -1929,6 +1943,9 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
+                let now = (!n.stale).then(|| io.current_catalog()).flatten();
+                let fresh = io.refreshed(now.as_deref());
+                let io = fresh.as_ref().unwrap_or(io);
                 let cx = FnCx {
                     io,
                     argtypes: &n.argtypes,
