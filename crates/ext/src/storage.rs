@@ -3,12 +3,16 @@
 //! and the few writes inspection tools make (pg_surgery's kill/freeze,
 //! pg_visibility's map truncation, pg_buffercache's evict and mark-dirty).
 //! Page layouts are upstream's (bufpage.h and each access method's
-//! headers), little-endian; parsing them is the extension's job.
+//! headers), little-endian; parsing them is the extension's job. For
+//! checking indexes against their ordering and their table (amcheck): a
+//! btree or GIN index's key ordering ([`KeyOrder`]), index tuples deformed
+//! into server values, the index build scan and heap TID visibility.
 //!
 //! Reach it through [`Cx::storage`](crate::Cx::storage) (an error without
 //! a session).
 
-use crate::{Oid, Result};
+use crate::{Datum, Oid, Result};
+use std::sync::Arc;
 
 /// The page size (`BLCKSZ`).
 pub const BLCKSZ: usize = 8192;
@@ -77,6 +81,43 @@ pub struct Index {
     pub valid: bool,
     /// `indnkeyatts`: the key columns (the rest are INCLUDE columns).
     pub nkeyatts: usize,
+    /// `indisunique`.
+    pub unique: bool,
+    /// `indnullsnotdistinct`.
+    pub nulls_not_distinct: bool,
+}
+
+/// An operator class's comparison support function (btree's
+/// `BTORDER_PROC`, GIN's support function 1) bound to the column's
+/// collation: `< 0`, `0` or `> 0` as `a` sorts before, with or after `b`.
+#[derive(Clone)]
+pub struct Comparator(Arc<CompareFn>);
+
+type CompareFn = dyn Fn(&Datum, &Datum) -> Result<i32> + Send + Sync;
+
+impl Comparator {
+    pub fn new(f: impl Fn(&Datum, &Datum) -> Result<i32> + Send + Sync + 'static) -> Comparator {
+        Comparator(Arc::new(f))
+    }
+    pub fn compare(&self, a: &Datum, b: &Datum) -> Result<i32> {
+        (self.0)(a, b)
+    }
+}
+
+impl std::fmt::Debug for Comparator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Comparator")
+    }
+}
+
+/// How one key column of an index sorts (`rd_support` and `rd_indoption`).
+#[derive(Clone, Debug)]
+pub struct KeyOrder {
+    pub cmp: Comparator,
+    /// `INDOPTION_DESC`.
+    pub desc: bool,
+    /// `INDOPTION_NULLS_FIRST`.
+    pub nulls_first: bool,
 }
 
 /// One column of a tuple descriptor (`pg_attribute`): what decoding a
@@ -91,6 +132,10 @@ pub struct Attribute {
     /// `attalign`: `c`, `s`, `i` or `d`.
     pub align: u8,
 }
+
+/// A row of [`Storage::index_build_scan`]: the heap TID (block, offset) and
+/// the index's column values.
+pub type IndexRow = ((u32, u16), Vec<Option<Datum>>);
 
 /// One shared buffer's descriptor (`BufferDesc`).
 #[derive(Clone, Copy, Debug)]
@@ -210,4 +255,34 @@ pub trait Storage {
     /// index's order, those `SnapshotToast` sees: each tuple as stored
     /// (header and data).
     fn toast_chunks(&self, rel: &Relation, valueid: Oid) -> Result<Vec<Vec<u8>>>;
+
+    // Indexes (amcheck's btree and GIN checks).
+
+    /// The ordering of each key column of btree or GIN index `rel` (GIN:
+    /// of its stored keys, ascending); other access methods are an error.
+    fn index_key_order(&self, rel: &Relation) -> Result<Vec<KeyOrder>>;
+    /// `_bt_allequalimage` of btree index `rel`: every key column's opclass
+    /// says equal values are image-equal (deduplication is safe).
+    fn btree_allequalimage(&self, rel: &Relation) -> Result<bool>;
+    /// `index_deform_tuple` of index tuple `t` (itup.h layout: header, null
+    /// bitmap, values) of `rel` over `atts`, the first columns of
+    /// [`Storage::attributes`] of `rel`: server values, decompressed, with
+    /// text converted from the database encoding the relation stores it in.
+    fn index_deform(
+        &self,
+        rel: &Relation,
+        t: &[u8],
+        atts: &[Attribute],
+    ) -> Result<Vec<Option<Datum>>>;
+    /// `table_index_build_scan` of index `rel`'s table with the statement's
+    /// snapshot: per row it sees, in heap order, its TID and
+    /// the index's column values (`FormIndexDatum`; a partial index skips
+    /// rows failing its predicate). Expressions and predicates run as the
+    /// table's owner with `search_path = pg_catalog, pg_temp`, a
+    /// security-restricted operation (amcheck's
+    /// `amcheck_lock_relation_and_check`).
+    fn index_build_scan(&self, rel: &Relation) -> Result<Vec<IndexRow>>;
+    /// `heap_entry_is_visible`: the tuple at `tid` (block, offset) of heap
+    /// `rel` exists and the statement's snapshot sees it.
+    fn heap_tid_visible(&self, rel: &Relation, tid: (u32, u16)) -> Result<bool>;
 }

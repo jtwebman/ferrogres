@@ -1082,7 +1082,7 @@ fn gin_flags(p: &[u8]) -> u16 {
 
 /// The TIDs of a `GinPostingList` segment (`ginPostingListDecode`) and its
 /// size (`SizeOfGinPostingList`).
-fn gin_segment(seg: &[u8]) -> (Vec<(u32, u16)>, usize) {
+pub(crate) fn gin_segment(seg: &[u8]) -> (Vec<(u32, u16)>, usize) {
     let to_u64 = |b: &[u8]| {
         let blk = (u16_at(b, 0) as u64) << 16 | u16_at(b, 2) as u64;
         blk << 11 | u16_at(b, 4) as u64

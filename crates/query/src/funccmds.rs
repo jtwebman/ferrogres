@@ -588,6 +588,8 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
                     heap: i.indrelid,
                     valid: i.indisvalid,
                     nkeyatts: i.indnkeyatts as usize,
+                    unique: i.indisunique,
+                    nulls_not_distinct: i.indnullsnotdistinct,
                 }),
                 locator: loc,
             })
@@ -836,6 +838,144 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
             Ok(out)
         })())
     }
+
+    fn index_key_order(
+        &self,
+        rel: &ext::storage::Relation,
+    ) -> ext::Result<Vec<ext::storage::KeyOrder>> {
+        use ext::storage::{Comparator, KeyOrder};
+        let order = |cmp: types::Support, desc, nulls_first| KeyOrder {
+            cmp: Comparator::new(move |a, b| {
+                let (a, b) = (
+                    ext::host::host_datum(a.clone()),
+                    ext::host::host_datum(b.clone()),
+                );
+                ext::host::result(cmp.compare(&a, &b))
+            }),
+            desc,
+            nulls_first,
+        };
+        ext::host::result((|| {
+            let (cat, c) = (self.io()?.cat, self.cluster()?);
+            Ok(match rel.relam {
+                403 => (crate::partsupport::btree(cat, c, rel.oid)?.keys)
+                    .into_iter()
+                    .map(|k| order(k.cmp, k.desc, k.nulls_first))
+                    .collect(),
+                storage::gin::GIN_AM_OID => {
+                    (crate::ginutil::gin_info(cat, c, rel.oid, self)?.ix.cmp)
+                        .into_iter()
+                        .map(|f| order(f, false, false))
+                        .collect()
+                }
+                _ => {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "index \"%s\" is not a btree",
+                        rel.name.as_str()
+                    ));
+                }
+            })
+        })())
+    }
+
+    fn btree_allequalimage(&self, rel: &ext::storage::Relation) -> ext::Result<bool> {
+        ext::host::result(self.io()).map(|io| io.cat.index_allequalimage(rel.oid))
+    }
+
+    fn index_deform(
+        &self,
+        rel: &ext::storage::Relation,
+        t: &[u8],
+        atts: &[ext::storage::Attribute],
+    ) -> ext::Result<Vec<Option<ext::Datum>>> {
+        ext::host::result((|| {
+            let atts: Vec<storage::Attr> = (atts.iter())
+                .map(|a| storage::Attr {
+                    name: String::new(),
+                    typid: a.typid,
+                    len: a.len,
+                    byval: a.byval,
+                    align: a.align,
+                    storage: b'p',
+                })
+                .collect();
+            let mut v = storage::nbtree::deform(t, &atts, atts.len())?;
+            let c = self.cluster()?;
+            let db = host_locator(rel)?.db;
+            storage::dbenc::from_disk(|| storage::dbenc::of(c, db), &atts, &mut v)?;
+            Ok(ext::host::opt_datums(&v))
+        })())
+    }
+
+    fn index_build_scan(
+        &self,
+        rel: &ext::storage::Relation,
+    ) -> ext::Result<Vec<ext::storage::IndexRow>> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let fcx = crate::exec::funcs::FnCx {
+                io,
+                argtypes: &[],
+                rettype: 0,
+                variadic: false,
+                collation: 0,
+                coldefs: &[],
+                funcid: 0,
+                scalar: true,
+            };
+            let mut ecx = crate::brinutil::fn_cx(&fcx)?;
+            let heap = io.cat.index(rel.oid).map_or(0, |i| i.indrelid);
+            let _restricted = restrict(&mut ecx, heap);
+            let rows = crate::indexcmds::index_rows(&ecx, rel.oid, Some(ecx.snapshot))?;
+            Ok((rows.into_iter())
+                .map(|(tid, v)| (tid, ext::host::opt_datums(&v)))
+                .collect())
+        })())
+    }
+
+    fn heap_tid_visible(&self, rel: &ext::storage::Relation, tid: (u32, u16)) -> ext::Result<bool> {
+        ext::host::result((|| {
+            let env = self.env()?;
+            let x = env.xact;
+            let snap = env.snapshot.cloned().unwrap_or_else(|| x.snapshot());
+            match storage::heapam::read_tuple(x.cluster(), host_locator(rel)?, tid)? {
+                Some(t) => storage::heap::satisfies_mvcc(&t, &snap, x),
+                None => Ok(false),
+            }
+        })())
+    }
+}
+
+/// Index expressions and predicates run as the table's owner in a
+/// security-restricted operation with `search_path = pg_catalog, pg_temp`;
+/// hold the guard while they run.
+// matches contrib/amcheck/verify_common.c amcheck_lock_relation_and_check
+fn restrict<'a>(ecx: &mut crate::exec::ExecCx<'a>, heap: Oid) -> Option<crate::SecRestricted<'a>> {
+    let cat = ecx.io.cat;
+    let owner = cat.rel(heap)?.relowner;
+    let env = ecx.io.env.as_mut()?;
+    env.role = owner;
+    env.superuser = cat.is_superuser(owner);
+    let mut guard = env.session.restricted();
+    let level = {
+        let mut g = env.guc.guc();
+        let level = g.new_nest_level();
+        let _ = g.set(
+            "search_path",
+            Some("pg_catalog, pg_temp"),
+            guc::Context::Userset,
+            guc::Source::Session,
+            guc::Action::Save,
+        );
+        level
+    };
+    guard.guc = Some((env.guc, level));
+    let temp = env.session.temp_namespace(env.xact);
+    if let Ok(sp) = cat.search_path("pg_catalog, pg_temp", owner, temp) {
+        ecx.io.sp = env.session.intern_search_path(sp);
+    }
+    Some(guard)
 }
 
 /// An extension's function with the session.
@@ -2590,9 +2730,7 @@ fn validate(
             let found = if is_regress_library(lib) {
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
             } else if is_ext_library(lib) {
-                // amcheck's btree and GIN checks are still in crates/query
                 ext_function(cat, lib, &p.prosrc).is_some()
-                    || crate::exec::funcs::c_function(p).is_some()
             } else if contrib::is_module(module) {
                 contrib::server_symbol(module, &p.prosrc)
                     || crate::exec::funcs::c_function(p).is_some()

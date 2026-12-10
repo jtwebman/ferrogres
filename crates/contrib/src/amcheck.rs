@@ -1,5 +1,8 @@
-//! contrib/amcheck (verify_heapam.c; verify_nbtree.c and verify_gin.c are
-//! still in crates/query/src/exec/amcheck.rs).
+//! contrib/amcheck: verify_common.c and verify_heapam.c here,
+//! [`verify_nbtree`] and [`verify_gin`].
+
+mod verify_gin;
+mod verify_nbtree;
 
 use crate::inspect::{
     ItemId, LP_DEAD, LP_REDIRECT, LP_UNUSED, i32d, i64d, item_id, max_off, open, relkind_detail,
@@ -15,6 +18,80 @@ pub const LIBRARY: Library = Library {
 
 fn register(r: &mut Registry) {
     r.add("verify_heapam", Function::WithCxSet(verify_heapam));
+    r.add(
+        "bt_index_check",
+        Function::WithCx(verify_nbtree::bt_index_check),
+    );
+    r.add(
+        "bt_index_parent_check",
+        Function::WithCx(verify_nbtree::bt_index_parent_check),
+    );
+    r.add(
+        "gin_index_check",
+        Function::WithCx(verify_gin::gin_index_check),
+    );
+}
+
+// ---- verify_common.c ----
+
+fn am_name(am: u32) -> &'static str {
+    match am {
+        403 => "btree",
+        405 => "hash",
+        783 => "gist",
+        2742 => "gin",
+        3580 => "brin",
+        4000 => "spgist",
+        _ => "unknown",
+    }
+}
+
+/// The index of argument 0, checked as `amcheck_lock_relation_and_check`
+/// and `amcheck_index_mainfork_expected` do (an index of access method
+/// `am`, valid).
+// matches contrib/amcheck/verify_common.c amcheck_lock_relation_and_check
+fn open_index<'a>(
+    cx: &'a dyn Cx,
+    a: &[Option<Datum>],
+    am: u32,
+) -> Result<(&'a dyn Storage, Relation)> {
+    // ponytail: no heavyweight lock (AccessShareLock / ShareLock on the
+    // table and index).
+    let (st, r) = open(cx, a[0].as_ref().unwrap().as_oid())?;
+    if !matches!(r.relkind, b'i' | b'I') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not an index",
+            r.name.as_str()
+        ));
+    }
+    if r.relkind == b'I' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "expected index as targets for verification"
+        )
+        .detail(relkind_detail(r.relkind), vec![]));
+    }
+    if r.relam != am {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "expected \"%s\" index as targets for verification",
+            am_name(am)
+        )
+        .detail(
+            "Relation \"%s\" is a %s index.",
+            ext::args![r.name.as_str(), am_name(r.relam)],
+        ));
+    }
+    if !r.index.is_some_and(|i| i.valid) {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot check index \"%s\"",
+            r.name.as_str()
+        )
+        .detail("Index is not valid.", vec![]));
+    }
+    Ok((st, r))
 }
 
 // htup_details.h

@@ -97,9 +97,7 @@ pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
 pub fn is_module(module: &str) -> bool {
     matches!(
         module,
-        // amcheck btree/GIN checks: crates/query/src/exec/amcheck.rs
-        "amcheck"
-            | "bloom"
+        "bloom"
             // others that run queries or hook the server live in crates/query
             | "passwordcheck"
             | "tsm_system_rows"

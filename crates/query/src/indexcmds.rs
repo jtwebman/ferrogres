@@ -2896,7 +2896,7 @@ pub(crate) fn build_index(
 
 /// The index columns of every row of index `index`'s table, as a build
 /// scan sees them (`table_index_build_scan`), in heap order; with `snap`
-/// only the rows it sees (amcheck's heapallindexed scan).
+/// only the rows it sees (`ext::storage::Storage::index_build_scan`).
 pub(crate) fn index_rows(
     cx: &ExecCx,
     index: Oid,
