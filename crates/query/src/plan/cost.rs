@@ -1195,6 +1195,16 @@ pub fn numdistinct_ex(v: &Var, stat: Option<ColStat>) -> (f64, bool) {
     }
 }
 
+/// [`strip`], also of domain coercions (estimate_expression_value's
+/// estimation mode assumes they succeed).
+fn est_strip(e: &Expr) -> &Expr {
+    match e {
+        Expr::Relabel(r) => est_strip(&r.arg),
+        Expr::CoerceToDomain(d) => est_strip(&d.arg),
+        _ => e,
+    }
+}
+
 pub(crate) fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(r) => strip(&r.arg),
@@ -2223,7 +2233,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                 Some(v) => {
                     let st = col(v);
                     let varonleft = !args[0].vars().is_empty();
-                    let with_stats = match strip(other) {
+                    let with_stats = match est_strip(other) {
                         Expr::Const(c) => c.value.as_ref().and_then(|cv| {
                             super::selfuncs::var_eq_const(cat, v, st, opno, cv, varonleft, negate)
                         }),

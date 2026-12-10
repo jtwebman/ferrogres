@@ -373,3 +373,84 @@ select * from j9_emp t2 left join
 select * from j9_emp t2 left join
     lateral (select t2.code as c, * from generate_series(1,2) with ordinality t3(a,b)) s on true
 where s.c is null order by 1, 3;
+-- grouping sets: a RESULT entry inside an inner join under an outer join's
+-- nullable side goes (prepjointree.c remove_useless_result_rtes), its PHV
+-- evaluated at the table's scan; the FROM-less LATERAL subquery reading
+-- the nulled whole-row join reference goes too
+explain (verbose, costs off)
+select ss.x, count(*) from
+  j9_i8 a left join (j9_i4 b cross join (select 1 as c) s) j
+  on a.q1 = j.f1
+  cross join lateral (select j as x) ss
+where ss.x::text is not null
+group by rollup (ss.x);
+select ss.x, count(*) from
+  j9_i8 a left join (j9_i4 b cross join (select 1 as c) s) j
+  on a.q1 = j.f1
+  cross join lateral (select j as x) ss
+where ss.x::text is not null
+group by rollup (ss.x) order by 1;
+select x, count(*) from j9_i4 a left join ((select 1 as x) s cross join j9_i4 b)
+  on a.f1 = b.f1 group by rollup(x) order by 1;
+-- a parameterized Append over a UNION ALL with a FROM-less member: its
+-- Result gated by the join clause (reparameterize_path's T_Result); the
+-- LATERAL subquery's PHV computed in a Result over it, inside a
+-- parameterized join (param_source_rels' lateral_relids)
+create table j9_t (i int primary key);
+explain (verbose, costs off)
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from j9_t union all select 0)
+             join (select 1 as j limit 1) on i = j)
+         right join (select 2 as x) on true
+         join (select 3 as y) on i is not null
+     ),
+     lateral (select k as kl limit 1);
+insert into j9_t values (0), (1), (2);
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from j9_t union all select 0)
+             join (select 1 as j limit 1) on i = j)
+         right join (select 2 as x) on true
+         join (select 3 as y) on i is not null
+     ),
+     lateral (select k as kl limit 1);
+select * from
+     (select k from
+         (select i, coalesce(i, j) as k from
+             (select i from j9_t union all select 1)
+             join (select 1 as j limit 1) on i = j)
+         right join (select 2 as x) on true
+         join (select 3 as y) on i is not null
+     ),
+     lateral (select k as kl limit 1);
+-- a parameterized join's moved-down clauses are not its own join clauses
+-- (get_joinrel_parampathinfo's joininfo): the parameterized join under the
+-- relations of a LATERAL PHV is no costlier than stock's, which picks it
+create table j9_tenk (unique1 int, unique2 int, two int, four int, ten int, twenty int,
+  hundred int, thousand int, twothousand int, fivethous int, tenthous int, odd int,
+  even int, stringu1 name, stringu2 name, string4 name);
+insert into j9_tenk select u, (u * 7919) % 10000, u % 2, u % 4, u % 10, u % 20, u % 100,
+  u % 1000, u % 2000, u % 5000, u, (u % 100) * 2 + 1, (u % 100) * 2, 'AAAA' || u, 'BBBB' || u, 'HHHH'
+  from (select (g * 3037) % 10000 as u from generate_series(0, 9999) g) s;
+create index j9_tenk_th on j9_tenk (thousand, tenthous);
+create index j9_tenk_u1 on j9_tenk (unique1);
+analyze j9_tenk;
+explain (verbose, costs off)
+select ss1.d1 from
+  j9_tenk as t1
+  inner join j9_tenk as t2
+  on t1.tenthous = t2.ten
+  inner join
+    j9_i8 as i8
+    left join j9_i4 as i4
+      inner join (select 64::information_schema.cardinal_number as d1
+                  from j9_tenk t3,
+                       lateral (select abs(t3.unique1) + random()) ss0(x)
+                  where t3.fivethous < 0) as ss1
+      on i4.f1 = ss1.d1
+    on i8.q1 = i4.f1
+  on t1.tenthous = ss1.d1
+where t1.unique1 < i4.f1;

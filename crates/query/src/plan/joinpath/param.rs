@@ -152,7 +152,9 @@ impl<'a> Solver<'_, 'a> {
         prels: &BTreeSet<usize>,
         sjs: &[Sj],
     ) -> BTreeSet<usize> {
-        let mut out = BTreeSet::new();
+        // (and its residual LATERAL references: no path of it is
+        // without them)
+        let mut out = self.req(jrels);
         // (a semi join's RHS: the relations outside it)
         out.extend(self.outer_prels.borrow().iter().copied());
         for sj in sjs {
@@ -213,7 +215,8 @@ impl<'a> Solver<'_, 'a> {
             let matpath = (self.en.nestloop
                 && self.en.material
                 && self.adv_allows(s, ext::hooks::pgs::NESTLOOP_MATERIALIZE)
-                && !self.materializes(&ci))
+                && !self.materializes(&ci)
+                && self.req(s.irels).is_disjoint(s.orels))
             .then(|| cp.material(ci.est));
             let outers: Vec<Cand> = (s.outer.iter().map(|o| (o, &none, &none)))
                 .chain(op.iter().map(|p| (&p.path, &p.req, &*p.serials)))
@@ -346,7 +349,9 @@ impl<'a> Solver<'_, 'a> {
         sjs: &[Sj],
     ) {
         let cp = self.est.cp;
-        // calc_nestloop_required_outer
+        // calc_nestloop_required_outer (a LATERAL inner side's paths
+        // need its references)
+        let ireq = &(ireq | &self.req(s.irels));
         let required: BTreeSet<usize> = &(oreq | ireq) - s.orels;
         // allow_star_schema_join: the outer side gives part of the inner
         // side's parameters
@@ -509,7 +514,9 @@ impl<'a> Solver<'_, 'a> {
             |c: (usize, Option<usize>)| !ireq.is_empty() && self.movable(c, s.irels, ireq, sjs);
         let mut out: Vec<usize> = Vec::new();
         for &(c, on) in self.joininfo.borrow().iter().flatten() {
+            // (the joinrel's joininfo: not its own join clauses)
             if self.ec.of.contains_key(&c)
+                || self.req_rels(c).is_subset(s.jrels)
                 || !self.movable((c, on), s.jrels, required, sjs)
                 || into_outer((c, on))
                 || into_inner((c, on))

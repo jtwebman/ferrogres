@@ -1525,13 +1525,10 @@ pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
     if !matches!(q.command_type, CmdType::Select | CmdType::Merge) || !q.row_marks.is_empty() {
         return;
     }
-    // ponytail: under grouping sets (whose RESULT columns are all
-    // PlaceHolderVars, `REPLACE_WRAP_ALL`) only a FROM list item beside one
-    // plain table goes, its columns that table's scan's
+    // (under grouping sets, whose RESULT columns are all PlaceHolderVars,
+    // `REPLACE_WRAP_ALL`, a lone RESULT stays)
     let gs = !q.grouping_sets.is_empty();
-    if !gs {
-        hoist_result_quals(cat, q);
-    }
+    hoist_result_quals(cat, q);
     'outer: loop {
         let many = q.jointree.fromlist.len() > 1;
         for i in 0..q.jointree.fromlist.len() {
@@ -1539,7 +1536,7 @@ pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
                 top: i,
                 steps: Vec::new(),
             };
-            if let Some((p, side)) = removable(cat, q, &q.jointree.fromlist[i], p).filter(|_| !gs) {
+            if let Some((p, side)) = removable(cat, q, &q.jointree.fromlist[i], p) {
                 remove_from_join(q, &p, side);
                 continue 'outer;
             }
@@ -1550,9 +1547,7 @@ pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
                 let mut rest = q.jointree.fromlist.clone();
                 rest.remove(i);
                 let rest = from_node(rest);
-                if (!gs || matches!(rest, JoinNode::Rel(o) if plain_table(q.rte(o))))
-                    && rehomable(cat, q, r, &rest, false)
-                {
+                if rehomable(cat, q, r, &rest, false) {
                     q.jointree.fromlist.remove(i);
                     remove_result_refs(q, r, &rest, false);
                     continue 'outer;
@@ -1721,7 +1716,9 @@ fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
         && plain_table(q.rte(*o))
     {
         for p in q.placeholders[..n0].iter_mut() {
-            if p.rti == *o && p.eval_at.is_empty() {
+            // (also the join placeholders now evaluated at that scan)
+            if p.rti == *o && p.eval_at.is_empty() || p.eval_at.len() == 1 && p.eval_at.contains(o)
+            {
                 crate::nodes::read::map_vars(&mut p.expr, 0, &mut |v, d| {
                     if v.varno != r || v.varlevelsup != d {
                         return None;

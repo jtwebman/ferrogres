@@ -2169,7 +2169,8 @@ struct JoinSides<'p> {
 /// `ScanRel`s over their own columns), its restriction clauses and
 /// whether run-time pruning applies (a partitioned table).
 struct InhRel<'a> {
-    members: Vec<(InhChild, ScanRel<'a>)>,
+    /// Each member and its scan (none: a RESULT member).
+    members: Vec<(InhChild, Option<ScanRel<'a>>)>,
     quals: &'a [Expr],
     relid: Oid,
     pruning: bool,
@@ -3473,6 +3474,39 @@ impl<'a> Solver<'_, 'a> {
             };
             let cppi: Vec<Expr> = ppi.iter().map(tr).collect();
             let cecs: Vec<(Expr, usize)> = ecs.iter().map(|(e, k)| (tr(e), *k)).collect();
+            // a RESULT member: its Result, the join clauses gating it
+            // (create_resultscan_path / cost_resultscan with the
+            // ParamPathInfo; create_resultscan_plan's resconstantqual)
+            let Some(sr) = sr else {
+                let Plan::Result {
+                    tlist,
+                    qual,
+                    child: None,
+                } = child
+                else {
+                    return None;
+                };
+                let mut qual = qual.clone();
+                qual.extend(cppi);
+                let qc = self.est.qual_cost(qual.iter());
+                let c = [
+                    qc.startup,
+                    qc.startup + self.est.cp.cpu_tuple_cost + qc.per_tuple,
+                    1.0,
+                ];
+                if i == 0 {
+                    startup = c[0];
+                }
+                total += c[1];
+                rows += c[2];
+                any_param = true;
+                out.push(Plan::Result {
+                    tlist: tlist.clone(),
+                    qual,
+                    child: None,
+                });
+                continue;
+            };
             let (plan, c, d, own) = super::indxpath::child_param_path(
                 self.est.cat,
                 self.env,
@@ -7874,8 +7908,11 @@ impl Planner<'_, '_> {
                         RteKind::Subquery(_) => (0, 0),
                         _ => return None,
                     };
-                    let members = (scans.iter())
-                        .map(|m| (m.c.clone(), m.scanrel(self)))
+                    let members = (self.inh[&rti].iter())
+                        .map(|c| match scans.iter().find(|m| m.c.rti == c.rti) {
+                            Some(m) => (m.c.clone(), Some(m.scanrel(self))),
+                            None => (c.clone(), None),
+                        })
                         .collect();
                     let ir = InhRel {
                         members,
@@ -7897,7 +7934,7 @@ impl Planner<'_, '_> {
                         let m = (param_inh.values())
                             .flat_map(|(scans, _)| scans)
                             .find(|m| m.c.rti == l.rti)?;
-                        Some((l.clone(), m.scanrel(self)))
+                        Some((l.clone(), Some(m.scanrel(self))))
                     })
                     .collect();
                 let RteKind::Relation { relid, .. } = q.rte(rti).kind else {
