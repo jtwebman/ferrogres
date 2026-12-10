@@ -4046,6 +4046,7 @@ pub(crate) fn truncate(
         (ctx.session.stats.borrow_mut()).count_truncate(relid, ctx.xact.nest_level() + 1);
         if files_are_new(ctx, relid) {
             cur.truncate_in_place(ctx.xact, relid)?;
+            crate::extam::truncate(&cur, ctx.xact, relid)?;
         } else {
             let loc = cur.locator(ctx.xact.cluster(), relid)?;
             storage::predicate::check_table_conflict_in(ctx.xact, &loc)?;
@@ -4376,6 +4377,7 @@ pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
         heap_truncate_check_fks(ctx.catalog, &truncate, true)?;
         for &relid in &truncate {
             ctx.catalog.truncate_in_place(x, relid)?;
+            crate::extam::truncate(ctx.catalog, x, relid)?;
         }
         x.command_counter_increment()?;
     }
