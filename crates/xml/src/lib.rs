@@ -322,9 +322,8 @@ pub fn parse(
             });
         }
         let mut doc = p.doc;
-        if doc.encoding.is_none() {
-            doc.encoding = Some("UTF-8".into());
-        }
+        // xmlCtxtReadDoc's "UTF-8" wins over the declared encoding
+        doc.encoding = Some("UTF-8".into());
         return Ok(Parsed {
             doc,
             as_document: true,

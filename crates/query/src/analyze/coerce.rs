@@ -275,10 +275,14 @@ impl Cx<'_> {
                 None => None,
                 Some(d) => {
                     let s = String::from_utf8_lossy(d.as_bytes());
-                    Some(
-                        string_type_datum(self, base, &s, input_typmod)
-                            .map_err(|e| self.pos(e, con.location.0))?,
-                    )
+                    let v = string_type_datum(self, base, &s, input_typmod)
+                        .map_err(|e| self.pos(e, con.location.0))?;
+                    // WARNINGs of the input function (xml_in) point at the literal too
+                    let w: Vec<_> = self.dt.warnings.lock().unwrap().drain(..).collect();
+                    for w in w {
+                        self.warn(self.pos(w, con.location.0));
+                    }
+                    Some(v)
                 }
             };
             let newcon = Expr::Const(Const {

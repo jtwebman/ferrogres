@@ -84,6 +84,7 @@ pub(crate) struct Parser<'a> {
     standalone: i32,
     in_subset: bool,
     depth: usize,
+    entity_loop: bool,
 }
 
 fn is_blank(c: u8) -> bool {
@@ -247,6 +248,7 @@ impl<'a> Parser<'a> {
             standalone: -1,
             in_subset: false,
             depth: 0,
+            entity_loop: false,
         }
     }
 
@@ -635,19 +637,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// XML_ERR_ENTITY_LOOP: reported at every level on the way out.
+    fn entity_loop(&mut self) {
+        self.fatal("Detected an entity reference loop\n");
+        self.entity_loop = true;
+        self.halt();
+    }
+
     /// The replacement text of an internal entity parsed as content
     /// (xmlParseBalancedChunkMemoryInternal) and added here.
     fn expand_entity(&mut self, name: &str) {
-        if self.depth >= 40 {
-            self.fatal("Detected an entity reference loop\n");
-            return;
+        // xmlParseReference counts one level, the chunk's own context another
+        if self.depth + 1 > 40 {
+            return self.entity_loop();
         }
         let value = self.entities[name].value.clone();
         let mut sub = Parser::new(value.as_bytes(), self.keep_blanks, self.replace_entities);
         sub.entities = self.entities.clone();
         sub.has_external_subset = self.has_external_subset;
         sub.has_pe_refs = self.has_pe_refs;
-        sub.depth = self.depth + 1;
+        sub.depth = self.depth + 2;
         sub.parse_content();
         if sub.c() == b'<' && sub.nxt(1) == b'/' {
             sub.fatal_kind(DiagKind::NotWellBalanced, "chunk is not well balanced\n");
@@ -655,9 +664,11 @@ impl<'a> Parser<'a> {
             sub.fatal("extra content at the end of well balanced chunk\n");
         }
         self.diags.append(&mut sub.diags);
+        if sub.entity_loop {
+            return self.entity_loop();
+        }
         if !sub.well_formed {
-            self.well_formed = false;
-            self.disable_sax = true;
+            self.fatal(&format!("Entity '{name}' failed to parse\n"));
             return;
         }
         if !self.disable_sax {
