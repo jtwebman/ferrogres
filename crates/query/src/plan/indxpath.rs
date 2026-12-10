@@ -65,6 +65,7 @@ pub struct Enable {
     pub group_by_reordering: bool,
     pub material: bool,
     pub memoize: bool,
+    pub gathermerge: bool,
     pub partition_pruning: bool,
     /// `enable_partitionwise_join`.
     pub partitionwise_join: bool,
@@ -114,6 +115,7 @@ impl Default for Enable {
             group_by_reordering: true,
             material: true,
             memoize: true,
+            gathermerge: true,
             partition_pruning: true,
             partitionwise_join: false,
             async_append: true,
@@ -231,6 +233,7 @@ impl<'a> Env<'a> {
                 group_by_reordering: g.bool("enable_group_by_reordering"),
                 material: g.bool("enable_material"),
                 memoize: g.bool("enable_memoize"),
+                gathermerge: g.bool("enable_gathermerge"),
                 partition_pruning: g.bool("enable_partition_pruning"),
                 partitionwise_join: g.bool("enable_partitionwise_join"),
                 async_append: g.bool("enable_async_append"),
@@ -1597,7 +1600,7 @@ impl Rel<'_, '_> {
         let deny = self.want.advice_deny;
         let gather_off = match &p.kind {
             Kind::Gather(_) => deny & PGS_GATHER != 0,
-            Kind::GatherMerge(_) => deny & PGS_GATHER_MERGE != 0,
+            Kind::GatherMerge(_) => deny & PGS_GATHER_MERGE != 0 || !self.en.gathermerge,
             _ => p.workers == 0 && deny & PGS_NONPARTIAL != 0,
         };
         // (a Gather's own bit, plus its partial scan's)

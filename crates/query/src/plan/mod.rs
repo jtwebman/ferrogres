@@ -5582,6 +5582,7 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
             // the partial plan's disabled nodes but its scan (a partial
             // seq scan, made only when it's no worse than the others)
             Plan::Gather { child, .. } => {
+                n += crate::explain::node_disabled(p, en) as u32;
                 return n + tree_disabled(child, en).saturating_sub(!en.seqscan as u32);
             }
             _ => return n,
