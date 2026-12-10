@@ -721,7 +721,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `portals.sql` core cases match stock and a limited Execute over 1e8 rows keeps memory flat.
 
 ### P1-89 foreign key leftovers
-- status: todo
+- status: doing (p1-89a: integrity audit first)
 - deps: P2-4c (FK part)
 - owns: crates/query (fkeys, ri_triggers), crates/catalog
 - do: ALTER CONSTRAINT (DEFERRABLE, ENFORCED/NOT ENFORCED adding/dropping triggers; ~25 upstream diffs), ROLLBACK TO dropping deferred events (P2-7), ALTER COLUMN TYPE on FK columns re-adding the constraint, FKs on partitioned tables and PERIOD keys, FOR KEY SHARE locks (P2-5), SET CONSTRAINTS WARNING outside a block, deferred queue keyed by a real per-xact id, image-equality for changed-key detection, RI plan cache.
