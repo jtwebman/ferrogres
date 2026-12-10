@@ -7160,9 +7160,7 @@ impl Planner<'_, '_> {
                                     && equivclass::same(&o.args[1], &ms[i].expr)))
                     });
                     if let Some(q) = src {
-                        mclause[c] = merge_clause(cat, q, &mut members);
-                        clauses[c] = q.clone();
-                        info.kept.insert(c);
+                        info.kept.insert(c, q.clone());
                     }
                 }
             }
@@ -7440,6 +7438,7 @@ impl Planner<'_, '_> {
                 &const_ecs[..],
                 &phvs[..],
                 &lat_quals[..],
+                &info.kept,
             );
             // (eager aggregation's setup over each position's partitions)
             let with_eager = |mut k: partwise::Kid| {
@@ -7820,6 +7819,7 @@ impl Planner<'_, '_> {
             cat,
             plans: &plans,
             clauses: &clauses,
+            kept: &info.kept,
             members: &members,
             ec: &info,
             lparams: &lparams,
@@ -8103,10 +8103,10 @@ struct EcInfo {
     of: HashMap<usize, usize>,
     /// The two members a made join clause equates.
     ems: HashMap<usize, (VarKey, VarKey)>,
-    /// The made join clauses of two members a source clause equates: as
-    /// written there (a join's new member reuses it: create_join_clause
+    /// The source clauses equating a made join clause's two members, as
+    /// written (a join's new member reuses one: create_join_clause
     /// with no parent class finds it in `ec_sources`).
-    kept: std::collections::HashSet<usize>,
+    kept: HashMap<usize, Expr>,
     /// The foreign keys the join quals match (class indexes).
     fks: Vec<Fk<usize>>,
 }
@@ -8323,6 +8323,8 @@ struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
     plans: &'b HashMap<usize, ScanPaths>,
     clauses: &'b [Expr],
+    /// [`EcInfo::kept`] over these clauses' relations.
+    kept: &'b HashMap<usize, Expr>,
     members: &'b Members,
     ec: &'b EcInfo,
     /// The parameters of the LATERAL relations' scans.
@@ -8844,13 +8846,13 @@ impl Builder<'_> {
                 }
                 // (a new member's clause: the source clause as written)
                 if !ordered
-                    && self.ec.kept.contains(&c)
+                    && let Some(src) = self.kept.get(&c)
                     && op.args.iter().any(|a| {
                         let r = phv_varnos(a, self.phvs);
                         !r.is_subset(o) && !r.is_subset(i)
                     })
                 {
-                    return e.clone();
+                    return src.clone();
                 }
                 let mut left_in_a = varnos(&op.args[0]).is_subset(a);
                 // check_index_predicates of the lower relation, when it
