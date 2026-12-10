@@ -25,8 +25,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use storage::Oid;
 use types::Datum;
+use types::Oid;
 
 const UNKNOWN: Oid = 705;
 
@@ -825,10 +825,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                 .collect();
             return record::form_as(cat, r.typid, &desc, &vals).map(Some);
         }
-        let desc: Vec<storage::Attr> = (r.cols.iter())
-            .map(|c| storage::Attr {
-                name: c.name.clone(),
-                ..record::attr_of_type(cat, c.typ)
+        let desc: Vec<_> = (r.cols.iter())
+            .map(|c| {
+                let mut a = record::attr_of_type(cat, c.typ);
+                a.name = c.name.clone();
+                a
             })
             .collect();
         record::form_as(cat, RECORD, &desc, values).map(Some)

@@ -9,7 +9,7 @@ use catalog::{CatalogSnapshot, PgProc, SearchPath};
 use errors::{Arg, Msg, PgError, Result, error, sqlstate};
 use query::QueryCtx;
 use query::spi::FnCall;
-use storage::Oid;
+use types::Oid;
 
 pub const TRIGGER: Oid = 2279;
 pub(crate) const EVENT_TRIGGER: Oid = 3838;

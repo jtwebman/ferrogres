@@ -235,10 +235,8 @@ version = "0.1.0"
 dependencies = [
  "catalog",
  "errors",
- "guc",
  "parser",
  "query",
- "storage",
  "types",
 ]
 

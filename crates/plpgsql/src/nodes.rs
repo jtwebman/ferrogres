@@ -5,7 +5,7 @@
 use parser::RawParseMode;
 use std::cell::RefCell;
 use std::rc::Rc;
-use storage::Oid;
+use types::Oid;
 
 pub type Dno = usize;
 pub type ExprId = usize;

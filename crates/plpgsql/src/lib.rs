@@ -32,7 +32,7 @@ use query::exec::expr::Row;
 use query::spi::{FnCall, ProcLanguage, Spi, TriggerCall};
 use std::collections::HashMap;
 use std::rc::Rc;
-use storage::Oid;
+use types::Oid;
 
 pub const VOID: Oid = 2278;
 
@@ -93,6 +93,10 @@ fn guc_bool(spi_guc: &dyn query::GucCell, name: &str, default: bool) -> bool {
 }
 
 impl ProcLanguage for Plpgsql {
+    fn library(&self) -> &'static str {
+        "plpgsql"
+    }
+
     fn call(&self, cx: &ExecCx, f: &FnCall, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
         let cat = cx.io.cat;
         let p = cat.proc(f.funcid).ok_or_else(|| {
