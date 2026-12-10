@@ -1252,6 +1252,122 @@ fn view_acl() {
     }
 }
 
+/// `sql/acl_audit.sql` (P1-75a: privilege checks as several roles:
+/// sequences, large objects, server files, superuser-only settings, SET
+/// ROLE via set_config, EXECUTE on functions in stored expressions, schema
+/// and language USAGE, temp schemas, CREATEROLE/ADMIN, MAINTAIN, grant
+/// options) through `difftest`, simple and extended protocol.
+#[test]
+fn acl_audit() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/acl_audit.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "acl_audit.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 900, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// P1-75a login checks: CONNECT on the database, role and database
+/// CONNECTION LIMIT, and `role`/`session_authorization` from startup
+/// options or ALTER ROLE SET only as the login role may (the same FATAL
+/// or the same current/session user on both servers).
+#[test]
+fn acl_login() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let compare = |a: &mut difftest::Session, b: &mut difftest::Session, sql: &str| {
+        let mut out = Vec::new();
+        let script = difftest::split::split(sql);
+        let sum =
+            difftest::compare(a, b, &script, "acl_login", &Default::default(), &mut out).unwrap();
+        assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    };
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    compare(
+        &mut a,
+        &mut b,
+        "CREATE ROLE ag_l LOGIN; CREATE ROLE ag_g; CREATE ROLE ag_m LOGIN IN ROLE ag_g;
+         CREATE ROLE ag_nologin; CREATE ROLE ag_lim LOGIN CONNECTION LIMIT 0;
+         CREATE ROLE ag_lim1 LOGIN CONNECTION LIMIT 1; CREATE ROLE ag_r LOGIN;
+         ALTER ROLE ag_r SET role = 'postgres'; CREATE ROLE ag_s LOGIN IN ROLE ag_g;
+         ALTER ROLE ag_s SET role = 'ag_g'; CREATE DATABASE agdb;
+         CREATE DATABASE agdb0 CONNECTION LIMIT 0;
+         REVOKE CONNECT ON DATABASE agdb FROM PUBLIC; GRANT CONNECT ON DATABASE agdb TO ag_g;",
+    );
+    let cfg = |s: &Server, user: &str, db: &str, params: &[(&str, &str)]| {
+        let mut c = config(s);
+        c.user = user.into();
+        c.dbname = db.into();
+        c.params = (params.iter())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        c
+    };
+    type Params<'a> = &'a [(&'a str, &'a str)];
+    let cases: &[(&str, &str, Params)] = &[
+        ("ag_l", "agdb", &[]),
+        ("ag_m", "agdb", &[]),
+        ("ag_nologin", "postgres", &[]),
+        ("ag_lim", "postgres", &[]),
+        ("ag_m", "agdb0", &[]),
+        ("postgres", "agdb0", &[]),
+        ("ag_l", "postgres", &[("options", "-c role=postgres")]),
+        ("ag_l", "postgres", &[("role", "postgres")]),
+        ("ag_l", "postgres", &[("session_authorization", "postgres")]),
+        ("ag_m", "postgres", &[("role", "ag_g")]),
+        ("ag_r", "postgres", &[]),
+        ("ag_s", "postgres", &[]),
+    ];
+    let who = "SELECT current_user, session_user;";
+    for &(user, db, params) in cases {
+        let r = (
+            difftest::Session::connect(cfg(&stock, user, db, params)),
+            difftest::Session::connect(cfg(&ours, user, db, params)),
+        );
+        match r {
+            (Err(x), Err(y)) => assert_eq!(x, y, "{user}@{db} {params:?}"),
+            (Ok(mut x), Ok(mut y)) => compare(&mut x, &mut y, who),
+            (x, y) => panic!(
+                "{user}@{db} {params:?}: stock {:?}, ours {:?}",
+                x.err(),
+                y.err()
+            ),
+        }
+    }
+    // a second session over the role's limit
+    let hold = (
+        difftest::Session::connect(cfg(&stock, "ag_lim1", "postgres", &[])).unwrap(),
+        difftest::Session::connect(cfg(&ours, "ag_lim1", "postgres", &[])).unwrap(),
+    );
+    let x = difftest::Session::connect(cfg(&stock, "ag_lim1", "postgres", &[])).err();
+    let y = difftest::Session::connect(cfg(&ours, "ag_lim1", "postgres", &[])).err();
+    assert!(x.is_some());
+    assert_eq!(x, y);
+    drop(hold);
+}
+
 /// `sql/rules.sql` (P1-74: CREATE/DROP/ALTER RULE with stock's pg_rewrite
 /// and pg_depend rows, rule firing, pg_rules, and upstream's rules.sql
 /// core cases) and `sql/check_option.sql` (WITH CHECK OPTION) through

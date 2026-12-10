@@ -296,7 +296,8 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
         }
         Kind::Schema => {
             let mode = parse(&privs, SCHEMA)?;
-            cat.object_aclcheck(PG_NAMESPACE_RELID, obj, user, mode)
+            !cat.others_temp(cx.io.sp, obj, user)
+                && cat.object_aclcheck(PG_NAMESPACE_RELID, obj, user, mode)
         }
         Kind::Type => {
             let mode = parse(&privs, TYPE)?;

@@ -203,7 +203,7 @@ fn matches_stock_server() {
     // at runtime.
     let stock = s.rows("show all");
     let ours: HashMap<String, String> = g
-        .show_all()
+        .show_all(true)
         .into_iter()
         .map(|(n, v, _)| (n.to_string(), v))
         .collect();

@@ -24,6 +24,10 @@ pub struct SearchPath {
     pub temp: Option<Oid>,
     /// The role it was computed for (USAGE checks of explicit schemas).
     pub role: Oid,
+    /// The session's proc number (its temp namespace is `pg_temp_N`, made
+    /// or not yet): `isTempNamespace` stays right after a statement makes
+    /// the namespace that `temp` (computed before) does not name.
+    pub backend: Option<u32>,
 }
 
 /// `FuncnameGetCandidates`/`OpernameGetCandidates` result flags (namespace.h
@@ -112,6 +116,7 @@ impl CatalogSnapshot {
             temp_creation_pending: temp_missing,
             temp,
             role: roleid,
+            backend: temp.and_then(|t| self.temp_backend(t)),
         })
     }
 
@@ -153,6 +158,15 @@ impl CatalogSnapshot {
         }
     }
 
+    /// `nsp` is another session's temp namespace, which `role` may not use:
+    /// it is bootstrap-superuser-owned with no ACL (pg_namespace_aclmask's
+    /// TEMP rule is for the session's own only).
+    pub fn others_temp(&self, sp: &SearchPath, nsp: Oid, role: Oid) -> bool {
+        self.temp_backend(nsp)
+            .is_some_and(|b| sp.temp != Some(nsp) && sp.backend != Some(b))
+            && !self.is_superuser(role)
+    }
+
     /// `LookupExplicitNamespace`: a schema named in a qualified name;
     /// `pg_temp` means the session's temp namespace.
     pub fn lookup_explicit_namespace(
@@ -168,7 +182,8 @@ impl CatalogSnapshot {
         }
         let nsp = self.get_namespace_oid(name, missing_ok)?;
         if let Some(n) = nsp
-            && !self.object_aclcheck(PG_NAMESPACE_RELID, n, sp.role, ACL_USAGE)
+            && (self.others_temp(sp, n, sp.role)
+                || !self.object_aclcheck(PG_NAMESPACE_RELID, n, sp.role, ACL_USAGE))
         {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,

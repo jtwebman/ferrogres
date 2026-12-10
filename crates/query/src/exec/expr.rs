@@ -18,6 +18,10 @@ pub type Row = Vec<Option<Datum>>;
 
 /// A compiled expression (`ExprState`).
 pub enum ExprState {
+    /// An expression the current user may not run (a function without
+    /// EXECUTE): the error, raised when first evaluated, as stock
+    /// compiles these at the first row ([`compile_checked`]).
+    Denied(Box<errors::PgError>),
     Slot(usize),
     Const(Option<Datum>),
     Func {
@@ -977,6 +981,7 @@ fn bare_search_path() -> catalog::SearchPath {
         temp_creation_pending: false,
         temp: None,
         role: 0,
+        backend: None,
     }
 }
 
@@ -1207,6 +1212,22 @@ fn collation_checked(cat: &CatalogSnapshot, funcid: Oid) -> bool {
                     | "bpcharcmp"
                     | "text_starts_with"
             )
+    })
+}
+
+/// [`compile`] for an expression the executor reads from the catalogs
+/// (CHECK constraints, index expressions, partition keys, trigger WHEN):
+/// `ExecInitFunc`'s EXECUTE check as the current user, the error deferred
+/// to the first evaluation.
+pub(crate) fn compile_checked(cx: &ExecCx, e: &Expr, layout: &Layout) -> Result<ExprState> {
+    let cat = cx.io.cat;
+    let st = compile(cat, e, layout)?;
+    Ok(match cx.io.env {
+        Some(env) => match crate::aclchk::check_expr_funcs(cat, env.role, env.superuser, e) {
+            Err(err) => ExprState::Denied(Box::new(err)),
+            Ok(()) => st,
+        },
+        None => st,
     })
 }
 
@@ -2127,6 +2148,7 @@ impl ExprState {
                 ev(def)?
             }
             ExprState::CaseTest => case.cloned().flatten(),
+            ExprState::Denied(e) => return Err((**e).clone()),
             ExprState::JsonCtor(j) => j.eval(row, cx, case)?,
             ExprState::JsonIs(j) => j.eval(row, cx, case)?,
             ExprState::JsonExpr(j) => j.eval(row, cx, case)?,

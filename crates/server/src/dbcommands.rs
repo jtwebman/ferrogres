@@ -823,8 +823,6 @@ impl Session {
     }
 
     /// user.c `AlterRoleSet`.
-    // ponytail: CREATEROLE + ADMIN OPTION on the role isn't checked (no
-    // pg_auth_members); non-superusers may change only their own settings.
     fn alter_role_set(&mut self, s: &AlterRoleSetStmt) -> Result<()> {
         let (user, _) = self.user();
         let mut role = 0;
@@ -861,7 +859,12 @@ impl Session {
                     args!["SUPERUSER", "SUPERUSER"],
                 ));
             }
-            if !a.rolsuper && !self.superuser && a.oid != user {
+            let createrole = self.catalog.authid(user).is_some_and(|u| u.rolcreaterole);
+            if !a.rolsuper
+                && !self.superuser
+                && a.oid != user
+                && !(createrole && self.catalog.is_admin_of_role(user, a.oid))
+            {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied to alter role"

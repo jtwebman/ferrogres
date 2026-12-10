@@ -332,6 +332,10 @@ pub struct Session {
     /// Nesting of security-restricted operations (`SecurityRestrictionContext`
     /// & SECURITY_RESTRICTED_OPERATION): see [`Session::restricted`].
     pub(crate) sec_restricted: Cell<u32>,
+    /// Nesting of SECURITY DEFINER calls (`SECURITY_LOCAL_USERID_CHANGE`).
+    pub(crate) local_userid_change: Cell<u32>,
+    /// The role the session logged in as (`GetAuthenticatedUserId`).
+    pub auth_role: Cell<Oid>,
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
@@ -657,6 +661,31 @@ impl Session {
         self.sec_restricted.get() > 0
     }
 
+    /// guc.c `set_config_option`'s check of the GUC_NOT_WHILE_SEC_REST
+    /// parameters (`role`, `session_authorization`).
+    pub(crate) fn check_sec_rest(&self, name: &str) -> Result<()> {
+        let Some(d) =
+            guc::Guc::definition(name).filter(|d| d.flags & guc::GUC_NOT_WHILE_SEC_REST != 0)
+        else {
+            return Ok(());
+        };
+        if self.local_userid_change.get() > 0 {
+            return Err(errors::error!(
+                errors::sqlstate::INSUFFICIENT_PRIVILEGE,
+                "cannot set parameter \"%s\" within security-definer function",
+                d.name
+            ));
+        }
+        if self.in_security_restricted() {
+            return Err(errors::error!(
+                errors::sqlstate::INSUFFICIENT_PRIVILEGE,
+                "cannot set parameter \"%s\" within security-restricted operation",
+                d.name
+            ));
+        }
+        Ok(())
+    }
+
     /// Enter a security-restricted operation until the guard drops.
     pub(crate) fn restricted(&self) -> SecRestricted<'_> {
         self.sec_restricted.set(self.sec_restricted.get() + 1);
@@ -667,7 +696,8 @@ impl Session {
     }
 
     /// A search path kept for the life of the process (equal ones shared).
-    pub(crate) fn intern_search_path(&self, sp: SearchPath) -> &'static SearchPath {
+    pub(crate) fn intern_search_path(&self, mut sp: SearchPath) -> &'static SearchPath {
+        sp.backend = Some(self.proc_number);
         let mut known = self.sp_intern.borrow_mut();
         match known.iter().find(|k| ***k == sp) {
             Some(k) => k,
@@ -1106,7 +1136,13 @@ pub(crate) fn prepare_full(
     let mut plan_error = None;
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
-        inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
+        inline::inline_query(
+            ctx.catalog,
+            ctx.search_path,
+            ctx.dt,
+            Some(ctx.role),
+            &mut query,
+        )?;
         let mut mine = aclchk::Perms::default();
         aclchk::gather(&query, &mut mine);
         // subquery_planner checks the views first thing (stock plans at

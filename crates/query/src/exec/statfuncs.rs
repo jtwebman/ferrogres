@@ -166,7 +166,6 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let Some(hub) = &env.session.stats_hub else {
         return Ok(Box::new(std::iter::empty()));
     };
-    let me = env.role;
     let t = |s: &str| Some(Datum::from_bytes(s.as_bytes()));
     let mut rows = Vec::new();
     for (pid, b) in hub.backends() {
@@ -174,15 +173,21 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             continue;
         }
         let mut r: Vec<Option<Datum>> = vec![None; 31];
+        let perm = has_pgstat_permissions(cx, b.user);
         if !b.aux.is_empty() {
             // an auxiliary process: just its pid and type
             r[1] = Some(Datum::from_i32(pid));
+            if !perm {
+                r[5] = t("<insufficient privilege>");
+                rows.push(Ok(r));
+                continue;
+            }
             r[17] = t(b.aux);
             // an autovacuum worker: its database and what it runs
             if b.db != 0 {
                 r[0] = Some(Datum::from_oid(b.db));
                 r[2] = Some(Datum::from_oid(b.user));
-                if env.superuser {
+                {
                     r[4] = t(b.state);
                     r[5] = t(&b.query);
                     r[8] = ts(b.xact_start);
@@ -196,9 +201,8 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
         r[0] = Some(Datum::from_oid(b.db));
         r[1] = Some(Datum::from_i32(pid));
         r[2] = Some(Datum::from_oid(b.user));
-        r[17] = t("client backend");
-        // HAS_PGSTAT_PERMISSIONS: superuser or the same role
-        if env.superuser || b.user == me {
+        if perm {
+            r[17] = t("client backend");
             r[3] = t(&b.application_name);
             r[4] = t(b.state);
             r[5] = t(&b.query);
@@ -276,8 +280,7 @@ fn progress_info(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
         let mut r: Vec<Option<Datum>> = vec![None; 23];
         r[0] = Some(Datum::from_i32(pid));
         r[1] = Some(Datum::from_oid(b.db));
-        // HAS_PGSTAT_PERMISSIONS
-        if env.superuser || b.user == env.role {
+        if has_pgstat_permissions(cx, b.user) {
             r[2] = Some(Datum::from_oid(relid));
             for (i, p) in params.iter().enumerate() {
                 r[3 + i] = Some(Datum::from_i64(*p));
@@ -680,8 +683,17 @@ fn backend_field(
     a: &[Option<Datum>],
     f: fn(&Backend, bool) -> Option<Datum>,
 ) -> Result<Option<Datum>> {
-    let env = cx.env()?;
-    Ok(backend_by_id(cx, a)?.and_then(|(_, b)| f(&b, env.superuser || b.user == env.role)))
+    Ok(backend_by_id(cx, a)?.and_then(|(_, b)| f(&b, has_pgstat_permissions(cx, b.user))))
+}
+
+/// `HAS_PGSTAT_PERMISSIONS` (pgstatfuncs.c): `pg_read_all_stats`, or the
+/// privileges of the session's role (an auxiliary process has none).
+fn has_pgstat_permissions(cx: &FnCx, user: storage::Oid) -> bool {
+    const ROLE_PG_READ_ALL_STATS: storage::Oid = 3375;
+    let Ok(env) = cx.env() else { return false };
+    let cat = cx.io.cat;
+    cat.has_privs_of_role(env.role, ROLE_PG_READ_ALL_STATS)
+        || (user != 0 && cat.has_privs_of_role(env.role, user))
 }
 
 /// `pg_stat_reset_shared`.
@@ -979,7 +991,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Scalar(|cx, a| Ok(backend_by_id(cx, a)?.map(|(pid, _)| Datum::from_i32(pid))))
         }
         "pg_stat_get_backend_dbid" => {
-            Scalar(|cx, a| backend_field(cx, a, |b, ok| ok.then(|| Datum::from_oid(b.db))))
+            Scalar(|cx, a| backend_field(cx, a, |b, _| Some(Datum::from_oid(b.db))))
         }
         "pg_stat_get_backend_userid" => {
             Scalar(|cx, a| backend_field(cx, a, |b, _| Some(Datum::from_oid(b.user))))

@@ -978,6 +978,7 @@ impl ext::Cx for ExtCx<'_, '_> {
             temp_creation_pending: false,
             temp: None,
             role: 0,
+            backend: None,
         };
         let acx = Cx {
             cat: io.cat,
@@ -999,6 +1000,7 @@ impl ext::Cx for ExtCx<'_, '_> {
             temp_creation_pending: false,
             temp: None,
             role: 0,
+            backend: None,
         };
         let pio = crate::exec::typeio::IoCx {
             cat: io.cat,
@@ -1861,6 +1863,21 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
             "language \"%s\" does not exist", language
         ));
     };
+    // trusted: USAGE; untrusted: superuser
+    if !ctx.superuser
+        && (!lang.lanpltrusted
+            || !cx.cat.object_aclcheck(
+                catalog::PG_LANGUAGE_RELID,
+                lang.oid,
+                ctx.role,
+                catalog::ACL_USAGE,
+            ))
+    {
+        return Err(crate::aclchk::aclcheck_error(
+            ObjectType::Language,
+            &lang.lanname,
+        ));
+    }
     if lang.laninline == 0 {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -3190,7 +3207,37 @@ fn create_function(
         }
         _ => None,
     };
+    // a SET search_path item: the validator resolves names with it
+    let sp = level.and_then(|_| {
+        let path = ctx.guc.guc().str("search_path").to_string();
+        let temp = ctx.session.temp_namespace(ctx.xact);
+        (snap.search_path(&path, ctx.role, temp).ok()).map(|sp| ctx.session.intern_search_path(sp))
+    });
+    let (vcx, vctx);
+    let outer = cx;
+    let (cx, ctx) = match sp {
+        Some(sp) => {
+            vcx = Cx {
+                cat: cx.cat,
+                sp,
+                sql: cx.sql,
+                dt: cx.dt,
+                params: cx.params,
+                warnings: Default::default(),
+                opened: Default::default(),
+            };
+            vctx = QueryCtx {
+                search_path: sp,
+                ..*ctx
+            };
+            (&vcx, &vctx)
+        }
+        None => (cx, ctx),
+    };
     let r = validate(cx, ctx, &snap, oid, body_queries.as_ref().map(|b| &b.0));
+    if !std::ptr::eq(cx, outer) {
+        outer.warnings.borrow_mut().extend(cx.take_warnings());
+    }
     if let Some(level) = level {
         ctx.guc.guc().end_nest_level(false, level);
     }
@@ -3819,7 +3866,12 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
     let cat = cx.cat;
     let oid = lookup_func_with_args(cx, a.objtype, &a.func, false)?.unwrap();
     let p = cat.proc(oid).unwrap();
-    check_owner(ctx, p)?;
+    if !crate::aclchk::owns(ctx, p.proowner) {
+        return Err(crate::aclchk::not_owner_error(
+            a.objtype,
+            &a.func.objname.join("."),
+        ));
+    }
     if p.prokind == b'a' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,

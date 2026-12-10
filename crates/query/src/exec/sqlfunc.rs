@@ -562,9 +562,17 @@ pub(crate) fn as_definer<T>(
     let Some(p) = cx.io.cat.proc(funcid) else {
         return f(cx);
     };
-    let run = |cx: &ExecCx| match p.prosecdef {
-        true => as_role(cx, p.proowner, f),
-        false => f(cx),
+    let run = |cx: &ExecCx| match (p.prosecdef, cx.io.env) {
+        (true, Some(env)) => {
+            // SECURITY_LOCAL_USERID_CHANGE for the call
+            let n = &env.session.local_userid_change;
+            n.set(n.get() + 1);
+            let r = as_role(cx, p.proowner, f);
+            n.set(n.get() - 1);
+            r
+        }
+        (true, None) => as_role(cx, p.proowner, f),
+        (false, _) => f(cx),
     };
     let (Some(items), Some(env)) = (&p.proconfig, cx.io.env) else {
         return run(cx);
@@ -577,6 +585,28 @@ pub(crate) fn as_definer<T>(
     } else {
         guc::Context::Userset
     };
+    let is_role = |it: &String| {
+        it.split('=').next().is_some_and(|n| {
+            n.eq_ignore_ascii_case("role") || n.eq_ignore_ascii_case("session_authorization")
+        })
+    };
+    for it in items {
+        let (name, v) = it.split_once('=').unwrap_or((it, ""));
+        if p.prosecdef {
+            // fmgr_security_definer switches the user before ProcessGUCArray
+            let n = &env.session.local_userid_change;
+            n.set(n.get() + 1);
+            let r = env.session.check_sec_rest(name);
+            n.set(n.get() - 1);
+            r?;
+        } else {
+            // the check hooks of role and session_authorization
+            env.session.check_sec_rest(name)?;
+            let su = env.guc.guc().str("session_authorization").to_string();
+            let auth = env.session.auth_role.get();
+            crate::varcmds::check_role_setting(cx.io.cat, auth, &su, name, v)?;
+        }
+    }
     let level = {
         let mut g = env.guc.guc();
         let level = g.new_nest_level();
@@ -590,7 +620,39 @@ pub(crate) fn as_definer<T>(
         cx.notices.borrow().len(),
         env.session.notices.borrow().len(),
     );
-    let r = run(cx);
+    // a SET search_path item: the body resolves names with it
+    let sp = items
+        .iter()
+        .any(|it| {
+            it.split('=')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("search_path"))
+        })
+        .then(|| {
+            let path = env.guc.guc().str("search_path").to_string();
+            let temp = env.session.temp_namespace(env.xact);
+            let sp = cx.io.cat.search_path(&path, owner, temp).ok()?;
+            Some(env.session.intern_search_path(sp))
+        })
+        .flatten();
+    // a SET role or session_authorization item: the call runs as that
+    // role (SetCurrentRoleId, SetSessionAuthorization)
+    let as_user = (!p.prosecdef && items.iter().any(is_role)).then(|| {
+        let g = env.guc.guc();
+        let r = match g.str("role") {
+            "" | "none" => g.str("session_authorization"),
+            r => r,
+        };
+        cx.io.cat.authid_by_name(r).map_or(env.role, |a| a.oid)
+    });
+    let run = |cx: &ExecCx| match as_user {
+        Some(u) => as_role(cx, u, run),
+        None => run(cx),
+    };
+    let r = match sp {
+        Some(sp) => with_io(cx, IoCx { sp, ..cx.io }, run),
+        None => run(cx),
+    };
     let mut g = env.guc.guc();
     // elog.c filters at raise time: drop what the call's own
     // client_min_messages hid (tcop filters by the outer setting).
@@ -637,7 +699,12 @@ pub(crate) fn as_role<T>(
         dt: cx.io.dt,
         env: Some(env),
     };
-    let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
+    with_io(cx, io, f)
+}
+
+/// Run `f` in an executor context like `cx` with `io` in place of its own.
+fn with_io<T>(cx: &ExecCx, io: IoCx, f: impl FnOnce(&ExecCx) -> Result<T>) -> Result<T> {
+    let planned = crate::plan::plan(io.cat, &crate::analyze::empty_query(CmdType::Select))?;
     let mut inner = ExecCx::new(cx.cluster, cx.xact, cx.snapshot, io, cx.cancel, &planned);
     inner.xact_snapshot = cx.xact_snapshot;
     inner.read_only = cx.read_only;

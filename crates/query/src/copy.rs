@@ -1913,6 +1913,10 @@ fn default_exprs(
             volatile_defexprs |= e
                 .as_ref()
                 .is_some_and(|e| crate::tablecmds::is_volatile(ecx.io.cat, e));
+            // BeginCopyFrom's ExecInitExpr: EXECUTE on what it calls
+            if let (Some(e), Some(env)) = (&e, ecx.io.env) {
+                crate::aclchk::check_expr_funcs(ecx.io.cat, env.role, env.superuser, e)?;
+            }
             d = e.map(|e| compile(ecx.io.cat, &e, &empty)).transpose()?;
             if let (true, Some(st)) = (folds, &d) {
                 st.eval(&[], ecx, None)?;
@@ -2148,6 +2152,10 @@ fn copy_from(
                     });
                 }
             }
+            if let Some(e) = &e {
+                // CopyFrom's ExecInitQual
+                crate::aclchk::check_expr_funcs(cat, ctx.role, ctx.superuser, e)?;
+            }
             e.map(|e| compile(cat, &e, &layout)).transpose()?
         }
         None => None,
@@ -2186,7 +2194,7 @@ fn copy_from(
         false => None,
     };
     let mut leaves: Vec<(storage::Oid, LeafRel)> = Vec::new();
-    let own_check = crate::partition::partition_check(cat, relid)?;
+    let own_check = crate::partition::partition_check_as(&ecx, relid)?;
 
     if stmt.filename.is_none() {
         fe.copy_in_start(binary, attnums.len())?;
@@ -2637,7 +2645,7 @@ impl<'c> LeafRel<'c> {
             gens: modify::stored_generated(cx, relid, attrs)?,
             indexes: match foreign {
                 true => Vec::new(),
-                false => crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+                false => crate::indexcmds::open_indexes_as(cx, relid)?,
             },
             trigs: crate::trigger::RelTriggers::load(cx, relid)?,
             map: crate::plan::inherit::translation(cat, root, relid)?,

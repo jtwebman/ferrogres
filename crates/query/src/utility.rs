@@ -452,7 +452,7 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
-        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx, n)?),
+        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx)?),
         Stmt::Vacuum(_)
         | Stmt::CreateTableSpace(_)
         | Stmt::DropTableSpace(_)
@@ -528,14 +528,16 @@ pub(crate) fn creation_namespace_only(
 ) -> Result<Oid> {
     let nsp = creation_namespace_unchecked(cx, ctx, rv, made)?;
     let cat = made.as_ref().unwrap_or(cx.cat);
-    if ctx.session.temp_namespace(ctx.xact) != Some(nsp)
-        && !ctx.superuser
-        && !cat.object_aclcheck(
-            catalog::PG_NAMESPACE_RELID,
-            nsp,
-            ctx.role,
-            catalog::ACL_CREATE,
-        )
+    // (our temp namespace: TEMP on the database, pg_namespace_aclmask;
+    // another session's: owner only)
+    if !ctx.superuser
+        && (cat.temp_backend(nsp).is_some() && ctx.session.temp_namespace(ctx.xact) != Some(nsp)
+            || !cat.object_aclcheck(
+                catalog::PG_NAMESPACE_RELID,
+                nsp,
+                ctx.role,
+                catalog::ACL_CREATE,
+            ))
     {
         let name = cat.namespace(nsp).map_or("", |n| n.nspname.as_str());
         return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, name));

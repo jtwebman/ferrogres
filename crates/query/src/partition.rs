@@ -1746,6 +1746,9 @@ pub(crate) struct Router {
     /// Rows may go to a foreign partition whose wrapper writes (INSERT,
     /// not COPY).
     foreign_ok: bool,
+    /// The levels whose key expressions passed the EXECUTE check
+    /// (`FormPartitionKeyDatum` compiles them at the first row).
+    keys_checked: std::cell::RefCell<std::collections::HashSet<Oid>>,
 }
 
 struct Fresh {
@@ -1761,6 +1764,7 @@ impl Router {
             opened: Default::default(),
             fresh: Default::default(),
             foreign_ok: false,
+            keys_checked: Default::default(),
         };
         r.add(cat, root)?;
         Ok(r)
@@ -1900,6 +1904,14 @@ impl Router {
         let mut row = row.clone();
         loop {
             let d = &self.levels[&rel];
+            if let Some(env) = cx.io.env
+                && !self.keys_checked.borrow().contains(&rel)
+            {
+                for e in d.key.cols.iter().filter_map(|k| k.expr.as_ref()) {
+                    crate::aclchk::check_expr_funcs(cat, env.role, env.superuser, e)?;
+                }
+                self.keys_checked.borrow_mut().insert(rel);
+            }
             let vals: Vec<Option<Datum>> = (d.key.cols.iter().zip(&d.exprs))
                 .map(|(k, e)| match e {
                     Some(e) => e.eval(&row, cx, None),
@@ -1994,6 +2006,23 @@ fn no_partition(cx: &crate::exec::ExecCx, d: &Dispatch, vals: &[Option<Datum>]) 
 /// `ExecPartitionCheck` for a partition written directly: its compiled
 /// constraint, `None` if it isn't a partition.
 pub(crate) fn partition_check(cat: &CatalogSnapshot, relid: Oid) -> Result<Option<ExprState>> {
+    partition_check_expr(cat, relid)?
+        .map(|(e, layout)| compile(cat, &e, &layout))
+        .transpose()
+}
+
+/// [`partition_check`] as the executor builds it (`ExecPartitionCheck`),
+/// with the EXECUTE check of the functions it calls.
+pub(crate) fn partition_check_as(
+    cx: &crate::exec::ExecCx,
+    relid: Oid,
+) -> Result<Option<ExprState>> {
+    partition_check_expr(cx.io.cat, relid)?
+        .map(|(e, layout)| crate::exec::expr::compile_checked(cx, &e, &layout))
+        .transpose()
+}
+
+fn partition_check_expr(cat: &CatalogSnapshot, relid: Oid) -> Result<Option<(Expr, Layout)>> {
     let q = partition_qual(cat, relid)?;
     if q.is_empty() {
         return Ok(None);
@@ -2004,7 +2033,7 @@ pub(crate) fn partition_check(cat: &CatalogSnapshot, relid: Oid) -> Result<Optio
         .enumerate()
         .map(|(i, a)| ((1, a.attnum), i))
         .collect();
-    Ok(Some(compile(cat, &ands_explicit(q), &layout)?))
+    Ok(Some((ands_explicit(q), layout)))
 }
 
 /// `PartitionMap` (partbounds.c): per partition of one join input, its

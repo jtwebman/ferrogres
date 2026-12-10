@@ -83,6 +83,9 @@ impl Session {
         let db = catalog.db.oid;
         let mut query = query::Session::new(pid);
         query.proc_number = proc;
+        query
+            .auth_role
+            .set(catalog.authid_by_name(user).map_or(0, |a| a.oid));
         query.hub = Some(shared.hub.clone());
         query.ext_shared = shared.ext_shared.clone();
         query.stats_hub = Some(shared.stats.clone());
@@ -412,6 +415,23 @@ fn run<S: Read + Write>(
             &user,
         ));
     }
+    // client backends per role and database, this one not yet counted
+    // (CountUserBackends / CountDBConnections count it)
+    let others = |f: &dyn Fn(&query::pgstat::Backend) -> bool| {
+        (shared.stats.backends().iter())
+            .filter(|(_, b)| b.aux.is_empty() && f(b))
+            .count() as i32
+    };
+    if role.rolconnlimit >= 0
+        && !role.rolsuper
+        && others(&|b| b.user == role.oid) >= role.rolconnlimit
+    {
+        return c.report(&fatal(
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "too many connections for role \"%s\"",
+            &user,
+        ));
+    }
     let Some(db) = cat.database_by_name(&database) else {
         return c.report(&fatal(
             sqlstate::UNDEFINED_DATABASE,
@@ -423,6 +443,31 @@ fn run<S: Read + Write>(
         return c.report(&fatal(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "database \"%s\" is not currently accepting connections",
+            &database,
+        ));
+    }
+    // CheckMyDatabase
+    if !role.rolsuper
+        && !cat.object_aclcheck(
+            catalog::PG_DATABASE_RELID,
+            db.oid,
+            role.oid,
+            catalog::ACL_CONNECT,
+        )
+    {
+        return c.report(
+            &fatal(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied for database \"%s\"",
+                &database,
+            )
+            .detail("User does not have CONNECT privilege.", vec![]),
+        );
+    }
+    if db.datconnlimit >= 0 && !role.rolsuper && others(&|b| b.db == db.oid) >= db.datconnlimit {
+        return c.report(&fatal(
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "too many connections for database \"%s\"",
             &database,
         ));
     }
@@ -438,6 +483,13 @@ fn run<S: Read + Write>(
     };
 
     let mut guc = shared.guc.clone();
+    // check_role / check_session_authorization of the client's options
+    for (n, v) in &options {
+        if let Err(mut e) = query::varcmds::check_role_setting(&catalog, role.oid, &user, n, v) {
+            e.severity = Severity::Fatal;
+            return c.report(&e);
+        }
+    }
     if let Err(mut e) = guc.start_backend(&user, superuser, &options, encoding) {
         e.severity = Severity::Fatal;
         return c.report(&e);
@@ -627,7 +679,11 @@ fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: 
         for item in items {
             match crate::dbcommands::parse_long_option(item) {
                 (name, Some(v)) => {
-                    let r = guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set);
+                    let session = guc.str("session_authorization").to_string();
+                    let r = query::varcmds::check_role_setting(cat, role, &session, &name, v)
+                        .and_then(|()| {
+                            guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set)
+                        });
                     if let Err(e) = r {
                         log(&e);
                     }

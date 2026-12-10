@@ -1305,11 +1305,13 @@ impl Guc {
 
     /// `show_all_settings` (the `pg_settings` view): per parameter, sorted
     /// by name and without GUC_NO_SHOW_ALL ones, the 17 columns of
-    /// `GetConfigOptionValues` as text (`None` = NULL). `file_location`:
-    /// whether the caller may see `sourcefile`/`sourceline`.
-    pub fn settings(&self, file_location: bool) -> Vec<Vec<Option<String>>> {
+    /// `GetConfigOptionValues` as text (`None` = NULL). `read_all`: the
+    /// caller has the privileges of `pg_read_all_settings` (sees
+    /// GUC_SUPERUSER_ONLY parameters and `sourcefile`/`sourceline`).
+    pub fn settings(&self, read_all: bool) -> Vec<Vec<Option<String>>> {
+        let file_location = read_all;
         let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
-            .filter(|&i| self.def(i).flags & GUC_NO_SHOW_ALL == 0)
+            .filter(|&i| self.def(i).flags & GUC_NO_SHOW_ALL == 0 && self.visible(i, read_all))
             .collect();
         ids.sort_by(|&a, &b| name_cmp(self.name(a), self.name(b)));
         let g = |r: f64| errors::fmt_g(r, 6);
@@ -1375,11 +1377,31 @@ impl Guc {
             .collect()
     }
 
+    /// `ConfigOptionIsVisible` (guc_funcs.c): GUC_SUPERUSER_ONLY parameters
+    /// need `pg_read_all_settings` (`read_all`).
+    fn visible(&self, id: usize, read_all: bool) -> bool {
+        read_all || self.def(id).flags & GUC_SUPERUSER_ONLY == 0
+    }
+
+    /// The "permission denied to examine" ERROR of `GetConfigOptionByName`
+    /// for a parameter the caller may not see; unknown names pass.
+    pub fn check_visible(&self, name: &str, read_all: bool) -> Result<(), PgError> {
+        match self.lookup(name) {
+            Some(id) if !self.visible(id, read_all) => Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to examine \"%s\"", name
+            )
+            .detail(
+                "Only roles with privileges of the \"%s\" role may examine this parameter.",
+                args!["pg_read_all_settings"],
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `GetConfigOptionByName`: SHOW's value and the canonical spelling of
-    /// the name. Unknown names are an ERROR.
-    ///
-    /// ponytail: GUC_SUPERUSER_ONLY visibility (pg_read_all_settings) needs
-    /// roles; everyone can see everything for now.
+    /// the name. Unknown names are an ERROR. Callers showing it to a user
+    /// check [`Guc::check_visible`] first.
     pub fn show(&mut self, name: &str) -> Result<(String, String), PgError> {
         let id = self
             .find_option(name, false, false, Severity::Error)?
@@ -1394,10 +1416,11 @@ impl Guc {
     }
 
     /// SHOW ALL: (name, setting, description), sorted by name, without
-    /// GUC_NO_SHOW_ALL parameters.
-    pub fn show_all(&self) -> Vec<(&str, String, &'static str)> {
+    /// GUC_NO_SHOW_ALL parameters and, unless `read_all`, GUC_SUPERUSER_ONLY
+    /// ones.
+    pub fn show_all(&self, read_all: bool) -> Vec<(&str, String, &'static str)> {
         let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
-            .filter(|&i| self.def(i).flags & GUC_NO_SHOW_ALL == 0)
+            .filter(|&i| self.def(i).flags & GUC_NO_SHOW_ALL == 0 && self.visible(i, read_all))
             .collect();
         ids.sort_by(|&a, &b| name_cmp(self.name(a), self.name(b)));
         ids.into_iter()

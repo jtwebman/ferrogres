@@ -26,20 +26,21 @@ pub(crate) fn inline_query(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
+    user: Option<Oid>,
     q: &mut Query,
 ) -> Result<()> {
     for e in q.exprs_mut() {
-        inline_expr(cat, sp, dt, e, &mut Vec::new())?;
+        inline_expr(cat, sp, dt, user, e, &mut Vec::new())?;
     }
     for rte in &mut q.rtable {
         match &mut rte.kind {
-            RteKind::Subquery(sq) => inline_query(cat, sp, dt, sq)?,
+            RteKind::Subquery(sq) => inline_query(cat, sp, dt, user, sq)?,
             // preprocess_function_rtes' eval_const_expressions (a function
             // returning a set is inline_srfs')
             RteKind::Function { functions, .. } => {
                 for f in functions {
                     if matches!(&f.funcexpr, Expr::Func(fe) if !fe.funcretset) {
-                        inline_expr(cat, sp, dt, &mut f.funcexpr, &mut Vec::new())?;
+                        inline_expr(cat, sp, dt, user, &mut f.funcexpr, &mut Vec::new())?;
                     }
                 }
             }
@@ -47,7 +48,7 @@ pub(crate) fn inline_query(
         }
     }
     for c in &mut q.cte_list {
-        inline_query(cat, sp, dt, &mut c.query)?;
+        inline_query(cat, sp, dt, user, &mut c.query)?;
     }
     Ok(())
 }
@@ -59,7 +60,7 @@ pub(crate) fn inline_one(
     dt: &types::DateTimeConfig,
     e: &mut Expr,
 ) -> Result<()> {
-    inline_expr(cat, sp, dt, e, &mut Vec::new())
+    inline_expr(cat, sp, dt, None, e, &mut Vec::new())
 }
 
 /// The body of SQL function `funcid` over `args`, for calls that never pass
@@ -72,22 +73,23 @@ pub(crate) fn inline_call_lax(
     rettype: Oid,
     args: &[Expr],
 ) -> Result<Option<Expr>> {
-    inline_function(cat, sp, dt, funcid, rettype, (0, 0), args, true)
+    inline_function(cat, sp, dt, None, funcid, rettype, (0, 0), args, true)
 }
 
 fn inline_expr(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
+    user: Option<Oid>,
     e: &mut Expr,
     active: &mut Vec<Oid>,
 ) -> Result<()> {
     if let Expr::SubLink(s) = e {
-        inline_query(cat, sp, dt, &mut s.subselect)?;
+        inline_query(cat, sp, dt, user, &mut s.subselect)?;
         s.volatile_test |= (s.testexpr.as_ref()).is_some_and(|t| volatility(cat, t) == b'v');
     }
     for c in e.children_mut() {
-        inline_expr(cat, sp, dt, c, active)?;
+        inline_expr(cat, sp, dt, user, c, active)?;
     }
     let call = match e {
         Expr::Func(f) if !f.funcretset => Some((
@@ -133,6 +135,7 @@ fn inline_expr(
         cat,
         sp,
         dt,
+        user,
         funcid,
         rettype,
         (collid, inputcollid),
@@ -140,7 +143,7 @@ fn inline_expr(
         false,
     )? {
         active.push(funcid);
-        let r = inline_expr(cat, sp, dt, &mut new, active);
+        let r = inline_expr(cat, sp, dt, user, &mut new, active);
         active.pop();
         r?;
         *e = new;
@@ -265,6 +268,7 @@ fn inline_function(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
+    user: Option<Oid>,
     funcid: Oid,
     rettype: Oid,
     (collid, inputcollid): (Oid, Oid),
@@ -282,6 +286,14 @@ fn inline_function(
         || p.prorettype == catalog::pseudo::RECORD
         || cat.typ(rettype).is_none()
         || args.len() != p.pronargs as usize
+    {
+        return Ok(None);
+    }
+    // matches optimizer/util/clauses.c inline_function: no EXECUTE, no
+    // inlining (the call then fails at run time)
+    if let Some(u) = user
+        && !cat.is_superuser(u)
+        && !cat.object_aclcheck(1255, funcid, u, catalog::ACL_EXECUTE)
     {
         return Ok(None);
     }

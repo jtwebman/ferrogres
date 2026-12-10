@@ -1884,6 +1884,37 @@ pub(crate) fn open_indexes(
     Ok(out)
 }
 
+/// [`open_indexes`] for writing rows as the current user: an index
+/// expression or predicate calling a function without EXECUTE fails at the
+/// first row (`FormIndexDatum`/`ExecInsertIndexTuples` compile them then,
+/// `ExecInitFunc`).
+pub(crate) fn open_indexes_as(cx: &crate::exec::ExecCx, relid: Oid) -> Result<Vec<IndexInfo>> {
+    let cat = cx.io.cat;
+    let mut out = open_indexes(cat, cx.cluster, relid)?;
+    let Some(env) = cx.io.env.filter(|e| !e.superuser) else {
+        return Ok(out);
+    };
+    let check = |e: &Expr| crate::aclchk::check_expr_funcs(cat, env.role, false, e);
+    let deny = |err| ExprState::Denied(Box::new(err));
+    for info in &mut out {
+        let ind = cat.index(info.oid).unwrap();
+        if let Some(s) = &ind.indexprs {
+            for (i, e) in crate::nodes::read::string_to_list(s)?.iter().enumerate() {
+                if let (Err(err), Some(st)) = (check(e), info.exprs.get_mut(i)) {
+                    *st = deny(err);
+                }
+            }
+        }
+        if let Some(s) = &ind.indpred
+            && let Err(err) = check(&crate::nodes::read::string_to_node(s)?)
+            && info.pred.is_some()
+        {
+            info.pred = Some(deny(err));
+        }
+    }
+    Ok(out)
+}
+
 fn index_info(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
