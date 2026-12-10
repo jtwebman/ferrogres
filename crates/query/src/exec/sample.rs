@@ -36,10 +36,7 @@ impl Method {
         if p.prolang != catalog::C_LANGUAGE_ID {
             return None;
         }
-        match (
-            contrib::library_stem(p.probin.as_deref()?),
-            p.prosrc.as_str(),
-        ) {
+        match (ext::library_stem(p.probin.as_deref()?), p.prosrc.as_str()) {
             ("tsm_system_rows", "tsm_system_rows_handler") => Some(Method::Rows),
             ("tsm_system_time", "tsm_system_time_handler") => Some(Method::Time),
             _ => None,

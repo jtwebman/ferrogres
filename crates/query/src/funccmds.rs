@@ -99,20 +99,35 @@ pub(crate) fn is_test_support_func(cat: &CatalogSnapshot, funcid: Oid) -> bool {
 }
 
 /// Whether `LOAD` has a library by this name: the ones we build in.
-pub fn library_loadable(lib: &str) -> bool {
+pub fn library_loadable(libs: &ext::Libraries, lib: &str) -> bool {
     let stem = library_stem(lib);
-    stem == "plpgsql" || is_regress_library(lib) || is_contrib_library(lib)
+    stem == "plpgsql" || is_regress_library(lib) || is_contrib_library(libs, lib)
 }
 
-/// Whether `probin` names a library on the extension API (crates/ext).
-fn is_ext_library(probin: &str) -> bool {
-    ext::library(contrib::LIBRARIES, probin).is_some()
+/// Whether `probin` names a library linked in on the extension API
+/// (crates/ext), or a contrib module implemented here.
+pub(crate) fn is_contrib_library(libs: &ext::Libraries, probin: &str) -> bool {
+    libs.library(probin).is_some() || server_module(library_stem(probin))
 }
 
-/// Whether `probin` names a contrib library we build in (on the
-/// extension API or not yet).
-pub(crate) fn is_contrib_library(probin: &str) -> bool {
-    is_ext_library(probin) || contrib::is_module(library_stem(probin))
+/// Whether `module` is a contrib library implemented here (it runs
+/// queries or hooks the server).
+fn server_module(module: &str) -> bool {
+    matches!(
+        module,
+        "passwordcheck" | "tsm_system_rows" | "tsm_system_time"
+    )
+}
+
+/// Whether `symbol` of library `module` (the file name of `probin` without
+/// directory and extension) is a handler the server implements.
+fn server_symbol(module: &str, symbol: &str) -> bool {
+    match module {
+        // sampling methods: crates/query/src/exec/sample.rs
+        "tsm_system_rows" => symbol == "tsm_system_rows_handler",
+        "tsm_system_time" => symbol == "tsm_system_time_handler",
+        _ => false,
+    }
 }
 
 /// Symbol `symbol` of the extension-API library `probin` names, for
@@ -122,7 +137,7 @@ pub(crate) fn ext_function(
     probin: &str,
     symbol: &str,
 ) -> Option<ext::Function> {
-    ext::lookup(contrib::LIBRARIES, cat.ext_database(), probin, symbol)
+    cat.ext_function(probin, symbol)
 }
 
 /// The session as an extension sees it (`io` is `None` with no session, as
@@ -800,7 +815,8 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn load_library(&self, name: &str) -> ext::Result<()> {
         let env = ext::host::result(self.env())?;
-        crate::modules::load(&mut env.guc.guc(), name);
+        let libs = &ext::host::result(self.io())?.cat.rows.libraries;
+        crate::modules::load(libs, &mut env.guc.guc(), name);
         Ok(())
     }
 
@@ -3406,16 +3422,16 @@ fn validate(
             let lib = p.probin.as_deref().unwrap_or_default();
             let module = library_stem(lib);
             // fmgr_c_validator loads the library (its _PG_init)
-            if is_contrib_library(lib) {
-                crate::modules::load(&mut ctx.guc.guc(), lib);
+            let libs = &cat.rows.libraries;
+            if is_contrib_library(libs, lib) {
+                crate::modules::load(libs, &mut ctx.guc.guc(), lib);
             }
             let found = if is_regress_library(lib) {
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
-            } else if is_ext_library(lib) {
+            } else if libs.library(lib).is_some() {
                 ext_function(cat, lib, &p.prosrc).is_some()
-            } else if contrib::is_module(module) {
-                contrib::server_symbol(module, &p.prosrc)
-                    || crate::exec::funcs::c_function(p).is_some()
+            } else if server_module(module) {
+                server_symbol(module, &p.prosrc) || crate::exec::funcs::c_function(p).is_some()
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 catalog = { path = "../catalog" }
-contrib = { path = "../contrib" }
 errors = { path = "../errors" }
 ext = { path = "../ext" }
 guc = { path = "../guc" }

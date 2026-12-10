@@ -15,9 +15,10 @@
 //! depends on fixed per-database facts (the ctype's case mapping, a libc
 //! collation) is chosen there, so plain functions stay `fn` pointers the
 //! server can call anywhere (btree comparisons, planner estimates).
-//! No global state: the host keeps the list of linked libraries
-//! (`contrib::LIBRARIES` for now; the server will pass its feature-gated
-//! list down in P8-2) and builds registries on demand.
+//! No global state: the host assembles the linked libraries (the server
+//! from its Cargo features) into one [`Libraries`], shared behind an
+//! `Arc`, which registers each library once (per database facts) and
+//! keeps the result.
 //!
 //! **Types.** The API has its own types, so the server's can change
 //! without breaking extensions (they may still change until the first
@@ -314,8 +315,9 @@
 //!   operators and the planner reading the AM's flags (ivfflat/hnsw).
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub mod datetime;
 pub mod fdw;
@@ -615,7 +617,7 @@ macro_rules! args {
 /// `lower()` and friends under one ctype. `u8` values (`as u8`,
 /// [`CaseMode::from_u8`]) suit a const generic, to pick a function per
 /// database in `register`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CaseMode {
     /// C/POSIX ctype: ASCII only.
     C = 0,
@@ -654,7 +656,7 @@ impl CaseMode {
 }
 
 /// Fixed facts of the database a registry is built for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Database {
     /// The default collation's ctype case mapping.
     pub case_mode: CaseMode,
@@ -1830,26 +1832,94 @@ pub fn library_stem(lib: &str) -> &str {
     file.split('.').next().unwrap_or(file)
 }
 
-/// The library of `libs` that `probin` names.
-pub fn library<'a>(libs: &'a [Library], probin: &str) -> Option<&'a Library> {
-    let stem = library_stem(probin);
-    libs.iter().find(|l| l.name == stem)
+/// The libraries linked into a build, each registered once: the host
+/// assembles the list (Cargo features: the server's contrib, an
+/// out-of-tree extension crate) and hands it down behind an `Arc`.
+#[derive(Default)]
+pub struct Libraries {
+    libs: Vec<Library>,
+    /// What each library registers besides its symbols (database-independent).
+    hooks: Vec<hooks::Hooks>,
+    /// Each library's symbols, by the database facts they were registered for.
+    symbols: Mutex<HashMap<Database, Symbols>>,
 }
 
-/// Symbol `symbol` of the library `probin` names, in database `db`.
-// ponytail: registers the whole library per lookup (tens of entries); cache per database if it shows in profiles.
-pub fn lookup(libs: &[Library], db: Database, probin: &str, symbol: &str) -> Option<Function> {
-    let lib = library(libs, probin)?;
+type Symbols = Arc<[HashMap<&'static str, Function>]>;
+
+impl Libraries {
+    pub fn new(libs: impl IntoIterator<Item = Library>) -> Self {
+        let libs: Vec<Library> = libs.into_iter().collect();
+        let regs: Vec<Registry> = libs
+            .iter()
+            .map(|l| register(l, Database::default()))
+            .collect();
+        let hooks = regs.iter().map(|r| r.hooks.clone()).collect();
+        let syms = regs.into_iter().map(|r| symbols(r.funcs)).collect();
+        Libraries {
+            libs,
+            hooks,
+            symbols: Mutex::new(HashMap::from([(Database::default(), syms)])),
+        }
+    }
+
+    fn index(&self, probin: &str) -> Option<usize> {
+        let stem = library_stem(probin);
+        self.libs.iter().position(|l| l.name == stem)
+    }
+
+    /// The library `probin` names.
+    pub fn library(&self, probin: &str) -> Option<&Library> {
+        Some(&self.libs[self.index(probin)?])
+    }
+
+    /// The library `probin` names and what it registers besides its symbols.
+    pub fn hooks(&self, probin: &str) -> Option<(&Library, &hooks::Hooks)> {
+        let i = self.index(probin)?;
+        Some((&self.libs[i], &self.hooks[i]))
+    }
+
+    /// Symbol `symbol` of the library `probin` names, in database `db`.
+    pub fn lookup(&self, db: Database, probin: &str, symbol: &str) -> Option<Function> {
+        let i = self.index(probin)?;
+        let syms = {
+            let mut m = self.symbols.lock().unwrap_or_else(|e| e.into_inner());
+            let reg = || {
+                self.libs
+                    .iter()
+                    .map(|l| symbols(register(l, db).funcs))
+                    .collect()
+            };
+            m.entry(db).or_insert_with(reg).clone()
+        };
+        syms[i].get(symbol).copied()
+    }
+}
+
+impl fmt::Debug for Libraries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.libs.iter().map(|l| l.name))
+            .finish()
+    }
+}
+
+fn register(lib: &Library, db: Database) -> Registry {
     let mut r = Registry {
         db,
         funcs: Vec::new(),
         hooks: hooks::Hooks::default(),
     };
     (lib.register)(&mut r);
-    r.funcs
-        .into_iter()
-        .find(|(s, _)| *s == symbol)
-        .map(|(_, f)| f)
+    r
+}
+
+/// A library's symbols; the first registration of a symbol wins.
+fn symbols(funcs: Vec<(&'static str, Function)>) -> HashMap<&'static str, Function> {
+    let mut m = HashMap::new();
+    for (s, f) in funcs {
+        m.entry(s).or_insert(f);
+    }
+    m
 }
 
 #[cfg(test)]
@@ -1872,7 +1942,8 @@ mod tests {
 
     #[test]
     fn lookup_by_probin_and_database() {
-        let call = |db, probin| match lookup(LIBS, db, probin, "f") {
+        let libs = Libraries::new(LIBS.iter().copied());
+        let call = |db, probin| match libs.lookup(db, probin, "f") {
             Some(Function::Strict(f)) => f(&[]).unwrap().as_i32(),
             _ => 0,
         };
@@ -1883,7 +1954,7 @@ mod tests {
         assert_eq!(call(Database::default(), "$libdir/demo"), 1);
         assert_eq!(call(libc, "demo.so"), 2);
         assert_eq!(call(libc, "other"), 0);
-        assert!(lookup(LIBS, libc, "demo", "g").is_none());
+        assert!(libs.lookup(libc, "demo", "g").is_none());
     }
 
     #[test]

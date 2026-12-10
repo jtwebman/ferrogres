@@ -45,9 +45,9 @@ mod testpl;
 mod unaccent;
 mod xml2;
 
-pub use ext::library_stem;
-
-/// The libraries on the extension API ([`ext`]); [`is_module`] has the rest.
+/// The libraries on the extension API ([`ext`]); the server links them in
+/// (its `contrib` feature). passwordcheck and tsm_system_* live in
+/// crates/query.
 pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
     auto_explain::LIBRARY,
@@ -91,30 +91,10 @@ pub const LIBRARIES: &[ext::Library] = &[
     xml2::LIBRARY,
 ];
 
-/// Whether `symbol` of library `module` (the file name of `probin` without
-/// directory and extension) is a handler the server implements.
-pub fn server_symbol(module: &str, symbol: &str) -> bool {
-    match module {
-        // sampling methods: crates/query/src/exec/sample.rs
-        "tsm_system_rows" => symbol == "tsm_system_rows_handler",
-        "tsm_system_time" => symbol == "tsm_system_time_handler",
-        _ => false,
-    }
-}
-
 /// The symbol of a function only the server calls (a template's lexize).
 pub(crate) fn template_stub(_: &[ext::Datum]) -> ext::Result<ext::Datum> {
     Err(ext::error!(
         ext::sqlstate::FEATURE_NOT_SUPPORTED,
         "this function can only be called by the server"
     ))
-}
-
-/// Whether `module` is a library we implement.
-pub fn is_module(module: &str) -> bool {
-    matches!(
-        module,
-        // others that run queries or hook the server live in crates/query
-        "passwordcheck" | "tsm_system_rows" | "tsm_system_time"
-    )
 }

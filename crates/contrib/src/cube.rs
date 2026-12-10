@@ -1050,7 +1050,8 @@ mod tests {
     fn ops() {
         let a = cube_in(&[t("(0,0),(2,2)")]).unwrap();
         let b = cube_in(&[t("(1,1)")]).unwrap();
-        let lookup = |sym| match ext::lookup(&[LIBRARY], ext::Database::default(), "cube", sym) {
+        let libs = ext::Libraries::new([LIBRARY]);
+        let lookup = |sym| match libs.lookup(ext::Database::default(), "cube", sym) {
             Some(Function::Strict(f)) => f,
             _ => panic!("{sym}"),
         };

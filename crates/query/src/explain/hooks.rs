@@ -899,7 +899,8 @@ pub(crate) fn query_explain<'a>(
     stats: Option<Rc<Instrumentation>>,
     o: &eh::ExplainOptions,
 ) -> Box<dyn eh::ExplainPrint + 'a> {
-    let mut opts = options("", &[], &ctx.guc.guc()).expect("default EXPLAIN options");
+    let libs = &ctx.catalog.rows.libraries;
+    let mut opts = options("", &[], &ctx.guc.guc(), libs).expect("default EXPLAIN options");
     opts.analyze = o.analyze && stats.is_some();
     opts.verbose = o.verbose;
     opts.costs = o.costs;

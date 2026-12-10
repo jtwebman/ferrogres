@@ -38,7 +38,6 @@ dependencies = [
 name = "catalog"
 version = "0.1.0"
 dependencies = [
- "contrib",
  "errors",
  "ext",
  "guc",
@@ -245,7 +244,6 @@ name = "query"
 version = "0.1.0"
 dependencies = [
  "catalog",
- "contrib",
  "errors",
  "ext",
  "guc",
@@ -279,6 +277,7 @@ dependencies = [
  "contrib",
  "difftest",
  "errors",
+ "ext",
  "guc",
  "parser",
  "plpgsql",
