@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit added tasks: data loss first: **P2-72** (fsync/write failure forgotten), **P2-73** (CLUSTER/VACUUM FULL new xmins), **P1-372** (parallel worker stack overflow kills server); then P1-371 NOTIFY idle listeners, P1-19 binary Bind params (biggest driver blocker), one-API leaks P8-11..P8-15, P1-373 thread-locals; questions Q9/Q10. P1-365b is the next planner task.
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-371 (NOTIFY wakes idle listeners), P1-365b (nullingrels slice b).
+- In flight: P2-76 (PANIC -> crash restart), P1-365b (nullingrels slice b).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -3378,7 +3378,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: get the first files passing. pg_regress runs every file even if `test_setup` fails, and files like `boolean` make their own tables, so aim at those first; `test_setup` itself needs GRANT, tablespaces, COPY, VACUUM ANALYZE, INHERITS, enums, ranges, C functions from `regress.so`, SQL functions, operator classes. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
 
 ### P1-371 NOTIFY wakes idle listeners
-- status: doing (p1-371)
+- status: done (per-session wake socketpair registered in NotifyHub; session.rs wait_for_message polls client socket + wake pipe (signals.rs wait_readable, poll(2)) only between messages; no delivery inside a transaction (stock ProcessNotifyInterrupt); stock test notify_wakes_idle_listener. Gaps: Unix-only (WASM needs its own wait); idle timeouts -> P9-13 (natural hook: poll timeout in wait_for_message))
 - deps: none
 - owns: crates/server (session.rs, tcop), crates/query/src/notify.rs
 - do: (2026-12-10 audit) notify.rs:4 ponytail: an idle session only gets notifications at its next command (deliver_notifies runs before ReadyForQuery / after the next message; wake fires only on Terminate). LISTEN job queues (pg-boss, Graphile Worker, framework adapters) hang. On enqueue wake each listener's blocked read and send NotificationResponse while idle (async.c ProcessNotifyInterrupt / ProcessClientReadInterrupt); LISTEN takes effect at commit; real pg_notification_queue_usage.
@@ -3554,7 +3554,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: a fault-injection test (smgr failing sync/write once) shows no data loss after restart: either PANIC + recovery reproduces the rows, or the checkpoint fails and retries; crashtest -n 50 green.
 
 ### P2-76 PANIC restarts the server into crash recovery like the postmaster
-- status: todo
+- status: doing (p2-76)
 - deps: P2-72
 - owns: crates/server (main.rs checkpointer, crash-restart path), crates/storage (Wal stopped state)
 - do: after P2-72 a PANIC stops the WAL but the server keeps running: every write gets the PANIC error, the checkpointer (server main.rs ~704) downgrades it to LOG and retries each checkpoint_timeout, readers see the old disk page for a frameless dirty page whose write failed (ponytail note in bufmgr.rs), and recovery waits for a manual restart. Stock's postmaster kills all backends and restarts into crash recovery at once (postmaster.c HandleChildCrash / PM_WAIT_BACKENDS -> StartupProcess). Do the same: on a PANIC terminate sessions, run recovery in-process (or exit nonzero if in-process restart is too big; say which), checkpointer stops retrying once the WAL is stopped. Also review fsync failures outside checkpoints (CREATE DATABASE copy_dir/sync_dir, relmap, control file) for whether they must stop the WAL.
@@ -3870,7 +3870,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - status: todo
 - deps: none
 - owns: crates/server (tcop, session), crates/query
-- do: (2026-12-10 audit) every statement with statement_timeout spawns an OS thread (tcop.rs:679), against the 10k-connection design; idle_session_timeout, idle_in_transaction_session_timeout, transaction_timeout aren't implemented (P9-9 lists them). One timer thread/wheel for all sessions (timeout.c semantics: which error, at which point, in which state).
+- do: (P1-371 note: session.rs wait_for_message already poll()s before each message read: idle timeouts can be a poll timeout there.) (2026-12-10 audit) every statement with statement_timeout spawns an OS thread (tcop.rs:679), against the 10k-connection design; idle_session_timeout, idle_in_transaction_session_timeout, transaction_timeout aren't implemented (P9-9 lists them). One timer thread/wheel for all sessions (timeout.c semantics: which error, at which point, in which state).
 - done when: all four timeouts match stock's errors and session states (stock tests); no per-statement thread.
 
 ### P9-14 connection liveness: tcp_keepalives_*, client_connection_check_interval
@@ -3918,6 +3918,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P1-371: NOTIFY reaches idle listeners at once (wake pipe + poll between messages); stock test notify_wakes_idle_listener.
 - 2026-12-10 P8-11 part 1: language dispatch by handler library, plpgsql drops guc/storage deps; rest split into P8-11b..h (multi-day).
 - 2026-12-10 P1-19: binary-format Bind parameters (typreceive), stock errors; stock test bind_binary_params.
 - 2026-12-10 P2-73: rewriteheap port, CLUSTER/VACUUM FULL keep xmin and update chains; stock test rewrite_keeps_headers; mapped-catalog crash test -> P2-77.
