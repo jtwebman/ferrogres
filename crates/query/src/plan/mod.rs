@@ -2705,7 +2705,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env, flat)?;
+    let (mut inh, inh_mid, mut union_parts) =
+        expand_inherited_tables(g.cat, &mut q, g.env, flat)?;
+    // a pulled-up UNION ALL leaf's outer references are Params too
+    // (subquery_planner's preprocess_expression of the appendrels'
+    // translated_vars, EXPRKIND_APPINFO)
+    let union_leaves = union_parts.values_mut().flatten().map(|p| &mut p.leaf);
+    for c in inh.values_mut().flatten().chain(union_leaves) {
+        c.exprs.iter_mut().for_each(|e| replace_correlation(g, e));
+    }
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
