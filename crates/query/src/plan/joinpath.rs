@@ -8449,6 +8449,19 @@ impl Builder<'_> {
         let lat: BTreeSet<usize> = (self.lparams.get(&r).into_iter().flatten())
             .flat_map(|(_, e)| phv_varnos(e, self.phvs))
             .collect();
+        // (a class's member reading `r` and another relation: its
+        // equality is the join's, generate_join_implied_equalities)
+        let mixed_member = |c: &Expr| match c {
+            Expr::Op(o) if o.args.len() == 2 => {
+                o.args.iter().any(|a| {
+                    let n = varnos(a);
+                    n.contains(&r) && n.len() > 1
+                }) && (self.clauses.iter().enumerate()).any(|(i, x)| {
+                    self.ec.of.contains_key(&i) && (*x == *c || commute(self.cat, x) == *c)
+                })
+            }
+            _ => false,
+        };
         let movable = |c: &Expr| {
             let vars = c.vars();
             (vars.iter()).all(|v| {
@@ -8457,6 +8470,7 @@ impl Builder<'_> {
                     || outer.contains(&v.varno) && (!table || lat.contains(&v.varno))
             }) && vars.iter().any(|v| v.varlevelsup == 0 && v.varno == r)
                 && !func_volatility(self.cat, c, b'v')
+                && !mixed_member(c)
         };
         // (a class's clause: the outer member first, create_join_clause)
         let orient = |c: Expr| match &c {
