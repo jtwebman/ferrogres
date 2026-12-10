@@ -2360,10 +2360,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             q.target_list.push(match at {
                 Some(i) => old.remove(i),
                 None => TargetEntry {
-                    expr: if a.attisdropped {
-                        crate::analyze::null_const(23)
-                    } else {
-                        crate::analyze::null_const(a.atttypid)
+                    expr: match crate::analyze::null_const(a.atttypid) {
+                        _ if a.attisdropped => crate::analyze::null_const(23),
+                        // coerce_null_to_domain: the column's typmod and
+                        // collation (a domain's are the analyzer's)
+                        Expr::Const(c) if g.cat.base_type(a.atttypid) == a.atttypid => {
+                            Expr::Const(Const {
+                                consttypmod: a.atttypmod,
+                                constcollid: a.attcollation,
+                                ..c
+                            })
+                        }
+                        e => e,
                     },
                     resno: a.attnum,
                     resname: Some(a.attname.clone()),
