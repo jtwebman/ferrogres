@@ -678,18 +678,22 @@ impl Session {
         let (st2, flags) = (st.clone(), self.flags.clone());
         // ponytail: a thread per statement; a shared timer wheel if
         // statement_timeout on busy servers ever matters.
-        std::thread::spawn(move || {
-            let (m, cv) = &*st2;
-            let done = m.lock().unwrap_or_else(|e| e.into_inner());
-            let dur = std::time::Duration::from_millis(ms as u64);
-            let (done, _) = cv
-                .wait_timeout_while(done, dur, |d| !*d)
-                .unwrap_or_else(|e| e.into_inner());
-            if !*done {
-                flags.timeout.store(true, Ordering::SeqCst);
-                flags.cancel.store(true, Ordering::SeqCst);
-            }
-        });
+        let _ = errors::stack::spawn_server_thread(
+            "timeout",
+            || {},
+            move || {
+                let (m, cv) = &*st2;
+                let done = m.lock().unwrap_or_else(|e| e.into_inner());
+                let dur = std::time::Duration::from_millis(ms as u64);
+                let (done, _) = cv
+                    .wait_timeout_while(done, dur, |d| !*d)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    flags.timeout.store(true, Ordering::SeqCst);
+                    flags.cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        );
         self.timer = Some(st);
     }
 
