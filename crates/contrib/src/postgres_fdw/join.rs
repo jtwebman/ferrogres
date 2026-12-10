@@ -529,7 +529,7 @@ impl Out<'_> {
             }
         }
         let mut i_sql = String::new();
-        self.range_tbl_ref(&mut i_sql, inner, inner_sub, &mut add_i, ig.as_deref_mut());
+        self.range_tbl_ref(&mut i_sql, inner, inner_sub, &mut add_i, ig);
         if o_target {
             buf.push_str(&i_sql);
             additional.append(&mut add_i);

@@ -77,11 +77,13 @@ pub(crate) struct DirectRel<'a> {
     /// the quals it does.
     pub scan: &'a [String],
     pub quals: &'a [Expr],
-    /// The rows come from a join of the wrapper's: its base relations
-    /// (range table index, table), and the other relations' Vars
-    /// RETURNING reads (column 0: a whole row).
-    pub join: Option<(Vec<(usize, Oid)>, Vec<Expr>)>,
+    /// The rows come from a join of the wrapper's.
+    pub join: Option<DirectJoin>,
 }
+
+/// A direct modify's join: its base relations (range table index, table),
+/// and the other relations' Vars RETURNING reads (column 0: a whole row).
+pub(crate) type DirectJoin = (Vec<(usize, Oid)>, Vec<Expr>);
 
 /// `ForeignModifyState`: a foreign result relation's wrapper state
 /// (`ri_FdwState`).
