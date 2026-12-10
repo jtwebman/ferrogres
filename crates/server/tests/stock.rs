@@ -7241,6 +7241,168 @@ fn tablespace_deps() {
     );
 }
 
+/// P1-71: a crash in the middle of ALTER TABLE ... SET TABLESPACE, and one
+/// right after it commits. Stock and ferrogres run the same script; each
+/// is killed with the transaction open (ours SIGKILLed, stock stopped
+/// immediate) and restarted: ours on its own folder, so it recovers by
+/// itself. The table, its TOAST data and index come back intact with the
+/// same files on disk as on stock (no file left that stock would have
+/// removed, none gone that it keeps). Then the same after the commit, with
+/// stock recovering ours.
+#[test]
+fn set_tablespace_crash() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "set_tablespace_setup.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let check = |s: &Server| s.psql(&["-f", "set_tablespace_check.sql"]);
+    let want = check(&stock);
+    assert!(
+        want.contains("200 |") && want.contains("stc_a") && !want.contains("ERROR"),
+        "{want}"
+    );
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // the move, in flight: a held-open transaction
+    let hold = |s: &Server, sql: &str| -> Child {
+        let mut c = Command::new(s.bin.join("psql"))
+            .args(["-X", "-q", "-h"])
+            .arg(&s.dir)
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        let stdin = c.stdin.as_mut().unwrap();
+        stdin.write_all(sql.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let q = "select count(*) from pg_stat_activity \
+                 where query like '%pg_sleep(600)%' and pid <> pg_backend_pid()";
+        while !s.psql(&["-tA", "-c", q]).starts_with('1') {
+            assert!(Instant::now() < deadline, "the move did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        c
+    };
+    let crash = |ours: &mut Server, stock: &Server, holders: Vec<Child>| {
+        let mut child = ours.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let st = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(stock.dir.join("data"))
+            .args(["-m", "immediate", "-w", "stop"])
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        for mut h in holders {
+            let _ = h.kill();
+            let _ = h.wait();
+        }
+    };
+    let held = "begin; alter table stc_t set tablespace stc_b; select pg_sleep(600);\n";
+    let h = vec![hold(&stock, held), hold(&ours, held)];
+    crash(&mut ours, &stock, h);
+    restart(&bin, &mut stock, true);
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let want = check(&stock);
+    assert!(
+        want.contains("200 |") && want.contains("stc_a") && !want.contains("ERROR"),
+        "{want}"
+    );
+    let got = check(&ours);
+    assert!(
+        want == got,
+        "after in-flight crash: {}",
+        first_diff(&want, &got)
+    );
+    // committed, then crashed before any checkpoint
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-c", "alter table stc_t set tablespace stc_b"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let want = check(&stock);
+    assert!(want.contains("stc_b") && !want.contains("ERROR"), "{want}");
+    let got = check(&ours);
+    assert!(want == got, "after commit: {}", first_diff(&want, &got));
+    crash(&mut ours, &stock, Vec::new());
+    restart(&bin, &mut stock, true);
+    start_stock_on(&bin, &ours);
+    let want = check(&stock);
+    let got = check(&ours);
+    assert!(
+        want.contains("stc_b") && want.contains("200 |") && !want.contains("ERROR"),
+        "{want}"
+    );
+    assert!(
+        want == got,
+        "stock recovering ours after commit: {}",
+        first_diff(&want, &got)
+    );
+}
+
+/// P1-71: DROP TABLESPACE refuses while another database has a table in it
+/// (and works after it is dropped); VACUUM FULL there; pg_tablespace_size
+/// counts it. psql output equals stock's.
+#[test]
+fn tablespace_other_db() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |s: &Server| -> String {
+        let mut out = s.psql(&[
+            "-c",
+            "set allow_in_place_tablespaces = true",
+            "-c",
+            "create tablespace tod_a location ''",
+            "-c",
+            "create database tod_db",
+        ]);
+        let db = |sql: &str| s.psql(&["-d", "tod_db", "-c", sql]);
+        out += &db("create table tod_t (a int, b text) tablespace tod_a");
+        out += &db("insert into tod_t select g, repeat('x', 500) from generate_series(1, 200) g");
+        out += &s.psql(&["-c", "checkpoint"]);
+        out += &s.psql(&["-c", "drop tablespace tod_a"]);
+        out += &s.psql(&["-c", "select pg_tablespace_size('tod_a') > 100000"]);
+        out += &db("vacuum full tod_t");
+        out += &db("alter table tod_t set tablespace pg_default");
+        out += &s.psql(&["-c", "checkpoint"]);
+        out += &s.psql(&["-c", "select pg_tablespace_size('tod_a') < 100000"]);
+        out += &db("alter table tod_t set tablespace tod_a");
+        out += &db("drop table tod_t");
+        out += &s.psql(&["-c", "drop tablespace tod_a"]);
+        out += &s.psql(&["-c", "select count(*) from pg_tablespace where spcname = 'tod_a'"]);
+        out
+    };
+    let want = run(&stock);
+    assert!(want.contains("is not empty"), "{want}");
+    let got = run(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/fkeys.sql` (P2-4c: FOREIGN KEY constraints, their catalog rows
 /// and RI triggers, ON DELETE/UPDATE actions, deferred checks and SET
 /// CONSTRAINTS) through `difftest`, simple and extended protocol: zero differences.
