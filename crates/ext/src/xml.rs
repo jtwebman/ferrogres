@@ -101,8 +101,7 @@ impl Document {
         {
             // warnings (libxml's, not errors) are dropped, as libxml's
             // generic handler does outside the xml type
-            crate::host::result(::xml::xpath::parse_xpath_input(text, &mut Vec::new()))
-                .map(Document)
+            crate::host::result(::xml::xpath::parse_document(text, &mut Vec::new())).map(Document)
         }
         #[cfg(not(feature = "xml"))]
         {
@@ -251,7 +250,7 @@ mod tests {
         assert!(d.to_number(&Value::String("x".into())).is_nan());
         assert_eq!(
             d.dump(d.root()),
-            "<?xml version=\"1.0\"?>\n<a x=\"1\"><b>t&amp;</b><b/><?p d?></a>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<a x=\"1\"><b>t&amp;</b><b/><?p d?></a>\n"
         );
         let e = Document::parse("<a>").err().unwrap();
         assert_eq!(e.message.id, "could not parse XML document");

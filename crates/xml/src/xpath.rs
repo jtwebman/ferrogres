@@ -325,9 +325,10 @@ impl XDoc {
             out: String::new(),
             format: false,
             level: 1,
+            // no output encoding: attributes get non-ASCII as `&#x..;`
             esc: Escape {
                 text_entities: false,
-                attr_non_ascii: doc.encoding.is_none(),
+                attr_non_ascii: true,
             },
         };
         match n {
@@ -342,13 +343,12 @@ impl XDoc {
                 s.out.push('"');
             }
             XNode::Node(0) => {
-                // xmlDocContentDumpOutput
+                // xmlDocContentDumpOutput; xmlSAX2EndDocument gave the
+                // document an encoding (UTF-8 when none was declared)
                 s.out.push_str("<?xml version=");
                 crate::tree::quoted(&mut s.out, doc.version.as_deref().unwrap_or("1.0"));
-                if let Some(enc) = &doc.encoding {
-                    s.out.push_str(" encoding=");
-                    crate::tree::quoted(&mut s.out, enc);
-                }
+                s.out.push_str(" encoding=");
+                crate::tree::quoted(&mut s.out, doc.encoding.as_deref().unwrap_or("UTF-8"));
                 match doc.standalone {
                     0 => s.out.push_str(" standalone=\"no\""),
                     1 => s.out.push_str(" standalone=\"yes\""),
