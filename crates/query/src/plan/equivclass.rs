@@ -83,9 +83,7 @@ pub(super) fn has_sub(e: &Expr) -> bool {
 /// outer join nulling it is another member than below it).
 pub(super) fn same(a: &Expr, b: &Expr) -> bool {
     match (cost::strip(a), cost::strip(b)) {
-        (Expr::Var(x), Expr::Var(y)) => {
-            same_col(a, b) && x.varnullingrels.0 == y.varnullingrels.0
-        }
+        (Expr::Var(x), Expr::Var(y)) => same_col(a, b) && x.varnullingrels.0 == y.varnullingrels.0,
         (x, y) => crate::nodes::nullingrels::equal(x, y),
     }
 }

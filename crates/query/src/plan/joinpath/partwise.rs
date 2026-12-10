@@ -267,6 +267,7 @@ impl Kid {
     pub(super) fn child_sjs(&self, sjs: &[Sj]) -> Vec<Sj> {
         (sjs.iter())
             .map(|sj| Sj {
+                ojrelid: sj.ojrelid,
                 syn_l: self.child_rels(&sj.syn_l),
                 syn_r: self.child_rels(&sj.syn_r),
                 min_l: self.child_rels(&sj.min_l),
