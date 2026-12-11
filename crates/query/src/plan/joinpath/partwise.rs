@@ -281,6 +281,16 @@ impl Kid {
             .collect()
     }
 
+    /// Partition column `c` and relations `rels` as their parents'.
+    pub(super) fn parent_col(
+        &self,
+        c: (usize, i16),
+        rels: &BTreeSet<usize>,
+    ) -> ((usize, i16), BTreeSet<usize>) {
+        let rels = rels.iter().map(|&r| self.to_parent_rel(r)).collect();
+        (self.back(c.0, c.1), rels)
+    }
+
     pub(super) fn to_parent_rel(&self, r: usize) -> usize {
         self.back(r, 0).0
     }
@@ -472,7 +482,11 @@ impl Planner<'_, '_> {
                     ..Default::default()
                 };
                 let sr = m.scanrel(self);
-                let mut paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                // (a foreign partition: its wrapper's path)
+                let mut paths = match &m.foreign {
+                    Some(f) => vec![(f.clone(), Vec::new(), 0)],
+                    None => indxpath::scan_paths(self.cat, env, &w, &sr)?,
+                };
                 if !phvs.is_empty() {
                     for p in &mut paths {
                         let scan = std::mem::replace(
@@ -490,7 +504,9 @@ impl Planner<'_, '_> {
                     }
                 }
                 plans.insert(m.c.rti, paths);
-                scanrels.insert(m.c.rti, sr);
+                if m.foreign.is_none() {
+                    scanrels.insert(m.c.rti, sr);
+                }
             }
             for (rti, p) in samples {
                 plans.insert(rti, vec![(p, Vec::new(), 0)]);
@@ -901,11 +917,12 @@ impl<'s, 'a> Solver<'s, 'a> {
                 Some(c) => {
                     let kid = &self.kids[i];
                     let (paths, _, relids) = kid.item(&Item::Rel(c.rti))?;
+                    let rows = cheapest(&paths).est.rows;
                     Some(JoinRel {
-                        fdw: None,
-                        fdw_tried: false,
+                        fdw: kid.base_fdw(c.rti, rows),
+                        fdw_tried: true,
                         mask,
-                        rows: cheapest(&paths).est.rows,
+                        rows,
                         relids,
                         paths,
                         partial: Vec::new(),
@@ -1647,6 +1664,15 @@ impl<'s, 'a> Solver<'s, 'a> {
         // child join has, of each child's cheapest path in that order (the
         // cheapest total, then for a LIMIT the cheapest fractional), else
         // its cheapest path sorted
+        // (one child join: an Append of each of its sorted paths, which
+        // keeps its order; create_append_path of one child)
+        if let [(i, _, paths)] = &live[..] {
+            for p in paths.iter().filter(|p| !p.pathkeys.is_empty()) {
+                let mut path = self.pw_append_path(&[(*i, p.clone(), false)], None, rel, width);
+                path.disabled += off;
+                self.add_path(&mut rel.paths, path);
+            }
+        }
         if live.len() < 2 {
             return;
         }
@@ -1943,6 +1969,7 @@ impl Builder<'_> {
     pub(super) fn pw_child(&self, at: &[usize], shape: &Rc<Shape>) -> Plan {
         let kd = &self.kids[at[0]];
         let b = Builder {
+            kid: Some(kd),
             clauses: &kd.clauses,
             kept: &kd.kept,
             members: &kd.members,
@@ -1999,6 +2026,7 @@ impl Builder<'_> {
             .map(|(i, s, sort)| {
                 let kd = &self.kids[*i];
                 let b = Builder {
+                    kid: Some(kd),
                     clauses: &kd.clauses,
                     kept: &kd.kept,
                     members: &kd.members,

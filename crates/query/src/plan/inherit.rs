@@ -873,6 +873,9 @@ pub(super) struct MemberScan {
     pub reltarget: super::AttSet,
     pub phv_quals: Vec<Expr>,
     pub is_target: bool,
+    /// A foreign member's scan (its wrapper's one path): no
+    /// parameterized or index paths of `scanrel`.
+    pub foreign: Option<Plan>,
 }
 
 impl MemberScan {
@@ -1017,6 +1020,7 @@ impl Planner<'_, '_> {
                 .collect(),
             is_target: rti == self.q.result_relation
                 || self.q.row_marks.iter().any(|m| m.rti == rti),
+            foreign: None,
         }
     }
 
@@ -1826,12 +1830,17 @@ impl Planner<'_, '_> {
                         cols,
                         qual,
                         sample: None,
-                        fdw: None,
+                        fdw,
                         ..
                     },
                 ) = (scans.as_deref_mut(), &seq)
                 {
-                    out.push(self.member_scan(rti, c, cols.clone(), qual.clone()));
+                    let mut m = self.member_scan(rti, c, cols.clone(), qual.clone());
+                    if let Some(f) = fdw {
+                        m.quals.extend(f.remote.iter().cloned());
+                        m.foreign = Some(seq.clone());
+                    }
+                    out.push(m);
                 }
                 let partial = self.member_partial(rti, c, &seq)?;
                 let scan_cols = match &seq {

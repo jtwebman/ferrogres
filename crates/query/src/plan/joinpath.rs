@@ -5986,7 +5986,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// `GetForeignRelSize`'s `fdw_private` of base relation `r` if it is
     /// a foreign table scan (`set_foreign_rel_properties`).
-    fn base_fdw(&self, r: usize, rows: f64) -> Option<FdwRel> {
+    pub(super) fn base_fdw(&self, r: usize, rows: f64) -> Option<FdwRel> {
         let plan = &self.plans.get(&r)?.first()?.0;
         let Plan::SeqScan {
             relid,
@@ -6080,10 +6080,7 @@ impl<'a> Solver<'_, 'a> {
             };
             for &a in cols {
                 let c = (r, a);
-                let needed = !self.scan_only.contains(&c)
-                    && (self.attr_needed.get(&c))
-                        .is_none_or(|at| at.iter().any(|x| x.is_empty() || !x.is_subset(s)));
-                if !needed {
+                if !needed_above(self.attr_needed, self.scan_only, self.kid, &c, s) {
                     continue;
                 }
                 if a == 0 {
@@ -6276,7 +6273,7 @@ impl<'a> Solver<'_, 'a> {
             let mut spec = Vec::new();
             for pk in &keys {
                 let ems: Vec<&Expr> = pk.vars.iter().map(|&v| &self.members.0[v].expr).collect();
-                let t = ems[0].typ();
+                let t = family_type(cat, pk.opfamily, self.members.0[pk.vars[0]].typ);
                 let strategy = if pk.reverse { 5 } else { 1 };
                 let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
                     continue 'lists;
@@ -7064,7 +7061,7 @@ impl Planner<'_, '_> {
         'lists: for keys in lists {
             let mut specs = Vec::new();
             for pk in &keys {
-                let t = pk.expr.typ();
+                let t = family_type(cat, pk.opfamily, pk.expr.typ());
                 let strategy = if pk.reverse { 5 } else { 1 };
                 let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
                     continue 'lists;
@@ -8060,9 +8057,10 @@ impl Planner<'_, '_> {
                         _ => return None,
                     };
                     let members = (self.inh[&rti].iter())
+                        // (a foreign member: no parameterized paths)
                         .map(|c| match scans.iter().find(|m| m.c.rti == c.rti) {
-                            Some(m) => (m.c.clone(), Some(m.scanrel(self))),
-                            None => (c.clone(), None),
+                            Some(m) if m.foreign.is_none() => (m.c.clone(), Some(m.scanrel(self))),
+                            _ => (c.clone(), None),
                         })
                         .collect();
                     let ir = InhRel {
@@ -8084,7 +8082,8 @@ impl Planner<'_, '_> {
                     .map(|l| {
                         let m = (param_inh.values())
                             .flat_map(|(scans, _)| scans)
-                            .find(|m| m.c.rti == l.rti)?;
+                            .find(|m| m.c.rti == l.rti)
+                            .filter(|m| m.foreign.is_none())?;
                         Some((l.clone(), Some(m.scanrel(self))))
                     })
                     .collect();
@@ -8438,6 +8437,7 @@ impl Planner<'_, '_> {
             })
             .collect();
         let b = Builder {
+            kid: None,
             rels: &rels,
             next_param: &next_param,
             partial: &partial_idx,
@@ -8953,6 +8953,9 @@ fn index_made(
 /// Plans of join paths (`create_join_plan`).
 struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
+    /// The position whose child join it builds (its relations are
+    /// partitions).
+    kid: Option<&'b partwise::Kid>,
     plans: &'b HashMap<usize, ScanPaths>,
     clauses: &'b [Expr],
     /// [`EcInfo::kept`] over these clauses' relations.
@@ -8992,6 +8995,38 @@ struct Builder<'b> {
     top: (&'b BTreeSet<usize>, &'b [(usize, i16)]),
     /// [`JoinSearch::scoped`].
     scoped: &'b [(usize, BTreeSet<usize>)],
+}
+
+/// The type btree family `fam` sorts `t` as (`em_datatype`: a varchar
+/// column's is text, its default opclass's input type).
+fn family_type(cat: &catalog::CatalogSnapshot, fam: Oid, t: Oid) -> Oid {
+    if cat.amop(fam, t, t, 1).is_some() {
+        return t;
+    }
+    (cat.default_opclass(t, crate::analyze::BTREE_AM_OID)
+        .ok()
+        .flatten())
+    .and_then(|o| cat.opclass(o))
+    .filter(|c| c.opcfamily == fam)
+    .map_or(t, |c| c.opcintype)
+}
+
+/// Column `c` is needed above the join of `rels` (`build_joinrel_tlist`);
+/// a child join's (`kid`) as its parents' (`attr_needed` is theirs).
+fn needed_above(
+    attr_needed: &super::AttrNeeded,
+    scan_only: &std::collections::HashSet<(usize, i16)>,
+    kid: Option<&partwise::Kid>,
+    c: &(usize, i16),
+    rels: &BTreeSet<usize>,
+) -> bool {
+    if let Some(k) = kid {
+        let (pc, prels) = k.parent_col(*c, rels);
+        return needed_above(attr_needed, scan_only, None, &pc, &prels);
+    }
+    !scan_only.contains(c)
+        && (attr_needed.get(c))
+            .is_none_or(|at| at.iter().any(|s| s.is_empty() || !s.is_subset(rels)))
 }
 
 /// Local join path `s` with its foreign join inputs replaced by their
@@ -9474,9 +9509,7 @@ impl Builder<'_> {
 
     /// Column `c` is needed above the join of `rels` (`build_joinrel_tlist`).
     fn needed_above(&self, c: &(usize, i16), rels: &BTreeSet<usize>) -> bool {
-        !self.scan_only.contains(c)
-            && (self.attr_needed.get(c))
-                .is_none_or(|at| at.iter().any(|s| s.is_empty() || !s.is_subset(rels)))
+        needed_above(self.attr_needed, self.scan_only, self.kid, c, rels)
     }
 
     /// The Var of column `a` of relation `r` a join returns, typed (a
