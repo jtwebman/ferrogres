@@ -707,11 +707,17 @@ impl Session {
     /// StartTransaction), disarmed when it ends; changing the setting
     /// inside one arms or disarms it (assign_transaction_timeout). Runs
     /// at statement boundaries.
-    // ponytail: a procedure's COMMIT doesn't restart it until the CALL
-    // ends; hook Xact::restarted if that matters.
+    // A procedure's COMMIT restarts it through `EndHook::started`.
+    // ponytail: set_config() of it mid-statement takes effect at the
+    // statement's end (stock re-arms in assign_transaction_timeout); guc
+    // has no assign hooks to reach the timer from.
     fn sync_xact_timeout(&mut self) {
         let tt = self.guc.int("transaction_timeout");
-        let (id, key, seen) = self.xact_timer;
+        let (id, key, seen) = (
+            self.xact_timer.0,
+            self.xact_timer.1.get(),
+            self.xact_timer.2,
+        );
         let live = self.xact.live();
         let timer = self.shared.timer.clone();
         let key = if live.is_some() && id == live {
@@ -729,16 +735,18 @@ impl Session {
             }
             (live.is_some() && tt > 0).then(|| self.arm_xact_timeout(tt))
         };
-        self.xact_timer = (live, key, tt);
+        self.xact_timer = (live, self.xact_timer.1.clone(), tt);
+        self.xact_timer.1.set(key);
     }
 
     fn arm_xact_timeout(&self, ms: i32) -> crate::timer::Key {
-        let (flags, hub, pid) = (self.flags.clone(), self.shared.hub.clone(), self.pid);
-        self.shared.timer.arm(ms, move || {
-            flags.xact_timeout.store(true, Ordering::SeqCst);
-            flags.cancel.store(true, Ordering::SeqCst);
-            hub.wake(pid);
-        })
+        crate::arm_xact_timeout(
+            &self.shared.timer,
+            &self.flags,
+            &self.shared.hub,
+            self.pid,
+            ms,
+        )
     }
 
     /// `start_xact_command`.
@@ -1245,6 +1253,7 @@ impl Session {
             // The running portal carries on in the new transaction.
             let old = self.xact.generation;
             self.xact.restarted(restarts);
+            self.xact_timer.0 = self.xact.live();
             for p in self.portals.values_mut() {
                 if p.generation == old {
                     p.generation = self.xact.generation;

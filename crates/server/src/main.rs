@@ -326,6 +326,12 @@ impl Catalogs {
 
 /// Procedural COMMIT/ROLLBACK: ends the session's transaction in place.
 pub struct EndHook {
+    pub timer: Arc<timer::Timer>,
+    pub hub: Arc<query::NotifyHub>,
+    pub pid: i32,
+    pub flags: Arc<Flags>,
+    /// The session's armed `transaction_timeout` (shared with its Session).
+    pub key: std::rc::Rc<std::cell::Cell<Option<timer::Key>>>,
     pub catalogs: Arc<Catalogs>,
     pub db: Oid,
     pub dbname: String,
@@ -351,6 +357,22 @@ impl query::XactEnd for EndHook {
 
     fn committed(&self) -> Result<Arc<CatalogSnapshot>, PgError> {
         self.catalogs.get(self.db, &self.dbname)
+    }
+
+    // StartTransaction -> enable_timeout_after(TRANSACTION_TIMEOUT)
+    fn started(&self, ms: i32) {
+        if let Some(k) = self.key.take() {
+            self.timer.cancel(k);
+        }
+        if ms > 0 {
+            self.key.set(Some(arm_xact_timeout(
+                &self.timer,
+                &self.flags,
+                &self.hub,
+                self.pid,
+                ms,
+            )));
+        }
     }
 }
 
@@ -1161,6 +1183,22 @@ fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
         );
     }
     set(g, "huge_pages_status", "off".into());
+}
+
+/// `transaction_timeout` expiry: cancel the statement, end the session.
+fn arm_xact_timeout(
+    timer: &timer::Timer,
+    flags: &Arc<Flags>,
+    hub: &Arc<query::NotifyHub>,
+    pid: i32,
+    ms: i32,
+) -> timer::Key {
+    let (flags, hub) = (flags.clone(), hub.clone());
+    timer.arm(ms, move || {
+        flags.xact_timeout.store(true, Ordering::SeqCst);
+        flags.cancel.store(true, Ordering::SeqCst);
+        hub.wake(pid);
+    })
 }
 
 #[cfg(test)]

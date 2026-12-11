@@ -9,7 +9,7 @@ use crate::{Flags, Handle, Shared, tcop};
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Severity, error, report, sqlstate};
 use guc::Guc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -62,7 +62,7 @@ pub struct Session {
     /// `transaction_timeout`: the transaction it belongs to
     /// ([`crate::xact::Xact::live`]), its timer (`None`: not armed or
     /// disabled by an error), and the setting as last seen.
-    pub xact_timer: (Option<u64>, Option<crate::timer::Key>, i32),
+    pub xact_timer: (Option<u64>, Rc<Cell<Option<crate::timer::Key>>>, i32),
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
     /// temp_buffers as last handed to the local buffers.
@@ -112,7 +112,13 @@ impl Session {
             true
         }));
         query.stats.borrow_mut().db = db;
+        let xact_key = Rc::new(Cell::new(None));
         query.xact_end = Some(std::rc::Rc::new(crate::EndHook {
+            timer: shared.timer.clone(),
+            hub: shared.hub.clone(),
+            pid,
+            flags: flags.clone(),
+            key: xact_key.clone(),
             catalogs: shared.catalogs(),
             db,
             dbname: dbname.into(),
@@ -142,7 +148,7 @@ impl Session {
             query,
             shared: shared.clone(),
             stmt_timer: None,
-            xact_timer: (None, None, 0),
+            xact_timer: (None, xact_key, 0),
             abbrevs: None,
             temp_buffers: 0,
             sock: None,
