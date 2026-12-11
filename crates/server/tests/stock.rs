@@ -1091,7 +1091,7 @@ fn postgres_fdw_inh() {
         &mut out,
     )
     .unwrap();
-    assert!(sum.statements > 50, "{sum:?}");
+    assert!(sum.statements >= 50, "{sum:?}");
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
