@@ -883,11 +883,11 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
                 qual,
                 child: Some(c),
             } if qual.is_empty() && tlist.iter().all(|e| matches!(e, Expr::Var(_))) => union_all(c),
-            Plan::Append {
+            p @ Plan::Append {
                 apprelid: 0,
                 children,
                 ..
-            } => !children.iter().any(|c| matches!(c, Plan::Project { .. })),
+            } => !pw_join_append(p) && !children.iter().any(|c| matches!(c, Plan::Project { .. })),
             _ => false,
         }
     }
@@ -911,6 +911,15 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
             && tlist.iter().zip(cols).all(
                 |(e, &a)| matches!(e, Expr::Var(v) if v.varno == *apprelid && v.varattno == a),
             ))
+}
+
+/// A partitionwise join's Append (its parent join's relations in `cols`):
+/// its child joins projected to the parent's columns, or computing the
+/// final target (`push_target`).
+fn pw_join_append(p: &Plan) -> bool {
+    matches!(p, Plan::Append { apprelid: 0, relid: 0, cols, children, .. }
+        if !cols.is_empty()
+            && matches!(children.first(), Some(Plan::Project { .. } | Plan::Result { child: Some(_), .. })))
 }
 
 /// A projection over a ProjectSet that computes with its results needs its
@@ -1948,12 +1957,7 @@ impl<'a> Ex<'a> {
                 self.scanned.extend(relids.iter().map(|&r| (lvl, r)));
             }
             // a partitionwise join's Append: its parents
-            Plan::Append {
-                apprelid: 0,
-                cols,
-                children,
-                ..
-            } if matches!(children.first(), Some(Plan::Project { .. })) => {
+            Plan::Append { cols, .. } if pw_join_append(p) => {
                 used.extend(cols.iter().map(|&r| (lvl, r as usize)));
             }
             // a sub-partitioned partition's grouping Append (partagg.rs):
