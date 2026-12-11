@@ -642,11 +642,11 @@ pub(crate) fn show(g: &Guc, name: &str) -> Option<String> {
             l => l.into(),
         },
         "seed" => "unavailable".into(),
-        // pq_getkeepalives*: the plain number (0 on a Unix socket).
-        "tcp_keepalives_count"
-        | "tcp_keepalives_idle"
-        | "tcp_keepalives_interval"
-        | "tcp_user_timeout" => g.int(name).to_string(),
+        // pq_getkeepalives*: what the socket has (0 on a Unix socket).
+        "tcp_keepalives_idle" => g.ka_shown[0].to_string(),
+        "tcp_keepalives_interval" => g.ka_shown[1].to_string(),
+        "tcp_keepalives_count" => g.ka_shown[2].to_string(),
+        "tcp_user_timeout" => g.ka_shown[3].to_string(),
         "timing_clock_source" => match g.enum_str(name) {
             "auto" => "auto (system)".into(),
             s => s.into(),

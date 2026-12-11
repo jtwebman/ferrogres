@@ -8216,6 +8216,139 @@ fn stops_on_disconnect() {
     assert!(b - a < 0.05, "server still busy: {a} -> {b}");
 }
 
+/// P9-14: tcp_keepalives_idle/interval/count and tcp_user_timeout, set on the
+/// accepted socket at connection start and by SET, are shown as the socket has
+/// them (pqcomm.c pq_getkeepalives*): the system default for 0, 0 on a Unix
+/// socket, 0 for an option the OS lacks. Same output as stock over TCP and Unix.
+#[test]
+fn tcp_keepalives_show() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    stop(&bin, &mut stock);
+    stop(&bin, &mut ours);
+    restart_listening(&bin, &mut stock, true, "127.0.0.1");
+    restart_listening(&bin, &mut ours, false, "127.0.0.1");
+    let show = "select name, setting from pg_settings where name like 'tcp_%' order by 1";
+    let script = [
+        "-c",
+        "show tcp_keepalives_idle",
+        "-c",
+        "show tcp_keepalives_interval",
+        "-c",
+        "show tcp_keepalives_count",
+        "-c",
+        "show tcp_user_timeout",
+        "-c",
+        "set tcp_keepalives_idle = 61; set tcp_keepalives_interval = 7",
+        "-c",
+        "set tcp_keepalives_count = 4; set tcp_user_timeout = 5000",
+        "-c",
+        show,
+        "-c",
+        "set tcp_keepalives_idle = 0; set tcp_keepalives_count = 0",
+        "-c",
+        show,
+        "-c",
+        "show tcp_keepalives_idle",
+    ];
+    let run = |s: &Server, tcp: bool| {
+        let host = if tcp {
+            "127.0.0.1".to_string()
+        } else {
+            s.dir.display().to_string()
+        };
+        let o = Command::new(bin.join("psql"))
+            .args(["-X", "-A", "-h", &host, "-p", &s.port.to_string()])
+            .args(["-U", "postgres", "-d", "postgres"])
+            .args(script)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+    };
+    for tcp in [true, false] {
+        let (a, b) = (run(&stock, tcp), run(&ours, tcp));
+        assert_eq!(a, b, "tcp={tcp}");
+        if tcp {
+            assert!(a.contains("tcp_keepalives_idle|61"), "{a}");
+            assert!(a.contains("tcp_keepalives_interval|7"), "{a}");
+            assert!(a.contains("tcp_keepalives_count|4"), "{a}");
+        } else {
+            assert!(!a.contains("|61") && !a.contains("|7\n"), "{a}");
+        }
+    }
+    stop(&bin, &mut stock);
+    stop(&bin, &mut ours);
+}
+
+/// P9-14: `client_connection_check_interval` (same SET/SHOW as stock): a client
+/// that vanished during a long query ends the query (FATAL "connection to
+/// client lost") and its locks are released, long before the query would end.
+#[test]
+fn client_connection_check_interval() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let args = [
+        "-c",
+        "set client_connection_check_interval = 1000",
+        "-c",
+        "show client_connection_check_interval",
+        "-c",
+        "set client_connection_check_interval = 0",
+    ];
+    assert_eq!(stock.psql(&args), ours.psql(&args));
+    drop(stock);
+    let out = ours.psql(&["-c", "create table t (id int)"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let sleep = "select pg_sleep(120)";
+    let opts = "-c client_connection_check_interval=200";
+    let mut client = Command::new(bin.join("psql"))
+        .args(["-X", "-q", "-h"])
+        .arg(&ours.dir)
+        .args([
+            "-p",
+            &ours.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .args(["-c", "begin", "-c", "lock table t", "-c", sleep])
+        .env("PGOPTIONS", opts)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let held = || {
+        let o = ours.psql(&[
+            "-Atc",
+            "select count(*) from pg_locks where relation = 't'::regclass and mode = 'AccessExclusiveLock'",
+        ]);
+        o.trim() == "1"
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !held() {
+        assert!(Instant::now() < deadline, "the lock was never taken");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // the client vanishes
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while held() {
+        assert!(
+            Instant::now() < deadline,
+            "the vanished client's lock is still held"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// `sql/altertable.sql` (P1-102: ALTER CONSTRAINT, REPLICA IDENTITY,
 /// SET STATISTICS/STORAGE/COMPRESSION, SET/DROP EXPRESSION, OF type,
 /// SET TABLESPACE/LOGGED, CLUSTER ON, reloptions) through `difftest`,
@@ -11187,8 +11320,17 @@ fn stop(bin: &Path, s: &mut Server) {
 
 /// Start a stopped server again on its folder.
 fn restart(bin: &Path, s: &mut Server, stock: bool) {
+    restart_listening(bin, s, stock, "")
+}
+
+/// [`restart`] listening on TCP `listen` (listen_addresses; "" = Unix socket only).
+fn restart_listening(bin: &Path, s: &mut Server, stock: bool, listen: &str) {
     if stock {
-        let opts = format!("-p {} -k {} -c listen_addresses=", s.port, s.dir.display());
+        let opts = format!(
+            "-p {} -k {} -c listen_addresses={listen}",
+            s.port,
+            s.dir.display()
+        );
         let st = Command::new(bin.join("pg_ctl"))
             .arg("-D")
             .arg(s.dir.join("data"))
@@ -11210,7 +11352,7 @@ fn restart(bin: &Path, s: &mut Server, stock: bool) {
                 "-p",
                 &s.port.to_string(),
                 "-c",
-                "listen_addresses=",
+                &format!("listen_addresses={listen}"),
                 "-c",
                 "ferrogres.allow_classical_crypto=on",
                 "-k",
@@ -13929,6 +14071,7 @@ fn crash_in_mapped_catalog_rewrite() {
 /// in-process and takes connections again; connections meanwhile get
 /// "the database system is in recovery mode". With restart_after_crash
 /// off it exits nonzero instead, and the next start recovers.
+#[cfg(feature = "injection-points")]
 #[test]
 fn panic_restarts_into_recovery() {
     let Some(bin) = bindir() else {
@@ -14043,6 +14186,7 @@ fn panic_restarts_into_recovery() {
 /// P2-78: a session blocked writing to a client that doesn't read can't see
 /// the crash flag; stock SIGKILLs it after 5 s. The restart shuts down its
 /// socket and carries on instead of exiting.
+#[cfg(feature = "injection-points")]
 #[test]
 fn crash_restart_with_blocked_session() {
     let Some(bin) = bindir() else {
@@ -14102,6 +14246,7 @@ fn crash_restart_with_blocked_session() {
 /// can't be made is a PANIC and a crash restart. Once space is back the
 /// committed rows are all there, the failed ones aren't, amcheck is clean,
 /// and writes work again.
+#[cfg(feature = "injection-points")]
 #[test]
 fn disk_full_wal_and_data() {
     let Some(bin) = bindir() else {

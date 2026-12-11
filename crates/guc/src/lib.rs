@@ -324,6 +324,10 @@ pub struct Guc {
     /// The session's `NLocBuffer` (0 until its local buffers are made),
     /// kept current by the server for temp_buffers' check hook.
     pub nloc_buffer: i32,
+    /// What the client socket really has for `tcp_keepalives_idle`, `_interval`,
+    /// `_count` and `tcp_user_timeout` (0 on a Unix socket): what SHOW reports
+    /// (pqcomm.c pq_getkeepalives*); kept current by the server.
+    pub ka_shown: [i32; 4],
 }
 
 /// `guc_name_compare`: ASCII-only case folding.
@@ -433,6 +437,7 @@ impl Guc {
             share_dir: None,
             tzdb: None,
             nloc_buffer: 0,
+            ka_shown: [0; 4],
         };
         for (n, v) in [
             ("transaction_isolation", "read committed"),

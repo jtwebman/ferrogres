@@ -705,6 +705,34 @@ impl Session {
         }
     }
 
+    /// `enable_timeout_after(CLIENT_CONNECTION_CHECK_TIMEOUT)` (start_xact_command):
+    /// every `client_connection_check_interval` ms while the statement runs, see
+    /// whether the client hung up and, if so, cancel it
+    /// (ProcessInterrupts' ClientConnectionLost).
+    fn arm_conn_check(&mut self) {
+        let ms = self.guc.int("client_connection_check_interval");
+        if ms <= 0 || self.conn_check.is_some() || self.conn_fd < 0 {
+            return;
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.conn_check = Some(stop.clone());
+        crate::conn_check_tick(
+            self.shared.timer.clone(),
+            self.shared.hub.clone(),
+            (self.conn_fd, self.pid),
+            ms,
+            self.flags.clone(),
+            stop,
+        );
+    }
+
+    /// `disable_timeout(CLIENT_CONNECTION_CHECK_TIMEOUT)`.
+    fn disarm_conn_check(&mut self) {
+        if let Some(stop) = self.conn_check.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// `disable_statement_timeout`.
     fn disarm_timeout(&mut self) {
         if let Some(k) = self.stmt_timer.take() {
@@ -715,6 +743,7 @@ impl Session {
     /// `disable_all_timeouts`.
     fn disarm_all(&mut self) {
         self.disarm_timeout();
+        self.disarm_conn_check();
         if let Some(k) = self.xact_timer.1.take() {
             self.shared.timer.cancel(k);
         }
@@ -770,6 +799,8 @@ impl Session {
     fn start_xact_command(&mut self) {
         self.xact.stmt_start = types::datetime::current_timestamp();
         self.arm_timeout();
+        self.sync_keepalives();
+        self.arm_conn_check();
         if !self.xact_started {
             self.xact.start_command(&mut self.guc);
             self.xact_started = true;
@@ -782,6 +813,7 @@ impl Session {
     /// `finish_xact_command`.
     fn finish_xact_command(&mut self) -> Result<(), PgError> {
         self.disarm_timeout();
+        self.disarm_conn_check();
         if self.xact_started && self.xact.commit_pending() && self.query.has_on_commit() {
             // PreCommit_on_commit_actions
             let c = self.with_query_ctx(query::utility::pre_commit)?;
