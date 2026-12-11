@@ -433,6 +433,35 @@ impl Drop for Progress {
     }
 }
 
+const DROPPED_KEEP: usize = 4096;
+
+/// Recently dropped (db, oid, is_func) keys, oldest first (bounded).
+#[derive(Default)]
+struct Dropped(
+    HashSet<(Oid, Oid, bool)>,
+    std::collections::VecDeque<(Oid, Oid, bool)>,
+);
+
+impl Dropped {
+    fn insert(&mut self, k: (Oid, Oid, bool)) {
+        if self.0.insert(k) {
+            self.1.push_back(k);
+            if self.1.len() > DROPPED_KEEP
+                && let Some(old) = self.1.pop_front()
+            {
+                self.0.remove(&old);
+            }
+        }
+    }
+    fn contains(&self, k: &(Oid, Oid, bool)) -> bool {
+        self.0.contains(k)
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+        self.1.clear();
+    }
+}
+
 /// State shared by all sessions.
 #[derive(Default)]
 pub struct StatsHub {
@@ -442,9 +471,10 @@ pub struct StatsHub {
     /// sessions' pending counts for them are discarded at flush (stock marks
     /// the shared entry dropped, `pgstat_drop_entry`, and a flush of a
     /// pending ref to it is skipped).
-    // ponytail: grows by one key per dropped object; prune when no session has
-    // pending counts if it ever matters.
-    dropped: Mutex<HashSet<(Oid, Oid, bool)>>,
+    // ponytail: only the newest DROPPED_KEEP are remembered (a session
+    // holding pending counts for an older drop would resurrect the entry);
+    // exact pruning needs a pending-ref count per object.
+    dropped: Mutex<Dropped>,
     /// `PgStartTime` and `PgReloadTime` (timestamptz; 0 = unset), set by the server.
     pub postmaster_start: std::sync::atomic::AtomicI64,
     pub conf_load: std::sync::atomic::AtomicI64,

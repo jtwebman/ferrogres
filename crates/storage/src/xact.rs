@@ -808,6 +808,19 @@ impl Cluster {
             ..rel
         });
         self.buffers.write(&self.io).forget(rel);
+        // the file is gone for good: its per-file registries can go too
+        self.target_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rel);
+        self.target_gens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rel);
+        self.catalog_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rel);
         self.smgr.unlink(&rel)
     }
 

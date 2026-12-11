@@ -60,6 +60,8 @@ struct Opts {
     seed: u64,
     /// Soak minutes; `None` is crash mode.
     soak: Option<u64>,
+    /// Reconnect-churn iterations (P1-375); `None` is crash mode.
+    churn: Option<u64>,
     /// Longest workload before the kill.
     max_run_ms: u64,
     /// ferrogres' `shared_buffers` (e.g. `16MB`), if not the default.
@@ -976,7 +978,82 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     ))
 }
 
-const USAGE: &str = "usage: crashtest [-n N] [--seed S] [--max-run-ms MS] [--soak] [--minutes M] \
+/// Churn mode (P1-375): reconnect `n` times, each with a distinct
+/// `search_path`, a temp table, an anonymous record and (every 50th) a
+/// dropped table. Fails if the server's footprint grew 5 MB or more between
+/// iteration 1000 and the last.
+fn churn(o: &Opts, seed: u64, run: &Path, n: u64) -> Result<String, String> {
+    std::fs::create_dir_all(run).map_err(|e| e.to_string())?;
+    let out = Command::new(o.pg.join("initdb"))
+        .arg("-D")
+        .arg(run.join("data"))
+        .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("initdb: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let (ferro, mut c) = start_ferro(o, run, seed)?;
+    let pid = ferro.0.as_ref().unwrap().id();
+    q(
+        &mut c,
+        "create function chf() returns record language sql set search_path = pg_catalog, pg_temp \
+         as 'select row(1, ''a'')'",
+    )?;
+    drop(c);
+    // macOS RSS keeps freed malloc pages (noisy); gate on the physical
+    // footprint (vmmap, e.g. "88.2M") in kB.
+    let rss = || -> u64 {
+        let l = rss_fds(pid, &run.join("data"));
+        let f = l
+            .split("footprint=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next());
+        let f = f.unwrap_or("0");
+        let (n, u) = f.split_at(f.len().saturating_sub(1));
+        let n: f64 = n.parse().unwrap_or(0.0);
+        (n * match u {
+            "G" => 1048576.0,
+            "M" => 1024.0,
+            _ => 1.0,
+        }) as u64
+    };
+    let (mut at1000, mut atend, mut notes) = (0, 0, String::new());
+    for i in 1..=n {
+        let mut c = connect(run, o.port, None)?;
+        q(&mut c, &format!("set search_path = churn_{i}, public"))?;
+        q(&mut c, "create temp table churn_t(a int)")?;
+        q(&mut c, "insert into churn_t values (1)")?;
+        q(&mut c, "drop table churn_t")?;
+        q(&mut c, "select chf(), (1, 'x')::record")?;
+        if i % 50 == 0 {
+            q(&mut c, "create table churn_r(a int)")?;
+            q(&mut c, "drop table churn_r")?;
+        }
+        drop(c);
+        if i == 1 || i == 1000 || i == n {
+            let line = format!("iteration {i}: {}", rss_fds(pid, &run.join("data")));
+            println!("  churn {line}");
+            writeln!(notes, "{line}").unwrap();
+            if i == 1000 {
+                at1000 = rss();
+            }
+            if i == n {
+                atend = rss();
+            }
+        }
+    }
+    stop_ferro(ferro)?;
+    if at1000 > 0 && atend > at1000 + 5 * 1024 {
+        return Err(format!(
+            "footprint grew {} kB between iteration 1000 and {n}\n{notes}",
+            atend - at1000
+        ));
+    }
+    Ok(notes)
+}
+
+const USAGE: &str = "usage: crashtest [-n N] [--seed S] [--max-run-ms MS] [--soak] [--minutes M] [--churn N] \
     [--shared-buffers SIZE] [--ferrogres BIN] [--pg-bin DIR] [--dir DIR] [--port P]";
 
 fn main() {
@@ -990,6 +1067,7 @@ fn main() {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_secs()),
         soak: None,
+        churn: None,
         max_run_ms: 8000,
         shared_buffers: None,
     };
@@ -1016,6 +1094,7 @@ fn main() {
             "--seed" => o.seed = num(val()),
             "--max-run-ms" => o.max_run_ms = num(val()),
             "--soak" => o.soak = o.soak.or(Some(30)),
+            "--churn" => o.churn = Some(num(val())),
             "--minutes" => o.soak = Some(num(val())),
             "--shared-buffers" => o.shared_buffers = Some(val()),
             _ => {
@@ -1031,7 +1110,11 @@ fn main() {
         let run = o.dir.join(format!("run-{seed}"));
         let _ = std::fs::remove_dir_all(&run);
         let t = Instant::now();
-        match cycle(&o, seed, &run) {
+        let r = match o.churn {
+            Some(n) => churn(&o, seed, &run, n),
+            None => cycle(&o, seed, &run),
+        };
+        match r {
             Ok(s) => {
                 println!("[{}/{n}] seed {seed} ok: {s}", i + 1);
                 let _ = std::fs::remove_dir_all(&run);
