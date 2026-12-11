@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-380 (last join hunk, wholerow PHV), P1-373 (thread-locals off).
+- In flight: P1-380 (last join hunk, wholerow PHV).
 - batch-1210c2 (main ad3fd0c0): regress **242/243** (only join), isolation **139/139**, contrib **154/155**, stock binary green, qfuzz clean, crashtest -n 50 green.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2425,6 +2425,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: PG16+ marks each Var with the outer joins that can null it (varnullingrels; parser marks in transformJoinOnClause/markNullableIfNeeded, prepjointree/initsplan maintain it) so equivalence classes can hold `t2.x` (nullable) apart from `t2.x` below the join; stock then puts WHERE equalities reading the nullable side into ECs (join.out ~5685). Our Vars lack nullingrels. Design first: a minimal representation (bitset of outer-join RT indexes on Var/PHV), where it must be set and kept, and which planner decisions read it (EC membership, qual placement, join removal, reduce_outer_joins). Slice it: (a) representation + parser/prepjointree marking with no behaviour change, (b) EC members with nullingrels, (c) remove the ad-hoc substitutes it makes redundant.
 - done when: join.sql matches join.out (regress 243/243) with no other file regressing.
 
+### P1-381 database encoding off the types::mb thread-local
+- status: todo
+- deps: P1-373
+- owns: crates/types (mb.rs, text.rs, like.rs, strfuncs.rs, regexp.rs, jsonb, json/lex.rs), crates/query (builtin call context, parallel.rs), crates/guc, crates/catalog/src/ddl.rs, query indexcmds.rs, ruleutils/names.rs
+- do: from P1-373: mb.rs DB_ENC/byte_chars is read by leaf fns with no context (mbstrlen, mbcliplen, mbcharcliplen, mbstrlen_with_len, mblen_with_len, name-length check, like next_char, 3 strfuncs sites, 2 regexp sites, jsonb::key_cmp used as a sort comparator, json lex on_big_stack hand-off). Add the encoding to the builtin-function call context in query (sourced from Cluster::db_encoding(db) per session) and pass it explicitly into the leaf fns; give jsonb comparison an encoding where needed; drop the parallel.rs init-hook copy and lex.rs hand-off.
+- done when: only errors/stack.rs has thread_local! in crates/ (outside tests); encoding stock tests + whole stock binary green.
+
 ### P1-380 whole-row inside a placeholder: COALESCE(ROW(i.f1)) instead of i.* (last join.out hunk ~10998)
 - status: doing (p1-380)
 - deps: none
@@ -3407,7 +3414,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a deeply recursive expression in a parallel worker gives stock's 'stack depth limit exceeded' instead of a crash (stock test); every std::thread::spawn in crates/ outside tests goes through the helper.
 
 ### P1-373 per-session state off thread-locals (DB_ENC/byte_chars, buffer ring, usage counters)
-- status: doing (p1-373)
+- status: done (storage part: storage::Cluster = per-session handle over shared ClusterState (Cluster::session()), bufmgr::SessionIo in Cluster.io replaces RING/USAGE and xlog WAL_USAGE thread-locals (io.vacuum_ring/bulkread_ring/buffer_usage/wal_usage); Buffers lock/write/share/read* take &SessionIo; WAL accounted at insert_counted / Cluster::log; parallel workers share the leader's io. Encoding thread-local -> P1-381)
 - deps: P1-372
 - owns: crates/types/src/mb.rs, crates/storage (bufmgr RING/USAGE, xlog WAL_USAGE), crates/server/src/session.rs, crates/query
 - do: (2026-12-10 audit) CLAUDE.md: per-connection state lives in a session struct. types::mb DB_ENC + byte_chars (P1-350e/f), bufmgr RING/USAGE, xlog WAL_USAGE are thread-locals that only work while one session = one thread: they break the embedded library / M:N scheduling (Phase 6) and every new thread must remember to copy them. Pass them through the session / Cx / IoCx / call context instead (errors/stack.rs STACK stays: stack depth is per thread).
@@ -3961,6 +3968,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P1-373 (storage part): buffer ring/usage and WAL usage per session via SessionIo, no storage thread-locals; encoding -> P1-381.
 - 2026-12-10 P9-13: one shared timer, no per-statement thread; idle_session/idle_in_transaction/transaction timeouts like stock; leftovers -> P9-20.
 - 2026-12-10 P2-79: TOAST reads via ToastRels from the caller's snapshot, no catalog scans in toast.rs; two orphan-chunk delete paths fixed.
 - 2026-12-10 P8-11b: plpgsql is an ext::Library (GUCs, prefix, symbols); no plpgsql name checks in LOAD/library_loadable; follow-ups P8-16.
