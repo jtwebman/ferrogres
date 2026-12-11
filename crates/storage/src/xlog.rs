@@ -554,6 +554,14 @@ impl Wal {
         self.tli
     }
 
+    /// Write on timeline `tli` from now on, branched off `prev`
+    /// (`ThisTimeLineID`, `PrevTimeLineID` of the next checkpoint).
+    pub(crate) fn set_timeline(&mut self, tli: u32, prev: u32) {
+        self.tli = tli;
+        self.checkpoint[8..12].copy_from_slice(&tli.to_le_bytes());
+        self.checkpoint[12..16].copy_from_slice(&prev.to_le_bytes());
+    }
+
     pub fn wal_level(&self) -> u32 {
         u32_at(&self.checkpoint, 20)
     }

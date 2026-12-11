@@ -15,6 +15,11 @@ pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
 /// Smart shutdown.
 pub const SIGTERM: i32 = 15;
+/// pg_ctl promote (with the `promote` file).
+#[cfg(target_os = "linux")]
+pub const SIGUSR1: i32 = 10;
+#[cfg(not(target_os = "linux"))]
+pub const SIGUSR1: i32 = 30; // macOS and the BSDs
 /// The checkpointer tells the main thread a PANIC stopped the WAL.
 #[cfg(target_os = "linux")]
 pub const SIGUSR2: i32 = 12;

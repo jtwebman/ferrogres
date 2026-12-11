@@ -110,6 +110,11 @@ impl<'a> Reader<'a> {
         self.seg_size
     }
 
+    /// Drop the cached page: the segment may have grown since (standby).
+    pub fn forget(&mut self) {
+        self.page = None;
+    }
+
     fn seg_name(&self, pos: u64) -> String {
         let segno = pos / self.seg_size;
         let per_id = 0x1_0000_0000 / self.seg_size;

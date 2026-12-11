@@ -17,6 +17,7 @@ mod session;
 mod signals;
 mod tcop;
 mod timer;
+mod walreceiver;
 mod walsender;
 mod xact;
 
@@ -439,9 +440,9 @@ fn main() {
 
 fn start() -> Result<(), PgError> {
     // Before any thread exists, so every thread inherits the blocked mask.
-    use signals::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2};
-    let signals =
-        signals::Signals::block(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2]).map_err(|e| {
+    use signals::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
+    let signals = signals::Signals::block(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2])
+        .map_err(|e| {
             report!(
                 Fatal,
                 sqlstate::SUCCESSFUL_COMPLETION,
@@ -531,8 +532,16 @@ fn start() -> Result<(), PgError> {
         let shared = shared.clone();
         spawn_session(move || autovacuum::launcher(shared));
     }
+    // the startup process of a standby / archive recovery
+    if shared.cluster().in_recovery() {
+        let shared = shared.clone();
+        spawn_session(move || walreceiver::startup(shared));
+    }
     // postmaster.c PgArchStartupAllowed (no standby: archive_mode on or always)
-    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
+    // ponytail: a standby that gets promoted starts no archiver until restart
+    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF
+        && !shared.cluster().in_recovery()
+    {
         let (shared, dir) = (shared.clone(), data_dir.clone());
         spawn_session(move || pgarch::archiver(shared, &dir));
     }
@@ -639,11 +648,14 @@ fn start() -> Result<(), PgError> {
 
     write_opts_file(&data_dir);
     lock.set_status("ready   ");
-    log(&report!(
-        Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        "database system is ready to accept connections"
-    ));
+    // (a standby's startup thread says when it takes connections)
+    if !shared.cluster().in_recovery() {
+        log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "database system is ready to accept connections"
+        ));
+    }
     // postmaster.c process_pm_shutdown_request: SIGTERM smart, SIGINT
     // fast, SIGQUIT immediate; a later, more immediate one wins.
     let mut smart = false;
@@ -659,6 +671,14 @@ fn start() -> Result<(), PgError> {
                 }
             }
             Ok(SIGHUP) => reload(&shared),
+            // pg_ctl promote: the startup thread looks for the file
+            Ok(SIGUSR1) => {
+                let c = shared.cluster();
+                if c.in_recovery() && data_dir.join(storage::standby::PROMOTE_SIGNAL).exists() {
+                    c.recovery.promote.store(true, Ordering::SeqCst);
+                    c.recovery.wake();
+                }
+            }
             Ok(SIGTERM) if !smart => {
                 smart = true;
                 log_msg("received smart shutdown request");
@@ -815,13 +835,19 @@ fn startup(
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc);
-    let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
+    let recovery = walreceiver::signal_file(data_dir);
+    let cluster = Arc::new(match recovery {
+        Some(standby) => Cluster::open_recovery(data_dir, wal, nbuffers, standby)?,
+        None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,
+    });
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
-    cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
-    // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
-    // the end of startup, not from the first WAL write
-    cluster.insert_lsn()?;
+    if recovery.is_none() {
+        cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
+        // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
+        // the end of startup, not from the first WAL write
+        cluster.insert_lsn()?;
+    }
     let load = |name: &str| CatalogSnapshot::load_with(&cluster, name, libraries.clone());
     let template1 = Arc::new(load("template1")?);
     // restored prepared transactions' SIREAD locks name relations by OID
@@ -1187,10 +1213,24 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
         cluster.wal_wakeup().wake();
     };
     walsnd_stop(walsender::STOP_INIT);
+    // A standby: replay stops, then a shutdown restartpoint.
+    let rec = &cluster.recovery;
+    let standby = cluster.in_recovery();
+    if standby {
+        rec.stop.store(true, Ordering::SeqCst);
+        rec.wake();
+        while !rec.ended.load(Ordering::SeqCst) || rec.walrcv.lock().unwrap().is_some() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     // The shutdown checkpoint, so stock can open the folder.
     let mut stopped = shared.checkpointing.lock().unwrap();
     *stopped = true;
-    if let Err(mut e) = shared.cluster().shutdown() {
+    let done = match standby && cluster.in_recovery() {
+        true => cluster.restartpoint(true),
+        false => shared.cluster().shutdown(),
+    };
+    if let Err(mut e) = done {
         e.severity = Severity::Log;
         log(&e);
     }
@@ -1237,6 +1277,9 @@ fn checkpointer(shared: &Shared) {
         if cluster.crashed() {
             crash(shared, "checkpointer", pid);
             continue;
+        }
+        if cluster.in_recovery() {
+            continue; // restartpoints are replay's
         }
         check_archive_timeout(shared, &cluster, &mut switched);
         let requested = cluster.take_checkpoint_request();

@@ -1250,7 +1250,8 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
 pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<Option<u64>> {
     const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
     let mut copy = Box::new([0u8; BLCKSZ]);
-    if blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
+    // a hot standby doesn't prune (RecoveryInProgress)
+    if c.in_recovery() || blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
     // The quick test without the writer lock, again under it.

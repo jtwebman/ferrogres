@@ -173,6 +173,8 @@ pub struct Buffers {
     pub(crate) wal_settings: xlog::WalSettings,
     /// What the WAL wakes after each flush (the walsenders).
     pub(crate) wakeup: Arc<crate::slot::WalSndWakeup>,
+    /// `RecoveryInProgress()`: a standby replaying; no WAL may be written.
+    pub(crate) recovery: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Buffers {
@@ -1958,7 +1960,21 @@ impl Buffers {
             checksums: control.data_checksum_version > 0,
             wal_settings: Default::default(),
             wakeup: Default::default(),
+            recovery: Default::default(),
         }
+    }
+
+    /// Replay's pool on the shared frames (hot standby): each record's
+    /// pages are held (exclusively locked) while it is replayed.
+    pub(crate) fn redo_pool(&self) -> Pool {
+        Pool::new(self.shared().clone(), Default::default(), false, false)
+    }
+
+    /// The WAL from here on (the end of recovery: promotion).
+    pub(crate) fn install_wal(&self, mut w: Wal) {
+        w.settings = self.wal_settings;
+        w.wakeup = self.wakeup.clone();
+        *lk(&self.wal) = Some(w);
     }
 
     fn shared(&self) -> &Arc<Shared> {
@@ -2064,6 +2080,13 @@ impl Buffers {
     ) -> Result<R> {
         let mut g = lk(&self.wal);
         if g.is_none() {
+            if self.recovery.load(Ordering::SeqCst) {
+                // matches xloginsert.c XLogInsert's XLogInsertAllowed check
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cannot make new WAL entries during recovery"
+                ));
+            }
             if !self.shut_down {
                 return Err(error!(
                     sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -2550,7 +2573,7 @@ impl Buffers {
     /// (no WAL to write: [`Self::with_wal`]) leaves the page clean.
     fn no_hint_wal(&self, sh: &Shared, tag: Tag) -> bool {
         sh.checksums
-            && !self.shut_down
+            && (!self.shut_down || self.recovery.load(Ordering::SeqCst))
             && !self.wal_open()
             && sh.needs_wal(&self.smgr, tag.0, tag.1)
     }

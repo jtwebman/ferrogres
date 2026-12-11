@@ -1,0 +1,539 @@
+//! A standby's startup thread and walreceiver (postmaster/startup.c,
+//! access/transam/xlogrecovery.c `WaitForWALToBecomeAvailable`,
+//! replication/walreceiver.c, libpqwalreceiver): the startup thread runs
+//! [`storage::standby::run`] and feeds it WAL from `pg_wal`,
+//! `restore_command` and the walreceiver, which streams from
+//! `primary_conninfo` (a replication connection through `pgclient`) into
+//! `pg_wal` and answers with standby status and hot standby feedback.
+//!
+//! ponytail: the walreceiver writes segments sparse (no zero-filled
+//! XLogFileInit) and marks none `.ready`/`.done` (no archive_mode=always);
+//! it polls its socket every 100 ms.
+
+use crate::Shared;
+use crate::session::log;
+use errors::{PgError, Severity, report, sqlstate};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use storage::Cluster;
+use storage::standby::{self, Hooks, Outcome, WalRcvStatus};
+use storage::xlog::{self, Lsn};
+
+fn hi(l: Lsn) -> u32 {
+    (l >> 32) as u32
+}
+fn lo(l: Lsn) -> u32 {
+    l as u32
+}
+
+fn msg(m: &'static str, args: Vec<errors::Arg>) -> PgError {
+    PgError::new(Severity::Log, sqlstate::SUCCESSFUL_COMPLETION, m, args)
+}
+
+/// Whether the folder is to start in standby mode or archive recovery
+/// (`readRecoverySignalFile`): `Some(standby)`.
+pub fn signal_file(data_dir: &std::path::Path) -> Option<bool> {
+    if data_dir.join(standby::STANDBY_SIGNAL).exists() {
+        Some(true)
+    } else if data_dir.join(standby::RECOVERY_SIGNAL).exists() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// canAcceptConnections during recovery: not before a consistent state
+/// (`CAC_STARTUP`), not at all without hot standby (`CAC_NOTHOTSTANDBY`).
+pub fn refuse_connection(shared: &Shared) -> Option<PgError> {
+    let c = shared.cluster();
+    if !c.in_recovery() {
+        return None;
+    }
+    if !c.recovery.consistent.load(Ordering::SeqCst) {
+        return Some(report!(
+            Fatal,
+            sqlstate::CANNOT_CONNECT_NOW,
+            "the database system is starting up"
+        ));
+    }
+    if !shared.guc().bool("hot_standby") {
+        return Some(
+            report!(
+                Fatal,
+                sqlstate::CANNOT_CONNECT_NOW,
+                "the database system is not accepting connections"
+            )
+            .detail("Hot standby mode is disabled.", vec![]),
+        );
+    }
+    None
+}
+
+/// The startup thread: replay until promotion or shutdown.
+pub fn startup(shared: Arc<Shared>) {
+    let cluster = shared.cluster();
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    shared.stats.set_backend(pid, |b| b.aux = "startup");
+    let mut hooks = Startup {
+        shared: shared.clone(),
+        last_stream: None,
+        restore_failed: None,
+    };
+    let r = standby::run(&cluster, &mut hooks, &mut |e| log(&e));
+    let rec = &cluster.recovery;
+    rec.ended.store(true, Ordering::SeqCst);
+    match r {
+        Ok(Outcome::Promoted(_)) => {
+            shared.catalogs().invalidate_all();
+            log(&msg(
+                "database system is ready to accept connections",
+                vec![],
+            ));
+        }
+        Ok(Outcome::Stopped) => {}
+        Err(mut e) => {
+            e.severity = Severity::Fatal;
+            log(&e);
+            log(&msg(
+                "startup process (PID %d) exited with exit code %d",
+                errors::args![pid, 1],
+            ));
+            log(&msg(
+                "aborting startup due to startup process failure",
+                vec![],
+            ));
+            std::process::exit(1);
+        }
+    }
+}
+
+struct Startup {
+    shared: Arc<Shared>,
+    /// When the last walreceiver was started (`wal_retrieve_retry_interval`).
+    last_stream: Option<Instant>,
+    /// The segment `restore_command` last failed for, and when.
+    restore_failed: Option<(String, Instant)>,
+}
+
+impl Startup {
+    /// `RestoreArchivedFile` of segment `name` into `pg_wal`.
+    fn restore(&mut self, c: &Cluster, name: &str) -> bool {
+        let cmd = self.shared.guc().str("restore_command").to_string();
+        if cmd.is_empty() || c.smgr.file_exists(&format!("pg_wal/{name}")) {
+            return false;
+        }
+        if let Some((n, at)) = &self.restore_failed
+            && n == name
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return false;
+        }
+        let tmp = "pg_wal/RECOVERYXLOG";
+        let _ = c.smgr.remove_file(tmp);
+        let Ok(cmd) = crate::pgarch::replace_placeholders(&cmd, "restore_command", name, tmp)
+        else {
+            return false;
+        };
+        let ok = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .current_dir(c.smgr.root())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok
+            && c.smgr.file_exists(tmp)
+            && c.smgr.rename_file(tmp, &format!("pg_wal/{name}")).is_ok()
+        {
+            log(&msg(
+                "restored log file \"%s\" from archive",
+                errors::args![name.to_string()],
+            ));
+            return true;
+        }
+        self.restore_failed = Some((name.to_string(), Instant::now()));
+        false
+    }
+}
+
+impl Hooks for Startup {
+    fn need_wal(&mut self, pos: Lsn, tli: u32) -> bool {
+        let c = self.shared.cluster();
+        let rec = &c.recovery;
+        loop {
+            if rec.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            // CheckForStandbyTrigger
+            if rec.promote.load(Ordering::SeqCst) || c.smgr.file_exists(standby::PROMOTE_SIGNAL) {
+                rec.promote.store(true, Ordering::SeqCst);
+                log(&msg("received promote request", vec![]));
+                return false;
+            }
+            let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
+            let name = xlog::seg_file_name(tli, pos / seg_size, seg_size);
+            if self.restore(&c, &name) {
+                return true;
+            }
+            if !rec.standby.load(Ordering::SeqCst) {
+                // archive recovery ends with the WAL there is
+                return false;
+            }
+            // the walreceiver, unless running or restarted too recently
+            let g = self.shared.guc();
+            let retry = Duration::from_millis(g.int("wal_retrieve_retry_interval").max(1) as u64);
+            if !g.str("primary_conninfo").is_empty()
+                && rec.walrcv.lock().unwrap().is_none()
+                && self.last_stream.is_none_or(|t| t.elapsed() >= retry)
+            {
+                self.last_stream = Some(Instant::now());
+                let start = pos - pos % seg_size;
+                *rec.walrcv.lock().unwrap() = Some(WalRcvStatus {
+                    status: "starting",
+                    ..Default::default()
+                });
+                let shared = self.shared.clone();
+                let spawned = errors::stack::spawn_server_thread(
+                    "walreceiver",
+                    || {},
+                    move || {
+                        walreceiver(&shared, start, tli);
+                        let c = shared.cluster();
+                        *c.recovery.walrcv.lock().unwrap() = None;
+                        c.recovery.wake();
+                    },
+                );
+                if spawned.is_err() {
+                    *rec.walrcv.lock().unwrap() = None;
+                }
+            }
+            // new WAL may be there now: the caller reads again
+            let before = rec.received.load(Ordering::SeqCst);
+            rec.wait(Duration::from_millis(500));
+            if rec.received.load(Ordering::SeqCst) != before || rec.walrcv.lock().unwrap().is_some()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn replayed(&mut self, _end: Lsn, catalog: bool) {
+        if catalog {
+            self.shared.catalogs().invalidate_all();
+        }
+    }
+
+    fn consistent(&mut self, lsn: Lsn) {
+        log(&msg(
+            "consistent recovery state reached at %X/%08X",
+            errors::args![hi(lsn), lo(lsn)],
+        ));
+        if self.shared.guc().bool("hot_standby") {
+            log(&msg(
+                "database system is ready to accept read-only connections",
+                vec![],
+            ));
+        }
+    }
+}
+
+/// µs since 2000-01-01 (`GetCurrentTimestamp`).
+fn now() -> i64 {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    d.as_micros() as i64 - 946_684_800_000_000
+}
+
+fn be64(b: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// `WalReceiverMain`: stream from `start` (a segment start) on timeline
+/// `tli` until the connection breaks or recovery ends.
+fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
+    let c = shared.cluster();
+    let rec = &c.recovery;
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    shared.stats.set_backend(pid, |b| b.aux = "walreceiver");
+    let g = shared.guc();
+    let conninfo = g.str("primary_conninfo").to_string();
+    let slot = g.str("primary_slot_name").to_string();
+    let set = |f: &dyn Fn(&mut WalRcvStatus)| {
+        if let Some(s) = rec.walrcv.lock().unwrap().as_mut() {
+            f(s)
+        }
+    };
+    set(&|s| {
+        s.pid = pid;
+        s.receive_start_lsn = start;
+        s.receive_start_tli = tli;
+        s.slot_name = slot.clone();
+        s.conninfo = conninfo.clone();
+    });
+    let fatal = |m: &'static str, a: Vec<errors::Arg>| {
+        log(&PgError::new(
+            Severity::Fatal,
+            sqlstate::CONNECTION_FAILURE,
+            m,
+            a,
+        ))
+    };
+    // libpqrcv_connect: replication=true, dbname=replication
+    let mut opts = match pgclient::conninfo::parse(&conninfo) {
+        Ok(o) => o,
+        Err(e) => {
+            fatal(
+                "could not connect to the primary server: %s",
+                errors::args![e],
+            );
+            return;
+        }
+    };
+    let appname = match g.str("cluster_name") {
+        "" => "walreceiver".to_string(),
+        n => n.to_string(),
+    };
+    opts.insert(0, ("fallback_application_name".into(), appname));
+    opts.push(("replication".into(), "true".into()));
+    opts.push(("dbname".into(), "replication".into()));
+    let mut conn = match pgclient::Conn::connect_opts(opts, &|_| None) {
+        Ok(c) => c,
+        Err(e) => {
+            fatal(
+                "could not connect to the primary server: %s",
+                errors::args![e.trim_end().to_string()],
+            );
+            return;
+        }
+    };
+    let host = conn
+        .options
+        .iter()
+        .find(|(k, _)| k == "host")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| "/tmp".into());
+    let port = conn
+        .options
+        .iter()
+        .find(|(k, _)| k == "port")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(5432);
+    set(&|s| {
+        s.sender_host = host.clone();
+        s.sender_port = port;
+    });
+    // IDENTIFY_SYSTEM
+    let r = conn.exec("IDENTIFY_SYSTEM");
+    if !r.ok() || r.rows.len() != 1 || r.fields.len() < 3 {
+        fatal(
+            "could not receive database system identifier and timeline ID from the primary server: %s",
+            errors::args![r.error_message().trim_end().to_string()],
+        );
+        return;
+    }
+    let ours = c.control.system_identifier.to_string();
+    let theirs = r.value(0, 0).unwrap_or("").to_string();
+    if theirs != ours {
+        log(&PgError::new(
+            Severity::Fatal,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "database system identifier differs between the primary and standby",
+            vec![],
+        )
+        .detail(
+            "The primary's identifier is %s, the standby's identifier is %s.",
+            errors::args![theirs, ours],
+        ));
+        return;
+    }
+    let primary_tli: u32 = r.value(0, 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    if primary_tli < tli {
+        log(&PgError::new(
+            Severity::Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "highest timeline %u of the primary is behind recovery timeline %u",
+            errors::args![primary_tli, tli],
+        ));
+        return;
+    }
+    let cmd = match slot.as_str() {
+        "" => format!(
+            "START_REPLICATION {:X}/{:08X} TIMELINE {tli}",
+            hi(start),
+            lo(start)
+        ),
+        s => format!(
+            "START_REPLICATION SLOT \"{s}\" {:X}/{:08X} TIMELINE {tli}",
+            hi(start),
+            lo(start)
+        ),
+    };
+    let r = conn.exec(&cmd);
+    if r.status != pgclient::Status::CopyOut {
+        fatal(
+            "could not start WAL streaming: %s",
+            errors::args![r.error_message().trim_end().to_string()],
+        );
+        return;
+    }
+    log(&msg(
+        "started streaming WAL from primary at %X/%08X on timeline %u",
+        errors::args![hi(start), lo(start), tli],
+    ));
+    set(&|s| {
+        s.status = "streaming";
+        s.received_tli = tli;
+        s.written = start;
+        s.flushed = start;
+    });
+    rec.received_tli.store(tli, Ordering::SeqCst);
+    let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
+    let (mut written, mut flushed) = (start, start);
+    let mut unsynced: Vec<String> = Vec::new();
+    let mut last_recv = Instant::now();
+    let mut last_reply = Instant::now() - Duration::from_secs(3600);
+    let mut last_feedback = Instant::now() - Duration::from_secs(3600);
+    let mut ping_sent = false;
+    let send_reply = |conn: &mut pgclient::Conn, written: Lsn, flushed: Lsn, ask: bool| {
+        let applied = rec.replay_end.load(Ordering::SeqCst);
+        let mut m = vec![b'r'];
+        for v in [written, flushed, applied, now() as u64] {
+            m.extend(v.to_be_bytes());
+        }
+        m.push(ask as u8);
+        conn.put_copy_data(&m)
+    };
+    let err = loop {
+        if rec.stop.load(Ordering::SeqCst)
+            || rec.ended.load(Ordering::SeqCst)
+            || rec.promote.load(Ordering::SeqCst)
+            || shared.shutting_down.load(Ordering::SeqCst)
+        {
+            break None;
+        }
+        if !conn.wait(Duration::from_millis(100)) {
+            break Some(conn.error_message().trim_end().to_string());
+        }
+        if let Some(e) = conn.take_error() {
+            break Some(e.error_message().trim_end().to_string());
+        }
+        let mut reply_now = false;
+        let mut got = false;
+        while let Some(d) = conn.try_copy_data() {
+            got = true;
+            match d.first() {
+                Some(b'w') if d.len() >= 25 => {
+                    let (mut pos, send) = (be64(&d, 1), be64(&d, 17) as i64);
+                    let mut data = &d[25..];
+                    while !data.is_empty() {
+                        let off = pos % seg_size;
+                        let n = data.len().min((seg_size - off) as usize);
+                        let path = format!(
+                            "pg_wal/{}",
+                            xlog::seg_file_name(tli, pos / seg_size, seg_size)
+                        );
+                        if let Err(mut e) = c.smgr.write_at(&path, off, &data[..n]) {
+                            e.severity = Severity::Fatal;
+                            log(&e);
+                            return;
+                        }
+                        if !unsynced.contains(&path) {
+                            unsynced.push(path);
+                        }
+                        pos += n as u64;
+                        data = &data[n..];
+                    }
+                    written = written.max(pos);
+                    set(&|s| {
+                        s.written = written;
+                        s.last_send = send;
+                        s.last_receipt = now();
+                    });
+                }
+                Some(b'k') if d.len() >= 18 => {
+                    let (end, send) = (be64(&d, 1), be64(&d, 9) as i64);
+                    reply_now |= d[17] != 0;
+                    set(&|s| {
+                        s.latest_end = end;
+                        s.latest_end_time = send;
+                        s.last_send = send;
+                        s.last_receipt = now();
+                    });
+                }
+                _ => {}
+            }
+        }
+        if got {
+            last_recv = Instant::now();
+            ping_sent = false;
+        }
+        // XLogWalRcvFlush
+        if written > flushed {
+            for p in unsynced.drain(..) {
+                if let Err(mut e) = c.smgr.sync(&p) {
+                    e.severity = Severity::Fatal;
+                    log(&e);
+                    return;
+                }
+            }
+            flushed = written;
+            set(&|s| s.flushed = flushed);
+            rec.received.store(flushed, Ordering::SeqCst);
+            rec.wake();
+            reply_now = true;
+        }
+        let g = shared.guc();
+        let interval = Duration::from_secs(g.int("wal_receiver_status_interval").max(0) as u64);
+        // XLogWalRcvSendReply: on request, after a flush, or every interval
+        if reply_now || (!interval.is_zero() && last_reply.elapsed() >= interval) {
+            if !send_reply(&mut conn, written, flushed, false) {
+                break Some(conn.error_message().trim_end().to_string());
+            }
+            last_reply = Instant::now();
+        }
+        // XLogWalRcvSendHSFeedback
+        if g.bool("hot_standby_feedback")
+            && (!interval.is_zero() && last_feedback.elapsed() >= interval || reply_now)
+        {
+            let next = c.next_full_xid();
+            let xmin = c.oldest_snapshot_xmin().unwrap_or(next as u32);
+            let epoch = (next >> 32) as u32 - u32::from(xmin > next as u32);
+            let mut m = vec![b'h'];
+            m.extend((now() as u64).to_be_bytes());
+            for v in [xmin, epoch, 0, 0] {
+                m.extend(v.to_be_bytes());
+            }
+            if !conn.put_copy_data(&m) {
+                break Some(conn.error_message().trim_end().to_string());
+            }
+            last_feedback = Instant::now();
+        }
+        // wal_receiver_timeout: ping at half of it, give up at all of it
+        let timeout = g.int("wal_receiver_timeout");
+        if timeout > 0 {
+            let t = Duration::from_millis(timeout as u64);
+            if last_recv.elapsed() >= t {
+                log(&PgError::new(
+                    Severity::Error,
+                    sqlstate::CONNECTION_FAILURE,
+                    "terminating walreceiver due to timeout",
+                    vec![],
+                ));
+                return;
+            }
+            if !ping_sent && last_recv.elapsed() >= t / 2 {
+                ping_sent = true;
+                send_reply(&mut conn, written, flushed, true);
+            }
+        }
+    };
+    if let Some(e) = err {
+        log(&PgError::new(
+            Severity::Fatal,
+            sqlstate::CONNECTION_FAILURE,
+            "could not receive data from WAL stream: %s",
+            errors::args![e],
+        ));
+    }
+}

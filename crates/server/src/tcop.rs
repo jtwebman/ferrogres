@@ -2023,7 +2023,21 @@ impl Session {
     /// and `transaction_deferrable` (commands/variable.c).
     fn check_transaction_setting(&self, name: &str, v: &str) -> Result<(), PgError> {
         let (sub, snap) = (self.xact.is_sub(), self.xact.snapshot_set());
-        query::varcmds::check_transaction_setting(&self.guc, sub, snap, name, v)
+        query::varcmds::check_transaction_setting(&self.guc, sub, snap, name, v)?;
+        // check_transaction_read_only's RecoveryInProgress()
+        let in_recovery = self.shared.cluster().in_recovery();
+        if in_recovery
+            && name.eq_ignore_ascii_case("transaction_read_only")
+            && types::parse_bool(v) == Some(false)
+        {
+            return Err(PgError::new(
+                errors::Severity::Error,
+                errors::sqlstate::ACTIVE_SQL_TRANSACTION,
+                "cannot set transaction read-write mode during recovery",
+                vec![],
+            ));
+        }
+        Ok(())
     }
 
     /// A live portal (one from an ended transaction is gone).

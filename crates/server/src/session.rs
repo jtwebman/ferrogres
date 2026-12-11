@@ -491,6 +491,9 @@ fn run<S: Read + Write>(
     if shared.crashed.load(Ordering::SeqCst) {
         return c.report(&in_recovery());
     }
+    if let Some(e) = crate::walreceiver::refuse_connection(shared) {
+        return c.report(&e);
+    }
     if user.is_empty() {
         return c.report(&report!(
             Fatal,
