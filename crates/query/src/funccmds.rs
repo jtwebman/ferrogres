@@ -128,6 +128,8 @@ pub(crate) struct ExtCx<'a, 'b> {
     exec: Option<&'a crate::exec::ExecCx<'b>>,
     argtypes: &'a [Oid],
     rettype: Oid,
+    /// The call's input collation.
+    collation: Oid,
     funcid: Oid,
     /// The FROM item's column definition list.
     coldefs: &'a [(String, Oid, i32)],
@@ -488,6 +490,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             exec: None,
             argtypes: &[],
             rettype: 0,
+            collation: 0,
             funcid: 0,
             coldefs: &[],
             null_row: None,
@@ -544,6 +547,10 @@ impl<'a, 'b> ExtCx<'a, 'b> {
 
     pub fn set_rettype(&mut self, rettype: Oid) {
         self.rettype = rettype;
+    }
+
+    pub fn set_collation(&mut self, collation: Oid) {
+        self.collation = collation;
     }
 
     /// Roll back the subtransactions the call left open (innermost first).
@@ -770,6 +777,10 @@ impl ext::Cx for ExtCx<'_, '_> {
         self.rettype
     }
 
+    fn input_collation(&self) -> Oid {
+        self.collation
+    }
+
     fn is_rowtype(&self, typ: Oid) -> bool {
         let Some(io) = self.io else { return false };
         let base = io.cat.base_type(typ);
@@ -881,6 +892,13 @@ impl ext::Cx for ExtCx<'_, '_> {
         crate::analyze::format_type_with_typemod(&analyze_cx(io), typ, typmod)
     }
 
+    fn format_type_be(&self, typ: Oid) -> String {
+        match self.io {
+            Some(io) => crate::analyze::format_type_be(io.cat, io.sp, typ),
+            None => "???".into(),
+        }
+    }
+
     fn format_procedure(&self, oid: Oid) -> String {
         match self.io {
             Some(io) => format_procedure(&analyze_cx(io), oid),
@@ -945,6 +963,38 @@ impl ext::Cx for ExtCx<'_, '_> {
         })())
     }
 
+    fn collation_oid(&self, names: &[&str]) -> ext::Result<Oid> {
+        // matches src/backend/catalog/namespace.c get_collation_oid
+        ext::host::result((|| {
+            let io = self.io()?;
+            let (nsps, name) = match *names {
+                [n] => {
+                    let mut v = io.sp.path.clone();
+                    v.push(catalog::PG_CATALOG_NAMESPACE);
+                    (v, n)
+                }
+                [s, n] => (
+                    vec![(io.cat.lookup_explicit_namespace(io.sp, s, false)?).unwrap_or(0)],
+                    n,
+                ),
+                _ => (Vec::new(), names.last().copied().unwrap_or_default()),
+            };
+            for nsp in nsps {
+                for enc in [6, -1] {
+                    if let Some(c) = io.cat.collation_by_name(name, enc, nsp) {
+                        return Ok(c.oid);
+                    }
+                }
+            }
+            Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "collation \"%s\" for encoding \"%s\" does not exist",
+                names.join("."),
+                "UTF8"
+            ))
+        })())
+    }
+
     fn type_info(&self, typ: Oid) -> ext::Result<ext::lang::TypeInfo> {
         ext::host::result((|| {
             let cat = self.io()?.cat;
@@ -960,12 +1010,16 @@ impl ext::Cx for ExtCx<'_, '_> {
                 len: t.typlen,
                 byval: t.typbyval,
                 storage: t.typstorage,
+                align: t.typalign,
+                delim: t.typdelim,
                 defined: t.typisdefined,
                 collation: t.typcollation,
                 base: cat.base_type(typ),
                 relid: t.typrelid,
                 element: cat.element_type(typ),
                 array: t.typarray,
+                range_subtype: cat.get_range_subtype(typ),
+                multirange_range: cat.get_multirange_range(typ),
             })
         })())
     }

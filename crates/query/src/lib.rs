@@ -107,7 +107,7 @@ pub mod exec;
 pub mod explain;
 mod extam;
 mod extension;
-mod extlang;
+pub mod extlang;
 pub(crate) mod fdw;
 mod fkeys;
 mod foreigncmds;

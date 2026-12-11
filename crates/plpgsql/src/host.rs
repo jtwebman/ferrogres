@@ -50,11 +50,3 @@ pub fn res(r: query::spi::SpiResult) -> Res {
         error: r.error,
     }
 }
-
-/// A `text[]` of `items` (`catalog::make_array` takes server datums).
-pub fn text_array(items: &[String]) -> Datum {
-    let elems: Vec<types::Datum> = (items.iter())
-        .map(|a| types::Datum::from_bytes(types::textin(a)))
-        .collect();
-    from_host(&catalog::make_array(25, 0, &elems, -1, b'i'))
-}

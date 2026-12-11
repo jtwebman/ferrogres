@@ -859,6 +859,10 @@ pub trait Cx {
     fn result_type(&self) -> Oid {
         0
     }
+    /// The call's input collation (`PG_GET_COLLATION`); 0: none.
+    fn input_collation(&self) -> Oid {
+        0
+    }
 
     // Types and rows (hstore's `populate_record`/`hstore(record)`).
 
@@ -911,6 +915,10 @@ pub trait Cx {
     fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
         "???".into()
     }
+    /// `format_type_be`: without a typmod (`bpchar` is `character`).
+    fn format_type_be(&self, typ: Oid) -> String {
+        self.format_type(typ, -1)
+    }
     /// `format_procedure`: `name(argtypes)`, schema-qualified when not
     /// visible (the OID as text for no such function).
     fn format_procedure(&self, oid: Oid) -> String {
@@ -932,6 +940,11 @@ pub trait Cx {
     }
     /// PL/pgSQL's `relation%ROWTYPE`: the relation's row type.
     fn relation_rowtype(&self, _relation: &[&str]) -> Result<Oid> {
+        Err(needs_session())
+    }
+    /// `get_collation_oid`: the collation a (qualified) name list means,
+    /// for the database encoding.
+    fn collation_oid(&self, _names: &[&str]) -> Result<Oid> {
         Err(needs_session())
     }
     /// A type's `pg_type` row as a language needs it ("cache lookup

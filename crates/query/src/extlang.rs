@@ -46,7 +46,7 @@ fn proc(cat: &CatalogSnapshot, funcid: Oid) -> Result<&PgProc> {
 }
 
 /// The function as the extension API has it.
-fn proc_view(cat: &CatalogSnapshot, p: &PgProc) -> ext::lang::Proc {
+pub fn proc_view(cat: &CatalogSnapshot, p: &PgProc) -> ext::lang::Proc {
     use ext::lang::{ArgMode, ProcArg, Volatility};
     let types = p.proallargtypes.as_ref().unwrap_or(&p.proargtypes);
     let modes = p.proargmodes.as_deref().unwrap_or_default();
@@ -117,6 +117,40 @@ fn finish<T>(ecx: &ExtCx, r: ext::Result<T>) -> Result<T> {
     let r = ext::host::host_result(r)?;
     end?;
     Ok(r)
+}
+
+// ponytail: bridge while PL/pgSQL moves onto ext::lang (P8-11h); goes with ProcLanguage.
+/// Run `f` with the extension API's view of a call from the executor.
+pub fn with_call_cx<R>(
+    cx: &ExecCx,
+    f: &FnCall,
+    run: impl FnOnce(&dyn ext::Cx) -> ext::Result<R>,
+) -> Result<R> {
+    let mut ecx = ExtCx::language(cx, f.funcid, f.argtypes, f.rettype);
+    ecx.set_nonatomic(f.nonatomic);
+    ecx.set_collation(f.inputcollid);
+    let r = run(&ecx);
+    finish(&ecx, r)
+}
+
+/// Run `f` with the extension API's view of a statement (DO, an event
+/// trigger, a validator: `cat` the catalogs to see, `sql` the statement).
+pub fn with_statement_cx<R>(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    funcid: Oid,
+    sql: Option<&str>,
+    run: impl FnOnce(&dyn ext::Cx) -> ext::Result<R>,
+) -> Result<R> {
+    let spi = Spi::from_ctx(ctx);
+    let io = spi.io(cat);
+    let mut ecx = ExtCx::statement(ctx, &io, funcid);
+    if let Some(sql) = sql {
+        ecx.set_sql(sql);
+    }
+    ecx.set_nonatomic(ctx.session.nonatomic.get());
+    let r = run(&ecx);
+    finish(&ecx, r)
 }
 
 impl ProcLanguage for ExtLanguage {
