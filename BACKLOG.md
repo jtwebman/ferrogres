@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-4c (cascading replication, timeline following), P9-25 (TLS leftovers).
+- In flight: P9-4c (cascading replication, timeline following).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4037,7 +4037,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: recovery/020, pg_resetwal/001 pass; stock tests for commit timestamps and pg_stat_archiver.
 
 ### P9-25 TLS leftovers: passphrase command, SNI, ssl TAP certs
-- status: doing (p9-25)
+- status: done (upstream ssl test certs/CRLs are X.509 v1, rustls-webpki has no switch: regenerated as v3/v2 CRLs by tests/overrides/ssl/gen.sh; scripts/tap.sh now overlays tests/overrides/<suite>/ on a copy of the suite dir. ssl_passphrase_command + _supports_reload (server/tls_key.rs: PKCS#8 PBES2/PBKDF2/AES-CBC via aws-lc-rs, direct dep now); ssl_sni + pg_hosts.conf; client cert failure depth detail; TLS defaults follow ferrogres.allow_classical_crypto given on the command line (on: stock's TLSv1.2 + X25519:prime256v1 boot values; off: TLSv1.3 + ML-KEM), SHOW truthful; ssl_library shows OpenSSL. TAP ssl 438/453 (001 272/272, 002 25/26 RSA-PSS key, 003 20/21 ssl_extension_info, 004 121/134 libpq sends the socket dir as SNI name and rustls rejects non-DNS SNI); all in DEVIATIONS.md)
 - deps: none
 - owns: crates/server/src/tls.rs, tests/overrides (ssl TAP certs)
 - do: from P9-3: ssl_passphrase_command (+ _supports_reload) for encrypted private keys; ssl_sni / pg_hosts.conf (004_sni); upstream's ssl TAP test certs/CRLs are X.509 v1, which rustls refuses (001-003 bail at server start): regenerate as v3 under tests/overrides with a note in DEVIATIONS.md, or see whether rustls/webpki can be configured to accept v1; ssl_library shows "OpenSSL"; WASM build of the TLS provider unverified (feature off there is fine).
@@ -4116,6 +4116,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-25: ssl TAP suite runs (438/453), passphrase command, ssl_sni; TLS defaults follow the classical-crypto flag.
 - 2026-12-11 P9-5b: point-in-time recovery: recovery targets + actions, timeline 'latest', pg_create_restore_point; TAP recovery/003 15/15.
 - 2026-12-11 P9-26: WAIT FOR LSN (PG19), so the TAP harness's wait_for_catchup works on our standbys.
 - 2026-12-11 P9-15: synchronous_commit=off with a WAL writer and the clog hint-bit rule, wal_compression pglz/lz4/zstd, wal_sync_method.
