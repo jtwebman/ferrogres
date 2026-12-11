@@ -564,6 +564,17 @@ pub fn run(
     // or the first XLOG_RUNNING_XACTS.
     let mut latest = (redo.next_xid as u32).wrapping_sub(1);
     let mut initialized = ckpt.op() == xlog::XLOG_CHECKPOINT_SHUTDOWN;
+    // StandbyRecoverPreparedTransactions: the prepared transactions run
+    // for hot standby snapshots until their COMMIT/ROLLBACK PREPARED (else
+    // a reader takes their rows for aborted and hints them so)
+    for (_, state, _) in &redo.twophase {
+        if let Some(s) = crate::twophase::State::parse(state) {
+            for x in std::iter::once(s.xid).chain(s.subxids) {
+                let mut l = x.wrapping_sub(1);
+                c.known_assigned_add(&mut l, x);
+            }
+        }
+    }
     let min_recovery = u64_at(&control.raw, 144).max(ckpt.end);
     let mut backup = crate::backup::BackupEnd::from_control(&control.raw);
     let (mut pos, mut prev) = if control.redo < control.checkpoint {
