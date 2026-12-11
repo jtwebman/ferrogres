@@ -345,6 +345,7 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
     let mut latest = (redo.next_xid as u32).wrapping_sub(1);
     let mut initialized = ckpt.op() == xlog::XLOG_CHECKPOINT_SHUTDOWN;
     let min_recovery = u64_at(&control.raw, 144).max(ckpt.end);
+    let mut backup = crate::backup::BackupEnd::from_control(&control.raw);
     let (mut pos, mut prev) = if control.redo < control.checkpoint {
         (control.redo, None)
     } else {
@@ -368,14 +369,17 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
     rec.replay_end.store(pos, Ordering::SeqCst);
     let mut last = ckpt.lsn;
     let mut consistent = false;
-    let check_consistent = |at: Lsn, consistent: &mut bool, hooks: &mut dyn Hooks| {
-        if !*consistent && at >= min_recovery {
+    let check_consistent = |at: Lsn,
+                            consistent: &mut bool,
+                            backup: &crate::backup::BackupEnd,
+                            hooks: &mut dyn Hooks| {
+        if !*consistent && !backup.pending() && at >= min_recovery {
             *consistent = true;
             rec.consistent.store(true, Ordering::SeqCst);
             hooks.consistent(at);
         }
     };
-    check_consistent(pos, &mut consistent, hooks);
+    check_consistent(pos, &mut consistent, &backup, hooks);
     let mut ids = (redo.next_xid, redo.next_oid);
     let started = std::time::Instant::now();
     let promoted = loop {
@@ -414,6 +418,9 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
         }
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
+        if backup.replayed(&r, log) {
+            c.reached_end_of_backup(r.end, tli)?;
+        }
         let mut catalog = false;
         if let Some((xids, ts, commit)) = redo.ended.take() {
             c.known_assigned_end(&xids);
@@ -471,12 +478,13 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
             }
             c.restartpoint(false)?;
         }
-        check_consistent(r.end, &mut consistent, hooks);
+        check_consistent(r.end, &mut consistent, &backup, hooks);
         hooks.replayed(r.end, catalog);
     };
     if !promoted {
         return Ok(Outcome::Stopped);
     }
+    backup.check_end()?;
     log(report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,

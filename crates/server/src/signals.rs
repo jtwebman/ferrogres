@@ -3,7 +3,7 @@
 //! rules apply, because no code runs inside a signal handler. Also
 //! [`process_alive`] for the lock file, and [`wait_readable`] for a
 //! session's idle wait.
-// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0), kill(self) and poll on two fds; no input data to fuzz.
+// unsafe-ffi-only: libc calls on a local sigset, kill(pid, 0), kill(self), umask and poll on two fds; no input data to fuzz.
 
 use std::io;
 
@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn sigwait(set: *const Signals, sig: *mut i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn umask(mask: ModeT) -> ModeT;
     fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
 }
 
@@ -78,6 +79,17 @@ pub fn wait_readable(a: i32, b: i32, ms: i32) -> io::Result<(bool, bool)> {
             return Err(e);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+type ModeT = u32;
+#[cfg(not(target_os = "linux"))]
+type ModeT = u16; // macOS and the BSDs
+
+/// `umask`: the permission bits new files and folders lose.
+pub fn set_umask(mask: u32) {
+    // SAFETY: takes and returns a number only.
+    unsafe { umask(mask as ModeT) };
 }
 
 /// Whether process `pid` exists (`kill(pid, 0)`). No permission to signal

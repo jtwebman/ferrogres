@@ -51,7 +51,7 @@ pub enum Command {
     IdentifySystem,
     ReadReplicationSlot(String),
     Show(String),
-    BaseBackup,
+    BaseBackup(Vec<(String, OptVal)>),
     CreateSlot {
         name: String,
         temporary: bool,
@@ -308,10 +308,11 @@ impl P {
             "READ_REPLICATION_SLOT" => Command::ReadReplicationSlot(self.var_name()?),
             "SHOW" => Command::Show(self.var_name()?),
             "BASE_BACKUP" => {
+                let mut options = Vec::new();
                 if self.ch(b'(') {
-                    self.generic_options()?;
+                    options = self.generic_options()?;
                 }
-                Command::BaseBackup
+                Command::BaseBackup(options)
             }
             "CREATE_REPLICATION_SLOT" => {
                 let name = self.ident()?;

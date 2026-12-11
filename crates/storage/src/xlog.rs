@@ -606,7 +606,9 @@ impl Wal {
                 let (code, m) = crate::smgr::file_error(&e);
                 error!(code, "could not open file \"%s\": %m", &path, m)
             })?;
-        if n != buf.len() {
+        // a segment the walreceiver wrote sparse ends early: the rest
+        // reads as zeros, as in a zero-filled one
+        if n == 0 {
             return Err(bad_wal(page));
         }
         Ok(buf)

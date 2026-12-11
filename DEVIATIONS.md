@@ -249,3 +249,19 @@ only":
 - **TAP `src/test/ssl`** (PG_TEST_EXTRA=ssl): its PKI is X.509 v1
   certificates and v1 CRLs and an encrypted key, so most of 001-003 bail out
   at server start; 004_sni needs ssl_sni.
+
+## BASE_BACKUP: no server-side compression, no page checksum verification (P9-5a)
+
+`BASE_BACKUP ... COMPRESSION 'gzip'|'lz4'|'zstd'` (pg_basebackup
+`--compress server-*`) validates the compression detail like a stock build
+with all three libraries, then fails with stock's message for a build
+without the library ("invalid compression specification: this build does
+not support compression with gzip"). Client-side compression
+(`--compress client-*`, `-z`) works: pg_basebackup does it.
+
+We don't write page checksums, so the backup doesn't verify them:
+`VERIFY_CHECKSUMS` is accepted and ignored, and corrupted pages give no
+"checksum verification failed" WARNING. `INCREMENTAL` fails as on a stock
+server with `summarize_wal = off`; `UPLOAD_MANIFEST` is not implemented.
+
+No expected-file overrides.

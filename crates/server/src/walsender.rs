@@ -9,7 +9,7 @@
 //! `poll` on the client socket and that pipe until there is more to send.
 //!
 //! ponytail: physical only (replication=database runs plain SQL, P9-6);
-//! no BASE_BACKUP (P9-5), no synchronous replication (synchronous_standby_names
+//! no synchronous replication (synchronous_standby_names
 //! is ignored, sync_state is always "async"), no cascading (we are never a
 //! standby yet).
 
@@ -97,6 +97,8 @@ struct Sender {
     shared: Arc<Shared>,
     cluster: Arc<Cluster>,
     pid: i32,
+    /// The session user's pg_authid oid.
+    role: u32,
     guc: Guc,
     wake_rx: UnixStream,
     /// The config reload ([`Shared::reloads`]) `guc` has seen.
@@ -173,6 +175,7 @@ pub(crate) fn run<S: Read + Write>(
         shared: shared.clone(),
         cluster,
         pid,
+        role,
         guc,
         wake_rx: rx,
         reloads,
@@ -463,7 +466,16 @@ fn exec_command<S: Read + Write>(
             "DROP_REPLICATION_SLOT"
         }
         Command::AlterSlot(_) => return Err(not_yet("ALTER_REPLICATION_SLOT")),
-        Command::BaseBackup => return Err(not_yet("BASE_BACKUP")),
+        Command::BaseBackup(options) => {
+            // bbsink_server_new's check, for TARGET 'server'
+            let may_write = || {
+                let cat = s.shared.catalogs().shared()?;
+                Ok(cat.has_privs_of_role(s.role, catalog::ROLE_PG_WRITE_SERVER_FILES))
+            };
+            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &options, &may_write)?;
+            s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
+            "BASE_BACKUP"
+        }
         Command::UploadManifest => return Err(not_yet("UPLOAD_MANIFEST")),
         Command::StartReplication { logical: true, .. } => {
             return Err(not_yet("START_REPLICATION ... LOGICAL"));

@@ -12277,6 +12277,245 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-5a: stock pg_basebackup of our primary (BASE_BACKUP): plain with
+/// streamed WAL and -R, and tar with fetched WAL and SHA256 manifest
+/// checksums, both pass pg_verifybackup; the plain one starts (as ours)
+/// from its backup_label as a standby that streams and serves new rows.
+#[test]
+fn base_backup_standby() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "create table r (a int)",
+        "-c",
+        "insert into r select generate_series(1, 100)",
+    ]);
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |prog: &str, args: &[&str]| {
+        let out = Command::new(bin.join(prog)).args(args).output().unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{prog}: {s}");
+        s
+    };
+    let (host, port) = (ours.dir.display().to_string(), ours.port.to_string());
+    let data = dir.join("data").display().to_string();
+    let conn = ["-h", &host, "-p", &port, "-U", "postgres"];
+    run(
+        "pg_basebackup",
+        &[
+            &conn[..],
+            &["-D", &data, "-X", "stream", "-R", "-c", "fast", "-P"],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        run("pg_verifybackup", &[&data]),
+        "backup successfully verified\n"
+    );
+    let tar = dir.join("tar").display().to_string();
+    run(
+        "pg_basebackup",
+        &[
+            &conn[..],
+            &[
+                "-D",
+                &tar,
+                "-Ft",
+                "-X",
+                "fetch",
+                "--manifest-checksums=SHA256",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        run("pg_verifybackup", &["-n", &tar]),
+        "backup successfully verified\n"
+    );
+    let auto = std::fs::read_to_string(dir.join("data/postgresql.auto.conf")).unwrap();
+    assert!(auto.contains("primary_conninfo = '"), "{auto}");
+    assert!(dir.join("data/standby.signal").exists());
+    let mut standby = Server {
+        bin: bin.clone(),
+        dir,
+        port: free_port(),
+        child: None,
+    };
+    standby.child = Some(spawn_ours(&standby));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while standby.psql(&["-At", "-c", "select 1"]) != "1\n" {
+        let log = std::fs::read_to_string(standby.dir.join("ferro.log")).unwrap_or_default();
+        assert!(Instant::now() < deadline, "standby did not start: {log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ours.psql(&["-c", "insert into r select generate_series(101, 200)"]);
+    poll_until(&standby, "select count(*), sum(a) from r", "200|20100\n");
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select pg_is_in_recovery(), status from pg_stat_wal_receiver"
+        ]),
+        "t|streaming\n"
+    );
+    let log = std::fs::read_to_string(standby.dir.join("ferro.log")).unwrap();
+    for l in [
+        "LOG:  starting backup recovery with redo LSN 0/",
+        "LOG:  entering standby mode",
+        "LOG:  completed backup recovery with redo LSN 0/",
+        "LOG:  consistent recovery state reached at 0/",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+    assert!(standby.dir.join("data/backup_label.old").exists());
+    assert!(!standby.dir.join("data/backup_label").exists());
+}
+
+/// P9-5a: the low-level API: pg_backup_start/pg_backup_stop in one
+/// session around a copy of the running folder; the copy with the
+/// returned backup_label and the WAL up to the backup's end starts and
+/// has every row; one without the WAL past pg_backup_stop stops with
+/// stock's FATAL; a session that leaves mid-backup gets stock's WARNING.
+#[test]
+fn low_level_backup() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    // again, logging to ferro.log
+    stop(&bin, &mut ours);
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    let tag = next_tag();
+    let copy = |n: u8| PathBuf::from(format!("/tmp/fgst-{}-{tag}{}", std::process::id(), n));
+    let (c1, c2) = (copy(1), copy(2));
+    for c in [&c1, &c2] {
+        let _ = std::fs::remove_dir_all(c);
+        std::fs::create_dir_all(c).unwrap();
+    }
+    let src = ours.dir.join("data").display().to_string();
+    let label = c1.join("label").display().to_string();
+    let got = ours.psql(&[
+        "-At",
+        "-c",
+        "create table r (a int)",
+        "-c",
+        "insert into r select generate_series(1, 100)",
+        "-c",
+        "select pg_backup_stop()",
+        "-c",
+        "select pg_backup_start('low', true) > '0/0'",
+        "-c",
+        "select pg_backup_start('again')",
+        "-c",
+        "insert into r select generate_series(101, 200)",
+        "-c",
+        &format!("\\! cp -R {src} {}/data", c1.display()),
+        "-c",
+        &format!("\\! cp -R {src} {}/data", c2.display()),
+        "-c",
+        "insert into r select generate_series(201, 300)",
+        "-c",
+        &format!("\\o {label}"),
+        "-c",
+        "select labelfile from pg_backup_stop()",
+        "-c",
+        "\\o",
+        "-c",
+        "select pg_backup_stop(false)",
+    ]);
+    assert_eq!(
+        got,
+        "CREATE TABLE\n\
+         INSERT 0 100\n\
+         t\n\
+         INSERT 0 100\n\
+         INSERT 0 100\n\
+         ERROR:  backup is not in progress\n\
+         HINT:  Did you call pg_backup_start()?\n\
+         ERROR:  a backup is already in progress in this session\n\
+         NOTICE:  WAL archiving is not enabled; you must ensure that all required WAL segments are copied through other means to complete the backup\n\
+         ERROR:  backup is not in progress\n\
+         HINT:  Did you call pg_backup_start()?\n"
+    );
+    let text = std::fs::read_to_string(&label).unwrap();
+    assert!(text.starts_with("START WAL LOCATION: 0/"), "{text}");
+    assert!(
+        text.contains("\nBACKUP METHOD: streamed\nBACKUP FROM: primary\nSTART TIME: ")
+            && text.contains("\nLABEL: low\nSTART TIMELINE: 1\n"),
+        "{text}"
+    );
+    for c in [&c1, &c2] {
+        std::fs::write(
+            c.join("data/backup_label"),
+            text.trim_end().to_string() + "\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(c.join("data/postmaster.pid"));
+    }
+    // c1 gets the WAL written since its copy (the backup's end included)
+    for e in std::fs::read_dir(ours.dir.join("data/pg_wal")).unwrap() {
+        let e = e.unwrap();
+        if e.file_name().to_string_lossy().starts_with('0') {
+            std::fs::copy(e.path(), c1.join("data/pg_wal").join(e.file_name())).unwrap();
+        }
+    }
+    let mut s1 = Server {
+        bin: bin.clone(),
+        dir: c1,
+        port: free_port(),
+        child: None,
+    };
+    s1.child = Some(spawn_ours(&s1));
+    poll_until(&s1, "select count(*), sum(a) from r", "300|45150\n");
+    let log = std::fs::read_to_string(s1.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("LOG:  completed backup recovery with redo LSN 0/"),
+        "{log}"
+    );
+    // c2 lacks the end of the backup
+    let s2 = Server {
+        bin: bin.clone(),
+        dir: c2,
+        port: free_port(),
+        child: None,
+    };
+    let st = spawn_ours(&s2).wait().unwrap();
+    assert!(!st.success());
+    let log = std::fs::read_to_string(s2.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("FATAL:  WAL ends before end of online backup\n")
+            && log.contains(
+                "HINT:  All WAL generated while online backup was taken must be available at recovery.\n"
+            ),
+        "{log}"
+    );
+    // a session leaving mid-backup
+    assert_eq!(
+        ours.psql(&["-At", "-c", "select pg_backup_start('left') > '0/0'"]),
+        "t\n"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+        if log.contains(
+            "WARNING:  aborting backup due to backend exiting before pg_backup_stop was called",
+        ) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// P9-4b: our standby of a stock primary (the WAL format is shared):
 /// stock's rows, DDL and commits replay here and read through hot standby.
 #[test]

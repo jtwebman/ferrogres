@@ -7,6 +7,7 @@
 
 mod auth;
 mod autovacuum;
+mod basebackup;
 mod classical;
 mod clientenc;
 mod dbcommands;
@@ -514,6 +515,11 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
     };
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
+    // checkDataDir: files get the folder's group access, never other's
+    if let Ok(m) = std::fs::metadata(&data_dir) {
+        let group = m.permissions().mode() & 0o040 != 0;
+        signals::set_umask(if group { 0o027 } else { 0o077 });
+    }
     let lock = LockFile::create(&data_dir, &guc)?;
     // SysLogger_Start, after the lock file: the log goes to the collector's files
     logger.init(&guc, &data_dir)?;
@@ -896,6 +902,7 @@ fn startup(
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc, log);
     let recovery = walreceiver::signal_file(data_dir);
+    storage::backup::read_backup_label(&storage::Smgr::new(data_dir), &mut |m| log(&m))?;
     let cluster = Arc::new(match recovery {
         Some(standby) => Cluster::open_recovery(data_dir, wal, nbuffers, standby)?,
         None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,

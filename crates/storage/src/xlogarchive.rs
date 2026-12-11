@@ -59,6 +59,20 @@ pub fn check_done(smgr: &Smgr, xlog: &str, mode: u8) -> bool {
     false
 }
 
+/// `XLogArchiveIsBusy`: is `xlog` still waiting for the archiver? Not
+/// if it is archived or gone.
+pub fn is_busy(smgr: &Smgr, xlog: &str) -> bool {
+    let done = |s: &Smgr| s.file_exists(&status_path(xlog, ".done"));
+    if done(smgr) {
+        return false;
+    }
+    if smgr.file_exists(&status_path(xlog, ".ready")) {
+        return true;
+    }
+    // the archiver may just have finished
+    !done(smgr) && segment_exists(smgr, xlog)
+}
+
 /// `XLogArchiveCleanup`: the segment is gone, so are its status files.
 pub fn cleanup(smgr: &Smgr, xlog: &str) {
     let _ = smgr.remove_file(&status_path(xlog, ".done"));

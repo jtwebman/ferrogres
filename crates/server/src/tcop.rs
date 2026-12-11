@@ -1472,6 +1472,14 @@ impl Session {
 
     pub fn end_session(&mut self) {
         self.disarm_all();
+        // xlog.c do_pg_abort_backup
+        if self.query.backup.borrow_mut().take().is_some() {
+            self.log.log(&errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "aborting backup due to backend exiting before pg_backup_stop was called"
+            ));
+        }
         if !self.query.may_have_temp() {
             return;
         }
