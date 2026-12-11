@@ -234,6 +234,33 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     .map(|v| text(v.into_bytes())),
             ),
         }),
+        // matches src/backend/commands/collationcmds.c pg_database_collation_actual_version
+        "pg_database_collation_actual_version" => Scalar(|cx, a| {
+            let Some(oid) = a[0].as_ref().map(|d| d.as_oid()) else {
+                return Ok(None);
+            };
+            let Some(d) = cx.io.cat.database(oid) else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "database with OID %u does not exist", oid
+                ));
+            };
+            let loc = match d.datlocprovider {
+                b'c' => d.datcollate.clone(),
+                _ => d.datlocale.clone().unwrap_or_default(),
+            };
+            let v = crate::collationcmds::actual_version(cx.io.cat, d.datlocprovider, &loc)?;
+            Ok(v.map(|v| text(v.into_bytes())))
+        }),
+        // ponytail: imports nothing yet (stock: `locale -a` and ICU's
+        // locales, 1282 collations on macOS); P9-7 follow-up
+        "pg_import_system_collations" => Scalar(|_, _| Ok(Some(Datum::from_i32(0)))),
+        // matches src/backend/catalog/catalog.c pg_stop_making_pinned_objects
+        // (only a standalone backend may: initdb)
+        "pg_stop_making_pinned_objects" => Scalar(|cx, _| {
+            cx.env()?.xact.cluster().stop_generating_pinned_oids()?;
+            Ok(Some(Datum::ByVal(0)))
+        }),
         // matches src/backend/utils/adt/misc.c pg_collation_for
         "pg_collation_for" => Scalar(|cx, _| {
             let typ = cx.argtypes[0];

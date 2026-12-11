@@ -1550,6 +1550,7 @@ pub(crate) fn create_relation_ext(
             .collect(),
         kind,
         am,
+        allow_anyarray: ctx.guc.guc().bool("allow_system_table_mods"),
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
     if of_type != 0 {

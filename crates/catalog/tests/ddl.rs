@@ -275,6 +275,7 @@ fn create_and_drop_like_stock() {
         inherited_not_nulls: Vec::new(),
         kind: b'r',
         am: 2,
+        allow_anyarray: false,
     };
 
     // 1. Create the twins and fill one; committed.

@@ -154,6 +154,7 @@ pub(crate) fn create(
         reserved_constraint_names: Vec::new(),
         kind: b'm',
         am: crate::utility::relation_am(cat, ctx, into.access_method.as_deref(), b'm', None)?,
+        allow_anyarray: ctx.guc.guc().bool("allow_system_table_mods"),
     };
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
     let refs = crate::view::query_references(cat, &q)?;

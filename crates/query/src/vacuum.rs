@@ -759,6 +759,10 @@ fn exec_vacuum_inner(
             if r.relpersistence == b't' && others_temp(cat, ctx, relid) {
                 continue;
             }
+            // analyze_rel: "We can ANALYZE any table except pg_statistic"
+            if relid == 2619 {
+                continue;
+            }
             if !va_cols.is_empty() {
                 validate_va_cols(cat, relid, &r.relname, va_cols)?;
             }

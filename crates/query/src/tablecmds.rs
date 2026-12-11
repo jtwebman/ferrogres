@@ -4261,6 +4261,7 @@ pub(crate) fn create_table_as(
         reserved_constraint_names: Vec::new(),
         kind: b'r',
         am: crate::utility::relation_am(cat, ctx, into.access_method.as_deref(), b'r', None)?,
+        allow_anyarray: ctx.guc.guc().bool("allow_system_table_mods"),
     };
     crate::utility::check_on_commit(into.on_commit, persistence)?;
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;

@@ -121,6 +121,9 @@ pub struct CreateTable {
     pub kind: u8,
     /// `relam`: the table access method (0 for relations without one).
     pub am: Oid,
+    /// `anyarray` columns are allowed (`CHKATYPE_ANYARRAY`, with
+    /// `allow_system_table_mods`: system_views.sql's pg_stats).
+    pub allow_anyarray: bool,
 }
 
 /// `pg_class.reloptions` / `attoptions` from `name=value` items.
@@ -880,7 +883,7 @@ impl CatalogSnapshot {
                     "cache lookup failed for type %u", col.typid
                 )
             })?;
-            if t.typtype == b'p' {
+            if t.typtype == b'p' && !(def.allow_anyarray && col.typid == 2277) {
                 // format_type_be: an array type is "element[]"
                 let shown = match self.typ(t.typelem) {
                     Some(e) if t.typelem != 0 && t.typname.starts_with('_') => {

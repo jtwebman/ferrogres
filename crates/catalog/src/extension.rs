@@ -183,6 +183,9 @@ impl CatalogSnapshot {
             .namespace
             .iter()
             .map(|n| (PG_NAMESPACE, n.oid, 0))
+            // a function in pg_catalog may depend only on pinned objects
+            // (plpgsql's handlers, made by initdb): no pg_depend row
+            .chain(self.rows.proc.iter().map(|p| (1255, p.oid, 0)))
             .collect();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
             let v = t?.deform(x.cluster(), self, &desc)?;
@@ -216,6 +219,7 @@ impl CatalogSnapshot {
             | 2605
             | 3576
             | 3456
+            | 2612
             | PG_CONVERSION
             | PG_AM
             | 3600..=3602
@@ -255,13 +259,15 @@ impl CatalogSnapshot {
                 found.push((class, id, 0));
             }
         }
-        // schemas record no pg_depend row of their own
-        for n in &self.rows.namespace {
-            if !before.contains(&(PG_NAMESPACE, n.oid, 0))
-                && !members.contains(&(PG_NAMESPACE, n.oid))
-                && seen.insert((PG_NAMESPACE, n.oid, 0))
+        // schemas record no pg_depend row of their own; nor may functions
+        let objs = (self.rows.namespace.iter().map(|n| (PG_NAMESPACE, n.oid)))
+            .chain(self.rows.proc.iter().map(|p| (1255, p.oid)));
+        for (class, id) in objs {
+            if !before.contains(&(class, id, 0))
+                && !members.contains(&(class, id))
+                && seen.insert((class, id, 0))
             {
-                found.push((PG_NAMESPACE, n.oid, 0));
+                found.push((class, id, 0));
             }
         }
         let w = Writer { snap: self, x };

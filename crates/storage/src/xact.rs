@@ -361,13 +361,26 @@ impl Cluster {
 
     /// `StopGeneratingPinnedObjectIds`: OIDs from here on are at least
     /// `FirstUnpinnedObjectId` (initdb, after the objects it pins).
-    // matches src/backend/access/transam/varsup.c StopGeneratingPinnedObjectIds
-    pub fn stop_generating_pinned_oids(&self) {
+    // matches src/backend/access/transam/varsup.c StopGeneratingPinnedObjectIds, SetNextObjectId
+    pub fn stop_generating_pinned_oids(&self) -> Result<()> {
         let mut st = self.transam.lock();
-        if st.next_oid < FIRST_UNPINNED_OBJECT_ID {
-            st.next_oid = FIRST_UNPINNED_OBJECT_ID;
-            st.oid_count = 0;
+        if !st.standalone {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cannot advance OID counter anymore"
+            ));
         }
+        if st.next_oid > FIRST_UNPINNED_OBJECT_ID {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "too late to advance OID counter to %u, it is now %u",
+                FIRST_UNPINNED_OBJECT_ID,
+                st.next_oid
+            ));
+        }
+        st.next_oid = FIRST_UNPINNED_OBJECT_ID;
+        st.oid_count = 0;
+        Ok(())
     }
 
     /// `GetXLogInsertRecPtr`, which upstream uses as the attribute version

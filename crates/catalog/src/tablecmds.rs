@@ -1907,7 +1907,13 @@ impl CatalogSnapshot {
     /// a TOAST table if the table has none and now needs one.
     pub fn ensure_toast(&self, x: &Transaction, relid: Oid) -> Result<Option<CatalogSnapshot>> {
         let rel = self.rel_row(relid)?.clone();
-        if rel.reltoastrelid != 0 || !self.needs_toast(relid) {
+        // toasting.c needs_toast_table: never a shared relation or a
+        // catalog (IsCatalogRelationOid) after bootstrap
+        if rel.reltoastrelid != 0
+            || rel.relisshared
+            || relid < storage::xact::FIRST_UNPINNED_OBJECT_ID
+            || !self.needs_toast(relid)
+        {
             return Ok(None);
         }
         let backend = self.locator(x.cluster(), relid)?.backend;

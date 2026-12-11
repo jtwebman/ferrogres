@@ -217,7 +217,9 @@ pub fn main(args: &[String], libraries: Arc<ext::Libraries>) -> Result<()> {
         g.bool("track_commit_timestamp") as u32,
     ];
     storage::xlog::bootstrap(&smgr, seg_size, checksums, params)?;
-    smgr.create_dir("base/1")?;
+    if !smgr.dir_exists("base/1") {
+        smgr.create_dir("base/1")?;
+    }
     let wal = storage::xlog::WalSettings::default();
     let cluster = Arc::new(Cluster::startup(&data_dir, wal, 1024, &mut |_| {})?);
     cluster.set_standalone();
