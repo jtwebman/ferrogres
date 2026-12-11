@@ -157,7 +157,34 @@ pub fn startup(shared: Arc<Shared>) {
     };
     // checked at server start
     let targets = recovery_targets(&shared.guc()).unwrap_or_default();
-    let r = standby::run(&cluster, &mut hooks, &targets, &mut |e| log(&e));
+    // validateRecoveryParameters: where WAL comes from
+    let (no_conninfo, no_restore) = {
+        let g = shared.guc();
+        (
+            g.str("primary_conninfo").is_empty(),
+            g.str("restore_command").is_empty(),
+        )
+    };
+    let r = if !cluster.recovery.standby.load(Ordering::SeqCst) && no_restore {
+        Err(report!(
+            Fatal,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "must specify \"restore_command\" when standby mode is not enabled"
+        ))
+    } else {
+        if no_conninfo && no_restore {
+            log(&report!(
+                Warning,
+                sqlstate::WARNING,
+                "specified neither \"primary_conninfo\" nor \"restore_command\""
+            )
+            .hint(
+                "The database server will regularly poll the pg_wal subdirectory to check for files placed there.",
+                vec![],
+            ));
+        }
+        standby::run(&cluster, &mut hooks, &targets, &mut |e| log(&e))
+    };
     let rec = &cluster.recovery;
     rec.ended.store(true, Ordering::SeqCst);
     match r {

@@ -12985,7 +12985,7 @@ fn pitr_errors_match_stock() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = both(&bin);
+    let (mut stock, mut ours) = both(&bin);
     let run = |s: &Server| {
         let mut out = s.psql(&[
             "-At",
@@ -13056,6 +13056,18 @@ fn pitr_errors_match_stock() {
         out
     };
     assert_eq!(run(&ours), run(&stock));
+    // no restore points at wal_level minimal
+    let mut got = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = minimal\nmax_wal_senders = 0\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+        got.push(s.psql(&["-At", "-c", "select pg_create_restore_point('a')"]));
+    }
+    assert_eq!(got[1], got[0]);
 }
 
 /// P9-4b: our standby of a stock primary (the WAL format is shared):

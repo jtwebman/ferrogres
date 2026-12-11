@@ -551,6 +551,23 @@ pub fn run(
             tli = u32_at(&r.main, 8);
             rec.replay_tli.store(tli, Ordering::SeqCst);
         }
+        // xlog.c CheckRequiredParameterValues after an
+        // XLOG_PARAMETER_CHANGE: not through WAL of wal_level minimal
+        if r.rmid == RM_XLOG_ID && r.op() == 0x60 && u32_at(&r.main, 20) == 0 {
+            return Err(report!(
+                Fatal,
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "WAL was generated with \"wal_level=minimal\", cannot continue recovering"
+            )
+            .detail(
+                "This happens if you temporarily set \"wal_level=minimal\" on the server.",
+                vec![],
+            )
+            .hint(
+                "Use a backup taken after setting \"wal_level\" to higher than \"minimal\".",
+                vec![],
+            ));
+        }
         if backup.replayed(&r, log) {
             c.reached_end_of_backup(r.end, tli)?;
         }

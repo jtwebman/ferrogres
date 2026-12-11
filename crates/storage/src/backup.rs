@@ -144,7 +144,7 @@ impl Cluster {
     }
 
     /// `XLogIsNeeded()`: wal_level replica or logical.
-    pub fn wal_level_ok(&self) -> Result<bool> {
+    fn wal_level_ok(&self) -> Result<bool> {
         Ok(self.buffers.with_wal(false, |w, _| Ok(w.wal_level()))? >= 1)
     }
 

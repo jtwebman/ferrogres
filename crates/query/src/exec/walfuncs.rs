@@ -228,7 +228,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let env = cx.env()?;
             let c = env.xact.cluster();
             check_not_recovery(c)?;
-            if !c.wal_level_ok()? {
+            if env.guc.guc().enum_str("wal_level") == "minimal" {
                 return Err(error!(
                     sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     "WAL level not sufficient for creating a restore point"
