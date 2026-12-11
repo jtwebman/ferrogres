@@ -21,6 +21,7 @@
 pub mod comp;
 pub mod exec;
 pub mod gram;
+pub(crate) mod host;
 pub mod nodes;
 pub mod scanner;
 
@@ -301,7 +302,8 @@ impl ProcLanguage for Plpgsql {
         };
         let func = compiled(&spi, cat, p, f, false)?;
         spi.nonatomic.set(f.nonatomic);
-        exec::exec_function(&func, spi, args, set)
+        let (rows, more) = exec::exec_function(&func, spi, host::from_host_row(&args), set)?;
+        Ok((rows.iter().map(|r| host::to_host_row(r)).collect(), more))
     }
 
     fn validate(
@@ -388,7 +390,7 @@ impl ProcLanguage for Plpgsql {
             nonatomic: false,
         };
         let func = compiled(&spi, cat, p, &call, true)?;
-        exec::exec_trigger(&func, spi, t)
+        exec::exec_trigger(&func, spi, t).map(|r| r.map(|r| host::to_host_row(&r)))
     }
 }
 
