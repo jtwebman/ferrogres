@@ -74,3 +74,14 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt LEFT JOIN LATERAL (SELECT a
 EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, p FROM wt LEFT JOIN wp p ON wt.k = p.a;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, u FROM wt LEFT JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, u FROM wt LEFT JOIN LATERAL unnest(ARRAY[wt.k, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a + 1;
+-- inner joins: the members compute the parent's whole row
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ON wt.k = ss.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, p FROM wt JOIN wp p ON wt.k = p.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT p FROM wp p WHERE a > 3;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt JOIN (SELECT a, b FROM wa WHERE a > 5 UNION SELECT a, b FROM wb) ss ON wt.k = ss.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt JOIN (SELECT DISTINCT a, b FROM wa WHERE a > 5) ss ON wt.k = ss.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, u FROM wt JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a;
+SELECT wt.k, ss FROM wt JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ON wt.k = ss.a ORDER BY 1, 2;
+SELECT wt.k, ss FROM wt JOIN (SELECT a, b FROM wa WHERE a > 5 UNION SELECT a, b FROM wb) ss ON wt.k = ss.a ORDER BY 1, 2;
+SELECT wt.k, u FROM wt JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a ORDER BY 1, 2;
+SELECT ss FROM (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ORDER BY 1;

@@ -81,7 +81,12 @@ pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     if rels.len() < 2 {
         return;
     }
-    rels.retain(|&r| plain_table(q.rte(r)));
+    // (and of the relations computing their whole-row Var at their scan)
+    rels.retain(|&r| match &q.rte(r).kind {
+        RteKind::Subquery(sub) => !takes_column(sub),
+        RteKind::Function { .. } => true,
+        _ => plain_table(q.rte(r)),
+    });
     replace_rows(cat, q, &rels);
 }
 
