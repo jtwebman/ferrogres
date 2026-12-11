@@ -279,6 +279,13 @@ pub(crate) fn state(cx: &dyn ext::Cx) -> Result<Rc<RefCell<State>>> {
     ext::lang::session_state(cx, LIBRARY.name).map_err(pg)
 }
 
+fn need_session() -> PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "PL/pgSQL functions need a session"
+    )
+}
+
 fn cache_lookup(funcid: Oid) -> PgError {
     error!(
         sqlstate::INTERNAL_ERROR,
@@ -294,19 +301,15 @@ impl ProcLanguage for Plpgsql {
     fn call(&self, cx: &ExecCx, f: &FnCall, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
         let cat = cx.io.cat;
         let p = cat.proc(f.funcid).ok_or_else(|| cache_lookup(f.funcid))?;
-        let Some(spi) = Spi::from_exec(cx, p.provolatile != b'v') else {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "PL/pgSQL functions need a session"
-            ));
-        };
+        if cx.io.env.is_none() {
+            return Err(need_session());
+        }
         let view = query::extlang::proc_view(cat, p);
         let key = (f.funcid, f.argtypes.to_vec(), f.rettype, f.inputcollid);
-        spi.nonatomic.set(f.nonatomic);
         let (rows, more) = query::extlang::with_call_cx(cx, f, |ecx| {
             (|| {
                 let func = compiled(ecx, &view, key, true)?;
-                exec::exec_function(&func, spi, ecx, host::from_host_row(&args), set)
+                exec::exec_function(&func, ecx, host::from_host_row(&args), set)
             })()
             .map_err(ext::host::error)
         })?;
@@ -328,14 +331,12 @@ impl ProcLanguage for Plpgsql {
     }
 
     fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()> {
-        let spi = Spi::from_ctx(ctx);
-        spi.nonatomic.set(ctx.session.nonatomic.get());
         query::extlang::with_statement_cx(ctx, ctx.catalog, 0, Some(sql), |ecx| {
             (|| {
                 let check = guc_bool(ecx, "check_function_bodies", true);
                 let opts = comp::Options::from_cx(ecx);
                 let func = Rc::new(comp::compile_inline(ecx, source, check, &opts)?);
-                exec::exec_function(&func, spi, ecx, Vec::new(), false).map(drop)
+                exec::exec_function(&func, ecx, Vec::new(), false).map(drop)
             })()
             .map_err(ext::host::error)
         })
@@ -348,15 +349,14 @@ impl ProcLanguage for Plpgsql {
         event: &str,
         tag: &str,
     ) -> Result<()> {
-        let spi = Spi::from_ctx(ctx);
-        let cat = spi.catalog()?;
+        let cat = Spi::from_ctx(ctx).catalog()?;
         let p = cat.proc(funcid).ok_or_else(|| cache_lookup(funcid))?;
         let view = query::extlang::proc_view(&cat, p);
         let key = (funcid, Vec::new(), comp::EVENT_TRIGGER, 0);
         query::extlang::with_statement_cx(ctx, &cat, funcid, None, |ecx| {
             (|| {
                 let func = compiled(ecx, &view, key, false)?;
-                exec::exec_event_trigger(&func, spi, ecx, event, tag)
+                exec::exec_event_trigger(&func, ecx, event, tag)
             })()
             .map_err(ext::host::error)
         })
@@ -366,13 +366,31 @@ impl ProcLanguage for Plpgsql {
         let cat = cx.io.cat;
         let funcid = t.trigger.tgfoid;
         let p = cat.proc(funcid).ok_or_else(|| cache_lookup(funcid))?;
-        let Some(spi) = Spi::from_exec(cx, p.provolatile != b'v') else {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "PL/pgSQL functions need a session"
-            ));
-        };
+        if cx.io.env.is_none() {
+            return Err(need_session());
+        }
         let view = query::extlang::proc_view(cat, p);
+        let columns: Vec<ext::Column> = (t.cols.iter())
+            .map(|c| ext::Column {
+                name: c.name.clone(),
+                typid: c.typ,
+                typmod: c.typmod,
+            })
+            .collect();
+        let data = ext::TriggerData {
+            name: &t.trigger.tgname,
+            args: t.args,
+            event: t.event,
+            relname: &t.rel.relname,
+            relid: t.rel.oid,
+            schema: (cat.namespace(t.rel.relnamespace)).map_or("", |n| n.nspname.as_str()),
+            rowtype: t.rel.reltype,
+            columns: &columns,
+            old: t.old.as_deref().map(host::from_host_row),
+            new: t.new.as_deref().map(host::from_host_row),
+            old_table: t.trigger.tgoldtable.as_deref(),
+            new_table: t.trigger.tgnewtable.as_deref(),
+        };
         // Stock keys trigger functions by table too (NEW/OLD's row type).
         let call = FnCall {
             funcid,
@@ -385,7 +403,7 @@ impl ProcLanguage for Plpgsql {
         let r = query::extlang::with_call_cx(cx, &call, |ecx| {
             (|| {
                 let func = compiled(ecx, &view, key, false)?;
-                exec::exec_trigger(&func, spi, ecx, t)
+                exec::exec_trigger(&func, ecx, &data)
             })()
             .map_err(ext::host::error)
         })?;

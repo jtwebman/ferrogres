@@ -166,6 +166,7 @@ const ROUTINES: &[(&str, Routine)] = &[
     ("simple", |r, e| r.simple(e)),
     ("simple_loop", simple_loop),
     ("record", remake_record),
+    ("kept_record", kept_record),
     ("subxact_ddl", subxact_ddl),
     ("cast", cast),
     ("execute", execute),
@@ -606,6 +607,47 @@ fn remake_record(r: &Run, sql: &str) -> Result<Out> {
     again.values = rec.values;
     let d = r.cx.form(&again)?;
     r.value_text(&r.cx.type_output(again.typid, &d)?)
+}
+
+/// `kept_record TYPE`: an anonymous record formed from columns, then a
+/// record of named type `TYPE` kept across `ALTER TYPE ... ADD ATTRIBUTE`
+/// (an expanded record's own descriptor): compared with the type's new
+/// one, and datums of either version taken apart with each.
+fn kept_record(r: &Run, typ: &str) -> Result<Out> {
+    use ext::typoid::{INT4, RECORD};
+    let col = |name: &str, typid| ext::Column {
+        name: name.into(),
+        typid,
+        typmod: -1,
+    };
+    let mut anon =
+        r.cx.anonymous_record(vec![col("a", INT4), col("b", TEXT)])?;
+    anon.values = vec![Some(Datum::from_i32(1)), Some(r.text("x")?)];
+    let d = r.cx.form(&anon)?;
+    r.notice(format!("anonymous: {}", r.cx.type_output(RECORD, &d)?));
+    let (t, _) = r.cx.parse_type(typ)?;
+    let old = r.cx.null_record(t)?;
+    let sql = format!("ALTER TYPE {typ} ADD ATTRIBUTE kept_new int");
+    r.cx.query(&sql, &[], false, 0)?;
+    let new = r.cx.null_record(t)?;
+    r.notice(format!(
+        "columns old {} new {}; compatible old/old {} old/new {}",
+        old.columns.len(),
+        new.columns.len(),
+        r.cx.records_compatible(&old, &old),
+        r.cx.records_compatible(&old, &new),
+    ));
+    let (d_old, d_new) = (r.cx.form(&old)?, r.cx.form(&new)?);
+    for (dn, d) in [("old", &d_old), ("new", &d_new)] {
+        for (ln, like) in [("old", &old), ("new", &new)] {
+            let got = r.cx.deform_like(d, like);
+            r.notice(format!(
+                "{dn} datum with {ln} descriptor: {}",
+                got.map_or_else(|e| e.message.render(), |v| format!("{} values", v.len()))
+            ));
+        }
+    }
+    Ok(Out::Nothing)
 }
 
 /// `subxact_ddl`: a type made in a subtransaction is seen, then gone

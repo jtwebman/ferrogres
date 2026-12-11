@@ -932,32 +932,91 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn deform(&self, d: &ext::Datum) -> ext::Result<ext::Record> {
+        use catalog::record::{RowDesc, deform_with, lookup_rowtype};
         self.ctx(self.lookup(|io| {
-            let r = catalog::record::deform(io.cat, &ext::host::host_datum(d.clone()))?;
+            let versions = std::cell::RefCell::new(Vec::new());
+            let r = deform_with(&ext::host::host_datum(d.clone()), &|t, m| {
+                let rd = lookup_rowtype(io.cat, t, m)?;
+                versions.replace(rd.versions.clone());
+                Ok(rd)
+            })?;
             let cols = self.columns(io, r.typid, &r.desc);
             let vals = ext::host::opt_datums(&r.vals);
-            Ok(ext::host::record(r.typid, cols, vals, Arc::new(r.desc)))
+            let desc = RowDesc {
+                attrs: r.desc,
+                versions: versions.into_inner(),
+            };
+            Ok(ext::host::record(r.typid, cols, vals, Arc::new(desc)))
         }))
     }
 
     fn null_record(&self, typ: Oid) -> ext::Result<ext::Record> {
         self.ctx(self.lookup(|io| {
             let t = io.cat.base_type(typ);
-            let desc = catalog::record::named_desc(io.cat, t)?;
-            let cols = self.columns(io, t, &desc);
-            let vals = vec![None; desc.len()];
+            let desc = catalog::record::row_desc(io.cat, t)?;
+            let cols = self.columns(io, t, &desc.attrs);
+            let vals = vec![None; desc.attrs.len()];
             Ok(ext::host::record(t, cols, vals, Arc::new(desc)))
         }))
     }
 
-    fn form(&self, rec: &ext::Record) -> ext::Result<ext::Datum> {
+    fn anonymous_record(&self, columns: Vec<ext::Column>) -> ext::Result<ext::Record> {
         self.ctx(self.lookup(|io| {
-            let desc = ext::host::record_desc::<Vec<storage::heap::Attr>>(rec)
-                .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))?;
+            let attrs = (columns.iter())
+                .map(|c| storage::heap::Attr {
+                    name: c.name.clone(),
+                    ..catalog::record::attr_of_type(io.cat, c.typid)
+                })
+                .collect();
+            let desc = catalog::record::RowDesc {
+                attrs,
+                versions: Vec::new(),
+            };
+            let vals = vec![None; columns.len()];
+            Ok(ext::host::record(
+                catalog::pseudo::RECORD,
+                columns,
+                vals,
+                Arc::new(desc),
+            ))
+        }))
+    }
+
+    fn form(&self, rec: &ext::Record) -> ext::Result<ext::Datum> {
+        use catalog::record::{form, form_as};
+        self.ctx(self.lookup(|io| {
+            let desc = record_desc(rec)?;
             let vals = ext::host::host_opt_datums(rec.values.clone());
-            catalog::record::form_as(io.cat, rec.typid, desc, &vals)
+            match io.cat.base_type(rec.typid) {
+                catalog::pseudo::RECORD => {
+                    form_as(io.cat, catalog::pseudo::RECORD, &desc.attrs, &vals)
+                }
+                t => form(&desc.stamp(t), &desc.attrs, &vals),
+            }
         }))
         .map(|d| ext::host::datum(&d))
+    }
+
+    fn deform_like(
+        &self,
+        d: &ext::Datum,
+        like: &ext::Record,
+    ) -> ext::Result<Vec<Option<ext::Datum>>> {
+        self.ctx((|| {
+            let desc = record_desc(like)?;
+            let d = ext::host::host_datum(d.clone());
+            let r = catalog::record::deform_with(&d, &|_, _| Ok(desc.clone()))?;
+            Ok(ext::host::opt_datums(&r.vals))
+        })())
+    }
+
+    fn records_compatible(&self, src: &ext::Record, dst: &ext::Record) -> bool {
+        match (record_desc(src), record_desc(dst)) {
+            (Ok(s), Ok(d)) => {
+                (src.typid != catalog::pseudo::RECORD && s.same_version(d)) || s.compatible_with(d)
+            }
+            _ => false,
+        }
     }
 
     fn type_output(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
@@ -2997,6 +3056,12 @@ fn lookup_type(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<Opti
 
 /// `format_procedure`: `name(argtypes)`, the name qualified if the
 /// function isn't visible.
+/// The host's descriptor of an [`ext::Record`] (made by [`ExtCx`]).
+fn record_desc(rec: &ext::Record) -> Result<&catalog::record::RowDesc> {
+    ext::host::record_desc(rec)
+        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))
+}
+
 pub fn format_procedure(cx: &Cx, oid: Oid) -> String {
     let Some(p) = cx.cat.proc(oid) else {
         return oid.to_string();

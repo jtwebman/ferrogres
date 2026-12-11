@@ -701,7 +701,9 @@ pub struct Column {
 }
 
 /// A composite value taken apart (`heap_deform_tuple` plus its descriptor),
-/// or an all-NULL one built from a type ([`Cx::null_record`]).
+/// or an all-NULL one built from a type ([`Cx::null_record`]). It keeps
+/// the descriptor it was made with (an expanded record's `er_tupdesc`).
+#[derive(Clone)]
 pub struct Record {
     /// The composite type (`record` for an anonymous row).
     pub typid: Oid,
@@ -709,6 +711,30 @@ pub struct Record {
     pub values: Vec<Option<Datum>>,
     /// The host's descriptor, needed to put the row back together.
     host: Arc<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("typid", &self.typid)
+            .field("columns", &self.columns)
+            .field("values", &self.values)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `HeapTupleHeaderGetTypeId` / `HeapTupleHeaderGetTypMod`: the type in a
+/// composite datum's header and its typmod (an anonymous `record`'s row
+/// type); `None` if `d` is too short to be one.
+pub fn record_type(d: &Datum) -> Option<(Oid, i32)> {
+    // the header (HeapTupleHeaderData, 23 bytes) without the varlena length
+    let b = d.as_bytes();
+    (b.len() >= 19).then(|| {
+        (
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        )
+    })
 }
 
 /// A query parameter (`$n`): its type and value (`None`: NULL).
@@ -757,6 +783,8 @@ pub struct TriggerData<'a> {
     pub relname: &'a str,
     pub relid: Oid,
     pub schema: &'a str,
+    /// The table's row type (`tdtypeid`).
+    pub rowtype: Oid,
     /// The table's columns (dropped ones left out); rows have one value
     /// per column, in this order.
     pub columns: &'a [Column],
@@ -883,10 +911,31 @@ pub trait Cx {
     fn null_record(&self, _typ: Oid) -> Result<Record> {
         Err(needs_session())
     }
+    /// An all-NULL anonymous row (`record`) of columns `columns`
+    /// (`CreateTemplateTupleDesc`; formed, it is blessed).
+    fn anonymous_record(&self, _columns: Vec<Column>) -> Result<Record> {
+        Err(needs_session())
+    }
     /// Put a [`Record`] (from [`Cx::deform`]/[`Cx::null_record`], values
-    /// changed) back together as a composite datum (`heap_form_tuple`).
+    /// changed) back together as a composite datum (`heap_form_tuple`)
+    /// with the descriptor it was made with: a named type's datum carries
+    /// that descriptor's version (`expanded_record_get_tuple`).
     fn form(&self, _rec: &Record) -> Result<Datum> {
         Err(needs_session())
+    }
+    /// The values of composite `d` (of `like`'s type) taken apart with
+    /// `like`'s descriptor, which may be older than the type now
+    /// (`expanded_record_set_tuple`: an expanded record keeps its own);
+    /// one per column of `like`, dropped ones `None`. A datum formed with
+    /// another version of the type is an error (`heap_datum_check`).
+    fn deform_like(&self, _d: &Datum, _like: &Record) -> Result<Vec<Option<Datum>>> {
+        Err(needs_session())
+    }
+    /// A row with `src`'s descriptor may be stored as one with `dst`'s:
+    /// the same version of a named type, or the same column types
+    /// (pl_exec.c `compatible_tupdescs`).
+    fn records_compatible(&self, _src: &Record, _dst: &Record) -> bool {
+        false
     }
     /// The output function of `typ` (a domain prints as its base type).
     fn type_output(&self, _typ: Oid, _d: &Datum) -> Result<String> {

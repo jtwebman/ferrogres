@@ -488,3 +488,11 @@ BEGIN
 psql:testpl_only.sql:286: ERROR:  2D000: invalid transaction termination
 CONTEXT:  testpl anonymous code block
 ROLLBACK
+CREATE TYPE
+psql:testpl_only.sql:291: NOTICE:  00000: anonymous: (1,x)
+psql:testpl_only.sql:291: NOTICE:  00000: columns old 2 new 3; compatible old/old true old/new false
+psql:testpl_only.sql:291: NOTICE:  00000: old datum with old descriptor: 2 values
+psql:testpl_only.sql:291: NOTICE:  00000: old datum with new descriptor: 3 values
+psql:testpl_only.sql:291: NOTICE:  00000: new datum with old descriptor: using outdated tuple descriptor when deforming row type
+psql:testpl_only.sql:291: NOTICE:  00000: new datum with new descriptor: 3 values
+DO
