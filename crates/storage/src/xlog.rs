@@ -1272,6 +1272,131 @@ pub fn read_wal(smgr: &Smgr, seg_size: u64, tli: u32, mut pos: u64, buf: &mut [u
     Ok(())
 }
 
+/// What `BootStrapXLOG` writes into `pg_control` besides the checkpoint:
+/// the settings WAL replay needs (`InitControlFile`), as `[wal_level,
+/// wal_log_hints, max_connections, max_worker_processes, max_wal_senders,
+/// max_prepared_transactions, max_locks_per_transaction,
+/// track_commit_timestamp]` (the order of `report_parameters`).
+pub type BootParams = [u32; 8];
+
+/// `BootStrapXLOG` for a folder initdb laid out: the first WAL segment
+/// holding the initial shutdown checkpoint, `pg_control` pointing at it,
+/// and the first, zeroed pages of `pg_xact`, `pg_subtrans` and
+/// `pg_multixact` (`BootStrapCLOG`, `BootStrapSUBTRANS`,
+/// `BootStrapMultiXact`). Returns the system identifier.
+// matches src/backend/access/transam/xlog.c BootStrapXLOG, InitControlFile, WriteControlFile
+pub fn bootstrap(smgr: &Smgr, seg_size: u64, checksum_version: u32, p: BootParams) -> Result<u64> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let now = since.as_secs();
+    let sysid =
+        now << 32 | (since.subsec_micros() as u64) << 12 | (std::process::id() & 0xFFF) as u64;
+    let redo = seg_size + LONG_PHD;
+    // CheckPoint (pg_control.h): redo, ThisTimeLineID, PrevTimeLineID,
+    // fullPageWrites, wal_level, logicalDecodingEnabled
+    let mut cp = Vec::with_capacity(SIZEOF_CHECKPOINT);
+    cp.u64(redo).u32(1).u32(1).u8(1);
+    cp.resize(20, 0);
+    cp.u32(p[0]).u8((p[0] == 2) as u8);
+    cp.resize(32, 0);
+    // nextXid = FirstNormalTransactionId, nextOid = FirstGenbkiObjectId,
+    // nextMulti, nextMultiOffset, oldestXid(DB), oldestMulti(DB): template1
+    cp.u64(3)
+        .u32(10000)
+        .u32(1)
+        .u64(1)
+        .u32(3)
+        .u32(1)
+        .u32(1)
+        .u32(1);
+    // time, oldestCommitTsXid, newestCommitTsXid, oldestActiveXid
+    cp.u64(now).u32(0).u32(0).u32(0);
+    cp.resize(SIZEOF_CHECKPOINT, 0);
+    // XLogRecord, XLogRecordDataHeaderShort, the checkpoint
+    let mut rec = Vec::new();
+    rec.u32((RECORD_HEADER + 2 + SIZEOF_CHECKPOINT) as u32)
+        .u32(0)
+        .u64(0)
+        .u8(XLOG_CHECKPOINT_SHUTDOWN)
+        .u8(RM_XLOG_ID)
+        .u16(0)
+        .u32(0)
+        .u8(XLR_BLOCK_ID_DATA_SHORT)
+        .u8(SIZEOF_CHECKPOINT as u8);
+    rec.extend_from_slice(&cp);
+    let crc = record_crc(&rec);
+    rec[20..24].copy_from_slice(&crc.to_le_bytes());
+    // XLogLongPageHeaderData, then the record
+    let mut page = Vec::with_capacity(XLOG_BLCKSZ as usize);
+    page.u16(crate::xlogreader::XLOG_PAGE_MAGIC)
+        .u16(XLP_LONG_HEADER)
+        .u32(1)
+        .u64(seg_size)
+        .u32(0)
+        .u32(0)
+        .u64(sysid)
+        .u32(seg_size as u32)
+        .u32(XLOG_BLCKSZ as u32);
+    page.extend_from_slice(&rec);
+    page.resize(XLOG_BLCKSZ as usize, 0);
+    let seg = "pg_wal/000000010000000000000001";
+    smgr.extend_file(seg, seg_size)?;
+    smgr.write_at(seg, 0, &page)?;
+    smgr.sync(seg)?;
+    // ControlFileData (pg_control.h)
+    let mut c = Vec::with_capacity(CONTROL_DATA_SIZE);
+    c.u64(sysid)
+        .u32(control::PG_CONTROL_VERSION)
+        .u32(control::CATALOG_VERSION_NO)
+        .u32(DB_SHUTDOWNED)
+        .u32(0)
+        .u64(now)
+        .u64(redo);
+    c.extend_from_slice(&cp);
+    // unloggedLSN = FirstNormalUnloggedLSN, minRecoveryPoint(TLI),
+    // backupStartPoint, backupEndPoint, backupEndRequired
+    c.u64(1000).u64(0).u64(0).u64(0).u64(0).u32(0);
+    for v in p {
+        c.u32(v);
+    }
+    c.u32(8).u64(1234567.0f64.to_bits()); // maxAlign, floatFormat
+    c.u32(BLCKSZ as u32)
+        .u32(crate::RELSEG_SIZE)
+        .u32(crate::clog::SLRU_PAGES_PER_SEGMENT)
+        .u32(XLOG_BLCKSZ as u32)
+        .u32(seg_size as u32)
+        .u32(64) // nameDataLen
+        .u32(32) // indexMaxKeys
+        .u32(1996) // toast_max_chunk_size
+        .u32(2048) // loblksize
+        .u32(1) // float8ByVal
+        .u32(checksum_version) // data_checksum_version_init
+        .u32(checksum_version)
+        .u8((std::ffi::c_char::MIN != 0) as u8); // default_char_signedness
+    let mut nonce = [0u8; 32];
+    types::uuid::strong_random(&mut nonce)?;
+    c.extend_from_slice(&nonce);
+    c.resize(CRC_OFFSET, 0);
+    let crc = crate::crc32c(&c);
+    c.u32(crc);
+    let mut file = vec![0u8; PG_CONTROL_FILE_SIZE];
+    file[..CONTROL_DATA_SIZE].copy_from_slice(&c);
+    smgr.write_at(control::PATH, 0, &file)?;
+    smgr.sync(control::PATH)?;
+    let zero = vec![0u8; BLCKSZ];
+    for f in [
+        "pg_xact/0000",
+        "pg_subtrans/0000",
+        "pg_multixact/offsets/0000",
+        "pg_multixact/members/000000000000000",
+    ] {
+        smgr.write_at(f, 0, &zero)?;
+        smgr.sync(f)?;
+    }
+    Ok(sysid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

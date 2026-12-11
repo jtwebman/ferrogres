@@ -77,7 +77,7 @@ pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
-pub use ddl::{ColumnDef, CreateTable, make_object_name};
+pub use ddl::{ColumnDef, CreateTable, build_empty_btree, make_object_name};
 pub use defacl::{PG_DEFAULT_ACL, aclitemsort};
 pub use evtrig::PG_EVENT_TRIGGER;
 pub use extension::PG_EXTENSION;

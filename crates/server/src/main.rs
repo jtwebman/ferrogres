@@ -8,6 +8,7 @@
 mod auth;
 mod autovacuum;
 mod basebackup;
+mod bootstrap;
 mod classical;
 mod clientenc;
 mod dbcommands;
@@ -462,6 +463,20 @@ impl query::XactEnd for EndHook {
 
 fn main() {
     let logger = Arc::new(elog::Logger::default());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // postgres.c main: the modes picked by the first argument
+    if args.first().is_some_and(|a| a == "--boot") {
+        let libraries = Arc::new(ext::Libraries::new(libraries()));
+        if let Err(e) = bootstrap::main(&args[1..], libraries) {
+            let mut e = e;
+            e.severity = e.severity.max(Severity::Fatal);
+            elog::Log::new(logger.clone(), "postmaster").log(&e);
+            logger.flush();
+            std::process::exit(1);
+        }
+        logger.flush();
+        return;
+    }
     if let Err(e) = start(&logger) {
         elog::Log::new(logger.clone(), "postmaster").log(&e);
         logger.flush();

@@ -363,7 +363,7 @@ pub(crate) struct NewToast {
 
 /// An index build on an empty heap: the metapage, also in the init fork
 /// of an unlogged index (`btbuildempty`).
-pub(crate) fn build_empty_btree(
+pub fn build_empty_btree(
     c: &storage::Cluster,
     loc: RelFileLocator,
     persistence: u8,
