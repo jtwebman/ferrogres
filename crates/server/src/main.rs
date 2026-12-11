@@ -5,10 +5,12 @@
 //! Usage: `ferrogres -D datadir [-p port] [-k socketdir] [-h addresses]
 //! [-c name=value | --name=value]...`
 
+mod auth;
 mod autovacuum;
 mod classical;
 mod clientenc;
 mod dbcommands;
+mod peer;
 mod session;
 mod signals;
 mod tcop;
@@ -104,6 +106,14 @@ pub struct Shared {
     pub libraries: Arc<ext::Libraries>,
     /// Every session's statement and transaction timeouts.
     pub timer: Arc<timer::Timer>,
+    /// pg_hba.conf and pg_ident.conf as last loaded (hba.c
+    /// `parsed_hba_lines`, `parsed_ident_lines`); a reload replaces them.
+    hba: RwLock<Arc<Vec<query::hba::HbaLine>>>,
+    ident: RwLock<Arc<Vec<query::hba::IdentLine>>>,
+    /// SCRAM's mock salt for unknown roles hashes this (upstream keeps a
+    /// `mock_authentication_nonce` in pg_control).
+    // ponytail: random per start, so a mock salt changes across restarts.
+    pub mock_nonce: [u8; 32],
 }
 
 impl Shared {
@@ -121,6 +131,30 @@ impl Shared {
     pub fn cluster(&self) -> Arc<Cluster> {
         self.catalogs().cluster.clone()
     }
+
+    /// The loaded pg_hba.conf lines.
+    pub fn hba(&self) -> Arc<Vec<query::hba::HbaLine>> {
+        self.hba.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The loaded pg_ident.conf lines.
+    pub fn ident(&self) -> Arc<Vec<query::hba::IdentLine>> {
+        self.ident.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// `load_hba` and `load_ident`, their messages logged.
+fn load_auth_files(
+    g: &Guc,
+) -> (
+    Option<Vec<query::hba::HbaLine>>,
+    Option<Vec<query::hba::IdentLine>>,
+) {
+    let mut msgs = Vec::new();
+    let hba = query::hba::load_hba(g.str("hba_file"), &mut msgs);
+    let ident = query::hba::load_ident(g.str("ident_file"), &mut msgs);
+    msgs.iter().for_each(log);
+    (hba, ident)
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -424,6 +458,16 @@ fn start() -> Result<(), PgError> {
     };
     // Config items only here (fail before recovery); the catalogs after it.
     classical::check(&guc, None, log)?;
+    let (hba, ident) = load_auth_files(&guc);
+    // postmaster.c: no way to connect without the hba file
+    let Some(hba) = hba else {
+        return Err(report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "could not load %s",
+            guc.str("hba_file")
+        ));
+    };
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
     let lock = LockFile::create(&data_dir, &guc)?;
@@ -453,6 +497,13 @@ fn start() -> Result<(), PgError> {
         autovac: Mutex::new(Vec::new()),
         libraries,
         timer: timer::Timer::start(),
+        hba: RwLock::new(Arc::new(hba)),
+        ident: RwLock::new(Arc::new(ident.unwrap_or_default())),
+        mock_nonce: {
+            let mut n = [0; 32];
+            let _ = types::uuid::strong_random(&mut n);
+            n
+        },
     });
     let now = std::time::SystemTime::now();
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, now);
@@ -663,11 +714,38 @@ fn reload(shared: &Shared) {
     for m in g.take_messages() {
         log(&m);
     }
+    // hba lines refused without ferrogres.allow_classical_crypto keep
+    // the old file, like a parse error does
+    let (hba, ident) = load_auth_files(&g);
+    let hba = hba.filter(|h| {
+        let items = auth::classical_hba_items(h);
+        if items.is_empty() || g.bool("ferrogres.allow_classical_crypto") {
+            return true;
+        }
+        log(&classical::refused(items, Severity::Log));
+        false
+    });
+    match hba {
+        Some(h) => *shared.hba.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(h),
+        None => log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%s was not reloaded",
+            g.str("hba_file")
+        )),
+    }
+    match ident {
+        Some(i) => *shared.ident.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(i),
+        None => log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%s was not reloaded",
+            g.str("ident_file")
+        )),
+    }
     *shared.guc.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(g);
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, std::time::SystemTime::now());
     shared.reloads.fetch_add(1, Ordering::SeqCst);
-    // ponytail: no pg_hba.conf/pg_ident.conf yet (P9-2): load_hba() and
-    // load_ident() go here ("%s was not reloaded").
 }
 
 /// Immediate shutdown (SIGQUIT): no checkpoint, the next start runs crash
@@ -1198,6 +1276,7 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
         let Ok(sock) = s.try_clone() else { continue };
         let Ok(k) = s.try_clone() else { continue };
         let shared = shared.clone();
+        let client = s.peer_addr().ok();
         spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
@@ -1205,7 +1284,7 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
             let kill = Box::new(move || {
                 let _ = k.shutdown(Shutdown::Both);
             });
-            session::serve(s, Box::new(sock), wake, kill, shared)
+            session::serve(s, client, Box::new(sock), wake, kill, shared)
         });
     }
 }
@@ -1224,7 +1303,7 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
             let kill = Box::new(move || {
                 let _ = k.shutdown(Shutdown::Both);
             });
-            session::serve(s, Box::new(sock), wake, kill, shared)
+            session::serve(s, None, Box::new(sock), wake, kill, shared)
         });
     }
 }

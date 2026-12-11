@@ -2,8 +2,9 @@
 //! SCRAM secret building and parsing (src/backend/libpq/auth-scram.c
 //! `pg_be_scram_build_secret`, `parse_scram_secret`; src/common/scram-common.c
 //! `scram_build_secret`) and `pg_md5_encrypt` (src/common/md5_common.c).
-// ponytail: no SASLprep (non-ASCII passwords are hashed as given, ASCII is identical);
-// add pg_saslprep when SCRAM authentication on the wire lands.
+// ponytail: SASLprep checks only controls, private use and non-characters
+// as prohibited output (not the C.6-C.9 tables or the bidi rule): such a
+// password is hashed normalized here where libpq would use it raw.
 
 use errors::{PgError, Result, args, error, report, sqlstate};
 use types::digest::{hmac_sha256, md5, pbkdf2_sha256, sha256};
@@ -34,6 +35,54 @@ fn strtol_all(s: &str) -> bool {
     t.is_empty() || t.parse::<i32>().is_ok()
 }
 
+/// `pg_saslprep` (src/common/saslprep.c, RFC 4013): map, NFKC-normalize;
+/// a password that isn't valid UTF-8 or is prohibited is used as given.
+pub fn saslprep(p: &str) -> String {
+    if p.is_ascii() {
+        return p.to_string();
+    }
+    let in_ranges = |c: u32, r: &[(u32, u32)]| r.iter().any(|&(a, b)| (a..=b).contains(&c));
+    const SPACES: &[(u32, u32)] = &[
+        (0xA0, 0xA0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200B),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+    ];
+    const NOTHING: &[(u32, u32)] = &[
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x1806, 0x1806),
+        (0x180B, 0x180D),
+        (0x200B, 0x200D),
+        (0x2060, 0x2060),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+    ];
+    const PROHIBITED: &[(u32, u32)] = &[
+        (0, 0x1F),
+        (0x7F, 0xA0),
+        (0xE000, 0xF8FF),
+        (0xFDD0, 0xFDEF),
+        (0xFFFE, 0xFFFF),
+        (0xF0000, 0x10FFFF),
+    ];
+    let mapped: String = p
+        .chars()
+        .filter(|&c| !in_ranges(c as u32, NOTHING))
+        .map(|c| if in_ranges(c as u32, SPACES) { ' ' } else { c })
+        .collect();
+    let Ok(out) = types::unicode_normalize(mapped.as_bytes(), b"NFKC") else {
+        return p.to_string();
+    };
+    let out = String::from_utf8(out).unwrap_or_default();
+    if out.is_empty() || out.chars().any(|c| in_ranges(c as u32, PROHIBITED)) {
+        return p.to_string();
+    }
+    out
+}
+
 /// matches parse_scram_secret: (iterations, salt, StoredKey)
 fn parse_scram_secret(secret: &str) -> Option<(i32, Vec<u8>, Vec<u8>)> {
     let (scheme, rest) = secret.split_once('$')?;
@@ -59,7 +108,7 @@ pub fn verifies(role: &str, secret: &str, password: &str) -> bool {
             secret == format!("md5{}", hex(&md5(format!("{password}{role}").as_bytes())))
         }
         PasswordType::Scram => parse_scram_secret(secret).is_some_and(|(it, salt, stored)| {
-            let salted = pbkdf2_sha256(password.as_bytes(), &salt, it.max(1) as u32);
+            let salted = pbkdf2_sha256(saslprep(password).as_bytes(), &salt, it.max(1) as u32);
             sha256(&hmac_sha256(&salted, b"Client Key")) == stored
         }),
         PasswordType::Plaintext => secret == password,
@@ -101,7 +150,11 @@ fn random_salt() -> Result<[u8; SCRAM_SALT_LEN]> {
 /// matches scram_build_secret (SHA-256)
 fn scram_secret(password: &str, iterations: i32) -> Result<String> {
     let salt = random_salt()?;
-    let salted = pbkdf2_sha256(password.as_bytes(), &salt, iterations.max(1) as u32);
+    let salted = pbkdf2_sha256(
+        saslprep(password).as_bytes(),
+        &salt,
+        iterations.max(1) as u32,
+    );
     let stored = sha256(&hmac_sha256(&salted, b"Client Key"));
     let server = hmac_sha256(&salted, b"Server Key");
     Ok(format!(
@@ -179,6 +232,10 @@ mod tests {
                 "SCRAM-SHA-256$4096:VLK4RMaQLCvNtQ==$6YtlR4t69SguDiwFvbVgVZtuz6gpJQQqUMZ7IQJK5yI=:ps75jrHeYU4lXCcXI4O8oIdJ3eO8o2jirjruw9phBTo="
             ) == PasswordType::Scram
         );
+        assert_eq!(saslprep("\u{aa}"), "a");
+        assert_eq!(saslprep("I\u{ad}X"), "IX");
+        assert_eq!(saslprep("\u{2168}"), "IX");
+        assert_eq!(saslprep("foo\u{7}bar"), "foo\u{7}bar");
         let mut n = Vec::new();
         let e = encrypt_password(PasswordType::Md5, "u", "p", 4096, false, &mut n).unwrap();
         assert_eq!(e, "md5".to_string() + &hex(&md5(b"pu")));

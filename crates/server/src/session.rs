@@ -1,7 +1,7 @@
 //! One client connection: startup handshake, then the command loop.
 //!
 //! Startup matches `src/backend/tcop/backend_startup.c` (`ProcessSSLStartup`,
-//! `ProcessStartupPacket`), `libpq/auth.c` (trust only) and `InitPostgres`;
+//! `ProcessStartupPacket`), authentication (auth.rs) and `InitPostgres`;
 //! the loop matches `src/backend/tcop/postgres.c` `PostgresMain`.
 
 use crate::xact::Xact;
@@ -18,10 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use wire::{
-    Authentication, BackendMessage as B, FrontendMessage as F, PROTOCOL_3_2, PROTOCOL_LATEST,
-    Startup,
-};
+use wire::{BackendMessage as B, FrontendMessage as F, PROTOCOL_3_2, PROTOCOL_LATEST, Startup};
 
 /// Per-connection state.
 pub struct Session {
@@ -172,11 +169,11 @@ impl Session {
     }
 }
 
-struct Conn<S> {
-    r: BufReader<S>,
-    out: Vec<u8>,
+pub(crate) struct Conn<S> {
+    pub(crate) r: BufReader<S>,
+    pub(crate) out: Vec<u8>,
     /// `FrontendProtocol`: decides the error format and cancel key length.
-    proto: u32,
+    pub(crate) proto: u32,
     sock: Option<Rc<RefCell<Box<dyn Write>>>>,
     /// The client socket, and the read end of the session's wake pipe
     /// (its latch): waited on together while idle.
@@ -185,24 +182,24 @@ struct Conn<S> {
     /// The session id (its "process id"), and whether it ended with a FATAL
     /// (exit code 1).
     pid: i32,
-    fatal: bool,
+    pub(crate) fatal: bool,
     /// The proc number claimed when the connection began (`InitProcess`
     /// runs before the startup packet is read); None: no free slot.
     proc: Option<u32>,
 }
 
 impl<S: Read + Write> Conn<S> {
-    fn send(&mut self, m: B) {
+    pub(crate) fn send(&mut self, m: B) {
         m.encode(&mut self.out);
     }
-    fn flush(&mut self) -> io::Result<()> {
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
         let w = self.r.get_mut();
         w.write_all(&self.out)?;
         self.out.clear();
         w.flush()
     }
     /// Sends an error or notice right away, like elog.c does.
-    fn report(&mut self, e: &PgError) -> io::Result<()> {
+    pub(crate) fn report(&mut self, e: &PgError) -> io::Result<()> {
         if e.severity >= Severity::Fatal {
             self.fatal = true;
             log(e);
@@ -239,8 +236,10 @@ pub fn log(e: &PgError) {
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
+/// `client`: the TCP peer, `None` on a Unix socket.
 pub fn serve<S: Read + Write + AsRawFd>(
     stream: S,
+    client: Option<std::net::SocketAddr>,
     sock: Box<dyn Write>,
     wake: Box<dyn Fn() + Send + Sync>,
     kill: Box<dyn Fn() + Send + Sync>,
@@ -257,15 +256,28 @@ pub fn serve<S: Read + Write + AsRawFd>(
         fatal: false,
         proc: shared.procs.lock().unwrap().pop_front(),
     };
-    let _proc = c.proc.map(|p| ProcSlot(&shared, p));
-    if let Some((version, params)) = startup(&mut c, &shared) {
-        let _ = run(&mut c, version, params, wake, kill, &shared);
-    }
-    // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
-    if matches!(
+    let start = Instant::now();
+    let debug2 = matches!(
         shared.guc().str("log_min_messages"),
         "debug2" | "debug3" | "debug4" | "debug5"
-    ) {
+    );
+    if debug2 {
+        log(&report!(
+            Debug2,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "forked new %s, pid=%d socket=%d",
+            "client backend",
+            c.pid,
+            c.fd
+        ));
+    }
+    crate::auth::log_receipt(&shared, client);
+    let _proc = c.proc.map(|p| ProcSlot(&shared, p));
+    if let Some(startup) = startup(&mut c, &shared) {
+        let _ = run(&mut c, startup, (client, start), wake, kill, &shared);
+    }
+    // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
+    if debug2 {
         log(&report!(
             Debug2,
             sqlstate::SUCCESSFUL_COMPLETION,
@@ -437,8 +449,8 @@ impl Drop for Registered<'_> {
 
 fn run<S: Read + Write>(
     c: &mut Conn<S>,
-    version: u32,
-    params: wire::Params,
+    (version, params): (u32, wire::Params),
+    (client, start): (Option<std::net::SocketAddr>, Instant),
     wake: Box<dyn Fn() + Send + Sync>,
     kill: Box<dyn Fn() + Send + Sync>,
     shared: &Arc<Shared>,
@@ -500,20 +512,32 @@ fn run<S: Read + Write>(
         ));
     };
 
-    // ponytail: trust for everyone until there's pg_hba.conf.
-    c.send(B::Authentication(Authentication::Ok));
-
-    // InitPostgres: the role (InitializeSessionUserId), then the database
-    // (GetDatabaseTuple, CheckMyDatabase).
-    let fatal = |code, msg: &'static str, name: &str| {
-        PgError::new(Severity::Fatal, code, msg, errors::args![name.to_string()])
-    };
     let cat = match catalogs.shared() {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Fatal;
             return c.report(&e);
         }
+    };
+    // PerformAuthentication
+    let auth_start = Instant::now();
+    let port = crate::auth::Port {
+        client,
+        fd: c.fd,
+        user: &user,
+        database: &database,
+    };
+    let Some(authn) = crate::auth::client_authentication(c, shared, &cat, &port) else {
+        return Ok(());
+    };
+    let auth_time = auth_start.elapsed();
+    let app = options.iter().rev().find(|(k, _)| k == "application_name");
+    crate::auth::log_authorized(shared, &user, &database, app.map(|(_, v)| v.as_str()));
+
+    // InitPostgres: the role (InitializeSessionUserId), then the database
+    // (GetDatabaseTuple, CheckMyDatabase).
+    let fatal = |code, msg: &'static str, name: &str| {
+        PgError::new(Severity::Fatal, code, msg, errors::args![name.to_string()])
     };
     let Some(role) = cat.authid_by_name(&user) else {
         return c.report(&fatal(
@@ -710,7 +734,16 @@ fn run<S: Read + Write>(
         b.proc_number = sess.query.proc_number;
         b.state = "idle";
         b.state_change = now;
+        b.client = client.map(|a| (a.ip().to_string(), a.port() as i32));
     });
+    // EmitConnectionWarnings
+    let md5_warnings = sess.guc.bool("md5_password_warnings");
+    for (w, md5) in authn.warnings.iter().cloned() {
+        if !md5 || md5_warnings {
+            sess.notices.push(w);
+        }
+    }
+    sess.query.system_user = authn.system_user();
     shared.stats.store().dbs.entry(db.oid).or_default().sessions += 1;
 
     sess.send_notices_or_ascii(&mut c.out);
@@ -731,6 +764,20 @@ fn run<S: Read + Write>(
         return c.flush();
     }
     sess.send_notices_or_ascii(&mut c.out);
+    if crate::auth::log_connections(sess.guc.str("log_connections"))
+        & crate::auth::LOG_SETUP_DURATIONS
+        != 0
+    {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "connection ready: setup total=%.3f ms, fork=%.3f ms, authentication=%.3f ms",
+            ms(start.elapsed()),
+            0.0,
+            ms(auth_time)
+        ));
+    }
     let r = command_loop(c, &mut sess);
     sess.end_session();
     // pgstat_shutdown_hook

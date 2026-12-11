@@ -257,7 +257,7 @@ fn log(code: SqlState, id: &'static str, a: Vec<errors::Arg>) -> PgError {
 
 /// `AbsoluteConfigLocation`: relative to the including file's directory,
 /// or to the data directory.
-fn absolute_location(loc: &str, calling: Option<&str>, data_dir: Option<&Path>) -> String {
+pub fn absolute_location(loc: &str, calling: Option<&str>, data_dir: Option<&Path>) -> String {
     if loc.starts_with('/') {
         return loc.to_string();
     }

@@ -163,8 +163,30 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
   line listed) or on the command line, and roles whose `pg_authid` password
   is an md5 hash. Items with the flag off: FATAL (SQLSTATE 0A000) listing
   all of them with a HINT naming the flag, exit status 1. With the flag: one
-  WARNING per item. P9-2 (pg_hba md5 lines) and P9-3 (TLS groups/version)
-  add to the same list (`crates/server/src/classical.rs`).
+  WARNING per item. P9-3 (TLS groups/version) adds to the same list
+  (`crates/server/src/classical.rs`).
+- **pg_hba.conf (P9-2):** an `md5` line, and a cleartext `password` line
+  on anything but `hostssl` (BACKLOG Q11(b): a password in the clear only
+  inside ML-KEM TLS), are startup-check items ("md5 authentication in
+  \"FILE\" line N", "password authentication without TLS in ..."). Without
+  the flag a reload whose new pg_hba.conf has such a line logs the same
+  refusal (LOG) and "FILE was not reloaded", keeping the old rules, as a
+  parse error does. With the flag both methods work as in stock (an md5
+  line still does SCRAM for a SCRAM secret).
+- **SCRAM:** only `SCRAM-SHA-256` is advertised; `SCRAM-SHA-256-PLUS`
+  (channel binding) waits for TLS (P9-3). SASLprep checks only control,
+  private-use and non-character code points as prohibited output (not
+  RFC 3454's C.6-C.9 tables or the bidi rule), so such a non-ASCII
+  password is hashed normalized where libpq uses it unchanged.
+- **Mock SCRAM salt** (unknown roles) hashes a nonce made at each server
+  start, not pg_control's `mock_authentication_nonce`, so it changes across
+  restarts.
+- **Not in this build** (`invalid authentication method "%s": not
+  supported by this build`): gss, sspi, pam, bsd, ldap, cert; `ident` lines
+  parse but always fail (no RFC 1413 client); `hostssl`/`hostgssenc` lines
+  log "cannot match because ... not supported by this build" (P9-3, P9-16).
+  Host names in the address field never match (no reverse DNS) and
+  `samenet` never matches (no interface netmasks); `samehost` does.
 - **Runtime without the flag:** `SET`/`set_config`/`ALTER SYSTEM`/`ALTER
   ROLE ... SET` of `password_encryption = 'md5'`, and storing an md5 hash
   (`CREATE/ALTER ROLE ... PASSWORD 'md5...'` or md5 encryption), fail with
