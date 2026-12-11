@@ -138,9 +138,9 @@ fn checkpoint(cx: &Cx, options: &[DefElem], ctx: &QueryCtx) -> Result<()> {
             args!["pg_checkpoint"],
         ));
     }
-    ctx.xact.cluster().checkpoint()?;
+    let written = ctx.xact.cluster().checkpoint()?;
     if let Some(h) = &ctx.session.stats_hub {
-        h.count_checkpoint();
+        h.count_checkpoint(written);
     }
     Ok(())
 }

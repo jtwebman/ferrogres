@@ -268,6 +268,7 @@ pub struct Fixed {
     pub ckpt_timed: i64,
     pub ckpt_requested: i64,
     pub ckpt_performed: i64,
+    pub ckpt_buffers_written: i64,
     pub archiver: Archiver,
     /// Block hits and reads the sessions flushed (since the last reset).
     pub hits: i64,
@@ -287,6 +288,7 @@ impl Default for Fixed {
             ckpt_timed: 0,
             ckpt_requested: 0,
             ckpt_performed: 0,
+            ckpt_buffers_written: 0,
             archiver: Archiver::default(),
             hits: 0,
             reads: 0,
@@ -557,7 +559,10 @@ impl StatsHub {
             f.reset[i] = ts;
             match *k {
                 "archiver" => f.archiver = Archiver::default(),
-                "checkpointer" => (f.ckpt_timed, f.ckpt_requested, f.ckpt_performed) = (0, 0, 0),
+                "checkpointer" => {
+                    (f.ckpt_timed, f.ckpt_requested, f.ckpt_performed) = (0, 0, 0);
+                    f.ckpt_buffers_written = 0;
+                }
                 "io" => {
                     f.hits = 0;
                     f.reads = 0;
@@ -595,10 +600,11 @@ impl StatsHub {
     }
 
     /// `CHECKPOINT`: a requested checkpoint was performed.
-    pub fn count_checkpoint(&self) {
+    pub fn count_checkpoint(&self, written: u64) {
         let mut s = self.store();
         s.fixed.ckpt_requested += 1;
         s.fixed.ckpt_performed += 1;
+        s.fixed.ckpt_buffers_written += written as i64;
     }
 
     /// `pgstat_report_archiver`: WAL file `xlog` was archived, or failed to be.
@@ -617,10 +623,11 @@ impl StatsHub {
     }
 
     /// The checkpointer's `checkpoint_timeout` checkpoint was performed.
-    pub fn count_timed_checkpoint(&self) {
+    pub fn count_timed_checkpoint(&self, written: u64) {
         let mut s = self.store();
         s.fixed.ckpt_timed += 1;
         s.fixed.ckpt_performed += 1;
+        s.fixed.ckpt_buffers_written += written as i64;
     }
 
     /// `pgstat_copy_relation_stats`: relation `new` takes `old`'s shared

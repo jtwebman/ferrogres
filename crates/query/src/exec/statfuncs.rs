@@ -964,8 +964,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "pg_stat_get_checkpointer_restartpoints_timed"
         | "pg_stat_get_checkpointer_restartpoints_requested"
         | "pg_stat_get_checkpointer_restartpoints_performed"
-        | "pg_stat_get_checkpointer_buffers_written"
         | "pg_stat_get_checkpointer_slru_written" => Scalar(zero_i64),
+        "pg_stat_get_checkpointer_buffers_written" => {
+            Scalar(|cx, _| fixed_scalar(cx, |f| Datum::from_i64(f.ckpt_buffers_written)))
+        }
         "pg_stat_get_checkpointer_write_time" | "pg_stat_get_checkpointer_sync_time" => {
             Scalar(zero_f64)
         }

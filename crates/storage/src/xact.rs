@@ -697,14 +697,15 @@ impl Cluster {
     /// Crash recovery then starts at the redo point. Does nothing if we
     /// haven't written since the last checkpoint. A PANIC (a failed
     /// fsync) stops the WAL, so no later checkpoint passes what it lost.
-    pub fn checkpoint(&self) -> Result<()> {
+    /// Returns the buffers it wrote (`CheckpointStats.ckpt_bufs_written`).
+    pub fn checkpoint(&self) -> Result<u64> {
         (self.online_checkpoint()).map_err(|e| self.buffers.stop_wal_on_panic(e))
     }
 
-    fn online_checkpoint(&self) -> Result<()> {
+    fn online_checkpoint(&self) -> Result<u64> {
         let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
-            return Ok(());
+            return Ok(0);
         }
         let redo = (self.buffers).with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
         // Wait for commits logged before the redo point to reach pg_xact
@@ -714,7 +715,7 @@ impl Cluster {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        self.buffers.flush(&self.smgr, self.checksums())?;
+        let written = self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
         self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
@@ -764,7 +765,7 @@ impl Cluster {
         })?;
         drop(st);
         self.truncate_subtrans();
-        Ok(())
+        Ok(written)
     }
 
     /// A PANIC (or a failed WAL write) stopped the WAL: nothing more can

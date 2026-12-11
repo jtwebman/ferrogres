@@ -11190,7 +11190,8 @@ fn wal_switch_and_server_times() {
 /// P9-24: with `archive_mode = on`, a switched-out segment gets its
 /// `.ready`; a failing `archive_command` is counted in `pg_stat_archiver`
 /// and logged, and checkpoints keep the segment; after a reload with a
-/// working command it is copied, marked `.done` and counted.
+/// working command it is copied, marked `.done` and counted. Also
+/// `pg_stat_checkpointer.buffers_written` counts the checkpoints' writes.
 #[test]
 fn wal_archive_command() {
     let Some(bin) = bindir() else {
@@ -11248,6 +11249,15 @@ fn wal_archive_command() {
         let mut out = s.psql(&[
             "-At",
             "-c",
+            "select buffers_written > 0 from pg_stat_checkpointer",
+            "-c",
+            "select pg_stat_reset_shared('checkpointer')",
+            "-c",
+            "select buffers_written from pg_stat_checkpointer",
+        ]);
+        out += &s.psql(&[
+            "-At",
+            "-c",
             &format!(
                 "select archived_count, last_failed_wal = '{seg}', last_failed_time is not null, \
                  last_archived_wal is null from pg_stat_archiver"
@@ -11292,6 +11302,7 @@ fn wal_archive_command() {
     };
     let want = run(&stock);
     let got = run(&ours);
+    assert!(want.starts_with("t\n\n0\n"), "{want}");
     assert!(want == got, "{}", first_diff(&want, &got));
     let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
     assert!(
