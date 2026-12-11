@@ -8701,7 +8701,7 @@ impl Planner<'_, '_> {
                             if Some(a) == rowid
                                 && inherit::rowid_wholerow(self.cat, self.q.command_type, ic.relid)
                             {
-                                return foreign_copy_mark(self.cat, ic.relid, ic.rti);
+                                return inherit::rowid_row(self.cat, ic);
                             }
                             let mut e = e.clone();
                             inherit::translate(&mut e, rti, ic);

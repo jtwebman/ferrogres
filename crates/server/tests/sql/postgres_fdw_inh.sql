@@ -186,8 +186,16 @@ FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
 explain (verbose, costs off)
 update pt set b = b + 1 where a in (1, 3);
 update pt set b = b + 1 where a in (1, 3);
+-- (the foreign partition pruned: no wholerow)
+explain (verbose, costs off)
+update pt set b = b + 1 where a = 3;
 update pt set b = b + 1 where a = 1;
 update pt set b = b + 1 from (values (1), (2)) v(x) where a = x;
+create table ptx (x int);
+insert into ptx values (1), (3);
+explain (verbose, costs off)
+update pt set b = b + 1 from ptx where a = x;
+update pt set b = b + 1 from ptx where a = x;
 select * from pt order by 1;
 delete from pt where a in (1, 2);
 select * from pt order by 1;

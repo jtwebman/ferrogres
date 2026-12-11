@@ -51,7 +51,7 @@ pub(super) fn expand_inherited_tables(
         if !identity && rti > q.result_relation {
             identity = true;
             if let Some(kids) = out.get(&q.result_relation) {
-                target_identity(cat, q, kids);
+                target_identity(cat, q, kids, env);
             }
         }
         let RteKind::Relation {
@@ -239,7 +239,7 @@ pub(super) fn expand_inherited_tables(
         out.insert(rti, members);
     }
     if !identity && let Some(kids) = out.get(&q.result_relation) {
-        target_identity(cat, q, kids);
+        target_identity(cat, q, kids, env);
     }
     Ok((out, mid_out, parts))
 }
@@ -249,10 +249,49 @@ pub(super) fn expand_inherited_tables(
 /// member reads its old row whole ([`rowid_wholerow`]): a PlaceHolderVar
 /// of NULL::record that such a member's scan computes as its whole row
 /// instead (`ROWID_VAR`, adjust_appendrel_attrs; `Planner::virtual_scan`).
-fn target_identity(cat: &CatalogSnapshot, q: &mut Query, kids: &[InhChild]) {
+fn target_identity(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    kids: &[InhChild],
+    env: Option<&super::indxpath::Env>,
+) {
     let cmd = q.command_type;
-    if kids.iter().any(|c| rowid_wholerow(cat, cmd, c.relid)) {
-        let rti = q.result_relation;
+    let rti = q.result_relation;
+    // (of the partitions pruning leaves: stock expands only those,
+    // expand_partitioned_rtentry. ponytail: by the WHERE's own conjuncts
+    // on the target, not ones equivalence classes derive)
+    let mut quals = Vec::new();
+    if let Some(w) = &q.jointree.quals {
+        super::conjuncts(w.clone(), &mut quals);
+    }
+    quals.retain(|e| {
+        !super::has_sublink(e) && (e.vars().iter()).all(|v| v.varno == rti && v.varlevelsup == 0)
+    });
+    let live = match q.rte(rti).kind {
+        RteKind::Relation {
+            relid,
+            relkind: b'p',
+            ..
+        } if !quals.is_empty() && env.is_some_and(|e| e.enable.partition_pruning) => {
+            use super::partprune::{Target, prune};
+            prune(
+                cat,
+                relid,
+                rti,
+                &quals,
+                Target::Planner,
+                &mut |_| Ok(None),
+                None,
+            )
+            .ok()
+            .map(|p| p.leaves)
+        }
+        _ => None,
+    };
+    if (kids.iter())
+        .filter(|c| live.as_ref().is_none_or(|l| l.contains(&c.relid)))
+        .any(|c| rowid_wholerow(cat, cmd, c.relid))
+    {
         let at = (q.target_list.iter())
             .position(|t| t.resjunk && t.resname.as_deref() == Some("ctid"))
             .unwrap();
@@ -329,6 +368,17 @@ pub(super) fn rowid_wholerow(cat: &CatalogSnapshot, cmd: CmdType, relid: storage
                     t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev)
                         == TRIGGER_TYPE_ROW | ev
                 }))
+}
+
+/// Target member `c`'s `wholerow`: its whole row, typed record as the
+/// ROWID_VAR's Var is (EXPLAIN shows it above the Append as the parent's
+/// `x.*`, no conversion).
+pub(super) fn rowid_row(cat: &CatalogSnapshot, c: &InhChild) -> Expr {
+    let mut row = super::foreign_copy_mark(cat, c.relid, c.rti);
+    if let Expr::Row(r) = &mut row {
+        r.row_typeid = RECORDOID;
+    }
+    row
 }
 
 /// The attno of a parent target's `wholerow` PlaceHolderVar
