@@ -135,3 +135,80 @@ describe EXPLAIN SELECT 1
 describe CALL rsv_proc(n, 1, NULL)
 $$ LANGUAGE testpl;
 SELECT rsv_describe('a', 1);
+
+-- ext::lang execution: parameters fetched by id (only those used)
+CREATE FUNCTION fetch3(a int, b int, c int) RETURNS int
+AS 'resolve_fetch SELECT c * 10 + a' LANGUAGE testpl;
+SELECT fetch3(1, 2, 3);
+-- a simple expression (Cx::eval_simple), cast to the result type
+CREATE FUNCTION simple_add(n int, m int) RETURNS bigint AS 'simple n + m' LANGUAGE testpl;
+SELECT simple_add(40, 2), simple_add(NULL, 1);
+CREATE FUNCTION simple_div(n int) RETURNS int AS 'simple 10 / n' LANGUAGE testpl;
+SELECT simple_div(0);
+CREATE FUNCTION simple_const() RETURNS int AS 'simple 1 / 0' LANGUAGE testpl;
+SELECT simple_const();
+CREATE FUNCTION simple_not(n int) RETURNS int AS 'simple n FROM rsv' LANGUAGE testpl;
+SELECT simple_not(1);
+SELECT count(simple_add(i, 1)) FROM generate_series(1, 1000) i;
+-- Cx::cast: assignment rules, typmods, errors as stock's
+CREATE FUNCTION cast_int(v text) RETURNS int AS 'cast' LANGUAGE testpl;
+SELECT cast_int('42'), cast_int(NULL);
+SELECT cast_int('4x2');
+CREATE FUNCTION cast_num(v text, typmod int) RETURNS numeric AS 'cast' LANGUAGE testpl;
+SELECT cast_num('3.14159', ((5 << 16) | 2) + 4);
+SELECT cast_num('12345.6', ((5 << 16) | 2) + 4);
+CREATE FUNCTION cast_vc(v text, typmod int) RETURNS varchar AS 'cast' LANGUAGE testpl;
+SELECT cast_vc('abc', 7), cast_vc('abc   ', 7);
+SELECT cast_vc('abcdef', 7);
+CREATE DOMAIN nn_int AS int NOT NULL;
+CREATE FUNCTION cast_nn(v text) RETURNS nn_int AS 'cast' LANGUAGE testpl;
+SELECT cast_nn('7');
+SELECT cast_nn(NULL);
+-- Cx::execute_oneshot: each statement planned after the one before ran
+CREATE FUNCTION exec_dyn(v int) RETURNS bigint AS $$
+execute CREATE TABLE os (a int); INSERT INTO os VALUES ($1), ($1 + 1); SELECT sum(a) FROM os
+$$ LANGUAGE testpl;
+SELECT exec_dyn(20);
+DROP TABLE os;
+DO $$ execute SELECT 1; COMMIT $$ LANGUAGE testpl;
+DO $$ execute SELECT nosuch $$ LANGUAGE testpl;
+-- cursors: named, scrollable, each direction, MOVE, exists, close
+DO $$
+cursor_named c1 scroll SELECT * FROM generate_series(1, 10)
+cursor_exists c1
+cursor_fetch c1 next
+cursor_fetch c1 next
+cursor_fetch c1 prior
+cursor_fetch c1 first
+cursor_fetch c1 last
+cursor_fetch c1 absolute 3
+cursor_fetch c1 absolute -2
+cursor_fetch c1 relative -3
+cursor_fetch c1 relative 0
+cursor_fetch c1 forward 2
+cursor_fetch c1 backward 2
+cursor_fetch c1 forward all
+cursor_fetch c1 backward all
+cursor_move c1 forward 4
+cursor_move c1 forward all
+cursor_move c1 backward 3
+cursor_fetch c1 next
+cursor_close c1
+cursor_exists c1
+$$ LANGUAGE testpl;
+-- NO SCROLL: forward only; a name in use
+DO $$
+cursor_named c2 noscroll SELECT * FROM generate_series(1, 3)
+cursor_fetch c2 next
+cursor_fetch c2 prior
+$$ LANGUAGE testpl;
+DO $$
+cursor_named c3 default SELECT 1
+cursor_named c3 default SELECT 2
+$$ LANGUAGE testpl;
+-- an unnamed one (a refcursor's portal), read from SQL
+BEGIN;
+CREATE FUNCTION cursor_auto(n int) RETURNS text AS 'cursor_named - default SELECT g FROM generate_series(1, $1) g' LANGUAGE testpl;
+SELECT cursor_auto(3) ~ '^<unnamed portal \d+>$' AS auto_named;
+SELECT name, is_scrollable FROM pg_cursors WHERE name LIKE '<unnamed%';
+ROLLBACK;

@@ -447,9 +447,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         spi: &crate::spi::Spi,
         plan: &'p ext::lang::Plan,
     ) -> Result<&'p HostPlan> {
-        let h = ext::host::plan_host(plan)
-            .downcast_ref::<HostPlan>()
-            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "plan is not from this server"))?;
+        let h = host_plan(plan)?;
         let now = spi.catalog()?;
         let stale = {
             let p = h.plan.borrow();
@@ -1014,6 +1012,9 @@ impl ext::Cx for ExtCx<'_, '_> {
     ) -> ext::Result<ext::lang::Cursor> {
         ext::host::result((|| {
             let spi = self.spi(read_only)?;
+            // matches src/backend/executor/spi.c SPI_cursor_open_internal
+            let h = host_plan(plan)?;
+            crate::spi::Spi::check_cursor_plan(&h.plan.borrow()).map_err(|e| h.context(e))?;
             let name = match name {
                 Some(n) if spi.cursor_exists(n)? => {
                     // matches src/backend/utils/mmgr/portalmem.c CreatePortal
@@ -1033,8 +1034,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                     }
                 },
             };
-            // the portal exists (PORTAL_NEW) while its plan is checked
-            // (SPI_cursor_open_internal: CreatePortal, then GetCachedPlan)
+            // the portal exists (PORTAL_NEW) while the plan is made again
             let setting_up = &spi.session().setting_up;
             setting_up.borrow_mut().push(name.clone());
             let r = (|| {
@@ -1454,6 +1454,12 @@ fn fetch_dir(d: ext::lang::FetchDirection) -> parser::ast::FetchDirection {
         D::Absolute => F::Absolute,
         D::Relative => F::Relative,
     }
+}
+
+fn host_plan(plan: &ext::lang::Plan) -> Result<&HostPlan> {
+    ext::host::plan_host(plan)
+        .downcast_ref::<HostPlan>()
+        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "plan is not from this server"))
 }
 
 /// A finished statement as the extension API has it.
