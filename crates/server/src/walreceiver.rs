@@ -290,6 +290,33 @@ impl Startup {
 }
 
 impl Hooks for Startup {
+    fn restartpoint_done(&mut self) {
+        let cmd = self.shared.guc().str("archive_cleanup_command").to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        let c = self.shared.cluster();
+        if let Err(e) = crate::pgarch::recovery_command(&c, &cmd, "archive_cleanup_command", false)
+        {
+            self.shared.logger.log_as("startup", &e);
+        }
+    }
+
+    fn recovery_end(&mut self) -> Result<(), PgError> {
+        let cmd = self.shared.guc().str("recovery_end_command").to_string();
+        if cmd.is_empty() {
+            return Ok(());
+        }
+        let c = self.shared.cluster();
+        match crate::pgarch::recovery_command(&c, &cmd, "recovery_end_command", true) {
+            Err(e) if e.severity == errors::Severity::Warning => {
+                self.shared.logger.log_as("startup", &e);
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
     fn history(&mut self, tli: u32) -> bool {
         let c = self.shared.cluster();
         let name = format!("{tli:08X}.history");

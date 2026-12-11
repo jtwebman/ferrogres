@@ -229,6 +229,13 @@ pub trait Hooks {
     /// wait for them up to `max_standby_*_delay`, then cancel them.
     /// [`Cluster::snapshot_conflicts`] tells who still conflicts.
     fn conflict(&mut self, horizon: u32, db: crate::Oid);
+    /// A restartpoint was made (`archive_cleanup_command`).
+    fn restartpoint_done(&mut self) {}
+    /// Archive recovery ends (`CleanupAfterArchiveRecovery`'s
+    /// `recovery_end_command`); Err: FATAL.
+    fn recovery_end(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// What [`Hooks::need_wal`] found.
@@ -734,6 +741,7 @@ pub fn run(
                 }
             }
             c.restartpoint(false)?;
+            hooks.restartpoint_done();
         }
         check_consistent(end, &mut consistent, &backup, hooks);
         hooks.replayed(r.end, catalog);
@@ -1234,6 +1242,7 @@ fn end_of_recovery(
     }
     smgr.write_at(&to, 0, &data)?;
     smgr.sync(&to)?;
+    hooks.recovery_end()?;
     // CleanupAfterArchiveRecovery: with archiving on, the old timeline's
     // last segment, cut short by the switch, is renamed `.partial` and
     // archived so; unless already known complete (`.ready`/`.done`)
