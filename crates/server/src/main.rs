@@ -48,6 +48,9 @@ pub struct Flags {
     pub timeout: AtomicBool,
     /// `transaction_timeout` expired (and set `cancel`): end the session.
     pub xact_timeout: AtomicBool,
+    /// A recovery conflict (and set `cancel`): hot standby replay needs
+    /// rows its snapshot may see removed.
+    pub conflict: AtomicBool,
 }
 
 /// A live session as other threads see it.

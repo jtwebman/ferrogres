@@ -644,6 +644,19 @@ impl Session {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
+        // ProcessRecoveryConflictInterrupt (PROCSIG_RECOVERY_CONFLICT_SNAPSHOT)
+        if e.code == sqlstate::QUERY_CANCELED && self.flags.conflict.swap(false, Ordering::SeqCst) {
+            e = PgError::new(
+                Severity::Error,
+                sqlstate::T_R_SERIALIZATION_FAILURE,
+                "canceling statement due to conflict with recovery",
+                vec![],
+            )
+            .detail(
+                "User query might have needed to see row versions that must be removed.",
+                vec![],
+            );
+        }
         // Rows a statement produced before a panic are still in `shadow`
         // (`stream_rows` didn't get to move them): they go before the
         // ErrorResponse, never after it. matches pqcomm.c: printtup's rows

@@ -86,7 +86,7 @@ pub(crate) struct TransamState {
     /// (`PGPROC.databaseId`, 0: unknown, holds back every horizon).
     // ponytail: never advances within a transaction (stock's does as
     // snapshots are released); READ COMMITTED blocks keep more dead rows.
-    xmins: Vec<(u64, TransactionId, u64, Oid)>,
+    pub(crate) xmins: Vec<(u64, TransactionId, u64, Oid)>,
     /// The last serial given to an `xmins` entry: `(owner, serial)` names
     /// one transaction of the owner (a virtual xid, `VirtualTransactionId`).
     xmin_serial: u64,

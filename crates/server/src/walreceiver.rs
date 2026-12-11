@@ -223,6 +223,43 @@ impl Hooks for Startup {
         }
     }
 
+    /// `ResolveRecoveryConflictWithVirtualXIDs`: wait out
+    /// `max_standby_streaming_delay` (`max_standby_archive_delay` without
+    /// a walreceiver; -1: forever), then cancel whoever still conflicts.
+    fn conflict(&mut self, horizon: u32, db: storage::Oid) {
+        let c = self.shared.cluster();
+        let streaming = c.recovery.walrcv.lock().unwrap().is_some();
+        let g = self.shared.guc();
+        let delay = g.int(if streaming {
+            "max_standby_streaming_delay"
+        } else {
+            "max_standby_archive_delay"
+        });
+        let deadline = Instant::now() + Duration::from_millis(delay.max(0) as u64);
+        loop {
+            let pids = c.snapshot_conflicts(horizon, db);
+            if pids.is_empty() || c.recovery.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if delay >= 0 && Instant::now() >= deadline {
+                for (pid, h) in self.shared.sessions.lock().unwrap().iter() {
+                    if pids.contains(pid) {
+                        h.flags.conflict.store(true, Ordering::SeqCst);
+                        h.flags.cancel.store(true, Ordering::SeqCst);
+                        (h.wake)();
+                    }
+                }
+                // give them a moment to let go of their snapshots
+                let until = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < until && !c.snapshot_conflicts(horizon, db).is_empty() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn consistent(&mut self, lsn: Lsn) {
         log(&msg(
             "consistent recovery state reached at %X/%08X",

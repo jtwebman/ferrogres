@@ -11564,7 +11564,7 @@ fn stream_to_stock_standby() {
 /// P9-4b: a copy of a cleanly stopped primary's folder, with
 /// standby.signal and primary_conninfo (and `slot`), started as our
 /// standby; returns once the hot standby takes connections.
-fn ferro_standby(bin: &Path, primary: &Server, slot: Option<&str>) -> Server {
+fn ferro_standby(bin: &Path, primary: &Server, extra: &str) -> Server {
     let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -11581,13 +11581,10 @@ fn ferro_standby(bin: &Path, primary: &Server, slot: Option<&str>) -> Server {
     let conf = dir.join("data/postgresql.conf");
     let mut c = std::fs::read_to_string(&conf).unwrap();
     c += &format!(
-        "primary_conninfo = 'host={} port={} user=postgres application_name=standby1'\nhot_standby_feedback = on\nwal_receiver_status_interval = 1\n",
+        "primary_conninfo = 'host={} port={} user=postgres application_name=standby1'\nwal_receiver_status_interval = 1\n{extra}",
         primary.dir.display(),
         primary.port
     );
-    if let Some(s) = slot {
-        c += &format!("primary_slot_name = '{s}'\n");
-    }
     std::fs::write(&conf, c).unwrap();
     let mut s = Server {
         bin: bin.to_path_buf(),
@@ -11649,7 +11646,11 @@ fn ferro_standby_streams_and_promotes() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let mut standby = ferro_standby(&bin, &ours, Some("s1"));
+    let mut standby = ferro_standby(
+        &bin,
+        &ours,
+        "primary_slot_name = 's1'\nhot_standby_feedback = on\n",
+    );
     start_ours(&mut ours);
     ours.psql(&[
         "-c",
@@ -11756,7 +11757,7 @@ fn ferro_standby_of_stock_primary() {
     let mut stock = Server::start(&bin, true, next_tag());
     stock.psql(&["-c", "create table r (a int primary key, b text)"]);
     stop(&bin, &mut stock);
-    let standby = ferro_standby(&bin, &stock, None);
+    let standby = ferro_standby(&bin, &stock, "max_standby_streaming_delay = 100\n");
     restart(&bin, &mut stock, true);
     stock.psql(&[
         "-c",
@@ -11787,6 +11788,36 @@ fn ferro_standby_of_stock_primary() {
         "select application_name, state from pg_stat_replication",
         "standby1|streaming\n",
     );
+    // a query whose snapshot may see rows VACUUM removes on the primary is
+    // canceled once max_standby_streaming_delay passes
+    let q = Command::new(bin.join("psql"))
+        .args(["-X", "-At", "-h"])
+        .arg(&standby.dir)
+        .args([
+            "-p",
+            &standby.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .args(["-c", "select count(*), pg_sleep(30) from r"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()",
+        "1\n",
+    );
+    stock.psql(&["-c", "delete from r where a <= 100", "-c", "vacuum r"]);
+    let out = q.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ERROR:  canceling statement due to conflict with recovery\nDETAIL:  User query might have needed to see row versions that must be removed.\n"
+    );
+    poll_until(&standby, "select count(*) from r", "1400\n");
 }
 
 /// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;

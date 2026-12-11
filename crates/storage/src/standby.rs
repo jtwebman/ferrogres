@@ -137,6 +137,11 @@ pub trait Hooks {
     fn replayed(&mut self, end: Lsn, catalog: bool);
     /// Replay reached a consistent state at `lsn`.
     fn consistent(&mut self, lsn: Lsn);
+    /// A cleanup record is about to remove rows the snapshots of the
+    /// backends `pids` may still see (`ResolveRecoveryConflictWithSnapshot`):
+    /// wait for them up to `max_standby_*_delay`, then cancel them.
+    /// [`Cluster::snapshot_conflicts`] tells who still conflicts.
+    fn conflict(&mut self, horizon: u32, db: crate::Oid);
 }
 
 /// How replay ended.
@@ -212,6 +217,36 @@ impl Cluster {
             DB_IN_ARCHIVE_RECOVERY
         };
         w.set_state(&self.smgr, state)
+    }
+}
+
+/// The `snapshotConflictHorizon` of a cleanup record and its database:
+/// heap pruning (`xl_heap_prune`) and btree deletion (`xl_btree_delete`).
+// ponytail: those two; hash/GiST/SP-GiST deletes and btree page reuse
+// don't conflict here yet.
+fn conflict_horizon(r: &Rec) -> Option<(u32, crate::Oid)> {
+    let db = r.blocks.first()?.rel.db;
+    let horizon = match (r.rmid, r.op()) {
+        (xlog::RM_HEAP2_ID, 0x10..=0x30) if r.main.len() >= 6 => {
+            (u16::from_le_bytes([r.main[0], r.main[1]]) & (1 << 3) != 0)
+                .then(|| u32_at(&r.main, 2))?
+        }
+        (xlog::RM_BTREE_ID, 0x70) if r.main.len() >= 4 => u32_at(&r.main, 0),
+        _ => return None,
+    };
+    (horizon >= crate::clog::FIRST_NORMAL_XID).then_some((horizon, db))
+}
+
+impl Cluster {
+    /// `GetConflictingVirtualXIDs`: the backends (pids) of database `db`
+    /// whose snapshot xmin is at most `horizon`.
+    pub fn snapshot_conflicts(&self, horizon: u32, db: crate::Oid) -> Vec<i32> {
+        let st = self.transam.lock();
+        (st.xmins.iter())
+            .filter(|e| (e.3 == db || e.3 == 0) && !crate::xact::xid_precedes(horizon, e.1))
+            .map(|e| self.locks.pid_of(e.0))
+            .filter(|&p| p != 0)
+            .collect()
     }
 }
 
@@ -352,6 +387,11 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
         };
         if r.xid != 0 {
             c.known_assigned_add(&mut latest, r.xid);
+        }
+        if let Some((horizon, db)) = conflict_horizon(&r)
+            && !c.snapshot_conflicts(horizon, db).is_empty()
+        {
+            hooks.conflict(horizon, db);
         }
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
