@@ -284,7 +284,7 @@ fn describe(
 }
 
 /// The analyzer's context for catalog lookups with `io`'s search path.
-fn analyze_cx<'c>(io: &'c crate::exec::typeio::IoCx) -> Cx<'c> {
+pub(crate) fn analyze_cx<'c>(io: &'c crate::exec::typeio::IoCx) -> Cx<'c> {
     Cx {
         cat: io.cat,
         sp: io.sp,

@@ -44,6 +44,7 @@ mod seg;
 mod spi;
 mod sslinfo;
 mod tablefunc;
+mod test_decoding;
 #[cfg(any(test, feature = "testpl"))]
 mod test_planner;
 #[cfg(any(test, feature = "testpl"))]
@@ -93,6 +94,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    test_decoding::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     regress::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]

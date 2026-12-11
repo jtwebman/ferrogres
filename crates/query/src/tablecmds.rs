@@ -3199,6 +3199,20 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 "cannot rewrite temporary tables of other sessions"
             ));
         }
+        // RelationIsUsedAsCatalogTable
+        if let Some(r) = tab.old.rel(relid)
+            && (r.reloptions.iter().flatten()).any(|o| {
+                o.split_once('=').is_some_and(|(n, v)| {
+                    n == "user_catalog_table" && types::parse_bool(v) == Some(true)
+                })
+            })
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot rewrite table \"%s\" used as a catalog table",
+                r.relname.as_str()
+            ));
+        }
         // The new row: kept columns read from the old row, changed and
         // added ones computed.
         let natts = tab.cur.columns(relid).len();
@@ -3259,6 +3273,14 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             crate::exec::modify::note_fillfactor(x, st.new, rel);
             tab.cur.open_toast(x, st.new, relid)?;
         }
+        // under logical decoding, the rows go in while relrewrite marks the
+        // table, as they would to stock's transient heap
+        let logical = x.cluster().slots.logical_info_active();
+        if logical {
+            x.command_counter_increment()?;
+            tab.cur = tab.cur.set_relrewrite(x, relid, relid)?;
+            x.command_counter_increment()?;
+        }
         // ATRewriteTable: TABLE_INSERT_SKIP_FSM with a BulkInsertState
         let mut bi = heapam::BulkInsert::new(true);
         for r in rows {
@@ -3270,6 +3292,10 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 }
             }
             heapam::insert_bulk(x, st.new, &desc, &vals, &mut bi)?;
+        }
+        if logical {
+            x.command_counter_increment()?;
+            tab.cur = tab.cur.set_relrewrite(x, relid, 0)?;
         }
         note_new_files(ctx, relid)?;
         // finish_heap_swap's reindex_relation: every index, the ones made
@@ -4031,6 +4057,16 @@ pub(crate) fn truncate(
         }
     }
     let mut cur = copy(cat);
+    // RelationIsLogicallyLogged: permanent tables, not catalogs
+    let logged: Vec<Oid> = (relids.iter().copied())
+        .filter(|&r| {
+            cur.rel(r).is_some_and(|c| {
+                c.relkind == b'r'
+                    && c.relpersistence == b'p'
+                    && r >= storage::xact::FIRST_NORMAL_OBJECT_ID
+            })
+        })
+        .collect();
     // foreign tables, per server (ExecuteTruncateGuts' ft_htab)
     let mut foreign: Vec<(Oid, Vec<Oid>)> = Vec::new();
     for relid in relids {
@@ -4073,6 +4109,12 @@ pub(crate) fn truncate(
     for seq in seqs {
         cur = crate::seqcmds::reset_sequence(&cur, ctx, seq)?;
     }
+    storage::logical::log_truncate(
+        ctx.xact,
+        &logged,
+        stmt.behavior == ast::DropBehavior::Cascade,
+        stmt.restart_seqs,
+    )?;
     // ExecASTruncateTriggers and AfterTriggerEndQuery, over the
     // truncated tables (procedural code reads the session's catalogs).
     if !trigs.is_empty() {

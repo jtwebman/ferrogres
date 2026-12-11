@@ -8,7 +8,9 @@
 # The per-module pg_regress command lines come from the stock build's meson test
 # introspection (the "<module>-running/regress" tests = upstream's installcheck set),
 # so the test lists, --load-extension, --dlpath etc. are upstream's. Modules without
-# such a test (NO_INSTALLCHECK / runningcheck: false, e.g. needing --temp-config) are skipped.
+# such a test (NO_INSTALLCHECK / runningcheck: false) are skipped, except those in TEMPCONF below
+# (needing --temp-config): each runs its "<module>/regress" test on a server of its own, the
+# module's config file appended to its postgresql.conf (not with --stock).
 # Env: FERRO_CONTRIB_ONLY (regex of modules, e.g. 'dblink|cube'; for dblink/postgres_fdw on stock,
 # start the stock server with PGHOST=build/sock PGUSER=postgres), FERRO_CONTRIB_TIMEOUT (seconds per module, default 600), FERRO_TEST_TIMEOUT (per psql, 120).
 set -u
@@ -26,22 +28,33 @@ if [ -z "$explicit" ] && [ -z "$stock" ]; then
   until mkdir "$build/clock-$port" 2>/dev/null; do port=$((port + 1)); done
   lock="$build/clock-$port"
 fi
-pid=; watchdog=
+# modules run on a server of their own with their --temp-config
+TEMPCONF="test_decoding"
+pid=; watchdog=; tpid=
 cleanup() {
   [ -n "$watchdog" ] && kill $watchdog 2>/dev/null
+  [ -n "$tpid" ] && { kill -INT $tpid 2>/dev/null; wait $tpid 2>/dev/null; }
   [ -n "$pid" ] && { kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null; }
   [ -n "$lock" ] && rmdir "$lock"; true; }
 trap cleanup EXIT
+
+# start_server DATA PORT [CONF]: a fresh cluster in DATA (CONF appended to its
+# postgresql.conf) serving on $sock; sets $started to its pid
+start_server() {
+  rm -rf "$1" "$sock/.s.PGSQL.$2" && mkdir -p "$sock"
+  "$build/pg-install/bin/initdb" -D "$1" -U postgres -A trust --no-instructions > "$1.initdb.log" 2>&1 || { cat "$1.initdb.log"; exit 1; }
+  # (as pg_regress --temp-instance: its max_prepared_transactions, then the --temp-config)
+  [ -n "${3:-}" ] && { echo "max_prepared_transactions = 2"; cat "$3"; } >> "$1/postgresql.conf"
+  "$root/target/release/ferrogres" -D "$1" -c ferrogres.allow_classical_crypto=on -p "$2" -k "$sock" -h localhost > "$1.log" 2>&1 &
+  started=$!
+  i=0; until [ -S "$sock/.s.PGSQL.$2" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; cat "$1.log"; exit 1; }; sleep 0.1; done
+}
 
 if [ -z "$stock" ]; then
   cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml" || exit 1
   data="$build/cferro-$port"; sock="$build/csock-$port"
   export PGHOST="$sock" PGUSER=postgres  # dblink/postgres_fdw connect back via libpq defaults
-  rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"
-  "$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions > "$data.initdb.log" 2>&1 || { cat "$data.initdb.log"; exit 1; }
-  "$root/target/release/ferrogres" -D "$data" -c ferrogres.allow_classical_crypto=on -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
-  pid=$!
-  i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; cat "$data.log"; exit 1; }; sleep 0.1; done
+  start_server "$data" "$port"; pid=$started
   # kill psqls on this socket that ran longer than the limit (protocol deadlocks)
   limit=${FERRO_TEST_TIMEOUT:-120}
   ( while kill -0 $pid 2>/dev/null; do
@@ -61,9 +74,10 @@ export PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FERRO_STATEMENT_TIMEOUT:
 out="$build/contrib/$port"
 rm -rf "$out" && mkdir -p "$out"
 # lines: "SKIP<TAB>module" or "module<TAB>tests<TAB>pg_regress args"
-python3 -I - "$build/pg/meson-info/intro-tests.json" > "$out/modules.tsv" <<'PY'
+python3 -I - "$build/pg/meson-info/intro-tests.json" "$([ -z "$stock" ] && echo "$TEMPCONF")" > "$out/modules.tsv" <<'PY'
 import json, sys
 run, norun = {}, set()
+tempconf = set(sys.argv[2].split())
 for t in json.load(open(sys.argv[1])):
     n, c = t["name"], t["cmd"]
     if not n.endswith("/regress"): continue
@@ -76,6 +90,13 @@ for t in json.load(open(sys.argv[1])):
             if a[j] in ("--bindir", "--outputdir"): j += 2; continue
             args.append(a[j]); j += 1
         run[m[:-len("-running")]] = (args, c[c.index("--tests") + 1:i])
+    elif m in tempconf and "--temp-config" in c:
+        i = c.index("--")
+        a, args, j = c[i + 2:], [], 0
+        while j < len(a):
+            if a[j] in ("--bindir", "--outputdir", "--temp-instance", "--port"): j += 2; continue
+            args.append(a[j]); j += 1
+        run[m] = (args, c[c.index("--tests") + 1:i])
     else: norun.add(m)
 # PL/Perl and PL/Python are not shipped (DEVIATIONS.md): their transform modules aren't run
 notshipped = {m for m in run if m.endswith(("_plperl", "_plpython"))}
@@ -92,13 +113,21 @@ grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9]+})	" "$out/modules.tsv" | while IFS="
   # upstream's own --inputdir/--expecteddir/--dlpath/--load-extension; output goes under $d
   # cwd = the module's source dir (tests \copy 'data/..' relative to it, as upstream's runner does)
   srcdir=$(echo $args | tr ' ' '\n' | grep -A1 '^--inputdir$' | tail -1)
+  mport=$port
+  conf=$(echo $args | tr ' ' '\n' | grep -A1 '^--temp-config$' | tail -1)
+  if [ -n "$conf" ]; then
+    # (the config is the server's: pg_regress gets no --temp-config without --temp-instance)
+    args=$(echo $args | sed -E 's/--temp-config [^ ]+//')
+    mport=$((port + 1000)); start_server "$data-$mod" "$mport" "$conf"; tpid=$started
+  fi
   # shellcheck disable=SC2086
-  ( cd "$srcdir" && exec "$build/pg/src/test/regress/pg_regress" --host="$sock" --port="$port" --user=postgres \
+  ( cd "$srcdir" && exec "$build/pg/src/test/regress/pg_regress" --host="$sock" --port="$mport" --user=postgres \
     --bindir="$build/pg-install/bin" --outputdir="$d" $args $names ) > "$d/run.log" 2>&1 &
   rp=$!
   # (stdout closed: an orphaned sleep must not hold the tee pipe open)
   ( sleep "$mtimeout"; kill $rp 2>/dev/null ) >/dev/null 2>&1 & tp=$!
   wait $rp; kill $tp 2>/dev/null
+  [ -n "$tpid" ] && { kill -INT $tpid 2>/dev/null; wait $tpid 2>/dev/null; tpid=; }
   n=$(echo $names | wc -w | tr -d ' ')
   sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$d/run.log" | sed "s|^|$mod/|" >> "$out/passed.txt"
   echo "$mod $(grep -cE '^ok ' "$d/run.log")/$n"

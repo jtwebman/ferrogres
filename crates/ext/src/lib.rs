@@ -340,6 +340,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 pub mod datetime;
+pub mod decoding;
 pub mod fdw;
 pub mod hooks;
 #[doc(hidden)]
@@ -1671,6 +1672,11 @@ pub mod util {
     use crate::{Datum, Result, host};
     use std::cmp::Ordering;
 
+    /// `parse_bool`: `on`/`off`, `true`/`false`, `yes`/`no`, `1`/`0` and
+    /// their unique prefixes.
+    pub fn parse_bool(s: &str) -> Option<bool> {
+        types::parse_bool(s)
+    }
     /// `errcode_for_file_access`: the SQLSTATE of a file error.
     pub fn errcode_for_file_access(e: &std::io::Error) -> crate::SqlState {
         use crate::sqlstate;
@@ -2227,6 +2233,8 @@ pub enum Function {
     Brin(BrinFn),
     /// A type's ANALYZE function (`ANALYZE =`).
     TypAnalyze(&'static dyn planner::TypAnalyze),
+    /// A logical decoding output plugin, under `_PG_output_plugin_init`.
+    OutputPlugin(&'static dyn decoding::OutputPlugin),
 }
 
 /// The symbols of one library, for one database.

@@ -914,31 +914,8 @@ impl Cluster {
         self.checkpoint_twophase(Some(redo))?;
         let multi = self.multixact.counters();
         let st = self.transam.lock();
+        let (r, xids) = running_xacts(&st);
         let next = st.next_xid as u32;
-        let (mut xids, mut subxids, mut overflow) = (Vec::new(), Vec::new(), false);
-        for p in &st.running {
-            xids.push(p.xid);
-            subxids.extend(&p.subxids);
-            overflow |= p.overflowed;
-        }
-        let oldest = (xids.iter().chain(&subxids))
-            .copied()
-            .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
-        // standby.c LogCurrentRunningXacts: xl_running_xacts
-        let mut r = Record::new(xlog::RM_STANDBY_ID, 0x10, 0);
-        (r.main)
-            .u32(xids.len() as u32)
-            .u32(if overflow { 0 } else { subxids.len() as u32 })
-            .u32(overflow as u32)
-            .u32(next)
-            .u32(oldest)
-            .u32(st.latest_completed);
-        for x in xids
-            .iter()
-            .chain(if overflow { &[][..] } else { &subxids[..] })
-        {
-            r.main.u32(*x);
-        }
         let (next_xid, next_oid) = (st.next_xid, st.next_oid.wrapping_add(st.oid_count));
         let (oldest_xid, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
         // GetOldestActiveTransactionId: top-level xids only.
@@ -959,6 +936,24 @@ impl Cluster {
         drop(st);
         self.truncate_subtrans();
         Ok(written)
+    }
+
+    /// `LogStandbySnapshot`'s `XLOG_RUNNING_XACTS` (logical decoding builds
+    /// its snapshots from them): written with the transaction state locked,
+    /// so no transaction ends between what it lists and its place in WAL.
+    /// Returns its start and end.
+    /// Also `oldestRunningXid` (`GetOldestSafeDecodingTransactionId`).
+    pub fn log_standby_snapshot(&self) -> Result<(xlog::Lsn, xlog::Lsn, TransactionId)> {
+        let st = self.transam.lock();
+        let (r, _) = running_xacts(&st);
+        let oldest = u32::from_le_bytes(r.main[16..20].try_into().unwrap());
+        let lsns = self.buffers.with_wal(true, |w, smgr| {
+            let end = w.insert_simple(smgr, &r)?;
+            self.io.add_wal(w.last);
+            Ok((w.prev(), end, oldest))
+        })?;
+        drop(st);
+        Ok(lsns)
     }
 
     /// A PANIC (or a failed WAL write) stopped the WAL: nothing more can
@@ -1068,6 +1063,9 @@ pub struct Transaction {
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
+    /// The REPLICA IDENTITY of the heaps written, where logical decoding
+    /// needs old rows logged ([`Transaction::set_replica_identity`]).
+    repl_idents: RefCell<HashMap<RelFileLocator, crate::heapam::ReplIdent>>,
     /// The session's heap insert target blocks.
     targets: RefCell<std::rc::Rc<crate::TargetBlocks>>,
     /// The TOAST tables of the heaps written, as their callers' catalog
@@ -1213,6 +1211,7 @@ impl Transaction {
             toast_compression: Cell::new(b'l'),
             commit_wait: Cell::new(CommitWait::default()),
             fillfactors: RefCell::default(),
+            repl_idents: RefCell::default(),
             targets: RefCell::default(),
             toast_infos: RefCell::default(),
             start_time: Cell::new(start_time),
@@ -1340,6 +1339,20 @@ impl Transaction {
         if fillfactor < 100 {
             f.push((rel, fillfactor));
         }
+    }
+
+    /// Heap `rel`'s REPLICA IDENTITY for this transaction's updates and
+    /// deletes (the executor passes it in when it opens the relation, like
+    /// [`Transaction::set_fillfactor`]); unset: no old row is logged.
+    pub fn set_replica_identity(&self, rel: RelFileLocator, ident: crate::heapam::ReplIdent) {
+        self.repl_idents.borrow_mut().insert(rel, ident);
+    }
+
+    pub(crate) fn replica_identity(&self, rel: RelFileLocator) -> crate::heapam::ReplIdent {
+        let m = self.repl_idents.borrow();
+        m.get(&rel)
+            .cloned()
+            .unwrap_or(crate::heapam::ReplIdent::Nothing)
     }
 
     /// Heap `rel`'s TOAST table for this transaction's writes (`None`: it
@@ -2203,7 +2216,10 @@ impl Transaction {
                 || !rels.is_empty()
                 || !self.pending_deletes.borrow().is_empty()
                 || self.shared_catalogs.get();
-            let rec = end_record(commit, top, &xids[1..], &rels, None);
+            let mut rec = end_record(commit, top, &xids[1..], &rels, None);
+            if c.slots.logical_info_active() && self.db.get() != 0 {
+                add_dbinfo(&mut rec, self.db.get());
+            }
             let mut commit_end = 0;
             let r = pending
                 .and_then(|_| c.log_commit(&rec, commit.then_some((sync, wait))))
@@ -2514,6 +2530,52 @@ pub(crate) fn end_record(
         r.main.u32(xid); // xl_xact_twophase
     }
     r
+}
+
+/// standby.c `LogCurrentRunningXacts`'s `xl_running_xacts` of `st`, and
+/// its top-level xids.
+fn running_xacts(st: &TransamState) -> (Record, Vec<TransactionId>) {
+    let next = st.next_xid as u32;
+    let (mut xids, mut subxids, mut overflow) = (Vec::new(), Vec::new(), false);
+    for p in &st.running {
+        xids.push(p.xid);
+        subxids.extend(&p.subxids);
+        overflow |= p.overflowed;
+    }
+    let oldest = (xids.iter().chain(&subxids))
+        .copied()
+        .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
+    let mut r = Record::new(xlog::RM_STANDBY_ID, 0x10, 0);
+    (r.main)
+        .u32(xids.len() as u32)
+        .u32(if overflow { 0 } else { subxids.len() as u32 })
+        .u32(overflow as u32)
+        .u32(next)
+        .u32(oldest)
+        .u32(st.latest_completed);
+    for x in xids
+        .iter()
+        .chain(if overflow { &[][..] } else { &subxids[..] })
+    {
+        r.main.u32(*x);
+    }
+    (r, xids)
+}
+
+/// `XACT_XINFO_HAS_DBINFO` on an [`end_record`]: the database (and the
+/// default tablespace) right after `xinfo`, as logical decoding wants.
+fn add_dbinfo(rec: &mut Record, db: Oid) {
+    let mut m = rec.main[..8].to_vec();
+    let xinfo = if rec.info & 0x80 != 0 {
+        u32::from_le_bytes(rec.main[8..12].try_into().unwrap())
+    } else {
+        0
+    };
+    m.u32(xinfo | 1).u32(db).u32(1663);
+    let rest = if rec.info & 0x80 != 0 { 12 } else { 8 };
+    m.extend_from_slice(&rec.main[rest..]);
+    rec.main = m;
+    rec.info |= 0x80;
 }
 
 impl Drop for Transaction {

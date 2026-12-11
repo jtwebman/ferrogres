@@ -142,7 +142,14 @@ pub struct Slot {
     /// When it was last released (or loaded); 0: never.
     pub inactive_since: i64,
     dirty: bool,
+    /// A logical slot's snapshot builder state at `restart_lsn`
+    /// ([`crate::snapbuild`]), kept beside `state` in [`SNAPBUILD_FILE`]
+    /// (stock ignores the file; without it stock builds its snapshot again).
+    pub snapbuild: std::sync::Arc<Vec<u8>>,
 }
+
+/// Where a logical slot's [`Slot::snapbuild`] is kept in its directory.
+const SNAPBUILD_FILE: &str = "ferrogres.snapbuild";
 
 impl Slot {
     pub fn name(&self) -> String {
@@ -260,6 +267,11 @@ pub fn validate_name(name: &str) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct Slots {
     slots: Mutex<Vec<Slot>>,
+    /// `wal_level` is `logical` ([`Slots::set_wal_level_logical`]).
+    wal_logical: std::sync::atomic::AtomicBool,
+    /// How many logical slots exist: with one, `wal_level` `replica`
+    /// logs for logical decoding too (PG19's `effective_wal_level`).
+    logical: std::sync::atomic::AtomicUsize,
 }
 
 fn not_found(name: &str) -> PgError {
@@ -340,17 +352,36 @@ impl Slots {
                 active_pid: None,
                 inactive_since: now,
                 dirty: false,
+                snapbuild: Default::default(),
             };
             if u32_at(&slot.data, 68) != RS_PERSISTENT {
                 let _ = smgr.remove_dir(&dir);
                 let _ = smgr.sync(DIR);
                 continue;
             }
+            let mut slot = slot;
+            if let Ok(b) = smgr.read_file_all(&format!("{dir}/{SNAPBUILD_FILE}")) {
+                slot.snapbuild = std::sync::Arc::new(b);
+            }
             out.push(slot);
         }
+        let logical = out.iter().filter(|s| s.database() != 0).count();
         Ok(Slots {
             slots: Mutex::new(out),
+            logical: logical.into(),
+            ..Default::default()
         })
+    }
+
+    /// `wal_level = logical` (from the server's settings at startup).
+    pub fn set_wal_level_logical(&self, on: bool) {
+        (self.wal_logical).store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `XLogLogicalInfoActive`: `wal_level` logical, or a logical slot exists.
+    pub fn logical_info_active(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.wal_logical.load(Relaxed) || self.logical.load(Relaxed) > 0
     }
 
     /// Every slot.
@@ -379,6 +410,21 @@ impl Slots {
         reserve: Option<Lsn>,
         pid: i32,
     ) -> Result<()> {
+        self.create_with(smgr, (name, temporary), max, reserve, pid, None)
+    }
+
+    /// [`Slots::create`] for a logical slot of `logical` (database, then
+    /// `ReplicationSlotCreate`'s plugin, two_phase and failover), or a
+    /// physical one (`None`).
+    pub fn create_with(
+        &self,
+        smgr: &Smgr,
+        (name, temporary): (&str, bool),
+        max: usize,
+        reserve: Option<Lsn>,
+        pid: i32,
+        logical: Option<(u32, &str, bool, bool)>,
+    ) -> Result<()> {
         validate_name(name)?;
         let mut slots = lk(&self.slots);
         if slots.iter().any(|s| s.name() == name) {
@@ -406,11 +452,19 @@ impl Slots {
         };
         data[68..72].copy_from_slice(&persistency.to_le_bytes());
         data[80..88].copy_from_slice(&reserve.unwrap_or(0).to_le_bytes());
+        if let Some((db, plugin, two_phase, failover)) = logical {
+            data[64..68].copy_from_slice(&db.to_le_bytes());
+            let p = &plugin.as_bytes()[..plugin.len().min(63)];
+            data[113..113 + p.len()].copy_from_slice(p);
+            data[112] = two_phase as u8;
+            data[178] = failover as u8;
+        }
         let slot = Slot {
             data,
             active_pid: Some(pid),
             inactive_since: 0,
             dirty: false,
+            snapbuild: Default::default(),
         };
         if !temporary {
             let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
@@ -433,6 +487,9 @@ impl Slots {
             })?;
             smgr.sync(&dir)?;
             smgr.sync(DIR)?;
+        }
+        if logical.is_some() {
+            (self.logical).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         slots.push(slot);
         Ok(())
@@ -470,7 +527,13 @@ impl Slots {
     /// others it holds are released.
     pub fn cleanup(&self, pid: i32) {
         let mut slots = lk(&self.slots);
-        slots.retain(|s| !(s.temporary() && s.active_pid == Some(pid)));
+        slots.retain(|s| {
+            let gone = s.temporary() && s.active_pid == Some(pid);
+            if gone && s.database() != 0 {
+                (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            !gone
+        });
         for s in slots.iter_mut().filter(|s| s.active_pid == Some(pid)) {
             s.active_pid = None;
             s.inactive_since = crate::xlog::timestamp_now();
@@ -487,6 +550,9 @@ impl Slots {
             _ => {}
         }
         let s = slots.remove(i);
+        if s.database() != 0 {
+            (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !s.temporary() {
             // ReplicationSlotDropPtr: rename away, then remove
             let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
@@ -515,6 +581,58 @@ impl Slots {
         }
     }
 
+    /// A logical slot's progress (`LogicalConfirmReceivedLocation` with
+    /// `LogicalIncreaseRestartDecodingForSlot` /
+    /// `LogicalIncreaseXminForSlot`): `confirmed_flush`, and where decoding
+    /// restarts with the catalog horizon it needs there. Written out at
+    /// once (`ReplicationSlotSave`) when `save`.
+    pub fn set_logical_progress(
+        &self,
+        smgr: &Smgr,
+        name: &str,
+        confirmed: Lsn,
+        restart: Option<(Lsn, u32, Vec<u8>)>,
+        save: bool,
+    ) -> Result<()> {
+        let mut slots = lk(&self.slots);
+        let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
+            return Ok(());
+        };
+        if s.confirmed_flush() != confirmed {
+            s.data[96..104].copy_from_slice(&confirmed.to_le_bytes());
+            s.dirty = true;
+        }
+        let mut snap = None;
+        if let Some((lsn, catalog_xmin, b)) = restart {
+            s.set_restart_lsn(lsn);
+            s.set_u32(76, catalog_xmin);
+            if *s.snapbuild != b {
+                s.snapbuild = std::sync::Arc::new(b);
+                snap = Some(s.snapbuild.clone());
+                s.dirty = true;
+            }
+        }
+        if save && (s.dirty || snap.is_some()) && !s.temporary() {
+            let dir = format!("{DIR}/{}", s.name());
+            if let Some(b) = snap {
+                // the builder state first: `state` must not name a
+                // restart_lsn whose state isn't on disk
+                smgr.replace_file(
+                    &format!("{dir}/{SNAPBUILD_FILE}.tmp"),
+                    &format!("{dir}/{SNAPBUILD_FILE}"),
+                    &b,
+                )?;
+            }
+            smgr.replace_file(
+                &format!("{dir}/state.tmp"),
+                &format!("{dir}/state"),
+                &s.on_disk(),
+            )?;
+            s.dirty = false;
+        }
+        Ok(())
+    }
+
     /// `CheckPointReplicationSlots`: write the changed persistent slots.
     /// Returns the oldest `restart_lsn` as now on disk (temporary slots:
     /// as in memory), which WAL removal must keep (0: none).
@@ -524,6 +642,14 @@ impl Slots {
         for s in slots.iter_mut() {
             if s.dirty && !s.temporary() {
                 let dir = format!("{DIR}/{}", s.name());
+                if s.database() != 0 {
+                    // (the builder state first, as in set_logical_progress)
+                    smgr.replace_file(
+                        &format!("{dir}/{SNAPBUILD_FILE}.tmp"),
+                        &format!("{dir}/{SNAPBUILD_FILE}"),
+                        &s.snapbuild,
+                    )?;
+                }
                 smgr.replace_file(
                     &format!("{dir}/state.tmp"),
                     &format!("{dir}/state"),

@@ -382,6 +382,20 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }
         "pg_ls_summariesdir" => Set(|cx, _| ls_files(cx, "pg_wal/summaries", true, |_| true)),
         "pg_ls_logicalsnapdir" => Set(|cx, _| ls_files(cx, "pg_logical/snapshots", true, |_| true)),
+        // pg_ls_replslotdir
+        "pg_ls_replslotdir" => Set(|cx, a| {
+            let name = a[0].as_ref().map_or(String::new(), |d| {
+                String::from_utf8_lossy(d.as_bytes()).into_owned()
+            });
+            let slots = cx.env()?.xact.cluster().slots.list();
+            if !slots.iter().any(|s| s.name() == name) {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "replication slot \"%s\" does not exist", name
+                ));
+            }
+            ls_files(cx, &format!("pg_replslot/{name}"), false, |_| true)
+        }),
         "pg_ls_logicalmapdir" => Set(|cx, _| ls_files(cx, "pg_logical/mappings", true, |_| true)),
         "pg_ls_tmpdir_noargs" => Set(|cx, _| ls_files(cx, "base/pgsql_tmp", true, |_| true)),
         "pg_ls_tmpdir_1arg" => Set(ls_tmpdir),

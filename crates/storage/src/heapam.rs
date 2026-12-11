@@ -524,6 +524,131 @@ fn infobits(infomask: u16, infomask2: u16) -> u8 {
         | bit(infomask2 & HEAP_KEYS_UPDATED, 0x10)
 }
 
+/// A logged old row: `xl_heap_header` + data, and whether it's the whole
+/// row (`REPLICA IDENTITY FULL`).
+type OldKey = (Vec<u8>, bool);
+
+/// A table's REPLICA IDENTITY, for the old rows logical decoding logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplIdent {
+    /// `NOTHING`, or `DEFAULT` without a primary key.
+    Nothing,
+    /// `FULL`: the whole old row.
+    Full,
+    /// `DEFAULT` / `USING INDEX`: these columns (0-based) of the old row.
+    Key(Vec<usize>),
+}
+
+const XLOG_HEAP2_NEW_CID: u8 = 0x70;
+const XLH_INSERT_CONTAINS_NEW_TUPLE: u8 = 1 << 3;
+const XLH_UPDATE_CONTAINS_OLD_TUPLE: u8 = 1 << 2;
+const XLH_UPDATE_CONTAINS_OLD_KEY: u8 = 1 << 3;
+const XLH_UPDATE_CONTAINS_NEW_TUPLE: u8 = 1 << 4;
+const XLH_DELETE_CONTAINS_OLD_TUPLE: u8 = 1 << 1;
+const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
+
+/// What logical decoding needs logged for writes to `rel`:
+/// `RelationIsLogicallyLogged` (`Some(false)`: the new rows' data, old
+/// rows by replica identity) or `RelationIsAccessibleInLogicalDecoding`
+/// (`Some(true)`: a catalog, whose row versions' command ids go out as
+/// `XLOG_HEAP2_NEW_CID`); `None` while it isn't active.
+// ponytail: a catalog is told by its file number below
+// FirstNormalObjectId (no relation here, only its locator): a catalog
+// rewritten into a new file (VACUUM FULL pg_class) isn't seen as one, and
+// user_catalog_table isn't supported.
+fn logical(c: &Cluster, rel: RelFileLocator) -> Option<bool> {
+    (rel.backend.is_none() && c.slots.logical_info_active()).then(|| c.is_catalog_file(rel))
+}
+
+/// `log_heap_new_cid`: the command ids of catalog tuple `t` (header as now
+/// stored) for decoding-time catalog snapshots.
+fn log_new_cid(pool: &mut Pool, x: &Transaction, rel: RelFileLocator, t: &HeapTuple) -> Result<()> {
+    const INVALID: CommandId = u32::MAX;
+    let (cmin, cmax, combo) = if t.infomask & HEAP_COMBOCID != 0 {
+        let (a, b) = x.combo_parts(t.cid);
+        (a, b, t.cid)
+    } else if t.infomask & HEAP_XMAX_INVALID != 0 {
+        (t.cid, INVALID, INVALID)
+    } else {
+        (INVALID, t.cid, INVALID)
+    };
+    let mut r = Record::new(xlog::RM_HEAP2_ID, XLOG_HEAP2_NEW_CID, x.xid()?);
+    // xl_heap_new_cid: top_xid, cmin, cmax, combocid, target_locator,
+    // target_tid
+    (r.main).u32(x.top_xid()?).u32(cmin).u32(cmax).u32(combo);
+    (r.main)
+        .locator(&rel)
+        .u16((t.tid.0 >> 16) as u16)
+        .u16(t.tid.0 as u16)
+        .u16(t.tid.1);
+    x.cluster().buffers.log(pool, &r).map(drop)
+}
+
+/// `ExtractReplicaIdentity`: the part of old row `old` an update or delete
+/// of `rel` logs (`xl_heap_header` and the data), and whether it is the
+/// whole row. `changed`: an update's new values (as stored); a key that
+/// didn't change isn't logged.
+fn replica_identity(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: Option<&[crate::Attr]>,
+    old: &HeapTuple,
+    changed: Option<&[Option<Datum>]>,
+) -> Result<Option<OldKey>> {
+    let ident = x.replica_identity(rel);
+    let Some(desc) = desc else {
+        return Ok(None);
+    };
+    let c = x.cluster();
+    let rels: Vec<crate::toast::ToastInfo> = x
+        .toast_info(rel)
+        .map(|i| (*i).clone())
+        .into_iter()
+        .collect();
+    // the values, and which were stored out of line
+    let deform = || {
+        let mut v = old.deform_with(desc, &mut |p| crate::toast::detoast(c, &rels, p))?;
+        let mut external = vec![false; v.len()];
+        // stored as plain values again (toast_flatten_tuple)
+        for (i, d) in v.iter_mut().enumerate() {
+            if let Some(Datum::Toasted(t)) = d {
+                external[i] = t.chunk_id.is_some();
+                *d = Some(Datum::ByRef(t.bytes.clone()));
+            }
+        }
+        Ok::<_, errors::PgError>((v, external))
+    };
+    let tuple = match &ident {
+        ReplIdent::Nothing => return Ok(None),
+        ReplIdent::Full if old.infomask & HEAP_HASEXTERNAL == 0 => old.data.clone(),
+        ReplIdent::Full => heap::form_tuple(desc, &deform()?.0)?,
+        ReplIdent::Key(cols) if cols.is_empty() => return Ok(None),
+        ReplIdent::Key(cols) => {
+            let (mut v, external) = deform()?;
+            // (an out-of-line key is logged even unchanged: id_has_external)
+            if let Some(new) = changed
+                && !cols.iter().any(|&i| external.get(i) == Some(&true))
+            {
+                let same = |i: &usize| match (v.get(*i), new.get(*i)) {
+                    (Some(Some(a)), Some(Some(b))) => a == b,
+                    (Some(None), Some(None)) => true,
+                    _ => false,
+                };
+                if cols.iter().all(same) {
+                    return Ok(None);
+                }
+            }
+            for (i, d) in v.iter_mut().enumerate() {
+                if !cols.contains(&i) {
+                    *d = None;
+                }
+            }
+            heap::form_tuple(desc, &v)?
+        }
+    };
+    Ok(Some((tuple[18..].to_vec(), ident == ReplIdent::Full)))
+}
+
 /// The page holds just the tuple at offset 1: replay can rebuild it from
 /// scratch (`XLOG_HEAP_INIT_PAGE`).
 fn only_tuple(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<bool> {
@@ -534,14 +659,21 @@ fn only_tuple(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, tid: Tid) -> Re
 /// heap_insert's XLOG_HEAP_INSERT: `t` is the tuple as stored.
 fn log_insert(
     pool: &mut Pool,
-    c: &Cluster,
+    x: &Transaction,
     rel: RelFileLocator,
     at: Placed,
     t: &[u8],
     xid: TransactionId,
     speculative: bool,
 ) -> Result<()> {
+    let c = x.cluster();
     let (mut info, mut flags) = (XLOG_HEAP_INSERT, xlog::REGBUF_STANDARD);
+    let logical = logical(c, rel);
+    if logical == Some(true) {
+        let mut h = HeapTuple::parse(t.to_vec(), at.tid, 0)?;
+        h.infomask |= HEAP_XMAX_INVALID;
+        log_new_cid(pool, x, rel, &h)?;
+    }
     if only_tuple(pool, c, rel, at.tid)? {
         info |= XLOG_HEAP_INIT_PAGE;
         flags |= xlog::REGBUF_WILL_INIT;
@@ -554,7 +686,12 @@ fn log_insert(
     } else {
         0
     };
-    r.main.u16(at.tid.1).u8(at.cleared as u8 | spec);
+    let mut xlflags = at.cleared as u8 | spec;
+    if logical == Some(false) {
+        xlflags |= XLH_INSERT_CONTAINS_NEW_TUPLE;
+        flags |= xlog::REGBUF_KEEP_DATA;
+    }
+    r.main.u16(at.tid.1).u8(xlflags);
     // xl_heap_header (t_infomask2, t_infomask, t_hoff), then bitmap and data
     let d = r.block(0, rel, Fork::Main, at.tid.0, flags);
     d.extend_from_slice(&t[18..]);
@@ -631,7 +768,7 @@ fn insert_opts(
         let off = page::item_id(&p[..], at.tid.1).off as usize;
         put_ctid(&mut p[off..], (token, SPEC_TOKEN_OFFSET));
     }
-    log_insert(&mut pool, c, rel, at, &t, xid, token != 0)?;
+    log_insert(&mut pool, x, rel, at, &t, xid, token != 0)?;
     Ok(at.tid)
 }
 
@@ -723,7 +860,7 @@ fn multi_insert_pages(tups: &[Vec<u8>], done: usize, save: usize) -> u32 {
 /// `XLOG_HEAP2_MULTI_INSERT` record (`XLH_INSERT_ALL_FROZEN_SET`) covers it.
 fn log_multi_insert_frozen(
     pool: &mut Pool,
-    c: &Cluster,
+    x: &Transaction,
     rel: RelFileLocator,
     blk: u32,
     on_page: &[(u16, usize)],
@@ -732,6 +869,15 @@ fn log_multi_insert_frozen(
 ) -> Result<bool> {
     const XLOG_HEAP2_MULTI_INSERT: u8 = 0x50;
     const XLH_INSERT_ALL_FROZEN_SET: u8 = 1 << 5;
+    let c = x.cluster();
+    let logical = logical(c, rel);
+    if logical == Some(true) {
+        for &(off, i) in on_page {
+            let mut h = HeapTuple::parse(tups[i].clone(), (blk, off), 0)?;
+            h.infomask |= HEAP_XMAX_INVALID;
+            log_new_cid(pool, x, rel, &h)?;
+        }
+    }
     let starting_empty = on_page[0].0 == 1;
     let init = starting_empty && pool.nblocks(&c.smgr, rel, Fork::Main)? == blk + 1;
     let (mut vm, mut vm_extended) = (None, false);
@@ -748,16 +894,18 @@ fn log_multi_insert_frozen(
         info |= XLOG_HEAP_INIT_PAGE;
         flags |= xlog::REGBUF_WILL_INIT;
     }
+    let mut xlflags = if starting_empty {
+        XLH_INSERT_ALL_FROZEN_SET
+    } else {
+        0
+    };
+    if logical == Some(false) {
+        xlflags |= XLH_INSERT_CONTAINS_NEW_TUPLE;
+        flags |= xlog::REGBUF_KEEP_DATA;
+    }
     let mut r = Record::new(xlog::RM_HEAP2_ID, info, xid);
     // xl_heap_multi_insert: flags, pad, ntuples, offsets[] unless INIT_PAGE
-    r.main
-        .u8(if starting_empty {
-            XLH_INSERT_ALL_FROZEN_SET
-        } else {
-            0
-        })
-        .u8(0)
-        .u16(on_page.len() as u16);
+    r.main.u8(xlflags).u8(0).u16(on_page.len() as u16);
     if !init {
         for &(off, _) in on_page {
             r.main.u16(off);
@@ -834,7 +982,7 @@ pub fn insert_multi(
         if frozen {
             on_page.push((at.tid.1, i));
         } else {
-            log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
+            log_insert(&mut pool, x, rel, at, &tups[i], xid, false)?;
         }
         out.push(at.tid);
         i += 1;
@@ -849,14 +997,14 @@ pub fn insert_multi(
             if frozen {
                 on_page.push((at.tid.1, i));
             } else {
-                log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
+                log_insert(&mut pool, x, rel, at, &tups[i], xid, false)?;
             }
             out.push(at.tid);
             i += 1;
         }
         if frozen {
             bi.vm_extended |=
-                log_multi_insert_frozen(&mut pool, c, rel, blk, &on_page, &tups, xid)?;
+                log_multi_insert_frozen(&mut pool, x, rel, blk, &on_page, &tups, xid)?;
         }
         // the page is full: let it (and its map page) go
         pool.log_touched()?;
@@ -1383,15 +1531,28 @@ pub fn delete_wait(
     };
     crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
     let ctid = if changing_part { MOVED_PARTITIONS } else { tid };
+    let logical = logical(c, rel);
+    let old_key = match logical {
+        Some(false) => replica_identity(x, rel, desc, &t, None)?,
+        _ => None,
+    };
     let xm = compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, true)?;
     let cmax = adjust_cmax(x, &t, cid);
     set_xmax(&mut t, xm, cmax, ctid);
+    if logical == Some(true) {
+        log_new_cid(&mut pool, x, rel, &t)?;
+    }
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     store_header(&mut p[..], &t);
     page::set_prunable(&mut p[..], xid);
     let (cleared, vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
     // XLH_DELETE_ALL_VISIBLE_CLEARED, XLH_DELETE_IS_PARTITION_MOVE
-    let flags = cleared as u8 | (changing_part as u8) << 4;
+    let mut flags = cleared as u8 | (changing_part as u8) << 4;
+    match &old_key {
+        Some((_, true)) => flags |= XLH_DELETE_CONTAINS_OLD_TUPLE,
+        Some((_, false)) => flags |= XLH_DELETE_CONTAINS_OLD_KEY,
+        None => {}
+    }
     let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_DELETE, xid);
     // xl_heap_delete: xmax, offnum, infobits_set, flags
     (r.main)
@@ -1399,6 +1560,9 @@ pub fn delete_wait(
         .u16(tid.1)
         .u8(infobits(t.infomask, t.infomask2))
         .u8(flags);
+    if let Some((k, _)) = &old_key {
+        r.main.extend_from_slice(k);
+    }
     r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
     if let Some(vm) = vm {
         r.block(1, rel, Fork::Vm, vm, 0);
@@ -1820,6 +1984,11 @@ pub fn update_wait(
         None
     };
     let cmax = adjust_cmax(x, &old, cid);
+    let logical = logical(c, rel);
+    let old_key = match logical {
+        Some(false) => replica_identity(x, rel, Some(desc), &old, Some(&vals))?,
+        _ => None,
+    };
     let need_toast = old.infomask & HEAP_HASEXTERNAL != 0
         || new_external
         || raw.len() > crate::toast::TOAST_TUPLE_THRESHOLD;
@@ -1935,6 +2104,14 @@ pub fn update_wait(
         (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
     }
     let cleared = (old_cleared, old_vm);
+    if logical == Some(true) {
+        log_new_cid(&mut pool, x, rel, &old)?;
+        let mut h = HeapTuple::parse(newtup.clone(), new_tid, 0)?;
+        if new_xmax == 0 {
+            h.infomask |= HEAP_XMAX_INVALID;
+        }
+        log_new_cid(&mut pool, x, rel, &h)?;
+    }
     log_update(
         &mut pool,
         c,
@@ -1944,6 +2121,7 @@ pub fn update_wait(
         cleared,
         (&newtup, new_xmax),
         xid,
+        logical.map(|catalog| (!catalog, old_key)),
     )?;
     Ok(Ok(new_tid))
 }
@@ -1961,13 +2139,16 @@ fn log_update(
     (old_cleared, old_vm): (bool, Option<u32>),
     (newtup, new_xmax): (&[u8], TransactionId),
     xid: TransactionId,
+    logical: Option<(bool, Option<OldKey>)>,
 ) -> Result<()> {
     let same = new.tid.0 == old.tid.0;
     let hoff = newtup[22] as usize;
+    // logical decoding: the whole new tuple, and the old key
+    let (need_tuple_data, old_key) = logical.unwrap_or((false, None));
     // A common prefix and suffix of the data is left out when the new
     // version stays on the page and that page gets no image.
     let (mut prefix, mut suffix) = (0, 0);
-    if same {
+    if same && !need_tuple_data {
         let redo = c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, new.tid.0)?;
         if xlog::page_lsn(&p[..]) > redo {
@@ -1999,10 +2180,19 @@ fn log_update(
     }
     let mut r = Record::new(xlog::RM_HEAP_ID, info, xid);
     // XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED, _NEW_, PREFIX_FROM_OLD, SUFFIX_FROM_OLD
-    let xlflags = old_cleared as u8
+    let mut xlflags = old_cleared as u8
         | (new.cleared as u8) << 1
         | ((prefix > 0) as u8) << 5
         | ((suffix > 0) as u8) << 6;
+    if need_tuple_data {
+        xlflags |= XLH_UPDATE_CONTAINS_NEW_TUPLE;
+        flags |= xlog::REGBUF_KEEP_DATA;
+        match &old_key {
+            Some((_, true)) => xlflags |= XLH_UPDATE_CONTAINS_OLD_TUPLE,
+            Some((_, false)) => xlflags |= XLH_UPDATE_CONTAINS_OLD_KEY,
+            None => {}
+        }
+    }
     let d = r.block(0, rel, Fork::Main, new.tid.0, flags);
     if prefix > 0 {
         d.u16(prefix as u16);
@@ -2025,6 +2215,9 @@ fn log_update(
         .u8(xlflags)
         .u32(new_xmax)
         .u16(new.tid.1);
+    if let Some((k, _)) = &old_key {
+        r.main.extend_from_slice(k);
+    }
     // Both heap pages' bits on one map page: registered once, as the new.
     let old_vm = old_vm.filter(|&o| new.vm != Some(o));
     if let Some(n) = new.vm {

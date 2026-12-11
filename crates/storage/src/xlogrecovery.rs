@@ -355,6 +355,8 @@ impl<'a> Redo<'a> {
             xlog::RM_SPGIST_ID => crate::spgist::xlog::spg_redo(self, r)?,
             xlog::RM_BRIN_ID => crate::brin::xlog::brin_redo(self, r)?,
             crate::generic_xlog::RM_GENERIC_ID => crate::generic_xlog::generic_redo(self, r)?,
+            // logicalmsg_redo: logical decoding only
+            crate::logical::RM_LOGICALMSG_ID => r.op() == 0,
             _ => false,
         };
         if !done {
@@ -490,6 +492,7 @@ impl<'a> Redo<'a> {
             ts,
             commit,
             prepared,
+            db: _,
         }) = xact_end(r)
         else {
             return Ok(false);
@@ -1016,6 +1019,8 @@ pub(crate) struct XactEnd {
     pub ts: i64,
     pub commit: bool,
     pub prepared: bool,
+    /// `XACT_XINFO_HAS_DBINFO`'s database.
+    pub db: Option<u32>,
 }
 
 /// Parse an `RM_XACT_ID` record that ends a transaction (`None`: another
@@ -1039,8 +1044,10 @@ pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
     } else {
         0
     };
+    let mut db = None;
     if xinfo & 1 != 0 {
-        at += 8; // XACT_XINFO_HAS_DBINFO
+        db = Some(u32_at(m, at)); // XACT_XINFO_HAS_DBINFO
+        at += 8;
     }
     let mut xids = vec![r.xid];
     if xinfo & (1 << 1) != 0 {
@@ -1083,5 +1090,6 @@ pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
         xids,
         rels,
         prepared,
+        db,
     })
 }
