@@ -32,6 +32,8 @@ const TEMPLATE0_DB_OID: u32 = 4;
 const POSTGRES_DB_OID: u32 = 5;
 const DEFAULT_MIN_WAL_SEGS: u32 = 5;
 const DEFAULT_MAX_WAL_SEGS: u32 = 64;
+/// The ICU locales (name, ...) the server's pg_import_system_collations knows.
+const ICU_LOCALES: &str = include_str!("../../query/src/icu_locales.tsv");
 const PG_SQL_ASCII: i32 = 0;
 const PG_UTF8: i32 = 6;
 
@@ -49,7 +51,7 @@ const HOST_METHODS: &[&str] = &[
     "ident",
     "cert",
 ];
-const LOCAL_METHODS: &[&str] = &["trust", "reject", "scram-sha-256", "password", "peer"];
+const LOCAL_METHODS: &[&str] = &["trust", "reject", "scram-sha-256", "peer"];
 
 /// Lines already printed to stderr, or none when the message went to stdout.
 struct Fail;
@@ -437,13 +439,19 @@ impl Initdb {
                     "md5 authentication is not supported for \"{conn}\" connections; use scram-sha-256"
                 ));
             }
+            // pg_hba.conf lines here are never hostssl
+            if a == "password" {
+                return fatal(&format!(
+                    "password authentication without TLS is not supported for \"{conn}\" connections; use scram-sha-256"
+                ));
+            }
             if !valid.contains(&a.as_str()) {
                 return fatal(&format!(
                     "invalid authentication method \"{a}\" for \"{conn}\" connections"
                 ));
             }
         }
-        let pw = |a: &str| matches!(a, "password" | "scram-sha-256");
+        let pw = |a: &str| a == "scram-sha-256";
         if pw(&local) && pw(&host) && self.pwfilename.is_none() {
             return fatal(
                 "must specify a password for the superuser to enable password authentication",
@@ -849,6 +857,26 @@ impl Initdb {
                 out(&format!(
                     "Using language tag \"{tag}\" for ICU locale \"{d}\".\n"
                 ));
+                // icu_validate_locale: a language ICU knows (the locales
+                // CREATE COLLATION imports), and a collator that opens
+                let lang = uca::language_of(&tag);
+                let known = matches!(lang.as_str(), "" | "root" | "und")
+                    || ICU_LOCALES
+                        .lines()
+                        .filter_map(|l| l.split('\t').next())
+                        .any(|l| uca::language_of(l) == lang);
+                if !known {
+                    return fatal(&format!("locale \"{tag}\" has unknown language \"{lang}\""));
+                }
+                let opened = match &self.icu_rules {
+                    Some(r) => uca::Collator::with_rules(&tag, r),
+                    None => uca::Collator::open(&tag),
+                };
+                if let Err(e) = opened {
+                    return fatal(&format!(
+                        "could not open collator for locale \"{tag}\": {e}"
+                    ));
+                }
                 self.datlocale = Some(tag);
             }
             Provider::Libc => {}
