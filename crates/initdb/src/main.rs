@@ -621,9 +621,6 @@ impl Initdb {
         while d.len() > 1 && d.ends_with('/') {
             d.pop();
         }
-        // the child server reads PGDATA from the environment
-        // SAFETY: single-threaded here
-        unsafe { std::env::set_var("PGDATA", &d) };
         self.pg_data = Some(d);
         Ok(())
     }
@@ -1288,6 +1285,8 @@ impl Initdb {
 
     fn test_specific_config_settings(&self, conns: u32, slots: u32, buffs: u32) -> bool {
         let mut c = Command::new(&self.backend_exec);
+        // the child server reads PGDATA from the environment (initdb.c setenv)
+        c.env("PGDATA", self.pg_data.as_deref().unwrap_or_default());
         c.arg("--check")
             .args(BOOT_OPTIONS.split(' '))
             .args(self.extra_options.split_whitespace())
@@ -1447,6 +1446,8 @@ impl Initdb {
         );
         replace_token(b, "LOCALE_PROVIDER", &self.provider.code().to_string());
         let mut cmd = Command::new(&self.backend_exec);
+        // the child server reads PGDATA from the environment (initdb.c setenv)
+        cmd.env("PGDATA", self.pg_data.as_deref().unwrap_or_default());
         cmd.arg("--boot")
             .args(BOOT_OPTIONS.split(' '))
             .args(self.extra_options.split_whitespace())
@@ -1526,6 +1527,8 @@ impl Initdb {
         s += "COMMENT ON DATABASE postgres IS 'default administrative connection database';\n\n";
 
         let mut cmd = Command::new(&self.backend_exec);
+        // the child server reads PGDATA from the environment (initdb.c setenv)
+        cmd.env("PGDATA", self.pg_data.as_deref().unwrap_or_default());
         cmd.args(BACKEND_OPTIONS.split(' '))
             .args(self.extra_options.split_whitespace())
             .arg("template1");
