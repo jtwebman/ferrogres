@@ -480,3 +480,43 @@ select ss from (select f1, f2 from mfoo union all select f1 + 1, f2 from mfoo) s
 reset enable_hashjoin;
 reset enable_nestloop;
 reset enable_sort;
+-- P1-340n: parameterized foreign scans (use_remote_estimate): nested loops
+-- passing join columns as $n, class-made clause orientation, parameterized
+-- Appends over foreign partitions
+create table pl (c1 int primary key, c2 int not null, c3 text, c7 char(10));
+insert into pl select id, id % 10, to_char(id, 'FM00000'), id % 10 from generate_series(1, 1000) id;
+analyze pl;
+create foreign table pf (c1 int, c2 int, c3 text, c7 char(10)) server loopback
+  options (table_name 'pl', use_remote_estimate 'true');
+explain (verbose, costs off) select * from pl a, pf b where a.c1 = 47 and b.c1 = a.c2;
+select * from pl a, pf b where a.c1 = 47 and b.c1 = a.c2;
+explain (verbose, costs off) select * from pf a, pf b
+  where a.c2 = 6 and b.c1 = a.c1 and b.c7 = upper(a.c7);
+explain (verbose, costs off) select * from pf a, pf b where a.c2 = 6 and b.c3 = a.c3 and b.c1 = a.c1;
+select count(*) from pf a, pf b where a.c2 = 6 and b.c3 = a.c3 and b.c1 = a.c1;
+create table ppt (a int, b int, c text) partition by range (a);
+create table pbase1 (a int, b int, c text);
+create table pbase2 (a int, b int, c text);
+create foreign table pp1 partition of ppt for values from (1000) to (2000)
+  server loopback options (table_name 'pbase1');
+create foreign table pp2 partition of ppt for values from (2000) to (3000)
+  server loopback options (table_name 'pbase2');
+insert into pp1 select 1000 + i, i, to_char(i, 'FM0000') from generate_series(0, 999, 5) i;
+insert into pp2 select 2000 + i, i, to_char(i, 'FM0000') from generate_series(0, 999, 5) i;
+create table pp3 partition of ppt for values from (3000) to (4000);
+insert into pp3 select 3000 + i, i, to_char(i, 'FM0000') from generate_series(0, 999, 5) i;
+analyze ppt;
+create table plocal (a int, b int, c text);
+insert into plocal values (1505, 505, 'foo'), (2505, 505, 'bar');
+analyze plocal;
+create index on pbase1 (a);
+create index on pbase2 (a);
+create index on pp3 (a);
+analyze pbase1;
+analyze pbase2;
+analyze pp3;
+alter foreign table pp1 options (use_remote_estimate 'true');
+alter foreign table pp2 options (use_remote_estimate 'true');
+explain (verbose, costs off) select * from plocal, ppt where plocal.a = ppt.a and plocal.c = 'bar';
+select * from plocal, ppt where plocal.a = ppt.a and plocal.c = 'bar';
+select * from plocal, ppt where plocal.a = ppt.a order by 1;

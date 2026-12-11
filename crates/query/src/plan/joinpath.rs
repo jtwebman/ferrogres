@@ -3405,13 +3405,17 @@ impl<'a> Solver<'_, 'a> {
                 .collect();
             let [x] = others[..] else { return e.clone() };
             let (lo, hi) = (r.min(x), r.max(x));
-            let lo_first = if indexed(lo, c, k) {
+            let lo_first = if let Some(f) = self.fdw_first(lo, k, hi) {
+                f
+            } else if indexed(lo, c, k) {
                 true
             } else if lo == r
                 || (self.scanrels.contains_key(&lo)
                     && self.param_path(lo, BTreeSet::from([hi]), quals).is_some())
             {
                 false
+            } else if let Some(f) = self.fdw_first(hi, k, lo) {
+                !f
             } else {
                 !indexed(hi, c, k)
             };
@@ -3450,7 +3454,10 @@ impl<'a> Solver<'_, 'a> {
             // (a LATERAL parent's members' seq scans are parameterized too)
             Some(ir) => {
                 let lat = self.lateral.get(&r).is_some_and(|l| req.is_subset(l));
-                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count, lat)
+                let classes: Vec<Option<usize>> =
+                    clauses.iter().map(|c| self.ec.of.get(c).copied()).collect();
+                let ppi = (&ppi[..], &classes[..]);
+                self.append_param_path(r, ir, ppi, &ec_clauses, loop_count, (req, lat))
             }
             // a LATERAL table's seq scan is parameterized too (by its
             // references alone: create_seqscan_path's required_outer), the
@@ -3467,6 +3474,10 @@ impl<'a> Solver<'_, 'a> {
                 .ok()
                 .map(|(plan, cost, disabled, _)| ((self.virt)(r, plan), cost, disabled))
             }
+            // a foreign table's: its wrapper's (postgresGetForeignPaths)
+            None if crate::fdw::param_paths(self.est.cat, self.scanrels[&r].relid) => self
+                .fdw_param_path(&self.scanrels[&r], self.plan_of(r, 0), req, &ppi)
+                .map(|(plan, c)| ((self.virt)(r, plan), c, 0)),
             None => super::indxpath::param_path(
                 self.est.cat,
                 self.env,
@@ -3508,6 +3519,124 @@ impl<'a> Solver<'_, 'a> {
         pp
     }
 
+    /// Whether foreign table `t`'s wrapper made the join clause of class
+    /// `k` to relation `x` with `t`'s member first (`None`: `t` makes no
+    /// parameterized paths). postgresGetForeignPaths makes the clauses of
+    /// the first class with a member of `t` (and other relations') that
+    /// way (generate_implied_equalities_for_column), then its
+    /// parameterized paths by those relations make their other classes'
+    /// clauses outer member first (get_baserel_parampathinfo); and so on
+    /// class by class. ponytail: assumes every such clause can go remote
+    /// (stock skips the paths of clauses that can't).
+    fn fdw_first(&self, t: usize, k: usize, x: usize) -> Option<bool> {
+        let sr = self.scanrels.get(&t)?;
+        if !crate::fdw::param_paths(self.est.cat, sr.relid) {
+            return None;
+        }
+        Some(self.fdw_first_of(t, k, x))
+    }
+
+    /// [`Self::fdw_first`] of relation `t` (an appendrel member: its
+    /// parent's classes).
+    fn fdw_first_of(&self, t: usize, k: usize, x: usize) -> bool {
+        fdw_made_first(&self.ec.ecs, t, k, x)
+    }
+
+    /// Whether member `sr` of appendrel `r` made the join clause of class `k`
+    /// whose own side is `side` (to outer relations `req`) itself:
+    /// its index leads with that column, or its wrapper makes
+    /// parameterized paths and made it first ([`Self::fdw_first`]); and
+    /// no outer relation made it before (an index of its own).
+    fn member_first(
+        &self,
+        (r, sr): (usize, &ScanRel),
+        side: &Expr,
+        k: usize,
+        req: &BTreeSet<usize>,
+    ) -> bool {
+        let cat = self.est.cat;
+        let Expr::Var(v) = cost::strip(side) else {
+            return false;
+        };
+        if v.varno != sr.rti || v.varlevelsup != 0 || !v.varnullingrels.is_empty() {
+            return false;
+        }
+        let [x] = req.iter().copied().collect::<Vec<_>>()[..] else {
+            return false;
+        };
+        let outer_made = self.scanrels.get(&x).is_some_and(|xr| {
+            (self.ec.keys[k].iter()).any(|&m| {
+                *self.member_rels(m) == BTreeSet::from([x])
+                    && matches!(cost::strip(&self.members.0[m].expr), Expr::Var(ov)
+                        if ov.varattno > 0
+                        && indexed_col(cat, xr.relid, ov.varattno, &self.ec.ecs[k].families))
+            }) || self.fdw_first(x, k, r) == Some(true)
+        });
+        if outer_made {
+            return false;
+        }
+        match crate::fdw::param_paths(cat, sr.relid) {
+            true => self.fdw_first_of(r, k, x),
+            false => {
+                v.varattno > 0 && indexed_col(cat, sr.relid, v.varattno, &self.ec.ecs[k].families)
+            }
+        }
+    }
+
+    /// A foreign table's parameterized scan: its wrapper's path enforcing
+    /// join clauses `ppi` (outer Vars as Params) for outer relations
+    /// `req`, if it makes one (`GetForeignPaths` with the
+    /// `ParamPathInfo`), planned with the scan's quals then `ppi`
+    /// (create_scan_plan, `order_qual_clauses`).
+    fn fdw_param_path(
+        &self,
+        sr: &ScanRel,
+        plain: &Plan,
+        req: &BTreeSet<usize>,
+        ppi: &[Expr],
+    ) -> Option<(Plan, [f64; 3])> {
+        let cat = self.est.cat;
+        let scan = match plain {
+            Plan::Project { child, .. } => &**child,
+            p => p,
+        };
+        let Plan::SeqScan {
+            cols, fdw: Some(f), ..
+        } = scan
+        else {
+            return None;
+        };
+        let routine = crate::fdw::routine_by_relid(cat, sr.relid).ok()?;
+        let rel = crate::fdw::ForeignRel {
+            cat,
+            relid: sr.relid,
+            rti: sr.rti,
+            cols: &f.attrs,
+            width: self.est.est(plain, LVL).width,
+            lock: f.lock,
+        };
+        let quals = super::order_qual_clauses(
+            cat,
+            sr.quals.iter().chain(ppi).cloned().collect(),
+            sr.security,
+            sr.qual_level,
+        );
+        let planner = crate::fdw::api::HostPlanner::of(self.est, LVL);
+        let req: Vec<usize> = req.iter().copied().collect();
+        let (scan, local, (startup, total, rows)) =
+            routine.param_scan(&rel, (&sr.quals, ppi, quals), &req, &planner)?;
+        let plan = Plan::SeqScan {
+            parallel: 0,
+            scanrelid: sr.rti,
+            relid: sr.relid,
+            cols: cols.clone(),
+            qual: local,
+            sample: None,
+            fdw: Some(Box::new(scan)),
+        };
+        Some((plan, [startup, total, rows]))
+    }
+
     /// A parameterized Append of inheritance parent `r` (`ppi`, `ecs` and
     /// `loop_count` as for [`super::indxpath::param_path`], over the
     /// parent's columns): each member's cheapest scan with the join
@@ -3521,10 +3650,10 @@ impl<'a> Solver<'_, 'a> {
         &self,
         r: usize,
         ir: &InhRel<'a>,
-        ppi: &[Expr],
+        (ppi, classes): (&[Expr], &[Option<usize>]),
         ecs: &[(Expr, usize)],
         loop_count: f64,
-        lateral: bool,
+        (req, lateral): (&BTreeSet<usize>, bool),
     ) -> Option<(Plan, [f64; 3], u32)> {
         // the plain Append, or the Parallel Append under a Gather when that
         // is cheaper (add_path dropped the plain one; its members are in
@@ -3566,8 +3695,25 @@ impl<'a> Solver<'_, 'a> {
                 super::inherit::translate(&mut e, r, ic);
                 e
             };
-            let cppi: Vec<Expr> = ppi.iter().map(tr).collect();
-            let cecs: Vec<(Expr, usize)> = ecs.iter().map(|(e, k)| (tr(e), *k)).collect();
+            // (a class-made clause a member made itself, with its index or
+            // its wrapper's parameterized paths
+            // (generate_implied_equalities_for_column): its member first;
+            // else as the parent's, the outer member first)
+            let own = |e: Expr, k: Option<usize>| match (e, k, sr) {
+                (Expr::Op(op), Some(k), Some(sr))
+                    if op.args.len() == 2 && self.member_first((r, sr), &op.args[1], k, req) =>
+                {
+                    commute(self.est.cat, &Expr::Op(op))
+                }
+                (e, ..) => e,
+            };
+            let cppi: Vec<Expr> = (ppi.iter().zip(classes))
+                .map(|(e, k)| own(tr(e), *k))
+                .collect();
+            let cecs: Vec<(Expr, usize)> = ecs
+                .iter()
+                .map(|(e, k)| (own(tr(e), Some(*k)), *k))
+                .collect();
             // a RESULT member: its Result, the join clauses gating it
             // (create_resultscan_path / cost_resultscan with the
             // ParamPathInfo; create_resultscan_plan's resconstantqual)
@@ -3601,15 +3747,23 @@ impl<'a> Solver<'_, 'a> {
                 });
                 continue;
             };
-            let (plan, c, d, own) = super::indxpath::child_param_path(
-                self.est.cat,
-                self.env,
-                sr,
-                &cppi,
-                &cecs,
-                loop_count,
-            )
-            .ok()?;
+            // (a foreign member: its wrapper's parameterized path, else none:
+            // reparameterize_path has no foreign scans)
+            let (plan, c, d, own) = match crate::fdw::param_paths(self.est.cat, sr.relid) {
+                true => {
+                    let (plan, c) = self.fdw_param_path(sr, child, req, &cppi)?;
+                    (plan, c, 0, true)
+                }
+                false => super::indxpath::child_param_path(
+                    self.est.cat,
+                    self.env,
+                    sr,
+                    &cppi,
+                    &cecs,
+                    loop_count,
+                )
+                .ok()?,
+            };
             any_param |= own;
             // (a UNION ALL member's projection: the child rel's reltarget
             // cost, in cost_index's pathtarget charge)
@@ -8085,9 +8239,15 @@ impl Planner<'_, '_> {
                         _ => return None,
                     };
                     let members = (self.inh[&rti].iter())
-                        // (a foreign member: no parameterized paths)
+                        // (a foreign member: no parameterized paths, unless
+                        // its wrapper makes them)
                         .map(|c| match scans.iter().find(|m| m.c.rti == c.rti) {
-                            Some(m) if m.foreign.is_none() => (m.c.clone(), Some(m.scanrel(self))),
+                            Some(m)
+                                if m.foreign.is_none()
+                                    || crate::fdw::param_paths(cat, m.c.relid) =>
+                            {
+                                (m.c.clone(), Some(m.scanrel(self)))
+                            }
                             _ => (c.clone(), None),
                         })
                         .collect();
@@ -8893,6 +9053,28 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     }
 }
 
+/// [`Solver::fdw_first`]: whether a foreign table `t` whose wrapper
+/// makes parameterized paths made the join clause of class `k` (of
+/// `ecs`) to relation `x` with its own member first.
+fn fdw_made_first(ecs: &[Ec], t: usize, k: usize, x: usize) -> bool {
+    let own = BTreeSet::from([t]);
+    let mut covered: Vec<&BTreeSet<usize>> = Vec::new();
+    for (k2, ec) in ecs.iter().enumerate() {
+        if ec.has_const() || !ec.members.iter().any(|m| m.relids == own) {
+            continue;
+        }
+        if k2 == k {
+            return !covered.iter().any(|c| c.contains(&x));
+        }
+        covered.extend(
+            (ec.members.iter())
+                .map(|m| &m.relids)
+                .filter(|rs| !rs.is_empty() && rs.is_disjoint(&own)),
+        );
+    }
+    true
+}
+
 /// The class-made clauses an index's paths make before any join
 /// (`generate_implied_equalities_for_column` from
 /// `match_eclass_clauses_to_index`, tables in range table order): the
@@ -8915,10 +9097,6 @@ fn index_made(
         let RteKind::Relation { relid, .. } = q.rte(r).kind else {
             return false;
         };
-        // (a foreign table's parameterized paths: postgresGetForeignPaths)
-        if crate::fdw::param_paths(cat, relid) {
-            return true;
-        }
         cat.indexes_of(relid).any(|ind| {
             ind.indisvalid
                 && ind.indpred.is_none()
@@ -8933,10 +9111,31 @@ fn index_made(
     // (an index's table makes no clause to a relation reading it laterally)
     let reads = |x: usize, y: usize| lateral.get(&x).is_some_and(|l| l.contains(&y));
     let semi_rhs = analyzejoins::semijoin_distinct_rhs(cat, q);
+    // (a foreign table's parameterized paths: postgresGetForeignPaths,
+    // its own member first or the outer one's, Solver::fdw_first)
+    let fdw = |r: usize| {
+        matches!(q.rte(r).kind, RteKind::Relation { relid, .. }
+            if crate::fdw::param_paths(cat, relid))
+    };
     let mut out = HashMap::new();
     for (&c, &k) in &info.of {
         let Expr::Op(op) = &clauses[c] else { continue };
         let (Some(l), Some(r)) = (col(&op.args[0]), col(&op.args[1])) else {
+            // (an expression member: only a wrapper's paths make it)
+            let one = |e: &Expr| match varnos(e).into_iter().collect::<Vec<_>>()[..] {
+                [r] => Some(r),
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (one(&op.args[0]), one(&op.args[1]))
+                && a != b
+            {
+                let (x, y) = (a.min(b), a.max(b));
+                if fdw(x) && !reads(y, x) {
+                    out.insert(c, fdw_made_first(&info.ecs, x, k, y) == (x == a));
+                } else if fdw(y) && !reads(x, y) {
+                    out.insert(c, fdw_made_first(&info.ecs, y, k, x) == (y == a));
+                }
+            }
             continue;
         };
         let (x, y) = if l.0 <= r.0 { (l, r) } else { (r, l) };
@@ -8969,10 +9168,18 @@ fn index_made(
             continue;
         }
         let ec = &info.ecs[k];
-        if indexed(x, ec) && !reads(y.0, x.0) {
+        let made = |t: (usize, i16), o: (usize, i16)| match fdw_made_first(&info.ecs, t.0, k, o.0) {
+            true => t == l,
+            false => o == l,
+        };
+        if fdw(x.0) && !reads(y.0, x.0) {
+            out.insert(c, made(x, y));
+        } else if indexed(x, ec) && !reads(y.0, x.0) {
             out.insert(c, x == l);
         } else if indexed(y, ec) && !reads(x.0, y.0) {
             out.insert(c, y == l);
+        } else if fdw(y.0) && !reads(x.0, y.0) {
+            out.insert(c, made(y, x));
         }
     }
     out
