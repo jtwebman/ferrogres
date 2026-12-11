@@ -14,7 +14,7 @@ if [ -z "${2:-}" ]; then
   until mkdir "$build/flock-$port" 2>/dev/null; do port=$((port + 1)); done
   lock="$build/flock-$port"
 fi
-cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
+cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml"
 data="$build/ferro-$port"; sock="$build/fsock-$port"
 # A stock initdb data folder: ferrogres reads its postgresql.conf (and later its catalogs).
 rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"

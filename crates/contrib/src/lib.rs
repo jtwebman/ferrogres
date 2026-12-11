@@ -38,6 +38,8 @@ mod pg_visibility;
 mod pgcrypto;
 mod pgstattuple;
 mod postgres_fdw;
+#[cfg(any(test, feature = "testpl"))]
+mod regress;
 mod seg;
 mod spi;
 mod tablefunc;
@@ -89,6 +91,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    regress::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     test_planner::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]

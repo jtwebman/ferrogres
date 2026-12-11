@@ -42,6 +42,10 @@ pub struct Hooks {
     pub password_check: Vec<&'static dyn PasswordCheckHook>,
     /// Libraries loaded first (`_PG_init`'s `load_external_function`).
     pub requires: Vec<&'static str>,
+    /// Its type input functions raise ordinary errors (they don't use
+    /// `errsave`): `pg_input_is_valid`, COPY ON_ERROR and the like fail
+    /// instead of treating a bad value as soft.
+    pub hard_input_errors: bool,
 }
 
 impl Registry {
@@ -79,6 +83,12 @@ impl Registry {
     /// `check_password_hook`.
     pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
         self.hooks.password_check.push(h);
+    }
+
+    /// This library's input functions can't report soft errors
+    /// ([`Hooks::hard_input_errors`]).
+    pub fn hard_input_errors(&mut self) {
+        self.hooks.hard_input_errors = true;
     }
 
     /// Load library `lib` before this one (`_PG_init` calling

@@ -1158,16 +1158,6 @@ impl RelTriggers {
         {
             return suppress_redundant_updates(event, old, new);
         }
-        // regress.c trigger_return_old: returns tg_trigtuple (the old row
-        // for UPDATE/DELETE, the new row for INSERT)
-        if p.prolang == catalog::C_LANGUAGE_ID
-            && p.prosrc == "trigger_return_old"
-            && p.probin
-                .as_deref()
-                .is_some_and(crate::funccmds::is_regress_library)
-        {
-            return Ok(if event & INSERT != 0 { new } else { old }.cloned());
-        }
         if p.prolang == catalog::INTERNAL_LANGUAGE_ID
             && p.prosrc.starts_with("tsvector_update_trigger")
         {

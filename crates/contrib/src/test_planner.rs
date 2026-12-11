@@ -160,18 +160,15 @@ fn int4(a: &Arg) -> Option<i32> {
 }
 
 impl SupportFunction for TestSupport {
-    // matches src/test/regress/regress.c test_support_func
-    fn selectivity(&self, _: &dyn Cx, call: &Call, _is_join: bool) -> Result<Option<f64>> {
-        Ok(Some(call.planner.operator_selectivity(INT4EQ)))
+    // regress.c's test_support_func
+    fn selectivity(&self, cx: &dyn Cx, call: &Call, is_join: bool) -> Result<Option<f64>> {
+        crate::regress::SUPPORT.selectivity(cx, call, is_join)
     }
-    fn cost(&self, _: &dyn Cx, call: &Call) -> Result<Option<(f64, f64)>> {
-        Ok(Some((0.0, 2.0 * call.planner.cpu_operator_cost())))
+    fn cost(&self, cx: &dyn Cx, call: &Call) -> Result<Option<(f64, f64)>> {
+        crate::regress::SUPPORT.cost(cx, call)
     }
-    fn rows(&self, _: &dyn Cx, call: &Call) -> Result<Option<f64>> {
-        Ok(match call.args {
-            [a, b] => int4(a).zip(int4(b)).map(|(a, b)| b as f64 - a as f64 + 1.0),
-            _ => None,
-        })
+    fn rows(&self, cx: &dyn Cx, call: &Call) -> Result<Option<f64>> {
+        crate::regress::SUPPORT.rows(cx, call)
     }
     // `f(x, 0)` (an int4pl-like function) is `x`
     fn simplify(&self, _: &dyn Cx, call: &Call) -> Result<Option<Expr>> {

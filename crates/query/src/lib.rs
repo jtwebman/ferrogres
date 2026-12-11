@@ -476,7 +476,7 @@ pub struct Session {
     /// A parallel worker's session (`IsParallelWorker`): it starts no
     /// workers of its own.
     pub(crate) parallel_worker: bool,
-    /// Environment variables the session set (regress.c `regress_setenv`):
+    /// Environment variables the session set (`ext::Cx::set_env_var`):
     /// what its libpq connections see.
     pub(crate) env_vars: RefCell<std::collections::HashMap<String, String>>,
     /// Foreign INSERT batches holding rows (`es_insert_pending_result_relations`).

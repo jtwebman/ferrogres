@@ -612,18 +612,54 @@ fn server_connection_string(cat: &CatalogSnapshot, user: Oid, server: Oid) -> Re
             vec![],
         ));
     }
-    match cat.proc(fdw.fdwconnection).map(|p| p.prosrc.as_str()) {
-        // matches src/test/regress/regress.c test_fdw_connection
-        Some("test_fdw_connection") => {
-            if let Some(e) = user_mapping_missing(cat, user, server, false) {
-                return Err(e);
+    // the connection function: (user oid, server oid) returning text
+    let f = cat.proc(fdw.fdwconnection).and_then(|p| {
+        let l = p.probin.as_deref()?;
+        crate::funccmds::ext_function(cat, l, &p.prosrc)
+    });
+    match f {
+        Some(ext::Function::WithCx(f)) => {
+            let args = [
+                Some(ext::Datum::from_oid(user)),
+                Some(ext::Datum::from_oid(server)),
+            ];
+            match ext::host::host_result(f(&CatalogCx(cat), &args))? {
+                Some(d) => Ok(String::from_utf8_lossy(d.as_bytes()).into_owned()),
+                None => Ok(String::new()),
             }
-            Ok("dbname=regress_doesnotexist user=doesnotexist password=secret".into())
         }
         _ => Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "foreign-data wrapper connection functions are not supported yet"
         )),
+    }
+}
+
+/// What a connection function sees without a session: the catalogs'
+/// foreign servers and user mappings.
+struct CatalogCx<'a>(&'a CatalogSnapshot);
+
+impl ext::Cx for CatalogCx<'_> {
+    fn guc(&self, _: &str) -> ext::Result<Option<String>> {
+        Ok(None)
+    }
+    fn set_guc(&self, _: &str, _: &str) -> ext::Result<()> {
+        Ok(())
+    }
+    fn notice(&self, _: ext::Error) {}
+    fn foreign_server(&self, oid: Oid) -> ext::Result<Option<ext::fdw::Server>> {
+        Ok(self.0.server_by_oid(oid).map(crate::fdw::api::server))
+    }
+    fn user_mapping_for(
+        &self,
+        user: Oid,
+        server: Oid,
+    ) -> ext::Result<Option<ext::fdw::UserMapping>> {
+        let um = (self.0.user_mapping(user, server)).or_else(|| self.0.user_mapping(0, server));
+        Ok(um.map(crate::fdw::api::user_mapping))
+    }
+    fn role_name(&self, role: Oid) -> Option<String> {
+        self.0.authid(role).map(|_| self.0.role_name(role))
     }
 }
 

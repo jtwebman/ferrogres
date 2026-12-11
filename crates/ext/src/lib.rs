@@ -1422,6 +1422,13 @@ pub trait Cx {
     fn env_var(&self, _name: &str) -> Option<String> {
         None
     }
+    /// Set the session's environment variable `name` ([`Cx::env_var`]).
+    fn set_env_var(&self, _name: &str, _value: &str) {}
+    /// Whether backend `pid` still exists (`kill(pid, 0)`); false with no
+    /// session.
+    fn process_alive(&self, _pid: i32) -> bool {
+        false
+    }
     /// `GetCurrentTransactionNestLevel() - 1`: 0 in the top-level
     /// transaction, 1 in its first savepoint, ...
     fn xact_nest_level(&self) -> u32 {
@@ -1591,6 +1598,71 @@ pub mod mb {
     /// upstream's `invalid byte sequence` error.
     pub fn verify(enc: &str, s: &[u8]) -> Result<()> {
         types::mb::verify(enc, s).map_err(host::error)
+    }
+
+    /// `pg_char_to_encoding`: the id of an encoding name or alias, -1 if
+    /// unknown.
+    pub fn encoding_by_name(name: &str) -> i32 {
+        types::mb::encoding_by_name(name)
+    }
+
+    /// `pg_encoding_to_char`: the canonical name of an encoding id.
+    pub fn encoding_name(enc: i32) -> &'static str {
+        types::mb::encoding_name(enc)
+    }
+
+    /// `PG_VALID_BE_ENCODING`.
+    pub fn valid_server_encoding(enc: i32) -> bool {
+        types::mb::valid_server_encoding(enc)
+    }
+
+    /// Whether conversions to and from `enc` (canonical name) exist.
+    pub fn supported(enc: &str) -> bool {
+        types::mb::supported(enc)
+    }
+
+    /// `pg_encoding_mblen`: the length of the character at the start of `s`.
+    pub fn encoding_mblen(enc: &str, s: &[u8]) -> usize {
+        types::mb::encoding_mblen(enc, s)
+    }
+
+    /// The length of the valid prefix of `s` in `enc`.
+    pub fn valid_prefix(enc: &str, s: &[u8]) -> usize {
+        types::mb::valid_prefix(enc, s)
+    }
+
+    /// The `invalid byte sequence` error for the start of `s`.
+    pub fn invalid_encoding(enc: &str, s: &[u8]) -> crate::Error {
+        host::error(types::mb::invalid_encoding(enc, s))
+    }
+
+    /// `pg_do_encoding_conversion`'s core: `s` from `src` to `dst`
+    /// (canonical names); returns the input bytes converted and the result.
+    /// With `no_error`, stops at the first bad character instead of failing.
+    pub fn convert(src: &str, dst: &str, s: &[u8], no_error: bool) -> Result<(usize, Vec<u8>)> {
+        host::result(types::mb::convert_buf(src, dst, s, no_error))
+    }
+
+    /// `pg_mb2wchar`.
+    pub fn mb2wchar(enc: &str, s: &[u8]) -> Vec<u32> {
+        types::mb::mb2wchar(enc, s)
+    }
+
+    /// `pg_wchar2mb`.
+    pub fn wchar2mb(enc: &str, w: &[u32]) -> Vec<u8> {
+        types::mb::wchar2mb(enc, w)
+    }
+}
+
+/// `pglz_compress` / `pglz_decompress` (common/pg_lzcompress.c).
+pub mod pglz {
+    /// `None`: the input is not compressible.
+    pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
+        types::pglz::compress(src)
+    }
+
+    pub fn decompress(src: &[u8], rawsize: usize, check_complete: bool) -> Option<Vec<u8>> {
+        types::pglz::decompress(src, rawsize, check_complete)
     }
 }
 
@@ -1841,6 +1913,8 @@ pub mod unicode {
 
 /// Geometric values.
 pub mod geo {
+    use crate::{Datum, Result, host};
+
     /// `point`.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Point {
@@ -1854,6 +1928,47 @@ pub mod geo {
             let p = types::geo::Point::from_bytes(b);
             Point { x: p.x, y: p.y }
         }
+        /// The `point` datum.
+        pub fn datum(&self) -> Datum {
+            let mut v = Vec::with_capacity(16);
+            v.extend(self.x.to_le_bytes());
+            v.extend(self.y.to_le_bytes());
+            Datum::from_bytes(v)
+        }
+        fn host(self) -> types::geo::Point {
+            types::geo::Point {
+                x: self.x,
+                y: self.y,
+            }
+        }
+    }
+
+    /// The points of a `path` datum's bytes.
+    pub fn path_points(b: &[u8]) -> Vec<Point> {
+        let p = types::geo::Path::from_bytes(b).p;
+        p.iter().map(|p| Point { x: p.x, y: p.y }).collect()
+    }
+
+    fn seg(s: [Point; 2]) -> types::geo::Lseg {
+        types::geo::Lseg {
+            p: [s[0].host(), s[1].host()],
+        }
+    }
+
+    /// `lseg_intersect`.
+    pub fn lseg_intersect(a: [Point; 2], b: [Point; 2]) -> Result<bool> {
+        host::result(types::geo::lseg_intersect(seg(a), seg(b)))
+    }
+
+    /// `lseg_interpt`: the point the segments meet at.
+    pub fn lseg_interpt(a: [Point; 2], b: [Point; 2]) -> Result<Option<Point>> {
+        let p = host::result(types::geo::lseg_interpt(seg(a), seg(b)))?;
+        Ok(p.map(|p| Point { x: p.x, y: p.y }))
+    }
+
+    /// `point_distance`.
+    pub fn point_distance(a: Point, b: Point) -> Result<f64> {
+        host::result(types::geo::point_distance(a.host(), b.host()))
     }
 }
 

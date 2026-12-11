@@ -35,72 +35,17 @@ const RECORD: Oid = catalog::pseudo::RECORD;
 const RECORDARRAY: Oid = catalog::pseudo::RECORDARRAY;
 const INTERNAL: Oid = 2281;
 
-/// The `regress.so` symbols (src/test/regress/regress.c), for the C
-/// validator.
-const REGRESS_SYMBOLS: &[&str] = &[
-    "interpt_pp",
-    "overpaid",
-    "widget_in",
-    "widget_out",
-    "pt_in_widget",
-    "reverse_name",
-    "trigger_return_old",
-    "int44in",
-    "int44out",
-    "test_canonicalize_path",
-    "make_tuple_indirect",
-    "expanded_record_identity",
-    "expanded_record_info",
-    "expanded_record_field_text",
-    "make_tuple_unversioned",
-    "get_environ",
-    "regress_setenv",
-    "wait_pid",
-    "test_atomic_ops",
-    "test_fdw_handler",
-    "test_fdw_connection",
-    "is_catalog_text_unique_index_oid",
-    "test_support_func",
-    "test_inline_in_from_support_func",
-    "test_opclass_options_func",
-    "test_enc_setup",
-    "test_enc_conversion",
-    "test_bytea_to_text",
-    "test_text_to_bytea",
-    "test_mblen_func",
-    "test_text_to_wchars",
-    "test_wchars_to_text",
-    "test_valid_server_encoding",
-    "binary_coercible",
-    "test_relpath",
-    "test_translation",
-    "test_instr_time",
-    "test_pglz_compress",
-    "test_pglz_decompress",
-    "test_pg_locale_apis",
-];
-
-/// Whether `probin` names the regression suite's `regress` library.
-pub(crate) fn is_regress_library(lib: &str) -> bool {
-    library_stem(lib) == "regress"
-}
-
-/// Whether function `funcid`'s support function is regress.c's
-/// `test_support_func`.
-pub(crate) fn is_test_support_func(cat: &CatalogSnapshot, funcid: Oid) -> bool {
-    cat.proc(funcid)
-        .filter(|p| p.prosupport != 0)
-        .and_then(|p| cat.proc(p.prosupport))
-        .is_some_and(|s| {
-            s.prolang == catalog::C_LANGUAGE_ID
-                && s.prosrc == "test_support_func"
-                && s.probin.as_deref().is_some_and(is_regress_library)
-        })
-}
-
 /// Whether `LOAD` has a library by this name: the ones we build in.
 pub fn library_loadable(libs: &ext::Libraries, lib: &str) -> bool {
-    is_regress_library(lib) || is_contrib_library(libs, lib)
+    is_contrib_library(libs, lib)
+}
+
+/// Whether the C-language input function of `probin` reports soft errors
+/// (`errsave`): the extension API's do unless the library says otherwise.
+pub(crate) fn c_input_is_soft(libs: &ext::Libraries, probin: Option<&str>) -> bool {
+    probin
+        .and_then(|l| libs.hooks(l))
+        .is_some_and(|(_, h)| !h.hard_input_errors)
 }
 
 /// Whether `probin` names a library linked in on the extension API
@@ -1864,6 +1809,18 @@ impl ext::Cx for ExtCx<'_, '_> {
             .cloned()
     }
 
+    fn set_env_var(&self, name: &str, value: &str) {
+        if let Ok(e) = self.env() {
+            (e.session.env_vars.borrow_mut()).insert(name.into(), value.into());
+        }
+    }
+
+    fn process_alive(&self, pid: i32) -> bool {
+        (self.env().ok())
+            .and_then(|e| e.session.signal.as_ref())
+            .is_some_and(|f| f(pid, crate::Sig::Exists))
+    }
+
     fn xact_nest_level(&self) -> u32 {
         self.env().map_or(0, |e| e.xact.nest_level() as u32)
     }
@@ -2617,12 +2574,6 @@ impl ExtSetFn {
             })
         })))
     }
-}
-
-/// The library's file name without directory and extension.
-pub(crate) fn library_stem(lib: &str) -> &str {
-    let file = lib.rsplit('/').next().unwrap_or(lib);
-    file.split('.').next().unwrap_or(file)
 }
 
 fn routine_type(t: ObjectType) -> bool {
@@ -4398,9 +4349,7 @@ fn validate(
             if is_contrib_library(libs, lib) {
                 crate::modules::load(libs, &mut ctx.guc.guc(), lib);
             }
-            let found = if is_regress_library(lib) {
-                REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
-            } else if libs.library(lib).is_some() {
+            let found = if libs.library(lib).is_some() {
                 ext_function(cat, lib, &p.prosrc).is_some()
             } else {
                 return Err(error!(

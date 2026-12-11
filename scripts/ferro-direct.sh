@@ -9,7 +9,7 @@ build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 mode=; [ "${1:-}" = --save ] && { mode=save; shift; }
 port=${1:-$((56000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900))}
 bin="$build/pg-install/bin"; regress="$root/upstream/src/test/regress"
-cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
+cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml"
 data="$build/direct-$port"; sock="$build/fsock-$port"; out="$build/direct/$port"
 rm -rf "$data" "$out" && mkdir -p "$sock" "$out"
 "$bin/initdb" -D "$data" -U postgres --no-instructions -E UTF8 --locale=C >/dev/null 2>&1

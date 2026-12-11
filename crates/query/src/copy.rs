@@ -1795,10 +1795,16 @@ impl<'a> CopyReader<'a> {
                     Ok(d) => row[m] = d,
                     Err(e) if self.o.on_error == OnError::Stop => return Err(e),
                     // matches fmgr.c InputFunctionCallSafe: C-language input
-                    // functions (regress.c widget_in) can't report soft errors
+                    // functions without errsave (a library may say so) raise ordinary errors
                     Err(e)
                         if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
-                            ecx.io.cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
+                            ecx.io.cat.proc(t.typinput).is_some_and(|p| {
+                                p.prolang == 13
+                                    && !crate::funccmds::c_input_is_soft(
+                                        &ecx.io.cat.rows.libraries,
+                                        p.probin.as_deref(),
+                                    )
+                            })
                         }) =>
                     {
                         return Err(e);
