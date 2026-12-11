@@ -216,7 +216,18 @@ impl Cluster {
         } else {
             DB_IN_ARCHIVE_RECOVERY
         };
-        w.set_state(&self.smgr, state)
+        w.set_state(&self.smgr, state)?;
+        // the segments before its redo point go (KeepLogSeg)
+        let redo = u64_at(&w.control, xlog::CONTROL_CHECKPOINT_COPY);
+        w.settings = self.buffers.wal_settings;
+        // XLogArchiveCheckDone in archive recovery: only archive_mode=always
+        // archives here
+        if w.settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_ALWAYS {
+            w.settings.archive_mode = crate::xlogarchive::ARCHIVE_MODE_OFF;
+        }
+        w.slot_min_lsn = self.slots.checkpoint(&self.smgr)?;
+        w.remove_before(&self.smgr, redo, end);
+        Ok(())
     }
 }
 
@@ -377,8 +388,16 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
             while rec.pause.load(Ordering::SeqCst) == PAUSED
                 && !rec.stop.load(Ordering::SeqCst)
                 && !rec.promote.load(Ordering::SeqCst)
+                && !c.smgr.file_exists(PROMOTE_SIGNAL)
             {
                 rec.wait(Duration::from_millis(100));
+            }
+            // promotion ends a pause (the trigger is checked for WAL next)
+            if rec.pause.load(Ordering::SeqCst) == PAUSED {
+                rec.pause.store(NOT_PAUSED, Ordering::SeqCst);
+                if !rec.stop.load(Ordering::SeqCst) && !hooks.need_wal(pos, tli) {
+                    break !rec.stop.load(Ordering::SeqCst);
+                }
             }
             continue;
         }
@@ -442,6 +461,14 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
         };
         rec.replay_end.store(r.end, Ordering::SeqCst);
         if rec.restart.lock().unwrap().is_some() {
+            // CheckPointTwoPhase: prepared transactions replayed so far
+            // get their state files
+            for (fxid, state, ondisk) in &mut redo.twophase {
+                if !*ondisk {
+                    crate::twophase::write_file(smgr, *fxid, state)?;
+                    *ondisk = true;
+                }
+            }
             c.restartpoint(false)?;
         }
         check_consistent(r.end, &mut consistent, hooks);

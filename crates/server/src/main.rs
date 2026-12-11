@@ -542,8 +542,9 @@ fn start() -> Result<(), PgError> {
     }
     // postmaster.c PgArchStartupAllowed (no standby: archive_mode on or always)
     // ponytail: a standby that gets promoted starts no archiver until restart
-    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF
-        && !shared.cluster().in_recovery()
+    let mode = pgarch::mode(&shared.guc());
+    if mode == storage::xlogarchive::ARCHIVE_MODE_ALWAYS
+        || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !shared.cluster().in_recovery()
     {
         let (shared, dir) = (shared.clone(), data_dir.clone());
         spawn_session(move || pgarch::archiver(shared, &dir));
@@ -1243,7 +1244,10 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
     while !cluster.walsnds.is_empty() {
         thread::sleep(Duration::from_millis(10));
     }
-    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
+    let mode = pgarch::mode(&shared.guc());
+    if mode == storage::xlogarchive::ARCHIVE_MODE_ALWAYS
+        || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !standby
+    {
         pgarch::last_pass(shared, shared.cluster().smgr.root());
     }
     log(&report!(

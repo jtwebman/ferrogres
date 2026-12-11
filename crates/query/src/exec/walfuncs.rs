@@ -92,6 +92,22 @@ fn check_recovery(c: &storage::Cluster) -> Result<()> {
     ))
 }
 
+/// The WAL control functions' `RecoveryInProgress()` check
+/// (`pg_current_wal_lsn` & co.).
+pub(crate) fn check_not_recovery(c: &storage::Cluster) -> Result<()> {
+    if !c.in_recovery() {
+        return Ok(());
+    }
+    Err(error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "recovery is in progress"
+    )
+    .hint(
+        "WAL control functions cannot be executed during recovery.",
+        vec![],
+    ))
+}
+
 /// `pg_wal_replay_pause` / `pg_wal_replay_resume`: not once promotion began.
 fn check_not_promoting(c: &storage::Cluster, f: &str) -> Result<()> {
     check_recovery(c)?;
@@ -250,10 +266,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_split_walfile_name" => Native::Set(split_walfile_name),
         // xlogfuncs.c pg_current_wal_insert_lsn, pg_current_wal_flush_lsn
         "pg_current_wal_insert_lsn" => Native::Scalar(|cx, _| {
+            check_not_recovery(cx.env()?.xact.cluster())?;
             let lsn = cx.env()?.xact.cluster().insert_lsn()?;
             Ok(Some(Datum::from_i64(lsn as i64)))
         }),
         "pg_current_wal_flush_lsn" => Native::Scalar(|cx, _| {
+            check_not_recovery(cx.env()?.xact.cluster())?;
             let lsn = cx.env()?.xact.cluster().wal_flush_info()?.0;
             Ok(Some(Datum::from_i64(lsn as i64)))
         }),

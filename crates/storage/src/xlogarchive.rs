@@ -24,6 +24,19 @@ pub fn notify(smgr: &Smgr, xlog: &str) {
     let _ = smgr.replace_file(&format!("{path}.tmp"), &path, &[]);
 }
 
+/// A standby got segment (or history file) `xlog` from the archive or the
+/// primary (xlogarchive.c `XLogArchiveForceDone`, or `XLogArchiveNotify`
+/// with archive_mode=always): it is archived already, or to be.
+pub fn received(smgr: &Smgr, xlog: &str, mode: u8) {
+    if mode == ARCHIVE_MODE_ALWAYS {
+        notify(smgr, xlog);
+        return;
+    }
+    let done = status_path(xlog, ".done");
+    let _ = smgr.remove_file(&status_path(xlog, ".ready"));
+    let _ = smgr.replace_file(&format!("{done}.tmp"), &done, &[]);
+}
+
 /// `XLogArchiveCheckDone`: may segment `xlog` be removed or recycled?
 /// Not while it waits for the archiver; a segment with neither status file
 /// gets its `.ready` (again) and is kept.

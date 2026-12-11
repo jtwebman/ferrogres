@@ -933,9 +933,18 @@ impl Wal {
                 0.90 * self.distance_estimate + 0.10 * n
             };
         }
-        // Old segments go: those before the redo point, less wal_keep_size
-        // and what replication slots need (KeepLogSeg; no
-        // max_slot_wal_keep_size or WAL summarizer here).
+        self.remove_before(smgr, redo, recptr);
+        if !shutdown {
+            self.prealloc_segment(smgr, recptr);
+        }
+        Ok(())
+    }
+
+    /// Old segments go: those before the redo point `redo`, less
+    /// wal_keep_size and what replication slots need (KeepLogSeg; no
+    /// max_slot_wal_keep_size or WAL summarizer here); `recptr`: the
+    /// checkpoint (or restartpoint) record.
+    pub(crate) fn remove_before(&self, smgr: &Smgr, redo: Lsn, recptr: Lsn) {
         let curr = recptr / self.seg_size;
         let mut keep = redo / self.seg_size;
         if self.slot_min_lsn != 0 && self.slot_min_lsn < recptr {
@@ -948,10 +957,6 @@ impl Wal {
         if let Some(last) = keep.checked_sub(1) {
             self.remove_old_segments(smgr, last, recptr);
         }
-        if !shutdown {
-            self.prealloc_segment(smgr, recptr);
-        }
-        Ok(())
     }
 
     /// `XLOGfileslop`: the last segment number worth recycling into.

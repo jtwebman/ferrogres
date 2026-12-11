@@ -145,6 +145,9 @@ impl Startup {
             && c.smgr.file_exists(tmp)
             && c.smgr.rename_file(tmp, &format!("pg_wal/{name}")).is_ok()
         {
+            // KeepFileRestoredFromArchive
+            let mode = crate::pgarch::mode(&self.shared.guc());
+            storage::xlogarchive::received(&c.smgr, name, mode);
             log(&msg(
                 "restored log file \"%s\" from archive",
                 errors::args![name.to_string()],
@@ -428,6 +431,8 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
     let (mut written, mut flushed) = (start, start);
     let mut unsynced: Vec<String> = Vec::new();
+    let mut cur_seg: Option<u64> = None;
+    let archive_mode = crate::pgarch::mode(&g);
     let mut last_recv = Instant::now();
     let mut last_reply = Instant::now() - Duration::from_secs(3600);
     let mut last_feedback = Instant::now() - Duration::from_secs(3600);
@@ -476,6 +481,13 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                             return;
                         }
                         if !unsynced.contains(&path) {
+                            // XLogWalRcvClose: the segment before is complete
+                            if let Some(prev) = cur_seg.replace(pos / seg_size)
+                                && prev < pos / seg_size
+                            {
+                                let name = xlog::seg_file_name(tli, prev, seg_size);
+                                storage::xlogarchive::received(&c.smgr, &name, archive_mode);
+                            }
                             unsynced.push(path);
                         }
                         pos += n as u64;

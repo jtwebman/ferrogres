@@ -811,6 +811,10 @@ impl Cluster {
     /// fsync) stops the WAL, so no later checkpoint passes what it lost.
     /// Returns the buffers it wrote (`CheckpointStats.ckpt_bufs_written`).
     pub fn checkpoint(&self) -> Result<u64> {
+        // a standby's CHECKPOINT is a restartpoint
+        if self.in_recovery() {
+            return self.restartpoint(false).map(|()| 0);
+        }
         (self.online_checkpoint()).map_err(|e| self.buffers.stop_wal_on_panic(e))
     }
 

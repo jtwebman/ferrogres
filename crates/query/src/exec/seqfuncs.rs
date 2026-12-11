@@ -527,6 +527,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "format_type" => Scalar(format_type),
         // (sequence.sql compares `page_lsn` with it)
         "pg_current_wal_lsn" => Scalar(|cx, _| {
+            super::walfuncs::check_not_recovery(env(cx.io)?.xact.cluster())?;
             let lsn = env(cx.io)?.xact.cluster().end_lsn()?;
             Ok(Some(Datum::from_i64(lsn as i64)))
         }),

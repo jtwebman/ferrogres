@@ -763,6 +763,17 @@ fn run<S: Read + Write>(
     shared.stats.store().dbs.entry(db.oid).or_default().sessions += 1;
 
     sess.send_notices_or_ascii(&mut c.out);
+    if shared.cluster().in_recovery() {
+        use guc::{Action, Context, Source};
+        let on = Some("on");
+        let _ = (sess.guc).set(
+            "in_hot_standby",
+            on,
+            Context::Internal,
+            Source::DynamicDefault,
+            Action::Set,
+        );
+    }
     let conv = sess.conv();
     for (name, value) in sess.guc.begin_reporting() {
         c.send(conv.backend_or_ascii(B::ParameterStatus {
