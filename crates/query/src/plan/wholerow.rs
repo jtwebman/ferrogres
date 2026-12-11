@@ -175,6 +175,15 @@ fn replace_rows_in(cat: &catalog::CatalogSnapshot, q: &mut Query, nulls: &BTreeS
             }
         })
     });
+    // a kept subquery's row is its whole-row Var at its scan (`ss.*`;
+    // members of a UNION ALL translate it, adjust_appendrel_attrs)
+    for p in &mut q.placeholders[n0..] {
+        if let Expr::Row(r) = &mut p.expr
+            && matches!(q.rtable[p.rti - 1].kind, RteKind::Subquery(_))
+        {
+            r.wholerow = Syn(p.rti, 0, 0);
+        }
+    }
     remark(q, &made);
 }
 
@@ -330,6 +339,9 @@ fn recipe(
                 }
             }
             Some(Recipe::Var(add_output(q, rti, Expr::Row(row))))
+        }
+        RteKind::Subquery(sub) if !takes_column(sub) => {
+            Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
         }
         RteKind::Join { aliasvars, .. } if aliasvars.len() != row.args.len() => None,
         RteKind::Join { .. } => {

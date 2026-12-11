@@ -18757,6 +18757,18 @@ fn merge_append_wholerow() {
     );
 }
 
+/// `sql/outer_join_wholerow.sql` (P1-388: whole rows of UNION ALL
+/// subqueries, partitioned/inheritance parents and kept subqueries on the
+/// nullable side of an outer join are NULL, not ROW(NULL, ...)).
+#[test]
+fn outer_join_wholerow() {
+    difftest_file(
+        "outer_join_wholerow.sql",
+        include_str!("sql/outer_join_wholerow.sql"),
+        30,
+    );
+}
+
 /// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
 /// parameters, cstring literals, `array_larger` over row arrays.
 #[test]
