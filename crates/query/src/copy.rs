@@ -1798,7 +1798,13 @@ impl<'a> CopyReader<'a> {
                     // functions (regress.c widget_in) can't report soft errors
                     Err(e)
                         if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
-                            ecx.io.cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
+                            ecx.io.cat.proc(t.typinput).is_some_and(|p| {
+                                p.prolang == 13
+                                    && !crate::funccmds::c_input_is_soft(
+                                        &ecx.io.cat.rows.libraries,
+                                        p.probin.as_deref(),
+                                    )
+                            })
                         }) =>
                     {
                         return Err(e);

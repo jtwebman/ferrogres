@@ -65,6 +65,68 @@ pub const ENCODINGS: [&str; 42] = [
     "SHIFT_JIS_2004",
 ];
 
+/// `PG_ENCODING_BE_LAST` (KOI8U): ids above are client-only.
+const ENCODING_BE_LAST: i32 = 34;
+
+/// `PG_VALID_BE_ENCODING`.
+pub fn valid_server_encoding(enc: i32) -> bool {
+    (0..=ENCODING_BE_LAST).contains(&enc) && enc != 7
+}
+
+/// `pg_char_to_encoding` (`pg_encname_tbl` plus `clean_encoding_name`):
+/// the encoding id for a name or alias, -1 if unknown.
+pub fn encoding_by_name(name: &str) -> i32 {
+    const ALIASES: &[(&str, &str)] = &[
+        ("abc", "WIN1258"),
+        ("alt", "WIN866"),
+        ("iso88591", "LATIN1"),
+        ("iso885910", "LATIN6"),
+        ("iso885913", "LATIN7"),
+        ("iso885914", "LATIN8"),
+        ("iso885915", "LATIN9"),
+        ("iso885916", "LATIN10"),
+        ("iso88592", "LATIN2"),
+        ("iso88593", "LATIN3"),
+        ("iso88594", "LATIN4"),
+        ("iso88599", "LATIN5"),
+        ("koi8", "KOI8R"),
+        ("mskanji", "SJIS"),
+        ("shiftjis", "SJIS"),
+        ("tcvn", "WIN1258"),
+        ("tcvn5712", "WIN1258"),
+        ("unicode", "UTF8"),
+        ("vscii", "WIN1258"),
+        ("win", "WIN1251"),
+        ("win932", "SJIS"),
+        ("win936", "GBK"),
+        ("win949", "UHC"),
+        ("win950", "BIG5"),
+        ("windows932", "SJIS"),
+        ("windows936", "GBK"),
+        ("windows949", "UHC"),
+        ("windows950", "BIG5"),
+    ];
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let key = clean(name);
+    let canonical = ALIASES
+        .iter()
+        .find(|a| a.0 == key)
+        .map_or(key.clone(), |a| clean(a.1));
+    // "windows1250" etc. are aliases of "win1250".
+    let canonical = match canonical.strip_prefix("windows") {
+        Some(n) if n.parse::<u32>().is_ok() => format!("win{n}"),
+        _ => canonical,
+    };
+    ENCODINGS
+        .iter()
+        .position(|e| !e.is_empty() && clean(e) == canonical)
+        .map_or(-1, |i| i as i32)
+}
 /// `pg_encoding_to_char`: "" for an invalid id.
 pub fn encoding_name(enc: i32) -> &'static str {
     usize::try_from(enc)

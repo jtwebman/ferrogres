@@ -193,6 +193,14 @@ pub trait SupportFunction: Sync {
         let _ = (cx, call);
         Ok(None)
     }
+    /// `SupportRequestInlineInFrom`: the SQL of a `SELECT` replacing the
+    /// call in FROM, analyzed as an SQL function's body would be (the
+    /// call's arguments are `$1`...; the result is not checked against the
+    /// function's). `None`: not inlined.
+    fn inline_in_from(&self, cx: &dyn Cx, call: &Call) -> Result<Option<String>> {
+        let _ = (cx, call);
+        Ok(None)
+    }
     /// `SupportRequestIndexCondition`: index quals for the call.
     fn index_condition(
         &self,

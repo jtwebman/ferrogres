@@ -663,38 +663,26 @@ fn inline_in_from(
         })?;
         Ok(Some(q))
     };
-    // SupportRequestInlineInFrom: only regress.c's
-    // test_inline_in_from_support_func (written for foo_from_bar)
-    let support = cat.proc(p.prosupport).is_some_and(|s| {
-        s.prolang == catalog::C_LANGUAGE_ID
-            && s.prosrc == "test_inline_in_from_support_func"
-            && (s.probin.as_deref()).is_some_and(crate::funccmds::is_regress_library)
+    // SupportRequestInlineInFrom: an extension's support function gives the
+    // SQL of the replacement query
+    let support_sql = crate::plan::support::ext_support(cat, funcid).and_then(|s| {
+        crate::plan::support::with_call(
+            cat,
+            funcid,
+            &args,
+            fexpr.inputcollid,
+            &crate::plan::support::no_col,
+            crate::plan::support::CPU_OPERATOR_COST,
+            |cx, c| s.inline_in_from(cx, c),
+        )
     });
-    let mut query = if support {
-        // ponytail: stock's WARNINGs for unexpected arguments left out
-        let text = |e: &Expr| match e {
-            Expr::Const(c) if c.consttype == types::typoid::TEXT => c
-                .value
-                .as_ref()
-                .map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned()),
-            _ => None,
-        };
-        let (Some(col), Some(tab), Some(filter)) = (
-            args.first().and_then(text),
-            args.get(1).and_then(text),
-            args.get(2),
-        ) else {
-            return Ok(None);
-        };
-        let qi = |s: &str| guc::quote_identifier(s, false);
-        let mut sql = format!("SELECT {}::text FROM {}", qi(&col), qi(&tab));
-        if !matches!(filter, Expr::Const(c) if c.value.is_none()) {
-            sql.push_str(&format!(" WHERE {}::text = $3", qi(&col)));
-        }
-        match analyze_src(&sql)? {
-            Some(q) => q,
-            None => return Ok(None),
-        }
+    let supported = match support_sql {
+        Some(sql) => analyze_src(&sql)?,
+        None => None,
+    };
+    let from_support = supported.is_some();
+    let mut query = if let Some(q) = supported {
+        q
     } else {
         // inline_sql_function_in_from
         if !fexpr.funcretset
@@ -731,7 +719,7 @@ fn inline_in_from(
     }
     crate::analyze::collate::assign_query_collations(cat, &mut query);
     crate::aclchk::mark(cat, &mut query, None);
-    if !support
+    if !from_support
         && !fit_result(cat, sp, dt, p, fexpr.funcresulttype, rtfunc, &mut query).map_err(during)?
     {
         return Ok(None);

@@ -577,13 +577,10 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             Some(ext::Function::WithCxSet(f)) => return set(ExtSetFn(f)),
             _ => {}
         }
-        return match super::funcs::c_function(p) {
-            Some(n) => Ok((Impl::Native(n), p.proisstrict)),
-            None => Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "C-language function %s is not implemented", &p.proname
-            )),
-        };
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "C-language function %s is not implemented", &p.proname
+        ));
     }
     if p.prolang != catalog::INTERNAL_LANGUAGE_ID {
         let lang = cat.language(p.prolang).map_or("", |l| l.lanname.as_str());

@@ -1140,15 +1140,18 @@ pub(crate) fn no_handler_error(fdwname: &str) -> PgError {
 }
 
 /// What calling `handler` does when it isn't a wrapper we implement
-/// ([`crate::fdw::routine`]): the regression library's handler errors out.
+/// ([`crate::fdw::routine`]): an ordinary extension function is called as
+/// upstream's `GetFdwRoutine` does, and its error is the answer.
 pub(crate) fn call_handler(cat: &CatalogSnapshot, handler: Oid) -> PgError {
-    match cat.proc(handler) {
-        Some(p) if p.prosrc == "test_fdw_handler" => {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "test_fdw_handler is not implemented"
-            )
-        }
+    let f = cat.proc(handler).and_then(|p| {
+        let l = p.probin.as_deref()?;
+        crate::funccmds::ext_function(cat, l, &p.prosrc)
+    });
+    match f {
+        Some(ext::Function::WithCx(f)) => match f(&crate::plan::support::no_cx(), &[]) {
+            Err(e) => ext::host::host_error(e),
+            Ok(_) => not_supported("foreign-data wrapper handlers"),
+        },
         _ => not_supported("foreign-data wrapper handlers"),
     }
 }

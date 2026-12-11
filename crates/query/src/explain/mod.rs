@@ -7524,13 +7524,6 @@ impl<'a> Estimator<'a> {
         {
             return clamp_row_est(rows);
         }
-        // SupportRequestRows of regress.c test_support_func (generate_series_int4)
-        if crate::funccmds::is_test_support_func(self.cat, f.funcid)
-            && let [Expr::Const(a), Expr::Const(b)] = &f.args[..]
-            && let (Some(x), Some(y)) = (&a.value, &b.value)
-        {
-            return clamp_row_est((y.as_i32() as f64) - (x.as_i32() as f64) + 1.0);
-        }
         // matches arrayfuncs.c array_unnest_support (unnest(anyarray))
         if f.funcid == 2331
             && let [a] = &f.args[..]

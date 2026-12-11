@@ -1347,11 +1347,6 @@ pub(crate) fn clause_sel(cat: &CatalogSnapshot, e: &Expr, col: ColInfo, ext: Ext
         Expr::Op(o) if o.kind == OpKind::Distinct => {
             1.0 - op_selectivity(cat, o.opno, &o.args, col)
         }
-        // SupportRequestSelectivity of regress.c test_support_func (written
-        // for int4eq): the selectivity of `=` (Int4EqualOperator, 96)
-        Expr::Func(f) if crate::funccmds::is_test_support_func(cat, f.funcid) => {
-            op_selectivity(cat, 96, &f.args, col)
-        }
         // function_selectivity: the support function's
         // SupportRequestSelectivity, else the default
         Expr::Func(f) => function_selectivity(cat, f, col),
