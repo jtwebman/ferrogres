@@ -154,7 +154,6 @@ impl Session {
             sock: None,
             shadow: Default::default(),
         };
-        sess.query.pl = Some(&plpgsql::HANDLER);
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
         sess.xact.notify = Some((

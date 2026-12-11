@@ -410,6 +410,10 @@ impl Datum {
     pub fn from_bytes(v: impl Into<Arc<[u8]>>) -> Datum {
         Datum(Repr::Bytes(v.into()))
     }
+    /// A `name` datum (`namein`: cut to NAMEDATALEN - 1 bytes, NUL-padded).
+    pub fn from_name(s: &str) -> Datum {
+        Datum::from_bytes(types::namein(s))
+    }
 
     /// The raw by-value word. Panics on a by-reference datum (a caller bug,
     /// like `DatumGetInt32` on a pointer in C).

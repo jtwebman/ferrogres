@@ -502,7 +502,7 @@ pub enum Impl {
     /// A strict function on the extension API (`ext::Function::Strict`).
     Support(types::Support),
     /// LANGUAGE sql ([`super::sqlfunc`]), or a procedural language
-    /// (its [`crate::spi::ProcLanguage`] handler).
+    /// (its call handler, [`crate::extlang`]).
     Sql,
 }
 

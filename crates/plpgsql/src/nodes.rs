@@ -2,10 +2,10 @@
 //! (plpgsql.h). Datums and expressions live in arrays of the function and
 //! are referred to by number (`dno`, [`ExprId`]).
 
+use ext::Oid;
 use parser::RawParseMode;
 use std::cell::RefCell;
 use std::rc::Rc;
-use types::Oid;
 
 pub type Dno = usize;
 pub type ExprId = usize;

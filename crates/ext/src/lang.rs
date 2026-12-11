@@ -114,8 +114,9 @@ pub enum Return {
     /// A row-typed result (a composite type, OUT parameters, a procedure's
     /// INOUT values) as one value per result column ([`Cx::result_columns`]).
     Row(Vec<Option<Datum>>),
-    /// A set (`SETOF`): per row, the columns of a row-typed result, else
-    /// the one value.
+    /// A set (`SETOF`): per row, the columns of a row-typed result (a
+    /// composite type or a domain over one, `record`, OUT parameters),
+    /// else the one value.
     Set(Rows),
 }
 

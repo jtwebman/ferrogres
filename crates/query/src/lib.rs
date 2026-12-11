@@ -395,8 +395,6 @@ pub struct Session {
     /// statistics imports (`rd_refcnt` > 1): DDL on them fails like
     /// stock's `CheckTableNotInUse`. See [`Session::hold_rels`].
     pub(crate) rels_open: RefCell<Vec<Oid>>,
-    /// The procedural language (PL/pgSQL) handler, if the server has one.
-    pub pl: Option<&'static dyn spi::ProcLanguage>,
     /// Extensions' per-session state by key (`ext::Cx::session_state`:
     /// procedural languages, wrappers' connections), shared with the
     /// transaction callbacks ([`modules::xact_event`]).

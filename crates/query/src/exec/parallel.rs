@@ -72,7 +72,6 @@ struct Setup {
     /// The leader's pid: the lock group the worker's locks join.
     leader_pid: i32,
     db: Oid,
-    pl: Option<&'static dyn crate::spi::ProcLanguage>,
     stats_hub: Option<Arc<crate::pgstat::StatsHub>>,
     sec_restricted: u32,
     temp: Option<crate::TempNamespace>,
@@ -678,7 +677,6 @@ fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -
         proc_number: session.proc_number,
         leader_pid: session.backend_pid,
         db: session.stats.borrow().db,
-        pl: session.pl,
         stats_hub: session.stats_hub.clone(),
         sec_restricted: session.sec_restricted.get(),
         temp: session.temp.get(),
@@ -734,7 +732,6 @@ fn run_worker(
         proc_number,
         leader_pid,
         db,
-        pl,
         stats_hub,
         sec_restricted,
         temp,
@@ -766,7 +763,6 @@ fn run_worker(
     let mut session = crate::Session::new(pid);
     session.parallel_worker = true;
     session.proc_number = proc_number;
-    session.pl = pl;
     session.stats_hub = stats_hub;
     session.sec_restricted.set(sec_restricted);
     session.temp.set(temp);

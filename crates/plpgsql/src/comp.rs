@@ -7,8 +7,8 @@ use crate::nodes::*;
 use crate::{VOID, add_context};
 use errors::{Arg, Msg, PgError, Result, error, sqlstate};
 use ext::Cx;
+use ext::Oid;
 use ext::lang::{ArgMode, Proc};
-use types::Oid;
 
 pub const TRIGGER: Oid = 2279;
 pub(crate) const EVENT_TRIGGER: Oid = 3838;

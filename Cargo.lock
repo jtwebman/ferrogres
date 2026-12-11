@@ -240,12 +240,9 @@ dependencies = [
 name = "plpgsql"
 version = "0.1.0"
 dependencies = [
- "catalog",
  "errors",
  "ext",
  "parser",
- "query",
- "types",
 ]
 
 [[package]]

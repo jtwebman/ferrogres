@@ -18,7 +18,7 @@ use crate::QueryCtx;
 use crate::analyze::{Cx, ExprKind, ParseState, collate::assign_expr_collations, not_supported};
 use crate::exec::ExecCx;
 use crate::exec::expr::{ExprState, Layout, Row, compile_checked};
-use crate::spi::{SpiColumn, TriggerCall};
+use crate::spi::SpiColumn;
 use crate::utility::UtilityResult;
 use catalog::{CatalogSnapshot, FuncOpts, NewTrigger, PG_TRIGGER, PgClass, PgTrigger};
 use errors::{Arg, PgError, Result, error, sqlstate};
@@ -1200,106 +1200,102 @@ impl RelTriggers {
             return Ok(Some(full));
         }
         let session = cx.io.env.map(|e| e.session);
-        if p.prolang == catalog::C_LANGUAGE_ID
-            && let Some(ext::Function::Trigger(f)) = p
-                .probin
-                .as_deref()
-                .and_then(|l| crate::funccmds::ext_function(cat, l, &p.prosrc))
-        {
-            // an extension's trigger function (lo_manage, autoinc, ...)
-            let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
-            let columns: Vec<ext::Column> = (self.cols.iter())
-                .map(|c| ext::Column {
-                    name: c.name.clone(),
-                    typid: c.typ,
-                    typmod: c.typmod,
-                })
-                .collect();
-            let data = ext::TriggerData {
-                name: &t.row.tgname,
-                args: &t.args,
-                event,
-                relname: &self.rel.relname,
-                relid: self.rel.oid,
-                rowtype: self.rel.reltype,
-                schema: cat
-                    .namespace(self.rel.relnamespace)
-                    .map_or("", |n| n.nspname.as_str()),
-                columns: &columns,
-                old: old.map(|r| ext::host::opt_datums(&pick(r))),
-                new: new.map(|r| ext::host::opt_datums(&pick(r))),
-                old_table: t.row.tgoldtable.as_deref(),
-                new_table: t.row.tgnewtable.as_deref(),
-            };
-            let depth = session.map(|s| &s.trigger_depth);
-            if let Some(d) = depth {
-                d.set(d.get() + 1);
-            }
-            let ecx = crate::funccmds::ExtCx::exec(cx);
-            let out = f(&ecx, &data);
-            if let Some(d) = depth {
-                d.set(d.get() - 1);
-            }
-            return Ok(ext::host::host_result(out)?.map(|v| {
-                let v = ext::host::host_opt_datums(v);
-                let mut full = vec![None; self.natts];
-                for (k, &i) in self.keep.iter().enumerate() {
-                    full[i] = v.get(k).cloned().flatten();
+        // an extension's trigger function (lo_manage, autoinc, ...), else
+        // the call handler of the function's language
+        let c_fn = match p.probin.as_deref() {
+            Some(l) if p.prolang == catalog::C_LANGUAGE_ID => {
+                match crate::funccmds::ext_function(cat, l, &p.prosrc) {
+                    Some(ext::Function::Trigger(f)) => Some(f),
+                    _ => None,
                 }
-                full
-            }));
-        }
-        if let Some(e) = cx.io.env {
-            crate::modules::load_for_lang(cat, e.guc, p.prolang);
-        }
-        let Some(pl) = crate::spi::language_handler(cat, session, p.prolang) else {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "trigger functions in language %s are not supported yet",
-                cat.language(p.prolang).map_or("?", |l| l.lanname.as_str())
-            ));
+            }
+            _ => None,
+        };
+        let pl = match c_fn {
+            Some(_) => None,
+            None => {
+                if let Some(e) = cx.io.env {
+                    crate::modules::load_for_lang(cat, e.guc, p.prolang);
+                }
+                Some(
+                    crate::spi::language_handler(cat, session, p.prolang).ok_or_else(|| {
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "trigger functions in language %s are not supported yet",
+                            cat.language(p.prolang).map_or("?", |l| l.lanname.as_str())
+                        )
+                    })?,
+                )
+            }
         };
         let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
-        let call = TriggerCall {
-            trigger: &t.row,
+        let columns: Vec<ext::Column> = (self.cols.iter())
+            .map(|c| ext::Column {
+                name: c.name.clone(),
+                typid: c.typ,
+                typmod: c.typmod,
+            })
+            .collect();
+        let data = ext::TriggerData {
+            name: &t.row.tgname,
             args: &t.args,
             event,
-            rel: &self.rel,
-            cols: &self.cols,
-            old: old.map(pick),
-            new: new.map(pick),
+            relname: &self.rel.relname,
+            relid: self.rel.oid,
+            rowtype: self.rel.reltype,
+            schema: cat
+                .namespace(self.rel.relnamespace)
+                .map_or("", |n| n.nspname.as_str()),
+            columns: &columns,
+            old: old.map(|r| ext::host::opt_datums(&pick(r))),
+            new: new.map(|r| ext::host::opt_datums(&pick(r))),
+            old_table: t.row.tgoldtable.as_deref(),
+            new_table: t.row.tgnewtable.as_deref(),
         };
         let depth = session.map(|s| &s.trigger_depth);
         if let Some(d) = depth {
             d.set(d.get() + 1);
         }
-        // SPI_register_trigger_data: the transition tables, by name
-        let mut registered = 0;
-        if let (Some(s), Some(tt)) = (session, trans) {
-            let mut enrs = s.enrs.borrow_mut();
-            tt.closed.set(true);
-            for (name, rows) in [(&t.row.tgoldtable, &tt.old), (&t.row.tgnewtable, &tt.new)] {
-                if let Some(n) = name {
-                    let rows = rows.borrow().iter().map(pick).collect();
-                    enrs.push((
-                        n.clone(),
-                        Rc::new(rows),
-                        self.cols
-                            .iter()
-                            .map(|c| (c.name.clone(), c.typ, c.typmod))
-                            .collect(),
-                    ));
-                    registered += 1;
-                }
+        let out = match (c_fn, pl) {
+            (Some(f), _) => {
+                let ecx = crate::funccmds::ExtCx::exec(cx);
+                let out = f(&ecx, &data);
+                ext::host::host_result(out).map(|r| r.map(ext::host::host_opt_datums))
             }
-        }
-        let out =
-            crate::exec::sqlfunc::as_definer(cx, t.row.tgfoid, |cx| pl.call_trigger(cx, &call));
-        if let Some(s) = session {
-            let mut enrs = s.enrs.borrow_mut();
-            let keep = enrs.len() - registered;
-            enrs.truncate(keep);
-        }
+            (None, None) => unreachable!("a C trigger function or a handler"),
+            (None, Some(pl)) => {
+                // SPI_register_trigger_data: the transition tables, by name
+                let mut registered = 0;
+                if let (Some(s), Some(tt)) = (session, trans) {
+                    let mut enrs = s.enrs.borrow_mut();
+                    tt.closed.set(true);
+                    for (name, rows) in [(&t.row.tgoldtable, &tt.old), (&t.row.tgnewtable, &tt.new)]
+                    {
+                        if let Some(n) = name {
+                            let rows = rows.borrow().iter().map(pick).collect();
+                            enrs.push((
+                                n.clone(),
+                                Rc::new(rows),
+                                self.cols
+                                    .iter()
+                                    .map(|c| (c.name.clone(), c.typ, c.typmod))
+                                    .collect(),
+                            ));
+                            registered += 1;
+                        }
+                    }
+                }
+                let out = crate::exec::sqlfunc::as_definer(cx, t.row.tgfoid, |cx| {
+                    pl.trigger(cx, t.row.tgfoid, &data)
+                });
+                if let Some(s) = session {
+                    let mut enrs = s.enrs.borrow_mut();
+                    let keep = enrs.len() - registered;
+                    enrs.truncate(keep);
+                }
+                out
+            }
+        };
         if let Some(d) = depth {
             d.set(d.get() - 1);
         }
