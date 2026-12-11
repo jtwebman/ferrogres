@@ -804,7 +804,7 @@ impl Session {
     }
 
     /// `start_xact_command`.
-    fn start_xact_command(&mut self) {
+    pub(crate) fn start_xact_command(&mut self) {
         self.xact.stmt_start = types::datetime::current_timestamp();
         self.arm_timeout();
         self.sync_keepalives();
@@ -819,7 +819,7 @@ impl Session {
     }
 
     /// `finish_xact_command`.
-    fn finish_xact_command(&mut self) -> Result<(), PgError> {
+    pub(crate) fn finish_xact_command(&mut self) -> Result<(), PgError> {
         self.disarm_timeout();
         self.disarm_conn_check();
         if self.xact_started && self.xact.commit_pending() && self.query.has_on_commit() {
@@ -1172,7 +1172,7 @@ impl Session {
     /// Runs `f` with what the query crate needs: the latest catalogs, the
     /// search path brought up to date (namespace.c
     /// `recomputeNamespacePath`), and the statement's snapshot.
-    fn with_query_ctx<R>(
+    pub(crate) fn with_query_ctx<R>(
         &mut self,
         f: impl FnOnce(&query::QueryCtx) -> Result<R, PgError>,
     ) -> Result<R, PgError> {

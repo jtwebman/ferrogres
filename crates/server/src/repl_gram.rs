@@ -63,13 +63,15 @@ pub enum Command {
         name: String,
         wait: bool,
     },
-    AlterSlot(String),
+    AlterSlot(String, Vec<(String, OptVal)>),
     StartReplication {
         slot: Option<String>,
         logical: bool,
         start: u64,
         /// 0: not given.
         timeline: u32,
+        /// A logical slot's plugin options (name, value).
+        options: Vec<(String, Option<String>)>,
     },
     TimelineHistory(u32),
     UploadManifest,
@@ -369,8 +371,7 @@ impl P {
                 if !self.ch(b'(') {
                     return Err(syntax("syntax error"));
                 }
-                self.generic_options()?;
-                Command::AlterSlot(name)
+                Command::AlterSlot(name, self.generic_options()?)
             }
             "START_REPLICATION" => {
                 let slot = if self.kw("SLOT") {
@@ -383,12 +384,16 @@ impl P {
                         return Err(syntax("syntax error"));
                     };
                     // plugin_options
+                    let mut options = Vec::new();
                     if self.ch(b'(') {
                         loop {
-                            self.ident()?;
-                            if let Some(Tok::Str(_)) = self.peek() {
+                            let name = self.ident()?;
+                            let mut v = None;
+                            if let Some(Tok::Str(s)) = self.peek() {
+                                v = Some(s.clone());
                                 self.i += 1;
                             }
+                            options.push((name, v));
                             if self.ch(b')') {
                                 break;
                             }
@@ -402,6 +407,7 @@ impl P {
                         logical: true,
                         start,
                         timeline: 0,
+                        options,
                     });
                 }
                 self.kw("PHYSICAL");
@@ -418,6 +424,7 @@ impl P {
                     logical: false,
                     start,
                     timeline,
+                    options: Vec::new(),
                 }
             }
             "TIMELINE_HISTORY" => Command::TimelineHistory(self.timeline()?),
@@ -459,7 +466,8 @@ mod tests {
                 slot: Some("s1".into()),
                 logical: false,
                 start: 0x300_0000,
-                timeline: 1
+                timeline: 1,
+                options: vec![]
             }
         );
         assert_eq!(
@@ -468,7 +476,22 @@ mod tests {
                 slot: None,
                 logical: false,
                 start: 0x1A_0000_000F,
-                timeline: 0
+                timeline: 0,
+                options: vec![]
+            }
+        );
+        assert_eq!(
+            parse("START_REPLICATION SLOT \"s\" LOGICAL 0/0 (\"include-xids\" '0', \"x\")")
+                .unwrap(),
+            Command::StartReplication {
+                slot: Some("s".into()),
+                logical: true,
+                start: 0,
+                timeline: 0,
+                options: vec![
+                    ("include-xids".into(), Some("0".into())),
+                    ("x".into(), None)
+                ]
             }
         );
         assert_eq!(

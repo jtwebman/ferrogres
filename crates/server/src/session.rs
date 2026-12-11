@@ -81,6 +81,8 @@ pub struct Session {
     pub reloads: u64,
     /// The session's server log context (the connection's).
     pub log: crate::elog::Log,
+    /// A `replication=database` session's walsender state.
+    pub(crate) walsender: Option<Box<crate::walsender::Sender>>,
 }
 
 impl Session {
@@ -173,6 +175,7 @@ impl Session {
             shadow: Default::default(),
             reloads: shared.reloads.load(Ordering::SeqCst),
             log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
+            walsender: None,
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
@@ -664,7 +667,7 @@ fn run<S: Read + Write>(
     let mut options = Vec::new();
     let mut switches = Vec::new();
     let mut unrecognized = Vec::new();
-    let mut walsender = false;
+    let mut walsender = None;
     for (k, v) in params {
         match &k[..] {
             b"user" => user = text(&v),
@@ -707,7 +710,7 @@ fn run<S: Read + Write>(
         database = user.clone();
     }
     // a physical walsender connects to no database
-    if walsender {
+    if walsender == Some(false) {
         database.clear();
     }
     // Switches from `options` come before the other settings.
@@ -777,9 +780,23 @@ fn run<S: Read + Write>(
             &user,
         ));
     }
-    if walsender {
+    if walsender == Some(false) {
         let r = (user.as_str(), role.oid, role.rolsuper, role.rolreplication);
         return crate::walsender::run(c, shared, r, &options, client);
+    }
+    // InitPostgres: a database walsender needs REPLICATION too
+    if walsender == Some(true) && !role.rolsuper && !role.rolreplication {
+        return c.report(
+            &report!(
+                Fatal,
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to start WAL sender"
+            )
+            .detail(
+                "Only roles with the %s attribute may start a WAL sender process.",
+                errors::args!["REPLICATION"],
+            ),
+        );
     }
     // client backends per role and database, this one not yet counted
     // (CountUserBackends / CountDBConnections count it)
@@ -952,6 +969,12 @@ fn run<S: Read + Write>(
     );
     sess.sock = c.sock.clone();
     sess.conn_fd = c.fd;
+    if walsender == Some(true) {
+        match crate::walsender::db_sender(shared, &sess, &database) {
+            Ok(w) => sess.walsender = Some(w),
+            Err(e) => return c.report(&e),
+        }
+    }
     if client.is_some() {
         sess.ka = Some(Ka::new(c.fd));
         sess.sync_keepalives();
@@ -1502,6 +1525,30 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         };
         // ProcessNotifyInterrupt: what arrived while idle comes first.
         deliver_notifies(c, sess);
+        // a database walsender's replication commands
+        let repl = match &msg {
+            F::Query(q) if sess.walsender.is_some() => {
+                let q = String::from_utf8_lossy(q).into_owned();
+                crate::repl_gram::is_replication_command(&q).then_some(q)
+            }
+            _ => None,
+        };
+        if let Some(q) = repl {
+            report_active(sess, &q);
+            set_log_query(&sess.log, &q);
+            sess.flags.cancel.store(false, Ordering::SeqCst);
+            send_ready = true;
+            match crate::walsender::db_command(c, sess, &q) {
+                Ok(true) => continue,
+                Ok(false) => return c.flush(),
+                Err(e) if e.severity >= Severity::Fatal => return c.report(&e),
+                Err(e) => {
+                    sess.error(&mut c.out, e);
+                    c.flush()?;
+                    continue;
+                }
+            }
+        }
         let out = &mut c.out;
         let r = match msg {
             F::Flush => {

@@ -12467,6 +12467,163 @@ fn logical_decoding_spill() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-6b: stock pg_recvlogical against our replication=database
+/// walsender: CREATE_REPLICATION_SLOT ... LOGICAL, START_REPLICATION with
+/// plugin options to --endpos, feedback moving confirmed_flush (a second
+/// run starts after it), DROP_REPLICATION_SLOT. The output files match
+/// stock's, including a transaction of ~100MB of changes, decoded while
+/// our server's memory grows by far less than that (spilled to disk).
+#[test]
+fn logical_decoding_pg_recvlogical() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut stock = Server::start(&bin, true, next_tag());
+    let mut ours = Server::start(&bin, false, next_tag());
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = logical\nmax_replication_slots = 4\nlogical_decoding_work_mem = 1MB\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+    }
+    let recv = |s: &Server, args: &[&str]| {
+        let out = Command::new(bin.join("pg_recvlogical"))
+            .args(["-h"])
+            .arg(&s.dir)
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+            ])
+            .args(["--slot", "s"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let lsn = |s: &Server| s.psql(&["-At", "-c", "select pg_current_wal_lsn()"]);
+    // our server's resident memory in kB
+    let rss = |pid: u32| {
+        let o = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    };
+    let run = |s: &Server, pid: Option<u32>| {
+        let mut out = recv(s, &["--create-slot", "-P", "test_decoding"]);
+        out += &s.psql(&[
+            "-c",
+            "create table t (id int primary key, v text)",
+            "-c",
+            "insert into t values (1, 'one'), (2, 'two')",
+            "-c",
+            "update t set v = 'uno' where id = 1",
+            "-c",
+            "begin; delete from t where id = 2; select pg_logical_emit_message(true, 'p', 'm') > '0/0'; commit",
+        ]);
+        let f1 = s.dir.join("out1");
+        let end = lsn(s);
+        let mut got = recv(
+            s,
+            &[
+                "--start",
+                "--endpos",
+                end.trim(),
+                "-o",
+                "include-xids=0",
+                "-f",
+                f1.to_str().unwrap(),
+            ],
+        );
+        got += &std::fs::read_to_string(&f1).unwrap_or_default();
+        // the slot moved on: nothing again
+        let again = s.dir.join("out2");
+        got += &recv(
+            s,
+            &[
+                "--start",
+                "--endpos",
+                end.trim(),
+                "-f",
+                again.to_str().unwrap(),
+            ],
+        );
+        got += &std::fs::read_to_string(&again).unwrap_or_default();
+        out += &got;
+        // a big transaction: ~100MB of changes
+        out += &s.psql(&[
+            "-c",
+            "insert into t select g, repeat(md5(g::text), 16) from generate_series(10, 200000) g",
+        ]);
+        let end = lsn(s);
+        let big = s.dir.join("big");
+        let base = pid.map_or(0, rss);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let peak = std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                let mut peak = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    peak = peak.max(pid.map_or(0, rss));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                peak
+            });
+            let r = recv(
+                s,
+                &[
+                    "--start",
+                    "--endpos",
+                    end.trim(),
+                    "-o",
+                    "include-xids=0",
+                    "-f",
+                    big.to_str().unwrap(),
+                ],
+            );
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            out += &r;
+            h.join().unwrap()
+        });
+        let text = std::fs::read_to_string(&big).unwrap_or_default();
+        out += &format!(
+            "big: {} lines, {} bytes, fnv {:x}\n",
+            text.lines().count(),
+            text.len(),
+            fnv(text.as_bytes())
+        );
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            "select slot_name, active, confirmed_flush_lsn is not null from pg_replication_slots",
+        ]);
+        out += &recv(s, &["--drop-slot"]);
+        out += &s.psql(&["-At", "-c", "select count(*) from pg_replication_slots"]);
+        (out, peak.saturating_sub(base))
+    };
+    let (want, _) = run(&stock, None);
+    let (got, grew) = run(&ours, ours.child.as_ref().map(|c| c.id()));
+    assert!(want.contains("big: 199993 lines"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    assert!(grew < 64 * 1024, "server grew by {grew} kB while decoding");
+}
+
+/// FNV-1a, to compare big outputs.
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| {
+        (h ^ c as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 /// P9-4a: a stock standby streams from our primary. Our cleanly stopped
 /// folder, copied, becomes the standby (standby.signal, primary_conninfo,
 /// primary_slot_name); rows written on ours show up there;
