@@ -12733,6 +12733,27 @@ fn logical_replication_stock_subscriber() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-6c: our subscriber (launcher, apply worker, table sync) of a stock
+/// publisher and of ours ends up with what a stock subscriber has.
+#[test]
+fn logical_replication_our_subscriber() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (sp, ss) = logical_pair(&bin, true, true);
+    let want = logical_rep_scenario(&sp, &ss);
+    drop((sp, ss));
+    assert!(want.contains(" 9 | nine"), "{want}");
+    let (sp, os) = logical_pair(&bin, true, false);
+    let got = logical_rep_scenario(&sp, &os);
+    assert!(want == got, "stock publisher: {}", first_diff(&want, &got));
+    drop((sp, os));
+    let (op, os) = logical_pair(&bin, false, false);
+    let got = logical_rep_scenario(&op, &os);
+    assert!(want == got, "our publisher: {}", first_diff(&want, &got));
+}
+
 /// FNV-1a, to compare big outputs.
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| {

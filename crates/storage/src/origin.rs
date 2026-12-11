@@ -10,7 +10,8 @@
 use crate::xlog::{Lsn, Record};
 use crate::{Result, Smgr};
 use errors::{error, sqlstate};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// `RM_REPLORIGIN_ID`.
 pub const RM_REPLORIGIN_ID: u8 = 19;
@@ -291,5 +292,89 @@ mod tests {
         o.release(1, 7);
         o.clear(1).unwrap();
         assert!(o.get(1).is_none());
+    }
+}
+
+/// A logical replication worker (launcher.c `LogicalRepWorker`): the
+/// subscription's apply worker (`relid` 0) or a table's sync, and what
+/// pg_stat_subscription shows of it.
+#[derive(Clone, Debug, Default)]
+pub struct RepWorker {
+    pub subid: u32,
+    pub relid: u32,
+    pub pid: i32,
+    pub db: u32,
+    pub received_lsn: Lsn,
+    pub last_send_time: i64,
+    pub last_receipt_time: i64,
+    pub latest_end_lsn: Lsn,
+    pub latest_end_time: i64,
+    /// `logicalrep_worker_stop` asked it to end.
+    pub stop: bool,
+}
+
+/// The running logical replication workers (`LogicalRepCtx`).
+#[derive(Debug, Default)]
+pub struct RepWorkers {
+    w: Mutex<Vec<RepWorker>>,
+    gone: Condvar,
+}
+
+impl RepWorkers {
+    fn lk(&self) -> std::sync::MutexGuard<'_, Vec<RepWorker>> {
+        self.w.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Register `w` unless the subscription already has that worker.
+    pub fn start(&self, w: RepWorker) -> bool {
+        let mut l = self.lk();
+        if l.iter().any(|o| o.subid == w.subid && o.relid == w.relid) {
+            return false;
+        }
+        l.push(w);
+        true
+    }
+
+    pub fn finish(&self, pid: i32) {
+        self.lk().retain(|w| w.pid != pid);
+        self.gone.notify_all();
+    }
+
+    pub fn update(&self, pid: i32, f: impl FnOnce(&mut RepWorker)) {
+        if let Some(w) = self.lk().iter_mut().find(|w| w.pid == pid) {
+            f(w)
+        }
+    }
+
+    pub fn should_stop(&self, pid: i32) -> bool {
+        self.lk()
+            .iter()
+            .find(|w| w.pid == pid)
+            .is_none_or(|w| w.stop)
+    }
+
+    pub fn list(&self) -> Vec<RepWorker> {
+        self.lk().clone()
+    }
+
+    /// `logicalrep_worker_stop` for all of subscription `subid`'s
+    /// workers: ask, then wait (at most `wait`) until they are gone.
+    pub fn stop(&self, subid: u32, wait: Duration) {
+        let mut l = self.lk();
+        for w in l.iter_mut().filter(|w| w.subid == subid) {
+            w.stop = true;
+        }
+        let until = std::time::Instant::now() + wait;
+        while l.iter().any(|w| w.subid == subid) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            l = self
+                .gone
+                .wait_timeout(l, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
     }
 }

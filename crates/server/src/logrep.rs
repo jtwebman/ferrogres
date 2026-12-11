@@ -1,0 +1,1102 @@
+//! Logical replication workers (replication/logical/launcher.c, worker.c,
+//! tablesync.c): the launcher starts an apply worker for each enabled
+//! subscription. The worker is a session without a client (like an
+//! autovacuum worker): it connects to the publisher through `pgclient`,
+//! streams pgoutput (protocol 4, text values) and applies each change as
+//! the statement a user would type, with `session_replication_role =
+//! replica`, so triggers, constraints and partition routing are the
+//! executor's own. Commits carry the subscription's replication origin
+//! (`pg_<subid>`), whose progress is where streaming restarts.
+//!
+//! Table synchronization runs in the apply worker between remote
+//! transactions: a temporary slot made with `SNAPSHOT 'use'` gives the
+//! COPY's snapshot and its consistent point `X`; the table goes to
+//! SYNCDONE (`s`) at `X`, the stream applies its changes from
+//! transactions committed at or after `X`, and it becomes READY (`r`)
+//! once the stream got past `X`.
+//!
+//! ponytail: no parallel apply, streaming or two-phase (the worker asks
+//! for neither), text values only (`binary` is not requested), sync runs
+//! inline instead of in tablesync workers, rows are found by the
+//! publisher's replica identity columns (not the local index), commits are
+//! synchronous (so the flush position reported is the applied one), the
+//! launcher polls every database's catalogs each second, and only
+//! update_missing / delete_missing conflicts are reported as such.
+
+use crate::session::{Registered, Session, encoding_name, panic_error};
+use crate::{Flags, Handle, Shared};
+use catalog::{CatalogSnapshot, PgSubscription};
+use errors::{PgError, args, sqlstate};
+use query::walrcv::{qualified, quote_ident, quote_literal};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use storage::Oid;
+use storage::origin::RepWorker;
+
+type R<T> = Result<T, PgError>;
+
+/// What the launcher keeps between rounds.
+#[derive(Default)]
+struct Starts {
+    /// Subscriptions with a worker thread.
+    running: HashSet<Oid>,
+    /// When each one's worker last started (`last_start_time`).
+    last: HashMap<Oid, Instant>,
+}
+
+/// `ApplyLauncherMain`.
+pub fn launcher(shared: Arc<Shared>) {
+    let starts: Arc<Mutex<Starts>> = Default::default();
+    loop {
+        for _ in 0..10 {
+            if shared.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let c = shared.cluster();
+        if c.in_recovery() {
+            continue;
+        }
+        let g = shared.guc();
+        if g.int("max_logical_replication_workers") == 0
+            || g.int("max_active_replication_origins") == 0
+        {
+            continue;
+        }
+        let retry = Duration::from_millis(g.int("wal_retrieve_retry_interval").max(1) as u64);
+        let Ok(scat) = shared.catalogs().shared() else {
+            continue;
+        };
+        for d in scat.rows.database.iter().filter(|d| d.datallowconn) {
+            let Ok(cat) = shared.catalogs().get(d.oid, &d.datname) else {
+                continue;
+            };
+            for s in cat.rows.subscription.iter() {
+                if !s.subenabled || s.subslotname.is_none() {
+                    continue;
+                }
+                {
+                    let mut st = starts.lock().unwrap();
+                    if st.running.contains(&s.oid)
+                        || st.last.get(&s.oid).is_some_and(|t| t.elapsed() < retry)
+                    {
+                        continue;
+                    }
+                    st.running.insert(s.oid);
+                    st.last.insert(s.oid, Instant::now());
+                }
+                let (shared, starts) = (shared.clone(), starts.clone());
+                let (db, dbname, subid) = (d.oid, d.datname.clone(), s.oid);
+                let _ = errors::stack::spawn_server_thread(
+                    "logical replication worker",
+                    || {},
+                    move || {
+                        let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+                        let restart_now = apply_worker(&shared, pid, db, &dbname, subid);
+                        let mut st = starts.lock().unwrap();
+                        st.running.remove(&subid);
+                        if restart_now {
+                            st.last.remove(&subid);
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// The client a worker doesn't have; during a table copy its "client"
+/// is the publisher's COPY OUT.
+struct Io<'a>(Option<&'a mut pgclient::Conn>);
+
+impl crate::tcop::ClientIo for Io<'_> {
+    fn flush_out(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        out.clear();
+        Ok(())
+    }
+    fn read_msg(&mut self) -> Result<wire::FrontendMessage, wire::Error> {
+        let Some(c) = self.0.as_mut() else {
+            return Err(wire::Error::Eof);
+        };
+        Ok(match c.get_copy_data() {
+            Some(d) => wire::FrontendMessage::CopyData(d),
+            None => match c.get_result().filter(|r| !r.ok()) {
+                Some(r) => wire::FrontendMessage::CopyFail(r.error_message().trim_end().into()),
+                None => wire::FrontendMessage::CopyDone,
+            },
+        })
+    }
+}
+
+/// The command tag of the last CommandComplete in `out`.
+fn last_tag(out: &[u8]) -> Option<String> {
+    let (mut at, mut tag) = (0, None);
+    while at + 5 <= out.len() {
+        let len = u32::from_be_bytes(out[at + 1..at + 5].try_into().unwrap()) as usize;
+        let end = (at + 1 + len).min(out.len());
+        if out[at] == b'C' {
+            let t = &out[at + 5..end];
+            tag = Some(String::from_utf8_lossy(t.strip_suffix(&[0]).unwrap_or(t)).into_owned());
+        }
+        at = end;
+    }
+    tag
+}
+
+/// A relation the publisher described (`LogicalRepRelation`) and its
+/// local target.
+struct RemoteRel {
+    nsp: String,
+    name: String,
+    /// (name, part of the replica identity)
+    cols: Vec<(String, bool)>,
+    replident: u8,
+    /// The local table, its kind.
+    local: Option<(Oid, u8)>,
+}
+
+/// A column of a tuple: `None` unchanged TOAST, `Some(None)` NULL.
+type Val = Option<Option<String>>;
+
+/// A pgoutput message being read.
+struct Msg<'a>(&'a [u8], usize);
+
+impl Msg<'_> {
+    fn u8(&mut self) -> u8 {
+        let v = self.0.get(self.1).copied().unwrap_or(0);
+        self.1 += 1;
+        v
+    }
+    fn n<const N: usize>(&mut self) -> [u8; N] {
+        let mut b = [0; N];
+        if let Some(s) = self.0.get(self.1..self.1 + N) {
+            b.copy_from_slice(s);
+        }
+        self.1 += N;
+        b
+    }
+    fn u16(&mut self) -> u16 {
+        u16::from_be_bytes(self.n())
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_be_bytes(self.n())
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_be_bytes(self.n())
+    }
+    fn cstr(&mut self) -> String {
+        let rest = self.0.get(self.1..).unwrap_or(&[]);
+        let n = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        self.1 += n + 1;
+        String::from_utf8_lossy(&rest[..n]).into_owned()
+    }
+    /// `logicalrep_read_tuple`.
+    fn tuple(&mut self) -> Vec<Val> {
+        let n = self.u16();
+        (0..n)
+            .map(|_| match self.u8() {
+                b'n' => Some(None),
+                b'u' => None,
+                _ => {
+                    let len = self.u32() as usize;
+                    let v = self.0.get(self.1..self.1 + len).unwrap_or(&[]);
+                    self.1 += len;
+                    Some(Some(String::from_utf8_lossy(v).into_owned()))
+                }
+            })
+            .collect()
+    }
+}
+
+struct Apply<'a> {
+    shared: &'a Arc<Shared>,
+    sess: Session,
+    out: Vec<u8>,
+    pid: i32,
+    db: Oid,
+    dbname: String,
+    sub: PgSubscription,
+    conninfo: String,
+    origin: u16,
+    rels: HashMap<u32, RemoteRel>,
+    /// The tables' sync states (`srsubstate`, `srsublsn`).
+    states: HashMap<Oid, (u8, u64)>,
+    /// The catalogs the states and subscription were read from.
+    seen: Option<Arc<CatalogSnapshot>>,
+    /// The remote transaction being applied: its final LSN.
+    in_xact: Option<u64>,
+    received: u64,
+    /// The end of the last remote transaction applied.
+    applied: u64,
+    last_reported: (u64, u64),
+}
+
+/// What makes an apply worker stop.
+enum Stop {
+    /// It is to be started again at once (parameter change).
+    Restart,
+    Exit,
+}
+
+/// `ApplyWorkerMain`; true: restart it without waiting.
+fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oid) -> bool {
+    let flags = Arc::new(Flags::default());
+    shared.sessions.lock().unwrap().insert(
+        pid,
+        Handle {
+            key: Vec::new(),
+            flags: flags.clone(),
+            wake: Box::new(|| {}),
+            kill: Box::new(|| {}),
+            db,
+            user: String::new(),
+            superuser: true,
+            autovacuum: false,
+        },
+    );
+    let _registered = Registered(shared, pid);
+    if shared.shutting_down.load(Ordering::SeqCst) || shared.crashed.load(Ordering::SeqCst) {
+        return false;
+    }
+    let report = |e: PgError| shared.logger.log_as("logical replication apply worker", &e);
+    let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
+        return false;
+    };
+    let _proc = crate::session::ProcSlot(shared, proc);
+    let cat = match shared.catalogs().get(db, dbname) {
+        Ok(c) => c,
+        Err(e) => {
+            report(e);
+            return false;
+        }
+    };
+    let Some(sub) = cat.subscription_by_oid(subid).cloned() else {
+        return false;
+    };
+    let Some(role) = cat.authid(sub.subowner) else {
+        return false;
+    };
+    let (user, superuser) = (role.rolname.clone(), role.rolsuper);
+    let g = &shared.guc();
+    let opts: Vec<(String, String)> = [
+        ("session_replication_role", "replica"),
+        ("search_path", ""),
+        ("synchronous_commit", "on"),
+        ("statement_timeout", "0"),
+        ("lock_timeout", "0"),
+        ("idle_in_transaction_session_timeout", "0"),
+        ("transaction_timeout", "0"),
+        ("default_transaction_isolation", "read committed"),
+        ("datestyle", "ISO"),
+        ("intervalstyle", "postgres"),
+        ("extra_float_digits", "3"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let mut guc = (**g).clone();
+    let encoding = (cat.database(db)).map_or(6, |d| d.encoding);
+    if let Err(e) = guc.start_backend(&user, true, &opts, encoding_name(encoding)) {
+        report(e);
+        return false;
+    }
+    let sess = Session::new(
+        shared,
+        (pid, proc),
+        (cat.clone(), dbname),
+        (&user, superuser),
+        guc,
+        flags.clone(),
+    );
+    sess.log.with(|c| {
+        c.backend = "logical replication apply worker";
+        c.pid = pid;
+    });
+    let now = query::pgstat::now();
+    shared.stats.set_backend(pid, |b| {
+        b.aux = "logical replication apply worker";
+        b.db = db;
+        b.user = sub.subowner;
+        b.backend_start = now;
+        b.proc_number = proc;
+        b.state = "active";
+    });
+    let c = shared.cluster();
+    let w = RepWorker {
+        subid,
+        pid,
+        db,
+        ..Default::default()
+    };
+    if !c.repworkers.start(w) {
+        return false;
+    }
+    let conninfo = sub.subconninfo.clone().unwrap_or_default();
+    let mut a = Apply {
+        shared,
+        sess,
+        out: Vec::new(),
+        pid,
+        db,
+        dbname: dbname.to_string(),
+        sub,
+        conninfo,
+        origin: 0,
+        rels: HashMap::new(),
+        states: HashMap::new(),
+        seen: None,
+        in_xact: None,
+        received: 0,
+        applied: 0,
+        last_reported: (0, 0),
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.run()))
+        .unwrap_or_else(|p| Err(panic_error(&*p)));
+    let restart = match r {
+        Ok(Stop::Restart) => true,
+        Ok(Stop::Exit) => false,
+        Err(e) => {
+            a.sess.error(&mut a.out, e);
+            false
+        }
+    };
+    a.sess.end_session();
+    // what DROP SUBSCRIPTION waits for: the origin is free then
+    c.origins.release_all(pid);
+    c.repworkers.finish(pid);
+    restart
+}
+
+impl Apply<'_> {
+    fn log(&self, msg: &'static str, a: Vec<errors::Arg>) {
+        self.sess.log.log(&PgError::new(
+            errors::Severity::Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            msg,
+            a,
+        ));
+    }
+
+    /// One statement as a simple query; its tag.
+    fn sql(&mut self, sql: &str) -> R<Option<String>> {
+        self.sql_io(sql, None)
+    }
+
+    fn sql_io(&mut self, sql: &str, copy: Option<&mut pgclient::Conn>) -> R<Option<String>> {
+        self.sess.flags.cancel.store(false, Ordering::SeqCst);
+        self.out.clear();
+        let mut io = Io(copy);
+        self.sess
+            .simple_query(&mut self.out, &mut io, sql.as_bytes())?;
+        let tag = last_tag(&self.out);
+        self.out.clear();
+        Ok(tag)
+    }
+
+    /// The latest committed catalogs.
+    fn catalog(&self) -> R<Arc<CatalogSnapshot>> {
+        self.shared.catalogs().get(self.db, &self.dbname)
+    }
+
+    /// Runs `f` in a transaction of its own; the catalogs it returns are
+    /// the transaction's.
+    fn with_xact<T>(
+        &mut self,
+        f: impl FnOnce(&CatalogSnapshot, &storage::Transaction) -> R<(T, Option<CatalogSnapshot>)>,
+    ) -> R<T> {
+        self.sql("BEGIN")?;
+        let cur = self.sess.xact.catalog()?.expect("a database session");
+        let (t, new) = f(&cur, self.sess.xact.tx()?)?;
+        if let Some(n) = new {
+            let base = self.sess.xact.catalog_base(&cur);
+            self.sess.xact.set_catalog(base, Arc::new(n));
+        }
+        self.sql("COMMIT")?;
+        Ok(t)
+    }
+
+    fn set_state(&mut self, relid: Oid, state: u8, lsn: Option<u64>) -> R<()> {
+        let subid = self.sub.oid;
+        self.with_xact(|cat, x| {
+            let n = cat.sub_rel_set(x, subid, relid, state, lsn.map(|l| l as i64))?;
+            Ok(((), Some(n)))
+        })?;
+        self.states.insert(relid, (state, lsn.unwrap_or(0)));
+        Ok(())
+    }
+
+    /// `maybe_reread_subscription` and the table states, when the
+    /// catalogs changed.
+    fn reread(&mut self) -> R<Option<Stop>> {
+        let cat = self.catalog()?;
+        if self.seen.as_ref().is_some_and(|s| Arc::ptr_eq(s, &cat)) {
+            return Ok(None);
+        }
+        let name = self.sub.subname.clone();
+        let Some(new) = cat.subscription_by_oid(self.sub.oid).cloned() else {
+            self.log(
+                "logical replication worker for subscription \"%s\" will stop because the subscription was removed",
+                args![name.as_str()],
+            );
+            return Ok(Some(Stop::Exit));
+        };
+        if !new.subenabled {
+            self.log(
+                "logical replication worker for subscription \"%s\" will stop because the subscription was disabled",
+                args![name.as_str()],
+            );
+            return Ok(Some(Stop::Exit));
+        }
+        let o = &self.sub;
+        if new.subconninfo != o.subconninfo
+            || new.subname != o.subname
+            || new.subslotname != o.subslotname
+            || new.subpublications != o.subpublications
+            || new.subbinary != o.subbinary
+            || new.substream != o.substream
+            || new.suborigin != o.suborigin
+            || new.subserver != o.subserver
+            || new.subowner != o.subowner
+            || new.subpasswordrequired != o.subpasswordrequired
+            || new.subrunasowner != o.subrunasowner
+            || new.subfailover != o.subfailover
+        {
+            self.log(
+                "logical replication worker for subscription \"%s\" will restart because of a parameter change",
+                args![name.as_str()],
+            );
+            return Ok(Some(Stop::Restart));
+        }
+        self.sub = new;
+        self.states = (cat.rows.subscription_rel.iter())
+            .filter(|r| r.srsubid == self.sub.oid)
+            .map(|r| (r.srrelid, (r.srsubstate, r.srsublsn.unwrap_or(0) as u64)))
+            .collect();
+        // the local targets may have changed
+        for r in self.rels.values_mut() {
+            r.local = local_target(&cat, &r.nsp, &r.name);
+        }
+        self.seen = Some(cat);
+        Ok(None)
+    }
+
+    fn connect(&self, appname: &str) -> R<pgclient::Conn> {
+        let must_use_password =
+            self.sub.subpasswordrequired && !self.catalog()?.is_superuser(self.sub.subowner);
+        match query::walrcv::connect(&self.conninfo, appname, must_use_password)? {
+            Ok(c) => Ok(c),
+            Err(msg) => Err(PgError::new(
+                errors::Severity::Error,
+                sqlstate::CONNECTION_FAILURE,
+                "apply worker for subscription \"%s\" could not connect to the publisher: %s",
+                args![self.sub.subname.as_str(), msg],
+            )),
+        }
+    }
+
+    fn run(&mut self) -> R<Stop> {
+        if let Some(s) = self.reread()? {
+            return Ok(s);
+        }
+        let name = self.sub.subname.clone();
+        let Some(slot) = self.sub.subslotname.clone() else {
+            return Err(errors::error!(
+                sqlstate::INTERNAL_ERROR,
+                "subscription has no replication slot set"
+            ));
+        };
+        // the origin, made by CREATE SUBSCRIPTION (replorigin_session_setup)
+        let oname = format!("pg_{}", self.sub.oid);
+        let origin = self.with_xact(|cat, x| {
+            let id = query::exec::originfuncs::origin_by_name(cat, x, &oname, true)?;
+            let id = match id {
+                Some(id) => id,
+                None => query::exec::originfuncs::create(cat, x, &oname)?,
+            };
+            Ok((id, None))
+        })?;
+        let c = self.shared.cluster();
+        c.origins.acquire(origin, self.pid, 0)?;
+        self.origin = origin;
+        let start = c.origins.get(origin).map_or(0, |s| s.remote_lsn);
+        self.log(
+            "logical replication apply worker for subscription \"%s\" has started",
+            args![name.as_str()],
+        );
+        let mut conn = self.connect(&name)?;
+        self.sync_tables()?;
+        // libpqrcv_startstreaming
+        let pubs: Vec<String> = (self.sub.subpublications.iter())
+            .map(|p| quote_ident(p))
+            .collect();
+        let origin_opt = self.sub.suborigin.clone().unwrap_or_else(|| "any".into());
+        let cmd = format!(
+            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', origin {}, publication_names {})",
+            quote_ident(&slot),
+            start >> 32,
+            start as u32,
+            quote_literal(&origin_opt),
+            quote_literal(&pubs.join(","))
+        );
+        let r = conn.exec(&cmd);
+        if r.status != pgclient::Status::CopyOut {
+            return Err(PgError::new(
+                errors::Severity::Error,
+                sqlstate::PROTOCOL_VIOLATION,
+                "could not start WAL streaming: %s",
+                args![r.error_message().trim_end().to_string()],
+            ));
+        }
+        self.received = start;
+        self.applied = start;
+        let mut last_feedback = Instant::now();
+        loop {
+            if self.shared.shutting_down.load(Ordering::SeqCst)
+                || self.sess.flags.terminate.load(Ordering::SeqCst)
+            {
+                return Ok(Stop::Exit);
+            }
+            if c.repworkers.should_stop(self.pid) {
+                return Ok(Stop::Exit);
+            }
+            if self.in_xact.is_none() {
+                if let Some(s) = self.reread()? {
+                    return Ok(s);
+                }
+                self.sync_tables()?;
+                self.mark_ready()?;
+            }
+            if !conn.wait(Duration::from_millis(100)) {
+                return Err(conn_lost(&conn));
+            }
+            if let Some(e) = conn.take_error() {
+                return Err(PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::CONNECTION_FAILURE,
+                    "could not receive data from WAL stream: %s",
+                    args![e.error_message().trim_end().to_string()],
+                ));
+            }
+            let mut reply = false;
+            while let Some(d) = conn.try_copy_data() {
+                let mut m = Msg(&d, 1);
+                match d.first() {
+                    Some(b'w') => {
+                        let (start, end, send) = (m.u64(), m.u64(), m.u64() as i64);
+                        self.received = self.received.max(start).max(end);
+                        let now = query::pgstat::now();
+                        let recv = self.received;
+                        c.repworkers.update(self.pid, |w| {
+                            w.received_lsn = recv;
+                            w.last_send_time = send;
+                            w.last_receipt_time = now;
+                        });
+                        self.apply_message(&d[25..])?;
+                    }
+                    Some(b'k') => {
+                        let (end, send) = (m.u64(), m.u64() as i64);
+                        reply |= m.u8() == 1;
+                        self.received = self.received.max(end);
+                        let now = query::pgstat::now();
+                        let recv = self.received;
+                        c.repworkers.update(self.pid, |w| {
+                            w.received_lsn = recv;
+                            w.last_send_time = send;
+                            w.last_receipt_time = now;
+                            w.latest_end_lsn = end;
+                            w.latest_end_time = send;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if conn.take_copy_done() {
+                self.log("data stream from publisher has ended", vec![]);
+                return Ok(Stop::Exit);
+            }
+            // send_feedback
+            let flush = if self.in_xact.is_some() {
+                self.applied
+            } else {
+                self.received
+            };
+            let pos = (self.received, flush);
+            if reply
+                || pos != self.last_reported
+                || last_feedback.elapsed() > Duration::from_secs(10)
+            {
+                let mut m = vec![b'r'];
+                for v in [pos.0, pos.1, pos.1, query::pgstat::now() as u64] {
+                    m.extend(v.to_be_bytes());
+                }
+                m.push(0);
+                if !conn.put_copy_data(&m) {
+                    return Err(conn_lost(&conn));
+                }
+                self.last_reported = pos;
+                last_feedback = Instant::now();
+            }
+        }
+    }
+
+    /// `should_apply_changes_for_rel`.
+    fn should_apply(&self, relid: Oid) -> bool {
+        match self.states.get(&relid) {
+            Some((b'r', _)) => true,
+            Some((b's', lsn)) => self.in_xact.is_some_and(|f| *lsn <= f),
+            _ => false,
+        }
+    }
+
+    /// `process_syncing_tables_for_apply`: SYNCDONE tables the stream
+    /// passed are READY.
+    fn mark_ready(&mut self) -> R<()> {
+        let pos = self.received.max(self.applied);
+        let done: Vec<(Oid, u64)> = (self.states.iter())
+            .filter(|(_, (s, lsn))| *s == b's' && *lsn <= pos)
+            .map(|(r, (_, l))| (*r, *l))
+            .collect();
+        for (relid, lsn) in done {
+            self.set_state(relid, b'r', Some(lsn))?;
+        }
+        Ok(())
+    }
+
+    /// The initial copy of every table still to be synchronized.
+    fn sync_tables(&mut self) -> R<()> {
+        let todo: Vec<Oid> = (self.states.iter())
+            .filter(|(_, (s, _))| matches!(s, b'i' | b'd'))
+            .map(|(r, _)| *r)
+            .collect();
+        for relid in todo {
+            self.sync_table(relid)?;
+        }
+        Ok(())
+    }
+
+    /// `LogicalRepSyncTableStart` + `copy_table`.
+    fn sync_table(&mut self, relid: Oid) -> R<()> {
+        let cat = self.catalog()?;
+        let Some(rel) = cat.rel(relid) else {
+            return Ok(());
+        };
+        let nsp = cat
+            .namespace(rel.relnamespace)
+            .map_or(String::new(), |n| n.nspname.clone());
+        let relname = rel.relname.clone();
+        let subname = self.sub.subname.clone();
+        self.log(
+            "logical replication table synchronization worker for subscription \"%s\", table \"%s\" has started",
+            args![subname.as_str(), relname.as_str()],
+        );
+        let slot = format!(
+            "pg_{}_sync_{}_{}",
+            self.sub.oid,
+            relid,
+            self.shared.cluster().control.system_identifier
+        );
+        let mut c2 = match query::walrcv::connect(&self.conninfo, &slot, false)? {
+            Ok(c) => c,
+            Err(msg) => {
+                return Err(PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::CONNECTION_FAILURE,
+                    "table synchronization worker for subscription \"%s\" could not connect to the publisher: %s",
+                    args![subname.as_str(), msg],
+                ));
+            }
+        };
+        if let Err(e) =
+            query::walrcv::exec(&mut c2, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+        {
+            return Err(PgError::new(
+                errors::Severity::Error,
+                sqlstate::CONNECTION_FAILURE,
+                "table copy could not start transaction on publisher: %s",
+                args![e],
+            ));
+        }
+        let at = match query::walrcv::create_slot(&mut c2, &slot, true, false, "use") {
+            Ok(l) => parse_lsn(&l),
+            Err(e) => {
+                return Err(PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "could not create replication slot \"%s\": %s",
+                    args![slot.as_str(), e],
+                ));
+            }
+        };
+        let t = query::walrcv::fetch_remote_table_info(
+            &mut c2,
+            &nsp,
+            &relname,
+            &self.sub.subpublications,
+        )?;
+        let missing: Vec<String> = (t.cols.iter())
+            .filter(|c| cat.attribute_by_name(relid, c).is_none())
+            .map(|c| format!("\"{c}\""))
+            .collect();
+        check_missing(&nsp, &relname, &missing)?;
+        let cols: Vec<String> = t.cols.iter().map(|c| quote_ident(c)).collect();
+        let cols = cols.join(", ");
+        let remote = qualified(&nsp, &relname);
+        let copy = if t.relkind == b'r' && t.quals.is_empty() {
+            format!("COPY {remote} ({cols}) TO STDOUT")
+        } else {
+            let only = if t.relkind == b'r' { "ONLY " } else { "" };
+            let mut q = format!("COPY (SELECT {cols} FROM {only}{remote}");
+            for (i, f) in t.quals.iter().enumerate() {
+                q.push_str(if i == 0 { " WHERE " } else { " OR " });
+                q.push_str(f);
+            }
+            q.push_str(") TO STDOUT");
+            q
+        };
+        let r = c2.exec(&copy);
+        if r.status != pgclient::Status::CopyOut {
+            return Err(PgError::new(
+                errors::Severity::Error,
+                sqlstate::CONNECTION_FAILURE,
+                "could not start initial contents copy for table \"%s.%s\": %s",
+                args![
+                    nsp.as_str(),
+                    relname.as_str(),
+                    r.error_message().trim_end().to_string()
+                ],
+            ));
+        }
+        self.sql("BEGIN")?;
+        self.sql_io(
+            &format!("COPY {} ({cols}) FROM STDIN", qualified(&nsp, &relname)),
+            Some(&mut c2),
+        )?;
+        while c2.get_result().is_some() {}
+        {
+            let cur = self.sess.xact.catalog()?.expect("a database session");
+            let n = cur.sub_rel_set(
+                self.sess.xact.tx()?,
+                self.sub.oid,
+                relid,
+                b's',
+                Some(at as i64),
+            )?;
+            let base = self.sess.xact.catalog_base(&cur);
+            self.sess.xact.set_catalog(base, Arc::new(n));
+        }
+        self.sql("COMMIT")?;
+        self.states.insert(relid, (b's', at));
+        if let Err(e) = query::walrcv::exec(&mut c2, "COMMIT") {
+            return Err(PgError::new(
+                errors::Severity::Error,
+                sqlstate::CONNECTION_FAILURE,
+                "table copy could not finish transaction on publisher: %s",
+                args![e],
+            ));
+        }
+        self.log(
+            "logical replication table synchronization worker for subscription \"%s\", table \"%s\" has finished",
+            args![subname.as_str(), relname.as_str()],
+        );
+        Ok(())
+    }
+
+    /// `apply_dispatch`.
+    fn apply_message(&mut self, d: &[u8]) -> R<()> {
+        let mut m = Msg(d, 1);
+        match d.first().copied().unwrap_or(0) {
+            b'B' => {
+                let final_lsn = m.u64();
+                self.sql("BEGIN")?;
+                self.in_xact = Some(final_lsn);
+            }
+            b'C' => {
+                let (_flags, _commit, end, ts) = (m.u8(), m.u64(), m.u64(), m.u64() as i64);
+                // replorigin_session_origin_lsn / _timestamp
+                self.sess.xact.tx()?.set_origin((self.origin, end, ts));
+                self.sql("COMMIT")?;
+                self.in_xact = None;
+                self.applied = end;
+                self.received = self.received.max(end);
+            }
+            b'R' => {
+                let relid = m.u32();
+                let (nsp, name) = (m.cstr(), m.cstr());
+                let replident = m.u8();
+                let natts = m.u16();
+                let cols = (0..natts)
+                    .map(|_| {
+                        let flags = m.u8();
+                        let n = m.cstr();
+                        let _ = (m.u32(), m.u32());
+                        (n, flags & 1 != 0)
+                    })
+                    .collect::<Vec<_>>();
+                let cat = self.catalog()?;
+                let local = local_target(&cat, &nsp, &name);
+                self.rels.insert(
+                    relid,
+                    RemoteRel {
+                        nsp,
+                        name,
+                        cols,
+                        replident,
+                        local,
+                    },
+                );
+            }
+            b'I' => {
+                let relid = m.u32();
+                m.u8();
+                let new = m.tuple();
+                self.insert(relid, &new)?;
+            }
+            b'U' => {
+                let relid = m.u32();
+                let mut kind = m.u8();
+                let mut old = None;
+                if matches!(kind, b'K' | b'O') {
+                    old = Some(m.tuple());
+                    kind = m.u8();
+                }
+                let _ = kind;
+                let new = m.tuple();
+                self.update(relid, old.as_deref(), &new)?;
+            }
+            b'D' => {
+                let relid = m.u32();
+                m.u8();
+                let old = m.tuple();
+                self.delete(relid, &old)?;
+            }
+            b'T' => {
+                let n = m.u32();
+                let flags = m.u8();
+                let ids: Vec<u32> = (0..n).map(|_| m.u32()).collect();
+                self.truncate(&ids, flags & 2 != 0)?;
+            }
+            // Origin, Type, Message
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The relation a change is for, if it is applied (`None`: skip).
+    fn target(&self, relid: u32) -> R<Option<&RemoteRel>> {
+        let Some(r) = self.rels.get(&relid) else {
+            return Err(errors::error!(
+                sqlstate::PROTOCOL_VIOLATION,
+                "no relation map entry for remote relation ID %u",
+                relid
+            ));
+        };
+        let Some((local, _)) = r.local else {
+            return Err(errors::error!(
+                sqlstate::UNDEFINED_TABLE,
+                "logical replication target relation \"%s.%s\" does not exist",
+                r.nsp.as_str(),
+                r.name.as_str()
+            ));
+        };
+        if !self.should_apply(local) {
+            return Ok(None);
+        }
+        let cat = self.catalog()?;
+        let missing: Vec<String> = (r.cols.iter())
+            .filter(|c| cat.attribute_by_name(local, &c.0).is_none())
+            .map(|c| format!("\"{}\"", c.0))
+            .collect();
+        check_missing(&r.nsp, &r.name, &missing)?;
+        Ok(Some(r))
+    }
+
+    fn insert(&mut self, relid: u32, new: &[Val]) -> R<()> {
+        let Some(r) = self.target(relid)? else {
+            return Ok(());
+        };
+        let (mut cols, mut vals) = (Vec::new(), Vec::new());
+        for ((n, _), v) in r.cols.iter().zip(new) {
+            if let Some(v) = v {
+                cols.push(quote_ident(n));
+                vals.push(lit(v));
+            }
+        }
+        let sql = format!(
+            "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE VALUES ({})",
+            qualified(&r.nsp, &r.name),
+            cols.join(", "),
+            vals.join(", ")
+        );
+        self.sql(&sql).map(drop)
+    }
+
+    fn update(&mut self, relid: u32, old: Option<&[Val]>, new: &[Val]) -> R<()> {
+        let Some(r) = self.target(relid)? else {
+            return Ok(());
+        };
+        let sets: Vec<String> = (r.cols.iter().zip(new))
+            .filter_map(|((n, _), v)| {
+                v.as_ref()
+                    .map(|v| format!("{} = {}", quote_ident(n), lit(v)))
+            })
+            .collect();
+        let (cond, ident) = key_cond(r, old.unwrap_or(new));
+        let target = format!("{}{}", only(r), qualified(&r.nsp, &r.name));
+        let (qual, remote) = (format!("{}.{}", r.nsp, r.name), row_desc(new));
+        let sql = format!("UPDATE {target} SET {} WHERE {cond}", sets.join(", "));
+        if self.sql(&sql)?.as_deref() == Some("UPDATE 0") {
+            let detail = if remote.is_empty() {
+                format!("Could not find the row to be updated: {ident}.")
+            } else {
+                format!("Could not find the row to be updated: remote row {remote}, {ident}.")
+            };
+            self.conflict(&qual, "update_missing", detail);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, relid: u32, old: &[Val]) -> R<()> {
+        let Some(r) = self.target(relid)? else {
+            return Ok(());
+        };
+        let (cond, ident) = key_cond(r, old);
+        let qual = format!("{}.{}", r.nsp, r.name);
+        let sql = format!(
+            "DELETE FROM {}{} WHERE {cond}",
+            only(r),
+            qualified(&r.nsp, &r.name)
+        );
+        if self.sql(&sql)?.as_deref() == Some("DELETE 0") {
+            self.conflict(
+                &qual,
+                "delete_missing",
+                format!("Could not find the row to be deleted: {ident}."),
+            );
+        }
+        Ok(())
+    }
+
+    /// `ReportApplyConflict` at LOG.
+    fn conflict(&self, rel: &str, kind: &str, detail: String) {
+        let (nsp, name) = rel.split_once('.').unwrap_or(("", rel));
+        let e = PgError::new(
+            errors::Severity::Log,
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "conflict detected on relation \"%s.%s\": conflict=%s",
+            args![nsp, name, kind],
+        )
+        .detail("%s", args![detail]);
+        self.sess.log.log(&e);
+    }
+
+    fn truncate(&mut self, ids: &[u32], restart: bool) -> R<()> {
+        let mut names = Vec::new();
+        for id in ids {
+            if let Some(r) = self.target(*id)? {
+                names.push(format!("{}{}", only(r), qualified(&r.nsp, &r.name)));
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut sql = format!("TRUNCATE {}", names.join(", "));
+        if restart {
+            sql.push_str(" RESTART IDENTITY");
+        }
+        self.sql(&sql).map(drop)
+    }
+}
+
+fn conn_lost(c: &pgclient::Conn) -> PgError {
+    PgError::new(
+        errors::Severity::Error,
+        sqlstate::CONNECTION_FAILURE,
+        "could not receive data from WAL stream: %s",
+        args![c.error_message().trim_end().to_string()],
+    )
+}
+
+fn parse_lsn(s: &str) -> u64 {
+    let (hi, lo) = s.split_once('/').unwrap_or(("0", "0"));
+    (u64::from_str_radix(hi, 16).unwrap_or(0) << 32) | u64::from_str_radix(lo, 16).unwrap_or(0)
+}
+
+/// `logicalrep_rel_open`'s lookup of the local table.
+fn local_target(cat: &CatalogSnapshot, nsp: &str, name: &str) -> Option<(Oid, u8)> {
+    let n = cat.namespace_by_name(nsp)?;
+    let r = cat.rel_by_name(name, n.oid)?;
+    Some((r.oid, r.relkind))
+}
+
+/// `logicalrep_report_missing_attrs`.
+fn check_missing(nsp: &str, rel: &str, missing: &[String]) -> R<()> {
+    let msg = match missing.len() {
+        0 => return Ok(()),
+        1 => "logical replication target relation \"%s.%s\" is missing replicated column: %s",
+        _ => "logical replication target relation \"%s.%s\" is missing replicated columns: %s",
+    };
+    Err(PgError::new(
+        errors::Severity::Error,
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        msg,
+        args![nsp, rel, missing.join(", ")],
+    ))
+}
+
+fn lit(v: &Option<String>) -> String {
+    v.as_deref().map_or("NULL".into(), quote_literal)
+}
+
+/// A plain table's changes don't go to its inheritance children.
+fn only(r: &RemoteRel) -> &'static str {
+    if r.local.is_some_and(|l| l.1 == b'p') {
+        ""
+    } else {
+        "ONLY "
+    }
+}
+
+/// The search condition on the replica identity columns, and how the
+/// conflict detail shows it.
+fn key_cond(r: &RemoteRel, t: &[Val]) -> (String, String) {
+    let (mut conds, mut names, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    for ((n, key), v) in r.cols.iter().zip(t) {
+        let Some(v) = v.as_ref().filter(|_| *key) else {
+            continue;
+        };
+        conds.push(match v {
+            Some(v) => format!("{} = {}", quote_ident(n), quote_literal(v)),
+            None => format!("{} IS NULL", quote_ident(n)),
+        });
+        names.push(n.clone());
+        vals.push(v.clone().unwrap_or_else(|| "null".into()));
+    }
+    if conds.is_empty() {
+        conds.push("false".into());
+    }
+    let ident = if r.replident == b'f' {
+        format!("replica identity full ({})", vals.join(", "))
+    } else {
+        format!(
+            "replica identity ({})=({})",
+            names.join(", "),
+            vals.join(", ")
+        )
+    };
+    (conds.join(" AND "), ident)
+}
+
+/// `remote row (...)` of a conflict's detail.
+fn row_desc(t: &[Val]) -> String {
+    let v: Vec<String> = (t.iter())
+        .filter_map(|v| {
+            v.as_ref()
+                .map(|v| v.clone().unwrap_or_else(|| "null".into()))
+        })
+        .collect();
+    format!("({})", v.join(", "))
+}

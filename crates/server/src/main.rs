@@ -14,6 +14,7 @@ mod cli;
 mod clientenc;
 mod dbcommands;
 mod elog;
+mod logrep;
 mod peer;
 mod pgarch;
 mod repl_gram;
@@ -660,6 +661,10 @@ fn start(
     {
         let shared = shared.clone();
         spawn_session(move || autovacuum::launcher(shared));
+    }
+    {
+        let shared = shared.clone();
+        spawn_session(move || logrep::launcher(shared));
     }
     // the startup process of a standby / archive recovery
     if shared.cluster().in_recovery() {

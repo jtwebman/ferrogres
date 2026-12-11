@@ -6,7 +6,9 @@
 
 use super::funcs::{FnCx, Native, Rows};
 use super::typeio::Env;
+use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
+use storage::Transaction;
 use types::Datum;
 
 /// `InvalidRepOriginId`-free range of `RepOriginId`.
@@ -43,8 +45,16 @@ fn check(env: &Env, check_origins: bool) -> Result<()> {
 
 /// `replorigin_by_name`: the origin's id (`None` if missing and `missing_ok`).
 pub fn by_name(cx: &FnCx, name: &str, missing_ok: bool) -> Result<Option<u16>> {
-    let env = cx.env()?;
-    let found = (cx.io.cat.replication_origins(env.xact)?.into_iter())
+    origin_by_name(cx.io.cat, cx.env()?.xact, name, missing_ok)
+}
+
+pub fn origin_by_name(
+    cat: &CatalogSnapshot,
+    x: &Transaction,
+    name: &str,
+    missing_ok: bool,
+) -> Result<Option<u16>> {
+    let found = (cat.replication_origins(x)?.into_iter())
         .find(|(_, n)| n == name)
         .map(|(id, _)| id as u16);
     if found.is_none() && !missing_ok {
@@ -57,38 +67,37 @@ pub fn by_name(cx: &FnCx, name: &str, missing_ok: bool) -> Result<Option<u16>> {
 }
 
 /// `replorigin_create`.
-pub fn create(cx: &FnCx, name: &str) -> Result<u16> {
-    let env = cx.env()?;
-    let x = env.xact;
+pub fn create(cat: &CatalogSnapshot, x: &Transaction, name: &str) -> Result<u16> {
     // ExclusiveLock on pg_replication_origin: one creator at a time
     x.lock_relation(0, catalog::PG_REPLICATION_ORIGIN, storage::lmgr::EXCLUSIVE)?;
-    let used: Vec<u32> = (cx.io.cat.replication_origins(x)?.iter())
-        .map(|o| o.0)
-        .collect();
+    let used: Vec<u32> = (cat.replication_origins(x)?.iter()).map(|o| o.0).collect();
     let Some(id) = (1..=MAX_ORIGIN).find(|i| !used.contains(i)) else {
         return Err(error!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
             "could not find free replication origin ID"
         ));
     };
-    cx.io.cat.replication_origin_insert(x, id, name)?;
+    cat.replication_origin_insert(x, id, name)?;
     Ok(id as u16)
 }
 
 /// `replorigin_drop_by_name`.
-pub fn drop_by_name(cx: &FnCx, name: &str, missing_ok: bool) -> Result<()> {
-    let env = cx.env()?;
-    let x = env.xact;
+pub fn drop_by_name(
+    cat: &CatalogSnapshot,
+    x: &Transaction,
+    name: &str,
+    missing_ok: bool,
+) -> Result<()> {
     x.lock_relation(
         0,
         catalog::PG_REPLICATION_ORIGIN,
         storage::lmgr::ROW_EXCLUSIVE,
     )?;
-    let Some(id) = by_name(cx, name, missing_ok)? else {
+    let Some(id) = origin_by_name(cat, x, name, missing_ok)? else {
         return Ok(());
     };
     x.cluster().origin_drop_logged(id)?;
-    cx.io.cat.replication_origin_delete(x, id as u32)
+    cat.replication_origin_delete(x, id as u32)
 }
 
 fn no_origin() -> errors::PgError {
@@ -151,11 +160,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     errors::args!["any", "none"],
                 ));
             }
-            Ok(Some(Datum::from_oid(create(cx, &name)? as u32)))
+            Ok(Some(Datum::from_oid(
+                create(cx.io.cat, cx.env()?.xact, &name)? as u32,
+            )))
         }),
         "pg_replication_origin_drop" => Native::Scalar(|cx, a| {
             check(&cx.env()?, false)?;
-            drop_by_name(cx, &text_arg(&a[0]), false)?;
+            drop_by_name(cx.io.cat, cx.env()?.xact, &text_arg(&a[0]), false)?;
             Ok(None)
         }),
         "pg_replication_origin_oid" => Native::Scalar(|cx, a| {

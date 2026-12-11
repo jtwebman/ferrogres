@@ -625,7 +625,7 @@ impl Drop for Child<'_> {
 }
 
 /// Gives the proc number back however the thread ends (`ProcKill`).
-struct ProcSlot<'a>(&'a Shared, u32);
+pub(crate) struct ProcSlot<'a>(pub &'a Shared, pub u32);
 
 impl Drop for ProcSlot<'_> {
     fn drop(&mut self) {

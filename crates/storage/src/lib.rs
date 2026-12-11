@@ -175,6 +175,7 @@ pub struct ClusterState {
     pub slots: slot::Slots,
     /// Replication origins' progress ([`origin`]), loaded by [`Cluster::startup`].
     pub origins: origin::Origins,
+    pub repworkers: origin::RepWorkers,
     /// The walsenders ([`slot::WalSnds`]).
     pub walsnds: slot::WalSnds,
     pub syncrep: syncrep::SyncRep,
@@ -281,6 +282,7 @@ impl Cluster {
                 twophase: Default::default(),
                 slots: Default::default(),
                 origins: Default::default(),
+                repworkers: Default::default(),
                 walsnds: Default::default(),
                 syncrep: Default::default(),
                 recovery: Default::default(),

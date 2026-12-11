@@ -166,6 +166,7 @@ mod vacuum;
 pub mod varcmds;
 mod view;
 pub mod waitcmd;
+pub mod walrcv;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};
