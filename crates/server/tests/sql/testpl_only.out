@@ -195,3 +195,73 @@ psql:testpl_only.sql:93: ERROR:  0A000: language "testpl2" does not support inli
 CREATE FUNCTION
 psql:testpl_only.sql:95: ERROR:  42601: testpl command "nosuchcommand" does not exist
 CONTEXT:  testpl function "no_validator"
+CREATE TABLE
+INSERT 0 3
+CREATE FUNCTION
+ rsv_get 
+---------
+       1
+       3
+(2 rows)
+
+CREATE FUNCTION
+   rsv_pre    
+--------------
+ the variable
+(1 row)
+
+ rsv_get 
+---------
+       2
+(1 row)
+
+DROP TABLE
+CREATE TABLE
+INSERT 0 1
+ rsv_get 
+---------
+      20
+(1 row)
+
+CREATE FUNCTION
+ rsv_post 
+----------
+       42
+(1 row)
+
+CREATE FUNCTION
+psql:testpl_only.sql:117: ERROR:  42702: column reference "y" is ambiguous
+LINE 1: SELECT y FROM rsv
+               ^
+QUERY:  SELECT y FROM rsv
+CONTEXT:  testpl function "rsv_ambiguous"
+CREATE FUNCTION
+psql:testpl_only.sql:119: ERROR:  42P02: there is no parameter $2
+LINE 1: SELECT $2
+               ^
+QUERY:  SELECT $2
+CONTEXT:  testpl function "rsv_noparam"
+CREATE FUNCTION
+ rsv_expr 
+----------
+       40
+(1 row)
+
+CREATE FUNCTION
+psql:testpl_only.sql:123: ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL expression "n / 0"
+testpl function "rsv_expr_err"
+CREATE PROCEDURE
+CREATE FUNCTION
+psql:testpl_only.sql:137: NOTICE:  00000: Select, tag SELECT, simple true, returns tuples true, params [0, 23]
+psql:testpl_only.sql:137: NOTICE:  00000: columns: v integer
+psql:testpl_only.sql:137: NOTICE:  00000: Select, tag SELECT, simple false, returns tuples true, params [0, 23]
+psql:testpl_only.sql:137: NOTICE:  00000: columns: x integer
+psql:testpl_only.sql:137: NOTICE:  00000: Select, tag SELECT, simple false, returns tuples true, params []
+psql:testpl_only.sql:137: NOTICE:  00000: columns: a integer, b character varying(10)
+psql:testpl_only.sql:137: ERROR:  42804: column "x" is of type integer but expression is of type text
+LINE 1: INSERT INTO rsv VALUES (n, y) RETURNING x, rsv.y
+                                   ^
+HINT:  You will need to rewrite or cast the expression.
+QUERY:  INSERT INTO rsv VALUES (n, y) RETURNING x, rsv.y
+CONTEXT:  testpl function "rsv_describe"

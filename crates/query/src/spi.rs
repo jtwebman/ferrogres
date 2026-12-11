@@ -295,6 +295,10 @@ impl SpiPlan {
                     T::CommitPrepared => "COMMIT PREPARED",
                     T::RollbackPrepared => "ROLLBACK PREPARED",
                 },
+                Stmt::Explain(_) => "EXPLAIN",
+                Stmt::VariableShow(_) => "SHOW",
+                Stmt::Fetch(f) if f.ismove => "MOVE",
+                Stmt::Fetch(_) => "FETCH",
                 // ponytail: DDL (the event trigger tags) and function
                 // commands only; others are "???" until one
                 // CreateCommandTag covers every statement

@@ -20,7 +20,10 @@
 //! anonymous code block`). Values are text in the language, except types
 //! with a transform: `bool` with [`from_bool`] is a [`Val::Bool`].
 
-use ext::lang::{EventTriggerData, Language, Plan, Proc, Return, SubXact, session_state};
+use ext::lang::{
+    EventTriggerData, Language, ParamRef, ParseMode, Plan, Proc, Resolver, Return, SubXact,
+    session_state,
+};
 use ext::typoid::TEXT;
 use ext::{
     Cx, Datum, Error, Function, Library, Oid, QueryResult, Registry, Result, SqlState, TriggerData,
@@ -111,6 +114,8 @@ struct State {
     calls: HashMap<Oid, i32>,
     /// Kept plans per function and line.
     plans: HashMap<(Oid, usize), Plan>,
+    /// Kept plans of `resolve` per function and text.
+    resolved: HashMap<(Oid, String), Plan>,
     prepares: i32,
 }
 
@@ -150,6 +155,9 @@ const ROUTINES: &[(&str, Routine)] = &[
     ("cursor_sum", cursor_sum),
     ("cursor_open", cursor_open),
     ("result_meta", result_meta),
+    ("resolve", |r, sql| r.resolve(sql, ParseMode::Default)),
+    ("resolve_expr", |r, sql| r.resolve(sql, ParseMode::Expr)),
+    ("describe", describe),
     ("subxact_ctx", subxact_ctx),
     ("subxact_nested", subxact_nested),
     ("subxact_unclosed", subxact_unclosed),
@@ -591,6 +599,123 @@ fn result_meta(r: &Run, sql: &str) -> Result<Out> {
     r.notice(format!("columns: {}", cols.join(", ")));
     r.notice(format!("processed: {}", q.processed));
     r.value_int(q.processed as i32)
+}
+
+/// The function's arguments as variables of [`Cx::prepare_with`]: `$n`
+/// is argument n; `arg.name` is argument `name` before table columns; a
+/// bare `name` is argument `name` when no column has that name (an error
+/// when one does, as PL/pgSQL's `variable_conflict = error`); `tt` is a
+/// transition table `(a int4, b varchar(10))`.
+struct Args(Vec<(Option<String>, Oid)>);
+
+impl Args {
+    fn by_name(&self, name: &str) -> Option<ParamRef> {
+        let i = (self.0.iter()).position(|a| a.0.as_deref() == Some(name))?;
+        self.param(i + 1)
+    }
+
+    fn param(&self, id: usize) -> Option<ParamRef> {
+        let typid = self.0.get(id.checked_sub(1)?)?.1;
+        Some(ParamRef {
+            id,
+            typid,
+            typmod: -1,
+            collation: 0,
+        })
+    }
+}
+
+impl Resolver for Args {
+    fn pre_column_ref(&self, names: &[Option<&str>]) -> Result<Option<ParamRef>> {
+        Ok(match names {
+            [Some("arg"), Some(n)] => self.by_name(n),
+            _ => None,
+        })
+    }
+
+    fn post_column_ref(&self, names: &[Option<&str>], found: bool) -> Result<Option<ParamRef>> {
+        let [Some(n)] = names else { return Ok(None) };
+        match self.by_name(n) {
+            Some(_) if found => Err(error!(
+                sqlstate::AMBIGUOUS_COLUMN,
+                "column reference \"%s\" is ambiguous", *n
+            )),
+            p => Ok(p),
+        }
+    }
+
+    fn param_ref(&self, n: i32) -> Result<Option<ParamRef>> {
+        Ok(usize::try_from(n).ok().and_then(|n| self.param(n)))
+    }
+
+    fn transition_table(&self, name: &str) -> Option<Vec<ext::Column>> {
+        let col = |name: &str, typid, typmod| ext::Column {
+            name: name.into(),
+            typid,
+            typmod,
+        };
+        (name == "tt").then(|| {
+            vec![
+                col("a", ext::typoid::INT4, -1),
+                col("b", ext::typoid::VARCHAR, 14),
+            ]
+        })
+    }
+}
+
+impl Run<'_> {
+    fn prepare_with(&self, sql: &str, mode: ParseMode) -> Result<Plan> {
+        let names = self
+            .f
+            .map_or(vec![], |f| f.inputs().map(|a| a.name.clone()).collect());
+        let types = self.params().into_iter().map(|p| p.0);
+        let args = Args(names.into_iter().zip(types).collect());
+        self.cx.prepare_with(sql, mode, std::rc::Rc::new(args))
+    }
+
+    /// `resolve SQL`, `resolve_expr EXPR`: run it with the arguments as
+    /// variables ([`Args`]), through a plan kept per function and text.
+    fn resolve(&self, sql: &str, mode: ParseMode) -> Result<Out> {
+        let st = session_state::<State>(self.cx, "testpl")?;
+        let key = (self.f.map_or(0, |f| f.oid), sql.to_string());
+        let cached = st.borrow().resolved.get(&key).cloned();
+        let plan = match cached {
+            Some(p) => p,
+            None => {
+                let p = self.prepare_with(sql, mode)?;
+                st.borrow_mut().resolved.insert(key, p.clone());
+                p
+            }
+        };
+        let mut params = self.args.to_vec();
+        params.resize(params.len().max(plan.types.len()), None);
+        let r = self.cx.execute_plan(&plan, &params, self.read_only(), 0)?;
+        Ok(Out::Rows(r))
+    }
+}
+
+/// `describe SQL`: what [`Cx::prepare_with`]'s plan of it is, as notices.
+fn describe(r: &Run, sql: &str) -> Result<Out> {
+    let p = r.prepare_with(sql, ParseMode::Default)?;
+    let cols: Vec<String> = (p.columns.iter().flatten())
+        .map(|c| format!("{} {}", c.name, r.cx.format_type(c.typid, c.typmod)))
+        .collect();
+    let kind = match &p.kind {
+        ext::lang::PlanKind::Call { proc, out_args } => {
+            // (24: regproc)
+            let name = r.cx.type_output(24, &Datum::from_oid(*proc))?;
+            format!("Call {name} out_args {out_args:?}")
+        }
+        k => format!("{k:?}"),
+    };
+    r.notice(format!(
+        "{kind}, tag {}, simple {}, returns tuples {}, params {:?}",
+        p.tag, p.simple, p.returns_tuples, p.types
+    ));
+    if p.columns.is_some() {
+        r.notice(format!("columns: {}", cols.join(", ")));
+    }
+    Ok(Out::Nothing)
 }
 
 /// Run `body` in a subtransaction: committed if it succeeds, else rolled
