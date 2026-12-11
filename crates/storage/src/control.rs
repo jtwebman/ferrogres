@@ -37,6 +37,8 @@ pub struct ControlFile {
     pub pg_control_version: u32,
     pub catalog_version_no: u32,
     pub state: DbState,
+    /// `time`: when pg_control was last updated (Unix seconds).
+    pub time: i64,
     /// Last checkpoint record LSN.
     pub checkpoint: u64,
     /// `checkPointCopy.redo`.
@@ -163,6 +165,7 @@ impl ControlFile {
             pg_control_version: version,
             catalog_version_no: u32_at(b, 12),
             state,
+            time: u64_at(b, 24) as i64,
             checkpoint: u64_at(b, 32),
             redo: u64_at(b, CP),
             timeline: u32_at(b, CP + 8),

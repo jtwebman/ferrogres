@@ -12366,6 +12366,9 @@ fn panic_restarts_into_recovery() {
     until_ready(&mut idle);
     let out = s.psql(&["-c", "insert into t select generate_series(101, 200)"]);
     assert_eq!(out, "INSERT 0 100\n");
+    // Counters of this run (P2-78: a crash restart discards them).
+    let ins = "select n_tup_ins from pg_stat_user_tables where relname = 't'";
+    assert_eq!(s.psql(&["-Atc", ins]), "100\n");
     let out = s.psql(&["-c", "checkpoint"]);
     let want = format!("PANIC:  could not fsync file \"{path}\": Input/output error");
     assert!(out.contains(&want), "{out}");
@@ -12402,8 +12405,20 @@ fn panic_restarts_into_recovery() {
     assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
     let out = s.psql(&["-Atc", "insert into t values (201); select count(*) from t"]);
     assert_eq!(out, "INSERT 0 1\n201\n");
+    // Statistics were reset by the restart, as in stock (only the row
+    // inserted since counts).
+    assert_eq!(s.psql(&["-Atc", ins]), "1\n");
     stop(&bin, &mut s);
     let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("LOG:  database system was interrupted; last known up at 20"),
+        "{log}"
+    );
+    assert!(
+        log.contains("LOG:  server process (PID ")
+            && log.contains(") was terminated by signal 6: Aborted"),
+        "{log}"
+    );
     for l in [
         "LOG:  terminating any other active server processes",
         "LOG:  all server processes terminated; reinitializing",

@@ -84,6 +84,14 @@ pub struct NotifyHub {
 }
 
 impl NotifyHub {
+    /// A crash restart starts with an empty queue and no listeners
+    /// (stock reinitializes `asyncQueueControl` and clears `pg_notify/`).
+    pub fn reset(&self) {
+        self.l.lock().unwrap().clear();
+        *self.head_off.lock().unwrap() = 0;
+        self.wakers.lock().unwrap().clear();
+    }
+
     pub fn listen(&self, pid: i32, db: u32, chan: &str) {
         let mut m = self.l.lock().unwrap();
         let e = m.entry(pid).or_default();
