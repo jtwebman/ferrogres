@@ -7978,6 +7978,27 @@ fn libc_collation_order() {
     }
 }
 
+/// `sql/tsm_system.sql` (P8-12): tsm_system_rows / tsm_system_time on the
+/// extension API (block walk, counts, errors) and passwordcheck's
+/// `check_password_hook`, through `difftest`: zero differences.
+#[test]
+fn extension_tsm_system() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/tsm_system.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let opts = difftest::Options::default();
+    let mut out = Vec::new();
+    let sum =
+        difftest::compare(&mut a, &mut b, &script, "tsm_system.sql", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 30, "{sum:?}");
+}
+
 /// `sql/pg_trgm.sql` (P1-86): contrib/pg_trgm's regression scripts without
 /// the GiST/GIN parts, through `difftest`: zero differences.
 #[test]
