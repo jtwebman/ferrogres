@@ -358,6 +358,11 @@ pub struct Wal {
     distance_estimate: f64,
     /// A checkpoint is due by WAL volume (`RequestCheckpoint(CHECKPOINT_CAUSE_XLOG)`).
     pub checkpoint_wanted: bool,
+    /// Called after each flush (`WalSndWakeupProcessRequests`).
+    pub(crate) wakeup: std::sync::Arc<crate::slot::WalSndWakeup>,
+    /// `XLogGetReplicationSlotMinimumLSN` as of the running checkpoint:
+    /// segments from its on are kept (0: no slot holds WAL).
+    pub(crate) slot_min_lsn: Lsn,
 }
 
 /// `max_wal_size`, `min_wal_size`, `wal_keep_size` (MB),
@@ -491,6 +496,8 @@ impl Wal {
             settings: WalSettings::default(),
             distance_estimate: 0.0,
             checkpoint_wanted: false,
+            wakeup: Default::default(),
+            slot_min_lsn: 0,
         };
         let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
         w.magic = u16_at(&page, 0);
@@ -530,6 +537,11 @@ impl Wal {
     /// The end of the last record (`XactLastRecEnd`).
     pub fn end_lsn(&self) -> Lsn {
         self.insert_pos()
+    }
+
+    /// `GetFlushRecPtr`: durable up to here.
+    pub fn flushed(&self) -> Lsn {
+        self.flushed
     }
 
     /// `wal_segment_size` in bytes.
@@ -753,6 +765,7 @@ impl Wal {
             }
         }
         self.flushed = self.insert_pos();
+        self.wakeup.wake();
         Ok(())
     }
 
@@ -913,9 +926,13 @@ impl Wal {
             };
         }
         // Old segments go: those before the redo point, less wal_keep_size
-        // (KeepLogSeg; no replication slots or WAL summarizer here).
+        // and what replication slots need (KeepLogSeg; no
+        // max_slot_wal_keep_size or WAL summarizer here).
         let curr = recptr / self.seg_size;
         let mut keep = redo / self.seg_size;
+        if self.slot_min_lsn != 0 && self.slot_min_lsn < recptr {
+            keep = keep.min(self.slot_min_lsn / self.seg_size);
+        }
         let keep_segs = self.mb_to_segs(self.settings.wal_keep_size_mb);
         if keep_segs > 0 {
             keep = keep.min(curr.saturating_sub(keep_segs).max(1));
@@ -1045,6 +1062,53 @@ pub(crate) fn timestamp_now() -> i64 {
     (d.as_secs() as i64 - 946_684_800) * 1_000_000 + d.subsec_micros() as i64
 }
 
+/// `XLogFileName`: the segment `segno` of timeline `tli`.
+pub fn seg_file_name(tli: u32, segno: u64, seg_size: u64) -> String {
+    let per_id = 0x1_0000_0000 / seg_size;
+    format!("{:08X}{:08X}{:08X}", tli, segno / per_id, segno % per_id)
+}
+
+/// `WALRead` from the segment files in `pg_wal` (walsender.c
+/// `XLogSendPhysical`): `buf.len()` bytes of timeline `tli` from `pos`.
+pub fn read_wal(smgr: &Smgr, seg_size: u64, tli: u32, mut pos: u64, buf: &mut [u8]) -> Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let name = seg_file_name(tli, pos / seg_size, seg_size);
+        let off = pos % seg_size;
+        let n = ((seg_size - off) as usize).min(buf.len() - done);
+        let got = match smgr.read_at(&format!("pg_wal/{name}"), off, &mut buf[done..done + n]) {
+            Ok(g) => g,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (code, _) = crate::smgr::file_error(&e);
+                return Err(error!(
+                    code,
+                    "requested WAL segment %s has already been removed", name
+                ));
+            }
+            Err(e) => {
+                let (code, m) = crate::smgr::file_error(&e);
+                return Err(error!(
+                    code,
+                    "could not read from WAL segment %s, offset %d: %m", name, off as i32, m
+                ));
+            }
+        };
+        if got != n {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "could not read from WAL segment %s, offset %d: read %d of %d",
+                name,
+                off as i32,
+                got as i32,
+                n as i32
+            ));
+        }
+        done += n;
+        pos += n as u64;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,6 +1190,8 @@ mod tests {
             },
             distance_estimate: 0.0,
             checkpoint_wanted: false,
+            wakeup: Default::default(),
+            slot_min_lsn: 0,
         };
         // Redo in segment 4: 1..3 go; the first is recycled as 5 (the
         // only future segment two segments of max_wal_size allow).

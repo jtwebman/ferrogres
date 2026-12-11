@@ -171,6 +171,8 @@ pub struct Buffers {
     shut_down: bool,
     checksums: bool,
     pub(crate) wal_settings: xlog::WalSettings,
+    /// What the WAL wakes after each flush (the walsenders).
+    pub(crate) wakeup: Arc<crate::slot::WalSndWakeup>,
 }
 
 impl std::fmt::Debug for Buffers {
@@ -1955,6 +1957,7 @@ impl Buffers {
             shut_down: control.state == crate::control::DbState::Shutdowned,
             checksums: control.data_checksum_version > 0,
             wal_settings: Default::default(),
+            wakeup: Default::default(),
         }
     }
 
@@ -2069,6 +2072,7 @@ impl Buffers {
             }
             let mut w = Wal::open(&self.smgr, &self.control)?;
             w.settings = self.wal_settings;
+            w.wakeup = self.wakeup.clone();
             *g = Some(w);
         }
         let w = g.as_mut().unwrap();

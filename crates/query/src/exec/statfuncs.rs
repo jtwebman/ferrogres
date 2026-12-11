@@ -174,7 +174,7 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
         }
         let mut r: Vec<Option<Datum>> = vec![None; 31];
         let perm = has_pgstat_permissions(cx, b.user);
-        if !b.aux.is_empty() {
+        if !b.aux.is_empty() && b.aux != "walsender" {
             // an auxiliary process: just its pid and type
             r[1] = Some(Datum::from_i32(pid));
             if !perm {
@@ -198,11 +198,16 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             rows.push(Ok(r));
             continue;
         }
-        r[0] = Some(Datum::from_oid(b.db));
+        // a physical walsender has no database
+        r[0] = (b.db != 0).then(|| Datum::from_oid(b.db));
         r[1] = Some(Datum::from_i32(pid));
         r[2] = Some(Datum::from_oid(b.user));
         if perm {
-            r[17] = t("client backend");
+            r[17] = t(if b.aux.is_empty() {
+                "client backend"
+            } else {
+                b.aux
+            });
             r[3] = t(&b.application_name);
             r[4] = t(b.state);
             r[5] = t(&b.query);
@@ -952,12 +957,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_archiver" => Set(stat_archiver),
         "pg_stat_get_recovery_prefetch" => Set(stat_prefetch),
         "pg_stat_get_lock" => Set(stat_lock),
-        // no standby, replication slot, subscription or walsender
+        // no standby, replication slot statistics or subscription
         "pg_stat_get_wal_receiver"
         | "pg_stat_get_recovery"
         | "pg_stat_get_replication_slot"
-        | "pg_stat_get_subscription"
-        | "pg_stat_get_wal_senders" => Set(|_, _| empty()),
+        | "pg_stat_get_subscription" => Set(|_, _| empty()),
         "pg_stat_get_bgwriter_buf_written_clean"
         | "pg_stat_get_bgwriter_maxwritten_clean"
         | "pg_stat_get_buf_alloc"

@@ -1,0 +1,564 @@
+//! Replication slots (replication/slot.c) and what the walsenders share
+//! (walsender.c's `WalSndCtl`): each sender's positions for
+//! `pg_stat_replication`, and the wakeups the WAL sends after a flush.
+//!
+//! A slot is kept as its on-disk `ReplicationSlotPersistentData` bytes
+//! (slot.h; 64-bit layout), so slots stock wrote (logical ones too) are
+//! written back unchanged. Persistent slots live in
+//! `pg_replslot/<name>/state` (`ReplicationSlotOnDisk`, SLOT_VERSION 5),
+//! written crash-safely like `SaveSlotToPath`: `state.tmp`, fsync, rename.
+
+use crate::xlog::Lsn;
+use crate::{Smgr, crc32c, u32_at, u64_at};
+use errors::{PgError, Result, error, sqlstate};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+const DIR: &str = "pg_replslot";
+const SLOT_MAGIC: u32 = 0x1051CA1;
+const SLOT_VERSION: u32 = 5;
+/// `sizeof(ReplicationSlotPersistentData)`.
+const DATA_SIZE: usize = 184;
+/// `ReplicationSlotOnDiskConstantSize` (magic, checksum, version, length).
+const HEADER: usize = 16;
+/// `RS_PERSISTENT`; `RS_TEMPORARY` is 2.
+const RS_PERSISTENT: u32 = 0;
+const RS_TEMPORARY: u32 = 2;
+
+fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The walsenders' latches: set after each WAL flush
+/// (`WalSndWakeupProcessRequests`) and at shutdown.
+#[derive(Default)]
+pub struct WalSndWakeup {
+    wakers: Mutex<HashMap<i32, Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for WalSndWakeup {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("WalSndWakeup")
+    }
+}
+
+impl WalSndWakeup {
+    pub fn register(&self, pid: i32, f: Box<dyn Fn() + Send + Sync>) {
+        lk(&self.wakers).insert(pid, f);
+    }
+    pub fn unregister(&self, pid: i32) {
+        lk(&self.wakers).remove(&pid);
+    }
+    /// `WalSndWakeup`: every walsender's latch.
+    pub fn wake(&self) {
+        for f in lk(&self.wakers).values() {
+            f();
+        }
+    }
+}
+
+/// One walsender (`WalSnd`), as `pg_stat_get_wal_senders` shows it.
+#[derive(Clone, Debug, Default)]
+pub struct WalSnd {
+    pub pid: i32,
+    /// `WalSndGetStateString`: "startup", "catchup", "streaming", ...
+    pub state: &'static str,
+    pub sent: Lsn,
+    pub write: Lsn,
+    pub flush: Lsn,
+    pub apply: Lsn,
+    /// Microseconds; -1: not known.
+    pub write_lag: i64,
+    pub flush_lag: i64,
+    pub apply_lag: i64,
+    /// The standby's clock at its last reply (0: none yet).
+    pub reply_time: i64,
+    /// Hot standby feedback's xmin without a slot (`MyProc->xmin`).
+    pub xmin: u32,
+}
+
+/// The walsenders (`WalSndCtl->walsnds`), and the shutdown's requests to
+/// them: 1 once the shutdown checkpoint is next (`WalSndInitStopping`),
+/// 2 once it is written (SIGUSR2: send the rest and exit).
+#[derive(Debug, Default)]
+pub struct WalSnds {
+    table: Mutex<Vec<WalSnd>>,
+    pub stop: std::sync::atomic::AtomicU8,
+}
+
+impl WalSnds {
+    /// `InitWalSenderSlot`; false when `max` are running.
+    pub fn add(&self, pid: i32, max: usize) -> bool {
+        let mut t = lk(&self.table);
+        if t.len() >= max {
+            return false;
+        }
+        t.push(WalSnd {
+            pid,
+            state: "startup",
+            write_lag: -1,
+            flush_lag: -1,
+            apply_lag: -1,
+            ..Default::default()
+        });
+        true
+    }
+    pub fn remove(&self, pid: i32) {
+        lk(&self.table).retain(|w| w.pid != pid);
+    }
+    pub fn update(&self, pid: i32, f: impl FnOnce(&mut WalSnd)) {
+        if let Some(w) = lk(&self.table).iter_mut().find(|w| w.pid == pid) {
+            f(w);
+        }
+    }
+    pub fn list(&self) -> Vec<WalSnd> {
+        lk(&self.table).clone()
+    }
+    pub fn is_empty(&self) -> bool {
+        lk(&self.table).is_empty()
+    }
+    /// Hot standby feedback xmins of senders without a slot.
+    pub(crate) fn xmins(&self) -> Vec<u32> {
+        (lk(&self.table).iter())
+            .filter(|w| w.xmin != 0)
+            .map(|w| w.xmin)
+            .collect()
+    }
+}
+
+/// One slot: its `ReplicationSlotPersistentData` and the in-memory rest.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    data: Vec<u8>,
+    /// `active_proc`'s pid.
+    pub active_pid: Option<i32>,
+    /// When it was last released (or loaded); 0: never.
+    pub inactive_since: i64,
+    dirty: bool,
+}
+
+impl Slot {
+    pub fn name(&self) -> String {
+        let n = &self.data[..64];
+        let end = n.iter().position(|&b| b == 0).unwrap_or(64);
+        String::from_utf8_lossy(&n[..end]).into_owned()
+    }
+    pub fn database(&self) -> u32 {
+        u32_at(&self.data, 64)
+    }
+    pub fn temporary(&self) -> bool {
+        u32_at(&self.data, 68) == RS_TEMPORARY
+    }
+    pub fn xmin(&self) -> u32 {
+        u32_at(&self.data, 72)
+    }
+    pub fn catalog_xmin(&self) -> u32 {
+        u32_at(&self.data, 76)
+    }
+    pub fn restart_lsn(&self) -> Lsn {
+        u64_at(&self.data, 80)
+    }
+    /// `ReplicationSlotInvalidationCause` (0: none).
+    pub fn invalidated(&self) -> u32 {
+        u32_at(&self.data, 88)
+    }
+    pub fn confirmed_flush(&self) -> Lsn {
+        u64_at(&self.data, 96)
+    }
+    pub fn two_phase_at(&self) -> Lsn {
+        u64_at(&self.data, 104)
+    }
+    pub fn two_phase(&self) -> bool {
+        self.data[112] != 0
+    }
+    pub fn plugin(&self) -> String {
+        let n = &self.data[113..177];
+        let end = n.iter().position(|&b| b == 0).unwrap_or(64);
+        String::from_utf8_lossy(&n[..end]).into_owned()
+    }
+    pub fn synced(&self) -> bool {
+        self.data[177] != 0
+    }
+    pub fn failover(&self) -> bool {
+        self.data[178] != 0
+    }
+    fn set_u32(&mut self, off: usize, v: u32) {
+        if u32_at(&self.data, off) != v {
+            self.data[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            self.dirty = true;
+        }
+    }
+    fn set_restart_lsn(&mut self, lsn: Lsn) {
+        if self.restart_lsn() != lsn {
+            self.data[80..88].copy_from_slice(&lsn.to_le_bytes());
+            self.dirty = true;
+        }
+    }
+
+    /// `ReplicationSlotOnDisk`.
+    fn on_disk(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(HEADER + DATA_SIZE);
+        b.extend_from_slice(&SLOT_MAGIC.to_le_bytes());
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&SLOT_VERSION.to_le_bytes());
+        b.extend_from_slice(&(DATA_SIZE as u32).to_le_bytes());
+        b.extend_from_slice(&self.data);
+        let crc = crc32c(&b[8..]);
+        b[4..8].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+}
+
+/// `ReplicationSlotValidateName`.
+pub fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(error!(
+            sqlstate::INVALID_NAME,
+            "replication slot name \"%s\" is too short", name
+        ));
+    }
+    if name.len() >= 64 {
+        return Err(error!(
+            sqlstate::NAME_TOO_LONG,
+            "replication slot name \"%s\" is too long", name
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return Err(error!(
+            sqlstate::INVALID_NAME,
+            "replication slot name \"%s\" contains invalid character", name
+        )
+        .hint(
+            "Replication slot names may only contain lower case letters, numbers, and the underscore character.",
+            vec![],
+        ));
+    }
+    if name == "pg_conflict_detection" {
+        return Err(error!(
+            sqlstate::RESERVED_NAME,
+            "replication slot name \"%s\" is reserved", name
+        )
+        .hint(
+            "The name \"%s\" is reserved for the conflict detection slot.",
+            errors::args!["pg_conflict_detection"],
+        ));
+    }
+    Ok(())
+}
+
+/// The slots (`ReplicationSlotCtl`).
+#[derive(Debug, Default)]
+pub struct Slots {
+    slots: Mutex<Vec<Slot>>,
+}
+
+fn not_found(name: &str) -> PgError {
+    error!(
+        sqlstate::UNDEFINED_OBJECT,
+        "replication slot \"%s\" does not exist", name
+    )
+}
+
+fn active(name: &str, pid: i32) -> PgError {
+    error!(
+        sqlstate::OBJECT_IN_USE,
+        "replication slot \"%s\" is active for PID %d", name, pid
+    )
+}
+
+impl Slots {
+    /// `StartupReplicationSlots`: load `pg_replslot`, dropping leftover
+    /// `.tmp` directories and slots that weren't persistent.
+    // ponytail: no "too many replication slots active before shutdown"
+    // check against max_replication_slots (storage doesn't see GUCs).
+    pub fn load(smgr: &Smgr) -> Result<Slots> {
+        let mut out = Vec::new();
+        let names = smgr.list_dir(DIR).unwrap_or_default();
+        let now = crate::xlog::timestamp_now();
+        for (name, regular) in names {
+            if regular || name == "." || name == ".." {
+                continue;
+            }
+            let dir = format!("{DIR}/{name}");
+            if name.ends_with(".tmp") {
+                let _ = smgr.remove_dir(&dir);
+                let _ = smgr.sync(DIR);
+                continue;
+            }
+            let path = format!("{dir}/state");
+            let b = smgr.read_file(&path, HEADER + DATA_SIZE)?;
+            let magic = u32_at(&b, 0);
+            if magic != SLOT_MAGIC {
+                return Err(error!(
+                    sqlstate::DATA_CORRUPTED,
+                    "replication slot file \"%s\" has wrong magic number: %u instead of %u",
+                    path.as_str(),
+                    magic,
+                    SLOT_MAGIC
+                ));
+            }
+            let version = u32_at(&b, 8);
+            if version != SLOT_VERSION {
+                return Err(error!(
+                    sqlstate::DATA_CORRUPTED,
+                    "replication slot file \"%s\" has unsupported version %u",
+                    path.as_str(),
+                    version
+                ));
+            }
+            let len = u32_at(&b, 12);
+            if len as usize != DATA_SIZE {
+                return Err(error!(
+                    sqlstate::DATA_CORRUPTED,
+                    "replication slot file \"%s\" has corrupted length %u",
+                    path.as_str(),
+                    len
+                ));
+            }
+            let (want, got) = (u32_at(&b, 4), crc32c(&b[8..]));
+            if want != got {
+                return Err(error!(
+                    sqlstate::DATA_CORRUPTED,
+                    "checksum mismatch for replication slot file \"%s\": is %u, should be %u",
+                    path.as_str(),
+                    got,
+                    want
+                ));
+            }
+            let slot = Slot {
+                data: b[HEADER..].to_vec(),
+                active_pid: None,
+                inactive_since: now,
+                dirty: false,
+            };
+            if u32_at(&slot.data, 68) != RS_PERSISTENT {
+                let _ = smgr.remove_dir(&dir);
+                let _ = smgr.sync(DIR);
+                continue;
+            }
+            out.push(slot);
+        }
+        Ok(Slots {
+            slots: Mutex::new(out),
+        })
+    }
+
+    /// Every slot.
+    pub fn list(&self) -> Vec<Slot> {
+        lk(&self.slots).clone()
+    }
+
+    /// The slots' xmins and catalog_xmins that hold back VACUUM
+    /// (`ReplicationSlotsComputeRequiredXmin`).
+    pub(crate) fn xmins(&self) -> Vec<u32> {
+        (lk(&self.slots).iter())
+            .flat_map(|s| [s.xmin(), s.catalog_xmin()])
+            .filter(|&x| x != 0)
+            .collect()
+    }
+
+    /// `ReplicationSlotCreate` for a physical slot, then (`reserve`)
+    /// `ReplicationSlotReserveWal` from `redo` (the redo pointer), saved to
+    /// disk unless temporary (`CreateSlotOnDisk`). Owned by `pid` while
+    /// it runs (and for good if temporary): see [`Slots::release`].
+    pub fn create(
+        &self,
+        smgr: &Smgr,
+        (name, temporary): (&str, bool),
+        max: usize,
+        reserve: Option<Lsn>,
+        pid: i32,
+    ) -> Result<()> {
+        validate_name(name)?;
+        let mut slots = lk(&self.slots);
+        if slots.iter().any(|s| s.name() == name) {
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "replication slot \"%s\" already exists", name
+            ));
+        }
+        if slots.len() >= max {
+            return Err(error!(
+                sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
+                "all replication slots are in use"
+            )
+            .hint(
+                "Free one or increase \"%s\".",
+                errors::args!["max_replication_slots"],
+            ));
+        }
+        let mut data = vec![0u8; DATA_SIZE];
+        data[..name.len()].copy_from_slice(name.as_bytes());
+        let persistency = if temporary {
+            RS_TEMPORARY
+        } else {
+            RS_PERSISTENT
+        };
+        data[68..72].copy_from_slice(&persistency.to_le_bytes());
+        data[80..88].copy_from_slice(&reserve.unwrap_or(0).to_le_bytes());
+        let slot = Slot {
+            data,
+            active_pid: Some(pid),
+            inactive_since: 0,
+            dirty: false,
+        };
+        if !temporary {
+            let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
+            let _ = smgr.remove_dir(&tmp);
+            smgr.create_dir(&tmp)?;
+            smgr.replace_file(
+                &format!("{tmp}/state.tmp"),
+                &format!("{tmp}/state"),
+                &slot.on_disk(),
+            )?;
+            smgr.rename_file(&tmp, &dir).map_err(|e| {
+                let (code, m) = crate::smgr::file_error(&e);
+                error!(
+                    code,
+                    "could not rename file \"%s\" to \"%s\": %m",
+                    tmp.as_str(),
+                    dir.as_str(),
+                    m
+                )
+            })?;
+            smgr.sync(&dir)?;
+            smgr.sync(DIR)?;
+        }
+        slots.push(slot);
+        Ok(())
+    }
+
+    /// `ReplicationSlotAcquire` (nowait): `pid` owns slot `name` until
+    /// [`Slots::release`]. `physical`: refuse a logical slot.
+    pub fn acquire(&self, name: &str, pid: i32) -> Result<Slot> {
+        let mut slots = lk(&self.slots);
+        let s = (slots.iter_mut().find(|s| s.name() == name)).ok_or_else(|| not_found(name))?;
+        match s.active_pid {
+            Some(p) if p != pid => return Err(active(name, p)),
+            _ => {}
+        }
+        s.active_pid = Some(pid);
+        s.inactive_since = 0;
+        Ok(s.clone())
+    }
+
+    /// `ReplicationSlotRelease`: a persistent slot becomes inactive; a
+    /// temporary one stays its owner's until [`Slots::cleanup`].
+    pub fn release(&self, name: &str, pid: i32) {
+        let mut slots = lk(&self.slots);
+        if let Some(s) = slots.iter_mut().find(|s| s.name() == name)
+            && s.active_pid == Some(pid)
+        {
+            if !s.temporary() {
+                s.active_pid = None;
+            }
+            s.inactive_since = crate::xlog::timestamp_now();
+        }
+    }
+
+    /// `ReplicationSlotCleanup` at exit: `pid`'s temporary slots go, the
+    /// others it holds are released.
+    pub fn cleanup(&self, pid: i32) {
+        let mut slots = lk(&self.slots);
+        slots.retain(|s| !(s.temporary() && s.active_pid == Some(pid)));
+        for s in slots.iter_mut().filter(|s| s.active_pid == Some(pid)) {
+            s.active_pid = None;
+            s.inactive_since = crate::xlog::timestamp_now();
+        }
+    }
+
+    /// `ReplicationSlotDrop` (nowait): the slot must not be in use by
+    /// another process.
+    pub fn drop_slot(&self, smgr: &Smgr, name: &str, pid: i32) -> Result<()> {
+        let mut slots = lk(&self.slots);
+        let i = (slots.iter().position(|s| s.name() == name)).ok_or_else(|| not_found(name))?;
+        match slots[i].active_pid {
+            Some(p) if p != pid => return Err(active(name, p)),
+            _ => {}
+        }
+        let s = slots.remove(i);
+        if !s.temporary() {
+            // ReplicationSlotDropPtr: rename away, then remove
+            let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
+            if smgr.rename_file(&dir, &tmp).is_ok() {
+                smgr.sync(DIR)?;
+                let _ = smgr.remove_dir(&tmp);
+            } else {
+                let _ = smgr.remove_dir(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// `PhysicalConfirmReceivedLocation`.
+    pub fn set_restart_lsn(&self, name: &str, lsn: Lsn) {
+        if let Some(s) = lk(&self.slots).iter_mut().find(|s| s.name() == name) {
+            s.set_restart_lsn(lsn);
+        }
+    }
+
+    /// `PhysicalReplicationSlotNewXmin`.
+    pub fn set_xmin(&self, name: &str, xmin: u32, catalog_xmin: u32) {
+        if let Some(s) = lk(&self.slots).iter_mut().find(|s| s.name() == name) {
+            s.set_u32(72, xmin);
+            s.set_u32(76, catalog_xmin);
+        }
+    }
+
+    /// `CheckPointReplicationSlots`: write the changed persistent slots.
+    /// Returns the oldest `restart_lsn` as now on disk (temporary slots:
+    /// as in memory), which WAL removal must keep (0: none).
+    pub fn checkpoint(&self, smgr: &Smgr) -> Result<Lsn> {
+        let mut slots = lk(&self.slots);
+        let mut min = 0;
+        for s in slots.iter_mut() {
+            if s.dirty && !s.temporary() {
+                let dir = format!("{DIR}/{}", s.name());
+                smgr.replace_file(
+                    &format!("{dir}/state.tmp"),
+                    &format!("{dir}/state"),
+                    &s.on_disk(),
+                )?;
+                s.dirty = false;
+            }
+            let l = s.restart_lsn();
+            if l != 0 && (min == 0 || l < min) {
+                min = l;
+            }
+        }
+        Ok(min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_persist_and_drop() {
+        let dir = std::env::temp_dir().join(format!("slot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(DIR)).unwrap();
+        let smgr = Smgr::new(&dir);
+        let s = Slots::default();
+        s.create(&smgr, ("s1", false), 10, Some(0x100_0028), 7)
+            .unwrap();
+        s.create(&smgr, ("t1", true), 10, None, 7).unwrap();
+        assert!(s.create(&smgr, ("s1", false), 10, None, 8).is_err());
+        assert!(s.acquire("s1", 8).is_err());
+        s.cleanup(7);
+        assert_eq!(s.list().len(), 1);
+        s.set_restart_lsn("s1", 0x200_0000);
+        assert_eq!(s.checkpoint(&smgr).unwrap(), 0x200_0000);
+        let l = Slots::load(&smgr).unwrap().list();
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].name(), l[0].restart_lsn()), ("s1".into(), 0x200_0000));
+        s.drop_slot(&smgr, "s1", 9).unwrap();
+        assert!(Slots::load(&smgr).unwrap().list().is_empty());
+        assert!(validate_name("Bad").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

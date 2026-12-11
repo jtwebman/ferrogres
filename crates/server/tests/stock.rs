@@ -11394,6 +11394,173 @@ fn wal_archive_command() {
     );
 }
 
+/// P9-4a: a stock standby streams from our primary. Our cleanly stopped
+/// folder, copied, becomes the standby (standby.signal, primary_conninfo,
+/// primary_slot_name); rows written on ours show up there;
+/// pg_stat_replication and pg_replication_slots report the sender and the
+/// slot; after our restart the slot is still there and streaming resumes.
+/// Replication commands answer over a replication=true connection.
+#[test]
+fn stream_to_stock_standby() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let repl = |s: &Server, cmd: &str| {
+        let out = Command::new(bin.join("psql"))
+            .args(["-X", "-At", "-c", cmd])
+            .arg(format!(
+                "host={} port={} user=postgres replication=true",
+                s.dir.display(),
+                s.port
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let got = ours.psql(&[
+        "-At",
+        "-c",
+        "select slot_name, lsn is not null from pg_create_physical_replication_slot('s1', true)",
+        "-c",
+        "create table r (a int)",
+        "-c",
+        "insert into r values (1)",
+        "-c",
+        "select pg_create_physical_replication_slot('bad name')",
+    ]);
+    assert_eq!(
+        got,
+        "s1|t\nCREATE TABLE\nINSERT 0 1\nERROR:  replication slot name \"bad name\" contains invalid character\nHINT:  Replication slot names may only contain lower case letters, numbers, and the underscore character.\n"
+    );
+    let sysid = controldata(&bin, &ours.dir.join("data"), "Database system identifier");
+    let id = repl(&ours, "IDENTIFY_SYSTEM");
+    assert!(id.starts_with(&format!("{sysid}|1|0/")), "{id}");
+    assert!(id.ends_with("|\n"), "{id}");
+    assert_eq!(repl(&ours, "SHOW wal_segment_size"), "16MB\n");
+    assert_eq!(repl(&ours, "READ_REPLICATION_SLOT nosuch"), "||\n");
+    assert_eq!(
+        repl(&ours, "select 1"),
+        "ERROR:  cannot execute SQL commands in WAL sender for physical replication\n"
+    );
+    assert_eq!(
+        repl(
+            &ours,
+            "CREATE_REPLICATION_SLOT t1 TEMPORARY PHYSICAL RESERVE_WAL"
+        ),
+        "t1|0/00000000||\n"
+    );
+    stop(&bin, &mut ours);
+
+    // the standby: a copy of our stopped folder
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = Command::new("cp")
+        .arg("-R")
+        .arg(ours.dir.join("data"))
+        .arg(dir.join("data"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let _ = std::fs::remove_dir_all(dir.join("data/pg_replslot/s1"));
+    std::fs::write(dir.join("data/standby.signal"), "").unwrap();
+    let conf = dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += &format!(
+        "primary_conninfo = 'host={} port={} user=postgres application_name=standby1'\nprimary_slot_name = 's1'\nhot_standby_feedback = on\n",
+        ours.dir.display(),
+        ours.port
+    );
+    std::fs::write(&conf, c).unwrap();
+    let mut standby = Server {
+        bin: bin.clone(),
+        dir,
+        port: free_port(),
+        child: None,
+    };
+    let start_ours = |s: &mut Server| {
+        let _ = std::fs::remove_file(s.socket());
+        s.child = Some(spawn_ours(s));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    start_ours(&mut ours);
+    restart(&bin, &mut standby, true);
+    let log_of = |s: &Server| std::fs::read_to_string(s.dir.join("log")).unwrap_or_default();
+    let poll = |s: &Server, q: &str, want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let got = s.psql(&["-At", "-c", q]);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{q}: {got}\n{}", log_of(s));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    ours.psql(&["-c", "insert into r select generate_series(2, 1000)"]);
+    poll(&standby, "select count(*), sum(a) from r", "1000|500500\n");
+    poll(
+        &ours,
+        "select application_name, state, sync_state, sync_priority, \
+         sent_lsn = flush_lsn and flush_lsn = replay_lsn, reply_time is not null \
+         from pg_stat_replication",
+        "standby1|streaming|async|0|t|t\n",
+    );
+    poll(
+        &ours,
+        "select slot_name, slot_type, active, \
+         restart_lsn = (select flush_lsn from pg_stat_replication), wal_status \
+         from pg_replication_slots",
+        "s1|physical|t|t|reserved\n",
+    );
+    // hot standby feedback lands in the slot (and holds back VACUUM)
+    poll(
+        &ours,
+        "select xmin::text::int8 <= txid_current() from pg_replication_slots",
+        "t\n",
+    );
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select pg_is_in_recovery(), status from pg_stat_wal_receiver"
+        ]),
+        "t|streaming\n"
+    );
+
+    // our restart: the slot persists, the standby reconnects
+    stop(&bin, &mut ours);
+    start_ours(&mut ours);
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            "select slot_name, restart_lsn is not null from pg_replication_slots"
+        ]),
+        "s1|t\n"
+    );
+    ours.psql(&["-c", "insert into r values (1001)"]);
+    poll(&standby, "select count(*) from r", "1001\n");
+    poll(
+        &ours,
+        "select count(*) from pg_stat_replication where state = 'streaming'",
+        "1\n",
+    );
+    poll(&ours, "select active from pg_replication_slots", "t\n");
+    // the slot can't go while in use
+    let got = ours.psql(&["-At", "-c", "select pg_drop_replication_slot('s1')"]);
+    assert!(
+        got.starts_with("ERROR:  replication slot \"s1\" is active for PID"),
+        "{got}"
+    );
+}
+
 /// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;
 /// on, commits (subtransactions and prepared ones too) get their time in
 /// `pg_commit_ts`, which survives a crash (replayed from the commit

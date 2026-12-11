@@ -12,10 +12,12 @@ mod clientenc;
 mod dbcommands;
 mod peer;
 mod pgarch;
+mod repl_gram;
 mod session;
 mod signals;
 mod tcop;
 mod timer;
+mod walsender;
 mod xact;
 
 use catalog::CatalogSnapshot;
@@ -915,6 +917,10 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
     };
     msg("terminating any other active server processes");
     let old = shared.cluster();
+    old.walsnds
+        .stop
+        .store(walsender::STOP_NOW, Ordering::SeqCst);
+    old.wal_wakeup().wake();
     if !end_sessions(shared) {
         return false;
     }
@@ -1174,12 +1180,25 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
     // map we sweep or sees the flag (session.rs).
     shared.shutting_down.store(true, Ordering::SeqCst);
     let ended = end_sessions(shared);
+    // WalSndInitStopping: idle walsenders leave, streaming ones go on
+    let cluster = shared.cluster();
+    let walsnd_stop = |level| {
+        cluster.walsnds.stop.store(level, Ordering::SeqCst);
+        cluster.wal_wakeup().wake();
+    };
+    walsnd_stop(walsender::STOP_INIT);
     // The shutdown checkpoint, so stock can open the folder.
     let mut stopped = shared.checkpointing.lock().unwrap();
     *stopped = true;
     if let Err(mut e) = shared.cluster().shutdown() {
         e.severity = Severity::Log;
         log(&e);
+    }
+    // WalSndWaitStopping: they send everything up to the checkpoint record
+    // and leave once the standby has it (or wal_sender_timeout passes).
+    walsnd_stop(walsender::STOP_DONE);
+    while !cluster.walsnds.is_empty() {
+        thread::sleep(Duration::from_millis(10));
     }
     if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
         pgarch::last_pass(shared, shared.cluster().smgr.root());

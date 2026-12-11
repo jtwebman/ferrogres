@@ -657,6 +657,15 @@ impl Smgr {
         Ok(())
     }
 
+    /// `MakePGDirectory`, then fsync it.
+    pub fn create_dir(&self, path: &str) -> Result<()> {
+        std::fs::create_dir(self.root.join(path)).map_err(|e| {
+            let (code, m) = file_error(&e);
+            error!(code, "could not create directory \"%s\": %m", path, m)
+        })?;
+        self.sync(path)
+    }
+
     /// Whether a directory exists (`check_db_file_conflict`).
     pub fn dir_exists(&self, path: &str) -> bool {
         self.root.join(path).is_dir()

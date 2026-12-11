@@ -177,11 +177,11 @@ pub(crate) struct Conn<S> {
     sock: Option<Rc<RefCell<Box<dyn Write>>>>,
     /// The client socket, and the read end of the session's wake pipe
     /// (its latch): waited on together while idle.
-    fd: RawFd,
+    pub(crate) fd: RawFd,
     wake_rx: Option<UnixStream>,
     /// The session id (its "process id"), and whether it ended with a FATAL
     /// (exit code 1).
-    pid: i32,
+    pub(crate) pid: i32,
     pub(crate) fatal: bool,
     /// The proc number claimed when the connection began (`InitProcess`
     /// runs before the startup packet is read); None: no free slot.
@@ -444,6 +444,8 @@ impl Drop for Registered<'_> {
     fn drop(&mut self) {
         self.0.sessions.lock().unwrap().remove(&self.1);
         self.0.stats.remove_backend(self.1);
+        // ReplicationSlotCleanup: temporary slots go with the session
+        self.0.cluster().slots.cleanup(self.1);
     }
 }
 
@@ -460,12 +462,15 @@ fn run<S: Read + Write>(
     let mut options = Vec::new();
     let mut switches = Vec::new();
     let mut unrecognized = Vec::new();
+    let mut walsender = false;
     for (k, v) in params {
         match &k[..] {
             b"user" => user = text(&v),
             b"database" => database = text(&v),
-            // ponytail: no walsender.
-            b"replication" => {}
+            b"replication" => match crate::walsender::replication_param(&text(&v)) {
+                Ok(w) => walsender = w,
+                Err(e) => return c.report(&e),
+            },
             b"options" => match startup_switches(&text(&v)) {
                 Ok(o) => switches = o,
                 Err(e) => return c.report(&e),
@@ -495,6 +500,10 @@ fn run<S: Read + Write>(
     }
     if database.is_empty() {
         database = user.clone();
+    }
+    // a physical walsender connects to no database
+    if walsender {
+        database.clear();
     }
     // Switches from `options` come before the other settings.
     switches.append(&mut options);
@@ -552,6 +561,10 @@ fn run<S: Read + Write>(
             "role \"%s\" is not permitted to log in",
             &user,
         ));
+    }
+    if walsender {
+        let r = (user.as_str(), role.oid, role.rolsuper, role.rolreplication);
+        return crate::walsender::run(c, shared, r, &options, client);
     }
     // client backends per role and database, this one not yet counted
     // (CountUserBackends / CountDBConnections count it)
@@ -949,7 +962,7 @@ fn truncate_name(s: &mut String) {
     s.truncate(n);
 }
 
-fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
     // ponytail: Unix only; WASM needs another source.
     let mut b = vec![0; n];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
