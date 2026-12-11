@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-1 (TAP runner), P1-340n (postgres_fdw parameterized foreign scans).
+- In flight: P9-18+P9-22 (reload, shutdown, socket dirs from config), P1-340n (postgres_fdw parameterized foreign scans).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3911,7 +3911,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 Not scheduled ahead of phases 1–8 unless the owner says so. Check what already exists before starting each one (some GUCs/views are already there without the behaviour).
 
 ### P9-1 TAP suite runner and baseline
-- status: doing (p9-1)
+- status: done (scripts/tap.sh: tests from stock meson intro-tests.json, one file at a time; ferrogres mode = copy of tmp_install with `postgres` wrapper exec'ing ferrogres -c ferrogres.allow_classical_crypto=on, passing -V/--boot/--single/-C/--check/--describe-config to stock (initdb/pg_ctl need them); FERRO_TAP_ONLY filter, FERRO_TAP_TIMEOUT 300s; results build/tap/<stock|ferro>/summary.tsv. Stock 26511/26511 (~31 min; ~28 files self-skip without PG_TEST_EXTRA/injection points). Ferrogres baseline 7907/8400 (~38 min). Failure groups: subscription can't connect (unix_socket_directories from postgresql.conf ignored? ~28 files) -> P9-22; walsender/replication slots/pg_current_wal_insert_lsn -> P9-4; pg_reload_conf missing (4 files) and pg_ctl stop/restart failing (18 files) -> P9-18; log_connections output -> P9-8; brin/01_workitems and libpq_pipeline time out; weak: recovery 19/77, subscription 2/39, pg_combinebackup 44/78, pg_rewind 13/23, authentication 35/61, test_misc 70/112, scripts 277/375)
 - deps: none
 - owns: scripts/tap.sh (new), tests/tap-passcount.txt, tests/tap-passlist.txt
 - do: upstream's ~300 TAP files (src/test/recovery, authentication, subscription, src/bin/*/t, contrib/*/t) never run against ferrogres. PostgreSQL::Test::Cluster drives initdb/pg_ctl/postgres binaries from PATH: find the least-invasive way to point it at ferrogres (a bin dir with stock tools + our server as `postgres`), run per-suite like contrib-regress.sh (--check/--save, per-file timeout), record pass counts. Most will fail at first: the point is the signal.
@@ -4008,6 +4008,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: owner 2026-12-10, plan.md 'Post-quantum only'. GUC ferrogres.allow_classical_crypto (PGC_POSTMASTER, default off). Startup: after config load and after recovery, collect classical items (password_encryption = md5 in the config files with file:line; roles whose pg_authid hash is md5); none -> start; some and flag off -> FATAL listing each, HINT naming the flag, exit nonzero; flag on -> start, one WARNING per item. Runtime without the flag: SET password_encryption = 'md5' and storing an md5 hash (CREATE/ALTER ROLE PASSWORD 'md5...', or md5 encryption) refused with an error naming the flag. Harnesses (stock tests' ferrogres start, ferro-regress/isolation/contrib/direct scripts, crashtest) pass -c ferrogres.allow_classical_crypto=on so stock output still applies. Unencrypted connections never count. Leave hooks (a list of checks) for P9-2 (pg_hba md5 lines) and P9-3 (ssl_groups, ssl_min_protocol_version).
 - done when: stock tests: default server refuses to start with password_encryption=md5 in postgresql.conf (message lists file:line), starts with the flag and logs the warning; a data dir with an md5 role refuses then starts with the flag; SET password_encryption='md5' errors without the flag; DEVIATIONS.md entry; the password regression file still passes with the harness flag.
 
+### P9-22 unix_socket_directories (and other socket/listen settings) from postgresql.conf
+- status: doing (p9-18)
+- deps: none
+- owns: crates/server (main.rs listen setup)
+- do: from P9-1 TAP baseline: ~28 subscription/logical files fail with `connection to server on socket "/tmp/.s.PGSQL.<port>" failed`: the TAP cluster sets unix_socket_directories (and listen_addresses/port) in postgresql.conf; ferrogres seems to honour only -k / command line. Read listen settings after loading the config files like stock (postmaster.c: ListenAddresses, Unix_socket_directories, multiple comma-separated dirs, unix_socket_permissions/group).
+- done when: FERRO_TAP_ONLY=subscription scripts/tap.sh pass count rises (report before/after); a stock test sets unix_socket_directories in postgresql.conf and connects.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4044,7 +4051,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: upstream subscription and pg_combinebackup TAP tests for these pass (P9-1 runner).
 
 ### P9-18 SIGHUP reload, pg_reload_conf, smart shutdown, SIGQUIT; bgwriter/checkpointer stats
-- status: todo
+- status: doing (p9-18) (P9-1: pg_reload_conf missing kills 4 TAP files and blocks hba/config reload in authentication; pg_ctl stop/restart fails in 18 files)
 - deps: none
 - owns: crates/server (signals, main), crates/query (statfuncs)
 - do: (2026-12-10 audit) only SIGINT/SIGTERM handled (signals.rs; SIGTERM = fast shutdown, main.rs:637): no config reload, no smart shutdown, no SIGQUIT immediate shutdown. bgwriter/checkpointer counters return zero (statfuncs.rs:946-959). Overlaps P9-9/P9-7: do the signal/reload part here.
@@ -4060,6 +4067,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-15/P8-13/P9-1: ext planner hooks; regress.so moved to test-only lib; TAP runner (ferrogres baseline 7907/8400, stock 26511/26511).
 - 2026-12-11 P8-13: regress.so test functions out of the production server into a test-only ext library (feature test-libs).
 - 2026-12-11 P8-15: extensions plug into the planner (estimators, support functions, typanalyze, BRIN) via the public ext API; no proname matching.
 - 2026-12-11 P1-388: outer-join-nulled UNION ALL/DISTINCT/function whole rows are NULL, not (,) (wrong result).
