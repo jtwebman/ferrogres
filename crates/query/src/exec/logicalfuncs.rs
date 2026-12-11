@@ -65,7 +65,11 @@ fn output_plugin(io: &IoCx, name: &str) -> Result<&'static dyn dec::OutputPlugin
 
 /// `output_plugin_error_callback`: an error of slot `names.0`'s plugin
 /// `names.1` in callback `cb` (at `lsn`, if any).
-fn cb_error(names: &(String, String), cb: &'static str, lsn: Lsn) -> impl Fn(ext::Error) -> errors::PgError {
+fn cb_error(
+    names: &(String, String),
+    cb: &'static str,
+    lsn: Lsn,
+) -> impl Fn(ext::Error) -> errors::PgError {
     let m = match lsn {
         0 => errors::Msg {
             id: "slot \"%s\", output plugin \"%s\", in the %s callback",
@@ -250,17 +254,15 @@ impl Decoding {
         Ok(())
     }
 
-    /// The catalogs as change `q` of `txn` saw them, at command id `cid`
-    /// (`own`: with `txn`'s own catalog changes, else as before it).
+    /// The catalogs as change `q` of `txn` saw them, at command id `cid`.
     fn catalog(
         &mut self,
         c: &storage::Cluster,
         txn: &Txn,
         q: &Queued,
         cid: u32,
-        own: bool,
     ) -> Result<HistCat> {
-        let own = own && txn.catalog_changes;
+        let own = txn.catalog_changes;
         let key = match own {
             true => (q.cat_seq, txn.xid, cid),
             false => (q.cat_seq, 0, 0),
@@ -273,7 +275,7 @@ impl Decoding {
         }
         let mut snap = self.dec.snapshot(txn, q, cid);
         if !own {
-            snap.own.clear();
+            snap.own.clear(); // (shared by transactions without catalog changes)
         }
         let snap = Arc::new(snap);
         let cat = CatalogSnapshot::load_historic(c, self.db, self.libraries.clone(), snap)?;
@@ -320,13 +322,12 @@ impl Decoding {
         {
             let ecx = crate::funccmds::ExtCx::new(Some(io));
             self.out.set_position(txn.first_lsn, txn.xid);
-            p.begin(&ecx, &mut self.out, &t).map_err(h("begin", txn.first_lsn))?;
+            p.begin(&ecx, &mut self.out, &t)
+                .map_err(h("begin", txn.first_lsn))?;
         }
         let mut cid = 0;
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
         let mut toast: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
-        // tables this transaction truncated so far (new files that aren't a rewrite's)
-        let mut truncated = std::collections::HashSet::new();
         for q in &txn.changes {
             let rel = match &q.change {
                 Change::CommandId(c) => {
@@ -334,7 +335,7 @@ impl Decoding {
                     continue;
                 }
                 Change::Message { prefix, content } => {
-                    let (cat, _) = self.catalog(c, txn, q, cid, true)?;
+                    let (cat, _) = self.catalog(c, txn, q, cid)?;
                     let io2 = with_catalog(io, &cat);
                     let ecx = crate::funccmds::ExtCx::new(Some(&io2));
                     self.out.set_position(q.lsn, txn.xid);
@@ -347,8 +348,7 @@ impl Decoding {
                     cascade,
                     restart_seqs,
                 } => {
-                    truncated.extend(relids.iter().copied());
-                    let (cat, _) = self.catalog(c, txn, q, cid, true)?;
+                    let (cat, _) = self.catalog(c, txn, q, cid)?;
                     let rels: Vec<dec::Relation> =
                         (relids.iter()).filter_map(|&o| relation(&cat, o)).collect();
                     if rels.is_empty() {
@@ -365,7 +365,7 @@ impl Decoding {
                 | Change::Update { rel, .. }
                 | Change::Delete { rel, .. } => *rel,
             };
-            let (cat, files) = self.catalog(c, txn, q, cid, true)?;
+            let (cat, files) = self.catalog(c, txn, q, cid)?;
             let Some(&relid) = files.get(&(rel.spc, rel.rel)) else {
                 continue; // a file the catalogs don't know then (a rewrite's)
             };
@@ -395,16 +395,8 @@ impl Decoding {
             {
                 continue;
             }
-            // A table rewrite's rows (stock writes them to a transient heap
-            // marked relrewrite; here they go to the table's new file): an
-            // insert into a file other than the one the table had before
-            // this transaction, not after a TRUNCATE.
-            let rewrite = class.relrewrite != 0
-                || (txn.catalog_changes
-                    && matches!(q.change, Change::Insert { .. })
-                    && !truncated.contains(&relid)
-                    && (self.catalog(c, txn, q, cid, false)?.0.rel(relid))
-                        .is_some_and(|b| b.relfilenode != rel.rel));
+            // a table rewrite's rows (relrewrite: see query::tablecmds)
+            let rewrite = class.relrewrite != 0;
             if rewrite && !self.options.receive_rewrites {
                 continue;
             }
@@ -449,7 +441,8 @@ impl Decoding {
             let io2 = with_catalog(io, &cat);
             let ecx = crate::funccmds::ExtCx::new(Some(&io2));
             self.out.set_position(q.lsn, txn.xid);
-            p.change(&ecx, &mut self.out, &t, &r, &change).map_err(h("change", q.lsn))?;
+            p.change(&ecx, &mut self.out, &t, &r, &change)
+                .map_err(h("change", q.lsn))?;
             // ReorderBufferToastReset: the values this row used are done
             for id in used {
                 toast.remove(&id);
@@ -457,7 +450,8 @@ impl Decoding {
         }
         let ecx = crate::funccmds::ExtCx::new(Some(io));
         self.out.set_position(txn.end_lsn, txn.xid);
-        p.commit(&ecx, &mut self.out, &t, txn.commit_lsn).map_err(h("commit", txn.commit_lsn))
+        p.commit(&ecx, &mut self.out, &t, txn.commit_lsn)
+            .map_err(h("commit", txn.commit_lsn))
     }
 
     /// `FreeDecodingContext`: the plugin's `shutdown_cb`.
@@ -865,6 +859,114 @@ fn advance(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     ]))))
 }
 
+/// `copy_replication_slot`: slot `a[1]` like `a[0]` (`a[2]`: temporary,
+/// `a[3]`: another plugin), from where it is.
+// ponytail: the new plugin isn't loaded (stock checks it can be).
+fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
+    check(cx)?;
+    let env = cx.env()?;
+    let (src, dst) = (name_arg(&a[0]), name_arg(&a[1]));
+    let c = env.xact.cluster();
+    let s = (c.slots.list().into_iter())
+        .find(|s| s.name() == src)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "replication slot \"%s\" does not exist",
+                src.as_str()
+            )
+        })?;
+    let src_logical = s.database() != 0;
+    if src_logical != logical {
+        return Err(match src_logical {
+            true => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot copy physical replication slot \"%s\" as a logical replication slot",
+                src.as_str()
+            ),
+            false => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot copy logical replication slot \"%s\" as a physical replication slot",
+                src.as_str()
+            ),
+        });
+    }
+    if s.restart_lsn() == 0 {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot copy a replication slot that doesn't reserve WAL"
+        ));
+    }
+    if s.invalidated() != 0 {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot copy invalidated replication slot \"%s\"",
+            src.as_str()
+        ));
+    }
+    let temporary = a
+        .get(2)
+        .and_then(|d| d.as_ref())
+        .map_or(s.temporary(), |d| d.as_bool());
+    let plugin = match a.get(3) {
+        Some(p) => name_arg(p),
+        None => s.plugin(),
+    };
+    let max = env.guc.guc().int("max_replication_slots").max(0) as usize;
+    let pid = env.session.backend_pid;
+    let lg = logical.then(|| (s.database(), plugin.as_str(), false, false));
+    (c.slots).create_with(
+        &c.smgr,
+        (&dst, temporary),
+        max,
+        Some(s.restart_lsn()),
+        pid,
+        lg,
+    )?;
+    let done = match logical {
+        true => {
+            let restart = (s.restart_lsn(), s.catalog_xmin(), s.snapbuild.to_vec());
+            (c.slots).set_logical_progress(
+                &c.smgr,
+                &dst,
+                s.confirmed_flush(),
+                Some(restart),
+                !temporary,
+            )
+        }
+        false => {
+            c.slots.set_xmin(&dst, s.xmin(), s.catalog_xmin());
+            Ok(())
+        }
+    };
+    if let Err(e) = done {
+        let _ = c.slots.drop_slot(&c.smgr, &dst, pid);
+        return Err(e);
+    }
+    c.slots.release(&dst, pid);
+    let confirmed = if logical { s.confirmed_flush() } else { 0 };
+    Ok(Box::new(std::iter::once(Ok(vec![
+        Some(Datum::from_bytes(types::name_padded(&dst))),
+        (confirmed != 0).then(|| Datum::from_i64(confirmed as i64)),
+    ]))))
+}
+
+/// `pg_sync_replication_slots()`.
+// ponytail: slot synchronization from the primary isn't there yet.
+fn sync_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Option<Datum>> {
+    super::slotfuncs::check_permissions(cx)?;
+    if !cx.env()?.xact.cluster().in_recovery() {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "replication slots can only be synchronized to a standby server"
+        ));
+    }
+    Err(error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "function %s is not implemented yet", "pg_sync_replication_slots"
+    ))
+}
+
 /// `pg_logical_emit_message(transactional, prefix, message[, flush])`.
 fn emit_message(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let env = cx.env()?;
@@ -896,6 +998,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Native::Set(|cx, a| get_changes(cx, a, false, true))
         }
         "pg_replication_slot_advance" => Native::Set(advance),
+        "pg_copy_logical_replication_slot_a"
+        | "pg_copy_logical_replication_slot_b"
+        | "pg_copy_logical_replication_slot_c" => Native::Set(|cx, a| copy_slot(cx, a, true)),
+        "pg_copy_physical_replication_slot_a" | "pg_copy_physical_replication_slot_b" => {
+            Native::Set(|cx, a| copy_slot(cx, a, false))
+        }
+        "pg_sync_replication_slots" => Native::Scalar(sync_slots),
         "pg_logical_emit_message_text" | "pg_logical_emit_message_bytea" => {
             Native::Scalar(emit_message)
         }

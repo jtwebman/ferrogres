@@ -53,6 +53,12 @@ pub fn check_slot_requirements(guc: &guc::Guc) -> Result<()> {
 
 /// `CheckSlotPermissions` and `CheckSlotRequirements`.
 pub(crate) fn check(cx: &FnCx) -> Result<()> {
+    check_permissions(cx)?;
+    check_slot_requirements(&cx.env()?.guc.guc())
+}
+
+/// `CheckSlotPermissions`.
+pub(crate) fn check_permissions(cx: &FnCx) -> Result<()> {
     let env = cx.env()?;
     let ok = (cx.io.cat.authid(env.role)).is_some_and(|r| r.rolsuper || r.rolreplication);
     if !ok {
@@ -65,7 +71,7 @@ pub(crate) fn check(cx: &FnCx) -> Result<()> {
             errors::args!["REPLICATION"],
         ));
     }
-    check_slot_requirements(&env.guc.guc())
+    Ok(())
 }
 
 /// `pg_create_physical_replication_slot(name, immediately_reserve, temporary)`.

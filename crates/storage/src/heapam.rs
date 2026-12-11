@@ -557,8 +557,7 @@ const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
 // rewritten into a new file (VACUUM FULL pg_class) isn't seen as one, and
 // user_catalog_table isn't supported.
 fn logical(c: &Cluster, rel: RelFileLocator) -> Option<bool> {
-    (rel.backend.is_none() && c.slots.logical_info_active())
-        .then(|| c.is_catalog_file(rel))
+    (rel.backend.is_none() && c.slots.logical_info_active()).then(|| c.is_catalog_file(rel))
 }
 
 /// `log_heap_new_cid`: the command ids of catalog tuple `t` (header as now

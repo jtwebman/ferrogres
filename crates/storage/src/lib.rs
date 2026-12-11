@@ -618,7 +618,10 @@ impl Cluster {
             return self.locator(db, relid, relname, node, spc);
         }
         if relid < xact::FIRST_NORMAL_OBJECT_ID && rel >= xact::FIRST_NORMAL_OBJECT_ID {
-            self.catalog_files.lock().unwrap_or_else(|e| e.into_inner()).insert(loc);
+            self.catalog_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(loc);
         }
         Ok(loc)
     }
@@ -627,7 +630,12 @@ impl Cluster {
     /// (numbered below `FirstNormalObjectId`, or rewritten).
     // ponytail: user_catalog_table relations count as user tables.
     pub fn is_catalog_file(&self, rel: RelFileLocator) -> bool {
-        rel.rel < xact::FIRST_NORMAL_OBJECT_ID || self.catalog_files.lock().unwrap_or_else(|e| e.into_inner()).contains(&rel)
+        rel.rel < xact::FIRST_NORMAL_OBJECT_ID
+            || self
+                .catalog_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&rel)
     }
 
     /// The file (`relfilenode`, `reltablespace`) of relation `relid` in

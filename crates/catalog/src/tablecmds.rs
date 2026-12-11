@@ -183,6 +183,15 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `relrewrite` of relation `relid` set to `to`: logical decoding
+    /// skips rows written to a relation while it is set (as stock does the
+    /// transient heap of a table rewrite).
+    pub fn set_relrewrite(&self, x: &Transaction, relid: Oid, to: Oid) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| e.set("relrewrite", oid(to)))?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// [`Self::update_class`] in place (vacuum.c `vac_update_relstats`,
     /// index.c `index_update_stats`).
     pub(crate) fn update_class_inplace(

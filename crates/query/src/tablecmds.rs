@@ -3273,6 +3273,14 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             crate::exec::modify::note_fillfactor(x, st.new, rel);
             tab.cur.open_toast(x, st.new, relid)?;
         }
+        // under logical decoding, the rows go in while relrewrite marks the
+        // table, as they would to stock's transient heap
+        let logical = x.cluster().slots.logical_info_active();
+        if logical {
+            x.command_counter_increment()?;
+            tab.cur = tab.cur.set_relrewrite(x, relid, relid)?;
+            x.command_counter_increment()?;
+        }
         // ATRewriteTable: TABLE_INSERT_SKIP_FSM with a BulkInsertState
         let mut bi = heapam::BulkInsert::new(true);
         for r in rows {
@@ -3284,6 +3292,10 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 }
             }
             heapam::insert_bulk(x, st.new, &desc, &vals, &mut bi)?;
+        }
+        if logical {
+            x.command_counter_increment()?;
+            tab.cur = tab.cur.set_relrewrite(x, relid, 0)?;
         }
         note_new_files(ctx, relid)?;
         // finish_heap_swap's reindex_relation: every index, the ones made
