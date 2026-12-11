@@ -8,8 +8,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: none (batch running).
-- batch-1210c5 (main 77c10d78): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw, 2012 diff lines), stock binary green (406).
+- In flight: P9-21 (post-quantum startup check), P8-11f (ext::lang transition tables).
+- batch-1210c6 (main 342a63ed): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw, 1724 diff lines), stock binary green (406).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -3774,7 +3774,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: testpl covers COMMIT/ROLLBACK in a procedure; ext tests for lookups.
 
 ### P8-11f ext::lang: trigger transition tables
-- status: todo
+- status: doing (p8-11f)
 - deps: none
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
 - do: REFERENCING transition-table names on ext TriggerData.
@@ -3944,6 +3944,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/server (tcop, session), crates/query
 - do: (P1-371 note: session.rs wait_for_message already poll()s before each message read: idle timeouts can be a poll timeout there.) (2026-12-10 audit) every statement with statement_timeout spawns an OS thread (tcop.rs:679), against the 10k-connection design; idle_session_timeout, idle_in_transaction_session_timeout, transaction_timeout aren't implemented (P9-9 lists them). One timer thread/wheel for all sessions (timeout.c semantics: which error, at which point, in which state).
 - done when: all four timeouts match stock's errors and session states (stock tests); no per-statement thread.
+
+### P9-21 post-quantum startup check and ferrogres.allow_classical_crypto
+- status: doing (p9-21)
+- deps: none (TLS checks join when P9-3 lands, pg_hba checks with P9-2)
+- owns: crates/guc, crates/server (startup), crates/query (rolecmds.rs, password_encryption use), scripts (harness flags), crates/server/tests, DEVIATIONS.md
+- do: owner 2026-12-10, plan.md 'Post-quantum only'. GUC ferrogres.allow_classical_crypto (PGC_POSTMASTER, default off). Startup: after config load and after recovery, collect classical items (password_encryption = md5 in the config files with file:line; roles whose pg_authid hash is md5); none -> start; some and flag off -> FATAL listing each, HINT naming the flag, exit nonzero; flag on -> start, one WARNING per item. Runtime without the flag: SET password_encryption = 'md5' and storing an md5 hash (CREATE/ALTER ROLE PASSWORD 'md5...', or md5 encryption) refused with an error naming the flag. Harnesses (stock tests' ferrogres start, ferro-regress/isolation/contrib/direct scripts, crashtest) pass -c ferrogres.allow_classical_crypto=on so stock output still applies. Unencrypted connections never count. Leave hooks (a list of checks) for P9-2 (pg_hba md5 lines) and P9-3 (ssl_groups, ssl_min_protocol_version).
+- done when: stock tests: default server refuses to start with password_encryption=md5 in postgresql.conf (message lists file:line), starts with the flag and logs the warning; a data dir with an md5 role refuses then starts with the flag; SET password_encryption='md5' errors without the flag; DEVIATIONS.md entry; the password regression file still passes with the harness flag.
 
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
