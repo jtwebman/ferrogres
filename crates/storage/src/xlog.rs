@@ -111,6 +111,25 @@ const BKPIMAGE_COMPRESS_PGLZ: u8 = 0x04;
 const BKPIMAGE_COMPRESS_LZ4: u8 = 0x08;
 const BKPIMAGE_COMPRESS_ZSTD: u8 = 0x10;
 
+/// `wal_sync_method` (`WalSyncMethod`): how a WAL flush makes it durable
+/// ([`Smgr::sync_by`]).
+pub const SYNC_METHOD_FSYNC: u8 = 0;
+pub const SYNC_METHOD_FDATASYNC: u8 = 1;
+pub const SYNC_METHOD_OPEN: u8 = 2;
+pub const SYNC_METHOD_WRITETHROUGH: u8 = 3;
+pub const SYNC_METHOD_OPEN_DSYNC: u8 = 4;
+
+/// The `wal_sync_method` setting's value as a method.
+pub fn wal_sync_method(name: &str) -> u8 {
+    match name {
+        "fdatasync" => SYNC_METHOD_FDATASYNC,
+        "open_sync" => SYNC_METHOD_OPEN,
+        "fsync_writethrough" => SYNC_METHOD_WRITETHROUGH,
+        "open_datasync" => SYNC_METHOD_OPEN_DSYNC,
+        _ => SYNC_METHOD_FSYNC,
+    }
+}
+
 /// `wal_compression` (`WalCompression`): how full-page images are
 /// compressed.
 pub const WAL_COMPRESSION_NONE: u8 = 0;
@@ -440,6 +459,8 @@ pub struct WalSettings {
     pub recycle: bool,
     /// `archive_mode` ([`crate::xlogarchive::ARCHIVE_MODE_OFF`] ...).
     pub archive_mode: u8,
+    /// `wal_sync_method` ([`SYNC_METHOD_FSYNC`] ...).
+    pub sync_method: u8,
 }
 
 impl Default for WalSettings {
@@ -451,6 +472,7 @@ impl Default for WalSettings {
             completion_target: 0.9,
             recycle: true,
             archive_mode: 0,
+            sync_method: SYNC_METHOD_FSYNC,
         }
     }
 }
@@ -851,7 +873,7 @@ impl Wal {
         self.stats.writes += 1;
         self.stats.fsyncs += self.unsynced.len() as u64;
         for p in std::mem::take(&mut self.unsynced) {
-            if let Err(e) = smgr.sync(&p) {
+            if let Err(e) = smgr.sync_by(&p, self.settings.sync_method) {
                 self.failed = Some(e.clone());
                 return Err(e);
             }

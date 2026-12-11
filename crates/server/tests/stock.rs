@@ -11892,6 +11892,49 @@ fn compressed_wal_cross_recovery() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
+/// P9-15: `wal_sync_method` defaults as on stock for this platform, and
+/// commits under each method (set by ALTER SYSTEM and a reload) survive a
+/// kill -9.
+#[test]
+fn wal_sync_method_commits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let q = [
+        "-At",
+        "-c",
+        "show wal_sync_method",
+        "-c",
+        "select enumvals from pg_settings where name = 'wal_sync_method'",
+    ];
+    let want = stock.psql(&q);
+    assert_eq!(want, ours.psql(&q));
+    let methods: Vec<String> = (want.lines().nth(1).unwrap())
+        .trim_matches(|c| c == '{' || c == '}')
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    assert!(methods.len() >= 3, "{want}");
+    let out = ours.psql(&["-c", "create table w (m text)"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    for m in &methods {
+        let set = format!("alter system set wal_sync_method = {m}");
+        let ins = format!("insert into w values ('{m}')");
+        let out = ours.psql(&["-c", &set, "-c", "select pg_reload_conf()", "-c", &ins]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let got = ours.psql(&["-At", "-c", "select string_agg(m, ',' order by m) from w"]);
+    let mut sorted = methods.clone();
+    sorted.sort();
+    assert_eq!(got.trim(), sorted.join(","));
+}
+
 /// P2-27: with `max_wal_size = min_wal_size = 32MB` (two segments), a
 /// checkpoint after a few segments of WAL leaves stock's `pg_wal`: the
 /// redo point's segment and one older segment recycled as the next.

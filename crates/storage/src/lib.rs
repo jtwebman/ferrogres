@@ -398,6 +398,16 @@ impl Cluster {
         Ok(c)
     }
 
+    /// `wal_sync_method` changed (a reload).
+    pub fn set_wal_sync_method(&self, method: u8) {
+        if self.buffers.wal_open() {
+            let _ = (self.buffers).with_wal(false, |w, _| {
+                w.settings.sync_method = method;
+                Ok(())
+            });
+        }
+    }
+
     /// The WAL writer's `XLogBackgroundFlush`: make everything inserted
     /// durable (asynchronous commits included). Nothing while in recovery
     /// or before WAL is opened.

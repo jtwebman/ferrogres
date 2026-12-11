@@ -797,6 +797,9 @@ fn reload(shared: &Shared) {
     let mut g = (*shared.guc()).clone();
     let _ = g.process_config_file(Context::Sighup);
     shared.logger.reload(&g);
+    (shared.cluster()).set_wal_sync_method(storage::xlog::wal_sync_method(
+        g.enum_str("wal_sync_method"),
+    ));
     for m in g.take_messages() {
         log(&m);
     }
@@ -896,6 +899,7 @@ fn startup(
         completion_target: guc.real("checkpoint_completion_target"),
         recycle: guc.bool("wal_recycle"),
         archive_mode: pgarch::mode(guc),
+        sync_method: storage::xlog::wal_sync_method(guc.enum_str("wal_sync_method")),
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc, log);

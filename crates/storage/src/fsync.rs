@@ -8,10 +8,21 @@ use std::os::fd::AsRawFd;
 
 unsafe extern "C" {
     fn fsync(fd: i32) -> i32;
+    fn fdatasync(fd: i32) -> i32;
 }
 
 pub fn fsync_file(f: &std::fs::File) -> std::io::Result<()> {
     if unsafe { fsync(f.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `fdatasync(2)` (`pg_fdatasync`): the data, and only the metadata needed
+/// to read it back.
+pub fn fdatasync_file(f: &std::fs::File) -> std::io::Result<()> {
+    if unsafe { fdatasync(f.as_raw_fd()) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
