@@ -12,7 +12,9 @@ select name, setting, unit, category, short_desc, extra_desc, context, vartype, 
   where name not in ('port', 'data_directory', 'config_file', 'hba_file', 'ident_file',
     'hosts_file', 'unix_socket_directories', 'listen_addresses', 'num_os_semaphores',
     'shared_memory_size', 'shared_memory_size_in_huge_pages', 'transaction_isolation',
-    'transaction_read_only', 'transaction_deferrable');
+    'transaction_read_only', 'transaction_deferrable',
+    -- our post-quantum TLS defaults (DEVIATIONS.md)
+    'ssl_groups', 'ssl_min_protocol_version');
 select count(*) from pg_settings;
 select name, setting from pg_settings where name like 'enable%';
 create table t1(a int, b text, c numeric);
