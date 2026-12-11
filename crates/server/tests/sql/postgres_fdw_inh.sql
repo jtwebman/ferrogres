@@ -199,3 +199,12 @@ update pt set b = b + 1 from ptx where a = x;
 select * from pt order by 1;
 delete from pt where a in (1, 2);
 select * from pt order by 1;
+-- UPDATE through a view of a foreign table reads its old row whole too
+create table loctv (a int, b int, c text);
+create foreign table ftv (a int, b int, c text) server loopback options (table_name 'loctv');
+insert into ftv values (1, 5, 'x'), (2, 1, 'y');
+create view vv as select a, b from ftv where a < b with check option;
+explain (verbose, costs off)
+update vv set b = b + 1;
+update vv set b = b + 1;
+select * from loctv order by 1;

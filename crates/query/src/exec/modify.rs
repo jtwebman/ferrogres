@@ -3180,6 +3180,10 @@ impl<'c> Mt<'c, '_> {
                 None => (None, None),
             },
         };
+        // (the new row's unchanged columns are the old row's)
+        if operation == CmdType::Update && old_whole.is_none() {
+            return Err(error!(sqlstate::INTERNAL_ERROR, "wholerow is NULL"));
+        }
         // (the old row is the member's own: its other columns stay)
         let to_child = |r: &Row| -> Row {
             match &t.map {

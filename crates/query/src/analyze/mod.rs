@@ -38,7 +38,8 @@ mod merge;
 mod modify;
 pub(crate) use clause::sort_group_ops;
 pub(crate) use modify::{
-    merge_matched, multiexpr_to_sublinks, returning_extras, whole_row, whole_row_junk,
+    foreign_wholerow, merge_matched, multiexpr_to_sublinks, returning_extras, whole_row,
+    whole_row_junk,
 };
 mod onconflict;
 mod relation;

@@ -2089,6 +2089,8 @@ fn rewrite_target_view(
                 resjunk: true,
             });
         }
+        // (a foreign base table's old row, as the analyzer reads it)
+        crate::analyze::foreign_wholerow(cat, base, new, q.command_type, &mut tl);
     }
     q.target_list = tl;
     q.result_relation = new;
