@@ -861,14 +861,15 @@ fn wait_for_message<S: Read + Write>(
     sess: &Session,
     mut idle: Option<(Instant, PgError)>,
 ) -> io::Result<Option<PgError>> {
+    let fired = || sess.flags.xact_timeout.load(Ordering::SeqCst);
     let Some(rx) = c.wake_rx.as_ref().map(|r| r.as_raw_fd()) else {
         return Ok(None);
     };
-    if !c.r.buffer().is_empty() {
+    if !c.r.buffer().is_empty() && !fired() {
         return Ok(None);
     }
     loop {
-        if sess.flags.xact_timeout.load(Ordering::SeqCst) {
+        if fired() {
             return Ok(Some(xact_timeout()));
         }
         let ms = match &idle {
