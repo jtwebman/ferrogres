@@ -137,6 +137,16 @@
 //! it back to an EXPLAIN `per_plan` hook, both under EXPLAIN and
 //! under auto_explain. pg_plan_advice uses them.
 //!
+//! **Estimators, support functions, typanalyze** ([`planner`]): an
+//! operator's `RESTRICT`/`JOIN` estimator ([`Function::RestrictSel`],
+//! [`Function::JoinSel`]: the clause's [`planner::Arg`]s, a column's with
+//! its pg_statistic row), a function's `SUPPORT` function
+//! ([`Function::Support`], a [`planner::SupportFunction`]: Simplify,
+//! Selectivity, Cost, Rows, IndexCondition) and a type's `ANALYZE`
+//! function ([`Function::TypAnalyze`]). The planner finds the server's
+//! own the same way, by the symbol of their `LANGUAGE internal` row, never
+//! by name. Tested with `test_planner` (crates/contrib, `testpl` feature).
+//!
 //! **Libraries and shared state.** [`Registry::requires`] loads another
 //! library first (pg_stash_advice needs pg_plan_advice).
 //! [`Cx::library_loaded`] and [`Cx::load_library`] do the same at run
