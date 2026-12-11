@@ -14,9 +14,10 @@
 //! that timeline ends (promotion, or replay moved on to a newer one) it
 //! ends the stream there and names the next timeline.
 //!
-//! ponytail: physical only (replication=database runs plain SQL, P9-6);
-//! no synchronous replication (synchronous_standby_names
-//! is ignored, sync_state is always "async").
+//! Synchronous replication: each standby reply may release commits
+//! waiting for it ([`storage::syncrep`]).
+//!
+//! ponytail: physical only (replication=database runs plain SQL, P9-6).
 
 use crate::Shared;
 use crate::repl_gram::{self, Command, OptVal};
@@ -681,6 +682,8 @@ struct Stream<'a> {
     /// The standby's last write and flush positions.
     write: Lsn,
     flush: Lsn,
+    /// `announce_next_takeover`: log when this standby becomes synchronous.
+    announce: bool,
 }
 
 fn start_replication<S: Read + Write>(
@@ -709,6 +712,7 @@ fn start_replication<S: Read + Write>(
         prev: (0, 0, 0),
         write: 0,
         flush: 0,
+        announce: true,
     };
     if timeline != 0 && timeline != flush_tli {
         st.tli = timeline;
@@ -734,9 +738,12 @@ fn start_replication<S: Read + Write>(
         st.valid_upto = Some((switch, next));
     }
     if st.valid_upto.is_none_or(|(upto, _)| start < upto) {
+        let app = s.guc.str("application_name").to_string();
         s.cluster.walsnds.update(s.pid, |w| {
             w.state = "catchup";
             w.sent = start;
+            w.application_name = app;
+            w.cascading = cascading;
         });
         c.send(B::CopyBothResponse(wire::CopyResponse {
             format: 0,
@@ -1070,6 +1077,7 @@ fn standby_message<S: Read + Write>(
             if let (Some(n), true) = (st.slot, flush != 0) {
                 s.cluster.slots.set_restart_lsn(n, flush);
             }
+            sync_rep_release(c, s, st);
             true
         }
         // ProcessStandbyHSFeedbackMessage
@@ -1109,6 +1117,52 @@ fn standby_message<S: Read + Write>(
         Some(&t) => bad_message(&c.log, t),
         None => bad_message(&c.log, 0),
     }
+}
+
+/// `SyncRepReleaseWaiters` after a reply, with its LOG when this standby
+/// becomes synchronous.
+fn sync_rep_release<S: Read + Write>(c: &Conn<S>, s: &Sender, st: &mut Stream) {
+    let Some(am_sync) = s.cluster.syncrep.release(&s.cluster.walsnds, s.pid) else {
+        st.announce = true;
+        return;
+    };
+    if am_sync && st.announce {
+        let app = s.guc.str("application_name");
+        let cfg = s.cluster.syncrep.config();
+        let e = match cfg {
+            Some(c) if c.quorum => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "standby \"%s\" is now a candidate for quorum synchronous standby",
+                app
+            ),
+            Some(c) => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "standby \"%s\" is now a synchronous standby with priority %d",
+                app,
+                c.priority(app)
+            ),
+            None => return,
+        };
+        c.log.log(&e);
+    }
+    st.announce = !am_sync;
+}
+
+/// The server's `synchronous_standby_names` (`SyncRepConfig`; `None`:
+/// empty, no synchronous standbys).
+pub(crate) fn sync_rep_config(g: &Guc) -> Option<storage::syncrep::Config> {
+    let v = g.str("synchronous_standby_names");
+    if v.is_empty() {
+        return None;
+    }
+    let c = guc::syncrep::parse(v).ok()?;
+    Some(storage::syncrep::Config {
+        num_sync: c.num_sync.max(1) as usize,
+        quorum: c.quorum,
+        members: c.members,
+    })
 }
 
 fn bad_message(log: &crate::elog::Log, t: u8) -> bool {

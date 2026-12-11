@@ -78,6 +78,10 @@ pub struct WalSnd {
     pub reply_time: i64,
     /// Hot standby feedback's xmin without a slot (`MyProc->xmin`).
     pub xmin: u32,
+    /// The standby's `application_name`, and whether we are a standby
+    /// ourselves (`am_cascading_walsender`: never synchronous).
+    pub application_name: String,
+    pub cascading: bool,
 }
 
 /// The walsenders (`WalSndCtl->walsnds`), and the shutdown's requests to

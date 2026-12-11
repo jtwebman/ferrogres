@@ -13,6 +13,7 @@
 
 mod file;
 mod hooks;
+pub mod syncrep;
 mod value;
 
 pub use file::{

@@ -1087,6 +1087,10 @@ pub struct CommitWait {
     pub sync: bool,
     pub delay_us: u32,
     pub siblings: u32,
+    /// `SyncRepWaitMode` when synchronous replication is asked for
+    /// (`synchronous_commit` above local, `max_wal_senders` > 0):
+    /// [`crate::syncrep::WAIT_WRITE`] and so on.
+    pub remote: Option<u8>,
 }
 
 impl Default for CommitWait {
@@ -1095,6 +1099,7 @@ impl Default for CommitWait {
             sync: true,
             delay_us: 0,
             siblings: 5,
+            remote: None,
         }
     }
 }
@@ -2148,9 +2153,11 @@ impl Transaction {
                 || !self.pending_deletes.borrow().is_empty()
                 || self.shared_catalogs.get();
             let rec = end_record(commit, top, &xids[1..], &rels, None);
+            let mut commit_end = 0;
             let r = pending
                 .and_then(|_| c.log_commit(&rec, commit.then_some((sync, wait))))
                 .and_then(|end| {
+                    commit_end = end;
                     if commit {
                         c.commit_ts.set_tree(&c.smgr, &xids, xact_time(&rec), 0);
                     }
@@ -2160,6 +2167,14 @@ impl Transaction {
                     c.clog.set_tree_lsn(&c.smgr, &xids, status, lsn)
                 });
             drop(delay);
+            // xact.c RecordTransactionCommit's SyncRepWaitForLSN: still
+            // running for everyone else until the standbys have it
+            if commit
+                && r.is_ok()
+                && let Some(mode) = wait.remote
+            {
+                self.sync_rep_wait(commit_end, mode);
+            }
             c.proc_array_end(top, &xids);
             r?;
         } else if commit && c.buffers.wal_open() && self.commit_wait.get().sync {
@@ -2209,6 +2224,39 @@ impl Transaction {
     /// subtransaction's too, which only costs a needless reread).
     pub fn shared_catalogs_changed(&self) -> bool {
         self.shared_catalogs.get()
+    }
+
+    /// `SyncRepWaitForLSN(lsn)` after our commit record: a cancel or
+    /// termination ends the wait with stock's WARNING (the commit stands).
+    // matches src/backend/replication/syncrep.c SyncRepWaitForLSN
+    fn sync_rep_wait(&self, lsn: xlog::Lsn, mode: u8) {
+        use crate::syncrep::Waited;
+        let (interrupted, notice) = {
+            let w = self.lock_wait.borrow();
+            (w.sync_rep_interrupt.clone(), w.notice.clone())
+        };
+        let check = || interrupted.as_ref().and_then(|f| f());
+        let warning = match self.cluster.syncrep.wait(lsn, mode, &check) {
+            Waited::Done => return,
+            Waited::Canceled => errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "canceling wait for synchronous replication due to user request"
+            ),
+            Waited::Terminated => errors::report!(
+                Warning,
+                sqlstate::ADMIN_SHUTDOWN,
+                "canceling the wait for synchronous replication and terminating connection due to administrator command"
+            ),
+        };
+        let warning = warning.detail(
+            "The transaction has already committed locally, but might not have been replicated to the standby.",
+            vec![],
+        );
+        match notice {
+            Some(f) => f(warning),
+            None => self.notice(warning),
+        }
     }
 
     /// `CommitTransaction`: durable once this returns (WAL flushed).

@@ -12504,7 +12504,7 @@ fn max_page_lsn(data: &Path) -> u64 {
                 continue;
             }
             let b = std::fs::read(&p).unwrap_or_default();
-            for page in b.chunks_exact(8192) {
+            for page in b.as_chunks::<8192>().0 {
                 let hi = u32::from_le_bytes(page[0..4].try_into().unwrap()) as u64;
                 let lo = u32::from_le_bytes(page[4..8].try_into().unwrap()) as u64;
                 max = max.max(hi << 32 | lo);
@@ -12684,6 +12684,143 @@ fn standby_unlogged_relations() {
          ERROR:  cannot access temporary or unlogged relations during recovery\n\
          ERROR:  cannot access temporary or unlogged relations during recovery\n"
     );
+}
+
+/// P9-27: synchronous replication (syncrep.c): with
+/// synchronous_standby_names naming a standby that isn't there, a commit
+/// waits (its row invisible to others) until the standby connects; a
+/// cancel ends the wait with stock's WARNING, the commit standing;
+/// pg_stat_replication's sync_priority / sync_state follow FIRST / ANY /
+/// plain lists and '*' across reloads; the check hook's errors match
+/// stock's.
+#[test]
+fn sync_rep_commit_waits() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let tag = next_tag();
+    let stock = Server::start(&bin, true, tag);
+    let mut ours = Server::start(&bin, false, tag);
+    let bad = [
+        "ALTER SYSTEM SET synchronous_standby_names = '0 (s1)'",
+        "ALTER SYSTEM SET synchronous_standby_names = 'FIRST (s1)'",
+        "ALTER SYSTEM SET synchronous_standby_names = '2 (s1'",
+        "ALTER SYSTEM SET synchronous_standby_names = 's1; s2'",
+        "ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (s1, \"s 2\", *)'",
+        "ALTER SYSTEM RESET synchronous_standby_names",
+    ];
+    for q in bad {
+        assert_eq!(ours.psql(&["-c", q]), stock.psql(&["-c", q]), "{q}");
+    }
+    drop(stock);
+    ours.psql(&["-c", "create table s (a int)"]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(&bin, &ours, "");
+    stop(&bin, &mut standby);
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ours.psql(&["-At", "-c", "select 1"]) != "1\n" {
+        assert!(Instant::now() < deadline, "primary did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let set = |v: &str| {
+        let q = format!("alter system set synchronous_standby_names = '{v}'");
+        assert_eq!(
+            ours.psql(&["-At", "-c", &q, "-c", "select pg_reload_conf()"]),
+            "ALTER SYSTEM\nt\n"
+        );
+    };
+    set("standby1");
+    // a commit in the background: it waits for the standby
+    let insert = |n: i32| {
+        let (dir, port, b) = (ours.dir.clone(), ours.port, ours.bin.clone());
+        std::thread::spawn(move || {
+            let s = Server {
+                bin: b,
+                dir,
+                port,
+                child: None,
+            };
+            let out = s.psql(&["-c", &format!("insert into s values ({n})")]);
+            // (not ours to stop or remove)
+            std::mem::forget(s);
+            out
+        })
+    };
+    let w = insert(1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!w.is_finished());
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from s"]), "0\n");
+    // the standby connects: the commit goes through
+    let _ = std::fs::remove_file(standby.socket());
+    standby.child = Some(spawn_ours(&standby));
+    assert_eq!(w.join().unwrap(), "INSERT 0 1\n");
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from s"]), "1\n");
+    let q = "select application_name, sync_priority, sync_state from pg_stat_replication";
+    poll_until(&ours, q, "standby1|1|sync\n");
+    for (v, want) in [
+        ("ANY 1 (other, standby1)", "standby1|1|quorum\n"),
+        ("FIRST 2 (other, STANDBY1)", "standby1|2|sync\n"),
+        ("other, *", "standby1|2|sync\n"),
+        ("other", "standby1|0|async\n"),
+        ("*", "standby1|1|sync\n"),
+    ] {
+        set(v);
+        poll_until(&ours, q, want);
+    }
+    // remote_write / remote_apply commits go through with the standby there
+    let got = ours.psql(&[
+        "-At",
+        "-c",
+        "set synchronous_commit = remote_write",
+        "-c",
+        "insert into s values (2)",
+        "-c",
+        "set synchronous_commit = remote_apply",
+        "-c",
+        "insert into s values (3)",
+    ]);
+    assert_eq!(got, "SET\nINSERT 0 1\nSET\nINSERT 0 1\n");
+    poll_until(&standby, "select count(*) from s", "3\n");
+    // no standby: a cancel ends the wait, the commit stands
+    stop(&bin, &mut standby);
+    let w = insert(4);
+    let pid_q = "select pid from pg_stat_activity where query = 'insert into s values (4)'";
+    poll_until(&ours, &format!("select count(*) from ({pid_q}) p"), "1\n");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            &format!("select pg_cancel_backend(pid) from ({pid_q}) p")
+        ]),
+        "t\n"
+    );
+    assert_eq!(
+        w.join().unwrap(),
+        "INSERT 0 1\n\
+         WARNING:  canceling wait for synchronous replication due to user request\n\
+         DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.\n"
+    );
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from s"]), "4\n");
+    // synchronous_commit = local doesn't wait; emptying the setting
+    // releases the waiters
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            "set synchronous_commit = local",
+            "-c",
+            "insert into s values (5)"
+        ]),
+        "SET\nINSERT 0 1\n"
+    );
+    let w = insert(6);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!w.is_finished());
+    set("");
+    assert_eq!(w.join().unwrap(), "INSERT 0 1\n");
 }
 
 /// P9-4c: cascading replication (recovery/004's scenario): primary ->

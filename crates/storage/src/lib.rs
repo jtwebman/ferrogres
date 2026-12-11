@@ -85,6 +85,7 @@ pub mod smgr;
 pub mod spgist;
 pub mod standby;
 pub mod subtrans;
+pub mod syncrep;
 pub mod toast;
 pub mod twophase;
 pub mod vacuumlazy;
@@ -172,6 +173,7 @@ pub struct ClusterState {
     pub slots: slot::Slots,
     /// The walsenders ([`slot::WalSnds`]).
     pub walsnds: slot::WalSnds,
+    pub syncrep: syncrep::SyncRep,
     /// Standby / archive recovery state ([`standby`]).
     pub recovery: standby::Recovery,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
@@ -271,6 +273,7 @@ impl Cluster {
                 twophase: Default::default(),
                 slots: Default::default(),
                 walsnds: Default::default(),
+                syncrep: Default::default(),
                 recovery: Default::default(),
                 record_types: Default::default(),
                 target_blocks: Default::default(),

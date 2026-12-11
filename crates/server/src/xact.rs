@@ -1185,14 +1185,23 @@ impl Xact {
     }
 }
 
-/// `synchronous_commit`, `commit_delay`, `commit_siblings` for a commit.
-// ponytail: local, remote_write and remote_apply wait like on (no
-// synchronous replication: nothing more to wait for).
+/// `synchronous_commit`, `commit_delay`, `commit_siblings` for a commit;
+/// `SyncRepRequested()` and `SyncRepWaitMode`.
 fn commit_wait(guc: &Guc) -> storage::CommitWait {
+    use storage::syncrep::{WAIT_APPLY, WAIT_FLUSH, WAIT_WRITE};
+    let mode = guc.get("synchronous_commit");
+    let remote = match mode.as_deref() {
+        _ if guc.int("max_wal_senders") <= 0 => None,
+        Some("remote_write") => Some(WAIT_WRITE),
+        Some("remote_apply") => Some(WAIT_APPLY),
+        Some("off" | "local") => None,
+        _ => Some(WAIT_FLUSH),
+    };
     storage::CommitWait {
-        sync: guc.get("synchronous_commit").is_none_or(|v| v != "off"),
+        sync: mode.is_none_or(|v| v != "off"),
         delay_us: guc.int("commit_delay").max(0) as u32,
         siblings: guc.int("commit_siblings").max(0) as u32,
+        remote,
     }
 }
 
