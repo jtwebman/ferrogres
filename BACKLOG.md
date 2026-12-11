@@ -8,8 +8,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340h (postgres_fdw, last contrib failure, ~3000 diff lines/116 hunks), P1-381 (encoding off thread-local).
-- 2026-12-10: regress **243/243** after P1-380 (single run). batch-1210c2 (main ad3fd0c0): regress 242/243 (only join), isolation **139/139**, contrib **154/155**, stock binary green, qfuzz clean, crashtest -n 50 green.
+- In flight: P1-340h (postgres_fdw, last contrib failure, ~3000 diff lines/116 hunks).
+- batch-1210c3 (main a63cbb0b): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green, qfuzz clean, crashtest -n 50 green.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
 - macOS allows 32 SysV shm segments system-wide (kern.sysv.shmmni): parallel stock runs by two agents + the lead exhaust it ("could not create shared memory segment: No space left on device"); rerun such failures alone.
@@ -2426,7 +2426,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join.sql matches join.out (regress 243/243) with no other file regressing.
 
 ### P1-381 database encoding off the types::mb thread-local
-- status: doing (p1-381)
+- status: done (DateTimeConfig.encoding set by the session; leaf helpers take enc/bytes; name/varchar/bpchar input + text_name/bpchar_name session-aware; catalog writers use types::name_padded; jsonb Builder/uniqueify/key_cmp take enc (LATIN1 key order differs), disk jsonb not re-sorted; default_dt_in(enc) for session-less contexts; SQL_ASCII via byte_fns::<B> + types::builtin_sql_ascii table picked per db; RegexCache.bytes; parallel.rs/lex.rs hand-offs gone. Only errors/stack.rs thread_local left. Gaps (UTF8 behaviour, ponytail notes): binary recv (namerecv, varchar/bpcharrecv, jsonb_recv), ruleutils::suffixed (called from plan/), GUC list hooks, jsonpath like_regex / session-less regex / similar_escape / regexp_fixed_prefix / tsearch ispell under SQL_ASCII; jsonb get_key linear scan on a miss (perf))
 - deps: P1-373
 - owns: crates/types (mb.rs, text.rs, like.rs, strfuncs.rs, regexp.rs, jsonb, json/lex.rs), crates/query (builtin call context, parallel.rs), crates/guc, crates/catalog/src/ddl.rs, query indexcmds.rs, ruleutils/names.rs
 - do: from P1-373: mb.rs DB_ENC/byte_chars is read by leaf fns with no context (mbstrlen, mbcliplen, mbcharcliplen, mbstrlen_with_len, mblen_with_len, name-length check, like next_char, 3 strfuncs sites, 2 regexp sites, jsonb::key_cmp used as a sort comparator, json lex on_big_stack hand-off). Add the encoding to the builtin-function call context in query (sourced from Cluster::db_encoding(db) per session) and pass it explicitly into the leaf fns; give jsonb comparison an encoding where needed; drop the parallel.rs init-hook copy and lex.rs hand-off.
@@ -3968,6 +3968,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P1-381: database encoding passed explicitly; no thread_local! left except errors/stack.rs.
 - 2026-12-10 P1-380: last join.out hunk (whole-row inside a PHV) fixed: **regress 243/243** (all upstream regression files pass).
 - 2026-12-10 P1-373 (storage part): buffer ring/usage and WAL usage per session via SessionIo, no storage thread-locals; encoding -> P1-381.
 - 2026-12-10 P9-13: one shared timer, no per-statement thread; idle_session/idle_in_transaction/transaction timeouts like stock; leftovers -> P9-20.
