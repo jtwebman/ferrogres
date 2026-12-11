@@ -182,6 +182,10 @@ struct Conn<S> {
     /// (its latch): waited on together while idle.
     fd: RawFd,
     wake_rx: Option<UnixStream>,
+    /// The session id (its "process id"), and whether it ended with a FATAL
+    /// (exit code 1).
+    pid: i32,
+    fatal: bool,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -197,6 +201,7 @@ impl<S: Read + Write> Conn<S> {
     /// Sends an error or notice right away, like elog.c does.
     fn report(&mut self, e: &PgError) -> io::Result<()> {
         if e.severity >= Severity::Fatal {
+            self.fatal = true;
             log(e);
         }
         if self.proto >> 16 < 3 {
@@ -207,6 +212,9 @@ impl<S: Read + Write> Conn<S> {
         self.flush()
     }
 }
+
+/// `ROLE_PG_USE_RESERVED_CONNECTIONS` (pg_authid.dat).
+const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;
 
 /// elog.c `send_message_to_server_log`: the message, then its DETAIL,
 /// HINT and CONTEXT lines.
@@ -242,11 +250,26 @@ pub fn serve<S: Read + Write + AsRawFd>(
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
         sock: Some(Rc::new(RefCell::new(sock))),
+        pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
+        fatal: false,
     };
-    let Some((version, params)) = startup(&mut c, &shared) else {
-        return;
-    };
-    let _ = run(&mut c, version, params, wake, kill, &shared);
+    if let Some((version, params)) = startup(&mut c, &shared) {
+        let _ = run(&mut c, version, params, wake, kill, &shared);
+    }
+    // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
+    if matches!(
+        shared.guc().enum_str("log_min_messages"),
+        "debug2" | "debug3" | "debug4" | "debug5"
+    ) {
+        log(&report!(
+            Debug2,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%s (PID %d) exited with exit code %d",
+            "client backend",
+            c.pid,
+            i32::from(c.fatal)
+        ));
+    }
 }
 
 /// canAcceptConnections' CAC_RECOVERY: a crash restart is under way.
@@ -462,6 +485,17 @@ fn run<S: Read + Write>(
     truncate_name(&mut user);
     truncate_name(&mut database);
 
+    // InitProcess: before authentication, so a full server says "too many
+    // clients" even for an unknown role
+    let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
+        return c.report(&report!(
+            Fatal,
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "sorry, too many clients already"
+        ));
+    };
+    let _proc = ProcSlot(shared, proc);
+
     // ponytail: trust for everyone until there's pg_hba.conf.
     c.send(B::Authentication(Authentication::Ok));
 
@@ -582,16 +616,7 @@ fn run<S: Read + Write>(
         }
     }
     let flags = Arc::new(Flags::default());
-    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
-    // InitProcess
-    let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
-        return c.report(&report!(
-            Fatal,
-            sqlstate::TOO_MANY_CONNECTIONS,
-            "sorry, too many clients already"
-        ));
-    };
-    let _proc = ProcSlot(shared, proc);
+    let pid = c.pid;
     // matches postinit.c InitPostgres: the last connection slots are for
     // superusers and pg_use_reserved_connections members
     let (su_reserved, reserved) = (
@@ -1228,6 +1253,3 @@ mod tests {
         assert_eq!(e.code, super::sqlstate::INTERNAL_ERROR);
     }
 }
-
-/// `ROLE_PG_USE_RESERVED_CONNECTIONS` (pg_authid.dat).
-const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;

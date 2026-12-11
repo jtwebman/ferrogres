@@ -16911,6 +16911,7 @@ fn connection_slot_limits() {
                 use std::io::Read;
                 let mut e = String::new();
                 c.stderr.take().unwrap().read_to_string(&mut e).unwrap();
+                let _ = c.wait();
                 out += &format!("{user}: {e}");
             } else {
                 out += &format!("{user}: connected\n");
