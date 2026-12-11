@@ -14,9 +14,7 @@
 //! [`Concurrent`] is dropped; a crash loses it with the uncommitted new
 //! files, and the old table is untouched.
 // ponytail: the reorder buffer stays in memory (no spill files: a
-// temporary slot has no pg_replslot folder); a transaction waiting for a
-// lock this REPACK holds while the slot waits for it to end is a deadlock
-// the lock manager can't see (stock's lock group catches it): cancel ends it.
+// temporary slot has no pg_replslot folder).
 
 use crate::QueryCtx;
 use crate::exec::expr::Row;
@@ -244,8 +242,31 @@ impl Concurrent {
                 let snap = me.dec.initial_snapshot();
                 return Ok((me, snap));
             }
-            // XLOG_RUNNING_XACTS again later, once some have ended
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // SnapBuildWaitSnapshot: through the lock manager, so the
+            // deadlock detector sees REPACK waiting for them (stock's
+            // worker is in REPACK's lock group)
+            let waits = me.dec.waiting_for().to_vec();
+            if waits.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let w = storage::lmgr::Wait {
+                cancel: ctx.cancel,
+                lock_timeout: 0,
+                rel: "",
+            };
+            for xid in waits {
+                x.xact_wait(xid, &w, storage::lmgr::Oper::None, (0, 0))
+                    .map_err(|mut e| {
+                        // stock's leader re-raises the worker's error
+                        e.context =
+                            (e.code == sqlstate::T_R_DEADLOCK_DETECTED).then(|| errors::Msg {
+                                id: "REPACK decoding worker",
+                                args: errors::args![],
+                            });
+                        e
+                    })?;
+            }
+            // XLOG_RUNNING_XACTS again, now that they have ended
             let (_, end, _) = c.log_standby_snapshot()?;
             c.flush_wal(end)?;
         }

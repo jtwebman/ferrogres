@@ -2485,6 +2485,58 @@ fn repack_concurrently() {
     assert_eq!(after.matches(" 0\n").count(), 2, "{after}");
 }
 
+/// P9-30: REPACK (CONCURRENTLY) waiting for a transaction to end (for
+/// its decoding snapshot) while that transaction waits for REPACK's
+/// ShareUpdateExclusiveLock: the deadlock detector ends REPACK with
+/// stock's error (stock's decoding worker is in REPACK's lock group), the
+/// other goes ahead, no slot is left. Same replies as stock (pids masked).
+#[test]
+fn repack_concurrently_deadlock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table rpd (id int primary key, v text)")),
+        (
+            0,
+            Run("insert into rpd select g, 'v' from generate_series(1, 50) g"),
+        ),
+        // REPACK (default deadlock_timeout, like stock's worker) checks first
+        (1, Run("set deadlock_timeout = '10s'")),
+        (1, Run("begin")),
+        (1, Run("insert into rpd values (1000, 'a')")),
+        (0, Blocks("repack (concurrently) rpd")),
+        (1, Blocks("lock table rpd in share mode")),
+        (0, Await),
+        (1, Await),
+        (1, Run("commit")),
+        (0, Run("select count(*) from pg_replication_slots")),
+        (0, Run("repack (concurrently) rpd")),
+        (0, Run("select count(*) from rpd")),
+    ];
+    let mask = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|l| match l.strip_prefix("  detail: ") {
+                Some(d) => format!("  detail: {}", d.replace(|c: char| c.is_ascii_digit(), "")),
+                None => l,
+            })
+            .collect()
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = (
+        mask(lock_steps(&stock, 2, steps)),
+        mask(lock_steps(&ours, 2, steps)),
+    );
+    assert!(
+        a.iter().any(|l| l.contains("deadlock detected")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

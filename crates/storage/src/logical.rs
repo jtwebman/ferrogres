@@ -754,6 +754,15 @@ impl Decoder {
         self.builder.state == 2
     }
 
+    /// The transactions the snapshot still waits for to end
+    /// (`SnapBuildWaitSnapshot`'s list).
+    pub fn waiting_for(&self) -> &[TransactionId] {
+        match self.builder.state {
+            1 => &self.builder.remaining,
+            _ => &[],
+        }
+    }
+
     /// The builder's state now (for a [`RestartPoint`] at the next record).
     pub fn state(&self) -> Vec<u8> {
         self.builder.serialize()

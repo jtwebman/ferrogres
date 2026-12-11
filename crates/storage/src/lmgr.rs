@@ -62,10 +62,12 @@ pub enum Oper {
     Lock,
     InsertIndex,
     RecheckExclusion,
+    /// `XLTW_None`: no tuple to name (e.g. waiting for a snapshot).
+    None,
 }
 
 impl Wait<'_> {
-    fn context(&self, oper: Oper, tid: Tid) -> Msg {
+    fn context(&self, oper: Oper, tid: Tid) -> Option<Msg> {
         // matches src/backend/storage/lmgr/lmgr.c XactLockTableWaitErrorCb
         let id = match oper {
             Oper::Update => "while updating tuple (%u,%u) in relation \"%s\"",
@@ -75,11 +77,12 @@ impl Wait<'_> {
             Oper::RecheckExclusion => {
                 "while checking exclusion constraint on tuple (%u,%u) in relation \"%s\""
             }
+            Oper::None => return None,
         };
-        Msg {
+        Some(Msg {
             id,
             args: errors::args![tid.0, tid.1 as u32, self.rel],
-        }
+        })
     }
 }
 
@@ -106,9 +109,12 @@ impl Transaction {
                     }
                 ],
             };
-            e.context = Some(Msg {
-                id: "%s\n%s",
-                args: errors::args![waiting, w.context(oper, tid)],
+            e.context = Some(match w.context(oper, tid) {
+                Some(cx) => Msg {
+                    id: "%s\n%s",
+                    args: errors::args![waiting, cx],
+                },
+                None => waiting,
             });
             Err(e)
         };
@@ -158,7 +164,7 @@ impl Transaction {
                     Err(mut e) => {
                         wl.report(&lw, me, WaitEvent::Deadlock, what, lists);
                         // (DeadLockReport runs after WaitOnLock pops its context)
-                        e.context = Some(w.context(oper, tid));
+                        e.context = w.context(oper, tid);
                         return Err(e);
                     }
                     Ok(()) => wl.report(&lw, me, WaitEvent::Check, what, lists),
