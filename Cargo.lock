@@ -255,6 +255,7 @@ dependencies = [
  "guc",
  "parser",
  "pgclient",
+ "regex",
  "storage",
  "types",
  "uca",
