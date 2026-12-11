@@ -617,13 +617,6 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
                 vec![],
             )));
         }
-        // postgres.c check_client_connection_check_interval
-        ("client_connection_check_interval", Val::Int(n)) if !linux && *n != 0 => {
-            return Err(detail(msg(
-                "\"client_connection_check_interval\" must be set to 0 on this platform.",
-                vec![],
-            )));
-        }
         // RECOVERY_PREFETCH_ON is option index 1.
         ("recovery_prefetch", Val::Enum(1)) if !linux => {
             return Err(detail(msg(

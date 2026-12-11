@@ -1786,10 +1786,10 @@ mod tests {
             assert_eq!(sockopt::get(fd, i).unwrap(), v);
             assert_eq!(ka.get(i, &mut log), v);
         }
-        for i in 0..3 {
+        for (i, d) in defaults.into_iter().enumerate() {
             ka.set(i, 0, &mut log);
-            assert_eq!(sockopt::get(fd, i).unwrap(), defaults[i]);
-            assert_eq!(ka.get(i, &mut log), defaults[i]);
+            assert_eq!(sockopt::get(fd, i).unwrap(), d);
+            assert_eq!(ka.get(i, &mut log), d);
         }
         ka.set(3, 5000, &mut log);
         if cfg!(target_os = "linux") {

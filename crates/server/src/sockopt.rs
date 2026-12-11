@@ -87,8 +87,8 @@ pub fn set(fd: i32, i: usize, v: i32) -> io::Result<()> {
 }
 
 /// pq_check_connection: whether the peer closed its end (POLLRDHUP), without
-/// reading. Only Linux can tell (WaitEventSetCanReportClosed); elsewhere
-/// `client_connection_check_interval` must be 0 and this is false.
+/// reading (Linux: POLLRDHUP; WaitEventSetCanReportClosed is true there and on
+/// the kqueue platforms).
 #[cfg(target_os = "linux")]
 pub fn peer_closed(fd: i32) -> bool {
     #[repr(C)]
@@ -112,7 +112,58 @@ pub fn peer_closed(fd: i32) -> bool {
     unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (POLLRDHUP | POLLERR | POLLHUP) != 0 }
 }
 
+/// The BSDs and macOS: a kqueue read filter's EV_EOF (waiteventset.c's
+/// WAIT_USE_KQUEUE does the same).
 #[cfg(not(target_os = "linux"))]
-pub fn peer_closed(_fd: i32) -> bool {
-    false
+pub fn peer_closed(fd: i32) -> bool {
+    #[repr(C)]
+    struct KEvent {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: *mut u8,
+    }
+    #[repr(C)]
+    struct TimeSpec {
+        sec: i64,
+        nsec: i64,
+    }
+    unsafe extern "C" {
+        fn kqueue() -> i32;
+        fn kevent(
+            kq: i32,
+            change: *const KEvent,
+            nchange: i32,
+            events: *mut KEvent,
+            nevents: i32,
+            timeout: *const TimeSpec,
+        ) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    const EVFILT_READ: i16 = -1;
+    const EV_ADD: u16 = 1;
+    const EV_EOF: u16 = 0x8000;
+    // SAFETY: a fresh kqueue is registered with our socket and polled once
+    // with a zero timeout; every pointer is to a local that outlives the call.
+    unsafe {
+        let kq = kqueue();
+        if kq < 0 {
+            return false;
+        }
+        let add = KEvent {
+            ident: fd as usize,
+            filter: EVFILT_READ,
+            flags: EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut out = KEvent { ..add };
+        let zero = TimeSpec { sec: 0, nsec: 0 };
+        let n = kevent(kq, &add, 1, &mut out, 1, &zero);
+        close(kq);
+        n > 0 && out.filter == EVFILT_READ && out.flags & EV_EOF != 0
+    }
 }
