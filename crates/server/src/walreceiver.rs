@@ -290,6 +290,37 @@ impl Startup {
 }
 
 impl Hooks for Startup {
+    fn in_place_tablespaces(&self) -> bool {
+        self.shared.guc().bool("allow_in_place_tablespaces")
+    }
+
+    fn restartpoint_done(&mut self) {
+        let cmd = self.shared.guc().str("archive_cleanup_command").to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        let c = self.shared.cluster();
+        if let Err(e) = crate::pgarch::recovery_command(&c, &cmd, "archive_cleanup_command", false)
+        {
+            self.shared.logger.log_as("startup", &e);
+        }
+    }
+
+    fn recovery_end(&mut self) -> Result<(), PgError> {
+        let cmd = self.shared.guc().str("recovery_end_command").to_string();
+        if cmd.is_empty() {
+            return Ok(());
+        }
+        let c = self.shared.cluster();
+        match crate::pgarch::recovery_command(&c, &cmd, "recovery_end_command", true) {
+            Err(e) if e.severity == errors::Severity::Warning => {
+                self.shared.logger.log_as("startup", &e);
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
     fn history(&mut self, tli: u32) -> bool {
         let c = self.shared.cluster();
         let name = format!("{tli:08X}.history");
@@ -802,8 +833,11 @@ fn stream(
     let mut last_reply = Instant::now() - Duration::from_secs(3600);
     let mut last_feedback = Instant::now() - Duration::from_secs(3600);
     let mut ping_sent = false;
+    // the apply position last reported
+    let reported = std::cell::Cell::new(0);
     let send_reply = |conn: &mut pgclient::Conn, written: Lsn, flushed: Lsn, ask: bool| {
         let applied = rec.replay_end.load(Ordering::SeqCst);
+        reported.set(applied);
         let mut m = vec![b'r'];
         for v in [written, flushed, applied, now() as u64] {
             m.extend(v.to_be_bytes());
@@ -921,7 +955,12 @@ fn stream(
         }
         let g = shared.guc();
         let interval = Duration::from_secs(g.int("wal_receiver_status_interval").max(0) as u64);
-        // XLogWalRcvSendReply: on request, after a flush, or every interval
+        // XLogWalRcvSendReply: on request, after a flush, or every
+        // interval; and once replay moved (WalRcvForceReply after a
+        // commit for remote_apply).
+        // ponytail: after any replay progress, not only commits asking
+        // for apply feedback (XACT_COMPLETION_APPLY_FEEDBACK)
+        reply_now |= rec.replay_end.load(Ordering::SeqCst) > reported.get();
         if reply_now || (!interval.is_zero() && last_reply.elapsed() >= interval) {
             if !send_reply(conn, written, flushed, false) {
                 break Some(conn.error_message().trim_end().to_string());

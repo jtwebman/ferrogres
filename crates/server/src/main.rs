@@ -827,6 +827,7 @@ fn reload(shared: &Shared) {
     (shared.cluster()).set_wal_sync_method(storage::xlog::wal_sync_method(
         g.enum_str("wal_sync_method"),
     ));
+    (shared.cluster().syncrep).set_config(walsender::sync_rep_config(&g));
     for m in g.take_messages() {
         log(&m);
     }
@@ -954,6 +955,7 @@ fn startup(
         None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,
     });
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    cluster.syncrep.set_config(walsender::sync_rep_config(guc));
     // ponytail: the fd cache is per process, not per session; set after
     // recovery, which runs with the default
     cluster

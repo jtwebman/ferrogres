@@ -283,6 +283,60 @@ fn signal_name(sig: i32) -> &'static str {
     }
 }
 
+/// common/wait_error.c `wait_result_to_str`.
+pub(crate) fn wait_result_to_str(st: std::process::ExitStatus) -> String {
+    match (st.code(), st.signal()) {
+        (Some(127), _) => "command not found".into(),
+        (Some(126), _) => "command not executable".into(),
+        (Some(c), _) => format!("child process exited with exit code {c}"),
+        (None, Some(s)) => format!(
+            "child process was terminated by signal {s}: {}",
+            signal_name(s)
+        ),
+        _ => "child process exited with unrecognized status".into(),
+    }
+}
+
+/// xlogarchive.c `ExecuteRecoveryCommand`: `command` (the parameter
+/// `name`) through the shell in the data folder, `%r` the segment of the
+/// last restartpoint's redo point. A failure is a WARNING, or FATAL when
+/// `fail_on_signal` and the command died of a signal (or wasn't found).
+pub(crate) fn recovery_command(
+    c: &storage::Cluster,
+    command: &str,
+    name: &str,
+    fail_on_signal: bool,
+) -> Result<(), PgError> {
+    let control = storage::control::ControlFile::read(&c.smgr)?;
+    let seg = c.seg_size();
+    let r = storage::xlog::seg_file_name(control.timeline, control.redo / seg, seg);
+    let cmd = replace_percent(command, name, &[('r', &r)])?;
+    let st = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .current_dir(c.smgr.root())
+        .status();
+    let st = match st {
+        Ok(st) if st.success() => return Ok(()),
+        Ok(st) => st,
+        Err(_) => return Ok(()),
+    };
+    let signal = st.signal().is_some() || st.code().is_some_and(|c| c > 125);
+    let mut e = report!(
+        Warning,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "%s \"%s\": %s",
+        name.to_string(),
+        command.to_string(),
+        wait_result_to_str(st)
+    );
+    if fail_on_signal && signal {
+        e.severity = Severity::Fatal;
+        return Err(e);
+    }
+    Err(e)
+}
+
 /// common/percentrepl.c `replace_percent_placeholders` with letters "fp".
 pub(crate) fn replace_placeholders(
     s: &str,
@@ -290,6 +344,12 @@ pub(crate) fn replace_placeholders(
     f: &str,
     p: &str,
 ) -> Result<String, PgError> {
+    replace_percent(s, param, &[('f', f), ('p', p)])
+}
+
+/// common/percentrepl.c `replace_percent_placeholders`: `%x` for each
+/// `(x, value)` of `with`, `%%` for `%`.
+fn replace_percent(s: &str, param: &str, with: &[(char, &str)]) -> Result<String, PgError> {
     let bad = |d: &'static str, a: Vec<errors::Arg>| {
         report!(
             Error,
@@ -307,10 +367,13 @@ pub(crate) fn replace_placeholders(
             out.push(c);
             continue;
         }
-        match it.next() {
+        let next = it.next();
+        if let Some(v) = with.iter().find(|w| Some(w.0) == next) {
+            out.push_str(v.1);
+            continue;
+        }
+        match next {
             Some('%') => out.push('%'),
-            Some('f') => out.push_str(f),
-            Some('p') => out.push_str(p),
             None => {
                 return Err(bad(
                     "String ends unexpectedly after escape character \"%%\".",

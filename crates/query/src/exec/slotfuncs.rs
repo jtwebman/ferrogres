@@ -167,8 +167,12 @@ fn wal_senders(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
             .datum()
         })
     };
+    let sync = cluster.syncrep.states(&cluster.walsnds);
     let rows: Vec<_> = (cluster.walsnds.list().into_iter())
         .map(|w| {
+            let (priority, sync_state) = (sync.iter())
+                .find(|s| s.0 == w.pid)
+                .map_or((0, "async"), |s| (s.1, s.2));
             let mut r = vec![None; 12];
             r[0] = Some(Datum::from_i32(w.pid));
             if all {
@@ -180,9 +184,8 @@ fn wal_senders(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
                 r[6] = lag(w.write_lag);
                 r[7] = lag(w.flush_lag);
                 r[8] = lag(w.apply_lag);
-                // ponytail: no synchronous replication yet
-                r[9] = Some(Datum::from_i32(0));
-                r[10] = text("async");
+                r[9] = Some(Datum::from_i32(priority));
+                r[10] = text(sync_state);
                 r[11] = ts(w.reply_time);
             }
             Ok(r)

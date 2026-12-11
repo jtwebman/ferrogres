@@ -229,6 +229,17 @@ pub trait Hooks {
     /// wait for them up to `max_standby_*_delay`, then cancel them.
     /// [`Cluster::snapshot_conflicts`] tells who still conflicts.
     fn conflict(&mut self, horizon: u32, db: crate::Oid);
+    /// A restartpoint was made (`archive_cleanup_command`).
+    fn restartpoint_done(&mut self) {}
+    /// `allow_in_place_tablespaces`.
+    fn in_place_tablespaces(&self) -> bool {
+        false
+    }
+    /// Archive recovery ends (`CleanupAfterArchiveRecovery`'s
+    /// `recovery_end_command`); Err: FATAL.
+    fn recovery_end(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// What [`Hooks::need_wal`] found.
@@ -316,6 +327,8 @@ impl Cluster {
         self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
+        let mr = &self.buffers.min_recovery;
+        let control_lock = mr.lock.lock().unwrap_or_else(|e| e.into_inner());
         let control = ControlFile::read(&self.smgr)?;
         let mut w = xlog::Wal::new(&self.smgr, &control.raw)?;
         let c = &mut w.control;
@@ -336,6 +349,7 @@ impl Cluster {
             DB_IN_ARCHIVE_RECOVERY
         };
         w.set_state(&self.smgr, state)?;
+        drop(control_lock);
         // the segments before its redo point go (KeepLogSeg)
         let redo = u64_at(&w.control, xlog::CONTROL_CHECKPOINT_COPY);
         w.settings = self.buffers.wal_settings;
@@ -514,6 +528,25 @@ pub fn run(
             errors::args![file, hi(ckpt.lsn), lo(ckpt.lsn), ckpt_tli, hi(switch), lo(switch)],
         ));
     }
+    // InitWalRecovery: minRecoveryPoint at least the redo point; from
+    // here on no page is written past it (UpdateMinRecoveryPoint)
+    let mr = &c.buffers.min_recovery;
+    {
+        let _g = mr.lock.lock().unwrap_or_else(|e| e.into_inner());
+        control = ControlFile::read(smgr)?;
+        let at = xlog::CONTROL_MIN_RECOVERY;
+        if u64_at(&control.raw, at) < control.redo {
+            let mut raw = control.raw.clone();
+            raw[at..at + 8].copy_from_slice(&control.redo.to_le_bytes());
+            raw[at + 8..at + 12].copy_from_slice(&control.timeline.to_le_bytes());
+            xlog::write_control(smgr, &mut raw, DB_IN_ARCHIVE_RECOVERY)?;
+            control = ControlFile::read(smgr)?;
+        }
+        mr.replaying
+            .store(control.redo.max(ckpt.end), Ordering::SeqCst);
+        mr.replaying_tli.store(ckpt_tli, Ordering::SeqCst);
+        mr.active.store(true, Ordering::SeqCst);
+    }
     let pool = c.buffers.redo_pool();
     let mut redo = Redo::new(smgr, &control, pool, (&c.clog, &c.commit_ts, &c.multixact));
     if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
@@ -531,6 +564,17 @@ pub fn run(
     // or the first XLOG_RUNNING_XACTS.
     let mut latest = (redo.next_xid as u32).wrapping_sub(1);
     let mut initialized = ckpt.op() == xlog::XLOG_CHECKPOINT_SHUTDOWN;
+    // StandbyRecoverPreparedTransactions: the prepared transactions run
+    // for hot standby snapshots until their COMMIT/ROLLBACK PREPARED (else
+    // a reader takes their rows for aborted and hints them so)
+    for (_, state, _) in &redo.twophase {
+        if let Some(s) = crate::twophase::State::parse(state) {
+            for x in std::iter::once(s.xid).chain(s.subxids) {
+                let mut l = x.wrapping_sub(1);
+                c.known_assigned_add(&mut l, x);
+            }
+        }
+    }
     let min_recovery = u64_at(&control.raw, 144).max(ckpt.end);
     let mut backup = crate::backup::BackupEnd::from_control(&control.raw);
     let (mut pos, mut prev) = if control.redo < control.checkpoint {
@@ -567,6 +611,8 @@ pub fn run(
         }
     };
     check_consistent(pos, &mut consistent, &backup, hooks);
+    redo.consistent = consistent;
+    redo.in_place_tablespaces = hooks.in_place_tablespaces();
     let mut ids = (redo.next_xid, redo.next_oid);
     let started = std::time::Instant::now();
     // lastReplayedTLI; where the last record read starts (ReadRecPtr);
@@ -613,6 +659,7 @@ pub fn run(
         {
             hooks.conflict(horizon, db);
         }
+        mr.replaying.store(r.end, Ordering::SeqCst);
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
         // a timeline switch (ApplyWalRecord's checkTimeLineSwitch)
@@ -625,6 +672,7 @@ pub fn run(
         {
             tli = u32_at(&r.main, 8);
             rec.replay_tli.store(tli, Ordering::SeqCst);
+            mr.replaying_tli.store(tli, Ordering::SeqCst);
         }
         // xlog.c CheckRequiredParameterValues after an
         // XLOG_PARAMETER_CHANGE: not through WAL of wal_level minimal
@@ -710,8 +758,11 @@ pub fn run(
                 }
             }
             c.restartpoint(false)?;
+            hooks.restartpoint_done();
         }
         check_consistent(end, &mut consistent, &backup, hooks);
+        redo.consistent = consistent;
+        redo.in_place_tablespaces = hooks.in_place_tablespaces();
         hooks.replayed(r.end, catalog);
         if let Some(s) = stops_after(targets, &r, consistent, &*hooks, log) {
             stopped = Some(s);
@@ -1210,6 +1261,7 @@ fn end_of_recovery(
     }
     smgr.write_at(&to, 0, &data)?;
     smgr.sync(&to)?;
+    hooks.recovery_end()?;
     // CleanupAfterArchiveRecovery: with archiving on, the old timeline's
     // last segment, cut short by the switch, is renamed `.partial` and
     // archived so; unless already known complete (`.ready`/`.done`)
@@ -1245,6 +1297,11 @@ fn end_of_recovery(
     c.commit_ts.flush(smgr)?;
     c.subtrans.flush(smgr)?;
     c.multixact.flush(smgr)?;
+    // the end-of-recovery checkpoint resets minRecoveryPoint: no page
+    // write moves it from here on
+    let mr = &c.buffers.min_recovery;
+    mr.active.store(false, Ordering::SeqCst);
+    drop(mr.lock.lock().unwrap_or_else(|e| e.into_inner()));
     let mut wal = xlog::Wal::new(smgr, &control.raw)?;
     wal.set_timeline(tli, tlis.last);
     let mut wal = wal.at(smgr, end, last)?;

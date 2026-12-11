@@ -10,7 +10,7 @@
 //! conversion check, max_stack_depth's rlimit check,
 //! backtrace_functions, debug_io_direct, log_connections,
 //! createrole_self_grant,
-//! wal_consistency_checking, synchronous_standby_names,
+//! wal_consistency_checking,
 //! synchronized_standby_slots and primary_slot_name.
 //! Add each when its subsystem lands.
 
@@ -673,6 +673,24 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
                 "\"huge_page_size\" must be 0 on this platform.",
                 vec![],
             )));
+        }
+        // matches src/backend/replication/syncrep.c check_synchronous_standby_names
+        ("synchronous_standby_names", Val::Str(Some(s))) if !s.is_empty() => {
+            match crate::syncrep::parse(s) {
+                Err(d) => {
+                    return Err(HookErr {
+                        code: sqlstate::SYNTAX_ERROR,
+                        ..detail(msg("%s", args![d]))
+                    });
+                }
+                Ok(c) if c.num_sync <= 0 => {
+                    return Err(HookErr::msg(msg(
+                        "number of synchronous standbys (%d) must be greater than zero",
+                        args![c.num_sync],
+                    )));
+                }
+                Ok(_) => {}
+            }
         }
         // xlogrecovery.c check_recovery_target*
         ("recovery_target", Val::Str(Some(s))) if !s.is_empty() && s != "immediate" => {

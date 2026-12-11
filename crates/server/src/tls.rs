@@ -661,18 +661,6 @@ mod imp {
         e
     }
 
-    /// `wait_result_to_str`.
-    fn wait_reason(st: std::process::ExitStatus) -> String {
-        use std::os::unix::process::ExitStatusExt;
-        match (st.code(), st.signal()) {
-            (Some(127), _) => "command not found".into(),
-            (Some(126), _) => "command not executable".into(),
-            (Some(c), _) => format!("child process exited with exit code {c}"),
-            (None, Some(s)) => format!("child process was terminated by signal {s}"),
-            _ => "child process exited with unrecognized status".into(),
-        }
-    }
-
     /// `run_ssl_passphrase_command` (be-secure-common.c): `cmd` with `%p`
     /// replaced by the prompt, through the shell; the first line of its
     /// output without the line ending. Failures are FATAL at server start,
@@ -739,7 +727,7 @@ mod imp {
                 "command \"%s\" failed",
                 errors::args![command.clone()],
             )
-            .detail("%s", errors::args![wait_reason(st)]));
+            .detail("%s", errors::args![crate::pgarch::wait_result_to_str(st)]));
         }
         // pg_strip_crlf
         while matches!(buf.last(), Some(b'\n' | b'\r')) {

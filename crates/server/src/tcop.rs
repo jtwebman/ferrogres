@@ -1250,6 +1250,20 @@ impl Session {
                 balance: Rc::new(std::cell::Cell::new((0, io.buffer_usage()))),
                 io,
             }),
+            sync_rep_interrupt: {
+                let flags = self.flags.clone();
+                Some(Rc::new(move || {
+                    if flags.terminate.load(Ordering::SeqCst) {
+                        Some(true)
+                    } else {
+                        flags.cancel.swap(false, Ordering::SeqCst).then_some(false)
+                    }
+                }))
+            },
+            notice: {
+                let notices = self.query.notices.clone();
+                Some(Rc::new(move |e| notices.borrow_mut().push(e)))
+            },
             cancel_autovacuum: {
                 let shared = self.shared.clone();
                 Some(Rc::new(move |pid| {
@@ -1810,7 +1824,7 @@ impl Session {
                 let commit = t.kind == Tk::CommitPrepared;
                 let gid = t.gid.as_deref().unwrap_or("");
                 self.xact
-                    .finish_prepared(gid, commit, user, self.superuser)?;
+                    .finish_prepared(gid, commit, user, self.superuser, &self.guc)?;
                 if commit {
                     "COMMIT PREPARED"
                 } else {

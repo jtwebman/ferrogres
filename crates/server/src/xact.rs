@@ -1043,6 +1043,7 @@ impl Xact {
             None => std::default::Default::default(),
         };
         if let Some(tx) = self.tx.take() {
+            tx.set_commit_wait(commit_wait(guc));
             let args = storage::twophase::PrepareArgs {
                 gid: &gid,
                 owner,
@@ -1084,6 +1085,7 @@ impl Xact {
         commit: bool,
         user: Oid,
         superuser: bool,
+        guc: &Guc,
     ) -> Result<(), PgError> {
         let Some(s) = &self.storage else {
             return Ok(());
@@ -1093,7 +1095,19 @@ impl Xact {
             .as_ref()
             .and_then(|t| t.top_xid_if_any())
             .unwrap_or(0);
-        let f = (s.cluster).finish_prepared(gid, commit, user, superuser, s.db, own)?;
+        // SyncRepWaitForLSN (a rollback: flush at most)
+        let remote = commit_wait(guc).remote;
+        let wait = |lsn| {
+            if let (Some(m), Some(tx)) = (remote, &self.tx) {
+                let m = if commit {
+                    m
+                } else {
+                    m.min(storage::syncrep::WAIT_FLUSH)
+                };
+                tx.sync_rep_wait(lsn, m);
+            }
+        };
+        let f = (s.cluster).finish_prepared(gid, commit, (user, superuser), s.db, own, &wait)?;
         if commit && f.catalog_changes {
             s.catalogs.invalidate_all();
         }
@@ -1185,14 +1199,23 @@ impl Xact {
     }
 }
 
-/// `synchronous_commit`, `commit_delay`, `commit_siblings` for a commit.
-// ponytail: local, remote_write and remote_apply wait like on (no
-// synchronous replication: nothing more to wait for).
+/// `synchronous_commit`, `commit_delay`, `commit_siblings` for a commit;
+/// `SyncRepRequested()` and `SyncRepWaitMode`.
 fn commit_wait(guc: &Guc) -> storage::CommitWait {
+    use storage::syncrep::{WAIT_APPLY, WAIT_FLUSH, WAIT_WRITE};
+    let mode = guc.get("synchronous_commit");
+    let remote = match mode.as_deref() {
+        _ if guc.int("max_wal_senders") <= 0 => None,
+        Some("remote_write") => Some(WAIT_WRITE),
+        Some("remote_apply") => Some(WAIT_APPLY),
+        Some("off" | "local") => None,
+        _ => Some(WAIT_FLUSH),
+    };
     storage::CommitWait {
-        sync: guc.get("synchronous_commit").is_none_or(|v| v != "off"),
+        sync: mode.is_none_or(|v| v != "off"),
         delay_us: guc.int("commit_delay").max(0) as u32,
         siblings: guc.int("commit_siblings").max(0) as u32,
+        remote,
     }
 }
 

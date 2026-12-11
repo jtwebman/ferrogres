@@ -12483,6 +12483,346 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// The highest `pd_lsn` of any relation page in `data` (base/, global/,
+/// pg_tblspc/: files named by a relfilenode).
+fn max_page_lsn(data: &Path) -> u64 {
+    let mut max = 0;
+    let mut dirs = vec![
+        data.join("base"),
+        data.join("global"),
+        data.join("pg_tblspc"),
+    ];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            let b = std::fs::read(&p).unwrap_or_default();
+            for page in b.as_chunks::<8192>().0 {
+                let hi = u32::from_le_bytes(page[0..4].try_into().unwrap()) as u64;
+                let lo = u32::from_le_bytes(page[4..8].try_into().unwrap()) as u64;
+                max = max.max(hi << 32 | lo);
+            }
+        }
+    }
+    max
+}
+
+fn lsn_text(l: u64) -> String {
+    format!("{:X}/{:08X}", l >> 32, l as u32)
+}
+
+/// P9-27: a standby whose replay evicts pages (a 16-frame pool under a
+/// write-heavy primary), killed (-9) mid-stream: no page on its disk is
+/// newer than pg_control's minRecoveryPoint (xlog.c
+/// UpdateMinRecoveryPoint from FlushBuffer), so after a restart it takes
+/// no connection before replaying past every page it wrote; it then
+/// catches up with the primary, and promotion resets minRecoveryPoint.
+#[test]
+fn standby_min_recovery_point() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "create table m (a int primary key, b text)",
+        "-c",
+        "select pg_create_physical_replication_slot('s1')",
+    ]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(
+        &bin,
+        &ours,
+        "shared_buffers = 128kB\nprimary_slot_name = 's1'\n",
+    );
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ours.psql(&["-At", "-c", "select 1"]) != "1\n" {
+        assert!(Instant::now() < deadline, "primary did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let data = standby.dir.join("data");
+    let nanos = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64
+    };
+    let rounds = std::env::var("FERRO_MINRECOVERY_ROUNDS").map_or(3, |v| v.parse().unwrap());
+    let mut n = 0;
+    for round in 0..rounds {
+        // the primary writes while the standby replays; the kill lands
+        // somewhere in it
+        let (dir, port, b) = (ours.dir.clone(), ours.port, ours.bin.clone());
+        let from = n + 1;
+        n += 15000;
+        let writer = std::thread::spawn(move || {
+            let s = Server {
+                bin: b,
+                dir,
+                port,
+                child: None,
+            };
+            let q = format!(
+                "insert into m select g, repeat('x', 50) from generate_series({from}, {}) g; \
+                 update m set b = 'y' where a % 7 = {}",
+                from + 14999,
+                round % 7
+            );
+            let out = s.psql(&["-c", &q]);
+            // (not ours to stop or remove)
+            std::mem::forget(s);
+            out
+        });
+        std::thread::sleep(Duration::from_millis(300 + nanos() % 1500));
+        let mut child = standby.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let out = writer.join().unwrap();
+        assert!(out.contains("\nUPDATE "), "{out}");
+        let page = max_page_lsn(&data);
+        let control = std::fs::read(data.join("global/pg_control")).unwrap();
+        let min = u64::from_le_bytes(control[144..152].try_into().unwrap());
+        assert!(
+            page <= min,
+            "round {round}: a page at {} on disk, minRecoveryPoint {}",
+            lsn_text(page),
+            lsn_text(min)
+        );
+        // restart: the first connection taken already sees every page's
+        // WAL replayed
+        let _ = std::fs::remove_file(standby.socket());
+        standby.child = Some(spawn_ours(&standby));
+        let q = format!(
+            "select pg_last_wal_replay_lsn() >= '{}'::pg_lsn",
+            lsn_text(page)
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let got = standby.psql(&["-At", "-c", &q]);
+            if !got.starts_with("psql: error") {
+                assert_eq!(got, "t\n", "round {round}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "standby did not start: {got}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let q = "select count(*), sum(a), count(*) filter (where b = 'y') from m";
+    let want = ours.psql(&["-At", "-c", q]);
+    poll_until(&standby, q, &want);
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        "select min_recovery_end_lsn > '0/0' from pg_control_recovery()",
+        "-c",
+        "select pg_promote()",
+        "-c",
+        "select min_recovery_end_lsn, min_recovery_end_timeline from pg_control_recovery()",
+    ]);
+    assert_eq!(got, "t\nt\n0/00000000|0\n");
+}
+
+/// P9-27: unlogged tables have no data on a standby: SELECT and COPY TO
+/// fail like stock's (plancat.c get_relation_info, copyto.c BeginCopyTo,
+/// recovery/001), permanent partitioned tables still copy.
+#[test]
+fn standby_unlogged_relations() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "create unlogged table ultab (a int)",
+        "-c",
+        "create table ulpart (a int) partition by range (a)",
+        "-c",
+        "create unlogged table ulpart_1 partition of ulpart for values from (0) to (10)",
+        "-c",
+        "create table lpart (a int) partition by range (a)",
+        "-c",
+        "create table lpart_1 partition of lpart for values from (0) to (10)",
+        "-c",
+        "insert into lpart values (1)",
+        "-c",
+        "create view ulview as select * from ultab",
+    ]);
+    stop(&bin, &mut ours);
+    let standby = ferro_standby(&bin, &ours, "");
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        "copy ultab to stdout",
+        "-c",
+        "copy ulpart to stdout",
+        "-c",
+        "copy lpart to stdout",
+        "-c",
+        "select * from ultab",
+        "-c",
+        "select count(*) from ulview",
+        "-c",
+        "select * from lpart",
+        "-c",
+        "select pg_is_in_recovery()",
+    ]);
+    assert_eq!(
+        got,
+        "1\n1\nt\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n\
+         DETAIL:  Partition \"ulpart_1\" is an unlogged table in partitioned table \"ulpart\".\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n"
+    );
+}
+
+/// P9-27: synchronous replication (syncrep.c): with
+/// synchronous_standby_names naming a standby that isn't there, a commit
+/// waits (its row invisible to others) until the standby connects; a
+/// cancel ends the wait with stock's WARNING, the commit standing;
+/// pg_stat_replication's sync_priority / sync_state follow FIRST / ANY /
+/// plain lists and '*' across reloads; the check hook's errors match
+/// stock's.
+#[test]
+fn sync_rep_commit_waits() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let tag = next_tag();
+    let stock = Server::start(&bin, true, tag);
+    let mut ours = Server::start(&bin, false, tag);
+    let bad = [
+        "ALTER SYSTEM SET synchronous_standby_names = '0 (s1)'",
+        "ALTER SYSTEM SET synchronous_standby_names = 'FIRST (s1)'",
+        "ALTER SYSTEM SET synchronous_standby_names = '2 (s1'",
+        "ALTER SYSTEM SET synchronous_standby_names = 's1; s2'",
+        "ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (s1, \"s 2\", *)'",
+        "ALTER SYSTEM RESET synchronous_standby_names",
+    ];
+    for q in bad {
+        assert_eq!(ours.psql(&["-c", q]), stock.psql(&["-c", q]), "{q}");
+    }
+    drop(stock);
+    ours.psql(&["-c", "create table s (a int)"]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(&bin, &ours, "");
+    stop(&bin, &mut standby);
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ours.psql(&["-At", "-c", "select 1"]) != "1\n" {
+        assert!(Instant::now() < deadline, "primary did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let set = |v: &str| {
+        let q = format!("alter system set synchronous_standby_names = '{v}'");
+        assert_eq!(
+            ours.psql(&["-At", "-c", &q, "-c", "select pg_reload_conf()"]),
+            "ALTER SYSTEM\nt\n"
+        );
+    };
+    set("standby1");
+    // a commit in the background: it waits for the standby
+    let insert = |n: i32| {
+        let (dir, port, b) = (ours.dir.clone(), ours.port, ours.bin.clone());
+        std::thread::spawn(move || {
+            let s = Server {
+                bin: b,
+                dir,
+                port,
+                child: None,
+            };
+            let out = s.psql(&["-c", &format!("insert into s values ({n})")]);
+            // (not ours to stop or remove)
+            std::mem::forget(s);
+            out
+        })
+    };
+    let w = insert(1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!w.is_finished());
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from s"]), "0\n");
+    // the standby connects: the commit goes through
+    let _ = std::fs::remove_file(standby.socket());
+    standby.child = Some(spawn_ours(&standby));
+    assert_eq!(w.join().unwrap(), "INSERT 0 1\n");
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from s"]), "1\n");
+    let q = "select application_name, sync_priority, sync_state from pg_stat_replication";
+    poll_until(&ours, q, "standby1|1|sync\n");
+    for (v, want) in [
+        ("ANY 1 (other, standby1)", "standby1|1|quorum\n"),
+        ("FIRST 2 (other, STANDBY1)", "standby1|2|sync\n"),
+        ("other, *", "standby1|2|sync\n"),
+        ("other", "standby1|0|async\n"),
+        ("*", "standby1|1|sync\n"),
+    ] {
+        set(v);
+        poll_until(&ours, q, want);
+    }
+    // remote_write / remote_apply commits go through with the standby there
+    let got = ours.psql(&[
+        "-At",
+        "-c",
+        "set synchronous_commit = remote_write",
+        "-c",
+        "insert into s values (2)",
+        "-c",
+        "set synchronous_commit = remote_apply",
+        "-c",
+        "insert into s values (3)",
+    ]);
+    assert_eq!(got, "SET\nINSERT 0 1\nSET\nINSERT 0 1\n");
+    poll_until(&standby, "select count(*) from s", "3\n");
+    // no standby: a cancel ends the wait, the commit stands
+    stop(&bin, &mut standby);
+    let w = insert(4);
+    let pid_q = "select pid from pg_stat_activity where query = 'insert into s values (4)'";
+    poll_until(&ours, &format!("select count(*) from ({pid_q}) p"), "1\n");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            &format!("select pg_cancel_backend(pid) from ({pid_q}) p")
+        ]),
+        "t\n"
+    );
+    assert_eq!(
+        w.join().unwrap(),
+        "INSERT 0 1\n\
+         WARNING:  canceling wait for synchronous replication due to user request\n\
+         DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.\n"
+    );
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from s"]), "4\n");
+    // synchronous_commit = local doesn't wait; emptying the setting
+    // releases the waiters
+    assert_eq!(
+        ours.psql(&[
+            "-At",
+            "-c",
+            "set synchronous_commit = local",
+            "-c",
+            "insert into s values (5)"
+        ]),
+        "SET\nINSERT 0 1\n"
+    );
+    let w = insert(6);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!w.is_finished());
+    set("");
+    assert_eq!(w.join().unwrap(), "INSERT 0 1\n");
+}
+
 /// P9-4c: cascading replication (recovery/004's scenario): primary ->
 /// standby 1 -> standby 2 streams rows, standby 1's pg_stat_replication
 /// follows standby 2; then the primary stops, standby 1 is promoted and

@@ -482,6 +482,13 @@ pub struct LockWait {
     /// Cancels backend `pid` if it is an autovacuum worker; whether it
     /// was one (proc.c ProcSleep's `DS_BLOCKED_BY_AUTOVACUUM` case).
     pub cancel_autovacuum: Option<std::rc::Rc<dyn Fn(i32) -> bool>>,
+    /// A wait for synchronous replication's interrupts: `Some(false)` a
+    /// cancel (taken: `QueryCancelPending = false`), `Some(true)` a
+    /// termination.
+    pub sync_rep_interrupt: Option<std::rc::Rc<dyn Fn() -> Option<bool>>>,
+    /// Sends a WARNING to the client now (after the commit, the
+    /// transaction's own queue is gone).
+    pub notice: Option<std::rc::Rc<dyn Fn(PgError)>>,
 }
 
 /// `VacuumCostDelay` (ms), `VacuumCostLimit`, `VacuumCostPageHit`,
