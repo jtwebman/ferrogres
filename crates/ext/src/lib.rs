@@ -763,6 +763,12 @@ pub struct TriggerData<'a> {
     /// The old row (UPDATE, DELETE) and the new one (INSERT, UPDATE).
     pub old: Option<Vec<Option<Datum>>>,
     pub new: Option<Vec<Option<Datum>>>,
+    /// The `REFERENCING OLD TABLE` / `NEW TABLE` names, with `columns` as
+    /// their row type. The host registers them for the call, so the
+    /// language's queries (`Cx::prepare`, `query`, `execute_oneshot`, ...)
+    /// can read them by name (`SPI_register_trigger_data`).
+    pub old_table: Option<&'a str>,
+    pub new_table: Option<&'a str>,
 }
 
 impl TriggerData<'_> {

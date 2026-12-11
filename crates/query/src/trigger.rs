@@ -1227,6 +1227,8 @@ impl RelTriggers {
                 columns: &columns,
                 old: old.map(|r| ext::host::opt_datums(&pick(r))),
                 new: new.map(|r| ext::host::opt_datums(&pick(r))),
+                old_table: t.row.tgoldtable.as_deref(),
+                new_table: t.row.tgnewtable.as_deref(),
             };
             let depth = session.map(|s| &s.trigger_depth);
             if let Some(d) = depth {

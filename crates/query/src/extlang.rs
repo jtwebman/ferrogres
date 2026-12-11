@@ -216,6 +216,8 @@ impl ProcLanguage for ExtLanguage {
             columns: &columns,
             old: t.old.as_deref().map(ext::host::opt_datums),
             new: t.new.as_deref().map(ext::host::opt_datums),
+            old_table: t.trigger.tgoldtable.as_deref(),
+            new_table: t.trigger.tgnewtable.as_deref(),
         };
         let ecx = ExtCx::language(cx, funcid, &[], TRIGGER);
         let r = lang.trigger(&ecx, &view, &data);

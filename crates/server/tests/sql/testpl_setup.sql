@@ -114,3 +114,22 @@ CREATE PROCEDURE cursor_loop_error() AS 'cursor_loop commit SELECT * FROM test2 
 CREATE PROCEDURE cursor_loop_rollback() AS 'cursor_loop rollback SELECT * FROM test2 ORDER BY x ;; INSERT INTO test1 (a) VALUES ($1)' LANGUAGE testpl;
 CREATE PROCEDURE cursor_loop_alternate() AS 'cursor_loop alternate SELECT * FROM test2 ORDER BY x ;; INSERT INTO test1 (a) VALUES ($1)' LANGUAGE testpl;
 CREATE PROCEDURE cursor_loop_dml() AS 'cursor_loop commit UPDATE test2 SET x = x RETURNING x ;; SELECT $1' LANGUAGE testpl;
+
+-- transition tables
+CREATE TABLE tt_test (i int, v text);
+CREATE FUNCTION tt_new() RETURNS trigger AS $$
+show SELECT count(*) AS n, sum(i) AS s FROM newtab
+show SELECT * FROM newtab ORDER BY i
+$$ LANGUAGE testpl;
+CREATE FUNCTION tt_old() RETURNS trigger AS $$
+show SELECT count(*) AS n FROM oldtab
+$$ LANGUAGE testpl;
+CREATE FUNCTION tt_both() RETURNS trigger AS $$
+show SELECT o.i AS oi, o.v AS ov, n.v AS nv FROM oldtab o JOIN newtab n ON o.i = n.i ORDER BY o.i
+$$ LANGUAGE testpl;
+CREATE FUNCTION tt_plan() RETURNS trigger AS $$
+show_plan SELECT count(*) AS n FROM newtab
+$$ LANGUAGE testpl;
+CREATE FUNCTION tt_missing() RETURNS trigger AS $$
+show SELECT count(*) FROM nosuchtab
+$$ LANGUAGE testpl;
