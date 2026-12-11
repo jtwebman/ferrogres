@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-388 (outer-join nulled UNION ALL whole row), P9-1 (TAP runner). Batch running on the P8-11m merge.
+- In flight: P9-1 (TAP runner).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2455,7 +2455,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a stock test with local tables (UPDATE ... FROM UNION ALL subquery + ss.* in SELECT/RETURNING, Merge Append forced) matches stock.
 
 ### P1-388 UNION ALL subquery's whole row on the nullable side of an outer join prints (,) instead of NULL
-- status: doing (p1-388)
+- status: done (plan/wholerow.rs recipe(): set-op/DISTINCT subqueries and multi-column functions get a placeholder computed at their scan (keeps whole-row marker, EXPLAIN ss.*/u.*) instead of ROW() above the join; scan_whole_rows does it at join levels too (per-member ROW in EXPLAIN VERBOSE); subquery scans compute placeholders, UNION ALL members translate per member; members keep Subquery Scan when the parent's whole row is read (inherit.rs whole_row_attno). Stock test outer_join_wholerow (77 queries))
 - deps: none
 - owns: crates/query (plan/wholerow.rs, plan pullup/appendrel whole-row, setrefs/nulling)
 - do: from P1-387, WRONG RESULT whatever the plan: `SELECT wt.k, ss FROM wt LEFT JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ON wt.k = ss.a` prints `(,)` for unmatched rows where stock prints NULL. plan/wholerow.rs notes the gap: a set-operation subquery keeps its ROW(). Stock: the whole-row Var of the subquery rel carries varnullingrels; when it's expanded per child (adjust_appendrel_attrs) or kept, the outer join nulls the whole value (a nulled whole-row is NULL, not ROW(NULL,...)). Also the related EXPLAIN VERBOSE gap: whole rows of UNION ALL / partitioned parents in join levels computed above the join (ss.* / p.*) instead of per member (ROW(wa.a, wa.b) / p_1.*), and single-table level p.* vs ((p.*)::wp).
@@ -4060,6 +4060,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P1-388: outer-join-nulled UNION ALL/DISTINCT/function whole rows are NULL, not (,) (wrong result).
 - 2026-12-11 P8-11m: plpgsql is an ordinary extension on the public ext API (depends only on errors, ext, parser); old private route deleted.
 - 2026-12-11 P8-11k/l: plpgsql records, triggers, cancel checks and call setup on ext::Cx.
 - 2026-12-11 P1-387: Merge Append over UNION ALL with a whole row above no longer errors ('variable not found' / 'wholerow is NULL').
