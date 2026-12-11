@@ -39,8 +39,7 @@ pub(super) fn import(
 ) -> Result<Option<f64>> {
     // the table's option overrides the server's
     let on = (t.server.options.iter().chain(&t.options))
-        .filter(|(k, _)| k == "import_stats")
-        .last()
+        .rfind(|(k, _)| k == "import_stats")
         .is_some_and(|(k, v)| option::def_bool(k, v).unwrap_or(false));
     if !on {
         return Ok(None);
