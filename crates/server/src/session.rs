@@ -100,6 +100,8 @@ impl Session {
         let db = catalog.db.oid;
         let mut query = query::Session::new(pid);
         query.proc_number = proc;
+        let f = flags.clone();
+        query.set_cancel_check(Arc::new(move || f.cancel.load(Ordering::Relaxed)));
         query
             .auth_role
             .set(catalog.authid_by_name(user).map_or(0, |a| a.oid));

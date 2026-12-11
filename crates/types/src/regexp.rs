@@ -31,6 +31,20 @@ pub struct RegexCache {
     /// A SQL_ASCII database: a byte is a character (P1-350f). Set by the
     /// session; part of the cache key.
     pub bytes: bool,
+    /// True once the statement should stop (`CHECK_FOR_INTERRUPTS`); set
+    /// by the session. The regex engine polls it while compiling and matching.
+    pub cancel: Cancel,
+}
+
+/// A session's cancel check; `None` never cancels.
+pub type Cancel = Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>;
+
+/// The error a canceled statement fails with (`ProcessInterrupts`).
+pub fn canceled() -> PgError {
+    error!(
+        sqlstate::QUERY_CANCELED,
+        "canceling statement due to user request"
+    )
 }
 
 /// The regex ctype of a builtin-provider locale (`pg_locale_builtin.c`
@@ -120,13 +134,19 @@ impl RegexCache {
             }
             return Ok(&self.res[0].re);
         }
-        let re = Regex::with_ctype(&wchars(pat, self.bytes), cflags, self.ct).map_err(|e| {
-            error!(
-                sqlstate::INVALID_REGULAR_EXPRESSION,
-                "invalid regular expression: %s",
-                e.message()
-            )
-        })?;
+        let cancel = self.cancel.as_deref().map(|f| f as regex::CancelFn);
+        let re = Regex::compile_cancel(&wchars(pat, self.bytes), cflags, self.ct, cancel).map_err(
+            |e| {
+                if e == regex::Error::Canceled {
+                    return canceled();
+                }
+                error!(
+                    sqlstate::INVALID_REGULAR_EXPRESSION,
+                    "invalid regular expression: %s",
+                    e.message()
+                )
+            },
+        )?;
         self.res.truncate(MAX_CACHED_RES - 1);
         self.res.insert(
             0,
@@ -182,6 +202,9 @@ fn wchars(s: &[u8], bytes: bool) -> Vec<Chr> {
 }
 
 fn exec_failed(e: regex::Error) -> PgError {
+    if e == regex::Error::Canceled {
+        return canceled();
+    }
     error!(
         sqlstate::INVALID_REGULAR_EXPRESSION,
         "regular expression failed: %s",
@@ -190,9 +213,25 @@ fn exec_failed(e: regex::Error) -> PgError {
 }
 
 /// `RE_wchar_execute`: match from `start`, returning `nmatch` locations.
-fn wexec(re: &Regex, data: &[Chr], start: usize, nmatch: usize) -> Result<Option<Vec<RegMatch>>> {
+fn wexec(
+    re: &Regex,
+    cancel: &Cancel,
+    data: &[Chr],
+    start: usize,
+    nmatch: usize,
+) -> Result<Option<Vec<RegMatch>>> {
+    if cancel.as_ref().is_some_and(|c| c()) {
+        return Err(canceled());
+    }
     let mut pm = vec![RegMatch::UNSET; nmatch];
-    match re.exec(data, start, &mut pm, 0, None) {
+    match re.exec_cancel(
+        data,
+        start,
+        &mut pm,
+        0,
+        None,
+        cancel.as_deref().map(|f| f as regex::CancelFn),
+    ) {
         Ok(true) => Ok(Some(pm)),
         Ok(false) => Ok(None),
         Err(e) => Err(exec_failed(e)),
@@ -207,8 +246,9 @@ pub fn re_compile_and_execute(
     cflags: i32,
 ) -> Result<bool> {
     let bytes = cache.bytes;
+    let cancel = cache.cancel.clone();
     let re = cache.compile(pat, cflags | REG_NOSUB)?;
-    Ok(wexec(re, &wchars(dat, bytes), 0, 0)?.is_some())
+    Ok(wexec(re, &cancel, &wchars(dat, bytes), 0, 0)?.is_some())
 }
 
 /// `parse_re_flags`: (compile flags, global).
@@ -302,9 +342,10 @@ pub fn texticregexeq(cache: &mut RegexCache, s: &[u8], p: &[u8]) -> Result<bool>
 /// the whole match if there is none; NULL if no match.
 pub fn textregexsubstr(cache: &mut RegexCache, s: &[u8], p: &[u8]) -> Result<Option<Vec<u8>>> {
     let bytes = cache.bytes;
+    let cancel = cache.cancel.clone();
     let re = cache.compile(p, REG_ADVANCED)?;
     let (data, offs) = mb2wchar(s, bytes);
-    let Some(pm) = wexec(re, &data, 0, 2)? else {
+    let Some(pm) = wexec(re, &cancel, &data, 0, 2)? else {
         return Ok(None);
     };
     let m = if re.nsub() > 0 { pm[1] } else { pm[0] };
@@ -395,12 +436,13 @@ pub fn replace_text_regexp(
         cflags |= REG_NOSUB;
         nmatch = 1;
     }
+    let cancel = cache.cancel.clone();
     let re = cache.compile(pat, cflags)?;
     let mut out = Vec::with_capacity(src.len());
     let mut data_pos = 0;
     let mut nmatches = 0;
     while search_start <= data.len() {
-        let Some(pm) = wexec(re, &data, search_start, nmatch)? else {
+        let Some(pm) = wexec(re, &cancel, &data, search_start, nmatch)? else {
             break;
         };
         let (so, eo) = (pm[0].so as usize, pm[0].eo as usize);
@@ -511,6 +553,7 @@ fn setup_matches(
     } else {
         cflags | REG_NOSUB
     };
+    let cancel = cache.cancel.clone();
     let re = cache.compile(pat, cflags)?;
     let (npatterns, pmatch_len, use_sub) = if use_subpatterns && re.nsub() > 0 {
         (re.nsub(), re.nsub() + 1, true)
@@ -524,7 +567,7 @@ fn setup_matches(
         offs,
     };
     let mut prev_match_end = 0;
-    while let Some(pm) = wexec(re, &data, start_search, pmatch_len)? {
+    while let Some(pm) = wexec(re, &cancel, &data, start_search, pmatch_len)? {
         if !ignore_degenerate || ((pm[0].so as usize) < wide_len && pm[0].eo > prev_match_end) {
             if m.locs.len() + npatterns * 2 + 1 > (1 << 28) - 1 {
                 return Err(error!(

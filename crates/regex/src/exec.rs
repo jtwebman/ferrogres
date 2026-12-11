@@ -24,6 +24,17 @@ pub(crate) struct Vars<'a> {
     lblastcss: Vec<Option<usize>>,
     lblastcp: Vec<Option<usize>>,
     depth: usize,
+    cancel: Option<CancelFn<'a>>,
+}
+
+impl Vars<'_> {
+    /// `INTERRUPT`: fail once the caller's cancel check is set.
+    pub fn interrupt(&self) -> R<()> {
+        match self.cancel {
+            Some(c) if c() => Err(Error::Canceled),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Vars<'_> {
@@ -46,6 +57,7 @@ pub(crate) fn exec(
     pmatch: &mut [RegMatch],
     eflags: i32,
     details: Option<&mut RegMatch>,
+    cancel: Option<CancelFn>,
 ) -> R<bool> {
     if search_start > string.len() {
         return Ok(false);
@@ -80,6 +92,7 @@ pub(crate) fn exec(
         lblastcss: vec![None; re.lacons.len()],
         lblastcp: vec![None; re.lacons.len()],
         depth: 0,
+        cancel,
     };
     let root = &re.tree[re.root];
     let ok = if backref {
@@ -307,6 +320,7 @@ fn sub_shortest(v: &mut Vars, t: usize, start: usize, min: usize, max: usize) ->
 /// proposed match `begin..end` of node `t` (whose DFA already accepted
 /// it). `Ok(false)` is REG_NOMATCH.
 fn cdissect(v: &mut Vars, t: usize, begin: usize, end: usize) -> R<bool> {
+    v.interrupt()?;
     if v.depth >= MAX_EXEC_DEPTH {
         return Err(Error::ETooBig);
     }

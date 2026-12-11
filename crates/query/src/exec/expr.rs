@@ -592,6 +592,12 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     if let Some(n) = super::funcs::regex_native(&p.prosrc) {
         return Ok((Impl::Native(n), p.proisstrict));
     }
+    // long loops that poll for cancel (CHECK_FOR_INTERRUPTS)
+    if matches!(p.prosrc.as_str(), "repeat" | "replace_text")
+        && let Some(n) = super::funcs::native(&p.prosrc)
+    {
+        return Ok((Impl::Native(n), p.proisstrict));
+    }
     // case mapping depends on the call's collation
     if matches!(
         p.prosrc.as_str(),

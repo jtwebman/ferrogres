@@ -221,9 +221,24 @@ pub fn chr(arg: i32) -> Result<Vec<u8>> {
 }
 
 pub fn repeat(s: &[u8], count: i32) -> Result<Vec<u8>> {
+    repeat_cancel(s, count, &|| false)
+}
+
+/// `repeat` (oracle_compat.c `repeat`) that polls `cancel` between copies
+/// (`CHECK_FOR_INTERRUPTS`).
+pub fn repeat_cancel(s: &[u8], count: i32, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     let count = count.max(0);
     check_alloc(count as i64 * s.len() as i64)?;
-    Ok(s.repeat(count as usize))
+    let mut out = Vec::with_capacity(count as usize * s.len());
+    // poll about every 1 MB copied
+    let per_poll = (1 << 20) / s.len().max(1) + 1;
+    for i in 0..count as usize {
+        if i.is_multiple_of(per_poll) && cancel() {
+            return Err(crate::regexp::canceled());
+        }
+        out.extend_from_slice(s);
+    }
+    Ok(out)
 }
 
 // varlena.c
@@ -399,13 +414,30 @@ pub fn replace_text_coll(
     to: &[u8],
     eq: Option<crate::CollEq>,
 ) -> Result<Vec<u8>> {
+    replace_text_cancel(s, from, to, eq, &|| false)
+}
+
+/// [`replace_text_coll`] polling `cancel` every few thousand matches
+/// (`CHECK_FOR_INTERRUPTS` in `replace_text`).
+pub fn replace_text_cancel(
+    s: &[u8],
+    from: &[u8],
+    to: &[u8],
+    eq: Option<crate::CollEq>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u8>> {
     if from.is_empty() {
         return Ok(s.to_vec());
     }
     let mut r = Vec::with_capacity(s.len());
     let mut at = 0;
+    let mut n_matches = 0u32;
     // enlargeStringInfo's limit on each append
     while let Some((i, n)) = find_coll(s, from, at, eq, true) {
+        n_matches = n_matches.wrapping_add(1);
+        if n_matches.is_multiple_of(4096) && cancel() {
+            return Err(crate::regexp::canceled());
+        }
         crate::array::enlarge_string_info(r.len(), i - at)?;
         r.extend_from_slice(&s[at..i]);
         crate::array::enlarge_string_info(r.len(), to.len())?;

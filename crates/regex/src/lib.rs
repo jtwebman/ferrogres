@@ -38,6 +38,8 @@ mod nfa;
 mod prefix;
 
 pub use prefix::Prefix;
+/// A cancel check: true once the caller wants the operation to stop.
+pub type CancelFn<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// A character: a code point, `pg_wchar`.
 pub type Chr = u32;
@@ -102,6 +104,8 @@ pub enum Error {
     BadOpt = 18,
     ETooBig = 19,
     EColors = 20,
+    /// The caller's cancel check went true (`INTERRUPT`/`CHECK_FOR_INTERRUPTS`).
+    Canceled = 100,
 }
 
 impl Error {
@@ -130,6 +134,7 @@ impl Error {
             Error::BadOpt => "invalid embedded option",
             Error::ETooBig => "regular expression is too complex",
             Error::EColors => "too many colors",
+            Error::Canceled => "operation canceled",
         }
     }
 }
@@ -192,10 +197,21 @@ impl Regex {
 
     /// `pg_regcomp` under a collation's character classification.
     pub fn with_ctype(pattern: &[Chr], cflags: i32, ct: Ctype) -> Result<Regex, Error> {
+        Regex::compile_cancel(pattern, cflags, ct, None)
+    }
+
+    /// [`Regex::with_ctype`] that fails with [`Error::Canceled`] once
+    /// `cancel` returns true.
+    pub fn compile_cancel(
+        pattern: &[Chr],
+        cflags: i32,
+        ct: Ctype,
+        cancel: Option<CancelFn>,
+    ) -> Result<Regex, Error> {
         if pattern.len() > LONG_PATTERN {
-            on_big_stack(|| comp::compile(pattern, cflags, ct))
+            on_big_stack(|| comp::compile(pattern, cflags, ct, cancel))
         } else {
-            comp::compile(pattern, cflags, ct)
+            comp::compile(pattern, cflags, ct, cancel)
         }
     }
 
@@ -222,10 +238,24 @@ impl Regex {
         eflags: i32,
         details: Option<&mut RegMatch>,
     ) -> Result<bool, Error> {
+        self.exec_cancel(string, search_start, pmatch, eflags, details, None)
+    }
+
+    /// [`Regex::exec`] that fails with [`Error::Canceled`] once `cancel`
+    /// goes true (checked where upstream calls `INTERRUPT`).
+    pub fn exec_cancel(
+        &self,
+        string: &[Chr],
+        search_start: usize,
+        pmatch: &mut [RegMatch],
+        eflags: i32,
+        details: Option<&mut RegMatch>,
+        cancel: Option<CancelFn>,
+    ) -> Result<bool, Error> {
         if self.deep {
-            on_big_stack(|| exec::exec(self, string, search_start, pmatch, eflags, details))
+            on_big_stack(|| exec::exec(self, string, search_start, pmatch, eflags, details, cancel))
         } else {
-            exec::exec(self, string, search_start, pmatch, eflags, details)
+            exec::exec(self, string, search_start, pmatch, eflags, details, cancel)
         }
     }
 

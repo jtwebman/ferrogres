@@ -1591,6 +1591,18 @@ pub fn string_to_array_coll(
     null: Option<&[u8]>,
     eq: Option<crate::CollEq>,
 ) -> Array {
+    string_to_array_cancel(s, sep, null, eq, &|| false).expect("never canceled")
+}
+
+/// [`string_to_array_coll`] polling `cancel` every few thousand fields
+/// (`CHECK_FOR_INTERRUPTS` in `split_text`).
+pub fn string_to_array_cancel(
+    s: &[u8],
+    sep: Option<&[u8]>,
+    null: Option<&[u8]>,
+    eq: Option<crate::CollEq>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Array> {
     let mut fields: Vec<&[u8]> = Vec::new();
     if !s.is_empty() {
         match sep {
@@ -1598,6 +1610,9 @@ pub fn string_to_array_coll(
             Some(sep) => {
                 let mut start = 0;
                 while let Some((p, n)) = crate::strfuncs::find_coll(s, sep, start, eq, true) {
+                    if fields.len() % 4096 == 4095 && cancel() {
+                        return Err(crate::regexp::canceled());
+                    }
                     fields.push(&s[start..p]);
                     start = p + n;
                 }
@@ -1623,7 +1638,7 @@ pub fn string_to_array_coll(
             (!is_null).then(|| Datum::from_bytes(f))
         })
         .collect();
-    Array::from_items(typoid::TEXT, items)
+    Ok(Array::from_items(typoid::TEXT, items))
 }
 
 /// `array_to_text_internal`: elements' text joined by `sep`, NULLs left

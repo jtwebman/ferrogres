@@ -308,6 +308,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Set(|cx, a| generate_series_ts(cx, a, true))
         }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
+        "repeat" => Scalar(repeat),
+        "replace_text" => Scalar(replace_text),
         "show_all_settings" => Set(show_all_settings),
         // multixactfuncs.c pg_get_multixact_members
         "pg_get_multixact_members" => Set(|cx, a| {
@@ -1251,6 +1253,43 @@ pub fn io_out(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     Ok(Some(text(s.into_bytes())))
 }
 
+/// `CHECK_FOR_INTERRUPTS` for a long builtin: true once the statement is
+/// canceled (never outside a running statement).
+pub(super) fn canceled<'a>(cx: &'a FnCx) -> impl Fn() -> bool + 'a {
+    move || {
+        cx.env()
+            .is_ok_and(|e| e.cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// `repeat` (oracle_compat.c): polls for cancel while copying.
+fn repeat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let (Some(s), Some(n)) = (&a[0], &a[1]) else {
+        return Ok(None);
+    };
+    types::repeat_cancel(s.as_bytes(), n.as_i32(), &canceled(cx)).map(|r| Some(text(r)))
+}
+
+/// `replace` (varlena.c `replace_text`): polls for cancel every few
+/// thousand matches; compares under the call's collation if it is
+/// nondeterministic.
+fn replace_text(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let (Some(s), Some(from), Some(to)) = (&a[0], &a[1], &a[2]) else {
+        return Ok(None);
+    };
+    let coll = cx.io.cat.icu_collator(cx.collation).filter(|c| !c.1);
+    let eq = |a: &[u8], b: &[u8]| {
+        coll.as_ref()
+            .unwrap()
+            .0
+            .compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+            .is_eq()
+    };
+    let eq: Option<types::CollEq> = coll.is_some().then_some(&eq);
+    let (s, from, to) = (s.as_bytes(), from.as_bytes(), to.as_bytes());
+    types::replace_text_cancel(s, from, to, eq, &canceled(cx)).map(|r| Some(text(r)))
+}
+
 fn text(b: Vec<u8>) -> Datum {
     Datum::from_bytes(b)
 }
@@ -1497,7 +1536,7 @@ fn show_all_settings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 
 /// `string_to_table(str, sep [, null_str])` (varlena.c `split_text`): a
 /// NULL `sep` splits into characters, an empty one returns `str` whole.
-fn text_to_table(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+fn text_to_table(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let Some(s) = &a[0] else {
         return Ok(Box::new(std::iter::empty()));
     };
@@ -1514,7 +1553,11 @@ fn text_to_table(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
                 fields.push(s);
             } else {
                 let mut start = 0;
+                let cancel = canceled(cx);
                 while let Some(p) = find(&s[start..], sep) {
+                    if fields.len() % 4096 == 4095 && cancel() {
+                        return Err(types::regexp::canceled());
+                    }
                     fields.push(&s[start..start + p]);
                     start += p + sep.len();
                 }

@@ -312,7 +312,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     == std::cmp::Ordering::Equal
             };
             let eq: Option<types::CollEq> = coll.is_some().then_some(&eq);
-            let r = arr::string_to_array_coll(s.as_bytes(), sep, null, eq);
+            let r = arr::string_to_array_cancel(
+                s.as_bytes(),
+                sep,
+                null,
+                eq,
+                &super::funcs::canceled(cx),
+            )?;
             out(r, &elem_info(cx.io.cat, TEXT)?)
         }),
         "array_fill" | "array_fill_with_lower_bounds" => Scalar(array_fill),
