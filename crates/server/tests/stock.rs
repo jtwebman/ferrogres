@@ -4116,8 +4116,7 @@ fn initdb_with_ours() {
     };
     let dir = PathBuf::from(format!("/tmp/fgst-{}-{}i", std::process::id(), next_tag()));
     let _ = std::fs::remove_dir_all(&dir);
-    // an install whose `postgres` is ours (initdb runs the one next to it),
-    // but for the version and configuration checks
+    // an install whose `postgres` is ours (initdb runs the one next to it)
     let inst = dir.join("inst");
     std::fs::create_dir_all(inst.join("bin")).unwrap();
     let stock_root = bin.parent().unwrap();
@@ -4126,8 +4125,7 @@ fn initdb_with_ours() {
     }
     std::fs::copy(bin.join("initdb"), inst.join("bin/initdb")).unwrap();
     let wrapper = format!(
-        "#!/bin/sh\ncase \"$1\" in -V|--version|--check|--describe-config|-C) exec \"{}\" \"$@\" ;; esac\nexec \"{}\" \"$@\"\n",
-        bin.join("postgres").display(),
+        "#!/bin/sh\nexec \"{}\" \"$@\"\n",
         env!("CARGO_BIN_EXE_ferrogres")
     );
     std::fs::write(inst.join("bin/postgres"), wrapper).unwrap();
@@ -4155,6 +4153,14 @@ fn initdb_with_ours() {
     let (ours, stock) = (dir.join("ours"), dir.join("stock"));
     initdb(&inst.join("bin/initdb"), &ours);
     initdb(&bin.join("initdb"), &stock);
+    catalogs_equal(&bin, &stock, &ours);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stock's single-user backend reads both data folders: the same catalogs
+/// (per-catalog row counts, key columns of pg_class, pg_attribute and
+/// pg_proc in template1) and a clean amcheck on every catalog of `ours`.
+fn catalogs_equal(bin: &Path, stock: &Path, ours: &Path) {
     // stock's single-user backend: the values printed, in order
     let single = |data: &Path, db: &str, sql: &str| -> String {
         let mut c = Command::new(bin.join("postgres"))
@@ -4207,7 +4213,98 @@ fn initdb_with_ours() {
         let out = single(&ours, db, amcheck);
         assert!(out.starts_with("0\n"), "{db}: {out}");
     }
+}
+
+/// P9-7b: our own `initdb` binary (next to `ferrogres`) prints stock's text,
+/// writes stock's config files byte for byte (both runs pass -A trust: with
+/// no -A ours defaults host auth to scram-sha-256), makes the same catalogs,
+/// and stock's backend opens the folder.
+#[test]
+fn own_initdb() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let initdb = own_initdb_binary();
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}o", std::process::id(), next_tag()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |exe: &Path, data: &Path| {
+        let o = Command::new(exe)
+            .arg("-D")
+            .arg(data)
+            .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
+            .args(["-E", "UTF8", "--locale=C"])
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "initdb: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).replace(data.to_str().unwrap(), "DATA")
+    };
+    let (ours, stock) = (dir.join("ours"), dir.join("stock"));
+    let (a, b) = (run(&bin.join("initdb"), &stock), run(&initdb, &ours));
+    assert!(a == b, "{}", first_diff(&a, &b));
+    for f in [
+        "postgresql.conf",
+        "pg_hba.conf",
+        "pg_ident.conf",
+        "pg_hosts.conf",
+        "postgresql.auto.conf",
+        "PG_VERSION",
+        "base/1/PG_VERSION",
+    ] {
+        let (x, y) = (
+            std::fs::read_to_string(stock.join(f)).unwrap(),
+            std::fs::read_to_string(ours.join(f)).unwrap(),
+        );
+        assert!(x == y, "{f}: {}", first_diff(&x, &y));
+    }
+    catalogs_equal(&bin, &stock, &ours);
+    // the default: trust for local, scram-sha-256 for host lines, no md5
+    let d = dir.join("default");
+    let o = Command::new(&initdb)
+        .arg("-D")
+        .arg(&d)
+        .arg("-N")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let hba = std::fs::read_to_string(d.join("pg_hba.conf")).unwrap();
+    assert!(
+        hba.contains("127.0.0.1/32            scram-sha-256"),
+        "{hba}"
+    );
+    assert!(
+        !hba.lines()
+            .any(|l| !l.starts_with('#') && l.contains("md5"))
+    );
+    let o = Command::new(&initdb)
+        .arg("-D")
+        .arg(dir.join("md5"))
+        .args(["-A", "md5", "--pwfile=/dev/null"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("md5 authentication is not supported"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Our `initdb`, built on demand into the profile directory of the
+/// `ferrogres` this test runs against (initdb finds the server next to itself).
+fn own_initdb_binary() -> PathBuf {
+    let server = Path::new(env!("CARGO_BIN_EXE_ferrogres"));
+    let dir = server.parent().unwrap();
+    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()));
+    cmd.args(["build", "-q", "-p", "initdb"]);
+    if dir.file_name().is_some_and(|p| p == "release") {
+        cmd.arg("--release");
+    }
+    assert!(cmd.status().unwrap().success(), "cargo build -p initdb");
+    dir.join("initdb")
 }
 
 /// Writes through ferrogres, a fast shutdown (SIGINT), then stock opens the
