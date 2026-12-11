@@ -12131,6 +12131,77 @@ fn wal_archive_command() {
     );
 }
 
+/// P9-6a: logical decoding at wal_level = logical: a test_decoding slot's
+/// changes for a mixed workload (inserts, updates with and without a key
+/// change, deletes, REPLICA IDENTITY FULL, TRUNCATE, subtransactions, DDL
+/// in between, a rolled back transaction) and pg_logical_emit_message
+/// (transactional and not) read the same as stock's.
+#[test]
+fn logical_decoding_test_decoding() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut stock = Server::start(&bin, true, next_tag());
+    let mut ours = Server::start(&bin, false, next_tag());
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = logical\nmax_replication_slots = 4\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+    }
+    let sql = "\
+        select 'init' from pg_create_logical_replication_slot('s', 'test_decoding');\n\
+        create table t (id int primary key, v text, n numeric);\n\
+        insert into t values (1, 'a''b', 1.5), (2, null, 2);\n\
+        update t set v = 'x' where id = 1;\n\
+        update t set id = 3 where id = 2;\n\
+        delete from t where id = 1;\n\
+        create table f (a int, b bool, c bit(3));\n\
+        alter table f replica identity full;\n\
+        insert into f values (1, true, B'101');\n\
+        update f set a = 2;\n\
+        delete from f;\n\
+        create table nokey (a int);\n\
+        insert into nokey values (1);\n\
+        update nokey set a = 2;\n\
+        delete from nokey;\n\
+        begin;\n\
+        insert into t values (10, 'top', 0);\n\
+        savepoint a;\n\
+        insert into t values (11, 'sub', 0);\n\
+        rollback to a;\n\
+        savepoint b;\n\
+        insert into t values (12, 'sub2', 0);\n\
+        release b;\n\
+        alter table t add column extra int default 7;\n\
+        insert into t values (13, 'ddl', 0, 8);\n\
+        commit;\n\
+        begin; insert into t values (20, 'gone', 0); rollback;\n\
+        truncate t, f;\n\
+        truncate nokey restart identity cascade;\n\
+        select 'msg' from pg_logical_emit_message(false, 'p', 'not tx');\n\
+        begin; select 'msg' from pg_logical_emit_message(true, 'p', 'tx'); insert into nokey values (5); commit;\n\
+        select data from pg_logical_slot_peek_changes('s', null, null, 'include-xids', '0');\n\
+        select count(*) from pg_logical_slot_get_changes('s', null, 2, 'include-xids', '0');\n\
+        select data from pg_logical_slot_get_changes('s', null, null, 'include-xids', '0', 'skip-empty-xacts', '1');\n\
+        select data from pg_logical_slot_get_changes('s', null, null);\n\
+        select pg_logical_emit_message(true, 'p', 'x') > '0/0';\n\
+        select slot_name, plugin, slot_type, active, catalog_xmin is not null, confirmed_flush_lsn is not null from pg_replication_slots;\n\
+        select pg_drop_replication_slot('s');\n";
+    let run = |s: &Server| {
+        let f = s.dir.join("logical.sql");
+        std::fs::write(&f, sql).unwrap();
+        s.psql(&["-At", "-f", f.to_str().unwrap()])
+    };
+    let want = run(&stock);
+    let got = run(&ours);
+    assert!(want.contains("table public.t: UPDATE: old-key: id[integer]:2 new-tuple:"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P9-4a: a stock standby streams from our primary. Our cleanly stopped
 /// folder, copied, becomes the standby (standby.signal, primary_conninfo,
 /// primary_slot_name); rows written on ours show up there;
