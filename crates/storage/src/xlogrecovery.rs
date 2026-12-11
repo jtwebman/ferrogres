@@ -808,11 +808,14 @@ pub fn recover(
     if control.state == crate::control::DbState::Shutdowned {
         return Ok(None);
     }
-    log(report!(
-        Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        "database system was not properly shut down; automatic recovery in progress"
-    ));
+    let mut backup = crate::backup::BackupEnd::from_control(&control.raw);
+    if !backup.pending() {
+        log(report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "database system was not properly shut down; automatic recovery in progress"
+        ));
+    }
     let mut wal = xlog::Wal::new(smgr, &control.raw)?;
     wal.set_state(smgr, xlog::DB_IN_CRASH_RECOVERY)?;
     let mut reader = Reader::new(smgr, &control);
@@ -907,6 +910,7 @@ pub fn recover(
         }
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
+        backup.replayed(&r, log);
         (prev, last) = (Some(r.lsn), r.lsn);
         pos = if r.rmid == RM_XLOG_ID && r.op() == 0x40 {
             // XLOG_SWITCH: the rest of the segment is unused.
@@ -931,6 +935,7 @@ pub fn recover(
             "redo is not required"
         ));
     }
+    backup.check_end()?;
     redo.finish()?;
     // The end-of-recovery checkpoint's CheckPointTwoPhase: startup
     // restores the prepared transactions from their files.
@@ -951,6 +956,9 @@ pub fn recover(
     };
     let mut wal = wal.at(smgr, end, last)?;
     wal.settings = settings;
+    // crash recovery recovers to the end of WAL: minRecoveryPoint and
+    // the backup's start and end go
+    wal.control[144..180].fill(0);
     if let Some(p) = redo.params {
         // xlog_redo's ControlFile update for XLOG_PARAMETER_CHANGE: from
         // `wal_level` (offset 180) on, booleans in their first byte.

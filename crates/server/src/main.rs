@@ -889,6 +889,7 @@ fn startup(
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc, log);
     let recovery = walreceiver::signal_file(data_dir);
+    storage::backup::read_backup_label(&storage::Smgr::new(data_dir), &mut |m| log(&m))?;
     let cluster = Arc::new(match recovery {
         Some(standby) => Cluster::open_recovery(data_dir, wal, nbuffers, standby)?,
         None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,

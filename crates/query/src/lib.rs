@@ -347,6 +347,8 @@ pub struct Session {
     pub(crate) regex: RefCell<types::regexp::RegexCache>,
     /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
     pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
+    /// The running low-level backup (`pg_backup_start`), if any.
+    pub backup: RefCell<exec::backupfuncs::SessionBackup>,
     /// The large-object descriptors of the running transaction (be-fsstubs.c
     /// `cookies`).
     pub(crate) lo: RefCell<exec::lofuncs::LoState>,
