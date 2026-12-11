@@ -676,6 +676,7 @@ fn exec_command<S: Read + Write>(
                         "cannot use a logical replication slot for physical replication"
                     ));
                 }
+                log_acquired(c, s, false, n);
             }
             let r = start_replication(c, s, slot.as_deref(), start, timeline);
             if let Some(n) = &slot {
@@ -916,6 +917,28 @@ fn alter_slot(s: &Sender, name: &str, options: &[(String, OptVal)]) -> Result<()
     r
 }
 
+/// slot.c `ReplicationSlotAcquire`'s report in a walsender.
+fn log_acquired<S: Read + Write>(c: &Conn<S>, s: &Sender, logical: bool, name: &str) {
+    let mut e = match logical {
+        true => report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "acquired logical replication slot \"%s\"",
+            name
+        ),
+        false => report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "acquired physical replication slot \"%s\"",
+            name
+        ),
+    };
+    if !s.guc.bool("log_replication_commands") {
+        e.severity = errors::Severity::Debug1;
+    }
+    c.log.log(&e);
+}
+
 /// `StartLogicalReplication`: the slot's plugin output as XLogData from
 /// `start` (or its `confirmed_flush`) on, until the client ends the copy.
 fn start_logical<S: Read + Write>(
@@ -934,6 +957,7 @@ fn start_logical<S: Read + Write>(
             "cannot use physical replication slot for logical decoding"
         ));
     }
+    log_acquired(c, s, true, slot);
     if sl.database() != sess.catalog.db.oid {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,

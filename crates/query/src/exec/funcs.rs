@@ -2155,6 +2155,21 @@ enum Signal {
     Denied(&'static str, Vec<errors::Arg>),
 }
 
+/// An auxiliary process (no `BackendPidGetProc` entry); walsenders,
+/// autovacuum and logical replication workers are backends.
+fn auxiliary(aux: &str) -> bool {
+    matches!(
+        aux,
+        "archiver"
+            | "bgwriter"
+            | "checkpointer"
+            | "startup"
+            | "walreceiver"
+            | "walsummarizer"
+            | "walwriter"
+    )
+}
+
 /// pg_authid.dat ROLE_PG_SIGNAL_BACKEND.
 const ROLE_PG_SIGNAL_BACKEND: Oid = 4200;
 
@@ -2163,7 +2178,7 @@ fn signal_backend(cx: &FnCx, pid: i32, sig: crate::Sig) -> Result<Signal> {
     let env = cx.env()?;
     let cancel = sig == crate::Sig::Cancel;
     let target = (env.session.stats_hub.as_ref())
-        .and_then(|h| (h.backends().into_iter()).find(|(p, b)| *p == pid && b.aux.is_empty()))
+        .and_then(|h| (h.backends().into_iter()).find(|(p, b)| *p == pid && !auxiliary(b.aux)))
         .map(|(_, b)| b.user);
     let Some(target) = target else {
         env.session.notices.borrow_mut().push(errors::report!(
