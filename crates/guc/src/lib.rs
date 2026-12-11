@@ -18,7 +18,7 @@ mod value;
 pub use file::{
     ConfigItem, FileSetting, absolute_location, deescape_quoted_string, parse_config_file,
 };
-pub use hooks::{HookErr, split_guc_list, split_identifier_string};
+pub use hooks::{HookErr, parse_strtou64, split_guc_list, split_identifier_string};
 pub use value::{parse_int, parse_real, unit_name};
 
 use errors::{Msg, PgError, Severity, args, error, sqlstate};

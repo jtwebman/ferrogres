@@ -289,9 +289,8 @@ impl CommitTs {
 
 impl crate::Cluster {
     /// `track_commit_timestamp` as the server starts with it (xlog.c
-    /// `CompleteCommitTsInitialization` and `XLogReportParameters`): on
-    /// activates `pg_commit_ts`, off removes it; a change from what
-    /// `pg_control` says is logged (`XLOG_PARAMETER_CHANGE`) and recorded.
+    /// `CompleteCommitTsInitialization`): on activates `pg_commit_ts`, off
+    /// removes it. [`Cluster::report_parameters`] records the change.
     pub fn set_track_commit_timestamp(&self, on: bool) -> Result<()> {
         if on {
             self.commit_ts
@@ -299,11 +298,16 @@ impl crate::Cluster {
         } else {
             self.commit_ts.deactivate(&self.smgr);
         }
-        if (self.control.raw[crate::xlog::CONTROL_TRACK_COMMIT_TS] != 0) == on {
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    /// xlog.c `XLogReportParameters` at startup: `[wal_level (0 minimal,
+    /// 1 replica, 2 logical), wal_log_hints, max_connections,
+    /// max_worker_processes, max_wal_senders, max_prepared_transactions,
+    /// max_locks_per_transaction, track_commit_timestamp]`.
+    pub fn report_parameters(&self, p: [u32; 8]) -> Result<()> {
         self.buffers
-            .with_wal(true, |w, smgr| w.report_track_commit_ts(smgr, on))
+            .with_wal(true, |w, smgr| w.report_parameters(smgr, p))
     }
 
     /// commit_ts.c `TruncateCommitTs` after `AdvanceOldestCommitTsXid`

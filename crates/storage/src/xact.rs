@@ -783,6 +783,11 @@ impl Cluster {
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
+        // xlog.c ShutdownXLOG: with archiving, the last segment is switched
+        // out so that every record gets archived
+        if self.buffers.wal_settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_OFF {
+            self.buffers.with_wal(true, |w, smgr| w.switch(smgr))?;
+        }
         let mut st = self.transam.lock();
         let live = st.running.iter().filter(|p| !p.prepared).count();
         if live > 0 {

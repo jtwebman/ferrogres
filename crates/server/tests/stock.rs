@@ -12845,6 +12845,492 @@ fn low_level_backup() {
     }
 }
 
+/// P9-5b: point-in-time recovery from a cold copy of our primary and its
+/// WAL archive (restore_command), to a restore point, an xid (inclusive
+/// and not), a time and an LSN (inclusive and not), with the promote,
+/// pause (resume promotes) and shutdown actions; rows, the new timeline's
+/// history file and stock's log lines; a target never reached is FATAL.
+#[test]
+fn pitr_recovery_targets() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let arch = ours.dir.join("arch");
+    std::fs::create_dir(&arch).unwrap();
+    let conf = ours.dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += &format!(
+        "archive_mode = on\narchive_command = 'cp %p \"{}/%f\"'\n",
+        arch.display()
+    );
+    std::fs::write(&conf, c).unwrap();
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&[
+        "-c",
+        "create table r (a int)",
+        "-c",
+        "insert into r select generate_series(1, 100)",
+    ]);
+    // the base backup: a copy of the cleanly stopped folder
+    stop(&bin, &mut ours);
+    let base = ours.dir.join("base");
+    let st = Command::new("cp")
+        .arg("-R")
+        .arg(ours.dir.join("data"))
+        .arg(&base)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    let q = |sql: &[&str]| {
+        let mut a = vec!["-At"];
+        for s in sql {
+            a.extend(["-c", s]);
+        }
+        ours.psql(&a)
+    };
+    let xid = q(&[
+        "begin",
+        "insert into r select generate_series(101, 200)",
+        "select pg_current_xact_id()",
+        "commit",
+    ]);
+    let xid = xid.lines().nth(2).unwrap().to_string();
+    let time = q(&[
+        "insert into r select generate_series(201, 300)",
+        "select now()",
+    ]);
+    let time = time.lines().nth(1).unwrap().to_string();
+    let rp = q(&[
+        "insert into r select generate_series(301, 400)",
+        "select pg_create_restore_point('rp1') > '0/0'",
+        "insert into r select generate_series(401, 450)",
+        "select pg_create_restore_point('rp1') > '0/0'",
+    ]);
+    assert_eq!(rp, "INSERT 0 100\nt\nINSERT 0 50\nt\n");
+    let lsn = q(&[
+        "insert into r select generate_series(451, 500)",
+        "begin",
+        "insert into r select generate_series(501, 600)",
+        "select pg_current_wal_lsn()",
+        "commit",
+    ]);
+    let lsn = lsn.lines().nth(3).unwrap().to_string();
+    let seg = q(&[
+        "insert into r select generate_series(601, 700)",
+        "select pg_walfile_name(pg_switch_wal())",
+    ]);
+    let seg = seg.lines().nth(1).unwrap().to_string();
+    poll_until(
+        &ours,
+        &format!("select last_archived_wal >= '{seg}' from pg_stat_archiver"),
+        "t\n",
+    );
+    let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("LOG:  restore point \"rp1\" created at 0/"),
+        "{log}"
+    );
+    stop(&bin, &mut ours);
+
+    // a recovery of the base backup with `settings`; standby.signal or
+    // recovery.signal
+    let pitr = |settings: &str, standby: bool| {
+        let dir = PathBuf::from(format!("/tmp/fgst-{}-{}p", std::process::id(), next_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Command::new("cp")
+            .arg("-R")
+            .arg(&base)
+            .arg(dir.join("data"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let signal = if standby {
+            "standby.signal"
+        } else {
+            "recovery.signal"
+        };
+        std::fs::write(dir.join("data").join(signal), "").unwrap();
+        let conf = dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += &format!(
+            "archive_mode = off\nrestore_command = 'cp \"{}/%f\" %p'\n{settings}\n",
+            arch.display()
+        );
+        std::fs::write(&conf, c).unwrap();
+        let mut s = Server {
+            bin: bin.clone(),
+            dir,
+            port: free_port(),
+            child: None,
+        };
+        s.child = Some(spawn_ours(&s));
+        s
+    };
+    let log_of = |s: &Server| std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+    let history = |s: &Server| {
+        std::fs::read_to_string(s.dir.join("data/pg_wal/00000002.history")).unwrap_or_default()
+    };
+    let promoted = |s: &Server, rows: &str| {
+        poll_until(s, "select pg_is_in_recovery()", "f\n");
+        assert_eq!(s.psql(&["-At", "-c", "select count(*) from r"]), rows);
+    };
+    // a restore point (the first of the name), promote
+    let mut s = pitr(
+        "recovery_target_name = 'rp1'\nrecovery_target_action = 'promote'",
+        false,
+    );
+    promoted(&s, "400\n");
+    let h = history(&s);
+    assert!(
+        h.starts_with("1\t0/") && h.ends_with("\tat restore point \"rp1\"\n"),
+        "{h}"
+    );
+    let log = log_of(&s);
+    for l in [
+        "LOG:  starting point-in-time recovery to \"rp1\"\n",
+        "LOG:  recovery stopping at restore point \"rp1\", time 20",
+        "LOG:  selected new timeline ID: 2\n",
+        "LOG:  archive recovery complete\n",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+    stop(&bin, &mut s);
+    // an xid, not inclusive, pause: a hot standby paused at the end; resume promotes
+    let mut s = pitr(
+        &format!("recovery_target_xid = '{xid}'\nrecovery_target_inclusive = off"),
+        true,
+    );
+    poll_until(&s, "select pg_get_wal_replay_pause_state()", "paused\n");
+    assert_eq!(
+        s.psql(&[
+            "-At",
+            "-c",
+            "select count(*) from r",
+            "-c",
+            "select pg_create_restore_point('x')",
+        ]),
+        "100\nERROR:  recovery is in progress\nHINT:  WAL control functions cannot be executed during recovery.\n"
+    );
+    let log = log_of(&s);
+    for l in [
+        "LOG:  entering standby mode\n".to_string(),
+        format!("LOG:  recovery stopping before commit of transaction {xid}, time 20"),
+        "LOG:  pausing at the end of recovery\n".into(),
+        "HINT:  Execute pg_wal_replay_resume() to promote.\n".into(),
+    ] {
+        assert!(log.contains(&l), "{l}\n{log}");
+    }
+    s.psql(&["-c", "select pg_wal_replay_resume()"]);
+    promoted(&s, "100\n");
+    let h = history(&s);
+    assert!(h.ends_with(&format!("\tbefore transaction {xid}\n")), "{h}");
+    stop(&bin, &mut s);
+    // the same xid, inclusive (the default), promote
+    let mut s = pitr(
+        &format!("recovery_target_xid = '{xid}'\nrecovery_target_action = 'promote'"),
+        false,
+    );
+    promoted(&s, "200\n");
+    assert!(history(&s).ends_with(&format!("\tafter transaction {xid}\n")));
+    stop(&bin, &mut s);
+    // a time: the commits up to it
+    let mut s = pitr(
+        &format!("recovery_target_time = '{time}'\nrecovery_target_action = 'promote'"),
+        false,
+    );
+    promoted(&s, "300\n");
+    let h = history(&s);
+    assert!(h.contains("\tbefore 20") && h.ends_with("\n\n"), "{h}");
+    assert!(log_of(&s).contains("LOG:  starting point-in-time recovery to 20"));
+    stop(&bin, &mut s);
+    // an LSN: inclusive replays the commit that starts there, not inclusive stops before it
+    for (inclusive, rows, when) in [("on", "600\n", "after"), ("off", "500\n", "before")] {
+        let mut s = pitr(
+            &format!(
+                "recovery_target_lsn = '{lsn}'\nrecovery_target_inclusive = {inclusive}\nrecovery_target_action = 'promote'"
+            ),
+            false,
+        );
+        promoted(&s, rows);
+        let h = history(&s);
+        assert!(h.ends_with(&format!("\t{when} LSN {lsn}\n\n")), "{h}");
+        let log = log_of(&s);
+        let l = format!("LOG:  recovery stopping {when} WAL location (LSN) \"{lsn}\"\n");
+        assert!(log.contains(&l), "{l}\n{log}");
+        stop(&bin, &mut s);
+    }
+    // shutdown at the target
+    let mut s = pitr(
+        "recovery_target = 'immediate'\nrecovery_target_action = 'shutdown'",
+        false,
+    );
+    let st = s.child.take().unwrap().wait().unwrap();
+    assert!(st.success());
+    let log = log_of(&s);
+    for l in [
+        "LOG:  starting point-in-time recovery to earliest consistent point\n",
+        "LOG:  recovery stopping after reaching consistency\n",
+        "LOG:  shutdown at recovery target\n",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+    // a target never reached
+    let mut s = pitr("recovery_target_name = 'nope'", false);
+    let st = s.child.take().unwrap().wait().unwrap();
+    assert!(!st.success());
+    let log = log_of(&s);
+    assert!(
+        log.contains("FATAL:  recovery ended before configured recovery target was reached\n"),
+        "{log}"
+    );
+}
+
+/// P9-5b: recovery target settings and pg_create_restore_point errors,
+/// compared with stock: the GUC checks, a second target (FATAL at
+/// start), a restore point name too long.
+#[test]
+fn pitr_errors_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let run = |s: &Server| {
+        let mut out = s.psql(&[
+            "-At",
+            "-c",
+            "alter system set recovery_target_timeline to 'bogus'",
+            "-c",
+            "alter system set recovery_target_timeline to '0'",
+            "-c",
+            "alter system set recovery_target_timeline to '4294967296'",
+            "-c",
+            "alter system set recovery_target_timeline to '0x10'",
+            "-c",
+            "alter system set recovery_target_xid to 'bogus'",
+            "-c",
+            "alter system set recovery_target_xid to '-1'",
+            "-c",
+            "alter system set recovery_target_xid to '0'",
+            "-c",
+            "alter system set recovery_target_xid to '4294967296'",
+            "-c",
+            "alter system set recovery_target to 'later'",
+            "-c",
+            "alter system set recovery_target_lsn to '1/2/3'",
+            "-c",
+            "alter system set recovery_target_time to 'now'",
+            "-c",
+            "alter system set recovery_target_time to '2024-01-01 12:00:00+00'",
+            "-c",
+            &format!(
+                "alter system set recovery_target_name to '{}'",
+                "n".repeat(64)
+            ),
+            "-c",
+            "alter system reset all",
+            "-c",
+            &format!("select pg_create_restore_point('{}')", "n".repeat(64)),
+            "-c",
+            &format!(
+                "select pg_create_restore_point('{}') > '0/0'",
+                "n".repeat(63)
+            ),
+        ]);
+        // a second target: FATAL at start
+        let data = s.dir.join("data");
+        let prog = if s.child.is_some() {
+            PathBuf::from(env!("CARGO_BIN_EXE_ferrogres"))
+        } else {
+            bin.join("postgres")
+        };
+        let o = Command::new(prog)
+            .arg("-D")
+            .arg(&data)
+            .args([
+                "-p",
+                &free_port().to_string(),
+                "-c",
+                "recovery_target_name=a",
+                "-c",
+                "recovery_target_xid=5",
+            ])
+            .output()
+            .unwrap();
+        assert!(!o.status.success());
+        out += &String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .map(|l| l[l.find("FATAL:").or(l.find("DETAIL:")).unwrap_or(0)..].to_string() + "\n")
+            .collect::<String>();
+        out
+    };
+    assert_eq!(run(&ours), run(&stock));
+    // no restore points at wal_level minimal
+    let mut got = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = minimal\nmax_wal_senders = 0\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+        got.push(s.psql(&["-At", "-c", "select pg_create_restore_point('a')"]));
+        // XLogReportParameters recorded it
+        got.push(controldata(&bin, &s.dir.join("data"), "wal_level setting"));
+    }
+    assert_eq!(got[3], "minimal");
+    assert_eq!(got[2..], got[..2]);
+}
+
+/// P9-5b: recovery_target_timeline 'latest' (recovery/028's setup): the
+/// restore point's WAL is archived only in timeline 2's copy of the
+/// segment; a PITR to it reads that segment (not following timeline 2)
+/// and branches off timeline 3 with stock's history file (stock writes the
+/// same file from the same archive); a later archive recovery follows
+/// timeline 1 -> 3 and sees the row written there.
+#[test]
+fn pitr_timeline_latest() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let arch = ours.dir.join("arch");
+    std::fs::create_dir(&arch).unwrap();
+    let archiving = format!(
+        "archive_mode = on\narchive_command = 'cp %p \"{}/%f\"'\n",
+        arch.display()
+    );
+    let base = ours.dir.join("base");
+    let cp = |from: &Path, to: &Path| {
+        let st = Command::new("cp")
+            .arg("-R")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    // the base backup doesn't archive (stock's recovery of it mustn't)
+    cp(&ours.dir.join("data"), &base);
+    let conf = ours.dir.join("data/postgresql.conf");
+    let c = std::fs::read_to_string(&conf).unwrap() + &archiving;
+    std::fs::write(&conf, c).unwrap();
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    let got = ours.psql(&[
+        "-At",
+        "-c",
+        "create table foo (i int)",
+        "-c",
+        "insert into foo values (1)",
+        "-c",
+        "select pg_create_restore_point('rp') > '0/0'",
+        "-c",
+        "insert into foo values (2)",
+        "-c",
+        "select pg_walfile_name(pg_current_wal_lsn()), pg_current_wal_lsn()",
+    ]);
+    let last = got.lines().last().unwrap().to_string();
+    let (seg, lsn) = last.split_once('|').unwrap();
+    // the primary dies before archiving the segment; "timeline 2" has a
+    // copy of it, branching off after the restore point
+    ours.child.as_mut().unwrap().kill().unwrap();
+    std::fs::copy(
+        ours.dir.join("data/pg_wal").join(seg),
+        arch.join(format!("00000002{}", &seg[8..])),
+    )
+    .unwrap();
+    std::fs::write(
+        arch.join("00000002.history"),
+        format!("1\t{lsn}\tno recovery target specified\n"),
+    )
+    .unwrap();
+    assert!(!arch.join(seg).exists());
+    let recover = |tag: &str, settings: &str, stock: bool| {
+        let dir = PathBuf::from(format!(
+            "/tmp/fgst-{}-{}{tag}",
+            std::process::id(),
+            next_tag()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        cp(&base, &dir.join("data"));
+        std::fs::write(dir.join("data/recovery.signal"), "").unwrap();
+        let conf = dir.join("data/postgresql.conf");
+        let c = std::fs::read_to_string(&conf).unwrap()
+            + &format!(
+                "restore_command = 'cp \"{}/%f\" %p'\n{settings}\n",
+                arch.display()
+            );
+        std::fs::write(&conf, c).unwrap();
+        let mut s = Server {
+            bin: bin.clone(),
+            dir,
+            port: free_port(),
+            child: None,
+        };
+        if stock {
+            let opts = format!("-p {} -k {} -c listen_addresses=", s.port, s.dir.display());
+            let st = Command::new(bin.join("pg_ctl"))
+                .arg("-D")
+                .arg(s.dir.join("data"))
+                .args(["-w", "-o", &opts, "-l"])
+                .arg(s.dir.join("log"))
+                .arg("start")
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+        } else {
+            s.child = Some(spawn_ours(&s));
+        }
+        poll_until(&s, "select pg_is_in_recovery()", "f\n");
+        s
+    };
+    let target = "recovery_target_name = 'rp'\nrecovery_target_action = 'promote'";
+    // stock, for the history file it writes (its archive_mode stays off)
+    let mut st = recover("s", target, true);
+    let want = std::fs::read_to_string(st.dir.join("data/pg_wal/00000003.history")).unwrap();
+    stop(&bin, &mut st);
+    let mut s = recover("p", &format!("{target}\n{archiving}"), false);
+    let h = std::fs::read_to_string(s.dir.join("data/pg_wal/00000003.history")).unwrap();
+    assert_eq!(h, want);
+    assert!(h.starts_with(&format!("1\t{lsn}\tno recovery target specified\n\n2\t")));
+    assert_eq!(
+        s.psql(&[
+            "-At",
+            "-c",
+            "select max(i) from foo",
+            "-c",
+            "insert into foo values (3)"
+        ]),
+        "1\nINSERT 0 1\n"
+    );
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(log.contains("LOG:  selected new timeline ID: 3\n"), "{log}");
+    // the shutdown switches out the last segment and archives it
+    poll_until(
+        &s,
+        "select last_archived_wal is not null from pg_stat_archiver",
+        "t\n",
+    );
+    stop(&bin, &mut s);
+    assert!(arch.join("00000003.history").exists());
+    let mut s = recover("q", "recovery_target_action = 'promote'", false);
+    assert_eq!(s.psql(&["-At", "-c", "select max(i) from foo"]), "3\n");
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(log.contains("LOG:  selected new timeline ID: 4\n"), "{log}");
+    stop(&bin, &mut s);
+}
+
 /// P9-4b: our standby of a stock primary (the WAL format is shared):
 /// stock's rows, DDL and commits replay here and read through hot standby.
 #[test]
