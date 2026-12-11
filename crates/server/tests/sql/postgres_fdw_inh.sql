@@ -76,6 +76,11 @@ select bar from bar order by 1;
 explain (verbose, costs off) select foo2 from foo2;
 explain (verbose, costs off) select * from bar for update;
 explain (verbose, costs off) select * from ONLY bar, bar2 where bar.f1 = bar2.f1 for update of bar;
+-- a parent with a foreign member on the nullable side of a join, not locked
+begin;
+update loct1 set f2 = bar.f2 from loct2 left join bar on loct2.f1 = bar.f1 where loct1.f1 = loct2.f1 returning loct1.*, bar;
+rollback;
+select loct1.f1, bar from loct1 left join bar on loct1.f1 = bar.f1 order by 1 for update of loct1;
 
 explain (verbose, costs off)
 select * from bar where f1 in (select f1 from foo) for update;

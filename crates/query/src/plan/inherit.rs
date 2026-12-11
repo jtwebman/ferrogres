@@ -44,7 +44,15 @@ pub(super) fn expand_inherited_tables(
         Some(_) => add_union_leaves(cat, q, flat),
         None => Vec::new(),
     };
+    let mut identity = q.command_type == CmdType::Select;
     for rti in 1..=q.rtable.len() {
+        // (the target's row identity before the later parents' marks)
+        if !identity && rti > q.result_relation {
+            identity = true;
+            if out.contains_key(&q.result_relation) {
+                target_identity(q);
+            }
+        }
         let RteKind::Relation {
             relid,
             relkind: relkind @ (b'r' | b'p' | b'f'),
@@ -229,7 +237,16 @@ pub(super) fn expand_inherited_tables(
         }
         out.insert(rti, members);
     }
-    if q.command_type != CmdType::Select && out.contains_key(&q.result_relation) {
+    if !identity && out.contains_key(&q.result_relation) {
+        target_identity(q);
+    }
+    Ok((out, mid_out, parts))
+}
+
+/// A parent target's row identity: its `tableoid` and `ctid`
+/// (add_row_identity_columns at its expansion).
+fn target_identity(q: &mut Query) {
+    {
         // Before the ctid, as preprocess_targetlist orders the row
         // identity columns.
         let at = (q.target_list.iter())
@@ -268,7 +285,6 @@ pub(super) fn expand_inherited_tables(
         q.target_list.splice(tail..tail, ids);
         super::renumber_junk(&mut q.target_list);
     }
-    Ok((out, mid_out, parts))
 }
 
 /// The row-mark junk columns parent `rti`'s members need beyond its own
@@ -288,7 +304,9 @@ fn child_mark_columns(cat: &CatalogSnapshot, q: &mut Query, rti: usize, kids: &[
         return;
     };
     let id = q.target_list[at].resname.as_deref().unwrap()["tableoid".len()..].to_string();
-    let has = |name: &str| (q.target_list.iter()).any(|t| t.resjunk && t.resname.as_deref() == Some(name));
+    let has = |name: &str| {
+        (q.target_list.iter()).any(|t| t.resjunk && t.resname.as_deref() == Some(name))
+    };
     let foreign = |c: &InhChild| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f');
     let mut add = Vec::new();
     let (ctid, wholerow) = (format!("ctid{id}"), format!("wholerow{id}"));
@@ -327,7 +345,10 @@ fn child_mark_columns(cat: &CatalogSnapshot, q: &mut Query, rti: usize, kids: &[
             && t.resname.as_deref() == Some(&wholerow)
             && matches!(&t.expr, Expr::Row(r) if r.wholerow.0 == rti)
     }) {
-        let row = std::mem::replace(&mut q.target_list[i].expr, crate::analyze::null_const(BOOLOID));
+        let row = std::mem::replace(
+            &mut q.target_list[i].expr,
+            crate::analyze::null_const(BOOLOID),
+        );
         q.target_list[i].expr = super::wholerow::placeholder(q, rti, row);
     }
 }
@@ -1618,7 +1639,20 @@ impl Planner<'_, '_> {
                                 && matches!(&p.expr, Expr::Row(r) if r.wholerow.0 == rti)
                         })
                 };
-                if self.upper_needed.get(&rti).is_some_and(|s| s.iter().any(whole)) {
+                let mut row_ref = false;
+                for e in self.q.exprs() {
+                    walk_expr(e, 0, &mut |e, d| {
+                        row_ref |=
+                            matches!(e, Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == d);
+                        !row_ref
+                    });
+                }
+                if row_ref
+                    || self
+                        .upper_needed
+                        .get(&rti)
+                        .is_some_and(|s| s.iter().any(whole))
+                {
                     target.push(0);
                 }
                 let (qual0, fdw) = super::super::fdw::scan_node(

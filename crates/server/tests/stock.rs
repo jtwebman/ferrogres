@@ -1082,8 +1082,15 @@ fn postgres_fdw_inh() {
     let mut b = difftest::Session::connect(config(&ours)).unwrap();
     let mut out = Vec::new();
     let opts = difftest::Options::default();
-    let sum = difftest::compare(&mut a, &mut b, &script, "postgres_fdw_inh.sql", &opts, &mut out)
-        .unwrap();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "postgres_fdw_inh.sql",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
     assert!(sum.statements > 50, "{sum:?}");
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }

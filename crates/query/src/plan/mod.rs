@@ -2460,6 +2460,12 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     relkind: b'r' | b'p',
                     ..
                 } => Some((r, None)),
+                // (a foreign table's: select_rowmark_type's ROW_MARK_COPY)
+                RteKind::Relation {
+                    relkind: b'f',
+                    relid,
+                    ..
+                } => Some((r, Some(foreign_copy_mark(g.cat, relid, r)))),
                 _ => copy_mark(g.cat, &q, r).map(|e| (r, Some(e))),
             })
             .collect();
@@ -2504,9 +2510,17 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 },
             })
             .collect();
+        // (a whole row stands for stock's whole-row Var, nulled by the
+        // outer joins above its relation)
+        let rows: Vec<&Expr> = (marks.iter())
+            .filter(|t| matches!(t.expr, Expr::Row(_)))
+            .map(|t| &t.expr)
+            .collect();
+        let ids = wholerow::var_ids(&rows);
         q.target_list.splice(at..at, marks);
         q.target_list.extend(tableoids);
         renumber_junk(&mut q.target_list);
+        wholerow::remark(&mut q, &ids);
     }
     // preprocess_rowmarks + preprocess_targetlist: SELECT ... FOR UPDATE
     // reads each locked row's ctid, and an inheritance parent's member's
