@@ -70,6 +70,7 @@ const DEEP_TREE: usize = 32;
 
 /// Compile-time state (`struct vars`).
 pub(crate) struct Compiler<'a> {
+    cancel: Option<CancelFn<'a>>,
     pub pat: &'a [Chr],
     pub now: usize,
     pub stop: usize,
@@ -92,7 +93,12 @@ pub(crate) struct Compiler<'a> {
 }
 
 /// `pg_regcomp`.
-pub(crate) fn compile(pattern: &[Chr], flags: i32, ct: locale::Ctype) -> R<Regex> {
+pub(crate) fn compile(
+    pattern: &[Chr],
+    flags: i32,
+    ct: locale::Ctype,
+    cancel: Option<CancelFn>,
+) -> R<Regex> {
     if flags & REG_QUOTE != 0 && flags & (REG_ADVANCED | REG_EXPANDED | REG_NEWLINE) != 0 {
         return Err(Error::InvArg);
     }
@@ -100,6 +106,7 @@ pub(crate) fn compile(pattern: &[Chr], flags: i32, ct: locale::Ctype) -> R<Regex
         return Err(Error::InvArg);
     }
     let mut v = Compiler {
+        cancel,
         pat: pattern,
         now: 0,
         stop: pattern.len(),
@@ -325,6 +332,14 @@ impl Compiler<'_> {
         r
     }
 
+    /// `INTERRUPT`: fail once the caller's cancel check is set.
+    fn interrupt(&self) -> R<()> {
+        match self.cancel {
+            Some(c) if c() => Err(Error::Canceled),
+            _ => Ok(()),
+        }
+    }
+
     fn parsebranch_inner(
         &mut self,
         stopper: u8,
@@ -342,6 +357,7 @@ impl Compiler<'_> {
                 self.nfa.moveins(right, lp)?;
             }
             seencontent = true;
+            self.interrupt()?;
             t = self.parseqatom(stopper, typ, lp, right, t)?;
         }
         if !seencontent {
@@ -1128,6 +1144,7 @@ impl Compiler<'_> {
 
     /// `nfanode`: one compacted NFA for the sub-NFA `begin`..`end`.
     fn nfanode(&mut self, begin: usize, end: usize, converttosearch: bool) -> R<(Cnfa, i64)> {
+        self.interrupt()?;
         let mut nfa = Nfa::new(false, self.nfa.space_used())?;
         let (init, final_) = (nfa.init, nfa.final_);
         self.nfa.dup_into(&mut nfa, begin, end, init, final_)?;

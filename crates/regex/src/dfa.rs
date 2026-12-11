@@ -497,6 +497,7 @@ fn miss(
     cp: usize,
     start: usize,
 ) -> R<Option<usize>> {
+    v.interrupt()?;
     let o = d.out(css, co);
     if o != NIL {
         return Ok(Some(o));

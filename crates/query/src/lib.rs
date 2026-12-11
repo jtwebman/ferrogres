@@ -222,6 +222,12 @@ impl GucCell for RefCell<&mut guc::Guc> {
 }
 
 impl Session {
+    /// The check long builtins (the regex engine) poll: true once the
+    /// statement is canceled (`CHECK_FOR_INTERRUPTS`).
+    pub fn set_cancel_check(&self, f: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.regex.borrow_mut().cancel = Some(f);
+    }
+
     fn enum_state(&self) -> std::cell::RefMut<'_, (u64, Vec<Oid>, Vec<Oid>)> {
         let mut st = self.enum_new.borrow_mut();
         if st.0 != self.xact_gen.get() {

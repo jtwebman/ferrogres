@@ -21987,6 +21987,115 @@ select 'not reached';
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// Spawn psql on `s` running `sql`, its stderr piped.
+fn spawn_psql(s: &Server, sql: &str) -> std::process::Child {
+    Command::new(s.bin.join("psql"))
+        .args(["-X", "-At", "-h"])
+        .arg(&s.dir)
+        .args([
+            "-p",
+            &s.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .args(["-c", sql])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// The pid of the other backend running the backtracking regex query.
+fn wait_backtrack_backend(s: &Server) -> String {
+    let find = "select pid from pg_stat_activity where query like '%\\\\1\\\\2%' and pid <> pg_backend_pid()";
+    let t = Instant::now();
+    loop {
+        let out = s.psql(&["-At", "-c", find]);
+        if let Some(l) = out
+            .lines()
+            .next()
+            .filter(|l| l.trim().parse::<i32>().is_ok())
+        {
+            return l.trim().to_string();
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "no backend: {out}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// P9-28: statement_timeout stops long builtins (regex backtracking,
+/// regexp_replace over a huge string, repeat/replace/string_to_array
+/// chains) like stock does; pg_cancel_backend from another session does
+/// the same; a fast shutdown (SIGINT) completes while one runs.
+#[test]
+fn long_builtins_cancel() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let backtrack = r"select repeat('a', 600) || 'b' ~ '^(.*)(.*)(.*)(.*)(.*)(.*)\1\2\3\4\5\6$'";
+    let queries = [
+        backtrack,
+        "select length(regexp_replace(repeat('abc ', 50000000), 'b', 'xx', 'g'))",
+        "select length(repeat('x', 100000000 + g)) from generate_series(1, 100) g",
+        "select length(replace(repeat('abc ', 50000000), 'b', 'xx'))",
+        "select array_length(string_to_array(repeat('abc ', 50000000), ' '), 1)",
+    ];
+    let (stock, mut ours) = both(&bin);
+    for q in queries {
+        let (mut want, mut got) = (String::new(), String::new());
+        for (s, out) in [(&stock, &mut want), (&ours, &mut got)] {
+            let t = Instant::now();
+            *out = s.psql(&["-At", "-c", "set statement_timeout = '500ms'", "-c", q]);
+            assert!(
+                t.elapsed() < Duration::from_secs(4),
+                "{q}: {:?}",
+                t.elapsed()
+            );
+        }
+        assert!(
+            want.contains("ERROR:  canceling statement due to statement timeout"),
+            "{q}: stock {want}"
+        );
+        assert_eq!(want, got, "{q}");
+    }
+    // pg_cancel_backend while the regex runs
+    let runner = spawn_psql(&ours, &format!("select 'victim'; {backtrack}"));
+    let pid = wait_backtrack_backend(&ours);
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    ours.psql(&["-At", "-c", &format!("select pg_cancel_backend({pid})")]);
+    let out = runner.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("canceling statement due to user request"),
+        "{err}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    // fast shutdown with one running
+    let runner = spawn_psql(&ours, backtrack);
+    wait_backtrack_backend(&ours);
+    let t = Instant::now();
+    let mut c = ours.child.take().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &c.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(c.wait().unwrap().success());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let out = runner.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("terminating connection due to administrator command"),
+        "{err}"
+    );
+}
+
 /// P1-122: one session creating tables while another runs VACUUM FULL
 /// pg_class keeps every committed table (the rewrite used to copy
 /// pg_class without the rows committed meanwhile).
