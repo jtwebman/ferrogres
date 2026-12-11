@@ -19,6 +19,7 @@ pub const ROLE_PG_READ_ALL_DATA: Oid = 6181;
 pub const ROLE_PG_WRITE_ALL_DATA: Oid = 6182;
 pub const ROLE_PG_MAINTAIN: Oid = 6337;
 pub const ROLE_PG_READ_ALL_SETTINGS: Oid = 3374;
+pub const ROLE_PG_WRITE_SERVER_FILES: Oid = 4570;
 /// `F_ARRAY_SUBSCRIPT_HANDLER`: what makes an array type a "true" one.
 const ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
 

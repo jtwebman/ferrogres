@@ -97,6 +97,8 @@ struct Sender {
     shared: Arc<Shared>,
     cluster: Arc<Cluster>,
     pid: i32,
+    /// The session user's pg_authid oid.
+    role: u32,
     guc: Guc,
     wake_rx: UnixStream,
     /// The config reload ([`Shared::reloads`]) `guc` has seen.
@@ -173,6 +175,7 @@ pub(crate) fn run<S: Read + Write>(
         shared: shared.clone(),
         cluster,
         pid,
+        role,
         guc,
         wake_rx: rx,
         reloads,
@@ -464,7 +467,12 @@ fn exec_command<S: Read + Write>(
         }
         Command::AlterSlot(_) => return Err(not_yet("ALTER_REPLICATION_SLOT")),
         Command::BaseBackup(options) => {
-            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &options)?;
+            // bbsink_server_new's check, for TARGET 'server'
+            let may_write = || {
+                let cat = s.shared.catalogs().shared()?;
+                Ok(cat.has_privs_of_role(s.role, catalog::ROLE_PG_WRITE_SERVER_FILES))
+            };
+            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &options, &may_write)?;
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
             "BASE_BACKUP"
         }

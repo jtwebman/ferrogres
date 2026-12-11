@@ -509,6 +509,11 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
     };
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
+    // checkDataDir: files get the folder's group access, never other's
+    if let Ok(m) = std::fs::metadata(&data_dir) {
+        let group = m.permissions().mode() & 0o040 != 0;
+        signals::set_umask(if group { 0o027 } else { 0o077 });
+    }
     let lock = LockFile::create(&data_dir, &guc)?;
     // SysLogger_Start, after the lock file: the log goes to the collector's files
     logger.init(&guc, &data_dir)?;

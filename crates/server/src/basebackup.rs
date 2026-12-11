@@ -5,8 +5,8 @@
 //! manifest), with the backup's WAL (`WAL`) and the backup manifest.
 //!
 //! ponytail: no server-side compression (stock's answer for a build
-//! without zlib/lz4/zstd), no `server` target, no incremental backups, no
-//! page checksum verification; SHA manifest checksums buffer each file.
+//! without zlib/lz4/zstd), no incremental backups, no page checksum
+//! verification; SHA manifest checksums buffer each file.
 
 use crate::repl_gram::OptVal;
 use crate::session::Conn;
@@ -207,6 +207,8 @@ struct Opts {
     send: bool,
     manifest: Option<bool>,
     ck: Ck,
+    /// TARGET 'server': the folder the archives go to.
+    server: Option<String>,
 }
 
 fn dup(name: &str) -> PgError {
@@ -259,10 +261,11 @@ fn parse_options(options: &[(String, OptVal)]) -> Result<Opts, PgError> {
         send: true,
         manifest: None,
         ck: Ck::Crc32c,
+        server: None,
     };
     let mut seen: Vec<&str> = Vec::new();
     let (mut target, mut target_detail, mut compression, mut compression_detail) =
-        (None, None, None, false);
+        (None, None, None, None);
     let mut manifest_checksums = false;
     for (name, v) in options {
         let n = name.as_str();
@@ -365,10 +368,7 @@ fn parse_options(options: &[(String, OptVal)]) -> Result<Opts, PgError> {
                 }
                 compression = Some(s);
             }
-            "compression_detail" => {
-                get_str(n, v)?;
-                compression_detail = true;
-            }
+            "compression_detail" => compression_detail = Some(get_str(n, v)?),
             _ => {
                 return Err(error!(
                     sqlstate::SYNTAX_ERROR,
@@ -415,10 +415,14 @@ fn parse_options(options: &[(String, OptVal)]) -> Result<Opts, PgError> {
             o.send = false;
         }
         Some("server") => {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "function %s is not implemented yet", "BASE_BACKUP TARGET 'server'"
-            ));
+            let Some(d) = target_detail else {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "target \"%s\" requires a target detail", "server"
+                ));
+            };
+            o.server = Some(d);
+            o.send = false;
         }
         Some(t) => {
             return Err(error!(
@@ -428,23 +432,132 @@ fn parse_options(options: &[(String, OptVal)]) -> Result<Opts, PgError> {
             ));
         }
     }
-    if compression_detail && compression.is_none() {
+    if compression_detail.is_some() && compression.is_none() {
         return Err(error!(
             sqlstate::SYNTAX_ERROR,
             "compression detail cannot be specified unless compression is enabled"
         ));
     }
     if let Some(c) = compression
-        && c != "none"
+        && let Some(e) = compress_spec_error(&c, compression_detail.as_deref())
     {
-        // validate_compress_specification in a build without the library
         return Err(error!(
             sqlstate::SYNTAX_ERROR,
-            "invalid compression specification: %s",
-            format!("this build does not support compression with {c}")
+            "invalid compression specification: %s", e
         ));
     }
     Ok(o)
+}
+
+/// `parse_compress_specification` + `validate_compress_specification`
+/// (src/common/compression.c) as in a build with zlib, lz4 and zstd, then
+/// the unsupported library's error.
+fn compress_spec_error(alg: &str, spec: Option<&str>) -> Option<String> {
+    use errors::{Arg, printf};
+    let (min, max, default) = match alg {
+        "gzip" => (1, 9, -1),
+        "lz4" => (1, 12, 0),
+        "zstd" => (-131072, 22, 3),
+        _ => (1, 1, 0),
+    };
+    let mut level = default;
+    let (mut workers, mut long) = (false, false);
+    if let Some(spec) = spec {
+        if let Ok(l) = spec.trim_start().parse::<i64>() {
+            level = l;
+        } else {
+            for kw in spec.split(',') {
+                let (k, v) = match kw.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (kw, None),
+                };
+                let int = || match v {
+                    None => Err(printf(
+                        "compression option \"%s\" requires a value",
+                        &[Arg::from(k)],
+                    )),
+                    Some(v) => v.trim_start().parse::<i64>().map_err(|_| {
+                        printf(
+                            "value for compression option \"%s\" must be an integer",
+                            &[Arg::from(k)],
+                        )
+                    }),
+                };
+                match k {
+                    "" => {
+                        return Some(printf(
+                            "found empty string where a compression option was expected",
+                            &[],
+                        ));
+                    }
+                    "level" => match int() {
+                        Ok(l) => level = l,
+                        Err(e) => return Some(e),
+                    },
+                    "workers" => match int() {
+                        Ok(_) => workers = true,
+                        Err(e) => return Some(e),
+                    },
+                    "long" => {
+                        if v.is_some_and(|v| types::parse_bool(v).is_none()) {
+                            return Some(printf(
+                                "value for compression option \"%s\" must be a Boolean value",
+                                &[Arg::from(k)],
+                            ));
+                        }
+                        long = true;
+                    }
+                    _ => {
+                        return Some(printf(
+                            "unrecognized compression option: \"%s\"",
+                            &[Arg::from(k)],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if alg == "none" {
+        return (level != 0).then(|| {
+            printf(
+                "compression algorithm \"%s\" does not accept a compression level",
+                &[Arg::from(alg)],
+            )
+        });
+    }
+    if (level < min || level > max) && level != default {
+        return Some(printf(
+            "compression algorithm \"%s\" expects a compression level between %d and %d (default at %d)",
+            &[
+                Arg::from(alg),
+                Arg::from(min),
+                Arg::from(max),
+                Arg::from(default),
+            ],
+        ));
+    }
+    if workers && alg != "zstd" {
+        return Some(printf(
+            "compression algorithm \"%s\" does not accept a worker count",
+            &[Arg::from(alg)],
+        ));
+    }
+    if long && alg != "zstd" {
+        return Some(printf(
+            "compression algorithm \"%s\" does not support long-distance mode",
+            &[Arg::from(alg)],
+        ));
+    }
+    // ponytail: no server-side compression library linked
+    let name = match alg {
+        "lz4" => "LZ4",
+        "zstd" => "ZSTD",
+        _ => "gzip",
+    };
+    Some(printf(
+        "this build does not support compression with %s",
+        &[Arg::from(name)],
+    ))
 }
 
 /// `print_tar_number`.
@@ -537,6 +650,8 @@ struct Sink<'a, S: Read + Write> {
     /// MAX_RATE in bytes/s, from when.
     rate: Option<(u64, Instant)>,
     sizeonly: bool,
+    /// TARGET 'server': the folder, and the archive being written there.
+    server: Option<(std::path::PathBuf, Option<std::fs::File>)>,
 }
 
 impl<S: Read + Write> Sink<'_, S> {
@@ -556,7 +671,9 @@ impl<S: Read + Write> Sink<'_, S> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        if self.send {
+        if let Some((_, Some(f))) = &mut self.server {
+            f.write_all(&self.buf).map_err(io_err)?;
+        } else if self.send {
             let mut m = Vec::with_capacity(self.buf.len() + 1);
             m.push(b'd');
             m.extend_from_slice(&self.buf);
@@ -595,6 +712,39 @@ impl<S: Read + Write> Sink<'_, S> {
         m.extend_from_slice(path.as_bytes());
         m.push(0);
         self.c.send(B::CopyData(m));
+        self.server_create(name)
+    }
+
+    /// `bbsink_server_begin_archive`/`_begin_manifest`.
+    fn server_create(&mut self, name: &str) -> Result<(), PgError> {
+        if let Some((dir, f)) = &mut self.server {
+            let path = dir.join(name);
+            *f = Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| {
+                        let (code, m) = storage::smgr::file_error(&e);
+                        error!(
+                            code,
+                            "could not create file \"%s\": %m",
+                            path.display().to_string(),
+                            m
+                        )
+                    })?,
+            );
+        }
+        Ok(())
+    }
+
+    /// `bbsink_server_end_archive`: fsync and close.
+    fn server_close(&mut self) -> Result<(), PgError> {
+        if let Some((_, f)) = &mut self.server
+            && let Some(f) = f.take()
+        {
+            f.sync_all().map_err(io_err)?;
+        }
         Ok(())
     }
 
@@ -604,6 +754,7 @@ impl<S: Read + Write> Sink<'_, S> {
         self.checked = self.done;
         self.reported = Instant::now();
         self.progress();
+        self.server_close()?;
         self.c.flush().map_err(io_err)
     }
 
@@ -657,6 +808,9 @@ struct Walk<'a> {
     tablespaces: &'a [bk::Tablespace],
     manifest: &'a mut Manifest,
     owner: (u32, u32),
+    /// The folder has group access: `pg_file_create_mode` 0640 and
+    /// `pg_dir_create_mode` 0750, else 0600 and 0700.
+    group: bool,
 }
 
 /// `parse_filename_for_nontemp_relation`: (relfilenumber, fork) of a
@@ -749,7 +903,7 @@ impl<S: Read + Write> Sink<'_, S> {
             let as_dir = |st: &mut FileStat| {
                 if st.kind == FileKind::Link {
                     st.kind = FileKind::Dir;
-                    st.mode = 0o700;
+                    st.mode = if w.group { 0o750 } else { 0o700 };
                 }
             };
             if EXCLUDE_DIR_CONTENTS.contains(&name.as_str()) {
@@ -857,7 +1011,7 @@ impl<S: Read + Write> Sink<'_, S> {
         let st = FileStat {
             kind: FileKind::File,
             size: content.len() as u64,
-            mode: 0o600,
+            mode: if w.group { 0o640 } else { 0o600 },
             mtime: now(),
             uid: w.owner.0,
             gid: w.owner.1,
@@ -896,11 +1050,16 @@ pub(crate) fn base_backup<S: Read + Write>(
     guc: &guc::Guc,
     pid: i32,
     options: &[(String, OptVal)],
+    may_write_files: &dyn Fn() -> Result<bool, PgError>,
 ) -> Result<(), PgError> {
     let opt = parse_options(options)?;
+    let server = match &opt.server {
+        Some(d) => Some((server_dir(d, may_write_files()?)?, None)),
+        None => None,
+    };
     cluster.walsnds.update(pid, |w| w.state = "backup");
     let smgr = &cluster.smgr;
-    let owner = bk::lstat(smgr, ".").map_or((0, 0), |s| (s.uid, s.gid));
+    let top = bk::lstat(smgr, ".").map_err(io_err)?;
     let mut manifest = Manifest {
         on: opt.manifest.is_some(),
         force_encode: opt.manifest == Some(true),
@@ -926,12 +1085,14 @@ pub(crate) fn base_backup<S: Read + Write>(
         reported: Instant::now(),
         rate: (opt.maxrate > 0).then(|| (opt.maxrate as u64 * 1024, Instant::now())),
         sizeonly: false,
+        server,
     };
     let mut w = Walk {
         smgr,
         tablespaces: &tablespaces,
         manifest: &mut manifest,
-        owner,
+        owner: (top.uid, top.gid),
+        group: top.mode & 0o040 != 0,
     };
     // the tablespaces, then the main one (path None) last
     let mut sizes: Vec<Option<u64>> = vec![None; tablespaces.len() + 1];
@@ -1006,7 +1167,14 @@ pub(crate) fn base_backup<S: Read + Write>(
         manifest.text += &format!("\"Manifest-Checksum\": \"{}\"}}\n", hex(&sum));
         sink.flush_data()?;
         sink.c.send(B::CopyData(vec![b'm']));
-        if opt.send {
+        sink.server_create("backup_manifest.tmp")?;
+        if let Some((dir, Some(f))) = &mut sink.server {
+            f.write_all(manifest.text.as_bytes()).map_err(io_err)?;
+            f.sync_all().map_err(io_err)?;
+            std::fs::rename(dir.join("backup_manifest.tmp"), dir.join("backup_manifest"))
+                .map_err(io_err)?;
+            sink.server_close()?;
+        } else if opt.send {
             for chunk in manifest.text.as_bytes().chunks(SINK_BUFFER_LENGTH) {
                 let mut m = vec![b'd'];
                 m.extend_from_slice(chunk);
@@ -1017,6 +1185,57 @@ pub(crate) fn base_backup<S: Read + Write>(
     sink.c.send(B::CopyDone);
     send_recptr(sink.c, end, end_tli);
     Ok(())
+}
+
+/// `bbsink_server_new`: the privilege check, then the folder, created if
+/// missing, which must be empty.
+fn server_dir(path: &str, may_write: bool) -> Result<std::path::PathBuf, PgError> {
+    if !may_write {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to create backup stored on server"
+        )
+        .detail(
+            "Only roles with privileges of the \"%s\" role may create a backup stored on the server.",
+            errors::args!["pg_write_server_files"],
+        ));
+    }
+    if !path.starts_with('/') {
+        return Err(error!(
+            sqlstate::INVALID_NAME,
+            "relative path not allowed for backup stored on server"
+        ));
+    }
+    let access = |e: std::io::Error, msg: &'static str| {
+        let (code, m) = storage::smgr::file_error(&e);
+        PgError::new(
+            errors::Severity::Error,
+            code,
+            msg,
+            errors::args![path.to_string(), m],
+        )
+    };
+    // pg_check_dir
+    match std::fs::read_dir(path) {
+        Ok(mut d) => {
+            if d.next().is_some() {
+                return Err(error!(
+                    sqlstate::DUPLICATE_FILE,
+                    "directory \"%s\" exists but is not empty",
+                    path.to_string()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| access(e, "could not create directory \"%s\": %m"))?;
+        }
+        Err(e) => return Err(access(e, "could not access directory \"%s\": %m")),
+    }
+    Ok(path.into())
 }
 
 /// The WAL part of `perform_base_backup`: the segments from the start's
@@ -1176,6 +1395,40 @@ fn wal_ranges(m: &mut Manifest, smgr: &storage::Smgr, s: &bk::BackupState) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compress_spec() {
+        let e = |a, s| compress_spec_error(a, s).unwrap_or_default();
+        assert_eq!(e("none", None), "");
+        assert_eq!(
+            e("none", Some("1")),
+            "compression algorithm \"none\" does not accept a compression level"
+        );
+        assert_eq!(
+            e("gzip", Some("level=9,")),
+            "found empty string where a compression option was expected"
+        );
+        assert_eq!(
+            e("gzip", Some("level")),
+            "compression option \"level\" requires a value"
+        );
+        assert_eq!(
+            e("gzip", Some("level=high")),
+            "value for compression option \"level\" must be an integer"
+        );
+        assert_eq!(
+            e("gzip", Some("236")),
+            "compression algorithm \"gzip\" expects a compression level between 1 and 9 (default at -1)"
+        );
+        assert_eq!(
+            e("gzip", Some("long")),
+            "compression algorithm \"gzip\" does not support long-distance mode"
+        );
+        assert_eq!(
+            e("zstd", Some("level=5,workers=2,long")),
+            "this build does not support compression with ZSTD"
+        );
+    }
 
     #[test]
     fn tar_and_names() {
