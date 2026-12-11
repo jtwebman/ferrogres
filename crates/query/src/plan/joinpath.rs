@@ -3539,22 +3539,7 @@ impl<'a> Solver<'_, 'a> {
     /// [`Self::fdw_first`] of relation `t` (an appendrel member: its
     /// parent's classes).
     fn fdw_first_of(&self, t: usize, k: usize, x: usize) -> bool {
-        let own = BTreeSet::from([t]);
-        let mut covered: Vec<&BTreeSet<usize>> = Vec::new();
-        for (k2, keys) in self.ec.keys.iter().enumerate() {
-            if self.ec.ecs[k2].has_const() || !keys.iter().any(|&m| *self.member_rels(m) == own) {
-                continue;
-            }
-            let others: Vec<&BTreeSet<usize>> = (keys.iter())
-                .map(|&m| self.member_rels(m))
-                .filter(|rs| !rs.is_empty() && rs.is_disjoint(&own))
-                .collect();
-            if k2 == k {
-                return !covered.iter().any(|c| c.contains(&x));
-            }
-            covered.extend(others);
-        }
-        true
+        fdw_made_first(&self.ec.ecs, t, k, x)
     }
 
     /// Whether member `sr` of appendrel `r` made the join clause of class `k`
@@ -9065,6 +9050,28 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     }
 }
 
+/// [`Solver::fdw_first`]: whether a foreign table `t` whose wrapper
+/// makes parameterized paths made the join clause of class `k` (of
+/// `ecs`) to relation `x` with its own member first.
+fn fdw_made_first(ecs: &[Ec], t: usize, k: usize, x: usize) -> bool {
+    let own = BTreeSet::from([t]);
+    let mut covered: Vec<&BTreeSet<usize>> = Vec::new();
+    for (k2, ec) in ecs.iter().enumerate() {
+        if ec.has_const() || !ec.members.iter().any(|m| m.relids == own) {
+            continue;
+        }
+        if k2 == k {
+            return !covered.iter().any(|c| c.contains(&x));
+        }
+        covered.extend(
+            (ec.members.iter())
+                .map(|m| &m.relids)
+                .filter(|rs| !rs.is_empty() && rs.is_disjoint(&own)),
+        );
+    }
+    true
+}
+
 /// The class-made clauses an index's paths make before any join
 /// (`generate_implied_equalities_for_column` from
 /// `match_eclass_clauses_to_index`, tables in range table order): the
@@ -9087,10 +9094,6 @@ fn index_made(
         let RteKind::Relation { relid, .. } = q.rte(r).kind else {
             return false;
         };
-        // (a foreign table's parameterized paths: postgresGetForeignPaths)
-        if crate::fdw::param_paths(cat, relid) {
-            return true;
-        }
         cat.indexes_of(relid).any(|ind| {
             ind.indisvalid
                 && ind.indpred.is_none()
@@ -9105,10 +9108,31 @@ fn index_made(
     // (an index's table makes no clause to a relation reading it laterally)
     let reads = |x: usize, y: usize| lateral.get(&x).is_some_and(|l| l.contains(&y));
     let semi_rhs = analyzejoins::semijoin_distinct_rhs(cat, q);
+    // (a foreign table's parameterized paths: postgresGetForeignPaths,
+    // its own member first or the outer one's, Solver::fdw_first)
+    let fdw = |r: usize| {
+        matches!(q.rte(r).kind, RteKind::Relation { relid, .. }
+            if crate::fdw::param_paths(cat, relid))
+    };
     let mut out = HashMap::new();
     for (&c, &k) in &info.of {
         let Expr::Op(op) = &clauses[c] else { continue };
         let (Some(l), Some(r)) = (col(&op.args[0]), col(&op.args[1])) else {
+            // (an expression member: only a wrapper's paths make it)
+            let one = |e: &Expr| match varnos(e).into_iter().collect::<Vec<_>>()[..] {
+                [r] => Some(r),
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (one(&op.args[0]), one(&op.args[1]))
+                && a != b
+            {
+                let (x, y) = (a.min(b), a.max(b));
+                if fdw(x) && !reads(y, x) {
+                    out.insert(c, fdw_made_first(&info.ecs, x, k, y) == (x == a));
+                } else if fdw(y) && !reads(x, y) {
+                    out.insert(c, fdw_made_first(&info.ecs, y, k, x) == (y == a));
+                }
+            }
             continue;
         };
         let (x, y) = if l.0 <= r.0 { (l, r) } else { (r, l) };
@@ -9141,10 +9165,18 @@ fn index_made(
             continue;
         }
         let ec = &info.ecs[k];
-        if indexed(x, ec) && !reads(y.0, x.0) {
+        let made = |t: (usize, i16), o: (usize, i16)| match fdw_made_first(&info.ecs, t.0, k, o.0) {
+            true => t == l,
+            false => o == l,
+        };
+        if fdw(x.0) && !reads(y.0, x.0) {
+            out.insert(c, made(x, y));
+        } else if indexed(x, ec) && !reads(y.0, x.0) {
             out.insert(c, x == l);
         } else if indexed(y, ec) && !reads(x.0, y.0) {
             out.insert(c, y == l);
+        } else if fdw(y.0) && !reads(x.0, y.0) {
+            out.insert(c, made(y, x));
         }
     }
     out
