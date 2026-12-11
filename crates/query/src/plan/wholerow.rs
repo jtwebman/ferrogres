@@ -87,17 +87,32 @@ fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSe
     if nulls.is_empty() {
         return;
     }
-    // The whole-row ROWs in a placeholder's expression (a pulled-up
-    // subquery's output) stay: the placeholder is computed at the scan
-    // and nulled as a whole, and a placeholder can't read another one there.
-    let mut kept = Vec::new();
-    for (i, p) in q.placeholders.iter_mut().enumerate() {
-        let unit = crate::analyze::null_const(p.expr.typ());
-        kept.push((i, std::mem::replace(&mut p.expr, unit)));
+    // The whole-row ROWs in a placeholder's expression of a relation it is
+    // computed at (a pulled-up subquery's output) stay: the placeholder is
+    // computed at the scan and nulled as a whole, and a placeholder can't
+    // read another one there. A row of another relation (a LATERAL
+    // reference) is that relation's value, passed in as a parameter.
+    const HIDE: usize = 1 << (usize::BITS - 2);
+    for p in &mut q.placeholders {
+        let mut scope = p.eval_at.clone();
+        scope.insert(p.rti);
+        map_rows(&mut p.expr, 0, &mut |r, d| {
+            (r.wholerow.2 == d && scope.contains(&r.wholerow.0)).then(|| {
+                let mut r = r.clone();
+                r.wholerow.0 += HIDE;
+                Expr::Row(r)
+            })
+        });
     }
     replace_rows_in(cat, q, nulls);
-    for (i, e) in kept {
-        q.placeholders[i].expr = e;
+    for p in &mut q.placeholders {
+        map_rows(&mut p.expr, 0, &mut |r, _| {
+            (r.wholerow.0 > HIDE).then(|| {
+                let mut r = r.clone();
+                r.wholerow.0 -= HIDE;
+                Expr::Row(r)
+            })
+        });
     }
 }
 
