@@ -11,6 +11,8 @@
 # build/tap-install (copies, not symlinks: pg_ctl finds `postgres` next to its resolved
 # path) and replaces `postgres` with a wrapper that execs ferrogres with
 # `-c ferrogres.allow_classical_crypto=on`; `postgres -V/--boot/--single/-C` (initdb, pg_ctl) are answered by the stock binary.
+# tests/overrides/<suite>/<dir>/ files replace upstream's <dir>/ files for that suite (a patched copy
+# of the suite's source dir is used; ssl: v3 certs, see DEVIATIONS.md).
 # Needs IPC::Run (found in ~/perl5/lib/perl5 if not installed system-wide) and the stock
 # build's tmp_install (meson test -C build/pg --suite setup).
 # Env: FERRO_TAP_ONLY (regex on "suite/file", e.g. 'recovery/00[12]|authentication'),
@@ -43,10 +45,10 @@ rm -rf "$out" && mkdir -p "$out"
 PERL5LIB="$HOME/perl5/lib/perl5${PERL5LIB:+:$PERL5LIB}"; export PERL5LIB
 perl -MIPC::Run -e1 2>/dev/null || { echo "tap: perl module IPC::Run missing (cpanm -l ~/perl5 IPC::Run)"; exit 1; }
 
-python3 -I - "$build/pg/meson-info/intro-tests.json" "$tmpi" "$inst" "$out" \
+python3 -I - "$root" "$build/pg/meson-info/intro-tests.json" "$tmpi" "$inst" "$out" \
   "${FERRO_TAP_ONLY:-.}" "${FERRO_TAP_TIMEOUT:-300}" <<'PY' || exit 1
 import json, os, re, signal, subprocess, sys, time
-intro, tmpi, inst, out, only, tmo = sys.argv[1:6] + [int(sys.argv[6])]
+root, intro, tmpi, inst, out, only, tmo = sys.argv[1:7] + [int(sys.argv[7])]
 only = re.compile(only)
 tests = [t for t in json.load(open(intro)) if t["protocol"] == "tap"
          and "testwrap" in t["cmd"][1] and "--" in t["cmd"] and t["cmd"][t["cmd"].index("--") + 1].endswith("perl")]
@@ -63,7 +65,17 @@ def run(t):
     env["PATH"] += ":" + os.environ["PATH"]
     if "PG_TEST_EXTRA" not in os.environ and a("--pg-test-extra"): env["PG_TEST_EXTRA"] = a("--pg-test-extra")
     status = "ok"
-    p = subprocess.Popen(c[c.index("--") + 1:], cwd=a("--srcdir"), env=env, stdout=open(d + "/tap", "w"),
+    srcdir = a("--srcdir")
+    ov = f"{root}/tests/overrides/{t['name'].split('/')[0]}"
+    if os.path.isdir(ov):  # patched copy of the suite's dir (tests/overrides/<suite>/<subdir>/ overlays <subdir>/)
+        subprocess.run(["cp", "-R", srcdir, d + "/srcdir"], check=True)
+        for sub in os.listdir(ov):
+            if os.path.isdir(f"{ov}/{sub}"):
+                for e in os.listdir(f"{ov}/{sub}"):
+                    subprocess.run(["rm", "-rf", f"{d}/srcdir/{sub}/{e}"], check=True)
+                    subprocess.run(["cp", "-R", f"{ov}/{sub}/{e}", f"{d}/srcdir/{sub}/{e}"], check=True)
+        srcdir = d + "/srcdir"
+    p = subprocess.Popen(c[c.index("--") + 1:], cwd=srcdir, env=env, stdout=open(d + "/tap", "w"),
                          stderr=open(d + "/stderr", "w"), start_new_session=True)
     try: rc = p.wait(tmo)
     except subprocess.TimeoutExpired:

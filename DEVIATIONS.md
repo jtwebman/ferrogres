@@ -209,7 +209,11 @@ only":
 
 - **Defaults:** `ssl_groups` is `X25519MLKEM768:SecP256r1MLKEM768` (stock:
   `X25519:prime256v1`) and `ssl_min_protocol_version` is `TLSv1.3` (stock:
-  `TLSv1.2`). Classical groups / TLS 1.2 are startup-check items (see
+  `TLSv1.2`). These are the boot values (SHOW, pg_settings boot_val and
+  reset_val) when the server starts without `ferrogres.allow_classical_crypto`;
+  with the flag on the command line they are stock's (`X25519:prime256v1`,
+  `TLSv1.2`), decided before postgresql.conf is read, so SHOW shows what is
+  offered. Explicit settings are honoured either way. Classical groups / TLS 1.2 are startup-check items (see
   above); with `ferrogres.allow_classical_crypto` they are offered as
   configured (rustls has X25519, P-256, P-384 for TLS 1.2 and 1.3). Clients
   whose TLS library has no ML-KEM (libpq on OpenSSL before 3.5) can't
@@ -235,10 +239,40 @@ only":
   certificate file ...: provided CRL could not be parsed"). `ssl_crl_dir`
   reads every `*.r*` file of the folder. Client certificates must carry the
   clientAuth extended key usage if they have one.
-- **Not supported:** `ssl_passphrase_command` (encrypted private keys fail
-  with "could not load private key file"), `ssl_sni` / pg_hosts.conf, TLS
-  session resumption (each connection does a full handshake). `ssl_library`
-  still shows `OpenSSL`.
+- **Not supported:** TLS session resumption (each connection does a full
+  handshake). `ssl_library` shows `OpenSSL` on purpose: stock's own tests
+  and tools compare it with the library name stock reports, and nothing
+  keys off the real library (P9-25).
+- **`ssl_passphrase_command` (P9-25):** decrypts PKCS#8 encrypted keys
+  (`BEGIN ENCRYPTED PRIVATE KEY`, PBES2: PBKDF2 with SHA-1/256/384/512 and
+  AES-128/256-CBC, what OpenSSL 3 writes), nothing else: the old
+  `Proc-Type: 4,ENCRYPTED` PEM, PBES1 and scrypt fail with "unsupported".
+  A wrong passphrase gives "bad decrypt"; an encrypted key without a
+  command at start "bad password read" (stock would prompt on the
+  terminal). On a reload a failing command fails the reload (stock logs
+  the command's failure and then fails on the empty passphrase), and `%f`
+  is accepted in the command (stock rejects it).
+- **`ssl_sni` / pg_hosts.conf (P9-25):** per stock (`*`, `/no_sni/`, host
+  lists, `@file` includes, per-host CA and passphrase command, the "SNI
+  remains on/off" WARNING on a failed reload). Alerts: an unknown name with
+  no `*` entry gets `unrecognized_name`, no name and no `*`/`/no_sni/`
+  entry `handshake_failure`. rustls refuses a ClientHello whose
+  `server_name` is not a valid DNS name (alert `illegal_parameter`, "peer
+  misbehaved: ServerNameMustContainOneHostName"), OpenSSL accepts any
+  string and falls back to the `*` host: libpq sends `host` as the name, so
+  a Unix socket directory used as `host` together with `hostaddr` (what
+  the TAP harness's PGHOST does) fails with `sslsni=1`.
+- **Client certificate failures** are logged as stock does ("Client
+  certificate verification failed at depth N: ..." plus subject, serial
+  and issuer as DETAIL) for revoked, unknown-issuer, expired and not-yet-valid
+  certificates; other rustls verification errors show rustls's name for the
+  reason.
+- **`ssl_crl_dir`** that doesn't exist is no error (OpenSSL looks the
+  directory up at verification time).
+- **RSA-PSS keys** (`openssl genpkey -algorithm rsa-pss`, certificates
+  whose key is `rsassaPss`) are not loadable: aws-lc-rs takes RSA keys
+  with the rsaEncryption OID only ("could not load private key file ...:
+  failed to parse private key as RSA, ECDSA, or EdDSA").
 - **sslinfo** reads pg_stat_ssl: `ssl_extension_info()` returns no rows,
   and `ssl_client_dn_field`/`ssl_issuer_field` know only the usual name
   attributes (CN, O, OU, C, L, ST, emailAddress, DC, UID, ...); other
@@ -246,9 +280,23 @@ only":
 - **Messages:** OpenSSL's reasons in "could not accept SSL connection: %s"
   and the load errors are rustls's texts (e.g. `peer is incompatible:
   NoKxGroupsInCommon`).
-- **TAP `src/test/ssl`** (PG_TEST_EXTRA=ssl): its PKI is X.509 v1
-  certificates and v1 CRLs and an encrypted key, so most of 001-003 bail out
-  at server start; 004_sni needs ssl_sni.
+- **TAP `src/test/ssl` (PG_TEST_EXTRA=ssl) and its certificates:**
+  upstream's committed PKI has X.509 v1 leaf certificates (client.crt,
+  client-dn, client-long, client-revoked*, server-cn-only, server-ip-cn-only,
+  server-no-names, server-revoked) and v1 CRLs, which rustls-webpki rejects
+  (it needs v3 certificates and v2 CRLs with a CRL number; verified in
+  rustls-webpki 0.103: `parse_crl` requires version 2, certificate parsing
+  version 3, no switch). `tests/overrides/ssl/gen.sh` regenerates them with
+  upstream's own `sslfiles.mk` (same keys, subjects, CAs, validity; the
+  leaves gain `basicConstraints = CA:false`, the CRLs a CRL number) into
+  `tests/overrides/ssl/ssl/`, and `scripts/tap.sh` runs the suite from a
+  copy of `src/test/ssl` with those files laid over `ssl/` (any
+  `tests/overrides/<suite>/<dir>/` works the same way). The serial numbers
+  differ from upstream's (the tests match them with `\d+`). Remaining
+  failures of 002 and 003 and 004: 002 `server-rsapss` (RSA-PSS keys, above);
+  003 "extract extension from cert" (`ssl_extension_info()` returns no
+  rows); 004 the connections without `host=` that send the Unix socket
+  directory as SNI (see ssl_sni above).
 
 ## BASE_BACKUP: no server-side compression, no page checksum verification during backup (P9-5a)
 

@@ -26,5 +26,7 @@ basicConstraints=CA:FALSE"
 $O req -x509 -newkey mldsa65 -nodes -days $days -subj "/CN=localhost" \
   -keyout server-mldsa.key -out server-mldsa.crt \
   -addext subjectAltName=DNS:localhost,IP:127.0.0.1
+# encrypted copy of server.key (ssl_passphrase_command test; passphrase secret1)
+$O pkey -in server.key -aes256 -passout pass:secret1 -out server-enc.key
 rm -f ca.srl
 chmod 600 ./*.key

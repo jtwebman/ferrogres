@@ -111,7 +111,13 @@ pub struct Info {
     /// The client negotiated ALPN "postgresql".
     pub alpn: bool,
     pub cert_hash: Vec<u8>,
+    /// The host's `ssl_ca_file` was loaded (`secure_loaded_verify_locations`).
+    pub ca: bool,
 }
+
+/// Why `accept` failed: the reason for "could not accept SSL connection:
+/// %s" and the detail (certificate verification failure data).
+pub type AcceptError = (String, Option<String>);
 
 #[cfg(feature = "tls")]
 pub use imp::*;
@@ -128,11 +134,11 @@ mod none {
     #[derive(Clone)]
     pub enum Conn {}
     pub struct Config {
-        pub ca: bool,
+        pub sni: bool,
         never: Conn,
     }
 
-    pub fn load(g: &Guc) -> Result<Option<std::sync::Arc<Config>>, PgError> {
+    pub fn load(g: &Guc, _: bool) -> Result<Option<std::sync::Arc<Config>>, PgError> {
         if !g.bool("ssl") {
             return Ok(None);
         }
@@ -187,7 +193,11 @@ mod none {
         }
     }
 
-    pub fn accept<S>(cfg: &Config, _: &mut Stream<S>, _: &[u8]) -> Result<(Conn, Info), String> {
+    pub fn accept<S>(
+        cfg: &Config,
+        _: &mut Stream<S>,
+        _: &[u8],
+    ) -> Result<(Conn, Info), AcceptError> {
         match cfg.never {}
     }
 }
@@ -205,12 +215,148 @@ mod imp {
 
     /// A loaded TLS configuration (`SSL_context`).
     pub struct Config {
+        /// Loaded with `ssl_sni` on (`SSL_hosts->sni_enabled`).
+        pub sni: bool,
+        /// pg_hosts.conf entries by (lower case) host names.
+        hosts: Vec<(Vec<String>, Arc<Host>)>,
+        /// The `*` entry, or the postgresql.conf settings.
+        default_host: Option<Arc<Host>>,
+        /// The `/no_sni/` entry.
+        no_sni: Option<Arc<Host>>,
+    }
+
+    /// One host's TLS configuration (`HostsLine` with its `ssl_ctx`).
+    struct Host {
         server: Arc<ServerConfig>,
-        /// `ssl_ca_file` was loaded (`secure_loaded_verify_locations`).
-        pub ca: bool,
-        /// tls-server-end-point channel binding data: our certificate's
+        /// tls-server-end-point channel binding data: its certificate's
         /// hash (`be_tls_get_certificate_hash`).
-        pub cert_hash: Vec<u8>,
+        cert_hash: Vec<u8>,
+        /// `ssl_ca_file` was loaded (`secure_loaded_verify_locations`).
+        ca: bool,
+    }
+
+    /// A `HostsLine`: the settings of one host.
+    struct HostLine {
+        names: Vec<String>,
+        cert: String,
+        key: String,
+        ca: String,
+        cmd: String,
+        reload: bool,
+        /// pg_hosts.conf position, for messages.
+        line: i32,
+        file: String,
+    }
+
+    thread_local! {
+        /// The last client certificate failure of this thread's handshake
+        /// (`CallbackErr.cert_errdetail`).
+        static VERIFY_FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Wraps the client certificate verifier to keep `verify_cb`'s detail:
+    /// the failing certificate's depth and subject/serial/issuer.
+    #[derive(Debug)]
+    struct LoggingVerifier(Arc<dyn rustls::server::danger::ClientCertVerifier>);
+
+    /// `prepare_cert_name`: the last 71 characters ("..." in front), ASCII only.
+    fn prepare_cert_name(n: &str) -> String {
+        let mut n = n.to_string();
+        if n.len() > 71 {
+            let mut at = n.len() - 71;
+            while !n.is_char_boundary(at) {
+                at += 1;
+            }
+            n = format!("...{}", &n[at + 3.min(n.len() - at)..]);
+        }
+        // pg_clean_ascii (escapes bytes >= 0x80 and controls as \xNN)
+        n.bytes()
+            .map(|b| match b {
+                32..=126 => (b as char).to_string(),
+                _ => format!("\\x{b:02x}"),
+            })
+            .collect()
+    }
+
+    impl rustls::server::danger::ClientCertVerifier for LoggingVerifier {
+        fn offer_client_auth(&self) -> bool {
+            self.0.offer_client_auth()
+        }
+        fn client_auth_mandatory(&self) -> bool {
+            self.0.client_auth_mandatory()
+        }
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            self.0.root_hint_subjects()
+        }
+        fn verify_client_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            let r = self.0.verify_client_cert(end_entity, intermediates, now);
+            if let Err(rustls::Error::InvalidCertificate(why)) = &r {
+                use rustls::CertificateError as C;
+                let chain: Vec<_> = std::iter::once(end_entity)
+                    .chain(intermediates)
+                    .filter_map(|c| x509::parse(c).map(|p| p.peer()))
+                    .collect();
+                // an unknown issuer is reported for the last certificate
+                // that chains up from ours
+                let (depth, msg) = match why {
+                    C::Revoked => (0, "certificate revoked".to_string()),
+                    C::UnknownIssuer => {
+                        let mut i = 0;
+                        while i + 1 < chain.len() && chain[i].issuer == chain[i + 1].subject {
+                            i += 1;
+                        }
+                        (i, "unable to get local issuer certificate".to_string())
+                    }
+                    C::Expired | C::ExpiredContext { .. } => (0, "certificate has expired".into()),
+                    C::NotValidYet | C::NotValidYetContext { .. } => {
+                        (0, "certificate is not yet valid".into())
+                    }
+                    C::BadSignature => (0, "certificate signature failure".into()),
+                    e => (0, format!("{e:?}")),
+                };
+                if let Some(c) = chain.get(depth) {
+                    VERIFY_FAILED.with(|v| {
+                        *v.borrow_mut() = Some(format!(
+                            "Client certificate verification failed at depth {depth}: {msg}.\nFailed certificate data (unverified): subject \"{}\", serial number {}, issuer \"{}\".",
+                            prepare_cert_name(&c.subject),
+                            c.serial,
+                            prepare_cert_name(&c.issuer)
+                        ));
+                    });
+                }
+            }
+            r
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls12_signature(message, cert, dss)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls13_signature(message, cert, dss)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
+    }
+
+    /// What every host shares: crypto provider and protocol versions.
+    struct Common {
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        versions: Vec<&'static rustls::SupportedProtocolVersion>,
     }
 
     fn cfe(id: &'static str, a: Vec<errors::Arg>) -> PgError {
@@ -219,7 +365,7 @@ mod imp {
 
     /// `be_tls_init`: `None` with `ssl` off. Errors are FATAL; a reload
     /// logs them and keeps the old configuration.
-    pub fn load(g: &Guc) -> Result<Option<Arc<Config>>, PgError> {
+    pub fn load(g: &Guc, is_start: bool) -> Result<Option<Arc<Config>>, PgError> {
         if !g.bool("ssl") {
             return Ok(None);
         }
@@ -323,12 +469,87 @@ mod imp {
                 ));
             }
         }
-        let provider = Arc::new(provider);
+        let common = Common {
+            provider: Arc::new(provider),
+            versions,
+        };
 
+        // hosts: pg_hosts.conf with ssl_sni (an empty or missing file counts
+        // as none), else the postgresql.conf settings
+        let sni = g.bool("ssl_sni");
+        let mut lines = if sni { load_hosts(g)? } else { vec![] };
+        if lines.is_empty() {
+            lines.push(HostLine {
+                names: vec![],
+                cert: g.str("ssl_cert_file").into(),
+                key: g.str("ssl_key_file").into(),
+                ca: g.str("ssl_ca_file").into(),
+                cmd: g.str("ssl_passphrase_command").into(),
+                reload: g.bool("ssl_passphrase_command_supports_reload"),
+                line: 0,
+                file: String::new(),
+            });
+        }
+        let mut cfg = Config {
+            sni,
+            hosts: vec![],
+            default_host: None,
+            no_sni: None,
+        };
+        let mut seen: Vec<String> = vec![];
+        for h in lines {
+            let at = |mut e: PgError| {
+                e.context = Some(errors::Msg {
+                    id: "line %d of configuration file \"%s\"",
+                    args: errors::args![h.line, h.file.clone()],
+                });
+                e
+            };
+            // names are checked before the host's files are loaded
+            let kind = h.names.first().map(String::as_str);
+            match kind {
+                None | Some("*") if cfg.default_host.is_some() => {
+                    return Err(at(cfe("multiple default hosts specified", vec![])));
+                }
+                Some("/no_sni/") if cfg.no_sni.is_some() => {
+                    return Err(at(cfe("multiple no_sni hosts specified", vec![])));
+                }
+                Some(n) if n != "*" && n != "/no_sni/" => {
+                    for n in &h.names {
+                        let n = n.to_ascii_lowercase();
+                        if seen.contains(&n) {
+                            return Err(at(cfe(
+                                "multiple entries for host \"%s\" specified",
+                                errors::args![n],
+                            )));
+                        }
+                        seen.push(n);
+                    }
+                }
+                _ => {}
+            }
+            let host = Arc::new(load_host(g, &common, &h, is_start)?);
+            match kind {
+                None | Some("*") => cfg.default_host = Some(host),
+                Some("/no_sni/") => cfg.no_sni = Some(host),
+                Some(_) => {
+                    let names = h.names.iter().map(|n| n.to_ascii_lowercase()).collect();
+                    cfg.hosts.push((names, host));
+                }
+            }
+        }
+        // (a hosts file of only non-default entries is fine: connections
+        // without a matching name fail the handshake)
+        Ok(Some(Arc::new(cfg)))
+    }
+
+    /// `init_host_context`: one host's certificate, key and client CA.
+    fn load_host(g: &Guc, common: &Common, h: &HostLine, is_start: bool) -> Result<Host, PgError> {
+        let provider = &common.provider;
         // certificate and key
-        let cert_file = g.str("ssl_cert_file");
+        let cert_file = h.cert.as_str();
         let certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_file_iter(path(g, "ssl_cert_file"))
+            CertificateDer::pem_file_iter(resolve(g, cert_file))
                 .and_then(|i| i.collect::<Result<Vec<_>, _>>())
                 .map_err(pem_error)
                 .and_then(|c| match c.is_empty() {
@@ -341,22 +562,9 @@ mod imp {
                         errors::args![cert_file, e],
                     )
                 })?;
-        let key_file = g.str("ssl_key_file");
+        let key_file = h.key.as_str();
         check_key_permissions(g, key_file)?;
-        let key = PrivateKeyDer::from_pem_file(path(g, "ssl_key_file"))
-            .map_err(pem_error)
-            .and_then(|k| {
-                provider
-                    .key_provider
-                    .load_private_key(k)
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|e| {
-                cfe(
-                    "could not load private key file \"%s\": %s",
-                    errors::args![key_file, e],
-                )
-            })?;
+        let key = load_key(g, h, is_start, provider)?;
         let leaf = x509::parse(&certs[0]).ok_or_else(|| {
             cfe(
                 "could not load server certificate file \"%s\": %s",
@@ -375,9 +583,9 @@ mod imp {
         let certified = rustls::sign::CertifiedKey::new(certs, key);
 
         // CA and CRLs: client certificates are requested only with a CA
-        let ca_file = g.str("ssl_ca_file");
+        let ca_file = h.ca.as_str();
         let builder = ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&versions)
+            .with_protocol_versions(&common.versions)
             .map_err(|e| {
                 report!(
                     Fatal,
@@ -390,7 +598,7 @@ mod imp {
             builder.with_no_client_auth()
         } else {
             let mut roots = rustls::RootCertStore::empty();
-            CertificateDer::pem_file_iter(path(g, "ssl_ca_file"))
+            CertificateDer::pem_file_iter(resolve(g, ca_file))
                 .and_then(|i| i.collect::<Result<Vec<_>, _>>())
                 .map_err(pem_error)
                 .and_then(|c| {
@@ -418,7 +626,7 @@ mod imp {
                     errors::args![ca_file, e.to_string()],
                 )
             })?;
-            builder.with_client_cert_verifier(v)
+            builder.with_client_cert_verifier(Arc::new(LoggingVerifier(v)))
         };
         let mut server =
             builder.with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
@@ -426,24 +634,254 @@ mod imp {
         // no session resumption: each connection does a full handshake
         server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         server.send_tls13_tickets = 0;
-        Ok(Some(Arc::new(Config {
+        Ok(Host {
             server: Arc::new(server),
-            ca: !ca_file.is_empty(),
             cert_hash,
-        })))
+            ca: !ca_file.is_empty(),
+        })
     }
 
     /// Resolves a file setting against the data directory (the server runs
     /// there upstream).
+    fn resolve(g: &Guc, file: &str) -> std::path::PathBuf {
+        std::path::Path::new(g.str("data_directory")).join(file)
+    }
+
+    /// A setting's file.
     fn path(g: &Guc, name: &str) -> std::path::PathBuf {
-        std::path::Path::new(g.str("data_directory")).join(g.str(name))
+        resolve(g, g.str(name))
+    }
+
+    /// `pg_hosts.conf` line context.
+    fn at_line(mut e: PgError, line: i32, file: &str) -> PgError {
+        e.context = Some(errors::Msg {
+            id: "line %d of configuration file \"%s\"",
+            args: errors::args![line, file.to_string()],
+        });
+        e
+    }
+
+    /// `wait_result_to_str`.
+    fn wait_reason(st: std::process::ExitStatus) -> String {
+        use std::os::unix::process::ExitStatusExt;
+        match (st.code(), st.signal()) {
+            (Some(127), _) => "command not found".into(),
+            (Some(126), _) => "command not executable".into(),
+            (Some(c), _) => format!("child process exited with exit code {c}"),
+            (None, Some(s)) => format!("child process was terminated by signal {s}"),
+            _ => "child process exited with unrecognized status".into(),
+        }
+    }
+
+    /// `run_ssl_passphrase_command` (be-secure-common.c): `cmd` with `%p`
+    /// replaced by the prompt, through the shell; the first line of its
+    /// output without the line ending. Failures are FATAL at server start,
+    /// else the reload fails.
+    // ponytail: %f is accepted (stock rejects it); a failing command on
+    // reload fails the reload (stock logs, then fails on the empty passphrase).
+    fn run_passphrase_command(cmd: &str, is_start: bool) -> Result<Vec<u8>, PgError> {
+        use std::process::{Command, Stdio};
+        let sev = if is_start {
+            errors::Severity::Fatal
+        } else {
+            errors::Severity::Log
+        };
+        // same prompt as OpenSSL uses internally
+        let command = crate::pgarch::replace_placeholders(
+            cmd,
+            "ssl_passphrase_command",
+            "",
+            "Enter PEM pass phrase:",
+        )?;
+        let io_err = |e: io::Error, id: &'static str| {
+            let (code, m) = storage::smgr::file_error(&e);
+            PgError::new(sev, code, id, errors::args![command.clone(), m])
+        };
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| io_err(e, "could not execute command \"%s\": %m"))?;
+        // fgets(buf, PEM_BUFSIZE): up to 1023 bytes or a line
+        let mut out = child.stdout.take().expect("piped");
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while buf.len() < 1023 {
+            match out.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    buf.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io_err(e, "could not read from command \"%s\": %m"));
+                }
+            }
+        }
+        let _ = io::copy(&mut out, &mut io::sink());
+        let st = child.wait().map_err(|_| {
+            PgError::new(
+                sev,
+                sqlstate::IO_ERROR,
+                "could not close pipe to external command: %m",
+                errors::args!["unknown error"],
+            )
+        })?;
+        if !st.success() {
+            return Err(PgError::new(
+                sev,
+                sqlstate::IO_ERROR,
+                "command \"%s\" failed",
+                errors::args![command.clone()],
+            )
+            .detail("%s", errors::args![wait_reason(st)]));
+        }
+        // pg_strip_crlf
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        Ok(buf)
+    }
+
+    /// `SSL_CTX_use_PrivateKey_file` with the passphrase callbacks
+    /// `init_host_context` installs: the command at server start, on reload
+    /// only with `supports_reload`; a key that needs one otherwise can't be
+    /// reloaded.
+    fn load_key(
+        g: &Guc,
+        h: &HostLine,
+        is_start: bool,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, PgError> {
+        let key_file = h.key.as_str();
+        let fail = |e: String| {
+            cfe(
+                "could not load private key file \"%s\": %s",
+                errors::args![key_file, e],
+            )
+        };
+        let bytes = std::fs::read(resolve(g, key_file))
+            .map_err(|e| fail(storage::smgr::file_error(&e).1))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let key = if text.contains(crate::tls_key::BEGIN) {
+            let enc = crate::tls_key::pem_section(&text)
+                .ok_or_else(|| fail("bad base64 decode".into()))?;
+            if h.cmd.is_empty() || !(is_start || h.reload) {
+                return Err(if is_start {
+                    // OpenSSL would prompt on the terminal
+                    fail("bad password read".into())
+                } else {
+                    cfe(
+                        "private key file \"%s\" cannot be reloaded because it requires a passphrase",
+                        errors::args![key_file],
+                    )
+                });
+            }
+            let pass = run_passphrase_command(&h.cmd, is_start)?;
+            let der = crate::tls_key::decrypt(&enc, &pass).map_err(|e| fail(e.into()))?;
+            PrivateKeyDer::from(rustls::pki_types::PrivatePkcs8KeyDer::from(der))
+        } else {
+            PrivateKeyDer::from_pem_slice(&bytes).map_err(|e| fail(pem_error(e)))?
+        };
+        provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| fail(e.to_string()))
+    }
+
+    /// `load_hosts` / `parse_hosts_line` (be-secure-common.c): the lines of
+    /// pg_hosts.conf; none when the file is missing or empty.
+    fn load_hosts(g: &Guc) -> Result<Vec<HostLine>, PgError> {
+        let file = g.str("hosts_file");
+        let text = match std::fs::read(file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => {
+                return Err(cfe(
+                    "could not load file \"%s\": %s",
+                    errors::args![file, storage::smgr::file_error(&e).1],
+                ));
+            }
+        };
+        let mut toks = Vec::new();
+        let mut log = Vec::new();
+        query::hba::tokenize(file, &text, &mut toks, 0, &mut log);
+        if let Some(e) = log.into_iter().next() {
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        for t in toks {
+            if let Some(e) = &t.err {
+                return Err(at_line(
+                    cfe("%s", errors::args![e.clone()]),
+                    t.line,
+                    &t.file,
+                ));
+            }
+            let err = |id: &'static str| at_line(cfe(id, vec![]), t.line, &t.file);
+            let mut f = t.fields.iter();
+            let names: Vec<String> = f
+                .next()
+                .map_or(vec![], |v| v.iter().map(|x| x.s.clone()).collect());
+            if names.len() > 1 && names.iter().any(|n| n == "*" || n == "/no_sni/") {
+                return Err(err(
+                    "default and non-SNI entries cannot be mixed with other entries",
+                ));
+            }
+            // one value per field
+            let mut one = |multi: &'static str| -> Result<Option<String>, PgError> {
+                match f.next() {
+                    None => Ok(None),
+                    Some(v) if v.len() > 1 => Err(err(multi)),
+                    Some(v) => Ok(v.first().map(|x| x.s.clone())),
+                }
+            };
+            let cert = one("multiple values specified for SSL certificate")?
+                .ok_or_else(|| err("missing entry at end of line"))?;
+            let key = one("multiple values specified for SSL key")?
+                .ok_or_else(|| err("missing entry at end of line"))?;
+            let ca = one("multiple values specified for SSL CA")?.unwrap_or_default();
+            let cmd = one("multiple values specified for SSL passphrase command")?;
+            let mut reload = false;
+            if cmd.is_some() {
+                let r = f.next();
+                if f.next().is_some() {
+                    return Err(err("extra fields at end of line"));
+                }
+                if let Some(v) = r {
+                    reload = match v.as_slice() {
+                        [x] => types::parse_bool(&x.s),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        err("incorrect syntax for boolean value SSL_passphrase_cmd_reload")
+                    })?;
+                }
+            }
+            out.push(HostLine {
+                names,
+                cert,
+                key,
+                ca,
+                cmd: cmd.unwrap_or_default(),
+                reload,
+                line: t.line,
+                file: t.file.clone(),
+            });
+        }
+        Ok(out)
     }
 
     /// `check_ssl_key_file_permissions`. The database user is the data
     /// directory's owner (we don't call geteuid).
     fn check_key_permissions(g: &Guc, file: &str) -> Result<(), PgError> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let full = path(g, "ssl_key_file");
+        let full = resolve(g, file);
         let m = std::fs::metadata(&full).map_err(|e| {
             let (code, m) = storage::smgr::file_error(&e);
             report!(
@@ -525,8 +963,11 @@ mod imp {
             read(path(g, "ssl_crl_file")).map_err(fail)?;
         }
         if !dir.is_empty() {
+            // OpenSSL looks the directory up at verification time: a missing
+            // one is no error here
             let entries = std::fs::read_dir(path(g, "ssl_crl_dir"))
-                .map_err(|e| fail(storage::smgr::file_error(&e).1))?;
+                .into_iter()
+                .flatten();
             for e in entries.flatten() {
                 // a c_rehash folder: CRLs are <hash>.r<n>
                 if e.file_name().to_string_lossy().contains(".r") {
@@ -602,30 +1043,107 @@ mod imp {
         }
     }
 
+    /// The host for a ClientHello (`sni_clienthello_cb`): the pg_hosts.conf
+    /// entry named by SNI (case-insensitive), else the default, or for no
+    /// SNI the `/no_sni/` entry, else the default. The alert is the TLS
+    /// alert code to send when none applies.
+    fn pick_host<'a>(cfg: &'a Config, sni: Option<&str>) -> Result<&'a Arc<Host>, u8> {
+        // handshake_failure: OpenSSL turns missing_extension into it before a
+        // version is chosen; unrecognized_name
+        match sni {
+            _ if !cfg.sni => cfg.default_host.as_ref().ok_or(80),
+            Some(n) => cfg
+                .hosts
+                .iter()
+                .find(|(names, _)| names.iter().any(|h| h.eq_ignore_ascii_case(n)))
+                .map(|(_, h)| h)
+                .or(cfg.default_host.as_ref())
+                .ok_or(112),
+            None => cfg.no_sni.as_ref().or(cfg.default_host.as_ref()).ok_or(40),
+        }
+    }
+
     /// `be_tls_open_server`: the handshake on `s`, after `initial` (bytes
     /// already read: a direct-SSL ClientHello). The error is the reason
     /// for "could not accept SSL connection: %s".
     pub fn accept<S: Read + Write>(
         cfg: &Config,
         s: &mut Stream<S>,
+        initial: &[u8],
+    ) -> Result<(Conn, Info), AcceptError> {
+        // the verifier's failure data goes with the failure
+        accept_inner(cfg, s, initial).map_err(|(e, d)| {
+            (
+                e,
+                d.or_else(|| VERIFY_FAILED.with(|v| v.borrow_mut().take())),
+            )
+        })
+    }
+
+    fn accept_inner<S: Read + Write>(
+        cfg: &Config,
+        s: &mut Stream<S>,
         mut initial: &[u8],
-    ) -> Result<(Conn, Info), String> {
-        let mut c = ServerConnection::new(cfg.server.clone()).map_err(|e| e.to_string())?;
-        while !initial.is_empty() {
-            c.read_tls(&mut initial).map_err(|e| e.to_string())?;
-            if let Err(e) = c.process_new_packets() {
-                let _ = c.write_tls(&mut s.sock);
-                return Err(e.to_string());
+    ) -> Result<(Conn, Info), AcceptError> {
+        VERIFY_FAILED.with(|v| v.borrow_mut().take());
+        // read the ClientHello, pick the host, continue with its config
+        let mut acc = rustls::server::Acceptor::default();
+        let accepted = loop {
+            if !initial.is_empty() {
+                acc.read_tls(&mut initial)
+                    .map_err(|e| (e.to_string(), None))?;
+            } else {
+                match acc.read_tls(&mut s.sock) {
+                    Ok(0) => return Err(("EOF detected".into(), None)),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Err(("EOF detected".into(), None));
+                    }
+                    Err(e) => return Err((e.to_string(), None)),
+                }
             }
-        }
+            match acc.accept() {
+                Ok(Some(a)) => break a,
+                Ok(None) => {}
+                Err((e, mut alert)) => {
+                    let _ = alert.write(&mut s.sock);
+                    return Err((e.to_string(), None));
+                }
+            }
+        };
+        let name = accepted.client_hello().server_name().map(str::to_string);
+        let host = match pick_host(cfg, name.as_deref()) {
+            Ok(h) => h,
+            Err(code) => {
+                // a fatal alert record (TLS 1.2 record layer, accepted by all)
+                let code = if code == 80 { 40 } else { code };
+                let _ = s.sock.write_all(&[21, 3, 3, 0, 2, 2, code]);
+                return Err((
+                    match name {
+                        Some(_) => "no SSL configuration for the host name".into(),
+                        None => {
+                            "no hostname provided in callback, and no fallback configured".into()
+                        }
+                    },
+                    None,
+                ));
+            }
+        };
+        let mut c = match accepted.into_connection(host.server.clone()) {
+            Ok(c) => c,
+            Err((e, mut alert)) => {
+                let _ = alert.write(&mut s.sock);
+                return Err((e.to_string(), None));
+            }
+        };
         while c.is_handshaking() {
             match c.complete_io(&mut s.sock) {
-                Ok((0, 0)) => return Err("EOF detected".into()),
+                Ok((0, 0)) => return Err(("EOF detected".into(), None)),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err("EOF detected".into());
+                    return Err(("EOF detected".into(), None));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err((e.to_string(), None)),
             }
         }
         let suite = c.negotiated_cipher_suite();
@@ -645,7 +1163,8 @@ mod imp {
                 .and_then(|p| x509::parse(p))
                 .map(|p| p.peer()),
             alpn: c.alpn_protocol() == Some(b"postgresql"),
-            cert_hash: cfg.cert_hash.clone(),
+            cert_hash: host.cert_hash.clone(),
+            ca: host.ca,
         };
         let t = Rc::new(RefCell::new(c));
         s.tls = Some(t.clone());

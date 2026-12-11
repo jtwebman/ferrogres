@@ -22,6 +22,8 @@ mod stmtlog;
 mod tcop;
 mod timer;
 mod tls;
+#[cfg(feature = "tls")]
+mod tls_key;
 mod walreceiver;
 mod walsender;
 mod xact;
@@ -508,7 +510,7 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
     // the recovery_target* assign hooks' error, at any start
     walreceiver::recovery_targets(&guc)?;
     // secure_initialize(true): FATAL if it doesn't load
-    let tls = tls::load(&guc)?;
+    let tls = tls::load(&guc, true)?;
     let (hba, ident) = load_auth_files(&guc, &log);
     // postmaster.c: no way to connect without the hba file
     let Some(hba) = hba else {
@@ -863,13 +865,30 @@ fn reload(shared: &Shared) {
     let loaded = if !items.is_empty() && !g.bool("ferrogres.allow_classical_crypto") {
         Err(classical::refused(items, Severity::Log))
     } else {
-        tls::load(&g)
+        tls::load(&g, false)
     };
     match loaded {
         Ok(t) => *shared.tls.write().unwrap_or_else(|e| e.into_inner()) = t,
         Err(mut e) => {
             e.severity = Severity::Log;
             log(&e);
+            // be_tls_init: the ssl_sni setting no longer matches the one in use
+            if let Some(t) = shared.tls().filter(|t| t.sni != g.bool("ssl_sni")) {
+                log(&PgError::new(
+                    Severity::Warning,
+                    sqlstate::CONFIG_FILE_ERROR,
+                    if t.sni {
+                        "SSL configuration not reloaded, SNI remains on"
+                    } else {
+                        "SSL configuration not reloaded, SNI remains off"
+                    },
+                    vec![],
+                )
+                .detail(
+                    "The SSL configuration failed to reload; the previous configuration and SNI state will remain active.",
+                    vec![],
+                ));
+            }
             log_msg(shared, "SSL configuration was not reloaded");
         }
     }

@@ -210,7 +210,7 @@ pub fn client_authentication<S: Read + Write>(
     };
     // options checked before authenticating
     if hba.clientcert.is_some() {
-        let ca = shared.tls().is_some_and(|t| t.ca);
+        let ca = a.c.ssl.as_ref().is_some_and(|s| s.ca);
         if !ca {
             let _ = a.c.report(&report!(
                 Fatal,

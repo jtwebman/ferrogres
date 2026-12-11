@@ -347,6 +347,20 @@ fn boot_val(def: &Def) -> Val {
     }
 }
 
+/// Stock's defaults of the two TLS settings whose boot values Ferrogres
+/// changes (plan.md "Post-quantum only"); they apply with
+/// `ferrogres.allow_classical_crypto`.
+fn stock_tls_boot(name: &str, def: &Def) -> Option<Val> {
+    match (name, &def.kind) {
+        ("ssl_groups", _) => Some(Val::Str(Some("X25519:prime256v1".into()))),
+        ("ssl_min_protocol_version", Kind::Enum { options, .. }) => options
+            .iter()
+            .find(|o| o.name == "TLSv1.2")
+            .map(|o| Val::Enum(o.val)),
+        _ => None,
+    }
+}
+
 fn new_var(val: Val) -> Var {
     Var {
         reset: val.clone(),
@@ -419,6 +433,19 @@ impl Default for Guc {
 }
 
 impl Guc {
+    /// The boot value of parameter `id`: with `ferrogres.allow_classical_crypto`
+    /// the TLS settings' stock defaults, else ours (DEVIATIONS.md).
+    fn boot_of(&self, id: usize, def: &Def) -> Val {
+        if id < DEFS.len()
+            && matches!(def.name, "ssl_groups" | "ssl_min_protocol_version")
+            && self.bool("ferrogres.allow_classical_crypto")
+            && let Some(v) = stock_tls_boot(def.name, def)
+        {
+            return v;
+        }
+        boot_val(def)
+    }
+
     /// `InitializeGUCOptions`: every parameter at its boot value, plus the
     /// transaction-mode overrides.
     pub fn new() -> Guc {
@@ -1037,7 +1064,7 @@ impl Guc {
                 None => return Ok(SetResult::Failed),
             }
         } else if source == Source::Default {
-            let mut v = boot_val(&def);
+            let mut v = self.boot_of(id, &def);
             if !self.call_check_hook(id, &mut v, source, elevel)? {
                 return Ok(SetResult::Failed);
             }
@@ -1341,13 +1368,7 @@ impl Guc {
                     }
                     _ => (None, None, None),
                 };
-                let boot = match &def.kind {
-                    Kind::Bool { boot } => Val::Bool(*boot),
-                    Kind::Int { boot, .. } => Val::Int(*boot),
-                    Kind::Real { boot, .. } => Val::Real(*boot),
-                    Kind::Str { boot } => Val::Str(boot.map(str::to_string)),
-                    Kind::Enum { boot, .. } => Val::Enum(*boot),
-                };
+                let boot = self.boot_of(i, &def);
                 let raw = |v: &Val| match v {
                     Val::Str(None) => None,
                     v => Some(raw_string(&def, v)),
@@ -1450,13 +1471,7 @@ impl Guc {
         let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
             .filter(|&i| {
                 let (def, var) = (self.def(i), self.var(i));
-                let boot = match &def.kind {
-                    Kind::Bool { boot } => Val::Bool(*boot),
-                    Kind::Int { boot, .. } => Val::Int(*boot),
-                    Kind::Real { boot, .. } => Val::Real(*boot),
-                    Kind::Str { boot } => Val::Str(boot.map(str::to_string)),
-                    Kind::Enum { boot, .. } => Val::Enum(*boot),
-                };
+                let boot = self.boot_of(i, &def);
                 def.flags & GUC_EXPLAIN != 0 && var.source != Source::Default && var.val != boot
             })
             .collect();
