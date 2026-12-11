@@ -2100,7 +2100,10 @@ impl<'a> Node {
                     // heap_beginscan: a seq (or sample) scan reads it all
                     storage::predicate::lock_relation(cx.xact, &scan.rel());
                 }
-                let t = scan.next().transpose();
+                let t = match sample {
+                    Some(s) if s.is_ext() => s.next_ext(cx, scan),
+                    _ => scan.next().transpose(),
+                };
                 cx.notices.borrow_mut().append(&mut scan.notices);
                 let (h, r) = scan.take_blocks();
                 if h + r > 0 {
@@ -2113,6 +2116,7 @@ impl<'a> Node {
                 *last = None;
                 let t = t?;
                 if let Some(s) = sample
+                    && !s.is_ext()
                     && !s.keep(cx, t.as_ref().map(|t| t.tid))?
                 {
                     if t.is_none() {

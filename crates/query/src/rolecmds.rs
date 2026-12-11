@@ -73,19 +73,27 @@ impl St<'_, '_> {
     fn me(&self) -> Oid {
         self.ctx.role
     }
-    /// `check_password_hook` (contrib/passwordcheck, once loaded).
-    fn check_password(&self, role: &str, p: &str) -> Result<()> {
-        if !self.ctx.session.password_check.get() {
+    /// `check_password_hook`: the loaded libraries' hooks, in load order.
+    fn check_password(&self, role: &str, p: &str, valid: Option<i64>) -> Result<()> {
+        let hooks = crate::modules::password_check_hooks(
+            &self.ctx.catalog.rows.libraries,
+            &self.ctx.guc.guc(),
+        );
+        if hooks.is_empty() {
             return Ok(());
         }
-        let min = self
-            .ctx
-            .guc
-            .guc()
-            .get("passwordcheck.min_password_length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
-        crate::passwordcheck::check(role, p, min)
+        let ty = match get_password_type(p) {
+            PasswordType::Plaintext => ext::hooks::PasswordType::Plaintext,
+            PasswordType::Md5 => ext::hooks::PasswordType::Md5,
+            PasswordType::Scram => ext::hooks::PasswordType::Scram,
+        };
+        let spi = crate::spi::Spi::from_ctx(self.ctx);
+        let io = spi.io(self.cat());
+        let ecx = crate::funccmds::ExtCx::statement(self.ctx, &io, 0);
+        for h in hooks {
+            ext::host::host_result(h.check_password(&ecx, role, p, ty, valid))?;
+        }
+        Ok(())
     }
     /// user.c: `encrypt_password(Password_encryption, role, password)`.
     fn hash_password(&mut self, role: &str, p: &str) -> Result<String> {
@@ -346,7 +354,7 @@ impl St<'_, '_> {
             _ => None,
         };
         if let Some(p) = &password {
-            self.check_password(&s.role, p)?;
+            self.check_password(&s.role, p, valid)?;
         }
         let password = match password {
             Some(p) if p.is_empty() || verifies_empty(&s.role, &p) => {
@@ -598,7 +606,11 @@ impl St<'_, '_> {
                 .map(|a| a.rolname.clone())
                 .unwrap_or_default();
             if let Some(Node::String(p)) = &d.arg {
-                self.check_password(&rolename, p)?;
+                let valid = match o.valid.and_then(|d| d.arg.as_ref()) {
+                    Some(Node::String(v)) => Some(valid_until(&self.cx, v)?),
+                    _ => None,
+                };
+                self.check_password(&rolename, p, valid)?;
             }
             match &d.arg {
                 Some(Node::String(p)) if !p.is_empty() && !verifies_empty(&rolename, p) => {

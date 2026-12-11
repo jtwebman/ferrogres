@@ -1207,6 +1207,44 @@ impl<'a> HeapScan<'a> {
         std::mem::take(&mut self.pruned)
     }
 
+    /// The number of blocks the scan covers.
+    pub fn nblocks(&self) -> u32 {
+        self.nblocks
+    }
+
+    /// Read block `blk` and make it the current page, for a scan that
+    /// picks its blocks itself (a sample scan); [`Self::tuple_at`] reads
+    /// its tuples.
+    pub fn goto_block(&mut self, blk: u32) -> Result<()> {
+        self.next_block = blk + 1;
+        self.load(blk)
+    }
+
+    /// The highest line pointer of the current page.
+    pub fn max_offset(&self) -> u16 {
+        self.max_off
+    }
+
+    /// The tuple at line pointer `off` of the current page (no visibility
+    /// check), `None` if it is not a normal one.
+    pub fn tuple_at(&self, off: u16) -> Result<Option<HeapTuple>> {
+        let lp = page::item_id(&self.page[..], off);
+        if lp.flags != LP_NORMAL {
+            return Ok(None);
+        }
+        let (start, len) = (lp.off as usize, lp.len as usize);
+        if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
+            return Err(corrupted(lp.off, len));
+        }
+        let mut t = HeapTuple::parse(
+            self.page[start..start + len].to_vec(),
+            (self.next_block - 1, off),
+            lp.off,
+        )?;
+        t.rel = Some(self.rel);
+        Ok(Some(t))
+    }
+
     fn step(&mut self) -> Result<Option<HeapTuple>> {
         loop {
             if self.off >= self.max_off {
@@ -1224,20 +1262,9 @@ impl<'a> HeapScan<'a> {
                 continue;
             }
             self.off += 1;
-            let lp = page::item_id(&self.page[..], self.off);
-            if lp.flags != LP_NORMAL {
+            let Some(t) = self.tuple_at(self.off)? else {
                 continue;
-            }
-            let (start, len) = (lp.off as usize, lp.len as usize);
-            if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
-                return Err(corrupted(lp.off, len));
-            }
-            let mut t = HeapTuple::parse(
-                self.page[start..start + len].to_vec(),
-                (self.next_block - 1, self.off),
-                lp.off,
-            )?;
-            t.rel = Some(self.rel);
+            };
             let ok = match &self.vis {
                 Vis::Latest => visible(&t, &self.cluster)?,
                 Vis::Raw => true,

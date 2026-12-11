@@ -23,6 +23,16 @@ fn loaded<'a>(
         .into_iter()
 }
 
+/// The `check_password_hook`s of the loaded libraries.
+pub(crate) fn password_check_hooks(
+    libs: &ext::Libraries,
+    g: &Guc,
+) -> Vec<&'static dyn eh::PasswordCheckHook> {
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.password_check.iter().copied())
+        .collect()
+}
+
 /// The EXPLAIN options of the loaded libraries.
 fn loaded_explain_options(libs: &ext::Libraries, g: &Guc) -> Vec<&'static str> {
     (loaded(libs, g))

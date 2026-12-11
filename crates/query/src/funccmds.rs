@@ -104,29 +104,9 @@ pub fn library_loadable(libs: &ext::Libraries, lib: &str) -> bool {
 }
 
 /// Whether `probin` names a library linked in on the extension API
-/// (crates/ext), or a contrib module implemented here.
+/// (crates/ext).
 pub(crate) fn is_contrib_library(libs: &ext::Libraries, probin: &str) -> bool {
-    libs.library(probin).is_some() || server_module(library_stem(probin))
-}
-
-/// Whether `module` is a contrib library implemented here (it runs
-/// queries or hooks the server).
-fn server_module(module: &str) -> bool {
-    matches!(
-        module,
-        "passwordcheck" | "tsm_system_rows" | "tsm_system_time"
-    )
-}
-
-/// Whether `symbol` of library `module` (the file name of `probin` without
-/// directory and extension) is a handler the server implements.
-fn server_symbol(module: &str, symbol: &str) -> bool {
-    match module {
-        // sampling methods: crates/query/src/exec/sample.rs
-        "tsm_system_rows" => symbol == "tsm_system_rows_handler",
-        "tsm_system_time" => symbol == "tsm_system_time_handler",
-        _ => false,
-    }
+    libs.library(probin).is_some()
 }
 
 /// Symbol `symbol` of the extension-API library `probin` names, for
@@ -806,6 +786,10 @@ impl ext::Cx for ExtCx<'_, '_> {
         let env = ext::host::result(self.env())?;
         let mut m = env.session.ext_state.borrow_mut();
         Ok(m.entry(key.to_string()).or_insert_with(init).clone())
+    }
+
+    fn plain_crypt_verify(&self, role: &str, shadow_pass: &str, client_pass: &str) -> bool {
+        crate::crypt::verifies(role, shadow_pass, client_pass)
     }
 
     fn library_loaded(&self, name: &str) -> bool {
@@ -3420,7 +3404,6 @@ fn validate(
         }
         C_LANGUAGE_ID => {
             let lib = p.probin.as_deref().unwrap_or_default();
-            let module = library_stem(lib);
             // fmgr_c_validator loads the library (its _PG_init)
             let libs = &cat.rows.libraries;
             if is_contrib_library(libs, lib) {
@@ -3430,8 +3413,6 @@ fn validate(
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
             } else if libs.library(lib).is_some() {
                 ext_function(cat, lib, &p.prosrc).is_some()
-            } else if server_module(module) {
-                server_symbol(module, &p.prosrc) || crate::exec::funcs::c_function(p).is_some()
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

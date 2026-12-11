@@ -188,7 +188,7 @@ impl ParseState<'_> {
         let Some(tsm) = crate::exec::sample::Method::of(self.cx.cat, handler) else {
             return Err(not_supported("this tablesample method"));
         };
-        let param_types = [tsm.param_type()];
+        let param_types = tsm.param_types();
         if rts.args.len() != param_types.len() {
             return Err(self.pos(
                 error!(
@@ -202,7 +202,7 @@ impl ParseState<'_> {
             ));
         }
         let mut args = Vec::new();
-        for (a, &t) in rts.args.iter().zip(&param_types) {
+        for (a, &t) in rts.args.iter().zip(param_types) {
             let e = self.with_kind(ExprKind::FromFunction, |ps| ps.transform_expr(a))?;
             let mut e = self.cx.coerce_to_specific_type(e, t, "TABLESAMPLE")?;
             super::collate::assign_expr_collations(self.cx.cat, &mut e);

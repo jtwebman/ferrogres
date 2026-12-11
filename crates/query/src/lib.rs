@@ -94,7 +94,6 @@ mod extstats_build;
 mod locmds;
 pub mod modules;
 mod notify;
-mod passwordcheck;
 pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
@@ -361,8 +360,6 @@ pub struct Session {
     pub(crate) sql_fns: RefCell<exec::sqlfunc::FnCache>,
     /// How many trigger functions are running (`pg_trigger_depth()`).
     pub(crate) trigger_depth: Cell<u32>,
-    /// contrib/passwordcheck is loaded (`check_password_hook` is set).
-    pub password_check: Cell<bool>,
     /// The text of the statement the client sent (`debug_query_string`).
     pub debug_query_string: RefCell<std::rc::Rc<str>>,
     /// Extensions' state shared by all sessions ([`ext::Cx::shared_state`]);
