@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340m (postgres_fdw sorted foreign scans / Merge Append); P1-386 and P8-11i done, waiting to merge after the batch.
+- In flight: P1-340m (postgres_fdw sorted foreign scans / Merge Append), P8-11j (plpgsql plans through Cx).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -2441,7 +2441,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test: CREATE OPERATOR CLASS with a plpgsql cmp, ORDER BY / btree index / merge join using it match stock.
 
 ### P1-386 UPDATE with a pruned foreign partition errors 'cannot route tuples into foreign table to be updated'
-- status: doing (p1-386)
+- status: done (root cause: begin_insert for a routed-into foreign partition put it in Mt.fdw next to the result rels, so the 2nd row routed there hit the 'to be updated' check; new Mt.fdw_result = begin-modify keys only; pruned children were already excluded. postgres_fdw -44 lines)
 - deps: none
 - owns: crates/query (exec/modify.rs, plan/mod.rs fdw_modify list, fdw/mod.rs)
 - do: from P1-340l (postgres_fdw diff ~40 lines): `UPDATE batch_cp_upd_test t SET a = 1 FROM (VALUES ...) s WHERE t.a = s.a AND s.a = 2` errors where stock moves the rows. Plan prunes correctly (only bcu2 updated); suspect the fdw_modify list / foreign modify states still include pruned foreign partitions (begin_modify on them, then the routing check at exec/modify.rs ~2834 sees them as 'being updated'). Stock: only unpruned result relations get BeginForeignModify (ExecInitModifyTable / ExecLookupResultRelByOid); a routed-into partition that is not a result relation gets BeginForeignInsert.
@@ -3809,14 +3809,14 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: SHOW plpgsql.variable_conflict after only calling a plpgsql function matches stock; SET plpgsql.extra_warnings TO shadowed_variables, too_many_rows matches stock (stock test).
 
 ### P8-11i ext::lang host prerequisites for running plpgsql plans through Cx
-- status: doing (p8-11i)
+- status: done (call-start catalogs until the call runs a statement via Cx, then session catalogs (validator without statements keeps its overlay; subxact rollback drops DDL again); Cx::push_error_context(Rc<lang::ContextFn>) -> ErrorContext / pop_error_context, applied innermost-first to Cx errors, Cx::notice and nested-query notices (after the host's SQL statement line); kept plans record their catalogs, lock relations before run and replan; one query runner per call (eval_simple 2M loop 405 -> 310 ms); Spi::recheck skips locking relation-less plans; testpl ctx cases vs stock, testpl_replan. Gaps: context stack per call (plpgsql keeps ctx_stack for PG_CONTEXT); notices get context only when the Cx call returns; Cx::set_guc search_path not seen by lookups; eval_simple adds expression context for param-less volatile exprs; read-only statement after a write in the same call uses the latest snapshot)
 - deps: P8-11h steps 1+2a
 - owns: crates/ext, crates/query (funccmds.rs ExtCx/HostPlan, extlang.rs, spi.rs)
 - do: from P8-11h: (1) the host Cx does lookups/form/deform/output against the catalog from call start; plpgsql refreshes after every statement (DDL then use of the new type must work) while the validator needs the call-start catalog (new function's row): design a refresh point (e.g. refresh after each execute/end_transaction, validator keeps an overlay). (2) notice context: plpgsql adds 'SQL statement'/'PL/pgSQL function ... line N' to notices from nested queries; API needs an error-context callback push/pop (upstream error_context_stack) used for errors and notices. (3) kept-plan recheck: lock the plan's relations and replan if DDL committed meanwhile (plancache RevalidateCachedQuery), not only catalog-validity. (4) per-call overhead: Cx calls build a fresh query runner (search_path copy) each time; make eval_simple/execute_plan cheap. testpl cases for each.
 - done when: testpl covers DDL-then-use in one call, notice context lines from a nested query matching stock plpgsql, replan after concurrent DDL; eval_simple loop no slower than today's plpgsql simple-expression path.
 
 ### P8-11j plpgsql plans through Cx (P8-11h step 2b)
-- status: todo
+- status: doing (p8-11j)
 - deps: P8-11i
 - owns: crates/plpgsql
 - do: 'static Resolver (Rc over compiled function + variable type snapshots; plan ids = datum no + 1), execute_plan/eval_simple with Params::Fetch, execute_oneshot, cursor calls, PlanKind instead of query statement types; FOR over a query as a cursor (needs cursor_pin + commit hold); drop plpgsql's own SQL-statement context.
@@ -4046,6 +4046,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-11i: ext::lang catalog refresh, error-context stack, plan revalidation, cheaper calls.
+- 2026-12-11 P1-386: cross-partition UPDATE routing two rows into one foreign partition no longer errors.
 - 2026-12-11 P1-340l: postgres_fdw 1724 -> 1525 lines: partitionwise joins of foreign partitions.
 - 2026-12-11 P8-11h (steps 1+2a): plpgsql compile-time lookups and casts on ext::Cx; rest split into P8-11i..m.
 - 2026-12-11 P8-11g: plpgsql values on ext::Datum (host.rs boundary).
