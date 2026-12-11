@@ -4,8 +4,12 @@
 //!
 //! [`Clog`] is the shared SLRU buffer pool: pages are read on first use and
 //! kept; pages we change are written back by [`Clog::flush`] (at checkpoint).
-//! ponytail: one lock, no eviction (8 KB per 32K xids, so small); the
-//! group-commit LSN bookkeeping of clog.c waits for WAL.
+//! ponytail: one lock, no eviction (8 KB per 32K xids, so small).
+//!
+//! Asynchronous commits (`synchronous_commit = off`) leave their commit
+//! LSN per group of [`XACTS_PER_LSN_GROUP`] xids (clog.c `group_lsn`):
+//! a page goes to disk only after WAL is flushed past its groups' LSNs, and
+//! a hint bit waits for that flush ([`Clog::commit_lsn`]).
 
 use crate::{BLCKSZ, Smgr, TransactionId, smgr::file_error};
 use errors::{Result, args, error, sqlstate};
@@ -15,6 +19,8 @@ use std::sync::Mutex;
 pub const SLRU_PAGES_PER_SEGMENT: u32 = 32;
 const XACTS_PER_BYTE: u32 = 4;
 pub const XACTS_PER_PAGE: u32 = BLCKSZ as u32 * XACTS_PER_BYTE;
+/// `CLOG_XACTS_PER_LSN_GROUP`.
+const XACTS_PER_LSN_GROUP: u32 = 32;
 
 /// Special xids (src/include/access/transam.h).
 pub const INVALID_XID: TransactionId = 0;
@@ -54,6 +60,9 @@ fn bits(xid: TransactionId) -> (usize, u32) {
 struct Pages {
     pages: HashMap<u32, Box<[u8; BLCKSZ]>>,
     dirty: HashSet<u32>,
+    /// The latest async commit LSN of each xid group (xid / 32) whose WAL
+    /// may not be flushed yet; groups whose LSN is flushed are dropped.
+    lsns: HashMap<u32, u64>,
 }
 
 impl Pages {
@@ -260,6 +269,18 @@ impl Clog {
     /// when they span pages so readers never see half a commit; holding
     /// the one lock for all of them does the same here.
     pub fn set_tree(&self, smgr: &Smgr, xids: &[TransactionId], status: XidStatus) -> Result<()> {
+        self.set_tree_lsn(smgr, xids, status, 0)
+    }
+
+    /// [`Self::set_tree`] for an asynchronous commit whose record ends at
+    /// `lsn` (`TransactionIdAsyncCommitTree`; 0: flushed already).
+    pub fn set_tree_lsn(
+        &self,
+        smgr: &Smgr,
+        xids: &[TransactionId],
+        status: XidStatus,
+        lsn: u64,
+    ) -> Result<()> {
         let mut p = self.lock();
         let v = match status {
             XidStatus::InProgress => 0,
@@ -276,8 +297,26 @@ impl Clog {
             let b = &mut p.pages.get_mut(&pageno).unwrap()[byte];
             *b = (*b & !(3 << shift)) | (v << shift);
             p.dirty.insert(pageno);
+            // matches clog.c TransactionIdSetStatusBit (group_lsn)
+            if lsn != 0 {
+                let g = p.lsns.entry(xid / XACTS_PER_LSN_GROUP).or_default();
+                *g = (*g).max(lsn);
+            }
         }
         Ok(())
+    }
+
+    /// `TransactionIdGetCommitLSN`: the WAL that must be flushed before a
+    /// hint bit may say `xid` committed (0: nothing to wait for).
+    pub fn commit_lsn(&self, xid: TransactionId) -> u64 {
+        let p = self.lock();
+        if p.lsns.is_empty() {
+            return 0;
+        }
+        p.lsns
+            .get(&(xid / XACTS_PER_LSN_GROUP))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// `ExtendCLOG`: zero the page of a newly assigned xid if it is the
@@ -291,16 +330,47 @@ impl Clog {
         p.dirty.insert(page_no(xid));
     }
 
-    /// Write and fsync the changed pages (`CheckPointCLOG`).
+    /// Write and fsync the changed pages (`CheckPointCLOG`), during
+    /// recovery (no asynchronous commits to wait for).
     pub fn flush(&self, smgr: &Smgr) -> Result<()> {
-        let mut p = self.lock();
-        let mut dirty: Vec<u32> = p.dirty.drain().collect();
-        dirty.sort();
-        for (k, &pageno) in dirty.iter().enumerate() {
+        self.flush_after_wal(smgr, |_| Ok(()))
+    }
+
+    /// Write and fsync the changed pages (`CheckPointCLOG`), each after
+    /// `wal_flush` made WAL durable up to its async commits' LSN
+    /// (slru.c `SlruPhysicalWritePage`'s `XLogFlush(max_lsn)`).
+    pub fn flush_after_wal(
+        &self,
+        smgr: &Smgr,
+        wal_flush: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        // copies of the dirty pages, written outside the lock: a commit
+        // after the copy makes its page dirty again
+        let (mut dirty, pages, max_lsn) = {
+            let mut p = self.lock();
+            let mut dirty: Vec<u32> = p.dirty.drain().collect();
+            dirty.sort();
+            let pages: Vec<Box<[u8; BLCKSZ]>> = dirty.iter().map(|n| p.pages[n].clone()).collect();
+            let per = XACTS_PER_PAGE / XACTS_PER_LSN_GROUP;
+            let max_lsn = (p.lsns.iter())
+                .filter(|(g, _)| dirty.binary_search(&(**g / per)).is_ok())
+                .fold(0, |m, (_, &l)| m.max(l));
+            (dirty, pages, max_lsn)
+        };
+        let unwritten = |k: usize| self.lock().dirty.extend(&dirty[k..]);
+        if max_lsn != 0 {
+            if let Err(e) = wal_flush(max_lsn) {
+                unwritten(0);
+                return Err(e);
+            }
+            // flushed: those hints may be set now
+            self.lock().lsns.retain(|_, l| *l > max_lsn);
+        }
+        for (k, (&pageno, page)) in dirty.iter().zip(&pages).enumerate() {
             let (path, off) = page_file(pageno);
-            if let Err(e) = smgr.write_at(&path, off, &p.pages[&pageno][..]) {
+            if let Err(e) = smgr.write_at(&path, off, &page[..]) {
                 // still dirty: the next checkpoint writes them
-                p.dirty.extend(&dirty[k..]);
+                unwritten(k);
                 return Err(e);
             }
         }

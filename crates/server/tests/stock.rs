@@ -11722,6 +11722,93 @@ fn stock_recovers_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-15: `synchronous_commit = off` and the clog LSN rule for hint bits.
+/// A row inserted before a checkpoint, then committed asynchronously,
+/// read (which would set its committed hint bit: no checksums, so no WAL
+/// for it) and its page evicted (WAL is flushed past the page's LSN
+/// already): after a kill -9 within `wal_writer_delay` (10 s) the commit
+/// is lost and no replayed record touches the page, so the row must not
+/// be visible by a hint bit written ahead of its commit record. Stock
+/// agrees on the folder.
+#[test]
+fn async_commit_crash_hint_bits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let data = ours.dir.join("data");
+    let st = Command::new(bin.join("pg_checksums"))
+        .arg("-D")
+        .arg(&data)
+        .arg("--disable")
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    let conf = data.join("postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += "synchronous_commit = off\nwal_writer_delay = 10s\nshared_buffers = 128kB\n";
+    std::fs::write(&conf, c).unwrap();
+    restart(&bin, &mut ours, false);
+    let out = ours.psql(&[
+        "-c",
+        "set synchronous_commit = on",
+        "-c",
+        "create table t (a int, pad text)",
+        "-c",
+        "insert into t values (0, 'kept')",
+        "-c",
+        "create table big (id int primary key, pad text)",
+        "-c",
+        "insert into big select g, repeat('x', 500) from generate_series(1, 6000) g",
+        "-c",
+        "vacuum big",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let run = |c: &mut difftest::client::Client, sql: &str| {
+        let o = c.run(sql, None, false, false);
+        assert!(
+            o.lost.is_none() && !o.msgs.iter().any(|m| matches!(m, B::ErrorResponse(_))),
+            "{sql}: {:?}",
+            o.msgs
+        );
+    };
+    let mut a = difftest::client::Client::connect(&config(&ours)).unwrap();
+    let mut b = difftest::client::Client::connect(&config(&ours)).unwrap();
+    run(&mut a, "begin");
+    run(&mut a, "insert into t values (1, 'async')");
+    run(&mut b, "checkpoint");
+    run(&mut a, "commit");
+    run(&mut b, "select * from t");
+    run(&mut b, "set enable_seqscan = off");
+    run(&mut b, "set enable_bitmapscan = off");
+    run(&mut b, "select count(pad) from big where id > 0");
+    drop((a, b));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let check = [
+        "-At",
+        "-c",
+        "select a, pad, pg_xact_status(xmin::text::xid8) from t order by a",
+    ];
+    restart(&bin, &mut ours, false);
+    let got = ours.psql(&check);
+    // (the WAL writer's round may have come first: then it's committed)
+    assert!(
+        [
+            "0|kept|committed\n",
+            "0|kept|committed\n1|async|committed\n"
+        ]
+        .contains(&&*got),
+        "{got}"
+    );
+    stop(&bin, &mut ours);
+    start_stock_on(&bin, &ours);
+    assert_eq!(got, ours.psql(&check));
+}
+
 /// P2-27: with `max_wal_size = min_wal_size = 32MB` (two segments), a
 /// checkpoint after a few segments of WAL leaves stock's `pg_wal`: the
 /// redo point's segment and one older segment recycled as the next.

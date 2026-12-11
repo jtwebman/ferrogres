@@ -1211,6 +1211,7 @@ fn hint_locked(
     t: &mut HeapTuple,
     bits: u16,
 ) -> Result<()> {
+    let bits = heap::durable_hints(c, t, bits);
     if bits & !t.infomask != 0 {
         let hint = |p: &mut [u8; BLCKSZ]| heap::hint_tuple(p, t, bits);
         c.buffers

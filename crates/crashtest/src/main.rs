@@ -8,6 +8,12 @@
 //! Postgres on the same folder, run the same checks plus pg_amcheck, and
 //! require the same answers.
 //!
+//! Every third seed runs with `synchronous_commit = off`: then the
+//! acknowledged commits of the last [`ASYNC_WINDOW`] before the kill may be
+//! lost, but only as each worker's latest ones (WAL is a sequence), and no
+//! row may be visible whose transaction is not committed in `pg_xact` (a
+//! hint bit written ahead of its commit record would do that).
+//!
 //! Soak mode: one long run without kills, checking the invariants every
 //! minute (workers paused) and logging the server's RSS and open fds.
 
@@ -24,6 +30,10 @@ use wire::BackendMessage as B;
 const ACCOUNTS: u64 = 100;
 const TOTAL: u64 = ACCOUNTS * 1000;
 const HOT_ROWS: u64 = 200;
+/// What a crash may lose of `synchronous_commit = off` commits: stock's
+/// bound is 3 x `wal_writer_delay` (200 ms); the rest is slack for a busy
+/// machine.
+const ASYNC_WINDOW: Duration = Duration::from_millis(2000);
 
 /// splitmix64: small, seedable, good enough for picking things.
 struct Rng(u64);
@@ -125,6 +135,8 @@ fn q1(c: &mut Client, sql: &str) -> Result<Vec<String>, String> {
 struct Keyed {
     acked: HashSet<i64>,
     amb: Vec<Vec<i64>>,
+    /// Each acknowledgement: worker, when, ids (in order per worker).
+    acks: Vec<(usize, Instant, Vec<i64>)>,
 }
 
 #[derive(Default)]
@@ -133,7 +145,12 @@ struct Tally {
     docs: Keyed,
     hot_acked: u64,
     hot_amb: u64,
+    /// When each hot update was acknowledged.
+    hot_times: Vec<Instant>,
     errors: Vec<String>,
+    /// `synchronous_commit = off`: commits acknowledged from then on may
+    /// be lost (the kill time minus [`ASYNC_WINDOW`]).
+    lossy_since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -319,10 +336,12 @@ fn worker(kind: Kind, me: usize, cfg: Config, seed: u64, sh: Arc<Shared>) {
             match r {
                 Res::Ok(_) => {
                     if let Some((k, ids)) = k {
-                        k.acked.extend(ids);
+                        k.acked.extend(&ids);
+                        k.acks.push((me, Instant::now(), ids));
                     }
                     if let Kind::Hot = kind {
                         t.hot_acked += 1;
+                        t.hot_times.push(Instant::now());
                     }
                 }
                 Res::Lost(e) => {
@@ -348,15 +367,46 @@ fn worker(kind: Kind, me: usize, cfg: Config, seed: u64, sh: Arc<Shared>) {
 }
 
 /// Checks `ids` (the table's keys, from a heap scan) against what the
-/// workers were told: acknowledged ids present, nothing else present
-/// except whole unacknowledged batches, no duplicates.
-fn verify_keyed(table: &str, ids: &[i64], k: &Keyed, bad: &mut Vec<String>) {
+/// workers were told: acknowledged ids present (with `lossy_since`, but
+/// for each worker's acknowledgements from then on, as a tail), nothing
+/// else present except whole unacknowledged batches, no duplicates.
+fn verify_keyed(
+    table: &str,
+    ids: &[i64],
+    k: &Keyed,
+    lossy_since: Option<Instant>,
+    bad: &mut Vec<String>,
+) -> usize {
     let present: HashSet<i64> = ids.iter().copied().collect();
     if present.len() != ids.len() {
         let dups: Vec<_> = ids.windows(2).filter(|w| w[0] == w[1]).take(10).collect();
         bad.push(format!("{table}: duplicate ids {dups:?}"));
     }
     let mut lost: Vec<_> = k.acked.difference(&present).copied().collect();
+    if let Some(since) = lossy_since {
+        // per worker: once one acknowledged batch is gone, so are the
+        // later ones; and only recent ones go
+        let mut gone_from: std::collections::HashMap<usize, Instant> = Default::default();
+        for (w, at, b) in &k.acks {
+            let missing = b.iter().filter(|i| !present.contains(i)).count();
+            if missing != 0 && missing != b.len() {
+                bad.push(format!("{table}: acknowledged batch {b:?} half lost"));
+            } else if missing != 0 {
+                gone_from.entry(*w).or_insert(*at);
+                if *at < since {
+                    bad.push(format!(
+                        "{table}: acknowledged batch {b:?} lost, acknowledged {} ms before the loss window",
+                        (since - *at).as_millis()
+                    ));
+                }
+            } else if gone_from.get(w).is_some_and(|g| g < at) {
+                bad.push(format!(
+                    "{table}: batch {b:?} of worker {w} survived an earlier lost one"
+                ));
+            }
+        }
+        return lost.len();
+    }
     if !lost.is_empty() {
         lost.sort();
         bad.push(format!(
@@ -387,6 +437,7 @@ fn verify_keyed(table: &str, ids: &[i64], k: &Keyed, bad: &mut Vec<String>) {
             ));
         }
     }
+    0
 }
 
 /// Indexes checked for heap-vs-index agreement: (name, table, qual, gin).
@@ -422,7 +473,10 @@ fn check(c: &mut Client, t: &Tally) -> Result<String, String> {
             .into_iter()
             .map(|r| r[0].as_deref().unwrap_or("0").parse().unwrap_or(0))
             .collect();
-        verify_keyed(table, &ids, k, &mut bad);
+        let lost = verify_keyed(table, &ids, k, t.lossy_since, &mut bad);
+        if lost != 0 {
+            writeln!(out, "lost {table}: {lost} acknowledged ids").unwrap();
+        }
         let h = ids
             .iter()
             .fold(0u64, |h, &i| h.wrapping_mul(31).wrapping_add(i as u64));
@@ -430,12 +484,32 @@ fn check(c: &mut Client, t: &Tally) -> Result<String, String> {
     }
     let r = q1(c, "SELECT count(*), sum(counter) FROM hot")?;
     let sum: u64 = r[1].parse().unwrap_or(u64::MAX);
-    if r[0] != HOT_ROWS.to_string() || sum < t.hot_acked || sum > t.hot_acked + t.hot_amb {
+    let may_lose = t.lossy_since.map_or(0, |since| {
+        t.hot_times.iter().filter(|&&at| at >= since).count() as u64
+    });
+    let least = t.hot_acked - may_lose;
+    if r[0] != HOT_ROWS.to_string() || sum < least || sum > t.hot_acked + t.hot_amb {
         bad.push(format!(
-            "hot: count, sum(counter) = {r:?}, want {HOT_ROWS}, {}..={}",
-            t.hot_acked,
+            "hot: count, sum(counter) = {r:?}, want {HOT_ROWS}, {least}..={}",
             t.hot_acked + t.hot_amb
         ));
+    }
+    // every visible row's inserter committed per pg_xact (not only by
+    // its hint bits)
+    for table in ["accounts", "log", "hot", "docs"] {
+        let r = q1(
+            c,
+            &format!(
+                "SELECT count(*) FROM {table} \
+                 WHERE pg_xact_status(xmin::text::xid8) IS DISTINCT FROM 'committed'"
+            ),
+        )?;
+        if r[0] != "0" {
+            bad.push(format!(
+                "{table}: {} visible rows whose inserter did not commit",
+                r[0]
+            ));
+        }
     }
     writeln!(out, "hot: {r:?}").unwrap();
     let r = q1(c, "SELECT count(*), sum(k), sum(length(body)) FROM docs")?;
@@ -533,7 +607,12 @@ impl Drop for Ferro {
     }
 }
 
-fn start_ferro(o: &Opts, run: &Path) -> Result<(Ferro, Client), String> {
+/// `synchronous_commit = off` for this seed.
+fn async_commit(seed: u64) -> bool {
+    seed % 3 == 1
+}
+
+fn start_ferro(o: &Opts, run: &Path, seed: u64) -> Result<(Ferro, Client), String> {
     // A killed server leaves its socket file behind.
     let _ = std::fs::remove_file(run.join(format!(".s.PGSQL.{}", o.port)));
     let log = std::fs::OpenOptions::new()
@@ -547,7 +626,14 @@ fn start_ferro(o: &Opts, run: &Path) -> Result<(Ferro, Client), String> {
         .args(["-p", &o.port.to_string(), "-k"])
         .arg(run)
         .args(["-c", "listen_addresses=", "-c", "fsync=on"])
-        .args(["-c", "synchronous_commit=on"])
+        .args([
+            "-c",
+            if async_commit(seed) {
+                "synchronous_commit=off"
+            } else {
+                "synchronous_commit=on"
+            },
+        ])
         .args(["-c", "ferrogres.allow_classical_crypto=on"])
         .args(
             (o.shared_buffers.iter())
@@ -760,7 +846,7 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!("initdb: {}", String::from_utf8_lossy(&out.stderr)));
     }
-    let (mut ferro, mut c) = start_ferro(o, run)?;
+    let (mut ferro, mut c) = start_ferro(o, run, seed)?;
     for stmt in SETUP.split(";\n").filter(|s| !s.trim().is_empty()) {
         q(&mut c, stmt)?;
     }
@@ -804,6 +890,9 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
         let ms = 500 + rng.below(o.max_run_ms);
         std::thread::sleep(Duration::from_millis(ms));
         sh.killed.store(true, Relaxed);
+        if async_commit(seed) {
+            sh.tally.lock().unwrap().lossy_since = Instant::now().checked_sub(ASYNC_WINDOW);
+        }
         let mut child = ferro.0.take().unwrap();
         let k = child.kill();
         child.wait().map_err(|e| e.to_string())?;
@@ -832,7 +921,7 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
         let c = connect(run, o.port, None)?;
         (ferro, c)
     } else {
-        start_ferro(o, run).map_err(|e| format!("restart after kill: {e}"))?
+        start_ferro(o, run, seed).map_err(|e| format!("restart after kill: {e}"))?
     };
     let recovered = restart.elapsed();
     // What our recovery replayed and the memory it left (RSS keeps the
@@ -860,8 +949,18 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
         ));
     }
     let amb: usize = t.log.amb.iter().chain(&t.docs.amb).map(Vec::len).sum();
+    let lost: Vec<&str> = ours.lines().filter(|l| l.starts_with("lost ")).collect();
+    let notes = format!(
+        "{notes}{}",
+        lost.iter().map(|l| format!("{l}, ")).collect::<String>()
+    );
     Ok(format!(
-        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} {:.2}s{mem}",
+        "{notes}{}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} {:.2}s{mem}",
+        if async_commit(seed) {
+            "async commit, "
+        } else {
+            ""
+        },
         ran.as_secs_f64(),
         sh.ops.load(Relaxed),
         t.log.acked.len(),

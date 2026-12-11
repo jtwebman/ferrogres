@@ -790,8 +790,15 @@ impl Wal {
             }
         }
         self.flushed = self.insert_pos();
+        self.publish_flushed();
         self.wakeup.wake();
         Ok(())
+    }
+
+    /// Let lock-free readers ([`crate::slot::WalSndWakeup::flushed`]) see
+    /// how far WAL is durable.
+    pub(crate) fn publish_flushed(&self) {
+        (self.wakeup.flushed).fetch_max(self.flushed, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// `XLogFlush(lsn)`: make WAL durable at least up to `lsn` (all of it

@@ -948,7 +948,7 @@ pub(crate) fn set_hints(
             continue;
         }
         let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
-        let bits = heap::vacuum_hints(&t, c)?;
+        let bits = heap::durable_hints(c, &t, heap::vacuum_hints(&t, c)?);
         if bits & !t.infomask != 0 {
             sets.push((s, bits));
         }

@@ -1975,6 +1975,7 @@ impl Buffers {
     pub(crate) fn install_wal(&self, mut w: Wal) {
         w.settings = self.wal_settings;
         w.wakeup = self.wakeup.clone();
+        w.publish_flushed();
         *lk(&self.wal) = Some(w);
     }
 
@@ -2097,6 +2098,7 @@ impl Buffers {
             let mut w = Wal::open(&self.smgr, &self.control)?;
             w.settings = self.wal_settings;
             w.wakeup = self.wakeup.clone();
+            w.publish_flushed();
             *g = Some(w);
         }
         let w = g.as_mut().unwrap();
