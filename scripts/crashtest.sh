@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
-cargo build -q --release -p server -p crashtest --manifest-path "$root/Cargo.toml"
+cargo build -q --release -p server -p crashtest --features server/test-libs --manifest-path "$root/Cargo.toml"
 mkdir -p "$build/crashtest"
 exec "$root/target/release/crashtest" --ferrogres "$root/target/release/ferrogres" \
   --pg-bin "$build/pg-install/bin" --dir "$build/crashtest" "$@"

@@ -10,7 +10,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 seeds=${1:-1}; count=${2:-1000}
-cargo build -q --release -p difftest -p server --manifest-path "$root/Cargo.toml"
+cargo build -q --release -p difftest -p server --features server/test-libs --manifest-path "$root/Cargo.toml"
 locks=; spid=; fpid=
 cleanup() {
   [ -n "$fpid" ] && { kill -INT "$fpid" 2>/dev/null; wait "$fpid" 2>/dev/null; }

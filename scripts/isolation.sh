@@ -36,7 +36,7 @@ if [ -n "${ISOLATION_STOCK:-}" ]; then
   "$build/pg-install/bin/pg_ctl" -D "$data" -l "$out/server.log" -w -o "-p $port -k $sock -c listen_addresses=" start > /dev/null || exit 1
   stop() { "$build/pg-install/bin/pg_ctl" -D "$data" -m fast -w stop > /dev/null 2>&1; }
 else
-  cargo build -q --release -p server --manifest-path "$root/Cargo.toml" || exit 1
+  cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml" || exit 1
   "$root/target/release/ferrogres" -D "$data" -c ferrogres.allow_classical_crypto=on -p "$port" -k "$sock" -h localhost > "$out/server.log" 2>&1 &
   pid=$!
   stop() { kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null; }
