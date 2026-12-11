@@ -1360,6 +1360,24 @@ impl Session {
     /// CREATE TABLE, DROP TABLE: the session uses the new catalogs right
     /// away; others see them after commit.
     fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
+        // wait.c ExecWaitStmt: a fixed REPEATABLE READ snapshot would hold
+        // replay back
+        if matches!(stmt, Stmt::Wait(_))
+            && self.xact.snapshot_set()
+            && matches!(
+                self.guc.get("transaction_isolation").as_deref(),
+                Some("repeatable read" | "serializable")
+            )
+        {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "WAIT cannot be executed while the current transaction holds a snapshot"
+            )
+            .detail(
+                "This transaction runs at an isolation level higher than READ COMMITTED, so it holds a snapshot from its first query until it ends.",
+                vec![],
+            ));
+        }
         // VACUUM, CREATE/DROP TABLESPACE: PreventInTransactionBlock
         // (tiny hook here: the block state lives in the session).
         if let Some(n) = query::utility::top_level_only(stmt, &self.catalog) {
@@ -2167,6 +2185,8 @@ impl Session {
                     .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
             } else if let Stmt::Fetch(f) = &raw.stmt {
                 result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
+            } else if let Stmt::Wait(_) = &raw.stmt {
+                result = Some(query::waitcmd::result_columns());
             } else if let Stmt::Explain(e) = &raw.stmt {
                 let libs = &self.shared.libraries;
                 result = Some(query::explain::result_columns(sql, e, &self.guc, libs)?);

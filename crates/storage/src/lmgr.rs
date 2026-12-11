@@ -741,6 +741,18 @@ impl Transaction {
         *self.lock_wait.borrow_mut() = w;
     }
 
+    /// `CHECK_FOR_INTERRUPTS` for a cancel (or terminate) request.
+    pub fn check_cancel(&self) -> Result<()> {
+        let cancel = self.lock_wait.borrow().cancel.clone();
+        if cancel.is_some_and(|c| c()) {
+            return Err(error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            ));
+        }
+        Ok(())
+    }
+
     /// `LockRelationOid`: lock relation `relid` of database `db` (0 for a
     /// shared relation) in `mode` until the transaction ends, waiting for
     /// conflicting holders. A lock not held before runs

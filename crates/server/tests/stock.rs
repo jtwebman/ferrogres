@@ -12277,6 +12277,122 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-26: WAIT FOR LSN on a primary is stock's (errors, options), and on
+/// our standby it waits for replay, times out, honours statement_timeout
+/// and ends with an error at promotion.
+#[test]
+fn wait_for_lsn() {
+    difftest_file("wait_for_lsn.sql", include_str!("sql/wait_for_lsn.sql"), 20);
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&["-c", "create table w (a int)"]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(&bin, &ours, "");
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    poll_until(
+        &standby,
+        "select status from pg_stat_wal_receiver",
+        "streaming\n",
+    );
+    let insert = |s: &Server| {
+        s.psql(&[
+            "-At",
+            "-c",
+            "insert into w values (1)",
+            "-c",
+            "select pg_current_wal_lsn()",
+        ])
+        .lines()
+        .last()
+        .unwrap()
+        .to_string()
+    };
+    let l = insert(&ours);
+    for mode in ["standby_replay", "standby_write", "standby_flush"] {
+        let q = format!("WAIT FOR LSN '{l}' WITH (mode '{mode}', timeout '30s')");
+        assert_eq!(standby.psql(&["-At", "-c", &q]), "success\n", "{mode}");
+    }
+    assert_eq!(
+        standby.psql(&["-At", "-c", "select count(*) from w"]),
+        "1\n"
+    );
+    // a paused replay can't reach a newer position: timeout, both ways
+    standby.psql(&["-c", "select pg_wal_replay_pause()"]);
+    let l2 = insert(&ours);
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        &format!("WAIT FOR LSN '{l2}' WITH (timeout 300, no_throw)"),
+        "-c",
+        &format!("WAIT FOR LSN '{l2}' WITH (timeout 300)"),
+        "-c",
+        "set statement_timeout = 300",
+        "-c",
+        "WAIT FOR LSN 'FFFFFFFF/0'",
+    ]);
+    let want = format!(
+        "ERROR:  timed out while waiting for target LSN {} to be replayed; current standby_replay LSN 0/",
+        fmt_lsn(&l2)
+    );
+    assert!(got.starts_with("timeout\n"), "{got}");
+    assert!(got.contains(&want), "{got}");
+    assert!(
+        got.ends_with("ERROR:  canceling statement due to statement timeout\n"),
+        "{got}"
+    );
+    // resumed, a waiting session wakes when replay gets there
+    let waited = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            standby.psql(&[
+                "-At",
+                "-c",
+                &format!("WAIT FOR LSN '{l2}' WITH (timeout '30s')"),
+            ])
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        standby.psql(&["-c", "select pg_wal_replay_resume()"]);
+        h.join().unwrap()
+    });
+    assert_eq!(waited, "success\n");
+    // promotion ends the wait with an error, then it is "not in recovery"
+    let got = std::thread::scope(|sc| {
+        let h = sc.spawn(|| standby.psql(&["-At", "-c", "WAIT FOR LSN 'FFFFFFFF/0'"]));
+        std::thread::sleep(Duration::from_millis(500));
+        standby.psql(&["-c", "select pg_promote()"]);
+        h.join().unwrap()
+    });
+    assert!(
+        got.starts_with("ERROR:  recovery is not in progress\nDETAIL:  Recovery ended before target LSN FFFFFFFF/00000000 was replayed; last standby_replay LSN 0/"),
+        "{got}"
+    );
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "WAIT FOR LSN 'FFFFFFFF/0' WITH (no_throw)",
+            "-c",
+            "WAIT FOR LSN '0/1'",
+        ]),
+        "not in recovery\nsuccess\n"
+    );
+    stop(&bin, &mut standby);
+    stop(&bin, &mut ours);
+}
+
+/// `X/Y` as WAIT FOR LSN prints it: `%X/%08X`.
+fn fmt_lsn(l: &str) -> String {
+    let (a, b) = l.split_once('/').unwrap();
+    format!("{a}/{b:0>8}")
+}
+
 /// P9-5a: stock pg_basebackup of our primary (BASE_BACKUP): plain with
 /// streamed WAL and -R, and tar with fetched WAL and SHA256 manifest
 /// checksums, both pass pg_verifybackup; the plain one starts (as ours)
