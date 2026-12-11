@@ -401,6 +401,12 @@ impl Xact {
         self.cur().block
     }
 
+    /// The top transaction, if in progress and not aborted
+    /// (`TRANS_INPROGRESS`): its [`Xact::generation`].
+    pub fn live(&self) -> Option<u64> {
+        self.tx.as_ref().map(|_| self.generation)
+    }
+
     /// `IsAbortedTransactionBlockState`.
     pub fn is_aborted(&self) -> bool {
         matches!(self.block(), Abort | SubAbort)

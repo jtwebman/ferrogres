@@ -114,6 +114,13 @@ impl NotifyHub {
         };
     }
 
+    /// Wakes session `pid`'s idle wait (SetLatch), e.g. for a timeout.
+    pub fn wake(&self, pid: i32) {
+        if let Some(f) = self.wakers.lock().unwrap().get(&pid) {
+            f();
+        }
+    }
+
     /// `asyncQueueUsage`: the pages between the head of the queue and the
     /// oldest entry a listener hasn't read, over the most the queue holds.
     pub fn usage(&self) -> f64 {

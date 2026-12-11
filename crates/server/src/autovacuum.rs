@@ -449,6 +449,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
     let zero = |name: &str| (name.to_string(), "0".to_string());
     let mut options = vec![
         zero("statement_timeout"),
+        zero("transaction_timeout"),
         zero("lock_timeout"),
         zero("idle_in_transaction_session_timeout"),
         ("search_path".into(), "".into()),

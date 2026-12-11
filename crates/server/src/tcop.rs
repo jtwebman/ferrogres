@@ -637,7 +637,9 @@ impl Session {
     /// The error path of `PostgresMain`: report, then abort the current
     /// transaction (or mark the block failed).
     pub fn error(&mut self, out: &mut Vec<u8>, mut e: PgError) {
-        self.disarm_timeout();
+        // disable_all_timeouts: an error also stops transaction_timeout,
+        // even with the transaction block still open
+        self.disarm_all();
         if e.code == sqlstate::QUERY_CANCELED && self.flags.timeout.swap(false, Ordering::SeqCst) {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
@@ -654,6 +656,7 @@ impl Session {
         (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
         self.xact_started = false;
+        self.sync_xact_timeout();
         self.send_notices_or_ascii(out);
     }
 
@@ -668,41 +671,74 @@ impl Session {
     }
 
     /// `enable_statement_timeout`: cancel the running statement after
-    /// `statement_timeout` ms, unless already armed.
+    /// `statement_timeout` ms, unless already armed or
+    /// `transaction_timeout` comes first.
     fn arm_timeout(&mut self) {
         let ms = self.guc.int("statement_timeout");
-        if ms <= 0 || self.timer.is_some() {
-            return;
+        let tt = self.guc.int("transaction_timeout");
+        if ms <= 0 || (tt > 0 && ms >= tt) {
+            return self.disarm_timeout();
         }
-        let st = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let (st2, flags) = (st.clone(), self.flags.clone());
-        // ponytail: a thread per statement; a shared timer wheel if
-        // statement_timeout on busy servers ever matters.
-        let _ = errors::stack::spawn_server_thread(
-            "timeout",
-            || {},
-            move || {
-                let (m, cv) = &*st2;
-                let done = m.lock().unwrap_or_else(|e| e.into_inner());
-                let dur = std::time::Duration::from_millis(ms as u64);
-                let (done, _) = cv
-                    .wait_timeout_while(done, dur, |d| !*d)
-                    .unwrap_or_else(|e| e.into_inner());
-                if !*done {
-                    flags.timeout.store(true, Ordering::SeqCst);
-                    flags.cancel.store(true, Ordering::SeqCst);
-                }
-            },
-        );
-        self.timer = Some(st);
+        if self.stmt_timer.is_none() {
+            let flags = self.flags.clone();
+            self.stmt_timer = Some(self.shared.timer.arm(ms, move || {
+                flags.timeout.store(true, Ordering::SeqCst);
+                flags.cancel.store(true, Ordering::SeqCst);
+            }));
+        }
     }
 
     /// `disable_statement_timeout`.
     fn disarm_timeout(&mut self) {
-        if let Some(st) = self.timer.take() {
-            *st.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            st.1.notify_one();
+        if let Some(k) = self.stmt_timer.take() {
+            self.shared.timer.cancel(k);
         }
+    }
+
+    /// `disable_all_timeouts`.
+    fn disarm_all(&mut self) {
+        self.disarm_timeout();
+        if let Some(k) = self.xact_timer.1.take() {
+            self.shared.timer.cancel(k);
+        }
+    }
+
+    /// `transaction_timeout`: armed when a transaction starts (xact.c
+    /// StartTransaction), disarmed when it ends; changing the setting
+    /// inside one arms or disarms it (assign_transaction_timeout). Runs
+    /// at statement boundaries.
+    // ponytail: a procedure's COMMIT doesn't restart it until the CALL
+    // ends; hook Xact::restarted if that matters.
+    fn sync_xact_timeout(&mut self) {
+        let tt = self.guc.int("transaction_timeout");
+        let (id, key, seen) = self.xact_timer;
+        let live = self.xact.live();
+        let timer = self.shared.timer.clone();
+        let key = if live.is_some() && id == live {
+            match key {
+                Some(k) if tt <= 0 && tt != seen => {
+                    timer.cancel(k);
+                    None
+                }
+                None if tt > 0 && tt != seen => Some(self.arm_xact_timeout(tt)),
+                k => k,
+            }
+        } else {
+            if let Some(k) = key {
+                timer.cancel(k);
+            }
+            (live.is_some() && tt > 0).then(|| self.arm_xact_timeout(tt))
+        };
+        self.xact_timer = (live, key, tt);
+    }
+
+    fn arm_xact_timeout(&self, ms: i32) -> crate::timer::Key {
+        let (flags, hub, pid) = (self.flags.clone(), self.shared.hub.clone(), self.pid);
+        self.shared.timer.arm(ms, move || {
+            flags.xact_timeout.store(true, Ordering::SeqCst);
+            flags.cancel.store(true, Ordering::SeqCst);
+            hub.wake(pid);
+        })
     }
 
     /// `start_xact_command`.
@@ -712,6 +748,7 @@ impl Session {
         if !self.xact_started {
             self.xact.start_command(&mut self.guc);
             self.xact_started = true;
+            self.sync_xact_timeout();
         } else if self.xact.pipelining {
             self.xact.begin_implicit();
         }
@@ -742,6 +779,7 @@ impl Session {
             {
                 tx.reset_xmin();
             }
+            self.sync_xact_timeout();
         }
         Ok(())
     }
@@ -1372,6 +1410,7 @@ impl Session {
     }
 
     pub fn end_session(&mut self) {
+        self.disarm_all();
         if !self.query.may_have_temp() {
             return;
         }
@@ -1387,7 +1426,7 @@ impl Session {
             crate::session::log(&e);
             self.xact.abort_out_of_any(&mut self.guc);
         }
-        self.disarm_timeout();
+        self.disarm_all();
     }
 
     /// `PortalRun` of a planned statement.

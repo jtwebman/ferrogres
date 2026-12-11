@@ -11,6 +11,7 @@ mod dbcommands;
 mod session;
 mod signals;
 mod tcop;
+mod timer;
 mod xact;
 
 use catalog::CatalogSnapshot;
@@ -38,6 +39,8 @@ pub struct Flags {
     pub terminate: AtomicBool,
     /// `statement_timeout` expired (and set `cancel`).
     pub timeout: AtomicBool,
+    /// `transaction_timeout` expired (and set `cancel`): end the session.
+    pub xact_timeout: AtomicBool,
 }
 
 /// A live session as other threads see it.
@@ -86,6 +89,8 @@ pub struct Shared {
     pub autovac: Mutex<Vec<autovacuum::Worker>>,
     /// The extension libraries linked into this build ([`libraries`]).
     pub libraries: Arc<ext::Libraries>,
+    /// Every session's statement and transaction timeouts.
+    pub timer: Arc<timer::Timer>,
 }
 
 impl Shared {
@@ -401,6 +406,7 @@ fn start() -> Result<(), PgError> {
         stats: Arc::new(query::pgstat::StatsHub::default()),
         autovac: Mutex::new(Vec::new()),
         libraries,
+        timer: timer::Timer::start(),
     });
     {
         let shared = shared.clone();

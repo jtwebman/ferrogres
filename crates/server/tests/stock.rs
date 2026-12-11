@@ -16166,6 +16166,174 @@ fn signal_backends() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P9-13: statement_timeout, transaction_timeout, idle_session_timeout
+/// and idle_in_transaction_session_timeout: which fires in which state,
+/// the ERROR or FATAL the client gets, and whether the session lives on.
+#[test]
+fn session_timeouts() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    // `Some(q)`: send q, read to ReadyForQuery or the end; `None`: what
+    // comes unasked within 600 ms.
+    let cases: &[&[Option<&str>]] = &[
+        // statement_timeout: an ERROR, the session lives on
+        &[
+            Some("set statement_timeout = '100ms'"),
+            Some("select pg_sleep(5)"),
+            Some("select 1"),
+        ],
+        // not armed when transaction_timeout comes first: that FATAL
+        &[
+            Some("set statement_timeout = '200ms'"),
+            Some("set transaction_timeout = '200ms'"),
+            Some("select pg_sleep(5)"),
+        ],
+        // transaction_timeout outside a block: not while idle
+        &[
+            Some("set transaction_timeout = '200ms'"),
+            None,
+            Some("select pg_sleep(5)"),
+        ],
+        // inside a block: running, and idle in it
+        &[
+            Some("set transaction_timeout = '300ms'"),
+            Some("begin"),
+            Some("select pg_sleep(5)"),
+        ],
+        &[
+            Some("set transaction_timeout = '300ms'"),
+            Some("begin"),
+            Some("select pg_sleep(0.1)"),
+            None,
+        ],
+        // SET LOCAL inside a block arms it; commit ends it
+        &[
+            Some("begin"),
+            Some("set local transaction_timeout = '200ms'"),
+            None,
+        ],
+        &[
+            Some("begin"),
+            Some("set local transaction_timeout = '200ms'"),
+            Some("commit"),
+            None,
+            Some("select pg_sleep(0.3)"),
+        ],
+        // set to 0 inside the block disarms it
+        &[
+            Some("set transaction_timeout = '300ms'"),
+            Some("begin"),
+            Some("set transaction_timeout = 0"),
+            None,
+            Some("commit"),
+        ],
+        // an error in the block stops it (disable_all_timeouts)
+        &[
+            Some("set transaction_timeout = '200ms'"),
+            Some("begin"),
+            Some("select 1/0"),
+            None,
+            Some("rollback"),
+        ],
+        // idle_in_transaction: only in a block, aborted ones too
+        &[
+            Some("set idle_in_transaction_session_timeout = '200ms'"),
+            None,
+            Some("begin"),
+            None,
+        ],
+        &[
+            Some("set idle_in_transaction_session_timeout = '200ms'"),
+            Some("begin"),
+            Some("select 1/0"),
+            None,
+        ],
+        // not armed when transaction_timeout comes no later
+        &[
+            Some("set idle_in_transaction_session_timeout = '200ms'"),
+            Some("set transaction_timeout = '200ms'"),
+            Some("begin"),
+            None,
+        ],
+        // idle_session: only outside a block
+        &[
+            Some("set idle_session_timeout = '200ms'"),
+            Some("begin"),
+            None,
+            Some("commit"),
+            None,
+        ],
+    ];
+    let run = |srv: &Server| {
+        let mut out = String::new();
+        for steps in cases {
+            let (mut s, mut r) = srv.connect();
+            until_ready(&mut r);
+            'steps: for st in *steps {
+                out += &format!("{st:?}\n");
+                let t = Duration::from_millis(if st.is_some() { 60_000 } else { 600 });
+                r.get_ref().set_read_timeout(Some(t)).unwrap();
+                if let Some(q) = st {
+                    F::Query((*q).into()).write(&mut s).unwrap();
+                }
+                loop {
+                    match wire::read_backend(&mut r) {
+                        Ok(m) => {
+                            let done = matches!(m, B::ReadyForQuery(_));
+                            out += &match comparable(m) {
+                                B::ErrorResponse(f) => {
+                                    (f.iter())
+                                        .map(|(c, v)| {
+                                            format!(
+                                                " {}={}",
+                                                *c as char,
+                                                String::from_utf8_lossy(v)
+                                            )
+                                        })
+                                        .collect::<String>()
+                                        + "\n"
+                                }
+                                m => format!("  {m:?}\n"),
+                            };
+                            if done && st.is_some() {
+                                break;
+                            }
+                        }
+                        Err(wire::Error::Io(e))
+                            if st.is_none() && e.kind() != std::io::ErrorKind::UnexpectedEof =>
+                        {
+                            out += "  nothing\n";
+                            break;
+                        }
+                        Err(_) => {
+                            out += "  closed\n";
+                            break 'steps;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&stock));
+        let b = s.spawn(|| run(&ours));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    for m in [
+        "canceling statement due to statement timeout",
+        "terminating connection due to transaction timeout",
+        "terminating connection due to idle-in-transaction timeout",
+        "terminating connection due to idle-session timeout",
+    ] {
+        assert!(a.contains(m), "{m}\n{a}");
+    }
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// P1-122: one session creating tables while another runs VACUUM FULL
 /// pg_class keeps every committed table (the rewrite used to copy
 /// pg_class without the rows committed meanwhile).
