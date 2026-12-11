@@ -104,7 +104,20 @@ impl St<'_, '_> {
             PasswordType::Scram
         };
         let (iters, warn) = (g.int("scram_iterations"), g.bool("md5_password_warnings"));
-        encrypt_password(target, role, p, iters, warn, &mut self.notices)
+        let h = encrypt_password(target, role, p, iters, warn, &mut self.notices)?;
+        // Ferrogres (DEVIATIONS.md): storing an md5 hash is classical crypto.
+        if get_password_type(&h) == PasswordType::Md5 && !g.bool("ferrogres.allow_classical_crypto")
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "storing an md5 password hash is classical cryptography and is refused"
+            )
+            .hint(
+                "Start the server with ferrogres.allow_classical_crypto = on to allow it.",
+                args![],
+            ));
+        }
+        Ok(h)
     }
     fn superuser(&self) -> bool {
         self.cat().is_superuser(self.me())

@@ -55,6 +55,28 @@ fn main() {
         let at = entries.partition_point(|x| x["name"].as_str() < "client_lc_messages");
         entries.insert(at, e);
     }
+    // Ferrogres-only (DEVIATIONS.md, plan.md "Post-quantum only"): classical
+    // crypto (md5 passwords, later TLS/pg_hba items) is refused unless on.
+    {
+        let e: HashMap<String, String> = [
+            ("name", "ferrogres.allow_classical_crypto"),
+            ("type", "bool"),
+            ("context", "PGC_POSTMASTER"),
+            ("group", "CONN_AUTH_AUTH"),
+            (
+                "short_desc",
+                "Allows classical (not post-quantum safe) cryptography such as md5 passwords.",
+            ),
+            ("boot_val", "false"),
+            ("flags", "GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let at =
+            entries.partition_point(|x| x["name"].as_str() < "ferrogres.allow_classical_crypto");
+        entries.insert(at, e);
+    }
     let csrc: String = [
         "src/backend/utils/misc/guc_tables.c",
         "src/backend/access/transam/xlogrecovery.c",
