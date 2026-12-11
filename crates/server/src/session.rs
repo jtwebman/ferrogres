@@ -186,6 +186,10 @@ pub(crate) struct Conn<S> {
     /// The proc number claimed when the connection began (`InitProcess`
     /// runs before the startup packet is read); None: no free slot.
     proc: Option<u32>,
+    /// TLS in use (`port->ssl_in_use`): what the handshake gave, and the
+    /// connection (for bytes decrypted but not read yet).
+    pub(crate) ssl: Option<crate::tls::Info>,
+    tls: Option<crate::tls::Conn>,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -248,13 +252,15 @@ pub fn serve<S: Read + Write + AsRawFd>(
     let mut c = Conn {
         fd: stream.as_raw_fd(),
         wake_rx: None,
-        r: BufReader::new(stream),
+        r: BufReader::new(crate::tls::Stream::new(stream)),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
         sock: Some(Rc::new(RefCell::new(sock))),
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
         fatal: false,
         proc: shared.procs.lock().unwrap().pop_front(),
+        ssl: None,
+        tls: None,
     };
     let start = Instant::now();
     let debug2 = matches!(
@@ -273,7 +279,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
     }
     crate::auth::log_receipt(&shared, client);
     let _proc = c.proc.map(|p| ProcSlot(&shared, p));
-    if let Some(startup) = startup(&mut c, &shared) {
+    if let Some(startup) = startup(&mut c, &shared, client.is_some()) {
         let _ = run(&mut c, startup, (client, start), wake, kill, &shared);
     }
     // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
@@ -332,12 +338,49 @@ fn terminated(shared: &Shared) -> PgError {
 }
 
 /// Reads the startup packet. `None`: the connection is done (cancel
-/// request, refusal, or error already reported).
-fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wire::Params)> {
+/// request, refusal, or error already reported). `tcp`: not a Unix
+/// socket (TLS is only offered there).
+fn startup<S: Read + Write>(
+    c: &mut Conn<crate::tls::Stream<S>>,
+    shared: &Shared,
+    tcp: bool,
+) -> Option<(u32, wire::Params)> {
+    let trace = shared.guc().bool("trace_connection_negotiation");
+    let trace_log = |m: &'static str| {
+        if trace {
+            log(&PgError::new(
+                Severity::Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                m,
+                vec![],
+            ));
+        }
+    };
     // ProcessSSLStartup: a TLS ClientHello (direct SSL) starts with 0x16.
-    // We have no TLS, so drop it without a word, as a build without SSL does.
     match c.r.fill_buf() {
-        Ok(b) if b.first().is_some_and(|&b| b != 0x16) => {}
+        Ok(b) if b.first() == Some(&0x16) => {
+            let Some(cfg) = shared.tls().filter(|_| tcp) else {
+                trace_log("direct SSL connection rejected");
+                return None;
+            };
+            let initial = c.r.buffer().to_vec();
+            c.r.consume(initial.len());
+            if open_server(c, &cfg, &initial).is_none() {
+                trace_log("direct SSL connection rejected");
+                return None;
+            }
+            if !c.ssl.as_ref().is_some_and(|s| s.alpn) {
+                log(&report!(
+                    Log,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "received direct SSL connection request without ALPN protocol negotiation extension"
+                ));
+                trace_log("direct SSL connection rejected");
+                return None;
+            }
+            trace_log("direct SSL connection accepted");
+        }
+        Ok(b) if !b.is_empty() => {}
         _ => return None,
     }
     let (mut ssl_done, mut gss_done) = (false, false);
@@ -354,15 +397,41 @@ fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wi
                 cancel(shared, pid, &key);
                 return None;
             }
-            // Refuse encryption; the client may go on unencrypted.
+            // No SSL on Unix sockets, when off, or once in use (direct).
             Startup::SslRequest if !ssl_done => {
                 ssl_done = true;
-                c.out.push(b'N');
+                let cfg = shared.tls().filter(|_| tcp && c.ssl.is_none());
+                trace_log(match cfg {
+                    Some(_) => "SSLRequest accepted",
+                    None => "SSLRequest rejected",
+                });
+                c.out.push(if cfg.is_some() { b'S' } else { b'N' });
                 c.flush().ok()?;
+                if let Some(cfg) = cfg {
+                    // bytes after the request came unencrypted
+                    let injected = !c.r.buffer().is_empty();
+                    open_server(c, &cfg, &[])?;
+                    if injected {
+                        let _ = c.report(
+                            &report!(
+                                Fatal,
+                                sqlstate::PROTOCOL_VIOLATION,
+                                "received unencrypted data after SSL request"
+                            )
+                            .detail(
+                                "This could be either a client-software bug or evidence of an attempted man-in-the-middle attack.",
+                                vec![],
+                            ),
+                        );
+                        return None;
+                    }
+                    gss_done = true;
+                }
                 continue;
             }
             Startup::GssEncRequest if !gss_done => {
                 gss_done = true;
+                trace_log("GSSENCRequest rejected");
                 c.out.push(b'N');
                 c.flush().ok()?;
                 continue;
@@ -378,6 +447,40 @@ fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wi
             return None;
         }
         return Some((version, params));
+    }
+}
+
+/// `secure_open_server`: the TLS handshake (after `initial`, bytes of it
+/// already read); from here the stream and the lock-wait notice writer
+/// go through TLS. `None`: it failed (logged).
+#[cfg_attr(not(feature = "tls"), allow(unreachable_code, unused_variables))]
+fn open_server<S: Read + Write>(
+    c: &mut Conn<crate::tls::Stream<S>>,
+    cfg: &crate::tls::Config,
+    initial: &[u8],
+) -> Option<()> {
+    match crate::tls::accept(cfg, c.r.get_mut(), initial) {
+        Ok((conn, info)) => {
+            if let Some(w) = &c.sock {
+                let sock = std::mem::replace(&mut *w.borrow_mut(), Box::new(io::sink()));
+                *w.borrow_mut() = Box::new(crate::tls::Writer {
+                    tls: conn.clone(),
+                    sock,
+                });
+            }
+            c.ssl = Some(info);
+            c.tls = Some(conn);
+            Some(())
+        }
+        Err(e) => {
+            log(&report!(
+                Log,
+                sqlstate::PROTOCOL_VIOLATION,
+                "could not accept SSL connection: %s",
+                e
+            ));
+            None
+        }
     }
 }
 
@@ -748,6 +851,14 @@ fn run<S: Read + Write>(
         b.state = "idle";
         b.state_change = now;
         b.client = client.map(|a| (a.ip().to_string(), a.port() as i32));
+        b.ssl = c.ssl.as_ref().map(|i| query::pgstat::SslStatus {
+            version: i.version,
+            cipher: i.cipher.clone(),
+            bits: i.bits,
+            client_dn: i.peer.as_ref().map(|p| p.subject.clone()),
+            client_serial: i.peer.as_ref().map(|p| p.serial.clone()),
+            issuer_dn: i.peer.as_ref().map(|p| p.issuer.clone()),
+        });
     });
     // EmitConnectionWarnings
     let md5_warnings = sess.guc.bool("md5_password_warnings");
@@ -1003,7 +1114,8 @@ fn wait_for_message<S: Read + Write>(
     let Some(rx) = c.wake_rx.as_ref().map(|r| r.as_raw_fd()) else {
         return Ok(None);
     };
-    if !c.r.buffer().is_empty() && !fired() {
+    let decrypted = c.tls.as_ref().is_some_and(crate::tls::pending);
+    if (!c.r.buffer().is_empty() || decrypted) && !fired() {
         return Ok(None);
     }
     loop {

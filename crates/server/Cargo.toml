@@ -21,10 +21,15 @@ query = { path = "../query" }
 storage = { path = "../storage" }
 types = { path = "../types" }
 wire = { path = "../wire" }
+# TLS (BACKLOG Q7): rustls on aws-lc-rs, the provider with the hybrid ML-KEM
+# groups (X25519MLKEM768, SecP256r1MLKEM768) and ML-DSA certificates
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 
 [features]
 # xml is on by default (stock is built --with-libxml); embedded/WASM builds pass --no-default-features
-default = ["xml", "contrib"]
+default = ["xml", "contrib", "tls"]
+# TLS connections (SSLRequest, direct SSL); a WASM build leaves it out
+tls = ["dep:rustls"]
 # the contrib extensions (crates/contrib)
 contrib = ["dep:contrib"]
 # the test-only libraries the regression suite loads (contrib's `regress`,

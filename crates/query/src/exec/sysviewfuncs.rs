@@ -61,9 +61,10 @@ fn pg_config(_: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 
 /// `pg_hba_file_rules` (hbafuncs.c fill_hba_view).
 fn hba_rules(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
-    let path = cx.env()?.guc.guc().str("hba_file").to_string();
+    let g = cx.env()?.guc.guc();
+    let (path, ssl) = (g.str("hba_file").to_string(), g.bool("ssl"));
     let mut out = Vec::new();
-    for (rule, file, line, h, err) in crate::hba::hba_file_rules(&path)? {
+    for (rule, file, line, h, err) in crate::hba::hba_file_rules(&path, ssl)? {
         let names = |t: &[crate::hba::Token]| text_array(t.iter().map(|t| t.s.clone()).collect());
         let mut row = vec![
             rule.map(Datum::from_i32),

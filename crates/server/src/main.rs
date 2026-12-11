@@ -17,6 +17,7 @@ mod session;
 mod signals;
 mod tcop;
 mod timer;
+mod tls;
 mod walsender;
 mod xact;
 
@@ -119,6 +120,9 @@ pub struct Shared {
     /// `mock_authentication_nonce` in pg_control).
     // ponytail: random per start, so a mock salt changes across restarts.
     pub mock_nonce: [u8; 32],
+    /// The TLS configuration (`SSL_context`), `None` with `ssl` off; a
+    /// reload replaces it.
+    tls: RwLock<Option<Arc<tls::Config>>>,
 }
 
 impl Shared {
@@ -142,6 +146,11 @@ impl Shared {
         self.hba.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The loaded TLS configuration (`LoadedSSL`).
+    pub fn tls(&self) -> Option<Arc<tls::Config>> {
+        self.tls.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The loaded pg_ident.conf lines.
     pub fn ident(&self) -> Arc<Vec<query::hba::IdentLine>> {
         self.ident.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -156,7 +165,7 @@ fn load_auth_files(
     Option<Vec<query::hba::IdentLine>>,
 ) {
     let mut msgs = Vec::new();
-    let hba = query::hba::load_hba(g.str("hba_file"), &mut msgs);
+    let hba = query::hba::load_hba(g.str("hba_file"), g.bool("ssl"), &mut msgs);
     let ident = query::hba::load_ident(g.str("ident_file"), &mut msgs);
     msgs.iter().for_each(log);
     (hba, ident)
@@ -472,6 +481,8 @@ fn start() -> Result<(), PgError> {
             "WAL archival cannot be enabled when \"wal_level\" is \"minimal\""
         ));
     }
+    // secure_initialize(true): FATAL if it doesn't load
+    let tls = tls::load(&guc)?;
     let (hba, ident) = load_auth_files(&guc);
     // postmaster.c: no way to connect without the hba file
     let Some(hba) = hba else {
@@ -519,6 +530,7 @@ fn start() -> Result<(), PgError> {
             let _ = types::uuid::strong_random(&mut n);
             n
         },
+        tls: RwLock::new(tls),
     });
     let now = std::time::SystemTime::now();
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, now);
@@ -762,6 +774,22 @@ fn reload(shared: &Shared) {
             "%s was not reloaded",
             g.str("ident_file")
         )),
+    }
+    // SSL: classical settings refused without the flag, like hba lines;
+    // a failed load keeps the old configuration
+    let items: Vec<String> = tls::classical_items(&g).into_iter().map(|i| i.1).collect();
+    let loaded = if !items.is_empty() && !g.bool("ferrogres.allow_classical_crypto") {
+        Err(classical::refused(items, Severity::Log))
+    } else {
+        tls::load(&g)
+    };
+    match loaded {
+        Ok(t) => *shared.tls.write().unwrap_or_else(|e| e.into_inner()) = t,
+        Err(mut e) => {
+            e.severity = Severity::Log;
+            log(&e);
+            log_msg("SSL configuration was not reloaded");
+        }
     }
     *shared.guc.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(g);
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, std::time::SystemTime::now());
