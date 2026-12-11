@@ -13,7 +13,7 @@ cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
 data="$build/direct-$port"; sock="$build/fsock-$port"; out="$build/direct/$port"
 rm -rf "$data" "$out" && mkdir -p "$sock" "$out"
 "$bin/initdb" -D "$data" -U postgres --no-instructions -E UTF8 --locale=C >/dev/null 2>&1
-"$root/target/release/ferrogres" -D "$data" -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
+"$root/target/release/ferrogres" -D "$data" -c ferrogres.allow_classical_crypto=on -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
 pid=$!
 trap 'kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
 i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; exit 1; }; sleep 0.1; done

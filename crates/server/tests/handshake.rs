@@ -71,7 +71,13 @@ impl Server {
             .arg(&dir)
             .args(["-p", &port.to_string(), "-h", "127.0.0.1", "-k"])
             .arg(&dir)
-            .args(["-c", "TimeZone=UTC", "--application-name=boot"])
+            .args([
+                "-c",
+                "TimeZone=UTC",
+                "-c",
+                "ferrogres.allow_classical_crypto=on",
+                "--application-name=boot",
+            ])
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();

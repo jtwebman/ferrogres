@@ -179,6 +179,7 @@ fn ferro(s: &Server, encoding: &str) -> Guc {
         ("port", s.port.to_string()),
         ("unix_socket_directories", s.sock.display().to_string()),
         ("listen_addresses", String::new()),
+        ("ferrogres.allow_classical_crypto", "on".to_string()),
     ] {
         g.set(k, Some(&v), Context::Postmaster, Source::Argv, Action::Set)
             .unwrap();

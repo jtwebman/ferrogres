@@ -517,17 +517,21 @@ impl Guc {
                             name
                         ));
                     }
-                    if let Some(v) = value
-                        && self
-                            .parse_and_validate(id, v, Source::File, Severity::Error)?
-                            .is_none()
-                    {
-                        return Err(errors::error!(
-                            sqlstate::INVALID_PARAMETER_VALUE,
-                            "invalid value for parameter \"%s\": \"%s\"",
-                            name,
-                            v
-                        ));
+                    if let Some(v) = value {
+                        match self.parse_and_validate(id, v, Source::File, Severity::Error)? {
+                            Some(crate::Val::Enum(e)) if name == "password_encryption" => {
+                                crate::hooks::classical(self, e).map_err(|h| h.into_error())?
+                            }
+                            Some(_) => {}
+                            None => {
+                                return Err(errors::error!(
+                                    sqlstate::INVALID_PARAMETER_VALUE,
+                                    "invalid value for parameter \"%s\": \"%s\"",
+                                    name,
+                                    v
+                                ));
+                            }
+                        }
                     }
                 }
                 None => {

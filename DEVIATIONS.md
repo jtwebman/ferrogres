@@ -150,3 +150,27 @@ differs:
   a missing type gives an empty name instead of a cache lookup error.
 
 No expected-file overrides: `xml.out`, `xmlmap.out` and `xml2.out` match.
+
+## Post-quantum only: classical crypto refused by default (P9-21)
+
+Owner decision 2026-12-10 (plan.md "Post-quantum only for TLS and passwords").
+Stock allows md5 passwords; we refuse them unless the postmaster-only
+parameter `ferrogres.allow_classical_crypto` is on (`-c` or
+postgresql.conf; hidden from SHOW ALL and the sample config).
+
+- **Startup check** (before recovery for config items, after it for
+  catalogs): `password_encryption = md5` set in postgresql.conf (file and
+  line listed) or on the command line, and roles whose `pg_authid` password
+  is an md5 hash. Items with the flag off: FATAL (SQLSTATE 0A000) listing
+  all of them with a HINT naming the flag, exit status 1. With the flag: one
+  WARNING per item. P9-2 (pg_hba md5 lines) and P9-3 (TLS groups/version)
+  add to the same list (`crates/server/src/classical.rs`).
+- **Runtime without the flag:** `SET`/`set_config`/`ALTER SYSTEM`/`ALTER
+  ROLE ... SET` of `password_encryption = 'md5'`, and storing an md5 hash
+  (`CREATE/ALTER ROLE ... PASSWORD 'md5...'` or md5 encryption), fail with
+  SQLSTATE 0A000 and a HINT naming the flag. Plain unencrypted connections do
+  not count.
+- Every harness that starts ferrogres (stock tests, `ferro-regress.sh`,
+  `isolation.sh`, `contrib-regress.sh`, `ferro-direct.sh`, `qfuzz.sh`,
+  `crashtest`) passes `-c ferrogres.allow_classical_crypto=on`, so stock's
+  expected output still applies; no expected-file overrides.

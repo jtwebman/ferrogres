@@ -14,7 +14,7 @@
 //! synchronized_standby_slots, primary_slot_name and recovery_target*.
 //! Add each when its subsystem lands.
 
-use crate::{Guc, Msg, Source, Val, msg};
+use crate::{Guc, Msg, Source, Val, enum_name, msg};
 use errors::{SqlState, args, sqlstate};
 
 /// A check hook's failure (`GUC_check_errmsg` / `errdetail` / `errhint`).
@@ -27,6 +27,15 @@ pub struct HookErr {
 }
 
 impl HookErr {
+    /// The hook's own message as an ERROR (for callers outside `set`).
+    pub(crate) fn into_error(self) -> errors::PgError {
+        let m = self.msg.expect("hook message");
+        let mut e = errors::PgError::new(errors::Severity::Error, self.code, m.id, m.args);
+        e.detail = self.detail;
+        e.hint = self.hint;
+        e
+    }
+
     /// `GUC_check_errdetail`.
     pub fn detail(m: Msg) -> HookErr {
         detail(m)
@@ -381,6 +390,28 @@ const SLRU_BUFFERS: &[&str] = &[
     "transaction_buffers",
 ];
 
+/// Refuses `password_encryption = md5` unless `ferrogres.allow_classical_crypto`.
+pub(crate) fn classical(g: &Guc, e: u16) -> Result<(), HookErr> {
+    let id = g
+        .lookup("password_encryption")
+        .expect("password_encryption");
+    if enum_name(&g.def(id), e) == "md5" && !g.bool("ferrogres.allow_classical_crypto") {
+        return Err(HookErr {
+            code: sqlstate::FEATURE_NOT_SUPPORTED,
+            msg: Some(msg(
+                "md5 password encryption is classical cryptography and is refused",
+                vec![],
+            )),
+            detail: None,
+            hint: Some(msg(
+                "Start the server with ferrogres.allow_classical_crypto = on to allow it.",
+                vec![],
+            )),
+        });
+    }
+    Ok(())
+}
+
 /// The check hook for `name`; may canonicalize `v`.
 pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<(), HookErr> {
     let linux = cfg!(target_os = "linux");
@@ -499,6 +530,21 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 msg("non-standard string literals are not supported", vec![]),
             ));
+        }
+        // Ferrogres: classical crypto refused unless the flag is on. File and
+        // command-line values are left to the startup check (server/main.rs).
+        ("password_encryption", Val::Enum(e))
+            if !matches!(
+                source,
+                Source::Default
+                    | Source::DynamicDefault
+                    | Source::EnvVar
+                    | Source::File
+                    | Source::Argv
+                    | Source::Global
+            ) =>
+        {
+            classical(g, *e)?
         }
         ("bonjour", Val::Bool(true)) => {
             return Err(errmsg(

@@ -6,6 +6,7 @@
 //! [-c name=value | --name=value]...`
 
 mod autovacuum;
+mod classical;
 mod clientenc;
 mod dbcommands;
 mod session;
@@ -406,6 +407,8 @@ fn start() -> Result<(), PgError> {
         e.severity = Severity::Fatal;
         e
     };
+    // Config items only here (fail before recovery); the catalogs after it.
+    classical::check(&guc, None, log)?;
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
     let lock = LockFile::create(&data_dir, &guc)?;
@@ -413,6 +416,7 @@ fn start() -> Result<(), PgError> {
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
     let libraries = Arc::new(ext::Libraries::new(libraries()));
     let catalogs = startup(&data_dir, &guc, &libraries).map_err(fatal)?;
+    classical::check(&guc, Some(&*catalogs.shared().map_err(fatal)?), log)?;
     test_faults(&catalogs.cluster);
     runtime_gucs(&mut guc, &data_dir, &catalogs.cluster);
     let port = guc.int("port") as u16;
