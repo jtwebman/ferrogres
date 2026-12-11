@@ -16996,6 +16996,280 @@ fn hba_auth_methods() {
     assert!(flog.contains("Connection matched file"), "{flog}");
 }
 
+/// P9-3: copies the test certificates (crates/server/tests/certs) into
+/// `s`'s data folder (keys 0600, git doesn't keep modes) and appends `conf`
+/// to its postgresql.conf.
+fn ssl_setup(s: &Server, conf: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let certs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+    let data = s.dir.join("data");
+    for f in [
+        "ca.crt",
+        "server.crt",
+        "server.key",
+        "server-mldsa.crt",
+        "server-mldsa.key",
+        "client.crt",
+        "client.key",
+    ] {
+        std::fs::copy(certs.join(f), data.join(f)).unwrap();
+        if f.ends_with(".key") {
+            std::fs::set_permissions(data.join(f), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let path = data.join("postgresql.conf");
+    let c = std::fs::read_to_string(&path).unwrap() + "ssl = on\n" + conf;
+    std::fs::write(&path, c).unwrap();
+}
+
+/// Starts ours on `s` listening on TCP 127.0.0.1 (with the harness flag if
+/// `flag`); its stderr file.
+fn start_tcp(s: &mut Server, flag: bool) -> PathBuf {
+    let log = s.dir.join("tcp.log");
+    let _ = std::fs::remove_file(s.socket());
+    let mut c = strict_cmd(s, flag);
+    c.args(["-c", "listen_addresses=127.0.0.1"]);
+    s.child = Some(
+        c.stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    log
+}
+
+/// psql over TCP with `conninfo` (host and port added); stdout+stderr.
+/// `groups`: the client's TLS key exchange groups, through an OpenSSL
+/// config file (libpq has no setting for them).
+fn psql_tcp(s: &Server, conninfo: &str, groups: Option<&str>, sql: &str) -> String {
+    let mut c = Command::new(s.bin.join("psql"));
+    c.args(["-X", "-At", "-d"])
+        .arg(format!(
+            "host=127.0.0.1 port={} dbname=postgres {conninfo}",
+            s.port
+        ))
+        .args(["-c", sql])
+        .env_remove("PGOPTIONS");
+    if let Some(g) = groups {
+        let cnf = s.dir.join(format!("openssl-{}.cnf", g.replace(':', "_")));
+        std::fs::write(
+            &cnf,
+            format!(
+                "openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = sys\n[sys]\nGroups = {g}\n"
+            ),
+        )
+        .unwrap();
+        c.env("OPENSSL_CONF", cnf);
+    }
+    let o = c.output().unwrap();
+    String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+}
+
+/// P9-3: TLS with the default (post-quantum) settings: psql sslmode=require
+/// and direct SSL get TLS 1.3 (pg_stat_ssl); hostssl/hostnossl lines;
+/// SCRAM-SHA-256-PLUS (channel_binding=require); clientcert=verify-full
+/// and `cert` auth with a client certificate; a client offering only
+/// classical groups fails the handshake, one with ML-KEM (stock libpq on
+/// OpenSSL 3.5+) succeeds; an ML-DSA server certificate works (Q11a);
+/// the certificate is reloaded on SIGHUP.
+#[test]
+fn ssl_tls_connections() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create role sc login password 'pw'; create role ssltestuser login; create role other login",
+    ]);
+    assert!(out.contains("CREATE ROLE"), "{out}");
+    stop(&bin, &mut s);
+    ssl_setup(&s, "ssl_ca_file = 'ca.crt'\n");
+    std::fs::write(
+        s.dir.join("data/pg_hba.conf"),
+        "local all all trust\n\
+         hostssl all sc 127.0.0.1/32 scram-sha-256\n\
+         hostssl all ssltestuser,other 127.0.0.1/32 cert\n\
+         hostnossl all postgres 127.0.0.1/32 reject\n\
+         hostssl all postgres 127.0.0.1/32 trust clientcert=verify-ca\n",
+    )
+    .unwrap();
+    let log = start_tcp(&mut s, false);
+    let certs = s.dir.join("data");
+    let client = format!(
+        "sslcert={0}/client.crt sslkey={0}/client.key",
+        certs.display()
+    );
+    let stat = "select ssl, version, cipher, bits, client_dn, client_serial is not null, issuer_dn \
+                from pg_stat_ssl where pid = pg_backend_pid()";
+    // no client certificate: hostssl ... clientcert refuses; no TLS: hostnossl rejects
+    let o = psql_tcp(&s, "user=postgres sslmode=require sslcert=", None, stat);
+    assert!(
+        o.contains("FATAL:  connection requires a valid client certificate"),
+        "{o}"
+    );
+    let o = psql_tcp(&s, "user=postgres sslmode=disable", None, "select 1");
+    assert!(
+        o.contains("pg_hba.conf rejects connection for host \"127.0.0.1\", user \"postgres\", database \"postgres\", no encryption"),
+        "{o}"
+    );
+    let o = psql_tcp(
+        &s,
+        &format!("user=postgres sslmode=require {client}"),
+        None,
+        stat,
+    );
+    assert_eq!(
+        o,
+        "t|TLSv1.3|TLS_AES_256_GCM_SHA384|256|/CN=ssltestuser/O=Ferrogres|t|/CN=Ferrogres test CA\n"
+    );
+    // direct SSL (ALPN), verifying our certificate
+    let o = psql_tcp(
+        &s,
+        &format!(
+            "user=postgres sslmode=verify-full sslnegotiation=direct sslrootcert={}/ca.crt {client}",
+            certs.display()
+        ),
+        None,
+        "select ssl from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(o, "t\n");
+    // SCRAM with channel binding (SCRAM-SHA-256-PLUS)
+    let o = psql_tcp(
+        &s,
+        "user=sc password=pw sslmode=require sslcert= channel_binding=require",
+        None,
+        "select current_user",
+    );
+    assert_eq!(o, "sc\n");
+    let o = psql_tcp(
+        &s,
+        "user=sc password=bad sslmode=require sslcert= channel_binding=require",
+        None,
+        "select 1",
+    );
+    assert!(
+        o.contains("password authentication failed for user \"sc\""),
+        "{o}"
+    );
+    // cert auth: the CN must be the user
+    let o = psql_tcp(
+        &s,
+        &format!("user=ssltestuser sslmode=require {client}"),
+        None,
+        "select system_user",
+    );
+    assert_eq!(o, "cert:O=Ferrogres,CN=ssltestuser\n");
+    let o = psql_tcp(
+        &s,
+        &format!("user=other sslmode=require {client}"),
+        None,
+        "select 1",
+    );
+    assert!(
+        o.contains("certificate authentication failed for user \"other\""),
+        "{o}"
+    );
+    // key exchange: classical groups only fail, ML-KEM hybrids work
+    let o = psql_tcp(
+        &s,
+        "user=sc password=pw sslmode=require sslcert=",
+        Some("X25519:P-256"),
+        "select 1",
+    );
+    assert!(o.contains("handshake failure"), "{o}");
+    let t = wait_log(&log, "NoKxGroupsInCommon", 10);
+    assert!(
+        t.contains("could not accept SSL connection: peer is incompatible: NoKxGroupsInCommon"),
+        "{t}"
+    );
+    for g in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
+        let o = psql_tcp(
+            &s,
+            "user=sc password=pw sslmode=require sslcert=",
+            Some(g),
+            "select 1",
+        );
+        assert_eq!(o, "1\n", "{g}");
+    }
+    // an ML-DSA certificate, swapped in by a reload
+    let conf = s.dir.join("data/postgresql.conf");
+    let c = std::fs::read_to_string(&conf).unwrap()
+        + "ssl_cert_file = 'server-mldsa.crt'\nssl_key_file = 'server-mldsa.key'\n";
+    std::fs::write(&conf, c).unwrap();
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    wait_log(&log, "received SIGHUP", 10);
+    std::thread::sleep(Duration::from_millis(300));
+    let o = psql_tcp(
+        &s,
+        &format!(
+            "user=postgres sslmode=verify-full sslrootcert={0}/server-mldsa.crt {client}",
+            certs.display()
+        ),
+        None,
+        "select ssl from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(o, "t\n");
+    stop(&bin, &mut s);
+}
+
+/// P9-3 (plan.md "Post-quantum only"): with ssl on, a classical group in
+/// ssl_groups or ssl_min_protocol_version below TLSv1.3 stops a default
+/// server (FATAL with file and line); with the flag it starts and a
+/// classical-only client connects.
+#[test]
+fn ssl_classical_crypto_refused() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut s);
+    ssl_setup(
+        &s,
+        "ssl_groups = 'X25519MLKEM768:X25519'\nssl_min_protocol_version = 'TLSv1.2'\n",
+    );
+    let err = refused_start(&s);
+    assert!(
+        err.contains("FATAL:  classical (not post-quantum safe)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("classical key exchange group X25519 in ssl_groups in \"")
+            && err.contains("ssl_min_protocol_version = TLSv1.2 in \""),
+        "{err}"
+    );
+    let log = start_tcp(&mut s, true);
+    let t = wait_log(&log, "ready to accept", 10);
+    assert!(
+        t.contains(
+            "WARNING:  classical cryptography is configured: classical key exchange group X25519"
+        ),
+        "{t}"
+    );
+    let o = psql_tcp(
+        &s,
+        "user=postgres sslmode=require",
+        Some("X25519"),
+        "select version from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(o, "TLSv1.3\n");
+    let o = psql_tcp(
+        &s,
+        "user=postgres sslmode=require ssl_max_protocol_version=TLSv1.2",
+        // TLS 1.2 also needs the certificate's curve (P-256) offered
+        Some("X25519:P-256"),
+        "select version from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(o, "TLSv1.2\n");
+    stop(&bin, &mut s);
+}
+
 /// P9-18: a sighup setting edited in postgresql.conf and pg_reload_conf()
 /// reach an existing session at its next command; a postmaster setting
 /// is logged as needing a restart and shows pending_restart, and
