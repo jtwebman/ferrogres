@@ -15,10 +15,12 @@ fn is_unique(name: &str, c: &Cols, using_names: &[String]) -> bool {
 }
 
 /// `name` with `_i` added, the name cut (by whole characters) to fit
-/// NAMEDATALEN stored bytes.
+/// NAMEDATALEN bytes.
+// ponytail: UTF8 bytes; a non-UTF8 database (P1-350e) cuts a long non-ASCII
+// name by its stored bytes. Callers have no encoding (plan/ too).
 pub(crate) fn suffixed(name: &str, i: u32) -> String {
     let suffix = format!("_{i}");
-    let head = types::mb::clip_stored(name, 63 - suffix.len()).0;
+    let head = types::mb::clip_stored(name, 63 - suffix.len(), "UTF8").0;
     format!("{head}{suffix}")
 }
 

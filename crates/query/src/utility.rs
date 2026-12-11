@@ -1856,7 +1856,9 @@ pub(crate) fn relation_tablespace_for(
     if found.is_none() && persistence == b't' {
         // PrepareTempTablespaces + GetNextTempTableSpace
         let names = ctx.guc.guc().str("temp_tablespaces").to_string();
-        for n in guc::split_identifier_string(&names, b',').unwrap_or_default() {
+        for n in guc::split_identifier_string(&names, b',', ctx.guc.guc().str("server_encoding"))
+            .unwrap_or_default()
+        {
             if n.is_empty() {
                 return Ok(0);
             }

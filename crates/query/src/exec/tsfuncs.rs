@@ -58,7 +58,7 @@ fn default_config(cx: &FnCx) -> Result<Oid> {
             "text search configuration isn't set"
         ));
     }
-    let names = qualified_name_list(&name)?;
+    let names = qualified_name_list(&name, cx.io.cat.encoding())?;
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     cx.io
         .cat
@@ -127,7 +127,7 @@ fn check_parser(a: &Option<Datum>, by_id: bool) -> Result<()> {
         return Ok(());
     }
     let s = String::from_utf8_lossy(bytes(a)).into_owned();
-    let names = qualified_name_list(&s)?;
+    let names = qualified_name_list(&s, "UTF8")?;
     if matches!(
         names.iter().map(String::as_str).collect::<Vec<_>>()[..],
         ["default"] | ["pg_catalog", "default"]
@@ -344,7 +344,7 @@ pub(crate) fn tsvector_update_trigger(
             )
         })?
     } else {
-        let names = qualified_name_list(&args[1])?;
+        let names = qualified_name_list(&args[1], io.cat.encoding())?;
         if names.len() < 2 {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,

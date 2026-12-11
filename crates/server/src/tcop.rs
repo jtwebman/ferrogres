@@ -1092,6 +1092,7 @@ impl Session {
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
         dt.custom_gucs = self.guc.custom_values();
         dt.case_mode = self.catalog.case_mode(100);
+        dt.encoding = self.catalog.encoding();
         dt.xmloption_document = self.guc.enum_str("xmloption") == "document";
         dt.xmlbinary_hex = self.guc.enum_str("xmlbinary") == "hex";
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
@@ -1962,7 +1963,7 @@ impl Session {
         let sp = self
             .catalog
             .search_path(self.guc.str("search_path"), role, temp)?;
-        let cfg = guc::split_identifier_string(v, b'.')
+        let cfg = guc::split_identifier_string(v, b'.', self.catalog.encoding())
             .filter(|n| !n.is_empty())
             .and_then(|n| {
                 let refs: Vec<&str> = n.iter().map(String::as_str).collect();

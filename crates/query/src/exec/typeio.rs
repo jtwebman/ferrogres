@@ -97,6 +97,20 @@ pub fn default_dt() -> &'static types::DateTimeConfig {
     &D
 }
 
+/// [`default_dt`] in a database of encoding `enc` (names, jsonb keys).
+pub fn default_dt_in(enc: &'static str) -> &'static types::DateTimeConfig {
+    const N: usize = types::mb::ENCODINGS.len();
+    static D: [std::sync::OnceLock<types::DateTimeConfig>; N] =
+        [const { std::sync::OnceLock::new() }; N];
+    let Some(i) = types::mb::ENCODINGS.iter().position(|e| *e == enc) else {
+        return default_dt();
+    };
+    D[i].get_or_init(|| types::DateTimeConfig {
+        encoding: enc,
+        ..Default::default()
+    })
+}
+
 /// Move the WARNINGs functions left in the `DateTimeConfig` to the session.
 pub fn drain_dt_warnings(io: &IoCx) {
     let mut w = io.dt.warnings.lock().unwrap();
@@ -500,7 +514,7 @@ pub(crate) fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
     if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
         return types::oidin(s);
     }
-    let names = guc::split_identifier_string(s, b'.')
+    let names = guc::split_identifier_string(s, b'.', cx.cat.encoding())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))?;
     let (cat, schema, rel) = match names.as_slice() {
@@ -531,8 +545,8 @@ pub(crate) fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
 }
 
 /// `stringToQualifiedNameList`.
-pub(crate) fn qualified_name_list(s: &str) -> Result<Vec<String>> {
-    guc::split_identifier_string(s, b'.')
+pub(crate) fn qualified_name_list(s: &str, enc: &str) -> Result<Vec<String>> {
+    guc::split_identifier_string(s, b'.', enc)
         .filter(|n| !n.is_empty())
         .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))
 }
@@ -545,7 +559,7 @@ pub(super) fn regtsin(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
     if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
         return types::oidin(s);
     }
-    let names = qualified_name_list(s)?;
+    let names = qualified_name_list(s, cx.cat.encoding())?;
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     if typ == oid::REGCONFIG {
         match cx.cat.ts_config_oid_by_names(cx.sp, &refs)? {

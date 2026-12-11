@@ -26,9 +26,9 @@ fn check_alloc(bytes: i64) -> Result<()> {
     Ok(())
 }
 
-/// Byte offsets of each character start, plus the end.
-fn char_bounds(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    let bytes = crate::mb::byte_chars();
+/// Byte offsets of each character start, plus the end; every byte is a
+/// character if `bytes` (SQL_ASCII, P1-350f).
+fn char_bounds(s: &[u8], bytes: bool) -> impl Iterator<Item = usize> + '_ {
     s.iter()
         .enumerate()
         .filter(move |&(_, &c)| bytes || c & 0xC0 != 0x80)
@@ -37,18 +37,18 @@ fn char_bounds(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// The characters of `s` as byte slices.
-fn chars(s: &[u8]) -> Vec<&[u8]> {
-    let b: Vec<usize> = char_bounds(s).collect();
+fn chars(s: &[u8], bytes: bool) -> Vec<&[u8]> {
+    let b: Vec<usize> = char_bounds(s, bytes).collect();
     b.windows(2).map(|w| &s[w[0]..w[1]]).collect()
 }
 
 /// `pg_mbcharcliplen`: byte length of the first `limit` characters
 /// (`limit <= 0` is empty).
-fn char_clip(s: &[u8], limit: i64) -> usize {
+fn char_clip(s: &[u8], limit: i64, bytes: bool) -> usize {
     if limit <= 0 {
         return 0;
     }
-    char_bounds(s).nth(limit as usize).unwrap_or(s.len())
+    char_bounds(s, bytes).nth(limit as usize).unwrap_or(s.len())
 }
 
 // case mapping (formatting.c, C ctype)
@@ -79,17 +79,17 @@ pub fn initcap(s: &[u8]) -> Vec<u8> {
 
 // padding and trimming (oracle_compat.c)
 
-fn pad(s: &[u8], len: i32, fill: &[u8], left: bool) -> Result<Vec<u8>> {
+fn pad(s: &[u8], len: i32, fill: &[u8], left: bool, bytes: bool) -> Result<Vec<u8>> {
     let mut len = len.max(0) as i64;
-    let s1len = (mbstrlen(s) as i64).min(len);
+    let s1len = (mbstrlen(s, bytes) as i64).min(len);
     if fill.is_empty() {
         len = s1len;
     }
     if MAX_ENCODING_LEN * len + 4 > MAX_ALLOC_SIZE {
         return Err(length_too_large());
     }
-    let body = &s[..char_clip(s, s1len)];
-    let fill = chars(fill);
+    let body = &s[..char_clip(s, s1len, bytes)];
+    let fill = chars(fill, bytes);
     let padding = (0..(len - s1len) as usize).flat_map(|i| fill[i % fill.len()].iter().copied());
     Ok(if left {
         padding.chain(body.iter().copied()).collect()
@@ -98,21 +98,22 @@ fn pad(s: &[u8], len: i32, fill: &[u8], left: bool) -> Result<Vec<u8>> {
     })
 }
 
-pub fn lpad(s: &[u8], len: i32, fill: &[u8]) -> Result<Vec<u8>> {
-    pad(s, len, fill, true)
+/// `lpad`; `bytes`: in a SQL_ASCII database (also below).
+pub fn lpad(s: &[u8], len: i32, fill: &[u8], bytes: bool) -> Result<Vec<u8>> {
+    pad(s, len, fill, true, bytes)
 }
 
-pub fn rpad(s: &[u8], len: i32, fill: &[u8]) -> Result<Vec<u8>> {
-    pad(s, len, fill, false)
+pub fn rpad(s: &[u8], len: i32, fill: &[u8], bytes: bool) -> Result<Vec<u8>> {
+    pad(s, len, fill, false, bytes)
 }
 
 /// `dotrim`: strip characters in `set` from either end.
-fn dotrim<'a>(s: &'a [u8], set: &[u8], left: bool, right: bool) -> &'a [u8] {
+fn dotrim<'a>(s: &'a [u8], set: &[u8], left: bool, right: bool, bytes: bool) -> &'a [u8] {
     if s.is_empty() || set.is_empty() {
         return s;
     }
-    let set = chars(set);
-    let b: Vec<usize> = char_bounds(s).collect();
+    let set = chars(set, bytes);
+    let b: Vec<usize> = char_bounds(s, bytes).collect();
     let in_set = |k: usize| set.contains(&&s[b[k]..b[k + 1]]);
     let (mut i, mut j) = (0, b.len() - 1);
     while left && i < j && in_set(i) {
@@ -124,30 +125,30 @@ fn dotrim<'a>(s: &'a [u8], set: &[u8], left: bool, right: bool) -> &'a [u8] {
     &s[b[i]..b[j]]
 }
 
-pub fn btrim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
-    dotrim(s, set, true, true)
+pub fn btrim<'a>(s: &'a [u8], set: &[u8], bytes: bool) -> &'a [u8] {
+    dotrim(s, set, true, true, bytes)
 }
 pub fn btrim1(s: &[u8]) -> &[u8] {
-    dotrim(s, b" ", true, true)
+    dotrim(s, b" ", true, true, false)
 }
-pub fn ltrim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
-    dotrim(s, set, true, false)
+pub fn ltrim<'a>(s: &'a [u8], set: &[u8], bytes: bool) -> &'a [u8] {
+    dotrim(s, set, true, false, bytes)
 }
 pub fn ltrim1(s: &[u8]) -> &[u8] {
-    dotrim(s, b" ", true, false)
+    dotrim(s, b" ", true, false, false)
 }
-pub fn rtrim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
-    dotrim(s, set, false, true)
+pub fn rtrim<'a>(s: &'a [u8], set: &[u8], bytes: bool) -> &'a [u8] {
+    dotrim(s, set, false, true, bytes)
 }
 
-pub fn translate(s: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>> {
+pub fn translate(s: &[u8], from: &[u8], to: &[u8], bytes: bool) -> Result<Vec<u8>> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
     check_alloc(MAX_ENCODING_LEN * s.len() as i64)?;
-    let (from, to) = (chars(from), chars(to));
+    let (from, to) = (chars(from, bytes), chars(to, bytes));
     let mut r = Vec::with_capacity(s.len());
-    for c in chars(s) {
+    for c in chars(s, bytes) {
         match from.iter().position(|f| *f == c) {
             Some(i) => {
                 if let Some(t) = to.get(i) {
@@ -247,7 +248,7 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
             Some(e) => Some(e as i64),
         },
     };
-    if !utf8 || crate::mb::byte_chars() {
+    if !utf8 {
         let clip = |n: i64| n.clamp(0, s.len() as i64) as usize;
         let from = clip(s1 - 1);
         let to = end.map_or(s.len(), |e| clip(e - 1)).max(from);
@@ -257,11 +258,11 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
     // up to the end position (a NUL ends them, a truncated character errors), then
     // walk by lead byte.
     let slice_strlen = match end {
-        None => crate::text::mbstrlen_with_len(s)? as i64,
+        None => crate::text::mbstrlen_with_len(s, false)? as i64,
         Some(e) => {
             let (mut p, mut n) = (0, 0);
             while p < s.len() && s[p] != 0 && n < e - 1 {
-                p += crate::text::mblen_with_len(&s[p..])?;
+                p += crate::text::mblen_with_len(&s[p..], false)?;
                 n += 1;
             }
             n
@@ -282,12 +283,12 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
     Ok(&s[from..to])
 }
 
-pub fn text_substr(s: &[u8], start: i32, len: i32) -> Result<&[u8]> {
-    substring(s, start, Some(len), true)
+pub fn text_substr(s: &[u8], start: i32, len: i32, bytes: bool) -> Result<&[u8]> {
+    substring(s, start, Some(len), !bytes)
 }
 
-pub fn text_substr_no_len(s: &[u8], start: i32) -> Result<&[u8]> {
-    substring(s, start, None, true)
+pub fn text_substr_no_len(s: &[u8], start: i32, bytes: bool) -> Result<&[u8]> {
+    substring(s, start, None, !bytes)
 }
 
 /// `text_overlay` / `bytea_overlay`.
@@ -306,13 +307,13 @@ pub(crate) fn overlay(s: &[u8], repl: &[u8], sp: i32, sl: i32, utf8: bool) -> Re
     Ok([head, repl, tail].concat())
 }
 
-pub fn textoverlay(s: &[u8], repl: &[u8], sp: i32, sl: i32) -> Result<Vec<u8>> {
-    overlay(s, repl, sp, sl, true)
+pub fn textoverlay(s: &[u8], repl: &[u8], sp: i32, sl: i32, bytes: bool) -> Result<Vec<u8>> {
+    overlay(s, repl, sp, sl, !bytes)
 }
 
 /// Overlay length defaults to the replacement's length in characters.
-pub fn textoverlay_no_len(s: &[u8], repl: &[u8], sp: i32) -> Result<Vec<u8>> {
-    overlay(s, repl, sp, mbstrlen(repl) as i32, true)
+pub fn textoverlay_no_len(s: &[u8], repl: &[u8], sp: i32, bytes: bool) -> Result<Vec<u8>> {
+    overlay(s, repl, sp, mbstrlen(repl, bytes) as i32, !bytes)
 }
 
 /// Byte offset of the first `needle` in `hay` at or after `from`.
@@ -382,7 +383,7 @@ pub fn textpos_coll(s: &[u8], needle: &[u8], eq: Option<crate::CollEq>) -> i32 {
         return 1;
     }
     match find_coll(s, needle, 0, eq, false) {
-        Some((i, _)) => mbstrlen(&s[..i]) as i32 + 1,
+        Some((i, _)) => mbstrlen(&s[..i], false) as i32 + 1,
         None => 0,
     }
 }
@@ -446,28 +447,28 @@ pub fn split_part_coll<'a>(
     })
 }
 
-pub fn text_left(s: &[u8], n: i32) -> Result<&[u8]> {
+pub fn text_left(s: &[u8], n: i32, bytes: bool) -> Result<&[u8]> {
     if n < 0 {
-        let keep = mbstrlen(s) as i64 + n as i64;
-        Ok(&s[..char_clip(s, keep)])
+        let keep = mbstrlen(s, bytes) as i64 + n as i64;
+        Ok(&s[..char_clip(s, keep, bytes)])
     } else {
-        text_substr(s, 1, n)
+        text_substr(s, 1, n, bytes)
     }
 }
 
-pub fn text_right(s: &[u8], n: i32) -> &[u8] {
+pub fn text_right(s: &[u8], n: i32, bytes: bool) -> &[u8] {
     let skip = if n < 0 {
         -(n as i64)
     } else {
-        mbstrlen(s) as i64 - n as i64
+        mbstrlen(s, bytes) as i64 - n as i64
     };
-    &s[char_clip(s, skip)..]
+    &s[char_clip(s, skip, bytes)..]
 }
 
-pub fn text_reverse(s: &[u8]) -> Result<Vec<u8>> {
+pub fn text_reverse(s: &[u8], bytes: bool) -> Result<Vec<u8>> {
     let (mut p, mut pieces) = (0, Vec::new());
     while p < s.len() {
-        let l = crate::text::mblen_with_len(&s[p..])?;
+        let l = crate::text::mblen_with_len(&s[p..], bytes)?;
         pieces.push(&s[p..p + l]);
         p += l;
     }
@@ -661,7 +662,8 @@ pub struct FormatArg {
 /// `format(fmt, args...)`: `%s`, `%I`, `%L`, `%%`, argument positions
 /// `n$`, `-` flag, widths and `*` widths. The executor evaluates the
 /// variadic "any" arguments to [`FormatArg`]s.
-pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
+/// `text_format`; `bytes`: in a SQL_ASCII database.
+pub fn text_format(fmt: &[u8], args: &[FormatArg], bytes: bool) -> Result<Vec<u8>> {
     let unterminated = || {
         error!(
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -768,7 +770,8 @@ pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
         }
         let conv = fmt[i];
         if !matches!(conv, b's' | b'I' | b'L') {
-            let c = String::from_utf8_lossy(&fmt[i..i + next_char_len(&fmt[i..])]).into_owned();
+            let c =
+                String::from_utf8_lossy(&fmt[i..i + next_char_len(&fmt[i..], bytes)]).into_owned();
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
                 "unrecognized format() type specifier \"%.*s\"",
@@ -816,7 +819,7 @@ pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
             left = true;
             width = -width;
         }
-        let pad = (width as usize).saturating_sub(mbstrlen(&s));
+        let pad = (width as usize).saturating_sub(mbstrlen(&s, bytes));
         if left {
             out.extend_from_slice(&s);
             out.resize(out.len() + pad, b' ');
@@ -829,8 +832,8 @@ pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn next_char_len(s: &[u8]) -> usize {
-    if crate::mb::byte_chars() {
+fn next_char_len(s: &[u8], bytes: bool) -> usize {
+    if bytes {
         return 1;
     }
     1 + s[1..].iter().take_while(|&&c| c & 0xC0 == 0x80).count()
@@ -882,27 +885,33 @@ mod tests {
 
     #[test]
     fn basics() {
-        assert_eq!(lpad(b"hi", 5, b"xy").unwrap(), b"xyxhi");
-        assert_eq!(rpad(b"hello", 2, b"xy").unwrap(), b"he");
-        assert_eq!(btrim(b"xyxtrimyyx", b"xy"), b"trim");
-        assert_eq!(ltrim(b"zzzytrim", b"xyz"), b"trim");
-        assert_eq!(rtrim(b"trimxxxx", b"x"), b"trim");
-        assert_eq!(translate(b"12345", b"143", b"ax").unwrap(), b"a2x5");
-        assert_eq!(text_substr(b"hello", 0, 3).unwrap(), b"he");
-        assert_eq!(text_substr(b"hello", -5, 3).unwrap(), b"");
+        assert_eq!(lpad(b"hi", 5, b"xy", false).unwrap(), b"xyxhi");
+        assert_eq!(rpad(b"hello", 2, b"xy", false).unwrap(), b"he");
+        assert_eq!(btrim(b"xyxtrimyyx", b"xy", false), b"trim");
+        assert_eq!(ltrim(b"zzzytrim", b"xyz", false), b"trim");
+        assert_eq!(rtrim(b"trimxxxx", b"x", false), b"trim");
+        assert_eq!(translate(b"12345", b"143", b"ax", false).unwrap(), b"a2x5");
+        assert_eq!(text_substr(b"hello", 0, 3, false).unwrap(), b"he");
+        assert_eq!(text_substr(b"hello", -5, 3, false).unwrap(), b"");
         assert_eq!(textpos(b"h\xc3\xa9llo", b"l"), 3);
         assert_eq!(split_part(b"a,b,c", b",", -1).unwrap(), b"c");
         assert_eq!(split_part(b"a,b,c", b",", 4).unwrap(), b"");
-        assert_eq!(text_left(b"abcde", -2).unwrap(), b"abc");
-        assert_eq!(text_right(b"abcde", 2), b"de");
-        assert_eq!(text_right(b"abcde", -2), b"cde");
-        assert_eq!(text_reverse("aé".as_bytes()).unwrap(), "éa".as_bytes());
+        assert_eq!(text_left(b"abcde", -2, false).unwrap(), b"abc");
+        assert_eq!(text_right(b"abcde", 2, false), b"de");
+        assert_eq!(text_right(b"abcde", -2, false), b"cde");
+        assert_eq!(
+            text_reverse("aé".as_bytes(), false).unwrap(),
+            "éa".as_bytes()
+        );
         assert_eq!(to_hex32(-1), b"ffffffff");
         assert_eq!(quote_ident(b"select"), b"\"select\"");
         assert_eq!(quote_ident(b"abort"), b"abort");
         assert_eq!(quote_ident(b"Foo\"bar"), b"\"Foo\"\"bar\"");
         assert_eq!(quote_literal(b"O'R\\"), b"E'O''R\\\\'");
         assert_eq!(initcap(b"hi THOMAS1a b"), b"Hi Thomas1a B");
-        assert_eq!(textoverlay(b"Txxxxas", b"hom", 2, 4).unwrap(), b"Thomas");
+        assert_eq!(
+            textoverlay(b"Txxxxas", b"hom", 2, 4, false).unwrap(),
+            b"Thomas"
+        );
     }
 }

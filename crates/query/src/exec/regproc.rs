@@ -57,7 +57,7 @@ fn parse_name_and_arg_types(
             "expected a left parenthesis"
         ));
     }
-    let names = qualified_name_list(&string[..ptr])?;
+    let names = qualified_name_list(&string[..ptr], cx.cat.encoding())?;
     // the last non-space character must be the closing parenthesis
     let mut ptr2 = b.len();
     loop {
@@ -184,7 +184,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
             if let Some(r) = dash_or_oid(s) {
                 return r;
             }
-            let names = qualified_name_list(s)?;
+            let names = qualified_name_list(s, cat.encoding())?;
             let opts = FuncOpts {
                 missing_ok: true,
                 ..Default::default()
@@ -226,7 +226,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
             if let Some(r) = numeric_oid(s) {
                 return r;
             }
-            let names = qualified_name_list(s)?;
+            let names = qualified_name_list(s, cat.encoding())?;
             let (c, _) = cat.oper_candidates(sp, &refs(&names), None, true)?;
             match c.as_slice() {
                 [] => Err(error!(
@@ -276,7 +276,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
             if let Some(r) = dash_or_oid(s) {
                 return r;
             }
-            let names = qualified_name_list(s)?;
+            let names = qualified_name_list(s, cat.encoding())?;
             let enc = cat.database(cat.db.oid).map_or(6, |d| d.encoding);
             let find = |nsp: Oid, n: &str| {
                 cat.collation_by_name(n, enc, nsp)
@@ -305,7 +305,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
             if let Some(r) = dash_or_oid(s) {
                 return r;
             }
-            let names = qualified_name_list(s)?;
+            let names = qualified_name_list(s, cx.cat.encoding())?;
             let [n] = names.as_slice() else {
                 return Err(error!(sqlstate::INVALID_NAME, "invalid name syntax"));
             };

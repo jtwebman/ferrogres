@@ -135,7 +135,7 @@ pub(crate) fn choose_relation_name(
     let mut pass = 0;
     let mut modlabel = label.to_string();
     loop {
-        let n = catalog_make_object_name(name1, name2, &modlabel);
+        let n = catalog::make_object_name(name1, name2, &modlabel, cat.encoding());
         if cat.rel_by_name(&n, nsp).is_none()
             && !(isconstraint
                 && cat
@@ -151,37 +151,15 @@ pub(crate) fn choose_relation_name(
     }
 }
 
-/// `makeObjectName`.
-pub(crate) fn catalog_make_object_name(name1: &str, name2: &str, label: &str) -> String {
-    let clip = |s: &str, n: usize| types::mb::clip_stored(s, n).0.to_string();
-    let overhead =
-        if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
-    let avail = NAMEDATALEN - 1 - overhead;
-    let (mut n1, mut n2) = (types::mb::stored_len(name1), types::mb::stored_len(name2));
-    while n1 + n2 > avail {
-        if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
-    }
-    let mut s = clip(name1, n1);
-    if !name2.is_empty() {
-        s.push('_');
-        s.push_str(&clip(name2, n2));
-    }
-    if !label.is_empty() {
-        s.push('_');
-        s.push_str(label);
-    }
-    s
-}
-
 /// `ChooseIndexNameAddition`.
-fn index_name_addition(colnames: &[String]) -> String {
+fn index_name_addition(colnames: &[String], enc: &str) -> String {
     let mut buf = String::new();
     for n in colnames {
         if !buf.is_empty() {
             buf.push('_');
         }
-        buf.push_str(types::mb::clip_stored(n, NAMEDATALEN - 1).0);
-        if types::mb::stored_len(&buf) >= NAMEDATALEN {
+        buf.push_str(types::mb::clip_stored(n, NAMEDATALEN - 1, enc).0);
+        if types::mb::stored_len(&buf, enc) >= NAMEDATALEN {
             break;
         }
     }
@@ -189,7 +167,7 @@ fn index_name_addition(colnames: &[String]) -> String {
 }
 
 /// `ChooseIndexColumnNames`.
-fn index_column_names(elems: &[&ast::IndexElem]) -> Vec<String> {
+fn index_column_names(elems: &[&ast::IndexElem], enc: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in elems {
         let orig = e
@@ -206,7 +184,7 @@ fn index_column_names(elems: &[&ast::IndexElem]) -> Vec<String> {
         let mut i = 1;
         while out.contains(&cur) {
             let nbuf = i.to_string();
-            let head = types::mb::clip_stored(&orig, NAMEDATALEN - 1 - nbuf.len()).0;
+            let head = types::mb::clip_stored(&orig, NAMEDATALEN - 1 - nbuf.len(), enc).0;
             cur = format!("{head}{nbuf}");
             i += 1;
         }
@@ -459,7 +437,7 @@ pub(crate) fn define_index_with(
             check_rights,
         )?
     };
-    let colnames = index_column_names(&all);
+    let colnames = index_column_names(&all, cat.encoding());
     let name = match &stmt.idxname {
         Some(n) => n.clone(),
         None if stmt.primary => {
@@ -468,7 +446,7 @@ pub(crate) fn define_index_with(
         None if !stmt.exclude_op_names.is_empty() => choose_relation_name(
             cat,
             &rel.relname,
-            &index_name_addition(&colnames),
+            &index_name_addition(&colnames, cat.encoding()),
             "excl",
             namespace,
             true,
@@ -476,7 +454,7 @@ pub(crate) fn define_index_with(
         None if stmt.isconstraint => choose_relation_name(
             cat,
             &rel.relname,
-            &index_name_addition(&colnames),
+            &index_name_addition(&colnames, cat.encoding()),
             "key",
             namespace,
             true,
@@ -484,7 +462,7 @@ pub(crate) fn define_index_with(
         None => choose_relation_name(
             cat,
             &rel.relname,
-            &index_name_addition(&colnames),
+            &index_name_addition(&colnames, cat.encoding()),
             "idx",
             namespace,
             false,
@@ -1744,7 +1722,7 @@ fn clone_index(
         Some(c) => choose_relation_name(
             cat,
             &crel.relname,
-            &index_name_addition(&colnames),
+            &index_name_addition(&colnames, cat.encoding()),
             if c.contype == b'x' { "excl" } else { "key" },
             nsp,
             true,
@@ -1752,7 +1730,7 @@ fn clone_index(
         None => choose_relation_name(
             cat,
             &crel.relname,
-            &index_name_addition(&colnames),
+            &index_name_addition(&colnames, cat.encoding()),
             "idx",
             nsp,
             false,

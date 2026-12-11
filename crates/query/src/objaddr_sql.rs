@@ -430,7 +430,7 @@ pub(crate) fn pg_get_object_address(
         cat,
         sp,
         sql: "",
-        dt: crate::exec::typeio::default_dt(),
+        dt: crate::exec::typeio::default_dt_in(cat.encoding()),
         params: None,
         warnings: Default::default(),
         opened: Default::default(),

@@ -589,7 +589,7 @@ fn format_against_stock() {
             text: Some(width.to_string().into_bytes()),
             int: Some(width),
         });
-        let mine = match text_format(fmt.as_bytes(), &args) {
+        let mine = match text_format(fmt.as_bytes(), &args, false) {
             Ok(v) => String::from_utf8(v).unwrap(),
             Err(e) => show_err(&e),
         };

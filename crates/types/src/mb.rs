@@ -79,55 +79,23 @@ pub fn stored_differently(enc: &str) -> bool {
     !matches!(enc, "UTF8" | "SQL_ASCII" | "")
 }
 
-thread_local! {
-    static DB_ENC: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+/// The length of `s` stored in database encoding `enc` (P1-350e; `s.len()`
+/// in a UTF8 or SQL_ASCII database), for NAMEDATALEN limits.
+pub fn stored_len(s: &str, enc: &str) -> usize {
+    clip_stored(s, usize::MAX, enc).1
 }
 
-/// Tells this thread's text functions the database encoding when it stores
-/// text in another than UTF8 (P1-350e): jsonb object keys are ordered by
-/// their stored (length, bytes), names are clipped at 63 stored bytes. Set by
-/// the connection thread (and handed to its helper threads); this is
-/// per-connection state, a connection being a thread.
-pub fn set_db_encoding(enc: Option<&'static str>) {
-    DB_ENC.set(enc);
-}
-
-/// The encoding set by [`set_db_encoding`] when text is stored in another
-/// than UTF8 or SQL_ASCII.
-pub fn db_encoding() -> Option<&'static str> {
-    DB_ENC.get().filter(|e| stored_differently(e))
-}
-
-/// The encoding as set, to hand to another thread's [`set_db_encoding`].
-pub fn raw_encoding() -> Option<&'static str> {
-    DB_ENC.get()
-}
-
-/// P1-350f: a SQL_ASCII database (single-byte to stock) counts, slices,
-/// pads and matches text by bytes. In memory text is the bytes as the
-/// client sent them (valid UTF8: input with other bytes is refused, and
-/// output drops bytes that are not UTF8), so a result cut inside a
-/// character loses it on output; stock would send the partial bytes.
-pub fn byte_chars() -> bool {
-    DB_ENC.get() == Some("SQL_ASCII")
-}
-
-/// The length of `s` in the database's stored form (P1-350e; `s.len()` in a
-/// UTF8 or SQL_ASCII database), for NAMEDATALEN limits.
-pub fn stored_len(s: &str) -> usize {
-    clip_stored(s, usize::MAX).1
-}
-
-/// The longest prefix of `s` that fits `limit` stored bytes (`pg_mbcliplen`
-/// of the stored form, every encoding being stateless) and its stored length.
-pub fn clip_stored(s: &str, limit: usize) -> (&str, usize) {
-    let Some(enc) = db_encoding().filter(|_| !s.is_ascii()) else {
+/// The longest prefix of `s` that fits `limit` bytes stored in database
+/// encoding `enc` (`pg_mbcliplen` of the stored form, every encoding being
+/// stateless) and its stored length.
+pub fn clip_stored<'a>(s: &'a str, limit: usize, enc: &str) -> (&'a str, usize) {
+    if !stored_differently(enc) || s.is_ascii() {
         let mut n = limit.min(s.len());
         while !s.is_char_boundary(n) {
             n -= 1;
         }
         return (&s[..n], n);
-    };
+    }
     let mut stored = 0;
     for (i, c) in s.char_indices() {
         let l =

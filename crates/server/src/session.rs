@@ -527,7 +527,6 @@ fn run<S: Read + Write>(
     }
     let superuser = role.rolsuper;
     let encoding = encoding_name(db.encoding);
-    types::mb::set_db_encoding(Some(encoding)); // jsonb key order, name clipping: P1-350e
     let catalog = match catalogs.get(db.oid, &database) {
         Ok(c) => c,
         Err(mut e) => {

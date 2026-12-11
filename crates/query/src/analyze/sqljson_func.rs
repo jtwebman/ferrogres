@@ -21,7 +21,7 @@ fn returns_set(e: &Expr) -> bool {
 
 fn behavior_const(btype: B, loc: i32) -> Expr {
     let jsonb = |s: &str| {
-        let v = types::jsonb::parse(s, false, 2048).expect("literal");
+        let v = types::jsonb::parse(s, false, 2048, "UTF8").expect("literal");
         Datum::from_bytes(types::jsonb::encode(&v).expect("literal"))
     };
     let (typ, len, val) = match btype {
@@ -230,7 +230,7 @@ impl ParseState<'_> {
                     coerce_at_runtime = true;
                     expr = Some(if et == BOOL {
                         let v = if btype == B::True { "true" } else { "false" };
-                        let jv = types::jsonb::parse(v, false, 2048)?;
+                        let jv = types::jsonb::parse(v, false, 2048, "UTF8")?;
                         Expr::Const(Const {
                             consttype: JSONB,
                             consttypmod: -1,

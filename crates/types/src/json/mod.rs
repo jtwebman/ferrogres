@@ -870,7 +870,12 @@ pub fn datum_to_jsonb(
             } else {
                 h.output(typ, d)?
             };
-            jsonb::parse(&txt, false, lex::DEFAULT_MAX_STACK_KB)?
+            jsonb::parse(
+                &txt,
+                false,
+                lex::DEFAULT_MAX_STACK_KB,
+                h.datetime().encoding,
+            )?
         }
         Cat::Jsonb => jsonb::from_datum(d)?,
         Cat::Null | Cat::Other => {
@@ -914,7 +919,7 @@ fn array_dim_to_jsonb(
 
 /// `to_jsonb(anyelement)`.
 pub fn to_jsonb(d: &Datum, typ: crate::Oid, h: &dyn ToJsonHooks) -> Result<Jv> {
-    let mut b = Builder::new();
+    let mut b = Builder::new(h.datetime().encoding);
     datum_to_jsonb(&mut b, Some(d), typ, false, h)?;
     Ok(b.into_result())
 }
@@ -929,7 +934,7 @@ pub fn jsonb_build_object(
     if !a.len().is_multiple_of(2) {
         return Err(odd_args("jsonb_build_object()"));
     }
-    let mut b = Builder::new();
+    let mut b = Builder::new(h.datetime().encoding);
     b.begin_object_with(unique_keys, absent_on_null);
     for (i, kv) in a.chunks(2).enumerate() {
         if kv[0].1.is_none() {
@@ -951,7 +956,7 @@ pub fn jsonb_build_object(
 
 /// `jsonb_build_array_worker`.
 pub fn jsonb_build_array(a: &[AnyArg], absent_on_null: bool, h: &dyn ToJsonHooks) -> Result<Jv> {
-    let mut b = Builder::new();
+    let mut b = Builder::new(h.datetime().encoding);
     b.begin_array();
     for (t, d) in a {
         if absent_on_null && d.is_none() {
@@ -964,12 +969,12 @@ pub fn jsonb_build_array(a: &[AnyArg], absent_on_null: bool, h: &dyn ToJsonHooks
 }
 
 /// `jsonb_object` from the pairs.
-pub fn jsonb_object_from(pairs: Vec<(String, Option<String>)>) -> Result<Jv> {
+pub fn jsonb_object_from(pairs: Vec<(String, Option<String>)>, enc: &str) -> Result<Jv> {
     let p = pairs
         .into_iter()
         .map(|(k, v)| (k, v.map_or(Jv::Null, Jv::String)))
         .collect();
-    Ok(Jv::Object(jsonb::uniqueify(p, false, false)?))
+    Ok(Jv::Object(jsonb::uniqueify(p, false, false, enc)?))
 }
 
 /// `jsonb_agg` / `jsonb_agg_strict` state.
@@ -981,8 +986,8 @@ pub struct JsonbAgg {
 }
 
 impl JsonbAgg {
-    pub fn new(typ: crate::Oid, absent_on_null: bool) -> JsonbAgg {
-        let mut b = Builder::new();
+    pub fn new(typ: crate::Oid, absent_on_null: bool, enc: &'static str) -> JsonbAgg {
+        let mut b = Builder::new(enc);
         b.begin_array();
         JsonbAgg {
             b,
@@ -1018,8 +1023,9 @@ impl JsonbObjectAgg {
         val_typ: crate::Oid,
         absent_on_null: bool,
         unique_keys: bool,
+        enc: &'static str,
     ) -> JsonbObjectAgg {
-        let mut b = Builder::new();
+        let mut b = Builder::new(enc);
         b.begin_object_with(unique_keys, absent_on_null);
         JsonbObjectAgg {
             b,

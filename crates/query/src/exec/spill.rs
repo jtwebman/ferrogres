@@ -76,7 +76,9 @@ impl Spill {
         // matches src/backend/commands/tablespace.c PrepareTempTablespaces
         let names = g.str("temp_tablespaces").to_string();
         let mut spcs = Vec::new();
-        for n in guc::split_identifier_string(&names, b',').unwrap_or_default() {
+        for n in
+            guc::split_identifier_string(&names, b',', g.str("server_encoding")).unwrap_or_default()
+        {
             if n.is_empty() {
                 spcs.push(0);
                 continue;

@@ -77,7 +77,7 @@ pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
-pub use ddl::{ColumnDef, CreateTable};
+pub use ddl::{ColumnDef, CreateTable, make_object_name};
 pub use defacl::{PG_DEFAULT_ACL, aclitemsort};
 pub use evtrig::PG_EVENT_TRIGGER;
 pub use extension::PG_EXTENSION;
@@ -984,9 +984,13 @@ impl CatalogSnapshot {
         let mut builtins: HashMap<Oid, Builtin> = HashMap::new();
         let mut ext_strict: HashMap<Oid, Support> = HashMap::new();
         let mut ext_am: HashMap<Oid, &'static dyn ext::indexam::IndexAm> = HashMap::new();
+        // SQL_ASCII: a byte is a character (P1-350f)
+        let sql_ascii =
+            this_db.is_some_and(|d| types::mb::encoding_name(d.encoding) == "SQL_ASCII");
         for p in &r.proc {
             let f = if p.prolang == INTERNAL_LANGUAGE_ID {
-                types::builtin(&p.prosrc)
+                (types::builtin_sql_ascii(&p.prosrc).filter(|_| sql_ascii))
+                    .or_else(|| types::builtin(&p.prosrc))
             } else if p.prolang == C_LANGUAGE_ID
                 && let Some(probin) = p.probin.as_deref()
             {

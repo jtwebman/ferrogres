@@ -130,17 +130,19 @@ impl Jv {
     /// `getKeyJsonValueFromContainer`.
     pub fn get_key(&self, key: &str) -> Option<&Jv> {
         let Jv::Object(p) = self else { return None };
-        p.binary_search_by(|(k, _)| key_cmp(k, key))
-            .ok()
-            .map(|i| &p[i].1)
+        // Keys are in the database encoding's order (key_cmp): UTF8's unless
+        // some are non-ASCII in another encoding, so a miss looks on.
+        // ponytail: linear on a miss; pass the encoding in if that is slow
+        let i = (p.binary_search_by(|(k, _)| key_cmp(k, key, "UTF8")).ok())
+            .or_else(|| p.iter().position(|(k, _)| k == key))?;
+        Some(&p[i].1)
     }
 }
 
-/// `lengthCompareJsonbString`: the storage order of keys.
-pub fn key_cmp(a: &str, b: &str) -> Ordering {
-    if let Some(enc) = crate::mb::db_encoding()
-        && !(a.is_ascii() && b.is_ascii())
-    {
+/// `lengthCompareJsonbString`: the storage order of keys, by their bytes in
+/// database encoding `enc` (P1-350e).
+pub fn key_cmp(a: &str, b: &str, enc: &str) -> Ordering {
+    if crate::mb::stored_differently(enc) && !(a.is_ascii() && b.is_ascii()) {
         let st = |s: &str| crate::mb::to_server(enc, s.as_bytes()).unwrap_or_else(|_| s.into());
         let (x, y) = (st(a), st(b));
         return x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
@@ -156,13 +158,14 @@ pub fn uniqueify(
     mut pairs: Vec<(String, Jv)>,
     unique_keys: bool,
     skip_nulls: bool,
+    enc: &str,
 ) -> Result<Vec<(String, Jv)>> {
     let n = pairs.len();
     let mut has_non_uniq = false;
     if n > 1 {
         let mut idx: Vec<(usize, (String, Jv))> = pairs.into_iter().enumerate().collect();
         idx.sort_by(|a, b| {
-            let r = key_cmp(&a.1.0, &b.1.0);
+            let r = key_cmp(&a.1.0, &b.1.0, enc);
             if r == Ordering::Equal {
                 has_non_uniq = true;
                 b.0.cmp(&a.0)
@@ -208,18 +211,27 @@ enum Frame {
 }
 
 /// `JsonbInState`: builds a value from begin/key/value/end calls.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Builder {
     stack: Vec<Frame>,
     pub result: Option<Jv>,
     /// Applies to objects begun from now on.
     pub unique_keys: bool,
     pub skip_nulls: bool,
+    /// The database encoding, which orders object keys ([`key_cmp`]).
+    pub enc: &'static str,
 }
 
 impl Builder {
-    pub fn new() -> Builder {
-        Builder::default()
+    /// A builder for a database of encoding `enc`.
+    pub fn new(enc: &'static str) -> Builder {
+        Builder {
+            stack: Vec::new(),
+            result: None,
+            unique_keys: false,
+            skip_nulls: false,
+            enc,
+        }
     }
     pub fn depth(&self) -> usize {
         self.stack.len()
@@ -251,6 +263,7 @@ impl Builder {
             result: self.result.clone(),
             unique_keys: false,
             skip_nulls: false,
+            enc: self.enc,
         };
         while !b.stack.is_empty() {
             b.end()?;
@@ -282,7 +295,7 @@ impl Builder {
                 unique_keys,
                 skip_nulls,
                 ..
-            }) => Jv::Object(uniqueify(pairs, unique_keys, skip_nulls)?),
+            }) => Jv::Object(uniqueify(pairs, unique_keys, skip_nulls, self.enc)?),
             None => return Ok(()),
         };
         self.value(v);
@@ -355,12 +368,12 @@ impl Sem for InSem {
 }
 
 /// Parses JSON text into a jsonb value (`jsonb_from_cstring`).
-pub fn parse(s: &str, unique_keys: bool, max_stack_kb: i32) -> Result<Jv> {
+pub fn parse(s: &str, unique_keys: bool, max_stack_kb: i32, enc: &'static str) -> Result<Jv> {
     let mut lex = Lexer::with_depth(s, true, max_stack_kb);
     let mut sem = InSem {
         b: Builder {
             unique_keys,
-            ..Builder::default()
+            ..Builder::new(enc)
         },
     };
     lex::parse_or_error(&mut lex, &mut sem)?;
@@ -658,7 +671,7 @@ pub fn transcode(
         decode_container_with(b, 0, (!disk).then_some(from))
     })?;
     if !disk {
-        sort(&mut v, &key_cmp);
+        // keys stay in the stored (length, bytes) order, the in-memory one
         return encode(&v);
     }
     let err = std::sync::Mutex::new(None);
@@ -1238,8 +1251,8 @@ pub fn exists(v: &Jv, key: &str) -> bool {
 // ---- type I/O ------------------------------------------------------------
 
 /// `jsonb_in`.
-pub fn jsonb_in(s: &str, max_stack_kb: i32) -> Result<Vec<u8>> {
-    encode(&parse(s, false, max_stack_kb)?)
+pub fn jsonb_in(s: &str, max_stack_kb: i32, enc: &'static str) -> Result<Vec<u8>> {
+    encode(&parse(s, false, max_stack_kb, enc)?)
 }
 
 /// `jsonb_out`.
@@ -1264,7 +1277,7 @@ pub fn jsonb_recv(buf: &mut &[u8]) -> Result<Vec<u8>> {
         ));
     }
     let s = getmsgtext(buf)?;
-    jsonb_in(s, lex::DEFAULT_MAX_STACK_KB)
+    jsonb_in(s, lex::DEFAULT_MAX_STACK_KB, "UTF8") // ponytail: recv has no session (key order of a non-UTF8 db)
 }
 
 /// `jsonb_typeof`.

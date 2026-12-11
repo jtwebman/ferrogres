@@ -117,8 +117,9 @@ pub mod xid;
 
 pub use boolean::*;
 pub use builtins::{
-    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, encoded_array,
-    encoded_builtin, encoded_gin, encoded_hash, icu_builtin, libc_builtin, regexp_call,
+    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, builtin_sql_ascii,
+    encoded_array, encoded_builtin, encoded_gin, encoded_hash, icu_builtin, libc_builtin,
+    regexp_call,
 };
 pub use bytea::*;
 pub use datetime::DateTimeConfig;
@@ -478,24 +479,38 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |b, _| textrecv(b).map(Datum::from_bytes),
             text_send
         ),
-        VARCHAR => io!(
-            |s, m| varcharin(s, m).map(Datum::from_bytes),
-            text_out,
-            |b, m| varcharrecv(b, m).map(Datum::from_bytes),
-            text_send
-        ),
-        BPCHAR => io!(
-            |s, m| bpcharin(s, m).map(Datum::from_bytes),
-            text_out,
-            |b, m| bpcharrecv(b, m).map(Datum::from_bytes),
-            text_send
-        ),
-        NAME => io!(
-            |s, _| Ok(Datum::from_bytes(namein(s))),
-            |d, _| nameout(d.as_bytes()),
-            |b, _| namerecv(b).map(Datum::from_bytes),
-            |d| namesend(d.as_bytes())
-        ),
+        // SQL_ASCII counts bytes (P1-350f)
+        VARCHAR => TypeIo {
+            input_cx: Some(|s, m, c| {
+                varcharin(s, m, c.encoding == "SQL_ASCII").map(Datum::from_bytes)
+            }),
+            ..io!(
+                |s, m| varcharin(s, m, false).map(Datum::from_bytes),
+                text_out,
+                |b, m| varcharrecv(b, m).map(Datum::from_bytes),
+                text_send
+            )
+        },
+        BPCHAR => TypeIo {
+            input_cx: Some(|s, m, c| {
+                bpcharin(s, m, c.encoding == "SQL_ASCII").map(Datum::from_bytes)
+            }),
+            ..io!(
+                |s, m| bpcharin(s, m, false).map(Datum::from_bytes),
+                text_out,
+                |b, m| bpcharrecv(b, m).map(Datum::from_bytes),
+                text_send
+            )
+        },
+        NAME => TypeIo {
+            input_cx: Some(|s, _, c| Ok(Datum::from_bytes(namein_enc(s, c.encoding)))),
+            ..io!(
+                |s, _| Ok(Datum::from_bytes(namein(s))),
+                |d, _| nameout(d.as_bytes()),
+                |b, _| namerecv(b).map(Datum::from_bytes),
+                |d| namesend(d.as_bytes())
+            )
+        },
         BYTEA => io!(
             |s, _| byteain(s).map(Datum::from_bytes),
             |d, c| byteaout(d.as_bytes(), c.bytea_output),
@@ -628,13 +643,13 @@ fn json_io(typ: Oid) -> Option<TypeIo> {
         },
         JSONB => TypeIo {
             input: |s, _| {
-                jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB).map(Datum::from_bytes)
+                jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB, "UTF8").map(Datum::from_bytes)
             },
             output: |d, _| jsonb::jsonb_out(d.as_bytes()),
             recv: |b, _| jsonb::jsonb_recv(b).map(Datum::from_bytes),
             send: |d| jsonb::jsonb_send(d.as_bytes()),
             input_cx: Some(|s, _, c| {
-                jsonb::jsonb_in(s, c.max_stack_depth_kb).map(Datum::from_bytes)
+                jsonb::jsonb_in(s, c.max_stack_depth_kb, c.encoding).map(Datum::from_bytes)
             }),
             output_cx: None,
         },

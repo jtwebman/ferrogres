@@ -79,7 +79,7 @@ impl CatalogSnapshot {
     /// (`preprocessNamespacePath` + `finalNamespacePath`). `temp` is the
     /// session's temp namespace, if it has made one.
     pub fn search_path(&self, setting: &str, roleid: Oid, temp: Option<Oid>) -> Result<SearchPath> {
-        let names = guc::split_identifier_string(setting, b',')
+        let names = guc::split_identifier_string(setting, b',', self.encoding())
             .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "invalid list syntax"))?;
         let mut path: Vec<Oid> = Vec::new();
         let mut temp_missing = false;

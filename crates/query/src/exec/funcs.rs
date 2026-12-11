@@ -104,6 +104,7 @@ fn regex_call(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum
     let env = cx.env()?;
     let mut cache = env.session.regex.borrow_mut();
     cache.set_ctype(regex_ctype(cx)?);
+    cache.bytes = cx.io.cat.encoding() == "SQL_ASCII"; // P1-350f
     types::regexp_call(name, &mut cache, &args).expect("regexp function name")
 }
 
@@ -115,6 +116,7 @@ fn regex_rows(cx: &FnCx, a: &[Option<Datum>], split: bool) -> Result<Rows> {
     let env = cx.env()?;
     let cache = &mut env.session.regex.borrow_mut();
     cache.set_ctype(regex_ctype(cx)?);
+    cache.bytes = cx.io.cat.encoding() == "SQL_ASCII"; // P1-350f
     let rows: Vec<Row> = if split {
         re::regexp_split(cache, s, p, flags, "regexp_split_to_table()")?
             .into_iter()
@@ -865,7 +867,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         // matches src/backend/utils/adt/oracle_compat.c chr
         // SQL_ASCII: the byte n (not UTF8 for n > 127: output drops it, see
-        // types::mb::byte_chars)
+        // P1-350f)
         "chr" => Scalar(|cx, a| {
             let enc = cx.io.cat.encoding();
             let n = a[0].as_ref().unwrap().as_i32();
@@ -1156,7 +1158,7 @@ fn text(b: Vec<u8>) -> Datum {
 }
 
 fn name(s: &str) -> Datum {
-    Datum::from_bytes(types::namein(s))
+    Datum::from_bytes(types::name_padded(s))
 }
 
 /// The bytes of a strict function's argument.
@@ -1230,7 +1232,12 @@ fn format(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
             },
         });
     }
-    Ok(Some(text(types::text_format(fmt.as_bytes(), &args)?)))
+    let bytes = cx.io.cat.encoding() == "SQL_ASCII";
+    Ok(Some(text(types::text_format(
+        fmt.as_bytes(),
+        &args,
+        bytes,
+    )?)))
 }
 
 fn num_nulls(cx: &FnCx, a: &[Option<Datum>], nulls: bool) -> Result<Option<Datum>> {
@@ -2639,7 +2646,7 @@ fn ilike(cx: &FnCx, a: &[Option<Datum>], negate: bool) -> Result<Option<Datum>> 
             types::unicode_case::Kind::Lower,
         )
     };
-    let m = types::textlike(&lo(s), &lo(p))?;
+    let m = types::textlike(&lo(s), &lo(p), cx.io.cat.encoding() == "SQL_ASCII")?;
     Ok(Some(Datum::from_bool(m != negate)))
 }
 

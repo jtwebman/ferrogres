@@ -243,13 +243,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let pairs = tj::object_pairs_two(&text_array(arg(a, 0))?, &text_array(arg(a, 1))?)?;
             Ok(Some(text(tj::json_object_text(&pairs))))
         }),
-        "jsonb_object" => Scalar(|_, a| {
+        "jsonb_object" => Scalar(|cx, a| {
             let pairs = tj::object_pairs_one(&text_array(arg(a, 0))?)?;
-            jb(&tj::jsonb_object_from(pairs)?)
+            jb(&tj::jsonb_object_from(pairs, cx.io.cat.encoding())?)
         }),
-        "jsonb_object_two_arg" => Scalar(|_, a| {
+        "jsonb_object_two_arg" => Scalar(|cx, a| {
             let pairs = tj::object_pairs_two(&text_array(arg(a, 0))?, &text_array(arg(a, 1))?)?;
-            jb(&tj::jsonb_object_from(pairs)?)
+            jb(&tj::jsonb_object_from(pairs, cx.io.cat.encoding())?)
         }),
         // jsonpath_exec.c
         "jsonb_path_query" => Set(|cx, a| path_query(cx, a, false)),
@@ -455,12 +455,17 @@ pub fn agg_advance(
             k.absent_on_null,
             k.unique,
         )),
-        (true, false) => AggState::Jsonb(tj::JsonbAgg::new(types[0], k.absent_on_null)),
+        (true, false) => AggState::Jsonb(tj::JsonbAgg::new(
+            types[0],
+            k.absent_on_null,
+            io.cat.encoding(),
+        )),
         (true, true) => AggState::JsonbObject(tj::JsonbObjectAgg::new(
             types[0],
             types[1],
             k.absent_on_null,
             k.unique,
+            io.cat.encoding(),
         )),
     });
     match s {
@@ -563,7 +568,7 @@ impl Js {
 
 /// The unescaped value of a JSON string token.
 fn unescape(tok: &str) -> Result<String> {
-    match &jsonb::parse(tok.trim(), false, 2048)? {
+    match &jsonb::parse(tok.trim(), false, 2048, "UTF8")? {
         Jv::String(s) => Ok(s.clone()),
         _ => Ok(tok.to_string()),
     }

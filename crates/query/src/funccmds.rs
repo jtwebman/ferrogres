@@ -1024,7 +1024,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                 extra_float_digits: 3,
                 ..Default::default()
             },
-            dt: crate::exec::typeio::default_dt(),
+            dt: crate::exec::typeio::default_dt_in(io.cat.encoding()),
             env: None,
         };
         let d = ext::host::host_datum(d.clone());
@@ -1922,7 +1922,7 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
 }
 
 fn name_datum(s: &str) -> Option<types::Datum> {
-    Some(types::Datum::from_bytes(types::namein(s)))
+    Some(types::Datum::from_bytes(types::name_padded(s)))
 }
 
 fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {

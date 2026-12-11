@@ -301,6 +301,11 @@ pub struct DateTimeConfig {
     pub xmloption_document: bool,
     /// The `xmlbinary` GUC is hex (else base64).
     pub xmlbinary_hex: bool,
+    /// The database encoding (`GetDatabaseEncoding`, as named by
+    /// `pg_encoding_to_char`): names are clipped at 63 stored bytes and jsonb
+    /// keys ordered by their stored bytes (P1-350e); SQL_ASCII counts text by
+    /// bytes (P1-350f).
+    pub encoding: &'static str,
 }
 
 impl Default for DateTimeConfig {
@@ -324,6 +329,7 @@ impl Default for DateTimeConfig {
             warnings: Default::default(),
             xmloption_document: false,
             xmlbinary_hex: false,
+            encoding: "UTF8",
         }
     }
 }
@@ -520,6 +526,7 @@ impl DateTimeConfig {
             warnings: Default::default(),
             xmloption_document: false,
             xmlbinary_hex: false,
+            encoding: "UTF8",
         }
     }
 }

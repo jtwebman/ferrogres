@@ -314,7 +314,7 @@ fn relid(
     s: &str,
     missing_ok: bool,
 ) -> Result<Option<Oid>, String> {
-    let names = split_identifier_string(s, b'.').unwrap();
+    let names = split_identifier_string(s, b'.', "UTF8").unwrap();
     let (cat, schema, rel) = match names.as_slice() {
         [r] => (None, None, r),
         [s, r] => (None, Some(s.as_str()), r),
@@ -340,7 +340,7 @@ fn regtype(c: &CatalogSnapshot, sp: &SearchPath, s: &str) -> String {
         Some(s) => (s, true),
         None => (s, false),
     };
-    let names = split_identifier_string(s, b'.').unwrap();
+    let names = split_identifier_string(s, b'.', "UTF8").unwrap();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     match c.typename_type_id(sp, &names, array) {
         Ok(oid) => oid.to_string(),

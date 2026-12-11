@@ -10,7 +10,7 @@ fn depth_err(n: usize, kb: i32) -> (Option<String>, Option<String>) {
             let a = types::json::json_in(&s, kb)
                 .err()
                 .map(|e| e.message.render());
-            let b = types::jsonb::jsonb_in(&s, kb)
+            let b = types::jsonb::jsonb_in(&s, kb, "UTF8")
                 .and_then(|d| {
                     // and everything that walks the tree
                     let v = types::jsonb::decode(&d)?;

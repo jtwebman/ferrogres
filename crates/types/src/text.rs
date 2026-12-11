@@ -17,17 +17,18 @@ pub const MAX_ATTR_SIZE: i32 = 10 * 1024 * 1024;
 /// `VARHDRSZ`: typmods of char(n)/varchar(n) are n + 4, for history's sake.
 pub const VARHDRSZ: i32 = 4;
 
-/// Number of characters (UTF8 code points) in `s`.
-pub fn mbstrlen(s: &[u8]) -> usize {
-    if crate::mb::byte_chars() {
+/// Number of characters (UTF8 code points) in `s`; bytes if `bytes` (a
+/// SQL_ASCII database, P1-350f).
+pub fn mbstrlen(s: &[u8], bytes: bool) -> usize {
+    if bytes {
         return s.len();
     }
     s.iter().filter(|&&c| c & 0xC0 != 0x80).count()
 }
 
 /// `pg_mbcharcliplen`: byte length of the first `limit` characters.
-fn mbcharcliplen(s: &[u8], limit: usize) -> usize {
-    if crate::mb::byte_chars() {
+fn mbcharcliplen(s: &[u8], limit: usize, bytes: bool) -> usize {
+    if bytes {
         return s.len().min(limit);
     }
     let mut chars = 0;
@@ -42,14 +43,14 @@ fn mbcharcliplen(s: &[u8], limit: usize) -> usize {
     s.len()
 }
 
-/// `pg_mbcliplen`: longest prefix of at most `limit` bytes (of the stored
-/// form in a non-UTF8 database) that ends on a character boundary.
-fn mbcliplen(s: &[u8], limit: usize) -> usize {
-    if crate::mb::byte_chars() {
+/// `pg_mbcliplen`: longest prefix of at most `limit` bytes (of the form
+/// stored in database encoding `enc`) that ends on a character boundary.
+fn mbcliplen(s: &[u8], limit: usize, enc: &str) -> usize {
+    if enc == "SQL_ASCII" {
         return s.len().min(limit);
     }
     match std::str::from_utf8(s) {
-        Ok(u) => crate::mb::clip_stored(u, limit).0.len(),
+        Ok(u) => crate::mb::clip_stored(u, limit, enc).0.len(),
         Err(_) => s.len().min(limit),
     }
 }
@@ -85,26 +86,26 @@ pub fn textcat(a: &[u8], b: &[u8]) -> Vec<u8> {
 
 /// `length(text)` in characters.
 pub fn textlen(t: &[u8]) -> Result<i32> {
-    Ok(mbstrlen_with_len(t)? as i32)
+    Ok(mbstrlen_with_len(t, false)? as i32)
 }
 
 /// `pg_mbstrlen_with_len` for UTF8: stops at a NUL, and a character announced
 /// to run past the end is an error (`pg_mblen_with_len`).
-pub fn mbstrlen_with_len(t: &[u8]) -> Result<usize> {
-    if crate::mb::byte_chars() {
+pub fn mbstrlen_with_len(t: &[u8], bytes: bool) -> Result<usize> {
+    if bytes {
         return Ok(t.iter().position(|&c| c == 0).unwrap_or(t.len()));
     }
     let (mut p, mut n) = (0, 0);
     while p < t.len() && t[p] != 0 {
-        p += mblen_with_len(&t[p..])?;
+        p += mblen_with_len(&t[p..], false)?;
         n += 1;
     }
     Ok(n)
 }
 
 /// `pg_mblen_with_len`/`pg_mblen_range` for UTF8 (`s` is the rest of the string).
-pub fn mblen_with_len(s: &[u8]) -> Result<usize> {
-    if crate::mb::byte_chars() {
+pub fn mblen_with_len(s: &[u8], bytes: bool) -> Result<usize> {
+    if bytes {
         return Ok(1);
     }
     let l = crate::mb::encoding_mblen("UTF8", s);
@@ -187,14 +188,14 @@ pub fn anychar_typmodout(typmod: i32) -> String {
 
 /// `bpchar_input`: pad to n characters; a longer value is an error unless
 /// the excess is all spaces, which are cut.
-fn bpchar_input(s: &[u8], typmod: i32) -> Result<Vec<u8>> {
+fn bpchar_input(s: &[u8], typmod: i32, bytes: bool) -> Result<Vec<u8>> {
     if typmod < VARHDRSZ {
         return Ok(s.to_vec());
     }
     let maxlen = (typmod - VARHDRSZ) as usize;
-    let charlen = mbstrlen(s);
+    let charlen = mbstrlen(s, bytes);
     if charlen > maxlen {
-        let cut = mbcharcliplen(s, maxlen);
+        let cut = mbcharcliplen(s, maxlen, bytes);
         if s[cut..].iter().any(|&c| c != b' ') {
             return Err(error!(
                 sqlstate::STRING_DATA_RIGHT_TRUNCATION,
@@ -209,24 +210,25 @@ fn bpchar_input(s: &[u8], typmod: i32) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-pub fn bpcharin(s: &str, typmod: i32) -> Result<Vec<u8>> {
-    bpchar_input(s.as_bytes(), typmod)
+/// `bpcharin`; `bytes`: in a SQL_ASCII database.
+pub fn bpcharin(s: &str, typmod: i32, bytes: bool) -> Result<Vec<u8>> {
+    bpchar_input(s.as_bytes(), typmod, bytes)
 }
 
 pub fn bpcharrecv(buf: &mut &[u8], typmod: i32) -> Result<Vec<u8>> {
-    bpchar_input(getmsgtext(buf)?.as_bytes(), typmod)
+    bpchar_input(getmsgtext(buf)?.as_bytes(), typmod, false)
 }
 
 /// The `bpchar(bpchar, int4, bool)` length coercion: like input, but an
 /// explicit cast silently truncates.
-pub fn bpchar(s: &[u8], typmod: i32, is_explicit: bool) -> Result<Vec<u8>> {
+pub fn bpchar(s: &[u8], typmod: i32, is_explicit: bool, bytes: bool) -> Result<Vec<u8>> {
     if typmod < VARHDRSZ {
         return Ok(s.to_vec());
     }
     let maxlen = typmod - VARHDRSZ;
-    let charlen = mbstrlen(s);
+    let charlen = mbstrlen(s, bytes);
     if charlen > maxlen as usize {
-        let cut = mbcharcliplen(s, maxlen as usize);
+        let cut = mbcharcliplen(s, maxlen as usize, bytes);
         if !is_explicit && s[cut..].iter().any(|&c| c != b' ') {
             return Err(error!(
                 sqlstate::STRING_DATA_RIGHT_TRUNCATION,
@@ -247,7 +249,7 @@ pub fn bpchartruelen(s: &[u8]) -> usize {
 
 /// `length(bpchar)`: characters, ignoring trailing spaces.
 pub fn bpcharlen(s: &[u8]) -> i32 {
-    mbstrlen(&s[..bpchartruelen(s)]) as i32
+    mbstrlen(&s[..bpchartruelen(s)], false) as i32
 }
 
 /// `bpcharcmp` and the bpchar operators: trailing spaces don't count.
@@ -263,11 +265,11 @@ pub fn rtrim1(s: &[u8]) -> Vec<u8> {
 // varchar
 
 /// `varchar_input`: a longer value is an error unless the excess is spaces.
-fn varchar_input(s: &[u8], typmod: i32) -> Result<Vec<u8>> {
+fn varchar_input(s: &[u8], typmod: i32, bytes: bool) -> Result<Vec<u8>> {
     if typmod >= VARHDRSZ {
         let maxlen = (typmod - VARHDRSZ) as usize;
         if s.len() > maxlen {
-            let cut = mbcharcliplen(s, maxlen);
+            let cut = mbcharcliplen(s, maxlen, bytes);
             if s[cut..].iter().any(|&c| c != b' ') {
                 return Err(error!(
                     sqlstate::STRING_DATA_RIGHT_TRUNCATION,
@@ -280,21 +282,22 @@ fn varchar_input(s: &[u8], typmod: i32) -> Result<Vec<u8>> {
     Ok(s.to_vec())
 }
 
-pub fn varcharin(s: &str, typmod: i32) -> Result<Vec<u8>> {
-    varchar_input(s.as_bytes(), typmod)
+/// `varcharin`; `bytes`: in a SQL_ASCII database.
+pub fn varcharin(s: &str, typmod: i32, bytes: bool) -> Result<Vec<u8>> {
+    varchar_input(s.as_bytes(), typmod, bytes)
 }
 
 pub fn varcharrecv(buf: &mut &[u8], typmod: i32) -> Result<Vec<u8>> {
-    varchar_input(getmsgtext(buf)?.as_bytes(), typmod)
+    varchar_input(getmsgtext(buf)?.as_bytes(), typmod, false)
 }
 
 /// The `varchar(varchar, int4, bool)` length coercion.
-pub fn varchar(s: &[u8], typmod: i32, is_explicit: bool) -> Result<Vec<u8>> {
+pub fn varchar(s: &[u8], typmod: i32, is_explicit: bool, bytes: bool) -> Result<Vec<u8>> {
     let maxlen = typmod - VARHDRSZ;
     if maxlen < 0 || s.len() <= maxlen as usize {
         return Ok(s.to_vec());
     }
-    let cut = mbcharcliplen(s, maxlen as usize);
+    let cut = mbcharcliplen(s, maxlen as usize, bytes);
     if !is_explicit && s[cut..].iter().any(|&c| c != b' ') {
         return Err(error!(
             sqlstate::STRING_DATA_RIGHT_TRUNCATION,
@@ -311,19 +314,34 @@ pub fn name_str(n: &[u8]) -> &[u8] {
     n.iter().position(|&c| c == 0).map_or(n, |i| &n[..i])
 }
 
-/// A `name` datum: `s` clipped to 63 bytes on a character boundary, then
-/// NUL-padded to 64 bytes (longer in memory when the database encoding makes
-/// the UTF8 form longer than 63 bytes, P1-350e).
-fn make_name(s: &[u8]) -> Vec<u8> {
-    let mut v = s[..mbcliplen(s, NAMEDATALEN - 1)].to_vec();
+/// A `name` datum: `s` clipped to 63 bytes of database encoding `enc` on a
+/// character boundary, then NUL-padded to 64 bytes (longer in memory when
+/// `enc` makes the UTF8 form longer than 63 bytes, P1-350e).
+fn make_name(s: &[u8], enc: &str) -> Vec<u8> {
+    let mut v = s[..mbcliplen(s, NAMEDATALEN - 1, enc)].to_vec();
     if v.len() < NAMEDATALEN {
         v.resize(NAMEDATALEN, 0);
     }
     v
 }
 
+/// `namein` in a UTF8 database; [`namein_enc`] for others.
 pub fn namein(s: &str) -> Vec<u8> {
-    make_name(name_str(s.as_bytes()))
+    namein_enc(s, "UTF8")
+}
+
+/// `namein` in a database of encoding `enc`.
+pub fn namein_enc(s: &str, enc: &str) -> Vec<u8> {
+    make_name(name_str(s.as_bytes()), enc)
+}
+
+/// A `name` datum of `s`, already truncated (by the lexer or
+/// `truncate_identifier`) in the database encoding: NUL-padded, not clipped,
+/// which a UTF8 clip would get wrong in another encoding (P1-350e).
+pub fn name_padded(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.resize(v.len().max(NAMEDATALEN), 0);
+    v
 }
 
 pub fn nameout(n: &[u8]) -> String {
@@ -332,7 +350,9 @@ pub fn nameout(n: &[u8]) -> String {
 
 pub fn namerecv(buf: &mut &[u8]) -> Result<Vec<u8>> {
     let s = getmsgtext(buf)?;
-    if crate::mb::stored_len(s) >= NAMEDATALEN {
+    // ponytail: recv has no session, so the length is of UTF8 (a non-UTF8
+    // database stores some 63-byte names in fewer); add a recv_cx if needed
+    if s.len() >= NAMEDATALEN {
         return Err(
             error!(sqlstate::NAME_TOO_LONG, "identifier too long").detail(
                 "Identifier must be less than %d characters.",
@@ -340,7 +360,7 @@ pub fn namerecv(buf: &mut &[u8]) -> Result<Vec<u8>> {
             ),
         );
     }
-    Ok(make_name(s.as_bytes()))
+    Ok(make_name(s.as_bytes(), "UTF8"))
 }
 
 pub fn namesend(n: &[u8]) -> Vec<u8> {
@@ -352,15 +372,15 @@ pub fn name_cmp(a: &[u8], b: &[u8]) -> Ordering {
     name_str(a).cmp(name_str(b))
 }
 
-/// `name(text)`, also `name(varchar)`.
-pub fn text_name(t: &[u8]) -> Vec<u8> {
-    make_name(name_str(t))
+/// `name(text)`, also `name(varchar)`, in a database of encoding `enc`.
+pub fn text_name(t: &[u8], enc: &str) -> Vec<u8> {
+    make_name(name_str(t), enc)
 }
 
 /// `name(bpchar)`: clip, then drop trailing blanks.
-pub fn bpchar_name(s: &[u8]) -> Vec<u8> {
-    let s = &s[..mbcliplen(s, NAMEDATALEN - 1)];
-    make_name(&s[..bpchartruelen(s)])
+pub fn bpchar_name(s: &[u8], enc: &str) -> Vec<u8> {
+    let s = &s[..mbcliplen(s, NAMEDATALEN - 1, enc)];
+    make_name(&s[..bpchartruelen(s)], enc)
 }
 
 /// `text(name)`, also `bpchar(name)` and `varchar(name)`.
@@ -449,19 +469,19 @@ mod tests {
 
     #[test]
     fn bpchar_rules() {
-        assert_eq!(bpcharin("ab", 4 + 4).unwrap(), b"ab  ");
-        assert_eq!(bpcharin("abcd   ", 4 + 4).unwrap(), b"abcd");
+        assert_eq!(bpcharin("ab", 4 + 4, false).unwrap(), b"ab  ");
+        assert_eq!(bpcharin("abcd   ", 4 + 4, false).unwrap(), b"abcd");
         assert_eq!(
-            msg(bpcharin("abcde", 4 + 4)),
+            msg(bpcharin("abcde", 4 + 4, false)),
             "value too long for type character(4)"
         );
-        assert_eq!(bpcharin("ab ", -1).unwrap(), b"ab ");
-        assert_eq!(bpcharin("é", 2 + 4).unwrap(), "é ".as_bytes());
+        assert_eq!(bpcharin("ab ", -1, false).unwrap(), b"ab ");
+        assert_eq!(bpcharin("é", 2 + 4, false).unwrap(), "é ".as_bytes());
         assert_eq!(
-            msg(bpchar(b"abcde", 4 + 4, false)),
+            msg(bpchar(b"abcde", 4 + 4, false, false)),
             "value too long for type character(4)"
         );
-        assert_eq!(bpchar(b"abcde", 4 + 4, true).unwrap(), b"abcd");
+        assert_eq!(bpchar(b"abcde", 4 + 4, true, false).unwrap(), b"abcd");
         assert_eq!(bpchar_cmp(b"a  ", b"a"), Ordering::Equal);
         assert_eq!(bpcharlen(b"ab  "), 2);
         assert_eq!(rtrim1(b"ab  "), b"ab");
@@ -469,16 +489,16 @@ mod tests {
 
     #[test]
     fn varchar_rules() {
-        assert_eq!(varcharin("ab", 4 + 4).unwrap(), b"ab");
-        assert_eq!(varcharin("abcd  ", 4 + 4).unwrap(), b"abcd");
+        assert_eq!(varcharin("ab", 4 + 4, false).unwrap(), b"ab");
+        assert_eq!(varcharin("abcd  ", 4 + 4, false).unwrap(), b"abcd");
         assert_eq!(
-            msg(varcharin("abcde", 4 + 4)),
+            msg(varcharin("abcde", 4 + 4, false)),
             "value too long for type character varying(4)"
         );
-        assert_eq!(varcharin("éééé", 4 + 4).unwrap(), "éééé".as_bytes());
-        assert_eq!(varchar(b"abcde", 4 + 4, true).unwrap(), b"abcd");
+        assert_eq!(varcharin("éééé", 4 + 4, false).unwrap(), "éééé".as_bytes());
+        assert_eq!(varchar(b"abcde", 4 + 4, true, false).unwrap(), b"abcd");
         assert_eq!(
-            msg(varchar(b"abcde", 4 + 4, false)),
+            msg(varchar(b"abcde", 4 + 4, false, false)),
             "value too long for type character varying(4)"
         );
         assert_eq!(
@@ -503,14 +523,15 @@ mod tests {
         assert_eq!(nameout(&namein(&s)), "a".repeat(62));
         assert_eq!(name_cmp(&namein("ab"), &namein("abc")), Ordering::Less);
         // P1-350e: 63 bytes of the database encoding, not of UTF8
-        crate::mb::set_db_encoding(Some("LATIN1"));
         let e = "é".repeat(70);
-        let n = namein(&e);
+        let n = namein_enc(&e, "LATIN1");
         assert_eq!(nameout(&n), "é".repeat(63));
-        assert_eq!(nameout(&namein(&"é".repeat(40))), "é".repeat(40));
-        crate::mb::set_db_encoding(Some("EUC_JP"));
-        assert_eq!(nameout(&namein(&"é".repeat(40))), "é".repeat(21)); // 3 bytes each
-        crate::mb::set_db_encoding(None);
+        assert_eq!(
+            nameout(&namein_enc(&"é".repeat(40), "LATIN1")),
+            "é".repeat(40)
+        );
+        let n = namein_enc(&"é".repeat(40), "EUC_JP");
+        assert_eq!(nameout(&n), "é".repeat(21)); // 3 bytes each
         let mut buf: &[u8] = long.as_bytes();
         let e = namerecv(&mut buf).unwrap_err();
         assert_eq!(e.message.render(), "identifier too long");
@@ -518,7 +539,7 @@ mod tests {
             e.detail.unwrap().render(),
             "Identifier must be less than 64 characters."
         );
-        assert_eq!(bpchar_name(b"ab   "), namein("ab"));
+        assert_eq!(bpchar_name(b"ab   ", "UTF8"), namein("ab"));
     }
 
     #[test]

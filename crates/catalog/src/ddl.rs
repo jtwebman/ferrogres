@@ -153,8 +153,10 @@ pub(crate) fn boolean(v: bool) -> Option<Datum> {
 pub(crate) fn ch(v: u8) -> Option<Datum> {
     Some(Datum::from_char(v))
 }
+/// A `name` column value; names reaching the catalog are truncated already
+/// (lexer, [`make_object_name`]).
 pub(crate) fn name(v: &str) -> Option<Datum> {
-    Some(Datum::from_bytes(types::namein(v)))
+    Some(Datum::from_bytes(types::name_padded(v)))
 }
 pub(crate) fn text(v: &str) -> Option<Datum> {
     Some(Datum::from_bytes(v.as_bytes()))
@@ -302,25 +304,28 @@ pub(crate) fn needs_toast_table(atts: &[Attr], typmods: &[i32], enc: i32) -> boo
             > TOAST_TUPLE_THRESHOLD
 }
 
-/// `pg_mbcliplen`: the longest prefix of at most `n` bytes of the database
-/// encoding.
-pub(crate) fn clip(s: &str, n: usize) -> &str {
-    types::mb::clip_stored(s, n).0
+/// `pg_mbcliplen`: the longest prefix of at most `n` bytes of database
+/// encoding `enc`.
+pub(crate) fn clip<'a>(s: &'a str, n: usize, enc: &str) -> &'a str {
+    types::mb::clip_stored(s, n, enc).0
 }
 
-/// indexcmds.c `makeObjectName`.
-pub(crate) fn make_object_name(name1: &str, name2: &str, label: &str) -> String {
+/// indexcmds.c `makeObjectName`, in database encoding `enc`.
+pub fn make_object_name(name1: &str, name2: &str, label: &str, enc: &str) -> String {
     let overhead =
         if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
     let avail = NAMEDATALEN - 1 - overhead;
-    let (mut n1, mut n2) = (types::mb::stored_len(name1), types::mb::stored_len(name2));
+    let (mut n1, mut n2) = (
+        types::mb::stored_len(name1, enc),
+        types::mb::stored_len(name2, enc),
+    );
     while n1 + n2 > avail {
         if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
     }
-    let mut s = clip(name1, n1).to_string();
+    let mut s = clip(name1, n1, enc).to_string();
     if !name2.is_empty() {
         s.push('_');
-        s.push_str(clip(name2, n2));
+        s.push_str(clip(name2, n2, enc));
     }
     if !label.is_empty() {
         s.push('_');
@@ -637,12 +642,12 @@ impl CatalogSnapshot {
             others.iter().any(|m| m == n)
                 || (self.rows.constraint.iter()).any(|k| k.conname == n && k.connamespace == nsp)
         };
-        let mut conname = make_object_name(name1, name2, label);
+        let mut conname = make_object_name(name1, name2, label, self.encoding());
         for pass in 1.. {
             if !taken(&conname) {
                 break;
             }
-            conname = make_object_name(name1, name2, &format!("{label}{pass}"));
+            conname = make_object_name(name1, name2, &format!("{label}{pass}"), self.encoding());
         }
         conname
     }
@@ -903,7 +908,10 @@ impl CatalogSnapshot {
         let typmods: Vec<i32> = def.columns.iter().map(|c| c.typmod).collect();
         let encoding = self.database(self.db.oid).map_or(6, |d| d.encoding);
         let array_name = (1..NAMEDATALEN - 1)
-            .map(|i| clip(&format!("{}{relname}", "_".repeat(i)), NAMEDATALEN - 1).to_string())
+            .map(|i| {
+                let n = format!("{}{relname}", "_".repeat(i));
+                clip(&n, NAMEDATALEN - 1, self.encoding()).to_string()
+            })
             .find(|n| self.typ_by_name(n, def.namespace).is_none())
             .ok_or_else(|| {
                 error!(
@@ -1642,12 +1650,15 @@ mod tests {
 
     #[test]
     fn object_names() {
-        assert_eq!(make_object_name("a", "x", "not_null"), "a_x_not_null");
+        assert_eq!(
+            make_object_name("a", "x", "not_null", "UTF8"),
+            "a_x_not_null"
+        );
         let long = "t".repeat(60);
-        let n = make_object_name(&long, "col", "not_null");
+        let n = make_object_name(&long, "col", "not_null", "UTF8");
         assert_eq!(n.len(), 63);
         assert!(n.ends_with("_col_not_null"));
-        let n = make_object_name(&"é".repeat(40), "c", "not_null");
+        let n = make_object_name(&"é".repeat(40), "c", "not_null", "UTF8");
         assert!(n.len() <= 63 && n.ends_with("_c_not_null"));
     }
 

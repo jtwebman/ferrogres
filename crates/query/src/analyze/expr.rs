@@ -1692,7 +1692,7 @@ pub fn type_name_type_id_and_mod(
     let cx = super::Cx {
         cat,
         sp,
-        dt: crate::exec::typeio::default_dt(),
+        dt: crate::exec::typeio::default_dt_in(cat.encoding()),
         sql,
         params: None,
         warnings: Default::default(),
@@ -1769,7 +1769,7 @@ pub(crate) fn parse_type_string(
     let cx = super::Cx {
         cat,
         sp,
-        dt: crate::exec::typeio::default_dt(),
+        dt: crate::exec::typeio::default_dt_in(cat.encoding()),
         sql: s,
         params: None,
         warnings: Default::default(),

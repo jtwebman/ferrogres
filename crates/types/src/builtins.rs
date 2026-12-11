@@ -714,6 +714,12 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
         }
     }
 
+    // names clipped at 63 bytes of the database encoding (P1-350e)
+    add! {
+        "text_name" => c1!(|t, c: &DateTimeConfig| text::text_name(t, c.encoding)),
+        "bpchar_name" => c1!(|t, c: &DateTimeConfig| text::bpchar_name(t, c.encoding)),
+    }
+
     // formatting.c (formatting.rs); the NULL-returning ones are also in TABLE_FULL
     {
         use formatting::*;
@@ -726,8 +732,54 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
     m
 });
 
+/// The built-ins that count characters, registered with `B` = a SQL_ASCII
+/// database, where a byte is a character (P1-350f).
+fn byte_fns<const B: bool>(m: &mut HashMap<&'static str, Builtin>) {
+    use crate::like::*;
+    use crate::strfuncs::*;
+    use crate::text::*;
+    macro_rules! add {
+        ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
+    }
+    add! {
+        "bpchar" => f3!(|s, t, e| bpchar(s, t, e, B)), "varchar" => f3!(|s, t, e| varchar(s, t, e, B)),
+        "textlike" => f2!(|s, p| textlike(s, p, B)), "textnlike" => f2!(|s, p| textlike(s, p, B).map(|b| !b)),
+        "namelike" => f2!(|n, p| textlike(name_str(n), p, B)),
+        "namenlike" => f2!(|n, p| textlike(name_str(n), p, B).map(|b| !b)),
+        "texticlike" => f2!(|s, p| texticlike(s, p, B)),
+        "texticnlike" => f2!(|s, p| texticlike(s, p, B).map(|b| !b)),
+        "nameiclike" => f2!(|n, p| texticlike(name_str(n), p, B)),
+        "nameicnlike" => f2!(|n, p| texticlike(name_str(n), p, B).map(|b| !b)),
+        "like_escape" => f2!(|p, e| like_escape(p, e, B)),
+        "lpad" => f3!(|s, l, f| lpad(s, l, f, B)), "rpad" => f3!(|s, l, f| rpad(s, l, f, B)),
+        "btrim" => f2!(|s, t| btrim(s, t, B)), "ltrim" => f2!(|s, t| ltrim(s, t, B)),
+        "rtrim" => f2!(|s, t| rtrim(s, t, B)),
+        "translate" => f3!(|s, f, t| translate(s, f, t, B)),
+        "text_substr" => f3!(|s, f, l| text_substr(s, f, l, B)),
+        "text_substr_no_len" => f2!(|s, f| text_substr_no_len(s, f, B)),
+        "textoverlay" => (|a: &[Datum]| {
+            textoverlay(a[0].as_bytes(), a[1].as_bytes(), a[2].as_i32(), a[3].as_i32(), B).ret()
+        }) as Builtin,
+        "textoverlay_no_len" => f3!(|s, r, p| textoverlay_no_len(s, r, p, B)),
+        "text_left" => f2!(|s, n| text_left(s, n, B)), "text_right" => f2!(|s, n| text_right(s, n, B)),
+        "text_reverse" => f1!(|s| text_reverse(s, B)),
+    }
+}
+
+/// The built-ins that differ in a SQL_ASCII database ([`byte_fns`]), for the
+/// catalog to use there instead of [`builtin`]'s.
+pub fn builtin_sql_ascii(prosrc: &str) -> Option<Builtin> {
+    static T: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
+        let mut m = HashMap::new();
+        byte_fns::<true>(&mut m);
+        m
+    });
+    T.get(prosrc).copied()
+}
+
 static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, Builtin> = HashMap::new();
+    byte_fns::<false>(&mut m);
     json::registry::strict(&mut m);
     json::registry::strict_of_full(&mut m);
     tsearch::registry::strict(&mut m);
@@ -860,13 +912,11 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     add! {
         "textcat" => f2!(textcat), "textlen" => f1!(textlen), "textoctetlen" => f1!(textoctetlen),
         "text_larger" => f2!(text_larger), "text_smaller" => f2!(text_smaller),
-        "bpchar" => f3!(bpchar), "varchar" => f3!(varchar),
         "bpcharlen" => f1!(bpcharlen), "bpcharoctetlen" => f1!(textoctetlen),
         "bpchar_larger" => f2!(|x, y| if bpchar_cmp(x, y) != Ordering::Less { x } else { y }),
         "bpchar_smaller" => f2!(|x, y| if bpchar_cmp(x, y) != Ordering::Greater { x } else { y }),
         "rtrim1" => f1!(rtrim1),
-        "text_name" => f1!(text_name), "name_text" => f1!(name_text),
-        "bpchar_name" => f1!(bpchar_name), "name_bpchar" => f1!(name_text),
+        "name_text" => f1!(name_text), "name_bpchar" => f1!(name_text),
         "char_text" => f1!(char_text), "text_char" => f1!(text_char), "char_bpchar" => f1!(char_bpchar),
         "chartoi4" => f1!(chartoi4), "i4tochar" => f1!(i4tochar),
     }
@@ -908,14 +958,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
 
     // LIKE / ILIKE / SIMILAR TO (like.rs)
     add! {
-        "textlike" => f2!(textlike), "textnlike" => f2!(|s, p| textlike(s, p).map(|b| !b)),
-        "namelike" => f2!(|n, p| textlike(name_str(n), p)),
-        "namenlike" => f2!(|n, p| textlike(name_str(n), p).map(|b| !b)),
         "bytealike" => f2!(bytealike), "byteanlike" => f2!(|s, p| bytealike(s, p).map(|b| !b)),
-        "texticlike" => f2!(texticlike), "texticnlike" => f2!(|s, p| texticlike(s, p).map(|b| !b)),
-        "nameiclike" => f2!(|n, p| texticlike(name_str(n), p)),
-        "nameicnlike" => f2!(|n, p| texticlike(name_str(n), p).map(|b| !b)),
-        "like_escape" => f2!(like_escape), "like_escape_bytea" => f2!(like_escape_bytea),
+        "like_escape_bytea" => f2!(like_escape_bytea),
         "similar_to_escape_1" => f1!(|p| similar_escape(p, None)),
         "similar_to_escape_2" => f2!(|p, e| similar_escape(p, Some(e))),
     }
@@ -1028,15 +1072,9 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "bpchar_pattern_lt" "bpchar_pattern_le" "bpchar_pattern_gt" "bpchar_pattern_ge" "btbpchar_pattern_cmp");
     add! {
         "lower" => f1!(lower), "upper" => f1!(upper), "casefold" => f1!(lower), "initcap" => f1!(initcap),
-        "lpad" => f3!(lpad), "rpad" => f3!(rpad),
-        "btrim" => f2!(btrim), "btrim1" => f1!(btrim1), "ltrim" => f2!(ltrim), "ltrim1" => f1!(ltrim1),
-        "rtrim" => f2!(rtrim),
-        "translate" => f3!(translate), "ascii" => f1!(ascii), "chr" => f1!(chr), "repeat" => f2!(repeat),
-        "text_substr" => f3!(text_substr), "text_substr_no_len" => f2!(text_substr_no_len),
-        "textoverlay" => (|a: &[Datum]| textoverlay(a[0].as_bytes(), a[1].as_bytes(), a[2].as_i32(), a[3].as_i32()).ret()) as Builtin,
-        "textoverlay_no_len" => f3!(textoverlay_no_len),
+        "btrim1" => f1!(btrim1), "ltrim1" => f1!(ltrim1),
+        "ascii" => f1!(ascii), "chr" => f1!(chr), "repeat" => f2!(repeat),
         "textpos" => f2!(textpos), "replace_text" => f3!(replace_text), "split_part" => f3!(split_part),
-        "text_left" => f2!(text_left), "text_right" => f2!(text_right), "text_reverse" => f1!(text_reverse),
         "text_starts_with" => f2!(text_starts_with),
         "to_bin32" => f1!(to_bin32), "to_bin64" => f1!(to_bin64), "to_oct32" => f1!(to_oct32),
         "to_oct64" => f1!(to_oct64), "to_hex32" => f1!(to_hex32), "to_hex64" => f1!(to_hex64),
