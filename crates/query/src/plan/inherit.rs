@@ -1228,8 +1228,14 @@ impl Planner<'_, '_> {
                 .collect();
             if ok {
                 let mut c = *c;
-                if let Plan::Append { children, .. } = &mut c {
+                // (`exprs`: the target over the parent join, as EXPLAIN
+                // shows the Append's columns: ruleutils' appendparents)
+                if let Plan::Append {
+                    children, exprs, ..
+                } = &mut c
+                {
                     *children = kids;
+                    *exprs = tlist;
                 }
                 return c;
             }

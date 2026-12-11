@@ -916,7 +916,7 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
 /// A partitionwise join's Append (its parent join's relations in `cols`):
 /// its child joins projected to the parent's columns, or computing the
 /// final target (`push_target`).
-fn pw_join_append(p: &Plan) -> bool {
+pub(super) fn pw_join_append(p: &Plan) -> bool {
     matches!(p, Plan::Append { apprelid: 0, relid: 0, cols, children, .. }
         if !cols.is_empty()
             && matches!(children.first(), Some(Plan::Project { .. } | Plan::Result { child: Some(_), .. })))
