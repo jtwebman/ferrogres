@@ -2295,6 +2295,7 @@ impl Transaction {
             let _ = self.finish(false);
             return Err(e);
         }
+        let mut prepared_end = 0;
         let r = c.prepare_with(gid, catalog_changes, || {
             let top = self.top_xid()?;
             // matches src/backend/utils/cache/relmapper.c AtPrepare_RelationMap
@@ -2367,6 +2368,7 @@ impl Transaction {
             let mut rec = Record::new(xlog::RM_XACT_ID, 0x10, top);
             rec.main = state.clone();
             let end = c.log(&rec, true)?;
+            prepared_end = end;
             // MarkAsPrepared + PostPrepare_Locks: the dummy owner runs the
             // xid and holds the locks.
             let dummy = c.locks.new_owner();
@@ -2386,6 +2388,10 @@ impl Transaction {
         if let Err(e) = r {
             let _ = self.finish(false);
             return Err(e);
+        }
+        // EndPrepare's SyncRepWaitForLSN (not a commit: flush at most)
+        if let Some(mode) = self.commit_wait.get().remote {
+            self.sync_rep_wait(prepared_end, mode.min(crate::syncrep::WAIT_FLUSH));
         }
         // PostPrepare_*: nothing of it is this session's any more.
         self.done.set(true);

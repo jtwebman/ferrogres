@@ -409,9 +409,12 @@ fn exec_command<S: Read + Write>(
                 }
                 vals[0] = Some("physical".to_string());
                 if sl.restart_lsn() != 0 {
-                    // ponytail: the current timeline, not tliOfPointInHistory
+                    // tliOfPointInHistory of the slot's position
                     let (_, tli, _) = flush_ptr(&s.cluster)?;
-                    vals[1] = Some(lsn_text(sl.restart_lsn()));
+                    let at = sl.restart_lsn();
+                    let hist = storage::standby::read_history(&s.cluster.smgr, tli);
+                    let tli = hist.iter().find(|h| at < h.1).map_or(tli, |h| h.0);
+                    vals[1] = Some(lsn_text(at));
                     vals[2] = Some(tli.to_string());
                 }
             }

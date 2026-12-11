@@ -231,6 +231,10 @@ pub trait Hooks {
     fn conflict(&mut self, horizon: u32, db: crate::Oid);
     /// A restartpoint was made (`archive_cleanup_command`).
     fn restartpoint_done(&mut self) {}
+    /// `allow_in_place_tablespaces`.
+    fn in_place_tablespaces(&self) -> bool {
+        false
+    }
     /// Archive recovery ends (`CleanupAfterArchiveRecovery`'s
     /// `recovery_end_command`); Err: FATAL.
     fn recovery_end(&mut self) -> Result<()> {
@@ -596,6 +600,8 @@ pub fn run(
         }
     };
     check_consistent(pos, &mut consistent, &backup, hooks);
+    redo.consistent = consistent;
+    redo.in_place_tablespaces = hooks.in_place_tablespaces();
     let mut ids = (redo.next_xid, redo.next_oid);
     let started = std::time::Instant::now();
     // lastReplayedTLI; where the last record read starts (ReadRecPtr);
@@ -744,6 +750,8 @@ pub fn run(
             hooks.restartpoint_done();
         }
         check_consistent(end, &mut consistent, &backup, hooks);
+        redo.consistent = consistent;
+        redo.in_place_tablespaces = hooks.in_place_tablespaces();
         hooks.replayed(r.end, catalog);
         if let Some(s) = stops_after(targets, &r, consistent, &*hooks, log) {
             stopped = Some(s);

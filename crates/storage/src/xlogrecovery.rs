@@ -74,6 +74,11 @@ pub struct Redo<'a> {
     /// a commit's invalidation messages).
     pub(crate) catalog_xids: std::collections::HashSet<u32>,
     pub(crate) invals: bool,
+    /// `reachedConsistency` (archive recovery) and
+    /// `allow_in_place_tablespaces`: a missing tablespace directory is
+    /// then made with a WARNING, not a PANIC.
+    pub(crate) consistent: bool,
+    pub(crate) in_place_tablespaces: bool,
 }
 
 impl<'a> Redo<'a> {
@@ -107,6 +112,8 @@ impl<'a> Redo<'a> {
             ended: None,
             catalog_xids: Default::default(),
             invals: false,
+            consistent: false,
+            in_place_tablespaces: false,
         }
     }
 
@@ -661,6 +668,10 @@ impl<'a> Redo<'a> {
                 self.pool.flush_db(self.smgr, src_db)?;
                 self.forget_dir(u32_at(m, 4), u32_at(m, 0));
                 self.smgr.remove_dir(&dst).map_err(|e| io_error(&dst, &e))?;
+                if let Some((parent, _)) = dst.rsplit_once('/') {
+                    self.create_dbdir(parent, true)?;
+                }
+                self.create_dbdir(&src, false)?;
                 self.smgr.copy_dir(&src, &dst)?;
                 self.smgr.sync_dir(&dst)?;
             }
@@ -681,6 +692,10 @@ impl<'a> Redo<'a> {
                 // its PG_VERSION (CreateDirAndVersionFile); the files follow
                 // as their own records.
                 let (db, spc) = (u32_at(m, 0), u32_at(m, 4));
+                let path = crate::smgr::db_path(spc, db);
+                if let Some((parent, _)) = path.rsplit_once('/') {
+                    self.create_dbdir(parent, true)?;
+                }
                 let loc = RelFileLocator {
                     spc,
                     db,
@@ -695,6 +710,53 @@ impl<'a> Redo<'a> {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// dbcommands.c `recovery_create_dbdir`: a directory a database
+    /// creation needs is gone (its tablespace dropped later): made, as a
+    /// plain directory (`only_tblspc`: under pg_tblspc/ only).
+    fn create_dbdir(&mut self, path: &str, only_tblspc: bool) -> Result<()> {
+        if self.smgr.dir_exists(path) {
+            return Ok(());
+        }
+        if only_tblspc && !path.contains("pg_tblspc/") {
+            return Err(errors::report!(
+                Panic,
+                sqlstate::INTERNAL_ERROR,
+                "requested to created invalid directory: %s",
+                path.to_string()
+            ));
+        }
+        if self.consistent && !self.in_place_tablespaces {
+            return Err(errors::report!(
+                Panic,
+                sqlstate::INTERNAL_ERROR,
+                "missing directory \"%s\"",
+                path.to_string()
+            ));
+        }
+        if self.consistent {
+            self.warnings.push(errors::report!(
+                Warning,
+                sqlstate::INTERNAL_ERROR,
+                "creating missing directory: %s",
+                path.to_string()
+            ));
+        }
+        let mut at = String::new();
+        for part in path.split('/') {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(part);
+            if !self.smgr.dir_exists(&at) {
+                self.smgr.create_dir(&at).map_err(|mut e| {
+                    e.severity = errors::Severity::Panic;
+                    e
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// relmapper.c `relmap_redo`: put the logged map in place.

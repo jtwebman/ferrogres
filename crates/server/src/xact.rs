@@ -1043,6 +1043,7 @@ impl Xact {
             None => std::default::Default::default(),
         };
         if let Some(tx) = self.tx.take() {
+            tx.set_commit_wait(commit_wait(guc));
             let args = storage::twophase::PrepareArgs {
                 gid: &gid,
                 owner,
