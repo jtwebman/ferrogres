@@ -76,6 +76,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::publicationcmds::handles(stmt)
         || crate::subscriptioncmds::handles(stmt)
         || crate::misccmds::handles(stmt)
+        || crate::waitcmd::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -395,6 +396,10 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::misccmds::handles(stmt) {
         return crate::misccmds::run(sql, stmt, ctx);
+    }
+    // WAIT is allowed in read-only transactions (it's how a standby is used)
+    if crate::waitcmd::handles(stmt) {
+        return crate::waitcmd::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;

@@ -102,6 +102,10 @@ pub struct Recovery {
     pub ended: AtomicBool,
     wake: Mutex<bool>,
     cv: Condvar,
+    /// WAIT FOR LSN sleeps here (`xlogwait.c`): replay, the walreceiver's
+    /// write/flush positions and the end of recovery signal it.
+    progress: Mutex<()>,
+    progress_cv: Condvar,
     /// The walreceiver, while one runs.
     pub walrcv: Mutex<Option<WalRcvStatus>>,
     /// The last checkpoint replayed and not yet a restartpoint:
@@ -114,6 +118,20 @@ impl Recovery {
     pub fn wake(&self) {
         *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.cv.notify_all();
+    }
+
+    /// A position WAIT FOR LSN may wait on moved, or recovery ended
+    /// (`WaitLSNWakeup`).
+    pub fn notify_progress(&self) {
+        drop(self.progress.lock().unwrap_or_else(|e| e.into_inner()));
+        self.progress_cv.notify_all();
+    }
+
+    /// Sleep up to `d` until `done()` (checked under the lock, so a
+    /// [`Recovery::notify_progress`] is never missed).
+    pub fn wait_progress(&self, d: Duration, done: impl Fn() -> bool) {
+        let g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.progress_cv.wait_timeout_while(g, d, |_| !done()));
     }
 
     /// Wait up to `d` for [`Recovery::wake`].
@@ -467,6 +485,7 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
             r.end
         };
         rec.replay_end.store(r.end, Ordering::SeqCst);
+        rec.notify_progress();
         if rec.restart.lock().unwrap().is_some() {
             // CheckPointTwoPhase: prepared transactions replayed so far
             // get their state files
@@ -640,6 +659,7 @@ fn end_of_recovery(
     c.buffers.install_wal(wal);
     c.recovery.replay_tli.store(tli, Ordering::SeqCst);
     c.buffers.recovery.store(false, Ordering::SeqCst);
+    c.recovery.notify_progress();
     // the signal files go (stock removes them before the new timeline)
     for f in [STANDBY_SIGNAL, RECOVERY_SIGNAL, PROMOTE_SIGNAL] {
         let _ = smgr.remove_file(f);

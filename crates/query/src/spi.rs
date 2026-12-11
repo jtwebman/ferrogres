@@ -1208,6 +1208,16 @@ impl<'a> Spi<'a> {
             }
             _ => {}
         }
+        if matches!(raw.stmt, Stmt::Wait(_)) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s can only be executed as a top-level statement", "WAIT"
+            )
+            .detail(
+                "WAIT cannot be used within a function, procedure, or DO block.",
+                vec![],
+            ));
+        }
         if !crate::utility::handles_utility(&raw.stmt) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

@@ -506,6 +506,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                         s.last_send = send;
                         s.last_receipt = now();
                     });
+                    rec.notify_progress();
                 }
                 Some(b'k') if d.len() >= 18 => {
                     let (end, send) = (be64(&d, 1), be64(&d, 9) as i64);
@@ -536,6 +537,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
             flushed = written;
             set(&|s| s.flushed = flushed);
             rec.received.store(flushed, Ordering::SeqCst);
+            rec.notify_progress();
             rec.wake();
             reply_now = true;
         }
