@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-5b (PITR), P9-26 (WAIT FOR LSN).
+- In flight: P9-4c (cascading replication, timeline following).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4044,21 +4044,21 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: `PG_TEST_EXTRA=ssl FERRO_TAP_ONLY=ssl scripts/tap.sh` runs all four files to completion; failures each in DEVIATIONS.md.
 
 ### P9-26 WAIT FOR LSN
-- status: doing (p9-26)
+- status: done (query/waitcmd.rs per wait.c/xlogwait.c: standby_replay/write/flush + primary_flush modes, timeout, no_throw, status row, top-level/snapshot errors, promotion error; replay-progress condvar in standby.rs (wakes on replay, walreceiver write/flush, end of recovery); cancel checked every 100 ms (no latch); primary_flush polls. ponytail: no 'holding locks' check. TAP: Cluster.pm wait_for_catchup works; recovery/004 and 012 now fail at cascading (standby_2 streams from standby_1: walsender on a standby doesn't send past its own replay = P9-4c))
 - deps: none
 - owns: crates/query (utility), crates/storage (standby replay position wait), crates/parser if needed
 - do: from P9-5a: PG19's `WAIT FOR LSN 'X/Y' [WITH (timeout ..., no_throw)]` parses but doesn't execute; the PG19 TAP harness (Cluster.pm wait_for_catchup / poll) uses it on standbys, so recovery/004, 012, 033 and likely many more stop there. Implement per upstream src/backend/commands/wait.c + xlogwait.c: wait on the replay position (a condvar the replay loop signals — no polling), errors when not in recovery / promoted mid-wait, timeout, result row.
 - done when: stock test on a ferrogres standby; filtered TAP recovery before/after.
 
 ### P9-4c cascading replication and timeline following
-- status: todo
+- status: doing (p9-4c)
 - deps: none
 - owns: crates/server (walsender on a standby), crates/storage (standby timelines)
 - do: from P9-4b/P9-5a: IDENTIFY_SYSTEM / START_REPLICATION / TIMELINE_HISTORY / BASE_BACKUP served from a standby (walsender reads replayed WAL; backup end point recorded on the standby; recovery/001, 025 take a backup from a standby), a standby following the primary's timeline switch, recovery_target_timeline 'latest' via restore_command history fetch.
 - done when: recovery/001, 025 pass or their failure is another task.
 
 ### P9-5b recovery targets / PITR
-- status: doing (p9-5b)
+- status: done (recovery_target immediate/xid/time/name/lsn + inclusive per recoveryStopsBefore/After, stock log + history-file stop reasons; recovery_target_action pause/promote/shutdown (pause -> shutdown without hot_standby); 'multiple recovery targets', never-reached and before-consistency FATALs, guc check hooks for recovery_target*; recovery_target_timeline current/N/latest, history via restore_command, segments read from the right TLI, new TLI skips archived ones; recovery_min_apply_delay; pg_create_restore_point; restore_command/wal_level=minimal checks; last segment switched+archived at shutdown, archiver at promotion; XLogReportParameters at startup; startup failure removes postmaster.pid; LOG notices from SELECT reach the server log. TAP recovery/003 15/15, 005 3/3, 024 2/2, 045 1/1. Left: pg_wal read before archive in archive recovery (harmless 'invalid magic number' LOG), no 'received promote request' during end-of-recovery pause, hot-standby max_* parameter checks; timeline switch while streaming, WAL page TLI check, .partial at promotion -> P9-4c)
 - deps: none
 - owns: crates/storage (xlogrecovery), crates/query (pg_create_restore_point)
 - do: recovery_target, recovery_target_name/time/xid/lsn, recovery_target_inclusive, recovery_target_action (pause/promote/shutdown), pg_create_restore_point, recovery_min_apply_delay; stock log messages ("recovery stopping before/after ...").
@@ -4116,6 +4116,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-5b: point-in-time recovery: recovery targets + actions, timeline 'latest', pg_create_restore_point; TAP recovery/003 15/15.
+- 2026-12-11 P9-26: WAIT FOR LSN (PG19), so the TAP harness's wait_for_catchup works on our standbys.
 - 2026-12-11 P9-15: synchronous_commit=off with a WAL writer and the clog hint-bit rule, wal_compression pglz/lz4/zstd, wal_sync_method.
 - 2026-12-11 P9-5a: base backups: pg_backup_start/stop, BASE_BACKUP (stock pg_basebackup works), backup_label recovery; TAP pg_basebackup/010 180/188, pg_verifybackup 301/310.
 - 2026-12-11 P9-14: TCP keepalives, client_connection_check_interval (vanished clients release locks), test env hooks gated.
