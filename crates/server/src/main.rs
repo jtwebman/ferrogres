@@ -89,6 +89,9 @@ pub struct Shared {
     pub checkpointing: Mutex<bool>,
     /// A shutdown began: new connections are refused.
     pub shutting_down: AtomicBool,
+    /// An immediate shutdown (SIGQUIT) is under way: sessions tell their
+    /// client (postgres.c quickdie's PMQUIT_FOR_STOP) and end.
+    pub quit: AtomicBool,
     /// LISTEN/NOTIFY inboxes.
     pub hub: Arc<query::NotifyHub>,
     /// Extensions' state shared by all sessions (their shared memory).
@@ -443,6 +446,7 @@ fn start() -> Result<(), PgError> {
         crashed: AtomicBool::new(false),
         checkpointing: Mutex::new(false),
         shutting_down: AtomicBool::new(false),
+        quit: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
         ext_shared: Default::default(),
         stats: Arc::new(query::pgstat::StatsHub::default()),
@@ -668,14 +672,14 @@ fn reload(shared: &Shared) {
 
 /// Immediate shutdown (SIGQUIT): no checkpoint, the next start runs crash
 /// recovery. Sessions just end with the process.
-// ponytail: clients see the connection drop, not quickdie's WARNING
-// "terminating connection due to immediate shutdown command".
 fn immediate_shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) -> ! {
     log_msg("received immediate shutdown request");
     lock.set_status("stopping");
     shared.shutting_down.store(true, Ordering::SeqCst);
     // Nothing reaches the disk from here on (as after a PANIC).
     shared.cluster().smgr.stop();
+    shared.quit.store(true, Ordering::SeqCst);
+    end_sessions(shared);
     for f in socket_files {
         let _ = std::fs::remove_file(f);
     }
@@ -715,6 +719,9 @@ fn startup(
     let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
+    // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
+    // the end of startup, not from the first WAL write
+    cluster.insert_lsn()?;
     let load = |name: &str| CatalogSnapshot::load_with(&cluster, name, libraries.clone());
     let template1 = Arc::new(load("template1")?);
     // restored prepared transactions' SIREAD locks name relations by OID

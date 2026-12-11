@@ -17010,7 +17010,14 @@ fn shutdown_modes() {
             "-c",
             "insert into sd values (1)",
         ]);
+        // (a running client gets quickdie's WARNING)
+        let sl = sleeper(s, "60");
+        out += &poll(s, active, "1", 10);
         out += &format!("immediate stopped: {}\n", pg_ctl_stop(&bin, s, "immediate"));
+        out += &output(sl);
+        // the control file still says in production (StartupXLOG set it)
+        out += &controldata(&bin, &s.dir.join("data"), "Database cluster state");
+        out += "\n";
         start(s, is_stock);
         out += &s.psql(&["-At", "-c", "select a from sd"]);
         let keys = [
@@ -17023,6 +17030,11 @@ fn shutdown_modes() {
         outs.push(out);
     }
     assert!(outs[0].contains("smart stopped: true"), "{}", outs[0]);
+    assert!(
+        outs[0].contains("due to immediate shutdown command") && outs[0].contains("production"),
+        "{}",
+        outs[0]
+    );
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 

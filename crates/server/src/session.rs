@@ -261,6 +261,14 @@ fn in_recovery() -> PgError {
 /// postgres.c quickdie's PMQUIT_FOR_CRASH (sent to the client only), or
 /// ProcessInterrupts' ProcDiePending: how a terminated session ends.
 fn terminated(shared: &Shared) -> PgError {
+    if shared.quit.load(Ordering::SeqCst) {
+        // PMQUIT_FOR_STOP
+        return report!(
+            Warning,
+            sqlstate::ADMIN_SHUTDOWN,
+            "terminating connection due to immediate shutdown command"
+        );
+    }
     if shared.crashed.load(Ordering::SeqCst) {
         return report!(
             Warning,
