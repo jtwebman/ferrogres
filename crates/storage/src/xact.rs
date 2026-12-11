@@ -1935,6 +1935,9 @@ impl Transaction {
             // a commit is flushed first (synchronous_commit on).
             let delay =
                 commit.then(|| (c.delay_checkpoint.read()).unwrap_or_else(|e| e.into_inner()));
+            if commit && pending.is_ok() {
+                pending = crate::injection_point!(c, "commit-before-record");
+            }
             let r = pending
                 .and_then(|_| c.log(&end_record(commit, top, &xids[1..], &rels, None), commit))
                 .and_then(|_| c.clog.set_tree(&c.smgr, &xids, status));

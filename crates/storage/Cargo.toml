@@ -10,5 +10,9 @@ errors = { path = "../errors" }
 types = { path = "../types" }
 ruzstd = "0.9"
 
+[features]
+# named crash-test hooks (injection.rs); off in normal builds
+injection-points = []
+
 [lints]
 workspace = true

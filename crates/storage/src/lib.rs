@@ -68,6 +68,7 @@ pub mod hash;
 pub mod heap;
 pub mod heapam;
 mod heapam_xlog;
+pub mod injection;
 pub mod lmgr;
 pub mod localbuf;
 pub mod multixact;
@@ -151,6 +152,8 @@ pub struct ClusterState {
     pub(crate) relmap_pending: std::sync::Mutex<Vec<relmap::Pending>>,
     /// One map file writer at a time (`RelationMappingLock`).
     pub(crate) relmap_write: std::sync::Mutex<()>,
+    #[cfg(feature = "injection-points")]
+    pub(crate) injection: injection::Points,
     /// The relation lock table ([`lmgr`]).
     pub(crate) locks: lmgr::LockTable,
     /// Serializable transactions' SIREAD locks and rw-conflicts
@@ -243,6 +246,8 @@ impl Cluster {
                 delay_checkpoint: Default::default(),
                 relmap_pending: Default::default(),
                 relmap_write: Default::default(),
+                #[cfg(feature = "injection-points")]
+                injection: Default::default(),
                 locks: Default::default(),
                 predicate: Default::default(),
                 twophase: Default::default(),

@@ -612,6 +612,13 @@ fn log_interrupted(data_dir: &Path, guc: &Guc) {
 /// the data folder) makes the first fsync of that file fail with EIO
 /// ([`storage::Smgr::fail_once`]). Not a setting: only tests set it.
 fn test_faults(c: &Cluster) {
+    // `FERROGRES_TEST_INJECT=name=action,...` (storage::injection)
+    #[cfg(feature = "injection-points")]
+    if let Ok(v) = std::env::var("FERROGRES_TEST_INJECT") {
+        for (n, a) in v.split(',').filter_map(|p| p.split_once('=')) {
+            c.injection_attach(n, a);
+        }
+    }
     if let Ok(path) = std::env::var("FERROGRES_TEST_FAIL_FSYNC") {
         c.smgr.fail_once(&path, true);
     }
