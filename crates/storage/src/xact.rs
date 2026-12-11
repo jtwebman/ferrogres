@@ -310,6 +310,16 @@ impl Cluster {
         self.buffers.with_wal(true, |w, _| Ok(w.insert_lsn()))
     }
 
+    /// `GetXLogWriteRecPtr` (`pg_current_wal_lsn`): the end of the last record.
+    pub fn end_lsn(&self) -> Result<u64> {
+        self.buffers.with_wal(true, |w, _| Ok(w.end_lsn()))
+    }
+
+    /// `RequestXLogSwitch` (`pg_switch_wal`).
+    pub fn switch_wal(&self) -> Result<u64> {
+        self.buffers.with_wal(true, |w, smgr| w.switch(smgr))
+    }
+
     /// `(wal_segment_size, ThisTimeLineID)`.
     pub fn wal_geometry(&self) -> Result<(u64, u32)> {
         self.buffers

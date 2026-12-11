@@ -450,6 +450,9 @@ fn start() -> Result<(), PgError> {
         libraries,
         timer: timer::Timer::start(),
     });
+    let now = std::time::SystemTime::now();
+    query::pgstat::StatsHub::set_time(&shared.stats.conf_load, now);
+    query::pgstat::StatsHub::set_time(&shared.stats.postmaster_start, std::time::SystemTime::now());
     {
         let shared = shared.clone();
         spawn_session(move || checkpointer(&shared));
@@ -657,6 +660,7 @@ fn reload(shared: &Shared) {
         log(&m);
     }
     *shared.guc.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(g);
+    query::pgstat::StatsHub::set_time(&shared.stats.conf_load, std::time::SystemTime::now());
     shared.reloads.fetch_add(1, Ordering::SeqCst);
     // ponytail: no pg_hba.conf/pg_ident.conf yet (P9-2): load_hba() and
     // load_ident() go here ("%s was not reloaded").

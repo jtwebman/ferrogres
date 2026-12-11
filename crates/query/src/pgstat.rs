@@ -413,9 +413,21 @@ pub struct StatsHub {
     // ponytail: grows by one key per dropped object; prune when no session has
     // pending counts if it ever matters.
     dropped: Mutex<HashSet<(Oid, Oid, bool)>>,
+    /// `PgStartTime` and `PgReloadTime` (timestamptz; 0 = unset), set by the server.
+    pub postmaster_start: std::sync::atomic::AtomicI64,
+    pub conf_load: std::sync::atomic::AtomicI64,
 }
 
 impl StatsHub {
+    /// Record `now` (a timestamptz) as the postmaster start or config load time.
+    pub fn set_time(slot: &std::sync::atomic::AtomicI64, now: std::time::SystemTime) {
+        let d = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let t = (d.as_secs() as i64 - 946_684_800) * 1_000_000 + d.subsec_micros() as i64;
+        slot.store(t, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Crash recovery discards all statistics (pgstat.c `pgstat_discard_stats`
     /// from `StartupXLOG` after an unclean shutdown).
     pub fn discard_all(&self) {

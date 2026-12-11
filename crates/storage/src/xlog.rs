@@ -33,6 +33,7 @@ const TAIL_LIMIT: usize = 1 << 20;
 
 // rmgrlist.h
 pub const RM_XLOG_ID: u8 = 0;
+const XLOG_SWITCH: u8 = 0x40;
 pub const RM_XACT_ID: u8 = 1;
 pub const RM_SMGR_ID: u8 = 2;
 pub const RM_CLOG_ID: u8 = 3;
@@ -753,6 +754,33 @@ impl Wal {
     pub fn insert_simple(&mut self, smgr: &Smgr, rec: &Record) -> Result<Lsn> {
         let bytes = assemble(rec, &[], self.redo);
         self.insert(smgr, bytes)
+    }
+
+    /// `RequestXLogSwitch`: an `XLOG_SWITCH` record, then the rest of the
+    /// segment is padding. Returns the end of the record, or the current
+    /// position when already at a segment start (nothing written).
+    pub fn switch(&mut self, smgr: &Smgr) -> Result<Lsn> {
+        let pos = self.insert_pos();
+        if pos.is_multiple_of(self.seg_size) {
+            return Ok(pos);
+        }
+        let start = self.insert_lsn();
+        self.insert_simple(smgr, &Record::new(RM_XLOG_ID, XLOG_SWITCH, 0))?;
+        let end = self.insert_pos();
+        if !end.is_multiple_of(self.seg_size) {
+            let pad = self.seg_size - end % self.seg_size;
+            self.tail.resize(self.tail.len() + pad as usize, 0);
+        }
+        self.flush(smgr)?;
+        let mut ret = start + 24;
+        if start / XLOG_BLCKSZ != ret / XLOG_BLCKSZ {
+            ret += if ret % self.seg_size == ret % XLOG_BLCKSZ {
+                40
+            } else {
+                24
+            };
+        }
+        Ok(ret)
     }
 
     /// `XLogPutNextOid`.

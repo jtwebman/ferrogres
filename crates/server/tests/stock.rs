@@ -11138,6 +11138,55 @@ fn wal_segments_recycled() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-23: pg_switch_wal() returns the end of the switch record (in the segment
+/// it switched from), the next insert is in the next segment, a second
+/// call at a segment start does nothing; pg_postmaster_start_time(),
+/// pg_conf_load_time() and system_user (NULL under trust) answer.
+#[test]
+fn wal_switch_and_server_times() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let qs = [
+        "-At",
+        "-c",
+        "create table sw (a int)",
+        "-c",
+        "insert into sw values (1)",
+        "-c",
+        "select pg_walfile_name(pg_switch_wal()) = pg_walfile_name(pg_current_wal_lsn() - 1)",
+        "-c",
+        "select pg_current_wal_lsn() - (pg_walfile_name_offset(pg_current_wal_lsn())).file_offset = pg_current_wal_lsn()",
+        "-c",
+        "select pg_switch_wal() = pg_current_wal_lsn()",
+        "-c",
+        "insert into sw values (2)",
+        "-c",
+        "select count(*) from sw",
+        "-c",
+        "select pg_postmaster_start_time() <= pg_conf_load_time(), pg_conf_load_time() <= now(), system_user is null",
+    ];
+    let want = stock.psql(&qs);
+    let got = ours.psql(&qs);
+    assert!(!got.contains("ERROR"), "{got}\n--stock--\n{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // the switch record replays: SIGKILL, restart, and the rows (before and
+    // after the switch) are there
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from sw"]), "2\n");
+}
+
 /// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
 /// (rmgr, record and total length, record type), are stock's. Both start
 /// from a clean shutdown, so full-page images fall on the same records.
