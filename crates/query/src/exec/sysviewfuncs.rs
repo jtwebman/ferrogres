@@ -59,131 +59,59 @@ fn pg_config(_: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     rows(kv.iter().map(|(k, v)| vec![text(k), text(v)]).collect())
 }
 
-/// The significant lines of a config file: (line number, tokens), `#`
-/// comments dropped, double quotes removed from tokens.
-fn conf_lines(path: &std::path::Path) -> Vec<(i32, Vec<String>)> {
-    let Ok(s) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (i, line) in s.lines().enumerate() {
-        let (mut toks, mut cur, mut quoted, mut has) = (Vec::new(), String::new(), false, false);
-        for c in line.chars() {
-            match c {
-                '"' => {
-                    quoted = !quoted;
-                    has = true;
-                }
-                '#' if !quoted => break,
-                c if c.is_whitespace() && !quoted => {
-                    if has {
-                        toks.push(std::mem::take(&mut cur));
-                        has = false;
-                    }
-                }
-                c => {
-                    cur.push(c);
-                    has = true;
-                }
-            }
-        }
-        if has {
-            toks.push(cur);
-        }
-        if !toks.is_empty() {
-            out.push((i as i32 + 1, toks));
-        }
-    }
-    out
-}
-
-fn prefix_mask(v6: bool, bits: u32) -> String {
-    if v6 {
-        let m = if bits == 0 {
-            0
-        } else {
-            u128::MAX << (128 - bits)
-        };
-        std::net::Ipv6Addr::from(m).to_string()
-    } else {
-        let m = if bits == 0 {
-            0
-        } else {
-            u32::MAX << (32 - bits)
-        };
-        std::net::Ipv4Addr::from(m).to_string()
-    }
-}
-
-/// `pg_hba_file_rules` (hba.c fill_hba_line).
+/// `pg_hba_file_rules` (hbafuncs.c fill_hba_view).
 fn hba_rules(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
-    let path = cx.env()?.xact.cluster().smgr.root().join("pg_hba.conf");
-    let file = path.display().to_string();
+    let path = cx.env()?.guc.guc().str("hba_file").to_string();
     let mut out = Vec::new();
-    for (line, t) in conf_lines(&path) {
-        let list = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
-        let mut it = t.into_iter();
-        let typ = it.next().unwrap();
-        let local = typ == "local";
-        let (Some(db), Some(user)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let (mut addr, mut mask) = (None, None);
-        if !local {
-            let Some(a) = it.next() else { continue };
-            match a.split_once('/') {
-                Some((ip, bits)) if bits.parse::<u32>().is_ok() => {
-                    let v6 = ip.contains(':');
-                    mask = Some(prefix_mask(v6, bits.parse().unwrap()));
-                    addr = Some(ip.to_string());
-                }
-                _ if a.parse::<std::net::IpAddr>().is_ok() => {
-                    addr = Some(a);
-                    mask = it.next();
-                }
-                _ => addr = Some(a),
-            }
-        }
-        let Some(method) = it.next() else { continue };
-        let opts: Vec<String> = it.collect();
-        out.push(vec![
-            Some(Datum::from_i32(out.len() as i32 + 1)),
+    for (rule, file, line, h, err) in crate::hba::hba_file_rules(&path)? {
+        let names = |t: &[crate::hba::Token]| text_array(t.iter().map(|t| t.s.clone()).collect());
+        let mut row = vec![
+            rule.map(Datum::from_i32),
             text(&file),
             Some(Datum::from_i32(line)),
-            text(&typ),
-            text_array(list(&db))?,
-            text_array(list(&user))?,
-            addr.as_deref().and_then(text),
-            mask.as_deref().and_then(text),
-            text(&method),
-            if opts.is_empty() {
-                None
-            } else {
-                text_array(opts)?
-            },
-            None,
-        ]);
+        ];
+        match h {
+            Some(h) => {
+                let (addr, mask) = h.addr_columns();
+                let opts = h.options();
+                row.extend([
+                    text(h.conntype.name()),
+                    names(&h.databases)?,
+                    names(&h.roles)?,
+                    addr.as_deref().and_then(text),
+                    mask.as_deref().and_then(text),
+                    text(h.method.name()),
+                    if opts.is_empty() {
+                        None
+                    } else {
+                        text_array(opts)?
+                    },
+                ]);
+            }
+            None => row.extend(std::iter::repeat_n(None, 7)),
+        }
+        row.push(err.as_deref().and_then(text));
+        out.push(row);
     }
     rows(out)
 }
 
-/// `pg_ident_file_mappings` (hba.c fill_ident_line).
+/// `pg_ident_file_mappings` (hbafuncs.c fill_ident_view).
 fn ident_mappings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
-    let path = cx.env()?.xact.cluster().smgr.root().join("pg_ident.conf");
-    let file = path.display().to_string();
+    let path = cx.env()?.guc.guc().str("ident_file").to_string();
     let mut out = Vec::new();
-    for (line, t) in conf_lines(&path) {
-        if let [m, sys, pg] = &t[..] {
-            out.push(vec![
-                Some(Datum::from_i32(out.len() as i32 + 1)),
-                text(&file),
-                Some(Datum::from_i32(line)),
-                text(m),
-                text(sys),
-                text(pg),
-                None,
-            ]);
+    for (n, file, line, l, err) in crate::hba::ident_file_mappings(&path)? {
+        let mut row = vec![
+            n.map(Datum::from_i32),
+            text(&file),
+            Some(Datum::from_i32(line)),
+        ];
+        match l {
+            Some(l) => row.extend([text(&l.usermap), text(&l.system_user.s), text(&l.pg_user.s)]),
+            None => row.extend([None, None, None]),
         }
+        row.push(err.as_deref().and_then(text));
+        out.push(row);
     }
     rows(out)
 }

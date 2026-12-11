@@ -90,8 +90,9 @@ mod comment;
 mod constraints;
 mod conversioncmds;
 mod crypt;
-pub use crypt::{PasswordType, get_password_type};
+pub use crypt::{PasswordType, get_password_type, parse_scram_secret, verifies};
 mod extstats_build;
+pub mod hba;
 mod locmds;
 pub mod modules;
 mod notify;
@@ -337,6 +338,9 @@ pub struct Session {
     pub(crate) local_userid_change: Cell<u32>,
     /// The role the session logged in as (`GetAuthenticatedUserId`).
     pub auth_role: Cell<Oid>,
+    /// `SYSTEM_USER`: `auth_method:authn_id` from authentication, `None`
+    /// without an authenticated identity (trust).
+    pub system_user: Option<String>,
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,

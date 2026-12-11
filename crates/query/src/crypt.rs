@@ -35,7 +35,7 @@ fn strtol_all(s: &str) -> bool {
 }
 
 /// matches parse_scram_secret: (iterations, salt, StoredKey)
-fn parse_scram_secret(secret: &str) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+pub fn parse_scram_secret(secret: &str) -> Option<(i32, Vec<u8>, Vec<u8>)> {
     let (scheme, rest) = secret.split_once('$')?;
     let (iters, rest) = rest.split_once(':')?;
     let (salt, rest) = rest.split_once('$')?;

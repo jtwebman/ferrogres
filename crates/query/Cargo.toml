@@ -12,6 +12,7 @@ ext = { path = "../ext" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
 pgclient = { path = "../pgclient" }
+regex = { path = "../regex" }
 storage = { path = "../storage" }
 types = { path = "../types" }
 uca = { path = "../uca" }

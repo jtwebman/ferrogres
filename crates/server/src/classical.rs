@@ -1,6 +1,7 @@
 //! Startup check for classical (not post-quantum safe) crypto (plan.md
-//! "Post-quantum only"; Ferrogres-only, see DEVIATIONS.md). P9-2 (pg_hba md5
-//! lines) and P9-3 (ssl_groups, ssl_min_protocol_version) add a function
+//! "Post-quantum only"; Ferrogres-only, see DEVIATIONS.md). pg_hba.conf
+//! md5 / non-TLS password lines are checked here and at reload (main.rs);
+//! P9-3 (ssl_groups, ssl_min_protocol_version) add a function
 //! to `CHECKS`.
 use catalog::CatalogSnapshot;
 use errors::{PgError, Severity, report, sqlstate};
@@ -8,7 +9,7 @@ use guc::{Guc, Source};
 
 type Check = fn(&Guc, Option<&CatalogSnapshot>) -> Vec<String>;
 
-const CHECKS: &[Check] = &[md5_setting, md5_roles];
+const CHECKS: &[Check] = &[md5_setting, md5_roles, hba_lines];
 
 /// `password_encryption = md5` where it was configured: file and line, or
 /// the command line.
@@ -39,6 +40,30 @@ fn md5_roles(_: &Guc, cat: Option<&CatalogSnapshot>) -> Vec<String> {
         .collect()
 }
 
+/// pg_hba.conf lines with md5, or cleartext `password` outside hostssl
+/// (BACKLOG Q11). A file that doesn't parse lists nothing: loading it
+/// fails anyway.
+fn hba_lines(g: &Guc, _: Option<&CatalogSnapshot>) -> Vec<String> {
+    let lines = query::hba::load_hba(g.str("hba_file"), &mut Vec::new());
+    lines.map_or(vec![], |l| crate::auth::classical_hba_items(&l))
+}
+
+/// The refusal listing `items`, at `severity`.
+pub fn refused(items: Vec<String>, severity: Severity) -> PgError {
+    // FEATURE_NOT_SUPPORTED: the build refuses a feature unless enabled.
+    PgError::new(
+        severity,
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "classical (not post-quantum safe) cryptography is configured and refused",
+        errors::args![],
+    )
+    .detail("%s", errors::args![items.join("\n")])
+    .hint(
+        "Remove these settings, or start the server with ferrogres.allow_classical_crypto = on.",
+        errors::args![],
+    )
+}
+
 /// Refuses to start (FATAL listing every item) unless
 /// `ferrogres.allow_classical_crypto`; with it, one WARNING per item.
 /// `cat` is `None` before recovery (config items only).
@@ -66,16 +91,5 @@ pub fn check(
         }
         return Ok(());
     }
-    // FEATURE_NOT_SUPPORTED: the build refuses a feature unless enabled.
-    Err(PgError::new(
-        Severity::Fatal,
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "classical (not post-quantum safe) cryptography is configured and refused",
-        errors::args![],
-    )
-    .detail("%s", errors::args![items.join("\n")])
-    .hint(
-        "Remove these settings, or start the server with ferrogres.allow_classical_crypto = on.",
-        errors::args![],
-    ))
+    Err(refused(items, Severity::Fatal))
 }
