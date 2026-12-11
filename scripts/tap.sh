@@ -10,7 +10,7 @@
 # initdb/pg_ctl/postgres on PATH, so ferrogres mode copies the stock install into
 # build/tap-install (copies, not symlinks: pg_ctl finds `postgres` next to its resolved
 # path) and replaces `postgres` with a wrapper that execs ferrogres with
-# `-c ferrogres.allow_classical_crypto=on`; `postgres -V` is answered by the stock binary.
+# `-c ferrogres.allow_classical_crypto=on`; `postgres -V/--boot/--single/-C` (initdb, pg_ctl) are answered by the stock binary.
 # Needs IPC::Run (found in ~/perl5/lib/perl5 if not installed system-wide) and the stock
 # build's tmp_install (meson test -C build/pg --suite setup).
 # Env: FERRO_TAP_ONLY (regex on "suite/file", e.g. 'recovery/00[12]|authentication'),
@@ -31,7 +31,7 @@ if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   mv "$inst/bin/postgres" "$inst/bin/postgres.stock"
   cat > "$inst/bin/postgres" <<W
 #!/bin/sh
-case "\${1:-}" in -V|--version) exec "$inst/bin/postgres.stock" "\$@" ;; esac
+case "\${1:-}" in -V|--version|--boot|--single|--check|--describe-config|-C) exec "$inst/bin/postgres.stock" "\$@" ;; esac
 exec "$root/target/release/ferrogres" -c ferrogres.allow_classical_crypto=on "\$@"
 W
   chmod +x "$inst/bin/postgres"
