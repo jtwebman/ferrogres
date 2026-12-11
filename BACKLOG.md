@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340k (postgres_fdw direct modify per member), P8-11c (ext::lang prepare resolver).
+- In flight: P1-340k (postgres_fdw direct modify per member).
 - batch-1210c5 (main 77c10d78): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw, 2012 diff lines), stock binary green (406).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3752,7 +3752,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: no 'plpgsql' string in query/server code except DO's default language; plpgsql stock tests green.
 
 ### P8-11c ext::lang: prepare with a variable resolver and plan introspection
-- status: doing (p8-11c)
+- status: done (Cx::prepare_with(sql, lang::ParseMode{Default,Expr,Assign1-3}, Rc<dyn Resolver>): pre_column_ref/post_column_ref(found)/param_ref/transition_table -> ParamRef{id,typid,typmod,collation}; host keeps the resolver for replans; errors get positions + upstream context lines (spi_error_context); lang::Plan{types, columns, returns_tuples, kind: PlanKind incl. Call{proc,out_args}, tag, simple}; testpl/testpl_only cover every hook. Not added (plpgsql doesn't use them): param_field, coerce_param. Gaps: utility command tags beyond xact/EXPLAIN/SHOW/FETCH/MOVE/DDL/function -> '???' (ponytail SpiPlan::tag); execute_oneshot -> P8-11d; Plan fields not refreshed after replan; P8-11h: plpgsql's resolver must be 'static (Rc over namespace) and drop its own spi_context)
 - deps: none
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
 - do: Cx::prepare variant taking a resolver for column refs (pre/post normal lookup), $n, fields of composite params, unknown-param coercion, transition-table names (today's query::analyze::ParamHooks). Kept plan reports kind (SELECT/DML/utility/xact/CALL + OUT args), command tag, simple-expression flag, column typmods. Only add the API + a test extension using it; plpgsql moves in P8-11h.
@@ -3996,6 +3996,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P8-11c: public ext::lang prepare with a variable resolver + plan introspection (what plpgsql needs).
 - 2026-12-10 P1-340j: postgres_fdw 2119 -> 2012 lines; fixed check option on rows routed to foreign partitions (wrong result) and a 'variable not found' error.
 - 2026-12-10 P8-12: tablesample methods + password check on the public ext API; passwordcheck/tsm_system_* moved to contrib.
 - 2026-12-10 P9-20: fresh transaction_timeout per procedure COMMIT; COPY FROM STDIN timeouts like stock.
