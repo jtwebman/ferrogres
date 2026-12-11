@@ -1842,7 +1842,8 @@ impl Pool {
     /// Write every dirty page and fsync every file written since the last
     /// checkpoint (`BufferSync` + `ProcessSyncRequests`); the WAL must be
     /// flushed already. A failed fsync is a PANIC that stops the WAL.
-    pub(crate) fn write_dirty(&mut self, smgr: &Smgr) -> Result<()> {
+    /// Returns the pages written.
+    pub(crate) fn write_dirty(&mut self, smgr: &Smgr) -> Result<u64> {
         let n = self.write_frames(smgr, &|_: &Tag| true)?;
         lk(&self.sh.counters).writes += n;
         let mut files: Vec<_> = std::mem::take(&mut *lk(&self.sh.unsynced))
@@ -1857,7 +1858,7 @@ impl Pool {
         }
         lk(&self.sh.counters).fsyncs += files.len() as u64;
         // (The sizes stay: an extension made since may not be on disk.)
-        Ok(())
+        Ok(n)
     }
 
     /// Crash recovery's pool (xlogutils.c): `n` frames and no WAL behind
@@ -2603,7 +2604,7 @@ impl Buffers {
     /// fsync every file written since the last checkpoint
     /// (`CheckPointBuffers`: `BufferSync` + `ProcessSyncRequests`). Local
     /// buffers (temporary relations) are left alone.
-    pub fn flush(&self, smgr: &Smgr, _checksums: bool) -> Result<()> {
+    pub fn flush(&self, smgr: &Smgr, _checksums: bool) -> Result<u64> {
         let mut pool = self.lock(&Default::default());
         // WAL before data.
         if self.wal_open() {

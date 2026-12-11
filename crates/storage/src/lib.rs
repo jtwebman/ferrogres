@@ -57,6 +57,7 @@ pub mod brin;
 pub mod buffile;
 pub mod bufmgr;
 pub mod clog;
+pub mod commit_ts;
 pub mod control;
 pub mod dbenc;
 pub mod freespace;
@@ -86,6 +87,7 @@ pub mod twophase;
 pub mod vacuumlazy;
 pub mod xact;
 pub mod xlog;
+pub mod xlogarchive;
 pub mod xlogreader;
 pub mod xlogrecovery;
 
@@ -137,6 +139,8 @@ pub struct ClusterState {
     pub control: ControlFile,
     pub(crate) buffers: bufmgr::Buffers,
     pub(crate) clog: clog::Clog,
+    /// `pg_commit_ts` ([`commit_ts`]).
+    pub commit_ts: commit_ts::CommitTs,
     pub(crate) subtrans: subtrans::Subtrans,
     pub(crate) transam: xact::Transam,
     /// `pg_multixact` ([`multixact`]).
@@ -232,6 +236,10 @@ impl Cluster {
         let transam = xact::Transam::new(control.next_xid, control.next_oid, limits);
         let buffers = bufmgr::Buffers::new(smgr.clone(), &control);
         let multixact = multixact::MultiXact::new(&control);
+        // SetCommitTsLimit(checkPoint.oldestCommitTsXid, newestCommitTsXid)
+        let cp = xlog::CONTROL_CHECKPOINT_COPY;
+        let commit_ts =
+            commit_ts::CommitTs::new(u32_at(&control.raw, cp + 80), u32_at(&control.raw, cp + 84));
         Ok(Cluster {
             io: Default::default(),
             st: std::sync::Arc::new(ClusterState {
@@ -239,6 +247,7 @@ impl Cluster {
                 control,
                 buffers,
                 clog: Default::default(),
+                commit_ts,
                 subtrans: Default::default(),
                 transam,
                 multixact,
@@ -334,6 +343,7 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.truncate_clog(frozen.0, frozen.1)?;
+        self.truncate_commit_ts(frozen.0)?;
         self.truncate_multixact(min_multi.0, min_multi.1)?;
         let w1 = self.set_xid_limit(frozen.0, frozen.1, frozen.2);
         let w2 = self.set_multixact_limit(min_multi.0, min_multi.1, min_multi.2);
@@ -358,7 +368,10 @@ impl Cluster {
             .buffers
             .wal_settings = wal;
         match redo {
-            Some(pool) => c.buffers.adopt(pool),
+            Some((pool, last)) => {
+                c.buffers.adopt(pool);
+                c.commit_ts.set_last(last);
+            }
             None => c.set_shared_buffers(shared_buffers),
         }
         c.restore_twophase(log)?;

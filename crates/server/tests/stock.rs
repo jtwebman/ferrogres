@@ -11270,6 +11270,236 @@ fn wal_switch_and_server_times() {
     assert_eq!(ours.psql(&["-At", "-c", "select count(*) from sw"]), "2\n");
 }
 
+/// P9-24: with `archive_mode = on`, a switched-out segment gets its
+/// `.ready`; a failing `archive_command` is counted in `pg_stat_archiver`
+/// and logged, and checkpoints keep the segment; after a reload with a
+/// working command it is copied, marked `.done` and counted. Also
+/// `pg_stat_checkpointer.buffers_written` counts the checkpoints' writes.
+#[test]
+fn wal_archive_command() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        std::fs::create_dir(s.dir.join("arch")).unwrap();
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "archive_mode = on\narchive_command = 'exit 3'\n";
+        std::fs::write(&conf, c).unwrap();
+        if is_stock {
+            restart(&bin, s, true);
+        } else {
+            // spawn_ours: its log goes to ferro.log
+            let _ = std::fs::remove_file(s.socket());
+            s.child = Some(spawn_ours(s));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !s.socket().exists() {
+                assert!(Instant::now() < deadline, "ferrogres did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let poll = |s: &Server, q: &str, want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.psql(&["-At", "-c", q]) != want {
+            assert!(Instant::now() < deadline, "timed out waiting for {q}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let run = |s: &Server| -> String {
+        let seg = s.psql(&["-At", "-c", "select pg_walfile_name(pg_current_wal_lsn())"]);
+        let seg = seg.trim();
+        let data = s.dir.join("data/pg_wal");
+        let status = |sfx: &str| data.join(format!("archive_status/{seg}{sfx}")).exists();
+        s.psql(&[
+            "-c",
+            "create table ar as select generate_series(1, 10) x",
+            "-c",
+            "select pg_switch_wal()",
+            "-c",
+            "checkpoint",
+            "-c",
+            "insert into ar values (11)",
+            "-c",
+            "select pg_switch_wal()",
+            "-c",
+            "checkpoint",
+        ]);
+        poll(s, "select failed_count > 0 from pg_stat_archiver", "t\n");
+        let mut out = s.psql(&[
+            "-At",
+            "-c",
+            "select buffers_written > 0 from pg_stat_checkpointer",
+            "-c",
+            "select pg_stat_reset_shared('checkpointer')",
+            "-c",
+            "select buffers_written from pg_stat_checkpointer",
+        ]);
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            &format!(
+                "select archived_count, last_failed_wal = '{seg}', last_failed_time is not null, \
+                 last_archived_wal is null from pg_stat_archiver"
+            ),
+        ]);
+        out += &format!(
+            "ready {} done {} kept {}\n",
+            status(".ready"),
+            status(".done"),
+            data.join(seg).exists()
+        );
+        let arch = s.dir.join("arch");
+        let cmd = format!(
+            "ALTER SYSTEM SET archive_command = 'cp %p \"{}/%f\"'",
+            arch.display()
+        );
+        s.psql(&["-c", &cmd, "-c", "select pg_reload_conf()"]);
+        poll(
+            s,
+            &format!("select last_archived_wal >= '{seg}' from pg_stat_archiver"),
+            "t\n",
+        );
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            &format!(
+                "select archived_count > 0, last_archived_wal >= '{seg}', last_archived_time is not null \
+                 from pg_stat_archiver"
+            ),
+            "-c",
+            "select pg_stat_reset_shared('archiver')",
+            "-c",
+            "select archived_count, failed_count, last_archived_wal from pg_stat_archiver",
+        ]);
+        let copied = std::fs::metadata(arch.join(seg)).map(|m| m.len()).ok();
+        out += &format!(
+            "ready {} done {} copied {copied:?}\n",
+            status(".ready"),
+            status(".done")
+        );
+        out
+    };
+    let want = run(&stock);
+    let got = run(&ours);
+    assert!(want.starts_with("t\n\n0\n"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("archive command failed with exit code 3\nDETAIL:  The failed archive command was: exit 3"),
+        "{log}"
+    );
+}
+
+/// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;
+/// on, commits (subtransactions and prepared ones too) get their time in
+/// `pg_commit_ts`, which survives a crash (replayed from the commit
+/// records) and a clean restart.
+#[test]
+fn commit_timestamps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let off = [
+        "-c",
+        "select pg_xact_commit_timestamp('3'::xid)",
+        "-c",
+        "select * from pg_last_committed_xact()",
+    ];
+    let (want, got) = (stock.psql(&off), ours.psql(&off));
+    assert!(want.contains("HINT"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let start_ours = |s: &mut Server| {
+        let _ = std::fs::remove_file(s.socket());
+        s.child = Some(spawn_ours(s));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "track_commit_timestamp = on\nmax_prepared_transactions = 2\n";
+        std::fs::write(&conf, c).unwrap();
+        if is_stock {
+            restart(&bin, s, true);
+        } else {
+            start_ours(s);
+        }
+    }
+    let setup = [
+        "-c",
+        "create table cts (a int)",
+        "-c",
+        "insert into cts values (1)",
+        "-c",
+        "begin; insert into cts values (2); savepoint s; insert into cts values (3); commit",
+        "-c",
+        "begin; insert into cts values (4); prepare transaction 'p'",
+        "-c",
+        "commit prepared 'p'",
+        "-c",
+        "begin; insert into cts values (5); rollback",
+    ];
+    // the times themselves, to compare after the crash
+    let times = "select a, pg_xact_commit_timestamp(xmin) from cts order by a";
+    let check = [
+        "-c",
+        "select a, ts is not null and ts <= now() as ok, \
+         ts = (select pg_xact_commit_timestamp(xmin) from cts where a = 2) as same_as_2, \
+         o.roident from cts, pg_xact_commit_timestamp(xmin) ts, \
+         pg_xact_commit_timestamp_origin(xmin) o order by a",
+        "-c",
+        "select xid = (select max(xmin::text::int)::text::xid from cts), timestamp is not null, roident \
+         from pg_last_committed_xact()",
+        "-c",
+        "select pg_xact_commit_timestamp('2'::xid), * from pg_xact_commit_timestamp_origin('2'::xid)",
+        "-c",
+        "select pg_xact_commit_timestamp('0'::xid)",
+        "-c",
+        "select count(*) > 0 from pg_ls_dir('pg_commit_ts')",
+    ];
+    let mut before = Vec::new();
+    for s in [&stock, &ours] {
+        s.psql(&setup);
+        before.push(s.psql(&["-At", "-c", times]));
+    }
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(want.contains("(4 rows)"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // crash both: the timestamps come back from the commit records
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock, true);
+    start_ours(&mut ours);
+    for (i, s) in [&stock, &ours].into_iter().enumerate() {
+        assert_eq!(s.psql(&["-At", "-c", times]), before[i], "after crash");
+    }
+    // replay sets pg_last_committed_xact too (xact_redo_commit)
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(want == got, "after crash: {}", first_diff(&want, &got));
+    // and after a clean restart (checkpointed pages)
+    stop(&bin, &mut ours);
+    start_ours(&mut ours);
+    assert_eq!(ours.psql(&["-At", "-c", times]), before[1], "after restart");
+}
+
 /// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
 /// (rmgr, record and total length, record type), are stock's. Both start
 /// from a clean shutdown, so full-page images fall on the same records.

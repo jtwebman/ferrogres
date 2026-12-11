@@ -11,6 +11,7 @@ mod classical;
 mod clientenc;
 mod dbcommands;
 mod peer;
+mod pgarch;
 mod session;
 mod signals;
 mod tcop;
@@ -89,6 +90,8 @@ pub struct Shared {
     pub procs: Mutex<std::collections::VecDeque<u32>>,
     /// Held by a checkpoint; `true` once shut down (no more checkpoints).
     pub checkpointing: Mutex<bool>,
+    /// Held by an archiver pass (the thread's, or shutdown's last one).
+    pub archiving: Mutex<()>,
     /// A shutdown began: new connections are refused.
     pub shutting_down: AtomicBool,
     /// An immediate shutdown (SIGQUIT) is under way: sessions tell their
@@ -458,6 +461,15 @@ fn start() -> Result<(), PgError> {
     };
     // Config items only here (fail before recovery); the catalogs after it.
     classical::check(&guc, None, log)?;
+    if pgarch::mode(&guc) != storage::xlogarchive::ARCHIVE_MODE_OFF
+        && guc.enum_str("wal_level") == "minimal"
+    {
+        return Err(report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "WAL archival cannot be enabled when \"wal_level\" is \"minimal\""
+        ));
+    }
     let (hba, ident) = load_auth_files(&guc);
     // postmaster.c: no way to connect without the hba file
     let Some(hba) = hba else {
@@ -489,6 +501,7 @@ fn start() -> Result<(), PgError> {
         db: RwLock::new(catalogs),
         crashed: AtomicBool::new(false),
         checkpointing: Mutex::new(false),
+        archiving: Mutex::new(()),
         shutting_down: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
@@ -515,6 +528,11 @@ fn start() -> Result<(), PgError> {
     {
         let shared = shared.clone();
         spawn_session(move || autovacuum::launcher(shared));
+    }
+    // postmaster.c PgArchStartupAllowed (no standby: archive_mode on or always)
+    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
+        let (shared, dir) = (shared.clone(), data_dir.clone());
+        spawn_session(move || pgarch::archiver(shared, &dir));
     }
 
     let mut threads = Vec::new();
@@ -791,11 +809,13 @@ fn startup(
         wal_keep_size_mb: guc.int("wal_keep_size") as u64,
         completion_target: guc.real("checkpoint_completion_target"),
         recycle: guc.bool("wal_recycle"),
+        archive_mode: pgarch::mode(guc),
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc);
     let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
     // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
     // the end of startup, not from the first WAL write
@@ -1161,6 +1181,9 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
         e.severity = Severity::Log;
         log(&e);
     }
+    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
+        pgarch::last_pass(shared, shared.cluster().smgr.root());
+    }
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
@@ -1183,6 +1206,8 @@ fn checkpointer(shared: &Shared) {
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
     let mut last = Instant::now();
+    // the last archive_timeout switch: when, and the insert LSN after it
+    let mut switched = (Instant::now(), 0);
     loop {
         thread::sleep(Duration::from_secs(1));
         // a reload can change it
@@ -1194,6 +1219,7 @@ fn checkpointer(shared: &Shared) {
             crash(shared, "checkpointer", pid);
             continue;
         }
+        check_archive_timeout(shared, &cluster, &mut switched);
         let requested = cluster.take_checkpoint_request();
         if !requested && last.elapsed() < every {
             continue;
@@ -1204,14 +1230,40 @@ fn checkpointer(shared: &Shared) {
             return;
         }
         match cluster.checkpoint() {
-            Ok(()) if requested => shared.stats.count_checkpoint(),
-            Ok(()) => shared.stats.count_timed_checkpoint(),
+            Ok(n) if requested => shared.stats.count_checkpoint(n),
+            Ok(n) => shared.stats.count_timed_checkpoint(n),
             Err(mut e) => {
                 e.severity = Severity::Log;
                 log(&e);
             }
         }
     }
+}
+
+/// checkpointer.c `CheckArchiveTimeout`: switch to a new segment when
+/// `archive_timeout` passed and WAL was written since the last switch.
+// ponytail: any WAL counts, stock only "important" records (an idle
+// server's checkpoint records don't force a switch there).
+fn check_archive_timeout(shared: &Shared, cluster: &Cluster, switched: &mut (Instant, u64)) {
+    let timeout = shared.guc().int("archive_timeout");
+    if timeout <= 0 || switched.0.elapsed() < Duration::from_secs(timeout as u64) {
+        return;
+    }
+    let Ok(before) = cluster.insert_lsn() else {
+        return;
+    };
+    if before > switched.1
+        && cluster.switch_wal().is_ok()
+        && shared.guc().str("log_min_messages").starts_with("debug")
+    {
+        log(&report!(
+            Debug1,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "write-ahead log switch forced (\"archive_timeout\"=%d)",
+            timeout
+        ));
+    }
+    *switched = (Instant::now(), cluster.insert_lsn().unwrap_or(before));
 }
 
 /// A comma-separated list setting, blanks trimmed, empties dropped.

@@ -611,7 +611,17 @@ fn stat_archiver(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let Some((f, _)) = fixed(cx)? else {
         return empty();
     };
-    one(vec![i8d(0), None, None, i8d(0), None, None, ts(f.reset[0])])
+    let a = &f.archiver;
+    let wal = |s: &str| (!s.is_empty()).then(|| txt(s)).flatten();
+    one(vec![
+        i8d(a.archived_count),
+        wal(&a.last_archived_wal),
+        ts(a.last_archived_time),
+        i8d(a.failed_count),
+        wal(&a.last_failed_wal),
+        ts(a.last_failed_time),
+        ts(f.reset[0]),
+    ])
 }
 
 fn stat_prefetch(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
@@ -954,8 +964,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "pg_stat_get_checkpointer_restartpoints_timed"
         | "pg_stat_get_checkpointer_restartpoints_requested"
         | "pg_stat_get_checkpointer_restartpoints_performed"
-        | "pg_stat_get_checkpointer_buffers_written"
         | "pg_stat_get_checkpointer_slru_written" => Scalar(zero_i64),
+        "pg_stat_get_checkpointer_buffers_written" => {
+            Scalar(|cx, _| fixed_scalar(cx, |f| Datum::from_i64(f.ckpt_buffers_written)))
+        }
         "pg_stat_get_checkpointer_write_time" | "pg_stat_get_checkpointer_sync_time" => {
             Scalar(zero_f64)
         }

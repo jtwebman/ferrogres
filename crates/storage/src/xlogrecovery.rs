@@ -44,6 +44,7 @@ pub struct Redo<'a> {
     pub smgr: &'a Smgr,
     pool: Pool,
     pub clog: Clog,
+    commit_ts: crate::commit_ts::CommitTs,
     /// `TransamVariables->nextXid` (full) and `nextOid`.
     pub next_xid: u64,
     pub next_oid: u32,
@@ -74,6 +75,10 @@ impl<'a> Redo<'a> {
             smgr,
             pool: Pool::for_redo(smgr, nbuffers, control.data_checksum_version > 0),
             clog: Clog::default(),
+            commit_ts: crate::commit_ts::CommitTs::new(
+                u32_at(&control.raw, xlog::CONTROL_CHECKPOINT_COPY + 80),
+                u32_at(&control.raw, xlog::CONTROL_CHECKPOINT_COPY + 84),
+            ),
             next_xid: control.next_xid,
             next_oid: control.next_oid,
             mxact: Default::default(),
@@ -258,6 +263,7 @@ impl<'a> Redo<'a> {
     fn finish(&mut self) -> Result<()> {
         self.pool.write_dirty(self.smgr)?;
         self.mxact.flush(self.smgr)?;
+        self.commit_ts.flush(self.smgr)?;
         self.clog.flush(self.smgr)
     }
 
@@ -292,6 +298,7 @@ impl<'a> Redo<'a> {
             xlog::RM_XACT_ID => self.xact_redo(r)?,
             xlog::RM_SMGR_ID => self.smgr_redo(r)?,
             xlog::RM_CLOG_ID => self.clog_redo(r),
+            xlog::RM_COMMIT_TS_ID => self.commit_ts_redo(r)?,
             xlog::RM_DBASE_ID => self.dbase_redo(r)?,
             xlog::RM_MULTIXACT_ID => {
                 let next_xid = &mut self.next_xid;
@@ -411,6 +418,12 @@ impl<'a> Redo<'a> {
                     i(16),
                     m[25] as u32,
                 ]);
+                // CommitTsParameterChange
+                if m[25] != 0 {
+                    self.commit_ts.activate(self.smgr, self.next_xid as u32)?;
+                } else if self.commit_ts.active() {
+                    self.commit_ts.deactivate(self.smgr);
+                }
             }
             // NOOP, SWITCH, BACKUP_END, RESTORE_POINT,
             // FPW_CHANGE, END_OF_RECOVERY, ASSIGN_LSN, OVERWRITE_CONTRECORD,
@@ -495,6 +508,11 @@ impl<'a> Redo<'a> {
         } else {
             XidStatus::Aborted
         };
+        if status == XidStatus::Committed {
+            // xact_redo_commit's TransactionTreeSetCommitTsData (origin: none)
+            let ts = i64::from_le_bytes(m[..8].try_into().unwrap());
+            self.commit_ts.set_tree(self.smgr, &xids, ts, 0);
+        }
         self.clog.set_tree(self.smgr, &xids, status)?;
         for rel in rels {
             self.drop_rel(rel)?;
@@ -600,6 +618,25 @@ impl<'a> Redo<'a> {
             self.pool.redo_frame(&(rel, Fork::Vm, blk), true);
         }
         self.truncate(rel, Fork::Vm, blk + 1)
+    }
+
+    /// commit_ts.c `commit_ts_redo`.
+    fn commit_ts_redo(&mut self, r: &Rec) -> Result<bool> {
+        let pageno = u64_at(&r.main, 0);
+        match r.op() {
+            crate::commit_ts::ZEROPAGE => {
+                self.commit_ts.redo_zero_page(self.smgr, pageno as u32)?
+            }
+            // xl_commit_ts_truncate {pageno int64, oldestXid}
+            crate::commit_ts::TRUNCATE => {
+                self.commit_ts.advance_oldest(u32_at(&r.main, 8));
+                if let Err(e) = self.commit_ts.truncate(self.smgr, pageno, pageno) {
+                    self.warnings.push(e);
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// clog.c `clog_redo`.
@@ -729,14 +766,15 @@ fn io_error(path: &str, e: &std::io::Error) -> PgError {
 
 /// Recover the folder if `pg_control` says it wasn't shut down cleanly:
 /// LOG messages go to `log`. Afterwards it reads as cleanly shut down.
-/// Returns the pool replay went through, if it ran, for the server to
+/// Returns the pool replay went through, if it ran, and the last commit
+/// replayed (`xidLastCommit` stays in shared memory), for the server to
 /// take over ([`crate::bufmgr::Buffers::adopt`]).
 pub fn recover(
     smgr: &Smgr,
     settings: xlog::WalSettings,
     nbuffers: usize,
     log: &mut dyn FnMut(PgError),
-) -> Result<Option<Pool>> {
+) -> Result<Option<(Pool, crate::commit_ts::LastCommit)>> {
     let control = ControlFile::read(smgr)?;
     if control.state == crate::control::DbState::Shutdowned {
         return Ok(None);
@@ -771,6 +809,10 @@ pub fn recover(
         }
     };
     let mut redo = Redo::new(smgr, &control, nbuffers);
+    // StartupCommitTs
+    if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
+        redo.commit_ts.activate(smgr, redo.next_xid as u32)?;
+    }
     // restoreTwoPhaseData
     let clog = &redo.clog;
     let states = crate::twophase::read_dir(
@@ -888,6 +930,7 @@ pub fn recover(
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
     wal.set_oldest_xid(redo.oldest_xid.0, redo.oldest_xid.1);
+    wal.set_commit_ts(redo.commit_ts.limits());
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
-    Ok(Some(redo.pool))
+    Ok(Some((redo.pool, redo.commit_ts.last())))
 }

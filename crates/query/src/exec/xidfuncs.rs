@@ -1,6 +1,7 @@
 //! `pg_current_xact_id`, `pg_current_xact_id_if_assigned`,
 //! `pg_current_snapshot`, `pg_snapshot_xip`, `pg_xact_status` and the
-//! `txid_*` names for them (src/backend/utils/adt/xid8funcs.c). The
+//! `txid_*` names for them (src/backend/utils/adt/xid8funcs.c), and the
+//! commit timestamp functions (commit_ts.c). The
 //! snapshot's xmin/xmax/visibility functions are in `types::builtins`.
 
 use super::funcs::{FnCx, Native};
@@ -109,6 +110,37 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 "aborted"
             };
             Ok(Some(Datum::from_bytes(s.as_bytes())))
+        }),
+        // commit_ts.c
+        "pg_xact_commit_timestamp" => Scalar(|cx, a| {
+            let c = xact(cx)?.cluster();
+            let xid = a[0].as_ref().unwrap().as_oid();
+            Ok(c.commit_ts.get(&c.smgr, xid)?.map(|t| Datum::from_i64(t.0)))
+        }),
+        "pg_xact_commit_timestamp_origin" => Set(|cx, a| {
+            let c = xact(cx)?.cluster();
+            let xid = a[0].as_ref().unwrap().as_oid();
+            let row = match c.commit_ts.get(&c.smgr, xid)? {
+                Some((ts, node)) => vec![
+                    Some(Datum::from_i64(ts)),
+                    Some(Datum::from_oid(node as u32)),
+                ],
+                None => vec![None, None],
+            };
+            Ok(Box::new(std::iter::once(Ok(row))))
+        }),
+        "pg_last_committed_xact" => Set(|cx, _| {
+            let (xid, ts, node) = xact(cx)?.cluster().commit_ts.latest()?;
+            let row = if xid >= 3 {
+                vec![
+                    Some(Datum::from_oid(xid)),
+                    Some(Datum::from_i64(ts)),
+                    Some(Datum::from_oid(node as u32)),
+                ]
+            } else {
+                vec![None, None, None]
+            };
+            Ok(Box::new(std::iter::once(Ok(row))))
         }),
         _ => return None,
     })

@@ -16,6 +16,7 @@
 //! [`crate::xlogrecovery`].
 
 use crate::control::{self, CONTROL_DATA_SIZE, CRC_OFFSET};
+use crate::xlogarchive;
 use crate::{BLCKSZ, Fork, Oid, RelFileLocator, Smgr, crc32c_parts, u16_at, u32_at, u64_at};
 use errors::{PgError, Result, error, sqlstate};
 
@@ -34,9 +35,11 @@ const TAIL_LIMIT: usize = 1 << 20;
 // rmgrlist.h
 pub const RM_XLOG_ID: u8 = 0;
 const XLOG_SWITCH: u8 = 0x40;
+const XLOG_PARAMETER_CHANGE: u8 = 0x60;
 pub const RM_XACT_ID: u8 = 1;
 pub const RM_SMGR_ID: u8 = 2;
 pub const RM_CLOG_ID: u8 = 3;
+pub const RM_COMMIT_TS_ID: u8 = 5;
 pub const RM_DBASE_ID: u8 = 4;
 pub const RM_MULTIXACT_ID: u8 = 6;
 pub const RM_RELMAP_ID: u8 = 7;
@@ -112,7 +115,9 @@ pub const MAX_BLOCKS: usize = 33;
 /// `sizeof(CheckPoint)`.
 const SIZEOF_CHECKPOINT: usize = 96;
 /// `offsetof(ControlFileData, checkPointCopy)`.
-const CONTROL_CHECKPOINT_COPY: usize = 40;
+pub(crate) const CONTROL_CHECKPOINT_COPY: usize = 40;
+/// `ControlFileData.track_commit_timestamp`.
+pub(crate) const CONTROL_TRACK_COMMIT_TS: usize = 208;
 pub const PG_CONTROL_FILE_SIZE: usize = 8192;
 
 pub const DB_SHUTDOWNED: u32 = 1;
@@ -364,6 +369,8 @@ pub struct WalSettings {
     pub wal_keep_size_mb: u64,
     pub completion_target: f64,
     pub recycle: bool,
+    /// `archive_mode` ([`crate::xlogarchive::ARCHIVE_MODE_OFF`] ...).
+    pub archive_mode: u8,
 }
 
 impl Default for WalSettings {
@@ -374,6 +381,7 @@ impl Default for WalSettings {
             wal_keep_size_mb: 0,
             completion_target: 0.9,
             recycle: true,
+            archive_mode: 0,
         }
     }
 }
@@ -704,14 +712,21 @@ impl Wal {
             }
             smgr.write_at(&path, pos % self.seg_size, &data[off..off + n])?;
             if !self.unsynced.contains(&path) {
-                self.unsynced.push(path);
+                self.unsynced.push(path.clone());
             }
             off += n;
-            // matches xlog.c XLogWrite: a filled segment may call for a
-            // checkpoint (XLogCheckpointNeeded).
-            if (pos + n as u64).is_multiple_of(self.seg_size)
-                && seg + 1 >= self.redo / self.seg_size + self.checkpoint_segments()
-            {
+            if !(pos + n as u64).is_multiple_of(self.seg_size) {
+                continue;
+            }
+            // matches xlog.c XLogWrite: a finished segment is fsynced at
+            // once, marked for the archiver (XLogArchiveNotifySeg) and may
+            // call for a checkpoint (XLogCheckpointNeeded).
+            if self.settings.archive_mode != xlogarchive::ARCHIVE_MODE_OFF {
+                smgr.sync(&path)?;
+                self.unsynced.retain(|p| *p != path);
+                xlogarchive::notify(smgr, &self.seg_name(self.tli, seg));
+            }
+            if seg + 1 >= self.redo / self.seg_size + self.checkpoint_segments() {
                 self.checkpoint_wanted = true;
             }
         }
@@ -805,6 +820,32 @@ impl Wal {
         let cp = &mut self.checkpoint;
         cp[56..60].copy_from_slice(&xid.to_le_bytes());
         cp[60..64].copy_from_slice(&db.to_le_bytes());
+    }
+
+    /// xlog.c `XLogReportParameters` for a changed `track_commit_timestamp`
+    /// (the other settings as `pg_control` has them).
+    pub(crate) fn report_track_commit_ts(&mut self, smgr: &Smgr, on: bool) -> Result<()> {
+        let c = &self.control;
+        // xl_parameter_change {MaxConnections, max_worker_processes,
+        // max_wal_senders, max_prepared_xacts, max_locks_per_xact,
+        // wal_level, wal_log_hints, track_commit_timestamp}
+        let mut r = Record::new(RM_XLOG_ID, XLOG_PARAMETER_CHANGE, 0);
+        for at in [188, 192, 196, 200, 204, 180] {
+            r.main.u32(u32_at(c, at));
+        }
+        r.main.u8(c[184]).u8(on as u8);
+        self.insert_simple(smgr, &r)?;
+        self.flush(smgr)?;
+        self.control[CONTROL_TRACK_COMMIT_TS] = on as u8;
+        let state = u32_at(&self.control, 16);
+        self.set_state(smgr, state)
+    }
+
+    /// `oldestCommitTsXid` / `newestCommitTsXid` the next checkpoint carries.
+    pub(crate) fn set_commit_ts(&mut self, (oldest, newest): (u32, u32)) {
+        let cp = &mut self.checkpoint;
+        cp[80..84].copy_from_slice(&oldest.to_le_bytes());
+        cp[84..88].copy_from_slice(&newest.to_le_bytes());
     }
 
     /// The multixact counters the next checkpoint carries (replayed ones).
@@ -921,6 +962,9 @@ impl Wal {
             if !is_seg || name[8..] > lastoff[8..] {
                 continue;
             }
+            if !xlogarchive::check_done(smgr, &name, self.settings.archive_mode) {
+                continue;
+            }
             let path = format!("pg_wal/{name}");
             changed = true;
             if self.settings.recycle
@@ -932,6 +976,7 @@ impl Wal {
             } else {
                 let _ = smgr.remove_file(&path);
             }
+            xlogarchive::cleanup(smgr, &name);
         }
         if changed {
             let _ = smgr.sync("pg_wal");
