@@ -32,6 +32,17 @@ fn name_arg(d: &Option<Datum>) -> String {
 /// `LoadOutputPlugin`: the plugin library `name`'s `_PG_output_plugin_init`,
 /// if `output_plugin_libraries` (when set) names it.
 fn output_plugin(io: &IoCx, name: &str) -> Result<&'static dyn dec::OutputPlugin> {
+    // StartupDecodingContext: REPACK (CONCURRENTLY) decodes without a plugin
+    if name == "pgrepack" {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "unsupported use of logical decoding plugin \"%s\"", "pgrepack"
+        )
+        .detail(
+            "This plugin can only be used by %s.",
+            errors::args!["REPACK (CONCURRENTLY)"],
+        ));
+    }
     let cat = io.cat;
     let allowed = (io.env)
         .and_then(|e| e.guc.guc().show_opt("output_plugin_libraries"))
@@ -90,7 +101,7 @@ fn cb_error(
 }
 
 /// A WAL reader over the server's timeline and those before it.
-fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
+pub(crate) fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
     let mut r = storage::xlogreader::Reader::new(&c.smgr, &c.control);
     let (_, tli, _, _) = c.wal_flush_info()?;
     r.set_timelines(storage::standby::expected_tles(&c.smgr, tli));

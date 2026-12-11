@@ -2291,6 +2291,200 @@ fn rewrite_keeps_headers() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-19: REPACK (CONCURRENTLY): the copy (heap and index order, every
+/// row with the REPACK's xmin, indexes intact, a new relfilenode, no slot
+/// left); changes another session makes while REPACK waits for its
+/// AccessExclusiveLock (insert, update, key change, delete, TOAST values
+/// new / unchanged / replaced, a rolled back subtransaction) end up in the
+/// new table, and an insert queued behind the lock goes to it; the error
+/// cases. Same replies as stock. Then ours is SIGKILLed while REPACK waits
+/// for its lock: after recovery the table is as before, with no slot.
+#[test]
+fn repack_concurrently() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let checks: &[&'static str] = &[
+        "select (select relfilenode from rp_saved) <> relfilenode from pg_class where relname = 'rp'",
+        "select bt_index_check('rp_pkey', true), bt_index_check('rp_w', true)",
+        "select count(*) from pg_replication_slots",
+        "select relpages > 0, reltuples from pg_class where relname = 'rp'",
+    ];
+    let mut steps: Vec<(usize, Lk)> = vec![
+        (0, Run("create extension amcheck")),
+        (
+            0,
+            Run(
+                "create table rp (id int primary key, v text, w int) with (autovacuum_enabled = off)",
+            ),
+        ),
+        (0, Run("create index rp_w on rp (w)")),
+        (
+            0,
+            Run("insert into rp select g, 'v' || g, g % 7 from generate_series(1, 300) g"),
+        ),
+        (
+            0,
+            Run(
+                "update rp set v = (select string_agg(md5(g::text), '') from generate_series(1, 300) g) \
+                 where id in (10, 20)",
+            ),
+        ),
+        (0, Run("delete from rp where id % 5 = 0 and id > 100")),
+        (0, Run("update rp set w = w + 100 where id % 11 = 0")),
+        (
+            0,
+            Run("create table rp_saved as select relfilenode from pg_class where relname = 'rp'"),
+        ),
+        (0, Run("repack (concurrently) rp")),
+        (
+            0,
+            Run("select count(distinct xmin::text), count(*) from rp"),
+        ),
+        (
+            0,
+            Run("select string_agg(id::text, ',' order by ctid) from rp"),
+        ),
+    ];
+    steps.extend(checks.iter().map(|&q| (0, Run(q))));
+    steps.extend([
+        (0, Run("repack (concurrently) rp using index rp_w")),
+        (
+            0,
+            Run("select string_agg(w::text, ',' order by ctid) from rp"),
+        ),
+        (
+            0,
+            Run("select indisclustered from pg_index where indexrelid = 'rp_w'::regclass"),
+        ),
+        (0, Run("truncate rp_saved")),
+        (
+            0,
+            Run("insert into rp_saved select relfilenode from pg_class where relname = 'rp'"),
+        ),
+        // changes while REPACK waits for its AccessExclusiveLock
+        (1, Run("begin")),
+        (1, Run("select count(*) from rp")),
+        (0, Blocks("repack (concurrently) rp")),
+        (1, Run("insert into rp values (1001, 'new', 1)")),
+        (1, Run("update rp set v = 'upd' where id = 2")),
+        (1, Run("update rp set id = 2003 where id = 3")),
+        (1, Run("delete from rp where id = 6")),
+        (1, Run("update rp set w = 55 where id = 10")),
+        (
+            1,
+            Run(
+                "insert into rp select 1002, string_agg(md5(g::text), ''), 2 \
+                 from generate_series(1, 300) g",
+            ),
+        ),
+        (1, Run("update rp set v = 'small' where id = 20")),
+        (1, Run("savepoint s")),
+        (1, Run("insert into rp values (1003, 'rolled back', 3)")),
+        (1, Run("rollback to s")),
+        (2, Blocks("insert into rp values (3003, 'late', 3)")),
+        (0, Pending),
+        (1, Run("commit")),
+        (0, Await),
+        (2, Await),
+        (
+            0,
+            Run("select id, left(v, 10), length(v), w from rp order by id"),
+        ),
+        (0, Run("set enable_seqscan = off")),
+        (
+            0,
+            Run("select id, w, length(v) from rp where w in (2, 55) order by id"),
+        ),
+        (
+            0,
+            Run("select id, v from rp where id in (2003, 3, 6, 3003)"),
+        ),
+        (0, Run("reset enable_seqscan")),
+    ]);
+    steps.extend(checks.iter().map(|&q| (0, Run(q))));
+    steps.extend([
+        // the plain command keeps the xmins
+        (0, Run("repack (analyze) rp using index rp_pkey")),
+        (
+            0,
+            Run("select string_agg(id::text, ',' order by ctid), count(distinct xmin::text) from rp"),
+        ),
+        (
+            0,
+            Run("select bt_index_check('rp_pkey', true), bt_index_check('rp_w', true)"),
+        ),
+        // error cases
+        (0, Run("begin")),
+        (0, Run("repack (concurrently) rp")),
+        (0, Run("rollback")),
+        (0, Run("repack (concurrently)")),
+        (0, Run("repack (concurrently) pg_class")),
+        (
+            0,
+            Run("create table rp_part (a int) partition by range (a)"),
+        ),
+        (0, Run("repack (concurrently) rp_part")),
+        (0, Run("create table rp_nokey (a int)")),
+        (0, Run("repack (concurrently) rp_nokey")),
+        (0, Run("alter table rp_nokey replica identity full")),
+        (0, Run("repack (concurrently) rp_nokey")),
+        (0, Run("create temp table rp_temp (a int primary key)")),
+        (0, Run("repack (concurrently) rp_temp")),
+        (0, Run("create materialized view rp_mv as select 1 as a")),
+        (0, Run("repack (concurrently) rp_mv")),
+        (0, Run("cluster (concurrently) rp")),
+        (
+            0,
+            Run("select pg_create_logical_replication_slot('s_repack', 'pgrepack')"),
+        ),
+        (0, Run("select count(*) from pg_replication_slots")),
+    ]);
+    let (stock, mut ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, &steps), lock_steps(&ours, 3, &steps));
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+    assert!(
+        a.iter().any(|l| l.starts_with("row: \"2003\""))
+            && a.iter().any(|l| l.starts_with("row: \"3003\""))
+            && !a.iter().any(|l| l.starts_with("row: \"1003\"")),
+        "{}",
+        a.join("\n")
+    );
+    // SIGKILL while REPACK waits for its lock (copy and indexes done)
+    let before = "select count(*), sum(id), sum(length(v)), sum(w) from rp;\n\
+                  select relfilenode from pg_class where relname = 'rp';\n";
+    let want = psql_sql(&ours, "rp.sql", before);
+    let mut holder = difftest::Session::connect(config(&ours)).unwrap();
+    holder.run("begin", None, false, false);
+    holder.run("select count(*) from rp", None, false, false);
+    let cfg = config(&ours);
+    let repack = std::thread::spawn(move || {
+        let mut s = difftest::Session::connect(cfg).unwrap();
+        s.run("repack (concurrently) rp", None, false, false);
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(holder);
+    repack.join().unwrap();
+    restart(&bin, &mut ours, false);
+    let got = psql_sql(&ours, "rp.sql", before);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let after = psql_sql(
+        &ours,
+        "rp2.sql",
+        "select count(*) from pg_replication_slots;\n\
+         select bt_index_check('rp_pkey', true), bt_index_check('rp_w', true);\n\
+         repack (concurrently) rp;\n\
+         select count(*) from pg_replication_slots;\n",
+    );
+    assert!(!after.contains("ERROR"), "{after}");
+    assert_eq!(after.matches(" 0\n").count(), 2, "{after}");
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

@@ -711,6 +711,9 @@ pub struct Decoder {
     pub stats: Stats,
     /// `fast_forward`: only the snapshot builder runs (no changes kept).
     pub fast_forward: bool,
+    /// Only these relation files' changes are kept (REPACK (CONCURRENTLY):
+    /// the table and its TOAST table, `change_useless_for_repack`).
+    pub only: Option<Vec<Oid>>,
 }
 
 /// `DecodeXLogTuple`: `xl_heap_header` + data to a whole heap tuple.
@@ -785,6 +788,20 @@ impl Decoder {
             state: self.builder.serialize(),
             catalog_xmin: self.builder.xmin,
         });
+    }
+
+    /// `SnapBuildInitialSnapshot`: once consistent, what committed before
+    /// the record just processed (REPACK (CONCURRENTLY) copies the table
+    /// as of then; later commits are decoded).
+    pub fn initial_snapshot(&self) -> HistoricSnapshot {
+        let b = &self.builder;
+        HistoricSnapshot {
+            xmin: b.xmin,
+            committed: b.committed.iter().map(|&(x, _)| x).collect(),
+            own: HashSet::new(),
+            curcid: 0,
+            tuplecids: Arc::default(),
+        }
     }
 
     /// The catalog snapshot for change `q` of committed `txn` at command
@@ -1024,7 +1041,9 @@ impl Decoder {
     }
 
     fn mine(&self, rel: &RelFileLocator) -> bool {
-        rel.db == self.db && rel.rel >= crate::xact::FIRST_NORMAL_OBJECT_ID
+        rel.db == self.db
+            && rel.rel >= crate::xact::FIRST_NORMAL_OBJECT_ID
+            && self.only.as_ref().is_none_or(|o| o.contains(&rel.rel))
     }
 
     fn heap(&mut self, r: &Rec) {
