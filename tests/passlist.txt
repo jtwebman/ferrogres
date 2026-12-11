@@ -104,6 +104,7 @@ int2
 int4
 int8
 interval
+join
 join_hash
 json
 json_encoding
