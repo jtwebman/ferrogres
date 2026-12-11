@@ -1286,7 +1286,9 @@ fn concat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let mut out = String::new();
     for (v, t) in a.iter().zip(&types) {
         if let Some(v) = v {
-            out.push_str(&typeio::output(cx.io, *t, v)?);
+            let s = typeio::output(cx.io, *t, v)?;
+            types::array::enlarge_string_info(out.len(), s.len())?;
+            out.push_str(&s);
         }
     }
     Ok(Some(text(out.into_bytes())))
@@ -1305,6 +1307,15 @@ fn concat_ws(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         }
     }
     let sep = String::from_utf8_lossy(sep.as_bytes());
+    let mut len = 0;
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            types::array::enlarge_string_info(len, sep.len())?;
+            len += sep.len();
+        }
+        types::array::enlarge_string_info(len, p.len())?;
+        len += p.len();
+    }
     Ok(Some(text(parts.join(&sep).into_bytes())))
 }
 

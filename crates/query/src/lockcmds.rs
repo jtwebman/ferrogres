@@ -185,8 +185,23 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<(
                 } else {
                     lmgr::ACCESS_SHARE
                 };
-                // parse_node.c pcb_error_callback (not for a cancel)
-                lock_rel_inh(ctx, relid, inh, mode).map_err(|e| match cx {
+                // parse_node.c pcb_error_callback (not for a cancel); its
+                // position also goes on the log_lock_waits lines
+                let pos = cx.and_then(|cx| {
+                    let opened = cx.opened.borrow();
+                    let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);
+                    let dummy = errors::PgError::new(
+                        errors::Severity::Log,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "",
+                        vec![],
+                    );
+                    cx.pos(dummy, at).position
+                });
+                ctx.xact.set_wait_position(pos);
+                let locked = lock_rel_inh(ctx, relid, inh, mode);
+                ctx.xact.set_wait_position(None);
+                locked.map_err(|e| match cx {
                     Some(cx) if e.code != sqlstate::QUERY_CANCELED => {
                         let opened = cx.opened.borrow();
                         let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);

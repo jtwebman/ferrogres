@@ -503,6 +503,13 @@ impl Guc {
         value: Option<&str>,
         superuser: bool,
     ) -> Result<(), PgError> {
+        // matches src/backend/utils/misc/guc.c AlterSystemSetConfigFile
+        if !self.bool("allow_alter_system") {
+            return Err(errors::error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "ALTER SYSTEM is not allowed in this environment"
+            ));
+        }
         if !superuser {
             return Err(match name {
                 None => errors::error!(

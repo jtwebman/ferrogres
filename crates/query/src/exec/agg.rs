@@ -843,7 +843,9 @@ impl AggRun {
                 if let Some(x) = &a[0] {
                     let d = a[1].as_ref().map_or(&[][..], |d| d.as_bytes());
                     let (buf, _) = s.get_or_insert_with(|| (Vec::new(), d.len()));
+                    types::array::enlarge_string_info(buf.len(), d.len())?;
                     buf.extend_from_slice(d);
+                    types::array::enlarge_string_info(buf.len(), x.as_bytes().len())?;
                     buf.extend_from_slice(x.as_bytes());
                 }
             }
@@ -1125,7 +1127,10 @@ impl AggRun {
                 let cur = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
                 match s {
                     None => *s = Some((b[4..].to_vec(), cur)),
-                    Some((buf, _)) => buf.extend_from_slice(&b[4..]),
+                    Some((buf, _)) => {
+                        types::array::enlarge_string_info(buf.len(), b.len() - 4)?;
+                        buf.extend_from_slice(&b[4..])
+                    }
                 }
             }
             State::Arr(st) => {

@@ -1796,7 +1796,7 @@ impl<'f> Estate<'f> {
                         rc
                     }
                     Err(e) => {
-                        let e = self.annotate(e);
+                        let mut e = self.annotate(e);
                         self.frame.text.set(Some("during exception cleanup"));
                         self.in_stmt(Sql::None, |s| s.cx.rollback_subxact(sub))?;
                         let Some(handler) = ex
@@ -1807,6 +1807,9 @@ impl<'f> Estate<'f> {
                             return Err(e);
                         };
                         self.frame.annotated.set(false);
+                        if e.code == sqlstate::QUERY_CANCELED && self.cx.cancel_caught() {
+                            e.message = Msg::new("canceling statement due to statement timeout");
+                        }
                         let state = String::from_utf8_lossy(&e.code.0).into_owned();
                         let msg = e.message.render();
                         if let Val::Scalar { value, .. } = &mut self.vals[ex.sqlstate_varno] {

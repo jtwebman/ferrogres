@@ -1844,6 +1844,12 @@ impl ext::Cx for ExtCx<'_, '_> {
         self.env().is_ok_and(|e| e.read_only)
     }
 
+    fn cancel_caught(&self) -> bool {
+        (self.env().ok())
+            .and_then(|env| env.session.xact_end.as_ref().map(|end| end.cancel_caught()))
+            .unwrap_or(false)
+    }
+
     fn check_for_interrupts(&self) -> ext::Result<()> {
         match self.env() {
             Ok(e) if e.cancel.load(std::sync::atomic::Ordering::Relaxed) => Err(ext::error!(

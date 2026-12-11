@@ -20625,6 +20625,361 @@ fn config_reload() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P9-9b: SIGHUP settings changed by ALTER SYSTEM + pg_reload_conf() take
+/// effect in running sessions and background threads, as in stock:
+/// allow_alter_system, log_line_prefix (a session's next message),
+/// autovacuum_naptime and thresholds (the launcher was asleep for an
+/// hour), archive_command (the archiver retried a failing command),
+/// max_wal_size (a WAL-volume checkpoint appears).
+#[test]
+fn reload_sighup_gucs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "autovacuum_naptime = 3600\nlog_checkpoints = on\narchive_mode = on\n\
+             archive_command = 'false'\nautovacuum_vacuum_threshold = 100000\n\
+             log_min_messages = log\n",
+        );
+        let arch = s.dir.join("arch");
+        std::fs::create_dir_all(&arch).unwrap();
+        let from = std::fs::read_to_string(&log).unwrap_or_default().len();
+        // a failing archive_command, a table the launcher would vacuum
+        // (once its naptime and the threshold change)
+        let out = s.psql(&[
+            "-c",
+            "create table rt (a int) with (autovacuum_enabled = on)",
+            "-c",
+            "insert into rt select generate_series(1, 1000)",
+            "-c",
+            "delete from rt where a <= 100",
+            "-c",
+            "select pg_switch_wal() is not null",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        // one session sees the new prefix at its next command
+        let out = s.psql(&[
+            "-c",
+            &format!(
+                "alter system set archive_command = 'cp %p {}/%f'",
+                arch.display()
+            ),
+            "-c",
+            "alter system set autovacuum_naptime = 1",
+            "-c",
+            "alter system set autovacuum_vacuum_threshold = 5",
+            "-c",
+            "alter system set log_line_prefix = 'RELOAD:%u '",
+            "-c",
+            "alter system set max_wal_size = '32MB'",
+            "-c",
+            "select pg_reload_conf()",
+            "-c",
+            "select pg_sleep(0.5)",
+            "-c",
+            "do $$ begin raise log 'after reload'; end $$",
+            "-c",
+            "show max_wal_size",
+        ]);
+        assert!(out.contains("32MB"), "{out}");
+        let t = wait_log(&log, "RELOAD:postgres LOG:  after reload", 10);
+        assert!(
+            t[from..].contains("RELOAD:postgres LOG:  after reload"),
+            "{}",
+            &t[from..]
+        );
+        // autovacuum: the launcher woke at the new naptime
+        let out = poll(
+            s,
+            "select count(*) from pg_stat_user_tables where relname = 'rt' and last_autovacuum is not null",
+            "1\n",
+            60,
+        );
+        assert_eq!(out, "1\n", "autovacuum after reload");
+        // the archiver's next attempt uses the new command
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while std::fs::read_dir(&arch).unwrap().count() == 0 {
+            assert!(Instant::now() < deadline, "nothing archived after reload");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // max_wal_size 32MB: ~100MB of WAL asks for a checkpoint by volume
+        s.psql(&[
+            "-c",
+            "create table big as select g, repeat('x', 100) from generate_series(1, 600000) g",
+        ]);
+        let t = wait_log(&log, "checkpoint starting: wal", 60);
+        assert!(
+            t[from..].contains("checkpoint starting: wal"),
+            "no WAL-volume checkpoint (stock: {is_stock})"
+        );
+        // allow_alter_system off in the file: refused like stock
+        let conf = s.dir.join("data/postgresql.conf");
+        let c = std::fs::read_to_string(&conf).unwrap() + "allow_alter_system = off\n";
+        std::fs::write(&conf, c).unwrap();
+        let out = s.psql(&[
+            "-c",
+            "select pg_reload_conf()",
+            "-c",
+            "select pg_sleep(0.5)",
+            "-c",
+            "alter system set work_mem = '8MB'",
+        ]);
+        assert!(
+            out.contains("ERROR:  ALTER SYSTEM is not allowed in this environment"),
+            "{out}"
+        );
+    }
+}
+
+/// P9-9b: a standby's walreceiver restarts when a reload changes
+/// primary_slot_name (StartupRereadConfig): the primary sees the new slot
+/// become active and the old one inactive.
+#[test]
+fn reload_restarts_walreceiver() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "select pg_create_physical_replication_slot('s1')",
+        "-c",
+        "select pg_create_physical_replication_slot('s2')",
+    ]);
+    stop(&bin, &mut ours);
+    let standby = ferro_standby(
+        &bin,
+        &ours,
+        "primary_slot_name = 's1'\nwal_retrieve_retry_interval = 100ms\n",
+    );
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let active = "select string_agg(slot_name || ':' || active, ',' order by slot_name) \
+                  from pg_replication_slots";
+    poll_until(&ours, active, "s1:true,s2:false\n");
+    standby.psql(&[
+        "-c",
+        "alter system set primary_slot_name = 's2'",
+        "-c",
+        "select pg_reload_conf()",
+    ]);
+    poll_until(&ours, active, "s1:false,s2:true\n");
+}
+
+/// P9-9b: `log_lock_waits`: after deadlock_timeout a waiter logs "process
+/// %d still waiting for %s on %s after %ld.%03d ms" with the holders and
+/// the wait queue, "process %d acquired ..." when it gets the lock, and a
+/// deadlock victim "process %d detected deadlock while waiting ..."; the
+/// lines (pids and times masked) match stock's for a table lock, a row's
+/// transaction lock and a two-table deadlock.
+#[test]
+fn log_lock_waits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    // pids, times and xids masked
+    let mask = |l: &str| -> String {
+        let body = ["LOG:  ", "DETAIL:  "]
+            .iter()
+            .find_map(|k| l.find(k).map(|i| &l[i..]))
+            .unwrap_or(l);
+        let mut out = String::new();
+        let mut digits = false;
+        for ch in body.chars() {
+            if ch.is_ascii_digit() {
+                if !digits {
+                    out.push('#');
+                }
+                digits = true;
+            } else {
+                digits = false;
+                out.push(ch);
+            }
+        }
+        out
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(&bin, s, is_stock, "log_lock_waits = on\n");
+        let out = s.psql(&[
+            "-c",
+            "create table lw1 (a int primary key)",
+            "-c",
+            "create table lw2 (a int)",
+            "-c",
+            "create table lw3 (a int)",
+            "-c",
+            "insert into lw1 values (1)",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let from = std::fs::read_to_string(&log).unwrap_or_default().len();
+        let holder = |sql: &str| {
+            Command::new(s.bin.join("psql"))
+                .args(["-X", "-At", "-h"])
+                .arg(&s.dir)
+                .args([
+                    "-p",
+                    &s.port.to_string(),
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                ])
+                .args(["-c", sql])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // a table lock
+        let mut h = holder("begin; lock table lw2; select pg_sleep(1.5)");
+        poll(
+            s,
+            "select count(*) from pg_locks where relation = 'lw2'::regclass and granted",
+            "1\n",
+            20,
+        );
+        let out = s.psql(&[
+            "-c",
+            "set deadlock_timeout = '200ms'",
+            "-c",
+            "select count(*) from lw2",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        h.wait().unwrap();
+        // a row: the wait is for the updater's transaction
+        let mut h = holder("begin; update lw1 set a = a; select pg_sleep(1.5)");
+        poll(
+            s,
+            "select count(*) from pg_locks where locktype = 'transactionid' and granted \
+             and pid <> pg_backend_pid()",
+            "1\n",
+            20,
+        );
+        let out = s.psql(&[
+            "-c",
+            "set deadlock_timeout = '200ms'",
+            "-c",
+            "update lw1 set a = a",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        h.wait().unwrap();
+        // a deadlock between two tables: the later waiter's check finds it
+        let mut a = holder(
+            "set deadlock_timeout = '200ms'; begin; lock table lw2; select pg_sleep(1.0); \
+             lock table lw3",
+        );
+        poll(
+            s,
+            "select count(*) from pg_locks where relation = 'lw2'::regclass and granted",
+            "1\n",
+            20,
+        );
+        let mut b = holder(
+            "set deadlock_timeout = '200ms'; begin; lock table lw3; select pg_sleep(0.3); \
+             lock table lw2",
+        );
+        a.wait().unwrap();
+        b.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let t = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: String = t[from..]
+            .lines()
+            .filter(|l| {
+                [
+                    "still waiting",
+                    "acquired ",
+                    "detected deadlock",
+                    "holding the lock",
+                ]
+                .iter()
+                .any(|k| l.contains(k))
+            })
+            .map(|l| format!("{}\n", mask(l)))
+            .collect();
+        outs.push(lines);
+    }
+    for m in [
+        "still waiting for AccessShareLock on relation",
+        "acquired AccessShareLock on relation",
+        "still waiting for ShareLock on transaction",
+        "acquired ShareLock on transaction",
+        "detected deadlock while waiting for AccessExclusiveLock on relation",
+        "Process holding the lock: #. Wait queue: #.",
+    ] {
+        assert!(outs[0].contains(m), "{m}\n{}", outs[0]);
+    }
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// P9-9b: values past `MaxAllocSize` (1 GB - 1) fail with stock's errors
+/// (palloc's "invalid memory alloc request size", StringInfo's "string
+/// buffer exceeds maximum allowed length", "requested length too large",
+/// "array size exceeds the maximum allowed") instead of allocating without
+/// bound; the session lives on and one just under the limit works.
+#[test]
+fn alloc_limits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let queries = [
+        "select length(repeat('x', 1000000000))",
+        "select length(repeat('x', 2000000000))",
+        "select length(lpad('x', 2000000000))",
+        "select length(rpad('x', 1100000000, 'ab'))",
+        "select length(repeat('ab', 600000000))",
+        "select array_length(array_fill(0, ARRAY[2000000000]), 1)",
+        "select array_length(array_fill(0, ARRAY[100000, 100000, 100000]), 1)",
+        "select length(string_agg(repeat('x', 100000000), ',')) from generate_series(1, 12)",
+        "select length(concat(repeat('x', 600000000), repeat('y', 600000000)))",
+        "select length(repeat('x', 600000000) || repeat('y', 600000000))",
+        "select length(repeat('x', 500000000) || repeat('y', 500000000) || repeat('z', 500000000))",
+        "select length(format('%2000000000s', 'x'))",
+        "select length(replace(repeat('a', 600000000), 'a', 'bb'))",
+        "select length(encode(repeat('a', 600000000)::bytea, 'hex'))",
+        "select array_length(array_agg(repeat('x', 100000000)), 1) from generate_series(1, 12)",
+        "select length(array_to_string(array_fill(repeat('x', 100000000), ARRAY[12]), ''))",
+        "select length(overlay(repeat('x', 700000000) placing repeat('y', 700000000) from 1 for 0))",
+        "select length(jsonb_build_array(repeat('x', 600000000), repeat('y', 600000000))::text)",
+        "select 'still here'",
+    ];
+    let (stock, ours) = both(&bin);
+    let run = |s: &Server| {
+        let mut args = vec!["-At"];
+        for q in &queries {
+            args.extend(["-c", q]);
+        }
+        s.psql(&args)
+    };
+    // one after the other: each holds a few GB at its peak
+    let (a, b) = (run(&stock), run(&ours));
+    for m in [
+        "requested length too large",
+        "string buffer exceeds maximum allowed length",
+        "invalid memory alloc request size",
+        "array size exceeds the maximum allowed",
+        "still here",
+    ] {
+        assert!(a.contains(m), "{m}\n{a}");
+    }
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// P9-23: max_connections with reserved_connections and
 /// superuser_reserved_connections: the FATAL a connection gets when the
 /// slots left are reserved, per role, and "too many clients" at the end.
@@ -21496,6 +21851,140 @@ fn copy_in_timeouts() {
     });
     assert!(a.contains("due to statement timeout"), "{a}");
     assert!(a == b, "{}", first_diff(&a, &b));
+}
+
+/// P9-9b: the timeouts in the places session_timeouts and copy_in_timeouts
+/// don't cover, through psql scripts against stock and ours with the
+/// output compared: extended protocol (`\bind`), PL/pgSQL (a nested
+/// statement, an exception block, a loop of short statements), COPY TO,
+/// and a statement waiting for a lock held by another session
+/// (lock_timeout, statement_timeout, transaction_timeout, which of two
+/// fires first, in a block and outside, ERROR vs FATAL).
+#[test]
+fn timeouts_extended_functions_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let plain = "\
+set statement_timeout = '200ms';
+select pg_sleep(5) \\bind \\g
+select 'alive 1' \\bind \\g
+select pg_sleep(5);
+select 'alive 2';
+do $$ begin for i in 1..40 loop perform pg_sleep(0.05); end loop; end $$;
+do $$ begin begin perform pg_sleep(5); exception when query_canceled then raise notice 'caught: %', sqlerrm; end; perform pg_sleep(0.05); end $$;
+create function slow_f() returns int language plpgsql as $f$ begin perform pg_sleep(5); return 1; end $f$;
+select slow_f();
+select slow_f() \\bind \\g
+copy (select pg_sleep(5)) to stdout;
+copy (select pg_sleep(5)) to stdout \\bind \\g
+prepare pq as select pg_sleep(5);
+execute pq;
+select 'alive 3';
+reset statement_timeout;
+";
+    let locked = "\
+set lock_timeout = '200ms';
+select * from lt;
+select * from lt \\bind \\g
+do $$ begin begin perform * from lt; exception when lock_not_available then raise notice 'caught: %', sqlerrm; end; end $$;
+set lock_timeout = 0;
+set statement_timeout = '200ms';
+select * from lt;
+select * from lt \\bind \\g
+do $$ begin perform * from lt; end $$;
+set lock_timeout = '200ms';
+set statement_timeout = '5s';
+lock table lt;
+set lock_timeout = '5s';
+set statement_timeout = '200ms';
+lock table lt;
+reset lock_timeout;
+reset statement_timeout;
+begin;
+set local lock_timeout = '200ms';
+select * from lt;
+select 'in aborted block';
+rollback;
+select 'alive';
+";
+    let fatal_lock = "\
+set transaction_timeout = '300ms';
+begin;
+lock table lt;
+select 'not reached';
+";
+    let fatal_idle = "\
+set idle_in_transaction_session_timeout = '200ms';
+begin \\bind \\g
+\\! sleep 1
+select 'not reached';
+";
+    let fatal_idle_session = "\
+set idle_session_timeout = '200ms';
+select 'before' \\bind \\g
+\\! sleep 1
+select 'not reached';
+";
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&mut stock, &mut ours] {
+        std::fs::create_dir_all(s.dir.join("t")).unwrap();
+        let mut scripts = Vec::new();
+        for (i, t) in [plain, locked, fatal_lock, fatal_idle, fatal_idle_session]
+            .iter()
+            .enumerate()
+        {
+            let f = s.dir.join(format!("t/s{i}.sql"));
+            std::fs::write(&f, t).unwrap();
+            scripts.push(f.display().to_string());
+        }
+        let out = s.psql(&["-c", "create table lt (a int)"]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let mut holder = Command::new(s.bin.join("psql"))
+            .args(["-X", "-At", "-h"])
+            .arg(&s.dir)
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+            ])
+            .args(["-c", "begin; lock table lt; select pg_sleep(60)"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        poll(
+            s,
+            "select count(*) from pg_locks where relation = 'lt'::regclass and granted",
+            "1\n",
+            20,
+        );
+        let mut out = String::new();
+        for (i, f) in scripts.iter().enumerate() {
+            out += &format!("== script {i}\n");
+            out += &s.psql(&["-At", "-f", f]);
+        }
+        let _ = holder.kill();
+        let _ = holder.wait();
+        outs.push(out);
+    }
+    for m in [
+        "canceling statement due to statement timeout",
+        "canceling statement due to lock timeout",
+        "terminating connection due to transaction timeout",
+        "terminating connection due to idle-in-transaction timeout",
+        "terminating connection due to idle-session timeout",
+        "caught: canceling statement due to statement timeout",
+        "caught: canceling statement due to lock timeout",
+    ] {
+        assert!(outs[0].contains(m), "{m}\n{}", outs[0]);
+    }
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
 /// P1-122: one session creating tables while another runs VACUUM FULL

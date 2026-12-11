@@ -369,6 +369,20 @@ fn unrecognized_encoding(name: &[u8]) -> PgError {
 
 /// `encode(bytea, format)`.
 pub fn binary_encode(data: &[u8], name: &[u8]) -> Result<Vec<u8>> {
+    // encode.c binary_encode: enc->encode_len against MaxAllocSize
+    let n = data.len();
+    let resultlen = match name.to_ascii_lowercase().as_slice() {
+        b"hex" => 2 * n,
+        b"base64" | b"base64url" => n.div_ceil(3) * 4 + n / 57,
+        b"base32hex" => n.div_ceil(5) * 8,
+        _ => 0,
+    };
+    if resultlen > crate::array::MAX_ALLOC_SIZE - 4 {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "result of encoding conversion is too large"
+        ));
+    }
     Ok(match name.to_ascii_lowercase().as_slice() {
         b"hex" => hex_encode(data).into_bytes(),
         b"base64" => base64_encode(data, false),

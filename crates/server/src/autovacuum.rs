@@ -75,10 +75,6 @@ fn mxid_precedes(a: u32, b: u32) -> bool {
 /// database that needs one most (`do_start_worker`).
 pub fn launcher(shared: Arc<Shared>) {
     let g = &shared.guc();
-    let naptime = Duration::from_secs(g.int("autovacuum_naptime").max(1) as u64);
-    let max_workers = (g.int("autovacuum_max_workers"))
-        .min(g.int("autovacuum_worker_slots"))
-        .max(1) as usize;
     // with autovacuum off stock starts a launcher only for wraparound,
     // which exits after starting one worker; ours stays, unlisted
     if active(g) {
@@ -90,12 +86,23 @@ pub fn launcher(shared: Arc<Shared>) {
     // when each database last got a worker (`adl_next_worker` - naptime)
     let mut started: HashMap<Oid, Instant> = HashMap::new();
     let mut ndb = 1;
-    loop {
+    'round: loop {
+        // a reload changes both
+        let seen = shared.reloads.load(Ordering::SeqCst);
+        let g = &shared.guc();
+        let naptime = Duration::from_secs(g.int("autovacuum_naptime").max(1) as u64);
+        let max_workers = (g.int("autovacuum_max_workers"))
+            .min(g.int("autovacuum_worker_slots"))
+            .max(1) as usize;
         // launcher_determine_sleep: the databases spread over a naptime
         let until = Instant::now() + (naptime / ndb.max(1) as u32).max(MIN_SLEEP);
         while Instant::now() < until {
             if shared.shutting_down.load(Ordering::SeqCst) {
                 return;
+            }
+            // (stock's launcher wakes on SIGHUP and works out its sleep again)
+            if shared.reloads.load(Ordering::SeqCst) != seen {
+                continue 'round;
             }
             thread::sleep(MIN_SLEEP.min(until.saturating_duration_since(Instant::now())));
         }

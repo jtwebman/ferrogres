@@ -1079,6 +1079,10 @@ pub struct Transaction {
     /// that took it.
     pub(crate) rel_locks: RefCell<Vec<(crate::lmgr::RelTag, i32, usize)>>,
     pub(crate) lock_wait: RefCell<crate::lmgr::LockWait>,
+    /// Where in the statement the relation being locked is named
+    /// (`errposition` of the parser's callback): `log_lock_waits` lines
+    /// carry it.
+    pub(crate) wait_position: Cell<Option<u32>>,
     /// [`Transaction::arm_lock_retry`]'s mark, whether any wait (not
     /// only one on a changed relation) asks, and whether one asked.
     pub(crate) retry_mark: Cell<Option<crate::lmgr::WriteMark>>,
@@ -1218,6 +1222,7 @@ impl Transaction {
             lock_owner: cluster.locks.new_owner(),
             rel_locks: RefCell::default(),
             lock_wait: RefCell::default(),
+            wait_position: Cell::new(None),
             retry_mark: Cell::new(None),
             retry_any_wait: Cell::new(false),
             retry_wanted: Cell::new(false),

@@ -610,6 +610,12 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     });
     let archive_mode = crate::pgarch::mode(&g);
     let temp_slot = slot.is_empty() && g.bool("wal_receiver_create_temp_slot");
+    // what a reload must not change under a running walreceiver
+    let started_with = (
+        conninfo.clone(),
+        slot.clone(),
+        g.bool("wal_receiver_create_temp_slot"),
+    );
     drop(g);
     let (mut start, mut tli) = (start, tli);
     let mut first = true;
@@ -710,7 +716,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                 if rec.received_tli.swap(tli, Ordering::SeqCst) != tli {
                     rec.received.store(start, Ordering::SeqCst);
                 }
-                if !stream(shared, &mut conn, start, tli, archive_mode) {
+                if !stream(shared, &mut conn, start, tli, archive_mode, &started_with) {
                     return;
                 }
             }
@@ -816,6 +822,7 @@ fn stream(
     start: Lsn,
     tli: u32,
     archive_mode: u8,
+    started_with: &(String, String, bool),
 ) -> bool {
     let log = |e: &PgError| shared.logger.log_as("walreceiver", e);
     let c = shared.cluster();
@@ -852,6 +859,28 @@ fn stream(
             || shared.shutting_down.load(Ordering::SeqCst)
         {
             return false;
+        }
+        // matches src/backend/postmaster/startup.c StartupRereadConfig: a
+        // changed primary_conninfo / primary_slot_name (or the temporary
+        // slot setting, when no slot is named) restarts the walreceiver
+        {
+            let g = shared.guc();
+            let now = (g.str("primary_conninfo"), g.str("primary_slot_name"));
+            if now.0 != started_with.0
+                || now.1 != started_with.1
+                || (started_with.1.is_empty()
+                    && g.bool("wal_receiver_create_temp_slot") != started_with.2)
+            {
+                shared.logger.log_as(
+                    "startup",
+                    &report!(
+                        Log,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "WAL receiver process shutdown requested"
+                    ),
+                );
+                return false;
+            }
         }
         if !conn.wait(Duration::from_millis(100)) {
             break Some(conn.error_message().trim_end().to_string());
