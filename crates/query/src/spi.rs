@@ -631,6 +631,7 @@ impl<'a> Spi<'a> {
         s.catalog_changed.set(false);
         *s.catalog.borrow_mut() = Some(latest.clone());
         *s.catalog_base.borrow_mut() = Some(latest);
+        end.started(gc.guc().int("transaction_timeout"));
         s.xact_gen.set(s.xact_gen.get() + 1);
         s.xact_restarts.set(s.xact_restarts.get() + 1);
         self.fresh.set(false);

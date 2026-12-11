@@ -531,6 +531,10 @@ pub trait XactEnd {
 
     /// The latest committed catalogs.
     fn committed(&self) -> Result<Arc<CatalogSnapshot>>;
+
+    /// A new transaction started inside the statement with this
+    /// `transaction_timeout` (ms): restart its timer.
+    fn started(&self, _timeout_ms: i32) {}
 }
 
 #[derive(Clone, Copy, Debug)]
