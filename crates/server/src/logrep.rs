@@ -157,6 +157,9 @@ struct RemoteRel {
     replident: u8,
     /// The local table, its kind.
     local: Option<(Oid, u8)>,
+    /// The local types of the columns, for the search conditions' literals
+    /// (an unknown literal compared to a composite would be a record).
+    types: Vec<String>,
 }
 
 /// A column of a tuple: `None` unchanged TOAST, `Some(None)` NULL.
@@ -481,6 +484,7 @@ impl Apply<'_> {
         // the local targets may have changed
         for r in self.rels.values_mut() {
             r.local = local_target(&cat, &r.nsp, &r.name);
+            r.types = col_types(&cat, r.local, &r.cols);
         }
         self.seen = Some(cat);
         Ok(None)
@@ -850,6 +854,7 @@ impl Apply<'_> {
                     .collect::<Vec<_>>();
                 let cat = self.catalog()?;
                 let local = local_target(&cat, &nsp, &name);
+                let types = col_types(&cat, local, &cols);
                 self.rels.insert(
                     relid,
                     RemoteRel {
@@ -858,6 +863,7 @@ impl Apply<'_> {
                         cols,
                         replident,
                         local,
+                        types,
                     },
                 );
             }
@@ -1050,7 +1056,36 @@ fn local_target(cat: &CatalogSnapshot, nsp: &str, name: &str) -> Option<(Oid, u8
     Some((r.oid, r.relkind))
 }
 
-/// `logicalrep_report_missing_attrs`.
+/// The local columns' type names (empty where there is none).
+fn col_types(
+    cat: &CatalogSnapshot,
+    local: Option<(Oid, u8)>,
+    cols: &[(String, bool)],
+) -> Vec<String> {
+    let sp = catalog::SearchPath {
+        path: vec![11],
+        creation: None,
+        temp_creation_pending: false,
+        temp: None,
+        role: 0,
+        backend: None,
+    };
+    (cols.iter())
+        .map(|(n, _)| {
+            (local.and_then(|l| cat.attribute_by_name(l.0, n))).map_or(String::new(), |a| {
+                match a.atttypid {
+                    // without a length "character" and "bit" mean (1)
+                    1042 => "pg_catalog.bpchar".into(),
+                    1014 => "pg_catalog.bpchar[]".into(),
+                    1560 => "pg_catalog.\"bit\"".into(),
+                    1561 => "pg_catalog.\"bit\"[]".into(),
+                    t => query::analyze::format_type_be(cat, &sp, t),
+                }
+            })
+        })
+        .collect()
+}
+
 /// `logicalrep_report_missing_or_gen_attrs`: every replicated column
 /// must be a plain column of the local table.
 fn check_cols<'a>(
@@ -1112,11 +1147,13 @@ fn only(r: &RemoteRel) -> &'static str {
 /// conflict detail shows it.
 fn key_cond(r: &RemoteRel, t: &[Val]) -> (String, String) {
     let (mut conds, mut names, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for ((n, key), v) in r.cols.iter().zip(t) {
+    for (i, ((n, key), v)) in r.cols.iter().zip(t).enumerate() {
         let Some(v) = v.as_ref().filter(|_| *key) else {
             continue;
         };
+        let ty = r.types.get(i).map_or("", String::as_str);
         conds.push(match v {
+            Some(v) if !ty.is_empty() => format!("{} = {}::{ty}", quote_ident(n), quote_literal(v)),
             Some(v) => format!("{} = {}", quote_ident(n), quote_literal(v)),
             None => format!("{} IS NULL", quote_ident(n)),
         });
