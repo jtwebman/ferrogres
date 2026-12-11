@@ -294,6 +294,8 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         ("datestyle", "ISO"),
         ("intervalstyle", "postgres"),
         ("extra_float_digits", "3"),
+        // the publisher sends UTF8 (walrcv::connect); statements are made of it
+        ("client_encoding", "UTF8"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -740,11 +742,13 @@ impl Apply<'_> {
             &relname,
             &self.sub.subpublications,
         )?;
-        let missing: Vec<String> = (t.cols.iter())
-            .filter(|c| cat.attribute_by_name(relid, c).is_none())
-            .map(|c| format!("\"{c}\""))
-            .collect();
-        check_missing(&nsp, &relname, &missing)?;
+        check_cols(
+            &cat,
+            relid,
+            &nsp,
+            &relname,
+            t.cols.iter().map(String::as_str),
+        )?;
         let cols: Vec<String> = t.cols.iter().map(|c| quote_ident(c)).collect();
         let cols = cols.join(", ");
         let collist = if cols.is_empty() {
@@ -753,7 +757,7 @@ impl Apply<'_> {
             format!(" ({cols})")
         };
         let remote = qualified(&nsp, &relname);
-        let copy = if t.relkind == b'r' && t.quals.is_empty() {
+        let copy = if t.relkind == b'r' && t.quals.is_empty() && !t.gencols {
             format!("COPY {remote}{collist} TO STDOUT")
         } else {
             let only = if t.relkind == b'r' { "ONLY " } else { "" };
@@ -914,11 +918,13 @@ impl Apply<'_> {
             return Ok(None);
         }
         let cat = self.catalog()?;
-        let missing: Vec<String> = (r.cols.iter())
-            .filter(|c| cat.attribute_by_name(local, &c.0).is_none())
-            .map(|c| format!("\"{}\"", c.0))
-            .collect();
-        check_missing(&r.nsp, &r.name, &missing)?;
+        check_cols(
+            &cat,
+            local,
+            &r.nsp,
+            &r.name,
+            r.cols.iter().map(|c| c.0.as_str()),
+        )?;
         Ok(Some(r))
     }
 
@@ -1045,17 +1051,47 @@ fn local_target(cat: &CatalogSnapshot, nsp: &str, name: &str) -> Option<(Oid, u8
 }
 
 /// `logicalrep_report_missing_attrs`.
-fn check_missing(nsp: &str, rel: &str, missing: &[String]) -> R<()> {
-    let msg = match missing.len() {
-        0 => return Ok(()),
-        1 => "logical replication target relation \"%s.%s\" is missing replicated column: %s",
-        _ => "logical replication target relation \"%s.%s\" is missing replicated columns: %s",
+/// `logicalrep_report_missing_or_gen_attrs`: every replicated column
+/// must be a plain column of the local table.
+fn check_cols<'a>(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    nsp: &str,
+    rel: &str,
+    cols: impl Iterator<Item = &'a str>,
+) -> R<()> {
+    let (mut missing, mut generated) = (Vec::new(), Vec::new());
+    for c in cols {
+        match cat.attribute_by_name(relid, c) {
+            None => missing.push(format!("\"{c}\"")),
+            Some(a) if a.attgenerated != 0 => generated.push(format!("\"{c}\"")),
+            _ => {}
+        }
+    }
+    let (msg, list) = match (missing.len(), generated.len()) {
+        (1, _) => (
+            "logical replication target relation \"%s.%s\" is missing replicated column: %s",
+            missing,
+        ),
+        (2.., _) => (
+            "logical replication target relation \"%s.%s\" is missing replicated columns: %s",
+            missing,
+        ),
+        (_, 1) => (
+            "logical replication target relation \"%s.%s\" has incompatible generated column: %s",
+            generated,
+        ),
+        (_, 2..) => (
+            "logical replication target relation \"%s.%s\" has incompatible generated columns: %s",
+            generated,
+        ),
+        _ => return Ok(()),
     };
     Err(PgError::new(
         errors::Severity::Error,
         sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
         msg,
-        args![nsp, rel, missing.join(", ")],
+        args![nsp, rel, list.join(", ")],
     ))
 }
 

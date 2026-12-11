@@ -175,6 +175,8 @@ pub struct RemoteTable {
     pub cols: Vec<String>,
     /// The row filters to OR, if every publication has one.
     pub quals: Vec<String>,
+    /// A published column is generated.
+    pub gencols: bool,
 }
 
 /// `fetch_remote_table_info`.
@@ -242,17 +244,20 @@ pub fn fetch_remote_table_info(
     let r = exec(
         conn,
         &format!(
-            "SELECT a.attnum,       a.attname FROM pg_catalog.pg_attribute a WHERE a.attnum > 0::pg_catalog.int2   AND NOT a.attisdropped AND a.attgenerated = ''   AND a.attrelid = {relid} ORDER BY a.attnum"
+            "SELECT a.attnum,       a.attname,       a.attgenerated != '' FROM pg_catalog.pg_attribute a WHERE a.attnum > 0::pg_catalog.int2   AND NOT a.attisdropped   AND a.attrelid = {relid} ORDER BY a.attnum"
         ),
     )
     .map_err(fail)?;
-    let cols = (0..r.rows.len())
+    let rows: Vec<usize> = (0..r.rows.len())
         .filter(|&i| {
             attrs
                 .as_ref()
                 .is_none_or(|a| a.iter().any(|n| Some(n.as_str()) == r.value(i, 0)))
         })
-        .filter_map(|i| r.value(i, 1).map(str::to_string))
+        .collect();
+    let gencols = rows.iter().any(|&i| r.value(i, 2) == Some("t"));
+    let cols = (rows.iter())
+        .filter_map(|&i| r.value(i, 1).map(str::to_string))
         .collect();
     let r = exec(
         conn,
@@ -284,5 +289,6 @@ pub fn fetch_remote_table_info(
         relkind,
         cols,
         quals,
+        gencols,
     })
 }
