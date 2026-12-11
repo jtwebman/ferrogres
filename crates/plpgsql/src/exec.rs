@@ -11,21 +11,22 @@
 //! Notices get the same lines as they pass each level.
 
 use crate::gram::{BOOL, Compiler, INT4, RECORD, REFCURSOR, TEXT, valid_sqlstate};
+use crate::host::{self, Res, Row};
 use crate::nodes::{self, *};
 use crate::{VOID, add_context, with_state};
 use catalog::CatalogSnapshot;
 use errors::{Arg, Msg, PgError, Result, Severity, SqlState, args, error, sqlstate};
+use ext::Datum;
 use parser::RawParseMode;
 use parser::ast::{self, ColumnField};
 use query::analyze::{Cx, ParamHooks};
-use query::exec::expr::{ExprState, Row};
+use query::exec::expr::ExprState;
 use query::nodes as qn;
-use query::spi::{Spi, SpiColumn, SpiKind, SpiPlan, SpiResult, TriggerCall};
+use query::spi::{Spi, SpiColumn, SpiKind, SpiPlan, TriggerCall};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use types::Datum;
 use types::Oid;
 
 const UNKNOWN: Oid = 705;
@@ -478,7 +479,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.cast(Some(v), rt, rm, func.fn_rettype, -1)?
             }
             // exec_stmt_return: a VOID function returns a non-null void, a procedure NULL
-            _ if func.fn_rettype == VOID && func.fn_prokind != b'p' => Some(Datum::ByVal(0)),
+            _ if func.fn_rettype == VOID && func.fn_prokind != b'p' => Some(Datum::from_word(0)),
             _ => None,
         };
         self.err_text = Some("during function exit");
@@ -532,17 +533,14 @@ impl<'f, 'a> Estate<'f, 'a> {
             }))
         };
         let v = &func.trig_varnos;
-        self.vals[v[0]] = rec(t.new.clone());
-        self.vals[v[1]] = rec(t.old.clone());
+        self.vals[v[0]] = rec(t.new.as_deref().map(host::from_host_row));
+        self.vals[v[1]] = rec(t.old.as_deref().map(host::from_host_row));
         let name = |s: &str| Some(Datum::from_bytes(types::namein(s)));
         let txt = |s: &str| Some(text_datum(s));
         let nsp = (self.cat.namespace(t.rel.relnamespace))
             .map_or("", |n| n.nspname.as_str())
             .to_string();
-        let argv = (!t.args.is_empty()).then(|| {
-            let elems: Vec<Datum> = t.args.iter().map(|a| text_datum(a)).collect();
-            catalog::make_array(TEXT, 0, &elems, -1, b'i')
-        });
+        let argv = (!t.args.is_empty()).then(|| host::text_array(t.args));
         let values = [
             name(&t.trigger.tgname),
             txt(match ev & (2 | 64) {
@@ -636,7 +634,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         let Some((d, er)) = self.ret_datum.take() else {
             return Ok(());
         };
-        let callers = er && (trigger || catalog::record::type_of(&d) == Some(self.func.fn_rettype));
+        let callers = er
+            && (trigger
+                || catalog::record::type_of(&host::to_host(&d)) == Some(self.func.fn_rettype));
         let (cols, row) = match self.datum_row(&d) {
             Err(e) if callers => {
                 self.annotated = true;
@@ -722,13 +722,28 @@ impl<'f, 'a> Estate<'f, 'a> {
         };
         match e {
             None => Ok(v),
-            Some(e) => self.spi.eval(&self.cat, &e, vec![v]),
+            Some(e) => self
+                .spi
+                .eval(&self.cat, &e, vec![host::to_host_opt(&v)])
+                .map(|r| host::from_host_opt(&r)),
         }
+    }
+
+    /// `Spi::cursor_fetch` with plpgsql's values.
+    fn fetch(
+        &self,
+        name: &str,
+        dir: ast::FetchDirection,
+        count: i64,
+        is_move: bool,
+    ) -> Result<(Vec<SpiColumn>, Vec<Row>, u64)> {
+        let (c, rows, n) = self.spi.cursor_fetch(name, dir, count, is_move)?;
+        Ok((c, rows.iter().map(|r| host::from_host_row(r)).collect(), n))
     }
 
     /// `convert_value_to_string`.
     fn to_text(&self, v: &Datum, typ: Oid) -> Result<String> {
-        self.spi.output(&self.cat, typ, v)
+        self.spi.output(&self.cat, typ, &host::to_host(v))
     }
 
     /// `plpgsql_exec_get_datum_type_info`: type, typmod, collation.
@@ -809,7 +824,12 @@ impl<'f, 'a> Estate<'f, 'a> {
                     _ => it.next().cloned().flatten(),
                 })
                 .collect();
-            return record::form(&d.stamp(cat.base_type(r.typid)), &d.attrs, &vals).map(Some);
+            return record::form(
+                &d.stamp(cat.base_type(r.typid)),
+                &d.attrs,
+                &host::to_host_row(&vals),
+            )
+            .map(|d| Some(host::from_host(&d)));
         }
         if r.typid != RECORD && cat.typ(r.typid).is_some_and(|t| t.typrelid != 0) {
             let desc = record::named_desc(cat, r.typid)?;
@@ -823,7 +843,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                     }
                 })
                 .collect();
-            return record::form_as(cat, r.typid, &desc, &vals).map(Some);
+            return record::form_as(cat, r.typid, &desc, &host::to_host_row(&vals))
+                .map(|d| Some(host::from_host(&d)));
         }
         let desc: Vec<_> = (r.cols.iter())
             .map(|c| {
@@ -832,7 +853,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                 a
             })
             .collect();
-        record::form_as(cat, RECORD, &desc, values).map(Some)
+        record::form_as(cat, RECORD, &desc, &host::to_host_row(values))
+            .map(|d| Some(host::from_host(&d)))
     }
 
     /// `exec_assign_value`: store `v` (of type `typ`) into `target`.
@@ -951,7 +973,7 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// descriptor (`expanded_record_set_tuple`'s `heap_datum_check`).
     /// False if the datum isn't such a case.
     fn move_datum_to_er(&mut self, target: Dno, rectypeid: Oid, d: &Datum) -> Result<bool> {
-        let Some(t) = catalog::record::type_of(d) else {
+        let Some(t) = catalog::record::type_of(&host::to_host(d)) else {
             return Ok(false);
         };
         let named = self.cat.typ(t).is_some_and(|x| x.typrelid != 0);
@@ -960,9 +982,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         };
         let mut er = self.er_for(target, et)?;
         let desc = er.desc.clone().unwrap();
-        let rec = catalog::record::deform_with(d, &|_, _| Ok((*desc).clone()))?;
+        let rec = catalog::record::deform_with(&host::to_host(d), &|_, _| Ok((*desc).clone()))?;
         let vals = rec.desc.iter().zip(rec.vals);
-        er.values = Some(vals.filter(|(a, _)| a.typid != 0).map(|(_, v)| v).collect());
+        er.values = Some(
+            vals.filter(|(a, _)| a.typid != 0)
+                .map(|(_, v)| host::from_host_opt(&v))
+                .collect(),
+        );
         self.vals[target] = Val::Rec(Some(er));
         Ok(true)
     }
@@ -1001,7 +1027,7 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// A composite value's columns and fields (`expanded_record_...` /
     /// `heap_deform_tuple` of a `HeapTupleHeader` result).
     fn datum_row(&self, d: &Datum) -> Result<(Vec<SpiColumn>, Row)> {
-        let rec = query::exec::record::deform(&self.cat, d)?;
+        let rec = query::exec::record::deform(&self.cat, &host::to_host(d))?;
         // a named row type's descriptor carries its columns' typmods
         let relid = self.cat.typ(rec.typid).map_or(0, |t| t.typrelid);
         let atts = self.cat.columns(relid);
@@ -1019,7 +1045,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 typ: a.typid,
                 typmod,
             });
-            row.push(v);
+            row.push(host::from_host_opt(&v));
         }
         Ok((cols, row))
     }
@@ -1187,13 +1213,13 @@ impl<'f, 'a> Estate<'f, 'a> {
     }
 
     /// Run expression or statement `id` (SPI_execute_plan).
-    fn run_expr(&mut self, id: ExprId, limit: u64) -> Result<(SpiResult, bool)> {
+    fn run_expr(&mut self, id: ExprId, limit: u64) -> Result<(Res, bool)> {
         self.run_query(id, limit, false)
     }
 
     /// Run `id`; `as_expr`: for `exec_eval_expr`, the only caller that
     /// takes the simple-expression path (statements always go via SPI).
-    fn run_query(&mut self, id: ExprId, limit: u64, as_expr: bool) -> Result<(SpiResult, bool)> {
+    fn run_query(&mut self, id: ExprId, limit: u64, as_expr: bool) -> Result<(Res, bool)> {
         let e = &self.func.exprs[id];
         let (mode, q) = (e.mode, e.query.clone());
         let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
@@ -1220,7 +1246,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         // keeps its row layouts, as stock's cached ExprState does); name
         // lookups read the session's current ones themselves.
         let r = self.spi_call(mode, &q, spi_ctx, |s| {
-            s.spi.execute(&p.plan, &params, limit)
+            s.spi
+                .execute(&p.plan, &host::to_host_row(&params), limit)
+                .map(host::res)
         });
         if simple {
             e.simple_in_use.set(false);
@@ -2019,13 +2047,13 @@ impl<'f, 'a> Estate<'f, 'a> {
                             lbounds: lbounds.clone(),
                             items: c.to_vec(),
                         };
-                        Some(a.encode(&einfo))
+                        Some(host::from_host(&a.encode(&einfo)))
                     })
                     .collect()
             };
             (items, arrtype)
         } else {
-            (arr.items.clone(), elem)
+            (host::from_host_row(&arr.items), elem)
         };
         let mut rc = Rc_::Ok;
         let mut found = false;
@@ -2583,7 +2611,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         strict: bool,
         too_many: Option<Severity>,
         hint: bool,
-        r: &SpiResult,
+        r: &Res,
         expr: Option<ExprId>,
     ) -> Result<()> {
         if r.columns.is_empty() && r.kind != SpiKind::Select {
@@ -2646,7 +2674,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         params: &[ExprId],
         limit: u64,
         must_return_tuples: bool,
-    ) -> Result<SpiResult> {
+    ) -> Result<Res> {
         let (sql, vals, hooks) = self.dyn_query(query, params)?;
         // EXECUTE doesn't allow transaction control in what it runs.
         let nonatomic = self.spi.nonatomic.replace(false);
@@ -2687,13 +2715,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         vals: &[Option<Datum>],
         limit: u64,
         must_return_tuples: bool,
-    ) -> Result<SpiResult> {
+    ) -> Result<Res> {
         self.spi_call(RawParseMode::Default, sql, true, |s| {
             s.spi.execute_oneshot(
                 sql,
                 RawParseMode::Default,
                 Some(hooks),
-                vals,
+                &host::to_host_row(vals),
                 limit,
                 &mut |plan, last| {
                     for st in &plan.stmts {
@@ -2731,6 +2759,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     Ok(())
                 },
             )
+            .map(host::res)
         })
     }
 
@@ -2875,7 +2904,8 @@ impl<'f, 'a> Estate<'f, 'a> {
             })?;
             Spi::check_cursor_plan(&plan)?;
             return self.spi_call(mode, &sql, true, |s| {
-                s.spi.cursor_open(name, &plan, &vals, opts)
+                s.spi
+                    .cursor_open(name, &plan, &host::to_host_row(&vals), opts)
             });
         } else if let Some(c) = decl {
             if let Some(a) = argquery {
@@ -2896,7 +2926,8 @@ impl<'f, 'a> Estate<'f, 'a> {
         Spi::check_cursor_plan(&p.plan)?;
         let vals = self.param_values(&p)?;
         self.spi_call(mode, &sql, true, |s| {
-            s.spi.cursor_open(name, &p.plan, &vals, opts)
+            s.spi
+                .cursor_open(name, &p.plan, &host::to_host_row(&vals), opts)
         })
     }
 
@@ -2921,7 +2952,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             FetchDir::Absolute => ast::FetchDirection::Absolute,
             FetchDir::Relative => ast::FetchDirection::Relative,
         };
-        let (cols, rows, n) = self.spi.cursor_fetch(&name, dir, how_many, f.is_move)?;
+        let (cols, rows, n) = self.fetch(&name, dir, how_many, f.is_move)?;
         if f.is_move {
             self.eval_processed = n;
             self.set_found(n != 0);
@@ -2957,7 +2988,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         body: &'f [Stmt],
     ) -> Result<Rc_> {
         let fwd = ast::FetchDirection::Forward;
-        let (cols, mut rows, _) = self.spi.cursor_fetch(name, fwd, 1, false)?;
+        let (cols, mut rows, _) = self.fetch(name, fwd, 1, false)?;
         let found = !rows.is_empty();
         if rows.is_empty() {
             self.move_row(var, &cols, None)?;
@@ -2969,7 +3000,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.set_found(found);
                 return Ok(x);
             }
-            rows = self.spi.cursor_fetch(name, fwd, 1, false)?.1;
+            rows = self.fetch(name, fwd, 1, false)?.1;
         }
         self.set_found(found);
         Ok(Rc_::Ok)
@@ -2983,7 +3014,7 @@ trait Pipe: Sized {
 }
 impl Pipe for PgError {}
 
-fn query_kind(r: &SpiResult) -> &'static str {
+fn query_kind(r: &Res) -> &'static str {
     match r.kind {
         SpiKind::Insert => "INSERT",
         SpiKind::Update => "UPDATE",
