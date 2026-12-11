@@ -1568,7 +1568,7 @@ fn input_check(cx: &FnCx, s: &[u8], typname: &[u8]) -> Result<Option<PgError>> {
     let (typ, typmod) = crate::analyze::parse_type_string(cx.io.cat, cx.io.sp, &typname)?;
     let s = String::from_utf8_lossy(s);
     match input_soft(cx.io, typ, &s, typmod)? {
-        // C-language input functions (regress.c widget_in) can't report soft errors
+        // C-language input functions of a library that says so raise ordinary errors
         Err(e) if has_c_input(cx.io.cat, typ, 0) => Err(e),
         // the reg types raise most of their errors outright
         Err(e) if super::regproc::is_reg_type(typ) && !super::regproc::is_soft(&e) => Err(e),

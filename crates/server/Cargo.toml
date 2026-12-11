@@ -27,6 +27,10 @@ wire = { path = "../wire" }
 default = ["xml", "contrib"]
 # the contrib extensions (crates/contrib)
 contrib = ["dep:contrib"]
+# the test-only libraries the regression suite loads (contrib's `regress`,
+# `testpl`, `test_planner`); scripts/ferro-regress.sh and ferro-direct.sh
+# build with it, a production build does not have them
+test-libs = ["contrib", "contrib/testpl"]
 # test-only injection points (storage::injection)
 injection-points = ["storage/injection-points"]
 # the xml type and SQL/XML functions

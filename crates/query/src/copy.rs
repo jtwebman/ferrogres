@@ -1795,7 +1795,7 @@ impl<'a> CopyReader<'a> {
                     Ok(d) => row[m] = d,
                     Err(e) if self.o.on_error == OnError::Stop => return Err(e),
                     // matches fmgr.c InputFunctionCallSafe: C-language input
-                    // functions (regress.c widget_in) can't report soft errors
+                    // functions without errsave (a library may say so) raise ordinary errors
                     Err(e)
                         if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
                             ecx.io.cat.proc(t.typinput).is_some_and(|p| {
