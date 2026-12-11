@@ -340,7 +340,7 @@ impl<'a> Reader<'a> {
 
 /// `DecodeXLogRecord`; `None` if the record doesn't hang together.
 // ponytail: one message for every decoding inconsistency (stock words each).
-fn decode(rec: &[u8], lsn: Lsn, end: Lsn) -> Option<Rec> {
+pub(crate) fn decode(rec: &[u8], lsn: Lsn, end: Lsn) -> Option<Rec> {
     let mut p = RECORD_HEADER;
     let get = |p: &mut usize, n: usize| -> Option<&[u8]> {
         let s = rec.get(*p..*p + n)?;

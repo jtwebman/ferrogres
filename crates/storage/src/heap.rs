@@ -511,6 +511,7 @@ pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple, bits: u16) -> Result<()>
     let Some(rel) = t.rel else {
         return Ok(());
     };
+    let bits = durable_hints(c, t, bits);
     if bits & !t.infomask == 0 {
         return Ok(());
     }
@@ -519,6 +520,27 @@ pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple, bits: u16) -> Result<()>
             hint_tuple(p, t, bits)
         })
         .map(drop)
+}
+
+/// `bits` without the "committed" hints whose transaction committed
+/// asynchronously and whose commit record isn't flushed yet: such a hint
+/// could reach disk before the commit does (`SetHintBits`' `XLogNeedsFlush`
+/// check; ponytail: without its page-LSN exception, which only lets a few
+/// more hints through sooner).
+// matches src/backend/access/heap/heapam_visibility.c SetHintBits
+pub(crate) fn durable_hints(c: &Cluster, t: &HeapTuple, mut bits: u16) -> u16 {
+    if bits & (HEAP_XMIN_COMMITTED | HEAP_XMAX_COMMITTED) == 0 {
+        return bits;
+    }
+    let flushed = (c.buffers.wakeup.flushed).load(std::sync::atomic::Ordering::Acquire);
+    let pending = |xid| c.clog.commit_lsn(xid) > flushed;
+    if bits & HEAP_XMIN_FROZEN == HEAP_XMIN_COMMITTED && pending(t.xmin) {
+        bits &= !HEAP_XMIN_COMMITTED;
+    }
+    if bits & HEAP_XMAX_COMMITTED != 0 && pending(t.xmax) {
+        bits &= !HEAP_XMAX_COMMITTED;
+    }
+    bits
 }
 
 /// Set `bits` in the header of `t` on its page `p`, if it's still there

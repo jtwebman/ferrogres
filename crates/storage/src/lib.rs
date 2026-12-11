@@ -98,7 +98,7 @@ pub use control::ControlFile;
 pub use errors::{PgError, Result};
 pub use heap::{Attr, HeapScan, HeapTuple, ParallelBlocks, Tid, TmFailure};
 pub use smgr::{Fork, RelFileLocator, Smgr};
-pub use xact::{CommandId, Snapshot, SubTransactionId, Transaction};
+pub use xact::{CommandId, CommitWait, Snapshot, SubTransactionId, Transaction};
 
 use errors::{error, sqlstate};
 use std::path::PathBuf;
@@ -397,6 +397,34 @@ impl Cluster {
         c.set_xid_limit(x, xdb, c.database_name(xdb));
         c.set_multixact_limit(m, mdb, c.database_name(mdb));
         Ok(c)
+    }
+
+    /// `wal_sync_method` changed (a reload).
+    pub fn set_wal_sync_method(&self, method: u8) {
+        if self.buffers.wal_open() {
+            let _ = (self.buffers).with_wal(false, |w, _| {
+                w.settings.sync_method = method;
+                Ok(())
+            });
+        }
+    }
+
+    /// The WAL writer's `XLogBackgroundFlush`: make everything inserted
+    /// durable (asynchronous commits included). Nothing while in recovery
+    /// or before WAL is opened.
+    // ponytail: flushes all of it each round where stock writes whole
+    // pages and flushes at most every wal_writer_delay; same bound on
+    // what a crash loses.
+    pub fn wal_background_flush(&self) -> Result<()> {
+        if !self.buffers.wal_open() || self.in_recovery() {
+            return Ok(());
+        }
+        (self.buffers).with_wal(false, |w, smgr| {
+            if w.failed() {
+                return Ok(());
+            }
+            w.flush(smgr)
+        })
     }
 
     /// Whether WAL volume calls for a checkpoint (`CHECKPOINT_CAUSE_XLOG`):

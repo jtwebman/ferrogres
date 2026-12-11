@@ -11722,6 +11722,219 @@ fn stock_recovers_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-15: `synchronous_commit = off` and the clog LSN rule for hint bits.
+/// A row inserted before a checkpoint, then committed asynchronously,
+/// read (which would set its committed hint bit: no checksums, so no WAL
+/// for it) and its page evicted (WAL is flushed past the page's LSN
+/// already): after a kill -9 within `wal_writer_delay` (10 s) the commit
+/// is lost and no replayed record touches the page, so the row must not
+/// be visible by a hint bit written ahead of its commit record. Stock
+/// agrees on the folder.
+#[test]
+fn async_commit_crash_hint_bits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let data = ours.dir.join("data");
+    let st = Command::new(bin.join("pg_checksums"))
+        .arg("-D")
+        .arg(&data)
+        .arg("--disable")
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    let conf = data.join("postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += "synchronous_commit = off\nwal_writer_delay = 10s\nshared_buffers = 128kB\n";
+    std::fs::write(&conf, c).unwrap();
+    restart(&bin, &mut ours, false);
+    let out = ours.psql(&[
+        "-c",
+        "set synchronous_commit = on",
+        "-c",
+        "create table t (a int, pad text)",
+        "-c",
+        "insert into t values (0, 'kept')",
+        "-c",
+        "create table big (id int primary key, pad text)",
+        "-c",
+        "insert into big select g, repeat('x', 500) from generate_series(1, 6000) g",
+        "-c",
+        "vacuum big",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let run = |c: &mut difftest::client::Client, sql: &str| {
+        let o = c.run(sql, None, false, false);
+        assert!(
+            o.lost.is_none() && !o.msgs.iter().any(|m| matches!(m, B::ErrorResponse(_))),
+            "{sql}: {:?}",
+            o.msgs
+        );
+    };
+    let mut a = difftest::client::Client::connect(&config(&ours)).unwrap();
+    let mut b = difftest::client::Client::connect(&config(&ours)).unwrap();
+    run(&mut a, "begin");
+    run(&mut a, "insert into t values (1, 'async')");
+    run(&mut b, "checkpoint");
+    run(&mut a, "commit");
+    run(&mut b, "select * from t");
+    run(&mut b, "set enable_seqscan = off");
+    run(&mut b, "set enable_bitmapscan = off");
+    run(&mut b, "select count(pad) from big where id > 0");
+    drop((a, b));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let check = [
+        "-At",
+        "-c",
+        "select a, pad, pg_xact_status(xmin::text::xid8) from t order by a",
+    ];
+    restart(&bin, &mut ours, false);
+    let got = ours.psql(&check);
+    // (the WAL writer's round may have come first: then it's committed)
+    assert!(
+        [
+            "0|kept|committed\n",
+            "0|kept|committed\n1|async|committed\n"
+        ]
+        .contains(&&*got),
+        "{got}"
+    );
+    stop(&bin, &mut ours);
+    start_stock_on(&bin, &ours);
+    assert_eq!(got, ours.psql(&check));
+}
+
+/// P9-15: `wal_compression` = pglz, lz4 and zstd full-page images (heap and
+/// btree pages changed after a checkpoint, one session per method) in
+/// stock's format: after a crash of each, stock recovers our folder and
+/// ferrogres recovers stock's, with the same rows and clean indexes.
+#[test]
+fn compressed_wal_cross_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let methods = ["pglz", "lz4", "zstd"];
+    let sql = |f: &dyn Fn(&str) -> Vec<String>| -> Vec<String> {
+        methods.iter().flat_map(|m| f(m)).collect()
+    };
+    let setup = sql(&|m| {
+        vec![
+            format!("create table z_{m} (g int primary key, v text)"),
+            format!("insert into z_{m} select g, md5(g::text) from generate_series(1, 3000) g"),
+        ]
+    });
+    for s in [&stock, &ours] {
+        let mut args = vec!["-c", "create extension amcheck"];
+        for q in &setup {
+            args.extend(["-c", q]);
+        }
+        args.extend(["-c", "checkpoint"]);
+        let out = s.psql(&args);
+        assert!(!out.contains("ERROR"), "{out}");
+        for m in methods {
+            let set = format!("set wal_compression = {m}");
+            let upd = format!("update z_{m} set v = v || 'x' where g % 5 = 0");
+            let ins = format!(
+                "insert into z_{m} select g, md5(g::text) from generate_series(3001, 3500) g"
+            );
+            let out = s.psql(&["-c", &set, "-c", &upd, "-c", &ins]);
+            assert!(!out.contains("ERROR"), "{out}");
+        }
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let data = ours.dir.join("data");
+    let redo = controldata(&bin, &data, "Latest checkpoint's REDO location");
+    let dump = Command::new(bin.join("pg_waldump"))
+        .args(["-b", "-s", &redo, "-p"])
+        .arg(data.join("pg_wal"))
+        .output()
+        .unwrap();
+    let dump = String::from_utf8_lossy(&dump.stdout);
+    for m in methods {
+        assert!(
+            dump.contains(&format!("method: {m}")),
+            "no {m} image in our WAL"
+        );
+    }
+    // each recovers the other's crash
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    restart(&bin, &mut stock, false);
+    let check = sql(&|m| {
+        vec![
+            format!("select count(*), sum(g), sum(length(v)) from z_{m}"),
+            format!("select bt_index_check('z_{m}_pkey', true)"),
+        ]
+    });
+    let mut args = vec!["-At"];
+    for q in &check {
+        args.extend(["-c", q]);
+    }
+    let (a, b) = (ours.psql(&args), stock.psql(&args));
+    assert!(!a.contains("ERROR") && a.contains("3500|6126750|"), "{a}");
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
+/// P9-15: `wal_sync_method` defaults as on stock for this platform, and
+/// commits under each method (set by ALTER SYSTEM and a reload) survive a
+/// kill -9.
+#[test]
+fn wal_sync_method_commits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let q = [
+        "-At",
+        "-c",
+        "show wal_sync_method",
+        "-c",
+        "select enumvals from pg_settings where name = 'wal_sync_method'",
+    ];
+    let want = stock.psql(&q);
+    assert_eq!(want, ours.psql(&q));
+    let methods: Vec<String> = (want.lines().nth(1).unwrap())
+        .trim_matches(|c| c == '{' || c == '}')
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    assert!(methods.len() >= 3, "{want}");
+    let out = ours.psql(&["-c", "create table w (m text)"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    for m in &methods {
+        let set = format!("alter system set wal_sync_method = {m}");
+        let ins = format!("insert into w values ('{m}')");
+        let out = ours.psql(&["-c", &set, "-c", "select pg_reload_conf()", "-c", &ins]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let got = ours.psql(&["-At", "-c", "select string_agg(m, ',' order by m) from w"]);
+    let mut sorted = methods.clone();
+    sorted.sort();
+    assert_eq!(got.trim(), sorted.join(","));
+}
+
 /// P2-27: with `max_wal_size = min_wal_size = 32MB` (two segments), a
 /// checkpoint after a few segments of WAL leaves stock's `pg_wal`: the
 /// redo point's segment and one older segment recycled as the next.

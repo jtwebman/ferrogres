@@ -107,6 +107,64 @@ const BKPBLOCK_WILL_INIT: u8 = 0x40;
 const BKPBLOCK_SAME_REL: u8 = 0x80;
 const BKPIMAGE_HAS_HOLE: u8 = 0x01;
 const BKPIMAGE_APPLY: u8 = 0x02;
+const BKPIMAGE_COMPRESS_PGLZ: u8 = 0x04;
+const BKPIMAGE_COMPRESS_LZ4: u8 = 0x08;
+const BKPIMAGE_COMPRESS_ZSTD: u8 = 0x10;
+
+/// `wal_sync_method` (`WalSyncMethod`): how a WAL flush makes it durable
+/// ([`Smgr::sync_by`]).
+pub const SYNC_METHOD_FSYNC: u8 = 0;
+pub const SYNC_METHOD_FDATASYNC: u8 = 1;
+pub const SYNC_METHOD_OPEN: u8 = 2;
+pub const SYNC_METHOD_WRITETHROUGH: u8 = 3;
+pub const SYNC_METHOD_OPEN_DSYNC: u8 = 4;
+
+/// The `wal_sync_method` setting's value as a method.
+pub fn wal_sync_method(name: &str) -> u8 {
+    match name {
+        "fdatasync" => SYNC_METHOD_FDATASYNC,
+        "open_sync" => SYNC_METHOD_OPEN,
+        "fsync_writethrough" => SYNC_METHOD_WRITETHROUGH,
+        "open_datasync" => SYNC_METHOD_OPEN_DSYNC,
+        _ => SYNC_METHOD_FSYNC,
+    }
+}
+
+/// `wal_compression` (`WalCompression`): how full-page images are
+/// compressed.
+pub const WAL_COMPRESSION_NONE: u8 = 0;
+pub const WAL_COMPRESSION_PGLZ: u8 = 1;
+pub const WAL_COMPRESSION_LZ4: u8 = 2;
+pub const WAL_COMPRESSION_ZSTD: u8 = 3;
+
+/// The `wal_compression` setting's (canonical) value as a method.
+pub fn wal_compression(name: &str) -> u8 {
+    match name {
+        "pglz" => WAL_COMPRESSION_PGLZ,
+        "lz4" => WAL_COMPRESSION_LZ4,
+        "zstd" => WAL_COMPRESSION_ZSTD,
+        _ => WAL_COMPRESSION_NONE,
+    }
+}
+
+/// `XLogCompressBackupBlock`: `src` (the page without its hole) compressed
+/// by `method`, with its `BKPIMAGE_COMPRESS_*` flag, if that saves more
+/// than the 2 bytes a compressed image with a hole adds.
+// matches src/backend/access/transam/xloginsert.c XLogCompressBackupBlock
+fn compress_image(src: &[u8], method: u8, hole: bool) -> Option<(Vec<u8>, u8)> {
+    let (out, flag) = match method {
+        WAL_COMPRESSION_PGLZ => (types::pglz::compress(src)?, BKPIMAGE_COMPRESS_PGLZ),
+        WAL_COMPRESSION_LZ4 => (types::lz4::compress_default(src)?, BKPIMAGE_COMPRESS_LZ4),
+        // ponytail: ruzstd's fastest level (about zstd's 1) where stock
+        // uses ZSTD_CLEVEL_DEFAULT (3); any zstd frame decodes the same
+        WAL_COMPRESSION_ZSTD => (
+            ruzstd::encoding::compress_to_vec(src, ruzstd::encoding::CompressionLevel::Fastest),
+            BKPIMAGE_COMPRESS_ZSTD,
+        ),
+        _ => return None,
+    };
+    (out.len() + if hole { 2 } else { 0 } < src.len()).then_some((out, flag))
+}
 const XLR_BLOCK_ID_DATA_SHORT: u8 = 255;
 const XLR_BLOCK_ID_DATA_LONG: u8 = 254;
 /// `XLR_MAX_BLOCK_ID` + 1: block references per record.
@@ -233,11 +291,24 @@ pub fn page_hole(p: &[u8]) -> Option<(usize, usize)> {
 /// the CRC still unset: see [`Wal::insert`]), given each block's page and
 /// `RedoRecPtr`.
 pub fn assemble(rec: &Record, pages: &[&[u8]], redo: Lsn) -> Vec<u8> {
-    assemble_counted(rec, pages, redo, &mut WalUsage::default())
+    assemble_counted(
+        rec,
+        pages,
+        redo,
+        WAL_COMPRESSION_NONE,
+        &mut WalUsage::default(),
+    )
 }
 
-/// [`assemble`], adding the full page images it took to `usage`.
-pub fn assemble_counted(rec: &Record, pages: &[&[u8]], redo: Lsn, usage: &mut WalUsage) -> Vec<u8> {
+/// [`assemble`] with full page images compressed by `compression`
+/// (`wal_compression`), adding the images it took to `usage`.
+pub fn assemble_counted(
+    rec: &Record,
+    pages: &[&[u8]],
+    redo: Lsn,
+    compression: u8,
+    usage: &mut WalUsage,
+) -> Vec<u8> {
     let mut hdr: Vec<u8> = vec![0; RECORD_HEADER];
     let mut payload: Vec<u8> = Vec::new();
     let mut prev_rel: Option<RelFileLocator> = None;
@@ -264,15 +335,24 @@ pub fn assemble_counted(rec: &Record, pages: &[&[u8]], redo: Lsn, usage: &mut Wa
                 None => (0, 0),
             };
             fork_flags |= BKPBLOCK_HAS_IMAGE;
-            payload.extend_from_slice(&page[..hole_off]);
-            payload.extend_from_slice(&page[hole_off + hole_len..]);
+            let mut bytes = page[..hole_off].to_vec();
+            bytes.extend_from_slice(&page[hole_off + hole_len..]);
             let mut info = BKPIMAGE_APPLY;
             if hole_len != 0 {
                 info |= BKPIMAGE_HAS_HOLE;
             }
-            image = Some(((BLCKSZ - hole_len) as u16, hole_off as u16, info));
+            // a compressed image with a hole has its hole length after
+            // the image header (XLogRecordBlockCompressHeader)
+            let mut cbimg = None;
+            if let Some((c, flag)) = compress_image(&bytes, compression, hole_len != 0) {
+                info |= flag;
+                bytes = c;
+                cbimg = (hole_len != 0).then_some(hole_len as u16);
+            }
+            payload.extend_from_slice(&bytes);
+            image = Some((bytes.len() as u16, hole_off as u16, info, cbimg));
             usage.fpi += 1;
-            usage.fpi_bytes += (BLCKSZ - hole_len) as u64;
+            usage.fpi_bytes += bytes.len() as u64;
         }
         if needs_data {
             fork_flags |= BKPBLOCK_HAS_DATA;
@@ -286,8 +366,11 @@ pub fn assemble_counted(rec: &Record, pages: &[&[u8]], redo: Lsn, usage: &mut Wa
         hdr.u8(b.id)
             .u8(fork_flags)
             .u16(if needs_data { b.data.len() as u16 } else { 0 });
-        if let Some((len, off, info)) = image {
+        if let Some((len, off, info, cbimg)) = image {
             hdr.u16(len).u16(off).u8(info);
+            if let Some(hole_len) = cbimg {
+                hdr.u16(hole_len);
+            }
         }
         if !samerel {
             hdr.locator(&b.rel);
@@ -376,6 +459,8 @@ pub struct WalSettings {
     pub recycle: bool,
     /// `archive_mode` ([`crate::xlogarchive::ARCHIVE_MODE_OFF`] ...).
     pub archive_mode: u8,
+    /// `wal_sync_method` ([`SYNC_METHOD_FSYNC`] ...).
+    pub sync_method: u8,
 }
 
 impl Default for WalSettings {
@@ -387,6 +472,7 @@ impl Default for WalSettings {
             completion_target: 0.9,
             recycle: true,
             archive_mode: 0,
+            sync_method: SYNC_METHOD_FSYNC,
         }
     }
 }
@@ -410,7 +496,10 @@ pub(crate) fn insert_counted(
     io: &crate::bufmgr::SessionIo,
 ) -> Result<Lsn> {
     let mut u = WalUsage::default();
-    let bytes = assemble_counted(rec, pages, w.redo, &mut u);
+    let method = io
+        .wal_compression
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let bytes = assemble_counted(rec, pages, w.redo, method, &mut u);
     let lsn = w.insert(smgr, bytes)?;
     u.records = w.last.records;
     u.bytes = w.last.bytes;
@@ -786,14 +875,21 @@ impl Wal {
         self.stats.writes += 1;
         self.stats.fsyncs += self.unsynced.len() as u64;
         for p in std::mem::take(&mut self.unsynced) {
-            if let Err(e) = smgr.sync(&p) {
+            if let Err(e) = smgr.sync_by(&p, self.settings.sync_method) {
                 self.failed = Some(e.clone());
                 return Err(e);
             }
         }
         self.flushed = self.insert_pos();
+        self.publish_flushed();
         self.wakeup.wake();
         Ok(())
+    }
+
+    /// Let lock-free readers ([`crate::slot::WalSndWakeup::flushed`]) see
+    /// how far WAL is durable.
+    pub(crate) fn publish_flushed(&self) {
+        (self.wakeup.flushed).fetch_max(self.flushed, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// `XLogFlush(lsn)`: make WAL durable at least up to `lsn` (all of it
@@ -1151,6 +1247,57 @@ mod tests {
             db: 5,
             rel: 16384,
             backend: None,
+        }
+    }
+
+    /// wal_compression: each method's image decodes back to the page
+    /// without its hole (as xlogreader.c RestoreBlockImage reads it).
+    #[test]
+    fn compressed_images() {
+        let mut page = vec![0u8; BLCKSZ];
+        crate::page::init(&mut page, 0);
+        page[BLCKSZ - 2000..]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = (i % 7) as u8);
+        page[14..16].copy_from_slice(&((BLCKSZ - 2000) as u16).to_le_bytes()); // pd_upper
+        let (lo, up) = page_hole(&page).unwrap();
+        let raw: Vec<u8> = [&page[..lo], &page[up..]].concat();
+        for (method, flag, std) in [
+            (WAL_COMPRESSION_PGLZ, BKPIMAGE_COMPRESS_PGLZ, true),
+            (WAL_COMPRESSION_LZ4, BKPIMAGE_COMPRESS_LZ4, true),
+            (WAL_COMPRESSION_ZSTD, BKPIMAGE_COMPRESS_ZSTD, true),
+            (WAL_COMPRESSION_ZSTD, BKPIMAGE_COMPRESS_ZSTD, false),
+        ] {
+            let mut r = Record::new(RM_XLOG_ID, XLOG_FPI, 0);
+            r.block(
+                0,
+                loc(),
+                Fork::Main,
+                7,
+                REGBUF_FORCE_IMAGE | if std { REGBUF_STANDARD } else { 0 },
+            );
+            let b = assemble_counted(&r, &[&page], 0, method, &mut WalUsage::default());
+            let d = crate::xlogreader::decode(&b, 100, 200).unwrap();
+            let img = d.blocks[0].image.as_ref().unwrap();
+            assert_eq!(img.info & 0x1C, flag);
+            let want = if std { &raw } else { &page };
+            assert_eq!(img.hole_len, BLCKSZ - want.len());
+            assert!(img.bytes.len() < want.len() / 2);
+            let got = match method {
+                WAL_COMPRESSION_PGLZ => types::pglz::decompress(&img.bytes, want.len(), true),
+                WAL_COMPRESSION_LZ4 => types::lz4::decompress_safe(&img.bytes, want.len()),
+                _ => {
+                    use std::io::Read;
+                    let mut v = Vec::new();
+                    ruzstd::decoding::StreamingDecoder::new(&img.bytes[..])
+                        .unwrap()
+                        .read_to_end(&mut v)
+                        .unwrap();
+                    Some(v)
+                }
+            };
+            assert_eq!(got.as_ref(), Some(want), "method {method}");
         }
     }
 

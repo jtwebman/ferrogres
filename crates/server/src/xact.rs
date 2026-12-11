@@ -855,6 +855,12 @@ impl Xact {
                 .get("default_toast_compression")
                 .is_none_or(|v| v != "pglz");
             tx.set_default_toast_compression(if lz4 { b'l' } else { b'p' });
+            // (a procedure's COMMIT ends it with these)
+            tx.set_commit_wait(commit_wait(guc));
+            // ponytail: a SET wal_compression applies from the next
+            // transaction on
+            let m = storage::xlog::wal_compression(&guc.get("wal_compression").unwrap_or_default());
+            (s.cluster.io.wal_compression).store(m, std::sync::atomic::Ordering::Relaxed);
         }
         self.snapshot = None;
         self.ddl = None;
@@ -867,6 +873,10 @@ impl Xact {
     /// catalog changes.
     fn commit_transaction(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         self.ext_event(guc, Top(XactEvent::PreCommit))?;
+        // read before SET LOCAL goes away, as RecordTransactionCommit does
+        if let Some(tx) = &self.tx {
+            tx.set_commit_wait(commit_wait(guc));
+        }
         guc.end_nest_level(true, 1);
         self.generation += 1;
         self.snapshot = None;
@@ -1172,6 +1182,17 @@ impl Xact {
     /// `CleanupSubTransaction`: pop.
     fn cleanup_subtransaction(&mut self) {
         self.stack.pop();
+    }
+}
+
+/// `synchronous_commit`, `commit_delay`, `commit_siblings` for a commit.
+// ponytail: local, remote_write and remote_apply wait like on (no
+// synchronous replication: nothing more to wait for).
+fn commit_wait(guc: &Guc) -> storage::CommitWait {
+    storage::CommitWait {
+        sync: guc.get("synchronous_commit").is_none_or(|v| v != "off"),
+        delay_us: guc.int("commit_delay").max(0) as u32,
+        siblings: guc.int("commit_siblings").max(0) as u32,
     }
 }
 

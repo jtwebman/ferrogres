@@ -34,6 +34,9 @@ fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 pub struct WalSndWakeup {
     wakers: Mutex<HashMap<i32, Box<dyn Fn() + Send + Sync>>>,
+    /// `LogwrtResult.Flush` as of the last flush, read without the WAL
+    /// lock (`XLogNeedsFlush` for hint bits). May lag, never leads.
+    pub(crate) flushed: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for WalSndWakeup {

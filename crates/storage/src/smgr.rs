@@ -445,9 +445,27 @@ impl Smgr {
 
     /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
     pub fn sync(&self, path: &str) -> Result<()> {
+        self.sync_by(path, crate::xlog::SYNC_METHOD_FSYNC)
+    }
+
+    /// Make a file durable the `wal_sync_method` way (`issue_xlog_fsync`):
+    /// fsync, fdatasync, or `F_FULLFSYNC` for fsync_writethrough (std's
+    /// `sync_all` on macOS). ponytail: open_sync and open_datasync sync
+    /// after the writes (fsync, fdatasync) instead of opening the file
+    /// `O_SYNC`/`O_DSYNC`: durable at the same point, more calls.
+    // matches src/backend/access/transam/xlog.c issue_xlog_fsync
+    pub fn sync_by(&self, path: &str, method: u8) -> Result<()> {
+        use crate::xlog::{
+            SYNC_METHOD_FDATASYNC, SYNC_METHOD_OPEN_DSYNC, SYNC_METHOD_WRITETHROUGH,
+        };
+        let sync = |f: &File| match method {
+            SYNC_METHOD_FDATASYNC | SYNC_METHOD_OPEN_DSYNC => crate::fsync::fdatasync_file(f),
+            SYNC_METHOD_WRITETHROUGH => f.sync_all(),
+            _ => crate::fsync::fsync_file(f),
+        };
         match File::open(self.root.join(path)) {
             Ok(f) => (self.injected(path, true))
-                .and_then(|()| crate::fsync::fsync_file(&f))
+                .and_then(|()| sync(&f))
                 .map_err(|e| fsync_error(path, &e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(open_error(path, &e)),

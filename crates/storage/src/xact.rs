@@ -290,6 +290,32 @@ impl Cluster {
         })
     }
 
+    /// `CheckPointCLOG`: pages with asynchronous commits wait for their
+    /// WAL to be flushed.
+    fn flush_clog(&self) -> Result<()> {
+        (self.clog).flush_after_wal(&self.smgr, |lsn| {
+            self.buffers
+                .with_wal(false, |w, smgr| w.flush_to(smgr, lsn))
+        })
+    }
+
+    /// Insert a commit or abort record: a commit (`Some((sync, wait))`)
+    /// is flushed if `sync`, after `wait`'s group commit sleep
+    /// (`XLogFlush`'s `CommitDelay` when `MinimumActiveBackends`). Returns
+    /// the record's end.
+    fn log_commit(&self, rec: &Record, commit: Option<(bool, CommitWait)>) -> Result<xlog::Lsn> {
+        let end = self.log(rec, false)?;
+        let Some((true, wait)) = commit else {
+            return Ok(end);
+        };
+        if wait.delay_us > 0 && self.transam.lock().running.len() > wait.siblings as usize {
+            std::thread::sleep(std::time::Duration::from_micros(wait.delay_us as u64));
+        }
+        self.buffers
+            .with_wal(false, |w, smgr| w.flush_to(smgr, end))?;
+        Ok(end)
+    }
+
     /// `GetNewObjectId`: the next OID, wrapping to `FirstNormalObjectId`;
     /// every `VAR_OID_PREFETCH` OIDs an `XLOG_NEXTOID` record, so crash
     /// recovery never hands them out again. Uniqueness within a catalog is
@@ -769,7 +795,7 @@ impl Cluster {
         // heapam lock order; safe only because page writers hold an xid,
         // so with none running nobody holds the pool waiting for us.
         self.buffers.flush(&self.smgr, self.checksums())?;
-        self.clog.flush(&self.smgr)?;
+        self.flush_clog()?;
         self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
@@ -832,7 +858,7 @@ impl Cluster {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         let written = self.buffers.flush(&self.smgr, self.checksums())?;
-        self.clog.flush(&self.smgr)?;
+        self.flush_clog()?;
         self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
@@ -988,6 +1014,8 @@ pub struct Transaction {
     /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
+    /// How the commit waits for its WAL ([`Transaction::set_commit_wait`]).
+    commit_wait: Cell<CommitWait>,
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
@@ -1043,6 +1071,27 @@ pub struct Transaction {
     worker: bool,
     /// `MyDatabaseId` (0: none set): recorded with our xid and xmin.
     pub(crate) db: Cell<Oid>,
+}
+
+/// How a commit waits for its WAL: `synchronous_commit` (`local`,
+/// `remote_write`, `remote_apply` and `on` are all `sync` without
+/// synchronous replication), and the group commit sleep `commit_delay`
+/// (microseconds) when at least `commit_siblings` other transactions run.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitWait {
+    pub sync: bool,
+    pub delay_us: u32,
+    pub siblings: u32,
+}
+
+impl Default for CommitWait {
+    fn default() -> Self {
+        CommitWait {
+            sync: true,
+            delay_us: 0,
+            siblings: 5,
+        }
+    }
 }
 
 /// What a parallel worker's transaction copies of its leader's
@@ -1108,6 +1157,7 @@ impl Transaction {
             shared_catalogs: Cell::new(false),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
+            commit_wait: Cell::new(CommitWait::default()),
             fillfactors: RefCell::default(),
             targets: RefCell::default(),
             toast_infos: RefCell::default(),
@@ -1216,6 +1266,12 @@ impl Transaction {
     /// writes; the session passes its GUC value in.
     pub fn set_default_toast_compression(&self, method: u8) {
         self.toast_compression.set(method);
+    }
+
+    /// The session's `synchronous_commit`, `commit_delay` and
+    /// `commit_siblings` as of the commit (set before it).
+    pub fn set_commit_wait(&self, w: CommitWait) {
+        self.commit_wait.set(w);
     }
 
     pub fn default_toast_compression(&self) -> u8 {
@@ -2073,27 +2129,39 @@ impl Transaction {
                 .collect();
             // Record the outcome before leaving the running set, as
             // `RecordTransactionCommit` precedes `ProcArrayEndTransaction`;
-            // a commit is flushed first (synchronous_commit on).
+            // a synchronous commit is flushed first. Deleting files or
+            // changing shared catalogs (CREATE/DROP DATABASE, tablespaces:
+            // `ForceSyncCommit`) always is.
             let delay =
                 commit.then(|| (c.delay_checkpoint.read()).unwrap_or_else(|e| e.into_inner()));
             if commit && pending.is_ok() {
                 pending = crate::injection_point!(c, "commit-before-record");
             }
+            let wait = self.commit_wait.get();
+            let sync = wait.sync
+                || !rels.is_empty()
+                || !self.pending_deletes.borrow().is_empty()
+                || self.shared_catalogs.get();
             let rec = end_record(commit, top, &xids[1..], &rels, None);
-            let r = pending.and_then(|_| c.log(&rec, commit)).and_then(|_| {
-                if commit {
-                    c.commit_ts.set_tree(&c.smgr, &xids, xact_time(&rec), 0);
-                }
-                c.clog.set_tree(&c.smgr, &xids, status)
-            });
+            let r = pending
+                .and_then(|_| c.log_commit(&rec, commit.then_some((sync, wait))))
+                .and_then(|end| {
+                    if commit {
+                        c.commit_ts.set_tree(&c.smgr, &xids, xact_time(&rec), 0);
+                    }
+                    // matches xact.c RecordTransactionCommit
+                    // (TransactionIdAsyncCommitTree)
+                    let lsn = if commit && !sync { end } else { 0 };
+                    c.clog.set_tree_lsn(&c.smgr, &xids, status, lsn)
+                });
             drop(delay);
             c.proc_array_end(top, &xids);
             r?;
-        } else if commit && c.buffers.wal_open() {
-            // ponytail: no WAL writer, so a commit without an xid flushes
-            // what was logged (VACUUM's records, in-place updates) rather
-            // than leave it to walwriter's async flush; costs an fsync
-            // only when something is unflushed.
+        } else if commit && c.buffers.wal_open() && self.commit_wait.get().sync {
+            // A commit without an xid flushes what was logged (VACUUM's
+            // records, in-place updates) when synchronous_commit is on,
+            // where stock leaves it to the WAL writer; costs an fsync only
+            // when something is unflushed.
             c.buffers.with_wal(false, |w, s| w.flush(s))?;
         }
         for (p, at_commit, _) in self.pending_deletes.take() {

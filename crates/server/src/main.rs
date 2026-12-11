@@ -570,6 +570,10 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
     }
     {
         let shared = shared.clone();
+        spawn_session(move || walwriter(&shared));
+    }
+    {
+        let shared = shared.clone();
         spawn_session(move || autovacuum::launcher(shared));
     }
     // the startup process of a standby / archive recovery
@@ -799,6 +803,9 @@ fn reload(shared: &Shared) {
     let mut g = (*shared.guc()).clone();
     let _ = g.process_config_file(Context::Sighup);
     shared.logger.reload(&g);
+    (shared.cluster()).set_wal_sync_method(storage::xlog::wal_sync_method(
+        g.enum_str("wal_sync_method"),
+    ));
     for m in g.take_messages() {
         log(&m);
     }
@@ -898,6 +905,7 @@ fn startup(
         completion_target: guc.real("checkpoint_completion_target"),
         recycle: guc.bool("wal_recycle"),
         archive_mode: pgarch::mode(guc),
+        sync_method: storage::xlog::wal_sync_method(guc.enum_str("wal_sync_method")),
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc, log);
@@ -1418,6 +1426,35 @@ fn checkpointer(shared: &Shared) {
                 e.severity = Severity::Log;
                 log(&e);
             }
+        }
+    }
+}
+
+/// The WAL writer (walwriter.c `WalWriterMain`): every `wal_writer_delay`
+/// it flushes the WAL asynchronous commits (`synchronous_commit = off`)
+/// and other unflushed records left behind, so a crash loses at most the
+/// last couple of rounds of them.
+// ponytail: wakes on its timer only; stock's backends also set its latch
+// when wal_writer_flush_after worth of WAL waits (the 1 MB WAL tail limit
+// writes, unflushed, before that matters).
+fn walwriter(shared: &Shared) {
+    let log_cx = elog::Log::new(shared.logger.clone(), "walwriter");
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    shared.stats.set_backend(pid, |b| b.aux = "walwriter");
+    loop {
+        let delay = shared.guc().int("wal_writer_delay").max(1) as u64;
+        thread::sleep(Duration::from_millis(delay));
+        // (held during a checkpoint, which mustn't hold us up)
+        if shared.checkpointing.try_lock().is_ok_and(|s| *s) {
+            return; // shut down: the shutdown checkpoint flushed it all
+        }
+        let cluster = shared.cluster();
+        if cluster.crashed() {
+            continue; // the checkpointer reports it; recovery follows
+        }
+        if let Err(mut e) = cluster.wal_background_flush() {
+            e.severity = Severity::Log;
+            log_cx.log(&e);
         }
     }
 }
