@@ -603,6 +603,9 @@ impl Session {
     /// lets through. Err: one has no equivalent in the client encoding (the
     /// rest are dropped, as the statement fails).
     pub fn send_notices(&mut self, out: &mut Vec<u8>) -> Result<(), PgError> {
+        for e in self.xact.take_log() {
+            self.log.log(&e);
+        }
         let min = self.min_messages();
         let cat = self.client_catalog();
         let conv = self.conv();
@@ -617,12 +620,12 @@ impl Session {
             // an autovacuum worker has no client: its WARNINGs and LOGs
             // (log_min_messages' default) go to the server log
             if self.query.autovacuum {
-                crate::session::log(&n);
+                self.log.log(&n);
             } else {
                 // is_log_level_output: what reaches log_min_messages
                 // also goes to the server log
                 if n.severity != Severity::Info {
-                    crate::session::log(&n);
+                    self.log.log(&n);
                 }
                 if n.severity >= min || n.severity == Severity::Info {
                     conv.notice(&n, cat.as_deref())?.encode(out);
@@ -653,7 +656,7 @@ impl Session {
         }
         // EmitErrorReport: the server log (with the statement) as well
         crate::session::refresh_log(self, false);
-        crate::session::log(&e);
+        self.log.log(&e);
         (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
         self.xact_started = false;
@@ -1436,7 +1439,7 @@ impl Session {
             self.finish_xact_command()
         })();
         if let Err(e) = r {
-            crate::session::log(&e);
+            self.log.log(&e);
             self.xact.abort_out_of_any(&mut self.guc);
         }
         self.disarm_all();

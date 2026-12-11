@@ -3,7 +3,6 @@
 //! marks it `.done` so a checkpoint may remove or recycle it.
 
 use crate::Shared;
-use crate::session::log;
 use errors::{PgError, Severity, report, sqlstate};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -33,7 +32,6 @@ pub fn mode(g: &guc::Guc) -> u8 {
 /// and after giving up (`will try again later`) wait for a reload, a new
 /// `.ready` or [`AUTOWAKE`].
 pub fn archiver(shared: Arc<Shared>, data_dir: &Path) {
-    crate::elog::set_backend("archiver");
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "archiver");
     let smgr = Smgr::new(data_dir);
@@ -67,6 +65,8 @@ pub fn archiver(shared: Arc<Shared>, data_dir: &Path) {
 /// The shutdown's last pass (stock's archiver archives what is ready once
 /// more when the postmaster tells it to exit), then `shell_archive_shutdown`.
 pub fn last_pass(shared: &Shared, data_dir: &Path) {
+    let log = |e: &PgError| shared.logger.log_as("archiver", e);
+
     copy_loop(shared, &Smgr::new(data_dir));
     if debug1(shared) {
         log(&report!(
@@ -81,19 +81,24 @@ fn debug1(shared: &Shared) -> bool {
     shared.guc().str("log_min_messages").starts_with("debug")
 }
 
-fn warning(m: &'static str, path: String) {
-    log(&PgError::new(
-        Severity::Warning,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        m,
-        errors::args![path],
-    ));
+fn warning(shared: &Shared, m: &'static str, path: String) {
+    shared.logger.log_as(
+        "archiver",
+        &PgError::new(
+            Severity::Warning,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            m,
+            errors::args![path],
+        ),
+    );
 }
 
 /// `pgarch_ArchiverCopyLoop`: archive the ready files, oldest first.
 /// `false`: gave up for now (a command failed too often, or archiving
 /// isn't configured).
 fn copy_loop(shared: &Shared, smgr: &Smgr) -> bool {
+    let log = |e: &PgError| shared.logger.log_as("archiver", e);
+
     let _one = shared.archiving.lock().unwrap_or_else(|e| e.into_inner());
     for xlog in xlogarchive::ready_files(smgr) {
         let (mut failures, mut orphan_failures) = (0, 0);
@@ -137,12 +142,13 @@ fn copy_loop(shared: &Shared, smgr: &Smgr) -> bool {
             if !xlogarchive::segment_exists(smgr, &xlog) {
                 let ready = format!("pg_wal/archive_status/{xlog}.ready");
                 if xlogarchive::remove_ready(smgr, &xlog).is_ok() {
-                    warning("removed orphan archive status file \"%s\"", ready);
+                    warning(shared, "removed orphan archive status file \"%s\"", ready);
                     break;
                 }
                 orphan_failures += 1;
                 if orphan_failures >= NUM_ORPHAN_CLEANUP_RETRIES {
                     warning(
+                        shared,
                         "removal of orphan archive status file \"%s\" failed too many times, will try again later",
                         ready,
                     );
@@ -189,6 +195,8 @@ fn copy_loop(shared: &Shared, smgr: &Smgr) -> bool {
 /// shell_archive.c `shell_archive_file`: run `archive_command` with %p
 /// (path from the data folder), %f (file name) and %% replaced.
 fn archive_file(shared: &Shared, smgr: &Smgr, cmd: &str, xlog: &str) -> bool {
+    let log = |e: &PgError| shared.logger.log_as("archiver", e);
+
     let cmd = match replace_placeholders(cmd, "archive_command", xlog, &format!("pg_wal/{xlog}")) {
         Ok(c) => c,
         Err(e) => {

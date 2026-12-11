@@ -73,6 +73,8 @@ pub struct Session {
     pub shadow: Rc<RefCell<Vec<u8>>>,
     /// The config reload ([`Shared::reloads`]) `guc` has seen.
     pub reloads: u64,
+    /// The session's server log context (the connection's).
+    pub log: crate::elog::Log,
 }
 
 impl Session {
@@ -103,7 +105,7 @@ impl Session {
                 return true;
             }
             if sig == query::Sig::RotateLog {
-                return crate::elog::rotate();
+                return sh.logger.rotate();
             }
             let s = sh.sessions.lock().unwrap();
             let Some(h) = s.get(&pid) else { return false };
@@ -161,6 +163,7 @@ impl Session {
             sock: None,
             shadow: Default::default(),
             reloads: shared.reloads.load(Ordering::SeqCst),
+            log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
@@ -194,6 +197,8 @@ pub(crate) struct Conn<S> {
     /// connection (for bytes decrypted but not read yet).
     pub(crate) ssl: Option<crate::tls::Info>,
     tls: Option<crate::tls::Conn>,
+    /// The connection's server log context (shared with its session).
+    pub(crate) log: crate::elog::Log,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -210,7 +215,7 @@ impl<S: Read + Write> Conn<S> {
     pub(crate) fn report(&mut self, e: &PgError) -> io::Result<()> {
         if e.severity >= Severity::Fatal {
             self.fatal = true;
-            log(e);
+            self.log.log(e);
         }
         if self.proto >> 16 < 3 {
             wire::encode_error_v2(e, &mut self.out);
@@ -223,11 +228,6 @@ impl<S: Read + Write> Conn<S> {
 
 /// `ROLE_PG_USE_RESERVED_CONNECTIONS` (pg_authid.dat).
 const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;
-
-/// elog.c `send_message_to_server_log` (see [`crate::elog`]).
-pub fn log(e: &PgError) {
-    crate::elog::log(e);
-}
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
 /// `client`: the TCP peer, `None` on a Unix socket.
@@ -251,10 +251,10 @@ pub fn serve<S: Read + Write + AsRawFd>(
         proc: shared.procs.lock().unwrap().pop_front(),
         ssl: None,
         tls: None,
+        log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
     };
     let start = Instant::now();
-    crate::elog::with(|x| {
-        x.backend = "client backend";
+    c.log.with(|x| {
         x.pid = c.pid;
         x.remote = Some(client.map_or(("[local]".into(), String::new()), |a| {
             (a.ip().to_string(), a.port().to_string())
@@ -265,7 +265,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
         "debug2" | "debug3" | "debug4" | "debug5"
     );
     if debug2 {
-        log(&report!(
+        c.log.log(&report!(
             Debug2,
             sqlstate::SUCCESSFUL_COMPLETION,
             "forked new %s, pid=%d socket=%d",
@@ -281,7 +281,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
     }
     // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
     if debug2 {
-        log(&report!(
+        c.log.log(&report!(
             Debug2,
             sqlstate::SUCCESSFUL_COMPLETION,
             "%s (PID %d) exited with exit code %d",
@@ -343,9 +343,10 @@ fn startup<S: Read + Write>(
     tcp: bool,
 ) -> Option<(u32, wire::Params)> {
     let trace = shared.guc().bool("trace_connection_negotiation");
+    let tlog = c.log.clone();
     let trace_log = |m: &'static str| {
         if trace {
-            log(&PgError::new(
+            tlog.log(&PgError::new(
                 Severity::Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 m,
@@ -367,7 +368,7 @@ fn startup<S: Read + Write>(
                 return None;
             }
             if !c.ssl.as_ref().is_some_and(|s| s.alpn) {
-                log(&report!(
+                c.log.log(&report!(
                     Log,
                     sqlstate::PROTOCOL_VIOLATION,
                     "received direct SSL connection request without ALPN protocol negotiation extension"
@@ -470,7 +471,7 @@ fn open_server<S: Read + Write>(
             Some(())
         }
         Err(e) => {
-            log(&report!(
+            c.log.log(&report!(
                 Log,
                 sqlstate::PROTOCOL_VIOLATION,
                 "could not accept SSL connection: %s",
@@ -483,7 +484,7 @@ fn open_server<S: Read + Write>(
 
 fn fail<S: Read + Write>(c: &mut Conn<S>, e: wire::Error) {
     match e {
-        wire::Error::Comm(e) => log(&e),
+        wire::Error::Comm(e) => c.log.log(&e),
         wire::Error::Report(e) => {
             let _ = c.report(&e);
         }
@@ -502,18 +503,24 @@ fn cancel(shared: &Shared, pid: i32, key: &[u8]) {
         {
             h.flags.cancel.store(true, Ordering::SeqCst);
         }
-        Some(_) => log(&report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "wrong key in cancel request for process %d",
-            pid
-        )),
-        None => log(&report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "PID %d in cancel request did not match any process",
-            pid
-        )),
+        Some(_) => shared.logger.log_as(
+            "postmaster",
+            &report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "wrong key in cancel request for process %d",
+                pid
+            ),
+        ),
+        None => shared.logger.log_as(
+            "postmaster",
+            &report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "PID %d in cancel request did not match any process",
+                pid
+            ),
+        ),
     }
 }
 
@@ -609,7 +616,8 @@ fn run<S: Read + Write>(
     switches.append(&mut options);
     let options = switches;
     truncate_name(&mut user);
-    crate::elog::with(|x| x.login = Some((user.clone(), database.clone())));
+    c.log
+        .with(|x| x.login = Some((user.clone(), database.clone())));
     truncate_name(&mut database);
 
     // InitProcess (claimed in `serve`): before authentication, so a full
@@ -746,7 +754,7 @@ fn run<S: Read + Write>(
         e.severity = Severity::Fatal;
         return c.report(&e);
     }
-    apply_settings(&mut guc, &catalog, db.oid, role.oid);
+    apply_settings(&mut guc, &catalog, db.oid, role.oid, &c.log);
     // process_shared_preload_libraries / process_session_preload_libraries
     // ponytail: shared_preload_libraries are loaded per session, not in
     // the postmaster (no module here needs shared memory set up first).
@@ -837,6 +845,7 @@ fn run<S: Read + Write>(
         flags,
     );
     sess.sock = c.sock.clone();
+    sess.log = c.log.clone();
     sess.reloads = reloads;
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
@@ -891,7 +900,7 @@ fn run<S: Read + Write>(
         != 0
     {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        log(&report!(
+        c.log.log(&report!(
             Log,
             sqlstate::SUCCESSFUL_COMPLETION,
             "connection ready: setup total=%.3f ms, fork=%.3f ms, authentication=%.3f ms",
@@ -984,7 +993,13 @@ fn startup_switches(s: &str) -> Result<Vec<(String, String)>, PgError> {
 
 /// postinit.c `process_settings`: ALTER DATABASE/ROLE SET values, each
 /// source ranked below the client's options (bad ones are WARNINGs).
-fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: storage::Oid) {
+fn apply_settings(
+    guc: &mut Guc,
+    cat: &CatalogSnapshot,
+    db: storage::Oid,
+    role: storage::Oid,
+    log: &crate::elog::Log,
+) {
     use guc::{Action, Context, Source};
     const SOURCES: [Source; 4] = [
         Source::DatabaseUser,
@@ -1002,10 +1017,10 @@ fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: 
                             guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set)
                         });
                     if let Err(e) = r {
-                        log(&e);
+                        log.log(&e);
                     }
                 }
-                (name, None) => log(&report!(
+                (name, None) => log.log(&report!(
                     Warning,
                     sqlstate::SYNTAX_ERROR,
                     "could not parse setting for parameter \"%s\"",
@@ -1201,8 +1216,8 @@ fn report_active(sess: &Session, q: &str) {
 
 /// The statement errors are logged with (`debug_query_string`) and the
 /// `%i` display.
-fn set_log_query(q: &str) {
-    crate::elog::with(|x| {
+fn set_log_query(log: &crate::elog::Log, q: &str) {
+    log.with(|x| {
         x.query = Some(q.to_string());
         // ps display: the first word of the command, like a command tag
         // ponytail: not the real tag (CREATE TABLE shows CREATE)
@@ -1216,7 +1231,7 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
     let g = &sess.guc;
     let xid = sess.xact.tx().ok().and_then(|t| t.top_xid_if_any());
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
-    crate::elog::with(|x| {
+    sess.log.with(|x| {
         x.app = g.str("application_name").to_string();
         x.verbosity = Some(crate::elog::verbosity_of(g));
         x.min_error_statement = Some(crate::elog::severity_of(
@@ -1237,7 +1252,7 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
     });
     // the start of a transaction decides whether it is sampled
     if idle && new_command {
-        crate::elog::sample_xact(g.real("log_transaction_sample_rate"));
+        sess.log.sample_xact(g.real("log_transaction_sample_rate"));
     }
 }
 
@@ -1285,7 +1300,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             c.flush()?;
             send_ready = false;
         }
-        crate::elog::with(|x| x.query = None);
+        c.log.with(|x| x.query = None);
         if let Some(e) = wait_for_message(c, sess, idle.take())? {
             return c.report(&e);
         }
@@ -1365,7 +1380,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 F::Query(q) => {
                     report_active(sess, &String::from_utf8_lossy(&q));
                     let sql = String::from_utf8_lossy(&q).into_owned();
-                    set_log_query(&sql);
+                    set_log_query(&sess.log, &sql);
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
@@ -1392,7 +1407,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     param_types,
                 } => {
                     let (t0, sql) = (Instant::now(), String::from_utf8_lossy(&query).into_owned());
-                    set_log_query(&sql);
+                    set_log_query(&sess.log, &sql);
                     let stmt = String::from_utf8_lossy(&name).into_owned();
                     let r = sess.parse_message(out, name, &query, param_types);
                     if r.is_ok() {
@@ -1424,7 +1439,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     if let (Ok(()), Ok(sql)) = (&r, &sql) {
                         let max = sess.guc.int("log_parameter_max_length");
                         let p = crate::stmtlog::param_string(&params, &param_formats, max);
-                        crate::elog::set_portal(&pn, &sn, p);
+                        sess.log.set_portal(&pn, &sn, p);
                         crate::stmtlog::duration(sess, t0, false, Kind::Bind(&sn, &pn, sql));
                     }
                     r
@@ -1433,10 +1448,10 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 F::Execute { portal, max_rows } => {
                     let q = sess.portal_query(&portal);
                     report_active(sess, &q);
-                    set_log_query(&q);
+                    set_log_query(&sess.log, &q);
                     let t0 = Instant::now();
                     let pn = String::from_utf8_lossy(&portal).into_owned();
-                    let sn = crate::elog::portal_params(&pn).map_or(String::new(), |p| p.0);
+                    let sn = sess.log.portal_params(&pn).map_or(String::new(), |p| p.0);
                     let logged = crate::stmtlog::execute(sess, &sn, &pn, &q);
                     let r = sess.execute_message(out, &mut c.r, &portal, max_rows);
                     if r.is_ok() {

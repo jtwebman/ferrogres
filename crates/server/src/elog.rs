@@ -15,8 +15,9 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use types::datetime::Tz;
 
@@ -61,14 +62,23 @@ enum Cmd {
     Flush(Sender<()>),
 }
 
+/// The server's log: its settings and the collector's channel. One per
+/// server, in `Shared`; [`Logger::init`] sets it up once the configuration
+/// is read (before that messages go to stderr unformatted).
+#[derive(Default)]
 pub struct Logger {
-    cfg: RwLock<Arc<Cfg>>,
+    cfg: RwLock<Option<Arc<Cfg>>>,
     tx: Mutex<Option<Sender<Cmd>>>,
 }
 
-// ponytail: a process-wide logger (like stderr itself); embedding several
-// servers in one process would need it per Shared.
-static LOGGER: OnceLock<Logger> = OnceLock::new();
+/// What a thread logs with: the server's [`Logger`] and who it is. A client
+/// session's [`Log`] is shared (by `Rc`) between its connection and its
+/// session; background threads make their own.
+#[derive(Clone)]
+pub struct Log {
+    logger: Arc<Logger>,
+    ctx: Rc<RefCell<Ctx>>,
+}
 
 /// What identifies the thread's messages (upstream's MyProcPort, MyProc,
 /// MyProcPid, debug_query_string, ...).
@@ -123,44 +133,52 @@ impl Ctx {
     }
 }
 
-thread_local! {
-    static CTX: RefCell<Ctx> = RefCell::new(Ctx::new());
-}
+impl Log {
+    /// A thread of the given backend type.
+    pub fn new(logger: Arc<Logger>, backend: &'static str) -> Log {
+        let mut c = Ctx::new();
+        c.backend = backend;
+        Log {
+            logger,
+            ctx: Rc::new(RefCell::new(c)),
+        }
+    }
 
-/// Changes this thread's [`Ctx`].
-pub fn with(f: impl FnOnce(&mut Ctx)) {
-    CTX.with(|c| f(&mut c.borrow_mut()));
-}
+    /// Changes this log's [`Ctx`].
+    pub fn with(&self, f: impl FnOnce(&mut Ctx)) {
+        f(&mut self.ctx.borrow_mut());
+    }
 
-/// Logs `e` without the STATEMENT line (`errhidestmt(true)`).
-pub fn log_hide(e: &PgError) {
-    with(|c| c.hide = true);
-    log(e);
-    with(|c| c.hide = false);
-}
+    /// Logs `e` without the STATEMENT line (`errhidestmt(true)`).
+    pub fn log_hide(&self, e: &PgError) {
+        self.with(|c| c.hide = true);
+        self.log(e);
+        self.with(|c| c.hide = false);
+    }
 
-/// Remembers what a Bind message bound (for "Parameters:" in the log).
-pub fn set_portal(portal: &str, stmt: &str, params: String) {
-    with(|c| {
-        c.portals
-            .insert(portal.to_string(), (stmt.to_string(), params));
-    });
-}
+    /// Remembers what a Bind message bound (for "Parameters:" in the log).
+    pub fn set_portal(&self, portal: &str, stmt: &str, params: String) {
+        self.with(|c| {
+            c.portals
+                .insert(portal.to_string(), (stmt.to_string(), params));
+        });
+    }
 
-/// (statement name, parameters) a portal was bound with.
-pub fn portal_params(portal: &str) -> Option<(String, String)> {
-    CTX.with(|c| c.borrow().portals.get(portal).cloned())
-}
+    /// (statement name, parameters) a portal was bound with.
+    pub fn portal_params(&self, portal: &str) -> Option<(String, String)> {
+        self.ctx.borrow().portals.get(portal).cloned()
+    }
 
-/// Decides, at the start of a transaction, whether it is logged
-/// (`log_transaction_sample_rate`).
-pub fn sample_xact(rate: f64) {
-    let s = rate != 0.0 && (rate == 1.0 || random() <= rate);
-    with(|c| c.sampled = s);
-}
+    /// Decides, at the start of a transaction, whether it is logged
+    /// (`log_transaction_sample_rate`).
+    pub fn sample_xact(&self, rate: f64) {
+        let s = rate != 0.0 && (rate == 1.0 || random() <= rate);
+        self.with(|c| c.sampled = s);
+    }
 
-pub fn xact_sampled() -> bool {
-    CTX.with(|c| c.borrow().sampled)
+    pub fn xact_sampled(&self) -> bool {
+        self.ctx.borrow().sampled
+    }
 }
 
 /// A uniform number in [0, 1].
@@ -168,11 +186,6 @@ pub fn random() -> f64 {
     let mut b = [0u8; 8];
     let _ = types::uuid::strong_random(&mut b);
     (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// A background thread (checkpointer, archiver, ...) names itself.
-pub fn set_backend(name: &'static str) {
-    with(|c| c.backend = name);
 }
 
 /// (seconds, milliseconds) since the epoch.
@@ -280,76 +293,83 @@ fn cfg_of(g: &Guc) -> Cfg {
     }
 }
 
-/// Sets the logger up from the startup configuration, and starts the
-/// collector if `logging_collector` is on (`SysLogger_Start`). Calling it
-/// again does nothing.
-pub fn init(g: &Guc, data_dir: &Path) -> Result<(), PgError> {
-    if LOGGER.get().is_some() {
-        return Ok(());
-    }
-    let cfg = cfg_of(g);
-    let mut tx = None;
-    if cfg.collector {
-        // syslogger.c SysLogger_Start: said on stderr, before it is redirected
-        log(&errors::report!(
-            Log,
-            errors::sqlstate::SUCCESSFUL_COMPLETION,
-            "redirecting log output to logging collector process"
-        )
-        .hint(
-            "Future log output will appear in directory \"%s\".",
-            errors::args![g.str("log_directory")],
-        ));
-        let collector = Collector::start(cfg.files.clone(), data_dir)?;
-        let (t, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("logger".into())
-            .spawn(move || collector.run(rx))
-            .map_err(|e| {
-                errors::report!(
-                    Fatal,
+impl Logger {
+    /// Sets the logger up from the startup configuration, and starts the
+    /// collector if `logging_collector` is on (`SysLogger_Start`). Calling
+    /// it again does nothing.
+    pub fn init(self: &Arc<Self>, g: &Guc, data_dir: &Path) -> Result<(), PgError> {
+        if self.cfg.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        let cfg = cfg_of(g);
+        if cfg.collector {
+            // syslogger.c SysLogger_Start: said on stderr, before it is redirected
+            Log::new(self.clone(), "postmaster").log(
+                &errors::report!(
+                    Log,
                     errors::sqlstate::SUCCESSFUL_COMPLETION,
-                    "could not fork system logger: %s",
-                    e.to_string()
+                    "redirecting log output to logging collector process"
                 )
-            })?;
-        tx = Some(t);
+                .hint(
+                    "Future log output will appear in directory \"%s\".",
+                    errors::args![g.str("log_directory")],
+                ),
+            );
+            let collector = Collector::start(self.clone(), cfg.files.clone(), data_dir)?;
+            let (t, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("logger".into())
+                .spawn(move || collector.run(rx))
+                .map_err(|e| {
+                    errors::report!(
+                        Fatal,
+                        errors::sqlstate::SUCCESSFUL_COMPLETION,
+                        "could not fork system logger: %s",
+                        e.to_string()
+                    )
+                })?;
+            *self.tx.lock().unwrap() = Some(t);
+        }
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cfg));
+        Ok(())
     }
-    let _ = LOGGER.set(Logger {
-        cfg: RwLock::new(Arc::new(cfg)),
-        tx: Mutex::new(tx),
-    });
-    Ok(())
-}
 
-/// A SIGHUP: the settings changed (the collector rereads its own).
-pub fn reload(g: &Guc) {
-    let Some(l) = LOGGER.get() else { return };
-    let mut cfg = cfg_of(g);
-    // logging_collector can't change without a restart
-    let old = l.cfg.read().unwrap_or_else(|e| e.into_inner()).collector;
-    cfg.collector = old;
-    if let Some(tx) = l.tx.lock().unwrap().as_ref() {
-        let _ = tx.send(Cmd::Reconfig(cfg.files.clone()));
+    /// Logs `e` as a thread of type `backend` that has no [`Log`] of its own
+    /// (its `%l` line numbers start over with each message).
+    pub fn log_as(self: &Arc<Self>, backend: &'static str, e: &PgError) {
+        Log::new(self.clone(), backend).log(e);
     }
-    *l.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
-}
 
-/// pg_rotate_logfile / SIGUSR1: rotate every log file now. False without a
-/// collector.
-pub fn rotate() -> bool {
-    match LOGGER.get().and_then(|l| l.tx.lock().unwrap().clone()) {
-        Some(tx) => tx.send(Cmd::Rotate).is_ok(),
-        None => false,
+    /// A SIGHUP: the settings changed (the collector rereads its own).
+    pub fn reload(&self, g: &Guc) {
+        let Some(old) = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let mut cfg = cfg_of(g);
+        // logging_collector can't change without a restart
+        cfg.collector = old.collector;
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            let _ = tx.send(Cmd::Reconfig(cfg.files.clone()));
+        }
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cfg));
     }
-}
 
-/// Waits until the collector has written everything sent so far.
-pub fn flush() {
-    if let Some(tx) = LOGGER.get().and_then(|l| l.tx.lock().unwrap().clone()) {
-        let (a, b) = std::sync::mpsc::channel();
-        if tx.send(Cmd::Flush(a)).is_ok() {
-            let _ = b.recv_timeout(Duration::from_secs(5));
+    /// pg_rotate_logfile / SIGUSR1: rotate every log file now. False
+    /// without a collector.
+    pub fn rotate(&self) -> bool {
+        match self.tx.lock().unwrap().clone() {
+            Some(tx) => tx.send(Cmd::Rotate).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Waits until the collector has written everything sent so far.
+    pub fn flush(&self) {
+        if let Some(tx) = self.tx.lock().unwrap().clone() {
+            let (a, b) = std::sync::mpsc::channel();
+            if tx.send(Cmd::Flush(a)).is_ok() {
+                let _ = b.recv_timeout(Duration::from_secs(5));
+            }
         }
     }
 }
@@ -737,59 +757,61 @@ fn format_json(cfg: &Cfg, c: &mut Ctx, e: &PgError, f: &Fields, (secs, ms): (i64
 
 /// `EmitErrorReport`'s server log half: `e` goes to the log if its severity
 /// reaches `log_min_messages`.
-pub fn log(e: &PgError) {
-    let Some(l) = LOGGER.get() else {
-        // before the configuration is read: no prefix, like Log_line_prefix NULL
-        let _ = write_stderr(&plain(e));
-        return;
-    };
-    let cfg = l.cfg.read().unwrap_or_else(|x| x.into_inner()).clone();
-    CTX.with(|c| {
-        let mut c = c.borrow_mut();
-        let min = match &c.min_messages {
-            Some(m) => min_for(m, c.backend),
-            None => min_for(&cfg.min_messages, c.backend),
-        };
-        if !is_log_level_output(e.severity, min) {
+impl Log {
+    pub fn log(&self, e: &PgError) {
+        let l = &*self.logger;
+        let Some(cfg) = l.cfg.read().unwrap_or_else(|x| x.into_inner()).clone() else {
+            // before the configuration is read: no prefix, like Log_line_prefix NULL
+            let _ = write_stderr(&plain(e));
             return;
-        }
-        let t = now();
-        let f = fields(e);
-        let tx = l.tx.lock().unwrap().clone();
-        // csvlog and jsonlog need the collector; else they fall back to stderr
-        let mut dest = cfg.dest;
-        let mut to_stderr = dest & DEST_STDERR != 0;
-        if tx.is_none() && dest & (DEST_CSV | DEST_JSON) != 0 {
-            to_stderr = true;
-            dest &= DEST_STDERR;
-        }
-        if dest == 0 {
-            to_stderr = true;
-        }
-        if dest & DEST_CSV != 0 {
-            let s = format_csv(&cfg, &mut c, e, &f, t);
-            if let Some(tx) = &tx {
-                let _ = tx.send(Cmd::Write(DEST_CSV, s.into_bytes()));
+        };
+        {
+            let mut c = self.ctx.borrow_mut();
+            let min = match &c.min_messages {
+                Some(m) => min_for(m, c.backend),
+                None => min_for(&cfg.min_messages, c.backend),
+            };
+            if !is_log_level_output(e.severity, min) {
+                return;
             }
-        }
-        if dest & DEST_JSON != 0 {
-            let s = format_json(&cfg, &mut c, e, &f, t);
-            if let Some(tx) = &tx {
-                let _ = tx.send(Cmd::Write(DEST_JSON, s.into_bytes()));
+            let t = now();
+            let f = fields(e);
+            let tx = l.tx.lock().unwrap().clone();
+            // csvlog and jsonlog need the collector; else they fall back to stderr
+            let mut dest = cfg.dest;
+            let mut to_stderr = dest & DEST_STDERR != 0;
+            if tx.is_none() && dest & (DEST_CSV | DEST_JSON) != 0 {
+                to_stderr = true;
+                dest &= DEST_STDERR;
             }
-        }
-        if to_stderr {
-            let s = format_stderr(&cfg, &mut c, e, &f, t);
-            match &tx {
-                Some(tx) => {
-                    let _ = tx.send(Cmd::Write(DEST_STDERR, s.into_bytes()));
-                }
-                None => {
-                    let _ = write_stderr(&s);
+            if dest == 0 {
+                to_stderr = true;
+            }
+            if dest & DEST_CSV != 0 {
+                let s = format_csv(&cfg, &mut c, e, &f, t);
+                if let Some(tx) = &tx {
+                    let _ = tx.send(Cmd::Write(DEST_CSV, s.into_bytes()));
                 }
             }
+            if dest & DEST_JSON != 0 {
+                let s = format_json(&cfg, &mut c, e, &f, t);
+                if let Some(tx) = &tx {
+                    let _ = tx.send(Cmd::Write(DEST_JSON, s.into_bytes()));
+                }
+            }
+            if to_stderr {
+                let s = format_stderr(&cfg, &mut c, e, &f, t);
+                match &tx {
+                    Some(tx) => {
+                        let _ = tx.send(Cmd::Write(DEST_STDERR, s.into_bytes()));
+                    }
+                    None => {
+                        let _ = write_stderr(&s);
+                    }
+                }
+            }
         }
-    });
+    }
 }
 
 /// A message before any configuration: severity, message, DETAIL, HINT, CONTEXT.
@@ -915,6 +937,7 @@ struct Out {
 }
 
 struct Collector {
+    logger: Arc<Logger>,
     cfg: FileCfg,
     data_dir: PathBuf,
     out: [Out; 3],
@@ -926,13 +949,14 @@ const DESTS: [u8; 3] = [DEST_STDERR, DEST_CSV, DEST_JSON];
 
 impl Collector {
     /// Opens the log files (syslogger.c SysLogger_Start).
-    fn start(cfg: FileCfg, data_dir: &Path) -> Result<Collector, PgError> {
+    fn start(logger: Arc<Logger>, cfg: FileCfg, data_dir: &Path) -> Result<Collector, PgError> {
         let out = || Out {
             file: None,
             name: None,
             size: 0,
         };
         let mut c = Collector {
+            logger,
             cfg,
             data_dir: data_dir.to_path_buf(),
             out: [out(), out(), out()],
@@ -1081,14 +1105,14 @@ impl Collector {
                 Err(e) => {
                     let (code, m) = storage::smgr::file_error(&e);
                     // syslogger.c logfile_open
-                    log(&PgError::new(
+                    Log::new(self.logger.clone(), "logger").log(&PgError::new(
                         Severity::Log,
                         code,
                         "could not open log file \"%s\": %m",
                         errors::args![name, m],
                     ));
                     self.disabled = true;
-                    log(&errors::report!(
+                    Log::new(self.logger.clone(), "logger").log(&errors::report!(
                         Log,
                         errors::sqlstate::SUCCESSFUL_COMPLETION,
                         "disabling automatic rotation (use SIGHUP to re-enable)"

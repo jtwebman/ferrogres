@@ -98,6 +98,9 @@ pub struct Storage {
 
 /// The session's transaction state (upstream's `CurrentTransactionState`).
 pub struct Xact {
+    /// Reports for the server log (the session logs them: it has the log
+    /// context), e.g. a failed abort.
+    to_log: std::cell::RefCell<Vec<PgError>>,
     stack: Vec<Level>,
     /// AND CHAIN was given to COMMIT/ROLLBACK.
     chain: bool,
@@ -205,6 +208,7 @@ fn reread_inplace(
     s: &Storage,
     tx: &Transaction,
     rows: &[(Oid, Oid)],
+    to_log: &mut Vec<PgError>,
 ) {
     if rows.is_empty() {
         return;
@@ -212,7 +216,7 @@ fn reread_inplace(
     match ours.reread_inplace(&s.cluster, Some(tx), s.db, rows) {
         Ok(Some(n)) => *ours = Arc::new(n),
         Ok(None) => {}
-        Err(e) => crate::session::log(&e),
+        Err(e) => to_log.push(e),
     }
 }
 
@@ -256,7 +260,13 @@ impl Xact {
             inplace_swap: None,
             stmt_start: 0,
             prepare: None,
+            to_log: std::cell::RefCell::default(),
         }
+    }
+
+    /// The reports queued for the server log.
+    pub fn take_log(&self) -> Vec<PgError> {
+        std::mem::take(&mut self.to_log.borrow_mut())
     }
 
     /// The open storage transaction.
@@ -383,7 +393,7 @@ impl Xact {
             self.inplace_swap = Some((old, new));
         }
         if let Some((_, ours)) = &mut self.ddl {
-            reread_inplace(ours, s, tx, &rows);
+            reread_inplace(ours, s, tx, &rows, &mut self.to_log.borrow_mut());
         }
         self.inplace.extend(rows);
     }
@@ -898,7 +908,7 @@ impl Xact {
         let mut log = Vec::new();
         let r = query::modules::xact_event(libs, guc, st, ev, &mut log);
         for w in &log {
-            crate::session::log(w);
+            self.to_log.borrow_mut().push(w.clone());
         }
         r
     }
@@ -960,7 +970,7 @@ impl Xact {
         if let Some(tx) = self.tx.take()
             && let Err(e) = tx.abort()
         {
-            crate::session::log(&e);
+            self.to_log.borrow_mut().push(e);
         }
     }
 
@@ -1142,12 +1152,12 @@ impl Xact {
         if let (Some(tx), true) = (&self.tx, std::mem::take(&mut l.started))
             && let Err(e) = tx.abort_sub()
         {
-            crate::session::log(&e);
+            self.to_log.borrow_mut().push(e);
         }
         self.ddl = l.ddl.clone();
         // the catalogs it restores don't have our in-place updates since
         if let (Some(tx), Some(s), Some((_, ours))) = (&self.tx, &self.storage, &mut self.ddl) {
-            reread_inplace(ours, s, tx, &self.inplace);
+            reread_inplace(ours, s, tx, &self.inplace, &mut self.to_log.borrow_mut());
         }
     }
 

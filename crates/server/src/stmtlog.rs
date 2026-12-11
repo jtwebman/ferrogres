@@ -93,12 +93,12 @@ fn detail_execute(sess: &mut Session, sql: &str) -> Option<String> {
     })
 }
 
-fn emit(e: PgError, detail: Option<String>) {
+fn emit(sess: &Session, e: PgError, detail: Option<String>) {
     let e = match detail {
         Some(d) => e.detail("%s", args![d]),
         None => e,
     };
-    crate::elog::log_hide(&e);
+    sess.log.log_hide(&e);
 }
 
 /// What a command was, for its log lines.
@@ -117,6 +117,7 @@ pub fn statement(sess: &mut Session, sql: &str) -> bool {
     }
     let d = detail_execute(sess, sql);
     emit(
+        sess,
         report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "statement: %s", sql),
         d,
     );
@@ -170,6 +171,7 @@ pub fn execute(sess: &mut Session, name: &str, portal: &str, sql: &str) -> bool 
     }
     let d = params_detail(sess, portal);
     emit(
+        sess,
         report!(
             Log,
             sqlstate::SUCCESSFUL_COMPLETION,
@@ -189,7 +191,7 @@ fn params_detail(sess: &Session, portal: &str) -> Option<String> {
     if sess.guc.int("log_parameter_max_length") == 0 {
         return None;
     }
-    let p = crate::elog::portal_params(portal)?;
+    let p = sess.log.portal_params(portal)?;
     (!p.1.is_empty()).then(|| format!("Parameters: {}", p.1))
 }
 
@@ -202,7 +204,7 @@ pub fn duration(sess: &mut Session, t0: Instant, was_logged: bool, kind: Kind) {
         g.int("log_min_duration_statement"),
         g.int("log_min_duration_sample"),
     );
-    let sampled = crate::elog::xact_sampled();
+    let sampled = sess.log.xact_sampled();
     if !(log_duration || min >= 0 || min_sample >= 0 || sampled) {
         return;
     }
@@ -223,17 +225,19 @@ pub fn duration(sess: &mut Session, t0: Instant, was_logged: bool, kind: Kind) {
     let msec = format!("{}.{:03}", secs * 1000 + msecs, usecs % 1000);
     let id = sqlstate::SUCCESSFUL_COMPLETION;
     if !((exceeded(min) || in_sample || sampled) && !was_logged) {
-        return emit(report!(Log, id, "duration: %s ms", msec), None);
+        return emit(sess, report!(Log, id, "duration: %s ms", msec), None);
     }
     match kind {
         Kind::Statement(sql) => {
             let d = detail_execute(sess, sql);
             emit(
+                sess,
                 report!(Log, id, "duration: %s ms  statement: %s", msec, sql),
                 d,
             )
         }
         Kind::Parse(name, sql) => emit(
+            sess,
             report!(
                 Log,
                 id,
@@ -247,6 +251,7 @@ pub fn duration(sess: &mut Session, t0: Instant, was_logged: bool, kind: Kind) {
         Kind::Bind(stmt, portal, sql) => {
             let d = params_detail(sess, portal);
             emit(
+                sess,
                 report!(
                     Log,
                     id,
@@ -263,6 +268,7 @@ pub fn duration(sess: &mut Session, t0: Instant, was_logged: bool, kind: Kind) {
         Kind::Execute(stmt, portal, sql) => {
             let d = params_detail(sess, portal);
             emit(
+                sess,
                 report!(
                     Log,
                     id,
