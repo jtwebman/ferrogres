@@ -412,7 +412,7 @@ pub fn run(
     log: &mut dyn FnMut(PgError),
 ) -> Result<Outcome> {
     let smgr = &c.smgr;
-    let control = ControlFile::read(smgr)?;
+    let mut control = ControlFile::read(smgr)?;
     let rec = &c.recovery;
     // validateRecoveryParameters: the target timeline
     let mut target_tli = match targets.timeline {
@@ -445,9 +445,16 @@ pub fn run(
     start_message(rec, targets, hooks, log);
     let mut reader = Reader::new(smgr, &control);
     reader.set_timelines(tles.clone());
-    // ReadCheckpointRecord
     let latest = targets.timeline == TimelineGoal::Latest;
     let mut tl = (latest, &mut target_tli);
+    // the redo point's WAL first (fetching_ckpt: a walreceiver then
+    // streams from its segment on)
+    if control.redo < control.checkpoint
+        && read_rec(c, &mut reader, hooks, log, control.redo, None, &mut tl)?.is_none()
+    {
+        return Ok(Outcome::Stopped);
+    }
+    // ReadCheckpointRecord
     let ckpt: Rec = match read_rec(
         c,
         &mut reader,
@@ -477,6 +484,15 @@ pub fn run(
         }
         None => return Ok(Outcome::Stopped),
     };
+    // a backup_label's checkpoint that wasn't in pg_wal before: pg_control
+    // gets its copy now
+    let cp = xlog::CONTROL_CHECKPOINT_COPY;
+    if ckpt.main.len() >= 96 && control.raw[cp..cp + 96] != ckpt.main[..96] {
+        let mut w = xlog::Wal::new(smgr, &control.raw)?;
+        w.control[cp..cp + 96].copy_from_slice(&ckpt.main[..96]);
+        w.set_state(smgr, DB_IN_ARCHIVE_RECOVERY)?;
+        control = ControlFile::read(smgr)?;
+    }
     // the checkpoint must be in the requested timeline's history
     let ckpt_tli = u32_at(&ckpt.main, 8);
     let point = tli_of_point(&tles, ckpt.lsn);

@@ -7,9 +7,12 @@
 //! writes `XLOG_BACKUP_END` naming it, and replay of a copy started from
 //! its `backup_label` is consistent once it passes that record.
 //!
+//! A backup taken on a standby (`BACKUP FROM: standby`) writes no
+//! `XLOG_BACKUP_END`: it ends at the `minRecoveryPoint` of the
+//! `pg_control` it copied last (`backupEndPoint`).
+//!
 //! ponytail: full_page_writes is always on here, so no `runningBackups`
-//! counter; a backup taken on a standby (`BACKUP FROM: standby`) ends at
-//! `minRecoveryPoint` but replaying one doesn't use `backupEndPoint`.
+//! counter.
 
 use crate::control::ControlFile;
 use crate::xlog::{self, Lsn, RM_XLOG_ID};
@@ -24,11 +27,13 @@ pub const TABLESPACE_MAP_OLD: &str = "tablespace_map.old";
 pub const XLOG_BACKUP_END: u8 = 0x50;
 pub const TABLESPACE_VERSION_DIRECTORY: &str = crate::smgr::TABLESPACE_VERSION_DIRECTORY;
 const MAXPGPATH: usize = 1024;
+const DB_SHUTDOWNED_IN_RECOVERY: u32 = 2;
 const DB_IN_ARCHIVE_RECOVERY: u32 = 5;
 /// `pg_control` offsets: minRecoveryPoint(TLI), backupStartPoint,
 /// backupEndPoint, backupEndRequired.
 const MIN_RECOVERY: usize = 144;
 const BACKUP_START: usize = 160;
+const BACKUP_END: usize = 168;
 const BACKUP_END_REQUIRED: usize = 176;
 
 fn hi(l: Lsn) -> u32 {
@@ -267,6 +272,7 @@ impl Cluster {
             return Err(promoted_error());
         }
         if in_recovery {
+            self.update_min_recovery_point()?;
             let c = ControlFile::read(&self.smgr)?;
             s.stop = u64_at(&c.raw, MIN_RECOVERY);
             s.stop_tli = u32_at(&c.raw, MIN_RECOVERY + 8);
@@ -374,6 +380,34 @@ impl Cluster {
         Ok(())
     }
 
+    /// `UpdateMinRecoveryPoint` on a standby: `minRecoveryPoint` covers
+    /// everything replayed so far, so the pages a backup copied (and the
+    /// `pg_control` it copies last) are consistent once replay passes it.
+    // ponytail: buffer writes don't advance it (stock's XLogFlush in
+    // recovery); a backup and pg_backup_stop do.
+    pub fn update_min_recovery_point(&self) -> Result<()> {
+        if !self.in_recovery() {
+            return Ok(());
+        }
+        let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
+        let end = self
+            .recovery
+            .replay_end
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let tli = self
+            .recovery
+            .replay_tli
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let control = ControlFile::read(&self.smgr)?;
+        if u64_at(&control.raw, MIN_RECOVERY) >= end {
+            return Ok(());
+        }
+        let mut w = xlog::Wal::new(&self.smgr, &control.raw)?;
+        w.control[MIN_RECOVERY..MIN_RECOVERY + 8].copy_from_slice(&end.to_le_bytes());
+        w.control[MIN_RECOVERY + 8..MIN_RECOVERY + 12].copy_from_slice(&tli.to_le_bytes());
+        w.set_state(&self.smgr, u32_at(&control.raw, 16))
+    }
+
     /// `ReachedEndOfBackup`: replay passed the backup's end (`end`, on
     /// `tli`): `pg_control` forgets the backup.
     pub(crate) fn reached_end_of_backup(&self, end: Lsn, tli: u32) -> Result<()> {
@@ -472,6 +506,7 @@ fn is_backup_history_file(n: &str) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct BackupEnd {
     start: Lsn,
+    end: Lsn,
     required: bool,
 }
 
@@ -479,6 +514,7 @@ impl BackupEnd {
     pub fn from_control(raw: &[u8]) -> BackupEnd {
         BackupEnd {
             start: u64_at(raw, BACKUP_START),
+            end: u64_at(raw, BACKUP_END),
             required: raw[BACKUP_END_REQUIRED] != 0,
         }
     }
@@ -488,16 +524,20 @@ impl BackupEnd {
         self.start != 0 || self.required
     }
 
-    /// After replaying `r`: is it the backup's `XLOG_BACKUP_END`
-    /// (xlogrecovery_redo)? Then the backup has ended (its end is the
-    /// record's end, replayed already): LOG and forget it.
+    /// After replaying `r`: has the backup ended (CheckRecoveryConsistency)?
+    /// Its end is the backup's `XLOG_BACKUP_END` (xlogrecovery_redo) or,
+    /// taken on a standby, the end point from `pg_control`. Then LOG and
+    /// forget it.
     pub fn replayed(&mut self, r: &Rec, log: &mut dyn FnMut(PgError)) -> bool {
-        if self.start == 0
-            || r.rmid != RM_XLOG_ID
-            || r.op() != XLOG_BACKUP_END
-            || r.main.len() < 8
-            || u64_at(&r.main, 0) != self.start
+        if self.start != 0
+            && r.rmid == RM_XLOG_ID
+            && r.op() == XLOG_BACKUP_END
+            && r.main.len() >= 8
+            && u64_at(&r.main, 0) == self.start
         {
+            self.end = r.end;
+        }
+        if self.end == 0 || self.end > r.end {
             return false;
         }
         log(report!(
@@ -506,8 +546,8 @@ impl BackupEnd {
             "completed backup recovery with redo LSN %X/%08X and end LSN %X/%08X",
             hi(self.start),
             lo(self.start),
-            hi(r.end),
-            lo(r.end)
+            hi(self.end),
+            lo(self.end)
         ));
         *self = BackupEnd::default();
         true
@@ -550,6 +590,8 @@ struct Label {
     redo: Lsn,
     tli: u32,
     checkpoint: Lsn,
+    /// `BACKUP FROM: standby`.
+    from_standby: bool,
 }
 
 /// `read_backup_label`.
@@ -569,7 +611,11 @@ fn parse_label(text: &str) -> Result<Label> {
     let checkpoint = (l.strip_prefix("CHECKPOINT LOCATION: "))
         .and_then(parse_lsn)
         .ok_or_else(bad)?;
+    let mut from_standby = false;
     for l in lines {
+        if l == "BACKUP FROM: standby" {
+            from_standby = true;
+        }
         if let Some(t) = l.strip_prefix("START TIMELINE: ") {
             let t: u32 = t.trim().parse().map_err(|_| bad())?;
             if t != tli {
@@ -595,6 +641,7 @@ fn parse_label(text: &str) -> Result<Label> {
         redo,
         tli,
         checkpoint,
+        from_standby,
     })
 }
 
@@ -697,6 +744,15 @@ pub fn read_backup_label(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<bo
             datadir.clone()
         ]
     };
+    // archive recovery fetches the WAL (restore_command, streaming) when
+    // replay starts and checks the record then; pg_control gets the
+    // label's redo point until it does (standby::run)
+    let archive = [
+        crate::standby::STANDBY_SIGNAL,
+        crate::standby::RECOVERY_SIGNAL,
+    ]
+    .iter()
+    .any(|f| smgr.file_exists(f));
     let ckpt = match Reader::new(smgr, &control).read(label.checkpoint, None)? {
         Ok(r)
             if r.rmid == RM_XLOG_ID
@@ -706,8 +762,9 @@ pub fn read_backup_label(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<bo
                 )
                 && r.main.len() >= 96 =>
         {
-            r
+            Some(r)
         }
+        Err(_) if archive => None,
         _ => {
             return Err(report!(
                 Fatal,
@@ -719,8 +776,11 @@ pub fn read_backup_label(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<bo
             .hint(hint, hint_args()));
         }
     };
-    let redo = u64_at(&ckpt.main, 0);
-    if redo < label.checkpoint && Reader::new(smgr, &control).read(redo, None)?.is_err() {
+    let redo = ckpt.as_ref().map_or(label.redo, |r| u64_at(&r.main, 0));
+    if ckpt.is_some()
+        && redo < label.checkpoint
+        && Reader::new(smgr, &control).read(redo, None)?.is_err()
+    {
         return Err(report!(
             Fatal,
             sqlstate::INTERNAL_ERROR,
@@ -754,19 +814,44 @@ pub fn read_backup_label(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<bo
         }
         Err(_) => false,
     };
+    // a backup taken on a standby ends at the minRecoveryPoint of its
+    // pg_control (backupEndPoint)
+    let mut end = 0;
+    if label.from_standby {
+        let state = u32_at(&control.raw, 16);
+        if state != DB_IN_ARCHIVE_RECOVERY && state != DB_SHUTDOWNED_IN_RECOVERY {
+            return Err(report!(
+                Fatal,
+                sqlstate::INTERNAL_ERROR,
+                "backup_label contains data inconsistent with control file"
+            )
+            .hint(
+                "This means that the backup is corrupted and you will have to use another backup for recovery.",
+                vec![],
+            ));
+        }
+        end = u64_at(&control.raw, MIN_RECOVERY);
+    }
     // StartupXLOG: pg_control starts from the label's checkpoint
     let mut w = xlog::Wal::new(smgr, &control.raw)?;
     let c = &mut w.control;
-    c[32..40].copy_from_slice(&label.checkpoint.to_le_bytes());
     let cp = xlog::CONTROL_CHECKPOINT_COPY;
-    c[cp..cp + 96].copy_from_slice(&ckpt.main[..96]);
+    match &ckpt {
+        Some(r) => c[cp..cp + 96].copy_from_slice(&r.main[..96]),
+        // (pg_control of a standby backup points at that checkpoint)
+        None if u64_at(c, 32) != label.checkpoint => {
+            c[cp..cp + 8].copy_from_slice(&redo.to_le_bytes());
+            c[cp + 8..cp + 12].copy_from_slice(&label.tli.to_le_bytes());
+        }
+        None => {}
+    }
+    c[32..40].copy_from_slice(&label.checkpoint.to_le_bytes());
     if u64_at(c, MIN_RECOVERY) < redo {
         c[MIN_RECOVERY..MIN_RECOVERY + 8].copy_from_slice(&redo.to_le_bytes());
-        c[MIN_RECOVERY + 8..MIN_RECOVERY + 12]
-            .copy_from_slice(&u32_at(&ckpt.main, 8).to_le_bytes());
+        c[MIN_RECOVERY + 8..MIN_RECOVERY + 12].copy_from_slice(&label.tli.to_le_bytes());
     }
     c[BACKUP_START..BACKUP_START + 8].copy_from_slice(&redo.to_le_bytes());
-    c[BACKUP_START + 8..BACKUP_START + 16].fill(0);
+    c[BACKUP_END..BACKUP_END + 8].copy_from_slice(&end.to_le_bytes());
     c[BACKUP_END_REQUIRED] = 1;
     w.set_state(smgr, DB_IN_ARCHIVE_RECOVERY)?;
     let rename = |from: &str, to: &str| -> Result<()> {

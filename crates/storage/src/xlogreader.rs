@@ -9,7 +9,7 @@ use crate::xlog::{Lsn, RECORD_HEADER, XLOG_BLCKSZ, record_crc};
 use crate::{BLCKSZ, ControlFile, Fork, RelFileLocator, Smgr, u16_at, u32_at, u64_at};
 use errors::{PgError, Result, error, report, sqlstate};
 
-const XLOG_PAGE_MAGIC: u16 = 0xD122;
+pub(crate) const XLOG_PAGE_MAGIC: u16 = 0xD122;
 const XLP_FIRST_IS_CONTRECORD: u16 = 0x0001;
 const XLP_LONG_HEADER: u16 = 0x0002;
 const XLP_ALL_FLAGS: u16 = 0x0007;

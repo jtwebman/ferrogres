@@ -12775,6 +12775,75 @@ fn base_backup_standby() {
     assert!(!standby.dir.join("data/backup_label").exists());
 }
 
+/// P9-4c: stock pg_basebackup of our standby (BACKUP FROM: standby, the
+/// end from its pg_control, WAL streamed by a cascading walsender) starts
+/// as our standby cascading from it, consistent at the backup's end; a
+/// -X none backup of it starts too, its WAL coming from the stream.
+#[test]
+fn base_backup_from_standby() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&["-c", "create table r (a int)"]);
+    stop(&bin, &mut ours);
+    let s1 = ferro_standby(&bin, &ours, "");
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&["-c", "insert into r select generate_series(1, 100)"]);
+    poll_until(&s1, "select count(*) from r", "100\n");
+    let run = |prog: &str, args: &[&str]| {
+        let out = Command::new(bin.join(prog)).args(args).output().unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{prog}: {s}");
+        s
+    };
+    let (host, port) = (s1.dir.display().to_string(), s1.port.to_string());
+    let conn = ["-h", &host, "-p", &port, "-U", "postgres"];
+    let mut nodes = Vec::new();
+    for wal in ["stream", "none"] {
+        let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("data").display().to_string();
+        run(
+            "pg_basebackup",
+            &[&conn[..], &["-D", &data, "-X", wal, "-R", "-c", "fast"]].concat(),
+        );
+        let label = std::fs::read_to_string(dir.join("data/backup_label")).unwrap();
+        assert!(label.contains("BACKUP FROM: standby\n"), "{label}");
+        if wal == "stream" {
+            assert_eq!(
+                run("pg_verifybackup", &[&data]),
+                "backup successfully verified\n"
+            );
+        }
+        let mut n = Server {
+            bin: bin.clone(),
+            dir,
+            port: free_port(),
+            child: None,
+        };
+        n.child = Some(spawn_ours(&n));
+        poll_until(&n, "select count(*) from r", "100\n");
+        nodes.push(n);
+    }
+    ours.psql(&["-c", "insert into r select generate_series(101, 200)"]);
+    for n in &nodes {
+        poll_until(n, "select count(*), sum(a) from r", "200|20100\n");
+        let log = std::fs::read_to_string(n.dir.join("ferro.log")).unwrap();
+        for l in [
+            "LOG:  starting backup recovery with redo LSN 0/",
+            "LOG:  completed backup recovery with redo LSN 0/",
+            "LOG:  consistent recovery state reached at 0/",
+        ] {
+            assert!(log.contains(l), "{l}\n{log}");
+        }
+    }
+}
+
 /// P9-5a: the low-level API: pg_backup_start/pg_backup_stop in one
 /// session around a copy of the running folder; the copy with the
 /// returned backup_label and the WAL up to the backup's end starts and
