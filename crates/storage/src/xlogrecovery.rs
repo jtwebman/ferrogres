@@ -931,6 +931,8 @@ pub fn recover(
     wal.set_multi(redo.multi);
     wal.set_oldest_xid(redo.oldest_xid.0, redo.oldest_xid.1);
     wal.set_commit_ts(redo.commit_ts.limits());
+    // the slots keep their WAL (StartupReplicationSlots runs before redo)
+    wal.slot_min_lsn = crate::slot::Slots::load(smgr)?.checkpoint(smgr)?;
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
     Ok(Some((redo.pool, redo.commit_ts.last())))
 }

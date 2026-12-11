@@ -79,6 +79,7 @@ pub mod predicate;
 pub mod relmap;
 pub mod rewriteheap;
 pub mod sequence;
+pub mod slot;
 pub mod smgr;
 pub mod spgist;
 pub mod subtrans;
@@ -165,6 +166,10 @@ pub struct ClusterState {
     pub(crate) predicate: predicate::PredicateLocks,
     /// Prepared transactions ([`twophase`]).
     pub(crate) twophase: twophase::TwoPhase,
+    /// Replication slots ([`slot`]), loaded by [`Cluster::startup`].
+    pub slots: slot::Slots,
+    /// The walsenders ([`slot::WalSnds`]).
+    pub walsnds: slot::WalSnds,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
     pub record_types: std::sync::Arc<heap::RecordTypes>,
     /// BRIN's `smgr_targblock` by index: where the last insert went
@@ -260,6 +265,8 @@ impl Cluster {
                 locks: Default::default(),
                 predicate: Default::default(),
                 twophase: Default::default(),
+                slots: Default::default(),
+                walsnds: Default::default(),
                 record_types: Default::default(),
                 target_blocks: Default::default(),
                 target_gens: Default::default(),
@@ -363,10 +370,9 @@ impl Cluster {
         let datadir = datadir.into();
         let redo = xlogrecovery::recover(&Smgr::new(&datadir), wal, shared_buffers, log)?;
         let mut c = Cluster::open(datadir)?;
-        std::sync::Arc::get_mut(&mut c.st)
-            .expect("not shared yet")
-            .buffers
-            .wal_settings = wal;
+        let st = std::sync::Arc::get_mut(&mut c.st).expect("not shared yet");
+        st.buffers.wal_settings = wal;
+        st.slots = slot::Slots::load(&st.smgr)?;
         match redo {
             Some((pool, last)) => {
                 c.buffers.adopt(pool);

@@ -320,6 +320,19 @@ impl Cluster {
         self.buffers.with_wal(true, |w, smgr| w.switch(smgr))
     }
 
+    /// Walsenders' view of the WAL: `(GetFlushRecPtr, its timeline,
+    /// wal_segment_size, RedoRecPtr)`. Opens the WAL without writing.
+    pub fn wal_flush_info(&self) -> Result<(u64, u32, u64, u64)> {
+        (self.buffers).with_wal(false, |w, _| {
+            Ok((w.flushed(), w.timeline(), w.seg_size(), w.redo))
+        })
+    }
+
+    /// What the WAL wakes after each flush (the walsenders' latches).
+    pub fn wal_wakeup(&self) -> &crate::slot::WalSndWakeup {
+        &self.buffers.wakeup
+    }
+
     /// `(wal_segment_size, ThisTimeLineID)`.
     pub fn wal_geometry(&self) -> Result<(u64, u32)> {
         self.buffers
@@ -670,10 +683,12 @@ impl Cluster {
         // The record says exactly where OIDs continue.
         st.oid_count = 0;
         let commit_ts = self.commit_ts.limits();
+        let slot_min = self.slots.checkpoint(&self.smgr)?;
         self.buffers.with_wal(false, |w, smgr| {
             w.set_multi(multi);
             w.set_oldest_xid(oldest, oldest_db);
             w.set_commit_ts(commit_ts);
+            w.slot_min_lsn = slot_min;
             w.checkpoint(smgr, true, next_xid, next_oid, 0)?;
             w.writing = false;
             Ok(())
@@ -756,11 +771,13 @@ impl Cluster {
             .copied()
             .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
         let commit_ts = self.commit_ts.limits();
+        let slot_min = self.slots.checkpoint(&self.smgr)?;
         self.buffers.with_wal(true, |w, smgr| {
             w.insert_simple(smgr, &r)?;
             w.set_multi(multi);
             w.set_oldest_xid(oldest_xid, oldest_db);
             w.set_commit_ts(commit_ts);
+            w.slot_min_lsn = slot_min;
             w.checkpoint(smgr, false, next_xid, next_oid, active)
         })?;
         drop(st);
