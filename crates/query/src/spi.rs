@@ -1458,6 +1458,57 @@ impl<'a> Spi<'a> {
         Ok(v)
     }
 
+    /// A simple plan's ([`SpiPlan::is_simple`]) expression compiled
+    /// (pl_exec.c `exec_prepare_plan`'s `expr_simple_expr`), `None` if
+    /// its plan is not a bare Result.
+    pub fn simple_expr(plan: &SpiPlan) -> Result<Option<ExprState>> {
+        let [SpiStmt::Planned { planned, .. }] = &plan.stmts[..] else {
+            return Ok(None);
+        };
+        match &planned.plan {
+            Plan::Result {
+                tlist,
+                qual,
+                child: None,
+            } if qual.is_empty() && !tlist.is_empty() => {
+                compile(&plan.catalog, &tlist[0], &Layout::new()).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `exec_eval_simple_expr`: `e` (`plan`'s [`Self::simple_expr`]) with
+    /// `params`, after the CommandCounterIncrement and new snapshot of a
+    /// statement unless the caller is read-only.
+    pub fn eval_simple(
+        &self,
+        plan: &SpiPlan,
+        e: &ExprState,
+        params: Vec<Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        let [SpiStmt::Planned { planned, .. }] = &plan.stmts[..] else {
+            return Err(error!(sqlstate::INTERNAL_ERROR, "plan is not simple"));
+        };
+        let snap = self.next_snapshot()?;
+        let mut cx = ExecCx::new(
+            self.xact.cluster(),
+            self.xact,
+            &snap,
+            self.io(&plan.catalog),
+            self.cancel,
+            planned,
+        );
+        cx.xact_snapshot = self.xact_snapshot.get();
+        cx.read_only = self.read_only;
+        cx.ext_params = params;
+        let v = e.eval(&[], &cx, None);
+        self.session()
+            .notices
+            .borrow_mut()
+            .extend(cx.notices.take());
+        v
+    }
+
     /// The text form of a value (`OidOutputFunctionCall`).
     pub fn output(&self, cat: &CatalogSnapshot, typ: Oid, d: &Datum) -> Result<String> {
         typeio::output(&self.io(cat), typ, d)

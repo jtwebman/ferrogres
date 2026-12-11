@@ -258,9 +258,11 @@
 //! the call's actual argument and result types and its result columns,
 //! and adds: kept plans ([`Cx::prepare`] -> [`lang::Plan`], usable in
 //! later calls of the session, planned again by the host when the
-//! catalogs they use change; [`Cx::execute_plan`]); cursors
-//! ([`Cx::cursor_open`] of a plan as a session portal `<unnamed portal
-//! N>`, [`Cx::cursor_fetch`] forward, [`Cx::cursor_close`]);
+//! catalogs they use change; [`Cx::execute_plan`], [`Cx::eval_simple`],
+//! one-shot [`Cx::execute_oneshot`]); cursors ([`Cx::cursor_open`] of a
+//! plan as a session portal, named or `<unnamed portal N>`,
+//! [`Cx::cursor_fetch`]/[`Cx::cursor_move`] in any direction,
+//! [`Cx::cursor_close`]); casts ([`Cx::cast`]);
 //! subtransactions ([`Cx::begin_subxact`] -> [`lang::SubXact`],
 //! [`Cx::commit_subxact`], [`Cx::rollback_subxact`], innermost first; an
 //! error from a query inside one comes back as an ext [`Error`] and the
@@ -971,29 +973,95 @@ pub trait Cx {
     ) -> Result<lang::Plan> {
         Err(needs_session())
     }
-    /// `SPI_execute_plan`: run `plan` with `params` (one per parameter
-    /// type), as [`Cx::query`].
+    /// `SPI_execute_plan_with_paramlist`: run `plan` with `params` (by
+    /// values: one per parameter type), as [`Cx::query`].
     fn execute_plan(
         &self,
         _plan: &lang::Plan,
-        _params: &[Option<Datum>],
+        _params: lang::Params,
         _read_only: bool,
         _limit: u64,
     ) -> Result<QueryResult> {
         Err(needs_session())
     }
-    /// `SPI_cursor_open` of `plan` (a single SELECT, or DML with
-    /// RETURNING) with `params`: a new cursor of the session.
+    /// pl_exec.c `exec_eval_simple_expr`: the value of a
+    /// [`lang::Plan::simple`] plan, without the executor's per-run setup
+    /// (the host keeps the compiled expression for the transaction). Its
+    /// errors get no context line, as the plan was never run through SPI
+    /// (one without parameters gets [`Cx::prepare_with`]'s: stock folds
+    /// it while planning).
+    fn eval_simple(
+        &self,
+        _plan: &lang::Plan,
+        _params: lang::Params,
+        _read_only: bool,
+    ) -> Result<Option<Datum>> {
+        Err(needs_session())
+    }
+    /// `SPI_execute_extended` (PL/pgSQL's EXECUTE): parse `sql`, then
+    /// analyze, plan and run each statement in turn (each sees what the
+    /// ones before did) with `params` as `$1`, `$2`, ...; the last one's
+    /// result. `check` vets each statement's plan before it runs (its
+    /// errors get no context line; the others [`Cx::query`]'s).
+    fn execute_oneshot(
+        &self,
+        _sql: &str,
+        _params: &[Param],
+        _read_only: bool,
+        _limit: u64,
+        _check: &mut dyn FnMut(&lang::Plan) -> Result<()>,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// pl_exec.c `exec_cast_value`: `v` of type `from(from_typmod)` as
+    /// `to(to_typmod)` by assignment rules, else through text (a NULL
+    /// still meets a domain's constraints).
+    fn cast(
+        &self,
+        _v: Option<Datum>,
+        _from: Oid,
+        _from_typmod: i32,
+        _to: Oid,
+        _to_typmod: i32,
+    ) -> Result<Option<Datum>> {
+        Err(needs_session())
+    }
+    /// `SPI_cursor_open_with_paramlist` of `plan` (a single SELECT, or DML
+    /// with RETURNING): a cursor of the session named `name` ("cursor
+    /// \"%s\" already exists" if one is), else `<unnamed portal N>`.
+    /// `scroll`: `SCROLL` or `NO SCROLL` (`None`: scrollable if the plan
+    /// can go backward).
     fn cursor_open(
         &self,
         _plan: &lang::Plan,
-        _params: &[Option<Datum>],
+        _params: lang::Params,
         _read_only: bool,
+        _name: Option<&str>,
+        _scroll: Option<bool>,
     ) -> Result<lang::Cursor> {
         Err(needs_session())
     }
-    /// `SPI_cursor_fetch` forward: up to `count` rows (fewer at the end).
-    fn cursor_fetch(&self, _c: &lang::Cursor, _count: u64) -> Result<QueryResult> {
+    /// `SPI_cursor_find`: a cursor named `name` is open.
+    fn cursor_exists(&self, _name: &str) -> Result<bool> {
+        Err(needs_session())
+    }
+    /// `SPI_scroll_cursor_fetch`: up to `count` rows ([`lang::FETCH_ALL`]:
+    /// all) going `dir`.
+    fn cursor_fetch(
+        &self,
+        _c: &lang::Cursor,
+        _dir: lang::FetchDirection,
+        _count: i64,
+    ) -> Result<QueryResult> {
+        Err(needs_session())
+    }
+    /// `SPI_scroll_cursor_move`: how many rows it passed.
+    fn cursor_move(
+        &self,
+        _c: &lang::Cursor,
+        _dir: lang::FetchDirection,
+        _count: i64,
+    ) -> Result<u64> {
         Err(needs_session())
     }
     /// `SPI_cursor_close`.

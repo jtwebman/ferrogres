@@ -8,7 +8,10 @@
 //! What a language does with the [`Cx`] besides the usual (type I/O,
 //! records, notices): queries ([`Cx::query`], kept plans
 //! [`Cx::prepare`]/[`Cx::execute_plan`], plans whose names resolve to the
-//! language's variables [`Cx::prepare_with`], cursors [`Cx::cursor_open`]),
+//! language's variables [`Cx::prepare_with`], run with values fetched on
+//! demand [`Params::Fetch`], simple expressions [`Cx::eval_simple`],
+//! dynamic SQL [`Cx::execute_oneshot`], cursors [`Cx::cursor_open`]),
+//! casts ([`Cx::cast`]),
 //! subtransactions ([`Cx::begin_subxact`]), transforms ([`Cx::transform`])
 //! and its per-session state ([`session_state`]: the interpreter, cached
 //! code, plpython's `GD`/`SD`; no global state in the server).
@@ -245,11 +248,36 @@ pub trait Resolver {
     }
 }
 
+/// The parameter values of a run of a [`Plan`].
+#[derive(Clone, Copy)]
+pub enum Params<'a> {
+    /// `$1` first (`SPI_execute_plan`'s values).
+    Values(&'a [Option<Datum>]),
+    /// Fetched by [`ParamRef::id`], only those the plan uses
+    /// (`ParamListInfo.paramFetch`, pl_exec.c `plpgsql_param_fetch`).
+    Fetch(&'a dyn Fn(usize) -> Result<Option<Datum>>),
+}
+
 /// An open cursor ([`Cx::cursor_open`]): a portal of the session, visible
-/// in `pg_cursors` under `name`.
+/// in `pg_cursors` under `name`. A language may name one by hand (a
+/// `refcursor` value) to fetch from or close a portal it did not open.
 pub struct Cursor {
     pub name: String,
 }
+
+/// Where [`Cx::cursor_fetch`] and [`Cx::cursor_move`] go
+/// (`FetchDirection`): NEXT is `Forward` 1, PRIOR `Backward` 1, FIRST
+/// `Absolute` 1, LAST `Absolute` -1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchDirection {
+    Forward,
+    Backward,
+    Absolute,
+    Relative,
+}
+
+/// A count of all rows (`FETCH_ALL`).
+pub const FETCH_ALL: i64 = i64::MAX;
 
 /// An open subtransaction ([`Cx::begin_subxact`]): end it with
 /// [`Cx::commit_subxact`] or [`Cx::rollback_subxact`], innermost first.
