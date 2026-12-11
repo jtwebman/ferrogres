@@ -186,6 +186,9 @@ struct Conn<S> {
     /// (exit code 1).
     pid: i32,
     fatal: bool,
+    /// The proc number claimed when the connection began (`InitProcess`
+    /// runs before the startup packet is read); None: no free slot.
+    proc: Option<u32>,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -252,13 +255,15 @@ pub fn serve<S: Read + Write + AsRawFd>(
         sock: Some(Rc::new(RefCell::new(sock))),
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
         fatal: false,
+        proc: shared.procs.lock().unwrap().pop_front(),
     };
+    let _proc = c.proc.map(|p| ProcSlot(&shared, p));
     if let Some((version, params)) = startup(&mut c, &shared) {
         let _ = run(&mut c, version, params, wake, kill, &shared);
     }
     // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
     if matches!(
-        shared.guc().enum_str("log_min_messages"),
+        shared.guc().str("log_min_messages"),
         "debug2" | "debug3" | "debug4" | "debug5"
     ) {
         log(&report!(
@@ -485,16 +490,15 @@ fn run<S: Read + Write>(
     truncate_name(&mut user);
     truncate_name(&mut database);
 
-    // InitProcess: before authentication, so a full server says "too many
-    // clients" even for an unknown role
-    let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
+    // InitProcess (claimed in `serve`): before authentication, so a full
+    // server says "too many clients" even for an unknown role
+    let Some(proc) = c.proc else {
         return c.report(&report!(
             Fatal,
             sqlstate::TOO_MANY_CONNECTIONS,
             "sorry, too many clients already"
         ));
     };
-    let _proc = ProcSlot(shared, proc);
 
     // ponytail: trust for everyone until there's pg_hba.conf.
     c.send(B::Authentication(Authentication::Ok));
