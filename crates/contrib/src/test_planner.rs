@@ -13,11 +13,15 @@
 //!   fraction, distinct count), so it estimates as stock's `eqsel` does.
 //! - `test_fixedsel` / `test_fixedjoinsel`: 0.0123 / 0.000321, to see
 //!   them used.
+//! - `test_typanalyze`: a typanalyze for an int4-like type storing the
+//!   fraction of even values in a slot of kind [`KIND_EVEN`], which
+//!   `test_evensel` reads back.
 
 use ext::planner::{
-    Arg, Call, Expr, IndexColumn, IndexCondition, OpClause, SupportFunction, statistic_kind,
+    AnalyzeColumn, Arg, Call, ColumnStats, Expr, IndexColumn, IndexCondition, OpClause, StatSlot,
+    SupportFunction, TypAnalyze, statistic_kind,
 };
-use ext::{Cx, Function, Library, Oid, Registry, Result};
+use ext::{Cx, Datum, Function, Library, Oid, Registry, Result};
 
 pub const LIBRARY: Library = Library {
     name: "test_planner",
@@ -26,8 +30,53 @@ pub const LIBRARY: Library = Library {
         r.add("test_eqsel", Function::RestrictSel(eqsel));
         r.add("test_fixedsel", Function::RestrictSel(|_, _| Ok(0.0123)));
         r.add("test_fixedjoinsel", Function::JoinSel(|_, _| Ok(0.000321)));
+        r.add("test_typanalyze", Function::TypAnalyze(&TEST_ANALYZE));
+        r.add("test_evensel", Function::RestrictSel(evensel));
     },
 };
+
+/// test_typanalyze's slot kind (in the extensions' range).
+pub const KIND_EVEN: i16 = 150;
+
+struct TestAnalyze;
+static TEST_ANALYZE: TestAnalyze = TestAnalyze;
+
+impl TypAnalyze for TestAnalyze {
+    fn compute(
+        &self,
+        _: &dyn Cx,
+        _: &AnalyzeColumn,
+        sample: &[Option<Datum>],
+        _total_rows: f64,
+    ) -> Result<Option<ColumnStats>> {
+        let vals: Vec<i32> = sample.iter().flatten().map(Datum::as_i32).collect();
+        if vals.is_empty() {
+            return Ok(None);
+        }
+        let even = vals.iter().filter(|v| *v % 2 == 0).count() as f64;
+        Ok(Some(ColumnStats {
+            nullfrac: 1.0 - vals.len() as f64 / sample.len() as f64,
+            width: 4,
+            distinct: 0.0,
+            slots: vec![StatSlot {
+                kind: KIND_EVEN,
+                numbers: vec![even / vals.len() as f64],
+                ..Default::default()
+            }],
+        }))
+    }
+}
+
+/// The fraction of even values test_typanalyze stored.
+fn evensel(_: &dyn Cx, c: &OpClause) -> Result<f64> {
+    let even = c.args.iter().find_map(|a| match a {
+        Arg::Column {
+            stats: Some(st), ..
+        } => st.slot(KIND_EVEN)?.numbers.first().copied(),
+        _ => None,
+    });
+    Ok(even.unwrap_or(0.5))
+}
 
 /// `Int4EqualOperator`.
 const INT4EQ: Oid = 96;

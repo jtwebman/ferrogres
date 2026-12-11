@@ -8250,6 +8250,27 @@ fn extension_test_planner() {
         "CREATE FUNCTION my_plus(int, int) RETURNS int LANGUAGE internal IMMUTABLE STRICT \
          AS $$int4pl$$ SUPPORT test_support_func",
         "CREATE INDEX tp_a ON tp (a)",
+        // a type whose ANALYZE is test_typanalyze, and an estimator
+        // reading the slot it stores
+        "CREATE TYPE myint",
+        "CREATE FUNCTION myint_in(cstring) RETURNS myint AS 'int4in' \
+         LANGUAGE internal IMMUTABLE STRICT",
+        "CREATE FUNCTION myint_out(myint) RETURNS cstring AS 'int4out' \
+         LANGUAGE internal IMMUTABLE STRICT",
+        "CREATE FUNCTION myint_analyze(internal) RETURNS bool \
+         AS '$libdir/test_planner', 'test_typanalyze' LANGUAGE C STRICT",
+        "CREATE TYPE myint (INPUT = myint_in, OUTPUT = myint_out, INTERNALLENGTH = 4, \
+         PASSEDBYVALUE, ALIGNMENT = int4, ANALYZE = myint_analyze)",
+        "CREATE FUNCTION myint_eq(myint, int4) RETURNS bool AS 'int4eq' \
+         LANGUAGE internal IMMUTABLE STRICT",
+        "CREATE FUNCTION est.evensel(internal, oid, internal, integer) RETURNS float8 \
+         AS '$libdir/test_planner', 'test_evensel' LANGUAGE C STRICT",
+        "CREATE OPERATOR ### (PROCEDURE = myint_eq, LEFTARG = myint, RIGHTARG = int4, \
+         RESTRICT = est.evensel)",
+        "CREATE TABLE ta (v myint)",
+        "INSERT INTO ta SELECT (CASE WHEN g % 4 = 0 THEN 2 ELSE 1 END)::text::myint \
+         FROM generate_series(1, 10000) g",
+        "ANALYZE ta",
     ] {
         let r = run(sql);
         assert!(!r.contains("error"), "{sql}: {r}");
@@ -8266,6 +8287,15 @@ fn extension_test_planner() {
     run("SET enable_seqscan = off");
     let r = run("EXPLAIN (COSTS OFF) SELECT * FROM tp WHERE my_int_eq(a, 42)");
     assert!(r.contains("Index Cond: (a = 42)"), "{r}");
+    run("RESET enable_seqscan");
+    // typanalyze: its slot is stored and read back by the estimator
+    let r = run(
+        "SELECT stakind1, stanumbers1, stanullfrac FROM pg_statistic \
+         WHERE starelid = 'ta'::regclass",
+    );
+    assert!(r.contains("150") && r.contains("{0.25}"), "{r}");
+    let r = run("EXPLAIN SELECT * FROM ta WHERE v ### 2");
+    assert!(r.contains("rows=2500 "), "{r}");
 }
 
 /// `sql/tsm_system.sql` (P8-12): tsm_system_rows / tsm_system_time on the

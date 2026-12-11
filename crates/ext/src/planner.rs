@@ -45,6 +45,9 @@ pub struct StatSlot {
     pub numbers: Vec<f64>,
     /// `stavaluesN`.
     pub values: Vec<Datum>,
+    /// The values' type: 0 is the column's (also the element type of
+    /// `stavaluesN` as read back).
+    pub values_type: Oid,
 }
 
 /// A column's pg_statistic row.
@@ -200,4 +203,35 @@ pub trait SupportFunction: Sync {
         let _ = (cx, call, index);
         Ok(None)
     }
+}
+
+/// The column ANALYZE computes statistics for.
+pub struct AnalyzeColumn {
+    pub typ: Oid,
+    pub typmod: i32,
+    pub collation: Oid,
+    /// The statistics target (`attstattarget`, else
+    /// `default_statistics_target`).
+    pub target: i32,
+}
+
+/// A type's ANALYZE function (`typanalyze`), registered as
+/// [`Function::TypAnalyze`](crate::Function::TypAnalyze) under its
+/// symbol: `CREATE TYPE ... (ANALYZE = f)` makes ANALYZE compute that
+/// type's columns' statistics with it instead of the standard ones.
+pub trait TypAnalyze: Sync {
+    /// The sample rows wanted (`minrows`).
+    fn min_rows(&self, column: &AnalyzeColumn) -> usize {
+        300 * column.target.max(1) as usize
+    }
+    /// `compute_stats`: the statistics of `sample` (`None`: NULL) of a
+    /// table of about `total_rows` rows; `None` stores none. A slot's
+    /// values are of the column's type unless its `values_type` says.
+    fn compute(
+        &self,
+        cx: &dyn Cx,
+        column: &AnalyzeColumn,
+        sample: &[Option<Datum>],
+        total_rows: f64,
+    ) -> Result<Option<ColumnStats>>;
 }

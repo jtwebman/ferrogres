@@ -100,6 +100,13 @@ pub(crate) fn ext_stats(
                     .map(|x| x.as_f32() as f64)
                     .collect(),
                 values: ext::host::datums(&arr(STAVALUES1).unwrap_or_default()),
+                values_type: (t[STAVALUES1 + i].as_ref())
+                    .and_then(|d| {
+                        Some(u32::from_le_bytes(
+                            d.as_bytes().get(8..12)?.try_into().ok()?,
+                        ))
+                    })
+                    .unwrap_or(0),
             })
         })
         .collect();

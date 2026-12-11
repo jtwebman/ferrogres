@@ -2068,6 +2068,8 @@ pub enum Function {
     JoinSel(planner::JoinSelFn),
     /// A planner support function (`SUPPORT`).
     Support(&'static dyn planner::SupportFunction),
+    /// A type's ANALYZE function (`ANALYZE =`).
+    TypAnalyze(&'static dyn planner::TypAnalyze),
 }
 
 /// The symbols of one library, for one database.
