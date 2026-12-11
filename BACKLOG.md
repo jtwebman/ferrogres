@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340l (postgres_fdw partitionwise join), P8-11h (plpgsql port onto Cx).
+- In flight: P1-340l (postgres_fdw partitionwise join), P8-11i (ext::lang host prerequisites for plpgsql plans).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3788,7 +3788,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: plpgsql builds without types::Datum; plpgsql stock tests green, no slowdown.
 
 ### P8-11h plpgsql port onto Cx; delete ProcLanguage
-- status: doing (p8-11h)
+- status: todo (steps 1+2a merged: comp.rs/gram.rs take &dyn ext::Cx + &lang::Proc, no catalog/query calls; executor uses Cx::cast/type_output/type_info/ext::array; compiled cache on session_state; added Cx::input_collation, collation_oid, format_type_be, TypeInfo range/multirange/align/delim/elem, Proc: PartialEq; bridge query::extlang::with_call_cx/with_statement_cx (ponytail, goes in step 5); plpgsql converts errors via ext::host::{error,host_error} (keeps PgError for GET STACKED DIAGNOSTICS). 2M DO loop 2.17 -> 2.16 s. Remaining, split: P8-11i (host prerequisites), P8-11j (2b plans), P8-11k (records/triggers), P8-11l (xact control), P8-11m (delete old route))
 - deps: P8-11b, P8-11c, P8-11d, P8-11e, P8-11f, P8-11g
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs, crates/query (Handler::Pl, FnCall, TriggerCall)
 - do: comp.rs/exec.rs onto Cx, per-session state via ext::lang::session_state; delete ProcLanguage, Handler::Pl, FnCall, TriggerCall and plpgsql-only spi.rs parts.
@@ -3800,6 +3800,41 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - owns: crates/ext (GucDef flags, hooks.rs), crates/query (modules.rs, spi.rs first-call load), crates/plpgsql (check hook)
 - do: from P8-11b: stock loads plpgsql (and any library) the first time one of its functions or a DO block runs (fmgr load_external_function -> _PG_init); we only register its GUCs after LOAD or a preload (crates/ext/src/hooks.rs doc says otherwise). GucDef has no flags: plpgsql.extra_warnings/extra_errors lack GUC_LIST_INPUT (`SET x TO a, b` refused); the extra-checks hook splits on commas without SplitIdentifierString quoting.
 - done when: SHOW plpgsql.variable_conflict after only calling a plpgsql function matches stock; SET plpgsql.extra_warnings TO shadowed_variables, too_many_rows matches stock (stock test).
+
+### P8-11i ext::lang host prerequisites for running plpgsql plans through Cx
+- status: doing (p8-11i)
+- deps: P8-11h steps 1+2a
+- owns: crates/ext, crates/query (funccmds.rs ExtCx/HostPlan, extlang.rs, spi.rs)
+- do: from P8-11h: (1) the host Cx does lookups/form/deform/output against the catalog from call start; plpgsql refreshes after every statement (DDL then use of the new type must work) while the validator needs the call-start catalog (new function's row): design a refresh point (e.g. refresh after each execute/end_transaction, validator keeps an overlay). (2) notice context: plpgsql adds 'SQL statement'/'PL/pgSQL function ... line N' to notices from nested queries; API needs an error-context callback push/pop (upstream error_context_stack) used for errors and notices. (3) kept-plan recheck: lock the plan's relations and replan if DDL committed meanwhile (plancache RevalidateCachedQuery), not only catalog-validity. (4) per-call overhead: Cx calls build a fresh query runner (search_path copy) each time; make eval_simple/execute_plan cheap. testpl cases for each.
+- done when: testpl covers DDL-then-use in one call, notice context lines from a nested query matching stock plpgsql, replan after concurrent DDL; eval_simple loop no slower than today's plpgsql simple-expression path.
+
+### P8-11j plpgsql plans through Cx (P8-11h step 2b)
+- status: todo
+- deps: P8-11i
+- owns: crates/plpgsql
+- do: 'static Resolver (Rc over compiled function + variable type snapshots; plan ids = datum no + 1), execute_plan/eval_simple with Params::Fetch, execute_oneshot, cursor calls, PlanKind instead of query statement types; FOR over a query as a cursor (needs cursor_pin + commit hold); drop plpgsql's own SQL-statement context.
+- done when: plpgsql makes no query::spi plan/execute calls; plpgsql stock tests green; no slowdown >5%.
+
+### P8-11k plpgsql records and triggers through Cx (P8-11h step 3)
+- status: todo
+- deps: P8-11j
+- owns: crates/plpgsql, crates/ext
+- do: API to deform with a record's older row descriptor and compare descriptor versions (expanded records); NEW/OLD rows and Return conversion through Cx::form/deform.
+- done when: no catalog::record / query::exec::record use in plpgsql; record/trigger stock tests green.
+
+### P8-11l plpgsql transaction control through Cx (P8-11h step 4)
+- status: todo
+- deps: P8-11j
+- owns: crates/plpgsql
+- do: Cx::atomic/end_transaction/cursor_pin, begin/commit/rollback_subxact, check_for_interrupts instead of the cancel flag.
+- done when: plpgsql_xact and subxact stock tests green via the API.
+
+### P8-11m delete plpgsql's old route (P8-11h step 5)
+- status: todo
+- deps: P8-11k, P8-11l
+- owns: crates/plpgsql, crates/query (ProcLanguage, Handler::Pl, FnCall, TriggerCall, Session::pl, plpgsql-only spi.rs, extlang bridge)
+- do: delete ProcLanguage, Handler::Pl, FnCall, TriggerCall, Session::pl, plpgsql-only spi.rs, plpgsql host.rs, with_call_cx/with_statement_cx; trim plpgsql Cargo.toml to ext, errors, parser (types only if unavoidable).
+- done when: P8-11h's done-when holds.
 
 ### P8-12 tablesample + check_password hooks in ext; passwordcheck and tsm_system_rows/time to contrib
 - status: done (ext::tablesample TableSampleMethod/SampleScan/SamplerRandomState (Function::TableSample), hooks::PasswordCheckHook + Cx::plain_crypt_verify; contrib passwordcheck.rs, tsm_system.rs (stock random start + relatively-prime step walk) in LIBRARIES; exec/sample.rs Method::{Bernoulli,System,Ext}; rolecmds calls hooks; query passwordcheck.rs + tcop LOAD special case + server_module/server_symbol removed; storage HeapScan nblocks/goto_block/max_offset/tuple_at; stock test extension_tsm_system. Gaps: planner ignores ext sample_size (assumes 10%; plan/mod.rs); rescan re-picks a non-REPEATABLE seed (stock: one per executor init); no deterministic seed comparison possible (stock rejects REPEATABLE))
@@ -4004,6 +4039,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-11h (steps 1+2a): plpgsql compile-time lookups and casts on ext::Cx; rest split into P8-11i..m.
 - 2026-12-11 P8-11g: plpgsql values on ext::Datum (host.rs boundary).
 - 2026-12-10 P9-21: classical crypto (md5) refused at startup and runtime unless ferrogres.allow_classical_crypto.
 - 2026-12-10 P8-11f: ext languages read trigger transition tables.
