@@ -262,8 +262,7 @@ fn find_window_run_conditions(
 /// `support`) over window `wc`: windowfuncs.c's `window_*_support` and
 /// int8.c `int8inc_support`.
 fn monotonic(cat: &CatalogSnapshot, support: Oid, w: &WindowFunc, wc: &WindowClause) -> u8 {
-    let Some(p) = cat.proc(support) else { return 0 };
-    match p.prosrc.as_str() {
+    match super::support::internal(cat, support) {
         // row_number, rank, dense_rank, percent_rank, cume_dist, ntile
         s if s.starts_with("window_") && s.ends_with("_support") => MONOTONIC_INCREASING,
         "int8inc_support" => {

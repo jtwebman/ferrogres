@@ -15,7 +15,8 @@ num-bigint = "0.4"
 miniz_oxide = "0.8"
 
 [features]
-# The test-only procedural language (crates/contrib/src/testpl.rs).
+# The test-only libraries: the procedural language (crates/contrib/src/testpl.rs)
+# and the planner integration test (test_planner.rs).
 testpl = []
 
 [lints]

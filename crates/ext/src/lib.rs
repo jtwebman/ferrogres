@@ -335,6 +335,7 @@ pub mod hooks;
 pub mod host;
 pub mod indexam;
 pub mod lang;
+pub mod planner;
 pub mod storage;
 pub mod tablesample;
 pub mod tsearch;
@@ -2061,6 +2062,12 @@ pub enum Function {
     FromSql(lang::FromSqlFn),
     /// A transform's to-SQL function (`(internal) RETURNS type`).
     ToSql(lang::ToSqlFn),
+    /// An operator's restriction estimator (`RESTRICT =`).
+    RestrictSel(planner::RestrictSelFn),
+    /// An operator's join estimator (`JOIN =`).
+    JoinSel(planner::JoinSelFn),
+    /// A planner support function (`SUPPORT`).
+    Support(&'static dyn planner::SupportFunction),
 }
 
 /// The symbols of one library, for one database.

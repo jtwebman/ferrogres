@@ -74,6 +74,7 @@ pub(crate) mod planagg;
 mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
+pub(crate) mod support;
 mod wholerow;
 pub(crate) use parallel::plan_safe_in as parallel_plan_safe_in;
 pub(crate) use wholerow::null_whole_rows;
@@ -10670,9 +10671,8 @@ fn optimize_window_clauses(
         let optimizable = !mine.is_empty()
             && mine.iter().all(|&f| {
                 let support = cat.proc(funcs[f].winfnoid).map_or(0, |p| p.prosupport);
-                cat.proc(support).is_some_and(|p| {
-                    p.prosrc.starts_with("window_") && p.prosrc.ends_with("_support")
-                })
+                let s = support::internal(cat, support);
+                s.starts_with("window_") && s.ends_with("_support")
             });
         if !optimizable || clauses[i].frame_options == ROWS_TO_CURRENT {
             continue;

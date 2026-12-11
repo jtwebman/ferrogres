@@ -11,6 +11,7 @@
 //! operator without one matches nothing).
 
 use super::cost::{self, ColInfo};
+use super::support::Rest;
 use crate::nodes::*;
 use catalog::{CatalogSnapshot, Tuple};
 use parser::ast::{BoolExprType, NullTestType};
@@ -105,10 +106,8 @@ fn mcv_load(cat: &CatalogSnapshot, st: &StatInfo) -> Option<McvList> {
 }
 
 /// The operator's restriction estimator.
-fn oprrest(cat: &CatalogSnapshot, opno: Oid) -> &str {
-    (cat.oper(opno))
-        .and_then(|o| cat.proc(o.oprrest))
-        .map_or("", |p| p.proname.as_str())
+fn oprrest(cat: &CatalogSnapshot, opno: Oid) -> Rest {
+    super::support::rest(cat, opno)
 }
 
 fn leakproof(cat: &CatalogSnapshot, opno: Oid) -> bool {
@@ -117,13 +116,13 @@ fn leakproof(cat: &CatalogSnapshot, opno: Oid) -> bool {
         .is_some_and(|p| p.proleakproof)
 }
 
-const COMPATIBLE_REST: [&str; 6] = [
-    "eqsel",
-    "neqsel",
-    "scalarltsel",
-    "scalarlesel",
-    "scalargtsel",
-    "scalargesel",
+const COMPATIBLE_REST: [Rest; 6] = [
+    Rest::Eq,
+    Rest::Neq,
+    Rest::ScalarLt,
+    Rest::ScalarLe,
+    Rest::ScalarGt,
+    Rest::ScalarGe,
 ];
 
 /// `examine_opclause_args`: the expression side of a binary clause
@@ -578,7 +577,7 @@ impl ExtRel<'_> {
                 } else {
                     return None;
                 };
-                if oprrest(cat, o.opno) != "eqsel" {
+                if oprrest(cat, o.opno) != Rest::Eq {
                     return None;
                 }
                 x
@@ -587,7 +586,7 @@ impl ExtRel<'_> {
                 if !s.use_or || s.args.len() != 2 || !cost::is_pseudo_constant(cat, &s.args[1]) {
                     return None;
                 }
-                if oprrest(cat, s.opno) != "eqsel" {
+                if oprrest(cat, s.opno) != Rest::Eq {
                     return None;
                 }
                 &s.args[0]

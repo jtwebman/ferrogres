@@ -7510,6 +7510,20 @@ impl<'a> Estimator<'a> {
         if !p.proretset {
             return 1.0;
         }
+        // an extension's support function: SupportRequestRows
+        if let Some(s) = crate::plan::support::ext_support(self.cat, f.funcid)
+            && let Some(rows) = crate::plan::support::with_call(
+                self.cat,
+                f.funcid,
+                &f.args,
+                f.inputcollid,
+                &crate::plan::support::no_col,
+                crate::plan::support::CPU_OPERATOR_COST,
+                |cx, c| s.rows(cx, c),
+            )
+        {
+            return clamp_row_est(rows);
+        }
         // SupportRequestRows of regress.c test_support_func (generate_series_int4)
         if crate::funccmds::is_test_support_func(self.cat, f.funcid)
             && let [Expr::Const(a), Expr::Const(b)] = &f.args[..]

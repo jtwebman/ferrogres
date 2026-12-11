@@ -21,9 +21,11 @@ use types::{Datum, Support, typoid};
 
 /// pg_statistic column positions (Anum_pg_statistic_* - 1).
 const STANULLFRAC: usize = 3;
+const STAWIDTH: usize = 4;
 const STADISTINCT: usize = 5;
 const STAKIND1: usize = 6;
 const STAOP1: usize = 11;
+const STACOLL1: usize = 16;
 const STANUMBERS1: usize = 21;
 const STAVALUES1: usize = 26;
 
@@ -70,6 +72,43 @@ fn decode(cat: &CatalogSnapshot, d: &Datum) -> Option<Vec<Datum>> {
     let e = crate::exec::typeio::elem_info(cat, elem).ok()?;
     let a = types::array::Array::decode(b, &e).ok()?;
     a.items.into_iter().collect()
+}
+
+/// The whole pg_statistic row of a column, as an extension's estimator
+/// sees it (`ext::planner::ColumnStats`).
+pub(crate) fn ext_stats(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    attno: i16,
+    inh: bool,
+) -> Option<ext::planner::ColumnStats> {
+    let t = stats_tuple(cat, relid, attno, inh)?;
+    let f = |i: usize| t[i].as_ref().map_or(0.0, |d| d.as_f32() as f64);
+    let slots = (0..5)
+        .filter_map(|i| {
+            let kind = t[STAKIND1 + i].as_ref().map_or(0, |d| d.as_i16());
+            if kind == 0 {
+                return None;
+            }
+            let arr = |j: usize| t[j + i].as_ref().and_then(|d| decode(cat, d));
+            let oid = |j: usize| t[j + i].as_ref().map_or(0, |d| d.as_oid());
+            Some(ext::planner::StatSlot {
+                kind,
+                op: oid(STAOP1),
+                coll: oid(STACOLL1),
+                numbers: (arr(STANUMBERS1).unwrap_or_default().iter())
+                    .map(|x| x.as_f32() as f64)
+                    .collect(),
+                values: ext::host::datums(&arr(STAVALUES1).unwrap_or_default()),
+            })
+        })
+        .collect();
+    Some(ext::planner::ColumnStats {
+        nullfrac: f(STANULLFRAC),
+        width: t[STAWIDTH].as_ref().map_or(0, |d| d.as_i32()),
+        distinct: f(STADISTINCT),
+        slots,
+    })
 }
 
 /// `get_attstatsslot` of the column `v` of `st`'s relation.

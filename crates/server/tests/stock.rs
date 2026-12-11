@@ -8197,6 +8197,77 @@ fn libc_collation_order() {
     }
 }
 
+/// `sql/test_planner.sql` (P8-15): planner integration on the extension
+/// API with the test_planner library (crates/contrib/src/test_planner.rs)
+/// against stock with regress.so's test_support_func and eqsel
+/// (`sql/test_planner_setup*.sql`): a restriction estimator reading the
+/// column's statistics, support function selectivity/cost/rows; zero
+/// differences. Then on ours only: an estimator in a function named
+/// `eqsel` (another schema) and a join estimator are the extension's,
+/// SupportRequestSimplify and SupportRequestIndexCondition.
+#[test]
+fn extension_test_planner() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/test_planner.sql"));
+    let stock_setup = include_str!("sql/test_planner_setup_stock.sql")
+        .replace("@REGRESSLIB@", &regress_lib(&bin));
+    let setups = [
+        stock_setup.as_str(),
+        include_str!("sql/test_planner_setup.sql"),
+    ];
+    let (stock, ours) = both(&bin);
+    let mut sessions = [
+        difftest::Session::connect(config(&stock)).unwrap(),
+        difftest::Session::connect(config(&ours)).unwrap(),
+    ];
+    for (s, setup) in sessions.iter_mut().zip(setups) {
+        for st in difftest::split::split(setup).statements {
+            let o = s.run(&st.sql, None, false, false);
+            let err = o.msgs.iter().find(|m| matches!(m, B::ErrorResponse(_)));
+            assert!(err.is_none() && o.lost.is_none(), "{}: {err:?}", st.sql);
+        }
+    }
+    let [a, b] = &mut sessions;
+    let opts = difftest::Options::default();
+    let mut out = Vec::new();
+    let sum = difftest::compare(a, b, &script, "test_planner.sql", &opts, &mut out).unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 15, "{sum:?}");
+    let mut run = |sql: &str| -> String {
+        let o = b.run(sql, None, false, false);
+        difftest::diff::render(&o, false, &Default::default()).join("\n")
+    };
+    for sql in [
+        "CREATE FUNCTION est.fixedsel(internal, oid, internal, integer) RETURNS float8 \
+         AS '$libdir/test_planner', 'test_fixedsel' LANGUAGE C STRICT",
+        "CREATE FUNCTION est.fixedjoinsel(internal, oid, internal, int2, internal) \
+         RETURNS float8 AS '$libdir/test_planner', 'test_fixedjoinsel' LANGUAGE C STRICT",
+        "CREATE OPERATOR ==== (PROCEDURE = int4eq, LEFTARG = int4, RIGHTARG = int4, \
+         RESTRICT = est.fixedsel, JOIN = est.fixedjoinsel)",
+        "CREATE FUNCTION my_plus(int, int) RETURNS int LANGUAGE internal IMMUTABLE STRICT \
+         AS $$int4pl$$ SUPPORT test_support_func",
+        "CREATE INDEX tp_a ON tp (a)",
+    ] {
+        let r = run(sql);
+        assert!(!r.contains("error"), "{sql}: {r}");
+    }
+    // 0.0123 of 10000 rows; 0.000321 of 10000 x 10000
+    let r = run("EXPLAIN SELECT * FROM tp WHERE b ==== 3");
+    assert!(r.contains("rows=123 "), "{r}");
+    let r = run("EXPLAIN SELECT * FROM tp x JOIN tp y ON x.a ==== y.b");
+    assert!(r.contains("rows=32100 "), "{r}");
+    // SupportRequestSimplify: my_plus(a, 0) is a
+    let r = run("EXPLAIN (VERBOSE, COSTS OFF) SELECT my_plus(a, 0), my_plus(a, 1) FROM tp");
+    assert!(r.contains("Output: a, my_plus(a, 1)"), "{r}");
+    // SupportRequestIndexCondition: my_int_eq(a, 42) is a = 42
+    run("SET enable_seqscan = off");
+    let r = run("EXPLAIN (COSTS OFF) SELECT * FROM tp WHERE my_int_eq(a, 42)");
+    assert!(r.contains("Index Cond: (a = 42)"), "{r}");
+}
+
 /// `sql/tsm_system.sql` (P8-12): tsm_system_rows / tsm_system_time on the
 /// extension API (block walk, counts, errors) and passwordcheck's
 /// `check_password_hook`, through `difftest`: zero differences.

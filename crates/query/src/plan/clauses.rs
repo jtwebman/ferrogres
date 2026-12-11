@@ -1070,11 +1070,26 @@ impl Ece<'_, '_> {
     /// `SupportRequestSimplify` (rangetypes.c `elem_contained_by_range_support`,
     /// `range_contains_elem_support`, `find_simplified_clause`): `elem <@ range`
     /// of a constant range as comparisons with its bounds.
-    /// ponytail: only the range element support functions.
+    /// ponytail: of the built-in ones only the range element support
+    /// functions; an extension's support function as it says.
     fn simplify_support(&self, funcid: Oid, args: &[Expr]) -> Option<Expr> {
         let cat = self.cat();
-        let sname = &cat.proc(cat.proc(funcid)?.prosupport)?.proname;
-        let (range, elem) = match sname.as_str() {
+        if let Some(s) = super::support::ext_support(cat, funcid) {
+            let col = &super::support::no_col;
+            let cpu = super::support::CPU_OPERATOR_COST;
+            let coll = args.iter().map(|e| e.collation()).find(|c| *c != 0);
+            let x = super::support::with_call(
+                cat,
+                funcid,
+                args,
+                coll.unwrap_or(0),
+                col,
+                cpu,
+                |cx, c| s.simplify(cx, c),
+            )?;
+            return super::support::host_expr(cat, &x, args);
+        }
+        let (range, elem) = match super::support::internal_support(cat, funcid) {
             "elem_contained_by_range_support" => (args.get(1)?, args.first()?),
             "range_contains_elem_support" => (args.first()?, args.get(1)?),
             _ => return None,
