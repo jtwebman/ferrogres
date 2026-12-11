@@ -9601,6 +9601,14 @@ impl Planner<'_, '_> {
                             let target: Vec<i16> = (cols.iter().copied())
                                 .filter(|&a| !self.scan_only.contains(&(rti, a)))
                                 .collect();
+                            // (its wrapper's parameterized paths: postgresGetForeignPaths)
+                            if self.g.env.is_some()
+                                && self.join_wants.contains_key(&rti)
+                                && crate::fdw::param_paths(self.cat, *relid)
+                            {
+                                self.param_scans
+                                    .insert(rti, (*relid, cols.clone(), qual.clone()));
+                            }
                             let (qual, fdw) = crate::fdw::scan_node(
                                 self.cat,
                                 self.g.env.and_then(|e| e.fdw.as_deref()),

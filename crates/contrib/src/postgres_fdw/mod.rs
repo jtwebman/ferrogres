@@ -233,6 +233,52 @@ fn scan_attrs(rel: &fdw::ForeignRel, local: &[Expr]) -> Vec<i16> {
     attrs
 }
 
+/// `postgresGetForeignPaths`' parameterized path for
+/// [`fdw::PathCx::param_clauses`] (the scan's quals split into `base`'s
+/// remote and local ones), costed by `estimate_path_cost_size` with
+/// `param_join_conds`: only with `use_remote_estimate`, and only if some
+/// join clause can go remote (stock collects the outer relations from
+/// those).
+fn param_path(
+    cx: &dyn Cx,
+    rel: &fdw::ForeignRel,
+    p: &fdw::PathCx,
+    o: &RelOptions,
+    dcx: &Ctx,
+    (remote, local): (&[Expr], &[Expr]),
+) -> Result<Option<fdw::ForeignPath>> {
+    if !o.use_remote_estimate {
+        return Ok(None);
+    }
+    let (ri, li) = classify(dcx, p.param_clauses);
+    if ri.is_empty() {
+        return Ok(None);
+    }
+    let remote: Vec<Expr> = pick(p.param_clauses, &ri)
+        .into_iter()
+        .chain(remote.iter().cloned())
+        .collect();
+    let jlocal = pick(p.param_clauses, &li);
+    let attrs = scan_attrs(rel, local);
+    let sql = base_sql(dcx, &attrs, &remote, &[], lock_clause(rel.lock), None).sql;
+    let Some(r) = remote_estimate(cx, p.planner, rel.table, &sql)? else {
+        return Ok(None);
+    };
+    let sel = p.planner.selectivity(local) * p.planner.selectivity(&jlocal);
+    let (lc, jc) = (p.planner.qual_cost(local), p.planner.qual_cost(&jlocal));
+    let mut path = add_transfer(
+        o,
+        &p.costs,
+        r.rows,
+        r.startup + lc.startup + jc.startup,
+        r.total + (lc.per_tuple + jc.per_tuple) * r.rows,
+    );
+    path.rows = Some(fdw::clamp_row_est(r.rows * sel));
+    path.width = Some(r.width);
+    path.required_outer = p.required_outer.to_vec();
+    Ok(Some(path))
+}
+
 /// `estimate_path_cost_size`'s last step: the connection overhead, the
 /// transfer of `retrieved` rows and their local handling.
 fn add_transfer(
@@ -358,6 +404,10 @@ impl fdw::Fdw for PostgresFdw {
         let (remote, local) = (pick(rel.quals, &ri), pick(rel.quals, &li));
         let local_sel = p.planner.selectivity(&local);
         let local_cost = p.planner.qual_cost(&local);
+        if !p.param_clauses.is_empty() {
+            return param_path(cx, rel, p, &o, &dcx, (&remote, &local))
+                .map(|p| p.into_iter().collect());
+        }
         let state = fdw::PathState(join::base(rel, &o, remote.clone(), local.clone(), p));
         let lists = std::iter::once(&[][..]).chain(p.useful_pathkeys.iter().map(Vec::as_slice));
         let mut out = Vec::new();

@@ -587,7 +587,17 @@ impl Routine {
                 nulls_first: *nulls_first,
             })
             .collect();
-        let path = self.paths(rel, &t, &views, size, restrict, rows, &keys, planner)?;
+        let path = self.paths(
+            rel,
+            &t,
+            &views,
+            size,
+            restrict,
+            rows,
+            &keys,
+            (&[], &[]),
+            planner,
+        )?;
         Some(ForeignPath {
             startup: path.startup_cost,
             total: path.total_cost,
@@ -606,6 +616,7 @@ impl Routine {
         restrict: QualCost,
         rows: f64,
         keys: &[api::PathKey],
+        (param_clauses, required_outer): (&[api::Expr], &[usize]),
         planner: &HostPlanner,
     ) -> Option<api::ForeignPath> {
         let size = api::RelSize {
@@ -620,6 +631,8 @@ impl Routine {
             costs: cost_params(&planner.cp),
             planner,
             useful_pathkeys: if keys.is_empty() { &[] } else { &useful },
+            param_clauses,
+            required_outer,
         };
         let paths = with_plan_cx(rel.cat, planner.pcx, |cx| {
             self.0.get_paths(cx, &Self::view_rel(t, rel, quals), &p)
@@ -651,6 +664,7 @@ impl Routine {
             QualCost::default(),
             0.0,
             &pk,
+            (&[], &[]),
             planner,
         )?;
         let plan = with_plan_cx(rel.cat, planner.pcx, |cx| {
@@ -667,6 +681,63 @@ impl Routine {
             sorted: true,
             ..scan.clone()
         })
+    }
+
+    /// `GetForeignPaths`' path parameterized by the relations `req` (its
+    /// join clauses `ppi`, their outer Vars as Params), planned
+    /// (`GetForeignPlan` with `base` then `ppi`, ordered by
+    /// `order_qual_clauses`: `quals`): the scan, the quals the executor
+    /// checks, and its estimates (startup, total cost, rows).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn param_scan(
+        &self,
+        rel: &ForeignRel,
+        (base, ppi, quals): (&[Expr], &[Expr], Vec<Expr>),
+        req: &[usize],
+        planner: &HostPlanner,
+    ) -> Option<(ForeignScan, Vec<Expr>, (f64, f64, f64))> {
+        let t = table(rel.cat, rel.relid).ok()?;
+        let base_refs: Vec<&Expr> = base.iter().collect();
+        let size = self.get_rel_size(rel, &base_refs, planner.pcx);
+        let views = planner.view(base);
+        let pviews = planner.view(ppi);
+        let sel = api::Planner::selectivity(planner, &views);
+        let restrict = (planner.cp).qual_cost(rel.cat, base, &|_| Default::default());
+        let rows = api::clamp_row_est(size.tuples * sel);
+        let path = self.paths(
+            rel,
+            &t,
+            &views,
+            &size,
+            restrict,
+            rows,
+            &[],
+            (&pviews, req),
+            planner,
+        )?;
+        if path.required_outer.is_empty() {
+            return None;
+        }
+        let (local, private, exprs) = self.get_plan(rel, quals.clone(), planner.pcx).ok()?;
+        let remote = quals.into_iter().filter(|q| !local.contains(q)).collect();
+        let est = (
+            path.startup_cost,
+            path.total_cost,
+            path.rows.unwrap_or(rows),
+        );
+        let scan = ForeignScan {
+            private,
+            exprs,
+            operation: None,
+            remote,
+            cost: Some(est),
+            sorted: false,
+            keys: Vec::new(),
+            lock: rel.lock,
+            async_capable: false,
+            attrs: rel.cols.to_vec(),
+        };
+        Some((scan, local, est))
     }
 
     /// `GetForeignPlan` of the unsorted path: the quals the executor
@@ -697,7 +768,17 @@ impl Routine {
         let size = self.get_rel_size(&b.rel, &quals, planner.pcx);
         let t = table(b.rel.cat, b.rel.relid).ok()?;
         let views = planner.view(quals.iter().copied());
-        let path = self.paths(&b.rel, &t, &views, &size, b.restrict, b.rows, &[], planner)?;
+        let path = self.paths(
+            &b.rel,
+            &t,
+            &views,
+            &size,
+            b.restrict,
+            b.rows,
+            &[],
+            (&[], &[]),
+            planner,
+        )?;
         Some(Rc::new(RelState {
             path,
             roots: planner.roots.borrow().clone(),

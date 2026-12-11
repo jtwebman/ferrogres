@@ -5621,6 +5621,7 @@ impl<'a> Estimator<'a> {
                 // set_foreign_size, set_foreign_pathlist: the wrapper's
                 // estimates (its first path)
                 let width = self.cols_width(lvl, *scanrelid, *relid, cols);
+
                 let rel = crate::fdw::ForeignRel {
                     cat: self.cat,
                     relid: *relid,
@@ -5637,8 +5638,14 @@ impl<'a> Estimator<'a> {
                 let size = routine.map_or(crate::fdw::RelSize::default(), |r| {
                     r.get_rel_size(&rel, &quals, pcx)
                 });
+                // (a parameterized scan's: the relation's own rows stay its
+                // plain scan's)
+                let keep = f.cost.is_some() && self.rels.borrow().contains_key(&(lvl, *scanrelid));
                 let insert = |rows| {
-                    (self.rels.borrow_mut()).insert((lvl, *scanrelid), (size.tuples, rows, *relid))
+                    if !keep {
+                        (self.rels.borrow_mut())
+                            .insert((lvl, *scanrelid), (size.tuples, rows, *relid));
+                    }
                 };
                 insert(size.tuples);
                 let qc = self.qual_cost(quals.iter().copied());

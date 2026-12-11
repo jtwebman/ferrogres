@@ -57,7 +57,11 @@
 //! session state; none for a bare estimate: a wrapper costs without remote
 //! calls then). [`ForeignPlan::exprs`] come back to the scan as its
 //! parameters' values, at the start and on each rescan
-//! ([`ForeignScan::rescan`]). Modify (with INSERT batches), direct modify,
+//! ([`ForeignScan::rescan`]). With [`Fdw::param_paths`], the planner also
+//! asks [`Fdw::get_paths`] for a parameterized path per set of outer
+//! relations whose join clauses could go into the scan
+//! ([`PathCx::param_clauses`]); a nested loop over such a scan sets the
+//! clauses' [`Expr::Param`]s per outer row and rescans it. Modify (with INSERT batches), direct modify,
 //! truncate, join and upper (grouping, ORDER BY, LIMIT) pushdown and async
 //! capability are all called; postgres_fdw (contrib) uses every one.
 
@@ -607,6 +611,17 @@ pub struct PathCx<'a> {
     /// query's ORDER BY, merge-join keys): a wrapper that can sort
     /// remotely adds a path for each it can do, with these pathkeys.
     pub useful_pathkeys: &'a [Vec<PathKey>],
+    /// Asking for a parameterized path (`get_baserel_parampathinfo`, with
+    /// [`Fdw::param_paths`]): the join clauses it enforces besides
+    /// [`ForeignRel::quals`] (`ppi_clauses`; the other relations' columns
+    /// in them are [`Expr::Param`]s a nested loop sets per outer row).
+    /// A wrapper returns the unsorted path doing them (some remotely)
+    /// with [`Self::required_outer`], or none; they go to
+    /// [`Fdw::get_plan`] after the scan's quals. Empty: the plain paths.
+    pub param_clauses: &'a [Expr],
+    /// The outer relations (range table indexes) such a path needs
+    /// (`ppi_req_outer`).
+    pub required_outer: &'a [usize],
 }
 
 /// A sort key of a path (a `PathKey`): an equivalence class's members
@@ -1090,10 +1105,11 @@ pub trait Fdw: Sync {
             "foreign-data wrapper has no join or upper relation plans"
         ))
     }
-    /// This server's planner considers parameterized scans of `table` (a
-    /// nested loop passing join columns as parameters), as upstream's does
-    /// for a wrapper making parameterized paths (postgres_fdw: with
-    /// `use_remote_estimate`).
+    /// The wrapper makes parameterized paths of `table` (a nested loop
+    /// passing join columns as parameters; postgres_fdw: with
+    /// `use_remote_estimate`): the planner asks [`Self::get_paths`] for
+    /// them ([`PathCx::param_clauses`]) and considers merge-join orders
+    /// for its sorted paths.
     fn param_paths(&self, _cx: &dyn Cx, _table: &ForeignTable) -> bool {
         false
     }
