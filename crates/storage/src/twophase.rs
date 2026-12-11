@@ -614,10 +614,10 @@ impl Cluster {
         &self,
         gid: &str,
         commit: bool,
-        user: Oid,
-        superuser: bool,
+        (user, superuser): (Oid, bool),
         db: Oid,
         xid: TransactionId,
+        sync_rep_wait: &dyn Fn(Lsn),
     ) -> Result<Finished> {
         let mut list = self.twophase.list();
         // matches src/backend/access/transam/twophase.c LockGXact
@@ -670,7 +670,7 @@ impl Cluster {
             .delay_checkpoint
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        self.log(&rec, true)?;
+        let end = self.log(&rec, true)?;
         if commit {
             (self.commit_ts).set_tree(&self.smgr, &xids, crate::xact::xact_time(&rec), 0);
         }
@@ -681,6 +681,8 @@ impl Cluster {
         };
         self.clog.set_tree(&self.smgr, &xids, status)?;
         drop(delay);
+        // RecordTransactionCommitPrepared's SyncRepWaitForLSN
+        sync_rep_wait(end);
         self.proc_array_end(s.xid, &xids);
         let g = list.remove(i);
         for rel in rels {

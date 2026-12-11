@@ -1824,7 +1824,7 @@ impl Session {
                 let commit = t.kind == Tk::CommitPrepared;
                 let gid = t.gid.as_deref().unwrap_or("");
                 self.xact
-                    .finish_prepared(gid, commit, user, self.superuser)?;
+                    .finish_prepared(gid, commit, user, self.superuser, &self.guc)?;
                 if commit {
                     "COMMIT PREPARED"
                 } else {

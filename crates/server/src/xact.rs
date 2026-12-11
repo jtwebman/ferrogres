@@ -1085,6 +1085,7 @@ impl Xact {
         commit: bool,
         user: Oid,
         superuser: bool,
+        guc: &Guc,
     ) -> Result<(), PgError> {
         let Some(s) = &self.storage else {
             return Ok(());
@@ -1094,7 +1095,19 @@ impl Xact {
             .as_ref()
             .and_then(|t| t.top_xid_if_any())
             .unwrap_or(0);
-        let f = (s.cluster).finish_prepared(gid, commit, user, superuser, s.db, own)?;
+        // SyncRepWaitForLSN (a rollback: flush at most)
+        let remote = commit_wait(guc).remote;
+        let wait = |lsn| {
+            if let (Some(m), Some(tx)) = (remote, &self.tx) {
+                let m = if commit {
+                    m
+                } else {
+                    m.min(storage::syncrep::WAIT_FLUSH)
+                };
+                tx.sync_rep_wait(lsn, m);
+            }
+        };
+        let f = (s.cluster).finish_prepared(gid, commit, (user, superuser), s.db, own, &wait)?;
         if commit && f.catalog_changes {
             s.catalogs.invalidate_all();
         }

@@ -2229,7 +2229,7 @@ impl Transaction {
     /// `SyncRepWaitForLSN(lsn)` after our commit record: a cancel or
     /// termination ends the wait with stock's WARNING (the commit stands).
     // matches src/backend/replication/syncrep.c SyncRepWaitForLSN
-    fn sync_rep_wait(&self, lsn: xlog::Lsn, mode: u8) {
+    pub fn sync_rep_wait(&self, lsn: xlog::Lsn, mode: u8) {
         use crate::syncrep::Waited;
         let (interrupted, notice) = {
             let w = self.lock_wait.borrow();
