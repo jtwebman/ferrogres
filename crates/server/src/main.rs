@@ -1113,7 +1113,7 @@ fn checkpointer(shared: &Shared) {
         }
         match cluster.checkpoint() {
             Ok(()) if requested => shared.stats.count_checkpoint(),
-            Ok(()) => {}
+            Ok(()) => shared.stats.count_timed_checkpoint(),
             Err(mut e) => {
                 e.severity = Severity::Log;
                 log(&e);

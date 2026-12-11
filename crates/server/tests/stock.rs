@@ -16780,7 +16780,12 @@ fn config_reload() {
              where name in ('work_mem', 'shared_buffers') order by 1",
         ]);
         wait_log(&log, "contains errors", 10);
-        out += &log_lines(&log, from, &s.dir, &["SIGHUP", "parameter \"", "contains errors"]);
+        out += &log_lines(
+            &log,
+            from,
+            &s.dir,
+            &["SIGHUP", "parameter \"", "contains errors"],
+        );
         outs.push(out);
     }
     assert!(outs[0].contains("8MB"), "{}", outs[0]);
