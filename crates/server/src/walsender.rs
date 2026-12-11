@@ -1054,6 +1054,10 @@ fn start_logical<S: Read + Write>(
                 )
             })?;
             write(d.out.take())?;
+            // the output plugin's reports (elog in a walsender: the log)
+            for n in sess.query.notices.borrow_mut().drain(..) {
+                c.log.log(&n);
+            }
             st.sent = st.sent.max(end);
             let sent = st.sent;
             s.cluster.walsnds.update(s.pid, |w| w.sent = sent);

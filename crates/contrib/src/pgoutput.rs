@@ -438,8 +438,14 @@ impl Decoder for State {
         Ok(())
     }
 
-    fn commit(&mut self, _cx: &dyn Cx, out: &mut Writer, txn: &Txn, commit_lsn: u64) -> Result<()> {
+    fn commit(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn, commit_lsn: u64) -> Result<()> {
         if !self.sent_begin {
+            cx.notice(ext::Error::new(
+                ext::Level::Debug1,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "skipped replication of an empty transaction with XID: %u",
+                ext::args![txn.xid],
+            ));
             return Ok(());
         }
         let mut m = Vec::new();
