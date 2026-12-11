@@ -737,6 +737,7 @@ fn startup(
     log_interrupted(data_dir, guc);
     let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
     // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
     // the end of startup, not from the first WAL write

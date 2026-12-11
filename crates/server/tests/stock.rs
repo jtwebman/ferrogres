@@ -11300,6 +11300,112 @@ fn wal_archive_command() {
     );
 }
 
+/// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;
+/// on, commits (subtransactions and prepared ones too) get their time in
+/// `pg_commit_ts`, which survives a crash (replayed from the commit
+/// records) and a clean restart.
+#[test]
+fn commit_timestamps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let off = [
+        "-c",
+        "select pg_xact_commit_timestamp('3'::xid)",
+        "-c",
+        "select * from pg_last_committed_xact()",
+    ];
+    let (want, got) = (stock.psql(&off), ours.psql(&off));
+    assert!(want.contains("HINT"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let start_ours = |s: &mut Server| {
+        let _ = std::fs::remove_file(s.socket());
+        s.child = Some(spawn_ours(s));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "track_commit_timestamp = on\nmax_prepared_transactions = 2\n";
+        std::fs::write(&conf, c).unwrap();
+        if is_stock {
+            restart(&bin, s, true);
+        } else {
+            start_ours(s);
+        }
+    }
+    let setup = [
+        "-c",
+        "create table cts (a int)",
+        "-c",
+        "insert into cts values (1)",
+        "-c",
+        "begin; insert into cts values (2); savepoint s; insert into cts values (3); commit",
+        "-c",
+        "begin; insert into cts values (4); prepare transaction 'p'",
+        "-c",
+        "commit prepared 'p'",
+        "-c",
+        "begin; insert into cts values (5); rollback",
+    ];
+    // the times themselves, to compare after the crash
+    let times = "select a, pg_xact_commit_timestamp(xmin) from cts order by a";
+    let check = [
+        "-c",
+        "select a, ts is not null and ts <= now() as ok, \
+         ts = (select pg_xact_commit_timestamp(xmin) from cts where a = 2) as same_as_2, \
+         o.roident from cts, pg_xact_commit_timestamp(xmin) ts, \
+         pg_xact_commit_timestamp_origin(xmin) o order by a",
+        "-c",
+        "select xid = (select max(xmin::text::int)::text::xid from cts), timestamp is not null, roident \
+         from pg_last_committed_xact()",
+        "-c",
+        "select pg_xact_commit_timestamp('2'::xid), * from pg_xact_commit_timestamp_origin('2'::xid)",
+        "-c",
+        "select pg_xact_commit_timestamp('0'::xid)",
+        "-c",
+        "select count(*) > 0 from pg_ls_dir('pg_commit_ts')",
+    ];
+    let mut before = Vec::new();
+    for s in [&stock, &ours] {
+        s.psql(&setup);
+        before.push(s.psql(&["-At", "-c", times]));
+    }
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(want.contains("(4 rows)"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // crash both: the timestamps come back from the commit records
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock, true);
+    start_ours(&mut ours);
+    for (i, s) in [&stock, &ours].into_iter().enumerate() {
+        assert_eq!(s.psql(&["-At", "-c", times]), before[i], "after crash");
+    }
+    // replay sets pg_last_committed_xact too (xact_redo_commit)
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(want == got, "after crash: {}", first_diff(&want, &got));
+    // and after a clean restart (checkpointed pages)
+    stop(&bin, &mut ours);
+    start_ours(&mut ours);
+    assert_eq!(ours.psql(&["-At", "-c", times]), before[1], "after restart");
+}
+
 /// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
 /// (rmgr, record and total length, record type), are stock's. Both start
 /// from a clean shutdown, so full-page images fall on the same records.

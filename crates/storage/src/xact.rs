@@ -660,6 +660,7 @@ impl Cluster {
         // so with none running nobody holds the pool waiting for us.
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
+        self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
         self.checkpoint_twophase(None)?;
@@ -668,9 +669,11 @@ impl Cluster {
         let (oldest, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
         // The record says exactly where OIDs continue.
         st.oid_count = 0;
+        let commit_ts = self.commit_ts.limits();
         self.buffers.with_wal(false, |w, smgr| {
             w.set_multi(multi);
             w.set_oldest_xid(oldest, oldest_db);
+            w.set_commit_ts(commit_ts);
             w.checkpoint(smgr, true, next_xid, next_oid, 0)?;
             w.writing = false;
             Ok(())
@@ -713,6 +716,7 @@ impl Cluster {
         );
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
+        self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
         self.checkpoint_twophase(Some(redo))?;
@@ -750,10 +754,12 @@ impl Cluster {
             .iter()
             .copied()
             .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
+        let commit_ts = self.commit_ts.limits();
         self.buffers.with_wal(true, |w, smgr| {
             w.insert_simple(smgr, &r)?;
             w.set_multi(multi);
             w.set_oldest_xid(oldest_xid, oldest_db);
+            w.set_commit_ts(commit_ts);
             w.checkpoint(smgr, false, next_xid, next_oid, active)
         })?;
         drop(st);
@@ -1226,6 +1232,12 @@ impl Transaction {
             c.log(&r, false)?;
         }
         c.clog.extend(xid);
+        if c.commit_ts.extend(xid) {
+            // ExtendCommitTs's COMMIT_TS_ZEROPAGE
+            let mut r = Record::new(xlog::RM_COMMIT_TS_ID, crate::commit_ts::ZEROPAGE, 0);
+            r.main.u64((xid / crate::commit_ts::XACTS_PER_PAGE) as u64);
+            c.log(&r, false)?;
+        }
         c.subtrans.extend(xid);
         // FullTransactionIdAdvance: skip the special xids after wraparound.
         st.next_xid += 1;
@@ -1948,9 +1960,13 @@ impl Transaction {
             if commit && pending.is_ok() {
                 pending = crate::injection_point!(c, "commit-before-record");
             }
-            let r = pending
-                .and_then(|_| c.log(&end_record(commit, top, &xids[1..], &rels, None), commit))
-                .and_then(|_| c.clog.set_tree(&c.smgr, &xids, status));
+            let rec = end_record(commit, top, &xids[1..], &rels, None);
+            let r = pending.and_then(|_| c.log(&rec, commit)).and_then(|_| {
+                if commit {
+                    c.commit_ts.set_tree(&c.smgr, &xids, xact_time(&rec), 0);
+                }
+                c.clog.set_tree(&c.smgr, &xids, status)
+            });
             drop(delay);
             c.proc_array_end(top, &xids);
             r?;
@@ -2148,6 +2164,11 @@ impl Transaction {
 /// a session whose own xid (0: none) is given. Not here: invalidation
 /// messages, dropped stats and AccessExclusiveLock flags (hot standby and
 /// logical decoding need them, crash recovery not).
+/// The `xact_time` of an [`end_record`] (`xactStopTimestamp`).
+pub(crate) fn xact_time(rec: &Record) -> i64 {
+    i64::from_le_bytes(rec.main[..8].try_into().unwrap())
+}
+
 pub(crate) fn end_record(
     commit: bool,
     xid: TransactionId,

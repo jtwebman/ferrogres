@@ -671,6 +671,9 @@ impl Cluster {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         self.log(&rec, true)?;
+        if commit {
+            (self.commit_ts).set_tree(&self.smgr, &xids, crate::xact::xact_time(&rec), 0);
+        }
         let status = if commit {
             crate::clog::XidStatus::Committed
         } else {
