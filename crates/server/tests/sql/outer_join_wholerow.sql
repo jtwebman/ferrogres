@@ -49,6 +49,16 @@ SELECT wt.k, ss FROM wt LEFT JOIN LATERAL (SELECT a, b FROM wa WHERE a = wt.k AN
 SELECT wt.k, ss FROM wt LEFT JOIN LATERAL (SELECT a, b FROM wa WHERE a = wt.k AND a > 5 LIMIT 1) ss ON true ORDER BY 1, 2;
 SELECT wt.k, ss FROM wt LEFT JOIN LATERAL (SELECT wt.v, a FROM wb WHERE a = wt.k) ss ON true ORDER BY 1, 2;
 SELECT wt.k, p FROM wt LEFT JOIN LATERAL (SELECT * FROM wp WHERE wp.a = wt.k) p ON true ORDER BY 1, 2;
+-- VALUES, functions, CTEs, join aliases
+SELECT wt.k, v FROM wt LEFT JOIN (VALUES (3, 30), (5, 50)) v(a, b) ON wt.k = v.a ORDER BY 1, 2;
+SELECT wt.k, v FROM wt LEFT JOIN (VALUES (3, 30), (5, 50)) v(a, b) ON wt.k = v.a WHERE wt.k < 4 ORDER BY 1, 2;
+SELECT wt.k, u FROM wt LEFT JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a ORDER BY 1, 2;
+SELECT wt.k, u FROM wt LEFT JOIN LATERAL unnest(ARRAY[wt.k, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a + 1 ORDER BY 1, 2;
+SELECT wt.k, r FROM wt LEFT JOIN ROWS FROM (generate_series(1, 3), generate_series(10, 11)) r(a, b) ON wt.k = r.a ORDER BY 1, 2;
+WITH c AS (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) SELECT wt.k, c FROM wt LEFT JOIN c ON wt.k = c.a ORDER BY 1, 2;
+WITH c AS MATERIALIZED (SELECT a, b FROM wa WHERE a > 5) SELECT wt.k, c FROM wt LEFT JOIN c ON wt.k = c.a ORDER BY 1, 2;
+SELECT wt.k, j FROM wt LEFT JOIN (wa JOIN wb USING (a)) j ON wt.k = j.a ORDER BY 1, 2;
+SELECT wt.k, j FROM wt LEFT JOIN ((SELECT a, b FROM wa UNION ALL SELECT a, b FROM wb) s1 JOIN wb USING (a)) j ON wt.k = j.a ORDER BY 1, 2;
 -- the row passed through further joins and an aggregate
 SELECT wt.k, x.ss FROM wt LEFT JOIN (SELECT ss FROM wb JOIN (SELECT a, b FROM wa UNION ALL SELECT a, b FROM wb) ss ON wb.a = ss.a) x ON wt.k = (x.ss).a ORDER BY 1, 2;
 SELECT array_agg(ss ORDER BY wt.k) FROM wt LEFT JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ON wt.k = ss.a;
@@ -62,3 +72,5 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt LEFT JOIN (SELECT a, b FROM
 EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt LEFT JOIN (SELECT DISTINCT a, b FROM wa WHERE a > 5) ss ON wt.k = ss.a;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, ss FROM wt LEFT JOIN LATERAL (SELECT a, b FROM wa WHERE a = wt.k AND a > 5 UNION ALL SELECT a, b FROM wb WHERE a = wt.k) ss ON true;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, p FROM wt LEFT JOIN wp p ON wt.k = p.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, u FROM wt LEFT JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT wt.k, u FROM wt LEFT JOIN LATERAL unnest(ARRAY[wt.k, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a + 1;

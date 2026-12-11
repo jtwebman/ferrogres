@@ -10,13 +10,17 @@
 //! - a FROM subquery's: an extra output column of the subquery,
 //!   which pull-up turns into a PlaceHolderVar like any non-strict output
 //!   (`pullup_replace_vars_callback`'s whole-row RowExpr);
+//! - a set operation's or DISTINCT subquery's, or a function's: a
+//!   PlaceHolderVar its scan computes, still marked as the whole-row Var
+//!   (EXPLAIN's `ss.*`), which a UNION ALL appendrel's members translate
+//!   (`adjust_appendrel_attrs`);
 //! - a join's: a PlaceHolderVar the join computes ([`place_join_placeholders`]
 //!   decides after pull-up), else (or for any other relation)
 //!   `CASE WHEN <present> THEN ROW(...) END`, with `<present>` a constant
 //!   `true` computed at a relation that has a row whenever the join does.
 //!
-//! ponytail: a relation that can't carry the `true` (a function, VALUES, a
-//! set operation) keeps the ROW.
+//! ponytail: a relation that can't carry the `true` (VALUES) keeps the ROW
+//! where it would need one.
 
 use super::clauses::bool_const;
 use super::pullup::plain_table;
@@ -175,11 +179,15 @@ fn replace_rows_in(cat: &catalog::CatalogSnapshot, q: &mut Query, nulls: &BTreeS
             }
         })
     });
-    // a kept subquery's row is its whole-row Var at its scan (`ss.*`;
-    // members of a UNION ALL translate it, adjust_appendrel_attrs)
+    // a kept subquery's or a function's row is its whole-row Var at its
+    // scan (`ss.*`; a UNION ALL's members translate it,
+    // adjust_appendrel_attrs)
     for p in &mut q.placeholders[n0..] {
         if let Expr::Row(r) = &mut p.expr
-            && matches!(q.rtable[p.rti - 1].kind, RteKind::Subquery(_))
+            && matches!(
+                q.rtable[p.rti - 1].kind,
+                RteKind::Subquery(_) | RteKind::Function { .. }
+            )
         {
             r.wholerow = Syn(p.rti, 0, 0);
         }
@@ -340,7 +348,11 @@ fn recipe(
             }
             Some(Recipe::Var(add_output(q, rti, Expr::Row(row))))
         }
+        // the whole-row Var its scan computes
         RteKind::Subquery(sub) if !takes_column(sub) => {
+            Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
+        }
+        RteKind::Function { .. } if own(&row) => {
             Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
         }
         RteKind::Join { aliasvars, .. } if aliasvars.len() != row.args.len() => None,
