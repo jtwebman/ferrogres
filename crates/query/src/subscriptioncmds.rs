@@ -1212,7 +1212,7 @@ fn alter_subscription(
     let mut check_pub_rdt = false;
     let mut update_slot = false;
     // AlterSubscription_refresh: (publications, copy_data, validate them)
-    let mut do_refresh: Option<(Vec<String>, bool, bool)> = None;
+    let mut do_refresh: Option<(Vec<String>, bool, Vec<String>)> = None;
     let mut retain_dead_tuples = sub.subretaindeadtuples;
     // the update, applied at the end
     let mut edits: Vec<Edit> = Vec::new();
@@ -1439,7 +1439,12 @@ fn alter_subscription(
                         ),
                     });
                 }
-                do_refresh = Some((publist.clone(), o.copy_data, s.kind != A::DropPublication));
+                // only the publications the user named are validated
+                let validate = match s.kind {
+                    A::DropPublication => vec![],
+                    _ => s.publication.clone(),
+                };
+                do_refresh = Some((publist.clone(), o.copy_data, validate));
             }
         }
         A::RefreshPublication => {
@@ -1460,7 +1465,7 @@ fn alter_subscription(
                     vec![],
                 ));
             }
-            do_refresh = Some((sub.subpublications.clone(), o.copy_data, false));
+            do_refresh = Some((sub.subpublications.clone(), o.copy_data, vec![]));
         }
         A::RefreshSequences => {
             if !sub.subenabled {
@@ -1494,8 +1499,8 @@ fn alter_subscription(
     if let Some((pubs, copy_data, validate)) = do_refresh {
         let c = orig_conninfo.as_deref().unwrap_or_default();
         let mut conn = publisher(&sub.subname, c, must_use_password)?;
-        if validate {
-            notices.extend(crate::walrcv::check_publications(&mut conn, &pubs)?);
+        if !validate.is_empty() {
+            notices.extend(crate::walrcv::check_publications(&mut conn, &validate)?);
         }
         cur = refresh(ctx.xact, cur, id, &pubs, copy_data, &mut conn)?;
     }
