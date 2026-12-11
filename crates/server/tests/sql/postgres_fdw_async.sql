@@ -142,3 +142,24 @@ select * from da_t x(a, b, c);
 create foreign table da_ft (c0 int, c1 int, c2 int) server loopback options (table_name 'da_t');
 alter foreign table da_ft drop column c0;
 select x1, x2 from da_ft ftx(x1, x2) where x1 = 1;
+-- COPY into a foreign table: AFTER ROW triggers see the remote's row; errors carry COPY's context
+create table cp_loc (f1 int constraint cp_pos check (f1 >= 0), f2 text);
+create foreign table cp_rem (f1 int, f2 text) server loopback options (table_name 'cp_loc');
+create function cp_bi() returns trigger language plpgsql as $$ begin new.f2 := new.f2 || ' trig'; return new; end $$;
+create function cp_ai() returns trigger language plpgsql as $$ begin raise notice 'NEW: %', new; return new; end $$;
+create trigger cp_bi before insert on cp_loc for each row execute function cp_bi();
+create trigger cp_ai after insert on cp_rem for each row execute function cp_ai();
+copy cp_rem from stdin;
+1	foo
+2	bar
+\.
+drop trigger cp_ai on cp_rem;
+copy cp_rem from stdin;
+-1	xyzzy
+\.
+alter foreign table cp_rem options (add batch_size '2');
+copy cp_rem from stdin;
+3	baz
+-1	xyzzy
+\.
+select * from cp_rem order by f1;

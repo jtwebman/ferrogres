@@ -1297,6 +1297,10 @@ impl ForeignModifyState for ExtModify {
         )
     }
 
+    fn batched(&self) -> bool {
+        self.0.borrow().batch > 1
+    }
+
     fn end(&mut self, cx: &ExecCx) -> Result<()> {
         let mut b = self.0.borrow_mut();
         b.flush(cx)?;

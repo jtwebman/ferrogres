@@ -171,6 +171,8 @@ struct Modify {
     values_end: usize,
     target: Vec<i16>,
     prepared_rows: usize,
+    /// The statement `p_name` is (`fmstate->query` after a rebuild).
+    p_query: String,
 }
 
 /// `postgresBeginForeignModify` / `create_foreign_modify`.
@@ -200,6 +202,7 @@ pub(super) fn begin(
         values_end: at(2).parse().unwrap_or(0),
         target,
         prepared_rows: 1,
+        p_query: at(0).to_string(),
     }))
 }
 
@@ -239,6 +242,7 @@ impl Modify {
         }
         self.p_name = Some(name);
         self.prepared_rows = rows;
+        self.p_query = query;
         Ok(())
     }
 
@@ -323,11 +327,11 @@ impl fdw::ForeignModify for Modify {
         let name = self.p_name.clone().expect("prepared");
         let mut conn = self.conn.borrow_mut();
         if !conn.send_query_prepared(&name, &values) {
-            return Err(connection::report(&conn, None, Some(&self.query)));
+            return Err(connection::report(&conn, None, Some(&self.p_query)));
         }
         match connection::get_result(&mut conn, Some(cx))? {
             Some(r) if r.status == Status::CommandOk => Ok(()),
-            r => Err(connection::report(&conn, r.as_ref(), Some(&self.query))),
+            r => Err(connection::report(&conn, r.as_ref(), Some(&self.p_query))),
         }
     }
 
