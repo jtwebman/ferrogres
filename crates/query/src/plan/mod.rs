@@ -8863,6 +8863,11 @@ impl Planner<'_, '_> {
                             e
                         })
                         .collect();
+                    // (a sub-partitioned partition's own Merge Append: the
+                    // projection over the whole one instead)
+                    if !merge.is_empty() && matches!(c, Plan::Append { .. }) {
+                        return None;
+                    }
                     // a member sorted for the Merge Append: projected below
                     // its Sort
                     if let Plan::Sort {
