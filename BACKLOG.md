@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340j (postgres_fdw).
+- In flight: P1-340j (postgres_fdw), P8-12 (tablesample/check_password on ext).
 - batch-1210c4 (main b8853a9f): regress **243/243**, isolation **139/139** (c3), contrib **154/155** (only postgres_fdw, 2119 diff lines), stock binary green, qfuzz clean, crashtest green. Last full check.sh ran on 8c0aa6ba (txid flake there, since fixed).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3801,7 +3801,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: SHOW plpgsql.variable_conflict after only calling a plpgsql function matches stock; SET plpgsql.extra_warnings TO shadowed_variables, too_many_rows matches stock (stock test).
 
 ### P8-12 tablesample + check_password hooks in ext; passwordcheck and tsm_system_rows/time to contrib
-- status: todo
+- status: doing (p8-12)
 - deps: none
 - owns: crates/ext, crates/contrib, crates/query (passwordcheck.rs, exec/sample.rs), crates/server/src/tcop.rs
 - do: (2026-12-10 audit) passwordcheck lives in query/src/passwordcheck.rs and LOAD matches its filename (tcop.rs:1544-1551); tsm_system_rows/time live in exec/sample.rs:40-45 matched via contrib is_module/server_symbol (contrib/lib.rs:114-119). Add public TableSampleMethod and check_password hooks, move both modules to contrib, and give tsm_system_rows/time stock's random block sampling (today physical order).
