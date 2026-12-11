@@ -12329,6 +12329,60 @@ fn we_recover_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P2-77: kill the server (injection point, storage::injection) while
+/// VACUUM FULL of a mapped catalog is at each step of the relmap switch;
+/// the restart must recover and the catalogs read fine, for ours and for
+/// stock reading the folder after a clean stop. Needs `--features injection-points`.
+#[cfg(feature = "injection-points")]
+#[test]
+fn crash_in_mapped_catalog_rewrite() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    for (point, rel) in [
+        ("relmap-after-wal", "pg_class"),
+        ("relmap-after-file-write", "pg_class"),
+        ("commit-before-record", "pg_class"),
+        ("relmap-after-wal", "pg_attribute"),
+        ("relmap-after-file-write", "pg_attribute"),
+        ("commit-before-record", "pg_attribute"),
+    ] {
+        let mut s = Server::start(&bin, false, next_tag());
+        let out = s.psql(&[
+            "-c",
+            "create table t1 (id int); insert into t1 select generate_series(1, 50); create table t2 (a text)",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let count = "select (select count(*) from pg_class)::text || ' ' || (select count(*) from pg_attribute)";
+        let before = s.psql(&["-Atc", count]).trim().to_string();
+        stop(&bin, &mut s);
+        // Ours, the point set to kill.
+        let _ = std::fs::remove_file(s.socket());
+        let mut cmd = spawn_ours_cmd(&s);
+        cmd.env("FERROGRES_TEST_INJECT", format!("{point}=kill"));
+        s.child = Some(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = s.psql(&["-c", &format!("vacuum full {rel}")]);
+        let st = s.child.take().unwrap().wait().unwrap();
+        assert!(!st.success(), "{point} {rel}: server survived");
+        restart(&bin, &mut s, false);
+        let out = s.psql(&["-Atc", &format!("{count}; select count(*) from t1")]);
+        assert_eq!(out, format!("{before}\n50\n"), "{point} {rel}");
+        let out = s.psql(&["-c", &format!("vacuum full {rel}")]);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, &mut s);
+        restart(&bin, &mut s, true);
+        let out = s.psql(&["-Atc", &format!("{count}; select count(*) from t1")]);
+        assert_eq!(out, format!("{before}\n50\n"), "stock after {point} {rel}");
+        stop(&bin, &mut s);
+    }
+}
+
 /// P2-76: a failed fsync is a PANIC, and like stock's postmaster the
 /// server ends every session (stock's crash WARNING), runs crash recovery
 /// in-process and takes connections again; connections meanwhile get

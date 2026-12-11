@@ -171,7 +171,10 @@ impl Cluster {
         r.main.u32(dbid).u32(tsid).u32(FILE_SIZE as u32);
         r.main.extend_from_slice(&bytes);
         self.log(&r, true)?;
-        write_file(&self.smgr, &dir, &bytes)
+        crate::injection_point!(self, "relmap-after-wal")?;
+        write_file(&self.smgr, &dir, &bytes)?;
+        crate::injection_point!(self, "relmap-after-file-write")?;
+        Ok(())
     }
 }
 

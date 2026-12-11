@@ -27,6 +27,8 @@ wire = { path = "../wire" }
 default = ["xml", "contrib"]
 # the contrib extensions (crates/contrib)
 contrib = ["dep:contrib"]
+# test-only injection points (storage::injection)
+injection-points = ["storage/injection-points"]
 # the xml type and SQL/XML functions
 xml = ["query/xml"]
 
