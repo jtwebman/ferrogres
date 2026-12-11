@@ -402,11 +402,19 @@ impl Cluster {
         Ok(c)
     }
 
-    /// `wal_sync_method` changed (a reload).
-    pub fn set_wal_sync_method(&self, method: u8) {
+    /// The reloadable WAL settings changed (a reload): `wal_sync_method`,
+    /// `max_wal_size`, `min_wal_size`, `wal_keep_size`, `wal_recycle`,
+    /// `checkpoint_completion_target`. (`archive_mode` is postmaster-only.)
+    pub fn reload_wal_settings(&self, new: xlog::WalSettings) {
         if self.buffers.wal_open() {
             let _ = (self.buffers).with_wal(false, |w, _| {
-                w.settings.sync_method = method;
+                let s = &mut w.settings;
+                s.max_wal_size_mb = new.max_wal_size_mb;
+                s.min_wal_size_mb = new.min_wal_size_mb;
+                s.wal_keep_size_mb = new.wal_keep_size_mb;
+                s.completion_target = new.completion_target;
+                s.recycle = new.recycle;
+                s.sync_method = new.sync_method;
                 Ok(())
             });
         }

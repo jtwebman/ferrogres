@@ -890,9 +890,7 @@ fn reload(shared: &Shared) {
     let mut g = (*shared.guc()).clone();
     let _ = g.process_config_file(Context::Sighup);
     shared.logger.reload(&g);
-    (shared.cluster()).set_wal_sync_method(storage::xlog::wal_sync_method(
-        g.enum_str("wal_sync_method"),
-    ));
+    shared.cluster().reload_wal_settings(wal_settings(&g));
     (shared.cluster().syncrep).set_config(walsender::sync_rep_config(&g));
     for m in g.take_messages() {
         log(&m);
@@ -995,6 +993,20 @@ fn libraries() -> Vec<ext::Library> {
     lists.concat()
 }
 
+/// The WAL settings (xlog.c's GUC variables) as of `guc`; a reload applies
+/// the SIGHUP ones (`Cluster::reload_wal_settings`).
+fn wal_settings(guc: &Guc) -> storage::xlog::WalSettings {
+    storage::xlog::WalSettings {
+        max_wal_size_mb: guc.int("max_wal_size") as u64,
+        min_wal_size_mb: guc.int("min_wal_size") as u64,
+        wal_keep_size_mb: guc.int("wal_keep_size") as u64,
+        completion_target: guc.real("checkpoint_completion_target"),
+        recycle: guc.bool("wal_recycle"),
+        archive_mode: pgarch::mode(guc),
+        sync_method: storage::xlog::wal_sync_method(guc.enum_str("wal_sync_method")),
+    }
+}
+
 /// `StartupXLOG` (crash recovery if needed) on `data_dir` and the state the
 /// server keeps of it: the cluster and template1's catalogs.
 fn startup(
@@ -1003,15 +1015,7 @@ fn startup(
     libraries: &Arc<ext::Libraries>,
     log: &dyn Fn(&PgError),
 ) -> Result<Arc<Catalogs>, PgError> {
-    let wal = storage::xlog::WalSettings {
-        max_wal_size_mb: guc.int("max_wal_size") as u64,
-        min_wal_size_mb: guc.int("min_wal_size") as u64,
-        wal_keep_size_mb: guc.int("wal_keep_size") as u64,
-        completion_target: guc.real("checkpoint_completion_target"),
-        recycle: guc.bool("wal_recycle"),
-        archive_mode: pgarch::mode(guc),
-        sync_method: storage::xlog::wal_sync_method(guc.enum_str("wal_sync_method")),
-    };
+    let wal = wal_settings(guc);
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc, log);
     let recovery = walreceiver::signal_file(data_dir);
