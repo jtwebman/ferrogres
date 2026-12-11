@@ -9862,7 +9862,14 @@ impl Builder<'_> {
     fn build_shape(&self, s: &Shape) -> Plan {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
-            Shape::Foreign(fr, relids, est) => self.foreign_join(fr, relids, est),
+            // (computing the PlaceHolderVars evaluated at its top: the
+            // wrapper refuses joins with any evaluated lower,
+            // foreign_join_ok)
+            Shape::Foreign(fr, relids, est) => {
+                let (o, i): (BTreeSet<usize>, BTreeSet<usize>) =
+                    relids.iter().partition(|&&r| Some(&r) == relids.first());
+                self.with_phvs(self.foreign_join(fr, relids, est), &o, &i)
+            }
             Shape::Param(_, pp) => {
                 self.pending.borrow_mut().extend(pp.params.iter().cloned());
                 pp.plan.clone()
