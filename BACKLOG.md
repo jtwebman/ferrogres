@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-385 (foreign child OLD row in inherited DELETE/UPDATE).
+- In flight: P1-385 (foreign child OLD row in inherited DELETE/UPDATE), P8-16 (library load on first use).
 - batch-1210c3 (main a63cbb0b): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green, qfuzz clean, crashtest -n 50 green.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3794,7 +3794,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: crates/plpgsql depends only on ext, errors, parser (+ maybe types); plpgsql stock + regress files unchanged.
 
 ### P8-16 load a language's library on first use; GUC_LIST_INPUT for ext GUCs
-- status: todo
+- status: doing (p8-16)
 - deps: none
 - owns: crates/ext (GucDef flags, hooks.rs), crates/query (modules.rs, spi.rs first-call load), crates/plpgsql (check hook)
 - do: from P8-11b: stock loads plpgsql (and any library) the first time one of its functions or a DO block runs (fmgr load_external_function -> _PG_init); we only register its GUCs after LOAD or a preload (crates/ext/src/hooks.rs doc says otherwise). GucDef has no flags: plpgsql.extra_warnings/extra_errors lack GUC_LIST_INPUT (`SET x TO a, b` refused); the extra-checks hook splits on commas without SplitIdentifierString quoting.
