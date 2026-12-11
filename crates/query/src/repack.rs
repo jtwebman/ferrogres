@@ -39,6 +39,23 @@ fn cannot(rel: &str) -> errors::PgError {
     cannot_code(sqlstate::FEATURE_NOT_SUPPORTED, rel)
 }
 
+/// An error of what stock's decoding worker does, as its leader
+/// re-raises it (`ProcessRepackMessage`).
+fn worker(mut e: errors::PgError) -> errors::PgError {
+    let me = errors::Msg {
+        id: "REPACK decoding worker",
+        args: errors::args![],
+    };
+    e.context = Some(match e.context.take() {
+        Some(cx) => errors::Msg {
+            id: "%s\n%s",
+            args: errors::args![cx, me],
+        },
+        None => me,
+    });
+    e
+}
+
 /// `check_concurrent_repack_requirements`: the replica identity index.
 pub(crate) fn check_requirements(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Oid> {
     let rel = cat.rel(relid).unwrap();
@@ -191,20 +208,29 @@ impl Concurrent {
         let pid = ctx.session.backend_pid;
         let slot = format!("pg_repack_{pid}");
         let db = cat.db.oid;
-        let max = ctx.guc.guc().int("max_replication_slots").max(0) as usize;
+        // CheckSlotRequirements(repack)
+        let max = ctx.guc.guc().int("max_repack_replication_slots").max(0) as usize;
+        if max == 0 {
+            return Err(worker(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "REPACK can only be used if \"%s\" > 0", "max_repack_replication_slots"
+            )));
+        }
         let heap = cat.locator(c, relid)?;
         let toastrelid = cat.rel(relid).map_or(0, |r| r.reltoastrelid);
         let toast = (toastrelid != 0)
             .then(|| cat.locator(c, toastrelid))
             .transpose()?;
-        c.slots.create_with(
-            &c.smgr,
-            (&slot, true),
-            max,
-            None,
-            pid,
-            Some((db, "pgrepack", false, false)),
-        )?;
+        (c.slots)
+            .create_with(
+                &c.smgr,
+                (&slot, true),
+                max,
+                None,
+                pid,
+                Some((db, storage::slot::REPACK_PLUGIN, false, false)),
+            )
+            .map_err(worker)?;
         let mut dec = Decoder::new(db, &[]);
         // past logical_decoding_work_mem the changes go to the slot's folder
         let kb = ctx.guc.guc().int("logical_decoding_work_mem").max(64) as usize;
@@ -255,21 +281,21 @@ impl Concurrent {
             if waits.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            // the worker adopts the leader's lock_timeout
             let w = storage::lmgr::Wait {
                 cancel: ctx.cancel,
-                lock_timeout: 0,
+                lock_timeout: ctx.guc.guc().int("lock_timeout").max(0) as u32,
                 rel: "",
             };
             for xid in waits {
                 x.xact_wait(xid, &w, storage::lmgr::Oper::None, (0, 0))
                     .map_err(|mut e| {
-                        // stock's leader re-raises the worker's error
-                        e.context =
-                            (e.code == sqlstate::T_R_DEADLOCK_DETECTED).then(|| errors::Msg {
-                                id: "REPACK decoding worker",
-                                args: errors::args![],
-                            });
-                        e
+                        if e.code == sqlstate::QUERY_CANCELED {
+                            // the leader's own cancel (it waits for the worker)
+                            e.context = None;
+                            return e;
+                        }
+                        worker(e)
                     })?;
             }
             // XLOG_RUNNING_XACTS again, now that they have ended

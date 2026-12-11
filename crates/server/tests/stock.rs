@@ -2692,6 +2692,103 @@ fn repack_progress() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P9-30: REPACK (CONCURRENTLY)'s slots come from
+/// max_repack_replication_slots, not max_replication_slots (0 here):
+/// REPACK works, a second one at once finds them all in use, and with
+/// none REPACK is refused; lock_timeout ends its wait for a transaction.
+/// Errors carry stock's "REPACK decoding worker" context. Same replies as
+/// stock (digits of details and contexts masked).
+#[test]
+fn repack_concurrently_slots() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let (mut stock, mut ours) = both(&bin);
+    let set = |s: &mut Server, is_stock: bool, extra: &str| {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += extra;
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+    };
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        set(
+            s,
+            is_stock,
+            "max_replication_slots = 0\nmax_repack_replication_slots = 1\n",
+        );
+    }
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table rs1 (id int primary key)")),
+        (0, Run("create table rs2 (id int primary key)")),
+        (0, Run("repack (concurrently) rs1")),
+        (
+            0,
+            Run("select pg_create_logical_replication_slot('x', 'test_decoding')"),
+        ),
+        // lock_timeout while waiting for a transaction
+        (1, Run("begin")),
+        (1, Run("insert into rs1 values (1)")),
+        (0, Run("set lock_timeout = '200ms'")),
+        (0, Run("repack (concurrently) rs1")),
+        (0, Run("reset lock_timeout")),
+        (1, Run("commit")),
+        // the one repack slot is taken
+        (1, Run("begin")),
+        (1, Run("select count(*) from rs1")),
+        (0, Blocks("repack (concurrently) rs1")),
+        (2, Run("repack (concurrently) rs2")),
+        (
+            2,
+            Run(
+                // (stock's is named after its worker's pid)
+                "select slot_type, plugin, temporary, slot_name like 'pg_repack_%' \
+                 from pg_replication_slots",
+            ),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select count(*) from pg_replication_slots")),
+    ];
+    let mask = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|l| {
+                if l.starts_with("  detail: ") || l.starts_with("  context: ") {
+                    l.replace(|c: char| c.is_ascii_digit(), "")
+                } else {
+                    l
+                }
+            })
+            .collect()
+    };
+    let (a, b) = (
+        mask(lock_steps(&stock, 3, steps)),
+        mask(lock_steps(&ours, 3, steps)),
+    );
+    assert!(
+        a.iter()
+            .any(|l| l.contains("all replication slots are in use")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+    let none = "repack (concurrently) rs1;\nselect count(*) from pg_replication_slots;\n";
+    let mut out = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        set(s, is_stock, "max_repack_replication_slots = 0\n");
+        out.push(psql_sql(s, "none.sql", none));
+    }
+    assert!(
+        out[0].contains("max_repack_replication_slots"),
+        "{}",
+        out[0]
+    );
+    assert!(out[0] == out[1], "{}", first_diff(&out[0], &out[1]));
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

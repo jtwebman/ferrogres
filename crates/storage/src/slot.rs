@@ -274,6 +274,9 @@ pub struct Slots {
     logical: std::sync::atomic::AtomicUsize,
 }
 
+/// The output plugin of REPACK (CONCURRENTLY)'s slots.
+pub const REPACK_PLUGIN: &str = "pgrepack";
+
 /// `ReplicationSlotDropPtr`'s removal of the slot's folder: rename it
 /// away, then remove it.
 fn remove_dir(smgr: &Smgr, name: &str) -> Result<()> {
@@ -448,14 +451,22 @@ impl Slots {
                 "replication slot \"%s\" already exists", name
             ));
         }
-        if slots.len() >= max {
+        // REPACK's slots (plugin pgrepack) have their own share,
+        // max_repack_replication_slots
+        let repack = logical.is_some_and(|l| l.1 == REPACK_PLUGIN);
+        let kind = |s: &&Slot| (s.plugin() == REPACK_PLUGIN) == repack;
+        if slots.iter().filter(kind).count() >= max {
             return Err(error!(
                 sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
                 "all replication slots are in use"
             )
             .hint(
                 "Free one or increase \"%s\".",
-                errors::args!["max_replication_slots"],
+                errors::args![if repack {
+                    "max_repack_replication_slots"
+                } else {
+                    "max_replication_slots"
+                }],
             ));
         }
         let mut data = vec![0u8; DATA_SIZE];

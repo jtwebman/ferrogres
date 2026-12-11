@@ -833,6 +833,16 @@ fn rebuild_relation(
             crate::lockcmds::lock_rel(ctx, toast, storage::lmgr::ACCESS_EXCLUSIVE)?;
         }
         dec.catch_up(ctx, orig, &cur, prog)?;
+        // TransferPredicateLocksToHeapRelation of the table and its
+        // indexes now that nobody reads them: SIREAD locks taken during
+        // the copy are on the old files (rewrite_table moved the earlier
+        // ones)
+        let c = x.cluster();
+        let new = cur.locator(c, relid)?;
+        let old_ixs = orig.indexes_of(relid).map(|i| i.indexrelid);
+        for r in std::iter::once(relid).chain(old_ixs) {
+            storage::predicate::transfer_to_heap(c, &orig.locator(c, r)?, &new);
+        }
         prog.set(P_PHASE, PHASE_SWAP_REL_FILES);
         cur = cur.set_relrewrite(x, relid, 0)?;
         x.command_counter_increment()?;
