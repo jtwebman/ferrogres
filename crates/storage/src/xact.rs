@@ -1064,6 +1064,9 @@ pub struct Transaction {
     commit_wait: Cell<CommitWait>,
     /// `replorigin_xact_state` ([`Transaction::set_origin`]).
     pub(crate) origin: Cell<(u16, u64, i64)>,
+    /// [`Transaction::defer_sync_rep`]: the next commit leaves its
+    /// synchronous replication wait (commit end, mode) here.
+    sync_rep_deferred: Cell<Option<Option<(xlog::Lsn, u8)>>>,
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
@@ -1219,6 +1222,7 @@ impl Transaction {
             toast_compression: Cell::new(b'l'),
             commit_wait: Cell::new(CommitWait::default()),
             origin: Cell::new((0, 0, 0)),
+            sync_rep_deferred: Cell::new(None),
             fillfactors: RefCell::default(),
             repl_idents: RefCell::default(),
             targets: RefCell::default(),
@@ -1343,6 +1347,23 @@ impl Transaction {
     /// progress moves to them.
     pub fn set_origin(&self, origin: (u16, u64, i64)) {
         self.origin.set(origin);
+    }
+
+    /// The next commit doesn't wait for synchronous replication itself:
+    /// [`Transaction::finish_sync_rep`] does, once the caller let go of
+    /// what others need meanwhile (the catalogs a commit publishes, which
+    /// a logical walsender reads to send that very commit). The deviation:
+    /// others see the commit before the standbys confirm it.
+    pub fn defer_sync_rep(&self) {
+        self.sync_rep_deferred.set(Some(None));
+    }
+
+    /// The wait [`Transaction::defer_sync_rep`] put off, if the commit
+    /// had one.
+    pub fn finish_sync_rep(&self) {
+        if let Some(Some((lsn, mode))) = self.sync_rep_deferred.take() {
+            self.sync_rep_wait(lsn, mode);
+        }
     }
 
     /// What [`Transaction::set_origin`] set (the session's origin from
@@ -2291,7 +2312,10 @@ impl Transaction {
                 && r.is_ok()
                 && let Some(mode) = wait.remote
             {
-                self.sync_rep_wait(commit_end, mode);
+                match self.sync_rep_deferred.get() {
+                    Some(_) => self.sync_rep_deferred.set(Some(Some((commit_end, mode)))),
+                    None => self.sync_rep_wait(commit_end, mode),
+                }
             }
             c.proc_array_end(top, &xids);
             r?;

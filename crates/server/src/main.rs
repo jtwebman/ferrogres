@@ -333,6 +333,22 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
+        // the synchronous replication wait comes after the catalogs are
+        // published and unlocked
+        tx.defer_sync_rep();
+        let r = self.commit_locked(tx, commit, db, ddl, shared);
+        tx.finish_sync_rep();
+        r
+    }
+
+    fn commit_locked(
+        &self,
+        tx: &storage::Transaction,
+        commit: impl FnOnce() -> storage::Result<()>,
+        db: Oid,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        shared: bool,
+    ) -> Result<(), PgError> {
         let _one = self.committing.lock().unwrap();
         if !shared {
             return self.publish(commit, db, ddl);
