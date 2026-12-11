@@ -147,6 +147,8 @@ const ROUTINES: &[(&str, Routine)] = &[
     ("fields", fields),
     ("make_row", make_row),
     ("trig_show", trig_show),
+    ("show", |r, sql| show(r, r.query(sql)?)),
+    ("show_plan", |r, sql| show(r, r.plan(usize::MAX, sql)?)),
     ("trig_modify", trig_modify),
     ("trig_skip", |_, _| Ok(Out::Trigger(None))),
     ("snitch", snitch),
@@ -539,6 +541,15 @@ fn row_text(cx: &dyn Cx, cols: &[ext::Column], row: &[Option<Datum>]) -> Result<
         parts.push(format!("{}={}", c.name, v));
     }
     Ok(parts.join(" "))
+}
+
+/// `show SQL` / `show_plan SQL`: a query's rows as notices, `name=value`
+/// pairs per row (a trigger reading its transition tables).
+fn show(r: &Run, q: QueryResult) -> Result<Out> {
+    for row in &q.rows {
+        r.notice(row_text(r.cx, &q.columns, row)?);
+    }
+    Ok(Out::Nothing)
 }
 
 /// plpython_composite: a composite argument taken apart.

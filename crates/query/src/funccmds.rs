@@ -215,6 +215,7 @@ impl HostPlan {
         let hooks = ResolverHooks {
             r: &**r,
             types: Default::default(),
+            session: spi.session(),
         };
         let plan = spi
             .prepare(sql, *mode, Some(&hooks))
@@ -365,6 +366,47 @@ fn range_var_relid(io: &crate::exec::typeio::IoCx, names: &[&str]) -> Result<Oid
 struct ResolverHooks<'r> {
     r: &'r dyn ext::lang::Resolver,
     types: std::cell::RefCell<Vec<Oid>>,
+    session: &'r crate::Session,
+}
+
+/// Plain `$n` parameters plus the transition tables of the trigger call
+/// running (`SPI_register_trigger_data` makes them visible to every query
+/// the trigger function runs).
+pub(crate) struct EnrParams<'r>(
+    pub(crate) &'r crate::analyze::ParseParams,
+    pub(crate) &'r crate::Session,
+);
+
+impl crate::analyze::ParamHooks for EnrParams<'_> {
+    fn post_column_ref(
+        &self,
+        cx: &crate::analyze::Cx,
+        cref: &ast::ColumnRef,
+        found: Option<&Expr>,
+    ) -> Result<Option<Expr>> {
+        self.0.post_column_ref(cx, cref, found)
+    }
+    fn param_ref(
+        &self,
+        cx: &crate::analyze::Cx,
+        number: i32,
+        location: i32,
+    ) -> Result<Option<Expr>> {
+        self.0.param_ref(cx, number, location)
+    }
+    fn coerce_param(
+        &self,
+        cx: &crate::analyze::Cx,
+        param: &crate::nodes::Param,
+        target: Oid,
+        typmod: i32,
+        location: i32,
+    ) -> Result<Option<Expr>> {
+        self.0.coerce_param(cx, param, target, typmod, location)
+    }
+    fn enr(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
+        self.1.enr_cols(name)
+    }
 }
 
 impl ResolverHooks<'_> {
@@ -428,7 +470,9 @@ impl crate::analyze::ParamHooks for ResolverHooks<'_> {
     }
 
     fn enr(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
-        let cols = self.r.transition_table(name)?;
+        let Some(cols) = self.r.transition_table(name) else {
+            return self.session.enr_cols(name);
+        };
         Some(
             cols.into_iter()
                 .map(|c| (c.name, c.typid, c.typmod))
@@ -1183,8 +1227,15 @@ impl ext::Cx for ExtCx<'_, '_> {
                     error!(sqlstate::INTERNAL_ERROR, "vetoed")
                 })
             };
-            spi.execute_oneshot(sql, mode, Some(&pp), &vals, limit, &mut check)
-                .map_err(|e| crate::spi::sql_statement_context(e, sql))
+            spi.execute_oneshot(
+                sql,
+                mode,
+                Some(&EnrParams(&pp, spi.session())),
+                &vals,
+                limit,
+                &mut check,
+            )
+            .map_err(|e| crate::spi::sql_statement_context(e, sql))
         })();
         if let Some(e) = vetoed {
             return Err(e);

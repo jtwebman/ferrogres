@@ -931,7 +931,8 @@ impl<'a> Spi<'a> {
             types: RefCell::new(types.to_vec()),
             variable: false,
         };
-        self.prepare(sql, RawParseMode::Default, Some(&pp))
+        let hooks = crate::funccmds::EnrParams(&pp, self.session());
+        self.prepare(sql, RawParseMode::Default, Some(&hooks))
             .map_err(|e| sql_statement_context(e, sql))
     }
 

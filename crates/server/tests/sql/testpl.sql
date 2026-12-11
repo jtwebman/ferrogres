@@ -160,3 +160,26 @@ SELECT * FROM test1;
 SELECT name FROM pg_cursors WHERE name <> '';
 CALL cursor_loop_dml();
 SELECT * FROM test2;
+
+-- transition tables (pl_exec.c plpgsql_exec_trigger / SPI_register_trigger_data)
+CREATE TRIGGER tt_ins AFTER INSERT ON tt_test REFERENCING NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE PROCEDURE tt_new();
+INSERT INTO tt_test VALUES (1, 'a'), (2, 'b'), (3, 'c');
+INSERT INTO tt_test SELECT 10, 'd' WHERE false;
+DROP TRIGGER tt_ins ON tt_test;
+CREATE TRIGGER tt_upd AFTER UPDATE ON tt_test REFERENCING OLD TABLE AS oldtab NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE PROCEDURE tt_both();
+UPDATE tt_test SET v = v || '!' WHERE i < 3;
+DROP TRIGGER tt_upd ON tt_test;
+CREATE TRIGGER tt_del AFTER DELETE ON tt_test REFERENCING OLD TABLE AS oldtab FOR EACH STATEMENT EXECUTE PROCEDURE tt_old();
+DELETE FROM tt_test WHERE i > 1;
+DROP TRIGGER tt_del ON tt_test;
+CREATE TRIGGER tt_row AFTER INSERT ON tt_test REFERENCING NEW TABLE AS newtab FOR EACH ROW EXECUTE PROCEDURE tt_new();
+INSERT INTO tt_test VALUES (20, 'x'), (21, 'y');
+DROP TRIGGER tt_row ON tt_test;
+CREATE TRIGGER tt_pl AFTER INSERT ON tt_test REFERENCING NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE PROCEDURE tt_plan();
+INSERT INTO tt_test VALUES (30, 'p');
+INSERT INTO tt_test VALUES (31, 'q'), (32, 'r');
+INSERT INTO tt_test VALUES (33, 's');
+DROP TRIGGER tt_pl ON tt_test;
+CREATE TRIGGER tt_bad AFTER INSERT ON tt_test REFERENCING NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE PROCEDURE tt_missing();
+INSERT INTO tt_test VALUES (40, 'z');
+DROP TRIGGER tt_bad ON tt_test;

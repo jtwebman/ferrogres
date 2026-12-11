@@ -174,3 +174,37 @@ CREATE PROCEDURE cursor_loop_error() AS $$ DECLARE r record; BEGIN FOR r IN SELE
 CREATE PROCEDURE cursor_loop_rollback() AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM test2 ORDER BY x LOOP INSERT INTO test1 (a) VALUES (r.x); ROLLBACK; END LOOP; END $$ LANGUAGE plpgsql;
 CREATE PROCEDURE cursor_loop_alternate() AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM test2 ORDER BY x LOOP INSERT INTO test1 (a) VALUES (r.x); IF r.x % 2 = 0 THEN COMMIT; ELSE ROLLBACK; END IF; END LOOP; END $$ LANGUAGE plpgsql;
 CREATE PROCEDURE cursor_loop_dml() AS $$ DECLARE r record; BEGIN FOR r IN UPDATE test2 SET x = x RETURNING x LOOP COMMIT; END LOOP; END $$ LANGUAGE plpgsql;
+
+-- transition tables
+CREATE TABLE tt_test (i int, v text);
+CREATE FUNCTION tt_new() RETURNS trigger AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT count(*) AS n, sum(i) AS s FROM newtab LOOP RAISE NOTICE 'n=% s=%', r.n, coalesce(r.s::text, 'NULL'); END LOOP;
+  FOR r IN SELECT * FROM newtab ORDER BY i LOOP RAISE NOTICE 'i=% v=%', r.i, r.v; END LOOP;
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+CREATE FUNCTION tt_old() RETURNS trigger AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT count(*) AS n FROM oldtab LOOP RAISE NOTICE 'n=%', r.n; END LOOP;
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+CREATE FUNCTION tt_both() RETURNS trigger AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT o.i AS oi, o.v AS ov, n.v AS nv FROM oldtab o JOIN newtab n ON o.i = n.i ORDER BY o.i LOOP RAISE NOTICE 'oi=% ov=% nv=%', r.oi, r.ov, r.nv; END LOOP;
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+CREATE FUNCTION tt_plan() RETURNS trigger AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT count(*) AS n FROM newtab LOOP RAISE NOTICE 'n=%', r.n; END LOOP;
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+CREATE FUNCTION tt_missing() RETURNS trigger AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT count(*) FROM nosuchtab LOOP END LOOP;
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
