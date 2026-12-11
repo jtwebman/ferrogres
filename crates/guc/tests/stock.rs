@@ -172,6 +172,9 @@ const RUNTIME: &[&str] = &[
     "wal_buffers",
 ];
 
+/// Ferrogres's own defaults (DEVIATIONS.md, plan.md "Post-quantum only").
+const OURS: &[&str] = &["ssl_groups", "ssl_min_protocol_version"];
+
 /// Our state after the same startup as the stock server and its psql backend.
 fn ferro(s: &Server, encoding: &str) -> Guc {
     let mut g = Guc::new();
@@ -213,7 +216,9 @@ fn matches_stock_server() {
         let (name, val, desc) = (&r[0], &r[1], &r[2]);
         let def = Guc::definition(name).unwrap_or_else(|| panic!("stock has {name}, we don't"));
         assert_eq!(def.short_desc, desc, "{name} description");
-        if RUNTIME.contains(&name.as_str()) && def.flags & guc::GUC_REPORT == 0 {
+        if (RUNTIME.contains(&name.as_str()) && def.flags & guc::GUC_REPORT == 0)
+            || OURS.contains(&name.as_str())
+        {
             continue;
         }
         if ours.get(name) != Some(val) {
@@ -237,6 +242,9 @@ fn matches_stock_server() {
         "select name, coalesce(unit,''), vartype, context, coalesce(boot_val,''), \
          coalesce(min_val,''), coalesce(max_val,''), coalesce(enumvals::text,'') from pg_settings",
     ) {
+        if OURS.contains(&r[0].as_str()) {
+            continue;
+        }
         let def = Guc::definition(&r[0]).unwrap();
         let (ty, boot, min, max, enums) = match &def.kind {
             Kind::Bool { boot } => (

@@ -341,6 +341,20 @@ pub struct Backend {
     /// The `backend_type` of an auxiliary process ("checkpointer"); empty
     /// for a client backend.
     pub aux: &'static str,
+    /// TLS in use (`PgBackendSSLStatus`).
+    pub ssl: Option<SslStatus>,
+}
+
+/// `PgBackendSSLStatus`: what pg_stat_ssl shows of a TLS connection.
+#[derive(Default, Clone, Debug)]
+pub struct SslStatus {
+    pub version: &'static str,
+    pub cipher: String,
+    pub bits: i32,
+    /// The client certificate's subject, serial and issuer, if it sent one.
+    pub client_dn: Option<String>,
+    pub client_serial: Option<String>,
+    pub issuer_dn: Option<String>,
 }
 
 /// `ProgressCommandType`.
