@@ -3158,6 +3158,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         )
         .len();
         let mut row = modify_row_layout(&q.target_list, nx);
+        // (the dummy target's scan computing its `wholerow` PlaceHolderVar,
+        // `virtual_scan`, the projection pushed into it: the projection)
+        if !children.is_empty()
+            && let Plan::Append {
+                apprelid,
+                children: kids,
+                cols,
+                ..
+            } = &mut plan
+            && *apprelid == q.result_relation
+            && cols.is_empty()
+            && let [Plan::Result { child: Some(c), .. }] = kids.as_slice()
+            && matches!(&**c, Plan::Dummy { .. })
+        {
+            plan = kids.pop().unwrap();
+        }
         if !children.is_empty()
             && matches!(
                 q.command_type,
@@ -3175,20 +3191,34 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             // the one target. Its row identity columns: a partitioned
             // table's (all partitions pruned, expand_partitioned_rtentry)
             // are its own ctid; an inheritance tree's are NULL (setrefs.c,
-            // ROWID_VARs of a childless Result).
+            // ROWID_VARs of a childless Result), without a ctid when no
+            // member is a table (add_row_identity_columns).
+            // ponytail: with tables and foreign members, stock orders the
+            // NULLs by the members' order; here ctid comes first
+            let pruned = relkind == b'p' && p.g.env.is_some_and(|e| e.enable.partition_pruning);
+            let no_ctid =
+                (children.iter()).all(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'));
             children.clear();
             let rowid = |name: &str| {
                 (q.target_list.iter()).position(|t| t.resjunk && t.resname.as_deref() == Some(name))
             };
+            if let Some(w) = rowid("wholerow") {
+                tlist[w] = crate::analyze::null_const(2249);
+            }
             if let (Some(oid), Some(ctid)) = (rowid("tableoid"), rowid("ctid")) {
-                if relkind == b'p' {
-                    tlist.remove(oid);
+                let drop = match pruned {
+                    true => Some(oid),
+                    false => {
+                        tlist[oid] = crate::analyze::null_const(26);
+                        tlist[ctid] = crate::analyze::null_const(27);
+                        no_ctid.then_some(ctid)
+                    }
+                };
+                if let Some(i) = drop {
+                    tlist.remove(i);
                     let mut tl = q.target_list.clone();
-                    tl.remove(oid);
+                    tl.remove(i);
                     row = modify_row_layout(&tl, nx);
-                } else {
-                    tlist[oid] = crate::analyze::null_const(26);
-                    tlist[ctid] = crate::analyze::null_const(27);
                 }
             }
         }

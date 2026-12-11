@@ -143,6 +143,10 @@ FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
 explain (verbose, costs off)
 update bar set f2 = f2 + 100;
 update bar set f2 = f2 + 100;
+-- every member excluded: the row identity columns are NULLs
+explain (verbose, costs off)
+update bar set f2 = f2 + 100 where false;
+update bar set f2 = f2 + 100 where false;
 
 explain (verbose, costs off)
 delete from bar where f2 < 400;
