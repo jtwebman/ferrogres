@@ -1003,6 +1003,20 @@ impl ext::Cx for ExtCx<'_, '_> {
         }))
     }
 
+    fn origin_name(&self, id: u16) -> ext::Result<Option<String>> {
+        self.ctx(self.lookup(|io| {
+            let env = io.env.ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
+            })?;
+            Ok((io.cat.replication_origins(env.xact)?.into_iter())
+                .find(|o| o.0 == id as u32)
+                .map(|o| o.1))
+        }))
+    }
+
     fn type_send(&self, typ: Oid, d: &ext::Datum) -> ext::Result<Option<Vec<u8>>> {
         let d = ext::host::host_datum(d.clone());
         self.ctx(self.lookup(|io| {

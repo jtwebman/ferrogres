@@ -807,6 +807,8 @@ impl Transaction {
     /// Name the backend this transaction runs in (`MyProcPid`), for
     /// `pg_locks` and `pg_blocking_pids`.
     pub fn set_pid(&self, pid: i32) {
+        // replorigin_session_origin: the session's, if it set one up
+        (self.origin).set((self.cluster().origins.session_origin(pid), 0, 0));
         self.cluster().locks.set_pid(self.lock_owner, pid);
     }
 

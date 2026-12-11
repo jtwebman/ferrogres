@@ -275,7 +275,10 @@ impl Decoding {
     ) -> Result<()> {
         match ev {
             Event::Commit(txn) => {
-                if txn.commit_lsn >= self.start_at && self.plugin.is_some() {
+                // FilterByOrigin: the transaction isn't decoded at all
+                let filtered = txn.origin_id != 0
+                    && (self.plugin.as_mut()).is_some_and(|p| p.filter_by_origin(txn.origin_id));
+                if txn.commit_lsn >= self.start_at && self.plugin.is_some() && !filtered {
                     self.replay(io, c, &txn, sink)?;
                     if txn.has_changes() {
                         self.dec.stats.total_txns += 1;
@@ -286,11 +289,13 @@ impl Decoding {
             Event::Message {
                 lsn,
                 xid,
+                origin,
                 prefix,
                 content,
             } => {
                 if lsn >= self.start_at
                     && let Some(p) = self.plugin.as_mut()
+                    && (origin == 0 || !p.filter_by_origin(origin))
                 {
                     let ecx = crate::funccmds::ExtCx::new(Some(io));
                     self.out.set_position(lsn, xid);
@@ -372,8 +377,8 @@ impl Decoding {
         let t = dec::Txn {
             xid: txn.xid,
             commit_lsn: txn.commit_lsn,
-            origin_id: 0,
-            origin_lsn: 0,
+            origin_id: txn.origin_id,
+            origin_lsn: txn.origin_lsn,
             commit_time: txn.commit_time,
             first_lsn: txn.first_lsn,
             end_lsn: txn.end_lsn,

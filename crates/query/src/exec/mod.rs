@@ -22,6 +22,7 @@ pub mod logicalrep;
 mod memoize;
 mod mergejoin;
 pub mod modify;
+pub mod originfuncs;
 mod parallel;
 mod phj;
 pub mod pubfuncs;

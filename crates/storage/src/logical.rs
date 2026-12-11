@@ -65,6 +65,7 @@ pub fn log_message(
         x.top_xid_if_any().unwrap_or(0)
     };
     let mut r = Record::new(RM_LOGICALMSG_ID, 0, xid);
+    r.origin = x.origin().0;
     // xl_logical_message: dbId, transactional (+ padding), prefix_size,
     // message_size, then the prefix with its NUL and the message
     (r.main)
@@ -182,6 +183,9 @@ pub struct Txn {
     pub commit_lsn: Lsn,
     pub end_lsn: Lsn,
     pub commit_time: i64,
+    /// The commit's replication origin (0: local) and `origin_lsn`.
+    pub origin_id: u16,
+    pub origin_lsn: Lsn,
     /// The changes in memory (the others are in `spilled`).
     changes: Vec<Queued>,
     pub tuplecids: HashMap<TupleKey, (CommandId, CommandId)>,
@@ -617,6 +621,8 @@ pub enum Event {
     Message {
         lsn: Lsn,
         xid: TransactionId,
+        /// The record's replication origin (0: local).
+        origin: u16,
         prefix: String,
         content: Vec<u8>,
     },
@@ -973,6 +979,7 @@ impl Decoder {
             txn.commit_lsn = r.lsn;
             txn.end_lsn = r.end;
             txn.commit_time = e.ts;
+            (txn.origin_id, txn.origin_lsn) = (e.origin.0, e.origin.1);
             if txn.first_lsn == 0 {
                 txn.first_lsn = r.lsn;
             }
@@ -1206,6 +1213,7 @@ impl Decoder {
             ev.push(Event::Message {
                 lsn: r.lsn,
                 xid: r.xid,
+                origin: r.origin,
                 prefix,
                 content,
             });

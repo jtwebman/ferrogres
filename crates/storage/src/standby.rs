@@ -359,6 +359,7 @@ impl Cluster {
             w.settings.archive_mode = crate::xlogarchive::ARCHIVE_MODE_OFF;
         }
         w.slot_min_lsn = self.slots.checkpoint(&self.smgr)?;
+        self.origins.checkpoint(&self.smgr)?;
         w.remove_before(&self.smgr, redo, end);
         Ok(())
     }
@@ -549,6 +550,7 @@ pub fn run(
     }
     let pool = c.buffers.redo_pool();
     let mut redo = Redo::new(smgr, &control, pool, (&c.clog, &c.commit_ts, &c.multixact));
+    redo.origins = Some(&c.origins);
     if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
         c.commit_ts.activate(smgr, redo.next_xid as u32)?;
     }
@@ -1340,6 +1342,7 @@ fn end_of_recovery(
     wal.set_oldest_xid(oldest.0, oldest.1);
     wal.set_commit_ts(c.commit_ts.limits());
     wal.slot_min_lsn = c.slots.checkpoint(smgr)?;
+    c.origins.checkpoint(smgr)?;
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
     c.set_next_ids(next_xid, next_oid);
     c.known_assigned_expire(None);

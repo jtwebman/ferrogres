@@ -175,6 +175,12 @@ pub trait OutputPlugin: Send + Sync {
 
 /// A decoding session's plugin state and callbacks.
 pub trait Decoder {
+    /// `filter_by_origin_cb`: `true` skips what came from replication
+    /// origin `origin` (non-zero): its transactions entirely, and its
+    /// non-transactional messages.
+    fn filter_by_origin(&mut self, _origin: u16) -> bool {
+        false
+    }
     /// `begin_cb`.
     fn begin(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()>;
     /// `change_cb`.

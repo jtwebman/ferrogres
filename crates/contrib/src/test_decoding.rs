@@ -2,7 +2,7 @@
 //! output plugin, a text line per transaction boundary, row change,
 //! TRUNCATE and message.
 // ponytail: no two-phase or streaming callbacks (the server decodes
-// neither yet); origins don't exist yet, so only-local filters nothing.
+// neither yet).
 
 use ext::decoding::{Change, Decoder, Options, OutputPlugin, Relation, Txn, Value, Writer};
 use ext::hooks::quote_identifier;
@@ -24,6 +24,7 @@ struct State {
     include_xids: bool,
     include_timestamp: bool,
     skip_empty_xacts: bool,
+    only_local: bool,
     /// `TestDecodingTxnData.xact_wrote_changes` of the open transaction.
     wrote: bool,
 }
@@ -51,6 +52,7 @@ impl OutputPlugin for TestDecoding {
             include_xids: true,
             include_timestamp: false,
             skip_empty_xacts: false,
+            only_local: false,
             wrote: false,
         };
         let mut opt = Options::default();
@@ -59,9 +61,7 @@ impl OutputPlugin for TestDecoding {
                 "include-xids" => s.include_xids = bool_opt(name, v, true)?,
                 "include-timestamp" => s.include_timestamp = bool_opt(name, v, true)?,
                 "skip-empty-xacts" => s.skip_empty_xacts = bool_opt(name, v, true)?,
-                "only-local" => {
-                    bool_opt(name, v, true)?;
-                }
+                "only-local" => s.only_local = bool_opt(name, v, true)?,
                 "force-binary" if v.is_some() => opt.binary = bool_opt(name, v, false)?,
                 "include-rewrites" if v.is_some() => {
                     opt.receive_rewrites = bool_opt(name, v, false)?;
@@ -164,6 +164,10 @@ fn qualified(namespace: &str, name: &str) -> String {
 }
 
 impl Decoder for State {
+    fn filter_by_origin(&mut self, _origin: u16) -> bool {
+        self.only_local
+    }
+
     fn begin(&mut self, _cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
         self.wrote = false;
         if !self.skip_empty_xacts {

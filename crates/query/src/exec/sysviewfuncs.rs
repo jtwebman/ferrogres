@@ -8,7 +8,7 @@
 use super::funcs::{FnCx, Native, Rows};
 #[cfg(not(feature = "xml"))]
 use super::typeio::no_xml_support;
-use errors::{Result, error, sqlstate};
+use errors::{Result, error};
 use types::Datum;
 
 type Row = Vec<Option<Datum>>;
@@ -295,23 +295,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
             )?)))
         }),
         "pg_get_multixact_stats" => Native::Set(multixact_stats),
-        // matches src/backend/replication/logical/origin.c replorigin_create
-        "pg_replication_origin_create" => Native::Scalar(|_, a| {
-            if a[0].as_ref().unwrap().as_bytes().len() > 512 {
-                return Err(error!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "replication origin name is too long"
-                )
-                .detail(
-                    "Replication origin names must be no longer than %d bytes.",
-                    vec![512i32.into()],
-                ));
-            }
-            Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "function %s is not implemented yet", "pg_replication_origin_create"
-            ))
-        }),
         // xml.c without libxml: the mapping functions end in NO_XML_SUPPORT
         "table_to_xml"
         | "query_to_xml"

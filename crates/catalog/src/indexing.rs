@@ -22,7 +22,7 @@ impl CatalogSnapshot {
     ) -> Result<Tid> {
         let tid = heapam::insert(x, loc, desc, values)?;
         x.count_catalog_write(relid, 0);
-        self.index_insert(x, relid, loc, values, tid)?;
+        self.index_insert(x, relid, loc, desc, values, tid)?;
         Ok(tid)
     }
 
@@ -41,7 +41,7 @@ impl CatalogSnapshot {
         let r = heapam::update_waiting(x, loc, relname, tid, desc, values)?;
         if let Ok(new) = r {
             x.count_catalog_write(relid, 1);
-            self.index_insert(x, relid, loc, values, new)?;
+            self.index_insert(x, relid, loc, desc, values, new)?;
         }
         Ok(r)
     }
@@ -53,6 +53,7 @@ impl CatalogSnapshot {
         x: &Transaction,
         relid: Oid,
         heap: RelFileLocator,
+        desc: &[Attr],
         values: &[Option<Datum>],
         tid: Tid,
     ) -> Result<()> {
@@ -72,6 +73,32 @@ impl CatalogSnapshot {
                 e.schema = Some("pg_catalog".into());
                 e.table = Some(bt.heap_name.clone());
                 e.constraint = Some(bt.name.clone());
+                // BuildIndexValueDescription, for the simple column types
+                // catalog keys have
+                let cols: Option<Vec<(String, String)>> = (ind.indkey.iter())
+                    .map(|&k| {
+                        let a = desc.get(k as usize - 1)?;
+                        let v = values[k as usize - 1].as_ref()?;
+                        let t = match a.typid {
+                            19 | 25 => String::from_utf8_lossy(v.as_bytes())
+                                .trim_end_matches('\0')
+                                .to_string(),
+                            26 => v.as_oid().to_string(),
+                            21 => v.as_i16().to_string(),
+                            23 => v.as_i32().to_string(),
+                            _ => return None,
+                        };
+                        Some((a.name.clone(), t))
+                    })
+                    .collect();
+                if let Some(c) = cols {
+                    let names: Vec<&str> = c.iter().map(|c| c.0.as_str()).collect();
+                    let vals: Vec<&str> = c.iter().map(|c| c.1.as_str()).collect();
+                    e = e.detail(
+                        "Key %s already exists.",
+                        errors::args![format!("({})=({})", names.join(", "), vals.join(", "))],
+                    );
+                }
                 e
             };
             nbtree::insert::insert(x, &bt, heap, &vals, tid, bt.unique, &dup)?;

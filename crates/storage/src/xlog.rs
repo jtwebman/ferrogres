@@ -206,6 +206,8 @@ pub struct Record {
     pub xid: u32,
     pub blocks: Vec<BlockRef>,
     pub main: Vec<u8>,
+    /// `XLOG_INCLUDE_ORIGIN`: the session's replication origin (0: none).
+    pub origin: u16,
 }
 
 impl Record {
@@ -378,6 +380,9 @@ pub fn assemble_counted(
             hdr.locator(&b.rel);
         }
         hdr.u32(b.blk);
+    }
+    if rec.origin != 0 {
+        hdr.u8(253).u16(rec.origin); // XLR_BLOCK_ID_ORIGIN
     }
     if !rec.main.is_empty() {
         if rec.main.len() > 255 {

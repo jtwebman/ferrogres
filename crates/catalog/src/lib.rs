@@ -48,6 +48,8 @@ mod misccmds;
 mod namespace;
 mod objlock;
 mod opcmds;
+mod origin;
+pub use origin::PG_REPLICATION_ORIGIN;
 mod partition;
 mod policy;
 mod proc_ddl;

@@ -79,6 +79,8 @@ pub struct Redo<'a> {
     /// then made with a WARNING, not a PANIC.
     pub(crate) consistent: bool,
     pub(crate) in_place_tablespaces: bool,
+    /// Replication origins replay advances (`replorigin_redo`, commits).
+    pub(crate) origins: Option<&'a crate::origin::Origins>,
 }
 
 impl<'a> Redo<'a> {
@@ -114,6 +116,7 @@ impl<'a> Redo<'a> {
             invals: false,
             consistent: false,
             in_place_tablespaces: false,
+            origins: None,
         }
     }
 
@@ -357,6 +360,7 @@ impl<'a> Redo<'a> {
             crate::generic_xlog::RM_GENERIC_ID => crate::generic_xlog::generic_redo(self, r)?,
             // logicalmsg_redo: logical decoding only
             crate::logical::RM_LOGICALMSG_ID => r.op() == 0,
+            crate::origin::RM_REPLORIGIN_ID => self.origins.is_none_or(|o| o.redo(r)),
             _ => false,
         };
         if !done {
@@ -493,6 +497,7 @@ impl<'a> Redo<'a> {
             commit,
             prepared,
             db: _,
+            origin,
         }) = xact_end(r)
         else {
             return Ok(false);
@@ -511,6 +516,12 @@ impl<'a> Redo<'a> {
             self.commit_ts.set_tree(self.smgr, &xids, ts, 0);
         }
         self.clog.set_tree(self.smgr, &xids, status)?;
+        // xact_redo_commit / xact_redo_abort: the origin's progress
+        if origin.0 != 0
+            && let Some(o) = self.origins
+        {
+            o.advance(origin.0, origin.1, r.end, false);
+        }
         self.ended = Some((xids.clone(), ts, commit));
         for rel in rels {
             self.drop_rel(rel)?;
@@ -871,7 +882,9 @@ pub fn recover(
     );
     let mxact = crate::multixact::MultiXact::new(&control);
     let pool = Pool::for_redo(smgr, nbuffers, control.data_checksum_version > 0);
+    let origins = crate::origin::Origins::load(smgr)?;
     let mut redo = Redo::new(smgr, &control, pool, (&clog, &commit_ts, &mxact));
+    redo.origins = Some(&origins);
     // StartupCommitTs
     if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
         redo.commit_ts.activate(smgr, redo.next_xid as u32)?;
@@ -1001,6 +1014,7 @@ pub fn recover(
     wal.set_commit_ts(redo.commit_ts.limits());
     // the slots keep their WAL (StartupReplicationSlots runs before redo)
     wal.slot_min_lsn = crate::slot::Slots::load(smgr)?.checkpoint(smgr)?;
+    origins.checkpoint(smgr)?;
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
     let last = redo.commit_ts.last();
     Ok(Some((redo.pool, last)))
@@ -1021,6 +1035,9 @@ pub(crate) struct XactEnd {
     pub prepared: bool,
     /// `XACT_XINFO_HAS_DBINFO`'s database.
     pub db: Option<u32>,
+    /// The record's replication origin (0: none) and `xl_xact_origin`'s
+    /// `origin_lsn`, `origin_timestamp`.
+    pub origin: (u16, u64, i64),
 }
 
 /// Parse an `RM_XACT_ID` record that ends a transaction (`None`: another
@@ -1082,8 +1099,18 @@ pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
         }
         // xact_redo's parsed.twophase_xid
         xids[0] = u32_at(m, at);
+        at += 4;
+    }
+    let mut origin = (r.origin, 0, 0);
+    if xinfo & (1 << 5) != 0
+        && let Some(o) = m.get(at..at + 16)
+    {
+        // XACT_XINFO_HAS_ORIGIN
+        origin.1 = u64::from_le_bytes(o[..8].try_into().unwrap());
+        origin.2 = i64::from_le_bytes(o[8..].try_into().unwrap());
     }
     Some(XactEnd {
+        origin,
         invals: xinfo & (1 << 3) != 0,
         ts: i64::from_le_bytes(m[..8].try_into().unwrap()),
         commit: op == 0x00 || op == 0x30,

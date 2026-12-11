@@ -41,9 +41,6 @@ struct State {
     schema_sent: HashMap<Oid, Vec<u8>>,
     /// `PGOutputTxnData.sent_begin_txn`.
     sent_begin: bool,
-    /// The open transaction came from a replication origin the client
-    /// doesn't want (`pgoutput_origin_filter`).
-    skip_txn: bool,
 }
 
 fn conflicting() -> ext::Error {
@@ -77,7 +74,6 @@ impl OutputPlugin for PgOutput {
             publications: Vec::new(),
             schema_sent: HashMap::new(),
             sent_begin: false,
-            skip_txn: false,
         };
         let opt = Options {
             binary: true,
@@ -431,10 +427,14 @@ const UPDATE: usize = 1;
 const DELETE: usize = 2;
 
 impl Decoder for State {
-    fn begin(&mut self, _cx: &dyn Cx, _out: &mut Writer, txn: &Txn) -> Result<()> {
+    /// `pgoutput_origin_filter`.
+    fn filter_by_origin(&mut self, _origin: u16) -> bool {
+        self.publish_no_origin
+    }
+
+    fn begin(&mut self, _cx: &dyn Cx, _out: &mut Writer, _txn: &Txn) -> Result<()> {
         // BEGIN waits for the first change (empty transactions aren't sent)
         self.sent_begin = false;
-        self.skip_txn = self.publish_no_origin && txn.origin_id != 0;
         Ok(())
     }
 
@@ -461,9 +461,6 @@ impl Decoder for State {
         rel: &Relation,
         change: &Change,
     ) -> Result<()> {
-        if self.skip_txn {
-            return Ok(());
-        }
         let p = cx.published(&self.publications, rel.oid)?;
         let (mut action, old, new) = match change {
             Change::Insert { new } if p.insert => (INSERT, None, *new),
@@ -558,9 +555,6 @@ impl Decoder for State {
         cascade: bool,
         restart_seqs: bool,
     ) -> Result<()> {
-        if self.skip_txn {
-            return Ok(());
-        }
         let mut relids = Vec::new();
         for rel in rels {
             let p = cx.published(&self.publications, rel.oid)?;
@@ -597,7 +591,7 @@ impl Decoder for State {
         prefix: &str,
         content: &[u8],
     ) -> Result<()> {
-        if !self.messages || (transactional && self.skip_txn) {
+        if !self.messages {
             return Ok(());
         }
         if transactional
