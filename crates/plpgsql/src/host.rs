@@ -31,22 +31,3 @@ pub fn to_host_row(r: &[Option<Datum>]) -> HostRow {
 pub fn from_host_row(r: &[Option<types::Datum>]) -> Row {
     r.iter().map(from_host_opt).collect()
 }
-
-/// `query::spi::SpiResult` with plpgsql's values.
-pub struct Res {
-    pub kind: query::spi::SpiKind,
-    pub columns: Vec<query::spi::SpiColumn>,
-    pub rows: Vec<Row>,
-    pub processed: u64,
-    pub error: Option<errors::PgError>,
-}
-
-pub fn res(r: query::spi::SpiResult) -> Res {
-    Res {
-        kind: r.kind,
-        columns: r.columns,
-        rows: r.rows.iter().map(|r| from_host_row(r)).collect(),
-        processed: r.processed,
-        error: r.error,
-    }
-}

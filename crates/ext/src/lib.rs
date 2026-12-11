@@ -929,6 +929,11 @@ pub trait Cx {
     fn format_procedure(&self, oid: Oid) -> String {
         oid.to_string()
     }
+    /// `SearchSysCache1(PROCOID)`: function `oid` (a CALL's procedure,
+    /// [`lang::PlanKind::Call`]).
+    fn proc(&self, _oid: Oid) -> Result<lang::Proc> {
+        Err(needs_session())
+    }
 
     // Compile-time lookups (a language's declarations).
 

@@ -299,6 +299,7 @@ impl SpiPlan {
                 Stmt::VariableShow(_) => "SHOW",
                 Stmt::Fetch(f) if f.ismove => "MOVE",
                 Stmt::Fetch(_) => "FETCH",
+                Stmt::Select(s) if s.into_clause.is_some() => "SELECT INTO",
                 // ponytail: DDL (the event trigger tags) and function
                 // commands only; others are "???" until one
                 // CreateCommandTag covers every statement
