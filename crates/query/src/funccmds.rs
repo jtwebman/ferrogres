@@ -141,12 +141,159 @@ pub(crate) struct ExtCx<'a, 'b> {
     subxacts: std::cell::RefCell<Vec<crate::spi::SubXact>>,
 }
 
-/// A kept plan ([`ext::Cx::prepare`]): planned again when the catalogs it
-/// used change.
+/// A kept plan ([`ext::Cx::prepare`], [`ext::Cx::prepare_with`]): planned
+/// again when the catalogs it used change.
 struct HostPlan {
     sql: String,
     types: Vec<Oid>,
+    /// `prepare_with`'s resolver and parse mode.
+    resolver: Option<(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
     plan: std::cell::RefCell<crate::spi::SpiPlan>,
+}
+
+impl HostPlan {
+    /// Plan it (again): a plan and the parameter types by id.
+    fn prepare(
+        spi: &crate::spi::Spi,
+        sql: &str,
+        types: &[Oid],
+        resolver: Option<&(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
+    ) -> Result<(crate::spi::SpiPlan, Vec<Oid>)> {
+        let Some((r, mode)) = resolver else {
+            return Ok((spi.prepare_with_args(sql, types)?, types.to_vec()));
+        };
+        let hooks = ResolverHooks {
+            r: &**r,
+            types: Default::default(),
+        };
+        let plan = spi
+            .prepare(sql, *mode, Some(&hooks))
+            .map_err(|e| crate::spi::spi_error_context(e, *mode, sql))?;
+        Ok((plan, hooks.types.take()))
+    }
+
+    /// `_SPI_error_callback` for its statements.
+    fn context(&self, e: PgError) -> PgError {
+        let mode = self
+            .resolver
+            .as_ref()
+            .map_or(parser::RawParseMode::Default, |r| r.1);
+        crate::spi::spi_error_context(e, mode, &self.sql)
+    }
+
+    /// As the extension API has it.
+    fn ext_plan(self, types: Vec<Oid>) -> ext::lang::Plan {
+        use crate::nodes::{CmdType, ParamKind};
+        use crate::spi::SpiStmt;
+        use ext::lang::PlanKind as K;
+        let p = self.plan.borrow();
+        let kind = match p.stmts.last() {
+            Some(SpiStmt::Planned { query, .. }) => match query.command_type {
+                CmdType::Select => K::Select,
+                CmdType::Insert => K::Insert,
+                CmdType::Update => K::Update,
+                CmdType::Delete => K::Delete,
+                CmdType::Merge => K::Merge,
+            },
+            Some(SpiStmt::Utility(raw)) if matches!(raw.stmt, Stmt::Transaction(_)) => {
+                K::Transaction
+            }
+            Some(SpiStmt::Call { func, outargs, .. }) => K::Call {
+                proc: func.funcid,
+                out_args: (outargs.iter())
+                    .map(|e| match e {
+                        Expr::Param(p) if p.paramkind == ParamKind::Extern => Some(p.paramid),
+                        _ => None,
+                    })
+                    .collect(),
+            },
+            _ => K::Utility,
+        };
+        let columns = p.columns().map(|c| c.iter().map(ext_column).collect());
+        let (returns_tuples, tag, simple) = (p.returns_tuples(), p.tag(), p.is_simple());
+        drop(p);
+        let mut plan = ext::host::plan(types, columns, std::rc::Rc::new(self));
+        (plan.kind, plan.tag, plan.simple) = (kind, tag, simple);
+        plan.returns_tuples = returns_tuples;
+        plan
+    }
+}
+
+/// An [`ext::lang::Resolver`] as the analyzer's hooks; the parameter types
+/// it handed out, by id.
+struct ResolverHooks<'r> {
+    r: &'r dyn ext::lang::Resolver,
+    types: std::cell::RefCell<Vec<Oid>>,
+}
+
+impl ResolverHooks<'_> {
+    /// `make_datum_param`.
+    fn param(
+        &self,
+        cx: &Cx,
+        p: ext::Result<Option<ext::lang::ParamRef>>,
+        location: i32,
+    ) -> Result<Option<Expr>> {
+        let p = ext::host::host_result(p).map_err(|e| cx.pos(e, location))?;
+        let Some(p) = p.filter(|p| p.id > 0) else {
+            return Ok(None);
+        };
+        let mut types = self.types.borrow_mut();
+        if types.len() < p.id {
+            types.resize(p.id, 0);
+        }
+        types[p.id - 1] = p.typid;
+        Ok(Some(Expr::Param(crate::nodes::Param {
+            paramkind: crate::nodes::ParamKind::Extern,
+            paramid: p.id,
+            paramtype: p.typid,
+            paramtypmod: p.typmod,
+            paramcollid: match p.collation {
+                0 => cx.cat.typ(p.typid).map_or(0, |t| t.typcollation),
+                c => c,
+            },
+            location: crate::nodes::Loc(location),
+        })))
+    }
+}
+
+fn names(cref: &ast::ColumnRef) -> Vec<Option<&str>> {
+    (cref.fields.iter())
+        .map(|f| match f {
+            ast::ColumnField::String(s) => Some(s.as_str()),
+            ast::ColumnField::AStar => None,
+        })
+        .collect()
+}
+
+impl crate::analyze::ParamHooks for ResolverHooks<'_> {
+    fn pre_column_ref(&self, cx: &Cx, cref: &ast::ColumnRef) -> Result<Option<Expr>> {
+        let p = self.r.pre_column_ref(&names(cref));
+        self.param(cx, p, cref.location)
+    }
+
+    fn post_column_ref(
+        &self,
+        cx: &Cx,
+        cref: &ast::ColumnRef,
+        found: Option<&Expr>,
+    ) -> Result<Option<Expr>> {
+        let p = self.r.post_column_ref(&names(cref), found.is_some());
+        self.param(cx, p, cref.location)
+    }
+
+    fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>> {
+        self.param(cx, self.r.param_ref(number), location)
+    }
+
+    fn enr(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
+        let cols = self.r.transition_table(name)?;
+        Some(
+            cols.into_iter()
+                .map(|c| (c.name, c.typid, c.typmod))
+                .collect(),
+        )
+    }
 }
 
 impl<'a, 'b> ExtCx<'a, 'b> {
@@ -238,7 +385,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             !p.catalog_valid(&p.catalog, &now)
         };
         if stale {
-            *h.plan.borrow_mut() = spi.prepare_with_args(&h.sql, &h.types)?;
+            *h.plan.borrow_mut() = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref())?.0;
         }
         Ok(h)
     }
@@ -632,18 +779,42 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn prepare(&self, sql: &str, types: &[Oid]) -> ext::Result<ext::lang::Plan> {
         ext::host::result((|| {
-            let plan = self.spi(true)?.prepare_with_args(sql, types)?;
-            let columns = plan.columns().map(|c| c.iter().map(ext_column).collect());
+            let (plan, types) = HostPlan::prepare(&self.spi(true)?, sql, types, None)?;
             let h = HostPlan {
                 sql: sql.into(),
-                types: types.to_vec(),
+                types: types.clone(),
+                resolver: None,
                 plan: std::cell::RefCell::new(plan),
             };
-            Ok(ext::host::plan(
-                types.to_vec(),
-                columns,
-                std::rc::Rc::new(h),
-            ))
+            Ok(h.ext_plan(types))
+        })())
+    }
+
+    fn prepare_with(
+        &self,
+        sql: &str,
+        mode: ext::lang::ParseMode,
+        resolver: std::rc::Rc<dyn ext::lang::Resolver>,
+    ) -> ext::Result<ext::lang::Plan> {
+        use ext::lang::ParseMode as M;
+        use parser::RawParseMode as R;
+        let mode = match mode {
+            M::Default => R::Default,
+            M::Expr => R::PlpgsqlExpr,
+            M::Assign1 => R::PlpgsqlAssign1,
+            M::Assign2 => R::PlpgsqlAssign2,
+            M::Assign3 => R::PlpgsqlAssign3,
+        };
+        ext::host::result((|| {
+            let resolver = Some((resolver, mode));
+            let (plan, types) = HostPlan::prepare(&self.spi(true)?, sql, &[], resolver.as_ref())?;
+            let h = HostPlan {
+                sql: sql.into(),
+                types: Vec::new(),
+                resolver,
+                plan: std::cell::RefCell::new(plan),
+            };
+            Ok(h.ext_plan(types))
         })())
     }
 
@@ -655,13 +826,13 @@ impl ext::Cx for ExtCx<'_, '_> {
         limit: u64,
     ) -> ext::Result<ext::QueryResult> {
         ext::host::result((|| {
-            check_param_count(plan, params)?;
             let spi = self.spi(read_only)?;
             let h = self.current_plan(&spi, plan)?;
+            check_param_count(h, plan, params)?;
             let vals = ext::host::host_opt_datums(params.to_vec());
             let r = spi
                 .execute(&h.plan.borrow(), &vals, limit)
-                .map_err(|e| crate::spi::sql_statement_context(e, &h.sql))?;
+                .map_err(|e| h.context(e))?;
             Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
         })())
     }
@@ -673,10 +844,10 @@ impl ext::Cx for ExtCx<'_, '_> {
         read_only: bool,
     ) -> ext::Result<ext::lang::Cursor> {
         ext::host::result((|| {
-            check_param_count(plan, params)?;
             let spi = self.spi(read_only)?;
             let h = self.current_plan(&spi, plan)?;
-            let ctx = |e| crate::spi::sql_statement_context(e, &h.sql);
+            check_param_count(h, plan, params)?;
+            let ctx = |e| h.context(e);
             crate::spi::Spi::check_cursor_plan(&h.plan.borrow()).map_err(ctx)?;
             // matches src/backend/utils/mmgr/portalmem.c CreateNewPortal
             let count = &spi.session().unnamed_portals;
@@ -1087,9 +1258,15 @@ fn query_result(
     }
 }
 
-/// `SPI_execute_plan`'s argument count check.
-fn check_param_count(plan: &ext::lang::Plan, params: &[Option<ext::Datum>]) -> Result<()> {
-    if plan.types.len() != params.len() {
+/// `SPI_execute_plan`'s argument count check (a resolver's plan: at least
+/// its highest parameter id).
+fn check_param_count(
+    h: &HostPlan,
+    plan: &ext::lang::Plan,
+    params: &[Option<ext::Datum>],
+) -> Result<()> {
+    let short = params.len() < plan.types.len();
+    if short || (h.resolver.is_none() && plan.types.len() != params.len()) {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "wrong number of parameters for prepared statement \"%s\"", "plan"

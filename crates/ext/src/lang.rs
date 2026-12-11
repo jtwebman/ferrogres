@@ -7,7 +7,8 @@
 //!
 //! What a language does with the [`Cx`] besides the usual (type I/O,
 //! records, notices): queries ([`Cx::query`], kept plans
-//! [`Cx::prepare`]/[`Cx::execute_plan`], cursors [`Cx::cursor_open`]),
+//! [`Cx::prepare`]/[`Cx::execute_plan`], plans whose names resolve to the
+//! language's variables [`Cx::prepare_with`], cursors [`Cx::cursor_open`]),
 //! subtransactions ([`Cx::begin_subxact`]), transforms ([`Cx::transform`])
 //! and its per-session state ([`session_state`]: the interpreter, cached
 //! code, plpython's `GD`/`SD`; no global state in the server).
@@ -144,15 +145,104 @@ pub trait Language: Send + Sync {
     }
 }
 
-/// A kept plan ([`Cx::prepare`]): usable for the rest of the session (the
-/// host plans it again when the catalogs it used changed).
+/// A kept plan ([`Cx::prepare`], [`Cx::prepare_with`]): usable for the
+/// rest of the session (the host plans it again when the catalogs it used
+/// changed). What it is describes its last statement.
 #[derive(Clone)]
 pub struct Plan {
-    /// Its parameter types.
+    /// Its parameter types. With a [`Resolver`]: the type of each
+    /// [`ParamRef::id`] it handed out, at `id - 1` (0: an id not used).
     pub types: Vec<Oid>,
-    /// Its result columns, if it returns rows.
+    /// Its result columns, if it returns rows and they are known before
+    /// it runs.
     pub columns: Option<Vec<Column>>,
+    /// It returns rows: [`Plan::columns`], or EXPLAIN, SHOW, FETCH
+    /// (`SPI_is_cursor_plan`'s result descriptor; PL/pgSQL's "query does
+    /// not return tuples").
+    pub returns_tuples: bool,
+    pub kind: PlanKind,
+    /// `CreateCommandTag` (`SELECT`, `CREATE TABLE`, `COMMIT`, ...).
+    pub tag: String,
+    /// `exec_simple_check_plan`: one SELECT of one expression without a
+    /// table, subquery, aggregate, window or set-returning function.
+    pub simple: bool,
     host: Rc<dyn Any>,
+}
+
+/// What a [`Plan`]'s statement is (`SPI_OK_*`, `CallStmt`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    /// A utility statement (SELECT INTO and CREATE TABLE AS included).
+    Utility,
+    /// BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ... (`TransactionStmt`).
+    Transaction,
+    /// `CALL` of procedure `proc`: per OUT and INOUT parameter, in order,
+    /// the [`ParamRef::id`] its argument is (`None`: not a plain
+    /// variable; `CallStmt.outargs`).
+    Call {
+        proc: Oid,
+        out_args: Vec<Option<usize>>,
+    },
+}
+
+/// How [`Cx::prepare_with`] parses the text (`RawParseMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseMode {
+    /// Statements.
+    Default,
+    /// A PL/pgSQL expression: a SELECT target list and the rest of a
+    /// SELECT, without the `SELECT`.
+    Expr,
+    /// A PL/pgSQL assignment `a := ...`, `a.b := ...`, `a.b.c := ...`.
+    Assign1,
+    Assign2,
+    Assign3,
+}
+
+/// A name or `$n` a [`Resolver`] resolved: parameter `$id`
+/// (`PARAM_EXTERN`), its value the `id`-th of [`Cx::execute_plan`]'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamRef {
+    /// 1-based.
+    pub id: usize,
+    pub typid: Oid,
+    pub typmod: i32,
+    /// 0: the type's.
+    pub collation: Oid,
+}
+
+/// Name resolution for [`Cx::prepare_with`] (`ParserSetupHook`,
+/// pl_comp.c `plpgsql_parser_setup`): a column reference's names
+/// (`a.b.c`, `None` for `*`) and `$n` that may be the language's
+/// variables. An error a hook returns points at the reference.
+pub trait Resolver {
+    /// `p_pre_columnref_hook`: before table columns; `Some` wins.
+    fn pre_column_ref(&self, names: &[Option<&str>]) -> Result<Option<ParamRef>> {
+        let _ = names;
+        Ok(None)
+    }
+    /// `p_post_columnref_hook`: after table columns, `found` whether one
+    /// matched; `Some` replaces it (the hook raises any ambiguity error).
+    fn post_column_ref(&self, names: &[Option<&str>], found: bool) -> Result<Option<ParamRef>> {
+        let _ = (names, found);
+        Ok(None)
+    }
+    /// `p_paramref_hook`: `$n` (`None`: there is no such parameter).
+    fn param_ref(&self, n: i32) -> Result<Option<ParamRef>> {
+        let _ = n;
+        Ok(None)
+    }
+    /// `p_queryEnv`: the columns of transition table `name` (a trigger's
+    /// `REFERENCING` name), if it is one.
+    fn transition_table(&self, name: &str) -> Option<Vec<Column>> {
+        let _ = name;
+        None
+    }
 }
 
 /// An open cursor ([`Cx::cursor_open`]): a portal of the session, visible
@@ -199,8 +289,12 @@ pub fn session_state<T: Default + 'static>(cx: &dyn Cx, key: &str) -> Result<Rc<
 
 pub(crate) fn plan(types: Vec<Oid>, columns: Option<Vec<Column>>, host: Rc<dyn Any>) -> Plan {
     Plan {
+        returns_tuples: columns.is_some(),
         types,
         columns,
+        kind: PlanKind::Select,
+        tag: String::new(),
+        simple: false,
         host,
     }
 }

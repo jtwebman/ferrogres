@@ -272,6 +272,43 @@ impl SpiPlan {
         }
     }
 
+    /// `CreateCommandTag` of the last statement.
+    pub fn tag(&self) -> String {
+        use parser::ast::TransactionStmtKind as T;
+        let st = match self.stmts.last() {
+            Some(SpiStmt::Planned { query, .. }) => match query.command_type {
+                CmdType::Select => "SELECT",
+                CmdType::Insert => "INSERT",
+                CmdType::Update => "UPDATE",
+                CmdType::Delete => "DELETE",
+                CmdType::Merge => "MERGE",
+            },
+            Some(SpiStmt::Utility(raw)) => match &raw.stmt {
+                Stmt::Transaction(t) => match t.kind {
+                    T::Begin => "BEGIN",
+                    T::Start => "START TRANSACTION",
+                    T::Commit => "COMMIT",
+                    T::Rollback | T::RollbackTo => "ROLLBACK",
+                    T::Savepoint => "SAVEPOINT",
+                    T::Release => "RELEASE",
+                    T::Prepare => "PREPARE TRANSACTION",
+                    T::CommitPrepared => "COMMIT PREPARED",
+                    T::RollbackPrepared => "ROLLBACK PREPARED",
+                },
+                // ponytail: DDL (the event trigger tags) and function
+                // commands only; others are "???" until one
+                // CreateCommandTag covers every statement
+                st => {
+                    return crate::evtrig::create_command_tag(st)
+                        .unwrap_or_else(|| crate::funccmds::tag(st).into());
+                }
+            },
+            Some(SpiStmt::Call { .. }) => "CALL",
+            None => "",
+        };
+        st.into()
+    }
+
     /// `exec_simple_check_plan`: a single-row, single-column SELECT of
     /// one expression with no table, subquery, aggregate or set-returning
     /// function (PL/pgSQL evaluates these outside SPI).
@@ -332,7 +369,12 @@ pub struct SubXact {
 
 /// `_SPI_error_callback`: a syntax error position becomes one in `sql` as
 /// the internal query, else `SQL statement "..."` context.
-pub(crate) fn sql_statement_context(mut e: PgError, sql: &str) -> PgError {
+pub(crate) fn sql_statement_context(e: PgError, sql: &str) -> PgError {
+    spi_error_context(e, RawParseMode::Default, sql)
+}
+
+/// [`sql_statement_context`] for `sql` parsed in `mode`.
+pub(crate) fn spi_error_context(mut e: PgError, mode: RawParseMode, sql: &str) -> PgError {
     // matches src/backend/executor/spi.c _SPI_error_callback
     if let Some(p) = e.position.filter(|&p| p > 0) {
         e.position = None;
@@ -340,10 +382,17 @@ pub(crate) fn sql_statement_context(mut e: PgError, sql: &str) -> PgError {
         e.internal_query = Some(sql.to_string());
         return e;
     }
+    let id = match mode {
+        RawParseMode::PlpgsqlExpr => "PL/pgSQL expression \"%s\"",
+        RawParseMode::PlpgsqlAssign1
+        | RawParseMode::PlpgsqlAssign2
+        | RawParseMode::PlpgsqlAssign3 => "PL/pgSQL assignment \"%s\"",
+        _ => "SQL statement \"%s\"",
+    };
     exec::sqlfunc::add_context(
         e,
         errors::Msg {
-            id: "SQL statement \"%s\"",
+            id,
             args: vec![errors::Arg::from(sql)],
         },
     )
