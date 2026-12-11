@@ -410,8 +410,16 @@ fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Level>) {
         expand_expr(cat, w, stack);
     }
     stack.last_mut().expect("pushed").gsets = !q.grouping_sets.is_empty();
+    // (a foreign target's `wholerow` row identity column stays its whole
+    // row: stock adds it after the expansion, preprocess_targetlist)
+    let wholerow = (q.target_list.iter())
+        .position(|t| t.resjunk && t.resname.as_deref() == Some("wholerow"))
+        .map(|i| (i, q.target_list[i].expr.clone()));
     for e in q.exprs_mut() {
         expand_expr(cat, e, stack);
+    }
+    if let Some((i, e)) = wholerow {
+        q.target_list[i].expr = e;
     }
     if let Some(oc) = &mut q.on_conflict {
         for e in oc

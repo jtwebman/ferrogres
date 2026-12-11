@@ -4808,7 +4808,20 @@ fn foreign_modify_plans(
                     })
                     .map(|t| t.resno)
                     .collect();
-                translate(&set)
+                let mut set = translate(&set);
+                // get_rel_all_updated_cols: and the generated columns
+                // reading them
+                for a in cat.columns(oid) {
+                    if matches!(a.attgenerated, b's' | b'v')
+                        && let Some(d) = cat.attrdef(oid, a.attnum)
+                        && let Ok(e) = crate::nodes::read::string_to_node(&d.adbin)
+                        && e.vars().iter().any(|v| set.contains(&v.varattno))
+                    {
+                        set.push(a.attnum);
+                    }
+                }
+                set.sort_unstable();
+                set
             } else {
                 Vec::new()
             },

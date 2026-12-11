@@ -297,3 +297,15 @@ declare c cursor for select * from bar where f1 = 70;
 fetch from c;
 update bar set f2 = null where current of c;
 rollback;
+-- UPDATE of a foreign table with generated columns: they are SET to
+-- DEFAULT, its wholerow column is its whole row
+create table gloc1 (a int, b int generated always as (a * 2) stored, c int);
+create foreign table grem1 (a int, b int generated always as (a * 2) stored, c int generated always as (a * 3) virtual) server loopback options(table_name 'gloc1');
+insert into grem1 (a) values (1), (2);
+explain (verbose, costs off) update grem1 set a = 22 where a = 2;
+update grem1 set a = 22 where a = 2;
+select * from gloc1 order by a;
+select * from grem1 order by a;
+explain (verbose, costs off) select grem1 from grem1;
+drop foreign table grem1;
+drop table gloc1;
