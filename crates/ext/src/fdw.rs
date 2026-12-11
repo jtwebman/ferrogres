@@ -960,6 +960,19 @@ pub trait Fdw: Sync {
     fn analyze(&self, _cx: &dyn Cx, _table: &ForeignTable) -> Result<Option<u32>> {
         Ok(None)
     }
+    /// `ImportForeignStatistics`: import the statistics of the table's
+    /// columns `va_cols` (all if empty) instead of sampling, run as the
+    /// table's owner; `Some(reltuples)` if it did (ANALYZE stops there),
+    /// `None` to sample. Its messages go at INFO with `verbose`.
+    fn import_statistics(
+        &self,
+        _cx: &dyn Cx,
+        _table: &ForeignTable,
+        _va_cols: &[String],
+        _verbose: bool,
+    ) -> Result<Option<f64>> {
+        Ok(None)
+    }
     /// The `AcquireSampleRowsFunc` [`Self::analyze`] stands for.
     fn acquire_sample_rows(
         &self,

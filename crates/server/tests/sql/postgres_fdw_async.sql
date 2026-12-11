@@ -110,3 +110,25 @@ with d as (delete from rt_ft using rt_fo where rt_ft.c2 = rt_fo.c1 + 1 and rt_ft
   returning rt_fo.*, rt_ft.c1 as x) select * from d order by x;
 select count(*), sum(c2) from rt_ft;
 rollback;
+-- P1-340h: ANALYZE with import_stats copies the remote statistics
+create table si_t (c1 int, c2 text);
+create foreign table si_ft (c1 int, c2 text, cx int) server loopback options (table_name 'si_t', import_stats 'true');
+alter foreign table si_ft alter column cx options (add column_name 'c1');
+analyze si_ft;
+insert into si_t select g % 7, 'v' || (g % 3) from generate_series(1, 100) g;
+analyze si_t;
+alter table si_t alter column c2 set statistics 0;
+analyze si_t;
+analyze si_ft;
+alter table si_t alter column c2 set statistics default;
+analyze si_t;
+analyze verbose si_ft (c1, cx);
+analyze verbose si_ft;
+select relpages, reltuples from pg_class where relname in ('si_t', 'si_ft') order by relname;
+select attname, null_frac, avg_width, n_distinct, most_common_vals::text, most_common_freqs
+  from pg_stats where tablename in ('si_t', 'si_ft') order by tablename, attname;
+create view si_v as select * from si_t;
+create foreign table si_fv (c1 int) server loopback options (table_name 'si_v', import_stats 'true');
+analyze si_fv;
+create statistics si_s (dependencies) on c1, c2 from si_ft;
+analyze si_ft;

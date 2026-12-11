@@ -14,6 +14,7 @@ mod import;
 mod join;
 mod modify;
 mod option;
+mod stats;
 mod upper;
 
 use connection::PgConn;
@@ -513,6 +514,16 @@ impl fdw::Fdw for PostgresFdw {
         Ok(Some(
             res.value(0, 0).and_then(|v| v.parse().ok()).unwrap_or(0),
         ))
+    }
+
+    fn import_statistics(
+        &self,
+        cx: &dyn Cx,
+        t: &ForeignTable,
+        va_cols: &[String],
+        verbose: bool,
+    ) -> Result<Option<f64>> {
+        stats::import(cx, t, va_cols, verbose)
     }
 
     /// `postgresAcquireSampleRowsFunc` (`analyze_sampling` off: every row

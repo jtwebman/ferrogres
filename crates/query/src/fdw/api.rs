@@ -1037,6 +1037,21 @@ impl Routine {
         host_result(self.0.analyze(&ExtCx::exec(cx), &table(cx.io.cat, relid)?))
     }
 
+    /// `ImportForeignStatistics`: the table's reltuples if it imported them.
+    pub(crate) fn import_statistics(
+        &self,
+        cx: &ExecCx,
+        relid: Oid,
+        va_cols: &[String],
+        verbose: bool,
+    ) -> Result<Option<f64>> {
+        let t = table(cx.io.cat, relid)?;
+        host_result(
+            self.0
+                .import_statistics(&ExtCx::exec(cx), &t, va_cols, verbose),
+        )
+    }
+
     /// The `AcquireSampleRowsFunc` [`Self::analyze_table`] stands for.
     pub(crate) fn acquire_sample_rows(
         &self,
