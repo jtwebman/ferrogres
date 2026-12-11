@@ -1338,15 +1338,33 @@ struct Where {
 fn tag_notices(session: &crate::Session, from: usize, wh: &Where) {
     let mut n = session.notices.borrow_mut();
     for e in n.iter_mut().skip(from) {
-        let copy = errors::Arg::Msg(wh.context());
-        e.context = Some(match e.context.take() {
-            Some(c) => Msg {
-                id: "%s\n%s",
-                args: vec![errors::Arg::Msg(c), copy],
-            },
-            None => wh.context(),
-        });
+        add_context(e, wh.context());
     }
+}
+
+/// `errcontext`: `m` below the context lines `e` has.
+fn add_context(e: &mut PgError, m: Msg) {
+    e.context = Some(match e.context.take() {
+        Some(c) => Msg {
+            id: "%s\n%s",
+            args: vec![errors::Arg::Msg(c), errors::Arg::Msg(m)],
+        },
+        None => m,
+    });
+}
+
+/// An error of a foreign table's wrapper (`ExecForeignInsert`) with
+/// COPY's context line; a batch's (`relname_only`): the table's name only.
+fn foreign_error(mut e: PgError, wh: &Where, batched: bool) -> PgError {
+    let m = match batched {
+        true => Msg {
+            id: "COPY %s",
+            args: errors::args![wh.rel.clone()],
+        },
+        false => wh.context(),
+    };
+    add_context(&mut e, m);
+    e
 }
 
 impl Where {
@@ -2197,7 +2215,8 @@ fn copy_from(
     let mut leaves: Vec<(storage::Oid, LeafRel)> = Vec::new();
     let own_check = crate::partition::partition_check_as(&ecx, relid)?;
 
-    if stmt.filename.is_none() {
+    // (a foreign table's went out already)
+    if stmt.filename.is_none() && !foreign {
         fe.copy_in_start(binary, attnums.len())?;
     }
     let mut rd = CopyReader::new(
@@ -2405,7 +2424,10 @@ fn copy_from(
                 }
                 let tid = match &mut l.fdw {
                     Some(f) => {
-                        if f.exec(&ecx, crate::nodes::CmdType::Insert, None, &lrow)?
+                        let batched = f.batched();
+                        let res = f.exec(&ecx, crate::nodes::CmdType::Insert, None, &lrow);
+                        if res
+                            .map_err(|e| foreign_error(e, &rd.wh, batched))?
                             .is_none()
                         {
                             continue;
@@ -2450,10 +2472,11 @@ fn copy_from(
             }
             modify::compute_generated(&ecx, rel, attrs, &gens, &mut row)?;
             if let Some(f) = &mut fdw {
-                // ExecForeignInsert
-                if f.exec(&ecx, crate::nodes::CmdType::Insert, None, &row)?
-                    .is_some()
-                {
+                // ExecForeignInsert: AFTER ROW triggers see the row the
+                // wrapper returns (the remote's, after its triggers)
+                let batched = f.batched();
+                let res = f.exec(&ecx, crate::nodes::CmdType::Insert, None, &row);
+                if let Some(row) = res.map_err(|e| foreign_error(e, &rd.wh, batched))? {
                     if let Some(rt) = &trigs {
                         after.add(&ecx, rt, ROW, INSERT, None, Some(&row), None, (None, None))?;
                         after.capture(rt, INSERT, None, Some(&row));
@@ -2490,10 +2513,18 @@ fn copy_from(
     })();
     let ended = result.and_then(|()| {
         // EndForeignInsert
+        // (a batch's last rows go here)
+        let end = |f: &mut Box<dyn crate::fdw::ForeignModifyState>| {
+            let batched = f.batched();
+            f.end(&ecx).map_err(|e| match batched {
+                true => foreign_error(e, &rd.wh, true),
+                false => e,
+            })
+        };
         for f in leaves.iter_mut().filter_map(|l| l.1.fdw.as_mut()) {
-            f.end(&ecx)?;
+            end(f)?;
         }
-        fdw.as_mut().map_or(Ok(()), |f| f.end(&ecx))
+        fdw.as_mut().map_or(Ok(()), end)
     });
     let result = ended;
     let wait = rd.wait_program();

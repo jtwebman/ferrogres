@@ -113,16 +113,21 @@ impl ParseState<'_> {
             .as_ref()
             .map_or(rv.relname.clone(), |a| a.aliasname.clone());
         if let Some(a) = &alias {
-            if a.colnames.len() > colnames.len() {
+            // buildRelationAliases: dropped columns take no alias
+            let live = attrs.iter().filter(|a| !a.attisdropped).count();
+            if a.colnames.len() > live {
                 return Err(error!(
                     sqlstate::INVALID_COLUMN_REFERENCE,
                     "table \"%s\" has %d columns available but %d columns specified",
                     &aliasname,
-                    colnames.len(),
+                    live,
                     a.colnames.len()
                 ));
             }
-            for (c, n) in colnames.iter_mut().zip(&a.colnames) {
+            let live = (colnames.iter_mut())
+                .zip(attrs.iter())
+                .filter(|(_, a)| !a.attisdropped);
+            for ((c, _), n) in live.zip(&a.colnames) {
                 *c = n.clone();
             }
         }

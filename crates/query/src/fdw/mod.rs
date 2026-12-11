@@ -101,6 +101,10 @@ pub(crate) trait ForeignModifyState {
     ) -> Result<Option<Row>>;
     /// `EndForeignModify`.
     fn end(&mut self, cx: &ExecCx) -> Result<()>;
+    /// INSERTs go in batches (`ri_BatchSize` > 1).
+    fn batched(&self) -> bool {
+        false
+    }
 }
 
 /// `GetForeignRelSize`'s estimates: the rows the scan reads before its

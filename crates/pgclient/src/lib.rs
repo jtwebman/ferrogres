@@ -558,7 +558,7 @@ impl Conn {
 
     fn start(&mut self) -> bool {
         if self.broken {
-            self.error = "connection to server was lost\n".into();
+            self.error = "no connection to the server\n".into(); // (fe-exec.c PQsendQueryStart)
             return false;
         }
         if self.busy {

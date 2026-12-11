@@ -762,6 +762,49 @@ fn exec_vacuum_inner(
             if !va_cols.is_empty() {
                 validate_va_cols(cat, relid, &r.relname, va_cols)?;
             }
+            // analyze_rel: the wrapper's ImportForeignStatistics first, as
+            // the owner (it writes the statistics through SQL, on the
+            // session's catalogs)
+            // matches src/backend/commands/analyze.c analyze_rel
+            if r.relkind == b'f' {
+                let start = crate::pgstat::now();
+                if let Some(c) = cur.take() {
+                    ctx.session.set_catalog(std::sync::Arc::new(c));
+                }
+                let imported = {
+                    let (octx, _restricted) = ctx.restricted_as(r.relowner);
+                    let fcx = crate::copy::bare_cx(&octx);
+                    let res = crate::fdw::routine_by_relid(cat, relid)?
+                        .import_statistics(&fcx, relid, va_cols, o.verbose);
+                    // (its messages and the restore functions' WARNINGs
+                    // go out in order with ANALYZE's own)
+                    (fcx.notices.take().into_iter())
+                        .chain(ctx.session.notices.take())
+                        .for_each(|w| warning(w, notices));
+                    res?
+                };
+                cur = ctx
+                    .session
+                    .take_changed_catalog()
+                    .map(|c| std::sync::Arc::try_unwrap(c).unwrap_or_else(|c| c.clone_snapshot()));
+                if let Some(reltuples) = imported {
+                    // pgstat_report_analyze(relation, reltuples, 0, ...)
+                    if let Some(h) = &ctx.session.stats_hub {
+                        let (live, dead) =
+                            (ctx.session.stats.borrow()).analyze_counts(relid, reltuples as i64, 0);
+                        h.report_analyze(
+                            cat.db.oid,
+                            relid,
+                            live,
+                            dead,
+                            va_cols.is_empty(),
+                            start,
+                            ctx.session.autovacuum,
+                        );
+                    }
+                    continue;
+                }
+            }
             if r.relkind == b'f'
                 && crate::fdw::routine_by_relid(cat, relid)?
                     .analyze_table(&crate::copy::bare_cx(ctx), relid)?

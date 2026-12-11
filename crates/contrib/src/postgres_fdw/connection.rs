@@ -491,6 +491,11 @@ fn xact_callback(cx: &dyn Cx, event: Event, curlevel: u32) -> Result<()> {
         return Ok(());
     }
     let sub = matches!(event, Event::SubPreCommit | Event::SubAbort);
+    // the local transaction may have become read-only since the last
+    // remote operation
+    if event == Event::PreCommit && c.read_only_level == 0 && cx.xact_read_only() {
+        c.read_only_level = 1;
+    }
     let read_only_level = c.read_only_level;
     let mut result = Ok(());
     for e in c.entries.values_mut() {

@@ -110,3 +110,68 @@ with d as (delete from rt_ft using rt_fo where rt_ft.c2 = rt_fo.c1 + 1 and rt_ft
   returning rt_fo.*, rt_ft.c1 as x) select * from d order by x;
 select count(*), sum(c2) from rt_ft;
 rollback;
+-- P1-340h: ANALYZE with import_stats copies the remote statistics
+create table si_t (c1 int, c2 text);
+create foreign table si_ft (c1 int, c2 text, cx int) server loopback options (table_name 'si_t', import_stats 'true');
+alter foreign table si_ft alter column cx options (add column_name 'c1');
+analyze si_ft;
+insert into si_t select g % 7, 'v' || (g % 3) from generate_series(1, 100) g;
+analyze si_t;
+alter table si_t alter column c2 set statistics 0;
+analyze si_t;
+analyze si_ft;
+alter table si_t alter column c2 set statistics default;
+analyze si_t;
+analyze verbose si_ft (c1, cx);
+analyze verbose si_ft;
+select relpages, reltuples from pg_class where relname in ('si_t', 'si_ft') order by relname;
+select attname, null_frac, avg_width, n_distinct, most_common_vals::text, most_common_freqs
+  from pg_stats where tablename in ('si_t', 'si_ft') order by tablename, attname;
+create view si_v as select * from si_t;
+create foreign table si_fv (c1 int) server loopback options (table_name 'si_v', import_stats 'true');
+analyze si_fv;
+create statistics si_s (dependencies) on c1, c2 from si_ft;
+analyze si_ft;
+-- column aliases skip dropped columns (buildRelationAliases)
+create table da_t (c0 int, c1 int, c2 int);
+insert into da_t values (0, 1, 2);
+alter table da_t drop column c0;
+select * from da_t x(a, b);
+select a, b, x from da_t x(a, b);
+select * from da_t x(a, b, c);
+create foreign table da_ft (c0 int, c1 int, c2 int) server loopback options (table_name 'da_t');
+alter foreign table da_ft drop column c0;
+select x1, x2 from da_ft ftx(x1, x2) where x1 = 1;
+-- COPY into a foreign table: AFTER ROW triggers see the remote's row; errors carry COPY's context
+create table cp_loc (f1 int constraint cp_pos check (f1 >= 0), f2 text);
+create foreign table cp_rem (f1 int, f2 text) server loopback options (table_name 'cp_loc');
+create function cp_bi() returns trigger language plpgsql as $$ begin new.f2 := new.f2 || ' trig'; return new; end $$;
+create function cp_ai() returns trigger language plpgsql as $$ begin raise notice 'NEW: %', new; return new; end $$;
+create trigger cp_bi before insert on cp_loc for each row execute function cp_bi();
+create trigger cp_ai after insert on cp_rem for each row execute function cp_ai();
+copy cp_rem from stdin;
+1	foo
+2	bar
+\.
+drop trigger cp_ai on cp_rem;
+copy cp_rem from stdin;
+-1	xyzzy
+\.
+alter foreign table cp_rem options (add batch_size '2');
+copy cp_rem from stdin;
+3	baz
+-1	xyzzy
+\.
+select * from cp_rem order by f1;
+-- a transaction made read-only after a remote write commits the remote one read-only
+create table ro_loc (f1 int, f2 text);
+create function ro_trig() returns trigger language plpgsql as $$
+begin update public.ro_loc set f2 = f2 || f2 where f1 = new.f1; return null; end $$;
+create constraint trigger ro_defer after insert on ro_loc deferrable initially deferred
+  for each row execute procedure ro_trig();
+create foreign table ro_rem (f1 int, f2 text) server loopback options (table_name 'ro_loc');
+start transaction;
+insert into ro_rem values (3, 'baz');
+set transaction read only;
+commit;
+select * from ro_rem;
