@@ -399,7 +399,13 @@ fn sequence_last_value(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
         .cat
         .pg_class_aclmask(s.relid, s.env.role, ACL_SELECT | ACL_USAGE, MaskHow::Any)
         != 0;
-    if !ok {
+    // an unlogged sequence has no data on a standby
+    let unlogged = cx
+        .io
+        .cat
+        .rel(s.relid)
+        .is_some_and(|r| r.relpersistence == b'u');
+    if !ok || unlogged && s.env.xact.cluster().in_recovery() {
         return Ok(None);
     }
     let d = sequence::read(s.env.xact.cluster(), s.loc)?;

@@ -497,7 +497,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     shared.stats.set_backend(pid, |b| b.aux = "walreceiver");
     let g = shared.guc();
     let conninfo = g.str("primary_conninfo").to_string();
-    let slot = g.str("primary_slot_name").to_string();
+    let mut slot = g.str("primary_slot_name").to_string();
     let set = |f: &dyn Fn(&mut WalRcvStatus)| {
         if let Some(s) = rec.walrcv.lock().unwrap().as_mut() {
             f(s)
@@ -508,7 +508,6 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
         s.receive_start_lsn = start;
         s.receive_start_tli = tli;
         s.slot_name = slot.clone();
-        s.conninfo = conninfo.clone();
     });
     let fatal = |m: &'static str, a: Vec<errors::Arg>| {
         log(&PgError::new(
@@ -558,14 +557,32 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
         .find(|(k, _)| k == "port")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(5432);
+    // libpqrcv_get_conninfo: what is in effect, secrets hidden
+    let shown = (conn.options.iter())
+        .filter(|(k, v)| {
+            !v.is_empty()
+                && !matches!(
+                    k.as_str(),
+                    "replication" | "scram_client_key" | "scram_server_key" | "sslkeylogfile"
+                )
+        })
+        .map(|(k, v)| match k.as_str() {
+            "password" | "sslpassword" | "oauth_client_secret" => format!("{k}=********"),
+            _ => format!("{k}={v}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     set(&|s| {
         s.sender_host = host.clone();
         s.sender_port = port;
+        s.conninfo = shown.clone();
     });
     let archive_mode = crate::pgarch::mode(&g);
+    let temp_slot = slot.is_empty() && g.bool("wal_receiver_create_temp_slot");
     drop(g);
     let (mut start, mut tli) = (start, tli);
     let mut first = true;
+    let mut temp_created = false;
     loop {
         // IDENTIFY_SYSTEM
         let r = conn.exec("IDENTIFY_SYSTEM");
@@ -608,6 +625,24 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                 log(&e);
                 return;
             }
+        }
+        // a temporary slot, once per connection
+        if temp_slot && !temp_created {
+            slot = format!("pg_walreceiver_{}", conn.backend_pid());
+            let r = conn.exec(&format!(
+                "CREATE_REPLICATION_SLOT \"{slot}\" TEMPORARY PHYSICAL (RESERVE_WAL)"
+            ));
+            if r.status != pgclient::Status::TuplesOk {
+                log(&PgError::new(
+                    Severity::Fatal,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "could not create replication slot \"%s\": %s",
+                    errors::args![slot.clone(), r.error_message().trim_end().to_string()],
+                ));
+                return;
+            }
+            temp_created = true;
+            set(&|s| s.slot_name = slot.clone());
         }
         let cmd = match slot.as_str() {
             "" => format!(

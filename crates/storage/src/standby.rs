@@ -91,6 +91,8 @@ pub struct Recovery {
     /// timeline.
     pub replay_end: AtomicU64,
     pub replay_tli: AtomicU32,
+    /// Where the last record replayed starts (`lastReplayedReadRecPtr`).
+    pub replay_read: AtomicU64,
     /// `recoveryLastXTime` (0: none yet).
     pub last_xact_time: AtomicI64,
     /// Flushed by the walreceiver (`flushedUpto`).
@@ -674,6 +676,7 @@ pub fn run(
             r.end
         };
         // an XLOG_SWITCH "extends to the end of the segment" (EndRecPtr)
+        rec.replay_read.store(r.lsn, Ordering::SeqCst);
         rec.replay_end.store(pos, Ordering::SeqCst);
         rec.notify_progress();
         // cascading walsenders send what was replayed (the walreceiver

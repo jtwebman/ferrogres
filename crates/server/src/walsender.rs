@@ -425,6 +425,25 @@ fn exec_command<S: Read + Write>(
             );
             "READ_REPLICATION_SLOT"
         }
+        Command::Show(name) if name.eq_ignore_ascii_case("all") => {
+            // ShowAllGUCConfig
+            let cat = s.shared.catalogs().shared()?;
+            let read_all = cat.has_privs_of_role(s.role, catalog::ROLE_PG_READ_ALL_SETTINGS);
+            c.send(B::RowDescription(
+                ["name", "setting", "description"]
+                    .iter()
+                    .map(|n| col(n, TEXTOID))
+                    .collect(),
+            ));
+            for (n, v, d) in s.guc.show_all(read_all) {
+                c.send(B::DataRow(vec![
+                    Some(n.as_bytes().to_vec()),
+                    Some(v.into_bytes()),
+                    Some(d.as_bytes().to_vec()),
+                ]));
+            }
+            "SHOW"
+        }
         Command::Show(name) => {
             let (name, value) = s.guc.show(&name)?;
             send_row(c, &[(&name, TEXTOID)], vec![Some(value)]);
