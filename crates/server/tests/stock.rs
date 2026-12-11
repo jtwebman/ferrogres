@@ -5857,6 +5857,17 @@ fn opclass_types() {
     );
 }
 
+/// P1-382: btree opclasses with a PL/pgSQL support function 1: ORDER BY
+/// USING, index build and scan, merge join, DISTINCT/GROUP BY.
+#[test]
+fn opclass_plsql_cmp() {
+    difftest_file(
+        "opclass_plsql_cmp.sql",
+        include_str!("sql/opclass_plsql_cmp.sql"),
+        30,
+    );
+}
+
 /// P1-128: btree indexes on range, multirange, enum and array columns are
 /// stock's. `sql/opclass_oracle.sql` on stock and on ferrogres; stock opens
 /// our folder: amcheck (`bt_index_check`, `bt_index_parent_check` with

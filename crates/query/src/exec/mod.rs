@@ -111,6 +111,8 @@ pub struct ExecCx<'a> {
     /// Bumped whenever a `PARAM_EXEC` value is set.
     pub(crate) param_gen: std::cell::Cell<u64>,
     /// Rows of FunctionScan calls whose arguments never change, by call.
+    /// Compiled calls of user support functions ([`types::SupportCx`]).
+    pub(crate) procs: RefCell<HashMap<Oid, Rc<expr::ExprState>>>,
     pub(crate) fn_cache:
         RefCell<std::collections::HashMap<usize, Rc<RefCell<tuplestore::Tuplestore>>>>,
     /// Initplan values (uncorrelated SubPlans: by plan and MULTIEXPR
@@ -230,6 +232,7 @@ impl<'a> ExecCx<'a> {
             modified_cols: RefCell::new(Vec::new()),
             held: Default::default(),
             param_gen: Default::default(),
+            procs: Default::default(),
             fn_cache: Default::default(),
             initplans: Default::default(),
             scan_read_only: !plan_writes(&p.plan) && !p.ctes.iter().any(plan_writes),
@@ -1960,6 +1963,7 @@ fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input> {
 /// Compare two rows on sort keys (NULLs as `nulls_first` says; equal to
 /// each other).
 pub(crate) fn compare(
+    scx: Option<&dyn types::SupportCx>,
     keys: &[(SortKey, Support)],
     a: &[Option<Datum>],
     b: &[Option<Datum>],
@@ -1972,7 +1976,7 @@ pub(crate) fn compare(
             (_, None) if k.nulls_first => Ordering::Greater,
             (_, None) => Ordering::Less,
             (Some(x), Some(y)) => {
-                let o = f.call(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                let o = f.call_cx(scx, &[x.clone(), y.clone()])?.as_i32().cmp(&0);
                 if k.reverse { o.reverse() } else { o }
             }
         };
@@ -2315,7 +2319,7 @@ impl<'a> Node {
                     return Ok(None);
                 };
                 if let Some(p) = prev
-                    && compare(keys, p, &r)? == Ordering::Equal
+                    && compare(Some(cx), keys, p, &r)? == Ordering::Equal
                 {
                     continue;
                 }
@@ -2387,9 +2391,9 @@ impl<'a> Node {
                             let v = e.eval(&r[..*width], cx, None)?;
                             r.push(v);
                         }
-                        sort.put(r)?;
+                        sort.put(Some(cx), r)?;
                     }
-                    sort.perform()?;
+                    sort.perform(Some(cx))?;
                     let (method, disk, kb) = sort.stats();
                     cx.instr(|i| {
                         i.extra = instr::Extra::Sort {
@@ -2399,7 +2403,7 @@ impl<'a> Node {
                         }
                     });
                 }
-                let mut r = sort.next()?;
+                let mut r = sort.next(Some(cx))?;
                 if let Some(r) = &mut r
                     && !exprs.is_empty()
                 {
@@ -2536,7 +2540,7 @@ impl<'a> Node {
                         return Ok(None);
                     }
                     if let Some(r) = child.next(cx)?
-                        && compare(ties, last.as_ref().unwrap(), &r)? == Ordering::Equal
+                        && compare(Some(cx), ties, last.as_ref().unwrap(), &r)? == Ordering::Equal
                     {
                         return Ok(Some(r));
                     }
@@ -2571,7 +2575,7 @@ impl MergeAppend {
             // binaryheap_build
             if self.heap.len() > 1 {
                 for i in (0..=(self.heap.len() - 2) / 2).rev() {
-                    self.sift_down(i)?;
+                    self.sift_down(i, cx)?;
                 }
             }
             self.initialized = true;
@@ -2580,14 +2584,14 @@ impl MergeAppend {
             if self.slots[i].is_some() {
                 // binaryheap_replace_first
                 if self.heap.len() > 1 {
-                    self.sift_down(0)?;
+                    self.sift_down(0, cx)?;
                 }
             } else {
                 // binaryheap_remove_first
                 let last = self.heap.pop().unwrap();
                 if !self.heap.is_empty() {
                     self.heap[0] = last;
-                    self.sift_down(0)?;
+                    self.sift_down(0, cx)?;
                 }
             }
         }
@@ -2596,23 +2600,23 @@ impl MergeAppend {
 
     /// `heap_compare_slots`: inverted, so the heap's largest is the
     /// smallest row.
-    fn cmp(&self, a: usize, b: usize) -> Result<Ordering> {
+    fn cmp(&self, a: usize, b: usize, cx: &ExecCx) -> Result<Ordering> {
         let (Some(x), Some(y)) = (&self.slots[a], &self.slots[b]) else {
             unreachable!("merge append heap member without a row")
         };
-        Ok(compare(&self.keys, x, y)?.reverse())
+        Ok(compare(Some(cx), &self.keys, x, y)?.reverse())
     }
 
-    fn sift_down(&mut self, mut off: usize) -> Result<()> {
+    fn sift_down(&mut self, mut off: usize, cx: &ExecCx) -> Result<()> {
         let val = self.heap[off];
         let n = self.heap.len();
         loop {
             let (left, right) = (2 * off + 1, 2 * off + 2);
             let mut swap = left;
-            if right < n && self.cmp(self.heap[left], self.heap[right])? == Ordering::Less {
+            if right < n && self.cmp(self.heap[left], self.heap[right], cx)? == Ordering::Less {
                 swap = right;
             }
-            if left >= n || self.cmp(val, self.heap[swap])? != Ordering::Less {
+            if left >= n || self.cmp(val, self.heap[swap], cx)? != Ordering::Less {
                 break;
             }
             self.heap[off] = self.heap[swap];
@@ -2688,16 +2692,19 @@ impl<'a> SetOp {
             let (mut i, mut j) = (0, 0);
             while i < l.len() {
                 // The next group of the left side; skip smaller right rows.
-                while j < r.len() && compare(&self.keys, &r[j], &l[i])? == Ordering::Less {
+                while j < r.len() && compare(Some(cx), &self.keys, &r[j], &l[i])? == Ordering::Less
+                {
                     j += 1;
                 }
                 let mut nl = 1;
-                while i + nl < l.len() && compare(&self.keys, &l[i], &l[i + nl])? == Ordering::Equal
+                while i + nl < l.len()
+                    && compare(Some(cx), &self.keys, &l[i], &l[i + nl])? == Ordering::Equal
                 {
                     nl += 1;
                 }
                 let mut nr = 0;
-                while j + nr < r.len() && compare(&self.keys, &l[i], &r[j + nr])? == Ordering::Equal
+                while j + nr < r.len()
+                    && compare(Some(cx), &self.keys, &l[i], &r[j + nr])? == Ordering::Equal
                 {
                     nr += 1;
                 }
@@ -2953,5 +2960,62 @@ impl<'a> NestLoop {
                 }
             }
         }
+    }
+}
+
+/// A user support function (btree comparison written in SQL or PL/pgSQL)
+/// runs as an ordinary function call (matches
+/// src/backend/utils/sort/sortsupport.c comparison_shim).
+impl types::SupportCx for ExecCx<'_> {
+    fn call_proc(&self, proc: Oid, a: &[Datum]) -> Result<Datum> {
+        let cat = self.io.cat;
+        let cached = self.procs.borrow().get(&proc).cloned();
+        let node = match cached {
+            Some(n) => n,
+            None => {
+                let p = cat.proc(proc).ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "cache lookup failed for function %u", proc
+                    )
+                })?;
+                let args = (p.proargtypes.iter().enumerate())
+                    .map(|(i, &t)| {
+                        crate::nodes::Expr::Param(crate::nodes::Param {
+                            paramkind: crate::nodes::ParamKind::Extern,
+                            paramid: i + 1,
+                            paramtype: t,
+                            paramtypmod: -1,
+                            paramcollid: 0,
+                            location: crate::nodes::Loc(-1),
+                        })
+                    })
+                    .collect();
+                let f = crate::nodes::Expr::Func(crate::nodes::FuncExpr {
+                    funcid: proc,
+                    funcresulttype: p.prorettype,
+                    funcretset: false,
+                    funcvariadic: false,
+                    funcformat: parser::ast::CoercionForm::ExplicitCall,
+                    funccollid: 0,
+                    inputcollid: 0,
+                    args,
+                    location: crate::nodes::Loc(-1),
+                    syn: Default::default(),
+                });
+                let n = Rc::new(expr::compile(cat, &f, &expr::Layout::new())?);
+                self.procs.borrow_mut().insert(proc, n.clone());
+                n
+            }
+        };
+        let Some(spi) = crate::spi::Spi::from_exec(self, false) else {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "function %u cannot be called here", proc
+            ));
+        };
+        let params = a.iter().cloned().map(Some).collect();
+        spi.eval(cat, &node, params)?
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function %u returned NULL", proc))
     }
 }

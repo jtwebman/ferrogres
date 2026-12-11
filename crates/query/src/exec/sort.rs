@@ -38,7 +38,7 @@ use std::cmp::Ordering;
 use std::mem::take;
 use storage::BLCKSZ;
 use storage::buffile::BufFile;
-use types::{Datum, Support};
+use types::{Datum, Support, SupportCx};
 
 /// `QSORT_THRESHOLD`: below this, quicksort instead of radix sort.
 const QSORT_THRESHOLD: usize = 40;
@@ -310,29 +310,29 @@ struct Cmp {
 }
 
 impl Cmp {
-    fn cmp(&self, a: &SortTuple, b: &SortTuple) -> Result<Ordering> {
+    fn cmp(&self, scx: Option<&dyn SupportCx>, a: &SortTuple, b: &SortTuple) -> Result<Ordering> {
         let o = if self.exact1 && !a.isnull1 && !b.isnull1 {
             let k = &self.keys[0].0;
             let o = a.datum1.cmp(&b.datum1);
             let o = if k.reverse { o.reverse() } else { o };
             match o {
-                Ordering::Equal => compare(&self.keys[1..], &a.row, &b.row)?,
+                Ordering::Equal => compare(scx, &self.keys[1..], &a.row, &b.row)?,
                 o => o,
             }
         } else {
-            compare(&self.keys, &a.row, &b.row)?
+            compare(scx, &self.keys, &a.row, &b.row)?
         };
         Ok(if self.reversed { o.reverse() } else { o })
     }
 
     /// `qsort_tuple`: sort_template.h, comparisons by sign only.
-    fn qsort(&self, mut a: &mut [SortTuple]) -> Result<()> {
+    fn qsort(&self, scx: Option<&dyn SupportCx>, mut a: &mut [SortTuple]) -> Result<()> {
         loop {
             let n = a.len();
             if n < 7 {
                 for pm in 1..n {
                     let mut pl = pm;
-                    while pl > 0 && self.cmp(&a[pl - 1], &a[pl])? == Ordering::Greater {
+                    while pl > 0 && self.cmp(scx, &a[pl - 1], &a[pl])? == Ordering::Greater {
                         a.swap(pl, pl - 1);
                         pl -= 1;
                     }
@@ -341,7 +341,7 @@ impl Cmp {
             }
             let mut presorted = true;
             for pm in 1..n {
-                if self.cmp(&a[pm - 1], &a[pm])? == Ordering::Greater {
+                if self.cmp(scx, &a[pm - 1], &a[pm])? == Ordering::Greater {
                     presorted = false;
                     break;
                 }
@@ -355,11 +355,11 @@ impl Cmp {
                 let mut pn = n - 1;
                 if n > 40 {
                     let d = n / 8;
-                    pl = self.med3(a, pl, pl + d, pl + 2 * d)?;
-                    pm = self.med3(a, pm - d, pm, pm + d)?;
-                    pn = self.med3(a, pn - 2 * d, pn - d, pn)?;
+                    pl = self.med3(scx, a, pl, pl + d, pl + 2 * d)?;
+                    pm = self.med3(scx, a, pm - d, pm, pm + d)?;
+                    pn = self.med3(scx, a, pn - 2 * d, pn - d, pn)?;
                 }
-                pm = self.med3(a, pl, pm, pn)?;
+                pm = self.med3(scx, a, pl, pm, pn)?;
             }
             a.swap(0, pm);
             let (mut pa, mut pb) = (1, 1);
@@ -367,7 +367,7 @@ impl Cmp {
             let (mut pc, mut pd) = (n, n);
             loop {
                 while pb < pc {
-                    let r = self.cmp(&a[pb], &a[0])?;
+                    let r = self.cmp(scx, &a[pb], &a[0])?;
                     if r == Ordering::Greater {
                         break;
                     }
@@ -378,7 +378,7 @@ impl Cmp {
                     pb += 1;
                 }
                 while pb < pc {
-                    let r = self.cmp(&a[pc - 1], &a[0])?;
+                    let r = self.cmp(scx, &a[pc - 1], &a[0])?;
                     if r == Ordering::Less {
                         break;
                     }
@@ -403,28 +403,35 @@ impl Cmp {
             let d2 = pd - pc;
             let rest = a;
             if d1 <= d2 {
-                self.qsort(&mut rest[..d1])?;
+                self.qsort(scx, &mut rest[..d1])?;
                 a = &mut rest[n - d2..];
             } else {
-                self.qsort(&mut rest[n - d2..])?;
+                self.qsort(scx, &mut rest[n - d2..])?;
                 a = &mut rest[..d1];
             }
         }
     }
 
-    fn med3(&self, v: &[SortTuple], a: usize, b: usize, c: usize) -> Result<usize> {
+    fn med3(
+        &self,
+        scx: Option<&dyn SupportCx>,
+        v: &[SortTuple],
+        a: usize,
+        b: usize,
+        c: usize,
+    ) -> Result<usize> {
         use Ordering::{Greater, Less};
-        Ok(if self.cmp(&v[a], &v[b])? == Less {
-            if self.cmp(&v[b], &v[c])? == Less {
+        Ok(if self.cmp(scx, &v[a], &v[b])? == Less {
+            if self.cmp(scx, &v[b], &v[c])? == Less {
                 b
-            } else if self.cmp(&v[a], &v[c])? == Less {
+            } else if self.cmp(scx, &v[a], &v[c])? == Less {
                 c
             } else {
                 a
             }
-        } else if self.cmp(&v[b], &v[c])? == Greater {
+        } else if self.cmp(scx, &v[b], &v[c])? == Greater {
             b
-        } else if self.cmp(&v[a], &v[c])? == Less {
+        } else if self.cmp(scx, &v[a], &v[c])? == Less {
             a
         } else {
             c
@@ -432,12 +439,17 @@ impl Cmp {
     }
 
     /// `tuplesort_heap_insert`.
-    fn heap_insert(&self, heap: &mut Vec<SortTuple>, t: SortTuple) -> Result<()> {
+    fn heap_insert(
+        &self,
+        scx: Option<&dyn SupportCx>,
+        heap: &mut Vec<SortTuple>,
+        t: SortTuple,
+    ) -> Result<()> {
         let mut j = heap.len();
         heap.push(SortTuple::default());
         while j > 0 {
             let i = (j - 1) >> 1;
-            if self.cmp(&t, &heap[i])? != Ordering::Less {
+            if self.cmp(scx, &t, &heap[i])? != Ordering::Less {
                 break;
             }
             heap[j] = take(&mut heap[i]);
@@ -448,16 +460,25 @@ impl Cmp {
     }
 
     /// `tuplesort_heap_delete_top`.
-    fn heap_delete_top(&self, heap: &mut Vec<SortTuple>) -> Result<()> {
+    fn heap_delete_top(
+        &self,
+        scx: Option<&dyn SupportCx>,
+        heap: &mut Vec<SortTuple>,
+    ) -> Result<()> {
         let last = heap.pop().unwrap();
         if !heap.is_empty() {
-            self.heap_replace_top(heap, last)?;
+            self.heap_replace_top(scx, heap, last)?;
         }
         Ok(())
     }
 
     /// `tuplesort_heap_replace_top`: `heap[0]` is a hole.
-    fn heap_replace_top(&self, heap: &mut [SortTuple], t: SortTuple) -> Result<()> {
+    fn heap_replace_top(
+        &self,
+        scx: Option<&dyn SupportCx>,
+        heap: &mut [SortTuple],
+        t: SortTuple,
+    ) -> Result<()> {
         let n = heap.len();
         let mut i = 0;
         loop {
@@ -465,10 +486,10 @@ impl Cmp {
             if j >= n {
                 break;
             }
-            if j + 1 < n && self.cmp(&heap[j], &heap[j + 1])? == Ordering::Greater {
+            if j + 1 < n && self.cmp(scx, &heap[j], &heap[j + 1])? == Ordering::Greater {
                 j += 1;
             }
-            if self.cmp(&t, &heap[j])? != Ordering::Greater {
+            if self.cmp(scx, &t, &heap[j])? != Ordering::Greater {
                 break;
             }
             heap[i] = take(&mut heap[j]);
@@ -733,7 +754,7 @@ impl Tuplesort {
 
     /// `tuplesort_puttupleslot`.
     // matches src/backend/utils/sort/tuplesort.c tuplesort_puttuple_common
-    pub(crate) fn put(&mut self, row: Row) -> Result<()> {
+    pub(crate) fn put(&mut self, scx: Option<&dyn SupportCx>, row: Row) -> Result<()> {
         let tuplen = self.tuplen(&row);
         self.avail -= tuplen;
         self.tuple_mem += tuplen;
@@ -756,16 +777,16 @@ impl Tuplesort {
         if self.tapes.is_some() {
             // TSS_BUILDRUNS
             self.tuples.push(t);
-            return self.dump_tuples(false);
+            return self.dump_tuples(scx, false);
         }
         if self.heap {
             // TSS_BOUNDED
-            if self.cmp.cmp(&t, &self.tuples[0])? != Ordering::Greater {
+            if self.cmp.cmp(scx, &t, &self.tuples[0])? != Ordering::Greater {
                 // not among the `bound` smallest
                 self.avail += tuplen;
             } else {
                 self.avail += self.tuplen(&self.tuples[0].row);
-                self.cmp.heap_replace_top(&mut self.tuples, t)?;
+                self.cmp.heap_replace_top(scx, &mut self.tuples, t)?;
             }
             return Ok(());
         }
@@ -778,7 +799,7 @@ impl Tuplesort {
         if let Some(b) = self.bound
             && (n > b * 2 || (n > b && self.lackmem()))
         {
-            return self.make_bounded_heap();
+            return self.make_bounded_heap(scx);
         }
         if n < self.memtupsize && !self.lackmem() {
             return Ok(());
@@ -808,7 +829,7 @@ impl Tuplesort {
         };
         tapes.select_new_tape()?;
         self.tapes = Some(tapes);
-        self.dump_tuples(false)
+        self.dump_tuples(scx, false)
     }
 
     /// `grow_memtuples`: double the array while it's under half the
@@ -836,7 +857,7 @@ impl Tuplesort {
 
     /// `dumptuples`: past memory (or at the end, `all`), sort the rows
     /// held and write them to the current tape as one run.
-    fn dump_tuples(&mut self, all: bool) -> Result<()> {
+    fn dump_tuples(&mut self, scx: Option<&dyn SupportCx>, all: bool) -> Result<()> {
         if self.tuples.len() < self.memtupsize && !self.lackmem() && !all {
             return Ok(());
         }
@@ -849,7 +870,7 @@ impl Tuplesort {
         }
         tapes.current_run += 1;
         let mut v = take(&mut self.tuples);
-        self.sort_memtuples(&mut v)?;
+        self.sort_memtuples(scx, &mut v)?;
         let tapes = self.tapes.as_mut().unwrap();
         let f = &mut tapes.outputs[tapes.dest];
         for t in &v {
@@ -863,17 +884,17 @@ impl Tuplesort {
         Ok(())
     }
 
-    fn make_bounded_heap(&mut self) -> Result<()> {
+    fn make_bounded_heap(&mut self, scx: Option<&dyn SupportCx>) -> Result<()> {
         let bound = self.bound.unwrap();
         self.cmp.reversed = true;
         let all = take(&mut self.tuples);
         let mut heap = Vec::with_capacity(bound);
         for t in all {
             if heap.len() < bound {
-                self.cmp.heap_insert(&mut heap, t)?;
-            } else if self.cmp.cmp(&t, &heap[0])? == Ordering::Greater {
+                self.cmp.heap_insert(scx, &mut heap, t)?;
+            } else if self.cmp.cmp(scx, &t, &heap[0])? == Ordering::Greater {
                 self.avail += self.tuplen(&heap[0].row);
-                self.cmp.heap_replace_top(&mut heap, t)?;
+                self.cmp.heap_replace_top(scx, &mut heap, t)?;
             } else {
                 self.avail += self.tuplen(&t.row);
             }
@@ -884,23 +905,23 @@ impl Tuplesort {
     }
 
     /// `tuplesort_sort_memtuples`.
-    fn sort_memtuples(&self, v: &mut [SortTuple]) -> Result<()> {
+    fn sort_memtuples(&self, scx: Option<&dyn SupportCx>, v: &mut [SortTuple]) -> Result<()> {
         if v.len() > 1 {
             if v.len() >= QSORT_THRESHOLD && self.lead != Lead::Full {
-                self.radix_sort_tuple(v)?;
+                self.radix_sort_tuple(scx, v)?;
             } else {
-                self.cmp.qsort(v)?;
+                self.cmp.qsort(scx, v)?;
             }
         }
         Ok(())
     }
 
     /// `tuplesort_performsort`.
-    pub(crate) fn perform(&mut self) -> Result<()> {
+    pub(crate) fn perform(&mut self, scx: Option<&dyn SupportCx>) -> Result<()> {
         self.max_mem = self.max_mem.max(self.allowed - self.avail);
         if self.tapes.is_some() {
-            self.dump_tuples(true)?;
-            return self.merge_runs();
+            self.dump_tuples(scx, true)?;
+            return self.merge_runs(scx);
         }
         let mut v = take(&mut self.tuples);
         self.top_n = self.heap;
@@ -911,13 +932,13 @@ impl Tuplesort {
                 let top = take(&mut v[0]);
                 n -= 1;
                 let last = take(&mut v[n]);
-                self.cmp.heap_replace_top(&mut v[..n], last)?;
+                self.cmp.heap_replace_top(scx, &mut v[..n], last)?;
                 v[n] = top;
             }
             self.cmp.reversed = false;
             self.heap = false;
         } else {
-            self.sort_memtuples(&mut v)?;
+            self.sort_memtuples(scx, &mut v)?;
         }
         self.out = Out::Mem(v.into_iter());
         Ok(())
@@ -927,7 +948,7 @@ impl Tuplesort {
     /// each input tape holds one run; those merge as rows are read.
     // matches src/backend/utils/sort/tuplesort.c mergeruns, mergeonerun,
     // beginmerge, tuplesort_heap_delete_top
-    fn merge_runs(&mut self) -> Result<()> {
+    fn merge_runs(&mut self, scx: Option<&dyn SupportCx>) -> Result<()> {
         // the tapes hold no abbreviated keys
         if matches!(self.lead, Lead::Abbrev(_)) {
             self.lead = Lead::Full;
@@ -944,21 +965,21 @@ impl Tuplesort {
                     f.rewind()?;
                 }
                 if tapes.n_input_runs <= tapes.inputs.len() && !self.random_access {
-                    let heap = self.begin_merge(&mut tapes)?;
+                    let heap = self.begin_merge(scx, &mut tapes)?;
                     self.out = Out::Merge(heap);
                     self.tapes = Some(tapes);
                     return Ok(());
                 }
             }
             tapes.select_new_tape()?;
-            let mut heap = self.begin_merge(&mut tapes)?;
+            let mut heap = self.begin_merge(scx, &mut tapes)?;
             while !heap.is_empty() {
                 let i = heap[0].src;
                 spill::write_row(&mut tapes.outputs[tapes.dest], &[], &heap[0].row)?;
                 match read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)? {
-                    Some(t) => self.cmp.heap_replace_top(&mut heap, t)?,
+                    Some(t) => self.cmp.heap_replace_top(scx, &mut heap, t)?,
                     None => {
-                        self.cmp.heap_delete_top(&mut heap)?;
+                        self.cmp.heap_delete_top(scx, &mut heap)?;
                         tapes.n_input_runs -= 1;
                     }
                 }
@@ -981,19 +1002,23 @@ impl Tuplesort {
     }
 
     /// `beginmerge`: a heap of the first tuple of each active input.
-    fn begin_merge(&self, tapes: &mut Tapes) -> Result<Vec<SortTuple>> {
+    fn begin_merge(
+        &self,
+        scx: Option<&dyn SupportCx>,
+        tapes: &mut Tapes,
+    ) -> Result<Vec<SortTuple>> {
         let active = tapes.inputs.len().min(tapes.n_input_runs);
         let mut heap = Vec::with_capacity(active);
         for i in 0..active {
             if let Some(t) = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)? {
-                self.cmp.heap_insert(&mut heap, t)?;
+                self.cmp.heap_insert(scx, &mut heap, t)?;
             }
         }
         Ok(heap)
     }
 
     /// `tuplesort_gettupleslot` (forward only).
-    pub(crate) fn next(&mut self) -> Result<Option<Row>> {
+    pub(crate) fn next(&mut self, scx: Option<&dyn SupportCx>) -> Result<Option<Row>> {
         match &mut self.out {
             Out::Pending => Ok(None),
             Out::Mem(it) => Ok(it.next().map(|t| t.row)),
@@ -1010,8 +1035,8 @@ impl Tuplesort {
                 let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
                 let top = take(&mut heap[0]);
                 match next {
-                    Some(t) => self.cmp.heap_replace_top(heap, t)?,
-                    None => self.cmp.heap_delete_top(heap)?,
+                    Some(t) => self.cmp.heap_replace_top(scx, heap, t)?,
+                    None => self.cmp.heap_delete_top(scx, heap)?,
                 }
                 Ok(Some(top.row))
             }
@@ -1019,10 +1044,10 @@ impl Tuplesort {
     }
 
     /// `tuplesort_performsort`, then all rows in order.
-    pub(crate) fn finish(&mut self) -> Result<Vec<Row>> {
-        self.perform()?;
+    pub(crate) fn finish(&mut self, scx: Option<&dyn SupportCx>) -> Result<Vec<Row>> {
+        self.perform(scx)?;
         let mut v = Vec::new();
-        while let Some(r) = self.next()? {
+        while let Some(r) = self.next(scx)? {
             v.push(r);
         }
         Ok(v)
@@ -1065,7 +1090,7 @@ impl Tuplesort {
 
     /// `radix_sort_tuple`: NULLs apart (branchless cyclic permutation),
     /// then radix sort the rest.
-    fn radix_sort_tuple(&self, data: &mut [SortTuple]) -> Result<()> {
+    fn radix_sort_tuple(&self, scx: Option<&dyn SupportCx>, data: &mut [SortTuple]) -> Result<()> {
         let n = data.len();
         let nulls_first = self.cmp.keys[0].0.nulls_first;
         let mut d1 = 0;
@@ -1094,14 +1119,14 @@ impl Tuplesort {
             (b, a)
         };
         if !self.only_key() && nulls.len() > 1 {
-            self.cmp.qsort(nulls)?;
+            self.cmp.qsort(scx, nulls)?;
         }
         if not_nulls.len() < QSORT_THRESHOLD {
-            self.cmp.qsort(not_nulls)?;
+            self.cmp.qsort(scx, not_nulls)?;
         } else {
             for i in 1..not_nulls.len() {
-                if self.cmp.cmp(&not_nulls[i - 1], &not_nulls[i])? == Ordering::Greater {
-                    return self.radix_sort_recursive(not_nulls, 0);
+                if self.cmp.cmp(scx, &not_nulls[i - 1], &not_nulls[i])? == Ordering::Greater {
+                    return self.radix_sort_recursive(scx, not_nulls, 0);
                 }
             }
         }
@@ -1110,7 +1135,12 @@ impl Tuplesort {
 
     /// `radix_sort_recursive` (after ska_byte_sort): one byte of the
     /// normalized `datum1` per level, MSB first.
-    fn radix_sort_recursive(&self, v: &mut [SortTuple], level: usize) -> Result<()> {
+    fn radix_sort_recursive(
+        &self,
+        scx: Option<&dyn SupportCx>,
+        v: &mut [SortTuple],
+        level: usize,
+    ) -> Result<()> {
         let byte = |d: u64, level: usize| (d >> ((7 - level) * 8)) as u8;
         let mut offset = [0usize; 256];
         let mut next_offset = [0usize; 256];
@@ -1168,12 +1198,12 @@ impl Tuplesort {
             if part.len() > 1 {
                 if next_level < 8 {
                     if part.len() < QSORT_THRESHOLD {
-                        self.cmp.qsort(part)?;
+                        self.cmp.qsort(scx, part)?;
                     } else {
-                        self.radix_sort_recursive(part, next_level)?;
+                        self.radix_sort_recursive(scx, part, next_level)?;
                     }
                 } else if !self.only_key() {
-                    self.cmp.qsort(part)?;
+                    self.cmp.qsort(scx, part)?;
                 }
             }
             start = end;
@@ -1183,12 +1213,16 @@ impl Tuplesort {
 }
 
 /// Sort `rows` on `keys` the way stock's tuplesort does.
-pub(crate) fn sort_rows(rows: Vec<Row>, keys: &[(SortKey, Support)]) -> Result<Vec<Row>> {
+pub(crate) fn sort_rows(
+    rows: Vec<Row>,
+    keys: &[(SortKey, Support)],
+    scx: Option<&dyn SupportCx>,
+) -> Result<Vec<Row>> {
     let mut s = Tuplesort::new(keys);
     for r in rows {
-        s.put(r)?;
+        s.put(scx, r)?;
     }
-    s.finish()
+    s.finish(scx)
 }
 
 #[cfg(test)]
@@ -1249,11 +1283,11 @@ mod tests {
                         let mut s = Tuplesort::new(&keys);
                         s.set_bound(bound);
                         for r in &rows {
-                            s.put(r.clone()).unwrap();
+                            s.put(None, r.clone()).unwrap();
                         }
-                        let got = s.finish().unwrap();
+                        let got = s.finish(None).unwrap();
                         let mut want = rows.clone();
-                        want.sort_by(|a, b| compare(&keys, a, b).unwrap());
+                        want.sort_by(|a, b| compare(None, &keys, a, b).unwrap());
                         want.truncate(bound.map_or(n, |b| (b as usize).max(1)));
                         let k =
                             |r: &Row| keys.iter().map(|k| r[k.0.col].clone()).collect::<Vec<_>>();
@@ -1312,22 +1346,22 @@ mod tests {
                 let spill = super::spill::Spill::for_test(space.clone());
                 let mut s = Tuplesort::with_mem(&keys, 64 * 1024, Some(spill), false);
                 for r in &rows {
-                    s.put(r.clone()).unwrap();
+                    s.put(None, r.clone()).unwrap();
                 }
-                let got = s.finish().unwrap();
+                let got = s.finish(None).unwrap();
                 assert_eq!(s.stats().0, "external merge");
                 let spill = super::spill::Spill::for_test(space.clone());
                 let mut r = Tuplesort::with_mem(&keys, 64 * 1024, Some(spill), false);
                 r.random_access = true;
                 for row in &rows {
-                    r.put(row.clone()).unwrap();
+                    r.put(None, row.clone()).unwrap();
                 }
-                assert_eq!(r.finish().unwrap(), got);
+                assert_eq!(r.finish(None).unwrap(), got);
                 assert_eq!(r.stats().0, "external sort");
                 drop(r);
                 assert!(space.used() > 0);
                 let mut want = rows.clone();
-                want.sort_by(|a, b| compare(&keys, a, b).unwrap());
+                want.sort_by(|a, b| compare(None, &keys, a, b).unwrap());
                 assert_eq!(got, want, "n={n}");
                 drop(s);
                 assert_eq!(space.used(), 0);

@@ -201,13 +201,50 @@ pub mod typoid {
 /// opclass's comparison (`BTORDER_PROC`) or a hash opclass's function
 /// resolves to once its type is known.
 #[derive(Clone)]
-pub struct Support(SupportFn, Option<Builtin>);
+pub struct Support(SupportFn, Option<Builtin>, Option<Oid>);
+
+/// Runs a SQL-visible function (fmgr's `FunctionCallInvoke` on a support
+/// proc written in SQL or a procedural language), for the executor to pass
+/// to [`Support::call_cx`] and [`Support::compare_cx`].
+pub trait SupportCx {
+    fn call_proc(&self, proc: Oid, args: &[Datum]) -> Result<Datum>;
+}
 
 type SupportFn = Arc<dyn Fn(&[Datum]) -> Result<Datum> + Send + Sync>;
 
 impl Support {
     pub fn new(f: impl Fn(&[Datum]) -> Result<Datum> + Send + Sync + 'static) -> Support {
-        Support(Arc::new(f), None)
+        Support(Arc::new(f), None, None)
+    }
+    /// A user-defined support function `proc`: needs a [`SupportCx`] (comparison_shim
+    /// in sortsupport.c); [`Support::call`] without one errors.
+    pub fn proc(proc: Oid) -> Support {
+        Support::new(move |_| {
+            Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "function %u cannot be called here", proc
+            ))
+        })
+        .with_proc(proc)
+    }
+    fn with_proc(mut self, p: Oid) -> Support {
+        self.2 = Some(p);
+        self
+    }
+    /// [`Support::call`] with a context to run a [`Support::proc`] in.
+    pub fn call_cx(&self, cx: Option<&dyn SupportCx>, args: &[Datum]) -> Result<Datum> {
+        match (self.2, cx) {
+            (Some(p), Some(cx)) => cx.call_proc(p, args),
+            _ => (self.0)(args),
+        }
+    }
+    /// [`Support::compare`] with a context.
+    pub fn compare_cx(&self, cx: Option<&dyn SupportCx>, a: &Datum, b: &Datum) -> Result<i32> {
+        Ok(self.call_cx(cx, &[a.clone(), b.clone()])?.as_i32())
+    }
+    /// Whether this is a [`Support::proc`].
+    pub fn is_proc(&self) -> bool {
+        self.2.is_some()
     }
     /// A two-argument comparison returning int4.
     pub fn cmp(f: impl Fn(&Datum, &Datum) -> Result<i32> + Send + Sync + 'static) -> Support {
@@ -229,7 +266,7 @@ impl Support {
 
 impl From<Builtin> for Support {
     fn from(f: Builtin) -> Support {
-        Support(Arc::new(f), Some(f))
+        Support(Arc::new(f), Some(f), None)
     }
 }
 

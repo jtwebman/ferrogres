@@ -512,7 +512,7 @@ fn read_rows(
             r
         })
         .collect();
-    for mut r in crate::exec::sort::sort_rows(rows, &keys)? {
+    for mut r in crate::exec::sort::sort_rows(rows, &keys, None)? {
         let n = r.pop().flatten().map_or(0, |d| d.as_i64()) as usize;
         dead.push(Scanned::Live(tups[n].take().unwrap(), r));
     }

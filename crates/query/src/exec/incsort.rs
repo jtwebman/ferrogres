@@ -83,8 +83,8 @@ impl IncSort {
     }
 
     /// `isCurrentGroup`: `tuple` equals `pivot` on the presorted keys.
-    fn is_current_group(&self, pivot: &Row, tuple: &Row) -> Result<bool> {
-        Ok(compare(&self.keys[..self.presorted], pivot, tuple)? == Ordering::Equal)
+    fn is_current_group(&self, pivot: &Row, tuple: &Row, cx: &ExecCx) -> Result<bool> {
+        Ok(compare(Some(cx), &self.keys[..self.presorted], pivot, tuple)? == Ordering::Equal)
     }
 
     /// A sort of `keys` like `tuplesort_begin_heap(..., work_mem, ...)`.
@@ -98,13 +98,13 @@ impl IncSort {
     }
 
     /// The next row of a sort being read.
-    fn read(sort: &mut Option<Tuplesort>) -> Result<Option<Row>> {
-        sort.as_mut().map_or(Ok(None), Tuplesort::next)
+    fn read(sort: &mut Option<Tuplesort>, cx: &ExecCx) -> Result<Option<Row>> {
+        sort.as_mut().map_or(Ok(None), |s| s.next(Some(cx)))
     }
 
     /// `tuplesort_performsort` plus `instrumentSortedGroup`.
     fn perform(&mut self, mut sort: Tuplesort, prefix: bool, cx: &ExecCx) -> Result<Tuplesort> {
-        sort.perform()?;
+        sort.perform(Some(cx))?;
         // tuplesort_updatemax: disk space outranks memory
         let (name, disk, kb) = sort.stats();
         let max = if prefix {
@@ -169,15 +169,16 @@ impl IncSort {
             if n == 0
                 && let Some(t) = &self.transfer
             {
-                sort.put(t.clone())?;
+                sort.put(Some(cx), t.clone())?;
                 self.group_pivot = Some(t.clone());
             } else {
-                let t = Self::read(&mut self.full_out)?.expect("full sort rows");
+                let t = Self::read(&mut self.full_out, cx)?.expect("full sort rows");
                 let pivot = self.group_pivot.get_or_insert_with(|| t.clone());
-                let same = compare(&self.keys[..self.presorted], pivot, &t)? == Ordering::Equal;
+                let same =
+                    compare(Some(cx), &self.keys[..self.presorted], pivot, &t)? == Ordering::Equal;
                 self.transfer = Some(t.clone());
                 if same {
-                    sort.put(t)?;
+                    sort.put(Some(cx), t)?;
                 } else {
                     self.group_pivot = None;
                     break;
@@ -204,9 +205,9 @@ impl IncSort {
         let mut n: i64 = 0;
         if matches!(self.status, Status::ReadFull | Status::ReadPrefix) {
             let r = if self.status == Status::ReadFull {
-                Self::read(&mut self.full_out)?
+                Self::read(&mut self.full_out, cx)?
             } else {
-                Self::read(&mut self.prefix_out)?
+                Self::read(&mut self.prefix_out, cx)?
             };
             if r.is_some() || self.outer_done {
                 return Ok(r);
@@ -229,7 +230,7 @@ impl IncSort {
                 None => MIN_GROUP_SIZE,
             };
             if let Some(p) = &self.group_pivot {
-                sort.put(p.clone())?;
+                sort.put(Some(cx), p.clone())?;
                 n += 1;
                 if n != min_group {
                     self.group_pivot = None;
@@ -247,9 +248,9 @@ impl IncSort {
                     if n == min_group {
                         self.group_pivot = Some(row.clone());
                     }
-                    sort.put(row)?;
-                } else if self.is_current_group(self.group_pivot.as_ref().unwrap(), &row)? {
-                    sort.put(row)?;
+                    sort.put(Some(cx), row)?;
+                } else if self.is_current_group(self.group_pivot.as_ref().unwrap(), &row, cx)? {
+                    sort.put(Some(cx), row)?;
                     n += 1;
                 } else {
                     self.group_pivot = Some(row);
@@ -282,8 +283,8 @@ impl IncSort {
                     self.outer_done = true;
                     break;
                 };
-                if self.is_current_group(&pivot, &row)? {
-                    sort.put(row)?;
+                if self.is_current_group(&pivot, &row, cx)? {
+                    sort.put(Some(cx), row)?;
                     n += 1;
                 } else {
                     self.group_pivot = Some(row);
@@ -295,9 +296,9 @@ impl IncSort {
             self.add_bound_done(n);
         }
         if self.status == Status::ReadFull {
-            Self::read(&mut self.full_out)
+            Self::read(&mut self.full_out, cx)
         } else {
-            Self::read(&mut self.prefix_out)
+            Self::read(&mut self.prefix_out, cx)
         }
     }
 }
