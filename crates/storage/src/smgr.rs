@@ -131,7 +131,8 @@ fn fsync_error(path: &str, e: &io::Error) -> PgError {
     report!(Panic, code, "could not fsync file \"%s\": %m", path, m)
 }
 
-/// `max_files_per_process`: how many files [`Smgr`] keeps open.
+/// `max_files_per_process`'s default: how many files [`Smgr`] keeps
+/// open ([`Smgr::set_max_files`]).
 const MAX_FILES: usize = 1000;
 
 /// Files kept open for reuse, by path (fd.c's VFD cache, which md.c's
@@ -142,6 +143,8 @@ const MAX_FILES: usize = 1000;
 struct Fds {
     files: HashMap<String, (Arc<File>, u64)>,
     clock: u64,
+    /// At most this many kept open.
+    max: usize,
 }
 
 impl Fds {
@@ -185,11 +188,21 @@ impl Smgr {
     pub fn new(root: impl Into<PathBuf>) -> Smgr {
         Smgr {
             root: root.into(),
-            fds: Arc::default(),
+            fds: Arc::new(Mutex::new(Fds {
+                max: MAX_FILES,
+                ..Default::default()
+            })),
             fault: Arc::default(),
             full_switch: Arc::default(),
             stopped: Arc::default(),
         }
+    }
+
+    /// `max_files_per_process`: keep at most `n` files open.
+    pub fn set_max_files(&self, n: usize) {
+        let mut fds = self.fds();
+        fds.max = n.max(1);
+        while fds.files.len() > fds.max && fds.release_lru() {}
     }
 
     /// Tests: while file `switch` exists, writes that need new disk space
@@ -273,7 +286,7 @@ impl Smgr {
                 r => break Arc::new(r?),
             }
         };
-        while fds.files.len() >= MAX_FILES && fds.release_lru() {}
+        while fds.files.len() >= fds.max && fds.release_lru() {}
         fds.files.insert(path.to_string(), (f.clone(), now));
         Ok(f)
     }

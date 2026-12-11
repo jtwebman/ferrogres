@@ -18620,6 +18620,39 @@ fn connection_flood() {
     assert!(!t.contains("panicked"), "{t}");
 }
 
+/// P9-9: max_files_per_process bounds the relation file cache: 300 tables
+/// written and read with the setting at 64 leave the server well under
+/// 300 open files, and every row is still there.
+#[test]
+fn max_files_per_process_fd_cache() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    reconfigure_logged(&bin, &mut s, false, "max_files_per_process = 64\n");
+    let pid = s.child.as_ref().unwrap().id();
+    let out = s.psql(&[
+        "-At",
+        "-c",
+        "do $$ begin for i in 1..300 loop \
+         execute format('create table f%s (x int); insert into f%s values (%s)', i, i, i); \
+         end loop; end $$",
+        "-c",
+        "create function sumall() returns bigint language plpgsql as $$ \
+         declare t bigint := 0; n bigint; begin for i in 1..300 loop \
+         execute format('select sum(x) from f%s', i) into n; t := t + n; \
+         end loop; return t; end $$",
+        "-c",
+        "checkpoint",
+        "-c",
+        "select sumall()",
+    ]);
+    assert_eq!(out, "DO\nCREATE FUNCTION\nCHECKPOINT\n45150\n");
+    let (_, fds) = thread_fd_count(pid);
+    assert!(fds < 64 + 80, "{fds} open files");
+}
+
 /// P9-18: pg_ctl stop -m smart waits for the clients (new ones are
 /// refused meanwhile), fast ends their sessions, immediate skips the
 /// shutdown checkpoint (the next start recovers, committed rows kept).
