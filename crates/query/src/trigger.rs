@@ -1221,6 +1221,7 @@ impl RelTriggers {
                 event,
                 relname: &self.rel.relname,
                 relid: self.rel.oid,
+                rowtype: self.rel.reltype,
                 schema: cat
                     .namespace(self.rel.relnamespace)
                     .map_or("", |n| n.nspname.as_str()),

@@ -285,3 +285,7 @@ SELECT * FROM test1;
 BEGIN;
 DO $$ commit $$ LANGUAGE testpl;
 ROLLBACK;
+-- records keep the descriptor they were made with (expanded records):
+-- anonymous_record, records_compatible, deform_like
+CREATE TYPE kept_pair AS (x int, y text);
+DO $$ kept_record kept_pair $$ LANGUAGE testpl;

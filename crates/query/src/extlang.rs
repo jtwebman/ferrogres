@@ -246,6 +246,7 @@ impl ProcLanguage for ExtLanguage {
             event: t.event,
             relname: &t.rel.relname,
             relid: t.rel.oid,
+            rowtype: t.rel.reltype,
             schema,
             columns: &columns,
             old: t.old.as_deref().map(ext::host::opt_datums),

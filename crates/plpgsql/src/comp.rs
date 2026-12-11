@@ -65,23 +65,6 @@ impl Options {
             extra_errors: extra_checks(g("plpgsql.extra_errors").as_deref()),
         }
     }
-
-    pub fn from_guc(g: &dyn query::GucCell) -> Options {
-        let g = g.guc();
-        Options {
-            resolve: match g.get("plpgsql.variable_conflict").as_deref() {
-                Some("use_variable") => Resolve::Variable,
-                Some("use_column") => Resolve::Column,
-                _ => Resolve::Error,
-            },
-            print_strict_params: matches!(
-                g.get("plpgsql.print_strict_params").as_deref(),
-                Some("on" | "true")
-            ),
-            extra_warnings: extra_checks(g.get("plpgsql.extra_warnings").as_deref()),
-            extra_errors: extra_checks(g.get("plpgsql.extra_errors").as_deref()),
-        }
-    }
 }
 
 pub fn is_polymorphic(t: Oid) -> bool {
