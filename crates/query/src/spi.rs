@@ -633,6 +633,7 @@ impl<'a> Spi<'a> {
                 "transaction control needs a server"
             ));
         };
+        self.with_ctx_nosnap(crate::portalcmds::hold_pinned)?;
         if commit && s.has_on_commit() {
             // PreCommit: deferred triggers, holdable cursors, ON COMMIT.
             if let Some(c) = self.with_ctx(crate::utility::pre_commit)? {
@@ -1198,6 +1199,31 @@ impl<'a> Spi<'a> {
             portalname: Some(name.into()),
         };
         self.with_ctx_nosnap(|ctx| crate::portalcmds::close(&c, ctx).map(drop))
+    }
+
+    /// `PinPortal` / `UnpinPortal` of cursor `name` ([`Spi::end_transaction`]
+    /// holds it).
+    pub fn cursor_pin(&self, name: &str, pin: bool) -> Result<()> {
+        self.with_ctx_nosnap(|ctx| crate::portalcmds::pin(ctx, name, pin))
+    }
+
+    /// Where this one is in its transaction (the snapshot, whether one was
+    /// taken since [`Spi::end_transaction`], the isolation's): for a later
+    /// `Spi` of the same call to go on from ([`Spi::resume`]).
+    pub(crate) fn xact_state(&self) -> (Snapshot, bool, bool) {
+        (
+            self.snapshot.borrow().clone(),
+            self.snapshot_set.get(),
+            self.xact_snapshot.get(),
+        )
+    }
+
+    /// Go on from [`Spi::xact_state`] (a transaction the caller's started).
+    pub(crate) fn resume(&self, st: &(Snapshot, bool, bool)) {
+        *self.snapshot.borrow_mut() = st.0.clone();
+        self.snapshot_set.set(st.1);
+        self.xact_snapshot.set(st.2);
+        self.fresh.set(false);
     }
 
     /// `HoldPinnedPortals` for a cursor loop's cursor before COMMIT or

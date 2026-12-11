@@ -74,3 +74,43 @@ CREATE FUNCTION raise_full(msg text, detail text = NULL, hint text = NULL, state
 CREATE FUNCTION nested_error_raise() RETURNS text AS 'error boom' LANGUAGE testpl;
 CREATE FUNCTION nested_error_2() RETURNS text AS 'query SELECT nested_error_raise()' LANGUAGE testpl;
 CREATE FUNCTION nested_error_1() RETURNS text AS 'query SELECT nested_error_2()' LANGUAGE testpl;
+
+-- plpython_transaction / plpgsql_transaction: COMMIT and ROLLBACK
+CREATE TABLE test1 (a int, b text);
+CREATE TABLE test2 (x int);
+INSERT INTO test2 VALUES (0), (1), (2), (3), (4);
+CREATE PROCEDURE transaction_test1() AS $$
+query INSERT INTO test1 (a) VALUES (0)
+commit
+query INSERT INTO test1 (a) VALUES (1)
+rollback
+query INSERT INTO test1 (a) VALUES (2)
+commit
+query INSERT INTO test1 (a) VALUES (3)
+rollback
+$$ LANGUAGE testpl;
+CREATE FUNCTION transaction_test2() RETURNS int AS $$
+query INSERT INTO test1 (a) VALUES (0)
+commit
+$$ LANGUAGE testpl;
+CREATE FUNCTION transaction_test3() RETURNS int AS 'plan CALL transaction_test1()' LANGUAGE testpl;
+CREATE FUNCTION transaction_test4() RETURNS int AS 'query DO LANGUAGE testpl $x$ commit $x$' LANGUAGE testpl;
+CREATE PROCEDURE transaction_test5() AS 'plan CALL transaction_test1()' LANGUAGE testpl;
+CREATE PROCEDURE transaction_test6() AS 'query CALL transaction_test1()' LANGUAGE testpl;
+CREATE PROCEDURE transaction_subxact() AS 'subxact_commit' LANGUAGE testpl;
+CREATE PROCEDURE transaction_chain() AS $$
+rollback
+query SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+query INSERT INTO test1 VALUES (1, current_setting('transaction_isolation'))
+commit and chain
+query INSERT INTO test1 VALUES (2, current_setting('transaction_isolation'))
+rollback and chain
+query INSERT INTO test1 VALUES (3, current_setting('transaction_isolation'))
+commit
+query INSERT INTO test1 VALUES (4, current_setting('transaction_isolation'))
+$$ LANGUAGE testpl;
+CREATE PROCEDURE cursor_loop_commit() AS 'cursor_loop commit SELECT * FROM test2 ORDER BY x ;; INSERT INTO test1 (a) VALUES ($1)' LANGUAGE testpl;
+CREATE PROCEDURE cursor_loop_error() AS 'cursor_loop commit SELECT * FROM test2 ORDER BY x ;; INSERT INTO test1 (a) VALUES (12/($1-2))' LANGUAGE testpl;
+CREATE PROCEDURE cursor_loop_rollback() AS 'cursor_loop rollback SELECT * FROM test2 ORDER BY x ;; INSERT INTO test1 (a) VALUES ($1)' LANGUAGE testpl;
+CREATE PROCEDURE cursor_loop_alternate() AS 'cursor_loop alternate SELECT * FROM test2 ORDER BY x ;; INSERT INTO test1 (a) VALUES ($1)' LANGUAGE testpl;
+CREATE PROCEDURE cursor_loop_dml() AS 'cursor_loop commit UPDATE test2 SET x = x RETURNING x ;; SELECT $1' LANGUAGE testpl;

@@ -125,7 +125,8 @@ impl ProcLanguage for ExtLanguage {
         let p = proc(cat, f.funcid)?;
         let lang = self.handler(cat)?;
         let view = proc_view(cat, p);
-        let ecx = ExtCx::language(cx, f.funcid, f.argtypes, f.rettype);
+        let mut ecx = ExtCx::language(cx, f.funcid, f.argtypes, f.rettype);
+        ecx.set_nonatomic(f.nonatomic);
         let r = lang.call(&ecx, &view, &ext::host::opt_datums(&args));
         let r = finish(&ecx, r)?;
         if view.rettype == VOID && !view.procedure {
@@ -153,7 +154,7 @@ impl ProcLanguage for ExtLanguage {
         &self,
         ctx: &QueryCtx,
         cat: &CatalogSnapshot,
-        _sql: &str,
+        sql: &str,
         funcid: Oid,
     ) -> Result<()> {
         let l = self.language(cat)?;
@@ -166,12 +167,13 @@ impl ProcLanguage for ExtLanguage {
         let view = proc_view(cat, proc(cat, funcid)?);
         let spi = Spi::from_ctx(ctx);
         let io = spi.io(cat);
-        let ecx = ExtCx::statement(ctx, &io, funcid);
+        let mut ecx = ExtCx::statement(ctx, &io, funcid);
+        ecx.set_sql(sql);
         let r = v.validate(&ecx, &view);
         finish(&ecx, r)
     }
 
-    fn inline(&self, ctx: &QueryCtx, _sql: &str, source: &str) -> Result<()> {
+    fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()> {
         let cat = ctx.catalog;
         let l = self.language(cat)?;
         let lang = entry(cat, l.laninline).ok_or_else(|| {
@@ -182,7 +184,9 @@ impl ProcLanguage for ExtLanguage {
         })?;
         let spi = Spi::from_ctx(ctx);
         let io = spi.io(cat);
-        let ecx = ExtCx::statement(ctx, &io, 0);
+        let mut ecx = ExtCx::statement(ctx, &io, 0);
+        ecx.set_sql(sql);
+        ecx.set_nonatomic(ctx.session.nonatomic.get());
         let r = lang.inline(&ecx, source);
         finish(&ecx, r)
     }

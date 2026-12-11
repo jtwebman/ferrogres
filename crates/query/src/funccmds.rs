@@ -142,6 +142,44 @@ pub(crate) struct ExtCx<'a, 'b> {
     /// [`ext::Cx::cast`]'s compiled casts, by from, to and typmod
     /// (`get_cast_hashentry`; `None`: no work).
     casts: std::cell::RefCell<CastCache>,
+    /// The call may end the transaction (a CALL or DO outside a block:
+    /// `!CallContext.atomic`).
+    nonatomic: bool,
+    /// The statement a DO block or validator runs for (CREATE FUNCTION,
+    /// DO), for [`ext::Cx::parse_error_transpose`].
+    sql: Option<&'a str>,
+    /// [`crate::Session::xact_gen`] when the call started, and once a
+    /// transaction ended under it, where the last query runner of the
+    /// current one left off ([`ExtSpi`]).
+    born: u64,
+    xact: std::cell::RefCell<Option<(u64, XactState)>>,
+}
+
+type XactState = (storage::Snapshot, bool, bool);
+
+/// A query runner of an [`ExtCx`]: once the call ended a transaction
+/// (or a procedure it called did), each goes on where the last one left
+/// off in the new transaction ([`crate::spi::Spi::resume`]).
+struct ExtSpi<'c, 'b> {
+    spi: crate::spi::Spi<'b>,
+    state: &'c std::cell::RefCell<Option<(u64, XactState)>>,
+    born: u64,
+}
+
+impl<'b> std::ops::Deref for ExtSpi<'_, 'b> {
+    type Target = crate::spi::Spi<'b>;
+    fn deref(&self) -> &Self::Target {
+        &self.spi
+    }
+}
+
+impl Drop for ExtSpi<'_, '_> {
+    fn drop(&mut self) {
+        let g = self.spi.session().xact_gen.get();
+        if g != self.born {
+            *self.state.borrow_mut() = Some((g, self.spi.xact_state()));
+        }
+    }
 }
 
 type CastCache =
@@ -289,6 +327,39 @@ fn describe(
     plan
 }
 
+/// The analyzer's context for catalog lookups with `io`'s search path.
+fn analyze_cx<'c>(io: &'c crate::exec::typeio::IoCx) -> Cx<'c> {
+    Cx {
+        cat: io.cat,
+        sp: io.sp,
+        sql: "",
+        dt: io.dt,
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    }
+}
+
+/// `RangeVarGetRelid(makeRangeVarFromNameList(names), NoLock, false)`.
+fn range_var_relid(io: &crate::exec::typeio::IoCx, names: &[&str]) -> Result<Oid> {
+    let (catname, schema, rel) = match *names {
+        [r] => (None, None, r),
+        [s, r] => (None, Some(s), r),
+        [c, s, r] => (Some(c), Some(s), r),
+        _ => {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "improper qualified name (too many dotted names): %s",
+                names.join(".")
+            ));
+        }
+    };
+    Ok(io
+        .cat
+        .range_var_get_relid(io.sp, catname, schema, rel, false)?
+        .expect("missing_ok is false"))
+}
+
 /// An [`ext::lang::Resolver`] as the analyzer's hooks; the parameter types
 /// it handed out, by id.
 struct ResolverHooks<'r> {
@@ -379,7 +450,23 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             ctx: None,
             subxacts: Default::default(),
             casts: Default::default(),
+            nonatomic: false,
+            sql: None,
+            born: io
+                .and_then(|io| io.env)
+                .map_or(0, |e| e.session.xact_gen.get()),
+            xact: Default::default(),
         }
+    }
+
+    /// The call may end the transaction (`!atomic`).
+    pub fn set_nonatomic(&mut self, nonatomic: bool) {
+        self.nonatomic = nonatomic;
+    }
+
+    /// The statement the DO block or validated function came in.
+    pub fn set_sql(&mut self, sql: &'a str) {
+        self.sql = Some(sql);
     }
 
     /// For a call of function `funcid` in a procedural language on the
@@ -497,23 +584,40 @@ impl<'a, 'b> ExtCx<'a, 'b> {
 
     /// The query runner: the executor's snapshot where there is one, else
     /// (read-only only) the transaction's.
-    fn spi(&self, read_only: bool) -> Result<crate::spi::Spi<'b>> {
+    fn spi(&self, read_only: bool) -> Result<ExtSpi<'_, 'b>> {
         use crate::spi::Spi;
-        if let Some(ctx) = self.ctx {
+        let s = if let Some(ctx) = self.ctx {
             let mut s = Spi::from_ctx(ctx);
             s.readonly_func = read_only;
-            return Ok(s);
+            s
+        } else {
+            match self.exec {
+                Some(cx) => Spi::from_exec(cx, read_only),
+                None if read_only => Spi::from_io(self.io()?),
+                None => None,
+            }
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
+            })?
+        };
+        let g = s.session().xact_gen.get();
+        if g != self.born {
+            match &*self.xact.borrow() {
+                Some((x, st)) if *x == g => s.resume(st),
+                // a procedure it called ended it
+                _ => {
+                    s.refresh_settings();
+                    s.resume(&(s.xact.snapshot(), true, s.xact_snapshot.get()));
+                }
+            }
         }
-        match self.exec {
-            Some(cx) => Spi::from_exec(cx, read_only),
-            None if read_only => Spi::from_io(self.io()?),
-            None => None,
-        }
-        .ok_or_else(|| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "function needs a session but has none"
-            )
+        Ok(ExtSpi {
+            spi: s,
+            state: &self.xact,
+            born: self.born,
         })
     }
 
@@ -730,16 +834,137 @@ impl ext::Cx for ExtCx<'_, '_> {
         let Some(io) = self.io else {
             return "???".into();
         };
-        let acx = Cx {
-            cat: io.cat,
-            sp: io.sp,
-            sql: "",
-            dt: io.dt,
-            params: None,
-            warnings: Default::default(),
-            opened: Default::default(),
+        crate::analyze::format_type_with_typemod(&analyze_cx(io), typ, typmod)
+    }
+
+    fn format_procedure(&self, oid: Oid) -> String {
+        match self.io {
+            Some(io) => format_procedure(&analyze_cx(io), oid),
+            None => oid.to_string(),
+        }
+    }
+
+    fn parse_type(&self, name: &str) -> ext::Result<(Oid, i32)> {
+        // matches src/backend/parser/parse_type.c typeStringToTypeName
+        let io = ext::host::result(self.io())?;
+        let tn = parser::raw_parse_type_name(name, Default::default()).map_err(|e| {
+            ext::host::error(e).context("invalid type name \"%s\"", ext::args![name])
+        })?;
+        // typenameTypeIdAndMod without a ParseState: no position
+        crate::analyze::type_name_type_id_and_mod(io.cat, io.sp, name, &tn).map_err(|mut e| {
+            e.position = None;
+            ext::host::error(e)
+        })
+    }
+
+    fn column_type(&self, relation: &[&str], column: &str) -> ext::Result<(Oid, i32, Oid)> {
+        // matches src/pl/plpgsql/src/pl_comp.c plpgsql_parse_cwordtype
+        ext::host::result((|| {
+            let io = self.io()?;
+            let relid = range_var_relid(io, relation)?;
+            let a = (io.cat.attribute_by_name(relid, column))
+                .filter(|a| !a.attisdropped)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "column \"%s\" of relation \"%s\" does not exist",
+                        column,
+                        relation.last().copied().unwrap_or_default()
+                    )
+                })?;
+            Ok((a.atttypid, a.atttypmod, a.attcollation))
+        })())
+    }
+
+    fn relation_rowtype(&self, relation: &[&str]) -> ext::Result<Oid> {
+        // matches src/pl/plpgsql/src/pl_comp.c plpgsql_parse_wordrowtype,
+        // plpgsql_parse_cwordrowtype
+        ext::host::result((|| {
+            let io = self.io()?;
+            let relid = match relation {
+                [name] => io.cat.relname_get_relid(io.sp, name).ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "relation \"%s\" does not exist", *name
+                    )
+                })?,
+                _ => range_var_relid(io, relation)?,
+            };
+            match io.cat.rel(relid).map_or(0, |r| r.reltype) {
+                0 => Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "relation \"%s\" does not have a composite type",
+                    relation.last().copied().unwrap_or_default()
+                )),
+                t => Ok(t),
+            }
+        })())
+    }
+
+    fn type_info(&self, typ: Oid) -> ext::Result<ext::lang::TypeInfo> {
+        ext::host::result((|| {
+            let cat = self.io()?.cat;
+            let t = cat.typ(typ).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for type %u", typ
+                )
+            })?;
+            Ok(ext::lang::TypeInfo {
+                name: t.typname.clone(),
+                typtype: t.typtype,
+                len: t.typlen,
+                byval: t.typbyval,
+                storage: t.typstorage,
+                defined: t.typisdefined,
+                collation: t.typcollation,
+                base: cat.base_type(typ),
+                relid: t.typrelid,
+                element: cat.element_type(typ),
+                array: t.typarray,
+            })
+        })())
+    }
+
+    fn type_columns(&self, typ: Oid) -> ext::Result<Vec<ext::lang::Attribute>> {
+        ext::host::result((|| {
+            let io = self.io()?;
+            let base = io.cat.base_type(typ);
+            let relid = io.cat.typ(base).map_or(0, |t| t.typrelid);
+            if relid == 0 {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "type %s is not composite",
+                    crate::analyze::format_type_be(io.cat, io.sp, typ)
+                ));
+            }
+            Ok((io.cat.columns(relid).iter())
+                .map(|a| ext::lang::Attribute {
+                    name: a.attname.clone(),
+                    typid: a.atttypid,
+                    typmod: a.atttypmod,
+                    collation: a.attcollation,
+                    dropped: a.attisdropped,
+                })
+                .collect())
+        })())
+    }
+
+    fn parse_error_transpose(&self, mut e: ext::Error, source: &str) -> ext::Error {
+        // matches src/backend/catalog/pg_proc.c function_parse_error_transpose
+        let Some(orig) = (e.position.filter(|&p| p > 0)).or(e.internal_position.filter(|&p| p > 0))
+        else {
+            return e;
         };
-        crate::analyze::format_type_with_typemod(&acx, typ, typmod)
+        match self.sql.and_then(|sql| transpose(sql, source, orig)) {
+            Some(p) => (e.position, e.internal_position, e.internal_query) = (Some(p), None, None),
+            None => {
+                e.position = None;
+                e.internal_position = Some(orig);
+                e.internal_query = Some(source.into());
+            }
+        }
+        e
     }
 
     fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
@@ -851,7 +1076,7 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn prepare(&self, sql: &str, types: &[Oid]) -> ext::Result<ext::lang::Plan> {
         ext::host::result((|| {
-            let (plan, ids) = HostPlan::prepare(&self.spi(true)?, sql, types, None)?;
+            let (plan, ids) = HostPlan::prepare(&*self.spi(true)?, sql, types, None)?;
             Ok(HostPlan::ext_plan(sql, types, None, plan, ids))
         })())
     }
@@ -873,7 +1098,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         };
         ext::host::result((|| {
             let resolver = Some((resolver, mode));
-            let (plan, ids) = HostPlan::prepare(&self.spi(true)?, sql, &[], resolver.as_ref())?;
+            let (plan, ids) = HostPlan::prepare(&*self.spi(true)?, sql, &[], resolver.as_ref())?;
             Ok(HostPlan::ext_plan(sql, &[], resolver, plan, ids))
         })())
     }
@@ -889,6 +1114,12 @@ impl ext::Cx for ExtCx<'_, '_> {
             let spi = self.spi(read_only)?;
             let h = self.current_plan(&spi, plan)?;
             let vals = h.values(plan, params)?;
+            // pl_exec.c exec_stmt_call: allow_nonatomic, SPI keeping it
+            // for a non-atomic caller outside a subtransaction
+            if matches!(plan.kind, ext::lang::PlanKind::Call { .. }) {
+                spi.nonatomic
+                    .set(self.nonatomic && spi.xact.nest_level() == 0);
+            }
             let r = spi
                 .execute(&h.plan.borrow(), &vals, limit)
                 .map_err(|e| h.context(e))?;
@@ -1087,6 +1318,41 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn cursor_close(&self, c: ext::lang::Cursor) -> ext::Result<()> {
         ext::host::result(self.spi(true).and_then(|s| s.cursor_close(&c.name)))
+    }
+
+    fn cursor_pin(&self, c: &ext::lang::Cursor, pin: bool) -> ext::Result<()> {
+        ext::host::result(self.spi(true).and_then(|s| s.cursor_pin(&c.name, pin)))
+    }
+
+    fn atomic(&self) -> bool {
+        !self.nonatomic
+    }
+
+    fn end_transaction(&self, commit: bool, chain: bool) -> ext::Result<()> {
+        ext::host::result((|| {
+            // matches src/backend/executor/spi.c _SPI_commit, _SPI_rollback
+            if !self.nonatomic {
+                return Err(error!(
+                    sqlstate::INVALID_TRANSACTION_TERMINATION,
+                    "invalid transaction termination"
+                ));
+            }
+            let spi = self.spi(false)?;
+            if spi.xact.nest_level() > 0 {
+                return Err(if commit {
+                    error!(
+                        sqlstate::INVALID_TRANSACTION_TERMINATION,
+                        "cannot commit while a subtransaction is active"
+                    )
+                } else {
+                    error!(
+                        sqlstate::INVALID_TRANSACTION_TERMINATION,
+                        "cannot roll back while a subtransaction is active"
+                    )
+                });
+            }
+            spi.end_transaction(commit, chain)
+        })())
     }
 
     fn begin_subxact(&self) -> ext::Result<ext::lang::SubXact> {
