@@ -12792,7 +12792,8 @@ fn base_backup_standby() {
 /// P9-4c: stock pg_basebackup of our standby (BACKUP FROM: standby, the
 /// end from its pg_control, WAL streamed by a cascading walsender) starts
 /// as our standby cascading from it, consistent at the backup's end; a
-/// -X none backup of it starts too, its WAL coming from the stream.
+/// -X none backup of it starts too, its WAL coming from the stream; and a
+/// stock standby cascades from ours.
 #[test]
 fn base_backup_from_standby() {
     let Some(bin) = bindir() else {
@@ -12817,7 +12818,8 @@ fn base_backup_from_standby() {
     let (host, port) = (s1.dir.display().to_string(), s1.port.to_string());
     let conn = ["-h", &host, "-p", &port, "-U", "postgres"];
     let mut nodes = Vec::new();
-    for wal in ["stream", "none"] {
+    // the last one is a stock standby
+    for (wal, stock) in [("stream", false), ("none", false), ("stream", true)] {
         let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12840,13 +12842,20 @@ fn base_backup_from_standby() {
             port: free_port(),
             child: None,
         };
-        n.child = Some(spawn_ours(&n));
+        if stock {
+            restart(&bin, &mut n, true);
+        } else {
+            n.child = Some(spawn_ours(&n));
+        }
         poll_until(&n, "select count(*) from r", "100\n");
         nodes.push(n);
     }
     ours.psql(&["-c", "insert into r select generate_series(101, 200)"]);
     for n in &nodes {
         poll_until(n, "select count(*), sum(a) from r", "200|20100\n");
+        if n.child.is_none() {
+            continue;
+        }
         let log = std::fs::read_to_string(n.dir.join("ferro.log")).unwrap();
         for l in [
             "LOG:  starting backup recovery with redo LSN 0/",
