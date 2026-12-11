@@ -12631,6 +12631,61 @@ fn standby_min_recovery_point() {
     assert_eq!(got, "t\nt\n0/00000000|0\n");
 }
 
+/// P9-27: unlogged tables have no data on a standby: SELECT and COPY TO
+/// fail like stock's (plancat.c get_relation_info, copyto.c BeginCopyTo,
+/// recovery/001), permanent partitioned tables still copy.
+#[test]
+fn standby_unlogged_relations() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "create unlogged table ultab (a int)",
+        "-c",
+        "create table ulpart (a int) partition by range (a)",
+        "-c",
+        "create unlogged table ulpart_1 partition of ulpart for values from (0) to (10)",
+        "-c",
+        "create table lpart (a int) partition by range (a)",
+        "-c",
+        "create table lpart_1 partition of lpart for values from (0) to (10)",
+        "-c",
+        "insert into lpart values (1)",
+        "-c",
+        "create view ulview as select * from ultab",
+    ]);
+    stop(&bin, &mut ours);
+    let standby = ferro_standby(&bin, &ours, "");
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        "copy ultab to stdout",
+        "-c",
+        "copy ulpart to stdout",
+        "-c",
+        "copy lpart to stdout",
+        "-c",
+        "select * from ultab",
+        "-c",
+        "select count(*) from ulview",
+        "-c",
+        "select * from lpart",
+        "-c",
+        "select pg_is_in_recovery()",
+    ]);
+    assert_eq!(
+        got,
+        "1\n1\nt\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n\
+         DETAIL:  Partition \"ulpart_1\" is an unlogged table in partitioned table \"ulpart\".\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n\
+         ERROR:  cannot access temporary or unlogged relations during recovery\n"
+    );
+}
+
 /// P9-4c: cascading replication (recovery/004's scenario): primary ->
 /// standby 1 -> standby 2 streams rows, standby 1's pg_stat_replication
 /// follows standby 2; then the primary stops, standby 1 is promoted and

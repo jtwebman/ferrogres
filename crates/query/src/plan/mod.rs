@@ -615,6 +615,25 @@ pub fn plan_with(
         ..e.clone()
     });
     let mut planned = plan_inner(cat, q, env.as_ref())?;
+    // matches src/backend/optimizer/util/plancat.c get_relation_info:
+    // temporary and unlogged relations are inaccessible during recovery
+    // ponytail: checked on the planned levels' range tables, so a member
+    // partition pruning removed (not all of a table's) still counts
+    if env.as_ref().is_some_and(|e| e.cluster.in_recovery()) {
+        let rels = (planned.levels.iter()).flat_map(|l| {
+            (l.rtes.iter().enumerate())
+                .filter(|(i, _)| !l.pruned_rtis.contains(&(i + 1)))
+                .map(|(_, r)| r.relid)
+        });
+        for relid in rels {
+            if cat.rel(relid).is_some_and(|r| r.relpersistence != b'p') {
+                return Err(errors::error!(
+                    errors::sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot access temporary or unlogged relations during recovery"
+                ));
+            }
+        }
+    }
     planned.expr_stats_denied = env.map_or(Vec::new(), |e| e.expr_stats_denied);
     Ok(planned)
 }

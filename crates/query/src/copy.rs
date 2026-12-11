@@ -2903,6 +2903,22 @@ fn copy_to(
                     )
                     .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
                 }
+                // unlogged partitions are inaccessible during recovery
+                let unlogged = (cat.find_all_inheritors(relid).into_iter())
+                    .filter_map(|c| cat.rel(c))
+                    .find(|c| c.relpersistence == b'u');
+                if let Some(c) = unlogged
+                    && ctx.xact.cluster().in_recovery()
+                {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot access temporary or unlogged relations during recovery"
+                    )
+                    .detail(
+                        "Partition \"%s\" is an unlogged table in partitioned table \"%s\".",
+                        errors::args![c.relname.clone(), name.clone()],
+                    ));
+                }
             }
             b'v' => {
                 return Err(error!(
