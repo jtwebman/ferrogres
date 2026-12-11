@@ -693,6 +693,9 @@ impl Apply<'_> {
             "logical replication table synchronization worker for subscription \"%s\", table \"%s\" has started",
             args![subname.as_str(), relname.as_str()],
         );
+        if self.states.get(&relid).is_some_and(|s| s.0 == b'i') {
+            self.set_state(relid, b'd', None)?;
+        }
         let slot = format!(
             "pg_{}_sync_{}_{}",
             self.sub.oid,
@@ -744,9 +747,14 @@ impl Apply<'_> {
         check_missing(&nsp, &relname, &missing)?;
         let cols: Vec<String> = t.cols.iter().map(|c| quote_ident(c)).collect();
         let cols = cols.join(", ");
+        let collist = if cols.is_empty() {
+            String::new()
+        } else {
+            format!(" ({cols})")
+        };
         let remote = qualified(&nsp, &relname);
         let copy = if t.relkind == b'r' && t.quals.is_empty() {
-            format!("COPY {remote} ({cols}) TO STDOUT")
+            format!("COPY {remote}{collist} TO STDOUT")
         } else {
             let only = if t.relkind == b'r' { "ONLY " } else { "" };
             let mut q = format!("COPY (SELECT {cols} FROM {only}{remote}");
@@ -772,7 +780,7 @@ impl Apply<'_> {
         }
         self.sql("BEGIN")?;
         self.sql_io(
-            &format!("COPY {} ({cols}) FROM STDIN", qualified(&nsp, &relname)),
+            &format!("COPY {}{collist} FROM STDIN", qualified(&nsp, &relname)),
             Some(&mut c2),
         )?;
         while c2.get_result().is_some() {}
@@ -925,12 +933,16 @@ impl Apply<'_> {
                 vals.push(lit(v));
             }
         }
-        let sql = format!(
-            "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE VALUES ({})",
-            qualified(&r.nsp, &r.name),
-            cols.join(", "),
-            vals.join(", ")
-        );
+        let sql = if cols.is_empty() {
+            format!("INSERT INTO {} DEFAULT VALUES", qualified(&r.nsp, &r.name))
+        } else {
+            format!(
+                "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE VALUES ({})",
+                qualified(&r.nsp, &r.name),
+                cols.join(", "),
+                vals.join(", ")
+            )
+        };
         self.sql(&sql).map(drop)
     }
 
@@ -1087,7 +1099,17 @@ fn key_cond(r: &RemoteRel, t: &[Val]) -> (String, String) {
             vals.join(", ")
         )
     };
-    (conds.join(" AND "), ident)
+    let cond = conds.join(" AND ");
+    // without a key, duplicates are possible: one row only, as
+    // RelationFindReplTupleSeq finds
+    if r.replident == b'f' && only(r) == "ONLY " {
+        let q = qualified(&r.nsp, &r.name);
+        return (
+            format!("ctid = (SELECT ctid FROM ONLY {q} WHERE {cond} LIMIT 1)"),
+            ident,
+        );
+    }
+    (cond, ident)
 }
 
 /// `remote row (...)` of a conflict's detail.

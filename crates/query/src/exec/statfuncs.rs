@@ -160,6 +160,35 @@ fn slot_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     one(r)
 }
 
+/// `pg_stat_get_subscription(subid)`: the logical replication workers
+/// (all of them for NULL).
+fn subscription_workers(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let want = a.first().and_then(|d| d.as_ref()).map(|d| d.as_oid());
+    let lsn = |l: u64| (l != 0).then(|| Datum::from_i64(l as i64));
+    let rows: Vec<_> = (cx.env()?.xact.cluster().repworkers.list().into_iter())
+        .filter(|w| want.is_none_or(|s| s == w.subid))
+        .map(|w| {
+            Ok(vec![
+                Some(Datum::from_oid(w.subid)),
+                (w.relid != 0).then(|| Datum::from_oid(w.relid)),
+                Some(Datum::from_i32(w.pid)),
+                None,
+                lsn(w.received_lsn),
+                ts(w.last_send_time),
+                ts(w.last_receipt_time),
+                lsn(w.latest_end_lsn),
+                ts(w.latest_end_time),
+                txt(if w.relid == 0 {
+                    "apply"
+                } else {
+                    "table synchronization"
+                }),
+            ])
+        })
+        .collect();
+    Ok(Box::new(rows.into_iter()))
+}
+
 /// `pg_stat_reset_replication_slot(name)`: NULL resets every slot.
 fn reset_slots(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let env = cx.env()?;
@@ -1013,8 +1042,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_lock" => Set(stat_lock),
         "pg_stat_get_replication_slot" => Set(slot_stats),
         "pg_stat_reset_replication_slot" => Scalar(reset_slots),
-        // no subscription workers
-        "pg_stat_get_subscription" => Set(|_, _| empty()),
+        "pg_stat_get_subscription" => Set(subscription_workers),
         "pg_stat_get_bgwriter_buf_written_clean"
         | "pg_stat_get_bgwriter_maxwritten_clean"
         | "pg_stat_get_buf_alloc"
