@@ -74,6 +74,15 @@ fn walfile_name(
 pub fn native(prosrc: &str) -> Option<Native> {
     Some(match prosrc {
         "pg_split_walfile_name" => Native::Set(split_walfile_name),
+        // xlogfuncs.c pg_current_wal_insert_lsn, pg_current_wal_flush_lsn
+        "pg_current_wal_insert_lsn" => Native::Scalar(|cx, _| {
+            let lsn = cx.env()?.xact.cluster().insert_lsn()?;
+            Ok(Some(Datum::from_i64(lsn as i64)))
+        }),
+        "pg_current_wal_flush_lsn" => Native::Scalar(|cx, _| {
+            let lsn = cx.env()?.xact.cluster().wal_flush_info()?.0;
+            Ok(Some(Datum::from_i64(lsn as i64)))
+        }),
         "pg_walfile_name" => {
             Native::Scalar(|cx, a| Ok(walfile_name(cx, a, false)?.and_then(|mut r| r.remove(0))))
         }
