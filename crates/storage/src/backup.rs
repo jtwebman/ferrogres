@@ -528,16 +528,16 @@ impl BackupEnd {
     /// Its end is the backup's `XLOG_BACKUP_END` (xlogrecovery_redo) or,
     /// taken on a standby, the end point from `pg_control`. Then LOG and
     /// forget it.
-    pub fn replayed(&mut self, r: &Rec, log: &mut dyn FnMut(PgError)) -> bool {
+    pub fn replayed(&mut self, r: &Rec, end: Lsn, log: &mut dyn FnMut(PgError)) -> bool {
         if self.start != 0
             && r.rmid == RM_XLOG_ID
             && r.op() == XLOG_BACKUP_END
             && r.main.len() >= 8
             && u64_at(&r.main, 0) == self.start
         {
-            self.end = r.end;
+            self.end = end;
         }
-        if self.end == 0 || self.end > r.end {
+        if self.end == 0 || self.end > end {
             return false;
         }
         log(report!(

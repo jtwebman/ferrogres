@@ -643,8 +643,14 @@ pub fn run(
                 vec![],
             ));
         }
-        if backup.replayed(&r, log) {
-            c.reached_end_of_backup(r.end, tli)?;
+        // EndRecPtr: an XLOG_SWITCH "extends to the end of the segment"
+        let end = if r.rmid == RM_XLOG_ID && r.op() == XLOG_SWITCH {
+            r.end.next_multiple_of(reader.seg_size())
+        } else {
+            r.end
+        };
+        if backup.replayed(&r, end, log) {
+            c.reached_end_of_backup(end, tli)?;
         }
         let mut catalog = false;
         if let Some((xids, ts, commit)) = redo.ended.take() {
@@ -685,13 +691,7 @@ pub fn run(
         {
             *rec.restart.lock().unwrap() = Some((r.lsn, r.main.clone()));
         }
-        (prev, last) = (Some(r.lsn), r.lsn);
-        pos = if r.rmid == RM_XLOG_ID && r.op() == XLOG_SWITCH {
-            r.end.next_multiple_of(reader.seg_size())
-        } else {
-            r.end
-        };
-        // an XLOG_SWITCH "extends to the end of the segment" (EndRecPtr)
+        (prev, last, pos) = (Some(r.lsn), r.lsn, end);
         rec.replay_read.store(r.lsn, Ordering::SeqCst);
         rec.replay_end.store(pos, Ordering::SeqCst);
         rec.notify_progress();
@@ -711,7 +711,7 @@ pub fn run(
             }
             c.restartpoint(false)?;
         }
-        check_consistent(r.end, &mut consistent, &backup, hooks);
+        check_consistent(end, &mut consistent, &backup, hooks);
         hooks.replayed(r.end, catalog);
         if let Some(s) = stops_after(targets, &r, consistent, &*hooks, log) {
             stopped = Some(s);

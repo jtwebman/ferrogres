@@ -12841,6 +12841,17 @@ fn base_backup_from_standby() {
         ] {
             assert!(log.contains(l), "{l}\n{log}");
         }
+        // consistent at the backup's end, not later
+        let after = |p: &str| {
+            log.split(p)
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+        };
+        assert_eq!(
+            after("and end LSN "),
+            after("consistent recovery state reached at "),
+            "{log}"
+        );
     }
 }
 
