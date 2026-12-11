@@ -7005,9 +7005,7 @@ impl Planner<'_, '_> {
         let Some((
             Plan::SeqScan {
                 relid,
-                cols,
-                qual,
-                fdw: Some(f),
+                fdw: Some(_),
                 ..
             },
             ..,
@@ -7015,7 +7013,7 @@ impl Planner<'_, '_> {
         else {
             return;
         };
-        let (Ok(routine), Some(w)) = (
+        let (Ok(_), Some(w)) = (
             crate::fdw::routine_by_relid(cat, *relid),
             self.join_wants.get(&r),
         ) else {
@@ -7057,49 +7055,71 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        let mut sorted = Vec::new();
-        'lists: for keys in lists {
-            let mut specs = Vec::new();
-            for pk in &keys {
-                let t = family_type(cat, pk.opfamily, pk.expr.typ());
-                let strategy = if pk.reverse { 5 } else { 1 };
-                let Some(op) = cat.amop(pk.opfamily, t, t, strategy) else {
-                    continue 'lists;
+        let sorted: Vec<_> = (lists.into_iter())
+            .filter_map(|keys| {
+                let Plan::SeqScan { cols, .. } = &paths[0].0 else {
+                    return None;
                 };
-                specs.push((op.amopopr, pk.nulls_first));
-            }
-            let specs: Vec<crate::fdw::SortSpec> = (keys.iter().zip(&specs))
-                .map(|(pk, &(sortop, nulls_first))| crate::fdw::SortSpec {
-                    expr: &pk.expr,
-                    sortop,
-                    nulls_first,
-                })
-                .collect();
-            let rel = crate::fdw::ForeignRel {
-                cat,
-                relid: *relid,
-                rti: r,
-                cols,
-                width: 0,
-                lock: f.lock,
-            };
-            let quals: Vec<&Expr> = qual.iter().chain(&f.remote).collect();
-            let env = self.g.env;
-            let planner = crate::fdw::api::HostPlanner::new(
-                cat,
-                env.map_or_else(Default::default, |e| e.cp),
-                env.and_then(|e| e.fdw.as_deref()),
-            );
-            let Some(scan) = routine.sorted_scan(&rel, &quals, f, &specs, &planner) else {
-                continue;
-            };
-            let mut plan = paths[0].0.clone();
-            if let Plan::SeqScan { fdw: Some(f), .. } = &mut plan {
-                **f = scan;
-            }
-            sorted.push((plan, keys, paths[0].2));
-        }
+                let plan = self.foreign_sorted_scan(r, &paths[0].0, cols, &keys)?;
+                Some((plan, keys, paths[0].2))
+            })
+            .collect();
         paths.extend(sorted);
+    }
+
+    /// Foreign scan `plan` of `r` sorted on `keys` by the wrapper
+    /// (`add_paths_with_pathkeys_for_rel`'s path for one useful order),
+    /// fetching columns `cols`, if it can.
+    pub(super) fn foreign_sorted_scan(
+        &self,
+        r: usize,
+        plan: &Plan,
+        cols: &[i16],
+        keys: &[super::indxpath::PathKey],
+    ) -> Option<Plan> {
+        let cat = self.cat;
+        let Plan::SeqScan {
+            relid,
+            qual,
+            fdw: Some(f),
+            ..
+        } = plan
+        else {
+            return None;
+        };
+        let routine = crate::fdw::routine_by_relid(cat, *relid).ok()?;
+        let mut specs = Vec::new();
+        for pk in keys {
+            let t = family_type(cat, pk.opfamily, pk.expr.typ());
+            let strategy = if pk.reverse { 5 } else { 1 };
+            let op = cat.amop(pk.opfamily, t, t, strategy)?;
+            specs.push(crate::fdw::SortSpec {
+                expr: &pk.expr,
+                sortop: op.amopopr,
+                nulls_first: pk.nulls_first,
+            });
+        }
+        let rel = crate::fdw::ForeignRel {
+            cat,
+            relid: *relid,
+            rti: r,
+            cols,
+            width: 0,
+            lock: f.lock,
+        };
+        let quals: Vec<&Expr> = qual.iter().chain(&f.remote).collect();
+        let env = self.g.env;
+        let planner = crate::fdw::api::HostPlanner::new(
+            cat,
+            env.map_or_else(Default::default, |e| e.cp),
+            env.and_then(|e| e.fdw.as_deref()),
+        );
+        let scan = routine.sorted_scan(&rel, &quals, f, &specs, &planner)?;
+        let mut plan = plan.clone();
+        if let Plan::SeqScan { fdw: Some(f), .. } = &mut plan {
+            **f = scan;
+        }
+        Some(plan)
     }
 
     /// The join problem of this level, if costs choose its joins: the
@@ -7827,11 +7847,23 @@ impl Planner<'_, '_> {
         for &r in &srels {
             // query_pathkeys: a grouped or DISTINCT query's
             // (standard_qp_callback)
-            let pathkeys = if order.is_empty() {
+            let mut pathkeys = if order.is_empty() {
                 upper_qp.clone()
             } else {
                 order.clone()
             };
+            // (pathkey_is_redundant: a key on an earlier key's class)
+            let mut seen = Vec::new();
+            pathkeys.retain(|pk| {
+                let Some(m) = members.find(&pk.expr) else {
+                    return true;
+                };
+                let mut c = info.closure(&members, &[m], None, pk.opfamily, pk.collation);
+                c.sort_unstable();
+                let new = !seen.contains(&c);
+                seen.push(c);
+                new
+            });
             // matches allpaths.c get_useful_pathkeys_for_relation: the
             // leading ones with a class member of this relation alone,
             // parallel safe (find_em_expr_usable_for_sorting_rel)

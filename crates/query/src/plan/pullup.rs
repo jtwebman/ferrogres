@@ -2047,7 +2047,7 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
     }
     match &rte.kind {
         RteKind::Relation {
-            relkind: b'r' | b'm',
+            relkind: b'r' | b'm' | b'f',
             ..
         }
         | RteKind::Relation {
