@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340k (postgres_fdw direct modify per member), P8-11d (ext::lang execution).
+- In flight: P1-340k (postgres_fdw direct modify per member), P8-11e (ext::lang xact control + lookups).
 - batch-1210c5 (main 77c10d78): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw, 2012 diff lines), stock binary green (406).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3759,14 +3759,14 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: ext tests cover each resolver hook; plpgsql tests unchanged.
 
 ### P8-11d ext::lang: execution (on-demand params, cast, cursors)
-- status: doing (p8-11d)
+- status: done (lang::Params{Values,Fetch(by id)}, execute_plan(plan, params, read_only, limit), eval_simple (compiled once per xact, no executor setup; ~35% faster than full path in debug), execute_oneshot(sql, params, read_only, limit, check), cast(v, from, from_typmod, to, to_typmod) (per-call cache), cursor_open(plan, params, read_only, name, scroll), cursor_exists, cursor_fetch/cursor_move(FetchDirection, count, FETCH_ALL); testpl_only cases for each. Gaps: hold-at-commit (plpgsql cursor_hold) -> P8-11e; Params::Fetch reads used ids before the run, not lazily (ponytail); oneshot check errors lack context for must_return_tuples, empty-query detection; eval_simple error context copies plpgsql's rule (ponytail))
 - deps: P8-11c
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
 - do: run a plan with params fetched on demand; keep the simple-expression fast path host-side (perf risk otherwise); Cx::cast (exec_cast_value), cursor options (scroll/hold), fetch/move directions, cursor_exists.
 - done when: ext tests; no slowdown on plpgsql-heavy stock tests.
 
 ### P8-11e ext::lang: transaction control and compile-time lookups
-- status: todo
+- status: doing (p8-11e)
 - deps: none
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
 - do: nonatomic flag on calls + Cx::end_transaction(commit, chain) (closes P8-7's testpl gap); type name -> (oid, typmod), %TYPE/%ROWTYPE, composite columns, format_procedure, array/element info; error position mapping for validator/DO syntax errors (today funccmds::transpose).
@@ -3996,6 +3996,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P8-11d: public ext::lang execution API (fetched params, simple-expression path, oneshot, cast, cursors).
 - 2026-12-10 P8-11c: public ext::lang prepare with a variable resolver + plan introspection (what plpgsql needs).
 - 2026-12-10 P1-340j: postgres_fdw 2119 -> 2012 lines; fixed check option on rows routed to foreign partitions (wrong result) and a 'variable not found' error.
 - 2026-12-10 P8-12: tablesample methods + password check on the public ext API; passwordcheck/tsm_system_* moved to contrib.
