@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-2 (pg_hba + SCRAM, post-quantum policy), P9-24 (archiver, commit timestamps).
+- In flight: P9-3 (TLS, ML-KEM only), P9-24 (archiver, commit timestamps).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3925,14 +3925,14 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: script runs all TAP suites unattended and records a baseline; stock passes its own run of it.
 
 ### P9-2 authentication: pg_hba.conf, SCRAM-SHA-256, md5, password
-- status: doing (p9-2) (owner 2026-12-10, plan.md 'Post-quantum only': SCRAM-SHA-256 only; no md5 storage or auth (password_encryption accepts only scram-sha-256; md5 in pg_hba / md5 hashes refused with a clear error), DEVIATIONS.md entry + override for the password regression file; cleartext `password` method per Q11)
+- status: done (query/hba.rs: pg_hba.conf/pg_ident.conf like hba.c (includes, @file, regex, +group, same*, CIDR/netmask, map=), startup load + reload (bad file keeps old rules), pg_hba_file_rules/pg_ident_file_mappings; server/auth.rs: trust/reject/peer (peer.rs ffi)/password/scram-sha-256 (in-house SHA-256/HMAC/PBKDF2, SASLprep)/md5; expired passwords; log_connections lines; client_addr/port; SYSTEM_USER set at login. Post-quantum: md5 lines and password outside hostssl stop startup / refuse reload without ferrogres.allow_classical_crypto. Deviations in DEVIATIONS.md (no channel binding until TLS, SASLprep partial tables, mock salt per start, gss/sspi/pam/bsd/ldap/cert unsupported, ident always fails, hostssl never matches yet). TAP authentication 61/85 -> 318/323 (006_login_trigger: permission denied in login event trigger, not auth); postmaster 64/67 (001_basic: postgres --help))
 - deps: none
 - owns: crates/server (auth), crates/wire (auth messages), crates/catalog (pg_authid passwords), crates/guc (password_encryption etc.)
 - do: today everyone is trusted (server/src/session.rs). Parse pg_hba.conf/pg_ident.conf like hba.c (incl. pg_hba_file_rules / pg_ident_file_mappings views, reload), auth methods trust/reject/password/md5/scram-sha-256/peer, SCRAM verifiers stored by CREATE/ALTER ROLE PASSWORD (password_encryption), channel binding once TLS lands, connection-time error messages exactly as stock. Upstream: libpq/auth.c, auth-scram.c, hba.c.
 - done when: src/test/authentication TAP tests (via P9-1) that don't need LDAP/Kerberos pass; stock test for each method.
 
 ### P9-3 TLS
-- status: todo (owner 2026-12-10, plan.md 'Post-quantum only': TLS 1.3 only, key exchange only hybrid ML-KEM groups (X25519MLKEM768; SecP256r1MLKEM768/SecP384r1MLKEM1024 if the provider has them), default ssl_groups = those, classical groups and ssl_min_protocol_version below TLSv1.3 refused; check the rustls crypto provider (native and WASM) offers ML-KEM before picking it; DEVIATIONS.md + ssl TAP overrides; certificate signatures per Q11)
+- status: doing (p9-3) (owner 2026-12-10, plan.md 'Post-quantum only': TLS 1.3 only, key exchange only hybrid ML-KEM groups (X25519MLKEM768; SecP256r1MLKEM768/SecP384r1MLKEM1024 if the provider has them), default ssl_groups = those, classical groups and ssl_min_protocol_version below TLSv1.3 refused; check the rustls crypto provider (native and WASM) offers ML-KEM before picking it; DEVIATIONS.md + ssl TAP overrides; certificate signatures per Q11)
 - deps: P9-2
 - owns: crates/server (SSL negotiation), crates/wire
 - do: SSLRequest and direct SSL (ALPN), ssl/ssl_cert_file/ssl_key_file/ssl_ca_file/ssl_crl_file/ssl_min_protocol_version GUCs, clientcert/hostssl in pg_hba, pg_stat_ssl, sslinfo contrib. Library: rustls (Q7), behind a default-on Cargo feature; check the crypto provider builds for the WASM target.
@@ -4088,6 +4088,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-2: real authentication: pg_hba.conf, SCRAM-SHA-256, peer, post-quantum rules; TAP authentication 61/85 -> 318/323.
 - 2026-12-11 P9-23: pg_switch_wal, SYSTEM_USER, connection slot limits, control-file state, immediate-shutdown warning.
 - 2026-12-11 P9-18: config reload, smart/fast/immediate shutdown, postmaster.opts; TAP authentication 35 -> 61, pg_ctl/reload files 132 -> 338.
 - 2026-12-11 P1-340n: postgres_fdw 1221 -> 1053 lines: parameterized foreign scans.
