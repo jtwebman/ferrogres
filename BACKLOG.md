@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-6c (pgoutput, subscription workers), P9-29 (stats across restarts).
+- In flight: P9-6c (pgoutput, subscription workers).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4079,7 +4079,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: statement_timeout and pg_cancel_backend stop a 600 MB regexp_replace / catastrophic-backtracking regex / big repeat-based expression within ~1 s with stock's message, and fast shutdown completes while one runs; stock tests.
 
 ### P9-29 cumulative statistics persisted across clean restarts
-- status: doing (p9-29)
+- status: done (query/pgstat_file.rs: whole store incl. reset times to pg_stat/pgstat.stat (temp+fsync+rename, own magic/version) after the shutdown checkpoint; read+removed at startup before background threads; discarded unread unless pg_control says clean shutdown (xlog.c); foreign/corrupt file ignored with stock's LOG; stats of vanished slots dropped; shutdown checkpoint counts as requested. TAP recovery/006 20/20, 029 42/44 (left: pg_stat_io wal rows per backend type incl. standalone/startup). Left: --single never writes the file, no dir fsync after rename)
 - deps: none
 - owns: crates/query (pgstat), crates/server (shutdown/startup hook)
 - do: stock writes pg_stat/pgstat.stat at shutdown (pgstat.c pgstat_write_statsfile) and reads it at startup (discarded after crash recovery / immediate shutdown); ours resets all cumulative stats on every restart, so autovacuum loses n_dead_tup/n_mod_since_analyze counters after a restart (tables that needed vacuum get skipped until new activity), and pg_stat_user_tables / pg_stat_replication_slots / pg_stat_io etc. reset (recovery/006 slot stats, recovery/029_stats_restart 22/44). Format: our own file is fine (stock's binary format only matters if a stock server must read it — check whether pg_upgrade/stock reading our folder cares; stock ignores an unreadable stats file with a LOG).
@@ -4137,6 +4137,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-29: cumulative statistics survive clean restarts (autovacuum keeps its counters), discarded after crashes.
 - 2026-12-11 P9-28: statement_timeout / cancel / fast shutdown interrupt runaway regex and big string builtins.
 - 2026-12-11 P9-6b: reorder-buffer spill to disk, logical walsender (stock pg_recvlogical works), slot stats.
 - 2026-12-11 P9-9b: reload audit fixes, timeout fixes, log_lock_waits, 1 GB allocation limits like stock.
