@@ -69,6 +69,80 @@ pub fn refuse_connection(shared: &Shared) -> Option<PgError> {
     None
 }
 
+/// The date/time settings recovery targets are read and shown in
+/// (`timestamptz_in` / `timestamptz_to_str`: TimeZone, ISO style).
+fn datetime_config(g: &guc::Guc) -> types::DateTimeConfig {
+    let tzdb = match g.tzdb() {
+        Some(d) => d.clone(),
+        None => Arc::new(types::datetime::TzDb::builtin_only()),
+    };
+    let abbrevs = types::datetime::AbbrevTable::default_set();
+    types::DateTimeConfig::from_gucs(tzdb, abbrevs, "ISO, MDY", "postgres", g.str("TimeZone"))
+}
+
+/// The recovery target settings (xlogrecovery.c `assign_recovery_target*`,
+/// `validateRecoveryParameters`). At most one target may be set.
+pub fn recovery_targets(g: &guc::Guc) -> Result<standby::Targets, PgError> {
+    use standby::{Action, Target, TimelineGoal};
+    let names = [
+        "recovery_target",
+        "recovery_target_lsn",
+        "recovery_target_name",
+        "recovery_target_time",
+        "recovery_target_xid",
+    ];
+    let set: Vec<&str> = names.into_iter().filter(|n| !g.str(n).is_empty()).collect();
+    if set.len() > 1 {
+        return Err(report!(
+            Fatal,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "multiple recovery targets specified"
+        )
+        .detail(
+            "At most one of \"recovery_target\", \"recovery_target_lsn\", \"recovery_target_name\", \"recovery_target_time\", \"recovery_target_xid\" may be set.",
+            vec![],
+        ));
+    }
+    let target = match set.first() {
+        None => Target::Unset,
+        Some(&n) => {
+            let v = g.str(n);
+            match n {
+                "recovery_target" => Target::Immediate,
+                "recovery_target_lsn" => Target::Lsn(types::pg_lsn::pg_lsn_in(v)?),
+                "recovery_target_name" => Target::Name(v.to_string()),
+                "recovery_target_time" => Target::Time(
+                    types::datetime::timestamp::timestamptz_in(v, -1, &datetime_config(g))
+                        .map_err(|mut e| {
+                            e.severity = Severity::Fatal;
+                            e
+                        })?,
+                ),
+                // the cast drops the epoch
+                _ => Target::Xid(guc::parse_strtou64(v).unwrap_or(0) as u32),
+            }
+        }
+    };
+    let action = match g.enum_str("recovery_target_action") {
+        "promote" => Action::Promote,
+        "shutdown" => Action::Shutdown,
+        // pause needs hot standby
+        _ if !g.bool("hot_standby") => Action::Shutdown,
+        _ => Action::Pause,
+    };
+    let timeline = match g.str("recovery_target_timeline") {
+        "current" => TimelineGoal::Current,
+        "latest" => TimelineGoal::Latest,
+        t => TimelineGoal::Numeric(guc::parse_strtou64(t).unwrap_or(1) as u32),
+    };
+    Ok(standby::Targets {
+        target,
+        inclusive: g.bool("recovery_target_inclusive"),
+        action,
+        timeline,
+    })
+}
+
 /// The startup thread: replay until promotion or shutdown.
 pub fn startup(shared: Arc<Shared>) {
     let log = |e: &PgError| shared.logger.log_as("startup", e);
@@ -79,8 +153,11 @@ pub fn startup(shared: Arc<Shared>) {
         shared: shared.clone(),
         last_stream: None,
         restore_failed: None,
+        dt: datetime_config(&shared.guc()),
     };
-    let r = standby::run(&cluster, &mut hooks, &mut |e| log(&e));
+    // checked at server start
+    let targets = recovery_targets(&shared.guc()).unwrap_or_default();
+    let r = standby::run(&cluster, &mut hooks, &targets, &mut |e| log(&e));
     let rec = &cluster.recovery;
     rec.ended.store(true, Ordering::SeqCst);
     match r {
@@ -89,6 +166,13 @@ pub fn startup(shared: Arc<Shared>) {
             crate::log_msg(&shared, "database system is ready to accept connections");
         }
         Ok(Outcome::Stopped) => {}
+        // the startup process's exit code 3 (postmaster.c
+        // process_pm_child_exit): a smart shutdown
+        Ok(Outcome::Shutdown) => {
+            crate::log_msg(&shared, "shutdown at recovery target");
+            shared.startup_exit.store(3, Ordering::SeqCst);
+            crate::signals::raise(crate::signals::SIGINT);
+        }
         Err(mut e) => {
             e.severity = Severity::Fatal;
             log(&e);
@@ -98,8 +182,9 @@ pub fn startup(shared: Arc<Shared>) {
                 errors::args![pid, 1],
             ));
             crate::log_msg(&shared, "aborting startup due to startup process failure");
-            shared.logger.flush();
-            std::process::exit(1);
+            // the postmaster removes its lock file and sockets, then exits
+            shared.startup_exit.store(1, Ordering::SeqCst);
+            crate::signals::raise(crate::signals::SIGINT);
         }
     }
 }
@@ -110,6 +195,8 @@ struct Startup {
     last_stream: Option<Instant>,
     /// The segment `restore_command` last failed for, and when.
     restore_failed: Option<(String, Instant)>,
+    /// For timestamps in messages.
+    dt: types::DateTimeConfig,
 }
 
 impl Startup {
@@ -161,9 +248,41 @@ impl Startup {
 }
 
 impl Hooks for Startup {
-    fn need_wal(&mut self, pos: Lsn, tli: u32) -> bool {
+    fn history(&mut self, tli: u32) -> bool {
+        let c = self.shared.cluster();
+        let name = format!("{tli:08X}.history");
+        self.restore(&c, &name) || c.smgr.file_exists(&format!("pg_wal/{name}"))
+    }
+
+    fn apply_delay(&mut self, xtime: i64) -> bool {
         let c = self.shared.cluster();
         let rec = &c.recovery;
+        let mut waited = false;
+        loop {
+            // recovery_min_apply_delay may change on reload
+            let delay = self.shared.guc().int("recovery_min_apply_delay") as i64;
+            let left_ms = (xtime + delay * 1000 - now()) / 1000;
+            if delay <= 0
+                || left_ms <= 0
+                || rec.stop.load(Ordering::SeqCst)
+                || rec.promote.load(Ordering::SeqCst)
+                || c.smgr.file_exists(standby::PROMOTE_SIGNAL)
+            {
+                return waited;
+            }
+            waited = true;
+            rec.wait(Duration::from_millis(left_ms.min(1000) as u64));
+        }
+    }
+
+    fn time_str(&self, t: i64) -> String {
+        types::datetime::timestamp::timestamptz_out(t, &self.dt).unwrap_or_default()
+    }
+
+    fn need_wal(&mut self, pos: Lsn, tlis: &[u32]) -> bool {
+        let c = self.shared.cluster();
+        let rec = &c.recovery;
+        let tli = tlis.first().copied().unwrap_or(1);
         loop {
             if rec.stop.load(Ordering::SeqCst) {
                 return false;
@@ -177,9 +296,12 @@ impl Hooks for Startup {
                 return false;
             }
             let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
-            let name = xlog::seg_file_name(tli, pos / seg_size, seg_size);
-            if self.restore(&c, &name) {
-                return true;
+            // XLogFileReadAnyTLI: the newest timeline's segment first
+            for &t in tlis {
+                let name = xlog::seg_file_name(t, pos / seg_size, seg_size);
+                if self.restore(&c, &name) {
+                    return true;
+                }
             }
             if !rec.standby.load(Ordering::SeqCst) {
                 // archive recovery ends with the WAL there is

@@ -11,7 +11,7 @@
 //! backtrace_functions, debug_io_direct, log_connections,
 //! createrole_self_grant,
 //! wal_consistency_checking, synchronous_standby_names,
-//! synchronized_standby_slots, primary_slot_name and recovery_target*.
+//! synchronized_standby_slots and primary_slot_name.
 //! Add each when its subsystem lands.
 
 use crate::{Guc, Msg, Source, Val, enum_name, msg};
@@ -67,6 +67,63 @@ fn errmsg(code: SqlState, m: Msg) -> HookErr {
 
 fn list_invalid() -> HookErr {
     detail(msg("List syntax is invalid.", vec![]))
+}
+
+/// A check hook's plain `return false`.
+fn invalid() -> HookErr {
+    HookErr {
+        code: sqlstate::INVALID_PARAMETER_VALUE,
+        msg: None,
+        detail: None,
+        hint: None,
+    }
+}
+
+/// `strtou64(s, &endp, 0)` with `*endp == '\0'` and no ERANGE: leading
+/// spaces, a sign (`-` wraps), `0x` hex, `0` octal.
+pub fn parse_strtou64(s: &str) -> Option<u64> {
+    let t = s.trim_start_matches(|c: char| is_space(c as u8) && c.is_ascii());
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) = if let Some(h) = t.strip_prefix("0x").or(t.strip_prefix("0X")) {
+        (16, h)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (8, &t[1..])
+    } else {
+        (10, t)
+    };
+    if digits.is_empty() {
+        // "" parses as 0 (endp at the end); a bare sign or "0x" doesn't
+        return (s.trim().is_empty() || t == "0").then_some(0);
+    }
+    let v = u64::from_str_radix(digits, radix).ok()?;
+    Some(if neg { v.wrapping_neg() } else { v })
+}
+
+/// xlogrecovery.c `check_recovery_target_time`: a date and time (no
+/// special values), in range.
+fn recovery_target_time(s: &str) -> Result<(), HookErr> {
+    use types::datetime::parse::{
+        DTK_DATE, MAXDATEFIELDS, MAXDATELEN, decode_date_time, parse_date_time,
+    };
+    if ["now", "today", "tomorrow", "yesterday"].contains(&s) {
+        return Err(invalid());
+    }
+    let cfg = types::DateTimeConfig::default();
+    let d = parse_date_time(s, MAXDATELEN + MAXDATEFIELDS)
+        .ok()
+        .and_then(|f| decode_date_time(&f, &cfg).ok())
+        .ok_or_else(invalid)?;
+    if d.dtype != DTK_DATE {
+        return Err(invalid());
+    }
+    if types::datetime::timestamp::timestamptz_in(s, -1, &cfg).is_err() {
+        return Err(detail(msg("Timestamp out of range: \"%s\".", args![s])));
+    }
+    Ok(())
 }
 
 /// `scanner_isspace`.
@@ -616,6 +673,60 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
                 "\"huge_page_size\" must be 0 on this platform.",
                 vec![],
             )));
+        }
+        // xlogrecovery.c check_recovery_target*
+        ("recovery_target", Val::Str(Some(s))) if !s.is_empty() && s != "immediate" => {
+            return Err(detail(msg(
+                "The only allowed value is \"immediate\".",
+                vec![],
+            )));
+        }
+        ("recovery_target_lsn", Val::Str(Some(s)))
+            if !s.is_empty() && types::pg_lsn::pg_lsn_in(s).is_err() =>
+        {
+            return Err(invalid());
+        }
+        ("recovery_target_name", Val::Str(Some(s))) if s.len() >= 64 => {
+            return Err(detail(msg(
+                "\"%s\" is too long (maximum %d characters).",
+                args!["recovery_target_name", 63],
+            )));
+        }
+        ("recovery_target_time", Val::Str(Some(s))) if !s.is_empty() => recovery_target_time(s)?,
+        ("recovery_target_timeline", Val::Str(Some(s))) if s != "current" && s != "latest" => {
+            match parse_strtou64(s) {
+                None => {
+                    return Err(detail(msg(
+                        "\"%s\" is not a valid number.",
+                        args!["recovery_target_timeline"],
+                    )));
+                }
+                Some(t) if !(1..=u32::MAX as u64).contains(&t) => {
+                    return Err(detail(msg(
+                        "\"%s\" must be between %u and %u.",
+                        args!["recovery_target_timeline", 1u32, u32::MAX],
+                    )));
+                }
+                _ => {}
+            }
+        }
+        ("recovery_target_xid", Val::Str(Some(s))) if !s.is_empty() => {
+            let t = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            match parse_strtou64(t).filter(|_| !t.starts_with('-')) {
+                None => {
+                    return Err(detail(msg(
+                        "\"%s\" is not a valid number.",
+                        args!["recovery_target_xid"],
+                    )));
+                }
+                Some(x) if (x as u32) < 3 => {
+                    return Err(detail(msg(
+                        "\"%s\" without epoch must be greater than or equal to %u.",
+                        args!["recovery_target_xid", 3u32],
+                    )));
+                }
+                _ => {}
+            }
         }
         // RECOVERY_PREFETCH_ON is option index 1.
         ("recovery_prefetch", Val::Enum(1)) if !linux => {

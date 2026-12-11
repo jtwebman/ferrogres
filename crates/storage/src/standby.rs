@@ -11,10 +11,16 @@
 //! `XLOG_RUNNING_XACTS` expires those older than its oldest running xid
 //! (procarray.c KnownAssignedXids).
 //!
-//! ponytail: one timeline per run (no following the primary across a
-//! timeline switch; `recovery_target_timeline` only reads history files at
-//! promotion); restartpoints at every replayed checkpoint, in the replay
-//! thread, and they keep old WAL segments; no recovery targets; no replay
+//! Recovery targets (point-in-time recovery): `recovery_target*` stop
+//! replay before or after a record ([`Targets`]); WAL comes from the
+//! timelines in the target timeline's history (`expectedTLEs`), picked
+//! at startup (`recovery_target_timeline`).
+//!
+//! ponytail: the target timeline is fixed for the run (no rescanning for a
+//! newer one, no following the primary across a timeline switch while
+//! streaming: P9-4c); `xlp_tli` isn't checked against the history;
+//! restartpoints at every replayed checkpoint, in the replay
+//! thread, and they keep old WAL segments; no replay
 //! conflicts (a cleanup record doesn't wait for or cancel queries: rows
 //! a standby query still needs may go, as with `max_standby_*_delay = 0`
 //! minus the cancel); before the first `XLOG_RUNNING_XACTS` after starting
@@ -35,6 +41,7 @@ const DB_SHUTDOWNED_IN_RECOVERY: u32 = 2;
 const DB_IN_ARCHIVE_RECOVERY: u32 = 5;
 const XLOG_END_OF_RECOVERY: u8 = 0x90;
 const XLOG_SWITCH: u8 = 0x40;
+const XLOG_RESTORE_POINT: u8 = 0x70;
 
 /// The signal files (xlogrecovery.c `STANDBY_SIGNAL_FILE`, `RECOVERY_SIGNAL_FILE`).
 pub const STANDBY_SIGNAL: &str = "standby.signal";
@@ -126,12 +133,72 @@ impl Recovery {
     }
 }
 
+/// `recoveryTarget` and its value (xlogrecovery.c).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    Unset,
+    Immediate,
+    Xid(u32),
+    /// µs since 2000-01-01.
+    Time(i64),
+    Name(String),
+    Lsn(Lsn),
+}
+
+/// `recovery_target_action`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Action {
+    #[default]
+    Pause,
+    Promote,
+    Shutdown,
+}
+
+/// `recovery_target_timeline`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimelineGoal {
+    /// `current`: pg_control's.
+    Current,
+    #[default]
+    Latest,
+    Numeric(u32),
+}
+
+/// The recovery target settings, checked (`validateRecoveryParameters`:
+/// `pause` without hot standby is already `shutdown`).
+#[derive(Clone, Debug, Default)]
+pub struct Targets {
+    pub target: Target,
+    pub inclusive: bool,
+    pub action: Action,
+    pub timeline: TimelineGoal,
+}
+
+/// Where replay stopped (`recoveryStopAfter`, `recoveryStopXid`, ...).
+struct Stop {
+    after: bool,
+    xid: u32,
+    time: i64,
+    lsn: Lsn,
+    name: String,
+}
+
 /// What the startup thread does for replay.
 pub trait Hooks {
-    /// No valid record at `pos` (on timeline `tli`): fetch or wait for
-    /// more WAL (`WaitForWALToBecomeAvailable`). `false`: recovery ends
-    /// here (promotion, the end of archive recovery, shutdown).
-    fn need_wal(&mut self, pos: Lsn, tli: u32) -> bool;
+    /// No valid record at `pos`: fetch or wait for more WAL
+    /// (`WaitForWALToBecomeAvailable`) from the segment of one of the
+    /// timelines `tlis` (newest first). `false`: recovery ends here
+    /// (promotion, the end of archive recovery, shutdown).
+    fn need_wal(&mut self, pos: Lsn, tlis: &[u32]) -> bool;
+    /// Is `<tli>.history` in `pg_wal` (restored from the archive first)?
+    /// (timeline.c `existsTimeLineHistory` + `restoreTimeLineHistoryFiles`)
+    fn history(&mut self, tli: u32) -> bool;
+    /// `recoveryApplyDelay` for a commit at `xtime`: wait until
+    /// `recovery_min_apply_delay` after it (or promotion); true if it waited.
+    fn apply_delay(&mut self, xtime: i64) -> bool;
+    /// `timestamptz_to_str`.
+    fn time_str(&self, t: i64) -> String;
     /// Records were replayed up to `end`; `catalog`: one committed
     /// catalog changes (relcache invalidation).
     fn replayed(&mut self, end: Lsn, catalog: bool);
@@ -151,6 +218,9 @@ pub enum Outcome {
     Promoted(u32),
     /// Shutdown stopped it.
     Stopped,
+    /// The recovery target was reached with `recovery_target_action =
+    /// shutdown`: the server shuts down (startup's exit code 3).
+    Shutdown,
 }
 
 impl Cluster {
@@ -286,27 +356,48 @@ pub fn read_history(smgr: &Smgr, tli: u32) -> Vec<(u32, Lsn)> {
 /// shutdown; then the end of recovery (`StartupXLOG`'s tail): a new
 /// timeline, its history file, `XLOG_END_OF_RECOVERY` and the
 /// end-of-recovery checkpoint, and the WAL opens for writing.
-pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> Result<Outcome> {
+pub fn run(
+    c: &Cluster,
+    hooks: &mut dyn Hooks,
+    targets: &Targets,
+    log: &mut dyn FnMut(PgError),
+) -> Result<Outcome> {
     let smgr = &c.smgr;
     let control = ControlFile::read(smgr)?;
     let rec = &c.recovery;
-    let tli = control.timeline;
-    if rec.standby.load(Ordering::SeqCst) {
-        log(report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "entering standby mode"
-        ));
-    } else {
-        log(report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "starting archive recovery"
-        ));
+    // validateRecoveryParameters: the target timeline
+    let target_tli = match targets.timeline {
+        TimelineGoal::Current => control.timeline,
+        TimelineGoal::Numeric(t) => {
+            if t != 1 && !hooks.history(t) {
+                return Err(report!(
+                    Fatal,
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "recovery target timeline %u does not exist",
+                    t
+                ));
+            }
+            t
+        }
+        // findNewestTimeLine
+        TimelineGoal::Latest => {
+            let mut t = control.timeline;
+            while hooks.history(t + 1) {
+                t += 1;
+            }
+            t
+        }
+    };
+    // restoreTimeLineHistoryFiles
+    for t in control.timeline.max(2)..target_tli {
+        hooks.history(t);
     }
+    let tles = expected_tles(smgr, target_tli);
+    start_message(rec, targets, hooks, log);
     let mut reader = Reader::new(smgr, &control);
+    reader.set_timelines(tles.clone());
     // ReadCheckpointRecord
-    let ckpt: Rec = match read_rec(rec, &mut reader, hooks, log, control.checkpoint, None, tli)? {
+    let ckpt: Rec = match read_rec(rec, &mut reader, hooks, log, control.checkpoint, None)? {
         Some(r)
             if r.rmid == RM_XLOG_ID
                 && matches!(
@@ -327,6 +418,27 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
         }
         None => return Ok(Outcome::Stopped),
     };
+    // the checkpoint must be in the requested timeline's history
+    let ckpt_tli = u32_at(&ckpt.main, 8);
+    let point = tli_of_point(&tles, ckpt.lsn);
+    if point.map(|p| p.0) != Some(ckpt_tli) {
+        let switch = (tles.iter().position(|t| t.0 == ckpt_tli))
+            .and_then(|i| i.checked_sub(1))
+            .map_or(0, |i| tles[i].1);
+        // (the label went into pg_control: a backup still to finish)
+        let label = crate::backup::BackupEnd::from_control(&control.raw).pending();
+        let file = if label { "backup_label" } else { "pg_control" };
+        return Err(report!(
+            Fatal,
+            sqlstate::INTERNAL_ERROR,
+            "requested timeline %u is not a child of this server's history",
+            target_tli
+        )
+        .detail(
+            "Latest checkpoint in file \"%s\" is at %X/%08X on timeline %u, but in the history of the requested timeline, the server forked off from that timeline at %X/%08X.",
+            errors::args![file, hi(ckpt.lsn), lo(ckpt.lsn), ckpt_tli, hi(switch), lo(switch)],
+        ));
+    }
     let pool = c.buffers.redo_pool();
     let mut redo = Redo::new(smgr, &control, pool, (&c.clog, &c.commit_ts, &c.multixact));
     if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
@@ -382,32 +494,42 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
     check_consistent(pos, &mut consistent, &backup, hooks);
     let mut ids = (redo.next_xid, redo.next_oid);
     let started = std::time::Instant::now();
+    // lastReplayedTLI; where the last record read starts (ReadRecPtr);
+    // where replay stopped for the target
+    let mut tli = ckpt_tli;
+    let mut read_at = ckpt.lsn;
+    let mut stopped = None;
     let promoted = loop {
         if rec.stop.load(Ordering::SeqCst) {
             break false;
         }
         if rec.pause.load(Ordering::SeqCst) != NOT_PAUSED {
-            // recoveryPausesHere
-            rec.pause.store(PAUSED, Ordering::SeqCst);
-            while rec.pause.load(Ordering::SeqCst) == PAUSED
-                && !rec.stop.load(Ordering::SeqCst)
-                && !rec.promote.load(Ordering::SeqCst)
-                && !c.smgr.file_exists(PROMOTE_SIGNAL)
-            {
-                rec.wait(Duration::from_millis(100));
-            }
             // promotion ends a pause (the trigger is checked for WAL next)
-            if rec.pause.load(Ordering::SeqCst) == PAUSED {
-                rec.pause.store(NOT_PAUSED, Ordering::SeqCst);
-                if !rec.stop.load(Ordering::SeqCst) && !hooks.need_wal(pos, tli) {
-                    break !rec.stop.load(Ordering::SeqCst);
-                }
+            if pause_here(c, log, false)
+                && !rec.stop.load(Ordering::SeqCst)
+                && !hooks.need_wal(pos, &reader.candidates(pos))
+            {
+                break !rec.stop.load(Ordering::SeqCst);
             }
             continue;
         }
-        let Some(r) = read_rec(rec, &mut reader, hooks, log, pos, prev, tli)? else {
+        let Some(r) = read_rec(rec, &mut reader, hooks, log, pos, prev)? else {
             break !rec.stop.load(Ordering::SeqCst);
         };
+        read_at = r.lsn;
+        if let Some(s) = stops_before(targets, &r, consistent, &*hooks, log) {
+            stopped = Some(s);
+            break true;
+        }
+        // recoveryApplyDelay: commits wait for recovery_min_apply_delay
+        if consistent
+            && let Some(e) = crate::xlogrecovery::xact_end(&r)
+            && e.commit
+            && hooks.apply_delay(e.ts)
+            && rec.pause.load(Ordering::SeqCst) != NOT_PAUSED
+        {
+            pause_here(c, log, false);
+        }
         if r.xid != 0 {
             c.known_assigned_add(&mut latest, r.xid);
         }
@@ -418,6 +540,17 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
         }
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
+        // a timeline switch (ApplyWalRecord's checkTimeLineSwitch)
+        if r.rmid == RM_XLOG_ID
+            && matches!(
+                r.op(),
+                xlog::XLOG_CHECKPOINT_SHUTDOWN | XLOG_END_OF_RECOVERY
+            )
+            && u32_at(&r.main, 8) != tli
+        {
+            tli = u32_at(&r.main, 8);
+            rec.replay_tli.store(tli, Ordering::SeqCst);
+        }
         if backup.replayed(&r, log) {
             c.reached_end_of_backup(r.end, tli)?;
         }
@@ -480,21 +613,343 @@ pub fn run(c: &Cluster, hooks: &mut dyn Hooks, log: &mut dyn FnMut(PgError)) -> 
         }
         check_consistent(r.end, &mut consistent, &backup, hooks);
         hooks.replayed(r.end, catalog);
+        if let Some(s) = stops_after(targets, &r, consistent, &*hooks, log) {
+            stopped = Some(s);
+            break true;
+        }
     };
     if !promoted {
         return Ok(Outcome::Stopped);
+    }
+    if stopped.is_some() {
+        if !consistent {
+            return Err(report!(
+                Fatal,
+                sqlstate::INTERNAL_ERROR,
+                "requested recovery stop point is before consistent recovery point"
+            ));
+        }
+        match targets.action {
+            Action::Shutdown => return Ok(Outcome::Shutdown),
+            Action::Pause => {
+                // SetRecoveryPause(true); then promote
+                rec.pause.store(PAUSE_REQUESTED, Ordering::SeqCst);
+                pause_here(c, log, true);
+                if rec.stop.load(Ordering::SeqCst) {
+                    return Ok(Outcome::Stopped);
+                }
+            }
+            Action::Promote => {}
+        }
     }
     backup.check_end()?;
     log(report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
         "redo done at %X/%08X system usage: %s",
-        hi(last),
-        lo(last),
+        hi(read_at),
+        lo(read_at),
         format!("elapsed: {:.2} s", started.elapsed().as_secs_f64())
     ));
-    let end = rec.replay_end.load(Ordering::SeqCst).max(pos);
-    end_of_recovery(c, redo, end, last, tli, log).map(Outcome::Promoted)
+    let xtime = rec.last_xact_time.load(Ordering::SeqCst);
+    if xtime != 0 {
+        log(report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "last completed transaction was at log time %s",
+            hooks.time_str(xtime)
+        ));
+    }
+    if targets.target != Target::Unset && stopped.is_none() {
+        return Err(report!(
+            Fatal,
+            sqlstate::CONFIG_FILE_ERROR,
+            "recovery ended before configured recovery target was reached"
+        ));
+    }
+    // the end of the last record replayed (past an XLOG_SWITCH's padding)
+    let end = match stopped {
+        Some(_) => rec.replay_end.load(Ordering::SeqCst),
+        None => rec.replay_end.load(Ordering::SeqCst).max(pos),
+    };
+    let reason = stop_reason(targets, stopped.as_ref(), &*hooks);
+    let tlis = Tlis {
+        target: target_tli,
+        last: tli,
+        file: reader.seg_tli(end),
+    };
+    end_of_recovery(c, redo, end, last, tlis, &reason, hooks, log).map(Outcome::Promoted)
+}
+
+/// The timelines at the end of recovery: `recoveryTargetTLI`,
+/// `lastRecTLI` (of the last record replayed) and `EndOfLogTLI` (of the
+/// segment it is in).
+struct Tlis {
+    target: u32,
+    last: u32,
+    file: u32,
+}
+
+/// `readTimeLineHistory(tli)`: `(timeline, where it begins)`, newest first.
+fn expected_tles(smgr: &Smgr, tli: u32) -> Vec<(u32, Lsn)> {
+    let h = read_history(smgr, tli);
+    let mut v = vec![(tli, h.last().map_or(0, |e| e.1))];
+    for i in (0..h.len()).rev() {
+        v.push((h[i].0, if i == 0 { 0 } else { h[i - 1].1 }));
+    }
+    v
+}
+
+/// `tliOfPointInHistory`: the timeline `lsn` is on, and where it ends
+/// (`Lsn::MAX`: the newest).
+fn tli_of_point(tles: &[(u32, Lsn)], lsn: Lsn) -> Option<(u32, Lsn)> {
+    (0..tles.len()).find_map(|i| {
+        let end = if i == 0 { Lsn::MAX } else { tles[i - 1].1 };
+        (tles[i].1 <= lsn && lsn < end).then_some((tles[i].0, end))
+    })
+}
+
+/// `InitWalRecovery`'s LOG on what recovery is for.
+fn start_message(rec: &Recovery, t: &Targets, hooks: &dyn Hooks, log: &mut dyn FnMut(PgError)) {
+    let s = sqlstate::SUCCESSFUL_COMPLETION;
+    log(if rec.standby.load(Ordering::SeqCst) {
+        report!(Log, s, "entering standby mode")
+    } else {
+        match &t.target {
+            Target::Xid(x) => report!(Log, s, "starting point-in-time recovery to XID %u", *x),
+            Target::Time(ts) => report!(
+                Log,
+                s,
+                "starting point-in-time recovery to %s",
+                hooks.time_str(*ts)
+            ),
+            Target::Name(n) => report!(
+                Log,
+                s,
+                "starting point-in-time recovery to \"%s\"",
+                n.as_str()
+            ),
+            Target::Lsn(l) => report!(
+                Log,
+                s,
+                "starting point-in-time recovery to WAL location (LSN) \"%X/%08X\"",
+                hi(*l),
+                lo(*l)
+            ),
+            Target::Immediate => report!(
+                Log,
+                s,
+                "starting point-in-time recovery to earliest consistent point"
+            ),
+            Target::Unset => report!(Log, s, "starting archive recovery"),
+        }
+    });
+}
+
+fn stop_at(after: bool, xid: u32, time: i64, lsn: Lsn, name: &str) -> Stop {
+    Stop {
+        after,
+        xid,
+        time,
+        lsn,
+        name: name.to_string(),
+    }
+}
+
+/// `recoveryStopsBefore`: is the target reached before `r` is replayed?
+fn stops_before(
+    t: &Targets,
+    r: &Rec,
+    consistent: bool,
+    hooks: &dyn Hooks,
+    log: &mut dyn FnMut(PgError),
+) -> Option<Stop> {
+    let s = sqlstate::SUCCESSFUL_COMPLETION;
+    if t.target == Target::Immediate && consistent {
+        log(report!(
+            Log,
+            s,
+            "recovery stopping after reaching consistency"
+        ));
+        return Some(stop_at(false, 0, 0, 0, ""));
+    }
+    if let Target::Lsn(l) = t.target
+        && !t.inclusive
+        && r.lsn >= l
+    {
+        log(report!(
+            Log,
+            s,
+            "recovery stopping before WAL location (LSN) \"%X/%08X\"",
+            hi(r.lsn),
+            lo(r.lsn)
+        ));
+        return Some(stop_at(false, 0, 0, r.lsn, ""));
+    }
+    let e = crate::xlogrecovery::xact_end(r)?;
+    let xid = e.xids[0];
+    let here = match t.target {
+        Target::Xid(x) => !t.inclusive && xid == x,
+        Target::Time(tt) if t.inclusive => e.ts > tt,
+        Target::Time(tt) => e.ts >= tt,
+        _ => false,
+    };
+    if !here {
+        return None;
+    }
+    let ts = hooks.time_str(e.ts);
+    log(if e.commit {
+        report!(
+            Log,
+            s,
+            "recovery stopping before commit of transaction %u, time %s",
+            xid,
+            ts
+        )
+    } else {
+        report!(
+            Log,
+            s,
+            "recovery stopping before abort of transaction %u, time %s",
+            xid,
+            ts
+        )
+    });
+    Some(stop_at(false, xid, e.ts, 0, ""))
+}
+
+/// `recoveryStopsAfter`: is the target reached with `r`, just replayed?
+fn stops_after(
+    t: &Targets,
+    r: &Rec,
+    consistent: bool,
+    hooks: &dyn Hooks,
+    log: &mut dyn FnMut(PgError),
+) -> Option<Stop> {
+    let s = sqlstate::SUCCESSFUL_COMPLETION;
+    // the first restore point of that name
+    if let Target::Name(name) = &t.target
+        && r.rmid == RM_XLOG_ID
+        && r.op() == XLOG_RESTORE_POINT
+        && r.main.len() >= 8
+    {
+        let rp = &r.main[8..];
+        let rp = &rp[..rp.iter().position(|&b| b == 0).unwrap_or(rp.len())];
+        if rp == name.as_bytes() {
+            let time = i64::from_le_bytes(r.main[..8].try_into().unwrap());
+            log(report!(
+                Log,
+                s,
+                "recovery stopping at restore point \"%s\", time %s",
+                name.as_str(),
+                hooks.time_str(time)
+            ));
+            return Some(stop_at(true, 0, time, 0, name));
+        }
+    }
+    if let Target::Lsn(l) = t.target
+        && t.inclusive
+        && r.lsn >= l
+    {
+        log(report!(
+            Log,
+            s,
+            "recovery stopping after WAL location (LSN) \"%X/%08X\"",
+            hi(r.lsn),
+            lo(r.lsn)
+        ));
+        return Some(stop_at(true, 0, 0, r.lsn, ""));
+    }
+    if let Target::Xid(x) = t.target
+        && t.inclusive
+        && let Some(e) = crate::xlogrecovery::xact_end(r)
+        && e.xids[0] == x
+    {
+        let ts = hooks.time_str(e.ts);
+        log(if e.commit {
+            report!(
+                Log,
+                s,
+                "recovery stopping after commit of transaction %u, time %s",
+                x,
+                ts
+            )
+        } else {
+            report!(
+                Log,
+                s,
+                "recovery stopping after abort of transaction %u, time %s",
+                x,
+                ts
+            )
+        });
+        return Some(stop_at(true, x, e.ts, 0, ""));
+    }
+    if t.target == Target::Immediate && consistent {
+        log(report!(
+            Log,
+            s,
+            "recovery stopping after reaching consistency"
+        ));
+        return Some(stop_at(true, 0, 0, 0, ""));
+    }
+    None
+}
+
+/// `getRecoveryStopReason`: the history file's comment on the switch.
+fn stop_reason(t: &Targets, stop: Option<&Stop>, hooks: &dyn Hooks) -> String {
+    let Some(s) = stop else {
+        return "no recovery target specified".into();
+    };
+    let when = if s.after { "after" } else { "before" };
+    match t.target {
+        Target::Xid(_) => format!("{when} transaction {}", s.xid),
+        Target::Time(_) => format!("{when} {}\n", hooks.time_str(s.time)),
+        Target::Lsn(_) => format!("{when} LSN {:X}/{:08X}\n", hi(s.lsn), lo(s.lsn)),
+        Target::Name(_) => format!("at restore point \"{}\"", s.name),
+        Target::Immediate => "reached consistency".into(),
+        Target::Unset => "no recovery target specified".into(),
+    }
+}
+
+/// `recoveryPausesHere`: wait while replay is paused. True if promotion
+/// or shutdown ended the pause.
+fn pause_here(c: &Cluster, log: &mut dyn FnMut(PgError), end: bool) -> bool {
+    let rec = &c.recovery;
+    let triggered = || rec.promote.load(Ordering::SeqCst) || c.smgr.file_exists(PROMOTE_SIGNAL);
+    let ended = || {
+        rec.pause.store(NOT_PAUSED, Ordering::SeqCst);
+        true
+    };
+    // not once promotion was asked for
+    if triggered() {
+        return ended();
+    }
+    log(if end {
+        report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "pausing at the end of recovery"
+        )
+        .hint("Execute pg_wal_replay_resume() to promote.", vec![])
+    } else {
+        report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "recovery has paused")
+            .hint("Execute pg_wal_replay_resume() to continue.", vec![])
+    });
+    while rec.pause.load(Ordering::SeqCst) != NOT_PAUSED {
+        if rec.stop.load(Ordering::SeqCst) || triggered() {
+            return ended();
+        }
+        // ConfirmRecoveryPaused
+        let _ = (rec.pause).compare_exchange(
+            PAUSE_REQUESTED,
+            PAUSED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        rec.wait(Duration::from_millis(100));
+    }
+    false
 }
 
 /// The record at `pos` (`prev`: the one before), waiting for WAL through
@@ -507,7 +962,6 @@ fn read_rec(
     log: &mut dyn FnMut(PgError),
     pos: Lsn,
     prev: Option<Lsn>,
-    tli: u32,
 ) -> Result<Option<Rec>> {
     let mut logged = false;
     loop {
@@ -520,7 +974,7 @@ fn read_rec(
                 {
                     log(why);
                 }
-                if !hooks.need_wal(pos, tli) {
+                if !hooks.need_wal(pos, &reader.candidates(pos)) {
                     return Ok(None);
                 }
             }
@@ -529,13 +983,17 @@ fn read_rec(
 }
 
 /// `StartupXLOG` after redo: a new timeline from `end` (the end of the
-/// last record, which started at `last`, on `old_tli`), and the WAL opens.
+/// last record, which started at `last`), its history file (`reason`: why
+/// it branched off), and the WAL opens.
+#[allow(clippy::too_many_arguments)]
 fn end_of_recovery(
     c: &Cluster,
     redo: Redo,
     end: Lsn,
     last: Lsn,
-    old_tli: u32,
+    tlis: Tlis,
+    reason: &str,
+    hooks: &mut dyn Hooks,
     log: &mut dyn FnMut(PgError),
 ) -> Result<u32> {
     let smgr = &c.smgr;
@@ -547,9 +1005,9 @@ fn end_of_recovery(
             crate::twophase::write_file(smgr, *fxid, state)?;
         }
     }
-    // findNewestTimeLine + 1
-    let mut tli = old_tli + 1;
-    while smgr.file_exists(&format!("pg_wal/{:08X}.history", tli)) {
+    // findNewestTimeLine(recoveryTargetTLI) + 1
+    let mut tli = tlis.target + 1;
+    while hooks.history(tli) {
         tli += 1;
     }
     log(report!(
@@ -558,22 +1016,17 @@ fn end_of_recovery(
         "selected new timeline ID: %u",
         tli
     ));
-    // writeTimeLineHistory: the parent's lines, then the switch
-    let parent = format!("pg_wal/{old_tli:08X}.history");
-    let mut buf = vec![0u8; 1 << 16];
-    let n = smgr.read_at(&parent, 0, &mut buf).unwrap_or(0);
-    let mut hist = buf[..n].to_vec();
-    if !hist.is_empty() && !hist.ends_with(b"\n") {
+    // writeTimeLineHistory: the parent's (the target timeline's) file,
+    // then a line on the switch
+    let parent = format!("pg_wal/{:08X}.history", tlis.target);
+    let mut hist = Vec::new();
+    if smgr.file_exists(&parent) {
+        let mut buf = vec![0u8; 1 << 16];
+        let n = smgr.read_at(&parent, 0, &mut buf).unwrap_or(0);
+        hist.extend_from_slice(&buf[..n]);
         hist.push(b'\n');
     }
-    hist.extend(
-        format!(
-            "{old_tli}\t{:X}/{:08X}\tno recovery target specified\n",
-            hi(end),
-            lo(end)
-        )
-        .bytes(),
-    );
+    hist.extend(format!("{}\t{:X}/{:08X}\t{reason}\n", tlis.target, hi(end), lo(end)).bytes());
     let name = format!("{tli:08X}.history");
     smgr.replace_file(
         &format!("pg_wal/{name}.tmp"),
@@ -586,7 +1039,7 @@ fn end_of_recovery(
     let control = ControlFile::read(smgr)?;
     let seg = u32_at(&control.raw, 240) as u64;
     let segno = end / seg;
-    let from = format!("pg_wal/{}", xlog::seg_file_name(old_tli, segno, seg));
+    let from = format!("pg_wal/{}", xlog::seg_file_name(tlis.file, segno, seg));
     let to = format!("pg_wal/{}", xlog::seg_file_name(tli, segno, seg));
     let upto = (end % seg) as usize;
     let mut data = vec![0u8; seg as usize];
@@ -605,7 +1058,7 @@ fn end_of_recovery(
     c.subtrans.flush(smgr)?;
     c.multixact.flush(smgr)?;
     let mut wal = xlog::Wal::new(smgr, &control.raw)?;
-    wal.set_timeline(tli, old_tli);
+    wal.set_timeline(tli, tlis.last);
     let mut wal = wal.at(smgr, end, last)?;
     wal.settings = c.buffers.wal_settings;
     if let Some(p) = params {
@@ -627,7 +1080,7 @@ fn end_of_recovery(
     (r.main)
         .u64(xlog::timestamp_now() as u64)
         .u32(tli)
-        .u32(old_tli)
+        .u32(tlis.last)
         .u32(u32_at(&wal.control, 180));
     wal.insert_simple(smgr, &r)?;
     wal.set_multi(c.multixact.counters());

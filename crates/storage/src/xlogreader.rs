@@ -89,7 +89,11 @@ fn lo(l: Lsn) -> u32 {
 pub struct Reader<'a> {
     smgr: &'a Smgr,
     seg_size: u64,
-    tli: u32,
+    /// `expectedTLEs`: the timelines WAL may come from, newest first,
+    /// with where each begins (xlogrecovery.c `XLogFileReadAnyTLI`).
+    tles: Vec<(u32, Lsn)>,
+    /// The timeline of the segment last read (`curFileTLI`); 0: none yet.
+    file_tli: u32,
     sysid: u64,
     /// The page last read: its address and bytes.
     page: Option<(u64, Vec<u8>)>,
@@ -100,7 +104,8 @@ impl<'a> Reader<'a> {
         Reader {
             smgr,
             seg_size: u32_at(&control.raw, 240) as u64,
-            tli: control.timeline,
+            tles: vec![(control.timeline, 0)],
+            file_tli: 0,
             sysid: control.system_identifier,
             page: None,
         }
@@ -115,15 +120,45 @@ impl<'a> Reader<'a> {
         self.page = None;
     }
 
-    fn seg_name(&self, pos: u64) -> String {
+    /// Read from the timelines `tles` (newest first, each with where it
+    /// begins) instead of `pg_control`'s alone.
+    pub fn set_timelines(&mut self, tles: Vec<(u32, Lsn)>) {
+        self.tles = tles;
+        self.page = None;
+    }
+
+    /// The timeline of the segment last read (`EndOfLogTLI`).
+    pub fn file_tli(&self) -> u32 {
+        self.file_tli
+    }
+
+    /// The timelines whose segment may hold `pos`, newest first: begun by
+    /// then, and not older than the segment read before.
+    pub fn candidates(&self, pos: Lsn) -> Vec<u32> {
         let segno = pos / self.seg_size;
-        let per_id = 0x1_0000_0000 / self.seg_size;
-        format!(
-            "{:08X}{:08X}{:08X}",
-            self.tli,
-            segno / per_id,
-            segno % per_id
-        )
+        (self.tles.iter())
+            .take_while(|t| t.0 >= self.file_tli)
+            .filter(|t| t.1 / self.seg_size <= segno)
+            .map(|t| t.0)
+            .collect()
+    }
+
+    /// The timeline of the segment `pos` is read from.
+    pub fn seg_tli(&self, pos: Lsn) -> u32 {
+        self.seg_name(pos).1
+    }
+
+    /// The segment holding `pos`: of the newest candidate timeline whose
+    /// file is in `pg_wal`, else of the newest candidate.
+    fn seg_name(&self, pos: u64) -> (String, u32) {
+        let segno = pos / self.seg_size;
+        let c = self.candidates(pos);
+        let name = |t| crate::xlog::seg_file_name(t, segno, self.seg_size);
+        let tli = (c.iter().copied())
+            .find(|&t| c.len() == 1 || self.smgr.file_exists(&format!("pg_wal/{}", name(t))))
+            .or(c.first().copied())
+            .unwrap_or(self.tles[0].0);
+        (name(tli), tli)
     }
 
     /// The page at `addr`, checked (`XLogReaderValidatePageHeader`): `Err`
@@ -131,7 +166,7 @@ impl<'a> Reader<'a> {
     fn page(&mut self, addr: u64) -> Result<std::result::Result<&[u8], PgError>> {
         if self.page.as_ref().is_none_or(|p| p.0 != addr) {
             self.page = None;
-            let seg = self.seg_name(addr);
+            let (seg, tli) = self.seg_name(addr);
             let mut buf = vec![0u8; XLOG_BLCKSZ as usize];
             let n =
                 match (self.smgr).read_at(&format!("pg_wal/{seg}"), addr % self.seg_size, &mut buf)
@@ -206,7 +241,8 @@ impl<'a> Reader<'a> {
                     ],
                 )));
             }
-            // ponytail: one timeline; xlp_tli isn't checked against a history.
+            // ponytail: xlp_tli isn't checked against the history.
+            self.file_tli = tli;
             self.page = Some((addr, buf));
         }
         Ok(Ok(&self.page.as_ref().unwrap().1))

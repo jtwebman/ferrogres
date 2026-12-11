@@ -144,8 +144,22 @@ impl Cluster {
     }
 
     /// `XLogIsNeeded()`: wal_level replica or logical.
-    fn wal_level_ok(&self) -> Result<bool> {
+    pub fn wal_level_ok(&self) -> Result<bool> {
         Ok(self.buffers.with_wal(false, |w, _| Ok(w.wal_level()))? >= 1)
+    }
+
+    /// xlog.c `XLogRestorePoint`: an `XLOG_RESTORE_POINT` record
+    /// `{rp_time, rp_name[MAXFNAMELEN]}` (`name` under 64 bytes); returns
+    /// its end.
+    pub fn restore_point(&self, name: &str) -> Result<Lsn> {
+        use xlog::Put;
+        let mut r = xlog::Record::new(RM_XLOG_ID, 0x70, 0);
+        r.main.u64(xlog::timestamp_now() as u64);
+        let mut n = [0u8; 64];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        r.main.extend_from_slice(&n);
+        self.buffers
+            .with_wal(true, |w, smgr| w.insert_simple(smgr, &r))
     }
 
     /// The pg_backup_start / BASE_BACKUP check that we are still what we

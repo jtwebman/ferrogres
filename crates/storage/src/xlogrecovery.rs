@@ -476,73 +476,32 @@ impl<'a> Redo<'a> {
             0x60 => return Ok(true), // XLOG_XACT_INVALIDATIONS
             _ => return Ok(false),
         }
-        // ParseCommitRecord / ParseAbortRecord: xact_time, then the
-        // optional parts in xinfo order.
-        let m = &r.main;
-        let mut at = 8;
-        let xinfo = if r.info & 0x80 != 0 {
-            at += 4;
-            u32_at(m, 8)
-        } else {
-            0
+        let Some(XactEnd {
+            xids,
+            rels,
+            invals,
+            ts,
+            commit,
+            prepared,
+        }) = xact_end(r)
+        else {
+            return Ok(false);
         };
-        if xinfo & 1 != 0 {
-            at += 8; // XACT_XINFO_HAS_DBINFO
-        }
-        let mut xids = vec![r.xid];
-        if xinfo & (1 << 1) != 0 {
-            let n = u32_at(m, at) as usize;
-            xids.extend((0..n).map(|i| u32_at(m, at + 4 + 4 * i)));
-            at += 4 + 4 * n;
-        }
-        let mut rels = Vec::new();
-        if xinfo & (1 << 2) != 0 {
-            let n = u32_at(m, at) as usize;
-            for i in 0..n {
-                let l = at + 4 + 12 * i;
-                rels.push(RelFileLocator {
-                    spc: u32_at(m, l),
-                    db: u32_at(m, l + 4),
-                    rel: u32_at(m, l + 8),
-                    backend: None,
-                });
-            }
-            at += 4 + 12 * n;
-        }
-        if xinfo & (1 << 3) != 0 {
-            self.invals = true;
-        }
-        // XACT_XINFO_HAS_DROPPED_STATS, then XACT_XINFO_HAS_INVALS: 16
-        // bytes an item.
-        for bit in [1 << 8, 1 << 3] {
-            if xinfo & bit != 0 {
-                at += 4 + 16 * u32_at(m, at) as usize;
-            }
-        }
-        let prepared = op == 0x30 || op == 0x40;
-        if prepared {
-            if xinfo & (1 << 4) == 0 {
-                return Ok(false);
-            }
-            // xact_redo's parsed.twophase_xid
-            xids[0] = u32_at(m, at);
-        }
+        self.invals |= invals;
         for &x in &xids {
             self.advance_xid(x);
         }
-        let status = if op == 0x00 || op == 0x30 {
+        let status = if commit {
             XidStatus::Committed
         } else {
             XidStatus::Aborted
         };
-        if status == XidStatus::Committed {
+        if commit {
             // xact_redo_commit's TransactionTreeSetCommitTsData (origin: none)
-            let ts = i64::from_le_bytes(m[..8].try_into().unwrap());
             self.commit_ts.set_tree(self.smgr, &xids, ts, 0);
         }
         self.clog.set_tree(self.smgr, &xids, status)?;
-        let ts = i64::from_le_bytes(m[..8].try_into().unwrap());
-        self.ended = Some((xids.clone(), ts, status == XidStatus::Committed));
+        self.ended = Some((xids.clone(), ts, commit));
         for rel in rels {
             self.drop_rel(rel)?;
         }
@@ -980,4 +939,87 @@ pub fn recover(
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
     let last = redo.commit_ts.last();
     Ok(Some((redo.pool, last)))
+}
+
+/// A commit or abort record, prepared or not (xact.c `ParseCommitRecord`,
+/// `ParseAbortRecord`).
+pub(crate) struct XactEnd {
+    /// The transaction (a prepared one's `twophase_xid`), then its
+    /// subtransactions.
+    pub xids: Vec<u32>,
+    pub rels: Vec<RelFileLocator>,
+    /// It carries invalidation messages.
+    pub invals: bool,
+    /// `xact_time`.
+    pub ts: i64,
+    pub commit: bool,
+    pub prepared: bool,
+}
+
+/// Parse an `RM_XACT_ID` record that ends a transaction (`None`: another
+/// kind, or a prepared one without its xid).
+pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
+    if r.rmid != xlog::RM_XACT_ID {
+        return None;
+    }
+    let op = r.op() & 0x70;
+    if !matches!(op, 0x00 | 0x20 | 0x30 | 0x40) {
+        return None;
+    }
+    let prepared = op == 0x30 || op == 0x40;
+    // ParseCommitRecord / ParseAbortRecord: xact_time, then the
+    // optional parts in xinfo order.
+    let m = &r.main;
+    let mut at = 8;
+    let xinfo = if r.info & 0x80 != 0 {
+        at += 4;
+        u32_at(m, 8)
+    } else {
+        0
+    };
+    if xinfo & 1 != 0 {
+        at += 8; // XACT_XINFO_HAS_DBINFO
+    }
+    let mut xids = vec![r.xid];
+    if xinfo & (1 << 1) != 0 {
+        let n = u32_at(m, at) as usize;
+        xids.extend((0..n).map(|i| u32_at(m, at + 4 + 4 * i)));
+        at += 4 + 4 * n;
+    }
+    let mut rels = Vec::new();
+    if xinfo & (1 << 2) != 0 {
+        let n = u32_at(m, at) as usize;
+        for i in 0..n {
+            let l = at + 4 + 12 * i;
+            rels.push(RelFileLocator {
+                spc: u32_at(m, l),
+                db: u32_at(m, l + 4),
+                rel: u32_at(m, l + 8),
+                backend: None,
+            });
+        }
+        at += 4 + 12 * n;
+    }
+    // XACT_XINFO_HAS_DROPPED_STATS, then XACT_XINFO_HAS_INVALS: 16
+    // bytes an item.
+    for bit in [1 << 8, 1 << 3] {
+        if xinfo & bit != 0 {
+            at += 4 + 16 * u32_at(m, at) as usize;
+        }
+    }
+    if prepared {
+        if xinfo & (1 << 4) == 0 {
+            return None;
+        }
+        // xact_redo's parsed.twophase_xid
+        xids[0] = u32_at(m, at);
+    }
+    Some(XactEnd {
+        invals: xinfo & (1 << 3) != 0,
+        ts: i64::from_le_bytes(m[..8].try_into().unwrap()),
+        commit: op == 0x00 || op == 0x30,
+        xids,
+        rels,
+        prepared,
+    })
 }

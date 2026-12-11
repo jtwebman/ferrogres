@@ -111,6 +111,10 @@ pub struct Shared {
     pub archiving: Mutex<()>,
     /// A shutdown began: new connections are refused.
     pub shutting_down: AtomicBool,
+    /// The startup thread's exit code once it asked the postmaster to end:
+    /// 3 at a recovery target with `recovery_target_action = shutdown`, 1
+    /// after a failure (0: none).
+    pub startup_exit: std::sync::atomic::AtomicU8,
     /// An immediate shutdown (SIGQUIT) is under way: sessions tell their
     /// client (postgres.c quickdie's PMQUIT_FOR_STOP) and end.
     pub quit: AtomicBool,
@@ -501,6 +505,8 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
             "WAL archival cannot be enabled when \"wal_level\" is \"minimal\""
         ));
     }
+    // the recovery_target* assign hooks' error, at any start
+    walreceiver::recovery_targets(&guc)?;
     // secure_initialize(true): FATAL if it doesn't load
     let tls = tls::load(&guc)?;
     let (hba, ident) = load_auth_files(&guc, &log);
@@ -545,6 +551,7 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
         checkpointing: Mutex::new(false),
         archiving: Mutex::new(()),
         shutting_down: AtomicBool::new(false),
+        startup_exit: Default::default(),
         quit: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
         ext_shared: Default::default(),
@@ -752,7 +759,20 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
                 }
             }
             Ok(SIGQUIT) => immediate_shutdown(&shared, &socket_files, lock),
-            Ok(_) => break shutdown(&shared, &socket_files, lock, true),
+            // SIGINT, or the startup thread's end: shutdown at its recovery
+            // target (exit code 3), failure (1: the postmaster exits)
+            Ok(_) => match shared.startup_exit.load(Ordering::SeqCst) {
+                1 => {
+                    for f in &socket_files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                    drop(lock);
+                    shared.logger.flush();
+                    std::process::exit(1);
+                }
+                3 => break shutdown(&shared, &socket_files, lock, false),
+                _ => break shutdown(&shared, &socket_files, lock, true),
+            },
             Err(_) => break,
         }
     }

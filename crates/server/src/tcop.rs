@@ -538,10 +538,15 @@ impl Session {
         let mut count = 0;
         let lang = self.client_catalog();
         let conv = self.conv();
+        let log = self.log.clone();
         let r = self.with_query_ctx(|ctx| {
             run(ctx, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
+                    // what reaches log_min_messages goes to the server log too
+                    if n.severity != Severity::Info {
+                        log.log(&n);
+                    }
                     if n.severity >= min || n.severity == Severity::Info {
                         conv.notice(&n, lang.as_deref())?
                             .encode(&mut shadow.borrow_mut());
@@ -1205,17 +1210,21 @@ impl Session {
             lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
             deadlock_timeout: self.guc.int("deadlock_timeout").max(0) as u32,
             before_wait: self.sock.clone().map(|sock| {
-                let (shadow, notices, min, cat, conv) = (
+                let (shadow, notices, min, cat, conv, log) = (
                     self.shadow.clone(),
                     self.query.notices.clone(),
                     self.min_messages(),
                     self.client_catalog(),
                     self.conv(),
+                    self.log.clone(),
                 );
                 Rc::new(move || {
                     let mut b = shadow.borrow_mut();
                     let had = b.len();
                     for n in notices.take() {
+                        if n.severity != Severity::Info {
+                            log.log(&n);
+                        }
                         if n.severity >= min || n.severity == Severity::Info {
                             conv.notice_or_ascii(&n, cat.as_deref()).encode(&mut b);
                         }

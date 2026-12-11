@@ -223,6 +223,40 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok((t != 0).then(|| Datum::from_i64(t)))
         }),
         "pg_promote" => Native::Scalar(promote),
+        // xlogfuncs.c pg_create_restore_point
+        "pg_create_restore_point" => Native::Scalar(|cx, a| {
+            let env = cx.env()?;
+            let c = env.xact.cluster();
+            check_not_recovery(c)?;
+            if !c.wal_level_ok()? {
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "WAL level not sufficient for creating a restore point"
+                )
+                .hint(
+                    "\"wal_level\" must be set to \"replica\" or \"logical\" at server start.",
+                    vec![],
+                ));
+            }
+            let name = String::from_utf8_lossy(a[0].as_ref().map_or(&[][..], |d| d.as_bytes()))
+                .into_owned();
+            if name.len() >= 64 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "value too long for restore point (maximum %d characters)", 63
+                ));
+            }
+            let lsn = c.restore_point(&name)?;
+            env.session.notices.borrow_mut().push(errors::report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "restore point \"%s\" created at %X/%08X",
+                name,
+                (lsn >> 32) as u32,
+                lsn as u32
+            ));
+            Ok(Some(Datum::from_i64(lsn as i64)))
+        }),
         "pg_wal_replay_pause" => Native::Scalar(|cx, _| {
             let c = cx.env()?.xact.cluster().clone();
             check_not_promoting(&c, "pg_wal_replay_pause()")?;
