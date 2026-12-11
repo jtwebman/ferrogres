@@ -39,6 +39,7 @@ pub struct Hooks {
     pub explain_options: Vec<&'static str>,
     pub planner: Vec<&'static dyn PlannerHook>,
     pub xact: Vec<&'static dyn XactHook>,
+    pub password_check: Vec<&'static dyn PasswordCheckHook>,
     /// Libraries loaded first (`_PG_init`'s `load_external_function`).
     pub requires: Vec<&'static str>,
 }
@@ -75,6 +76,11 @@ impl Registry {
         self.hooks.xact.push(h);
     }
 
+    /// `check_password_hook`.
+    pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
+        self.hooks.password_check.push(h);
+    }
+
     /// Load library `lib` before this one (`_PG_init` calling
     /// `load_external_function`: a library relying on another's hooks).
     pub fn requires(&mut self, lib: &'static str) {
@@ -86,6 +92,32 @@ impl Registry {
     pub fn explain_option(&mut self, name: &'static str) {
         self.hooks.explain_options.push(name);
     }
+}
+
+// --- passwords ---
+
+/// `PasswordType` (libpq/crypt.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordType {
+    Plaintext,
+    Md5,
+    Scram,
+}
+
+/// `check_password_hook` (commands/user.h): called by CREATE/ALTER ROLE
+/// ... PASSWORD with the password as given (`shadow_pass`, possibly
+/// already hashed: see `password_type`) and the new expiry (a
+/// timestamptz, `None` for NULL); an error rejects it. Called in load
+/// order.
+pub trait PasswordCheckHook: Sync {
+    fn check_password(
+        &self,
+        cx: &dyn Cx,
+        username: &str,
+        shadow_pass: &str,
+        password_type: PasswordType,
+        valid_until: Option<i64>,
+    ) -> Result<()>;
 }
 
 // --- transaction events ---
