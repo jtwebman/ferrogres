@@ -163,3 +163,15 @@ copy cp_rem from stdin;
 -1	xyzzy
 \.
 select * from cp_rem order by f1;
+-- a transaction made read-only after a remote write commits the remote one read-only
+create table ro_loc (f1 int, f2 text);
+create function ro_trig() returns trigger language plpgsql as $$
+begin update public.ro_loc set f2 = f2 || f2 where f1 = new.f1; return null; end $$;
+create constraint trigger ro_defer after insert on ro_loc deferrable initially deferred
+  for each row execute procedure ro_trig();
+create foreign table ro_rem (f1 int, f2 text) server loopback options (table_name 'ro_loc');
+start transaction;
+insert into ro_rem values (3, 'baz');
+set transaction read only;
+commit;
+select * from ro_rem;

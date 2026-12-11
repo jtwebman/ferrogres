@@ -548,6 +548,11 @@ impl ext::Cx for XactCx<'_> {
     fn notice(&self, notice: ext::Error) {
         (self.notices.borrow_mut()).push(ext::host::host_error(notice));
     }
+    /// `XactReadOnly` as the transaction ends (it may have become
+    /// read-only since its last statement).
+    fn xact_read_only(&self) -> bool {
+        self.guc.get("transaction_read_only").as_deref() == Some("on")
+    }
     fn session_state(
         &self,
         key: &str,
