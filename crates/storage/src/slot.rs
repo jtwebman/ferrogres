@@ -274,6 +274,19 @@ pub struct Slots {
     logical: std::sync::atomic::AtomicUsize,
 }
 
+/// `ReplicationSlotDropPtr`'s removal of the slot's folder: rename it
+/// away, then remove it.
+fn remove_dir(smgr: &Smgr, name: &str) -> Result<()> {
+    let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
+    if smgr.rename_file(&dir, &tmp).is_ok() {
+        smgr.sync(DIR)?;
+        let _ = smgr.remove_dir(&tmp);
+    } else {
+        let _ = smgr.remove_dir(&dir);
+    }
+    Ok(())
+}
+
 fn not_found(name: &str) -> PgError {
     error!(
         sqlstate::UNDEFINED_OBJECT,
@@ -468,7 +481,9 @@ impl Slots {
             dirty: false,
             snapbuild: Default::default(),
         };
-        if !temporary {
+        // CreateSlotOnDisk: temporary slots too (their spill files go
+        // there; a restart removes them)
+        {
             let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
             let _ = smgr.remove_dir(&tmp);
             smgr.create_dir(&tmp)?;
@@ -527,12 +542,15 @@ impl Slots {
 
     /// `ReplicationSlotCleanup` at exit: `pid`'s temporary slots go, the
     /// others it holds are released.
-    pub fn cleanup(&self, pid: i32) {
+    pub fn cleanup(&self, smgr: &Smgr, pid: i32) {
         let mut slots = lk(&self.slots);
         slots.retain(|s| {
             let gone = s.temporary() && s.active_pid == Some(pid);
             if gone && s.database() != 0 {
                 (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if gone {
+                let _ = remove_dir(smgr, &s.name());
             }
             !gone
         });
@@ -555,17 +573,7 @@ impl Slots {
         if s.database() != 0 {
             (self.logical).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if !s.temporary() {
-            // ReplicationSlotDropPtr: rename away, then remove
-            let (dir, tmp) = (format!("{DIR}/{name}"), format!("{DIR}/{name}.tmp"));
-            if smgr.rename_file(&dir, &tmp).is_ok() {
-                smgr.sync(DIR)?;
-                let _ = smgr.remove_dir(&tmp);
-            } else {
-                let _ = smgr.remove_dir(&dir);
-            }
-        }
-        Ok(())
+        remove_dir(smgr, name)
     }
 
     /// `PhysicalConfirmReceivedLocation`.
@@ -714,8 +722,10 @@ mod tests {
         s.create(&smgr, ("t1", true), 10, None, 7).unwrap();
         assert!(s.create(&smgr, ("s1", false), 10, None, 8).is_err());
         assert!(s.acquire("s1", 8).is_err());
-        s.cleanup(7);
+        assert!(dir.join(DIR).join("t1/state").exists());
+        s.cleanup(&smgr, 7);
         assert_eq!(s.list().len(), 1);
+        assert!(!dir.join(DIR).join("t1").exists());
         s.set_restart_lsn("s1", 0x200_0000);
         assert_eq!(s.checkpoint(&smgr).unwrap(), 0x200_0000);
         let l = Slots::load(&smgr).unwrap().list();

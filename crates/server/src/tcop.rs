@@ -684,7 +684,10 @@ impl Session {
         self.xact.abort_current(&mut self.guc);
         // ReplicationSlotRelease + ReplicationSlotCleanup: no slot is held
         // across a top-level error, and temporary ones go
-        self.shared.cluster().slots.cleanup(self.pid);
+        {
+            let c = self.shared.cluster();
+            c.slots.cleanup(&c.smgr, self.pid)
+        };
         self.xact_started = false;
         self.sync_xact_timeout();
         self.send_notices_or_ascii(out);

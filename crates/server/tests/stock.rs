@@ -2537,6 +2537,98 @@ fn repack_concurrently_deadlock() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P9-30: REPACK (CONCURRENTLY) of a table that gets ~50MB of changes
+/// in one transaction while REPACK waits for its lock: the decoded
+/// changes spill to the temporary slot's folder past
+/// logical_decoding_work_mem, so our server grows by far less than that;
+/// the table has every change, and no slot or spill file is left.
+#[test]
+fn repack_concurrently_spills() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let conf = ours.dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += "shared_buffers = 16MB\nlogical_decoding_work_mem = 1MB\n";
+    std::fs::write(&conf, c).unwrap();
+    restart(&bin, &mut ours, false);
+    let pid = ours.child.as_ref().unwrap().id();
+    let rss = || {
+        let o = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    };
+    let run = |s: &mut difftest::Session, sql: &str| {
+        let o = s.run(sql, None, false, false);
+        difftest::diff::render(&o, false, &Default::default()).join("\n")
+    };
+    let mut s0 = difftest::Session::connect(config(&ours)).unwrap();
+    let mut s1 = difftest::Session::connect(config(&ours)).unwrap();
+    run(
+        &mut s0,
+        "create table rps (id int primary key, v text) with (autovacuum_enabled = off)",
+    );
+    run(
+        &mut s0,
+        "insert into rps select g, 'v' || g from generate_series(1, 1000) g",
+    );
+    run(&mut s1, "begin");
+    run(&mut s1, "select count(*) from rps");
+    let cfg = difftest::client::Config {
+        timeout: Some(Duration::from_secs(300)),
+        ..config(&ours)
+    };
+    let repack = std::thread::spawn(move || {
+        let mut s = difftest::Session::connect(cfg).unwrap();
+        let o = s.run("repack (concurrently) rps", None, false, false);
+        difftest::diff::render(&o, false, &Default::default()).join("\n")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    run(
+        &mut s1,
+        "insert into rps select g, repeat(md5(g::text), 32) from generate_series(1001, 50000) g",
+    );
+    run(&mut s1, "update rps set v = 'u' || id where id % 3 = 0");
+    run(&mut s1, "delete from rps where id % 5 = 0");
+    let check =
+        "select count(*), sum(id), sum(length(v)), md5(string_agg(v, ',' order by id)) from rps";
+    let want = run(&mut s1, check);
+    let base = rss();
+    let stop_ = std::sync::atomic::AtomicBool::new(false);
+    let (peak, got) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let mut peak = 0;
+            while !stop_.load(std::sync::atomic::Ordering::Relaxed) {
+                peak = peak.max(rss());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            peak
+        });
+        run(&mut s1, "commit");
+        let got = repack.join().unwrap();
+        stop_.store(true, std::sync::atomic::Ordering::Relaxed);
+        (h.join().unwrap(), got)
+    });
+    assert!(!got.contains("error"), "{got}");
+    assert_eq!(run(&mut s0, check), want.replace("in transaction", "idle"));
+    let after = run(
+        &mut s0,
+        "select count(*) from pg_replication_slots union all \
+         select count(*) from pg_ls_dir('pg_replslot') d where d like 'pg_repack%'",
+    );
+    assert_eq!(after.matches("row: \"0\"").count(), 2, "{after}");
+    let grew = peak.saturating_sub(base);
+    assert!(grew < 24 * 1024, "server grew by {grew} kB during REPACK");
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

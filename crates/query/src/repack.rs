@@ -9,12 +9,11 @@
 //! itself): a temporary slot `pg_repack_<pid>` (it makes the WAL carry
 //! what decoding needs, and holds that WAL), a snapshot builder whose
 //! consistent point gives the copy's snapshot, and a reorder buffer kept
-//! to the table's files. Committed transactions' changes are applied to
+//! to the table's files (spilling to the slot's folder past
+//! `logical_decoding_work_mem`). Committed transactions' changes are applied to
 //! the new heap by the replica identity index. The slot goes when
 //! [`Concurrent`] is dropped; a crash loses it with the uncommitted new
 //! files, and the old table is untouched.
-// ponytail: the reorder buffer stays in memory (no spill files: a
-// temporary slot has no pg_replslot folder).
 
 use crate::QueryCtx;
 use crate::exec::expr::Row;
@@ -207,6 +206,13 @@ impl Concurrent {
             Some((db, "pgrepack", false, false)),
         )?;
         let mut dec = Decoder::new(db, &[]);
+        // past logical_decoding_work_mem the changes go to the slot's folder
+        let kb = ctx.guc.guc().int("logical_decoding_work_mem").max(64) as usize;
+        dec.set_spill(storage::logical::Spill {
+            cluster: c.clone(),
+            slot: slot.clone(),
+            limit: kb * 1024,
+        });
         dec.only = Some(
             std::iter::once(heap.rel)
                 .chain(toast.map(|t| t.rel))
@@ -321,7 +327,12 @@ impl Concurrent {
     /// The table's changes in `txn`, TOAST values put back together
     /// (`ReorderBufferToastReplace`), as rows of `cat` (the catalogs
     /// before the rewrite: same columns).
-    fn ops(&self, cat: &CatalogSnapshot, txn: &Txn) -> Result<Vec<Op>> {
+    fn ops(
+        &self,
+        cat: &CatalogSnapshot,
+        txn: &Txn,
+        each: &mut dyn FnMut(Op) -> Result<()>,
+    ) -> Result<()> {
         let c = &*self.c;
         let desc = cat.tuple_desc(self.relid);
         let cols = cat.columns(self.relid);
@@ -329,7 +340,6 @@ impl Concurrent {
         let same =
             |a: &RelFileLocator, b: &RelFileLocator| (a.spc, a.db, a.rel) == (b.spc, b.db, b.rel);
         let mut chunks: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
-        let mut out = Vec::new();
         let mut it = txn.changes();
         while let Some(q) = it.next()? {
             let rel = match &q.change {
@@ -398,7 +408,7 @@ impl Concurrent {
                 }
                 Ok((v, unchanged))
             };
-            out.push(match &q.change {
+            let op = match &q.change {
                 Change::Insert { new, .. } => Op::Insert(row(new)?.0),
                 Change::Update {
                     old,
@@ -417,9 +427,12 @@ impl Concurrent {
                         cat.rel(self.relid).map_or("", |r| r.relname.as_str())
                     ));
                 }
-            });
+            };
+            // ReorderBufferToastReset: the chunks belong to this row
+            chunks.clear();
+            each(op)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// `process_concurrent_changes`: decode what was flushed by now and
@@ -468,7 +481,7 @@ impl Concurrent {
             crate::indexcmds::insert_entries(&cx, heap, &ixs as &[IndexInfo], row, tid)
         };
         self.decode(ctx, end, false, &mut |me, txn| {
-            for op in me.ops(old, txn)? {
+            me.ops(old, txn, &mut |op| {
                 // the changes so far are visible to the lookups
                 x.command_counter_increment()?;
                 match op {
@@ -498,8 +511,8 @@ impl Concurrent {
                             .map_err(|_| failed("DELETE"))?;
                     }
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
         x.command_counter_increment()
     }
