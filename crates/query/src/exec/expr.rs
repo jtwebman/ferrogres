@@ -756,6 +756,12 @@ pub fn function_support(cat: &CatalogSnapshot, funcid: Oid) -> Result<(types::Su
     if let Some(s) = cat.ext_strict(funcid) {
         return Ok((s, cat.proc(funcid).is_some_and(|p| p.proisstrict)));
     }
+    // a user function the executor calls with a context (types::SupportCx)
+    if let Some(p) = cat.proc(funcid)
+        && matches!(implementation(cat, funcid), Ok((Impl::Sql, _)))
+    {
+        return Ok((types::Support::proc(funcid), p.proisstrict));
+    }
     let (f, strict) = function(cat, funcid)?;
     Ok((types::Support::from(f), strict))
 }
