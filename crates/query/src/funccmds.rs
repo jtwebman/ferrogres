@@ -426,7 +426,14 @@ impl ResolverHooks<'_> {
         p: ext::Result<Option<ext::lang::ParamRef>>,
         location: i32,
     ) -> Result<Option<Expr>> {
-        let p = ext::host::host_result(p).map_err(|e| cx.pos(e, location))?;
+        // (position 0: the error points at nothing)
+        let p = ext::host::host_result(p).map_err(|mut e| match e.position {
+            Some(0) => {
+                e.position = None;
+                e
+            }
+            _ => cx.pos(e, location),
+        })?;
         let Some(p) = p.filter(|p| p.id > 0) else {
             return Ok(None);
         };
@@ -748,6 +755,15 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         sql: Option<(parser::RawParseMode, &str)>,
         f: impl FnOnce() -> Result<T>,
     ) -> ext::Result<T> {
+        self.ctx(self.running_raw(sql, f))
+    }
+
+    /// [`Self::running`] with the error as it is (no context stack).
+    fn running_raw<T>(
+        &self,
+        sql: Option<(parser::RawParseMode, &str)>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let session = self.io.and_then(|io| io.env).map(|e| e.session);
         let mark = session.map(|s| s.notices.borrow().len());
         let outer = self.in_statement.replace(true);
@@ -774,7 +790,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
                 .collect();
             s.notices.borrow_mut().extend(raised);
         }
-        self.ctx(r)
+        r
     }
 
     /// The executor's context (a foreign scan, ANALYZE's sampling).
@@ -1018,6 +1034,18 @@ impl ext::Cx for ExtCx<'_, '_> {
     fn format_procedure(&self, oid: Oid) -> String {
         self.lookup(|io| Ok(format_procedure(&analyze_cx(io), oid)))
             .unwrap_or_else(|_| oid.to_string())
+    }
+
+    fn proc(&self, oid: Oid) -> ext::Result<ext::lang::Proc> {
+        self.ctx(self.lookup(|io| {
+            let p = io.cat.proc(oid).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for function %u", oid
+                )
+            })?;
+            Ok(crate::extlang::proc_view(io.cat, p))
+        }))
     }
 
     fn parse_type(&self, name: &str) -> ext::Result<(Oid, i32)> {
@@ -1324,12 +1352,11 @@ impl ext::Cx for ExtCx<'_, '_> {
             let spi = self.spi(read_only)?;
             let h = self.current_plan(spi, plan)?;
             let vals = h.values(plan, params)?;
-            // pl_exec.c exec_stmt_call: allow_nonatomic, SPI keeping it
-            // for a non-atomic caller outside a subtransaction
-            if matches!(plan.kind, ext::lang::PlanKind::Call { .. }) {
-                spi.nonatomic
-                    .set(self.nonatomic && spi.xact.nest_level() == 0);
-            }
+            // pl_exec.c exec_stmt_call (CALL and DO): allow_nonatomic, SPI
+            // keeping it for a non-atomic caller outside a subtransaction
+            let call = matches!(plan.kind, ext::lang::PlanKind::Call { .. }) || plan.tag == "DO";
+            spi.nonatomic
+                .set(call && self.nonatomic && spi.xact.nest_level() == 0);
             let r = spi
                 .execute(&h.plan.borrow(), &vals, limit)
                 .map_err(|e| h.context(e))?;
@@ -1380,8 +1407,10 @@ impl ext::Cx for ExtCx<'_, '_> {
             .unzip();
         // the check's own error, returned as is
         let mut vetoed = None;
-        let r = self.running(Some((parser::RawParseMode::Default, sql)), || {
+        let r = self.running_raw(Some((parser::RawParseMode::Default, sql)), || {
             let spi = self.spi(read_only)?;
+            // (no allow_nonatomic: what it runs is atomic)
+            spi.nonatomic.set(false);
             let pp = crate::analyze::ParseParams {
                 types: std::cell::RefCell::new(types.clone()),
                 variable: false,
@@ -1407,7 +1436,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         if let Some(e) = vetoed {
             return Err(e);
         }
-        let r = r?;
+        let r = self.ctx(r)?;
         Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
     }
 
@@ -1463,8 +1492,9 @@ impl ext::Cx for ExtCx<'_, '_> {
         self.running(stmt, || {
             let spi = self.spi(read_only)?;
             // matches src/backend/executor/spi.c SPI_cursor_open_internal
+            // (checked before SPI's error callback is set)
             let h = host_plan(plan)?;
-            crate::spi::Spi::check_cursor_plan(&h.plan.borrow()).map_err(|e| h.context(e))?;
+            crate::spi::Spi::check_cursor_plan(&h.plan.borrow())?;
             let name = match name {
                 Some(n) if spi.cursor_exists(n)? => {
                     // matches src/backend/utils/mmgr/portalmem.c CreatePortal

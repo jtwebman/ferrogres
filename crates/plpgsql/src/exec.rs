@@ -1,29 +1,28 @@
-//! Running a compiled function (pl_exec.c): datum values, expressions
-//! through [`query::spi`], every statement type, exception blocks, and
-//! the error CONTEXT lines (`plpgsql_exec_error_callback`, SPI's
-//! `_SPI_error_callback`).
+//! Running a compiled function (pl_exec.c): datum values, plans and
+//! statements through the extension API ([`ext::Cx`]), every statement
+//! type, exception blocks, and the error CONTEXT lines
+//! (`plpgsql_exec_error_callback`).
 //!
-//! Context lines: SPI adds its line (`SQL statement "..."`, or an error
-//! position becomes an internal one) where a statement runs; this frame's
-//! line (`PL/pgSQL function f() line N at STMT`) is added once, when an
-//! error first reaches an exception block or leaves the function, from
-//! the statement that was running (`err_stmt` is not reset on errors).
-//! Notices get the same lines as they pass each level.
+//! Context lines: the host adds SPI's line (`SQL statement "..."`, or an
+//! error position becomes an internal one) where a statement runs; this
+//! frame's line (`PL/pgSQL function f() line N at STMT`) comes from its
+//! [`Frame`] on the Cx error context stack for what the Cx calls return
+//! (errors and notices), and is added once to plpgsql's own errors when
+//! they first reach an exception block or leave the function, from the
+//! statement that was running (`err_stmt` is not reset on errors).
 
 use crate::gram::{BOOL, Compiler, INT4, RECORD, REFCURSOR, TEXT, valid_sqlstate};
-use crate::host::{self, Res, Row};
+use crate::host::{self, Row};
 use crate::nodes::{self, *};
-use crate::{VOID, add_context, with_state};
+use crate::{VOID, add_context};
 use catalog::CatalogSnapshot;
 use errors::{Arg, Msg, PgError, Result, Severity, SqlState, args, error, sqlstate};
 use ext::Datum;
+use ext::lang::{Cursor, FetchDirection, Params, PlanKind};
 use parser::RawParseMode;
-use parser::ast::{self, ColumnField};
-use query::analyze::{Cx, ParamHooks};
-use query::nodes as qn;
-use query::spi::{Spi, SpiColumn, SpiKind, SpiPlan, TriggerCall};
-use std::cell::RefCell;
-use std::rc::Rc;
+use query::spi::{Spi, SpiColumn, TriggerCall};
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use types::Oid;
 
@@ -31,10 +30,7 @@ const UNKNOWN: Oid = 705;
 
 /// A prepared expression (`expr->plan`).
 pub struct CachedPlan {
-    pub plan: SpiPlan,
-    /// The latest catalogs it was found still good with.
-    pub valid_for: RefCell<Arc<CatalogSnapshot>>,
-    pub simple: bool,
+    pub plan: ext::lang::Plan,
     /// The datums it reads, with the types they had when it was planned.
     pub params: Vec<(Dno, Oid)>,
     /// The transition tables it was planned against.
@@ -44,6 +40,33 @@ pub struct CachedPlan {
 /// A transition table visible to a trigger function: its name and
 /// (column name, type, typmod) list.
 pub type EnrCols = (String, Vec<(String, Oid, i32)>);
+
+/// A finished statement (`SPI_tuptable`, `SPI_processed`).
+pub struct Res {
+    pub command: ext::Command,
+    pub columns: Vec<SpiColumn>,
+    pub rows: Vec<Row>,
+    pub processed: u64,
+}
+
+fn res(r: ext::QueryResult) -> Res {
+    Res {
+        command: r.command,
+        columns: columns(r.columns),
+        rows: r.rows,
+        processed: r.processed,
+    }
+}
+
+fn columns(c: Vec<ext::Column>) -> Vec<SpiColumn> {
+    (c.into_iter())
+        .map(|c| SpiColumn {
+            name: c.name,
+            typ: c.typid,
+            typmod: c.typmod,
+        })
+        .collect()
+}
 
 /// A record value: its columns and, unless NULL, its fields.
 #[derive(Clone, Debug)]
@@ -80,11 +103,119 @@ enum Rc_ {
     Continue,
 }
 
+/// The statement a frame runs through the Cx now (`_SPI_error_callback`'s
+/// line, for GET DIAGNOSTICS PG_CONTEXT).
+enum Sql {
+    None,
+    Expr(ExprId),
+    Text(String),
+}
+
+/// A call's error context state (`plpgsql_exec_error_callback`'s
+/// `estate`): on the Cx error context stack while it runs, and on the
+/// session's frame stack for GET DIAGNOSTICS PG_CONTEXT.
+pub struct Frame {
+    func: Rc<Function>,
+    /// `err_stmt`: its line and type name.
+    stmt: Cell<Option<(i32, &'static str)>>,
+    /// `err_text`.
+    text: Cell<Option<&'static str>>,
+    /// `err_var`'s line.
+    var_lineno: Cell<Option<i32>>,
+    /// The error passing through now already has this frame's line.
+    annotated: Cell<bool>,
+    sql: RefCell<Sql>,
+    /// A `SQL statement` line for this text goes (a FOR loop over a
+    /// utility statement's rows: stock runs it at the first fetch, outside
+    /// SPI's callback).
+    strip: RefCell<Option<String>>,
+}
+
+impl Frame {
+    /// `plpgsql_exec_error_callback`'s line.
+    fn line(&self) -> Msg {
+        let sig = Arg::from(&self.func.fn_signature);
+        let stmt = self.stmt.get();
+        let lineno = (self.var_lineno.get()).or(stmt.map(|s| s.0)).unwrap_or(0);
+        if let Some(t) = self.text.get() {
+            if lineno > 0 {
+                return Msg {
+                    id: "PL/pgSQL function %s line %d %s",
+                    args: vec![sig, Arg::from(lineno), Arg::Msg(Msg::new(t))],
+                };
+            }
+            return Msg {
+                id: "PL/pgSQL function %s %s",
+                args: vec![sig, Arg::Msg(Msg::new(t))],
+            };
+        }
+        if let Some((_, name)) = stmt
+            && lineno > 0
+        {
+            return Msg {
+                id: "PL/pgSQL function %s line %d at %s",
+                args: vec![sig, Arg::from(lineno), Arg::Msg(Msg::new(name))],
+            };
+        }
+        Msg {
+            id: "PL/pgSQL function %s",
+            args: vec![sig],
+        }
+    }
+
+    /// `_SPI_error_callback`'s line while a statement runs.
+    fn sql_line(&self) -> Option<Msg> {
+        match &*self.sql.borrow() {
+            Sql::None => None,
+            Sql::Expr(id) => {
+                let e = &self.func.exprs[*id];
+                Some(spi_context(e.mode, &e.query))
+            }
+            Sql::Text(s) => Some(spi_context(RawParseMode::Default, s)),
+        }
+    }
+
+    /// The callback: an error or notice the Cx returns gets this frame's
+    /// line.
+    fn callback(&self, e: ext::Error) -> ext::Error {
+        let mut p = ext::host::host_error(e);
+        if let Some(s) = self.strip.borrow().as_deref() {
+            strip_sql_line(&mut p, s);
+        }
+        if p.severity >= Severity::Error {
+            self.annotated.set(true);
+        }
+        ext::host::error(add_context(p, self.line()))
+    }
+}
+
+/// Drop `e`'s last context line if it is `SQL statement "sql"`.
+fn strip_sql_line(e: &mut PgError, sql: &str) {
+    let is_it = |m: &Msg| {
+        m.id == "SQL statement \"%s\"" && matches!(&m.args[..], [Arg::Str(s)] if s == sql)
+    };
+    match e.context.take() {
+        Some(m) if is_it(&m) => {}
+        Some(Msg { id: "%s\n%s", args }) if matches!(&args[..], [_, Arg::Msg(m)] if is_it(m)) => {
+            e.context = args.into_iter().next().and_then(|a| match a {
+                Arg::Msg(old) => Some(old),
+                _ => None,
+            });
+        }
+        c => e.context = c,
+    }
+}
+
 struct Estate<'f, 'a> {
     func: &'f Function,
     spi: Spi<'a>,
     /// The call as the extension API has it.
     cx: &'f dyn ext::Cx,
+    frame: Rc<Frame>,
+    /// The session's PL/pgSQL state.
+    st: Rc<RefCell<crate::State>>,
+    /// `estate->readonly_func`.
+    read_only: bool,
     cat: Arc<CatalogSnapshot>,
     vals: Vec<Val>,
     retval: Option<Datum>,
@@ -103,15 +234,10 @@ struct Estate<'f, 'a> {
     tuple_rows: Vec<Row>,
     /// The result row type of a set or composite result.
     result_cols: Option<Vec<(Oid, i32)>>,
-    err_stmt: Option<&'f Stmt>,
-    err_text: Option<&'static str>,
-    err_var_lineno: Option<i32>,
     /// The error being handled (GET STACKED DIAGNOSTICS, RAISE;).
     cur_error: Option<PgError>,
     eval_processed: u64,
     exitlabel: Option<String>,
-    /// The error passing through now already has this frame's line.
-    annotated: bool,
     /// Cursor variables OPEN gave a generated portal name.
     unnamed_bound: Vec<Dno>,
     /// `plpgsql.extra_warnings` / `plpgsql.extra_errors` at call time.
@@ -121,30 +247,31 @@ struct Estate<'f, 'a> {
     /// `estate->atomic`: false only for a top-level CALL or DO (and what
     /// they call), which may COMMIT and ROLLBACK.
     atomic: bool,
-    /// The error being passed up gets no SQL statement context line.
-    skip_spi_ctx: bool,
-    /// The EXECUTE running is a FOR loop's (SPI_cursor_parse_open): only
-    /// its parse errors get SPI's context, not those of starting it.
-    dyn_cursor: bool,
-    /// The error that ends the cursor loop running now, once the rows
-    /// fetched before it are done; a COMMIT or ROLLBACK in the loop body
-    /// runs the cursor to its end, so it raises the error.
-    pending_err: Option<PgError>,
-    /// How many FOR loops over a DML statement's RETURNING rows run.
-    dml_loops: u32,
     /// `SPI_register_trigger_data`: the trigger's transition tables.
     enrs: Vec<EnrCols>,
 }
 
 impl<'f, 'a> Estate<'f, 'a> {
-    fn new(func: &'f Function, spi: Spi<'a>, cx: &'f dyn ext::Cx) -> Result<Self> {
+    fn new(func: &'f Rc<Function>, spi: Spi<'a>, cx: &'f dyn ext::Cx) -> Result<Self> {
         let cat = spi.catalog()?;
         let opts = crate::comp::Options::from_guc(spi.env.guc);
         let atomic = !spi.nonatomic.get();
+        let read_only = spi.readonly_func.get();
         Ok(Estate {
             func,
             spi,
             cx,
+            frame: Rc::new(Frame {
+                func: func.clone(),
+                stmt: Cell::new(None),
+                text: Cell::new(None),
+                var_lineno: Cell::new(None),
+                annotated: Cell::new(false),
+                sql: RefCell::new(Sql::None),
+                strip: RefCell::new(None),
+            }),
+            st: crate::state(cx)?,
+            read_only,
             cat,
             vals: Vec::new(),
             retval: None,
@@ -155,64 +282,66 @@ impl<'f, 'a> Estate<'f, 'a> {
             ret_datum: None,
             tuple_rows: Vec::new(),
             result_cols: None,
-            err_stmt: None,
-            err_text: None,
-            err_var_lineno: None,
             cur_error: None,
             eval_processed: 0,
             exitlabel: None,
-            annotated: false,
             unnamed_bound: Vec::new(),
             opts,
             dyn_params: Vec::new(),
             atomic,
-            skip_spi_ctx: false,
-            dyn_cursor: false,
-            pending_err: None,
-            dml_loops: 0,
             enrs: Vec::new(),
         })
+    }
+
+    /// Run `f` with this frame on the error context stacks; its error
+    /// gets this frame's line.
+    fn framed<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let depth = {
+            let mut st = self.st.borrow_mut();
+            st.ctx_stack.push(self.frame.clone());
+            st.ctx_stack.len() - 1
+        };
+        let frame = self.frame.clone();
+        let c = (self.cx).push_error_context(Rc::new(move |e| frame.callback(e)));
+        let r = f(self);
+        self.cx.pop_error_context(c);
+        self.st.borrow_mut().ctx_stack.truncate(depth);
+        r.map_err(|e| self.annotate(e))
     }
 }
 
 /// `plpgsql_exec_function` (and the inline handler's run): the result
 /// rows and whether they are whole rows.
 pub fn exec_function<'f, 'a>(
-    func: &'f Function,
+    func: &'f Rc<Function>,
     spi: Spi<'a>,
     cx: &'f dyn ext::Cx,
     args: Row,
     set: bool,
 ) -> Result<(Vec<Row>, bool)> {
-    let mut es = Estate::new(func, spi, cx)?;
-    let r = es.run(args, set);
-    r.map_err(|e| es.annotate(e))
+    Estate::new(func, spi, cx)?.framed(|es| es.run(args, set))
 }
 
 /// `plpgsql_exec_trigger`: the row to use instead of the one the
 /// trigger fired for (`None`: NULL, skip it).
 pub fn exec_trigger<'f, 'a>(
-    func: &'f Function,
+    func: &'f Rc<Function>,
     spi: Spi<'a>,
     cx: &'f dyn ext::Cx,
     t: &TriggerCall,
 ) -> Result<Option<Row>> {
-    let mut es = Estate::new(func, spi, cx)?;
-    let r = es.run_trigger(t);
-    r.map_err(|e| es.annotate(e))
+    Estate::new(func, spi, cx)?.framed(|es| es.run_trigger(t))
 }
 
 /// `plpgsql_exec_event_trigger`.
 pub fn exec_event_trigger<'f, 'a>(
-    func: &'f Function,
+    func: &'f Rc<Function>,
     spi: Spi<'a>,
     cx: &'f dyn ext::Cx,
     event: &str,
     tag: &str,
 ) -> Result<()> {
-    let mut es = Estate::new(func, spi, cx)?;
-    let r = es.run_event_trigger(event, tag);
-    r.map_err(|e| es.annotate(e))
+    Estate::new(func, spi, cx)?.framed(|es| es.run_event_trigger(event, tag))
 }
 
 /// `exception_matches_conditions`.
@@ -242,7 +371,8 @@ fn spi_context(mode: RawParseMode, query: &str) -> Msg {
     }
 }
 
-/// `_SPI_error_callback`.
+/// `_SPI_error_callback` for an error plpgsql raises where stock has
+/// SPI's callback set.
 fn spi_error(mut e: PgError, mode: RawParseMode, query: &str) -> PgError {
     if let Some(p) = e.position.filter(|&p| p > 0) {
         e.position = None;
@@ -254,103 +384,57 @@ fn spi_error(mut e: PgError, mode: RawParseMode, query: &str) -> PgError {
     }
 }
 
+/// The parse mode as the extension API has it.
+fn parse_mode(m: RawParseMode) -> ext::lang::ParseMode {
+    use ext::lang::ParseMode as M;
+    match m {
+        RawParseMode::PlpgsqlExpr => M::Expr,
+        RawParseMode::PlpgsqlAssign1 => M::Assign1,
+        RawParseMode::PlpgsqlAssign2 => M::Assign2,
+        RawParseMode::PlpgsqlAssign3 => M::Assign3,
+        _ => M::Default,
+    }
+}
+
 impl<'f, 'a> Estate<'f, 'a> {
     // ---- context ----
 
     /// `plpgsql_exec_error_callback`'s line.
     fn context_line(&self) -> Msg {
-        let sig = Arg::from(&self.func.fn_signature);
-        let lineno = self
-            .err_var_lineno
-            .or(self.err_stmt.map(|s| s.lineno))
-            .unwrap_or(0);
-        if let Some(t) = self.err_text {
-            if lineno > 0 {
-                return Msg {
-                    id: "PL/pgSQL function %s line %d %s",
-                    args: vec![sig, Arg::from(lineno), Arg::Msg(Msg::new(t))],
-                };
-            }
-            return Msg {
-                id: "PL/pgSQL function %s %s",
-                args: vec![sig, Arg::Msg(Msg::new(t))],
-            };
-        }
-        if let Some(s) = self.err_stmt
-            && lineno > 0
-        {
-            return Msg {
-                id: "PL/pgSQL function %s line %d at %s",
-                args: vec![sig, Arg::from(lineno), Arg::Msg(Msg::new(s.typename()))],
-            };
-        }
-        Msg {
-            id: "PL/pgSQL function %s",
-            args: vec![sig],
-        }
+        self.frame.line()
     }
 
     /// Give a passing error this frame's line, once.
     fn annotate(&mut self, e: PgError) -> PgError {
-        if self.annotated {
+        if self.frame.annotated.replace(true) {
             return e;
         }
-        self.annotated = true;
         add_context(e, self.context_line())
     }
 
-    /// Run `f` as an SPI call for `query`: errors get SPI's context (only
-    /// SPI's: this frame adds its own line later), notices both.
-    fn spi_call<R>(
-        &mut self,
-        mode: RawParseMode,
-        query: &str,
-        spi_ctx: bool,
-        f: impl FnOnce(&mut Self) -> Result<R>,
-    ) -> Result<R> {
-        let mark = self.spi.session().notices.borrow().len();
-        let line = self.context_line();
-        // The error context stack callers below see (GET DIAGNOSTICS
-        // PG_CONTEXT): this frame's line, under SPI's when it has one.
-        let frame = if spi_ctx {
-            Msg {
-                id: "%s\n%s",
-                args: vec![Arg::Msg(spi_context(mode, query)), Arg::Msg(line.clone())],
-            }
-        } else {
-            line.clone()
-        };
-        with_state(self.spi.session(), |st| st.ctx_stack.push(frame));
+    /// Run `f`, a Cx call running statement `sql` (GET DIAGNOSTICS
+    /// PG_CONTEXT below sees its line), then take up the catalogs it left.
+    fn in_stmt<R>(&mut self, sql: Sql, f: impl FnOnce(&Self) -> ext::Result<R>) -> Result<R> {
+        let saved = self.frame.sql.replace(sql);
         let r = f(self);
-        with_state(self.spi.session(), |st| st.ctx_stack.pop());
-        let mut n = self.spi.session().notices.borrow_mut();
-        for x in n.iter_mut().skip(mark) {
-            let mut e = std::mem::replace(
-                x,
-                PgError::new(
-                    Severity::Notice,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "",
-                    vec![],
-                ),
-            );
-            if spi_ctx {
-                e = add_context(e, spi_context(mode, query));
-            }
-            *x = add_context(e, line.clone());
-        }
-        drop(n);
+        *self.frame.sql.borrow_mut() = saved;
         if let Ok(c) = self.spi.catalog() {
             self.cat = c;
         }
-        let skip = std::mem::take(&mut self.skip_spi_ctx);
-        r.map_err(|e| {
-            if spi_ctx && !skip {
-                spi_error(e, mode, query)
-            } else {
-                e
-            }
-        })
+        r.map_err(crate::pg)
+    }
+
+    /// A Cx call whose error is dropped (cleaning up after another): the
+    /// frame's state stays as it was.
+    fn quietly<R>(&self, f: impl FnOnce() -> ext::Result<R>) {
+        let a = self.frame.annotated.get();
+        let _ = f();
+        self.frame.annotated.set(a);
+    }
+
+    /// Datum `id - 1`'s value for [`Params::Fetch`] (`plpgsql_param_fetch`).
+    fn fetch_param(&self, id: usize) -> ext::Result<Option<Datum>> {
+        self.datum_value(id - 1).map_err(ext::host::error)
     }
 
     /// The level an extra check `bit` reports at: ERROR, WARNING or off.
@@ -370,8 +454,8 @@ impl<'f, 'a> Estate<'f, 'a> {
         if e.severity >= Severity::Error {
             return Err(e);
         }
-        let e = add_context(e, self.context_line());
-        self.spi.notice(e);
+        // (the Cx adds this frame's line)
+        self.cx.notice(ext::host::error(e));
         Ok(())
     }
 
@@ -429,10 +513,14 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     fn run(&mut self, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
         let func = self.func;
-        self.err_text = Some("during initialization of execution state");
+        self.frame
+            .text
+            .set(Some("during initialization of execution state"));
         self.init_datums();
         self.result_cols = result_columns(&self.cat.clone(), func);
-        self.err_text = Some("while storing call arguments into local variables");
+        self.frame
+            .text
+            .set(Some("while storing call arguments into local variables"));
         for (i, &dno) in func.fn_argvarnos.iter().enumerate() {
             let v = args.get(i).cloned().flatten();
             match &mut self.vals[dno] {
@@ -448,19 +536,21 @@ impl<'f, 'a> Estate<'f, 'a> {
                 Val::None => {}
             }
         }
-        self.err_text = Some("during function entry");
+        self.frame.text.set(Some("during function entry"));
         self.set_found(false);
-        self.err_text = None;
+        self.frame.text.set(None);
         let rc = self.exec_toplevel_block()?;
         if rc != Rc_::Return {
-            self.err_text = None;
-            self.err_stmt = None;
+            self.frame.text.set(None);
+            self.frame.stmt.set(None);
             return Err(error!(
                 sqlstate::S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
                 "control reached end of function without RETURN"
             ));
         }
-        self.err_text = Some("while casting return value to function's return type");
+        self.frame
+            .text
+            .set(Some("while casting return value to function's return type"));
         self.finish_ret_datum(false)?;
         if let Some(cols) = self.ret_expr_cols.take() {
             self.check_row_types(&cols)?;
@@ -498,37 +588,41 @@ impl<'f, 'a> Estate<'f, 'a> {
             _ if func.fn_rettype == VOID && func.fn_prokind != b'p' => Some(Datum::from_word(0)),
             _ => None,
         };
-        self.err_text = Some("during function exit");
+        self.frame.text.set(Some("during function exit"));
         Ok((vec![vec![v]], false))
     }
 
     fn run_event_trigger(&mut self, event: &str, tag: &str) -> Result<()> {
-        self.err_text = Some("during initialization of execution state");
+        self.frame
+            .text
+            .set(Some("during initialization of execution state"));
         self.init_datums();
         for (&dno, s) in self.func.trig_varnos.iter().zip([event, tag]) {
             if let Val::Scalar { value, .. } = &mut self.vals[dno] {
                 *value = Some(text_datum(s));
             }
         }
-        self.err_text = Some("during function entry");
+        self.frame.text.set(Some("during function entry"));
         self.set_found(false);
-        self.err_text = None;
+        self.frame.text.set(None);
         if self.exec_toplevel_block()? != Rc_::Return {
-            self.err_text = None;
-            self.err_stmt = None;
+            self.frame.text.set(None);
+            self.frame.stmt.set(None);
             return Err(error!(
                 sqlstate::S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
                 "control reached end of trigger procedure without RETURN"
             ));
         }
-        self.err_text = Some("during function exit");
+        self.frame.text.set(Some("during function exit"));
         Ok(())
     }
 
     fn run_trigger(&mut self, t: &TriggerCall) -> Result<Option<Row>> {
         const ROW: i16 = 1;
         let func = self.func;
-        self.err_text = Some("during initialization of execution state");
+        self.frame
+            .text
+            .set(Some("during initialization of execution state"));
         self.init_datums();
         let ev = t.event;
         let row_level = ev & ROW != 0;
@@ -589,19 +683,19 @@ impl<'f, 'a> Estate<'f, 'a> {
                 *value = val;
             }
         }
-        self.err_text = Some("during function entry");
+        self.frame.text.set(Some("during function entry"));
         self.set_found(false);
-        self.err_text = None;
+        self.frame.text.set(None);
         let rc = self.exec_toplevel_block()?;
         if rc != Rc_::Return {
-            self.err_text = None;
-            self.err_stmt = None;
+            self.frame.text.set(None);
+            self.frame.stmt.set(None);
             return Err(error!(
                 sqlstate::S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
                 "control reached end of trigger procedure without RETURN"
             ));
         }
-        self.err_text = Some("during function exit");
+        self.frame.text.set(Some("during function exit"));
         if func.fn_retset {
             return Err(error!(
                 sqlstate::DATATYPE_MISMATCH,
@@ -652,7 +746,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 || catalog::record::type_of(&host::to_host(&d)) == Some(self.func.fn_rettype));
         let (cols, row) = match self.datum_row(&d) {
             Err(e) if callers => {
-                self.annotated = true;
+                self.frame.annotated.set(true);
                 return Err(e);
             }
             r => r?,
@@ -699,7 +793,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         // err_stmt is the block itself while it runs (exec_toplevel_block).
         let block = &self.func.action;
         let rc = self.exec_block(block, self.func.action_lineno)?;
-        self.err_stmt = None;
+        self.frame.stmt.set(None);
         Ok(rc)
     }
 
@@ -723,18 +817,6 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// `typ`'s `pg_type` row.
     fn type_info(&self, typ: Oid) -> Result<ext::lang::TypeInfo> {
         self.cx.type_info(typ).map_err(crate::pg)
-    }
-
-    /// `Spi::cursor_fetch` with plpgsql's values.
-    fn fetch(
-        &self,
-        name: &str,
-        dir: ast::FetchDirection,
-        count: i64,
-        is_move: bool,
-    ) -> Result<(Vec<SpiColumn>, Vec<Row>, u64)> {
-        let (c, rows, n) = self.spi.cursor_fetch(name, dir, count, is_move)?;
-        Ok((c, rows.iter().map(|r| host::from_host_row(r)).collect(), n))
     }
 
     /// `convert_value_to_string`.
@@ -1153,10 +1235,12 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     // ---- expressions ----
 
-    /// `exec_prepare_plan`: the expression's plan, (re)made if there is
-    /// none, the catalogs changed or a parameter's type did.
+    /// `exec_prepare_plan`: the expression's plan, made if there is none
+    /// or a parameter's type changed (the host plans it again when the
+    /// catalogs it used change).
     fn plan(&mut self, id: ExprId) -> Result<Rc<CachedPlan>> {
-        let e = &self.func.exprs[id];
+        let func = self.func;
+        let e = &func.exprs[id];
         let cached = e.plan.borrow().clone();
         if let Some(p) = cached
             && p.enrs == self.enrs
@@ -1164,34 +1248,24 @@ impl<'f, 'a> Estate<'f, 'a> {
                 .iter()
                 .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t)
         {
-            // (locks its relations: DDL committed while waiting replans)
-            let then = p.valid_for.borrow().clone();
-            if let Some(now) = self.spi.recheck(&p.plan, &then)? {
-                self.cat = now.clone();
-                *p.valid_for.borrow_mut() = now;
-                return Ok(p);
-            }
-            self.cat = self.spi.catalog()?;
+            return Ok(p);
         }
-        let hooks = Hooks {
-            es: self,
+        let names = Rc::new(Names {
+            func: Rc::downgrade(&self.frame.func),
             ns: e.ns,
-            params: RefCell::new(Vec::new()),
-        };
-        let mode = e.mode;
-        let plan = self.spi.prepare(&e.query, mode, Some(&hooks))?;
-        let mut params = hooks.params.take();
-        params.sort();
-        params.dedup();
-        let params = params
-            .into_iter()
-            .map(|d| Ok((d, self.datum_type_info(d)?.0)))
-            .collect::<Result<Vec<_>>>()?;
-        let simple = plan.is_simple();
+            types: (0..func.datums.len())
+                .map(|d| self.datum_type_info(d))
+                .collect(),
+            enrs: self.enrs.clone(),
+        });
+        let mode = parse_mode(e.mode);
+        let plan = self.in_stmt(Sql::Expr(id), |s| s.cx.prepare_with(&e.query, mode, names))?;
+        let params = (plan.types.iter().enumerate())
+            .filter(|&(_, &t)| t != 0)
+            .map(|(i, &t)| (i, t))
+            .collect();
         let p = Rc::new(CachedPlan {
-            valid_for: RefCell::new(plan.catalog.clone()),
             plan,
-            simple,
             params,
             enrs: self.enrs.clone(),
         });
@@ -1199,60 +1273,57 @@ impl<'f, 'a> Estate<'f, 'a> {
         Ok(p)
     }
 
-    /// The parameter values a plan reads (`setup_param_list`).
-    fn param_values(&self, p: &CachedPlan) -> Result<Vec<Option<types::Datum>>> {
-        let mut v = vec![None; self.func.datums.len()];
-        for &(d, _) in &p.params {
-            v[d] = host::to_host_opt(&self.datum_value(d)?);
-        }
-        Ok(v)
-    }
-
-    /// Run expression or statement `id` (SPI_execute_plan).
-    fn run_expr(&mut self, id: ExprId, limit: u64) -> Result<(Res, bool)> {
-        self.run_query(id, limit, false)
-    }
-
-    /// Run `id`; `as_expr`: for `exec_eval_expr`, the only caller that
-    /// takes the simple-expression path (statements always go via SPI).
-    fn run_query(&mut self, id: ExprId, limit: u64, as_expr: bool) -> Result<(Res, bool)> {
-        let e = &self.func.exprs[id];
-        let (mode, q) = (e.mode, e.query.clone());
-        let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
-        if p.plan.stmts.iter().any(|st| {
-            matches!(st, query::spi::SpiStmt::Utility(raw) if matches!(raw.stmt, ast::Stmt::Transaction(_)))
-        }) {
+    /// `id`'s plan, refusing transaction commands.
+    fn stmt_plan(&mut self, id: ExprId) -> Result<Rc<CachedPlan>> {
+        let p = self.plan(id)?;
+        if p.plan.kind == PlanKind::Transaction {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "unsupported transaction command in PL/pgSQL"
             ));
         }
-        let params = self.param_values(&p)?;
-        // A simple expression already being evaluated up the stack
-        // (recursion) runs through SPI (exec_eval_simple_expr).
-        let simple = as_expr && p.simple && !e.simple_in_use.get();
-        // ponytail: stock folds constant simple expressions at plan time,
-        // inside SPI (so its context line); we only run them. A simple
-        // expression without variables stands in for "folded".
-        let spi_ctx = !simple || p.params.is_empty();
-        if simple {
-            e.simple_in_use.set(true);
-        }
-        // Runs with the catalogs the plan was made with (a cached plan
-        // keeps its row layouts, as stock's cached ExprState does); name
-        // lookups read the session's current ones themselves.
-        let r = self.spi_call(mode, &q, spi_ctx, |s| {
-            s.spi.execute(&p.plan, &params, limit).map(host::res)
-        });
-        if simple {
-            e.simple_in_use.set(false);
-        }
-        Ok((r?, simple))
+        Ok(p)
+    }
+
+    /// Run plan `p` of `id` (`SPI_execute_plan_with_paramlist`).
+    fn exec_plan(&mut self, id: ExprId, p: &CachedPlan, limit: u64) -> Result<Res> {
+        self.in_stmt(Sql::Expr(id), |s| {
+            let fetch = |i| s.fetch_param(i);
+            (s.cx).execute_plan(&p.plan, Params::Fetch(&fetch), s.read_only, limit)
+        })
+        .map(res)
+    }
+
+    /// Run expression or statement `id`.
+    fn run_expr(&mut self, id: ExprId, limit: u64) -> Result<Res> {
+        let p = self.stmt_plan(id)?;
+        self.exec_plan(id, &p, limit)
     }
 
     /// `exec_eval_expr`: a single value, its type and typmod.
     fn eval_expr(&mut self, id: ExprId) -> Result<(Option<Datum>, Oid, i32)> {
-        let (r, _) = self.run_query(id, 0, true)?;
+        let p = self.stmt_plan(id)?;
+        let e = &self.func.exprs[id];
+        // A simple expression already being evaluated up the stack
+        // (recursion) runs through SPI (exec_eval_simple_expr).
+        if p.plan.simple && !e.simple_in_use.get() {
+            let (t, m) = (p.plan.columns.as_deref())
+                .and_then(<[_]>::first)
+                .map_or((0, -1), |c| (c.typid, c.typmod));
+            // (stock folds one without variables while planning, in SPI)
+            let sql = match p.params.is_empty() {
+                true => Sql::Expr(id),
+                false => Sql::None,
+            };
+            e.simple_in_use.set(true);
+            let v = self.in_stmt(sql, |s| {
+                let fetch = |i| s.fetch_param(i);
+                (s.cx).eval_simple(&p.plan, Params::Fetch(&fetch), s.read_only)
+            });
+            e.simple_in_use.set(false);
+            return Ok((v?, t, m));
+        }
+        let r = self.exec_plan(id, &p, 0)?;
         let q = &self.func.exprs[id].query;
         let query_ctx = |e: PgError| {
             add_context(
@@ -1263,7 +1334,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 },
             )
         };
-        if r.kind != SpiKind::Select {
+        if r.command != ext::Command::Select {
             return Err(query_ctx(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "query did not return data"
@@ -1359,8 +1430,7 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     fn exec_stmt(&mut self, s: &'f Stmt) -> Result<Rc_> {
         errors::check_stack_depth()?;
-        let save = self.err_stmt;
-        self.err_stmt = Some(s);
+        let save = self.frame.stmt.replace(Some((s.lineno, s.typename())));
         if self.spi.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(error!(
                 sqlstate::QUERY_CANCELED,
@@ -1374,21 +1444,18 @@ impl<'f, 'a> Estate<'f, 'a> {
                 Rc_::Ok
             }
             StmtKind::Perform { expr } => {
-                let (r, _) = self.run_expr(*expr, 0)?;
+                let r = self.run_expr(*expr, 0)?;
                 self.set_found(r.processed != 0);
                 self.eval_processed = r.processed;
                 Rc_::Ok
             }
             StmtKind::Call { expr, is_call } => {
                 let targets = if *is_call {
-                    let e = &self.func.exprs[*expr];
-                    let (mode, q) = (e.mode, e.query.clone());
-                    self.spi_call(mode, &q, true, |s| s.plan(*expr))?;
                     self.call_targets(*expr)?
                 } else {
                     Vec::new()
                 };
-                let (r, _) = self.run_expr(*expr, 0)?;
+                let r = self.run_expr(*expr, 0)?;
                 if let Some(row) = r.rows.first() {
                     for (i, &d) in targets.iter().enumerate() {
                         let c = &r.columns[i];
@@ -1467,49 +1534,14 @@ impl<'f, 'a> Estate<'f, 'a> {
                 var,
                 query,
                 body,
-            } => {
-                self.spi.partial.set(!self.atomic);
-                let r = self.run_expr(*query, 0);
-                self.spi.partial.set(false);
-                let (r, _) = r?;
-                if r.kind != SpiKind::Select && r.columns.is_empty() {
-                    let q = &self.func.exprs[*query].query;
-                    return Err(error!(
-                        sqlstate::SYNTAX_ERROR,
-                        "cannot open %s query as cursor",
-                        query_kind(&r)
-                    )
-                    .detail("", vec![])
-                    .hint("", vec![])
-                    .pipe(|e| {
-                        add_context(
-                            e,
-                            Msg {
-                                id: "query: %s",
-                                args: vec![Arg::from(q)],
-                            },
-                        )
-                    }));
-                }
-                let dml = r.kind != SpiKind::Select;
-                self.dml_loops += u32::from(dml);
-                let rc = self.for_query(label.as_deref(), *var, r.columns, r.rows, r.error, body);
-                self.dml_loops -= u32::from(dml);
-                rc?
-            }
+            } => self.exec_fors(label.as_deref(), *var, *query, body)?,
             StmtKind::DynForS {
                 label,
                 var,
                 query,
                 params,
                 body,
-            } => {
-                self.dyn_cursor = true;
-                let r = self.dynamic(*query, params, 0, false);
-                self.dyn_cursor = false;
-                let r = r?;
-                self.for_query(label.as_deref(), *var, r.columns, r.rows, None, body)?
-            }
+            } => self.exec_dynfors(label.as_deref(), *var, *query, params, body)?,
             StmtKind::ForC {
                 label,
                 var,
@@ -1518,10 +1550,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                 body,
             } => {
                 let name = self.open_cursor(*curvar, *argquery, None, None, &[], 0)?;
-                let rc = self.for_cursor(label.as_deref(), *var, &name, body)?;
+                let c = Cursor { name };
+                let rc = self.for_cursor(label.as_deref(), *var, &c, false, body)?;
                 // The loop closes the cursor; a bound unnamed cursor's
                 // variable goes back to NULL.
-                self.spi.cursor_close(&name)?;
+                self.in_stmt(Sql::None, |s| s.cx.cursor_close(c))?;
                 if let Val::Scalar { value, .. } = &mut self.vals[*curvar]
                     && self.unnamed_bound.contains(curvar)
                 {
@@ -1643,7 +1676,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             StmtKind::Close { curvar } => {
                 let name = self.cursor_name(*curvar)?;
-                self.spi.cursor_close(&name)?;
+                self.in_stmt(Sql::None, |s| s.cx.cursor_close(Cursor { name }))?;
                 Rc_::Ok
             }
             StmtKind::Commit { chain } | StmtKind::Rollback { chain } => {
@@ -1651,7 +1684,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 Rc_::Ok
             }
         };
-        self.err_stmt = save;
+        self.frame.stmt.set(save);
         Ok(rc)
     }
 
@@ -1664,35 +1697,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                 "invalid transaction termination"
             ));
         }
-        if self.spi.xact.nest_level() > 0 {
-            return Err(if commit {
-                error!(
-                    sqlstate::INVALID_TRANSACTION_TERMINATION,
-                    "cannot commit while a subtransaction is active"
-                )
-            } else {
-                error!(
-                    sqlstate::INVALID_TRANSACTION_TERMINATION,
-                    "cannot roll back while a subtransaction is active"
-                )
-            });
-        }
-        // HoldPinnedPortals: the cursor runs to its end first.
-        if let Some(e) = self.pending_err.take() {
-            return Err(e);
-        }
-        if self.dml_loops > 0 {
-            return Err(error!(
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "cannot perform transaction commands inside a cursor loop that is not read-only"
-            ));
-        }
-        for n in with_state(self.spi.session(), |st| st.pinned.clone()) {
-            self.spi.cursor_hold(&n)?;
-        }
-        self.spi.end_transaction(commit, chain)?;
-        self.cat = self.spi.catalog()?;
-        Ok(())
+        // (HoldPinnedPortals: the FOR loops' cursors run to their end)
+        self.in_stmt(Sql::None, |s| s.cx.end_transaction(commit, chain))
     }
 
     /// `LOOP_RC_PROCESSING`: `Some(rc)` ends the loop with `rc`.
@@ -1723,13 +1729,15 @@ impl<'f, 'a> Estate<'f, 'a> {
     fn exec_block(&mut self, b: &'f Block, lineno: i32) -> Result<Rc_> {
         let _ = lineno;
         let func = self.func;
-        self.err_text = Some("during statement block local variable initialization");
+        self.frame
+            .text
+            .set(Some("during statement block local variable initialization"));
         for &n in &b.initvarnos {
-            self.err_var_lineno = Some(match &func.datums[n] {
+            self.frame.var_lineno.set(Some(match &func.datums[n] {
                 nodes::Datum::Var(v) => v.lineno,
                 nodes::Datum::Rec(r) => r.lineno,
                 _ => 0,
-            });
+            }));
             match &func.datums[n] {
                 nodes::Datum::Var(v) => {
                     if let Val::Scalar { value, .. } = &mut self.vals[n] {
@@ -1761,28 +1769,28 @@ impl<'f, 'a> Estate<'f, 'a> {
                 _ => {}
             }
         }
-        self.err_var_lineno = None;
+        self.frame.var_lineno.set(None);
         let rc = match &b.exceptions {
             None => {
-                self.err_text = None;
+                self.frame.text.set(None);
                 self.exec_stmts(&b.body)?
             }
             Some(ex) => {
-                self.err_text = Some("during statement block entry");
+                self.frame.text.set(Some("during statement block entry"));
                 // The block runs in a subtransaction, rolled back on error.
                 let cat_before = self.cat.clone();
-                let sub = self.spi.begin_subxact();
-                self.err_text = None;
+                let sub = self.in_stmt(Sql::None, |s| s.cx.begin_subxact())?;
+                self.frame.text.set(None);
                 match self.exec_stmts(&b.body) {
                     Ok(rc) => {
-                        self.err_text = Some("during statement block exit");
-                        self.spi.release_subxact(sub);
+                        self.frame.text.set(Some("during statement block exit"));
+                        self.in_stmt(Sql::None, |s| s.cx.commit_subxact(sub))?;
                         rc
                     }
                     Err(e) => {
                         let e = self.annotate(e);
-                        self.err_text = Some("during exception cleanup");
-                        self.spi.rollback_subxact(sub)?;
+                        self.frame.text.set(Some("during exception cleanup"));
+                        self.in_stmt(Sql::None, |s| s.cx.rollback_subxact(sub))?;
                         self.cat = cat_before;
                         let Some(handler) = ex
                             .exc_list
@@ -1791,7 +1799,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                         else {
                             return Err(e);
                         };
-                        self.annotated = false;
+                        self.frame.annotated.set(false);
                         let state = String::from_utf8_lossy(&e.code.0).into_owned();
                         let msg = e.message.render();
                         if let Val::Scalar { value, .. } = &mut self.vals[ex.sqlstate_varno] {
@@ -1801,7 +1809,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                             *value = Some(text_datum(&msg));
                         }
                         let saved = self.cur_error.replace(e);
-                        self.err_text = None;
+                        self.frame.text.set(None);
                         let rc = self.exec_stmts(&handler.action);
                         self.cur_error = saved;
                         rc?
@@ -1809,7 +1817,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 }
             }
         };
-        self.err_text = None;
+        self.frame.text.set(None);
         Ok(match rc {
             Rc_::Exit => match (&self.exitlabel, &b.label) {
                 (Some(x), Some(l)) if x == l => {
@@ -1928,48 +1936,145 @@ impl<'f, 'a> Estate<'f, 'a> {
         Ok(rc)
     }
 
-    /// `exec_for_query` over rows already fetched.
-    fn for_query(
+    /// `exec_stmt_fors`: the query's rows through an implicit cursor.
+    fn exec_fors(
         &mut self,
         label: Option<&str>,
         var: Dno,
-        cols: Vec<SpiColumn>,
-        rows: Vec<Row>,
-        err: Option<PgError>,
+        query: ExprId,
         body: &'f [Stmt],
     ) -> Result<Rc_> {
-        // A non-atomic loop fetches one row at a time, so the rows
-        // before the error all run.
+        let p = self.plan(query)?;
+        if is_util_select(&p.plan) {
+            let q = self.func.exprs[query].query.clone();
+            let r = self.util_rows(q, |s| s.exec_plan(query, &p, 0))?;
+            return self.for_rows(label, var, &mut Src::Rows(Some(r)), body);
+        }
+        // (exec_run_select: CURSOR_OPT_NO_SCROLL)
+        let c = self.in_stmt(Sql::Expr(query), |s| {
+            let fetch = |i| s.fetch_param(i);
+            (s.cx).cursor_open(
+                &p.plan,
+                Params::Fetch(&fetch),
+                s.read_only,
+                None,
+                Some(false),
+            )
+        })?;
+        let rc = self.for_cursor(label, var, &c, true, body)?;
+        self.in_stmt(Sql::None, |s| s.cx.cursor_close(c))?;
+        Ok(rc)
+    }
+
+    /// `exec_stmt_dynfors`: EXECUTE's rows through an implicit cursor
+    /// (`SPI_cursor_parse_open`).
+    fn exec_dynfors(
+        &mut self,
+        label: Option<&str>,
+        var: Dno,
+        query: ExprId,
+        params: &[ExprId],
+        body: &'f [Stmt],
+    ) -> Result<Rc_> {
+        let (sql, vals, types) = self.dyn_query(query, params)?;
+        let plan = self.in_stmt(Sql::Text(sql.clone()), |s| s.cx.prepare(&sql, &types))?;
+        if is_util_select(&plan) {
+            let r = self.util_rows(sql.clone(), |s| {
+                s.in_stmt(Sql::Text(sql.clone()), |s| {
+                    (s.cx).execute_plan(&plan, Params::Values(&vals), s.read_only, 0)
+                })
+                .map(res)
+            })?;
+            return self.for_rows(label, var, &mut Src::Rows(Some(r)), body);
+        }
+        let c = self.in_stmt(Sql::Text(sql), |s| {
+            (s.cx).cursor_open(&plan, Params::Values(&vals), s.read_only, None, None)
+        })?;
+        let rc = self.for_cursor(label, var, &c, true, body)?;
+        self.in_stmt(Sql::None, |s| s.cx.cursor_close(c))?;
+        Ok(rc)
+    }
+
+    /// Run a utility statement that returns rows (EXPLAIN, SHOW, FETCH)
+    /// for a FOR loop: stock runs it at the loop's first fetch, so its
+    /// errors and notices get no `SQL statement` line.
+    // ponytail: run whole here (the host's cursors take plannable queries
+    // only), so the loop sees no rows before an error
+    fn util_rows(&mut self, sql: String, f: impl FnOnce(&mut Self) -> Result<Res>) -> Result<Res> {
+        *self.frame.strip.borrow_mut() = Some(sql);
+        let r = f(self);
+        *self.frame.strip.borrow_mut() = None;
+        r
+    }
+
+    /// `exec_for_query` over cursor `c`, pinned meanwhile (a COMMIT in
+    /// the body holds it; closed if the loop fails): first 10 rows then
+    /// 50 at a time with `prefetch` in an atomic call, else one by one.
+    fn for_cursor(
+        &mut self,
+        label: Option<&str>,
+        var: Dno,
+        c: &Cursor,
+        prefetch: bool,
+        body: &'f [Stmt],
+    ) -> Result<Rc_> {
+        self.in_stmt(Sql::None, |s| s.cx.cursor_pin(c, true))?;
+        let mut src = Src::Cursor(c, prefetch && self.atomic);
+        let r = self.for_rows(label, var, &mut src, body);
+        if r.is_err() {
+            self.quietly(|| self.cx.cursor_pin(c, false));
+            let name = c.name.clone();
+            self.quietly(|| self.cx.cursor_close(Cursor { name }));
+            return r;
+        }
+        self.in_stmt(Sql::None, |s| s.cx.cursor_pin(c, false))?;
+        r
+    }
+
+    /// The next rows of a FOR loop (`first`: its first fetch).
+    fn next_rows(&mut self, src: &mut Src, first: bool) -> Result<(Vec<SpiColumn>, Vec<Row>)> {
+        match src {
+            Src::Cursor(c, prefetch) => {
+                let n = match (*prefetch, first) {
+                    (false, _) => 1,
+                    (true, true) => 10,
+                    (true, false) => 50,
+                };
+                let r = self.in_stmt(Sql::None, |s| {
+                    s.cx.cursor_fetch(c, FetchDirection::Forward, n)
+                })?;
+                Ok((columns(r.columns), r.rows))
+            }
+            Src::Rows(r) => Ok(r.take().map_or((vec![], vec![]), |r| (r.columns, r.rows))),
+        }
+    }
+
+    /// `exec_for_query`'s loop.
+    fn for_rows(
+        &mut self,
+        label: Option<&str>,
+        var: Dno,
+        src: &mut Src,
+        body: &'f [Stmt],
+    ) -> Result<Rc_> {
+        let (cols, mut rows) = self.next_rows(src, true)?;
         let found = !rows.is_empty();
-        let mut rc = Rc_::Ok;
-        if rows.is_empty() {
+        if !found {
             self.move_row(var, &cols, None)?;
         }
-        let saved = std::mem::replace(&mut self.pending_err, err.clone());
-        let mut broke = false;
-        for r in &rows {
-            let x = self
-                .move_row(var, &cols, Some(r))
-                .and_then(|()| self.exec_stmts(body));
-            let x = match x {
-                Ok(x) => x,
-                Err(e) => {
-                    self.pending_err = saved;
-                    return Err(e);
+        while !rows.is_empty() {
+            for r in &rows {
+                self.move_row(var, &cols, Some(r))?;
+                let x = self.exec_stmts(body)?;
+                if let Some(x) = self.loop_rc(x, label) {
+                    self.set_found(found);
+                    return Ok(x);
                 }
-            };
-            if let Some(x) = self.loop_rc(x, label) {
-                rc = x;
-                broke = true;
-                break;
             }
-        }
-        self.pending_err = saved;
-        if let (Some(e), false) = (err, broke) {
-            return Err(e);
+            rows = self.next_rows(src, false)?.1;
         }
         self.set_found(found);
-        Ok(rc)
+        Ok(Rc_::Ok)
     }
 
     /// `exec_stmt_foreach_a`.
@@ -2249,20 +2354,12 @@ impl<'f, 'a> Estate<'f, 'a> {
         let r = match (query, dynquery) {
             (Some(q), _) => {
                 // SPI's must_return_tuples, checked before it runs.
-                let e = &self.func.exprs[q];
-                let (mode, text) = (e.mode, e.query.clone());
-                self.spi_call(mode, &text, true, |s| {
-                    let p = s.plan(q)?;
-                    if !p.plan.returns_tuples() {
-                        return Err(error!(
-                            sqlstate::SYNTAX_ERROR,
-                            "%s query does not return tuples",
-                            command_tag(&p.plan)
-                        ));
-                    }
-                    Ok(())
-                })?;
-                self.run_expr(q, 0)?.0
+                let p = self.stmt_plan(q)?;
+                if !p.plan.returns_tuples {
+                    let e = &self.func.exprs[q];
+                    return Err(spi_error(not_tuples(&p.plan), e.mode, &e.query));
+                }
+                self.exec_plan(q, &p, 0)?
             }
             (None, Some(d)) => self.dynamic(d, params, 0, true)?,
             _ => unreachable!(),
@@ -2323,7 +2420,7 @@ impl<'f, 'a> Estate<'f, 'a> {
     ) -> Result<()> {
         if condname.is_none() && message.is_none() && options.is_empty() {
             if let Some(e) = &self.cur_error {
-                self.annotated = true;
+                self.frame.annotated.set(true);
                 return Err(e.clone());
             }
             return Err(error!(
@@ -2436,8 +2533,8 @@ impl<'f, 'a> Estate<'f, 'a> {
         if level >= Severity::Error {
             return Err(e);
         }
-        let e = add_context(e, self.context_line());
-        self.spi.notice(e);
+        // (the Cx adds this frame's line)
+        self.cx.notice(ext::host::error(e));
         Ok(())
     }
 
@@ -2445,38 +2542,26 @@ impl<'f, 'a> Estate<'f, 'a> {
     // matches src/pl/plpgsql/src/pl_exec.c make_callstmt_target
     fn call_targets(&mut self, expr: ExprId) -> Result<Vec<Dno>> {
         let p = self.plan(expr)?;
-        let Some(query::spi::SpiStmt::Call { func, outargs, .. }) = p.plan.stmts.last() else {
+        let PlanKind::Call { proc, out_args } = &p.plan.kind else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "query for CALL statement is not a CallStmt"
             ));
         };
-        let proc = self.cat.proc(func.funcid).cloned();
-        let modes = proc
-            .as_ref()
-            .and_then(|p| p.proargmodes.clone())
-            .unwrap_or_default();
-        let names = proc
-            .as_ref()
-            .and_then(|p| p.proargnames.clone())
-            .unwrap_or_default();
+        let args = self.cx.proc(*proc).map_or_else(|_| Vec::new(), |p| p.args);
         let mut out = Vec::new();
-        for (i, m) in modes.iter().enumerate() {
-            if !matches!(m, b'o' | b'b') {
+        for (i, a) in args.iter().enumerate() {
+            if !matches!(a.mode, ext::lang::ArgMode::Out | ext::lang::ArgMode::InOut) {
                 continue;
             }
-            match outargs.get(out.len()) {
-                Some(qn::Expr::Param(qn::Param {
-                    paramkind: qn::ParamKind::Extern,
-                    paramid,
-                    ..
-                })) => {
-                    let dno = (*paramid - 1) as Dno;
+            match out_args.get(out.len()) {
+                Some(Some(id)) => {
+                    let dno = id - 1;
                     self.check_assignable(dno)?;
                     out.push(dno);
                 }
                 _ => {
-                    return Err(match names.get(i).filter(|n| !n.is_empty()) {
+                    return Err(match &a.name {
                         Some(n) => error!(
                             sqlstate::SYNTAX_ERROR,
                             "procedure parameter \"%s\" is an output parameter but corresponding argument is not writable",
@@ -2493,7 +2578,6 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         Ok(out)
     }
-
     /// `exec_check_assignable`.
     fn check_assignable(&self, dno: Dno) -> Result<()> {
         match &self.func.datums[dno] {
@@ -2525,28 +2609,26 @@ impl<'f, 'a> Estate<'f, 'a> {
         target: Option<Dno>,
     ) -> Result<()> {
         let too_many = self.xcheck(crate::comp::XCHECK_TOOMANYROWS);
-        let (r, _) = self.run_expr(id, 0)?;
+        let r = self.run_expr(id, 0)?;
         self.eval_processed = r.processed;
-        if !matches!(r.kind, SpiKind::Utility) {
+        if r.command != ext::Command::Utility {
             self.set_found(r.processed != 0);
         }
         if into {
-            let mod_stmt = matches!(
-                r.kind,
-                SpiKind::Insert | SpiKind::Update | SpiKind::Delete | SpiKind::Merge
-            );
+            use ext::Command as C;
+            let mod_stmt = matches!(r.command, C::Insert | C::Update | C::Delete | C::Merge);
             let level = if strict || mod_stmt {
                 Some(Severity::Error)
             } else {
                 too_many
             };
             self.assign_into(target, strict, level, true, &r, Some(id))?;
-        } else if r.kind == SpiKind::Utility && !r.columns.is_empty() {
+        } else if r.command == ext::Command::Utility && !r.columns.is_empty() {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
                 "query has no destination for result data"
             ));
-        } else if r.kind == SpiKind::Select {
+        } else if r.command == ext::Command::Select {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
                 "query has no destination for result data"
@@ -2606,7 +2688,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         r: &Res,
         expr: Option<ExprId>,
     ) -> Result<()> {
-        if r.columns.is_empty() && r.kind != SpiKind::Select {
+        if r.columns.is_empty() && r.command != ext::Command::Select {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
                 "INTO used with a command that cannot return data"
@@ -2659,7 +2741,8 @@ impl<'f, 'a> Estate<'f, 'a> {
         self.move_row(target, cols, row)
     }
 
-    /// EXECUTE's query: the string, run with the USING values.
+    /// EXECUTE's query: the string, run with the USING values
+    /// (`SPI_execute_extended`, atomic).
     fn dynamic(
         &mut self,
         query: ExprId,
@@ -2667,20 +2750,46 @@ impl<'f, 'a> Estate<'f, 'a> {
         limit: u64,
         must_return_tuples: bool,
     ) -> Result<Res> {
-        let (sql, vals, hooks) = self.dyn_query(query, params)?;
-        // EXECUTE doesn't allow transaction control in what it runs.
-        let nonatomic = self.spi.nonatomic.replace(false);
-        let r = self.dynamic_run(&sql, &hooks, &vals, limit, must_return_tuples);
-        self.spi.nonatomic.set(nonatomic);
-        r
+        let (sql, vals, types) = self.dyn_query(query, params)?;
+        let params: Vec<ext::Param> = types.into_iter().zip(vals).collect();
+        let mut check = |p: &ext::lang::Plan| -> ext::Result<()> {
+            let e = if p.kind == PlanKind::Transaction {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "EXECUTE of transaction commands is not implemented"
+                )
+            } else if must_return_tuples && !p.returns_tuples {
+                spi_error(not_tuples(p), RawParseMode::Default, &sql)
+            } else if p.tag == "SELECT INTO" {
+                spi_error(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "EXECUTE of SELECT ... INTO is not implemented"
+                    )
+                    .hint(
+                        "You might want to use EXECUTE ... INTO or EXECUTE CREATE TABLE ... AS instead.",
+                        vec![],
+                    ),
+                    RawParseMode::Default,
+                    &sql,
+                )
+            } else {
+                return Ok(());
+            };
+            Err(ext::host::error(e))
+        };
+        self.in_stmt(Sql::Text(sql.clone()), |s| {
+            (s.cx).execute_oneshot(&sql, &params, s.read_only, limit, &mut check)
+        })
+        .map(res)
     }
 
-    /// EXECUTE's query string and USING values (and their types).
+    /// EXECUTE's query string and USING values and their types.
     fn dyn_query(
         &mut self,
         query: ExprId,
         params: &[ExprId],
-    ) -> Result<(String, Vec<Option<Datum>>, FixedParams)> {
+    ) -> Result<(String, Vec<Option<Datum>>, Vec<Oid>)> {
         let (v, t, _) = self.eval_expr(query)?;
         let Some(v) = v else {
             return Err(error!(
@@ -2697,62 +2806,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             types.push(if t == UNKNOWN { TEXT } else { t });
         }
         self.dyn_params = vals.iter().cloned().zip(types.iter().copied()).collect();
-        Ok((sql, vals, FixedParams { types }))
-    }
-
-    fn dynamic_run(
-        &mut self,
-        sql: &str,
-        hooks: &FixedParams,
-        vals: &[Option<Datum>],
-        limit: u64,
-        must_return_tuples: bool,
-    ) -> Result<Res> {
-        self.spi_call(RawParseMode::Default, sql, true, |s| {
-            s.spi.execute_oneshot(
-                sql,
-                RawParseMode::Default,
-                Some(hooks),
-                &host::to_host_row(vals),
-                limit,
-                &mut |plan, last| {
-                    for st in &plan.stmts {
-                        if let query::spi::SpiStmt::Utility(raw) = st
-                            && matches!(raw.stmt, ast::Stmt::Transaction(_))
-                        {
-                            s.skip_spi_ctx = true;
-                            return Err(error!(
-                                sqlstate::FEATURE_NOT_SUPPORTED,
-                                "EXECUTE of transaction commands is not implemented"
-                            ));
-                        }
-                        if let query::spi::SpiStmt::Planned { .. } = st
-                            && is_select_into(sql)
-                        {
-                            return Err(error!(
-                                sqlstate::FEATURE_NOT_SUPPORTED,
-                                "EXECUTE of SELECT ... INTO is not implemented"
-                            )
-                            .hint(
-                                "You might want to use EXECUTE ... INTO or EXECUTE CREATE TABLE ... AS instead.",
-                                vec![],
-                            ));
-                        }
-                    }
-                    if last && must_return_tuples && !plan.returns_tuples() {
-                        return Err(error!(
-                            sqlstate::SYNTAX_ERROR,
-                            "%s query does not return tuples",
-                            command_tag(plan)
-                        ));
-                    }
-                    // (parsed: what follows is the portal starting up)
-                    s.skip_spi_ctx |= s.dyn_cursor;
-                    Ok(())
-                },
-            )
-            .map(host::res)
-        })
+        Ok((sql, vals, types))
     }
 
     /// `exec_stmt_getdiag`.
@@ -2770,10 +2824,12 @@ impl<'f, 'a> Estate<'f, 'a> {
                 DiagKind::RowCount => (Some(Datum::from_i64(self.eval_processed as i64)), 20),
                 DiagKind::RoutineOid => (Some(Datum::from_oid(self.func.fn_oid)), 26),
                 DiagKind::Context => {
-                    let mut lines = vec![self.context_line().render()];
-                    with_state(self.spi.session(), |st| {
-                        lines.extend(st.ctx_stack.iter().rev().map(Msg::render))
-                    });
+                    // error_context_stack, innermost first
+                    let mut lines = Vec::new();
+                    for f in self.st.borrow().ctx_stack.iter().rev() {
+                        lines.extend(f.sql_line().as_ref().map(Msg::render));
+                        lines.push(f.line().render());
+                    }
                     text(Some(lines.join("\n")))
                 }
                 DiagKind::ErrorContext => text(e.and_then(|e| e.context.as_ref().map(Msg::render))),
@@ -2823,86 +2879,75 @@ impl<'f, 'a> Estate<'f, 'a> {
         let name = match &self.vals[curvar] {
             Val::Scalar { value: Some(v), .. } => {
                 let n = types::textout(v.as_bytes());
-                if self.spi.cursor_exists(&n)? {
+                if self.in_stmt(Sql::None, |s| s.cx.cursor_exists(&n))? {
                     return Err(error!(
                         sqlstate::DUPLICATE_CURSOR,
                         "cursor \"%s\" already in use", n
                     ));
                 }
-                n
+                Some(n)
             }
-            _ => {
-                // matches src/backend/utils/mmgr/portalmem.c CreateNewPortal
-                let n = loop {
-                    let n = with_state(self.spi.session(), |st| {
-                        st.unnamed_portals += 1;
-                        format!("<unnamed portal {}>", st.unnamed_portals)
-                    });
-                    if !self.spi.cursor_exists(&n)? {
-                        break n;
-                    }
-                };
-                self.unnamed_bound.push(curvar);
-                n
-            }
+            _ => None,
         };
         let decl = match &func.datums[curvar] {
             nodes::Datum::Var(v) => v.cursor.clone(),
             _ => None,
         };
         let opts = options | decl.as_ref().map_or(0, |c| c.options);
-        // the portal exists (PORTAL_NEW/DEFINED) while its query is planned
-        self.spi
-            .session()
-            .setting_up
-            .borrow_mut()
-            .push(name.clone());
-        let r = self.open_cursor_query(&name, opts, query, dynquery, params, &decl, argquery);
-        self.spi.session().setting_up.borrow_mut().pop();
-        r?;
-        if self.unnamed_bound.last() == Some(&curvar)
-            && matches!(self.vals[curvar], Val::Scalar { value: None, .. })
-            && let Err(e) = self.check_assignable(curvar)
-        {
-            self.unnamed_bound.pop();
-            return Err(e);
+        let scroll = if opts & parser::ast::CURSOR_OPT_SCROLL != 0 {
+            Some(true)
+        } else if opts & parser::ast::CURSOR_OPT_NO_SCROLL != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        let c = self.open_cursor_query(
+            name.as_deref(),
+            scroll,
+            query,
+            dynquery,
+            params,
+            &decl,
+            argquery,
+        )?;
+        if name.is_none() {
+            self.unnamed_bound.push(curvar);
+            if let Err(e) = self.check_assignable(curvar) {
+                self.unnamed_bound.pop();
+                return Err(e);
+            }
         }
         if let Val::Scalar { value, .. } = &mut self.vals[curvar] {
-            *value = Some(text_datum(&name));
+            *value = Some(text_datum(&c.name));
         }
-        Ok(name)
+        Ok(c.name)
     }
 
-    /// Open OPEN's query as portal `name`.
+    /// Open OPEN's query as portal `name` (`None`: a new name).
     #[allow(clippy::too_many_arguments)]
     fn open_cursor_query(
         &mut self,
-        name: &str,
-        opts: i32,
+        name: Option<&str>,
+        scroll: Option<bool>,
         query: Option<ExprId>,
         dynquery: Option<ExprId>,
         params: &[ExprId],
         decl: &Option<nodes::CursorDecl>,
         argquery: Option<ExprId>,
-    ) -> Result<()> {
+    ) -> Result<Cursor> {
         let q = if let Some(q) = query {
             q
         } else if let Some(d) = dynquery {
             // exec_dynquery_with_params + SPI_cursor_parse_open
-            let (sql, vals, hooks) = self.dyn_query(d, params)?;
-            let mode = RawParseMode::Default;
-            let plan = self.spi_call(mode, &sql, true, |s| {
-                s.spi.prepare(&sql, mode, Some(&hooks))
-            })?;
-            Spi::check_cursor_plan(&plan)?;
-            return self.spi_call(mode, &sql, true, |s| {
-                s.spi
-                    .cursor_open(name, &plan, &host::to_host_row(&vals), opts)
+            let (sql, vals, types) = self.dyn_query(d, params)?;
+            let plan = self.in_stmt(Sql::Text(sql.clone()), |s| s.cx.prepare(&sql, &types))?;
+            return self.in_stmt(Sql::Text(sql), |s| {
+                (s.cx).cursor_open(&plan, Params::Values(&vals), s.read_only, name, scroll)
             });
         } else if let Some(c) = decl {
             if let Some(a) = argquery {
                 // Assign the arguments to the cursor's argument variables.
-                let (r, _) = self.run_expr(a, 0)?;
+                let r = self.run_expr(a, 0)?;
                 let row = r.rows.first().cloned();
                 if let Some(ar) = c.argrow {
                     self.move_row(ar, &r.columns, row.as_ref())?;
@@ -2912,19 +2957,18 @@ impl<'f, 'a> Estate<'f, 'a> {
         } else {
             unreachable!("OPEN without a query")
         };
-        let e = &self.func.exprs[q];
-        let (mode, sql) = (e.mode, e.query.clone());
-        let p = self.spi_call(mode, &sql, true, |s| s.plan(q))?;
-        Spi::check_cursor_plan(&p.plan)?;
-        let vals = self.param_values(&p)?;
-        self.spi_call(mode, &sql, true, |s| {
-            s.spi.cursor_open(name, &p.plan, &vals, opts)
+        let p = self.plan(q)?;
+        self.in_stmt(Sql::Expr(q), |s| {
+            let fetch = |i| s.fetch_param(i);
+            (s.cx).cursor_open(&p.plan, Params::Fetch(&fetch), s.read_only, name, scroll)
         })
     }
 
     /// `exec_stmt_fetch` (FETCH and MOVE).
     fn exec_fetch(&mut self, f: &nodes::Fetch) -> Result<()> {
-        let name = self.cursor_name(f.curvar)?;
+        let c = Cursor {
+            name: self.cursor_name(f.curvar)?,
+        };
         let mut how_many = f.how_many;
         if let Some(e) = f.expr {
             match self.eval_int(e)? {
@@ -2938,110 +2982,49 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
         }
         let dir = match f.direction {
-            FetchDir::Forward => ast::FetchDirection::Forward,
-            FetchDir::Backward => ast::FetchDirection::Backward,
-            FetchDir::Absolute => ast::FetchDirection::Absolute,
-            FetchDir::Relative => ast::FetchDirection::Relative,
+            FetchDir::Forward => FetchDirection::Forward,
+            FetchDir::Backward => FetchDirection::Backward,
+            FetchDir::Absolute => FetchDirection::Absolute,
+            FetchDir::Relative => FetchDirection::Relative,
         };
-        let (cols, rows, n) = self.fetch(&name, dir, how_many, f.is_move)?;
         if f.is_move {
+            let n = self.in_stmt(Sql::None, |s| s.cx.cursor_move(&c, dir, how_many))?;
             self.eval_processed = n;
             self.set_found(n != 0);
         } else {
+            let r = self.in_stmt(Sql::None, |s| s.cx.cursor_fetch(&c, dir, how_many))?;
             let target = f.target.expect("FETCH target");
-            self.move_row(target, &cols, rows.first())?;
-            self.eval_processed = rows.len() as u64;
-            self.set_found(!rows.is_empty());
+            self.move_row(target, &columns(r.columns), r.rows.first())?;
+            self.eval_processed = r.rows.len() as u64;
+            self.set_found(!r.rows.is_empty());
         }
         Ok(())
     }
-
-    /// `exec_for_query` over cursor `name`, a row at a time (the loop body
-    /// may use `WHERE CURRENT OF`); the portal is pinned meanwhile.
-    fn for_cursor(
-        &mut self,
-        label: Option<&str>,
-        var: Dno,
-        name: &str,
-        body: &'f [Stmt],
-    ) -> Result<Rc_> {
-        with_state(self.spi.session(), |st| st.pinned.push(name.into()));
-        let r = self.for_cursor_rows(label, var, name, body);
-        with_state(self.spi.session(), |st| st.pinned.pop());
-        r
-    }
-
-    fn for_cursor_rows(
-        &mut self,
-        label: Option<&str>,
-        var: Dno,
-        name: &str,
-        body: &'f [Stmt],
-    ) -> Result<Rc_> {
-        let fwd = ast::FetchDirection::Forward;
-        let (cols, mut rows, _) = self.fetch(name, fwd, 1, false)?;
-        let found = !rows.is_empty();
-        if rows.is_empty() {
-            self.move_row(var, &cols, None)?;
-        }
-        while let Some(r) = rows.pop() {
-            self.move_row(var, &cols, Some(&r))?;
-            let x = self.exec_stmts(body)?;
-            if let Some(x) = self.loop_rc(x, label) {
-                self.set_found(found);
-                return Ok(x);
-            }
-            rows = self.fetch(name, fwd, 1, false)?.1;
-        }
-        self.set_found(found);
-        Ok(Rc_::Ok)
-    }
 }
 
-trait Pipe: Sized {
-    fn pipe(self, f: impl FnOnce(Self) -> Self) -> Self {
-        f(self)
-    }
-}
-impl Pipe for PgError {}
-
-fn query_kind(r: &Res) -> &'static str {
-    match r.kind {
-        SpiKind::Insert => "INSERT",
-        SpiKind::Update => "UPDATE",
-        SpiKind::Delete => "DELETE",
-        SpiKind::Merge => "MERGE",
-        _ => "utility",
-    }
+/// Where a FOR loop's rows come from.
+enum Src<'c> {
+    /// A cursor, fetching ahead or not.
+    Cursor(&'c Cursor, bool),
+    /// Rows already there.
+    Rows(Option<Res>),
 }
 
-/// A dynamic SELECT with an INTO clause (`SPI_OK_SELINTO`).
-/// `GetCommandTagName` of a plan's last statement that returns no rows
-/// (a SELECT without a result is SELECT INTO).
-fn command_tag(p: &SpiPlan) -> &'static str {
-    match p.stmts.last() {
-        Some(query::spi::SpiStmt::Planned { query, .. }) => match query.command_type {
-            qn::CmdType::Insert => "INSERT",
-            qn::CmdType::Update => "UPDATE",
-            qn::CmdType::Delete => "DELETE",
-            qn::CmdType::Merge => "MERGE",
-            qn::CmdType::Select => "SELECT INTO",
-        },
-        Some(query::spi::SpiStmt::Utility(raw)) => match &raw.stmt {
-            ast::Stmt::CreateTableAs(c) if !c.is_select_into => "CREATE TABLE AS",
-            // ponytail: other utility statements get SELECT INTO's tag;
-            // name them when CreateCommandTag is shared.
-            _ => "SELECT INTO",
-        },
-        Some(query::spi::SpiStmt::Call { .. }) => "CALL",
-        None => "SELECT INTO",
-    }
+/// A utility statement that returns rows (`PORTAL_UTIL_SELECT`).
+fn is_util_select(p: &ext::lang::Plan) -> bool {
+    p.kind == PlanKind::Utility && p.returns_tuples
 }
 
-fn is_select_into(sql: &str) -> bool {
-    matches!(
-        parser::raw_parser(sql, Default::default(), &mut Vec::new()).as_deref(),
-        Ok([s]) if matches!(&s.stmt, ast::Stmt::Select(sel) if sel.into_clause.is_some())
+/// SPI's must_return_tuples error (a SELECT returning nothing must be
+/// SELECT INTO).
+fn not_tuples(p: &ext::lang::Plan) -> PgError {
+    let tag = match p.tag.as_str() {
+        "SELECT" => "SELECT INTO",
+        t => t,
+    };
+    error!(
+        sqlstate::SYNTAX_ERROR,
+        "%s query does not return tuples", tag
     )
 }
 
@@ -3080,45 +3063,46 @@ fn result_columns(cat: &CatalogSnapshot, func: &Function) -> Option<Vec<(Oid, i3
     (!outs.is_empty()).then_some(outs)
 }
 
-/// The PL/pgSQL parser hooks (`plpgsql_parser_setup`): names and `$n`
-/// resolve to the function's datums as `PARAM_EXTERN` `dno + 1`.
-struct Hooks<'e, 'f, 'a> {
-    es: &'e Estate<'f, 'a>,
+/// Names in a function's queries (`plpgsql_parser_setup`): its datums as
+/// parameter `dno + 1`, of the types they had when it was prepared.
+/// (`Weak`: the function keeps its plans, which keep this.)
+struct Names {
+    func: Weak<Function>,
     ns: Option<usize>,
-    params: RefCell<Vec<Dno>>,
+    /// Per datum, `plpgsql_exec_get_datum_type_info` at prepare.
+    types: Vec<Result<(Oid, i32, Oid)>>,
+    enrs: Vec<EnrCols>,
 }
 
-impl Hooks<'_, '_, '_> {
+impl Names {
     /// `make_datum_param`.
-    fn param(&self, dno: Dno, location: i32) -> Result<qn::Expr> {
-        self.params.borrow_mut().push(dno);
-        let (t, m, coll) = self.es.datum_type_info(dno)?;
-        Ok(qn::Expr::Param(qn::Param {
-            paramkind: qn::ParamKind::Extern,
-            paramid: dno + 1,
-            paramtype: t,
-            paramtypmod: m,
-            paramcollid: coll,
-            location: qn::Loc(location),
-        }))
+    fn param(&self, dno: Dno) -> ext::Result<Option<ext::lang::ParamRef>> {
+        match &self.types[dno] {
+            Ok((typid, typmod, collation)) => Ok(Some(ext::lang::ParamRef {
+                id: dno + 1,
+                typid: *typid,
+                typmod: *typmod,
+                collation: *collation,
+            })),
+            Err(e) => {
+                // (no errposition in stock)
+                let mut e = ext::host::error(e.clone());
+                e.position = Some(0);
+                Err(e)
+            }
+        }
     }
 
     /// `resolve_column_ref`.
     fn resolve(
         &self,
-        cx: &Cx,
-        cref: &ast::ColumnRef,
+        names: &[Option<&str>],
         error_if_no_field: bool,
-    ) -> Result<Option<qn::Expr>> {
-        let f: Vec<Option<&str>> = cref
-            .fields
-            .iter()
-            .map(|f| match f {
-                ColumnField::String(s) => Some(s.as_str()),
-                ColumnField::AStar => None,
-            })
-            .collect();
-        let (name1, name2, name3, colname, nscalar, nwhole, nfield) = match f.as_slice() {
+    ) -> ext::Result<Option<ext::lang::ParamRef>> {
+        let Some(func) = self.func.upgrade() else {
+            return Ok(None);
+        };
+        let (name1, name2, name3, colname, nscalar, nwhole, nfield) = match names {
             [Some(a)] => (*a, None, None, None, 1, 1, 0),
             [Some(a), None] => (*a, Some("*"), None, None, 0, 1, 0),
             [Some(a), Some(b)] => (*a, Some(*b), None, Some(*b), 2, 2, 1),
@@ -3126,31 +3110,29 @@ impl Hooks<'_, '_, '_> {
             [Some(a), Some(b), Some(c)] => (*a, Some(*b), Some(*c), Some(*c), 0, 0, 2),
             _ => return Ok(None),
         };
-        let func = self.es.func;
         let Some((it, nnames)) = ns_lookup(&func.ns, self.ns, false, name1, name2, name3) else {
             return Ok(None);
         };
         match it.kind {
-            NsKind::Var if nnames == nscalar => Ok(Some(self.param(it.itemno, cref.location)?)),
+            NsKind::Var if nnames == nscalar => self.param(it.itemno),
             NsKind::Rec => {
                 if nnames == nwhole {
-                    return Ok(Some(self.param(it.itemno, cref.location)?));
+                    return self.param(it.itemno);
                 }
                 if nnames == nfield {
                     let colname = colname.unwrap_or("");
                     if let Some(i) = func.datums.iter().position(|d| {
                         matches!(d, nodes::Datum::RecField(r) if r.recparentno == it.itemno && r.fieldname == colname)
                     }) {
-                        return Ok(Some(self.param(i, cref.location)?));
+                        return self.param(i);
                     }
                     if error_if_no_field {
-                        return Err(cx.pos(
+                        return Err(ext::host::error(
                             error!(
                                 sqlstate::SYNTAX_ERROR,
                                 "field name \"%s\" is a reserved key word", colname
                             )
                             .hint("Use double quotes to quote it.", vec![]),
-                            cref.location,
                         ));
                     }
                 }
@@ -3159,98 +3141,71 @@ impl Hooks<'_, '_, '_> {
             _ => Ok(None),
         }
     }
-}
 
-fn name_list(cref: &ast::ColumnRef) -> String {
-    cref.fields
-        .iter()
-        .map(|f| match f {
-            ColumnField::String(s) => s.as_str(),
-            ColumnField::AStar => "*",
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-impl ParamHooks for Hooks<'_, '_, '_> {
-    fn enr(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
-        let e = self.es.enrs.iter().find(|e| e.0 == name)?;
-        Some(e.1.clone())
+    fn resolve_option(&self) -> Resolve {
+        self.func
+            .upgrade()
+            .map_or(Resolve::Error, |f| f.resolve_option)
     }
+}
 
-    fn pre_column_ref(&self, cx: &Cx, cref: &ast::ColumnRef) -> Result<Option<qn::Expr>> {
-        if self.es.func.resolve_option == Resolve::Variable {
-            return self.resolve(cx, cref, false);
+impl ext::lang::Resolver for Names {
+    fn pre_column_ref(&self, names: &[Option<&str>]) -> ext::Result<Option<ext::lang::ParamRef>> {
+        if self.resolve_option() == Resolve::Variable {
+            return self.resolve(names, false);
         }
         Ok(None)
     }
 
     fn post_column_ref(
         &self,
-        cx: &Cx,
-        cref: &ast::ColumnRef,
-        found: Option<&qn::Expr>,
-    ) -> Result<Option<qn::Expr>> {
-        let r = self.es.func.resolve_option;
-        if r == Resolve::Variable || (r == Resolve::Column && found.is_some()) {
+        names: &[Option<&str>],
+        found: bool,
+    ) -> ext::Result<Option<ext::lang::ParamRef>> {
+        let r = self.resolve_option();
+        if r == Resolve::Variable || (r == Resolve::Column && found) {
             return Ok(None);
         }
-        let mine = self.resolve(cx, cref, found.is_none())?;
-        if mine.is_some() && found.is_some() {
-            return Err(cx.pos(
+        let mine = self.resolve(names, !found)?;
+        if mine.is_some() && found {
+            let name: Vec<&str> = names.iter().map(|n| n.unwrap_or("*")).collect();
+            return Err(ext::host::error(
                 error!(
                     sqlstate::AMBIGUOUS_COLUMN,
                     "column reference \"%s\" is ambiguous",
-                    name_list(cref)
+                    name.join(".")
                 )
                 .detail(
                     "It could refer to either a PL/pgSQL variable or a table column.",
                     vec![],
                 ),
-                cref.location,
             ));
         }
         Ok(mine)
     }
 
-    fn param_ref(&self, _cx: &Cx, number: i32, location: i32) -> Result<Option<qn::Expr>> {
-        let name = format!("${number}");
-        match ns_lookup(&self.es.func.ns, self.ns, false, &name, None, None) {
-            Some((it, _)) => Ok(Some(self.param(it.itemno, location)?)),
+    fn param_ref(&self, n: i32) -> ext::Result<Option<ext::lang::ParamRef>> {
+        let Some(func) = self.func.upgrade() else {
+            return Ok(None);
+        };
+        let name = format!("${n}");
+        match ns_lookup(&func.ns, self.ns, false, &name, None, None) {
+            Some((it, _)) => self.param(it.itemno),
             None => Ok(None),
         }
     }
-}
 
-/// EXECUTE ... USING: `$n` are the USING values of fixed types.
-struct FixedParams {
-    types: Vec<Oid>,
-}
-
-impl ParamHooks for FixedParams {
-    fn post_column_ref(
-        &self,
-        _cx: &Cx,
-        _cref: &ast::ColumnRef,
-        _found: Option<&qn::Expr>,
-    ) -> Result<Option<qn::Expr>> {
-        Ok(None)
-    }
-
-    fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<qn::Expr>> {
-        if number < 1 || number as usize > self.types.len() {
-            return Ok(None);
-        }
-        let t = self.types[number as usize - 1];
-        let coll = cx.cat.typ(t).map_or(0, |t| t.typcollation);
-        Ok(Some(qn::Expr::Param(qn::Param {
-            paramkind: qn::ParamKind::Extern,
-            paramid: number as usize,
-            paramtype: t,
-            paramtypmod: -1,
-            paramcollid: coll,
-            location: qn::Loc(location),
-        })))
+    fn transition_table(&self, name: &str) -> Option<Vec<ext::Column>> {
+        let e = self.enrs.iter().find(|e| e.0 == name)?;
+        Some(
+            (e.1.iter())
+                .map(|(name, typid, typmod)| ext::Column {
+                    name: name.clone(),
+                    typid: *typid,
+                    typmod: *typmod,
+                })
+                .collect(),
+        )
     }
 }
 

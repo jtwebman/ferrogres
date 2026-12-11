@@ -223,7 +223,8 @@ pub struct ParamRef {
 /// Name resolution for [`Cx::prepare_with`] (`ParserSetupHook`,
 /// pl_comp.c `plpgsql_parser_setup`): a column reference's names
 /// (`a.b.c`, `None` for `*`) and `$n` that may be the language's
-/// variables. An error a hook returns points at the reference.
+/// variables. An error a hook returns points at the reference (one with
+/// position `Some(0)`: at nothing).
 pub trait Resolver {
     /// `p_pre_columnref_hook`: before table columns; `Some` wins.
     fn pre_column_ref(&self, names: &[Option<&str>]) -> Result<Option<ParamRef>> {

@@ -10,10 +10,9 @@
 //! Trigger functions run through [`ProcLanguage::call_trigger`]
 //! ([`exec::exec_trigger`]), compiled once per function and table.
 //!
-//! COMMIT and ROLLBACK work in procedures and DO blocks called from the top
-//! level outside a transaction block ([`query::spi::Spi::end_transaction`]).
-//! Exception blocks run in a subtransaction
-//! ([`query::spi::Spi::begin_subxact`]).
+//! Statements, expressions, cursors, COMMIT/ROLLBACK and exception blocks'
+//! subtransactions go through the extension API ([`ext::Cx`]); records
+//! and the call entry points still use the server's internals.
 //!
 //! Not here yet: transition tables (REFERENCING), event triggers, nested
 //! record field assignment, procedures with SET clauses staying atomic.
@@ -66,31 +65,15 @@ struct Cached {
     func: Rc<nodes::Function>,
 }
 
-/// Per-session state: compiled functions and open cursors.
+/// Per-session state: compiled functions and the running calls.
 #[derive(Default)]
 pub struct State {
     funcs: HashMap<FnKey, Cached>,
     /// The signatures the validator gave (`comp::compile`), per function.
     sigs: HashMap<Oid, (ext::lang::Proc, String)>,
-    /// `unnamed_portal_count` (portalmem.c).
-    pub unnamed_portals: u32,
-    /// The cursors FOR loops run over (`portalPinned`), innermost last.
-    pub pinned: Vec<String>,
-    /// CONTEXT lines of the PL/pgSQL frames up the stack, outermost
-    /// first (`error_context_stack`, for GET DIAGNOSTICS PG_CONTEXT).
-    pub ctx_stack: Vec<Msg>,
-}
-
-/// The session's PL/pgSQL state, created on first use (the extensions'
-/// per-session state, as `ext::lang::session_state` keeps it).
-pub fn with_state<R>(session: &query::Session, f: impl FnOnce(&mut State) -> R) -> R {
-    let any = (session.ext_state.borrow_mut().entry(LIBRARY.name.into()))
-        .or_insert_with(|| Rc::new(RefCell::new(State::default())))
-        .clone();
-    let st = any
-        .downcast::<RefCell<State>>()
-        .expect("PL/pgSQL session state");
-    f(&mut st.borrow_mut())
+    /// The PL/pgSQL calls up the stack, outermost first (their part of
+    /// `error_context_stack`, for GET DIAGNOSTICS PG_CONTEXT).
+    pub ctx_stack: Vec<Rc<exec::Frame>>,
 }
 
 /// The library (`$libdir/plpgsql`): its parameters and handler symbols
@@ -351,7 +334,7 @@ impl ProcLanguage for Plpgsql {
             (|| {
                 let check = guc_bool(ecx, "check_function_bodies", true);
                 let opts = comp::Options::from_cx(ecx);
-                let func = comp::compile_inline(ecx, source, check, &opts)?;
+                let func = Rc::new(comp::compile_inline(ecx, source, check, &opts)?);
                 exec::exec_function(&func, spi, ecx, Vec::new(), false).map(drop)
             })()
             .map_err(ext::host::error)
