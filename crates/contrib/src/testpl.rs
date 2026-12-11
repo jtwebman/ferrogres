@@ -21,8 +21,8 @@
 //! with a transform: `bool` with [`from_bool`] is a [`Val::Bool`].
 
 use ext::lang::{
-    EventTriggerData, Language, ParamRef, ParseMode, Plan, Proc, Resolver, Return, SubXact,
-    session_state,
+    EventTriggerData, FetchDirection, Language, ParamRef, Params, ParseMode, Plan, Proc, Resolver,
+    Return, SubXact, session_state,
 };
 use ext::typoid::TEXT;
 use ext::{
@@ -157,6 +157,22 @@ const ROUTINES: &[(&str, Routine)] = &[
     ("result_meta", result_meta),
     ("resolve", |r, sql| r.resolve(sql, ParseMode::Default)),
     ("resolve_expr", |r, sql| r.resolve(sql, ParseMode::Expr)),
+    ("resolve_fetch", |r, sql| r.resolve_fetch(sql)),
+    ("simple", |r, e| r.simple(e)),
+    ("cast", cast),
+    ("execute", execute),
+    ("cursor_named", cursor_named),
+    ("cursor_fetch", cursor_fetch),
+    ("cursor_move", cursor_move),
+    ("cursor_exists", |r, name| {
+        let e = r.cx.cursor_exists(name)?;
+        r.notice(format!("cursor {name} exists: {e}"));
+        Ok(Out::Nothing)
+    }),
+    ("cursor_close", |r, name| {
+        r.cx.cursor_close(ext::lang::Cursor { name: name.into() })?;
+        Ok(Out::Nothing)
+    }),
     ("describe", describe),
     ("subxact_ctx", subxact_ctx),
     ("subxact_nested", subxact_nested),
@@ -321,7 +337,8 @@ impl Run<'_> {
                 p
             }
         };
-        self.cx.execute_plan(&plan, self.args, self.read_only(), 0)
+        self.cx
+            .execute_plan(&plan, Params::Values(self.args), self.read_only(), 0)
     }
 
     /// A query's rows as the function's result.
@@ -563,10 +580,10 @@ fn snitch(r: &Run, _: &str) -> Result<Out> {
 fn cursor_sum(r: &Run, sql: &str) -> Result<Out> {
     let cx = r.cx;
     let plan = cx.prepare(sql, &[])?;
-    let c = cx.cursor_open(&plan, &[], r.read_only())?;
+    let c = cx.cursor_open(&plan, Params::Values(&[]), r.read_only(), None, None)?;
     let (mut sum, mut batches) = (0i64, 0);
     loop {
-        let rows = cx.cursor_fetch(&c, 2)?;
+        let rows = cx.cursor_fetch(&c, FetchDirection::Forward, 2)?;
         if rows.rows.is_empty() {
             break;
         }
@@ -585,7 +602,8 @@ fn cursor_sum(r: &Run, sql: &str) -> Result<Out> {
 fn cursor_open(r: &Run, sql: &str) -> Result<Out> {
     let types: Vec<Oid> = r.params().iter().map(|p| p.0).collect();
     let plan = r.cx.prepare(sql, &types)?;
-    let c = r.cx.cursor_open(&plan, r.args, r.read_only())?;
+    let c =
+        r.cx.cursor_open(&plan, Params::Values(r.args), r.read_only(), None, None)?;
     r.value_text(&c.name)
 }
 
@@ -676,22 +694,170 @@ impl Run<'_> {
     /// `resolve SQL`, `resolve_expr EXPR`: run it with the arguments as
     /// variables ([`Args`]), through a plan kept per function and text.
     fn resolve(&self, sql: &str, mode: ParseMode) -> Result<Out> {
+        let plan = self.resolved(sql, mode)?;
+        let mut params = self.args.to_vec();
+        params.resize(params.len().max(plan.types.len()), None);
+        let r = self
+            .cx
+            .execute_plan(&plan, Params::Values(&params), self.read_only(), 0)?;
+        Ok(Out::Rows(r))
+    }
+
+    /// The plan of `sql` kept per function and text.
+    fn resolved(&self, sql: &str, mode: ParseMode) -> Result<Plan> {
         let st = session_state::<State>(self.cx, "testpl")?;
         let key = (self.f.map_or(0, |f| f.oid), sql.to_string());
         let cached = st.borrow().resolved.get(&key).cloned();
-        let plan = match cached {
+        Ok(match cached {
             Some(p) => p,
             None => {
                 let p = self.prepare_with(sql, mode)?;
                 st.borrow_mut().resolved.insert(key, p.clone());
                 p
             }
-        };
-        let mut params = self.args.to_vec();
-        params.resize(params.len().max(plan.types.len()), None);
-        let r = self.cx.execute_plan(&plan, &params, self.read_only(), 0)?;
+        })
+    }
+
+    /// Argument `id` as a parameter fetched on demand, with a notice.
+    fn fetch(&self, id: usize) -> Result<Option<Datum>> {
+        self.notice(format!("fetch ${id}"));
+        Ok(self.args.get(id - 1).cloned().flatten())
+    }
+
+    /// `resolve_fetch SQL`: `resolve` with the arguments fetched by id.
+    fn resolve_fetch(&self, sql: &str) -> Result<Out> {
+        let plan = self.resolved(sql, ParseMode::Default)?;
+        let fetch = |id| self.fetch(id);
+        let r = self
+            .cx
+            .execute_plan(&plan, Params::Fetch(&fetch), self.read_only(), 0)?;
         Ok(Out::Rows(r))
     }
+
+    /// `simple EXPR`: a simple expression's value (arguments fetched by
+    /// id) cast to the result type.
+    fn simple(&self, expr: &str) -> Result<Out> {
+        let plan = self.resolved(expr, ParseMode::Expr)?;
+        if !plan.simple {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "testpl expression is not simple"
+            ));
+        }
+        let fetch = |id: usize| Ok(self.args.get(id - 1).cloned().flatten());
+        let v = self
+            .cx
+            .eval_simple(&plan, Params::Fetch(&fetch), self.read_only())?;
+        let c = &plan.columns.as_ref().expect("a simple plan's column")[0];
+        let v = self
+            .cx
+            .cast(v, c.typid, c.typmod, self.cx.result_type(), -1)?;
+        Ok(Out::Return(Return::Value(v)))
+    }
+}
+
+/// `cast`: argument 1 as the result type with typmod argument 2 (-1 if
+/// none).
+fn cast(r: &Run, _: &str) -> Result<Out> {
+    let from = r.params()[0].0;
+    let typmod = match r.arg_text(1)? {
+        Some(t) => t.parse().unwrap_or(-1),
+        None => -1,
+    };
+    let v = r.args[0].clone();
+    let v = r.cx.cast(v, from, -1, r.cx.result_type(), typmod)?;
+    Ok(Out::Return(Return::Value(v)))
+}
+
+/// `execute SQL`: run it one statement at a time with the arguments as
+/// `$n` (PL/pgSQL's EXECUTE), each statement's plan as a notice;
+/// transaction commands refused.
+fn execute(r: &Run, sql: &str) -> Result<Out> {
+    let mut check = |p: &Plan| {
+        r.notice(format!(
+            "{:?}, tag {}, returns tuples {}",
+            p.kind, p.tag, p.returns_tuples
+        ));
+        if p.kind == ext::lang::PlanKind::Transaction {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "EXECUTE of transaction commands is not implemented"
+            ));
+        }
+        Ok(())
+    };
+    let q =
+        r.cx.execute_oneshot(sql, &r.params(), r.read_only(), 0, &mut check)?;
+    Ok(Out::Rows(q))
+}
+
+/// `cursor_named NAME|- scroll|noscroll|default SQL`: open a cursor
+/// (`-`: auto-named) with the arguments as `$n`; its name.
+fn cursor_named(r: &Run, rest: &str) -> Result<Out> {
+    let (name, rest) = split(rest);
+    let (opt, sql) = split(rest);
+    let scroll = match opt {
+        "scroll" => Some(true),
+        "noscroll" => Some(false),
+        _ => None,
+    };
+    let types: Vec<Oid> = r.params().iter().map(|p| p.0).collect();
+    let plan = r.cx.prepare(sql, &types)?;
+    let name = (name != "-").then_some(name);
+    let c =
+        r.cx.cursor_open(&plan, Params::Values(r.args), r.read_only(), name, scroll)?;
+    r.value_text(&c.name)
+}
+
+/// A FETCH direction as PL/pgSQL's grammar has it (`next`, `prior`,
+/// `first`, `last`, `absolute N`, `relative N`, `forward N|all`,
+/// `backward N|all`).
+fn direction(words: &str) -> Result<(FetchDirection, i64)> {
+    use FetchDirection as D;
+    let (w, n) = split(words);
+    let n = || match n {
+        "all" => Ok(ext::lang::FETCH_ALL),
+        n => n.parse::<i64>().map_err(|_| {
+            error!(
+                sqlstate::SYNTAX_ERROR,
+                "testpl cursor count \"%s\" is not a number", n
+            )
+        }),
+    };
+    Ok(match w {
+        "next" => (D::Forward, 1),
+        "prior" => (D::Backward, 1),
+        "first" => (D::Absolute, 1),
+        "last" => (D::Absolute, -1),
+        "absolute" => (D::Absolute, n()?),
+        "relative" => (D::Relative, n()?),
+        "forward" => (D::Forward, n()?),
+        "backward" => (D::Backward, n()?),
+        _ => return Err(no_command(w)),
+    })
+}
+
+/// `cursor_fetch NAME DIRECTION`: the rows' first values as a notice.
+fn cursor_fetch(r: &Run, rest: &str) -> Result<Out> {
+    let (name, dir) = split(rest);
+    let (d, n) = direction(dir)?;
+    let c = ext::lang::Cursor { name: name.into() };
+    let q = r.cx.cursor_fetch(&c, d, n)?;
+    let vals = (0..q.rows.len())
+        .map(|i| Ok(q.text(r.cx, i, 0)?.unwrap_or_else(|| "NULL".into())))
+        .collect::<Result<Vec<_>>>()?;
+    r.notice(format!("fetch {dir}: [{}]", vals.join(", ")));
+    Ok(Out::Nothing)
+}
+
+/// `cursor_move NAME DIRECTION`: how many rows it passed, as a notice.
+fn cursor_move(r: &Run, rest: &str) -> Result<Out> {
+    let (name, dir) = split(rest);
+    let (d, n) = direction(dir)?;
+    let c = ext::lang::Cursor { name: name.into() };
+    let moved = r.cx.cursor_move(&c, d, n)?;
+    r.notice(format!("move {dir}: {moved}"));
+    Ok(Out::Nothing)
 }
 
 /// `describe SQL`: what [`Cx::prepare_with`]'s plan of it is, as notices.

@@ -265,3 +265,126 @@ LINE 1: INSERT INTO rsv VALUES (n, y) RETURNING x, rsv.y
 HINT:  You will need to rewrite or cast the expression.
 QUERY:  INSERT INTO rsv VALUES (n, y) RETURNING x, rsv.y
 CONTEXT:  testpl function "rsv_describe"
+CREATE FUNCTION
+psql:testpl_only.sql:142: NOTICE:  00000: fetch $1
+psql:testpl_only.sql:142: NOTICE:  00000: fetch $3
+ fetch3 
+--------
+     31
+(1 row)
+
+CREATE FUNCTION
+ simple_add | simple_add 
+------------+------------
+         42 |           
+(1 row)
+
+CREATE FUNCTION
+psql:testpl_only.sql:147: ERROR:  22012: division by zero
+CONTEXT:  testpl function "simple_div"
+CREATE FUNCTION
+psql:testpl_only.sql:149: ERROR:  22012: division by zero
+CONTEXT:  PL/pgSQL expression "1 / 0"
+testpl function "simple_const"
+CREATE FUNCTION
+psql:testpl_only.sql:151: ERROR:  0A000: testpl expression is not simple
+CONTEXT:  testpl function "simple_not"
+ count 
+-------
+  1000
+(1 row)
+
+CREATE FUNCTION
+ cast_int | cast_int 
+----------+----------
+       42 |         
+(1 row)
+
+psql:testpl_only.sql:156: ERROR:  22P02: invalid input syntax for type integer: "4x2"
+CONTEXT:  testpl function "cast_int"
+CREATE FUNCTION
+ cast_num 
+----------
+     3.14
+(1 row)
+
+psql:testpl_only.sql:159: ERROR:  22003: numeric field overflow
+DETAIL:  A field with precision 5, scale 2 must round to an absolute value less than 10^3.
+CONTEXT:  testpl function "cast_num"
+CREATE FUNCTION
+ cast_vc | cast_vc 
+---------+---------
+ abc     | abc
+(1 row)
+
+psql:testpl_only.sql:162: ERROR:  22001: value too long for type character varying(3)
+CONTEXT:  testpl function "cast_vc"
+CREATE DOMAIN
+CREATE FUNCTION
+ cast_nn 
+---------
+       7
+(1 row)
+
+psql:testpl_only.sql:166: ERROR:  23502: domain nn_int does not allow null values
+CONTEXT:  testpl function "cast_nn"
+SCHEMA NAME:  public
+DATATYPE NAME:  nn_int
+CREATE FUNCTION
+psql:testpl_only.sql:171: NOTICE:  00000: Utility, tag CREATE TABLE, returns tuples false
+psql:testpl_only.sql:171: NOTICE:  00000: Insert, tag INSERT, returns tuples false
+psql:testpl_only.sql:171: NOTICE:  00000: Select, tag SELECT, returns tuples true
+ exec_dyn 
+----------
+       41
+(1 row)
+
+DROP TABLE
+psql:testpl_only.sql:173: NOTICE:  00000: Select, tag SELECT, returns tuples true
+psql:testpl_only.sql:173: NOTICE:  00000: Transaction, tag COMMIT, returns tuples false
+psql:testpl_only.sql:173: ERROR:  0A000: EXECUTE of transaction commands is not implemented
+CONTEXT:  testpl anonymous code block
+psql:testpl_only.sql:174: ERROR:  42703: column "nosuch" does not exist
+LINE 1: SELECT nosuch
+               ^
+QUERY:  SELECT nosuch
+CONTEXT:  testpl anonymous code block
+psql:testpl_only.sql:198: NOTICE:  00000: cursor c1 exists: true
+psql:testpl_only.sql:198: NOTICE:  00000: fetch next: [1]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch next: [2]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch prior: [1]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch first: [1]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch last: [10]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch absolute 3: [3]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch absolute -2: [9]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch relative -3: [6]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch relative 0: [6]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch forward 2: [7, 8]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch backward 2: [7, 6]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch forward all: [7, 8, 9, 10]
+psql:testpl_only.sql:198: NOTICE:  00000: fetch backward all: [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+psql:testpl_only.sql:198: NOTICE:  00000: move forward 4: 4
+psql:testpl_only.sql:198: NOTICE:  00000: move forward all: 6
+psql:testpl_only.sql:198: NOTICE:  00000: move backward 3: 3
+psql:testpl_only.sql:198: NOTICE:  00000: fetch next: [9]
+psql:testpl_only.sql:198: NOTICE:  00000: cursor c1 exists: false
+DO
+psql:testpl_only.sql:204: NOTICE:  00000: fetch next: [1]
+psql:testpl_only.sql:204: ERROR:  55000: cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+CONTEXT:  testpl anonymous code block
+psql:testpl_only.sql:208: ERROR:  42P03: cursor "c3" already exists
+CONTEXT:  testpl anonymous code block
+BEGIN
+CREATE FUNCTION
+ auto_named 
+------------
+ t
+(1 row)
+
+        name        | is_scrollable 
+--------------------+---------------
+ <unnamed portal 1> | t
+(1 row)
+
+ROLLBACK
