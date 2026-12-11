@@ -236,9 +236,13 @@ only":
   reads every `*.r*` file of the folder. Client certificates must carry the
   clientAuth extended key usage if they have one.
 - **Not supported:** `ssl_passphrase_command` (encrypted private keys fail
-  with "could not load private key file"), `ssl_sni` / pg_hosts.conf, the
-  sslinfo extension, TLS session resumption (each connection does a full
-  handshake). `ssl_library` still shows `OpenSSL`.
+  with "could not load private key file"), `ssl_sni` / pg_hosts.conf, TLS
+  session resumption (each connection does a full handshake). `ssl_library`
+  still shows `OpenSSL`.
+- **sslinfo** reads pg_stat_ssl: `ssl_extension_info()` returns no rows,
+  and `ssl_client_dn_field`/`ssl_issuer_field` know only the usual name
+  attributes (CN, O, OU, C, L, ST, emailAddress, DC, UID, ...); other
+  OpenSSL names are "invalid X.509 field name".
 - **Messages:** OpenSSL's reasons in "could not accept SSL connection: %s"
   and the load errors are rustls's texts (e.g. `peer is incompatible:
   NoKxGroupsInCommon`).

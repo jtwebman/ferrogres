@@ -42,6 +42,7 @@ mod postgres_fdw;
 mod regress;
 mod seg;
 mod spi;
+mod sslinfo;
 mod tablefunc;
 #[cfg(any(test, feature = "testpl"))]
 mod test_planner;
@@ -85,6 +86,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pgstattuple::LIBRARY,
     postgres_fdw::LIBRARY,
     seg::LIBRARY,
+    sslinfo::LIBRARY,
     spi::AUTOINC,
     spi::INSERT_USERNAME,
     spi::MODDATETIME,

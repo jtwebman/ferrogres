@@ -17128,6 +17128,31 @@ fn ssl_tls_connections() {
         o,
         "t|TLSv1.3|TLS_AES_256_GCM_SHA384|256|/CN=ssltestuser/O=Ferrogres|t|/CN=Ferrogres test CA\n"
     );
+    // contrib sslinfo
+    s.psql(&["-c", "create extension sslinfo"]);
+    let o = psql_tcp(
+        &s,
+        &format!("user=postgres sslmode=require {client}"),
+        None,
+        "select ssl_is_used(), ssl_version(), ssl_cipher(), ssl_client_cert_present(), \
+         ssl_client_serial() = client_serial, ssl_client_dn(), ssl_issuer_dn(), \
+         ssl_client_dn_field('commonName'), ssl_client_dn_field('O'), \
+         ssl_issuer_field('CN'), ssl_client_dn_field('title') is null \
+         from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(
+        o,
+        "t|TLSv1.3|TLS_AES_256_GCM_SHA384|t|t|/CN=ssltestuser/O=Ferrogres|/CN=Ferrogres test CA|ssltestuser|Ferrogres|Ferrogres test CA|t\n"
+    );
+    let o = psql_tcp(
+        &s,
+        &format!("user=postgres sslmode=require {client}"),
+        None,
+        "select ssl_client_dn_field('bogus')",
+    );
+    assert!(o.contains("invalid X.509 field name: \"bogus\""), "{o}");
+    let o = s.psql(&["-At", "-c", "select ssl_is_used(), ssl_version() is null"]);
+    assert_eq!(o, "f|t\n");
     // direct SSL (ALPN), verifying our certificate
     let o = psql_tcp(
         &s,
