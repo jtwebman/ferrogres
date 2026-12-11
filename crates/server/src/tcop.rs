@@ -617,13 +617,11 @@ impl Session {
             // an autovacuum worker has no client: its WARNINGs and LOGs
             // (log_min_messages' default) go to the server log
             if self.query.autovacuum {
-                if matches!(n.severity, Severity::Log | Severity::Warning) {
-                    crate::session::log(&n);
-                }
+                crate::session::log(&n);
             } else {
-                // is_log_level_output (log_min_messages = warning): LOGs
-                // go to the server log too
-                if n.severity == Severity::Log {
+                // is_log_level_output: what reaches log_min_messages
+                // also goes to the server log
+                if n.severity != Severity::Info {
                     crate::session::log(&n);
                 }
                 if n.severity >= min || n.severity == Severity::Info {
@@ -653,6 +651,9 @@ impl Session {
         if let Err(e2) = self.send_notices(out) {
             e = e2;
         }
+        // EmitErrorReport: the server log (with the statement) as well
+        crate::session::refresh_log(self, false);
+        crate::session::log(&e);
         (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
         self.xact_started = false;

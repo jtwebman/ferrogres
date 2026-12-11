@@ -74,6 +74,7 @@ fn mxid_precedes(a: u32, b: u32) -> bool {
 /// divided by the number of databases apart and starts a worker in the
 /// database that needs one most (`do_start_worker`).
 pub fn launcher(shared: Arc<Shared>) {
+    crate::elog::set_backend("autovacuum launcher");
     let g = &shared.guc();
     let naptime = Duration::from_secs(g.int("autovacuum_naptime").max(1) as u64);
     let max_workers = (g.int("autovacuum_max_workers"))

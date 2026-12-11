@@ -11397,7 +11397,8 @@ fn wal_archive_command() {
     assert!(want == got, "{}", first_diff(&want, &got));
     let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
     assert!(
-        log.contains("archive command failed with exit code 3\nDETAIL:  The failed archive command was: exit 3"),
+        log.contains("LOG:  archive command failed with exit code 3\n")
+            && log.contains("DETAIL:  The failed archive command was: exit 3"),
         "{log}"
     );
 }

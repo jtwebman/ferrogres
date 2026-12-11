@@ -306,9 +306,63 @@ fn is_wal_name(n: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
 }
 
+/// misc.c `pg_current_logfile`: the path the log collector writes the
+/// given format to, from `current_logfiles`.
+fn current_logfile(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let fmt = a.first().and_then(|x| x.as_ref()).map(|_| s(&a[0]));
+    if let Some(f) = &fmt
+        && !["stderr", "csvlog", "jsonlog"].contains(&f.as_str())
+    {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "log format \"%s\" is not supported",
+            f.as_str()
+        )
+        .hint(
+            "The supported log formats are \"stderr\", \"csvlog\", and \"jsonlog\".",
+            vec![],
+        ));
+    }
+    let root = cx
+        .io
+        .env
+        .expect("session")
+        .xact
+        .cluster()
+        .smgr
+        .root()
+        .to_path_buf();
+    let text = match std::fs::read_to_string(root.join("current_logfiles")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            let (code, m) = storage::smgr::file_error(&e);
+            return Err(errors::PgError::new(
+                errors::Severity::Error,
+                code,
+                "could not read file \"%s\": %m",
+                errors::args!["current_logfiles", m],
+            ));
+        }
+    };
+    for l in text.lines() {
+        let Some((f, p)) = l.split_once(' ') else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "missing space character in \"%s\"", "current_logfiles"
+            ));
+        };
+        if fmt.as_deref().is_none_or(|x| x == f) {
+            return Ok(Some(Datum::from_bytes(p.as_bytes().to_vec())));
+        }
+    }
+    Ok(None)
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
+        "pg_current_logfile" | "pg_current_logfile_1arg" => Scalar(current_logfile),
         "pg_read_file_off_len" => Scalar(|cx, a| read_file(cx, a, true, true, false)),
         "pg_read_file_off_len_missing" => Scalar(|cx, a| read_file(cx, a, true, true, true)),
         "pg_read_file_all" => Scalar(|cx, a| read_file(cx, a, true, false, false)),

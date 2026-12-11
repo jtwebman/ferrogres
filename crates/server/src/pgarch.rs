@@ -33,6 +33,7 @@ pub fn mode(g: &guc::Guc) -> u8 {
 /// and after giving up (`will try again later`) wait for a reload, a new
 /// `.ready` or [`AUTOWAKE`].
 pub fn archiver(shared: Arc<Shared>, data_dir: &Path) {
+    crate::elog::set_backend("archiver");
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "archiver");
     let smgr = Smgr::new(data_dir);

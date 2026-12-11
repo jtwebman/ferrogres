@@ -10,6 +10,7 @@ mod autovacuum;
 mod classical;
 mod clientenc;
 mod dbcommands;
+mod elog;
 mod peer;
 mod pgarch;
 mod repl_gram;
@@ -442,15 +443,17 @@ impl query::XactEnd for EndHook {
 fn main() {
     if let Err(e) = start() {
         log(&e);
+        elog::flush();
         std::process::exit(1);
     }
+    elog::flush();
 }
 
 fn start() -> Result<(), PgError> {
     // Before any thread exists, so every thread inherits the blocked mask.
-    use signals::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2};
-    let signals =
-        signals::Signals::block(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2]).map_err(|e| {
+    use signals::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
+    let signals = signals::Signals::block(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2])
+        .map_err(|e| {
             report!(
                 Fatal,
                 sqlstate::SUCCESSFUL_COMPLETION,
@@ -496,6 +499,8 @@ fn start() -> Result<(), PgError> {
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
     let lock = LockFile::create(&data_dir, &guc)?;
+    // SysLogger_Start, after the lock file: the log goes to the collector's files
+    elog::init(&guc, &data_dir)?;
     // postmaster.c PostmasterMain: "Remove old temporary files."
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
     let libraries = Arc::new(ext::Libraries::new(libraries()));
@@ -667,10 +672,17 @@ fn start() -> Result<(), PgError> {
                         let _ = std::fs::remove_file(f);
                     }
                     drop(lock);
+                    elog::flush();
                     std::process::exit(1);
                 }
             }
             Ok(SIGHUP) => reload(&shared),
+            // CheckLogrotateSignal: pg_ctl logrotate leaves a file behind
+            Ok(SIGUSR1) => {
+                if std::fs::remove_file(data_dir.join("logrotate")).is_ok() {
+                    elog::rotate();
+                }
+            }
             Ok(SIGTERM) if !smart => {
                 smart = true;
                 log_msg("received smart shutdown request");
@@ -743,6 +755,7 @@ fn reload(shared: &Shared) {
     log_msg("received SIGHUP, reloading configuration files");
     let mut g = (*shared.guc()).clone();
     let _ = g.process_config_file(Context::Sighup);
+    elog::reload(&g);
     for m in g.take_messages() {
         log(&m);
     }
@@ -811,6 +824,7 @@ fn immediate_shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile)
     }
     log_msg("database system is shut down");
     drop(lock);
+    elog::flush();
     std::process::exit(0);
 }
 
@@ -1250,6 +1264,7 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
 /// and the segments kept in `pg_wal`.
 // ponytail: polls for WAL-volume requests once a second (upstream sets a latch).
 fn checkpointer(shared: &Shared) {
+    elog::set_backend("checkpointer");
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
     let mut last = Instant::now();

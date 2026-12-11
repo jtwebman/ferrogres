@@ -101,6 +101,9 @@ impl Session {
                 crate::signals::raise(crate::signals::SIGHUP);
                 return true;
             }
+            if sig == query::Sig::RotateLog {
+                return crate::elog::rotate();
+            }
             let s = sh.sessions.lock().unwrap();
             let Some(h) = s.get(&pid) else { return false };
             if sig != query::Sig::Exists {
@@ -220,23 +223,9 @@ impl<S: Read + Write> Conn<S> {
 /// `ROLE_PG_USE_RESERVED_CONNECTIONS` (pg_authid.dat).
 const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;
 
-/// elog.c `send_message_to_server_log`: the message, then its DETAIL,
-/// HINT and CONTEXT lines.
+/// elog.c `send_message_to_server_log` (see [`crate::elog`]).
 pub fn log(e: &PgError) {
-    // ponytail: plain stderr, English, no log_line_prefix; a real logger later.
-    // append_with_tabs: a tab after each newline in a message
-    let tabs = |s: String| s.replace('\n', "\n\t");
-    let mut out = tabs(e.to_string());
-    for (label, m) in [
-        ("DETAIL", &e.detail),
-        ("HINT", &e.hint),
-        ("CONTEXT", &e.context),
-    ] {
-        if let Some(m) = m {
-            out += &format!("\n{label}:  {}", tabs(m.render()));
-        }
-    }
-    eprintln!("{out}");
+    crate::elog::log(e);
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
@@ -263,6 +252,13 @@ pub fn serve<S: Read + Write + AsRawFd>(
         tls: None,
     };
     let start = Instant::now();
+    crate::elog::with(|x| {
+        x.backend = "client backend";
+        x.pid = c.pid;
+        x.remote = Some(client.map_or(("[local]".into(), String::new()), |a| {
+            (a.ip().to_string(), a.port().to_string())
+        }));
+    });
     let debug2 = matches!(
         shared.guc().str("log_min_messages"),
         "debug2" | "debug3" | "debug4" | "debug5"
@@ -612,6 +608,7 @@ fn run<S: Read + Write>(
     switches.append(&mut options);
     let options = switches;
     truncate_name(&mut user);
+    crate::elog::with(|x| x.login = Some((user.clone(), database.clone())));
     truncate_name(&mut database);
 
     // InitProcess (claimed in `serve`): before authentication, so a full
@@ -1201,6 +1198,44 @@ fn report_active(sess: &Session, q: &str) {
     });
 }
 
+/// The statement errors are logged with (`debug_query_string`) and the
+/// `%i` display.
+fn set_log_query(q: &str) {
+    crate::elog::with(|x| {
+        x.query = Some(q.to_string());
+        // ps display: the first word of the command, like a command tag
+        // ponytail: not the real tag (CREATE TABLE shows CREATE)
+        x.ps = q.split_whitespace().next().unwrap_or("").to_uppercase();
+    });
+}
+
+/// What the log shows of the session: the settings that may be changed
+/// per session, the application name and the transaction ids.
+pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
+    let g = &sess.guc;
+    let xid = sess.xact.tx().ok().and_then(|t| t.top_xid_if_any());
+    let idle = sess.xact.status() == wire::TransactionStatus::Idle;
+    crate::elog::with(|x| {
+        x.app = g.str("application_name").to_string();
+        x.verbosity = Some(crate::elog::verbosity_of(g));
+        x.min_error_statement = Some(crate::elog::severity_of(
+            g.enum_str("log_min_error_statement"),
+        ));
+        x.min_messages = Some(g.str("log_min_messages").to_string());
+        x.xid = xid.unwrap_or(0);
+        // ponytail: a virtual transaction id per command outside a transaction block
+        let lx = x.vxid.map_or(0, |v| v.1);
+        x.vxid = Some((
+            sess.query.proc_number,
+            if (idle && new_command) || lx == 0 {
+                lx + 1
+            } else {
+                lx
+            },
+        ));
+    });
+}
+
 /// `pgstat_report_activity(STATE_IDLE...)` before ReadyForQuery.
 fn report_idle(sess: &Session, status: wire::TransactionStatus) {
     let now = types::datetime::current_timestamp();
@@ -1245,6 +1280,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             c.flush()?;
             send_ready = false;
         }
+        crate::elog::with(|x| x.query = None);
         if let Some(e) = wait_for_message(c, sess, idle.take())? {
             return c.report(&e);
         }
@@ -1276,6 +1312,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 return Ok(());
             }
         };
+        refresh_log(sess, true);
         // postgres.c (6): ConfigReloadPending
         let reloads = sess.shared.reloads.load(Ordering::SeqCst);
         if sess.reloads != reloads {
@@ -1322,6 +1359,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
                 F::Query(q) => {
                     report_active(sess, &String::from_utf8_lossy(&q));
+                    set_log_query(&String::from_utf8_lossy(&q));
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
@@ -1340,7 +1378,10 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     name,
                     query,
                     param_types,
-                } => sess.parse_message(out, name, &query, param_types),
+                } => {
+                    set_log_query(&String::from_utf8_lossy(&query));
+                    sess.parse_message(out, name, &query, param_types)
+                }
                 F::Bind {
                     portal,
                     statement,
@@ -1359,6 +1400,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 F::Execute { portal, max_rows } => {
                     let q = sess.portal_query(&portal);
                     report_active(sess, &q);
+                    set_log_query(&q);
                     sess.execute_message(out, &mut c.r, &portal, max_rows)
                 }
                 // Closing something that doesn't exist is not an error.
