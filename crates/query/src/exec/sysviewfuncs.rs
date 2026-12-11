@@ -273,6 +273,27 @@ fn multixact_stats(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 
 /// `pg_prepared_xact()` (twophase.c): transaction, gid, prepared,
 /// ownerid, dbid.
+/// guc_funcs.c `show_all_file_settings`.
+fn file_settings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
+    let env = cx.env()?;
+    let all = env.guc.guc().file_settings();
+    rows(
+        (all.into_iter().enumerate())
+            .map(|(i, f)| {
+                vec![
+                    f.file.as_deref().and_then(text),
+                    f.line.map(|l| Datum::from_i32(l as i32)),
+                    Some(Datum::from_i32(i as i32 + 1)),
+                    f.name.as_deref().and_then(text),
+                    f.setting.as_deref().and_then(text),
+                    Some(Datum::from_bool(f.applied)),
+                    f.error.as_deref().and_then(text),
+                ]
+            })
+            .collect(),
+    )
+}
+
 fn prepared_xacts(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     let env = cx.env()?;
     rows(
@@ -326,10 +347,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_ident_file_mappings" => Native::Set(ident_mappings),
         "pg_get_wait_events" => Native::Set(wait_events),
         "pg_prepared_xact" => Native::Set(prepared_xacts),
-        // ponytail: no postgresql.conf parse, no AIO or shared memory to show.
-        "show_all_file_settings" | "pg_get_aios" | "pg_get_shmem_allocations" => {
-            Native::Set(|_, _| rows(Vec::new()))
-        }
+        "show_all_file_settings" => Native::Set(file_settings),
+        // ponytail: no AIO or shared memory to show.
+        "pg_get_aios" | "pg_get_shmem_allocations" => Native::Set(|_, _| rows(Vec::new())),
         "pg_tablespace_location" => Native::Scalar(tablespace_location),
         "PG_char_to_encoding" => Native::Scalar(|_, a| {
             let b = a[0].as_ref().unwrap().as_bytes();

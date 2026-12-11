@@ -11,6 +11,17 @@ use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: u32 = 10;
 
+/// A row of `pg_file_settings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileSetting {
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub name: Option<String>,
+    pub setting: Option<String>,
+    pub applied: bool,
+    pub error: Option<String>,
+}
+
 /// One `name = value` line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfigItem {
@@ -607,6 +618,25 @@ impl Guc {
     /// ponytail: a reload doesn't re-apply environment-derived defaults
     /// or client_encoding for removed entries (upstream's "crock").
     pub fn process_config_file(&mut self, context: Context) -> Result<(), PgError> {
+        self.config_file_internal(context, true).map(|_| ())
+    }
+
+    /// `show_all_file_settings` (the `pg_file_settings` view): each
+    /// setting in the config files, whether it would apply, and why not.
+    // ponytail: syntax errors aren't listed as rows (record_config_file_error).
+    pub fn file_settings(&self) -> Vec<FileSetting> {
+        let mut g = self.clone();
+        g.config_file_internal(Context::Sighup, false)
+            .unwrap_or_default()
+    }
+
+    /// `ProcessConfigFileInternal`: `apply` false only checks (for
+    /// [`Guc::file_settings`]).
+    fn config_file_internal(
+        &mut self,
+        context: Context,
+        apply: bool,
+    ) -> Result<Vec<FileSetting>, PgError> {
         let config_file = self.str("config_file").to_string();
         let data_dir = self.data_dir.clone();
         let mut p = Parse {
@@ -617,6 +647,10 @@ impl Guc {
         let mut error = false;
         let mut applying = false;
         let mut err_file = config_file.clone();
+        let mut items = Vec::new();
+        let mut applied = Vec::new();
+        let mut errmsg: Vec<Option<String>> = Vec::new();
+        let mut extra = Vec::new();
         'bail: {
             if !p.file(&config_file, true, None, 0) {
                 error = true;
@@ -637,8 +671,10 @@ impl Guc {
                 }
             }
             self.messages.append(&mut p.msgs);
-            let items = std::mem::take(&mut p.items);
+            items = std::mem::take(&mut p.items);
             let mut ignore = vec![false; items.len()];
+            applied = vec![false; items.len()];
+            errmsg = vec![None; items.len()];
             let mut in_file = HashSet::new();
             for (k, item) in items.iter().enumerate() {
                 if let Some(id) = self.lookup(&item.name) {
@@ -655,6 +691,7 @@ impl Guc {
                         "unrecognized configuration parameter \"%s\" in file \"%s\" line %d",
                         args![item.name.as_str(), item.file.as_str(), item.line],
                     ));
+                    errmsg[k] = Some("unrecognized configuration parameter".into());
                     error = true;
                     err_file = item.file.clone();
                 }
@@ -677,7 +714,13 @@ impl Guc {
                         "parameter \"%s\" cannot be changed without restarting the server",
                         args![name.as_str()],
                     ));
+                    extra.push(format!(
+                        "parameter \"{name}\" cannot be changed without restarting the server"
+                    ));
                     error = true;
+                    continue;
+                }
+                if !apply {
                     continue;
                 }
                 let old = self.var(id).source;
@@ -713,7 +756,7 @@ impl Guc {
                 if ignore[k] {
                     continue;
                 }
-                let pre = (context == Context::Sighup && !self.backend)
+                let pre = (context == Context::Sighup && !self.backend && apply)
                     .then(|| self.get(&item.name).unwrap_or_default());
                 let r = self.set_ext(
                     &item.name,
@@ -721,10 +764,11 @@ impl Guc {
                     context,
                     Source::File,
                     Action::Set,
-                    true,
+                    apply,
                     None,
                     false,
                 )?;
+                applied[k] = r != SetResult::Failed;
                 match r {
                     SetResult::Applied => {
                         if let Some(pre) = pre
@@ -739,18 +783,40 @@ impl Guc {
                     }
                     SetResult::Failed => {
                         error = true;
+                        errmsg[k] = Some("setting could not be applied".into());
                         err_file = item.file.clone();
                     }
                     SetResult::NotApplied => {}
                 }
-                if r != SetResult::Failed {
+                if r != SetResult::Failed && apply {
                     self.set_sourcefile(&item.name, &item.file, item.line);
                 }
             }
         }
         self.messages.append(&mut p.msgs);
+        if !apply {
+            let mut out: Vec<FileSetting> = (items.into_iter().zip(applied).zip(errmsg))
+                .map(|((i, applied), error)| FileSetting {
+                    file: Some(i.file),
+                    line: Some(i.line),
+                    name: Some(i.name),
+                    setting: Some(i.value),
+                    applied,
+                    error,
+                })
+                .collect();
+            out.extend(extra.into_iter().map(|e| FileSetting {
+                file: None,
+                line: None,
+                name: None,
+                setting: None,
+                applied: false,
+                error: Some(e),
+            }));
+            return Ok(out);
+        }
         if !error {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let code = sqlstate::CONFIG_FILE_ERROR;
         if context == Context::Postmaster {
@@ -773,7 +839,7 @@ impl Guc {
                 args![err_file],
             )
         });
-        Ok(())
+        Ok(Vec::new())
     }
 
     /// `SelectConfigFiles`: find `postgresql.conf` (the `config_file`

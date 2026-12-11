@@ -16749,7 +16749,8 @@ fn socket_dirs_from_config() {
 
 /// P9-18: a sighup setting edited in postgresql.conf and pg_reload_conf()
 /// reach an existing session at its next command; a postmaster setting
-/// is logged as needing a restart and shows pending_restart.
+/// is logged as needing a restart and shows pending_restart, and
+/// pg_file_settings shows it as not applied.
 #[test]
 fn config_reload() {
     let Some(bin) = bindir() else {
@@ -16778,6 +16779,8 @@ fn config_reload() {
             "-c",
             "select name, pending_restart from pg_settings \
              where name in ('work_mem', 'shared_buffers') order by 1",
+            "-c",
+            "select sourceline, seqno, name, setting, applied, error from pg_file_settings",
         ]);
         wait_log(&log, "contains errors", 10);
         out += &log_lines(
