@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-15 (async commit, WAL writer, wal_compression), P9-5a (BASE_BACKUP, pg_backup_start/stop).
+- In flight: P9-15 (async commit, WAL writer, wal_compression), P9-26 (WAIT FOR LSN).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3946,7 +3946,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: the streaming/standby files of src/test/recovery pass; a stock standby follows a ferrogres primary and vice versa.
 
 ### P9-5 base backups, WAL archiving, PITR
-- status: doing (p9-5a: BASE_BACKUP, pg_backup_start/stop, backup_label recovery)
+- status: todo (p9-5a merged: storage/backup.rs + server/basebackup.rs: pg_backup_start/stop (checkpoint, XLOG_BACKUP_END, history file, archive wait, abort at session end), backup_label/tablespace_map recovery (consistent at backup end), BASE_BACKUP (PG15+ option syntax, tar CopyOut, stock exclusions, tablespaces, -X fetch/stream, manifest CRC32C/SHA, MAX_RATE, PROGRESS, TARGET server/blackhole), server umask from data dir group access (files were 0644), walreceiver short-page fixes. Stock pg_basebackup -X stream -R of ferrogres -> working ferrogres standby; pg_verifybackup passes. TAP pg_basebackup/010 51 -> 180/188 (left: checksum verification), pg_verifybackup 84 -> 301/310 (server-side gzip), recovery/004 1/1, 012 1/1, 009 10/12, 020 19/19. Deviation: no server-side compression (miniz_oxide in tree could do gzip), no checksum verify during backup, INCREMENTAL/UPLOAD_MANIFEST. Left: recovery targets/PITR + pg_create_restore_point (recovery/003) -> P9-5b; backups/replication from a standby -> P9-4c)
 - deps: P9-4
 - owns: crates/server (BASE_BACKUP, archiver), crates/storage (recovery targets, timelines)
 - do: BASE_BACKUP replication command (pg_basebackup against us, incl. incremental backup summaries if cheap), pg_backup_start/stop, archive_mode/archive_command/archive_library and the archiver process, restore_command, recovery_target_* , timeline switch and history files, backup_label / tablespace_map. Upstream: replication/basebackup.c, postmaster/pgarch.c, access/transam/xlogrecovery.c.
@@ -4043,6 +4043,27 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P9-3: ssl_passphrase_command (+ _supports_reload) for encrypted private keys; ssl_sni / pg_hosts.conf (004_sni); upstream's ssl TAP test certs/CRLs are X.509 v1, which rustls refuses (001-003 bail at server start): regenerate as v3 under tests/overrides with a note in DEVIATIONS.md, or see whether rustls/webpki can be configured to accept v1; ssl_library shows "OpenSSL"; WASM build of the TLS provider unverified (feature off there is fine).
 - done when: `PG_TEST_EXTRA=ssl FERRO_TAP_ONLY=ssl scripts/tap.sh` runs all four files to completion; failures each in DEVIATIONS.md.
 
+### P9-26 WAIT FOR LSN
+- status: doing (p9-26)
+- deps: none
+- owns: crates/query (utility), crates/storage (standby replay position wait), crates/parser if needed
+- do: from P9-5a: PG19's `WAIT FOR LSN 'X/Y' [WITH (timeout ..., no_throw)]` parses but doesn't execute; the PG19 TAP harness (Cluster.pm wait_for_catchup / poll) uses it on standbys, so recovery/004, 012, 033 and likely many more stop there. Implement per upstream src/backend/commands/wait.c + xlogwait.c: wait on the replay position (a condvar the replay loop signals — no polling), errors when not in recovery / promoted mid-wait, timeout, result row.
+- done when: stock test on a ferrogres standby; filtered TAP recovery before/after.
+
+### P9-4c cascading replication and timeline following
+- status: todo
+- deps: none
+- owns: crates/server (walsender on a standby), crates/storage (standby timelines)
+- do: from P9-4b/P9-5a: IDENTIFY_SYSTEM / START_REPLICATION / TIMELINE_HISTORY / BASE_BACKUP served from a standby (walsender reads replayed WAL; backup end point recorded on the standby; recovery/001, 025 take a backup from a standby), a standby following the primary's timeline switch, recovery_target_timeline 'latest' via restore_command history fetch.
+- done when: recovery/001, 025 pass or their failure is another task.
+
+### P9-5b recovery targets / PITR
+- status: todo
+- deps: none
+- owns: crates/storage (xlogrecovery), crates/query (pg_create_restore_point)
+- do: recovery_target, recovery_target_name/time/xid/lsn, recovery_target_inclusive, recovery_target_action (pause/promote/shutdown), pg_create_restore_point, recovery_min_apply_delay; stock log messages ("recovery stopping before/after ...").
+- done when: recovery/003 and the PITR TAP files pass.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4095,6 +4116,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-5a: base backups: pg_backup_start/stop, BASE_BACKUP (stock pg_basebackup works), backup_label recovery; TAP pg_basebackup/010 180/188, pg_verifybackup 301/310.
 - 2026-12-11 P9-14: TCP keepalives, client_connection_check_interval (vanished clients release locks), test env hooks gated.
 - 2026-12-11 P9-9a: authentication_timeout, slot after startup packet, disk-full handling like stock, max_files_per_process, startup fuzzing.
 - 2026-12-11 P9-4b: ferrogres as a standby (of ferrogres or stock): hot standby, walreceiver, promotion.
