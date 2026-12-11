@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-388 (outer-join nulled UNION ALL whole row), P8-11m (delete plpgsql's old route).
+- In flight: P1-388 (outer-join nulled UNION ALL whole row). Batch running on the P8-11m merge.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3809,7 +3809,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: plpgsql builds without types::Datum; plpgsql stock tests green, no slowdown.
 
 ### P8-11h plpgsql port onto Cx; delete ProcLanguage
-- status: todo (steps 1+2a merged: comp.rs/gram.rs take &dyn ext::Cx + &lang::Proc, no catalog/query calls; executor uses Cx::cast/type_output/type_info/ext::array; compiled cache on session_state; added Cx::input_collation, collation_oid, format_type_be, TypeInfo range/multirange/align/delim/elem, Proc: PartialEq; bridge query::extlang::with_call_cx/with_statement_cx (ponytail, goes in step 5); plpgsql converts errors via ext::host::{error,host_error} (keeps PgError for GET STACKED DIAGNOSTICS). 2M DO loop 2.17 -> 2.16 s. Remaining, split: P8-11i (host prerequisites), P8-11j (2b plans), P8-11k (records/triggers), P8-11l (xact control), P8-11m (delete old route))
+- status: done (via P8-11i..m) (steps 1+2a merged: comp.rs/gram.rs take &dyn ext::Cx + &lang::Proc, no catalog/query calls; executor uses Cx::cast/type_output/type_info/ext::array; compiled cache on session_state; added Cx::input_collation, collation_oid, format_type_be, TypeInfo range/multirange/align/delim/elem, Proc: PartialEq; bridge query::extlang::with_call_cx/with_statement_cx (ponytail, goes in step 5); plpgsql converts errors via ext::host::{error,host_error} (keeps PgError for GET STACKED DIAGNOSTICS). 2M DO loop 2.17 -> 2.16 s. Remaining, split: P8-11i (host prerequisites), P8-11j (2b plans), P8-11k (records/triggers), P8-11l (xact control), P8-11m (delete old route))
 - deps: P8-11b, P8-11c, P8-11d, P8-11e, P8-11f, P8-11g
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs, crates/query (Handler::Pl, FnCall, TriggerCall)
 - do: comp.rs/exec.rs onto Cx, per-session state via ext::lang::session_state; delete ProcLanguage, Handler::Pl, FnCall, TriggerCall and plpgsql-only spi.rs parts.
@@ -3851,7 +3851,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: plpgsql_xact and subxact stock tests green via the API.
 
 ### P8-11m delete plpgsql's old route (P8-11h step 5)
-- status: doing (p8-11m) (left per P8-11k: lib.rs ProcLanguage impl (FnCall, TriggerCall, ExecCx, QueryCtx, CatalogSnapshot, proc_view, with_call_cx/with_statement_cx), event trigger Spi::from_ctx(ctx).catalog(), host.rs, small types:: uses (textin, namein, textout, quote_identifier, Oid))
+- status: done (plpgsql registers through ext::lang::Language like testpl; ProcLanguage, Handler, FnCall, TriggerCall, Session::pl (+parallel.rs copy), with_call_cx/with_statement_cx, plpgsql host.rs deleted (-300 lines net); plpgsql deps: errors, ext, parser; ExtLanguage stores its call handler; calls pass input collation; trigger.rs builds one ext::TriggerData for C and language triggers; ext::Datum::from_name. Behaviour: SETOF record / domain-over-composite from ext languages returns rows (as plpgsql did); plpgsql event triggers/validators run atomic (as stock). Timing unchanged (trigger insert +1.2%). Upstream plpgsql/triggers/event_trigger match)
 - deps: P8-11k, P8-11l
 - owns: crates/plpgsql, crates/query (ProcLanguage, Handler::Pl, FnCall, TriggerCall, Session::pl, plpgsql-only spi.rs, extlang bridge)
 - do: delete ProcLanguage, Handler::Pl, FnCall, TriggerCall, Session::pl, plpgsql-only spi.rs, plpgsql host.rs, with_call_cx/with_statement_cx; trim plpgsql Cargo.toml to ext, errors, parser (types only if unavoidable).
@@ -4060,6 +4060,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-11m: plpgsql is an ordinary extension on the public ext API (depends only on errors, ext, parser); old private route deleted.
 - 2026-12-11 P8-11k/l: plpgsql records, triggers, cancel checks and call setup on ext::Cx.
 - 2026-12-11 P1-387: Merge Append over UNION ALL with a whole row above no longer errors ('variable not found' / 'wholerow is NULL').
 - 2026-12-11 P8-11j: plpgsql runs statements, cursors, FOR loops and subxacts through ext::Cx.
