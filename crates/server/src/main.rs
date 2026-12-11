@@ -7,6 +7,7 @@
 
 mod auth;
 mod autovacuum;
+mod basebackup;
 mod classical;
 mod clientenc;
 mod dbcommands;

@@ -669,6 +669,11 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
 
 /// CRC-32C of the concatenation of `parts`.
 pub(crate) fn crc32c_parts(parts: &[&[u8]]) -> u32 {
+    !parts.iter().fold(!0u32, |c, d| crc32c_update(c, d))
+}
+
+/// `COMP_CRC32C`: `crc` (starting at `!0`, finished with `!`) over `data`.
+pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut t = [0u32; 256];
         let mut i = 0;
@@ -689,13 +694,10 @@ pub(crate) fn crc32c_parts(parts: &[&[u8]]) -> u32 {
         t
     };
     // ponytail: bytewise table, ~500 MB/s, WAL included. Slice-by-8 or hw crc if WAL volume needs it.
-    let mut crc = !0u32;
-    for data in parts {
-        for &b in *data {
-            crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-        }
+    for &b in data {
+        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
 }
 
 /// Little-endian field readers; callers check lengths first.

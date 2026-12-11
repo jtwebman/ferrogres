@@ -9,7 +9,7 @@
 //! `poll` on the client socket and that pipe until there is more to send.
 //!
 //! ponytail: physical only (replication=database runs plain SQL, P9-6);
-//! no BASE_BACKUP (P9-5), no synchronous replication (synchronous_standby_names
+//! no synchronous replication (synchronous_standby_names
 //! is ignored, sync_state is always "async"), no cascading (we are never a
 //! standby yet).
 
@@ -463,7 +463,11 @@ fn exec_command<S: Read + Write>(
             "DROP_REPLICATION_SLOT"
         }
         Command::AlterSlot(_) => return Err(not_yet("ALTER_REPLICATION_SLOT")),
-        Command::BaseBackup => return Err(not_yet("BASE_BACKUP")),
+        Command::BaseBackup(options) => {
+            crate::basebackup::base_backup(c, &s.cluster, &s.guc, s.pid, &options)?;
+            s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
+            "BASE_BACKUP"
+        }
         Command::UploadManifest => return Err(not_yet("UPLOAD_MANIFEST")),
         Command::StartReplication { logical: true, .. } => {
             return Err(not_yet("START_REPLICATION ... LOGICAL"));

@@ -152,9 +152,10 @@ impl<'a> Reader<'a> {
                         ));
                     }
                 };
-            if n < buf.len() {
-                buf.fill(0);
-            }
+            // what isn't written yet reads as zeros, as in a zero-filled
+            // segment (the walreceiver writes them sparse): a record on a
+            // page still being filled is readable once its bytes are there
+            buf[n..].fill(0);
             let off = (addr % self.seg_size) as u32;
             let bad = |fmt: &'static str, v: u32| {
                 PgError::new(

@@ -22,6 +22,7 @@ pub const BACKUP_LABEL_OLD: &str = "backup_label.old";
 pub const TABLESPACE_MAP: &str = "tablespace_map";
 pub const TABLESPACE_MAP_OLD: &str = "tablespace_map.old";
 pub const XLOG_BACKUP_END: u8 = 0x50;
+pub const TABLESPACE_VERSION_DIRECTORY: &str = crate::smgr::TABLESPACE_VERSION_DIRECTORY;
 const MAXPGPATH: usize = 1024;
 const DB_IN_ARCHIVE_RECOVERY: u32 = 5;
 /// `pg_control` offsets: minRecoveryPoint(TLI), backupStartPoint,
@@ -373,6 +374,65 @@ impl Cluster {
         c[BACKUP_START..BACKUP_END_REQUIRED + 4].fill(0);
         w.set_state(&self.smgr, u32_at(&control.raw, 16))
     }
+}
+
+/// What `lstat` says of a file BASE_BACKUP sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Dir,
+    Link,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FileStat {
+    pub kind: FileKind,
+    pub size: u64,
+    pub mode: u32,
+    pub mtime: i64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// `lstat` of `path` (relative to the data folder, or absolute).
+pub fn lstat(smgr: &Smgr, path: &str) -> std::io::Result<FileStat> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(smgr.root().join(path))?;
+    let t = m.file_type();
+    Ok(FileStat {
+        kind: if t.is_symlink() {
+            FileKind::Link
+        } else if t.is_dir() {
+            FileKind::Dir
+        } else if t.is_file() {
+            FileKind::File
+        } else {
+            FileKind::Other
+        },
+        size: m.len(),
+        mode: m.mode(),
+        mtime: m.mtime(),
+        uid: m.uid(),
+        gid: m.gid(),
+    })
+}
+
+/// The names in directory `path` (`ReadDir`).
+pub fn read_dir(smgr: &Smgr, path: &str) -> Result<Vec<String>> {
+    let rd = std::fs::read_dir(smgr.root().join(path))
+        .map_err(|e| io_err("could not open directory \"%s\": %m", path, &e))?;
+    Ok(rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect())
+}
+
+/// `readlink`.
+pub fn read_link(smgr: &Smgr, path: &str) -> Result<String> {
+    std::fs::read_link(smgr.root().join(path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| io_err("could not read symbolic link \"%s\": %m", path, &e))
 }
 
 /// `BackupHistoryFileName`.
