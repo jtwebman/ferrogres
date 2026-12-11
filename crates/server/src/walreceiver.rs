@@ -120,7 +120,9 @@ impl Startup {
     /// `RestoreArchivedFile` of segment `name` into `pg_wal`.
     fn restore(&mut self, c: &Cluster, name: &str) -> bool {
         let cmd = self.shared.guc().str("restore_command").to_string();
-        if cmd.is_empty() || c.smgr.file_exists(&format!("pg_wal/{name}")) {
+        // the archive goes before pg_wal (XLogFileReadAnyTLI), which may
+        // hold a stale partial copy; not while streaming into it
+        if cmd.is_empty() || c.recovery.walrcv.lock().unwrap().is_some() {
             return false;
         }
         if let Some((n, at)) = &self.restore_failed
