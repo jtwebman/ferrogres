@@ -252,7 +252,7 @@ fn node_of<'a>(n: &'a JoinNode, rels: &BTreeSet<usize>) -> Option<&'a JoinNode> 
 }
 
 /// A placeholder of `expr` computed at table `rti`'s scan: its Var.
-fn placeholder(q: &mut Query, rti: usize, expr: Expr) -> Expr {
+pub(super) fn placeholder(q: &mut Query, rti: usize, expr: Expr) -> Expr {
     let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == rti).count() as i16;
     let v = crate::analyze::var(rti, attno, expr.typ(), expr.typmod(), expr.collation());
     q.placeholders.push(PlaceHolder {
