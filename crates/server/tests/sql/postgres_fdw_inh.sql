@@ -309,3 +309,18 @@ select * from grem1 order by a;
 explain (verbose, costs off) select grem1 from grem1;
 drop foreign table grem1;
 drop table gloc1;
+-- cross-partition UPDATE into a foreign partition pruned from the result relations
+create table bcu (a int) partition by list (a);
+create table bcu1 (like bcu);
+create foreign table bcu1_f partition of bcu for values in (1) server loopback options (table_name 'bcu1', batch_size '10');
+create table bcu2 partition of bcu for values in (2);
+create table bcu3 (like bcu);
+create foreign table bcu3_f partition of bcu for values in (3) server loopback options (table_name 'bcu3', batch_size '1');
+insert into bcu values (2), (2);
+update bcu t set a = 1 from (values (1), (2)) s(a) where t.a = s.a and s.a = 2;
+insert into bcu values (2), (2);
+update bcu t set a = 3 from (values (1), (2)) s(a) where t.a = s.a and s.a = 2;
+select tableoid::regclass, * from bcu order by 1;
+drop table bcu;
+drop table bcu1;
+drop table bcu3;

@@ -1213,6 +1213,9 @@ struct Mt<'c, 'p> {
     direct: Vec<storage::Oid>,
     /// The foreign result relations' wrapper state (`ri_FdwState`).
     fdw: std::collections::HashMap<storage::Oid, Box<dyn crate::fdw::ForeignModifyState>>,
+    /// The foreign result relations (BeginForeignModify): `fdw` also holds
+    /// the partitions rows were routed to (BeginForeignInsert).
+    fdw_result: Vec<storage::Oid>,
     /// A foreign UPDATE/DELETE's old row: its remote ctid, and the whole
     /// row (in the table's own columns) where the statement reads it.
     fdw_old: Option<(Datum, Option<Row>)>,
@@ -1525,6 +1528,7 @@ fn start_rows<'c, 'p>(
             epq_tid: None,
             gone: false,
             fdw: Default::default(),
+            fdw_result: Vec::new(),
             fdw_old: None,
             want_returning: !returning.is_empty() || !wcos.is_empty(),
             direct: Vec::new(),
@@ -1669,6 +1673,7 @@ fn start_rows<'c, 'p>(
         epq_tid: None,
         gone: false,
         fdw: Default::default(),
+        fdw_result: Vec::new(),
         fdw_old: None,
         want_returning: !returning.is_empty() || !wcos.is_empty(),
         direct: Vec::new(),
@@ -1684,6 +1689,7 @@ fn start_rows<'c, 'p>(
             crate::fdw::routine_by_relid(cat, *oid)?.begin_modify(cx, *oid, *operation, private)?,
         );
     }
+    mt.fdw_result = mt.fdw.keys().copied().collect();
     if let Plan::SeqScan {
         fdw: Some(f),
         relid: srel,
@@ -2831,7 +2837,7 @@ impl<'c> Mt<'c, '_> {
             // ExecCrossPartitionUpdate: not into a foreign table this UPDATE
             // is changing itself
             if cat_foreign(cx, leaf)
-                && (self.fdw.contains_key(&leaf) || self.direct.contains(&leaf))
+                && (self.fdw_result.contains(&leaf) || self.direct.contains(&leaf))
             {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
