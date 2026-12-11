@@ -1242,6 +1242,11 @@ fn import_foreign_schema(
             let r = crate::utility::utility(cmd, &stmt, &sub);
             crate::evtrig::set_subcommand(ctx.session, was);
             let r = r.map_err(|mut e| {
+                // import_error_callback: a position is in the command
+                if let Some(p) = e.position.take() {
+                    e.internal_position = Some(p);
+                    e.internal_query = Some(cmd.clone());
+                }
                 if e.context.is_none() {
                     e.context = Some(Msg {
                         id: "importing foreign table \"%s\"",
