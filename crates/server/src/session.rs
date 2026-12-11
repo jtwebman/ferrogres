@@ -584,6 +584,31 @@ fn run<S: Read + Write>(
         ));
     };
     let _proc = ProcSlot(shared, proc);
+    // matches postinit.c InitPostgres: the last connection slots are for
+    // superusers and pg_use_reserved_connections members
+    let (su_reserved, reserved) = (
+        guc.int("superuser_reserved_connections") as usize,
+        guc.int("reserved_connections") as usize,
+    );
+    let nfree = shared.procs.lock().unwrap().len();
+    if !superuser && su_reserved + reserved > 0 && nfree < su_reserved + reserved {
+        if nfree < su_reserved {
+            return c.report(&report!(
+                Fatal,
+                sqlstate::TOO_MANY_CONNECTIONS,
+                "remaining connection slots are reserved for roles with the %s attribute",
+                "SUPERUSER"
+            ));
+        }
+        if !catalog.has_privs_of_role(role.oid, ROLE_PG_USE_RESERVED_CONNECTIONS) {
+            return c.report(&report!(
+                Fatal,
+                sqlstate::TOO_MANY_CONNECTIONS,
+                "remaining connection slots are reserved for roles with privileges of the \"%s\" role",
+                "pg_use_reserved_connections"
+            ));
+        }
+    }
     let _listener = Unlisten(shared, pid);
     // A NOTIFY for us writes a byte here (SendProcSignal + SetLatch).
     let (tx, rx) = UnixStream::pair()?;
@@ -1195,3 +1220,6 @@ mod tests {
         assert_eq!(e.code, super::sqlstate::INTERNAL_ERROR);
     }
 }
+
+/// `ROLE_PG_USE_RESERVED_CONNECTIONS` (pg_authid.dat).
+const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;

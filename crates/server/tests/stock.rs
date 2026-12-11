@@ -16844,6 +16844,91 @@ fn config_reload() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P9-23: max_connections with reserved_connections and
+/// superuser_reserved_connections: the FATAL a connection gets when the
+/// slots left are reserved, per role, and "too many clients" at the end.
+#[test]
+fn connection_slot_limits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "max_connections = 6\nreserved_connections = 2\nsuperuser_reserved_connections = 1\n",
+        );
+        let out = s.psql(&[
+            "-c",
+            "create user regress_regular login",
+            "-c",
+            "create user regress_reserved login",
+            "-c",
+            "grant pg_use_reserved_connections to regress_reserved",
+            "-c",
+            "create user regress_superuser login superuser",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        // the setup session's slot is free by now
+        std::thread::sleep(Duration::from_millis(500));
+        let mut held = Vec::new();
+        let mut out = String::new();
+        for user in [
+            "regress_regular",
+            "regress_regular",
+            "regress_regular",
+            "regress_regular",
+            "regress_reserved",
+            "regress_reserved",
+            "regress_reserved",
+            "regress_superuser",
+            "regress_superuser",
+        ] {
+            let mut c = Command::new(s.bin.join("psql"))
+                .args(["-X", "-At", "-h"])
+                .arg(&s.dir)
+                .args(["-p", &s.port.to_string(), "-U", user, "-d", "postgres"])
+                .args(["-c", "select pg_sleep(600)"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // a refused connection exits at once; an accepted one sleeps
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut failed = false;
+            while Instant::now() < deadline {
+                if c.try_wait().unwrap().is_some() {
+                    failed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if failed {
+                use std::io::Read;
+                let mut e = String::new();
+                c.stderr.take().unwrap().read_to_string(&mut e).unwrap();
+                out += &format!("{user}: {e}");
+            } else {
+                out += &format!("{user}: connected\n");
+                held.push(c);
+            }
+        }
+        for mut c in held {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let dir = s.dir.display().to_string();
+        let masked = format!("{}X", &dir[..dir.len() - 1]);
+        outs.push(mask_port(&out.replace(&dir, &masked), s.port));
+    }
+    assert!(outs[0].contains("SUPERUSER attribute"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P9-18: pg_ctl stop -m smart waits for the clients (new ones are
 /// refused meanwhile), fast ends their sessions, immediate skips the
 /// shutdown checkpoint (the next start recovers, committed rows kept).
