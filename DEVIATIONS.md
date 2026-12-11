@@ -250,7 +250,7 @@ only":
   certificates and v1 CRLs and an encrypted key, so most of 001-003 bail out
   at server start; 004_sni needs ssl_sni.
 
-## BASE_BACKUP: no server-side compression, no page checksum verification (P9-5a)
+## BASE_BACKUP: no server-side compression, no page checksum verification during backup (P9-5a)
 
 `BASE_BACKUP ... COMPRESSION 'gzip'|'lz4'|'zstd'` (pg_basebackup
 `--compress server-*`) validates the compression detail like a stock build
@@ -259,7 +259,8 @@ without the library ("invalid compression specification: this build does
 not support compression with gzip"). Client-side compression
 (`--compress client-*`, `-z`) works: pg_basebackup does it.
 
-We don't write page checksums, so the backup doesn't verify them:
+The backup doesn't verify page checksums (pages are written with checksums
+when the cluster has them, but basebackup.c's verify-on-send is not done):
 `VERIFY_CHECKSUMS` is accepted and ignored, and corrupted pages give no
 "checksum verification failed" WARNING. `INCREMENTAL` fails as on a stock
 server with `summarize_wal = off`; `UPLOAD_MANIFEST` is not implemented.
