@@ -2406,6 +2406,16 @@ fn repack_concurrently() {
     ]);
     steps.extend(checks.iter().map(|&q| (0, Run(q))));
     steps.extend([
+        // the plain command keeps the xmins
+        (0, Run("repack (analyze) rp using index rp_pkey")),
+        (
+            0,
+            Run("select string_agg(id::text, ',' order by ctid), count(distinct xmin::text) from rp"),
+        ),
+        (
+            0,
+            Run("select bt_index_check('rp_pkey', true), bt_index_check('rp_w', true)"),
+        ),
         // error cases
         (0, Run("begin")),
         (0, Run("repack (concurrently) rp")),
