@@ -932,8 +932,13 @@ fn check_role(role: &str, tokens: &[Token], ci: bool, is_member: &dyn Fn(&str) -
     })
 }
 
-/// `check_db`.
+/// `check_db`. A physical replication connection has no database (`db`
+/// empty, as stock clears `port->database_name`): only `replication`
+/// matches it.
 fn check_db(db: &str, role: &str, tokens: &[Token], is_member: &dyn Fn(&str) -> bool) -> bool {
+    if db.is_empty() {
+        return tokens.iter().any(|t| t.keyword("replication"));
+    }
     tokens.iter().any(|t| {
         if t.keyword("all") {
             true
@@ -1190,6 +1195,22 @@ mod tests {
         );
         assert_eq!(l[1].line, 5);
         assert_eq!(l[1].fields[1][0].s, "\"q");
+    }
+
+    #[test]
+    fn replication_keyword() {
+        let mut log = Vec::new();
+        let mut l = lines("local all all reject\nlocal replication all trust\n");
+        let h: Vec<HbaLine> = l
+            .iter_mut()
+            .filter_map(|t| parse_hba_line(t, &mut log))
+            .collect();
+        let no = |_: &str| false;
+        let m = |db| check_hba(&h, None, db, "u", &no).map(|x| x.method);
+        assert_eq!(
+            (m("replication"), m("")),
+            (Some(Method::Reject), Some(Method::Trust))
+        );
     }
 
     #[test]

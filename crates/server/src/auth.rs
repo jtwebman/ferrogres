@@ -163,15 +163,27 @@ pub fn client_authentication<S: Read + Write>(
         port.user,
         &is_member,
     ) else {
-        let _ = c.report(&report!(
-            Fatal,
-            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
-            "no pg_hba.conf entry for host \"%s\", user \"%s\", database \"%s\", %s",
-            host.as_str(),
-            port.user,
-            port.database,
-            Msg::new("no encryption")
-        ));
+        // an empty database: a physical replication connection
+        let _ = c.report(&if port.database.is_empty() {
+            report!(
+                Fatal,
+                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                "no pg_hba.conf entry for replication connection from host \"%s\", user \"%s\", %s",
+                host.as_str(),
+                port.user,
+                Msg::new("no encryption")
+            )
+        } else {
+            report!(
+                Fatal,
+                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                "no pg_hba.conf entry for host \"%s\", user \"%s\", database \"%s\", %s",
+                host.as_str(),
+                port.user,
+                port.database,
+                Msg::new("no encryption")
+            )
+        });
         return None;
     };
     let mut a = Auth {
@@ -188,15 +200,26 @@ pub fn client_authentication<S: Read + Write>(
     };
     let status = match hba.method {
         Method::Reject => {
-            let _ = a.c.report(&report!(
-                Fatal,
-                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
-                "pg_hba.conf rejects connection for host \"%s\", user \"%s\", database \"%s\", %s",
-                host.as_str(),
-                port.user,
-                port.database,
-                Msg::new("no encryption")
-            ));
+            let _ = a.c.report(&if port.database.is_empty() {
+                report!(
+                    Fatal,
+                    sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                    "pg_hba.conf rejects replication connection for host \"%s\", user \"%s\", %s",
+                    host.as_str(),
+                    port.user,
+                    Msg::new("no encryption")
+                )
+            } else {
+                report!(
+                    Fatal,
+                    sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                    "pg_hba.conf rejects connection for host \"%s\", user \"%s\", database \"%s\", %s",
+                    host.as_str(),
+                    port.user,
+                    port.database,
+                    Msg::new("no encryption")
+                )
+            });
             return None;
         }
         Method::Trust => Status::Ok,
@@ -902,8 +925,13 @@ pub fn log_authorized(shared: &Shared, user: &str, db: &str, application_name: O
     if log_connections(shared.guc().str("log_connections")) & LOG_AUTHORIZATION == 0 {
         return;
     }
-    let mut m = detail_text("connection authorized: user=%s", args![user]);
-    m += &detail_text(" database=%s", args![db]);
+    // an empty database: a physical replication connection
+    let mut m = if db.is_empty() {
+        detail_text("replication connection authorized: user=%s", args![user])
+    } else {
+        detail_text("connection authorized: user=%s", args![user])
+            + &detail_text(" database=%s", args![db])
+    };
     if let Some(a) = application_name {
         m += &detail_text(" application_name=%s", args![a]);
     }

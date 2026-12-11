@@ -429,28 +429,28 @@ impl Slots {
         Ok(s.clone())
     }
 
-    /// `ReplicationSlotRelease`: a temporary slot goes away
-    /// (`ReplicationSlotCleanup` at exit); others become inactive.
+    /// `ReplicationSlotRelease`: a persistent slot becomes inactive; a
+    /// temporary one stays its owner's until [`Slots::cleanup`].
     pub fn release(&self, name: &str, pid: i32) {
         let mut slots = lk(&self.slots);
-        slots.retain(|s| !(s.name() == name && s.temporary() && s.active_pid == Some(pid)));
-        if let Some(s) = slots.iter_mut().find(|s| s.name() == name) {
-            if s.active_pid == Some(pid) {
+        if let Some(s) = slots.iter_mut().find(|s| s.name() == name)
+            && s.active_pid == Some(pid)
+        {
+            if !s.temporary() {
                 s.active_pid = None;
-                s.inactive_since = crate::xlog::timestamp_now();
             }
+            s.inactive_since = crate::xlog::timestamp_now();
         }
     }
 
-    /// `ReplicationSlotCleanup`: `pid`'s temporary slots go, the others it
-    /// holds are released.
+    /// `ReplicationSlotCleanup` at exit: `pid`'s temporary slots go, the
+    /// others it holds are released.
     pub fn cleanup(&self, pid: i32) {
-        let names: Vec<String> = (lk(&self.slots).iter())
-            .filter(|s| s.active_pid == Some(pid))
-            .map(Slot::name)
-            .collect();
-        for n in names {
-            self.release(&n, pid);
+        let mut slots = lk(&self.slots);
+        slots.retain(|s| !(s.temporary() && s.active_pid == Some(pid)));
+        for s in slots.iter_mut().filter(|s| s.active_pid == Some(pid)) {
+            s.active_pid = None;
+            s.inactive_since = crate::xlog::timestamp_now();
         }
     }
 
