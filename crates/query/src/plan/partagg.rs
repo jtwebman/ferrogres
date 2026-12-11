@@ -184,14 +184,26 @@ impl super::Planner<'_, '_> {
                 layout: cols.iter().map(|&a| (rti, a)).collect(),
                 child: Box::new(child.clone()),
             };
+            // (a foreign partition's scan sorted on the grouping too:
+            // add_paths_with_pathkeys_for_rel, query_pathkeys)
+            let (gk, _) = self.group_pathkeys();
+            let mut inputs = vec![(proj(child), &[][..], true)];
+            if !gk.is_empty() {
+                let mut keys = gk.clone();
+                keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
+                if let Some(s) = self.foreign_sorted_scan(c.rti, child, &keys) {
+                    inputs.push((proj(&s), &gk[..], false));
+                }
+            }
             let mut cands = Vec::new();
-            for (plan, sorted) in self.agg_one(
-                &gc,
-                Some(proj(child)),
-                top_quals.to_vec(),
-                (&[], true),
-                true,
-            )? {
+            for (plan, sorted) in (inputs.into_iter())
+                .map(|(p, keys, cheapest)| {
+                    self.agg_one(&gc, Some(p), top_quals.to_vec(), (keys, cheapest), cheapest)
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+            {
                 let plan = if full {
                     plan
                 } else {

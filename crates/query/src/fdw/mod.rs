@@ -436,6 +436,7 @@ pub(crate) fn scan_node(
             keys: Vec::new(),
             lock,
             async_capable: false,
+            attrs: cols.to_vec(),
         })),
     ))
 }

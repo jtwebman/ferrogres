@@ -1689,6 +1689,9 @@ pub struct ForeignScan {
     /// `Plan.async_capable`: an Append runs it asynchronously ("Async
     /// Foreign Scan"; [`crate::fdw::mark_async_append`]).
     pub async_capable: bool,
+    /// The table's columns it fetches (`GetForeignPlan`'s reltarget; 0:
+    /// the whole row): a sorted variant is planned on the same.
+    pub attrs: Vec<i16>,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).

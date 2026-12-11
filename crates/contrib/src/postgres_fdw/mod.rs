@@ -203,7 +203,11 @@ fn base_sql(
         d.conditions(remote);
     }
     let where_sql = d.buf[from_end..].to_string();
-    for (k, (e, sortop, nulls_first)) in order.iter().enumerate() {
+    // (a constant key, a UNION ALL member's, isn't sent: appendOrderByClause)
+    let order = order
+        .iter()
+        .filter(|(e, ..)| !matches!(e, Expr::Const { .. }));
+    for (k, (e, sortop, nulls_first)) in order.enumerate() {
         d.buf.push_str(if k == 0 { " ORDER BY " } else { ", " });
         d.expr(e);
         d.order_suffix(*sortop, e.typ(), *nulls_first);

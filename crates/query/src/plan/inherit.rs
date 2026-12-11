@@ -2577,6 +2577,30 @@ impl Planner<'_, '_> {
         seq: Plan,
         want: Option<&super::indxpath::Want>,
     ) -> Result<Vec<(Plan, Vec<super::indxpath::PathKey>)>> {
+        // a foreign member: the wrapper's scan sorted on the order too
+        // (postgres_fdw.c add_paths_with_pathkeys_for_rel of the child:
+        // the query pathkeys, a merge join's single key only with remote
+        // estimates)
+        if let (
+            Plan::SeqScan {
+                relid,
+                fdw: Some(_),
+                ..
+            },
+            Some(w),
+        ) = (&seq, want)
+        {
+            let query = (self.join_wants.get(&rti)).is_none_or(|jw| jw.pathkeys == w.pathkeys);
+            if !query && !(w.pathkeys.len() == 1 && crate::fdw::param_paths(self.cat, *relid)) {
+                return Ok(vec![(seq, Vec::new())]);
+            }
+            let mut keys = w.pathkeys.clone();
+            keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
+            let sorted = self.foreign_sorted_scan(c.rti, &seq, &keys);
+            return Ok(std::iter::once((seq, Vec::new()))
+                .chain(sorted.map(|p| (p, keys)))
+                .collect());
+        }
         let Plan::SeqScan {
             cols,
             qual,

@@ -891,6 +891,7 @@ impl Routine {
                 keys: Vec::new(),
                 lock: "",
                 async_capable: false,
+                attrs: Vec::new(),
             },
             tlist: unview_all(&plan.tlist, &roots).ok()?,
             local: unview_all(&plan.local_quals, &roots).ok()?,
