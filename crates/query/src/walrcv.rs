@@ -42,9 +42,12 @@ pub fn connect(
     };
     opts.insert(0, ("fallback_application_name".into(), appname.into()));
     opts.push(("replication".into(), "database".into()));
+    // the conninfo's own options come first
+    let given =
+        (opts.iter().rev().find(|(k, _)| k == "options")).map_or(String::new(), |o| o.1.clone());
     opts.push((
         "options".into(),
-        "-c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3".into(),
+        format!("{given} -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3"),
     ));
     opts.push(("client_encoding".into(), "UTF8".into()));
     let conn = match Conn::connect_opts(opts, &|_| None) {
