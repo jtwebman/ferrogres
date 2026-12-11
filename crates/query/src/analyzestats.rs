@@ -697,10 +697,22 @@ fn acquire_inherited_sample_rows(
     let mut total = 0.0;
     for child in cat.find_all_inheritors(relid) {
         let Some(cr) = cat.rel(child) else { continue };
-        if !matches!(cr.relkind, b'r' | b'm') || crate::tablecmds::others_temp(cat, ctx, child) {
+        // (a foreign child: its wrapper's sample, if it can analyze it)
+        let (crows, seen) = if cr.relkind == b'f' {
+            let r = crate::fdw::routine_by_relid(cat, child)?;
+            let cx = crate::copy::bare_cx(ctx);
+            if r.analyze_table(&cx, child)?.is_none() {
+                continue;
+            }
+            r.acquire_sample_rows(&cx, child, targrows)?
+        } else if !matches!(cr.relkind, b'r' | b'm')
+            || crate::tablecmds::others_temp(cat, ctx, child)
+        {
             continue;
-        }
-        let (_, crows, seen, _) = acquire_sample_rows(ctx, cat, child, targrows, verbose)?;
+        } else {
+            let (_, crows, seen, _) = acquire_sample_rows(ctx, cat, child, targrows, verbose)?;
+            (crows, seen)
+        };
         total += seen;
         // the child's columns by name, in the parent's positions
         let map: Vec<Option<usize>> = pcols

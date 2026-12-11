@@ -3454,7 +3454,10 @@ impl<'a> Solver<'_, 'a> {
             // (a LATERAL parent's members' seq scans are parameterized too)
             Some(ir) => {
                 let lat = self.lateral.get(&r).is_some_and(|l| req.is_subset(l));
-                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count, lat)
+                let classes: Vec<Option<usize>> =
+                    clauses.iter().map(|c| self.ec.of.get(c).copied()).collect();
+                let ppi = (&ppi[..], &classes[..]);
+                self.append_param_path(r, ir, ppi, &ec_clauses, loop_count, (req, lat))
             }
             // a LATERAL table's seq scan is parameterized too (by its
             // references alone: create_seqscan_path's required_outer), the
@@ -3472,9 +3475,9 @@ impl<'a> Solver<'_, 'a> {
                 .map(|(plan, cost, disabled, _)| ((self.virt)(r, plan), cost, disabled))
             }
             // a foreign table's: its wrapper's (postgresGetForeignPaths)
-            None if crate::fdw::param_paths(self.est.cat, self.scanrels[&r].relid) => {
-                self.fdw_param_path(r, req, &ppi)
-            }
+            None if crate::fdw::param_paths(self.est.cat, self.scanrels[&r].relid) => self
+                .fdw_param_path(&self.scanrels[&r], self.plan_of(r, 0), req, &ppi)
+                .map(|(plan, c)| ((self.virt)(r, plan), c, 0)),
             None => super::indxpath::param_path(
                 self.est.cat,
                 self.env,
@@ -3530,6 +3533,12 @@ impl<'a> Solver<'_, 'a> {
         if !crate::fdw::param_paths(self.est.cat, sr.relid) {
             return None;
         }
+        Some(self.fdw_first_of(t, k, x))
+    }
+
+    /// [`Self::fdw_first`] of relation `t` (an appendrel member: its
+    /// parent's classes).
+    fn fdw_first_of(&self, t: usize, k: usize, x: usize) -> bool {
         let own = BTreeSet::from([t]);
         let mut covered: Vec<&BTreeSet<usize>> = Vec::new();
         for (k2, keys) in self.ec.keys.iter().enumerate() {
@@ -3541,11 +3550,52 @@ impl<'a> Solver<'_, 'a> {
                 .filter(|rs| !rs.is_empty() && rs.is_disjoint(&own))
                 .collect();
             if k2 == k {
-                return Some(!covered.iter().any(|c| c.contains(&x)));
+                return !covered.iter().any(|c| c.contains(&x));
             }
             covered.extend(others);
         }
-        Some(true)
+        true
+    }
+
+    /// Whether member `sr` of appendrel `r` made the join clause of class `k`
+    /// whose own side is `side` (to outer relations `req`) itself:
+    /// its index leads with that column, or its wrapper makes
+    /// parameterized paths and made it first ([`Self::fdw_first`]); and
+    /// no outer relation made it before (an index of its own).
+    fn member_first(
+        &self,
+        (r, sr): (usize, &ScanRel),
+        side: &Expr,
+        k: usize,
+        req: &BTreeSet<usize>,
+    ) -> bool {
+        let cat = self.est.cat;
+        let Expr::Var(v) = cost::strip(side) else {
+            return false;
+        };
+        if v.varno != sr.rti || v.varlevelsup != 0 || !v.varnullingrels.is_empty() {
+            return false;
+        }
+        let [x] = req.iter().copied().collect::<Vec<_>>()[..] else {
+            return false;
+        };
+        let outer_made = self.scanrels.get(&x).is_some_and(|xr| {
+            (self.ec.keys[k].iter()).any(|&m| {
+                *self.member_rels(m) == BTreeSet::from([x])
+                    && matches!(cost::strip(&self.members.0[m].expr), Expr::Var(ov)
+                        if ov.varattno > 0
+                        && indexed_col(cat, xr.relid, ov.varattno, &self.ec.ecs[k].families))
+            }) || self.fdw_first(x, k, r) == Some(true)
+        });
+        if outer_made {
+            return false;
+        }
+        match crate::fdw::param_paths(cat, sr.relid) {
+            true => self.fdw_first_of(r, k, x),
+            false => {
+                v.varattno > 0 && indexed_col(cat, sr.relid, v.varattno, &self.ec.ecs[k].families)
+            }
+        }
     }
 
     /// A foreign table's parameterized scan: its wrapper's path enforcing
@@ -3555,25 +3605,27 @@ impl<'a> Solver<'_, 'a> {
     /// (create_scan_plan, `order_qual_clauses`).
     fn fdw_param_path(
         &self,
-        r: usize,
+        sr: &ScanRel,
+        plain: &Plan,
         req: &BTreeSet<usize>,
         ppi: &[Expr],
-    ) -> Option<(Plan, [f64; 3], u32)> {
-        let sr = &self.scanrels[&r];
+    ) -> Option<(Plan, [f64; 3])> {
         let cat = self.est.cat;
-        let plain = self.plan_of(r, 0);
         let scan = match plain {
             Plan::Project { child, .. } => &**child,
             p => p,
         };
-        let Plan::SeqScan { fdw: Some(f), .. } = scan else {
+        let Plan::SeqScan {
+            cols, fdw: Some(f), ..
+        } = scan
+        else {
             return None;
         };
         let routine = crate::fdw::routine_by_relid(cat, sr.relid).ok()?;
         let rel = crate::fdw::ForeignRel {
             cat,
             relid: sr.relid,
-            rti: r,
+            rti: sr.rti,
             cols: &f.attrs,
             width: self.est.est(plain, LVL).width,
             lock: f.lock,
@@ -3590,14 +3642,14 @@ impl<'a> Solver<'_, 'a> {
             routine.param_scan(&rel, (&sr.quals, ppi, quals), &req, &planner)?;
         let plan = Plan::SeqScan {
             parallel: 0,
-            scanrelid: r,
+            scanrelid: sr.rti,
             relid: sr.relid,
-            cols: sr.cols.clone(),
+            cols: cols.clone(),
             qual: local,
             sample: None,
             fdw: Some(Box::new(scan)),
         };
-        Some(((self.virt)(r, plan), [startup, total, rows], 0))
+        Some((plan, [startup, total, rows]))
     }
 
     /// A parameterized Append of inheritance parent `r` (`ppi`, `ecs` and
@@ -3613,10 +3665,10 @@ impl<'a> Solver<'_, 'a> {
         &self,
         r: usize,
         ir: &InhRel<'a>,
-        ppi: &[Expr],
+        (ppi, classes): (&[Expr], &[Option<usize>]),
         ecs: &[(Expr, usize)],
         loop_count: f64,
-        lateral: bool,
+        (req, lateral): (&BTreeSet<usize>, bool),
     ) -> Option<(Plan, [f64; 3], u32)> {
         // the plain Append, or the Parallel Append under a Gather when that
         // is cheaper (add_path dropped the plain one; its members are in
@@ -3658,7 +3710,21 @@ impl<'a> Solver<'_, 'a> {
                 super::inherit::translate(&mut e, r, ic);
                 e
             };
-            let cppi: Vec<Expr> = ppi.iter().map(tr).collect();
+            // (a class-made clause a member made itself, with its index or
+            // its wrapper's parameterized paths
+            // (generate_implied_equalities_for_column): its member first;
+            // else as the parent's, the outer member first)
+            let cppi: Vec<Expr> = (ppi.iter().zip(classes))
+                .map(|(e, k)| match (tr(e), k, sr) {
+                    (Expr::Op(op), Some(k), Some(sr))
+                        if op.args.len() == 2
+                            && self.member_first((r, sr), &op.args[1], *k, req) =>
+                    {
+                        commute(self.est.cat, &Expr::Op(op))
+                    }
+                    (e, ..) => e,
+                })
+                .collect();
             let cecs: Vec<(Expr, usize)> = ecs.iter().map(|(e, k)| (tr(e), *k)).collect();
             // a RESULT member: its Result, the join clauses gating it
             // (create_resultscan_path / cost_resultscan with the
@@ -3693,15 +3759,23 @@ impl<'a> Solver<'_, 'a> {
                 });
                 continue;
             };
-            let (plan, c, d, own) = super::indxpath::child_param_path(
-                self.est.cat,
-                self.env,
-                sr,
-                &cppi,
-                &cecs,
-                loop_count,
-            )
-            .ok()?;
+            // (a foreign member: its wrapper's parameterized path, else none:
+            // reparameterize_path has no foreign scans)
+            let (plan, c, d, own) = match crate::fdw::param_paths(self.est.cat, sr.relid) {
+                true => {
+                    let (plan, c) = self.fdw_param_path(sr, child, req, &cppi)?;
+                    (plan, c, 0, true)
+                }
+                false => super::indxpath::child_param_path(
+                    self.est.cat,
+                    self.env,
+                    sr,
+                    &cppi,
+                    &cecs,
+                    loop_count,
+                )
+                .ok()?,
+            };
             any_param |= own;
             // (a UNION ALL member's projection: the child rel's reltarget
             // cost, in cost_index's pathtarget charge)
@@ -8177,9 +8251,15 @@ impl Planner<'_, '_> {
                         _ => return None,
                     };
                     let members = (self.inh[&rti].iter())
-                        // (a foreign member: no parameterized paths)
+                        // (a foreign member: no parameterized paths, unless
+                        // its wrapper makes them)
                         .map(|c| match scans.iter().find(|m| m.c.rti == c.rti) {
-                            Some(m) if m.foreign.is_none() => (m.c.clone(), Some(m.scanrel(self))),
+                            Some(m)
+                                if m.foreign.is_none()
+                                    || crate::fdw::param_paths(cat, m.c.relid) =>
+                            {
+                                (m.c.clone(), Some(m.scanrel(self)))
+                            }
                             _ => (c.clone(), None),
                         })
                         .collect();
