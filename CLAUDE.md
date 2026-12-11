@@ -64,6 +64,7 @@ At most two agents work at once. An agent working a task must not start sub-agen
   running server; prints `passed/total`. Stock passes 243/243.
 - `scripts/ferro-direct.sh [--save]` — secondary metric: each regression file run directly
   through psql against ferrogres vs upstream's expected output (full matches + leading lines).
+- `scripts/tap.sh [--check|--save|--stock]` — upstream TAP suites (recovery, authentication, subscription, bin/*, contrib, modules) via PostgreSQL::Test::Cluster; `FERRO_TAP_ONLY=regex` filters files; needs IPC::Run (~/perl5); count in `tests/tap-passcount.txt`.
 - Other agents run servers and regress suites at the same time: stop only PIDs you started,
   never `pkill`/`killall` by pattern. Agents keep scratch files in their own worktree
   (e.g. `build/scratch/`), not the session scratchpad, which all agents share.
