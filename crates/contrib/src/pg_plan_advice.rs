@@ -40,6 +40,7 @@ const fn userset(name: &'static str, short_desc: &'static str, kind: GucKind) ->
         long_desc: None,
         context: GucContext::Userset,
         unit: GucUnit::None,
+        flags: 0,
         kind,
     }
 }

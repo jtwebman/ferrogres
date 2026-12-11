@@ -1246,6 +1246,9 @@ impl RelTriggers {
                 full
             }));
         }
+        if let Some(e) = cx.io.env {
+            crate::modules::load_for_lang(cat, e.guc, p.prolang);
+        }
         let Some(pl) = crate::spi::language_handler(cat, session, p.prolang) else {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

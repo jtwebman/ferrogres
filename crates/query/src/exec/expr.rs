@@ -1998,6 +1998,9 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
+                if let Some(e) = io.env {
+                    crate::modules::load_for_func(io.cat, e.guc, *funcid);
+                }
                 f.call(
                     &crate::funccmds::ExtCx::call(io, argtypes, *rettype).for_func(*funcid),
                     &vals,

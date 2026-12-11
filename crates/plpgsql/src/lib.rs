@@ -165,6 +165,7 @@ mod guc {
         long_desc: None,
         context: GucContext::Suset,
         unit: GucUnit::None,
+        flags: 0,
         kind: GucKind::Enum {
             boot: 0,
             options: &[
@@ -193,6 +194,7 @@ mod guc {
         long_desc: None,
         context: GucContext::Userset,
         unit: GucUnit::None,
+        flags: 0,
         kind: GucKind::Bool { boot: false },
     };
 
@@ -202,16 +204,17 @@ mod guc {
         long_desc: None,
         context: GucContext::Userset,
         unit: GucUnit::None,
+        flags: 0,
         kind: GucKind::Bool { boot: true },
     };
 
-    // ponytail: no GUC_LIST_INPUT (GucDef has no flags): SET x TO a, b is refused
     pub static EXTRA_WARNINGS: GucDef = GucDef {
         name: "plpgsql.extra_warnings",
         short_desc: "List of programming constructs that should produce a warning.",
         long_desc: None,
         context: GucContext::Userset,
         unit: GucUnit::None,
+        flags: ext::hooks::GUC_LIST_INPUT,
         kind: GucKind::Str {
             boot: Some("none"),
             check: Some(extra_checks),
@@ -226,12 +229,14 @@ mod guc {
     };
 
     // matches src/pl/plpgsql/src/pl_handler.c plpgsql_extra_checks_check_hook
-    // ponytail: comma split without SplitIdentifierString's quoting
     fn extra_checks(_: &GucCheck, v: &str) -> Result<(), GucCheckError> {
         if v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("none") {
             return Ok(());
         }
-        for tok in v.split(',').map(str::trim) {
+        let Some(toks) = ext::hooks::split_identifier_string(v, b',', "UTF8") else {
+            return Err(GucCheckError::detail("List syntax is invalid.", vec![]));
+        };
+        for tok in toks.iter().map(String::as_str) {
             let known = [
                 "shadowed_variables",
                 "too_many_rows",

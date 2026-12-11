@@ -1912,6 +1912,7 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
             "language \"%s\" does not support inline code execution", &lang.lanname
         ));
     }
+    crate::modules::load_for_func(cx.cat, ctx.guc, lang.laninline);
     match crate::spi::language_handler(cx.cat, Some(ctx.session), lang.oid) {
         Some(h) => h.inline(ctx, cx.sql, code),
         None => Err(error!(
@@ -3446,6 +3447,10 @@ fn validate(
         }
         SQL_LANGUAGE_ID => sql_validator(cx, ctx, cat, p, body)?,
         lang => {
+            // fmgr_info of the validator loads its library
+            if let Some(l) = cat.language(lang) {
+                crate::modules::load_for_func(cat, ctx.guc, l.lanvalidator);
+            }
             if let Some(h) = crate::spi::language_handler(cat, Some(ctx.session), lang) {
                 h.validate(ctx, cat, cx.sql, oid)?;
             }

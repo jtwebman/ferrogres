@@ -10135,6 +10135,13 @@ fn panic_repros() {
     );
 }
 
+/// P8-16: `sql/lib_first_use.sql`, a library (plpgsql) loads on first use
+/// of its functions; placeholders convert; list-valued GUCs.
+#[test]
+fn lib_first_use() {
+    psql_file("lib_first_use.sql", "plpgsql.extra_warnings");
+}
+
 /// `sql/small_gaps.sql` (P1-133: CONVERSION DDL, DISCARD, LOAD, LISTEN,
 /// SET TRANSACTION SNAPSHOT errors, relation size functions, utility
 /// statements in SQL function bodies) through `difftest`, both protocols.
