@@ -49,6 +49,9 @@ pub struct Handle {
     pub flags: Arc<Flags>,
     /// Unblocks the session's pending read (shuts down the read half).
     pub wake: Box<dyn Fn() + Send + Sync>,
+    /// Shuts down both halves of the client socket, so a write blocked on a
+    /// client that doesn't read returns (our SIGKILL, [`end_sessions`]).
+    pub kill: Box<dyn Fn() + Send + Sync>,
     /// The database it is connected to (`PGPROC.databaseId`).
     pub db: Oid,
     /// The login role, and whether it is a superuser.
@@ -539,6 +542,7 @@ fn startup(
         recycle: guc.bool("wal_recycle"),
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
+    log_interrupted(data_dir, guc);
     let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
@@ -565,6 +569,45 @@ fn startup(
     }))
 }
 
+/// StartupXLOG's report of a control file that isn't marked shut down
+/// (xlog.c, `switch (ControlFile->state)`): when the server was last up, in
+/// `log_timezone`. Recovery's own message follows.
+fn log_interrupted(data_dir: &Path, guc: &Guc) {
+    use storage::control::{ControlFile, DbState};
+    let Ok(c) = ControlFile::read(&storage::Smgr::new(data_dir)) else {
+        return; // recovery reports it
+    };
+    // xlog.c str_time
+    let time = || {
+        let tz = (guc.tzdb()).and_then(|d| d.tzset(guc.str("log_timezone")));
+        let tm = tz
+            .and_then(|z| z.localtime(c.time))
+            .or_else(|| types::datetime::tz::gmtime(c.time));
+        let Some(t) = tm else { return String::new() };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
+            t.year + 1900,
+            t.mon + 1,
+            t.mday,
+            t.hour,
+            t.min,
+            t.sec,
+            t.zone.unwrap_or_default()
+        )
+    };
+    let msg = match c.state {
+        DbState::Shutdowning => "database system shutdown was interrupted; last known up at %s",
+        DbState::InProduction => "database system was interrupted; last known up at %s",
+        _ => return,
+    };
+    log(&PgError::new(
+        Severity::Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        msg,
+        vec![time().into()],
+    ));
+}
+
 /// Tests' fault injection: `FERROGRES_TEST_FAIL_FSYNC=<file>` (relative to
 /// the data folder) makes the first fsync of that file fail with EIO
 /// ([`storage::Smgr::fail_once`]). Not a setting: only tests set it.
@@ -579,7 +622,7 @@ fn test_faults(c: &Cluster) {
 /// stopped the WAL, so end every session, drop the cluster without a
 /// checkpoint, run crash recovery on the folder and accept connections
 /// again. `false`: the server must exit (restart_after_crash off, a session
-/// that wouldn't end, or recovery failed).
+/// recovery failed).
 fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
     let msg = |m: &'static str| {
         log(&PgError::new(
@@ -602,9 +645,16 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
     if shared.guc.bool("remove_temp_files_after_crash") {
         storage::buffile::remove_temp_files(data_dir);
     }
-    // ponytail: statistics, the NOTIFY queue and extensions' shared state
-    // survive the restart (stock resets its shared memory); reset them if
-    // anything trips over stale entries.
+    // Stock reinitializes shared memory: no statistics (xlog.c StartupXLOG
+    // calls pgstat_discard_stats after a crash), no NOTIFY queue or
+    // listeners, no extension shared state.
+    shared.stats.discard_all();
+    shared.hub.reset();
+    shared
+        .ext_shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let new = match startup(data_dir, &shared.guc, &shared.libraries) {
         Ok(c) => c,
         Err(mut e) => {
@@ -624,11 +674,30 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
 
 /// A PANIC: refuse new connections and have the main thread run
 /// [`crash_restart`] (once).
-pub fn crash(shared: &Shared) {
+///
+/// `proc`/`pid`: who PANICked. Stock's PANIC abort()s the process, so the
+/// postmaster logs LogChildExit's "terminated by signal 6: Aborted" for it.
+pub fn crash(shared: &Shared, proc: &str, pid: i32) {
     // Nothing the crashed cluster holds reaches the disk from here on: no
     // commit after a PANIC, no old page written over a replayed one.
     shared.cluster().smgr.stop();
     if !shared.crashed.swap(true, Ordering::SeqCst) {
+        let running = (shared.stats.backends().into_iter())
+            .find(|(p, b)| *p == pid && b.state == "active")
+            .map(|(_, b)| b.query);
+        let mut e = report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%s (PID %d) was terminated by signal %d: %s",
+            proc,
+            pid,
+            6,
+            "Aborted"
+        );
+        if let Some(q) = running {
+            e = e.detail("Failed process was running: %s", vec![q.into()]);
+        }
+        log(&e);
         signals::raise(signals::SIGUSR2);
     }
 }
@@ -641,18 +710,36 @@ fn end_sessions(shared: &Shared) -> bool {
         h.flags.cancel.store(true, Ordering::SeqCst);
         (h.wake)();
     }
-    // ponytail: stock waits for its backends without a limit (SIGKILL
-    // after 5 s); threads can't be killed, so we give up instead.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if shared.sessions.lock().unwrap().is_empty() {
-            return true;
+    // Stock SIGKILLs backends still running after 5 s (postmaster.c
+    // PM_WAIT_BACKENDS, SIGKILL_CHILDREN_AFTER_SECS). Threads can't be
+    // killed: shut down the stuck session's socket so a blocked write
+    // returns, and abandon whatever still doesn't end (it holds only the
+    // old, fenced cluster).
+    let wait = |secs: u64| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !shared.sessions.lock().unwrap().is_empty() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
-        if Instant::now() >= deadline {
-            return false;
+        true
+    };
+    if !wait(5) {
+        for h in shared.sessions.lock().unwrap().values() {
+            (h.kill)();
         }
-        thread::sleep(Duration::from_millis(10));
+        if !wait(1) {
+            log(&PgError::new(
+                Severity::Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "abandoning sessions that did not end",
+                vec![],
+            ));
+            shared.sessions.lock().unwrap().clear();
+        }
     }
+    true
 }
 
 /// `postmaster.pid` (miscinit.c CreateLockFile, AddToDataDirLockFile):
@@ -844,7 +931,7 @@ fn checkpointer(shared: &Shared) {
         // A PANIC stopped the WAL: no checkpoint can pass; the main thread
         // (our postmaster) restarts into crash recovery.
         if cluster.crashed() {
-            crash(shared);
+            crash(shared, "checkpointer", pid);
             continue;
         }
         let requested = cluster.take_checkpoint_request();
@@ -895,12 +982,16 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
         let _ = s.set_nodelay(true);
         let Ok(w) = s.try_clone() else { continue };
         let Ok(sock) = s.try_clone() else { continue };
+        let Ok(k) = s.try_clone() else { continue };
         let shared = shared.clone();
         spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
-            session::serve(s, Box::new(sock), wake, shared)
+            let kill = Box::new(move || {
+                let _ = k.shutdown(Shutdown::Both);
+            });
+            session::serve(s, Box::new(sock), wake, kill, shared)
         });
     }
 }
@@ -910,12 +1001,16 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
         let Ok(s) = s else { continue };
         let Ok(w) = s.try_clone() else { continue };
         let Ok(sock) = s.try_clone() else { continue };
+        let Ok(k) = s.try_clone() else { continue };
         let shared = shared.clone();
         spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
-            session::serve(s, Box::new(sock), wake, shared)
+            let kill = Box::new(move || {
+                let _ = k.shutdown(Shutdown::Both);
+            });
+            session::serve(s, Box::new(sock), wake, kill, shared)
         });
     }
 }

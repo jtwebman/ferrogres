@@ -414,6 +414,13 @@ pub struct StatsHub {
 }
 
 impl StatsHub {
+    /// Crash recovery discards all statistics (pgstat.c `pgstat_discard_stats`
+    /// from `StartupXLOG` after an unclean shutdown).
+    pub fn discard_all(&self) {
+        *self.store.lock().unwrap() = Store::default();
+        self.dropped.lock().unwrap().clear();
+    }
+
     pub fn store(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap()
     }

@@ -406,6 +406,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
             key: Vec::new(),
             flags: flags.clone(),
             wake: Box::new(|| {}),
+            kill: Box::new(|| {}),
             db,
             user: String::new(),
             superuser: true,
@@ -419,7 +420,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
     }
     let report = |mut e: PgError| {
         if e.severity == Severity::Panic {
-            crate::crash(shared);
+            crate::crash(shared, "autovacuum worker", pid);
         }
         e.severity = Severity::Log;
         log(&e);

@@ -12366,6 +12366,9 @@ fn panic_restarts_into_recovery() {
     until_ready(&mut idle);
     let out = s.psql(&["-c", "insert into t select generate_series(101, 200)"]);
     assert_eq!(out, "INSERT 0 100\n");
+    // Counters of this run (P2-78: a crash restart discards them).
+    let ins = "select n_tup_ins from pg_stat_user_tables where relname = 't'";
+    assert_eq!(s.psql(&["-Atc", ins]), "100\n");
     let out = s.psql(&["-c", "checkpoint"]);
     let want = format!("PANIC:  could not fsync file \"{path}\": Input/output error");
     assert!(out.contains(&want), "{out}");
@@ -12402,8 +12405,20 @@ fn panic_restarts_into_recovery() {
     assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
     let out = s.psql(&["-Atc", "insert into t values (201); select count(*) from t"]);
     assert_eq!(out, "INSERT 0 1\n201\n");
+    // Statistics were reset by the restart, as in stock (only the row
+    // inserted since counts).
+    assert_eq!(s.psql(&["-Atc", ins]), "1\n");
     stop(&bin, &mut s);
     let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("LOG:  database system was interrupted; last known up at 20"),
+        "{log}"
+    );
+    assert!(
+        log.contains("LOG:  server process (PID ")
+            && log.contains(") was terminated by signal 6: Aborted"),
+        "{log}"
+    );
     for l in [
         "LOG:  terminating any other active server processes",
         "LOG:  all server processes terminated; reinitializing",
@@ -12428,6 +12443,62 @@ fn panic_restarts_into_recovery() {
     restart(&bin, &mut s, false);
     let out = s.psql(&["-Atc", "select count(*) from t"]);
     assert_eq!(out, "202\n");
+}
+
+/// P2-78: a session blocked writing to a client that doesn't read can't see
+/// the crash flag; stock SIGKILLs it after 5 s. The restart shuts down its
+/// socket and carries on instead of exiting.
+#[test]
+fn crash_restart_with_blocked_session() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create table t (id int); insert into t select generate_series(1, 100); checkpoint",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let path = s.psql(&["-Atc", "select pg_relation_filepath('t')"]);
+    let path = path.trim().to_string();
+    stop(&bin, &mut s);
+    let _ = std::fs::remove_file(s.socket());
+    let mut cmd = spawn_ours_cmd(&s);
+    cmd.env("FERROGRES_TEST_FAIL_FSYNC", &path);
+    s.child = Some(cmd.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A client that asks for ~1 GB and never reads it.
+    let (mut w, mut stuck) = s.connect();
+    until_ready(&mut stuck);
+    F::Query("select repeat('x', 1000) from generate_series(1, 1000000)".into())
+        .write(&mut w)
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let out = s.psql(&["-c", "insert into t select generate_series(101, 200)"]);
+    assert_eq!(out, "INSERT 0 100\n");
+    let out = s.psql(&["-c", "checkpoint"]);
+    assert!(out.contains("PANIC:"), "{out}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "no restart");
+        let (_w, mut r) = s.connect();
+        if !matches!(wire::read_backend(&mut r).unwrap(), B::ErrorResponse(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    let out = s.psql(&["-Atc", "select count(*) from t"]);
+    assert_eq!(out, "200\n");
+    drop((w, stuck));
+    stop(&bin, &mut s);
+    // (Whether the socket shutdown wakes the blocked write, or the thread
+    // is abandoned, depends on the OS; either way the restart went on.)
 }
 
 /// P2-3b: like [`we_recover_stock_wal`], with the records of the other

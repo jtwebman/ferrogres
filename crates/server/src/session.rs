@@ -220,6 +220,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
     stream: S,
     sock: Box<dyn Write>,
     wake: Box<dyn Fn() + Send + Sync>,
+    kill: Box<dyn Fn() + Send + Sync>,
     shared: Arc<Shared>,
 ) {
     let mut c = Conn {
@@ -233,7 +234,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
     let Some((version, params)) = startup(&mut c, &shared) else {
         return;
     };
-    let _ = run(&mut c, version, params, wake, &shared);
+    let _ = run(&mut c, version, params, wake, kill, &shared);
 }
 
 /// canAcceptConnections' CAC_RECOVERY: a crash restart is under way.
@@ -391,6 +392,7 @@ fn run<S: Read + Write>(
     version: u32,
     params: wire::Params,
     wake: Box<dyn Fn() + Send + Sync>,
+    kill: Box<dyn Fn() + Send + Sync>,
     shared: &Arc<Shared>,
 ) -> io::Result<()> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -590,6 +592,7 @@ fn run<S: Read + Write>(
             key: key.clone(),
             flags: flags.clone(),
             wake,
+            kill,
             db: db.oid,
             user: user.clone(),
             superuser,
@@ -1133,7 +1136,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // errfinish's PANIC: the client gets it, then the process
             // aborts and the postmaster restarts into crash recovery.
             if e.severity == Severity::Panic {
-                crate::crash(&sess.shared);
+                crate::crash(&sess.shared, "server process", sess.pid);
                 return c.report(&e);
             }
             sess.error(&mut c.out, e);
