@@ -3594,7 +3594,7 @@ fn function_rows() {
     });
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(st.success());
@@ -4019,7 +4019,7 @@ fn databases_in_use() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
-/// Writes through ferrogres, a fast shutdown (SIGTERM), then stock opens the
+/// Writes through ferrogres, a fast shutdown (SIGINT), then stock opens the
 /// same folder and reads the committed rows.
 #[test]
 fn stock_reads_our_folder() {
@@ -4066,7 +4066,7 @@ fn stock_reads_our_folder() {
     assert!(!out.contains("ERROR"), "{out}");
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(st.success());
@@ -4168,12 +4168,12 @@ fn catalog_indexes() {
     );
 }
 
-/// Stop ferrogres (SIGTERM: a clean shutdown) and start stock on its
+/// Stop ferrogres (SIGINT: a clean shutdown) and start stock on its
 /// folder.
 fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(st.success());
@@ -10691,12 +10691,12 @@ fn waldump(bin: &Path, data: &Path, start: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Stop a server cleanly (ours: SIGTERM; stock: pg_ctl stop -m fast).
+/// Stop a server cleanly (ours: SIGINT; stock: pg_ctl stop -m fast).
 fn stop(bin: &Path, s: &mut Server) {
     match s.child.take() {
         Some(mut c) => {
             let st = Command::new("kill")
-                .args(["-TERM", &c.id().to_string()])
+                .args(["-INT", &c.id().to_string()])
                 .status()
                 .unwrap();
             assert!(st.success());

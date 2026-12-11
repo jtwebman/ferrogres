@@ -74,7 +74,7 @@ fn mxid_precedes(a: u32, b: u32) -> bool {
 /// divided by the number of databases apart and starts a worker in the
 /// database that needs one most (`do_start_worker`).
 pub fn launcher(shared: Arc<Shared>) {
-    let g = &shared.guc;
+    let g = &shared.guc();
     let naptime = Duration::from_secs(g.int("autovacuum_naptime").max(1) as u64);
     let max_workers = (g.int("autovacuum_max_workers"))
         .min(g.int("autovacuum_worker_slots"))
@@ -125,7 +125,7 @@ fn pick_database(
     let Ok(cat) = shared.catalogs().shared() else {
         return (None, 1);
     };
-    let (g, c) = (&shared.guc, &shared.cluster());
+    let (g, c) = (&shared.guc(), &shared.cluster());
     let xid_force = force_limit(
         c.next_full_xid() as u32,
         g.int("autovacuum_freeze_max_age") as u32,
@@ -223,7 +223,7 @@ struct Horizon {
 impl Horizon {
     fn now(shared: &Shared) -> Horizon {
         let c = &shared.cluster();
-        let g = &shared.guc;
+        let g = &shared.guc();
         Horizon {
             recent_xid: c.next_full_xid() as u32,
             recent_multi: c.next_multixact(),
@@ -372,13 +372,13 @@ fn tables_to_process(shared: &Shared, db: Oid, cat: &CatalogSnapshot) -> Vec<Oid
                 continue;
             }
             let tab = tab_entry(shared, db, r);
-            let n = needs_vacanalyze(&shared.guc, &h, r, opts_of(cat, r), tab.as_ref());
+            let n = needs_vacanalyze(&shared.guc(), &h, r, opts_of(cat, r), tab.as_ref());
             if n.vacuum || (n.analyze && r.relkind != b't') {
                 out.push((r.oid, n.score));
             }
         }
     }
-    let g = &shared.guc;
+    let g = &shared.guc();
     let weighted = [
         "autovacuum_freeze_score_weight",
         "autovacuum_multixact_freeze_score_weight",
@@ -433,7 +433,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         return;
     };
     let user = role.rolname.clone();
-    let g = &shared.guc;
+    let g = &shared.guc();
     let slot = (shared.autovac.lock().unwrap().iter())
         .find(|w| w.pid == pid)
         .map_or(0, |w| w.slot);
@@ -470,7 +470,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         "vacuum_multixact_freeze_table_age",
     ];
     let defaults = freeze.map(|f| if template { 0 } else { g.int(f) });
-    let mut guc = g.clone();
+    let mut guc = (**g).clone();
     let encoding = (catalog.database(db)).map_or(6, |d| d.encoding);
     if let Err(e) = guc.start_backend(&user, true, &options, encoding_name(encoding)) {
         return report(e);
@@ -561,7 +561,7 @@ fn recheck(
 ) -> Option<Job> {
     let opts = opts_of(cat, r);
     let tab = tab_entry(shared, db, r);
-    let need = needs_vacanalyze(&shared.guc, &Horizon::now(shared), r, opts, tab.as_ref());
+    let need = needs_vacanalyze(&shared.guc(), &Horizon::now(shared), r, opts, tab.as_ref());
     if !need.vacuum && !(need.analyze && r.relkind != b't') {
         return None;
     }
@@ -586,10 +586,10 @@ fn recheck(
         log_ms: (
             relopt(opts, "log_autovacuum_min_duration")
                 .filter(|v| *v >= 0)
-                .unwrap_or(shared.guc.int("log_autovacuum_min_duration")),
+                .unwrap_or(shared.guc().int("log_autovacuum_min_duration")),
             relopt(opts, "log_autoanalyze_min_duration")
                 .filter(|v| *v >= 0)
-                .unwrap_or(shared.guc.int("log_autoanalyze_min_duration")),
+                .unwrap_or(shared.guc().int("log_autoanalyze_min_duration")),
         ),
     })
 }
@@ -609,7 +609,7 @@ fn run_table(
     out: &mut Vec<u8>,
     io: &mut NoClient,
 ) {
-    let g = &shared.guc;
+    let g = &shared.guc();
     let balance = job.cost_delay < 0.0 && job.cost_limit <= 0;
     let nbalance = {
         let mut ws = shared.autovac.lock().unwrap();

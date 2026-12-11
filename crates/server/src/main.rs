@@ -64,9 +64,12 @@ pub struct Handle {
 
 /// State shared by all connections.
 pub struct Shared {
-    /// Settings after the command line and config files; each session
-    /// starts from a clone.
-    pub guc: Guc,
+    /// Settings after the command line and config files, replaced by a
+    /// reload ([`Shared::guc`]); each session starts from a clone.
+    guc: RwLock<Arc<Guc>>,
+    /// Bumped after each config reload (SIGHUP): a session that sees it
+    /// move rereads the files at its next command (ConfigReloadPending).
+    pub reloads: AtomicU64,
     pub sessions: Mutex<HashMap<i32, Handle>>,
     /// Session ids double as the "process id" in BackendKeyData.
     pub next_pid: AtomicI32,
@@ -98,6 +101,11 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// The postmaster's settings (as of the last reload).
+    pub fn guc(&self) -> Arc<Guc> {
+        self.guc.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Each database's committed catalog snapshot, and the cluster.
     pub fn catalogs(&self) -> Arc<Catalogs> {
         self.db.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -386,15 +394,16 @@ fn main() {
 
 fn start() -> Result<(), PgError> {
     // Before any thread exists, so every thread inherits the blocked mask.
-    let signals = signals::Signals::block(&[signals::SIGINT, signals::SIGTERM, signals::SIGUSR2])
-        .map_err(|e| {
-        report!(
-            Fatal,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "could not set up signal handlers: %s",
-            e.to_string()
-        )
-    })?;
+    use signals::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2};
+    let signals =
+        signals::Signals::block(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2]).map_err(|e| {
+            report!(
+                Fatal,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "could not set up signal handlers: %s",
+                e.to_string()
+            )
+        })?;
     let (data_dir, mut guc) = parse_args(std::env::args().skip(1))?;
     if let Some(d) = types::datetime::TzDb::find_share_dir() {
         guc.set_share_dir(d);
@@ -422,7 +431,8 @@ fn start() -> Result<(), PgError> {
     let port = guc.int("port") as u16;
     let procs = (0..guc.int("max_connections").max(1) as u32).collect();
     let shared = Arc::new(Shared {
-        guc,
+        guc: RwLock::new(Arc::new(guc)),
+        reloads: AtomicU64::new(0),
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
         procs: Mutex::new(procs),
@@ -447,7 +457,7 @@ fn start() -> Result<(), PgError> {
     }
 
     let mut threads = Vec::new();
-    for addr in list(shared.guc.str("listen_addresses")) {
+    for addr in list(shared.guc().str("listen_addresses")) {
         // "*" means every IPv4 and IPv6 address.
         let hosts = if addr == "*" {
             vec!["0.0.0.0", "::"]
@@ -485,29 +495,58 @@ fn start() -> Result<(), PgError> {
         }
     }
     let mut socket_files = Vec::new();
-    for dir in list(shared.guc.str("unix_socket_directories")) {
+    let guc = shared.guc();
+    let dirs: Vec<&str> = list(guc.str("unix_socket_directories")).collect();
+    for &dir in &dirs {
         let path = Path::new(dir).join(format!(".s.PGSQL.{port}"));
-        match bind_unix(&path) {
-            Ok(l) => {
+        let l = match bind_unix(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!(
+                    "LOG:  could not bind Unix address \"{}\": {e}",
+                    path.display()
+                );
                 log(&report!(
-                    Log,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "listening on Unix socket \"%s\"",
-                    path.display().to_string()
+                    Warning,
+                    sqlstate::WARNING,
+                    "could not create Unix-domain socket in directory \"%s\"",
+                    dir
                 ));
-                socket_files.push(path);
-                let shared = shared.clone();
-                threads.extend(errors::stack::spawn_server_thread(
-                    "accept",
-                    || {},
-                    move || accept_unix(l, shared),
-                ));
+                continue;
             }
-            Err(e) => eprintln!(
-                "LOG:  could not bind Unix address \"{}\": {e}",
-                path.display()
-            ),
+        };
+        if let Err(e) = setup_af_unix(&path, &guc) {
+            log(&e);
+            drop(l);
+            let _ = std::fs::remove_file(&path);
+            log(&report!(
+                Warning,
+                sqlstate::WARNING,
+                "could not create Unix-domain socket in directory \"%s\"",
+                dir
+            ));
+            continue;
         }
+        log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "listening on Unix socket \"%s\"",
+            path.display().to_string()
+        ));
+        socket_files.push(path);
+        let shared = shared.clone();
+        threads.extend(errors::stack::spawn_server_thread(
+            "accept",
+            || {},
+            move || accept_unix(l, shared),
+        ));
+    }
+    if socket_files.is_empty() && !dirs.is_empty() {
+        return Err(report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "could not create any Unix-domain sockets"
+        ));
     }
     if threads.is_empty() {
         return Err(report!(
@@ -517,15 +556,19 @@ fn start() -> Result<(), PgError> {
         ));
     }
 
+    write_opts_file(&data_dir);
     lock.set_status("ready   ");
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
         "database system is ready to accept connections"
     ));
+    // postmaster.c process_pm_shutdown_request: SIGTERM smart, SIGINT
+    // fast, SIGQUIT immediate; a later, more immediate one wins.
+    let mut smart = false;
     loop {
         match signals.wait() {
-            Ok(signals::SIGUSR2) => {
+            Ok(SIGUSR2) => {
                 if !crash_restart(&shared, &data_dir, &lock) {
                     for f in &socket_files {
                         let _ = std::fs::remove_file(f);
@@ -534,11 +577,104 @@ fn start() -> Result<(), PgError> {
                     std::process::exit(1);
                 }
             }
-            Ok(_) => break shutdown(&shared, &socket_files, lock),
+            Ok(SIGHUP) => reload(&shared),
+            Ok(SIGTERM) if !smart => {
+                smart = true;
+                log_msg("received smart shutdown request");
+                lock.set_status("stopping");
+                // connsAllowed = false
+                shared.shutting_down.store(true, Ordering::SeqCst);
+                let shared = shared.clone();
+                // Waits for the clients to leave, then SIGTERMs us again.
+                // ponytail: polls; a condvar on `sessions` if it matters.
+                thread::spawn(move || {
+                    while clients(&shared) > 0 {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    signals::raise(SIGTERM);
+                });
+            }
+            Ok(SIGTERM) => {
+                if clients(&shared) == 0 {
+                    break shutdown(&shared, &socket_files, lock, false);
+                }
+            }
+            Ok(SIGQUIT) => immediate_shutdown(&shared, &socket_files, lock),
+            Ok(_) => break shutdown(&shared, &socket_files, lock, true),
             Err(_) => break,
         }
     }
     Ok(())
+}
+
+/// postmaster.c CreateOptsFile: `postmaster.opts`, the program and its
+/// arguments, which `pg_ctl restart` starts the server with again.
+fn write_opts_file(data_dir: &Path) {
+    const NAME: &str = "postmaster.opts";
+    let exe =
+        std::env::current_exe().map_or_else(|_| "ferrogres".into(), |p| p.display().to_string());
+    let line: String = std::env::args()
+        .skip(1)
+        .map(|a| format!(" \"{a}\""))
+        .collect();
+    if let Err(e) = std::fs::write(data_dir.join(NAME), format!("{exe}{line}\n")) {
+        let (code, m) = storage::smgr::file_error(&e);
+        log(&PgError::new(
+            Severity::Log,
+            code,
+            "could not write file \"%s\": %m",
+            errors::args![NAME, m],
+        ));
+    }
+}
+
+fn log_msg(m: &'static str) {
+    log(&PgError::new(
+        Severity::Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        m,
+        vec![],
+    ));
+}
+
+/// Client sessions still connected (autovacuum workers don't count).
+fn clients(shared: &Shared) -> usize {
+    let s = shared.sessions.lock().unwrap();
+    s.values().filter(|h| !h.autovacuum).count()
+}
+
+/// postmaster.c process_pm_reload_request: reread the config files (the
+/// postmaster's copy logs what changed and what needs a restart); each
+/// session rereads them at its next command.
+fn reload(shared: &Shared) {
+    log_msg("received SIGHUP, reloading configuration files");
+    let mut g = (*shared.guc()).clone();
+    let _ = g.process_config_file(Context::Sighup);
+    for m in g.take_messages() {
+        log(&m);
+    }
+    *shared.guc.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(g);
+    shared.reloads.fetch_add(1, Ordering::SeqCst);
+    // ponytail: no pg_hba.conf/pg_ident.conf yet (P9-2): load_hba() and
+    // load_ident() go here ("%s was not reloaded").
+}
+
+/// Immediate shutdown (SIGQUIT): no checkpoint, the next start runs crash
+/// recovery. Sessions just end with the process.
+// ponytail: clients see the connection drop, not quickdie's WARNING
+// "terminating connection due to immediate shutdown command".
+fn immediate_shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) -> ! {
+    log_msg("received immediate shutdown request");
+    lock.set_status("stopping");
+    shared.shutting_down.store(true, Ordering::SeqCst);
+    // Nothing reaches the disk from here on (as after a PANIC).
+    shared.cluster().smgr.stop();
+    for f in socket_files {
+        let _ = std::fs::remove_file(f);
+    }
+    log_msg("database system is shut down");
+    drop(lock);
+    std::process::exit(0);
 }
 
 /// The extension libraries linked into this build, by Cargo feature. An
@@ -670,12 +806,12 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
     if !end_sessions(shared) {
         return false;
     }
-    if !shared.guc.bool("restart_after_crash") {
+    if !shared.guc().bool("restart_after_crash") {
         msg("shutting down because \"restart_after_crash\" is off");
         return false;
     }
     msg("all server processes terminated; reinitializing");
-    if shared.guc.bool("remove_temp_files_after_crash") {
+    if shared.guc().bool("remove_temp_files_after_crash") {
         storage::buffile::remove_temp_files(data_dir);
     }
     // Stock reinitializes shared memory: no statistics (xlog.c StartupXLOG
@@ -688,7 +824,7 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    let new = match startup(data_dir, &shared.guc, &shared.libraries) {
+    let new = match startup(data_dir, &shared.guc(), &shared.libraries) {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Log;
@@ -910,19 +1046,17 @@ impl Drop for LockFile {
 }
 
 /// Fast shutdown (postmaster.c pmdie SIGINT, then PM_WAIT_BACKENDS and
-/// the checkpointer's ShutdownXLOG): refuse new connections, end every
+/// the checkpointer's ShutdownXLOG), or the end of a smart one (`fast`
+/// false: the clients are gone): refuse new connections, end every
 /// session with a FATAL and wait for them, write the shutdown checkpoint,
 /// then remove the sockets and, last (on drop), the lock file. If a
 /// session didn't end, the lock file stays: the process is gone once we
 /// return, and the next server finds the file stale.
-// ponytail: SIGTERM is treated as fast shutdown too; add smart shutdown
-// (wait for clients) if anyone needs it.
-fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
-    log(&report!(
-        Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        "received fast shutdown request"
-    ));
+fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: bool) {
+    if fast {
+        log_msg("received fast shutdown request");
+        log_msg("aborting any active transactions");
+    }
     lock.set_status("stopping");
     // Set before the sweep: a session registering now either is in the
     // map we sweep or sees the flag (session.rs).
@@ -956,10 +1090,11 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
 fn checkpointer(shared: &Shared) {
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
-    let every = Duration::from_secs(shared.guc.int("checkpoint_timeout").max(1) as u64);
     let mut last = Instant::now();
     loop {
         thread::sleep(Duration::from_secs(1));
+        // a reload can change it
+        let every = Duration::from_secs(shared.guc().int("checkpoint_timeout").max(1) as u64);
         let cluster = shared.cluster();
         // A PANIC stopped the WAL: no checkpoint can pass; the main thread
         // (our postmaster) restarts into crash recovery.
@@ -990,6 +1125,38 @@ fn checkpointer(shared: &Shared) {
 /// A comma-separated list setting, blanks trimmed, empties dropped.
 fn list(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// pqcomm.c Setup_AF_UNIX: the socket file's group and permissions
+/// (`unix_socket_group`, `unix_socket_permissions`).
+// ponytail: after listen(), not before (std binds and listens in one
+// call); unix_socket_group by number only (no getgrnam).
+fn setup_af_unix(path: &Path, guc: &Guc) -> Result<(), PgError> {
+    let file_err = |msg: &'static str, e: io::Error| {
+        let (code, m) = storage::smgr::file_error(&e);
+        PgError::new(
+            Severity::Log,
+            code,
+            msg,
+            errors::args![path.display().to_string(), m],
+        )
+    };
+    let group = guc.str("unix_socket_group");
+    if !group.is_empty() {
+        let Ok(gid) = group.parse::<u32>() else {
+            return Err(report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "group \"%s\" does not exist",
+                group
+            ));
+        };
+        std::os::unix::fs::chown(path, None, Some(gid))
+            .map_err(|e| file_err("could not set group of file \"%s\": %m", e))?;
+    }
+    let mode = guc.int("unix_socket_permissions") as u32;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| file_err("could not set permissions of file \"%s\": %m", e))
 }
 
 /// Binds a Unix socket, replacing a stale socket file nobody listens on.

@@ -492,6 +492,8 @@ pub enum Sig {
     Cancel,
     /// SIGTERM.
     Terminate,
+    /// SIGHUP to the postmaster (`pg_reload_conf`; the pid is ignored).
+    Reload,
 }
 
 /// `kill(pid, sig)` on a client backend: false if there is none.
