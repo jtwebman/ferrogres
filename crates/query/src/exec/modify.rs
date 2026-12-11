@@ -52,6 +52,35 @@ pub(crate) fn note_fillfactor(
     x.set_fillfactor(loc, fillfactor);
 }
 
+/// `rel`'s REPLICA IDENTITY for the old rows logical decoding logs
+/// (`RelationGetIndexAttrBitmap(INDEX_ATTR_BITMAP_IDENTITY_KEY)`).
+pub(crate) fn note_replica_identity(
+    x: &storage::xact::Transaction,
+    cat: &catalog::CatalogSnapshot,
+    loc: storage::RelFileLocator,
+    rel: &PgClass,
+) {
+    use storage::heapam::ReplIdent;
+    let ident = match rel.relreplident {
+        b'f' => ReplIdent::Full,
+        b'n' => ReplIdent::Nothing,
+        r => {
+            let idx = cat.indexes_of(rel.oid).find(|i| match r {
+                b'd' => i.indisprimary && i.indisvalid && i.indimmediate,
+                _ => i.indisreplident && i.indisvalid && i.indimmediate && i.indislive,
+            });
+            let cols = idx.map_or(Vec::new(), |i| {
+                (i.indkey.iter().take(i.indnkeyatts.max(0) as usize))
+                    .filter(|&&a| a > 0)
+                    .map(|&a| a as usize - 1)
+                    .collect()
+            });
+            ReplIdent::Key(cols)
+        }
+    };
+    x.set_replica_identity(loc, ident);
+}
+
 /// `CheckValidResultRel` and what we can't maintain yet.
 pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relkind != b'r' {
@@ -663,6 +692,9 @@ fn target<'c>(
         cx.xact.note_shared_catalogs();
     }
     note_fillfactor(cx.xact, loc, rel);
+    if cx.xact.cluster().slots.logical_info_active() {
+        note_replica_identity(cx.xact, cat, loc, rel);
+    }
     cat.open_toast(cx.xact, loc, relid)?;
     Ok(Target {
         part_check,

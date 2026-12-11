@@ -4031,6 +4031,16 @@ pub(crate) fn truncate(
         }
     }
     let mut cur = copy(cat);
+    // RelationIsLogicallyLogged: permanent tables, not catalogs
+    let logged: Vec<Oid> = (relids.iter().copied())
+        .filter(|&r| {
+            cur.rel(r).is_some_and(|c| {
+                c.relkind == b'r'
+                    && c.relpersistence == b'p'
+                    && r >= storage::xact::FIRST_NORMAL_OBJECT_ID
+            })
+        })
+        .collect();
     // foreign tables, per server (ExecuteTruncateGuts' ft_htab)
     let mut foreign: Vec<(Oid, Vec<Oid>)> = Vec::new();
     for relid in relids {
@@ -4073,6 +4083,12 @@ pub(crate) fn truncate(
     for seq in seqs {
         cur = crate::seqcmds::reset_sequence(&cur, ctx, seq)?;
     }
+    storage::logical::log_truncate(
+        ctx.xact,
+        &logged,
+        stmt.behavior == ast::DropBehavior::Cascade,
+        stmt.restart_seqs,
+    )?;
     // ExecASTruncateTriggers and AfterTriggerEndQuery, over the
     // truncated tables (procedural code reads the session's catalogs).
     if !trigs.is_empty() {

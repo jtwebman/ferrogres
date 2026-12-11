@@ -987,6 +987,57 @@ pub enum Vis<'a> {
     /// Every normal tuple: the caller checks visibility (a scan that
     /// outlives its borrows, see [`HeapScan::shared`]).
     Raw,
+    /// [`satisfies_historic`]: catalog rows as logical decoding sees them.
+    Historic(std::sync::Arc<crate::logical::HistoricSnapshot>),
+}
+
+/// `HeapTupleSatisfiesHistoricMVCC`: `t` of relation `rel` as the catalog
+/// was when the change being decoded was made (no hint bits are set).
+// matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesHistoricMVCC
+pub fn satisfies_historic(
+    t: &HeapTuple,
+    rel: RelFileLocator,
+    s: &crate::logical::HistoricSnapshot,
+    c: &Cluster,
+) -> Result<bool> {
+    let m = t.infomask;
+    let tid = (rel.spc, rel.db, rel.rel, t.tid.0, t.tid.1);
+    if xmin_invalid(m) {
+        return Ok(false);
+    }
+    if s.own.contains(&t.xmin) {
+        // cmin and cmax come from the transaction's NEW_CID records
+        let Some(&(cmin, _)) = s.tuplecids.get(&tid) else {
+            return Ok(false);
+        };
+        if cmin == u32::MAX || cmin >= s.curcid {
+            return Ok(false);
+        }
+    } else if crate::xact::xid_precedes(t.xmin, s.xmin) {
+        if !xmin_committed(m) && !c.xid_did_commit(t.xmin)? {
+            return Ok(false);
+        }
+    } else if !s.committed.contains(&t.xmin) {
+        return Ok(false);
+    }
+    if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) {
+        return Ok(true);
+    }
+    let xmax = if m & HEAP_XMAX_IS_MULTI != 0 {
+        update_xid(t, c)?
+    } else {
+        t.xmax
+    };
+    if s.own.contains(&xmax) {
+        return Ok(match s.tuplecids.get(&tid) {
+            Some(&(_, cmax)) if cmax != u32::MAX => cmax >= s.curcid,
+            _ => true,
+        });
+    }
+    if crate::xact::xid_precedes(xmax, s.xmin) {
+        return Ok(m & HEAP_XMAX_COMMITTED == 0 && !c.xid_did_commit(xmax)?);
+    }
+    Ok(!s.committed.contains(&xmax))
 }
 
 /// Sequential scan over a heap's main fork, yielding visible tuples in
@@ -1292,6 +1343,7 @@ impl<'a> HeapScan<'a> {
                 Vis::Raw => true,
                 Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
                 Vis::Toast => satisfies_toast(&t),
+                Vis::Historic(h) => satisfies_historic(&t, self.rel, h, &self.cluster)?,
             };
             if ok {
                 return Ok(Some(t));

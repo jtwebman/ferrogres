@@ -73,6 +73,7 @@ mod heapam_xlog;
 pub mod injection;
 pub mod lmgr;
 pub mod localbuf;
+pub mod logical;
 pub mod multixact;
 pub mod nbtree;
 pub mod page;
@@ -652,6 +653,20 @@ impl Cluster {
 
     pub fn scan(&self, rel: RelFileLocator) -> Result<HeapScan<'_>> {
         HeapScan::new(self, rel, heap::Vis::Latest)
+    }
+
+    /// A scan of catalog rows as a change being decoded saw them.
+    pub fn scan_historic(
+        &self,
+        rel: RelFileLocator,
+        snap: std::sync::Arc<logical::HistoricSnapshot>,
+    ) -> Result<HeapScan<'_>> {
+        HeapScan::new(self, rel, heap::Vis::Historic(snap))
+    }
+
+    /// `XLogFlush(lsn)`.
+    pub fn flush_wal(&self, lsn: xlog::Lsn) -> Result<()> {
+        self.buffers.with_wal(true, |w, smgr| w.flush_to(smgr, lsn))
     }
 
     /// `RelationGetNumberOfBlocks`: the main fork's length in blocks.

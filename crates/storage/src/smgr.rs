@@ -313,6 +313,11 @@ impl Smgr {
         Ok(n)
     }
 
+    /// The whole of a small file.
+    pub fn read_file_all(&self, path: &str) -> io::Result<Vec<u8>> {
+        std::fs::read(self.root.join(path))
+    }
+
     /// Exactly `len` bytes from the start of a small file (pg_control,
     /// pg_filenode.map), with upstream's `read_relmap_file`/`ReadControlFile`
     /// messages.

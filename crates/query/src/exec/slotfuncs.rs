@@ -52,7 +52,7 @@ pub fn check_slot_requirements(guc: &guc::Guc) -> Result<()> {
 }
 
 /// `CheckSlotPermissions` and `CheckSlotRequirements`.
-fn check(cx: &FnCx) -> Result<()> {
+pub(crate) fn check(cx: &FnCx) -> Result<()> {
     let env = cx.env()?;
     let ok = (cx.io.cat.authid(env.role)).is_some_and(|r| r.rolsuper || r.rolreplication);
     if !ok {

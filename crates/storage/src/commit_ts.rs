@@ -306,6 +306,7 @@ impl crate::Cluster {
     /// max_worker_processes, max_wal_senders, max_prepared_transactions,
     /// max_locks_per_transaction, track_commit_timestamp]`.
     pub fn report_parameters(&self, p: [u32; 8]) -> Result<()> {
+        self.slots.set_wal_level_logical(p[0] >= 2);
         self.buffers
             .with_wal(true, |w, smgr| w.report_parameters(smgr, p))
     }

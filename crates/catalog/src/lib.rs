@@ -369,6 +369,8 @@ fn read_from<R: Row>(
 pub(crate) enum Source<'a> {
     Latest,
     In(&'a storage::Transaction, storage::Snapshot),
+    /// As a change being decoded saw them (logical decoding).
+    Historic(std::sync::Arc<storage::logical::HistoricSnapshot>),
 }
 
 impl Source<'_> {
@@ -376,6 +378,7 @@ impl Source<'_> {
         Ok(match self {
             Source::Latest => c.scan(loc)?,
             Source::In(x, snap) => x.scan(loc, snap)?,
+            Source::Historic(h) => c.scan_historic(loc, h.clone())?,
         })
     }
 }
@@ -407,6 +410,17 @@ fn read_all<R: Row>(c: &Cluster, src: &Source, s: &CatalogSnapshot) -> Result<Ve
 /// of them, or with `only = Some((base, ours))` just those that differ
 /// between the two (pg_database included then).
 fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> Result<()> {
+    fill_from(c, &Source::Latest, db, rows, only)
+}
+
+/// [`fill`] from `src`.
+fn fill_from(
+    c: &Cluster,
+    src: &Source,
+    db: Db,
+    rows: &mut Rows,
+    only: Option<(&Rows, &Rows)>,
+) -> Result<()> {
     // Every field, so that a new one isn't forgotten here.
     let Rows {
         database: _,
@@ -474,21 +488,24 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         };
     }
     let boot = |relid| bootstrap::desc(relid).expect("bootstrap catalog");
+    let shared = &storage::toast::SharedCatalogs;
     if only.is_some() && changed!(database) {
         let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
-        rows.database = read(c, loc, &boot(bootstrap::PG_DATABASE), "pg_database")?;
+        let desc = boot(bootstrap::PG_DATABASE);
+        rows.database = read_from(c, src, shared, loc, &desc, "pg_database")?;
     }
     // pg_class and pg_attribute are mapped and have bootstrap
     // descriptors; every other catalog is found and described by them.
     let loc = |relid, name| c.locator(Some(db), relid, name, 0, 0);
     if changed!(class) {
         let desc = boot(bootstrap::PG_CLASS);
-        rows.class = read(c, loc(bootstrap::PG_CLASS, "pg_class")?, &desc, "pg_class")?;
+        let loc = loc(bootstrap::PG_CLASS, "pg_class")?;
+        rows.class = read_from(c, src, shared, loc, &desc, "pg_class")?;
     }
     if changed!(attribute) {
         let desc = boot(bootstrap::PG_ATTRIBUTE);
         let loc = loc(bootstrap::PG_ATTRIBUTE, "pg_attribute")?;
-        rows.attribute = read(c, loc, &desc, "pg_attribute")?;
+        rows.attribute = read_from(c, src, shared, loc, &desc, "pg_attribute")?;
     }
     let s = CatalogSnapshot::new(
         db,
@@ -502,7 +519,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
     macro_rules! reload {
         ($($f:ident),* $(,)?) => {$(
             if changed!($f) {
-                rows.$f = read_all(c, &Source::Latest, &s)?;
+                rows.$f = read_all(c, src, &s)?;
             }
         )*};
     }
@@ -554,10 +571,10 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         index,
     );
     if changed!(acls) {
-        rows.acls = acl::read_acls(c, &Source::Latest, &s, None)?;
+        rows.acls = acl::read_acls(c, src, &s, None)?;
     }
     if changed!(subscription) {
-        rows.subscription = read_all(c, &Source::Latest, &s)?;
+        rows.subscription = read_all(c, src, &s)?;
         rows.subscription.retain(|s| s.subdbid == db.oid);
     }
     if changed!(proc) || changed!(sqlbody) {
@@ -672,6 +689,38 @@ impl CatalogSnapshot {
             ..Rows::default()
         };
         fill(c, db, &mut rows, None)?;
+        Ok(CatalogSnapshot::new(db, rows))
+    }
+
+    /// The catalogs of database `db` as logical decoding's historic
+    /// snapshot `snap` sees them (the change being decoded's).
+    pub fn load_historic(
+        c: &Cluster,
+        db: Oid,
+        libraries: std::sync::Arc<ext::Libraries>,
+        snap: std::sync::Arc<storage::logical::HistoricSnapshot>,
+    ) -> Result<CatalogSnapshot> {
+        let src = Source::Historic(snap);
+        let boot = |relid| bootstrap::desc(relid).expect("bootstrap catalog");
+        let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
+        let desc = boot(bootstrap::PG_DATABASE);
+        let shared = &storage::toast::SharedCatalogs;
+        let database: Vec<PgDatabase> = read_from(c, &src, shared, loc, &desc, "pg_database")?;
+        let me = database
+            .iter()
+            .find(|d| d.oid == db)
+            .ok_or_else(|| lookup_failed(db))?;
+        let db = Db {
+            oid: me.oid,
+            tablespace: me.dattablespace,
+        };
+        let mut rows = Rows {
+            database,
+            record_types: c.record_types.clone(),
+            libraries,
+            ..Rows::default()
+        };
+        fill_from(c, &src, db, &mut rows, None)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
 
