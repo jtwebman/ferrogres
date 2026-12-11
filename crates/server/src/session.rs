@@ -243,19 +243,37 @@ pub fn serve<S: Read + Write + AsRawFd>(
         sock: Some(Rc::new(RefCell::new(sock))),
     };
     let start = Instant::now();
-    crate::auth::log_receipt(&shared, client);
-    let Some((version, params)) = startup(&mut c, &shared) else {
-        return;
-    };
-    let _ = run(
-        &mut c,
-        (version, params),
-        client,
-        start,
-        wake,
-        kill,
-        &shared,
+    // the backend's "process id" (BackendStartup forks here)
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    let debug2 = matches!(
+        shared.guc().get("log_min_messages").as_deref(),
+        Some("debug2" | "debug3" | "debug4" | "debug5")
     );
+    if debug2 {
+        log(&report!(
+            Debug2,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "forked new %s, pid=%d socket=%d",
+            "client backend",
+            pid,
+            c.fd
+        ));
+    }
+    crate::auth::log_receipt(&shared, client);
+    if let Some(startup) = startup(&mut c, &shared) {
+        let _ = run(&mut c, startup, (pid, client, start), wake, kill, &shared);
+    }
+    // ponytail: exit code 0 however the session ended (upstream: 1 after a FATAL)
+    if debug2 {
+        log(&report!(
+            Debug2,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%s (PID %d) exited with exit code %d",
+            "client backend",
+            pid,
+            0
+        ));
+    }
 }
 
 /// canAcceptConnections' CAC_RECOVERY: a crash restart is under way.
@@ -411,8 +429,7 @@ impl Drop for Registered<'_> {
 fn run<S: Read + Write>(
     c: &mut Conn<S>,
     (version, params): (u32, wire::Params),
-    client: Option<std::net::SocketAddr>,
-    start: Instant,
+    (pid, client, start): (i32, Option<std::net::SocketAddr>, Instant),
     wake: Box<dyn Fn() + Send + Sync>,
     kill: Box<dyn Fn() + Send + Sync>,
     shared: &Arc<Shared>,
@@ -596,7 +613,6 @@ fn run<S: Read + Write>(
         }
     }
     let flags = Arc::new(Flags::default());
-    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     // InitProcess
     let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
         return c.report(&report!(
