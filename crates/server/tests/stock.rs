@@ -6407,6 +6407,121 @@ fn autovacuum_cleans() {
     assert_eq!(outs[0], outs[1]);
 }
 
+/// P9-29: cumulative statistics survive a clean restart (tables, database
+/// with its reset time, functions, WAL, I/O, a logical slot's), autovacuum
+/// then vacuums the table whose dead tuples were counted before it, and an
+/// immediate stop (crash recovery) leaves them empty, as on stock.
+#[test]
+fn stat_autovacuum_shutdown_restart() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "autovacuum = off\nautovacuum_naptime = 1\ntrack_functions = all\n\
+             wal_level = logical\nmax_replication_slots = 4\n",
+        );
+        let out = s.psql(&[
+            "-c",
+            "create table t (a int, b text)",
+            "-c",
+            "create function f() returns int language plpgsql as 'begin return 1; end'",
+            "-c",
+            "insert into t select g, md5(g::text) from generate_series(1, 1000) g",
+            "-c",
+            "delete from t where a <= 600",
+            "-c",
+            "select f(), f(), f()",
+            "-c",
+            "select pg_stat_reset_slru('commit_timestamp')",
+            "-c",
+            "select pg_create_logical_replication_slot('s', 'test_decoding')",
+            "-c",
+            "insert into t values (0, 'x')",
+            "-c",
+            "select count(*) from pg_logical_slot_get_changes('s', null, null)",
+            "-c",
+            "select pg_stat_reset_replication_slot('s')",
+            "-c",
+            "insert into t values (-1, 'y')",
+            "-c",
+            "select count(*) from pg_logical_slot_get_changes('s', null, null)",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let q = "select (select (n_tup_ins, n_tup_del, n_dead_tup, last_autovacuum is null)::text \
+                    from pg_stat_user_tables where relname = 't'), \
+                 (select calls from pg_stat_user_functions where funcname = 'f'), \
+                 (select total_txns > 0 and stats_reset is not null \
+                    from pg_stat_replication_slots where slot_name = 's'), \
+                 (select xact_commit > 5 and tup_inserted >= 1000 from pg_stat_database \
+                    where datname = 'postgres'), \
+                 (select wal_records > 1000 from pg_stat_wal), \
+                 (select sum(writes) > 0 from pg_stat_io), \
+                 (select stats_reset is not null from pg_stat_slru where name = 'commit_timestamp')";
+        // the reference values a restart must keep (queries add to xact counts only)
+        let resets = "select (select stats_reset from pg_stat_replication_slots), \
+                      (select stats_reset from pg_stat_slru where name = 'commit_timestamp')";
+        let mut out = s.psql(&["-At", "-c", q]);
+        let r0 = s.psql(&["-At", "-c", resets]);
+        // clean restart, autovacuum on
+        reconfigure_logged(&bin, s, is_stock, "autovacuum = on\n");
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            q.replace(
+                "(n_tup_ins, n_tup_del, n_dead_tup, last_autovacuum is null)",
+                "(n_tup_ins, n_tup_del)",
+            )
+            .as_str(),
+        ]);
+        assert_eq!(r0, s.psql(&["-At", "-c", resets]), "reset times kept");
+        out += &poll(
+            s,
+            "select n_dead_tup, last_autovacuum is not null from pg_stat_user_tables \
+             where relname = 't'",
+            "0|t",
+            60,
+        );
+        // an immediate stop: crash recovery discards everything
+        match s.child.take() {
+            Some(mut c) => {
+                c.kill().unwrap();
+                c.wait().unwrap();
+            }
+            None => {
+                let st = Command::new(bin.join("pg_ctl"))
+                    .arg("-D")
+                    .arg(s.dir.join("data"))
+                    .args(["-m", "immediate", "-w", "stop"])
+                    .output()
+                    .unwrap();
+                assert!(st.status.success());
+            }
+        }
+        restart(&bin, s, is_stock);
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            "select (select count(*) from pg_stat_user_tables where relname = 't'), \
+             (select count(*) from pg_stat_user_functions), \
+             (select count(*) from pg_stat_replication_slots), \
+             (select tup_inserted from pg_stat_database where datname = 'postgres')",
+        ]);
+        outs.push(out);
+    }
+    assert_eq!(
+        outs[0],
+        "(1002,600,600,t)|3|t|t|t|t|t\n(1002,600)|3|t|t|t|t|t\n0|t\n1|0|1|0\n"
+    );
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// P2-64: with autovacuum off (and the table's autovacuum_enabled off),
 /// an anti-wraparound autovacuum still runs once `pg_resetwal -x` puts
 /// the table's relfrozenxid more than autovacuum_freeze_max_age back:

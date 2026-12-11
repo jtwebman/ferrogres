@@ -606,6 +606,12 @@ fn start(
     // postmaster.c PostmasterMain: "Remove old temporary files."
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
     let libraries = Arc::new(ext::Libraries::new(libraries()));
+    // xlog.c StartupXLOG: statistics survive only a clean shutdown
+    let didcrash = {
+        use storage::control::{ControlFile, DbState};
+        let c = ControlFile::read(&storage::Smgr::new(&data_dir));
+        c.is_ok_and(|c| !matches!(c.state, DbState::Shutdowned | DbState::ShutdownedInRecovery))
+    };
     let catalogs = startup(&data_dir, &guc, &libraries, &log).map_err(fatal)?;
     classical::check(&guc, Some(&*catalogs.shared().map_err(fatal)?), log)?;
     test_faults(&catalogs.cluster);
@@ -645,6 +651,17 @@ fn start(
     let now = std::time::SystemTime::now();
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, now);
     query::pgstat::StatsHub::set_time(&shared.stats.postmaster_start, std::time::SystemTime::now());
+    // pgstat_restore_stats: the file a clean shutdown left (none after a crash)
+    {
+        let slots = shared.cluster().slots.list();
+        let exists = |n: &str| slots.iter().any(|s| s.name() == n);
+        if let Some(e) = shared
+            .stats
+            .read_file(std::path::Path::new(&data_dir), didcrash, exists)
+        {
+            log(&e);
+        }
+    }
     {
         let shared = shared.clone();
         spawn_session(move || checkpointer(&shared));
@@ -1465,6 +1482,7 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
     // The shutdown checkpoint, so stock can open the folder.
     let mut stopped = shared.checkpointing.lock().unwrap();
     *stopped = true;
+    shared.stats.count_shutdown_checkpoint();
     let done = match standby && cluster.in_recovery() {
         true => cluster.restartpoint(true),
         false => shared.cluster().shutdown(),
@@ -1484,6 +1502,13 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
         || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !standby
     {
         pgarch::last_pass(shared, shared.cluster().smgr.root());
+    }
+    // pgstat_write_statsfile, after the archiver's last pass counted
+    if let Err(e) = shared
+        .stats
+        .write_file(shared.cluster().smgr.root(), &shared.cluster())
+    {
+        log(&e);
     }
     log(&report!(
         Log,
