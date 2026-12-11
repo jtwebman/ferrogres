@@ -18215,6 +18215,298 @@ fn connection_slot_limits() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// (threads, open fds) of process `pid` (macOS `ps -M`, `lsof`).
+fn thread_fd_count(pid: u32) -> (usize, usize) {
+    let lines = |cmd: &str, args: &[&str]| {
+        let o = Command::new(cmd).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).lines().count()
+    };
+    let p = pid.to_string();
+    (
+        lines("ps", &["-M", "-p", &p]).saturating_sub(1),
+        lines("lsof", &["-n", "-P", "-p", &p]).saturating_sub(1),
+    )
+}
+
+/// Waits up to 15 s for `pid`'s threads and fds to drop back to `base`
+/// (a little slack for background workers); the last count.
+fn back_to_baseline(pid: u32, base: (usize, usize)) -> (usize, usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let now = thread_fd_count(pid);
+        if (now.0 <= base.0 + 2 && now.1 <= base.1 + 2) || Instant::now() > deadline {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A StartupMessage for `user` (database postgres), encoded.
+fn startup_bytes(version: u32, user: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+    let mut params = vec![
+        (b"user".to_vec(), user.as_bytes().to_vec()),
+        (b"database".to_vec(), b"postgres".to_vec()),
+    ];
+    params.extend(
+        extra
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())),
+    );
+    let mut b = Vec::new();
+    Startup::Message { version, params }.encode(&mut b);
+    b
+}
+
+/// P9-9: the pre-auth trust boundary over TCP. A few hundred mutated
+/// startup / SSLRequest / GSSENCRequest / CancelRequest / direct-SSL /
+/// SASL streams: the server stays up, panics nothing, leaks no thread or
+/// fd, and still serves a normal connection.
+#[test]
+fn startup_fuzz_live() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&["-c", "create user regress_pw password 'pw'"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    stop(&bin, &mut s);
+    ssl_setup(&s, "");
+    let hba = s.dir.join("data/pg_hba.conf");
+    let h = "host all regress_pw 127.0.0.1/32 scram-sha-256\n".to_string()
+        + &std::fs::read_to_string(&hba).unwrap();
+    std::fs::write(&hba, h).unwrap();
+    let log = start_tcp(&mut s, true);
+    let pid = s.child.as_ref().unwrap().id();
+    let send = |bytes: &[u8]| {
+        let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", s.port)) else {
+            panic!("connect failed");
+        };
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = std::io::Write::write_all(&mut c, bytes);
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut c, &mut sink);
+    };
+    let mut normal = startup_bytes(wire::PROTOCOL_3_0, "postgres", &[]);
+    F::Query(b"select 1".to_vec()).encode(&mut normal);
+    F::Terminate.encode(&mut normal);
+    send(&normal);
+    let base = thread_fd_count(pid);
+
+    let mut seeds = vec![normal.clone()];
+    let mut scram = startup_bytes(wire::PROTOCOL_3_2, "regress_pw", &[("_pq_.x", "1")]);
+    wire::SaslInitialResponse {
+        mechanism: b"SCRAM-SHA-256".to_vec(),
+        data: Some(b"n,,n=,r=abcdefghijklmnop".to_vec()),
+    }
+    .to_message()
+    .encode(&mut scram);
+    F::AuthResponse(b"c=biws,r=abcdefghijklmnop,p=AAAA".to_vec()).encode(&mut scram);
+    seeds.push(scram);
+    for req in [Startup::SslRequest, Startup::GssEncRequest] {
+        let mut b = Vec::new();
+        req.encode(&mut b);
+        b.extend(startup_bytes(wire::PROTOCOL_3_0, "postgres", &[]));
+        seeds.push(b);
+    }
+    let mut cancel = Vec::new();
+    Startup::Cancel {
+        pid: 12345,
+        key: vec![7; 32],
+    }
+    .encode(&mut cancel);
+    seeds.push(cancel);
+    seeds.push(startup_bytes(
+        wire::PROTOCOL_3_0,
+        "postgres",
+        &[
+            ("options", "-c work_mem=64kB --search_path=x"),
+            ("replication", "true"),
+        ],
+    ));
+    // direct SSL: a ClientHello record header, then junk
+    seeds.push(b"\x16\x03\x01\x00\x40\x01\x00\x00\x3c\x03\x03abcdefgh".to_vec());
+
+    let mut seed = 0x853c_49e6_748f_ea9bu64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..400 {
+        let mut x = seeds[round % seeds.len()].clone();
+        for _ in 0..1 + rand() % 4 {
+            let i = rand() as usize % (x.len() + 1);
+            match rand() % 4 {
+                0 if i < x.len() => x[i] = rand() as u8,
+                1 if i < x.len() => {
+                    x.truncate(i);
+                }
+                2 if i + 4 <= x.len() => {
+                    let v = [0, 4, 8, 10005, 0x7fff_ffff, u32::MAX][rand() as usize % 6];
+                    x[i..i + 4].copy_from_slice(&v.to_be_bytes());
+                }
+                _ => x.insert(i.min(x.len()), rand() as u8),
+            }
+        }
+        send(&x);
+        assert!(
+            s.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "server exited after round {round}: {x:?}\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+    }
+    let after = back_to_baseline(pid, base);
+    assert!(
+        after.0 <= base.0 + 2 && after.1 <= base.1 + 2,
+        "threads/fds {base:?} -> {after:?}"
+    );
+    let out = psql_tcp(&s, "user=postgres sslmode=disable", None, "select 1");
+    assert_eq!(out, "1\n");
+    let out = psql_tcp(
+        &s,
+        "user=regress_pw password=pw sslmode=require",
+        None,
+        "select 2",
+    );
+    assert_eq!(out, "2\n");
+    let t = std::fs::read_to_string(&log).unwrap();
+    assert!(!t.contains("panicked") && !t.contains("PANIC"), "{t}");
+}
+
+/// P9-9: connection floods. Half-open connections (no startup packet)
+/// take no max_connections slot and are dropped after
+/// authentication_timeout; past max_connections a client gets "sorry, too
+/// many clients already" at once; past 2 * (max_connections +
+/// max_wal_senders) live connections even before the slots run out
+/// (pmchild.c dead-end child); a client stuck in authentication is cut
+/// off with the log line stock writes; rapid connect/disconnect loops. Threads
+/// and fds return to the baseline.
+#[test]
+fn connection_flood() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&["-c", "create user regress_pw password 'pw'"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let hba = s.dir.join("data/pg_hba.conf");
+    let h = "local all regress_pw scram-sha-256\n".to_string()
+        + &std::fs::read_to_string(&hba).unwrap();
+    std::fs::write(&hba, h).unwrap();
+    let log = reconfigure_logged(
+        &bin,
+        &mut s,
+        false,
+        "max_connections = 5\nsuperuser_reserved_connections = 0\nmax_wal_senders = 2\nauthentication_timeout = 1\n",
+    );
+    let pid = s.child.as_ref().unwrap().id();
+    let raw = || {
+        let c = UnixStream::connect(s.socket()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c
+    };
+    // Startup as postgres: the first message back.
+    let login = || {
+        let mut c = raw();
+        std::io::Write::write_all(&mut c, &startup_bytes(wire::PROTOCOL_3_0, "postgres", &[]))
+            .unwrap();
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let first = wire::read_backend(&mut r).ok();
+        let ok = matches!(first, Some(B::Authentication(_)));
+        if ok {
+            until_ready(&mut r);
+        }
+        (c, first)
+    };
+    let err_text = |m: &Option<B>| m.as_ref().and_then(|m| field(m, b'M')).unwrap_or_default();
+    let _ = login();
+    std::thread::sleep(Duration::from_millis(300));
+    let base = thread_fd_count(pid);
+
+    // Half-open: they hold no slot, and go after authentication_timeout.
+    let idle: Vec<_> = (0..8).map(|_| raw()).collect();
+    let held: Vec<_> = (0..5).map(|_| login()).collect();
+    for (_, m) in &held {
+        assert!(matches!(m, Some(B::Authentication(_))), "{m:?}");
+    }
+    let t0 = Instant::now();
+    for mut c in idle {
+        let mut b = [0; 1];
+        let n = std::io::Read::read(&mut c, &mut b);
+        assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+    }
+    let waited = t0.elapsed();
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+
+    // Past max_connections: refused at once, all of them.
+    let t0 = Instant::now();
+    let refused: Vec<_> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..40).map(|_| sc.spawn(|| login().1)).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for m in &refused {
+        assert_eq!(err_text(m), "sorry, too many clients already");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    drop(held);
+
+    // 2 * (5 + 2) = 14 live connections: the 15th is a dead-end one.
+    std::thread::sleep(Duration::from_millis(300));
+    let idle: Vec<_> = (0..14).map(|_| raw()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let (_c, m) = login();
+    assert_eq!(err_text(&m), "sorry, too many clients already");
+    drop(idle);
+    std::thread::sleep(Duration::from_millis(300));
+    let (_c, m) = login();
+    assert!(matches!(m, Some(B::Authentication(_))), "{m:?}");
+    drop(_c);
+
+    // Stuck in SCRAM: dropped, logged like stock.
+    let mut c = raw();
+    std::io::Write::write_all(
+        &mut c,
+        &startup_bytes(wire::PROTOCOL_3_0, "regress_pw", &[]),
+    )
+    .unwrap();
+    let mut r = BufReader::new(c.try_clone().unwrap());
+    let m = wire::read_backend(&mut r).unwrap();
+    assert!(
+        matches!(m, B::Authentication(wire::Authentication::Sasl(_))),
+        "{m:?}"
+    );
+    assert!(matches!(wire::read_backend(&mut r), Err(wire::Error::Eof)));
+    let t = wait_log(&log, "canceling authentication due to timeout", 5);
+    assert!(
+        t.contains("FATAL:  canceling authentication due to timeout"),
+        "{t}"
+    );
+
+    // Rapid connect/disconnect.
+    for i in 0..300 {
+        if i % 2 == 0 {
+            drop(raw());
+        } else {
+            let (mut c, _) = login();
+            let _ = F::Terminate.write(&mut c);
+        }
+    }
+    let after = back_to_baseline(pid, base);
+    assert!(
+        after.0 <= base.0 + 2 && after.1 <= base.1 + 2,
+        "threads/fds {base:?} -> {after:?}"
+    );
+    let (_c, m) = login();
+    assert!(matches!(m, Some(B::Authentication(_))), "{m:?}");
+    let t = std::fs::read_to_string(&log).unwrap();
+    assert!(!t.contains("panicked"), "{t}");
+}
+
 /// P9-18: pg_ctl stop -m smart waits for the clients (new ones are
 /// refused meanwhile), fast ends their sessions, immediate skips the
 /// shutdown checkpoint (the next start recovers, committed rows kept).

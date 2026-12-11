@@ -94,6 +94,8 @@ pub struct Shared {
     /// Free proc numbers (`ProcGlobal->freeProcs`: taken from the front,
     /// given back at the end), which name temp namespaces `pg_temp_N`.
     pub procs: Mutex<std::collections::VecDeque<u32>>,
+    /// Connection threads alive (pmchild.c's B_BACKEND slots in use).
+    pub children: std::sync::atomic::AtomicUsize,
     /// Held by a checkpoint; `true` once shut down (no more checkpoints).
     pub checkpointing: Mutex<bool>,
     /// Held by an archiver pass (the thread's, or shutdown's last one).
@@ -523,6 +525,7 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new((1 << 22) + std::process::id() as i32),
         procs: Mutex::new(procs),
+        children: Default::default(),
         db: RwLock::new(catalogs),
         crashed: AtomicBool::new(false),
         checkpointing: Mutex::new(false),

@@ -1187,4 +1187,55 @@ mod tests {
         assert_eq!(log_connections("on"), 7);
         assert_eq!(log_connections("receipt,setup_durations"), 9);
     }
+
+    /// Mutated SCRAM client messages (as they arrive: bytes, through
+    /// `check_input`) never panic the parsers (deterministic fuzz, P9-9).
+    #[test]
+    fn scram_parsers_fuzz() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let samples: [&[u8]; 5] = [
+            b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO",
+            b"p=tls-server-end-point,,n=,r=abc",
+            b"y,,n=,r=abc,x=ext",
+            b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+            "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCws,r=é,p=,".as_bytes(),
+        ];
+        let poke = |b: &[u8]| {
+            let Ok(s) = check_input(b) else { return };
+            for (plus, ssl) in [(false, false), (false, true), (true, true)] {
+                let _ = read_client_first(&s, plus, ssl);
+            }
+            for flag in *b"nyp" {
+                let _ = read_client_final(&s, flag, None);
+                let _ = read_client_final(&s, flag, Some(&[1, 2, 3]));
+            }
+        };
+        for s in samples {
+            for n in 0..=s.len() {
+                poke(&s[..n]);
+            }
+            for _ in 0..3000 {
+                let mut x = s.to_vec();
+                for _ in 0..1 + rand() % 3 {
+                    let i = rand() as usize % (x.len() + 1);
+                    let c =
+                        [b',', b'=', b'p', b'r', b'c', 0xc3, 0, rand() as u8][rand() as usize % 8];
+                    match rand() % 3 {
+                        0 if i < x.len() => x[i] = c,
+                        1 if i < x.len() => {
+                            x.remove(i);
+                        }
+                        _ => x.insert(i, c),
+                    }
+                }
+                poke(&x);
+            }
+        }
+    }
 }

@@ -248,7 +248,7 @@ pub fn serve<S: Read + Write + AsRawFd>(
         sock: Some(Rc::new(RefCell::new(sock))),
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
         fatal: false,
-        proc: shared.procs.lock().unwrap().pop_front(),
+        proc: None,
         ssl: None,
         tls: None,
         log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
@@ -275,8 +275,29 @@ pub fn serve<S: Read + Write + AsRawFd>(
         ));
     }
     crate::auth::log_receipt(&shared, client);
-    let _proc = c.proc.map(|p| ProcSlot(&shared, p));
-    if let Some(startup) = startup(&mut c, &shared, client.is_some()) {
+    // pmchild.c: 2 * (MaxConnections + max_wal_senders) backend slots;
+    // past them a dead-end child reads the startup packet, then refuses
+    // (BackendStartup's CAC_TOOMANY).
+    let child = Child::claim(&shared);
+    let g = shared.guc();
+    let dead_end = child.0 > 2 * (g.int("max_connections") + g.int("max_wal_senders")) as usize;
+    drop(g);
+    let kill: Arc<dyn Fn() + Send + Sync> = Arc::from(kill);
+    // backend_startup.c STARTUP_PACKET_TIMEOUT: a client that doesn't send
+    // its startup packet in time is dropped without a word.
+    let t = AuthTimer::arm(&shared, kill.clone());
+    let startup = startup(&mut c, &shared, client.is_some());
+    // always disarm: the armed closure holds a clone of the socket
+    let fired = t.disarm();
+    if let Some(startup) = startup.filter(|_| !fired) {
+        if dead_end {
+            let _ = c.report(&too_many_clients());
+            return;
+        }
+        // InitProcess: a PGPROC only once the startup packet is in, so
+        // half-open connections don't use up max_connections
+        c.proc = shared.procs.lock().unwrap().pop_front();
+        let _proc = c.proc.map(|p| ProcSlot(&shared, p));
         let _ = run(&mut c, startup, (client, start), wake, kill, &shared);
     }
     // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
@@ -524,6 +545,63 @@ fn cancel(shared: &Shared, pid: i32, key: &[u8]) {
     }
 }
 
+/// `authentication_timeout`: closes the connection at the deadline unless
+/// disarmed first (the startup packet's STARTUP_PACKET_TIMEOUT, then
+/// PerformAuthentication's).
+struct AuthTimer<'a> {
+    shared: &'a Shared,
+    key: crate::timer::Key,
+    /// Fired, or disarmed: whichever came first.
+    state: Arc<std::sync::Mutex<Option<bool>>>,
+}
+
+impl<'a> AuthTimer<'a> {
+    fn arm(shared: &'a Shared, kill: Arc<dyn Fn() + Send + Sync>) -> AuthTimer<'a> {
+        let state = Arc::new(std::sync::Mutex::new(None));
+        let st = state.clone();
+        let secs = shared.guc().int("authentication_timeout").max(1);
+        let key = shared.timer.arm(secs.saturating_mul(1000), move || {
+            let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
+            if s.is_none() {
+                *s = Some(true);
+                kill();
+            }
+        });
+        AuthTimer { shared, key, state }
+    }
+
+    /// Whether it fired.
+    fn disarm(self) -> bool {
+        self.shared.timer.cancel(self.key);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *s.get_or_insert(false)
+    }
+}
+
+fn too_many_clients() -> PgError {
+    report!(
+        Fatal,
+        sqlstate::TOO_MANY_CONNECTIONS,
+        "sorry, too many clients already"
+    )
+}
+
+/// A connection thread counted in `Shared::children` while it lives
+/// (with its number, counting itself).
+struct Child<'a>(usize, &'a Shared);
+
+impl<'a> Child<'a> {
+    fn claim(shared: &'a Shared) -> Child<'a> {
+        Child(shared.children.fetch_add(1, Ordering::SeqCst) + 1, shared)
+    }
+}
+
+impl Drop for Child<'_> {
+    fn drop(&mut self) {
+        self.1.children.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Gives the proc number back however the thread ends (`ProcKill`).
 struct ProcSlot<'a>(&'a Shared, u32);
 
@@ -561,7 +639,7 @@ fn run<S: Read + Write>(
     (version, params): (u32, wire::Params),
     (client, start): (Option<std::net::SocketAddr>, Instant),
     wake: Box<dyn Fn() + Send + Sync>,
-    kill: Box<dyn Fn() + Send + Sync>,
+    kill: Arc<dyn Fn() + Send + Sync>,
     shared: &Arc<Shared>,
 ) -> io::Result<()> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -623,11 +701,7 @@ fn run<S: Read + Write>(
     // InitProcess (claimed in `serve`): before authentication, so a full
     // server says "too many clients" even for an unknown role
     let Some(proc) = c.proc else {
-        return c.report(&report!(
-            Fatal,
-            sqlstate::TOO_MANY_CONNECTIONS,
-            "sorry, too many clients already"
-        ));
+        return c.report(&too_many_clients());
     };
 
     let cat = match catalogs.shared() {
@@ -645,7 +719,19 @@ fn run<S: Read + Write>(
         user: &user,
         database: &database,
     };
-    let Some(authn) = crate::auth::client_authentication(c, shared, &cat, &port) else {
+    let t = AuthTimer::arm(shared, kill.clone());
+    let authn = crate::auth::client_authentication(c, shared, &cat, &port);
+    if t.disarm() {
+        // postgres.c ProcessInterrupts with ClientAuthInProgress: logged
+        // only, the client isn't told
+        c.log.log(&report!(
+            Fatal,
+            sqlstate::QUERY_CANCELED,
+            "canceling authentication due to timeout"
+        ));
+        return Ok(());
+    }
+    let Some(authn) = authn else {
         return Ok(());
     };
     let auth_time = auth_start.elapsed();
@@ -813,7 +899,7 @@ fn run<S: Read + Write>(
             key: key.clone(),
             flags: flags.clone(),
             wake,
-            kill,
+            kill: Box::new(move || kill()),
             db: db.oid,
             user: user.clone(),
             superuser,
