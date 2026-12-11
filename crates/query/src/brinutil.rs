@@ -1060,6 +1060,7 @@ pub(crate) fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         cte_runs: Default::default(),
         select_after: Default::default(),
         modified_cols: Default::default(),
+        direct_row: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
         procs: Default::default(),

@@ -1490,6 +1490,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         cte_runs: Default::default(),
         select_after: Default::default(),
         modified_cols: Default::default(),
+        direct_row: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
         procs: Default::default(),
@@ -2210,7 +2211,7 @@ fn copy_from(
         false => None,
     };
     let mut fdw = match foreign {
-        true => Some(crate::fdw::begin_insert(&ecx, relid)?),
+        true => Some(crate::fdw::begin_insert(&ecx, relid, false)?),
         false => None,
     };
     let mut leaves: Vec<(storage::Oid, LeafRel)> = Vec::new();
@@ -2684,7 +2685,7 @@ impl<'c> LeafRel<'c> {
             trigs: crate::trigger::RelTriggers::load(cx, relid)?,
             map: crate::plan::inherit::translation(cat, root, relid)?,
             fdw: match foreign {
-                true => Some(crate::fdw::begin_insert(cx, relid)?),
+                true => Some(crate::fdw::begin_insert(cx, relid, false)?),
                 false => None,
             },
         })

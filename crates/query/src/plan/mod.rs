@@ -3258,10 +3258,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 .map(|t| t.resno)
                 .collect(),
         };
+        foreign_direct_plan(cat, q, relid, &children, &mut plan)?;
         let fdw_modify = foreign_modify_plans(cat, q, relid, &children)?;
-        if let Some(direct) = foreign_direct_plan(cat, q, relid, &children, &plan)? {
-            plan = direct;
-        }
         plan = Plan::ModifyTable {
             operation: q.command_type,
             relid,
@@ -4810,7 +4808,20 @@ fn foreign_modify_plans(
                     })
                     .map(|t| t.resno)
                     .collect();
-                translate(&set)
+                let mut set = translate(&set);
+                // get_rel_all_updated_cols: and the generated columns
+                // reading them
+                for a in cat.columns(oid) {
+                    if matches!(a.attgenerated, b's' | b'v')
+                        && let Some(d) = cat.attrdef(oid, a.attnum)
+                        && let Ok(e) = crate::nodes::read::string_to_node(&d.adbin)
+                        && e.vars().iter().any(|v| set.contains(&v.varattno))
+                    {
+                        set.push(a.attnum);
+                    }
+                }
+                set.sort_unstable();
+                set
             } else {
                 Vec::new()
             },
@@ -4830,16 +4841,17 @@ fn foreign_modify_plans(
 
 /// `PlanDirectModify` (createplan.c make_modifytable): an UPDATE or DELETE
 /// of a foreign table that its wrapper can run remotely replaces the
-/// scan of the table. `plan` is the ModifyTable's input.
+/// scan of the table, of each foreign member through an inheritance
+/// parent (find_modifytable_subplan: the member's scan under the Append).
+/// `plan` is the ModifyTable's input.
 fn foreign_direct_plan(
     cat: &CatalogSnapshot,
     q: &Query,
     relid: Oid,
     children: &[crate::nodes::InhChild],
-    plan: &Plan,
-) -> Result<Option<Plan>> {
-    use parser::ast::{TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
-    let rti = q.result_relation;
+    plan: &mut Plan,
+) -> Result<()> {
+    use parser::ast::{TRIGGER_TYPE_AFTER, TRIGGER_TYPE_INSTEAD};
     let ev = crate::trigger::event_of(q.command_type);
     // contain_vars_returning_old_or_new
     let mut old_or_new = false;
@@ -4857,9 +4869,82 @@ fn foreign_direct_plan(
     }
     if old_or_new
         || !matches!(q.command_type, CmdType::Update | CmdType::Delete)
-        || !children.is_empty()
-        || cat.rel(relid).is_none_or(|r| r.relkind != b'f')
         || !q.with_check_options.is_empty()
+        // has_transition_tables of the named relation
+        || (cat.triggers(relid).iter()).any(|t| {
+            t.tgtype & (TRIGGER_TYPE_AFTER | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_AFTER | ev
+                && (t.tgoldtable.is_some() || t.tgnewtable.is_some())
+        })
+    {
+        return Ok(());
+    }
+    if children.is_empty() {
+        let mut p = &*plan;
+        while let Plan::Result {
+            child: Some(c),
+            qual,
+            ..
+        } = p
+            && qual.is_empty()
+        {
+            p = c;
+        }
+        if let Some(d) = direct_scan(cat, q, q.result_relation, relid, None, p)? {
+            *plan = d;
+        }
+        return Ok(());
+    }
+    // the Append, maybe under a Result computing the new values
+    let kids = match plan {
+        Plan::Append { children, .. } => children,
+        Plan::Result {
+            child: Some(c),
+            qual,
+            ..
+        } if qual.is_empty() => match &mut **c {
+            Plan::Append { children, .. } => children,
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    // the member's scan, under the projections computing its output
+    fn scan_of(p: &mut Plan, rti: usize) -> Option<&mut Plan> {
+        match p {
+            Plan::SeqScan { scanrelid, .. } if *scanrelid == rti => Some(p),
+            Plan::Result {
+                child: Some(c),
+                qual,
+                ..
+            } if qual.is_empty() => scan_of(c, rti),
+            Plan::Project { child, .. } => scan_of(child, rti),
+            _ => None,
+        }
+    }
+    for c in children.iter().filter(|c| c.rti != q.result_relation) {
+        let Some(k) = kids.iter_mut().find_map(|k| scan_of(k, c.rti)) else {
+            continue;
+        };
+        if let Some(d) = direct_scan(cat, q, c.rti, c.relid, Some(c), k)? {
+            *k = d;
+        }
+    }
+    Ok(())
+}
+
+/// `PlanDirectModify` of result relation `rti` (table `relid`; `member`:
+/// an inheritance member, the query's columns are the parent's) whose
+/// rows `p` reads: the direct modify scan replacing `p`.
+fn direct_scan(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    rti: usize,
+    relid: Oid,
+    member: Option<&crate::nodes::InhChild>,
+    p: &Plan,
+) -> Result<Option<Plan>> {
+    use parser::ast::{TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
+    let ev = crate::trigger::event_of(q.command_type);
+    if cat.rel(relid).is_none_or(|r| r.relkind != b'f')
         // has_row_triggers
         || (cat.triggers(relid).iter())
             .any(|t| t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev) == TRIGGER_TYPE_ROW | ev)
@@ -4868,17 +4953,7 @@ fn foreign_direct_plan(
     {
         return Ok(None);
     }
-    let _ = TRIGGER_TYPE_BEFORE;
-    let mut p = plan;
-    while let Plan::Result {
-        child: Some(c),
-        qual,
-        ..
-    } = p
-        && qual.is_empty()
-    {
-        p = c;
-    }
+    let parent = q.result_relation;
     // find_modifytable_subplan: the scan of the table, or a join of the
     // wrapper's (scanrelid 0) including it
     let (f, relids) = match p {
@@ -4892,7 +4967,7 @@ fn foreign_direct_plan(
         } if *scanrelid == rti && *srel == relid && qual.is_empty() => (f, None),
         Plan::ForeignRel {
             relids, qual, fdw, ..
-        } if relids.contains(&rti) && qual.is_empty() => (fdw, Some(relids)),
+        } if member.is_none() && relids.contains(&rti) && qual.is_empty() => (fdw, Some(relids)),
         _ => return Ok(None),
     };
     if f.operation.is_some() {
@@ -4916,20 +4991,31 @@ fn foreign_direct_plan(
         }
         None => None,
     };
-    let attrs = cat.columns(relid);
-    let set: Vec<(i16, &Expr)> = if q.command_type == CmdType::Update {
+    // (a member's columns: get_translated_update_targetlist)
+    let to_member = |a: i16| member.map_or(a, |c| inherit::child_attno(c, a));
+    let RteKind::Relation { relid: prel, .. } = q.rte(parent).kind else {
+        return Ok(None);
+    };
+    let attrs = cat.columns(prel);
+    let set: Vec<(i16, Expr)> = if q.command_type == CmdType::Update {
         (q.target_list.iter())
             .filter(|t| {
                 !t.resjunk
                     && !attrs
                         .get(t.resno as usize - 1)
                         .is_some_and(|a| a.attisdropped)
-                    && !matches!(&t.expr, Expr::Var(v) if v.varno == rti
+                    && !matches!(&t.expr, Expr::Var(v) if v.varno == parent
                         && v.varlevelsup == 0
                         && v.varattno == t.resno
                         && v.location.0 < 0)
             })
-            .map(|t| (t.resno, &t.expr))
+            .map(|t| {
+                let mut e = t.expr.clone();
+                if let Some(c) = member {
+                    inherit::translate(&mut e, parent, c);
+                }
+                (to_member(t.resno), e)
+            })
             .collect()
     } else {
         Vec::new()
@@ -4938,8 +5024,10 @@ fn foreign_direct_plan(
     for e in q.returning_list.iter().map(|t| &t.expr) {
         crate::nodes::walk_expr(e, 0, &mut |e, depth| {
             match e {
-                Expr::Var(v) if v.varno == rti && v.varlevelsup == depth => used.push(v.varattno),
-                Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == depth => used.push(0),
+                Expr::Var(v) if v.varno == parent && v.varlevelsup == depth => {
+                    used.push(to_member(v.varattno))
+                }
+                Expr::Row(r) if r.wholerow.0 == parent && r.wholerow.2 == depth => used.push(0),
                 _ => {}
             }
             true
@@ -4953,7 +5041,7 @@ fn foreign_direct_plan(
         relid,
         rti,
         operation: q.command_type,
-        set,
+        set: set.iter().map(|(a, e)| (*a, e)).collect(),
         returning: used,
         scan: &f.private,
         quals: &f.remote,
@@ -4985,11 +5073,17 @@ fn foreign_direct_plan(
             outer: None,
         }));
     }
+    // (a member keeps its output columns: its rows carry its tableoid up
+    // to the ModifyTable)
+    let cols = match (member, p) {
+        (Some(_), Plan::SeqScan { cols, .. }) => cols.clone(),
+        _ => Vec::new(),
+    };
     Ok(Some(Plan::SeqScan {
         parallel: 0,
         scanrelid: rti,
         relid,
-        cols: Vec::new(),
+        cols,
         qual: Vec::new(),
         sample: None,
         fdw: Some(Box::new(ForeignScan {

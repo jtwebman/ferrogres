@@ -734,6 +734,14 @@ pub(crate) fn current_of(cx: &exec::funcs::FnCx, a: &[Option<Datum>]) -> Result<
     let arg = |i: usize| a[i].as_ref().unwrap();
     let name = String::from_utf8_lossy(arg(0).as_bytes()).into_owned();
     let row = (arg(3).as_oid(), tid_of(arg(2)));
+    // matches execExprInterp.c ExecEvalCurrentOfExpr: a foreign table's
+    // scan checks it, not a TID scan
+    if cx.io.cat.rel(row.0).is_some_and(|r| r.relkind == b'f') {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "WHERE CURRENT OF is not supported for this table type"
+        ));
+    }
     let cur = current_of_tid(cx.io, &name, arg(1).as_oid())?;
     Ok(Some(Datum::from_bool(cur == Some(row))))
 }

@@ -1208,6 +1208,9 @@ struct Mt<'c, 'p> {
     /// foreign partition's wrapper sends it back:
     /// postgresBeginForeignInsert's ri_WithCheckOptions, ri_returningList).
     want_returning: bool,
+    /// The foreign members a direct modify scan changes
+    /// (`ri_usesFdwDirectModify`).
+    direct: Vec<storage::Oid>,
     /// The foreign result relations' wrapper state (`ri_FdwState`).
     fdw: std::collections::HashMap<storage::Oid, Box<dyn crate::fdw::ForeignModifyState>>,
     /// A foreign UPDATE/DELETE's old row: its remote ctid, and the whole
@@ -1524,6 +1527,7 @@ fn start_rows<'c, 'p>(
             fdw: Default::default(),
             fdw_old: None,
             want_returning: !returning.is_empty() || !wcos.is_empty(),
+            direct: Vec::new(),
         };
         let key = super::instr::key(plan);
         let (n, rows) = run_merge(
@@ -1667,11 +1671,13 @@ fn start_rows<'c, 'p>(
         fdw: Default::default(),
         fdw_old: None,
         want_returning: !returning.is_empty() || !wcos.is_empty(),
+        direct: Vec::new(),
     };
     let mut mt = mt;
-    // ExecInitModifyTable: BeginForeignModify of the foreign result relations
-    let direct = crate::fdw::is_direct(child);
-    for (oid, private) in fdw_modify.iter().filter(|_| !direct) {
+    // ExecInitModifyTable: BeginForeignModify of the foreign result
+    // relations not modified directly
+    crate::fdw::direct_members(child, &mut mt.direct);
+    for (oid, private) in fdw_modify.iter().filter(|f| !mt.direct.contains(&f.0)) {
         crate::fdw::check_restricted(cx, *oid)?;
         mt.fdw.insert(
             *oid,
@@ -1831,90 +1837,112 @@ impl<'c> Plain<'c, '_> {
             cx.check_cancel()?;
             cx.epq.latest.set(None);
             let mut copies = Vec::new();
-            let written = loop {
-                let mut extra_row = Row::new();
-                let (row, old, tableoid) = match operation {
-                    CmdType::Insert => {
-                        let mut row: Row = vec![None; attrs.len()];
-                        for (v, &n) in input.into_iter().zip(attnums) {
-                            row[n as usize - 1] = v;
-                        }
-                        (row, None, *relid)
-                    }
-                    _ => {
-                        let mut row = input;
-                        extra_row = row[rl.extras..rl.extras + nextras].to_vec();
-                        copies = (epq_marks.iter())
-                            .map(|&(r, i, copy)| (r, row[rl.marks + i].clone(), copy))
-                            .collect();
-                        let ctid = row[rl.rowid].take().expect("ctid");
-                        let tableoid = match rl.tableoid.filter(|_| !children.is_empty()) {
-                            Some(i) => row[i].as_ref().expect("tableoid").as_oid(),
-                            None => *relid,
-                        };
-                        let foreign = cat_foreign(cx, tableoid);
-                        let whole = match (foreign, rl.wholerow) {
-                            (true, Some(i)) => row[i].take(),
-                            _ => None,
-                        };
-                        row.truncate(attnums.len());
-                        let tid = tid_of(&ctid);
-                        if foreign {
-                            // a foreign table's old row: the remote ctid, and
-                            // the whole row for its triggers
-                            // (an inheritance member's whole row is its own;
-                            // the new row starts as its columns of the parent's)
-                            let old = match whole {
-                                Some(w) => Some(super::record::deform_io(&cx.io, &w)?.vals),
-                                None => None,
-                            };
-                            let member = (mt.others.iter().find(|o| o.0 == tableoid))
-                                .and_then(|o| o.1.map.as_deref());
-                            let mut new = match (&old, member) {
-                                (Some(o), Some(map)) => to_root(map, o),
-                                (Some(o), None) => o.clone(),
-                                (None, _) => vec![None; attrs.len()],
-                            };
-                            for (v, &a) in row.into_iter().zip(attnums) {
-                                new[a as usize - 1] = v;
+            let toid = (rl.tableoid)
+                .filter(|_| !mt.direct.is_empty())
+                .and_then(|i| input[i].as_ref().map(|d| d.as_oid()));
+            let written = if let Some(toid) = toid.filter(|t| mt.direct.contains(t)) {
+                // a row a direct modify scan changed: RETURNING reads the
+                // row the wrapper sent (ExecModifyTable,
+                // ri_usesFdwDirectModify)
+                let sent = cx.direct_row.take().unwrap_or_default();
+                let mut r = match (mt.others.iter().find(|o| o.0 == toid))
+                    .and_then(|o| o.1.map.as_deref())
+                {
+                    Some(map) => to_root(map, &sent),
+                    None => sent,
+                };
+                r.resize(attrs.len(), None);
+                let extra_row = input[rl.extras..rl.extras + nextras].to_vec();
+                ((r, (u32::MAX, 0), toid), extra_row)
+            } else {
+                loop {
+                    let mut extra_row = Row::new();
+                    let (row, old, tableoid) = match operation {
+                        CmdType::Insert => {
+                            let mut row: Row = vec![None; attrs.len()];
+                            for (v, &n) in input.into_iter().zip(attnums) {
+                                row[n as usize - 1] = v;
                             }
-                            mt.fdw_old = Some((ctid, old));
-                            (new, Some(tid), tableoid)
-                        } else {
-                            // The old row, with the new values over it (UPDATE), or
-                            // for RETURNING (DELETE).
-                            let row = if *operation == CmdType::Update || !ret.is_empty() {
-                                let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
-                                    continue 'rows;
+                            (row, None, *relid)
+                        }
+                        _ => {
+                            let mut row = input;
+                            extra_row = row[rl.extras..rl.extras + nextras].to_vec();
+                            copies = (epq_marks.iter())
+                                .map(|&(r, i, copy)| (r, row[rl.marks + i].clone(), copy))
+                                .collect();
+                            let ctid = row[rl.rowid].take().expect("ctid");
+                            let tableoid = match rl.tableoid.filter(|_| !children.is_empty()) {
+                                Some(i) => row[i].as_ref().expect("tableoid").as_oid(),
+                                None => *relid,
+                            };
+                            let foreign = cat_foreign(cx, tableoid);
+                            let whole = match (foreign, rl.wholerow) {
+                                (true, Some(i)) => row[i].take(),
+                                _ => None,
+                            };
+                            row.truncate(attnums.len());
+                            let tid = tid_of(&ctid);
+                            if foreign {
+                                // a foreign table's old row: the remote ctid, and
+                                // the whole row for its triggers
+                                // (an inheritance member's whole row is its own;
+                                // the new row starts as its columns of the parent's)
+                                let old = match whole {
+                                    Some(w) => Some(super::record::deform_io(&cx.io, &w)?.vals),
+                                    None => None,
+                                };
+                                let member = (mt.others.iter().find(|o| o.0 == tableoid))
+                                    .and_then(|o| o.1.map.as_deref());
+                                let mut new = match (&old, member) {
+                                    (Some(o), Some(map)) => to_root(map, o),
+                                    (Some(o), None) => o.clone(),
+                                    (None, _) => vec![None; attrs.len()],
                                 };
                                 for (v, &a) in row.into_iter().zip(attnums) {
-                                    old[a as usize - 1] = v;
+                                    new[a as usize - 1] = v;
                                 }
-                                old
+                                mt.fdw_old = Some((ctid, old));
+                                (new, Some(tid), tableoid)
                             } else {
-                                row
-                            };
-                            (row, Some(tid), tableoid)
+                                // The old row, with the new values over it (UPDATE), or
+                                // for RETURNING (DELETE).
+                                let row = if *operation == CmdType::Update || !ret.is_empty() {
+                                    let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
+                                        continue 'rows;
+                                    };
+                                    for (v, &a) in row.into_iter().zip(attnums) {
+                                        old[a as usize - 1] = v;
+                                    }
+                                    old
+                                } else {
+                                    row
+                                };
+                                (row, Some(tid), tableoid)
+                            }
                         }
+                    };
+                    if let Some(w) =
+                        mt.write(cx, *operation, row, old, tableoid, assigned, updated)?
+                    {
+                        break (w, extra_row);
                     }
-                };
-                if let Some(w) = mt.write(cx, *operation, row, old, tableoid, assigned, updated)? {
-                    break (w, extra_row);
+                    let Some(ntid) = mt.epq_tid.take() else {
+                        continue 'rows;
+                    };
+                    // EvalPlanQual (execMain.c): the plan's row again, with the newest
+                    // version of the target row in place of the old one; none if it
+                    // no longer qualifies.
+                    let target_rti = (result_rtis.iter().rev())
+                        .find(|r| r.0 == tableoid)
+                        .map_or(*rti, |r| r.1);
+                    let Some(r) = epq_row(cx, child, result_rtis, target_rti, ntid, &copies)?
+                    else {
+                        continue 'rows;
+                    };
+                    cx.epq.latest.set(Some((tableoid, ntid)));
+                    input = r;
                 }
-                let Some(ntid) = mt.epq_tid.take() else {
-                    continue 'rows;
-                };
-                // EvalPlanQual (execMain.c): the plan's row again, with the newest
-                // version of the target row in place of the old one; none if it
-                // no longer qualifies.
-                let target_rti = (result_rtis.iter().rev())
-                    .find(|r| r.0 == tableoid)
-                    .map_or(*rti, |r| r.1);
-                let Some(r) = epq_row(cx, child, result_rtis, target_rti, ntid, &copies)? else {
-                    continue 'rows;
-                };
-                cx.epq.latest.set(Some((tableoid, ntid)));
-                input = r;
             };
             cx.epq.latest.set(None);
             let ((mut r, tid, toid), extra_row) = written;
@@ -2802,7 +2830,9 @@ impl<'c> Mt<'c, '_> {
             let (leaf, mut lrow) = self.router.as_ref().unwrap().route(cx, &root_row)?;
             // ExecCrossPartitionUpdate: not into a foreign table this UPDATE
             // is changing itself
-            if cat_foreign(cx, leaf) && self.fdw.contains_key(&leaf) {
+            if cat_foreign(cx, leaf)
+                && (self.fdw.contains_key(&leaf) || self.direct.contains(&leaf))
+            {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "cannot route tuples into foreign table to be updated \"%s\"",
@@ -2836,16 +2866,19 @@ impl<'c> Mt<'c, '_> {
                     .map_err(|e| in_root(cx, e, attrs, &rr))?;
             }
             let ntid = if dt.rel.relkind == b'f' {
-                // ExecForeignInsert (BeginForeignInsert for the partition)
+                // ExecForeignInsert (BeginForeignInsert for the partition);
+                // RETURNING reads the row the wrapper sends back
+                let ret = self.want_returning;
                 let state = match self.fdw.entry(leaf) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(crate::fdw::begin_insert(cx, leaf)?)
+                        e.insert(crate::fdw::begin_insert(cx, leaf, ret)?)
                     }
                 };
-                if state.exec(cx, CmdType::Insert, None, &lrow)?.is_none() {
+                let Some(sent) = state.exec(cx, CmdType::Insert, None, &lrow)? else {
                     return Ok(None);
-                }
+                };
+                lrow = sent;
                 INVALID_TID
             } else {
                 let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
@@ -3242,9 +3275,12 @@ impl<'c> Mt<'c, '_> {
                 } else {
                     Vec::new()
                 },
-                do_nothing: self
-                    .conflict
-                    .as_ref()
+                do_nothing: (self.conflict.as_ref())
+                    .or(self
+                        .leaf_conflicts
+                        .iter()
+                        .find(|l| l.0 == toid)
+                        .map(|l| &l.1))
                     .is_some_and(|c| c.plan.action == OnConflictKind::Nothing),
                 plain: !self.want_returning,
             };
