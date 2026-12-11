@@ -3837,7 +3837,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: no catalog::record / query::exec::record use in plpgsql; record/trigger stock tests green.
 
 ### P8-11l plpgsql transaction control through Cx (P8-11h step 4)
-- status: todo (P8-11j moved subxacts/COMMIT/ROLLBACK already; left: cancel check via check_for_interrupts, Estate::new's old-runner use (catalog, nonatomic/readonly_func, GUC options))
+- status: doing (p8-11k, together) (P8-11j moved subxacts/COMMIT/ROLLBACK already; left: cancel check via check_for_interrupts, Estate::new's old-runner use (catalog, nonatomic/readonly_func, GUC options))
 - deps: P8-11j
 - owns: crates/plpgsql
 - do: Cx::atomic/end_transaction/cursor_pin, begin/commit/rollback_subxact, check_for_interrupts instead of the cancel flag.
