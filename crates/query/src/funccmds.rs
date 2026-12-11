@@ -877,14 +877,29 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn deform(&self, d: &ext::Datum) -> ext::Result<ext::Record> {
-        use catalog::record::{RowDesc, deform_with, lookup_rowtype};
+        use catalog::record::{Mismatch, RowDesc, deform_mode, lookup_rowtype};
         self.ctx(self.lookup(|io| {
+            // the row type as the session's catalogs have it now, like
+            // `deform_io`: a datum made before an ALTER TYPE earlier in the
+            // statement must fail the version check (rowtypes_alter)
+            let now = io.current_catalog();
+            let cat = now.as_deref().unwrap_or(io.cat);
+            let mode = io.env.as_ref().map_or(Mismatch::Error, |env| {
+                Mismatch::from_guc(env.guc.guc().get("composite_type_mismatch").as_deref())
+            });
             let versions = std::cell::RefCell::new(Vec::new());
-            let r = deform_with(&ext::host::host_datum(d.clone()), &|t, m| {
-                let rd = lookup_rowtype(io.cat, t, m)?;
-                versions.replace(rd.versions.clone());
-                Ok(rd)
-            })?;
+            let (r, warning) = deform_mode(
+                &ext::host::host_datum(d.clone()),
+                &|t, m| {
+                    let rd = lookup_rowtype(cat, t, m)?;
+                    versions.replace(rd.versions.clone());
+                    Ok(rd)
+                },
+                mode,
+            )?;
+            if let (Some(w), Some(env)) = (warning, io.env.as_ref()) {
+                env.session.notices.borrow_mut().push(w);
+            }
             let cols = self.columns(io, r.typid, &r.desc);
             let vals = ext::host::opt_datums(&r.vals);
             let desc = RowDesc {
