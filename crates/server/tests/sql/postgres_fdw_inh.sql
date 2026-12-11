@@ -272,5 +272,28 @@ prepare upd(int) as update utrtest set b = b || '?' where a = $1 returning table
 explain (verbose, costs off) execute upd(1);
 execute upd(1);
 select tableoid::regclass, * from utrtest order by 2, 3;
+-- a row routed into a foreign partition: RETURNING reads the remote's row
+create function br_ins() returns trigger language plpgsql as $$ begin new.b := new.b || ' triggered !'; return new; end $$;
+create trigger loct_br_insert_trigger before insert on loct for each row execute procedure br_ins();
+delete from utrtest;
+insert into utrtest values (2, 'qux');
+update utrtest set a = 1 where a = 2 returning *;
 drop table utrtest;
 drop table loct;
+-- ON CONFLICT DO NOTHING routed into a foreign partition
+create table itrtest (a int, b text) partition by list (a);
+create table iloct (a int, b text);
+create foreign table iremp (a int, b text) server loopback options (table_name 'iloct');
+alter table itrtest attach partition iremp for values in (1);
+create unique index iloct_idx on iloct (a);
+insert into itrtest values (1, 'foo') on conflict do nothing returning *;
+insert into itrtest values (1, 'foo') on conflict do nothing returning *;
+drop table itrtest;
+drop table iloct;
+-- WHERE CURRENT OF reaching a foreign member's scan
+insert into bar2 values (70, 1, 1);
+begin;
+declare c cursor for select * from bar where f1 = 70;
+fetch from c;
+update bar set f2 = null where current of c;
+rollback;

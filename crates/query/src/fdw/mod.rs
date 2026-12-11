@@ -553,8 +553,13 @@ pub(crate) fn direct_others(
 }
 
 /// `BeginForeignInsert` (COPY and tuple routing): the wrapper's state for
-/// inserting into foreign table `relid`.
-pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignModifyState>> {
+/// inserting into foreign table `relid`; with `returning`, the wrapper
+/// sends the inserted row back (`ri_returningList`).
+pub(crate) fn begin_insert(
+    cx: &ExecCx,
+    relid: Oid,
+    returning: bool,
+) -> Result<Box<dyn ForeignModifyState>> {
     let cat = cx.io.cat;
     let r = routine_by_relid(cat, relid)?;
     let m = ModifyRel {
@@ -562,9 +567,9 @@ pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignMod
         relid,
         operation: CmdType::Insert,
         updated: Vec::new(),
-        returning: Vec::new(),
+        returning: if returning { vec![0] } else { Vec::new() },
         do_nothing: false,
-        plain: true,
+        plain: !returning,
     };
     match r.plan_modify(&m)? {
         Some(private) => r.begin_modify(cx, relid, CmdType::Insert, &private),

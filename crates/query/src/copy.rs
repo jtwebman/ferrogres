@@ -2211,7 +2211,7 @@ fn copy_from(
         false => None,
     };
     let mut fdw = match foreign {
-        true => Some(crate::fdw::begin_insert(&ecx, relid)?),
+        true => Some(crate::fdw::begin_insert(&ecx, relid, false)?),
         false => None,
     };
     let mut leaves: Vec<(storage::Oid, LeafRel)> = Vec::new();
@@ -2685,7 +2685,7 @@ impl<'c> LeafRel<'c> {
             trigs: crate::trigger::RelTriggers::load(cx, relid)?,
             map: crate::plan::inherit::translation(cat, root, relid)?,
             fdw: match foreign {
-                true => Some(crate::fdw::begin_insert(cx, relid)?),
+                true => Some(crate::fdw::begin_insert(cx, relid, false)?),
                 false => None,
             },
         })

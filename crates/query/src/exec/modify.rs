@@ -2866,16 +2866,19 @@ impl<'c> Mt<'c, '_> {
                     .map_err(|e| in_root(cx, e, attrs, &rr))?;
             }
             let ntid = if dt.rel.relkind == b'f' {
-                // ExecForeignInsert (BeginForeignInsert for the partition)
+                // ExecForeignInsert (BeginForeignInsert for the partition);
+                // RETURNING reads the row the wrapper sends back
+                let ret = self.want_returning;
                 let state = match self.fdw.entry(leaf) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(crate::fdw::begin_insert(cx, leaf)?)
+                        e.insert(crate::fdw::begin_insert(cx, leaf, ret)?)
                     }
                 };
-                if state.exec(cx, CmdType::Insert, None, &lrow)?.is_none() {
+                let Some(sent) = state.exec(cx, CmdType::Insert, None, &lrow)? else {
                     return Ok(None);
-                }
+                };
+                lrow = sent;
                 INVALID_TID
             } else {
                 let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
@@ -3272,9 +3275,12 @@ impl<'c> Mt<'c, '_> {
                 } else {
                     Vec::new()
                 },
-                do_nothing: self
-                    .conflict
-                    .as_ref()
+                do_nothing: (self.conflict.as_ref())
+                    .or(self
+                        .leaf_conflicts
+                        .iter()
+                        .find(|l| l.0 == toid)
+                        .map(|l| &l.1))
                     .is_some_and(|c| c.plan.action == OnConflictKind::Nothing),
                 plain: !self.want_returning,
             };
