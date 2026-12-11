@@ -1132,7 +1132,6 @@ impl Routine {
             returning: &m.returning,
             do_nothing: m.do_nothing,
             plain: m.plain,
-            old_row: m.old_row,
         };
         with_plan_cx(m.cat, None, |cx| host_result(self.0.plan_modify(cx, &mr)))
     }

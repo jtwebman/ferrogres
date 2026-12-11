@@ -4777,7 +4777,6 @@ fn foreign_modify_plans(
                 .as_ref()
                 .is_some_and(|oc| oc.action == OnConflictKind::Nothing),
             plain: q.returning_list.is_empty() && q.with_check_options.is_empty(),
-            old_row: map.is_none(),
         };
         if let Some(p) = crate::fdw::routine_by_relid(cat, oid)?.plan_modify(&m)? {
             out.push((oid, p));
@@ -8689,11 +8688,21 @@ impl Planner<'_, '_> {
             let keep: Vec<usize> = (0..out.len())
                 .filter(|&i| !self.scan_only.contains(&(rti, out[i])))
                 .collect();
+            // (the target's `wholerow`: the member's own whole row, or
+            // NULL::record; adjust_appendrel_attrs of a ROWID_VAR)
+            let rowid = (rti == self.q.result_relation)
+                .then(|| inherit::rowid_attno(self.q))
+                .flatten();
             let children = (children.iter().zip(members))
                 .map(|(c, ic)| (c, self.member(rti, c).unwrap_or(ic)))
                 .map(|(c, ic)| Plan::Result {
-                    tlist: (keep.iter().map(|&i| &tlist[i]))
-                        .map(|e| {
+                    tlist: (keep.iter().map(|&i| (out[i], &tlist[i])))
+                        .map(|(a, e)| {
+                            if Some(a) == rowid
+                                && inherit::rowid_wholerow(self.cat, self.q.command_type, ic.relid)
+                            {
+                                return foreign_copy_mark(self.cat, ic.relid, ic.rti);
+                            }
                             let mut e = e.clone();
                             inherit::translate(&mut e, rti, ic);
                             e

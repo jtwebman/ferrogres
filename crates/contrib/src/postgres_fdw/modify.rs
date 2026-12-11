@@ -53,11 +53,7 @@ pub(super) fn plan(cx: &dyn Cx, m: &fdw::ModifyRel) -> Vec<String> {
     let dcx = Ctx::new(cx, t, &[]);
     let target: Vec<i16> = match m.operation {
         Operation::Insert => deparse::live_columns(t),
-        // (only with the old row: else its unchanged columns would be
-        // written as NULLs)
-        Operation::Update if m.old_row && has_row_trigger(t, true, UPDATE) => {
-            deparse::live_columns(t)
-        }
+        Operation::Update if has_row_trigger(t, true, UPDATE) => deparse::live_columns(t),
         Operation::Update => m.updated.to_vec(),
         Operation::Delete => Vec::new(),
     };

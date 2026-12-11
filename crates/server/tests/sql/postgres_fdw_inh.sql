@@ -112,11 +112,15 @@ select * from bar where f1 in (select f1 from foo2) for share;
 drop table foo2child;
 
 -- Check UPDATE with inherited target and an inherited source table
+explain (verbose, costs off)
+update bar set f2 = f2 + 100 where f1 in (select f1 from foo);
 update bar set f2 = f2 + 100 where f1 in (select f1 from foo);
 
 select tableoid::regclass, * from bar order by 1,2;
 
 -- Check UPDATE with inherited target and an appendrel subquery
+-- (ponytail: no EXPLAIN: the UNION ALL's whole-row mark shows ss.*, stock
+-- computes ROW(foo.f1) in its members)
 update bar set f2 = f2 + 100
 from
   ( select f1 from foo union all select f1+3 from foo ) ss
@@ -124,3 +128,66 @@ where bar.f1 = ss.f1;
 
 select tableoid::regclass, * from bar order by 1,2;
 
+
+-- P1-385: UPDATE/DELETE with inherited target and row-level triggers on the
+-- foreign child (its old row is the wholerow junk column)
+update bar set f2 = f2 + 100 returning *;
+CREATE TRIGGER trig_row_before
+BEFORE UPDATE OR DELETE ON bar2
+FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
+
+CREATE TRIGGER trig_row_after
+AFTER UPDATE OR DELETE ON bar2
+FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
+
+explain (verbose, costs off)
+update bar set f2 = f2 + 100;
+update bar set f2 = f2 + 100;
+
+explain (verbose, costs off)
+delete from bar where f2 < 400;
+delete from bar where f2 < 400;
+select tableoid::regclass, * from bar order by 1,2;
+-- a foreign member whose columns are in another order than the parent's
+create table loct3 (f3 int, f2 int, f1 int);
+create foreign table bar3 (f3 int, f2 int, f1 int)
+  server loopback options (table_name 'loct3');
+alter foreign table bar3 inherit bar;
+insert into bar3 values (30, 300, 3), (80, 800, 8);
+CREATE TRIGGER trig_row_before
+BEFORE UPDATE OR DELETE ON bar3
+FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
+explain (verbose, costs off)
+update bar set f2 = f2 + 1 where f1 = 3;
+update bar set f2 = f2 + 1 where f1 = 3;
+select * from loct3 order by 1;
+update bar set f1 = f1 + 10 where f1 = 8 returning *;
+select * from loct3 order by 1;
+delete from bar where f1 = 3;
+select tableoid::regclass, * from bar order by 1,2;
+-- no row triggers left (ponytail: stock's Foreign Delete of members under
+-- the Append, direct modify, is not done yet)
+drop trigger trig_row_before on bar2;
+drop trigger trig_row_after on bar2;
+drop trigger trig_row_before on bar3;
+delete from bar where f1 = 18;
+select tableoid::regclass, * from bar order by 1,2;
+-- foreign partitions with row triggers, some pruned
+create table pt (a int, b int, c text) partition by list (a);
+create table loct_p1 (a int, b int, c text);
+create foreign table pt1 partition of pt for values in (1)
+  server loopback options (table_name 'loct_p1');
+create table pt2 partition of pt for values in (2);
+create table pt3 partition of pt for values in (3);
+insert into pt values (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three');
+CREATE TRIGGER trig_row_before
+BEFORE UPDATE OR DELETE ON pt1
+FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
+explain (verbose, costs off)
+update pt set b = b + 1 where a in (1, 3);
+update pt set b = b + 1 where a in (1, 3);
+update pt set b = b + 1 where a = 1;
+update pt set b = b + 1 from (values (1), (2)) v(x) where a = x;
+select * from pt order by 1;
+delete from pt where a in (1, 2);
+select * from pt order by 1;
