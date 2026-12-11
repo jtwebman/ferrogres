@@ -690,6 +690,24 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_bool(false)))
         }),
         // signalfuncs.c
+        "pg_reload_conf" => Scalar(|cx, _| {
+            let env = cx.env()?;
+            if env
+                .session
+                .signal
+                .as_ref()
+                .is_some_and(|f| f(0, crate::Sig::Reload))
+            {
+                return Ok(Some(Datum::from_bool(true)));
+            }
+            env.session.notices.borrow_mut().push(errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "failed to send signal to postmaster: %m",
+                "No such process"
+            ));
+            Ok(Some(Datum::from_bool(false)))
+        }),
         "pg_cancel_backend" => Scalar(|cx, a| {
             let pid = a[0].as_ref().unwrap().as_i32();
             match signal_backend(cx, pid, crate::Sig::Cancel)? {

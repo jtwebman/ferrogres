@@ -265,6 +265,7 @@ pub struct Fixed {
     pub slru_reset: [i64; 8],
     /// `blks_zeroed` of each SLRU the sessions flushed.
     pub slru_zeroed: [i64; 8],
+    pub ckpt_timed: i64,
     pub ckpt_requested: i64,
     pub ckpt_performed: i64,
     /// Block hits and reads the sessions flushed (since the last reset).
@@ -282,6 +283,7 @@ impl Default for Fixed {
             reset: [t; 7],
             slru_reset: [t; 8],
             slru_zeroed: [0; 8],
+            ckpt_timed: 0,
             ckpt_requested: 0,
             ckpt_performed: 0,
             hits: 0,
@@ -529,7 +531,7 @@ impl StatsHub {
             }
             f.reset[i] = ts;
             match *k {
-                "checkpointer" => (f.ckpt_requested, f.ckpt_performed) = (0, 0),
+                "checkpointer" => (f.ckpt_timed, f.ckpt_requested, f.ckpt_performed) = (0, 0, 0),
                 "io" => {
                     f.hits = 0;
                     f.reads = 0;
@@ -570,6 +572,13 @@ impl StatsHub {
     pub fn count_checkpoint(&self) {
         let mut s = self.store();
         s.fixed.ckpt_requested += 1;
+        s.fixed.ckpt_performed += 1;
+    }
+
+    /// The checkpointer's `checkpoint_timeout` checkpoint was performed.
+    pub fn count_timed_checkpoint(&self) {
+        let mut s = self.store();
+        s.fixed.ckpt_timed += 1;
         s.fixed.ckpt_performed += 1;
     }
 

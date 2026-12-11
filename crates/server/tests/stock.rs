@@ -3594,7 +3594,7 @@ fn function_rows() {
     });
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(st.success());
@@ -4019,7 +4019,7 @@ fn databases_in_use() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
-/// Writes through ferrogres, a fast shutdown (SIGTERM), then stock opens the
+/// Writes through ferrogres, a fast shutdown (SIGINT), then stock opens the
 /// same folder and reads the committed rows.
 #[test]
 fn stock_reads_our_folder() {
@@ -4066,7 +4066,7 @@ fn stock_reads_our_folder() {
     assert!(!out.contains("ERROR"), "{out}");
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(st.success());
@@ -4168,12 +4168,12 @@ fn catalog_indexes() {
     );
 }
 
-/// Stop ferrogres (SIGTERM: a clean shutdown) and start stock on its
+/// Stop ferrogres (SIGINT: a clean shutdown) and start stock on its
 /// folder.
 fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(st.success());
@@ -10691,12 +10691,12 @@ fn waldump(bin: &Path, data: &Path, start: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Stop a server cleanly (ours: SIGTERM; stock: pg_ctl stop -m fast).
+/// Stop a server cleanly (ours: SIGINT; stock: pg_ctl stop -m fast).
 fn stop(bin: &Path, s: &mut Server) {
     match s.child.take() {
         Some(mut c) => {
             let st = Command::new("kill")
-                .args(["-TERM", &c.id().to_string()])
+                .args(["-INT", &c.id().to_string()])
                 .status()
                 .unwrap();
             assert!(st.success());
@@ -16617,6 +16617,279 @@ fn notice_before_lock_wait() {
             "statement ended before the lock was released"
         );
     }
+}
+
+/// Starts a stopped server on its folder with no -p/-k/-h: the listen
+/// settings come from postgresql.conf. Waits for `sock` (a socket file)
+/// to appear. Logs to `dir/log` (stock) or `dir/ferro.log` (ours).
+fn start_from_conf(bin: &Path, s: &mut Server, stock: bool, sock: &Path) {
+    if stock {
+        let st = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(s.dir.join("data"))
+            .args(["-w", "-l"])
+            .arg(s.dir.join("log"))
+            .arg("start")
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        return;
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(s.dir.join("ferro.log"))
+        .unwrap();
+    s.child = Some(
+        Command::new(env!("CARGO_BIN_EXE_ferrogres"))
+            .arg("-D")
+            .arg(s.dir.join("data"))
+            .args(["-c", "ferrogres.allow_classical_crypto=on"])
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !sock.exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `pg_ctl stop -m mode` on either server (ours writes postmaster.pid
+/// like stock); whether pg_ctl succeeded.
+fn pg_ctl_stop(bin: &Path, s: &mut Server, mode: &str) -> bool {
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(s.dir.join("data"))
+        .args(["-m", mode, "-w", "stop"])
+        .output()
+        .unwrap();
+    if let Some(mut c) = s.child.take() {
+        c.wait().unwrap();
+    }
+    st.status.success()
+}
+
+/// The server log's lines after byte `from` that contain one of `keys`,
+/// from the severity on (stock's lines carry a timestamp and pid first),
+/// `dir` masked.
+fn log_lines(log: &Path, from: usize, dir: &Path, keys: &[&str]) -> String {
+    let t = std::fs::read_to_string(log).unwrap_or_default();
+    let t = t.get(from..).unwrap_or_default();
+    let dir = dir.display().to_string();
+    t.lines()
+        .filter(|l| keys.iter().any(|k| l.contains(k)))
+        .map(|l| {
+            let l = l.find("LOG:  ").map_or(l, |i| &l[i..]);
+            format!("{}\n", l.replace(&dir, "DIR"))
+        })
+        .collect()
+}
+
+/// P9-22: unix_socket_directories (two of them), port and
+/// unix_socket_permissions from postgresql.conf, no command line: both
+/// sockets accept connections, with the mode asked for.
+#[test]
+fn socket_dirs_from_config() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        assert!(pg_ctl_stop(&bin, s, "fast"));
+        let (a, b) = (s.dir.join("a"), s.dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let path = s.dir.join("data/postgresql.conf");
+        let conf = std::fs::read_to_string(&path).unwrap()
+            + &format!(
+                "port = {}\nlisten_addresses = ''\n\
+                 unix_socket_directories = '{}, {}'\nunix_socket_permissions = 0700\n",
+                s.port,
+                a.display(),
+                b.display()
+            );
+        std::fs::write(&path, conf).unwrap();
+        let port = s.port;
+        let sock = |d: &Path| d.join(format!(".s.PGSQL.{port}"));
+        start_from_conf(&bin, s, is_stock, &sock(&b));
+        let mut out = String::new();
+        for d in [&a, &b] {
+            let mode = std::fs::metadata(sock(d)).unwrap().permissions().mode() & 0o777;
+            let o = Command::new(bin.join("psql"))
+                .args(["-X", "-At", "-h"])
+                .arg(d)
+                .args([
+                    "-p",
+                    &s.port.to_string(),
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                ])
+                .args(["-c", "select 1"])
+                .output()
+                .unwrap();
+            out += &format!("{mode:o} {}", String::from_utf8_lossy(&o.stdout));
+            out += &String::from_utf8_lossy(&o.stderr);
+        }
+        outs.push(out);
+    }
+    assert_eq!(outs[0], "700 1\n700 1\n");
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// P9-18: a sighup setting edited in postgresql.conf and pg_reload_conf()
+/// reach an existing session at its next command; a postmaster setting
+/// is logged as needing a restart and shows pending_restart, and
+/// pg_file_settings shows it as not applied.
+#[test]
+fn config_reload() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(&bin, s, is_stock, "");
+        let from = std::fs::read_to_string(&log).unwrap_or_default().len();
+        let path = s.dir.join("data/postgresql.conf");
+        // edited before the session starts, applied by the reload
+        let conf = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, conf + "work_mem = '8MB'\nshared_buffers = 64MB\n").unwrap();
+        let mut out = s.psql(&[
+            "-At",
+            "-c",
+            "show work_mem",
+            "-c",
+            "select pg_reload_conf()",
+            "-c",
+            "select pg_sleep(1)",
+            "-c",
+            "show work_mem",
+            "-c",
+            "select name, pending_restart from pg_settings \
+             where name in ('work_mem', 'shared_buffers') order by 1",
+            "-c",
+            "select sourceline, seqno, name, setting, applied, error from pg_file_settings",
+        ]);
+        wait_log(&log, "contains errors", 10);
+        out += &log_lines(
+            &log,
+            from,
+            &s.dir,
+            &["SIGHUP", "parameter \"", "contains errors"],
+        );
+        outs.push(out);
+    }
+    assert!(outs[0].contains("8MB"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// P9-18: pg_ctl stop -m smart waits for the clients (new ones are
+/// refused meanwhile), fast ends their sessions, immediate skips the
+/// shutdown checkpoint (the next start recovers, committed rows kept).
+#[test]
+fn shutdown_modes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    let active = "select count(*) from pg_stat_activity \
+                  where query like 'select pg_sleep(%' and state = 'active'";
+    let sleeper = |s: &Server, secs: &str| {
+        Command::new(bin.join("psql"))
+            .args(["-X", "-At", "-h"])
+            .arg(&s.dir)
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+            ])
+            .args(["-c", &format!("select pg_sleep({secs}), 'slept'")])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let output = |c: Child| {
+        let o = c.wait_with_output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+    };
+    let start = |s: &mut Server, stock: bool| {
+        if stock {
+            return restart(&bin, s, true);
+        }
+        let _ = std::fs::remove_file(s.socket());
+        s.child = Some(spawn_ours(s));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(&bin, s, is_stock, "");
+        let from = std::fs::read_to_string(&log).unwrap_or_default().len();
+        // smart: the running client finishes; a new one is refused
+        let sl = sleeper(s, "2");
+        let mut out = poll(s, active, "1", 10);
+        let ctl = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(s.dir.join("data"))
+            .args(["-m", "smart", "-w", "stop"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        out += &poll(s, "select 1", "shutting down", 10);
+        out += &output(sl);
+        let ctl = ctl.wait_with_output().unwrap();
+        out += &format!("smart stopped: {}\n", ctl.status.success());
+        if let Some(mut c) = s.child.take() {
+            c.wait().unwrap();
+        }
+        // fast: the running client's session ends
+        start(s, is_stock);
+        let sl = sleeper(s, "60");
+        out += &poll(s, active, "1", 10);
+        out += &format!("fast stopped: {}\n", pg_ctl_stop(&bin, s, "fast"));
+        out += &output(sl);
+        // immediate: no shutdown checkpoint; the commit survives
+        start(s, is_stock);
+        out += &s.psql(&[
+            "-c",
+            "create table sd (a int)",
+            "-c",
+            "insert into sd values (1)",
+        ]);
+        out += &format!("immediate stopped: {}\n", pg_ctl_stop(&bin, s, "immediate"));
+        start(s, is_stock);
+        out += &s.psql(&["-At", "-c", "select a from sd"]);
+        let keys = [
+            "shutdown request",
+            "aborting any active",
+            "is shut down",
+            "not properly shut down",
+        ];
+        out += &log_lines(&log, from, &s.dir, &keys);
+        outs.push(out);
+    }
+    assert!(outs[0].contains("smart stopped: true"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
 /// P2-34: pg_cancel_backend ends another session's running statement

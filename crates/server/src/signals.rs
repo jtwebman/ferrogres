@@ -1,4 +1,4 @@
-//! Shutdown signals without a handler: block SIGINT/SIGTERM in every thread,
+//! Postmaster signals without a handler: block SIGHUP/SIGINT/SIGQUIT/SIGTERM in every thread,
 //! then one thread waits for them with `sigwait`. No async-signal-safety
 //! rules apply, because no code runs inside a signal handler. Also
 //! [`process_alive`] for the lock file, and [`wait_readable`] for a
@@ -7,7 +7,13 @@
 
 use std::io;
 
+/// Reload the config files (pg_ctl reload, pg_reload_conf).
+pub const SIGHUP: i32 = 1;
+/// Fast shutdown.
 pub const SIGINT: i32 = 2;
+/// Immediate shutdown.
+pub const SIGQUIT: i32 = 3;
+/// Smart shutdown.
 pub const SIGTERM: i32 = 15;
 /// The checkpointer tells the main thread a PANIC stopped the WAL.
 #[cfg(target_os = "linux")]

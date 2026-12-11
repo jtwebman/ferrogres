@@ -951,7 +951,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_bgwriter_buf_written_clean"
         | "pg_stat_get_bgwriter_maxwritten_clean"
         | "pg_stat_get_buf_alloc"
-        | "pg_stat_get_checkpointer_num_timed"
         | "pg_stat_get_checkpointer_restartpoints_timed"
         | "pg_stat_get_checkpointer_restartpoints_requested"
         | "pg_stat_get_checkpointer_restartpoints_performed"
@@ -959,6 +958,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "pg_stat_get_checkpointer_slru_written" => Scalar(zero_i64),
         "pg_stat_get_checkpointer_write_time" | "pg_stat_get_checkpointer_sync_time" => {
             Scalar(zero_f64)
+        }
+        "pg_stat_get_checkpointer_num_timed" => {
+            Scalar(|cx, _| fixed_scalar(cx, |f| Datum::from_i64(f.ckpt_timed)))
         }
         "pg_stat_get_checkpointer_num_requested" => {
             Scalar(|cx, _| fixed_scalar(cx, |f| Datum::from_i64(f.ckpt_requested)))

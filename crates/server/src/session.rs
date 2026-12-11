@@ -73,6 +73,8 @@ pub struct Session {
     /// Output a running statement has produced but not sent: what the
     /// socket must get before a notice does.
     pub shadow: Rc<RefCell<Vec<u8>>>,
+    /// The config reload ([`Shared::reloads`]) `guc` has seen.
+    pub reloads: u64,
 }
 
 impl Session {
@@ -98,6 +100,10 @@ impl Session {
         query.stats_hub = Some(shared.stats.clone());
         let sh = shared.clone();
         query.signal = Some(Arc::new(move |pid, sig| {
+            if sig == query::Sig::Reload {
+                crate::signals::raise(crate::signals::SIGHUP);
+                return true;
+            }
             let s = sh.sessions.lock().unwrap();
             let Some(h) = s.get(&pid) else { return false };
             if sig != query::Sig::Exists {
@@ -153,6 +159,7 @@ impl Session {
             temp_buffers: 0,
             sock: None,
             shadow: Default::default(),
+            reloads: shared.reloads.load(Ordering::SeqCst),
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
@@ -542,7 +549,8 @@ fn run<S: Read + Write>(
         }
     };
 
-    let mut guc = shared.guc.clone();
+    let reloads = shared.reloads.load(Ordering::SeqCst);
+    let mut guc = (*shared.guc()).clone();
     // check_role / check_session_authorization of the client's options
     for (n, v) in &options {
         if let Err(mut e) = query::varcmds::check_role_setting(&catalog, role.oid, &user, n, v) {
@@ -629,6 +637,7 @@ fn run<S: Read + Write>(
         flags,
     );
     sess.sock = c.sock.clone();
+    sess.reloads = reloads;
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
     shared.stats.set_backend(sess.pid, |b| {
@@ -1033,6 +1042,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 return Ok(());
             }
         };
+        // postgres.c (6): ConfigReloadPending
+        let reloads = sess.shared.reloads.load(Ordering::SeqCst);
+        if sess.reloads != reloads {
+            sess.reloads = reloads;
+            // a backend's reload messages are DEBUG2 (the postmaster logs them)
+            let _ = sess.guc.process_config_file(guc::Context::Sighup);
+            sess.guc.take_messages();
+        }
         if ignore_till_sync && !matches!(msg, F::Sync | F::Terminate) {
             continue;
         }
