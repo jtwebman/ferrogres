@@ -9505,11 +9505,30 @@ impl Builder<'_> {
         out
     }
 
+    /// [`Self::reltarget`] of a foreign join, with the columns the
+    /// PlaceHolderVars computed at its top read (`build_tlist_to_deparse`'s
+    /// PVC_RECURSE_PLACEHOLDERS).
+    fn fdw_reltarget(&self, rels: &BTreeSet<usize>) -> Vec<(usize, i16)> {
+        let mut out = self.reltarget(rels);
+        for p in self.phvs.iter().filter(|p| p.3 == *rels) {
+            if !self.needed_above(&(p.0, p.1), rels) {
+                continue;
+            }
+            for v in p.2.vars() {
+                let k = (v.varno, v.varattno);
+                if v.varlevelsup == 0 && rels.contains(&v.varno) && !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        out
+    }
+
     /// The Foreign Scan of a join its wrapper does
     /// (`create_foreignscan_plan` of a join relation).
     fn foreign_join(&self, fr: &FdwRel, relids: &BTreeSet<usize>, est: &Est) -> Plan {
         let target = |s: &BTreeSet<usize>| -> Vec<Expr> {
-            (self.reltarget(s).into_iter())
+            (self.fdw_reltarget(s).into_iter())
                 .map(|(r, a)| self.col_var(r, a))
                 .collect()
         };
@@ -9519,7 +9538,7 @@ impl Builder<'_> {
             .get_join_plan(self.cat, Default::default(), None, &fr.private, &target)
             .expect("the wrapper planned the join");
         // (the columns returned, then the ones the local quals read)
-        let mut layout = self.reltarget(relids);
+        let mut layout = self.fdw_reltarget(relids);
         for v in qual.iter().flat_map(|q| q.vars()) {
             if v.varlevelsup == 0 && !layout.contains(&(v.varno, v.varattno)) {
                 layout.push((v.varno, v.varattno));
