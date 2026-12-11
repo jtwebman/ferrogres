@@ -223,7 +223,7 @@ pub fn main(args: &[String], libraries: Arc<ext::Libraries>) -> Result<()> {
     let wal = storage::xlog::WalSettings::default();
     let cluster = Arc::new(Cluster::startup(&data_dir, wal, 1024, &mut |_| {})?);
     cluster.set_standalone();
-    let x = Transaction::start(&cluster);
+    let x = boot_xact(&cluster);
     x.set_database(1);
     let mut b = Boot {
         cluster: cluster.clone(),
@@ -1189,6 +1189,13 @@ impl Boot {
         let x = std::mem::replace(&mut self.x, Transaction::start(&self.cluster));
         x.commit()
     }
+}
+
+/// A transaction with bootstrap mode's xid.
+fn boot_xact(c: &Arc<Cluster>) -> Transaction {
+    let x = Transaction::start(c);
+    x.use_bootstrap_xid();
+    x
 }
 
 /// A `pg_class` column name as the `'static` str [`ClassRow`] keys by.

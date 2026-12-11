@@ -128,24 +128,7 @@ pub(crate) fn actual_version(
                 ));
             }
         },
-        // pg_locale_icu.c get_collation_actual_version: ucol_getVersion,
-        // which differs only between root (and locales without a tailoring)
-        // and tailored locales: the version initdb recorded for the locale or
-        // the nearest one it falls back to (sv-SE -> sv), else root's.
-        b'i' => {
-            let mut l = locale.split('@').next().unwrap_or_default();
-            loop {
-                let rec = (cat.rows.collation.iter())
-                    .find(|c| c.collprovider == b'i' && c.colllocale.as_deref() == Some(l));
-                if let Some(v) = rec.and_then(|c| c.collversion.clone()) {
-                    break Some(v);
-                }
-                match l.rsplit_once('-') {
-                    Some((head, _)) => l = head,
-                    None => break Some(uca::ICU_COLLATOR_VERSION.into()),
-                }
-            }
-        }
+        b'i' => Some(cat.icu_actual_version(locale)),
         _ => None,
     })
 }
@@ -815,6 +798,242 @@ pub(crate) fn describe(cx: &Cx, obj: Oid) -> errors::Msg {
             args: args![obj],
         },
     }
+}
+
+/// `pg_import_system_collations(schema)`: a collation per libc locale
+/// (`locale -a`, plus aliases without the encoding tag) and per ICU
+/// locale (with its display name as comment); the number created.
+// matches src/backend/commands/collationcmds.c pg_import_system_collations
+pub(crate) fn import_system_collations(env: &crate::exec::typeio::Env, nspid: Oid) -> Result<i32> {
+    if !env.superuser {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to import system collations"
+        ));
+    }
+    let Some(mut cat) = env
+        .session
+        .catalog
+        .borrow()
+        .as_deref()
+        .map(|c| c.clone_snapshot())
+    else {
+        return Err(error!(sqlstate::INTERNAL_ERROR, "no session catalogs"));
+    };
+    if cat.namespace(nspid).is_none() {
+        return Err(error!(
+            sqlstate::UNDEFINED_SCHEMA,
+            "schema with OID %u does not exist", nspid
+        ));
+    }
+    let mut created = 0;
+    // CollationCreate(..., if_not_exists, quiet): the OID, unless the name
+    // is taken for this encoding or any
+    let mut create = |cat: &mut CatalogSnapshot,
+                      name: &str,
+                      prov: u8,
+                      enc: i32,
+                      loc: &str,
+                      version: Option<&str>|
+     -> Result<Option<Oid>> {
+        let taken = cat.rows.collation.iter().any(|c| {
+            c.collname == name
+                && c.collnamespace == nspid
+                && (c.collencoding == enc || c.collencoding == -1 || enc == -1)
+        });
+        if taken {
+            return Ok(None);
+        }
+        let libc = (prov == b'c').then_some(loc);
+        let (id, next) = cat.collation_insert(
+            env.xact,
+            &NewCollation {
+                name,
+                namespace: nspid,
+                owner: env.role,
+                provider: prov,
+                deterministic: true,
+                encoding: enc,
+                collate: libc,
+                ctype: libc,
+                locale: (prov == b'i').then_some(loc),
+                icurules: None,
+                version,
+            },
+        )?;
+        *cat = next;
+        created += 1;
+        Ok(Some(id))
+    };
+    // libc: "locale -a"; ASCII names of a server encoding but SQL_ASCII
+    let out = std::process::Command::new("locale").arg("-a").output();
+    let names = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let mut aliases = Vec::new();
+    let mut valid = 0;
+    for l in names.as_deref().unwrap_or_default().lines() {
+        let Some(enc) =
+            locale_encoding(l).filter(|&e| e > 0 && types::mb::valid_server_encoding(e))
+        else {
+            continue;
+        };
+        valid += 1;
+        create(&mut cat, l, b'c', enc, l, None)?;
+        // normalize_libc_locale_name: "en_US.UTF-8" -> "en_US"
+        if let Some((head, tail)) = l.split_once('.') {
+            let at = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+            let alias = format!("{head}{}", at.map_or("", |i| &tail[i..]));
+            aliases.push((l.to_string(), alias, enc));
+        }
+    }
+    aliases.sort();
+    for (l, alias, enc) in &aliases {
+        create(&mut cat, alias, b'c', *enc, l, None)?;
+    }
+    if valid == 0 {
+        env.session.notices.borrow_mut().push(report!(
+            Warning,
+            sqlstate::WARNING,
+            "no usable system locales were found"
+        ));
+    }
+    // ICU: uloc_getAvailable's locales (and root, "und") as language tags
+    // ponytail: the list, versions and display names are ICU 79's, as stock
+    // reports them (no ICU library here)
+    for line in include_str!("icu_locales.tsv").lines() {
+        let mut f = line.split('\t');
+        let (Some(tag), Some(version), Some(comment)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let name = format!("{tag}-x-icu");
+        if let Some(id) = create(&mut cat, &name, b'i', -1, tag, Some(version))? {
+            cat.set_comment(env.xact, PG_COLLATION, id, 0, Some(comment))?;
+        }
+    }
+    env.session.set_catalog(std::sync::Arc::new(cat));
+    Ok(created)
+}
+
+/// `pg_get_encoding_from_locale` for a `locale -a` name: its codeset (the
+/// tag after the dot; macOS: the LC_CTYPE a bare name links to) matched
+/// against chklocale.c's `encoding_match_list`. `None`: unknown, C, POSIX.
+// matches src/port/chklocale.c pg_get_encoding_from_locale
+// ponytail: from the name, not setlocale() + nl_langinfo(CODESET)
+fn locale_encoding(l: &str) -> Option<i32> {
+    if !l.is_ascii() || l.eq_ignore_ascii_case("C") || l.eq_ignore_ascii_case("POSIX") {
+        return None;
+    }
+    let codeset = match l.split_once('.') {
+        // (macOS: "sr_RS.UTF-8@latin" has codeset "UTF-8@latin", no match)
+        Some((_, t)) => t.to_string(),
+        None if cfg!(target_os = "macos") => {
+            let p = std::path::Path::new("/usr/share/locale")
+                .join(l)
+                .join("LC_CTYPE");
+            let target = std::fs::canonicalize(p).ok()?;
+            let dir = target.parent()?.file_name()?.to_str()?.to_string();
+            dir.split_once('.')?.1.to_string()
+        }
+        None => return None,
+    };
+    const MATCH: &[(&str, &[&str])] = &[
+        (
+            "EUC_JP",
+            &["EUC-JP", "eucJP", "IBM-eucJP", "sdeckanji", "CP20932"],
+        ),
+        (
+            "EUC_CN",
+            &[
+                "EUC-CN",
+                "eucCN",
+                "IBM-eucCN",
+                "GB2312",
+                "dechanzi",
+                "CP20936",
+            ],
+        ),
+        (
+            "EUC_KR",
+            &[
+                "EUC-KR",
+                "eucKR",
+                "IBM-eucKR",
+                "deckorean",
+                "5601",
+                "CP51949",
+            ],
+        ),
+        ("EUC_TW", &["EUC-TW", "eucTW", "IBM-eucTW", "cns11643"]),
+        ("UTF8", &["UTF-8", "utf8", "CP65001"]),
+        (
+            "LATIN1",
+            &["ISO-8859-1", "ISO8859-1", "iso88591", "CP28591"],
+        ),
+        (
+            "LATIN2",
+            &["ISO-8859-2", "ISO8859-2", "iso88592", "CP28592"],
+        ),
+        (
+            "LATIN3",
+            &["ISO-8859-3", "ISO8859-3", "iso88593", "CP28593"],
+        ),
+        (
+            "LATIN4",
+            &["ISO-8859-4", "ISO8859-4", "iso88594", "CP28594"],
+        ),
+        (
+            "LATIN5",
+            &["ISO-8859-9", "ISO8859-9", "iso88599", "CP28599"],
+        ),
+        ("LATIN6", &["ISO-8859-10", "ISO8859-10", "iso885910"]),
+        ("LATIN7", &["ISO-8859-13", "ISO8859-13", "iso885913"]),
+        ("LATIN8", &["ISO-8859-14", "ISO8859-14", "iso885914"]),
+        (
+            "LATIN9",
+            &["ISO-8859-15", "ISO8859-15", "iso885915", "CP28605"],
+        ),
+        ("LATIN10", &["ISO-8859-16", "ISO8859-16", "iso885916"]),
+        ("KOI8R", &["KOI8-R", "CP20866"]),
+        ("KOI8U", &["KOI8-U", "CP21866"]),
+        ("WIN866", &["CP866"]),
+        ("WIN874", &["CP874"]),
+        ("WIN1250", &["CP1250"]),
+        ("WIN1251", &["CP1251", "ansi-1251"]),
+        ("WIN1252", &["CP1252"]),
+        ("WIN1253", &["CP1253"]),
+        ("WIN1254", &["CP1254"]),
+        ("WIN1255", &["CP1255"]),
+        ("WIN1256", &["CP1256"]),
+        ("WIN1257", &["CP1257"]),
+        ("WIN1258", &["CP1258"]),
+        (
+            "ISO_8859_5",
+            &["ISO-8859-5", "ISO8859-5", "iso88595", "CP28595"],
+        ),
+        (
+            "ISO_8859_6",
+            &["ISO-8859-6", "ISO8859-6", "iso88596", "CP28596"],
+        ),
+        (
+            "ISO_8859_7",
+            &["ISO-8859-7", "ISO8859-7", "iso88597", "CP28597"],
+        ),
+        (
+            "ISO_8859_8",
+            &["ISO-8859-8", "ISO8859-8", "iso88598", "CP28598"],
+        ),
+        ("SJIS", &["SJIS", "PCK", "CP932", "SHIFT_JIS"]),
+        ("BIG5", &["BIG5", "BIG5HKSCS", "Big5-HKSCS", "CP950"]),
+        ("GBK", &["GBK", "CP936"]),
+        ("UHC", &["UHC", "CP949"]),
+        ("JOHAB", &["JOHAB", "CP1361"]),
+        ("GB18030", &["GB18030", "CP54936"]),
+        ("SHIFT_JIS_2004", &["SJIS_2004"]),
+        ("SQL_ASCII", &["US-ASCII"]),
+    ];
+    let (pg, _) = MATCH
+        .iter()
+        .find(|(_, sys)| sys.iter().any(|s| s.eq_ignore_ascii_case(&codeset)))?;
+    Some(types::mb::encoding_by_name(pg))
 }
 
 /// Unused import guard for `Node`.

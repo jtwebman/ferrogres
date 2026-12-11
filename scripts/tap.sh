@@ -10,7 +10,8 @@
 # initdb/pg_ctl/postgres on PATH, so ferrogres mode copies the stock install into
 # build/tap-install (copies, not symlinks: pg_ctl finds `postgres` next to its resolved
 # path) and replaces `postgres` with a wrapper that execs ferrogres with
-# `-c ferrogres.allow_classical_crypto=on`; `postgres -V/--boot/--single/-C` (initdb, pg_ctl) are answered by the stock binary.
+# `-c ferrogres.allow_classical_crypto=on`; `postgres -V/--check/-C` (initdb, pg_ctl) are answered by the stock binary;
+# initdb's `--boot` and `--single` run ferrogres.
 # tests/overrides/<suite>/<dir>/ files replace upstream's <dir>/ files for that suite (a patched copy
 # of the suite's source dir is used; ssl: v3 certs, see DEVIATIONS.md).
 # Needs IPC::Run (found in ~/perl5/lib/perl5 if not installed system-wide) and the stock
@@ -35,7 +36,10 @@ if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   mv "$inst/bin/postgres" "$inst/bin/postgres.stock"
   cat > "$inst/bin/postgres" <<W
 #!/bin/sh
-case "\${1:-}" in -V|--version|--boot|--single|--check|--describe-config|-C) exec "$inst/bin/postgres.stock" "\$@" ;; esac
+case "\${1:-}" in
+-V|--version|--check|--describe-config|-C) exec "$inst/bin/postgres.stock" "\$@" ;;
+--boot|--single) exec "$root/target/release/ferrogres" "\$@" ;;
+esac
 exec "$root/target/release/ferrogres" -c ferrogres.allow_classical_crypto=on "\$@"
 W
   chmod +x "$inst/bin/postgres"

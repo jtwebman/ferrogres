@@ -252,9 +252,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let v = crate::collationcmds::actual_version(cx.io.cat, d.datlocprovider, &loc)?;
             Ok(v.map(|v| text(v.into_bytes())))
         }),
-        // ponytail: imports nothing yet (stock: `locale -a` and ICU's
-        // locales, 1282 collations on macOS); P9-7 follow-up
-        "pg_import_system_collations" => Scalar(|_, _| Ok(Some(Datum::from_i32(0)))),
+        "pg_import_system_collations" => Scalar(|cx, a| {
+            let n = crate::collationcmds::import_system_collations(
+                &cx.env()?,
+                a[0].as_ref().unwrap().as_oid(),
+            )?;
+            Ok(Some(Datum::from_i32(n)))
+        }),
         // matches src/backend/catalog/catalog.c pg_stop_making_pinned_objects
         // (only a standalone backend may: initdb)
         "pg_stop_making_pinned_objects" => Scalar(|cx, _| {

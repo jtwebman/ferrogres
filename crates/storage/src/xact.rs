@@ -1416,6 +1416,13 @@ impl Transaction {
         self.assign_xid(0)
     }
 
+    /// Bootstrap mode's xid: `GetNewTransactionId` hands out
+    /// `BootstrapTransactionId` (rows count as frozen; no xid consumed).
+    // matches src/backend/access/transam/varsup.c GetNewTransactionId
+    pub fn use_bootstrap_xid(&self) {
+        self.levels.borrow_mut()[0].xid = Some(crate::clog::BOOTSTRAP_XID);
+    }
+
     /// `GetCurrentTransactionId`: the current (sub)transaction's xid,
     /// assigned on first use.
     pub fn xid(&self) -> Result<TransactionId> {
