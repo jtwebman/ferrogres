@@ -16,12 +16,15 @@
 //! - `test_typanalyze`: a typanalyze for an int4-like type storing the
 //!   fraction of even values in a slot of kind [`KIND_EVEN`], which
 //!   `test_evensel` reads back.
+//! - `test_brin_minmax_*`: brin_minmax.c for int4 as an extension's BRIN
+//!   opclass (the same summary as `int4_minmax_ops`).
 
 use ext::planner::{
     AnalyzeColumn, Arg, Call, ColumnStats, Expr, IndexColumn, IndexCondition, OpClause, StatSlot,
     SupportFunction, TypAnalyze, statistic_kind,
 };
-use ext::{Cx, Datum, Function, Library, Oid, Registry, Result};
+use ext::{Cx, Datum, Function, Library, Oid, Registry, Result, error, sqlstate};
+use std::sync::Arc;
 
 pub const LIBRARY: Library = Library {
     name: "test_planner",
@@ -32,8 +35,70 @@ pub const LIBRARY: Library = Library {
         r.add("test_fixedjoinsel", Function::JoinSel(|_, _| Ok(0.000321)));
         r.add("test_typanalyze", Function::TypAnalyze(&TEST_ANALYZE));
         r.add("test_evensel", Function::RestrictSel(evensel));
+        r.add(
+            "test_brin_minmax_opcinfo",
+            Function::Brin(|_, _| Ok(Arc::new(BrinMinmax))),
+        );
+        for s in [
+            "test_brin_minmax_add_value",
+            "test_brin_minmax_consistent",
+            "test_brin_minmax_union",
+        ] {
+            r.add(s, Function::Strict(|_| Ok(Datum::from_bool(false))));
+        }
     },
 };
+
+/// brin_minmax.c for int4: the summary is (min, max).
+struct BrinMinmax;
+
+impl ext::brin::BrinOpclass for BrinMinmax {
+    fn stored_types(&self, typ: Oid) -> Vec<Oid> {
+        vec![typ, typ]
+    }
+    fn add_value(&self, summary: &mut Option<Vec<Datum>>, v: &Datum) -> Result<bool> {
+        let x = v.as_i32();
+        let Some(s) = summary else {
+            *summary = Some(vec![v.clone(), v.clone()]);
+            return Ok(true);
+        };
+        let mut changed = false;
+        if x < s[0].as_i32() {
+            s[0] = v.clone();
+            changed = true;
+        }
+        if x > s[1].as_i32() {
+            s[1] = v.clone();
+            changed = true;
+        }
+        Ok(changed)
+    }
+    fn consistent(&self, s: &[Datum], strategy: u16, _: Oid, q: &Datum) -> Result<bool> {
+        let (min, max, q) = (s[0].as_i32(), s[1].as_i32(), q.as_i32());
+        Ok(match strategy {
+            1 => min < q,
+            2 => min <= q,
+            3 => min <= q && q <= max,
+            4 => max >= q,
+            5 => max > q,
+            _ => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "invalid strategy number %d", strategy as i32
+                ));
+            }
+        })
+    }
+    fn union(&self, a: &mut Vec<Datum>, b: &[Datum]) -> Result<()> {
+        if b[0].as_i32() < a[0].as_i32() {
+            a[0] = b[0].clone();
+        }
+        if b[1].as_i32() > a[1].as_i32() {
+            a[1] = b[1].clone();
+        }
+        Ok(())
+    }
+}
 
 /// test_typanalyze's slot kind (in the extensions' range).
 pub const KIND_EVEN: i16 = 150;

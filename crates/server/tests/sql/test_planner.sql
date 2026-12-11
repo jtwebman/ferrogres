@@ -31,3 +31,21 @@ EXPLAIN SELECT * FROM my_gen_series(1, 1000);
 EXPLAIN SELECT * FROM my_gen_series(1, 10);
 EXPLAIN (COSTS OFF) SELECT * FROM tp a JOIN my_gen_series(1, 1000) g ON a.a = g;
 EXPLAIN (COSTS OFF) SELECT * FROM tp a JOIN my_gen_series(1, 10) g ON a.a = g;
+
+-- BRIN opclass (stock: brin_minmax_* in an opclass of its own)
+CREATE TABLE tb (a int, b text);
+INSERT INTO tb SELECT g, repeat('x', 100) FROM generate_series(1, 5000) g;
+CREATE INDEX tb_a ON tb USING brin (a test_int4_minmax) WITH (pages_per_range = 2);
+INSERT INTO tb VALUES (NULL, 'n'), (7, 'late');
+SELECT brin_summarize_new_values('tb_a');
+SET enable_seqscan = off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM tb WHERE a = 1234;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM tb WHERE a < 100;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM tb WHERE a >= 4990;
+SELECT count(*), min(b) FROM tb WHERE a = 7;
+SELECT count(*) FROM tb WHERE a > 2500 AND a <= 2600;
+DELETE FROM tb WHERE a < 3000;
+VACUUM tb;
+SELECT brin_summarize_range('tb_a', 0);
+SELECT count(*) FROM tb WHERE a BETWEEN 2990 AND 3010;
+RESET enable_seqscan;

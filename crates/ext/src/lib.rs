@@ -80,7 +80,8 @@
 //! (and the other support symbols, which an extension may register as a
 //! `Strict` stub) are not SQL-callable functions. Plain btree
 //! and hash support functions (comparisons, hashes) are just
-//! [`Function::Strict`]. Planned: SP-GiST and BRIN builders the same way
+//! [`Function::Strict`]. [`Function::Brin`] builds a [`brin::BrinOpclass`]
+//! under support function 1 (opcinfo). Planned: SP-GiST builders the same way
 //! when an extension needs them (none of ours does yet).
 //!
 //! **GUCs.** pg_trgm, isn (`isn.weak`) and pgcrypto
@@ -1996,6 +1997,32 @@ pub mod gist {
     }
 }
 
+/// BRIN operator classes: support functions 1-4 (opcinfo, add_value,
+/// consistent, union) as one object. A summary is the column's stored
+/// values (`BrinValues.bv_values`), of the types `stored_types` gives;
+/// the server keeps the all-nulls and has-nulls flags.
+pub mod brin {
+    use crate::{Datum, Oid, Result};
+
+    pub trait BrinOpclass: Send + Sync {
+        /// opcinfo: the stored values' types for indexed type `typ`.
+        fn stored_types(&self, typ: Oid) -> Vec<Oid>;
+        /// add_value: fold `v` into `summary` (`None`: no value yet;
+        /// set it). Whether the summary changed.
+        fn add_value(&self, summary: &mut Option<Vec<Datum>>, v: &Datum) -> Result<bool>;
+        /// consistent for one scan key: may the range hold a match?
+        fn consistent(
+            &self,
+            summary: &[Datum],
+            strategy: u16,
+            subtype: Oid,
+            query: &Datum,
+        ) -> Result<bool>;
+        /// union: fold summary `b` into `a`.
+        fn union(&self, a: &mut Vec<Datum>, b: &[Datum]) -> Result<()>;
+    }
+}
+
 // --- functions and registration ---
 
 pub type StrictFn = fn(&[Datum]) -> Result<Datum>;
@@ -2021,6 +2048,8 @@ pub struct GistBuild<'a> {
     pub enum_order: &'a [(Oid, f32)],
 }
 pub type GistIndexFn = fn(&dyn Cx, &GistBuild) -> Result<Arc<dyn gist::GistOpclass>>;
+/// Builds a BRIN opclass, with the column's opclass options (`name=value`).
+pub type BrinFn = fn(&dyn Cx, &[String]) -> Result<Arc<dyn brin::BrinOpclass>>;
 /// Builds a subscripting handler (registered under the handler's symbol).
 pub type SubscriptFn = fn() -> Arc<dyn Subscripting>;
 /// A trigger function: the row the trigger manager is to use (`None`:
@@ -2068,6 +2097,9 @@ pub enum Function {
     JoinSel(planner::JoinSelFn),
     /// A planner support function (`SUPPORT`).
     Support(&'static dyn planner::SupportFunction),
+    /// A BRIN opclass, under its opcinfo (support 1) symbol; register
+    /// support 2-4 as `Strict` stubs.
+    Brin(BrinFn),
     /// A type's ANALYZE function (`ANALYZE =`).
     TypAnalyze(&'static dyn planner::TypAnalyze),
 }
