@@ -12,7 +12,8 @@ cargo clippy -q --all-targets -- -D warnings
 # exhausts macOS shared memory (initdb: "No space left on device").
 RUST_TEST_THREADS=${RUST_TEST_THREADS:-4} cargo test -q
 # Crash tests that kill the server at injection points (P2-77): test-only feature.
-cargo test -q -p server --features injection-points --test stock crash_in_mapped
+cargo test -q -p server --features injection-points --test stock -- --test-threads=4 \
+  crash_in_mapped panic_restarts crash_restart_with disk_full
 scripts/check-unsafe-fuzz.sh
 # Differential query fuzz vs stock on fixed seeds (default ~200 queries);
 # `--qfuzz-long` runs many more (batch runs). Seeds were clean when picked

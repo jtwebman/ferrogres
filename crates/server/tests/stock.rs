@@ -13929,6 +13929,7 @@ fn crash_in_mapped_catalog_rewrite() {
 /// in-process and takes connections again; connections meanwhile get
 /// "the database system is in recovery mode". With restart_after_crash
 /// off it exits nonzero instead, and the next start recovers.
+#[cfg(feature = "injection-points")]
 #[test]
 fn panic_restarts_into_recovery() {
     let Some(bin) = bindir() else {
@@ -14043,6 +14044,7 @@ fn panic_restarts_into_recovery() {
 /// P2-78: a session blocked writing to a client that doesn't read can't see
 /// the crash flag; stock SIGKILLs it after 5 s. The restart shuts down its
 /// socket and carries on instead of exiting.
+#[cfg(feature = "injection-points")]
 #[test]
 fn crash_restart_with_blocked_session() {
     let Some(bin) = bindir() else {
@@ -14102,6 +14104,7 @@ fn crash_restart_with_blocked_session() {
 /// can't be made is a PANIC and a crash restart. Once space is back the
 /// committed rows are all there, the failed ones aren't, amcheck is clean,
 /// and writes work again.
+#[cfg(feature = "injection-points")]
 #[test]
 fn disk_full_wal_and_data() {
     let Some(bin) = bindir() else {

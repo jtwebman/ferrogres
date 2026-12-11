@@ -971,7 +971,8 @@ fn log_interrupted(data_dir: &Path, guc: &Guc, log: &dyn Fn(&PgError)) {
     ));
 }
 
-/// Tests' fault injection: `FERROGRES_TEST_FAIL_FSYNC=<file>` (relative to
+/// Tests' fault injection (only with the `injection-points` feature: release
+/// binaries read no `FERROGRES_TEST_*`): `FERROGRES_TEST_FAIL_FSYNC=<file>` (relative to
 /// the data folder) makes the first fsync of that file fail with EIO
 /// ([`storage::Smgr::fail_once`]). Not a setting: only tests set it.
 fn test_faults(c: &Cluster) {
@@ -982,6 +983,7 @@ fn test_faults(c: &Cluster) {
             c.injection_attach(n, a);
         }
     }
+    #[cfg(feature = "injection-points")]
     if let Ok(path) = std::env::var("FERROGRES_TEST_FAIL_FSYNC") {
         c.smgr.fail_once(&path, true);
     }
@@ -992,6 +994,9 @@ fn test_faults(c: &Cluster) {
 /// is full ([`storage::Smgr::disk_full_while`]). Applies once startup
 /// (and its recovery) is done, again after a crash restart.
 fn test_disk_full(c: &Cluster) {
+    #[cfg(not(feature = "injection-points"))]
+    let _ = c;
+    #[cfg(feature = "injection-points")]
     if let Some(p) = std::env::var_os("FERROGRES_TEST_DISK_FULL") {
         c.smgr.disk_full_while(p.into());
     }
