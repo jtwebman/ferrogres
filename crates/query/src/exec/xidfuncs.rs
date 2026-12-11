@@ -34,8 +34,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
     Some(match prosrc {
         "pg_current_xact_id" => Scalar(|cx, _| {
             let x = xact(cx)?;
+            // assign first: read before, another session's newer xid could
+            // leave ours above `next` (wrongly taken as the previous epoch)
+            let xid = x.top_xid()?;
             let next = x.cluster().next_full_xid();
-            Ok(Some(Datum::from_i64(full_xid(next, x.top_xid()?) as i64)))
+            Ok(Some(Datum::from_i64(full_xid(next, xid) as i64)))
         }),
         "pg_current_xact_id_if_assigned" => Scalar(|cx, _| {
             let x = xact(cx)?;
