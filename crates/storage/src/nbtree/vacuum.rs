@@ -112,7 +112,7 @@ fn rel<'a>(x: &'a Transaction, pool: &'a mut Pool, ix: &'a BtIndex) -> Rel<'a> {
 /// `_bt_vacuum_needs_cleanup`.
 fn needs_cleanup(x: &Transaction, ix: &BtIndex) -> Result<bool> {
     let c = x.cluster();
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let r = rel(x, &mut pool, ix);
     let (mp, _) = r.meta()?;
     let prev = u32_at(&mp[..], META + 24);
@@ -123,7 +123,7 @@ fn needs_cleanup(x: &Transaction, ix: &BtIndex) -> Result<bool> {
 /// `_bt_set_cleanup_info`.
 fn set_cleanup_info(x: &Transaction, ix: &BtIndex, num_delpages: u32) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = rel(x, &mut pool, ix);
     let mut mp = r.lock(BTREE_METAPAGE)?;
     read_meta(&mp[..], &ix.name)?;
@@ -189,7 +189,7 @@ fn vacuum_scan(
 ) -> Result<Stats> {
     let c = x.cluster();
     let cycle = c.btree_vacuum.start(ix)?;
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut v = Vac {
         dead,
         cycleid: cycle.id,

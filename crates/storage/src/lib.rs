@@ -130,7 +130,7 @@ pub struct BufPin {
 /// opening never writes, the first write (xid or OID assignment) marks
 /// `pg_control` in production, [`Cluster::shutdown`] hands it back.
 #[derive(Debug)]
-pub struct Cluster {
+pub struct ClusterState {
     pub smgr: Smgr,
     /// `pg_control` as read at open.
     pub control: ControlFile,
@@ -195,7 +195,32 @@ pub struct Cluster {
         std::sync::RwLock<std::collections::HashMap<(Oid, Oid), std::sync::Arc<dbenc::Shape>>>,
 }
 
+/// A session's handle on the [`ClusterState`] everyone shares, plus its own
+/// buffer and WAL accounting ([`bufmgr::SessionIo`]). Every server session
+/// (and the opener) makes one with [`Cluster::session`]; threads working
+/// for a session share its handle.
+#[derive(Debug)]
+pub struct Cluster {
+    st: std::sync::Arc<ClusterState>,
+    pub io: std::sync::Arc<bufmgr::SessionIo>,
+}
+
+impl std::ops::Deref for Cluster {
+    type Target = ClusterState;
+    fn deref(&self) -> &ClusterState {
+        &self.st
+    }
+}
+
 impl Cluster {
+    /// Another session's handle: the same cluster, its own accounting.
+    pub fn session(&self) -> Cluster {
+        Cluster {
+            st: self.st.clone(),
+            io: Default::default(),
+        }
+    }
+
     /// Read and check `global/pg_control`.
     pub fn open(datadir: impl Into<PathBuf>) -> Result<Cluster> {
         let smgr = Smgr::new(datadir);
@@ -205,31 +230,34 @@ impl Cluster {
         let buffers = bufmgr::Buffers::new(smgr.clone(), &control);
         let multixact = multixact::MultiXact::new(&control);
         Ok(Cluster {
-            smgr,
-            control,
-            buffers,
-            clog: Default::default(),
-            subtrans: Default::default(),
-            transam,
-            multixact,
-            checkpointing: Default::default(),
-            delay_checkpoint: Default::default(),
-            relmap_pending: Default::default(),
-            relmap_write: Default::default(),
-            locks: Default::default(),
-            predicate: Default::default(),
-            twophase: Default::default(),
-            record_types: Default::default(),
-            target_blocks: Default::default(),
-            target_gens: Default::default(),
-            dropped_files: Default::default(),
-            pins: Default::default(),
-            btree_vacuum: Default::default(),
-            parallel_workers: Default::default(),
-            worker_ids: Default::default(),
-            wrap_limits_vacuum: Default::default(),
-            db_encodings: Default::default(),
-            type_shapes: Default::default(),
+            io: Default::default(),
+            st: std::sync::Arc::new(ClusterState {
+                smgr,
+                control,
+                buffers,
+                clog: Default::default(),
+                subtrans: Default::default(),
+                transam,
+                multixact,
+                checkpointing: Default::default(),
+                delay_checkpoint: Default::default(),
+                relmap_pending: Default::default(),
+                relmap_write: Default::default(),
+                locks: Default::default(),
+                predicate: Default::default(),
+                twophase: Default::default(),
+                record_types: Default::default(),
+                target_blocks: Default::default(),
+                target_gens: Default::default(),
+                dropped_files: Default::default(),
+                pins: Default::default(),
+                btree_vacuum: Default::default(),
+                parallel_workers: Default::default(),
+                worker_ids: Default::default(),
+                wrap_limits_vacuum: Default::default(),
+                db_encodings: Default::default(),
+                type_shapes: Default::default(),
+            }),
         })
     }
 
@@ -320,7 +348,10 @@ impl Cluster {
         let datadir = datadir.into();
         let redo = xlogrecovery::recover(&Smgr::new(&datadir), wal, shared_buffers, log)?;
         let mut c = Cluster::open(datadir)?;
-        c.buffers.wal_settings = wal;
+        std::sync::Arc::get_mut(&mut c.st)
+            .expect("not shared yet")
+            .buffers
+            .wal_settings = wal;
         match redo {
             Some(pool) => c.buffers.adopt(pool),
             None => c.set_shared_buffers(shared_buffers),
@@ -400,12 +431,14 @@ impl Cluster {
 
     /// [`bufmgr::Pool::local_buffers`].
     pub fn local_buffers(&self, backend: u32, temp_buffers: i32) -> i32 {
-        self.buffers.share().local_buffers(backend, temp_buffers)
+        self.buffers
+            .share(&self.io)
+            .local_buffers(backend, temp_buffers)
     }
 
     /// [`bufmgr::Pool::drop_local`].
     pub fn drop_local_buffers(&self, backend: u32) {
-        self.buffers.share().drop_local(backend)
+        self.buffers.share(&self.io).drop_local(backend)
     }
 
     /// Pin heap block `blk` of `rel` (`IncrBufferRefCount`): until
@@ -413,7 +446,9 @@ impl Cluster {
     /// is pinned in its buffer descriptor; a temporary one in a table.
     pub fn pin(&self, rel: RelFileLocator, blk: u32) -> BufPin {
         if rel.backend.is_none() {
-            let frame = self.buffers.pin_frame(&self.smgr, rel, Fork::Main, blk);
+            let frame = self
+                .buffers
+                .pin_frame(&self.io, &self.smgr, rel, Fork::Main, blk);
             return BufPin { rel, blk, frame };
         }
         let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -567,7 +602,9 @@ impl Cluster {
     /// Write out a relation just rebuilt through the pool and drop its
     /// blocks ([`bufmgr::PoolGuard::bulk_flush`]).
     pub fn bulk_flush(&self, rel: RelFileLocator) -> Result<()> {
-        self.buffers.write().bulk_flush(&self.smgr, rel, None)
+        self.buffers
+            .write(&self.io)
+            .bulk_flush(&self.smgr, rel, None)
     }
 
     /// A copy of block `blk` of `fork` as the pool sees it (contrib
@@ -579,7 +616,8 @@ impl Cluster {
         blk: u32,
     ) -> Result<Box<[u8; BLCKSZ]>> {
         let mut buf = Box::new([0u8; BLCKSZ]);
-        self.buffers.read(&self.smgr, rel, fork, blk, &mut buf)?;
+        self.buffers
+            .read(&self.io, &self.smgr, rel, fork, blk, &mut buf)?;
         Ok(buf)
     }
 

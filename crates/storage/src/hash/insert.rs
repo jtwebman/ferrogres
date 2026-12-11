@@ -93,7 +93,7 @@ fn rel<'a>(pool: &'a mut Pool, c: &'a Cluster, ix: &'a HashIndex, fork: Fork, xi
 /// no rows in `fork`.
 pub fn build_empty(x: &Transaction, ix: &HashIndex, fork: Fork) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = rel(&mut pool, c, ix, fork, x.xid_if_any().unwrap_or(0));
     init(&mut r, 0.0, ix.procid, ix.fillfactor).map(drop)
 }
@@ -113,7 +113,7 @@ pub fn build(
     let c = x.cluster();
     let xid = x.xid_if_any().unwrap_or(0);
     let num_buckets = {
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         let mut r = rel(&mut pool, c, ix, Fork::Main, xid);
         init(&mut r, est_tuples, ix.procid, ix.fillfactor)?
     };
@@ -126,7 +126,7 @@ pub fn build(
     }
     let n = rows.len() as f64;
     for (hash, tid) in rows {
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         let mut r = rel(&mut pool, c, ix, Fork::Main, xid);
         doinsert(&mut r, &form_tuple(hash, tid), sorted, None)?;
     }
@@ -136,7 +136,7 @@ pub fn build(
 /// `hashinsert`: index heap row `tid` under hash code `hash`.
 pub fn insert(x: &Transaction, ix: &HashIndex, hash: u32, tid: Tid) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = rel(&mut pool, c, ix, Fork::Main, x.xid_if_any().unwrap_or(0));
     doinsert(&mut r, &form_tuple(hash, tid), false, Some(x))
 }

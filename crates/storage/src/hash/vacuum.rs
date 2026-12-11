@@ -33,7 +33,7 @@ pub fn dead_heap_tids(c: &Cluster, rel: RelFileLocator) -> Result<HashSet<Tid>> 
     let mut p = new_page();
     for blk in 0..nblocks {
         c.buffers
-            .share()
+            .share(&c.io)
             .get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut p)?;
         if page::is_new(&p[..]) {
             continue;
@@ -71,7 +71,7 @@ pub fn bulk_delete_by(
     dead: &dyn Fn(Tid) -> bool,
 ) -> Result<Stats> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = Rel {
         pool: &mut pool,
         c,

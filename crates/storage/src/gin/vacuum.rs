@@ -47,7 +47,7 @@ pub fn bulk_delete_by(
     is_gone: &dyn Fn(Tid) -> bool,
     work_mem_kb: usize,
 ) -> Result<Stats> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = Rel {
         pool: &mut pool,
         c,
@@ -303,7 +303,7 @@ pub fn cleanup(
     num_heap_tuples: f64,
     work_mem_kb: usize,
 ) -> Result<Stats> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     Rel {
         pool: &mut pool,
         c,

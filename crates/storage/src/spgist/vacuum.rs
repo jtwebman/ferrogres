@@ -326,7 +326,7 @@ pub fn bulk_delete(x: &Transaction, ix: &SpgIndex, dead: &HashSet<Tid>) -> Resul
 /// `validate_index` passes one that picks none and keeps them all).
 pub fn bulk_delete_by(x: &Transaction, ix: &SpgIndex, dead: &dyn Fn(Tid) -> bool) -> Result<f64> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = Rel::new(&mut pool, c, ix, Fork::Main);
     r.xid = x.xid_if_any().unwrap_or(0);
     r.load_cache()?;

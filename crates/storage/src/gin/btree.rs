@@ -808,7 +808,7 @@ impl Rel<'_> {
         let c = self.c;
         let _pin = c
             .buffers
-            .pin_block(&c.smgr, self.ix.loc, Fork::Main, root)?;
+            .pin_block(&c.io, &c.smgr, self.ix.loc, Fork::Main, root)?;
         let mut payload = Payload::Leaf { items, cur: 0 };
         loop {
             let Payload::Leaf { cur, .. } = payload else {

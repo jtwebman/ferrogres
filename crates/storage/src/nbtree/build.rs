@@ -49,7 +49,7 @@ pub fn heap_scan(
     let mut stats = ScanStats::default();
     let mut p = new_page();
     for blk in 0..nblocks {
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         if snap.is_none() {
             // HeapTupleSatisfiesVacuum's SetHintBits on each tuple
             crate::vacuumlazy::set_hints(&mut pool, c, rel, blk)?;
@@ -236,7 +236,7 @@ pub fn build(
     }
     let pages = w.uppershutdown(allequalimage)?;
     // (a new file no one else reads or writes yet)
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let have = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     for (blk, p) in pages.iter().enumerate() {
         let p = p.as_ref().expect("every block written");

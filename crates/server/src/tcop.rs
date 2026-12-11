@@ -1138,6 +1138,7 @@ impl Session {
                 self.guc.bool("transaction_deferrable"),
             )
         });
+        let io = self.xact.tx()?.cluster().io.clone();
         let flags = self.flags.clone();
         self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
             cancel: Some(Rc::new(move || {
@@ -1179,7 +1180,8 @@ impl Session {
                 page_hit: self.guc.int("vacuum_cost_page_hit").max(0) as u32,
                 page_miss: self.guc.int("vacuum_cost_page_miss").max(0) as u32,
                 page_dirty: self.guc.int("vacuum_cost_page_dirty").max(0) as u32,
-                balance: Rc::new(std::cell::Cell::new((0, storage::bufmgr::buffer_usage()))),
+                balance: Rc::new(std::cell::Cell::new((0, io.buffer_usage()))),
+                io,
             }),
             cancel_autovacuum: {
                 let shared = self.shared.clone();

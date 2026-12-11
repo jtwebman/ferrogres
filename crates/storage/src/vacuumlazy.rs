@@ -246,7 +246,7 @@ pub fn vm_status(pool: &crate::bufmgr::Pool, c: &Cluster, rel: RelFileLocator, b
 
 /// `VM_ALL_VISIBLE(rel, blk)`.
 pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
-    vm_status(&c.buffers.share(), c, rel, blk) & VM_ALL_VISIBLE != 0
+    vm_status(&c.buffers.share(&c.io), c, rel, blk) & VM_ALL_VISIBLE != 0
 }
 
 /// `visibilitymap_pin` + `visibilitymap_set`: the map block, extended
@@ -1255,12 +1255,12 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
     }
     // The quick test without the writer lock, again under it.
     c.buffers
-        .share()
+        .share(&c.io)
         .get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
     if !prune_wanted(c, rel, &copy[..], o) {
         return Ok(None);
     }
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
     if !prune_wanted(c, rel, &copy[..], o) {
         return Ok(None);
@@ -1367,7 +1367,7 @@ pub fn vacuum_heap(
             let mut n = next_unskippable.map_or(0, |n| n + 1).max(blk);
             let mut skipsallvis = false;
             {
-                let pool = c.buffers.share();
+                let pool = c.buffers.share(&c.io);
                 loop {
                     let bits = vm_status(&pool, c, rel, n);
                     if bits & VM_ALL_VISIBLE == 0 || n == rel_pages - 1 || !skipwithvm {
@@ -1393,7 +1393,7 @@ pub fn vacuum_heap(
         out.scanned_pages += 1;
         // one heap page (then its map page, one FSM page at a time) per
         // pool, as lazy_scan_heap holds one buffer
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         // lazy_scan_new_or_empty
         if page::is_new(&p[..]) {
@@ -1534,7 +1534,7 @@ pub fn vacuum_heap(
         }
     }
     {
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         crate::freespace::vacuum_range(&mut pool, c, rel, 0, rel_pages)?;
     }
     out.do_index_cleanup = params.nindexes > 0 && do_index_cleanup;
@@ -1583,7 +1583,7 @@ fn vacuum_heap_pass2(
 ) -> Result<(u32, u32)> {
     let mut set = (0, 0);
     for (&blk, offs) in dead {
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         let (all_visible, all_frozen, newest) = would_be_all_visible(c, &p[..], blk, offs, oldest)?;
         for &o in offs {
@@ -1681,7 +1681,7 @@ pub fn should_truncate(out: &Outcome) -> bool {
 /// `count_nondeletable_pages`, then `RelationTruncate`. The new length.
 pub fn truncate(x: &Transaction, rel: RelFileLocator, out: &Outcome) -> Result<u32> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let orig = out.rel_pages;
     if pool.nblocks(&c.smgr, rel, Fork::Main)? != orig {
         return Ok(orig);
@@ -1781,7 +1781,7 @@ fn vm_prepare_truncate(
 // matches contrib/pg_visibility/pg_visibility.c pg_truncate_visibility_map
 pub fn truncate_visibility_map(x: &Transaction, rel: RelFileLocator) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let blocks = vm_prepare_truncate(&mut pool, c, rel, 0)?;
     pool.log_touched()?;
     if pool.needs_wal(&c.smgr, rel, Fork::Main) {

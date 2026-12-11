@@ -227,7 +227,7 @@ impl<'a> Rewrite<'a> {
     fn write_page(&mut self) -> Result<()> {
         let p = self.page.take().expect("a page being filled");
         let c = self.x.cluster();
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         let (blk, _) = pool.extend(&c.smgr, self.rel, Fork::Main, |b| b.copy_from_slice(&p[..]))?;
         debug_assert_eq!(blk, self.blockno);
         self.blockno += 1;

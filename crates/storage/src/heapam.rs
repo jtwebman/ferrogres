@@ -129,7 +129,8 @@ pub fn read_tuple(c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<Option<H
         return Ok(None);
     }
     let mut buf = Box::new([0u8; BLCKSZ]);
-    c.buffers.read(&c.smgr, rel, Fork::Main, tid.0, &mut buf)?;
+    c.buffers
+        .read(&c.io, &c.smgr, rel, Fork::Main, tid.0, &mut buf)?;
     Ok(tuple_on(&buf[..], tid).ok().map(|mut t| {
         t.rel = Some(rel);
         t
@@ -151,7 +152,8 @@ pub fn hot_search(
         return Ok(None);
     }
     let mut p = Box::new([0u8; BLCKSZ]);
-    c.buffers.read(&c.smgr, rel, Fork::Main, blk, &mut p)?;
+    c.buffers
+        .read(&c.io, &c.smgr, rel, Fork::Main, blk, &mut p)?;
     hot_search_page(c, rel, &p[..], (blk, off), visible)
 }
 
@@ -620,7 +622,7 @@ fn insert_opts(
         &[],
     )?;
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let save = x.target_page_free_space(rel);
     let at = put_anywhere(&mut pool, x, rel, &t, xid, save, bi, 1, None, true, true)?;
     if token != 0 {
@@ -639,7 +641,7 @@ fn insert_opts(
 pub fn finish_speculative(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<()> {
     let xid = x.xid()?;
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     tuple_on(&p[..], tid)?;
     let at = page::item_id(&p[..], tid.1).off as usize;
@@ -664,7 +666,7 @@ pub fn abort_speculative(
 ) -> Result<()> {
     let xid = x.xid()?;
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let mut t = tuple_on(&p[..], tid)?;
     if t.xmin != xid {
@@ -797,7 +799,7 @@ pub fn insert_multi(
         .map(|r| prepare(x, rel, desc, r, cid, fz, false, &[]))
         .collect::<Result<Vec<_>>>()?;
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     // heap_multi_insert: checked first only to fail early; the check that
     // counts is the one at the end, after every page's lock was let go.
     crate::predicate::check_conflict_in(x, &rel, None, None)?;
@@ -1194,7 +1196,7 @@ fn locked_tuple<'c>(
     rel: RelFileLocator,
     tid: Tid,
 ) -> Result<(PoolGuard<'c>, HeapTuple)> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let p = pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?;
     let t = tuple_on(&p[..], tid)?;
     Ok((pool, t))
@@ -1848,7 +1850,7 @@ pub fn update_wait(
         };
         ptrs.retain(|p| !reuse.contains(&Some(*p)));
         crate::toast::delete_values(x, rel, &ptrs, false)?;
-        pool = c.buffers.write();
+        pool = c.buffers.write(&c.io);
         (t, true)
     } else {
         (raw, false)
@@ -2072,7 +2074,7 @@ pub fn inplace_update(
     let c = x.cluster();
     let mut tuplock = TupLock::new(x, rel, tid, crate::lmgr::EXCLUSIVE);
     tuplock.acquire(WaitPolicy::Block, relname)?;
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let p = pool.lock_page(&c.smgr, rel, Fork::Main, tid.0)?;
     let mut old = tuple_on(&p[..], tid)?;
     // matches src/backend/access/heap/heapam.c heap_inplace_lock
@@ -2179,13 +2181,13 @@ pub fn init_block(
     fork: Fork,
     fill: impl FnOnce(&mut [u8]),
 ) -> Result<u32> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     Ok(pool.extend(&c.smgr, rel, fork, fill)?.0)
 }
 
 /// `visibilitymap_count`: heap pages marked all-visible and all-frozen.
 pub fn visibilitymap_count(c: &Cluster, rel: RelFileLocator) -> Result<(u32, u32)> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
     let (mut visible, mut frozen) = (0, 0);
     let mut p = Box::new([0u8; BLCKSZ]);
@@ -2214,7 +2216,7 @@ pub fn force_surgery(
     use crate::heap::{HEAP_KEYS_UPDATED, HEAP_MOVED, HEAP_XMAX_INVALID, HEAP_XMIN_FROZEN};
     let c = x.cluster();
     tids.sort();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let nblocks = pool.nblocks(&c.smgr, rel, Fork::Main)?;
     let notice = |m: &'static str, a: Vec<errors::Arg>| {
         x.notice(errors::PgError::new(

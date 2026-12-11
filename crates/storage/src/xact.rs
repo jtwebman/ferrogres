@@ -273,6 +273,7 @@ impl Cluster {
     pub(crate) fn log(&self, rec: &Record, flush: bool) -> Result<xlog::Lsn> {
         self.buffers.with_wal(true, |w, smgr| {
             let end = w.insert_simple(smgr, rec)?;
+            self.io.add_wal(w.last);
             if flush {
                 w.flush(smgr)?;
             }
@@ -616,7 +617,7 @@ impl Cluster {
             backend: None,
             ..rel
         });
-        self.buffers.write().forget(rel);
+        self.buffers.write(&self.io).forget(rel);
         self.smgr.unlink(&rel)
     }
 
@@ -1709,7 +1710,9 @@ impl Transaction {
     pub fn copy_storage(&self, src: RelFileLocator, dst: RelFileLocator) -> Result<()> {
         self.log_pending_create()?;
         let c = &self.cluster;
-        c.buffers.write().copy_rel(&c.smgr, c.checksums(), src, dst)
+        c.buffers
+            .write(&c.io)
+            .copy_rel(&c.smgr, c.checksums(), src, dst)
     }
 
     /// Create the init fork of an unlogged relation (`smgrcreate(...,
@@ -1728,7 +1731,7 @@ impl Transaction {
     pub fn truncate_storage(&self, rel: RelFileLocator) -> Result<()> {
         self.log_pending_create()?;
         let c = &self.cluster;
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         if pool.needs_wal(&c.smgr, rel, crate::Fork::Main) {
             // RelationTruncate: xl_smgr_truncate {blkno, rlocator, flags},
             // flushed before the files shrink.
@@ -1826,7 +1829,7 @@ impl Transaction {
             .push((Pending::Db(dst), false, self.nest_level()));
         // Hold the pool so nobody changes src's pages mid-copy (stock has
         // no connection to src instead: CountOtherDBBackends + its lock).
-        let mut pool = c.buffers.lock();
+        let mut pool = c.buffers.lock(&c.io);
         pool.flush_db(&c.smgr, src)?;
         c.smgr.copy_dir(&from, &to)?;
         // XLOG_DBASE_CREATE_FILE_COPY: replay copies src as it is then,
@@ -1870,7 +1873,7 @@ impl Transaction {
                 );
                 r.main.u32(db.oid).u32(1).u32(db.tablespace);
                 c.log(&r, true)?;
-                c.buffers.write().forget_db(db);
+                c.buffers.write(&c.io).forget_db(db);
                 let path = crate::smgr::db_path(db.tablespace, db.oid);
                 if c.smgr.remove_dir(&path).is_err() {
                     // remove_dbtablespaces: a WARNING, the commit stands.

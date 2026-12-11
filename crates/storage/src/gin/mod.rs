@@ -473,7 +473,7 @@ pub(crate) fn init_metapage(p: &mut [u8]) {
 
 /// `ginGetStats` (the metapage counters stock's planner uses).
 pub fn stats(c: &Cluster, ix: &GinIndex) -> Result<Meta> {
-    let pool = c.buffers.share();
+    let pool = c.buffers.share(&c.io);
     let p = read_page(&pool, c, ix, GIN_METAPAGE_BLKNO)?;
     Ok(read_meta(&p[..]))
 }

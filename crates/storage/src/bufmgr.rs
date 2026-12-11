@@ -274,19 +274,14 @@ pub const CTX_VACUUM: usize = 4;
 
 /// `BufferAccessStrategy` of the running operation (freelist.c
 /// `GetAccessStrategy`): a ring of frames its blocks cycle through.
+#[derive(Debug)]
 struct Ring {
     ctx: usize,
     slots: Vec<Option<usize>>,
     cur: usize,
 }
 
-thread_local! {
-    // ponytail: per connection thread (a connection runs on one), not
-    // passed down every read call; one strategy at a time.
-    static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
-}
-
-/// This thread's shared buffer hits, reads and buffers dirtied
+/// This session's shared buffer hits, reads and buffers dirtied
 /// (`pgBufferUsage`'s `shared_blks_hit`, `_read`, `_dirtied`), what
 /// vacuum's cost balance and report count.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -296,68 +291,79 @@ pub struct BufferUsage {
     pub dirtied: u64,
 }
 
-thread_local! {
-    // ponytail: per thread like RING; local buffers aren't counted.
-    static USAGE: std::cell::Cell<BufferUsage> = const {
-        std::cell::Cell::new(BufferUsage { hits: 0, reads: 0, dirtied: 0 })
-    };
+/// One session's buffer and WAL accounting (what stock keeps in backend
+/// globals): the running operation's access strategy ring, `pgBufferUsage`
+/// and `pgWalUsage`. Lives on the session's [`crate::Cluster`] view.
+// ponytail: one strategy at a time; local buffers aren't counted.
+#[derive(Default, Debug)]
+pub struct SessionIo {
+    ring: Mutex<Option<Ring>>,
+    usage: Mutex<BufferUsage>,
+    wal: Mutex<xlog::WalUsage>,
 }
 
-/// This thread's [`BufferUsage`] so far.
-pub fn buffer_usage() -> BufferUsage {
-    USAGE.with(|u| u.get())
-}
-
-fn count_usage(f: impl FnOnce(&mut BufferUsage)) {
-    USAGE.with(|u| {
-        let mut v = u.get();
-        f(&mut v);
-        u.set(v);
-    });
-}
-
-fn ring_ctx() -> Option<usize> {
-    RING.with(|r| r.borrow().as_ref().map(|r| r.ctx))
-}
-
-/// Ends the strategy [`vacuum_ring`] began.
-pub struct RingGuard;
-
-impl Drop for RingGuard {
-    fn drop(&mut self) {
-        RING.with(|r| *r.borrow_mut() = None);
+impl SessionIo {
+    /// This session's [`BufferUsage`] so far.
+    pub fn buffer_usage(&self) -> BufferUsage {
+        *lk(&self.usage)
     }
-}
 
-/// `GetAccessStrategy(BAS_VACUUM)` for this thread's operation:
-/// `limit_kb` is BUFFER_USAGE_LIMIT, or the `vacuum_buffer_usage_limit`
-/// GUC when not given (< 0); 0 means no ring.
-// matches src/backend/storage/buffer/freelist.c GetAccessStrategyWithSize
-pub fn vacuum_ring(limit_kb: i32, nbuffers: usize) -> Option<RingGuard> {
-    if limit_kb <= 0 {
-        return None;
+    /// This session's [`xlog::WalUsage`] so far.
+    pub fn wal_usage(&self) -> xlog::WalUsage {
+        *lk(&self.wal)
     }
-    let n = (limit_kb as usize * 1024 / BLCKSZ).clamp(1, (nbuffers / 8).max(1));
-    RING.with(|r| {
-        *r.borrow_mut() = Some(Ring {
+
+    pub(crate) fn add_wal(&self, d: xlog::WalUsage) {
+        let mut u = lk(&self.wal);
+        u.records += d.records;
+        u.fpi += d.fpi;
+        u.bytes += d.bytes;
+        u.fpi_bytes += d.fpi_bytes;
+    }
+
+    fn count_usage(&self, f: impl FnOnce(&mut BufferUsage)) {
+        f(&mut lk(&self.usage));
+    }
+
+    fn ring_ctx(&self) -> Option<usize> {
+        lk(&self.ring).as_ref().map(|r| r.ctx)
+    }
+
+    /// `GetAccessStrategy(BAS_VACUUM)` for this session's operation:
+    /// `limit_kb` is BUFFER_USAGE_LIMIT, or the `vacuum_buffer_usage_limit`
+    /// GUC when not given (< 0); 0 means no ring.
+    // matches src/backend/storage/buffer/freelist.c GetAccessStrategyWithSize
+    pub fn vacuum_ring(self: &Arc<Self>, limit_kb: i32, nbuffers: usize) -> Option<RingGuard> {
+        if limit_kb <= 0 {
+            return None;
+        }
+        let n = (limit_kb as usize * 1024 / BLCKSZ).clamp(1, (nbuffers / 8).max(1));
+        *lk(&self.ring) = Some(Ring {
             ctx: CTX_VACUUM,
             slots: vec![None; n],
             cur: 0,
-        })
-    });
-    Some(RingGuard)
-}
+        });
+        Some(RingGuard(self.clone()))
+    }
 
-/// `GetAccessStrategy(BAS_BULKREAD)`: a 256kB ring (verify_heapam, large scans).
-pub fn bulkread_ring() -> RingGuard {
-    RING.with(|r| {
-        *r.borrow_mut() = Some(Ring {
+    /// `GetAccessStrategy(BAS_BULKREAD)`: a 256kB ring (verify_heapam, large scans).
+    pub fn bulkread_ring(self: &Arc<Self>) -> RingGuard {
+        *lk(&self.ring) = Some(Ring {
             ctx: 0,
             slots: vec![None; 256 * 1024 / BLCKSZ],
             cur: 0,
-        })
-    });
-    RingGuard
+        });
+        RingGuard(self.clone())
+    }
+}
+
+/// Ends the strategy [`SessionIo::vacuum_ring`] began.
+pub struct RingGuard(Arc<SessionIo>);
+
+impl Drop for RingGuard {
+    fn drop(&mut self) {
+        *lk(&self.0.ring) = None;
+    }
 }
 
 fn copy_page(p: &[u8; BLCKSZ]) -> Page {
@@ -549,11 +555,11 @@ impl Shared {
     }
 
     /// `BufTableLookup` + `PinBuffer`: the frame holding `tag`, pinned.
-    fn lookup_pin(&self, tag: &Tag, ring: bool) -> Option<usize> {
+    fn lookup_pin(&self, io: &SessionIo, tag: &Tag, ring: bool) -> Option<usize> {
         let part = rd(&self.parts[partition(tag)]);
         let &i = part.get(tag)?;
         self.pin(i, ring);
-        count_usage(|u| u.hits += 1);
+        io.count_usage(|u| u.hits += 1);
         Some(i)
     }
 
@@ -609,13 +615,13 @@ impl Shared {
 
     /// Put back a page taken out of frame `i` (`TerminateBufferIO` /
     /// releasing the exclusive lock), dirty if `dirty`, and unpin.
-    fn put_back(&self, i: usize, page: Page, dirty: bool) {
+    fn put_back(&self, io: &SessionIo, i: usize, page: Page, dirty: bool) {
         {
             let mut s = wr(&self.slots[i]);
             s.page = Some(page);
             s.held = false;
             if dirty && self.state[i].fetch_or(BM_DIRTY, Ordering::Release) & BM_DIRTY == 0 {
-                count_usage(|u| u.dirtied += 1);
+                io.count_usage(|u| u.dirtied += 1);
             }
         }
         self.wake();
@@ -794,12 +800,10 @@ impl Shared {
     /// running strategy's ring if it can be reused (usage count 1 at
     /// most), else the clock sweep's. `None`: every frame is pinned.
     // matches src/backend/storage/buffer/bufmgr.c GetVictimBuffer
-    fn victim(&self, smgr: &Smgr) -> Result<Option<usize>> {
-        let ring = RING.with(|r| {
-            r.borrow_mut().as_mut().map(|r| {
-                r.cur = (r.cur + 1) % r.slots.len();
-                (r.ctx, r.cur, r.slots[r.cur])
-            })
+    fn victim(&self, io: &SessionIo, smgr: &Smgr) -> Result<Option<usize>> {
+        let ring = lk(&io.ring).as_mut().map(|r| {
+            r.cur = (r.cur + 1) % r.slots.len();
+            (r.ctx, r.cur, r.slots[r.cur])
         });
         // GetBufferFromRing
         if let Some((ctx, _, Some(b))) = ring {
@@ -836,11 +840,9 @@ impl Shared {
                     let c = &mut cn.ctx[ctx];
                     c.evictions += ev.is_some() as u64;
                     c.writes += (ev == Some(true)) as u64;
-                    RING.with(|r| {
-                        if let Some(r) = r.borrow_mut().as_mut() {
-                            r.slots[slot] = Some(i);
-                        }
-                    });
+                    if let Some(r) = lk(&io.ring).as_mut() {
+                        r.slots[slot] = Some(i);
+                    }
                 }
                 None => {
                     cn.evictions += ev.is_some() as u64;
@@ -860,15 +862,16 @@ impl Shared {
     // matches src/backend/storage/buffer/bufmgr.c BufferAlloc
     fn alloc(
         &self,
+        io: &SessionIo,
         smgr: &Smgr,
         tag: Tag,
         register: bool,
     ) -> Result<std::result::Result<Option<(usize, Page)>, usize>> {
         let (v, mut part) = loop {
-            let v = self.victim(smgr)?;
+            let v = self.victim(io, smgr)?;
             let part = wr(&self.parts[partition(&tag)]);
             if let Some(&j) = part.get(&tag) {
-                self.pin(j, ring_ctx().is_some());
+                self.pin(j, io.ring_ctx().is_some());
                 drop(part);
                 if let Some(v) = v {
                     self.unpin(v);
@@ -917,16 +920,16 @@ impl Shared {
 
     /// Read `tag` in (`ReadBuffer`'s miss path): see [`Loaded`].
     /// `register`: see [`Self::alloc`].
-    fn load(&self, smgr: &Smgr, tag: Tag, register: bool) -> Result<Loaded> {
-        let (idx, mut page) = match self.alloc(smgr, tag, register)? {
+    fn load(&self, io: &SessionIo, smgr: &Smgr, tag: Tag, register: bool) -> Result<Loaded> {
+        let (idx, mut page) = match self.alloc(io, smgr, tag, register)? {
             Err(j) => return Ok(Loaded::Mapped(j)),
             Ok(Some((v, p))) => (Some(v), p),
             Ok(None) => (None, new_page()),
         };
-        if let Some(c) = ring_ctx() {
+        if let Some(c) = io.ring_ctx() {
             lk(&self.counters).ctx[c].reads += 1;
         }
-        count_usage(|u| u.reads += 1);
+        io.count_usage(|u| u.reads += 1);
         let (rel, fork, blk) = tag;
         if let Err(e) = smgr.read_block(&rel, fork, blk, &mut page) {
             match idx {
@@ -942,22 +945,28 @@ impl Shared {
     /// `ReadBuffer` + share lock of a shared block, copied into `buf`:
     /// whether it was in the pool, and whether it passed the check a scan
     /// makes (else `buf` has it, and it isn't kept).
-    fn read(&self, smgr: &Smgr, tag: Tag, buf: &mut [u8; BLCKSZ]) -> Result<(bool, bool)> {
-        let ring = ring_ctx();
+    fn read(
+        &self,
+        io: &SessionIo,
+        smgr: &Smgr,
+        tag: Tag,
+        buf: &mut [u8; BLCKSZ],
+    ) -> Result<(bool, bool)> {
+        let ring = io.ring_ctx();
         loop {
-            let i = match self.lookup_pin(&tag, ring.is_some()) {
+            let i = match self.lookup_pin(io, &tag, ring.is_some()) {
                 Some(i) => {
                     if let Some(c) = ring {
                         lk(&self.counters).ctx[c].hits += 1;
                     }
                     i
                 }
-                None => match self.load(smgr, tag, false)? {
+                None => match self.load(io, smgr, tag, false)? {
                     Loaded::Mapped(j) => j,
                     Loaded::Fresh { idx, page, ok } => {
                         buf.copy_from_slice(&page[..]);
                         match idx {
-                            Some(v) if ok => self.put_back(v, page, false),
+                            Some(v) if ok => self.put_back(io, v, page, false),
                             Some(v) => self.put_back_invalid(v, tag, page),
                             None => {}
                         }
@@ -1118,6 +1127,7 @@ struct Held {
 /// [`Buffers::lock`] pool the writer lock.
 pub struct Pool {
     sh: Arc<Shared>,
+    io: Arc<SessionIo>,
     /// Made by [`Buffers::lock`]: changes take the writer lock.
     global: bool,
     /// Holds the writer lock.
@@ -1237,12 +1247,13 @@ impl Drop for PoolGuard<'_> {
 impl Pool {
     /// `global`: a [`Buffers::lock`] pool; `share`: a [`Buffers::share`]
     /// one.
-    fn new(sh: Arc<Shared>, global: bool, share: bool) -> Pool {
+    fn new(sh: Arc<Shared>, io: Arc<SessionIo>, global: bool, share: bool) -> Pool {
         if global {
             sh.acquire_writer();
         }
         Pool {
             sh,
+            io,
             global,
             writer: global,
             share,
@@ -1326,7 +1337,7 @@ impl Pool {
         for tag in tags {
             let h = self.held.remove(&tag).unwrap();
             match h.idx {
-                Some(i) => self.sh.put_back(i, h.page, h.dirty),
+                Some(i) => self.sh.put_back(&self.io, i, h.page, h.dirty),
                 None => {
                     let sh = &self.sh;
                     if h.dirty {
@@ -1429,11 +1440,11 @@ impl Pool {
     /// (`ConditionalLockBuffer`): `None` if someone else has it out.
     fn take(&self, smgr: &Smgr, tag: Tag, new: bool, nowait: bool) -> Result<Option<Held>> {
         let sh = &*self.sh;
-        let ring = ring_ctx().is_some();
+        let ring = self.io.ring_ctx().is_some();
         loop {
-            let i = match sh.lookup_pin(&tag, ring) {
+            let i = match sh.lookup_pin(&self.io, &tag, ring) {
                 Some(i) => i,
-                None if new => match sh.alloc(smgr, tag, true)? {
+                None if new => match sh.alloc(&self.io, smgr, tag, true)? {
                     Err(j) => j,
                     Ok(Some((v, page))) => {
                         return Ok(Some(Held {
@@ -1450,7 +1461,7 @@ impl Pool {
                         }));
                     }
                 },
-                None => match sh.load(smgr, tag, true)? {
+                None => match sh.load(&self.io, smgr, tag, true)? {
                     Loaded::Mapped(j) => j,
                     Loaded::Fresh { idx, page, ok } => {
                         if !ok {
@@ -1628,7 +1639,7 @@ impl Pool {
                 Err(_) => Err(invalid_page(&rel, fork, blk)),
             };
         }
-        match self.sh.read(smgr, tag, buf)? {
+        match self.sh.read(&self.io, smgr, tag, buf)? {
             (_, true) => Ok(()),
             (_, false) => Err(invalid_page(&rel, fork, blk)),
         }
@@ -1853,7 +1864,7 @@ impl Pool {
     /// them, so a victim is written at once (what it replays is on disk).
     pub(crate) fn for_redo(smgr: &Smgr, n: usize, checksums: bool) -> Pool {
         let sh = Shared::new(n, SharedWal::default(), checksums, smgr.clone());
-        Pool::new(Arc::new(sh), true, false)
+        Pool::new(Arc::new(sh), Default::default(), true, false)
     }
 
     /// `XLogReadBufferExtended` (recovery only): block `blk` held until
@@ -1990,9 +2001,9 @@ impl Buffers {
     /// The pool for changing pages, holding the writer lock until
     /// dropped: one such writer at a time, for the callers whose page
     /// lock order isn't audited yet (see the module doc).
-    pub fn lock(&self) -> PoolGuard<'_> {
+    pub fn lock(&self, io: &Arc<SessionIo>) -> PoolGuard<'_> {
         PoolGuard {
-            pool: Pool::new(self.shared().clone(), true, false),
+            pool: Pool::new(self.shared().clone(), io.clone(), true, false),
             b: self,
         }
     }
@@ -2001,18 +2012,18 @@ impl Buffers {
     /// page held for change is its frame's exclusive content lock, so
     /// callers take them in upstream's order and let them go as soon as
     /// they are logged ([`Self::unlock`], [`PoolGuard::log_touched`]).
-    pub fn write(&self) -> PoolGuard<'_> {
+    pub fn write(&self, io: &Arc<SessionIo>) -> PoolGuard<'_> {
         PoolGuard {
-            pool: Pool::new(self.shared().clone(), false, false),
+            pool: Pool::new(self.shared().clone(), io.clone(), false, false),
             b: self,
         }
     }
 
     /// The pool for reading pages: each read sees one page as of then,
     /// as writers go on.
-    pub fn share(&self) -> PoolGuard<'_> {
+    pub fn share(&self, io: &Arc<SessionIo>) -> PoolGuard<'_> {
         PoolGuard {
-            pool: Pool::new(self.shared().clone(), false, true),
+            pool: Pool::new(self.shared().clone(), io.clone(), false, true),
             b: self,
         }
     }
@@ -2125,8 +2136,7 @@ impl Buffers {
                 })
                 .collect();
             self.with_wal(true, |w, smgr| {
-                let bytes = xlog::assemble(rec, &pages, w.redo);
-                w.insert(smgr, bytes)
+                xlog::insert_counted(w, smgr, rec, &pages, &pool.io)
             })?
         };
         for b in &rec.blocks {
@@ -2223,19 +2233,22 @@ impl Buffers {
     /// is read into a local buffer (checked as it's read).
     pub fn read(
         &self,
+        io: &Arc<SessionIo>,
         smgr: &Smgr,
         rel: RelFileLocator,
         fork: Fork,
         blk: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<bool> {
-        Ok(self.read_pinned(smgr, rel, fork, blk, buf, false)?.0)
+        Ok(self.read_pinned(io, smgr, rel, fork, blk, buf, false)?.0)
     }
 
     /// [`Self::read`]; `pin`: a temporary relation's block stays pinned
     /// in its local buffer until [`Self::unpin`] (a scan's current page).
+    #[allow(clippy::too_many_arguments)]
     pub fn read_pinned(
         &self,
+        io: &Arc<SessionIo>,
         smgr: &Smgr,
         rel: RelFileLocator,
         fork: Fork,
@@ -2245,18 +2258,18 @@ impl Buffers {
     ) -> Result<(bool, Option<LocalPin>)> {
         let tag = (rel, fork, blk);
         if let Some(b) = rel.backend {
-            let mut pool = self.share();
+            let mut pool = self.share(io);
             let checksums = pool.sh.checksums;
-            let (lb, io) = pool.local_mut(b);
-            let (hit, slot) = lb.read(smgr, checksums, io, tag, buf, pin)?;
+            let (lb, lio) = pool.local_mut(b);
+            let (hit, slot) = lb.read(smgr, checksums, lio, tag, buf, pin)?;
             return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
         }
-        Ok((self.shared().read(smgr, tag, buf)?.0, None))
+        Ok((self.shared().read(io, smgr, tag, buf)?.0, None))
     }
 
     /// Let go of a pin [`Self::read_pinned`] gave.
     pub fn unpin(&self, pin: LocalPin) {
-        let mut pool = self.share();
+        let mut pool = self.share(&Default::default());
         let (l, _) = pool.local_mut(pin.tag.0.backend.unwrap_or_default());
         l.unpin(pin.slot, pin.tag);
     }
@@ -2269,7 +2282,7 @@ impl Buffers {
     /// [`Pool::is_cached`], without a guard.
     pub fn is_cached(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
         match rel.backend {
-            Some(_) => self.share().is_cached(rel, fork, blk),
+            Some(_) => self.share(&Default::default()).is_cached(rel, fork, blk),
             None => self.shared().mapped(&(rel, fork, blk)).is_some(),
         }
     }
@@ -2279,6 +2292,7 @@ impl Buffers {
     /// [`Self::pinned`] says so. `None` if it can't be read.
     pub fn pin_frame(
         &self,
+        io: &SessionIo,
         smgr: &Smgr,
         rel: RelFileLocator,
         fork: Fork,
@@ -2286,10 +2300,10 @@ impl Buffers {
     ) -> Option<usize> {
         let sh = self.shared();
         let tag = (rel, fork, blk);
-        if let Some(i) = sh.lookup_pin(&tag, false) {
+        if let Some(i) = sh.lookup_pin(io, &tag, false) {
             return Some(i);
         }
-        match sh.load(smgr, tag, false).ok()? {
+        match sh.load(io, smgr, tag, false).ok()? {
             Loaded::Mapped(j) => Some(j),
             Loaded::Fresh {
                 idx: Some(v),
@@ -2297,7 +2311,7 @@ impl Buffers {
                 ok: true,
             } => {
                 sh.pin_raw(v);
-                sh.put_back(v, page, false);
+                sh.put_back(io, v, page, false);
                 Some(v)
             }
             Loaded::Fresh {
@@ -2340,6 +2354,7 @@ impl Buffers {
     /// needs none (no one else sees it).
     pub(crate) fn pin_block(
         &self,
+        io: &SessionIo,
         smgr: &Smgr,
         rel: RelFileLocator,
         fork: Fork,
@@ -2349,7 +2364,7 @@ impl Buffers {
             return Ok(BlockPin { b: self, i: None });
         }
         for _ in 0..1000 {
-            if let Some(i) = self.pin_frame(smgr, rel, fork, blk) {
+            if let Some(i) = self.pin_frame(io, smgr, rel, fork, blk) {
                 return Ok(BlockPin {
                     b: self,
                     i: Some(i),
@@ -2357,7 +2372,7 @@ impl Buffers {
             }
             // the read's error, if that's why; else every frame is pinned
             let mut p = new_page();
-            self.read(smgr, rel, fork, blk, &mut p)?;
+            self.read(&Default::default(), smgr, rel, fork, blk, &mut p)?;
             if page::verify(&p[..], blk, self.shared().checksums).is_err() {
                 return Err(invalid_page(&rel, fork, blk));
             }
@@ -2444,6 +2459,7 @@ impl Buffers {
     // matches src/backend/storage/buffer/bufmgr.c MarkSharedBufferDirtyHint
     pub fn set_hint(
         &self,
+        io: &SessionIo,
         rel: RelFileLocator,
         fork: Fork,
         blk: u32,
@@ -2472,8 +2488,8 @@ impl Buffers {
         {
             return Ok(false);
         }
-        count_usage(|u| u.dirtied += 1);
-        self.save_for_hint(sh, tag, std, p)
+        io.count_usage(|u| u.dirtied += 1);
+        self.save_for_hint(io, sh, tag, std, p)
     }
 
     /// [`Self::set_hint`] on a page `pool` holds for change (stock's
@@ -2499,6 +2515,7 @@ impl Buffers {
         pool.need_writer();
         pool.hold(&self.smgr, tag, false)?;
         let sh = pool.sh.clone();
+        let io = pool.io.clone();
         let h = pool.held.get_mut(&tag).unwrap();
         let old = matches!(pool.touched.get(&tag), Some(Some(_))).then(|| copy_page(&h.page));
         let dirty = f(&mut h.page);
@@ -2518,9 +2535,9 @@ impl Buffers {
             return Ok(false);
         }
         if !std::mem::replace(&mut h.dirty, true) {
-            count_usage(|u| u.dirtied += 1);
+            io.count_usage(|u| u.dirtied += 1);
         }
-        self.save_for_hint(&sh, tag, std, &mut h.page)
+        self.save_for_hint(&io, &sh, tag, std, &mut h.page)
     }
 
     /// `MarkBufferDirtyHint`'s `RecoveryInProgress()`: a hint that would
@@ -2540,6 +2557,7 @@ impl Buffers {
     // matches src/backend/access/transam/xloginsert.c XLogSaveBufferForHint
     fn save_for_hint(
         &self,
+        io: &SessionIo,
         sh: &Shared,
         tag: Tag,
         std: bool,
@@ -2555,8 +2573,7 @@ impl Buffers {
             if xlog::page_lsn(&p[..]) > w.redo {
                 return Ok(0);
             }
-            let bytes = xlog::assemble(&r, &[&p[..]], w.redo);
-            w.insert(smgr, bytes)
+            xlog::insert_counted(w, smgr, &r, &[&p[..]], io)
         })?;
         if lsn != 0 {
             xlog::set_page_lsn(&mut p[..], lsn);
@@ -2587,7 +2604,7 @@ impl Buffers {
     /// (`CheckPointBuffers`: `BufferSync` + `ProcessSyncRequests`). Local
     /// buffers (temporary relations) are left alone.
     pub fn flush(&self, smgr: &Smgr, _checksums: bool) -> Result<()> {
-        let mut pool = self.lock();
+        let mut pool = self.lock(&Default::default());
         // WAL before data.
         if self.wal_open() {
             self.with_wal(false, |w, smgr| w.flush(smgr))?;
@@ -2667,7 +2684,7 @@ mod tests {
         let sh = Arc::new(Shared::new(16, SharedWal::default(), false, smgr.clone()));
         const N: u32 = 64;
         {
-            let mut w = Pool::new(sh.clone(), true, false);
+            let mut w = Pool::new(sh.clone(), Default::default(), true, false);
             for b in 0..N {
                 w.extend(&smgr, rel(1), Fork::Main, |p| {
                     page::init(p, 0);
@@ -2687,7 +2704,14 @@ mod tests {
                     let mut n = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         let b = (n as u32 * 7 + k) % N;
-                        let (_, ok) = sh.read(&smgr, (rel(1), Fork::Main, b), &mut buf).unwrap();
+                        let (_, ok) = sh
+                            .read(
+                                &Default::default(),
+                                &smgr,
+                                (rel(1), Fork::Main, b),
+                                &mut buf,
+                            )
+                            .unwrap();
                         assert!(ok);
                         assert_eq!(buf[100..104], b.to_le_bytes(), "block {b}");
                         assert_eq!(buf[300..308], buf[1000..1008], "torn page {b}");
@@ -2697,7 +2721,7 @@ mod tests {
                 })
             })
             .collect();
-        let mut w = Pool::new(sh.clone(), true, false);
+        let mut w = Pool::new(sh.clone(), Default::default(), true, false);
         for round in 1..=300u64 {
             for b in (round as u32 % 5..N).step_by(5) {
                 let p = w.page(&smgr, false, rel(1), Fork::Main, b).unwrap();

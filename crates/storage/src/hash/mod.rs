@@ -627,7 +627,8 @@ impl<'a> Rel<'a> {
     /// lock (squeezes, split cleanups, splits of it wait or give up).
     pub fn pin(&self, blk: u32) -> Result<Pin<'a>> {
         let c: &'a Cluster = self.c;
-        c.buffers.pin_block(&c.smgr, self.loc, self.fork, blk)
+        c.buffers
+            .pin_block(&c.io, &c.smgr, self.loc, self.fork, blk)
     }
 
     /// `IsBufferCleanupOK` of block `blk`, held, which we have `pins`
@@ -765,7 +766,7 @@ impl<'a> Rel<'a> {
 /// the bucket it splits from, pinned before the new bucket's flag is
 /// checked again (so that split's cleanup waits for us).
 pub fn search(c: &Cluster, ix: &HashIndex, hash: u32, ssi: Option<u64>) -> Result<Vec<Tid>> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let mut r = Rel {
         pool: &mut pool,
         c,

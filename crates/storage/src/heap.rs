@@ -515,7 +515,9 @@ pub(crate) fn set_hint_bits(c: &Cluster, t: &HeapTuple, bits: u16) -> Result<()>
         return Ok(());
     }
     (c.buffers)
-        .set_hint(rel, Fork::Main, t.tid.0, true, |p| hint_tuple(p, t, bits))
+        .set_hint(&c.io, rel, Fork::Main, t.tid.0, true, |p| {
+            hint_tuple(p, t, bits)
+        })
         .map(drop)
 }
 
@@ -1063,7 +1065,7 @@ impl<'a> HeapScan<'a> {
     fn with(cluster: crate::ClusterRef<'a>, rel: RelFileLocator, vis: Vis<'a>) -> Result<Self> {
         let nblocks = cluster
             .buffers
-            .lock()
+            .lock(&cluster.io)
             .nblocks(&cluster.smgr, rel, Fork::Main)?;
         Ok(HeapScan {
             cluster,
@@ -1143,8 +1145,15 @@ impl<'a> HeapScan<'a> {
         self.release();
         self.unpin();
         let c = &*self.cluster;
-        let (ours, pin) =
-            (c.buffers).read_pinned(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page, true)?;
+        let (ours, pin) = (c.buffers).read_pinned(
+            &c.io,
+            &c.smgr,
+            self.rel,
+            Fork::Main,
+            blkno,
+            &mut self.page,
+            true,
+        )?;
         self.pin = pin;
         if ours {
             self.hits += 1;
@@ -1172,7 +1181,7 @@ impl<'a> HeapScan<'a> {
         {
             self.pruned += n;
             c.buffers
-                .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+                .read(&c.io, &c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
         }
         self.pinned = Some(c.pin(self.rel, blkno));
         self.max_off = if page::is_new(&self.page[..]) {
