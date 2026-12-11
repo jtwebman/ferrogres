@@ -538,6 +538,13 @@ pub trait XactEnd {
     /// The latest committed catalogs.
     fn committed(&self) -> Result<Arc<CatalogSnapshot>>;
 
+    /// A language caught a query cancel in an exception block: consume it
+    /// (the cancel flag) so the handler can run; true if it was the
+    /// statement timeout. Not for what ends the session.
+    fn cancel_caught(&self) -> bool {
+        false
+    }
+
     /// A new transaction started inside the statement with this
     /// `transaction_timeout` (ms): restart its timer.
     fn started(&self, _timeout_ms: i32) {}

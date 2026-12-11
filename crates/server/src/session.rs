@@ -1637,7 +1637,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             }
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.xact_timeout.load(Ordering::SeqCst)
             {
-                return c.report(&xact_timeout());
+                // raised where the statement was (a lock wait's CONTEXT, the
+                // LINE of its query)
+                let mut f = xact_timeout();
+                (f.position, f.context) = (e.position, e.context.clone());
+                return c.report(&f);
             }
             // errfinish's PANIC: the client gets it, then the process
             // aborts and the postmaster restarts into crash recovery.

@@ -646,7 +646,12 @@ impl Session {
         // disable_all_timeouts: an error also stops transaction_timeout,
         // even with the transaction block still open
         self.disarm_all();
-        if e.code == sqlstate::QUERY_CANCELED && self.flags.timeout.swap(false, Ordering::SeqCst) {
+        // ProcessInterrupts clears QueryCancelPending as it raises the
+        // error: the next extended-protocol message (nothing resets the
+        // flag before Parse, as a simple Query does) must not fail on it
+        self.flags.cancel.store(false, Ordering::SeqCst);
+        let timed_out = self.flags.timeout.swap(false, Ordering::SeqCst);
+        if e.code == sqlstate::QUERY_CANCELED && timed_out {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }

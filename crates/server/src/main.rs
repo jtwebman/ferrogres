@@ -446,6 +446,16 @@ impl query::XactEnd for EndHook {
         self.catalogs.get(self.db, &self.dbname)
     }
 
+    fn cancel_caught(&self) -> bool {
+        let f = &self.flags;
+        let ends_session = [&f.terminate, &f.xact_timeout, &f.client_gone];
+        if ends_session.iter().any(|b| b.load(Ordering::SeqCst)) {
+            return false;
+        }
+        f.cancel.store(false, Ordering::SeqCst);
+        f.timeout.swap(false, Ordering::SeqCst)
+    }
+
     // StartTransaction -> enable_timeout_after(TRANSACTION_TIMEOUT)
     fn started(&self, ms: i32) {
         if let Some(k) = self.key.take() {

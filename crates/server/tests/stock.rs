@@ -21577,6 +21577,140 @@ fn copy_in_timeouts() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
+/// P9-9b: the timeouts in the places session_timeouts and copy_in_timeouts
+/// don't cover, through psql scripts against stock and ours with the
+/// output compared: extended protocol (`\bind`), PL/pgSQL (a nested
+/// statement, an exception block, a loop of short statements), COPY TO,
+/// and a statement waiting for a lock held by another session
+/// (lock_timeout, statement_timeout, transaction_timeout, which of two
+/// fires first, in a block and outside, ERROR vs FATAL).
+#[test]
+fn timeouts_extended_functions_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let plain = "\
+set statement_timeout = '200ms';
+select pg_sleep(5) \\bind \\g
+select 'alive 1' \\bind \\g
+select pg_sleep(5);
+select 'alive 2';
+do $$ begin for i in 1..40 loop perform pg_sleep(0.05); end loop; end $$;
+do $$ begin begin perform pg_sleep(5); exception when query_canceled then raise notice 'caught: %', sqlerrm; end; perform pg_sleep(0.05); end $$;
+create function slow_f() returns int language plpgsql as $f$ begin perform pg_sleep(5); return 1; end $f$;
+select slow_f();
+select slow_f() \\bind \\g
+copy (select pg_sleep(5)) to stdout;
+copy (select pg_sleep(5)) to stdout \\bind \\g
+prepare pq as select pg_sleep(5);
+execute pq;
+select 'alive 3';
+reset statement_timeout;
+";
+    let locked = "\
+set lock_timeout = '200ms';
+select * from lt;
+select * from lt \\bind \\g
+do $$ begin begin perform * from lt; exception when lock_not_available then raise notice 'caught: %', sqlerrm; end; end $$;
+set lock_timeout = 0;
+set statement_timeout = '200ms';
+select * from lt;
+select * from lt \\bind \\g
+do $$ begin perform * from lt; end $$;
+set lock_timeout = '200ms';
+set statement_timeout = '5s';
+lock table lt;
+set lock_timeout = '5s';
+set statement_timeout = '200ms';
+lock table lt;
+reset lock_timeout;
+reset statement_timeout;
+begin;
+set local lock_timeout = '200ms';
+select * from lt;
+select 'in aborted block';
+rollback;
+select 'alive';
+";
+    let fatal_lock = "\
+set transaction_timeout = '300ms';
+begin;
+lock table lt;
+select 'not reached';
+";
+    let fatal_idle = "\
+set idle_in_transaction_session_timeout = '200ms';
+begin \\bind \\g
+\\! sleep 1
+select 'not reached';
+";
+    let fatal_idle_session = "\
+set idle_session_timeout = '200ms';
+select 'before' \\bind \\g
+\\! sleep 1
+select 'not reached';
+";
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&mut stock, &mut ours] {
+        std::fs::create_dir_all(s.dir.join("t")).unwrap();
+        let mut scripts = Vec::new();
+        for (i, t) in [plain, locked, fatal_lock, fatal_idle, fatal_idle_session]
+            .iter()
+            .enumerate()
+        {
+            let f = s.dir.join(format!("t/s{i}.sql"));
+            std::fs::write(&f, t).unwrap();
+            scripts.push(f.display().to_string());
+        }
+        let out = s.psql(&["-c", "create table lt (a int)"]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let mut holder = Command::new(s.bin.join("psql"))
+            .args(["-X", "-At", "-h"])
+            .arg(&s.dir)
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+            ])
+            .args(["-c", "begin; lock table lt; select pg_sleep(60)"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        poll(
+            s,
+            "select count(*) from pg_locks where relation = 'lt'::regclass and granted",
+            "1\n",
+            20,
+        );
+        let mut out = String::new();
+        for (i, f) in scripts.iter().enumerate() {
+            out += &format!("== script {i}\n");
+            out += &s.psql(&["-At", "-f", f]);
+        }
+        let _ = holder.kill();
+        let _ = holder.wait();
+        outs.push(out);
+    }
+    for m in [
+        "canceling statement due to statement timeout",
+        "canceling statement due to lock timeout",
+        "terminating connection due to transaction timeout",
+        "terminating connection due to idle-in-transaction timeout",
+        "terminating connection due to idle-session timeout",
+        "caught: canceling statement due to statement timeout",
+        "caught: canceling statement due to lock timeout",
+    ] {
+        assert!(outs[0].contains(m), "{m}\n{}", outs[0]);
+    }
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P1-122: one session creating tables while another runs VACUUM FULL
 /// pg_class keeps every committed table (the rewrite used to copy
 /// pg_class without the rows committed meanwhile).

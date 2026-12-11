@@ -1443,6 +1443,13 @@ pub trait Cx {
     fn check_for_interrupts(&self) -> Result<()> {
         Ok(())
     }
+    /// A language caught a query cancel in an exception block
+    /// (`PG_CATCH` + `FlushErrorState`): a query cancel's pending flag is
+    /// consumed so the handler can run. True if the cancel was the
+    /// statement timeout (the error then says so).
+    fn cancel_caught(&self) -> bool {
+        false
+    }
     /// A function's name, schema and volatility.
     fn proc_info(&self, _oid: Oid) -> Option<fdw::Proc> {
         None
