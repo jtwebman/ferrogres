@@ -89,16 +89,23 @@ fn cb_error(
     move |e| super::sqlfunc::add_context(ext::host::host_error(e), m.clone())
 }
 
-/// A WAL reader over the server's current timeline.
+/// A WAL reader over the server's timeline and those before it.
 fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
     let mut r = storage::xlogreader::Reader::new(&c.smgr, &c.control);
     let (_, tli, _, _) = c.wal_flush_info()?;
-    r.set_timelines(vec![(tli, 0)]);
+    r.set_timelines(storage::standby::expected_tles(&c.smgr, tli));
     Ok(r)
 }
 
 /// `FirstNormalObjectId`: below are the system catalogs.
 const FIRST_NORMAL_OBJECT_ID: Oid = 16384;
+
+/// Where output rows go while a transaction is replayed (the walsender's
+/// `WalSndWriteData`), so a big one needn't be held whole.
+pub type Sink<'s> = &'s mut dyn FnMut(Vec<(Lsn, u32, Vec<u8>)>) -> Result<()>;
+
+/// Rows a [`Sink`] gets at a time.
+const SINK_ROWS: usize = 256;
 
 /// Historic catalogs, with relations by (tablespace, file).
 type HistCat = (Arc<CatalogSnapshot>, Arc<HashMap<(Oid, Oid), Oid>>);
@@ -134,11 +141,21 @@ impl Decoding {
         plugin: Option<&[(String, Option<String>)]>,
     ) -> Result<Decoding> {
         let cat = io.cat;
+        let mut dec = storage::logical::Decoder::new(s.database(), &s.snapbuild);
+        dec.fast_forward = plugin.is_none();
+        if let Some(e) = io.env {
+            let kb = e.guc.guc().int("logical_decoding_work_mem").max(64) as usize;
+            dec.set_spill(storage::logical::Spill {
+                cluster: e.xact.cluster().clone(),
+                slot: s.name(),
+                limit: kb * 1024,
+            });
+        }
         let mut d = Decoding {
             slot: s.name(),
             names: Arc::new((s.name(), s.plugin())),
             db: s.database(),
-            dec: storage::logical::Decoder::new(s.database(), &s.snapbuild),
+            dec,
             plugin: None,
             options: dec::Options::default(),
             out: dec::Writer::default(),
@@ -169,6 +186,17 @@ impl Decoding {
         end: Lsn,
         stop: &mut dyn FnMut(&Self, Lsn) -> bool,
     ) -> Result<Lsn> {
+        self.run_with(io, end, stop, None)
+    }
+
+    /// [`Decoding::run`] with output handed to `sink` as it is made.
+    pub fn run_with(
+        &mut self,
+        io: &IoCx,
+        end: Lsn,
+        stop: &mut dyn FnMut(&Self, Lsn) -> bool,
+        mut sink: Option<Sink>,
+    ) -> Result<Lsn> {
         let c = io.env.map(|e| e.xact.cluster().clone()).ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,
@@ -189,7 +217,7 @@ impl Decoding {
                 }
             };
             for ev in self.dec.process(&r)? {
-                self.event(io, &c, ev)?;
+                self.event(io, &c, ev, &mut sink)?;
             }
             self.prev = Some(r.lsn);
             last_end = r.end;
@@ -227,11 +255,32 @@ impl Decoding {
         (c.slots).set_logical_progress(&c.smgr, &self.slot, lsn, restart, save)
     }
 
-    fn event(&mut self, io: &IoCx, c: &storage::Cluster, ev: Event) -> Result<()> {
+    /// Where streaming starts: commits before `lsn` (or the slot's
+    /// `confirmed_flush`, if later) aren't sent (`start_decoding_at`).
+    pub fn set_start(&mut self, lsn: Lsn) {
+        self.start_at = self.start_at.max(lsn);
+    }
+
+    /// The next WAL record to read.
+    pub fn next_lsn(&self) -> Lsn {
+        self.next
+    }
+
+    fn event(
+        &mut self,
+        io: &IoCx,
+        c: &storage::Cluster,
+        ev: Event,
+        sink: &mut Option<Sink>,
+    ) -> Result<()> {
         match ev {
             Event::Commit(txn) => {
                 if txn.commit_lsn >= self.start_at && self.plugin.is_some() {
-                    self.replay(io, c, &txn)?;
+                    self.replay(io, c, &txn, sink)?;
+                    if txn.has_changes() {
+                        self.dec.stats.total_txns += 1;
+                        self.dec.stats.total_bytes += txn.total_size as i64;
+                    }
                 }
             }
             Event::Message {
@@ -297,9 +346,15 @@ impl Decoding {
     }
 
     /// `ReorderBufferProcessTXN`: the plugin's callbacks for `txn`.
-    fn replay(&mut self, io: &IoCx, c: &storage::Cluster, txn: &Txn) -> Result<()> {
+    fn replay(
+        &mut self,
+        io: &IoCx,
+        c: &storage::Cluster,
+        txn: &Txn,
+        sink: &mut Option<Sink>,
+    ) -> Result<()> {
         let mut plugin = self.plugin.take().expect("plugin");
-        let r = self.replay_with(io, c, txn, &mut *plugin);
+        let r = self.replay_with(io, c, txn, &mut *plugin, sink);
         self.plugin = Some(plugin);
         r
     }
@@ -310,6 +365,7 @@ impl Decoding {
         c: &storage::Cluster,
         txn: &Txn,
         p: &mut dyn dec::Decoder,
+        sink: &mut Option<Sink>,
     ) -> Result<()> {
         let names = self.names.clone();
         let h = |cb, lsn| cb_error(&names, cb, lsn);
@@ -328,7 +384,14 @@ impl Decoding {
         let mut cid = 0;
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
         let mut toast: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
-        for q in &txn.changes {
+        let mut changes = txn.changes();
+        while let Some(q) = changes.next()? {
+            let q = &*q;
+            if let Some(f) = sink
+                && self.out.len() >= SINK_ROWS
+            {
+                f(self.out.take())?;
+            }
             let rel = match &q.change {
                 Change::CommandId(c) => {
                     cid = *c;
@@ -454,8 +517,19 @@ impl Decoding {
             .map_err(h("commit", txn.commit_lsn))
     }
 
+    /// `UpdateDecodingStats`: the counts so far to the slot's statistics.
+    pub fn report_stats(&mut self, io: &IoCx) {
+        let st = self.dec.take_stats();
+        if st != Default::default()
+            && let Some(h) = io.env.and_then(|e| e.session.stats_hub.as_ref())
+        {
+            h.report_slot(&self.slot, &st);
+        }
+    }
+
     /// `FreeDecodingContext`: the plugin's `shutdown_cb`.
     pub fn finish(&mut self, io: &IoCx) {
+        self.report_stats(io);
         if let Some(mut p) = self.plugin.take() {
             p.shutdown(&crate::funccmds::ExtCx::new(Some(io)));
         }
@@ -587,15 +661,36 @@ impl Drop for Acquired<'_> {
 /// failover)`.
 fn create_logical(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     check(cx)?;
-    let env = cx.env()?;
     let (name, plugin) = (name_arg(&a[0]), name_arg(&a[1]));
     let flag = |i: usize| {
         a.get(i)
             .and_then(|d| d.as_ref())
             .is_some_and(|d| d.as_bool())
     };
-    let (temporary, two_phase, failover) = (flag(2), flag(3), flag(4));
-    storage::slot::validate_name(&name)?;
+    let at = create_logical_slot(cx.io, &name, &plugin, (flag(2), flag(3), flag(4)))?;
+    Ok(Box::new(std::iter::once(Ok(vec![
+        Some(Datum::from_bytes(types::name_padded(&name))),
+        lsn(at),
+    ]))))
+}
+
+/// `create_logical_replication_slot` (also the walsender's
+/// CREATE_REPLICATION_SLOT ... LOGICAL): slot `name` with output plugin
+/// `plugin`, (temporary, two_phase, failover); returns its consistent
+/// point.
+pub fn create_logical_slot(
+    io: &IoCx,
+    name: &str,
+    plugin: &str,
+    (temporary, two_phase, failover): (bool, bool, bool),
+) -> Result<Lsn> {
+    let env = io.env.ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "function needs a session but has none"
+        )
+    })?;
+    storage::slot::validate_name(name)?;
     if failover && temporary {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -611,34 +706,34 @@ fn create_logical(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let c = env.xact.cluster();
     let max = env.guc.guc().int("max_replication_slots").max(0) as usize;
     let pid = env.session.backend_pid;
-    let db = cx.io.cat.db.oid;
+    let db = io.cat.db.oid;
     c.slots.create_with(
         &c.smgr,
-        (&name, temporary),
+        (name, temporary),
         max,
         None,
         pid,
-        Some((db, &plugin, two_phase, failover)),
+        Some((db, plugin, two_phase, failover)),
     )?;
     let made = (|| {
-        let p = output_plugin(cx.io, &plugin)?;
-        let ecx = crate::funccmds::ExtCx::new(Some(cx.io));
+        let p = output_plugin(io, plugin)?;
+        let ecx = crate::funccmds::ExtCx::new(Some(io));
         let (mut st, _) = p.startup(&ecx, &[], true).map_err(ext::host::host_error)?;
         st.shutdown(&ecx);
-        find_start_point(cx.io, c, &name, pid)
+        find_start_point(io, c, name, pid)
     })();
     let at = match made {
         Ok(at) => at,
         Err(e) => {
-            let _ = c.slots.drop_slot(&c.smgr, &name, pid);
+            let _ = c.slots.drop_slot(&c.smgr, name, pid);
             return Err(e);
         }
     };
-    c.slots.release(&name, pid);
-    Ok(Box::new(std::iter::once(Ok(vec![
-        Some(Datum::from_bytes(types::name_padded(&name))),
-        lsn(at),
-    ]))))
+    c.slots.release(name, pid);
+    if let Some(h) = &env.session.stats_hub {
+        h.reset_slot(name, false); // pgstat_create_replslot
+    }
+    Ok(at)
 }
 
 /// `DecodingContextFindStartpoint`: log a running-transactions record
@@ -944,6 +1039,9 @@ fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
         return Err(e);
     }
     c.slots.release(&dst, pid);
+    if let (true, Some(h)) = (logical, &env.session.stats_hub) {
+        h.reset_slot(&dst, false);
+    }
     let confirmed = if logical { s.confirmed_flush() } else { 0 };
     Ok(Box::new(std::iter::once(Ok(vec![
         Some(Datum::from_bytes(types::name_padded(&dst))),

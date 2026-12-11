@@ -1001,11 +1001,27 @@ fn stream(
             && (!interval.is_zero() && last_feedback.elapsed() >= interval || reply_now)
         {
             let next = c.next_full_xid();
-            let xmin = c.oldest_snapshot_xmin().unwrap_or(next as u32);
-            let epoch = (next >> 32) as u32 - u32::from(xmin > next as u32);
+            let mut xmin = c.oldest_snapshot_xmin().unwrap_or(next as u32);
+            // ProcArrayGetReplicationSlotXmin: this standby's slots hold
+            // back the primary too (catalog_xmin: logical slots here)
+            let older = |a: u32, b: u32| {
+                if a != 0 && (b == 0 || (a.wrapping_sub(b) as i32) < 0) {
+                    a
+                } else {
+                    b
+                }
+            };
+            let (mut catalog_xmin, slots) = (0, c.slots.list());
+            for s in &slots {
+                xmin = older(s.xmin(), xmin);
+                catalog_xmin = older(s.catalog_xmin(), catalog_xmin);
+            }
+            let epoch_of = |x: u32| (next >> 32) as u32 - u32::from(x > next as u32);
+            let (epoch, catalog_epoch) = (epoch_of(xmin), epoch_of(catalog_xmin));
+            let catalog_epoch = if catalog_xmin == 0 { 0 } else { catalog_epoch };
             let mut m = vec![b'h'];
             m.extend((now() as u64).to_be_bytes());
-            for v in [xmin, epoch, 0, 0] {
+            for v in [xmin, epoch, catalog_xmin, catalog_epoch] {
                 m.extend(v.to_be_bytes());
             }
             if !conn.put_copy_data(&m) {

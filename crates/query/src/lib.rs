@@ -1311,7 +1311,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     cx
 }
 
-pub(crate) fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
+pub fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
     IoCx {
         cat: ctx.catalog,
         sp: ctx.search_path,

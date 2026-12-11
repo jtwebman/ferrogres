@@ -13,7 +13,12 @@
 //! invalidation messages. Output plugins and catalog lookups are the
 //! caller's (query's logicalfuncs).
 //!
-//! ponytail: no spill to disk past `logical_decoding_work_mem`, no
+//! Past `logical_decoding_work_mem` the largest transaction's changes go
+//! to `pg_replslot/<slot>/xid-<xid>-lsn-<X>-<X>.spill` files (one per WAL
+//! segment, like `ReorderBufferSerializeTXN`), read back a block at a time
+//! at its commit ([`Txn::changes`]) and removed when it is done.
+//!
+//! ponytail: no
 //! streaming of in-progress transactions, no two-phase decoding (a
 //! prepared transaction is decoded at COMMIT PREPARED), no catalog rewrite
 //! mappings (VACUUM FULL of a catalog while decoding); a change's catalog
@@ -167,8 +172,8 @@ pub struct Queued {
 }
 
 /// A transaction (`ReorderBufferTXN`), once committed: its changes and its
-/// subtransactions', in WAL order.
-#[derive(Debug, Clone, Default)]
+/// subtransactions', in WAL order ([`Txn::changes`]).
+#[derive(Debug, Default)]
 pub struct Txn {
     pub xid: TransactionId,
     pub subxids: Vec<TransactionId>,
@@ -177,11 +182,430 @@ pub struct Txn {
     pub commit_lsn: Lsn,
     pub end_lsn: Lsn,
     pub commit_time: i64,
-    pub changes: Vec<Queued>,
+    /// The changes in memory (the others are in `spilled`).
+    changes: Vec<Queued>,
     pub tuplecids: HashMap<TupleKey, (CommandId, CommandId)>,
     /// It wrote catalog rows (`XLOG_HEAP2_NEW_CID` seen).
     pub catalog_changes: bool,
     spec: Option<Queued>,
+    /// `size`: bytes of the changes in memory; `total_size`: of all.
+    size: usize,
+    pub total_size: usize,
+    /// The first change's `xmin` (the oldest any of them needs).
+    first_xmin: TransactionId,
+    /// Spill files, one run of them per (sub)transaction spilled.
+    spilled: Vec<SpillFiles>,
+    /// Found aborted while over the memory limit: changes dropped.
+    aborted: bool,
+}
+
+impl Txn {
+    /// Whether it has any change.
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty() || !self.spilled.is_empty()
+    }
+
+    /// Its changes in WAL order, the spilled ones read back as needed
+    /// (`ReorderBufferIterTXNInit`: a merge of the spilled runs and the
+    /// changes in memory).
+    pub fn changes(&self) -> Changes<'_> {
+        Changes {
+            mem: self.changes.iter().peekable(),
+            runs: (self.spilled.iter())
+                .map(|f| (SpillReader::new(f), None))
+                .collect(),
+            started: false,
+        }
+    }
+
+    fn push(&mut self, q: Queued) -> usize {
+        let n = q.size();
+        if self.first_xmin == 0 {
+            self.first_xmin = q.xmin;
+        }
+        self.size += n;
+        self.total_size += n;
+        self.changes.push(q);
+        n
+    }
+}
+
+/// The changes of a [`Txn`] in WAL order.
+pub struct Changes<'a> {
+    mem: std::iter::Peekable<std::slice::Iter<'a, Queued>>,
+    runs: Vec<(SpillReader<'a>, Option<Queued>)>,
+    started: bool,
+}
+
+impl Changes<'_> {
+    /// The next change (`ReorderBufferIterTXNNext`).
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<std::borrow::Cow<'_, Queued>>> {
+        if !self.started {
+            self.started = true;
+            for (r, head) in &mut self.runs {
+                *head = r.next()?;
+            }
+        }
+        // spilled runs first on equal LSNs: they hold a transaction's
+        // earlier changes
+        let mut best: Option<(usize, Lsn)> = None;
+        for (i, (_, head)) in self.runs.iter().enumerate() {
+            if let Some(q) = head
+                && best.is_none_or(|(_, l)| q.lsn < l)
+            {
+                best = Some((i, q.lsn));
+            }
+        }
+        let mem = self.mem.peek().map(|q| q.lsn);
+        match (best, mem) {
+            (Some((i, l)), m) if m.is_none_or(|m| l <= m) => {
+                let (r, head) = &mut self.runs[i];
+                let q = std::mem::replace(head, r.next()?);
+                Ok(q.map(std::borrow::Cow::Owned))
+            }
+            _ => Ok(self.mem.next().map(std::borrow::Cow::Borrowed)),
+        }
+    }
+}
+
+/// One (sub)transaction's spill files in LSN order, with their lengths;
+/// removed when dropped (`ReorderBufferRestoreCleanup`).
+#[derive(Debug)]
+struct SpillFiles {
+    smgr: crate::Smgr,
+    files: Vec<(String, u64)>,
+}
+
+impl Drop for SpillFiles {
+    fn drop(&mut self) {
+        for (p, _) in &self.files {
+            let _ = self.smgr.remove_file(p);
+        }
+    }
+}
+
+fn spill_read_error(got: usize, want: usize) -> errors::PgError {
+    errors::error!(
+        errors::sqlstate::INTERNAL_ERROR,
+        "could not read from reorderbuffer spill file: read %d instead of %u bytes",
+        got as i32,
+        want as u32
+    )
+}
+
+/// Reads [`SpillFiles`] back a block at a time
+/// (`ReorderBufferRestoreChanges`).
+struct SpillReader<'a> {
+    f: &'a SpillFiles,
+    file: usize,
+    off: u64,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl<'a> SpillReader<'a> {
+    fn new(f: &'a SpillFiles) -> Self {
+        SpillReader {
+            f,
+            file: 0,
+            off: 0,
+            buf: Vec::new(),
+            at: 0,
+        }
+    }
+
+    /// At least `n` unread bytes of the current file in the buffer;
+    /// false if the file doesn't have them.
+    fn fill(&mut self, n: usize) -> Result<bool> {
+        let (path, len) = &self.f.files[self.file];
+        self.buf.drain(..self.at);
+        self.at = 0;
+        let have = self.buf.len();
+        let left = (len - self.off) as usize;
+        if have + left < n {
+            return Ok(false);
+        }
+        let want = (n - have).max(64 * 1024).min(left);
+        self.buf.resize(have + want, 0);
+        let got = (self.f.smgr.read_at(path, self.off, &mut self.buf[have..])).map_err(|e| {
+            let (code, m) = crate::smgr::file_error(&e);
+            errors::error!(code, "could not read from reorderbuffer spill file: %m", m)
+        })?;
+        if got != want {
+            return Err(spill_read_error(got, want));
+        }
+        self.off += want as u64;
+        Ok(true)
+    }
+
+    fn next(&mut self) -> Result<Option<Queued>> {
+        while self.file < self.f.files.len() {
+            if self.buf.len() - self.at < 4 && !self.fill(4)? {
+                (self.file, self.off, self.at) = (self.file + 1, 0, 0);
+                self.buf.clear();
+                continue;
+            }
+            let len = u32_at(&self.buf, self.at) as usize;
+            if self.buf.len() - self.at < 4 + len && !self.fill(4 + len)? {
+                return Err(spill_read_error(self.buf.len() - self.at, 4 + len));
+            }
+            let rec = &self.buf[self.at + 4..self.at + 4 + len];
+            let q = Queued::decode(rec).ok_or_else(|| spill_read_error(len, len))?;
+            self.at += 4 + len;
+            return Ok(Some(q));
+        }
+        Ok(None)
+    }
+}
+
+/// `ReorderBufferSerializeTXN`: `t`'s changes in memory appended to its
+/// spill files (by the WAL segment of each change). Returns the bytes
+/// of changes moved out of memory.
+fn serialize(
+    smgr: &crate::Smgr,
+    seg: u64,
+    slot: &str,
+    xid: TransactionId,
+    t: &mut Txn,
+) -> Result<usize> {
+    if t.spilled.is_empty() {
+        t.spilled.push(SpillFiles {
+            smgr: smgr.clone(),
+            files: Vec::new(),
+        });
+    }
+    let files = &mut t.spilled.last_mut().expect("spill files").files;
+    let mut buf = Vec::new();
+    let flush = |files: &mut Vec<(String, u64)>, buf: &mut Vec<u8>| -> Result<()> {
+        if let Some((p, len)) = files.last_mut()
+            && !buf.is_empty()
+        {
+            smgr.write_at(p, *len, buf)?;
+            *len += buf.len() as u64;
+            buf.clear();
+        }
+        Ok(())
+    };
+    for q in std::mem::take(&mut t.changes) {
+        let start = q.lsn - q.lsn % seg;
+        let path = format!(
+            "pg_replslot/{}/xid-{}-lsn-{:X}-{:X}.spill",
+            slot,
+            xid,
+            start >> 32,
+            start as u32
+        );
+        if files.last().is_none_or(|(p, _)| *p != path) {
+            flush(files, &mut buf)?;
+            files.push((path, 0));
+        }
+        let at = buf.len();
+        buf.u32(0);
+        q.encode(&mut buf);
+        let n = (buf.len() - at - 4) as u32;
+        buf[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        if buf.len() >= 64 * 1024 {
+            flush(files, &mut buf)?;
+        }
+    }
+    flush(files, &mut buf)?;
+    Ok(std::mem::take(&mut t.size))
+}
+
+fn put_bytes(b: &mut Vec<u8>, d: &[u8]) {
+    b.u32(d.len() as u32);
+    b.extend_from_slice(d);
+}
+
+fn put_opt(b: &mut Vec<u8>, d: &Option<Vec<u8>>) {
+    match d {
+        Some(d) => {
+            b.u8(1);
+            put_bytes(b, d);
+        }
+        None => {
+            b.u8(0);
+        }
+    }
+}
+
+/// A cursor over a spilled change.
+struct Get<'a>(&'a [u8], usize);
+
+impl Get<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        let s = self.0.get(self.1..self.1 + n)?;
+        self.1 += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|b| u32_at(b, 0))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8).map(|b| u64_at(b, 0))
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.u32()? as usize;
+        self.take(n).map(<[u8]>::to_vec)
+    }
+    fn opt(&mut self) -> Option<Option<Vec<u8>>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => self.bytes().map(Some),
+        }
+    }
+    fn rel(&mut self) -> Option<RelFileLocator> {
+        Some(RelFileLocator {
+            spc: self.u32()?,
+            db: self.u32()?,
+            rel: self.u32()?,
+            backend: None,
+        })
+    }
+}
+
+impl Queued {
+    /// `ReorderBufferChangeSize`: what it counts against
+    /// `logical_decoding_work_mem`.
+    fn size(&self) -> usize {
+        let len = |t: &Option<Vec<u8>>| t.as_ref().map_or(0, |t| t.len() + 24);
+        80 + match &self.change {
+            Change::Insert { new, .. } => new.len() + 24,
+            Change::Update { old, new, .. } => len(old) + len(new),
+            Change::Delete { old, .. } => len(old),
+            Change::Truncate { relids, .. } => 4 * relids.len(),
+            Change::Message { prefix, content } => prefix.len() + 1 + content.len(),
+            Change::CommandId(_) => 0,
+        }
+    }
+
+    /// `ReorderBufferSerializeChange`.
+    fn encode(&self, b: &mut Vec<u8>) {
+        b.u64(self.lsn)
+            .u64(self.seq)
+            .u64(self.cat_seq)
+            .u32(self.xmin);
+        let rel = |b: &mut Vec<u8>, r: &RelFileLocator| {
+            b.u32(r.spc).u32(r.db).u32(r.rel);
+        };
+        match &self.change {
+            Change::Insert { rel: r, new } => {
+                b.u8(0);
+                rel(b, r);
+                put_bytes(b, new);
+            }
+            Change::Update { rel: r, old, new } => {
+                b.u8(1);
+                rel(b, r);
+                put_opt(b, old);
+                put_opt(b, new);
+            }
+            Change::Delete { rel: r, old } => {
+                b.u8(2);
+                rel(b, r);
+                put_opt(b, old);
+            }
+            Change::Truncate {
+                relids,
+                cascade,
+                restart_seqs,
+            } => {
+                b.u8(3).u8(*cascade as u8).u8(*restart_seqs as u8);
+                b.u32(relids.len() as u32);
+                for &o in relids {
+                    b.u32(o);
+                }
+            }
+            Change::Message { prefix, content } => {
+                b.u8(4);
+                put_bytes(b, prefix.as_bytes());
+                put_bytes(b, content);
+            }
+            Change::CommandId(c) => {
+                b.u8(5).u32(*c);
+            }
+        }
+    }
+
+    /// `ReorderBufferRestoreChange`.
+    fn decode(b: &[u8]) -> Option<Queued> {
+        let mut g = Get(b, 0);
+        let (lsn, seq, cat_seq, xmin) = (g.u64()?, g.u64()?, g.u64()?, g.u32()?);
+        let change = match g.u8()? {
+            0 => Change::Insert {
+                rel: g.rel()?,
+                new: g.bytes()?,
+            },
+            1 => Change::Update {
+                rel: g.rel()?,
+                old: g.opt()?,
+                new: g.opt()?,
+            },
+            2 => Change::Delete {
+                rel: g.rel()?,
+                old: g.opt()?,
+            },
+            3 => {
+                let (cascade, restart_seqs) = (g.u8()? != 0, g.u8()? != 0);
+                let n = g.u32()? as usize;
+                let relids = (0..n).map(|_| g.u32()).collect::<Option<_>>()?;
+                Change::Truncate {
+                    relids,
+                    cascade,
+                    restart_seqs,
+                }
+            }
+            4 => Change::Message {
+                prefix: String::from_utf8(g.bytes()?).ok()?,
+                content: g.bytes()?,
+            },
+            5 => Change::CommandId(g.u32()?),
+            _ => return None,
+        };
+        Some(Queued {
+            lsn,
+            change,
+            seq,
+            cat_seq,
+            xmin,
+        })
+    }
+}
+
+/// Where a [`Decoder`] spills: the cluster (for `pg_xact`), the slot
+/// whose folder gets the files, and `logical_decoding_work_mem` in bytes.
+#[derive(Debug)]
+pub struct Spill {
+    pub cluster: Arc<crate::Cluster>,
+    pub slot: String,
+    pub limit: usize,
+}
+
+/// `ReorderBufferCleanupSerializedTXNs`: the spill files in slot `slot`'s
+/// folder (left by a decoding that ended, or by a crash).
+pub fn remove_spill_files(smgr: &crate::Smgr, slot: &str) {
+    let dir = format!("pg_replslot/{slot}");
+    for (name, _) in smgr.list_dir(&dir).unwrap_or_default() {
+        if name.starts_with("xid") {
+            let _ = smgr.remove_file(&format!("{dir}/{name}"));
+        }
+    }
+}
+
+/// The counts `pg_stat_replication_slots` shows (`ReorderBuffer`'s
+/// `spillTxns` etc.), since the last [`Decoder::take_stats`].
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub spill_txns: i64,
+    pub spill_count: i64,
+    pub spill_bytes: i64,
+    pub mem_exceeded_count: i64,
+    pub total_txns: i64,
+    pub total_bytes: i64,
 }
 
 /// What [`Decoder::process`] found.
@@ -281,6 +705,12 @@ pub struct Decoder {
     builder: Builder,
     txns: HashMap<TransactionId, Txn>,
     restarts: Vec<RestartPoint>,
+    spill: Option<Spill>,
+    /// Bytes of changes in memory (`rb->size`).
+    mem: usize,
+    pub stats: Stats,
+    /// `fast_forward`: only the snapshot builder runs (no changes kept).
+    pub fast_forward: bool,
 }
 
 /// `DecodeXLogTuple`: `xl_heap_header` + data to a whole heap tuple.
@@ -303,6 +733,18 @@ impl Decoder {
             builder: Builder::deserialize(state).unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    /// Spill past `sp.limit` (`ReorderBufferAllocate`: what earlier
+    /// decodings of the slot left is removed first).
+    pub fn set_spill(&mut self, sp: Spill) {
+        remove_spill_files(&sp.cluster.smgr, &sp.slot);
+        self.spill = Some(sp);
+    }
+
+    /// The counts since the last call (`UpdateDecodingStats`).
+    pub fn take_stats(&mut self) -> Stats {
+        std::mem::take(&mut self.stats)
     }
 
     pub fn consistent(&self) -> bool {
@@ -379,7 +821,7 @@ impl Decoder {
     }
 
     fn queue(&mut self, xid: TransactionId, lsn: Lsn, change: Change) {
-        if !self.wanted(xid) {
+        if !self.wanted(xid) || self.fast_forward {
             return;
         }
         let b = &self.builder;
@@ -390,7 +832,53 @@ impl Decoder {
             cat_seq: b.cat_seq,
             xmin: if b.state == 2 { b.xmin } else { b.horizon },
         };
-        self.txn(xid, lsn).changes.push(q);
+        let t = self.txn(xid, lsn);
+        if !t.aborted {
+            self.mem += t.push(q);
+        }
+    }
+
+    /// `rb->size` again after transactions went away.
+    fn recount(&mut self) {
+        self.mem = self.txns.values().map(|t| t.size).sum();
+    }
+
+    /// `ReorderBufferCheckMemoryLimit`: while over the limit, the largest
+    /// transaction's changes go to disk (or away, if it aborted).
+    fn check_memory(&mut self) -> Result<()> {
+        let Some(sp) = &self.spill else { return Ok(()) };
+        if self.mem < sp.limit {
+            return Ok(());
+        }
+        self.stats.mem_exceeded_count += 1;
+        while self.mem >= sp.limit {
+            // ReorderBufferLargestTXN
+            let Some((&xid, _)) = (self.txns.iter())
+                .filter(|(_, t)| t.size > 0)
+                .max_by_key(|(_, t)| t.size)
+            else {
+                break;
+            };
+            let c = &sp.cluster;
+            // ReorderBufferCheckAndTruncateAbortedTXN
+            let aborted = c.clog.status(&c.smgr, xid).ok() == Some(crate::clog::XidStatus::Aborted);
+            let t = self.txns.get_mut(&xid).expect("txn");
+            self.mem -= t.size;
+            if aborted {
+                t.aborted = true;
+                t.changes = Vec::new();
+                t.spilled.clear();
+                t.size = 0;
+                continue;
+            }
+            let first = t.spilled.is_empty();
+            let seg = (u32_at(&c.control.raw, 240) as u64).max(1);
+            let n = serialize(&c.smgr, seg, &sp.slot, xid, t)?;
+            self.stats.spill_count += 1;
+            self.stats.spill_bytes += n as i64;
+            self.stats.spill_txns += first as i64;
+        }
+        Ok(())
     }
 
     /// `LogicalDecodingProcessRecord`.
@@ -403,11 +891,12 @@ impl Decoder {
         match r.rmid {
             xlog::RM_XACT_ID => self.xact(r, &mut ev),
             xlog::RM_STANDBY_ID if op == 0x10 => self.running_xacts(r, &mut ev),
-            xlog::RM_HEAP_ID => self.heap(r),
-            xlog::RM_HEAP2_ID => self.heap2(r),
+            xlog::RM_HEAP_ID if !self.fast_forward => self.heap(r),
+            xlog::RM_HEAP2_ID if !self.fast_forward => self.heap2(r),
             RM_LOGICALMSG_ID if op == 0 => self.message(r, &mut ev),
             _ => {}
         }
+        self.check_memory()?;
         Ok(ev)
     }
 
@@ -422,17 +911,21 @@ impl Decoder {
         }
         let mut txn = self.txns.remove(&top).unwrap_or_default();
         for s in &e.xids[1..] {
-            if let Some(t) = self.txns.remove(s) {
+            if let Some(mut t) = self.txns.remove(s) {
                 txn.first_lsn = if txn.first_lsn == 0 {
                     t.first_lsn
                 } else {
                     txn.first_lsn.min(t.first_lsn)
                 };
-                txn.changes.extend(t.changes);
-                txn.tuplecids.extend(t.tuplecids);
+                txn.changes.append(&mut t.changes);
+                txn.spilled.append(&mut t.spilled);
+                txn.tuplecids.extend(std::mem::take(&mut t.tuplecids));
                 txn.catalog_changes |= t.catalog_changes;
+                txn.size += t.size;
+                txn.total_size += t.total_size;
             }
         }
+        self.mem -= txn.size;
         if e.commit {
             let b = &mut self.builder;
             if b.state != 0 {
@@ -474,6 +967,7 @@ impl Decoder {
         let h = b.horizon;
         b.committed.retain(|&(x, _)| !precedes(x, h));
         self.txns.retain(|&x, _| !precedes(x, h));
+        self.recount();
         ev.push(Event::Consistent(lsn));
     }
 
@@ -513,12 +1007,11 @@ impl Decoder {
                 // ReorderBufferAbortOld: what didn't end before the
                 // oldest running xid crashed
                 self.txns.retain(|&x, _| !precedes(x, oldest));
+                self.recount();
                 let mut keep = oldest;
                 for t in self.txns.values() {
-                    for q in &t.changes {
-                        if precedes(q.xmin, keep) {
-                            keep = q.xmin;
-                        }
+                    if t.first_xmin != 0 && precedes(t.first_xmin, keep) {
+                        keep = t.first_xmin;
                     }
                 }
                 let b = &mut self.builder;
@@ -580,8 +1073,9 @@ impl Decoder {
             XLOG_HEAP_CONFIRM => {
                 if let Some(t) = self.txns.get_mut(&r.xid)
                     && let Some(q) = t.spec.take()
+                    && !t.aborted
                 {
-                    t.changes.push(q);
+                    self.mem += t.push(q);
                 }
             }
             XLOG_HEAP_DELETE if m.len() >= 8 => {
@@ -699,6 +1193,70 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spilled_changes_come_back_in_order() {
+        let dir = std::env::temp_dir().join(format!("spill-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pg_replslot/s")).unwrap();
+        let smgr = crate::Smgr::new(&dir);
+        let rel = RelFileLocator {
+            spc: 1663,
+            db: 5,
+            rel: 16384,
+            backend: None,
+        };
+        let q = |lsn: Lsn, i: u8| Queued {
+            lsn,
+            change: match i % 3 {
+                0 => Change::Insert {
+                    rel,
+                    new: vec![i; 100 + i as usize],
+                },
+                1 => Change::Update {
+                    rel,
+                    old: None,
+                    new: Some(vec![i; 3]),
+                },
+                _ => Change::Message {
+                    prefix: "p".into(),
+                    content: vec![i],
+                },
+            },
+            seq: i as u64,
+            cat_seq: 0,
+            xmin: 3,
+        };
+        let (mut top, mut sub) = (Txn::default(), Txn::default());
+        // a 64-byte "segment": the runs span several files
+        for i in 0..200u8 {
+            let t = if i % 2 == 0 { &mut top } else { &mut sub };
+            t.push(q(i as Lsn * 40, i));
+            if i % 50 == 49 {
+                serialize(&smgr, 64, "s", 10, &mut top).unwrap();
+                serialize(&smgr, 64, "s", 11, &mut sub).unwrap();
+            }
+        }
+        sub.push(q(200 * 40, 200));
+        assert_eq!(top.size, 0);
+        top.spilled.append(&mut sub.spilled);
+        top.changes.append(&mut sub.changes);
+        let mut it = top.changes();
+        let mut n = 0;
+        while let Some(c) = it.next().unwrap() {
+            assert_eq!(c.lsn, n as Lsn * 40);
+            assert_eq!(c.seq, n);
+            n += 1;
+        }
+        assert_eq!(n, 201);
+        drop(it);
+        drop(top);
+        let left = std::fs::read_dir(dir.join("pg_replslot/s"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn builder_state_round_trips() {

@@ -598,16 +598,35 @@ impl Session {
             if force {
                 terminate_others(&shared, me, db, &username, superuser)?;
             }
-            match other_sessions(&shared, me, db) {
-                0 => Ok(()),
-                n => Err(busy_detail(
+            if let n @ 1.. = other_sessions(&shared, me, db) {
+                return Err(busy_detail(
                     error!(
                         sqlstate::OBJECT_IN_USE,
                         "database \"%s\" is being accessed by other users", name
                     ),
                     n,
-                )),
+                ));
             }
+            // ReplicationSlotsCountDBSlots, then ReplicationSlotsDropDBSlots
+            let c = shared.cluster();
+            let slots: Vec<_> = (c.slots.list().into_iter())
+                .filter(|s| s.database() == db)
+                .collect();
+            let active = slots.iter().filter(|s| s.active_pid.is_some()).count() as i32;
+            if active > 0 {
+                let e = error!(
+                    sqlstate::OBJECT_IN_USE,
+                    "database \"%s\" is used by an active logical replication slot", name
+                );
+                return Err(match active {
+                    1 => e.detail("There is %d active slot.", args![active]),
+                    _ => e.detail("There are %d active slots.", args![active]),
+                });
+            }
+            for s in slots {
+                c.slots.drop_slot(&c.smgr, &s.name(), me)?;
+            }
+            Ok(())
         };
         let x = self.xact.tx()?;
         let dropped =

@@ -142,6 +142,51 @@ fn sub_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     one(r)
 }
 
+/// `pg_stat_get_replication_slot(name)`: zeros for a slot without stats.
+fn slot_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let name = text_arg(a, 0).unwrap_or_default();
+    let (s, reset) = (cx.env()?.session.stats_hub.as_ref())
+        .and_then(|h| h.store().slots.get(&name).copied())
+        .unwrap_or_default();
+    let mut r = vec![Some(Datum::from_bytes(name.into_bytes()))];
+    for v in [s.spill_txns, s.spill_count, s.spill_bytes, 0, 0, 0] {
+        r.push(i8d(v));
+    }
+    for v in [s.mem_exceeded_count, s.total_txns, s.total_bytes, 0] {
+        r.push(i8d(v));
+    }
+    r.push(None);
+    r.push(ts(reset));
+    one(r)
+}
+
+/// `pg_stat_reset_replication_slot(name)`: NULL resets every slot.
+fn reset_slots(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let env = cx.env()?;
+    let slots = env.xact.cluster().slots.list();
+    let Some(h) = &env.session.stats_hub else {
+        return void();
+    };
+    match text_arg(a, 0) {
+        Some(name) => {
+            let Some(s) = slots.iter().find(|s| s.name() == name) else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "replication slot \"%s\" does not exist",
+                    name.as_str()
+                ));
+            };
+            if s.database() != 0 {
+                h.reset_slot(&name, true);
+            }
+        }
+        None => (slots.iter())
+            .filter(|s| s.database() != 0)
+            .for_each(|s| h.reset_slot(&s.name(), true)),
+    }
+    void()
+}
+
 /// `pg_stat_reset_subscription_stats`: NULL resets every subscription.
 fn reset_subs(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     if let Some(h) = &cx.env()?.session.stats_hub {
@@ -966,8 +1011,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_archiver" => Set(stat_archiver),
         "pg_stat_get_recovery_prefetch" => Set(stat_prefetch),
         "pg_stat_get_lock" => Set(stat_lock),
-        // no replication slot statistics or subscription
-        "pg_stat_get_replication_slot" | "pg_stat_get_subscription" => Set(|_, _| empty()),
+        "pg_stat_get_replication_slot" => Set(slot_stats),
+        "pg_stat_reset_replication_slot" => Scalar(reset_slots),
+        // no subscription workers
+        "pg_stat_get_subscription" => Set(|_, _| empty()),
         "pg_stat_get_bgwriter_buf_written_clean"
         | "pg_stat_get_bgwriter_maxwritten_clean"
         | "pg_stat_get_buf_alloc"

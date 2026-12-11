@@ -17,7 +17,15 @@
 //! Synchronous replication: each standby reply may release commits
 //! waiting for it ([`storage::syncrep`]).
 //!
-//! ponytail: physical only (replication=database runs plain SQL, P9-6).
+//! A `replication=database` connection is a normal session that also
+//! takes replication commands ([`db_command`]); logical slots are created
+//! and streamed there: START_REPLICATION ... LOGICAL sends the output
+//! plugin's rows as XLogData, each batch of WAL decoded in a transaction
+//! of the session (catalog access), the client's flush position moving
+//! the slot's `confirmed_flush`.
+//!
+//! ponytail: no exported or used snapshot for CREATE_REPLICATION_SLOT
+//! (SNAPSHOT 'export' / 'use'); no logical decoding on a standby.
 
 use crate::Shared;
 use crate::repl_gram::{self, Command, OptVal};
@@ -44,13 +52,13 @@ pub const STOP_INIT: u8 = 1;
 pub const STOP_DONE: u8 = 2;
 pub const STOP_NOW: u8 = 3;
 
-/// The startup packet's `replication` value: physical walsender or not.
-/// `database` (logical) is not a walsender here yet.
-pub fn replication_param(v: &str) -> Result<bool, PgError> {
+/// The startup packet's `replication` value: `None` for no walsender,
+/// `Some(false)` physical, `Some(true)` connected to a database (logical).
+pub fn replication_param(v: &str) -> Result<Option<bool>, PgError> {
     if v == "database" {
-        return Ok(false);
+        return Ok(Some(true));
     }
-    types::parse_bool(v).ok_or_else(|| {
+    let b = types::parse_bool(v).ok_or_else(|| {
         report!(
             Fatal,
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -62,7 +70,8 @@ pub fn replication_param(v: &str) -> Result<bool, PgError> {
             "Valid values are: \"false\", 0, \"true\", 1, \"database\".",
             vec![],
         )
-    })
+    })?;
+    Ok(b.then_some(false))
 }
 
 fn lsn_text(l: Lsn) -> String {
@@ -110,7 +119,7 @@ fn flush_ptr(cluster: &Cluster) -> Result<(Lsn, u32, bool), PgError> {
 
 /// The walsender's state, removed from the shared tables however it ends
 /// (`WalSndKill`, `ReplicationSlotShmemExit`).
-struct Sender {
+pub(crate) struct Sender {
     shared: Arc<Shared>,
     cluster: Arc<Cluster>,
     pid: i32,
@@ -120,6 +129,9 @@ struct Sender {
     wake_rx: UnixStream,
     /// The config reload ([`Shared::reloads`]) `guc` has seen.
     reloads: u64,
+    /// A database walsender's session flags (terminate) and database name.
+    flags: Option<Arc<crate::Flags>>,
+    dbname: Option<String>,
 }
 
 impl Drop for Sender {
@@ -179,15 +191,7 @@ pub(crate) fn run<S: Read + Write>(
             ),
         );
     }
-    let (tx, rx) = UnixStream::pair()?;
-    tx.set_nonblocking(true)?;
-    rx.set_nonblocking(true)?;
-    cluster.wal_wakeup().register(
-        pid,
-        Box::new(move || {
-            let _ = (&tx).write(&[0]);
-        }),
-    );
+    let rx = wal_latch(&cluster, pid)?;
     let mut s = Sender {
         shared: shared.clone(),
         cluster,
@@ -196,6 +200,8 @@ pub(crate) fn run<S: Read + Write>(
         guc,
         wake_rx: rx,
         reloads,
+        flags: None,
+        dbname: None,
     };
     if shared.shutting_down.load(Ordering::SeqCst)
         || s.cluster.walsnds.stop.load(Ordering::SeqCst) > 0
@@ -226,6 +232,94 @@ pub(crate) fn run<S: Read + Write>(
     let key = crate::session::random_bytes(if c.proto >= wire::PROTOCOL_3_2 { 32 } else { 4 })?;
     c.send(B::BackendKeyData { pid, key });
     command_loop(c, &mut s)
+}
+
+/// The read end of a pipe the WAL writes to after each flush.
+fn wal_latch(cluster: &Cluster, pid: i32) -> io::Result<UnixStream> {
+    let (tx, rx) = UnixStream::pair()?;
+    tx.set_nonblocking(true)?;
+    rx.set_nonblocking(true)?;
+    cluster.wal_wakeup().register(
+        pid,
+        Box::new(move || {
+            let _ = (&tx).write(&[0]);
+        }),
+    );
+    Ok(rx)
+}
+
+/// `InitWalSenderSlot` and `InitPostgres`' walsender check for a
+/// `replication=database` session.
+pub(crate) fn db_sender(
+    shared: &Arc<Shared>,
+    sess: &crate::session::Session,
+    dbname: &str,
+) -> Result<Box<Sender>, PgError> {
+    let cluster = shared.cluster();
+    let max = sess.guc.int("max_wal_senders").max(0) as usize;
+    if !cluster.walsnds.add(sess.pid, max) {
+        return Err(report!(
+            Fatal,
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "number of requested standby connections exceeds \"max_wal_senders\" (currently %d)",
+            max as i32
+        ));
+    }
+    let wake_rx = wal_latch(&cluster, sess.pid).map_err(io_err)?;
+    shared.stats.set_backend(sess.pid, |b| b.aux = "walsender");
+    let role = sess
+        .catalog
+        .authid_by_name(&sess.auth_user)
+        .map_or(0, |a| a.oid);
+    Ok(Box::new(Sender {
+        shared: shared.clone(),
+        cluster,
+        pid: sess.pid,
+        role,
+        guc: sess.guc.clone(),
+        wake_rx,
+        reloads: sess.reloads,
+        flags: Some(sess.flags.clone()),
+        dbname: Some(dbname.to_string()),
+    }))
+}
+
+/// A replication command of a `replication=database` session
+/// (`exec_replication_command`). `Ok(false)`: the connection is over.
+pub(crate) fn db_command<S: Read + Write>(
+    c: &mut Conn<S>,
+    sess: &mut crate::session::Session,
+    q: &str,
+) -> Result<bool, PgError> {
+    let Some(mut s) = sess.walsender.take() else {
+        return Ok(true);
+    };
+    s.guc = sess.guc.clone();
+    let r = exec_command(c, &mut s, Some(&mut *sess), q);
+    sess.walsender = Some(s);
+    Ok(matches!(r?, Flow::Continue))
+}
+
+/// `f` in a transaction of the session (started and committed here
+/// unless a transaction block is open).
+fn in_xact<R>(
+    sess: &mut crate::session::Session,
+    f: impl FnOnce(&query::exec::typeio::IoCx) -> Result<R, PgError>,
+) -> Result<R, PgError> {
+    sess.start_xact_command();
+    let r = sess.with_query_ctx(|ctx| f(&query::io_cx(ctx)));
+    if r.is_ok() {
+        sess.finish_xact_command()?;
+    }
+    r
+}
+
+fn terminating() -> PgError {
+    report!(
+        Fatal,
+        sqlstate::ADMIN_SHUTDOWN,
+        "terminating connection due to administrator command"
+    )
 }
 
 /// Waits for a client message or the latch; `false`: the latch.
@@ -278,7 +372,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, s: &mut Sender) -> io::Result<
         match msg {
             F::Query(q) => {
                 let q = String::from_utf8_lossy(&q).into_owned();
-                match exec_command(c, s, &q) {
+                match exec_command(c, s, None, &q) {
                     Ok(Flow::Continue) => {}
                     Ok(Flow::Exit) => return c.flush(),
                     Err(e) if e.severity >= Severity::Fatal => return c.report(&e),
@@ -338,10 +432,11 @@ enum Flow {
     Exit,
 }
 
-/// `exec_replication_command`.
+/// `exec_replication_command` (`sess`: a database walsender's session).
 fn exec_command<S: Read + Write>(
     c: &mut Conn<S>,
     s: &mut Sender,
+    sess: Option<&mut crate::session::Session>,
     q: &str,
 ) -> Result<Flow, PgError> {
     if s.cluster.walsnds.stop.load(Ordering::SeqCst) > 0 {
@@ -387,7 +482,7 @@ fn exec_command<S: Read + Write>(
                     Some(s.cluster.control.system_identifier.to_string()),
                     Some(tli.to_string()),
                     Some(lsn_text(flush)),
-                    None,
+                    s.dbname.clone(),
                 ],
             );
             "IDENTIFY_SYSTEM"
@@ -472,10 +567,12 @@ fn exec_command<S: Read + Write>(
             plugin,
             options,
         } => {
-            if plugin.is_some() {
-                return Err(not_yet("CREATE_REPLICATION_SLOT ... LOGICAL"));
+            let o = create_slot_options(&options, plugin.is_some())?;
+            if let Some(plugin) = plugin {
+                create_logical(c, s, sess, (&name, temporary, &plugin), o)?;
+                return Ok(Flow::Continue);
             }
-            let reserve = create_slot_options(&options)?;
+            let reserve = o.reserve_wal;
             query::exec::slotfuncs::check_slot_requirements(&s.guc)?;
             // ReplicationSlotReserveWal: a standby's replay position
             let redo = match reserve {
@@ -501,12 +598,34 @@ fn exec_command<S: Read + Write>(
             );
             "CREATE_REPLICATION_SLOT"
         }
-        Command::DropSlot { name, .. } => {
-            // ponytail: WAIT doesn't wait for an active slot
-            s.cluster.slots.drop_slot(&s.cluster.smgr, &name, s.pid)?;
+        Command::DropSlot { name, wait } => {
+            // ReplicationSlotDrop(name, !wait): WAIT waits for an active
+            // slot to be released
+            loop {
+                match s.cluster.slots.drop_slot(&s.cluster.smgr, &name, s.pid) {
+                    Err(e) if wait && e.code == sqlstate::OBJECT_IN_USE => {
+                        if s.flags.as_ref().is_some_and(|f| {
+                            f.cancel.load(Ordering::SeqCst) || f.terminate.load(Ordering::SeqCst)
+                        }) {
+                            return Err(error!(
+                                sqlstate::QUERY_CANCELED,
+                                "canceling statement due to user request"
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    r => break r?,
+                }
+            }
+            if let Some(h) = (sess.as_ref()).and_then(|x| x.query.stats_hub.clone()) {
+                h.reset_slot(&name, false);
+            }
             "DROP_REPLICATION_SLOT"
         }
-        Command::AlterSlot(_) => return Err(not_yet("ALTER_REPLICATION_SLOT")),
+        Command::AlterSlot(name, options) => {
+            alter_slot(s, &name, &options)?;
+            "ALTER_REPLICATION_SLOT"
+        }
         Command::BaseBackup(options) => {
             // bbsink_server_new's check, for TARGET 'server'
             let may_write = || {
@@ -518,8 +637,24 @@ fn exec_command<S: Read + Write>(
             "BASE_BACKUP"
         }
         Command::UploadManifest => return Err(not_yet("UPLOAD_MANIFEST")),
-        Command::StartReplication { logical: true, .. } => {
-            return Err(not_yet("START_REPLICATION ... LOGICAL"));
+        Command::StartReplication {
+            logical: true,
+            slot,
+            start,
+            options,
+            ..
+        } => {
+            let Some(sess) = sess else {
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "logical decoding requires a database connection"
+                ));
+            };
+            let slot = slot.unwrap_or_default();
+            let r = start_logical(c, s, sess, &slot, start, &options);
+            s.cluster.slots.release(&slot, s.pid);
+            s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
+            return r;
         }
         Command::StartReplication {
             slot,
@@ -564,41 +699,353 @@ fn not_yet(what: &str) -> PgError {
     )
 }
 
-/// `parseCreateReplSlotOptions` for a physical slot: RESERVE_WAL.
-fn create_slot_options(options: &[(String, OptVal)]) -> Result<bool, PgError> {
-    let mut reserve = None;
+/// CREATE_REPLICATION_SLOT's options.
+#[derive(Default)]
+struct SlotOptions {
+    reserve_wal: bool,
+    /// "export" (the default), "use" or "nothing".
+    snapshot: Option<String>,
+    two_phase: bool,
+    failover: bool,
+}
+
+/// `defGetBoolean`.
+fn opt_bool(name: &str, v: &OptVal) -> Result<bool, PgError> {
+    let b = match v {
+        OptVal::None => Some(true),
+        OptVal::Int(n) if *n <= 1 => Some(*n == 1),
+        OptVal::Str(s) => types::parse_bool(s),
+        OptVal::Int(_) => None,
+    };
+    b.ok_or_else(|| {
+        error!(
+            sqlstate::SYNTAX_ERROR,
+            "%s requires a Boolean value",
+            name.to_string()
+        )
+    })
+}
+
+/// `parseCreateReplSlotOptions`.
+fn create_slot_options(
+    options: &[(String, OptVal)],
+    logical: bool,
+) -> Result<SlotOptions, PgError> {
+    let mut o = SlotOptions::default();
+    let mut given = [false; 4];
     for (name, v) in options {
         let dup = || error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options");
-        match name.as_str() {
-            "reserve_wal" => {
-                if reserve.is_some() {
-                    return Err(dup());
-                }
-                // defGetBoolean
-                let b = match v {
-                    OptVal::None => Some(true),
-                    OptVal::Int(n) if *n <= 1 => Some(*n == 1),
-                    OptVal::Str(s) => types::parse_bool(s),
-                    OptVal::Int(_) => None,
-                };
-                reserve = Some(b.ok_or_else(|| {
-                    error!(
-                        sqlstate::SYNTAX_ERROR,
-                        "%s requires a Boolean value",
-                        name.clone()
-                    )
-                })?);
-            }
+        let (i, ok) = match name.as_str() {
+            "snapshot" => (0, logical),
+            "reserve_wal" => (1, !logical),
+            "two_phase" => (2, logical),
+            "failover" => (3, logical),
             _ => {
                 return Err(error!(
-                    sqlstate::SYNTAX_ERROR,
+                    sqlstate::INTERNAL_ERROR,
                     "unrecognized option: %s",
                     name.clone()
                 ));
             }
+        };
+        if given[i] || !ok {
+            return Err(dup());
+        }
+        given[i] = true;
+        match i {
+            0 => {
+                let action = match v {
+                    OptVal::Str(s) => s.clone(),
+                    OptVal::Int(n) => n.to_string(),
+                    OptVal::None => {
+                        return Err(error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "%s requires a parameter",
+                            name.clone()
+                        ));
+                    }
+                };
+                if !matches!(action.as_str(), "export" | "nothing" | "use") {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "unrecognized value for %s option \"%s\": \"%s\"",
+                        "CREATE_REPLICATION_SLOT",
+                        name.clone(),
+                        action
+                    ));
+                }
+                o.snapshot = Some(action);
+            }
+            1 => o.reserve_wal = opt_bool(name, v)?,
+            2 => o.two_phase = opt_bool(name, v)?,
+            _ => o.failover = opt_bool(name, v)?,
         }
     }
-    Ok(reserve.unwrap_or(false))
+    Ok(o)
+}
+
+/// CREATE_REPLICATION_SLOT ... LOGICAL (`CreateReplicationSlot`'s
+/// logical branch) and its result row.
+fn create_logical<S: Read + Write>(
+    c: &mut Conn<S>,
+    s: &mut Sender,
+    sess: Option<&mut crate::session::Session>,
+    (name, temporary, plugin): (&str, bool, &str),
+    o: SlotOptions,
+) -> Result<(), PgError> {
+    query::exec::slotfuncs::check_slot_requirements(&s.guc)?;
+    let Some(sess) = sess else {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "logical decoding requires a database connection"
+        ));
+    };
+    let in_block = sess.xact.is_block();
+    match o.snapshot.as_deref().unwrap_or("export") {
+        "export" if in_block => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "%s must not be called inside a transaction",
+                "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'export')"
+            ));
+        }
+        "use" if !in_block => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "%s must be called inside a transaction",
+                "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')"
+            ));
+        }
+        "export" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'export')")),
+        "use" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')")),
+        _ => {}
+    }
+    let flags = (temporary, o.two_phase, o.failover);
+    let at = in_xact(sess, |io| {
+        query::exec::logicalfuncs::create_logical_slot(io, name, plugin, flags)
+    })?;
+    send_row(
+        c,
+        &[
+            ("slot_name", TEXTOID),
+            ("consistent_point", TEXTOID),
+            ("snapshot_name", TEXTOID),
+            ("output_plugin", TEXTOID),
+        ],
+        vec![
+            Some(name.to_string()),
+            Some(lsn_text(at)),
+            None,
+            Some(plugin.to_string()),
+        ],
+    );
+    complete(c, "CREATE_REPLICATION_SLOT");
+    Ok(())
+}
+
+/// `AlterReplicationSlot` / `ReplicationSlotAlter`.
+fn alter_slot(s: &Sender, name: &str, options: &[(String, OptVal)]) -> Result<(), PgError> {
+    let (mut failover, mut two_phase) = (None, None);
+    for (n, v) in options {
+        let slot = match n.as_str() {
+            "failover" => &mut failover,
+            "two_phase" => &mut two_phase,
+            _ => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unrecognized option: %s",
+                    n.clone()
+                ));
+            }
+        };
+        if slot.is_some() {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "conflicting or redundant options"
+            ));
+        }
+        *slot = Some(opt_bool(n, v)?);
+    }
+    let sl = s.cluster.slots.acquire(name, s.pid)?;
+    let r = (|| {
+        if sl.database() == 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot use %s with a physical replication slot", "ALTER_REPLICATION_SLOT"
+            ));
+        }
+        if failover == Some(true) && sl.temporary() {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot enable failover for a temporary replication slot"
+            ));
+        }
+        (s.cluster.slots).alter(&s.cluster.smgr, name, failover, two_phase)
+    })();
+    s.cluster.slots.release(name, s.pid);
+    r
+}
+
+/// `StartLogicalReplication`: the slot's plugin output as XLogData from
+/// `start` (or its `confirmed_flush`) on, until the client ends the copy.
+fn start_logical<S: Read + Write>(
+    c: &mut Conn<S>,
+    s: &mut Sender,
+    sess: &mut crate::session::Session,
+    slot: &str,
+    start: Lsn,
+    options: &[(String, Option<String>)],
+) -> Result<Flow, PgError> {
+    query::exec::slotfuncs::check_slot_requirements(&s.guc)?;
+    let sl = s.cluster.slots.acquire(slot, s.pid)?;
+    if sl.database() == 0 {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot use physical replication slot for logical decoding"
+        ));
+    }
+    if sl.database() != sess.catalog.db.oid {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "replication slot \"%s\" was not created in this database", slot
+        ));
+    }
+    if s.cluster.in_recovery() {
+        return Err(not_yet("logical decoding on a standby"));
+    }
+    // CreateDecodingContext
+    let confirmed = sl.confirmed_flush();
+    if start != 0 && start < confirmed {
+        c.log.log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%X/%08X has been already streamed, forwarding to %X/%08X",
+            (start >> 32) as u32,
+            start as u32,
+            (confirmed >> 32) as u32,
+            confirmed as u32
+        ));
+    }
+    let mut d = in_xact(sess, |io| {
+        query::exec::logicalfuncs::Decoding::new(io, &sl, Some(options))
+    })?;
+    d.set_start(start);
+    let restart = sl.restart_lsn();
+    c.log.log(
+        &report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "starting logical decoding for slot \"%s\"",
+            slot
+        )
+        .detail(
+            "Streaming transactions committing after %X/%08X, reading WAL from %X/%08X.",
+            errors::args![
+                (confirmed.max(start) >> 32) as u32,
+                confirmed.max(start) as u32,
+                (restart >> 32) as u32,
+                restart as u32
+            ],
+        ),
+    );
+    let app = s.guc.str("application_name").to_string();
+    s.cluster.walsnds.update(s.pid, |w| {
+        w.state = "catchup";
+        w.sent = restart;
+        w.application_name = app;
+    });
+    c.send(B::CopyBothResponse(wire::CopyResponse {
+        format: 0,
+        column_formats: vec![],
+    }));
+    c.flush().map_err(io_err)?;
+    let mut st = Stream {
+        slot: Some(slot),
+        logical: true,
+        cascading: false,
+        tli: 0,
+        seg_size: s.cluster.seg_size(),
+        sent: confirmed,
+        valid_upto: None,
+        done_sending: false,
+        done_receiving: false,
+        caught_up: false,
+        last_reply: 0,
+        last_processing: 0,
+        waiting_for_ping: false,
+        lag: Lag::default(),
+        prev: (0, 0, 0),
+        write: 0,
+        flush: 0,
+        announce: true,
+    };
+    let mut acked = confirmed;
+    let r = stream_loop(c, s, &mut st, &mut |c, s, st, stop| {
+        if stop >= STOP_INIT {
+            s.cluster.walsnds.update(s.pid, |w| w.state = "stopping");
+        }
+        // LogicalConfirmReceivedLocation
+        if st.flush > acked {
+            d.confirm(&s.cluster, st.flush, true)?;
+            acked = st.flush;
+        }
+        // WalSndWaitForWal: before reading more, a ping with where we
+        // are, so an idle client replies (pg_recvlogical stops at its
+        // --endpos on it)
+        if st.flush < st.sent && st.write < st.sent && !st.waiting_for_ping {
+            keepalive(c, st, false);
+        }
+        let (flushed, ..) = s.cluster.wal_flush_info()?;
+        if d.next_lsn() < flushed {
+            // XLogSendLogical, a batch at a time between client replies
+            let t0 = std::time::Instant::now();
+            let mut write = |rows: Vec<(Lsn, u32, Vec<u8>)>| -> Result<(), PgError> {
+                for (lsn, _, data) in rows {
+                    // WalSndPrepareWrite + WalSndWriteData
+                    let mut m = Vec::with_capacity(25 + data.len());
+                    m.push(b'w');
+                    m.extend_from_slice(&lsn.to_be_bytes());
+                    m.extend_from_slice(&lsn.to_be_bytes());
+                    m.extend_from_slice(&types::datetime::current_timestamp().to_be_bytes());
+                    m.extend_from_slice(&data);
+                    c.send(B::CopyData(m));
+                    if c.out.len() >= 64 * 1024 {
+                        c.flush().map_err(io_err)?;
+                    }
+                }
+                Ok(())
+            };
+            let end = in_xact(sess, |io| {
+                d.run_with(
+                    io,
+                    flushed,
+                    &mut |_, _| t0.elapsed().as_millis() >= 100,
+                    Some(&mut write),
+                )
+            })?;
+            write(d.out.take())?;
+            st.sent = st.sent.max(end);
+            let sent = st.sent;
+            s.cluster.walsnds.update(s.pid, |w| w.sent = sent);
+            st.lag.write(sent, types::datetime::current_timestamp());
+        }
+        st.caught_up = d.next_lsn() >= flushed;
+        Ok(())
+    });
+    // the client's last reply may have come with its CopyDone
+    if st.flush > acked {
+        d.confirm(&s.cluster, st.flush, true)?;
+    }
+    in_xact(sess, |io| {
+        d.finish(io);
+        Ok(())
+    })?;
+    match r? {
+        Flow::Exit => return Ok(Flow::Exit),
+        Flow::Continue => {}
+    }
+    complete(c, "COPY 0");
+    Ok(Flow::Continue)
 }
 
 /// `tliSwitchPoint`: where history file of timeline `cur` says `tli`
@@ -666,6 +1113,8 @@ impl Lag {
 /// The streaming state (`StartReplication` .. `WalSndLoop`).
 struct Stream<'a> {
     slot: Option<&'a str>,
+    /// Logical replication (the slot moves by `confirmed_flush`).
+    logical: bool,
     /// `am_cascading_walsender`: sending from a standby.
     cascading: bool,
     tli: u32,
@@ -700,6 +1149,7 @@ fn start_replication<S: Read + Write>(
     let seg_size = s.cluster.seg_size();
     let mut st = Stream {
         slot,
+        logical: false,
         cascading,
         tli: flush_tli,
         seg_size,
@@ -763,7 +1213,7 @@ fn start_replication<S: Read + Write>(
                 flush as u32
             ));
         }
-        match stream_loop(c, s, &mut st)? {
+        match stream_loop(c, s, &mut st, &mut send_data)? {
             Flow::Exit => return Ok(Flow::Exit),
             Flow::Continue => {}
         }
@@ -784,11 +1234,16 @@ fn io_err(e: io::Error) -> PgError {
     error!(code, "could not send data to client: %m", m)
 }
 
-/// `WalSndLoop(XLogSendPhysical)`.
+/// What sends the next batch (`XLogSendPhysical`, `XLogSendLogical`).
+type SendFn<'f, S> =
+    dyn FnMut(&mut Conn<S>, &mut Sender, &mut Stream, u8) -> Result<(), PgError> + 'f;
+
+/// `WalSndLoop`.
 fn stream_loop<S: Read + Write>(
     c: &mut Conn<S>,
     s: &mut Sender,
     st: &mut Stream,
+    send: &mut SendFn<S>,
 ) -> Result<Flow, PgError> {
     let now = types::datetime::current_timestamp;
     st.last_reply = now();
@@ -796,6 +1251,12 @@ fn stream_loop<S: Read + Write>(
         let stop = s.cluster.walsnds.stop.load(Ordering::SeqCst);
         if stop >= STOP_NOW || s.shared.quit.load(Ordering::SeqCst) {
             return Ok(Flow::Exit);
+        }
+        if s.flags
+            .as_ref()
+            .is_some_and(|f| f.terminate.load(Ordering::SeqCst))
+        {
+            return Err(terminating());
         }
         // WalSndHandleConfigReload: wal_sender_timeout may change
         let reloads = s.shared.reloads.load(Ordering::SeqCst);
@@ -810,7 +1271,7 @@ fn stream_loop<S: Read + Write>(
         if st.done_receiving && st.done_sending {
             return Ok(Flow::Continue);
         }
-        send_data(c, s, st, stop)?;
+        send(c, s, st, stop)?;
         c.flush().map_err(io_err)?;
         if st.caught_up {
             s.cluster.walsnds.update(s.pid, |w| {
@@ -820,7 +1281,7 @@ fn stream_loop<S: Read + Write>(
             });
             if stop >= STOP_DONE && !st.done_sending {
                 // WalSndDone
-                send_data(c, s, st, stop)?;
+                send(c, s, st, stop)?;
                 let replicated = if st.flush != 0 { st.flush } else { st.write };
                 if st.caught_up && st.sent == replicated {
                     c.send(B::CommandComplete(b"COPY 0".to_vec()));
@@ -884,7 +1345,7 @@ fn keepalive<S: Read + Write>(c: &mut Conn<S>, st: &mut Stream, reply: bool) {
 /// `XLogSendPhysical`.
 fn send_data<S: Read + Write>(
     c: &mut Conn<S>,
-    s: &Sender,
+    s: &mut Sender,
     st: &mut Stream,
     stop: u8,
 ) -> Result<(), PgError> {
@@ -994,8 +1455,14 @@ fn process_replies<S: Read + Write>(
         if !wait(c, s, 0).map_err(io_err)? {
             break;
         }
-        // a closed socket reads as EOF
+        // a closed socket reads as EOF (also a terminate's wakeup)
         if c.r.fill_buf().map_or(true, |b| b.is_empty()) {
+            if s.flags
+                .as_ref()
+                .is_some_and(|f| f.terminate.load(Ordering::SeqCst))
+            {
+                return Err(terminating());
+            }
             return eof();
         }
         let tag = c.r.buffer()[0];
@@ -1076,8 +1543,9 @@ fn standby_message<S: Read + Write>(
                 }
                 w.reply_time = time as i64;
             });
-            // PhysicalConfirmReceivedLocation
-            if let (Some(n), true) = (st.slot, flush != 0) {
+            // PhysicalConfirmReceivedLocation (a logical slot's moves
+            // with its decoding, `LogicalConfirmReceivedLocation`)
+            if let (Some(n), true, false) = (st.slot, flush != 0, st.logical) {
                 s.cluster.slots.set_restart_lsn(n, flush);
             }
             sync_rep_release(c, s, st);
@@ -1097,6 +1565,7 @@ fn standby_message<S: Read + Write>(
                 _ => (xmin, catalog_xmin),
             };
             match st.slot {
+                Some(_) if st.logical => {}
                 Some(n) => {
                     s.cluster.slots.set_xmin(n, xmin, catalog_xmin);
                     s.cluster

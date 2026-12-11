@@ -360,6 +360,8 @@ impl Slots {
                 continue;
             }
             let mut slot = slot;
+            // StartupReorderBuffer
+            crate::logical::remove_spill_files(smgr, &name);
             if let Ok(b) = smgr.read_file_all(&format!("{dir}/{SNAPBUILD_FILE}")) {
                 slot.snapbuild = std::sync::Arc::new(b);
             }
@@ -571,6 +573,36 @@ impl Slots {
         if let Some(s) = lk(&self.slots).iter_mut().find(|s| s.name() == name) {
             s.set_restart_lsn(lsn);
         }
+    }
+
+    /// `ReplicationSlotAlter`'s change of `failover` / `two_phase`,
+    /// written out at once.
+    pub fn alter(
+        &self,
+        smgr: &Smgr,
+        name: &str,
+        failover: Option<bool>,
+        two_phase: Option<bool>,
+    ) -> Result<()> {
+        let mut slots = lk(&self.slots);
+        let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
+            return Err(not_found(name));
+        };
+        for (at, v) in [(178, failover), (112, two_phase)] {
+            if let Some(v) = v
+                && (s.data[at] != 0) != v
+            {
+                s.data[at] = v as u8;
+                s.dirty = true;
+            }
+        }
+        if s.dirty && !s.temporary() {
+            let dir = format!("{DIR}/{}", s.name());
+            let path = (format!("{dir}/state.tmp"), format!("{dir}/state"));
+            smgr.replace_file(&path.0, &path.1, &s.on_disk())?;
+            s.dirty = false;
+        }
+        Ok(())
     }
 
     /// `PhysicalReplicationSlotNewXmin`.
