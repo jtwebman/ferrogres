@@ -388,24 +388,33 @@ pub fn textpos_coll(s: &[u8], needle: &[u8], eq: Option<crate::CollEq>) -> i32 {
     }
 }
 
-pub fn replace_text(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+pub fn replace_text(s: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>> {
     replace_text_coll(s, from, to, None)
 }
 
 /// [`replace_text`] under a collation's equality.
-pub fn replace_text_coll(s: &[u8], from: &[u8], to: &[u8], eq: Option<crate::CollEq>) -> Vec<u8> {
+pub fn replace_text_coll(
+    s: &[u8],
+    from: &[u8],
+    to: &[u8],
+    eq: Option<crate::CollEq>,
+) -> Result<Vec<u8>> {
     if from.is_empty() {
-        return s.to_vec();
+        return Ok(s.to_vec());
     }
     let mut r = Vec::with_capacity(s.len());
     let mut at = 0;
+    // enlargeStringInfo's limit on each append
     while let Some((i, n)) = find_coll(s, from, at, eq, true) {
+        crate::array::enlarge_string_info(r.len(), i - at)?;
         r.extend_from_slice(&s[at..i]);
+        crate::array::enlarge_string_info(r.len(), to.len())?;
         r.extend_from_slice(to);
         at = i + n;
     }
+    crate::array::enlarge_string_info(r.len(), s.len() - at)?;
     r.extend_from_slice(&s[at..]);
-    r
+    Ok(r)
 }
 
 pub fn split_part<'a>(s: &'a [u8], sep: &[u8], n: i32) -> Result<&'a [u8]> {
@@ -820,11 +829,16 @@ pub fn text_format(fmt: &[u8], args: &[FormatArg], bytes: bool) -> Result<Vec<u8
             width = -width;
         }
         let pad = (width as usize).saturating_sub(mbstrlen(&s, bytes));
+        // appendStringInfoSpaces / appendBinaryStringInfo: enlargeStringInfo's limit
         if left {
+            crate::array::enlarge_string_info(out.len(), s.len())?;
             out.extend_from_slice(&s);
+            crate::array::enlarge_string_info(out.len(), pad)?;
             out.resize(out.len() + pad, b' ');
         } else {
+            crate::array::enlarge_string_info(out.len(), pad)?;
             out.resize(out.len() + pad, b' ');
+            crate::array::enlarge_string_info(out.len(), s.len())?;
             out.extend_from_slice(&s);
         }
         i += 1;

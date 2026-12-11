@@ -476,12 +476,19 @@ pub fn agg_advance(
     }
 }
 
+/// `s` if it fits a palloc.
+fn sized<T: AsRef<[u8]>>(s: T) -> Result<T> {
+    types::array::palloc_check(s.as_ref().len() + 4)?;
+    Ok(s)
+}
+
 /// The final function.
 pub fn agg_finish(st: Option<AggState>) -> Result<Option<Datum>> {
     Ok(match st {
         None => None,
-        Some(AggState::Json(s)) => Some(text(s.finish())),
-        Some(AggState::JsonObject(s)) => Some(text(s.finish())),
+        // (stock fails inside the aggregate's StringInfo, past the same limit)
+        Some(AggState::Json(s)) => Some(text(sized(s.finish())?)),
+        Some(AggState::JsonObject(s)) => Some(text(sized(s.finish())?)),
         Some(AggState::Jsonb(s)) => jb(&s.finish()?)?,
         Some(AggState::JsonbObject(s)) => jb(&s.finish()?)?,
     })

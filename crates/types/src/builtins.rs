@@ -68,9 +68,14 @@ impl Ret for u64 {
         Ok(Datum::ByVal(self))
     }
 }
+/// palloc's size check on a varlena result (`len` + the 4-byte header).
+fn varlena_ret(v: Vec<u8>) -> Result<Datum> {
+    array::palloc_check(v.len() + 4)?;
+    Ok(Datum::from_bytes(v))
+}
 impl Ret for String {
     fn ret(self) -> Result<Datum> {
-        Ok(Datum::from_bytes(self.into_bytes()))
+        varlena_ret(self.into_bytes())
     }
 }
 impl<const N: usize> Ret for [u8; N] {
@@ -80,7 +85,7 @@ impl<const N: usize> Ret for [u8; N] {
 }
 impl Ret for Vec<u8> {
     fn ret(self) -> Result<Datum> {
-        Ok(Datum::from_bytes(self))
+        varlena_ret(self)
     }
 }
 impl Ret for &[u8] {

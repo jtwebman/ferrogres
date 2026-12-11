@@ -20852,6 +20852,60 @@ fn log_lock_waits() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P9-9b: values past `MaxAllocSize` (1 GB - 1) fail with stock's errors
+/// (palloc's "invalid memory alloc request size", StringInfo's "string
+/// buffer exceeds maximum allowed length", "requested length too large",
+/// "array size exceeds the maximum allowed") instead of allocating without
+/// bound; the session lives on and one just under the limit works.
+#[test]
+fn alloc_limits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let queries = [
+        "select length(repeat('x', 1000000000))",
+        "select length(repeat('x', 2000000000))",
+        "select length(lpad('x', 2000000000))",
+        "select length(rpad('x', 1100000000, 'ab'))",
+        "select length(repeat('ab', 600000000))",
+        "select array_length(array_fill(0, ARRAY[2000000000]), 1)",
+        "select array_length(array_fill(0, ARRAY[100000, 100000, 100000]), 1)",
+        "select length(string_agg(repeat('x', 100000000), ',')) from generate_series(1, 12)",
+        "select length(concat(repeat('x', 600000000), repeat('y', 600000000)))",
+        "select length(repeat('x', 600000000) || repeat('y', 600000000))",
+        "select length(repeat('x', 500000000) || repeat('y', 500000000) || repeat('z', 500000000))",
+        "select length(format('%2000000000s', 'x'))",
+        "select length(replace(repeat('a', 600000000), 'a', 'bb'))",
+        "select length(encode(repeat('a', 600000000)::bytea, 'hex'))",
+        "select array_length(array_agg(repeat('x', 100000000)), 1) from generate_series(1, 12)",
+        "select length(array_to_string(array_fill(repeat('x', 100000000), ARRAY[12]), ''))",
+        "select length(overlay(repeat('x', 700000000) placing repeat('y', 700000000) from 1 for 0))",
+        "select length(jsonb_build_array(repeat('x', 600000000), repeat('y', 600000000))::text)",
+        "select 'still here'",
+    ];
+    let (stock, ours) = both(&bin);
+    let run = |s: &Server| {
+        let mut args = vec!["-At"];
+        for q in &queries {
+            args.extend(["-c", q]);
+        }
+        s.psql(&args)
+    };
+    // one after the other: each holds a few GB at its peak
+    let (a, b) = (run(&stock), run(&ours));
+    for m in [
+        "requested length too large",
+        "string buffer exceeds maximum allowed length",
+        "invalid memory alloc request size",
+        "array size exceeds the maximum allowed",
+        "still here",
+    ] {
+        assert!(a.contains(m), "{m}\n{a}");
+    }
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// P9-23: max_connections with reserved_connections and
 /// superuser_reserved_connections: the FATAL a connection gets when the
 /// slots left are reserved, per role, and "too many clients" at the end.

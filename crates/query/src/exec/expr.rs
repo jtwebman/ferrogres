@@ -1978,7 +1978,13 @@ impl ExprState {
                     coldefs: &[],
                     scalar: false,
                 };
-                (n.f)(&cx, &vals)?
+                let r = (n.f)(&cx, &vals)?;
+                // palloc's size check on a varlena result (a function that
+                // builds one in a plain Vec has no StringInfo limit)
+                if let Some(Datum::ByRef(b)) = &r {
+                    types::array::palloc_check(b.len() + 4)?;
+                }
+                r
             }
             ExprState::Ext {
                 f,

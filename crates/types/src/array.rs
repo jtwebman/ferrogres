@@ -36,6 +36,33 @@ use std::cmp::Ordering;
 pub const MAXDIM: usize = 6;
 /// `MaxAllocSize`.
 pub(crate) const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+/// mcxt.c `palloc` of `size` bytes: the request size check.
+pub fn palloc_check(size: usize) -> Result<()> {
+    if size > MAX_ALLOC_SIZE {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "invalid memory alloc request size %zu", size as i64
+        ));
+    }
+    Ok(())
+}
+
+/// stringinfo.c `enlargeStringInfo`: room for `needed` more bytes in a
+/// buffer holding `len`.
+pub fn enlarge_string_info(len: usize, needed: usize) -> Result<()> {
+    if needed >= MAX_ALLOC_SIZE.saturating_sub(len) {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "string buffer exceeds maximum allowed length (%zu bytes)", MAX_ALLOC_SIZE as i64
+        )
+        .detail(
+            "Cannot enlarge string buffer containing %d bytes by %d more bytes.",
+            args![len as i32, needed as i32],
+        ));
+    }
+    Ok(())
+}
+
 /// `MaxArraySize` (`MaxAllocSize / sizeof(Datum)`).
 pub const MAX_ARRAY_SIZE: usize = MAX_ALLOC_SIZE / 8;
 /// The varlena header the header offsets count.
@@ -309,6 +336,20 @@ impl Array {
             return Err(corrupt());
         }
         check_bounds(&self.dims, &self.lbounds)?;
+        // construct_md_array: the data must fit a palloc
+        let mut bytes = overhead_withnulls(self.dims.len(), self.items.len());
+        for d in self.items.iter().flatten() {
+            bytes += match e.len {
+                -1 | -2 => d.as_bytes().len() + 4,
+                l => l as usize,
+            };
+            if bytes > MAX_ALLOC_SIZE {
+                return Err(error!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "array size exceeds the maximum allowed (%zu)", MAX_ALLOC_SIZE as i64
+                ));
+            }
+        }
         Ok(self.encode(e))
     }
 }
@@ -1604,8 +1645,10 @@ pub fn array_to_string(
             Some(v) => output(v)?.into_bytes(),
         };
         if !first {
+            enlarge_string_info(out.len(), sep.len())?;
             out.extend_from_slice(sep);
         }
+        enlarge_string_info(out.len(), s.len())?;
         out.extend(s);
         first = false;
     }

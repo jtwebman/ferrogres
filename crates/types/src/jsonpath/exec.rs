@@ -1303,7 +1303,7 @@ impl<'a> Cx<'a> {
                 b,
                 jsp.left().unwrap().str().as_bytes(),
                 jsp.right().unwrap().str().as_bytes(),
-            ),
+            )?,
             // DirectFunctionCall1Coll(lower/upper/initcap, DEFAULT_COLLATION_OID)
             jpi::StrLower => self
                 .dt
