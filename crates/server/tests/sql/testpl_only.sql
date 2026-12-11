@@ -212,3 +212,54 @@ CREATE FUNCTION cursor_auto(n int) RETURNS text AS 'cursor_named - default SELEC
 SELECT cursor_auto(3) ~ '^<unnamed portal \d+>$' AS auto_named;
 SELECT name, is_scrollable FROM pg_cursors WHERE name LIKE '<unnamed%';
 ROLLBACK;
+
+-- compile-time lookups: type names, %TYPE, %ROWTYPE, a composite's
+-- columns (a dropped one too), format_procedure
+CREATE TYPE lookup_row AS (a int, b text COLLATE "C", c varchar(5));
+ALTER TYPE lookup_row DROP ATTRIBUTE a;
+CREATE TYPE lookup_shell;
+DO $$
+type varchar(10)
+type int4[]
+type double precision
+type lookup_row
+type public.named_pair[]
+coltype users.fname
+coltype public.users.userid
+rowtype users
+rowtype public.named_pair
+$$ LANGUAGE testpl;
+CREATE FUNCTION lookup_sig(a int, b text[]) RETURNS void AS 'signature' LANGUAGE testpl;
+SELECT lookup_sig(1, NULL);
+-- errors at CREATE FUNCTION and DO point into the statement, as stock's
+-- PL/pgSQL errors do (CREATE FUNCTION f() RETURNS int AS $$declare x
+-- nosuchtype; ...: "nosuchtype" is where the caret is here)
+CREATE FUNCTION bad_type() RETURNS int AS $$type      nosuchtype$$ LANGUAGE testpl;
+CREATE FUNCTION bad_type() RETURNS int AS $$
+notice ok
+type varchar(
+$$ LANGUAGE testpl;
+CREATE FUNCTION bad_type() RETURNS int AS 'notice ''quoted''
+  type nosuchtype' LANGUAGE testpl;
+DO $$ type lookup_shell $$ LANGUAGE testpl;
+DO $$ coltype users.nosuchcol $$ LANGUAGE testpl;
+DO $$ rowtype nosuchtable $$ LANGUAGE testpl;
+DO $$ rowtype nosuchschema.t $$ LANGUAGE testpl;
+DO $$ rowtype a.b.c.d $$ LANGUAGE testpl;
+DO $$
+notice ok
+nosuchcommand
+$$ LANGUAGE testpl;
+
+-- transaction control in DO: outside a transaction block only
+TRUNCATE test1;
+DO $$
+query INSERT INTO test1 (a) VALUES (10)
+commit
+query INSERT INTO test1 (a) VALUES (11)
+rollback
+$$ LANGUAGE testpl;
+SELECT * FROM test1;
+BEGIN;
+DO $$ commit $$ LANGUAGE testpl;
+ROLLBACK;

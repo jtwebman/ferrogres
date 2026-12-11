@@ -301,6 +301,43 @@ pub struct Transform {
     pub to_sql: Option<ToSqlFn>,
 }
 
+/// A type as [`Cx::type_info`] gives it (`pg_type`).
+#[derive(Clone, Debug)]
+pub struct TypeInfo {
+    /// `typname`.
+    pub name: String,
+    /// `typtype`: `b` base, `c` composite, `d` domain, `e` enum, `p`
+    /// pseudo, `r` range, `m` multirange.
+    pub typtype: u8,
+    pub len: i16,
+    pub byval: bool,
+    /// `typstorage` (`p`: plain).
+    pub storage: u8,
+    /// `typisdefined` (false: a shell type).
+    pub defined: bool,
+    pub collation: Oid,
+    /// `getBaseType`: a domain's base type (through nested domains), else
+    /// the type itself.
+    pub base: Oid,
+    /// `typrelid`: a composite type's relation (0 otherwise).
+    pub relid: Oid,
+    /// `get_element_type`: an array type's element type (0: not an array).
+    pub element: Oid,
+    /// `typarray`: its array type (0: none).
+    pub array: Oid,
+}
+
+/// A column of a composite type ([`Cx::type_columns`]).
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    pub name: String,
+    pub typid: Oid,
+    pub typmod: i32,
+    pub collation: Oid,
+    /// `attisdropped` (its type is 0).
+    pub dropped: bool,
+}
+
 /// The session's state of type `T` under `key` (made with `T::default()`
 /// on first use; [`Cx::session_state`]).
 pub fn session_state<T: Default + 'static>(cx: &dyn Cx, key: &str) -> Result<Rc<RefCell<T>>> {

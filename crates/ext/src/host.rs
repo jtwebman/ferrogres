@@ -81,6 +81,9 @@ pub fn error(e: PgError) -> Error {
         detail: e.detail.as_ref().map(msg),
         hint: e.hint.as_ref().map(msg),
         context: Vec::new(),
+        position: e.position,
+        internal_position: e.internal_position,
+        internal_query: e.internal_query.clone(),
         host: Some(Arc::new(e)),
     }
 }
@@ -104,7 +107,9 @@ fn msg(m: &errors::Msg) -> Msg {
 /// The server's error for an API one.
 pub fn host_error(e: Error) -> PgError {
     let context = e.context.clone();
+    let pos = (e.position, e.internal_position, e.internal_query.clone());
     let mut p = host_error_only(e);
+    (p.position, p.internal_position, p.internal_query) = pos;
     for m in context {
         let m = host_msg(m);
         p.context = Some(match p.context.take() {

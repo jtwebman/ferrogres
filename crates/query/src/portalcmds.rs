@@ -457,6 +457,9 @@ pub(crate) struct Cursor {
     /// FOR UPDATE/SHARE: the tables it locks, once per reference
     /// (`es_rowmarks`).
     locks: Option<Vec<Oid>>,
+    /// `portalPinned`: a procedural language's loop iterates it
+    /// ([`pin`]); held at COMMIT/ROLLBACK ([`hold_pinned`]).
+    pinned: bool,
 }
 
 /// Forget the cursors of ended transactions and rolled-back
@@ -677,6 +680,7 @@ pub(crate) fn declare_with(
             held: false,
             failed: false,
             locks,
+            pinned: false,
         },
     );
     let mut r = done("DECLARE CURSOR");
@@ -955,6 +959,7 @@ pub(crate) fn spi_open(
             held: false,
             failed: false,
             locks,
+            pinned: false,
         },
     );
     Ok(())
@@ -998,6 +1003,40 @@ pub(crate) fn hold(ctx: &QueryCtx, name: &str) -> Result<()> {
     })
 }
 
+/// `PinPortal` / `UnpinPortal` of cursor `name`.
+pub(crate) fn pin(ctx: &QueryCtx, name: &str, pin: bool) -> Result<()> {
+    prune(ctx.session, ctx.xact);
+    let mut map = ctx.session.cursors.borrow_mut();
+    let c = map.get_mut(name).ok_or_else(|| does_not_exist(name))?;
+    c.pinned = pin;
+    Ok(())
+}
+
+/// `HoldPinnedPortals`: before a procedure's COMMIT or ROLLBACK, the
+/// pinned cursors run to their end so they outlive the transaction.
+// matches src/backend/utils/mmgr/portalmem.c HoldPinnedPortals
+pub(crate) fn hold_pinned(ctx: &QueryCtx) -> Result<()> {
+    prune(ctx.session, ctx.xact);
+    let names: Vec<String> = (ctx.session.cursors.borrow().iter())
+        .filter(|(_, c)| c.pinned && !c.held)
+        .map(|(n, _)| n.clone())
+        .collect();
+    for n in names {
+        // ponytail: a SELECT with a data-modifying WITH passes (stock's
+        // PORTAL_ONE_MOD_WITH refuses it)
+        let dml = (ctx.session.cursors.borrow().get(&n))
+            .is_some_and(|c| c.portal.prepared.query.command_type != crate::nodes::CmdType::Select);
+        if dml {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot perform transaction commands inside a cursor loop that is not read-only"
+            ));
+        }
+        hold(ctx, &n)?;
+    }
+    Ok(())
+}
+
 /// FETCH's result columns (`UtilityTupleDescriptor`): the cursor's, none
 /// for MOVE or a cursor that doesn't exist.
 pub fn fetch_columns(f: &FetchStmt, ctx: &QueryCtx) -> Option<Vec<crate::Column>> {
@@ -1024,6 +1063,12 @@ pub fn close(c: &ClosePortalStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 return Err(error!(
                     sqlstate::INVALID_CURSOR_STATE,
                     "cannot drop portal \"%s\" while it is being set up", n
+                ));
+            }
+            if map.get(n).is_some_and(|c| c.pinned) {
+                return Err(error!(
+                    sqlstate::INVALID_CURSOR_STATE,
+                    "cannot drop pinned portal \"%s\"", n
                 ));
             }
             map.remove(n).ok_or_else(|| does_not_exist(n))?;

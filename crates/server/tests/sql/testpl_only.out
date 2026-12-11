@@ -15,7 +15,8 @@ LINE 1: SELECT nosuchcol
 QUERY:  SELECT nosuchcol
 CONTEXT:  testpl anonymous code block
 psql:testpl_only.sql:18: ERROR:  42601: testpl command "nosuchcommand" does not exist
-CONTEXT:  testpl function "bad_body"
+LINE 1: CREATE FUNCTION bad_body() RETURNS int AS 'nosuchcommand 1' ...
+                                                   ^
 SET
 CREATE FUNCTION
 RESET
@@ -387,4 +388,74 @@ CREATE FUNCTION
  <unnamed portal 1> | t
 (1 row)
 
+ROLLBACK
+CREATE TYPE
+ALTER TYPE
+CREATE TYPE
+psql:testpl_only.sql:231: NOTICE:  00000: varchar(10): character varying(10) typtype b len -1 byval false element - array character varying[] base character varying
+psql:testpl_only.sql:231: NOTICE:  00000: int4[]: integer[] typtype b len -1 byval false element integer array - base integer[]
+psql:testpl_only.sql:231: NOTICE:  00000: double precision: double precision typtype b len 8 byval true element - array double precision[] base double precision
+psql:testpl_only.sql:231: NOTICE:  00000: lookup_row: lookup_row typtype c len -1 byval false element - array lookup_row[] base lookup_row
+psql:testpl_only.sql:231: NOTICE:  00000:   (dropped)
+psql:testpl_only.sql:231: NOTICE:  00000:   b text collation 950
+psql:testpl_only.sql:231: NOTICE:  00000:   c character varying(5) collation 100
+psql:testpl_only.sql:231: NOTICE:  00000: public.named_pair[]: named_pair[] typtype b len -1 byval false element named_pair array - base named_pair[]
+psql:testpl_only.sql:231: NOTICE:  00000: users.fname%TYPE: collation 100
+psql:testpl_only.sql:231: NOTICE:  00000: users.fname: text typtype b len -1 byval false element - array text[] base text
+psql:testpl_only.sql:231: NOTICE:  00000: public.users.userid%TYPE: collation 0
+psql:testpl_only.sql:231: NOTICE:  00000: public.users.userid: integer typtype b len 4 byval true element - array integer[] base integer
+psql:testpl_only.sql:231: NOTICE:  00000: users: users typtype c len -1 byval false element - array users[] base users
+psql:testpl_only.sql:231: NOTICE:  00000:   fname text collation 100
+psql:testpl_only.sql:231: NOTICE:  00000:   lname text collation 100
+psql:testpl_only.sql:231: NOTICE:  00000:   username text collation 100
+psql:testpl_only.sql:231: NOTICE:  00000:   userid integer collation 0
+psql:testpl_only.sql:231: NOTICE:  00000: public.named_pair: named_pair typtype c len -1 byval false element - array named_pair[] base named_pair
+psql:testpl_only.sql:231: NOTICE:  00000:   i integer collation 0
+psql:testpl_only.sql:231: NOTICE:  00000:   j integer collation 0
+DO
+CREATE FUNCTION
+psql:testpl_only.sql:233: NOTICE:  00000: lookup_sig(integer,text[])
+ lookup_sig 
+------------
+ 
+(1 row)
+
+psql:testpl_only.sql:237: ERROR:  42704: type "nosuchtype" does not exist
+LINE 1: ...TE FUNCTION bad_type() RETURNS int AS $$type      nosuchtype...
+                                                             ^
+psql:testpl_only.sql:241: ERROR:  42601: syntax error at end of input
+LINE 3: type varchar(
+                     ^
+CONTEXT:  invalid type name "varchar("
+psql:testpl_only.sql:243: ERROR:  42704: type "nosuchtype" does not exist
+LINE 2:   type nosuchtype' LANGUAGE testpl;
+               ^
+psql:testpl_only.sql:244: ERROR:  42704: type "lookup_shell" is only a shell
+LINE 1: DO $$ type lookup_shell $$ LANGUAGE testpl;
+                   ^
+psql:testpl_only.sql:245: ERROR:  42703: column "nosuchcol" of relation "users" does not exist
+LINE 1: DO $$ coltype users.nosuchcol $$ LANGUAGE testpl;
+                      ^
+psql:testpl_only.sql:246: ERROR:  42P01: relation "nosuchtable" does not exist
+LINE 1: DO $$ rowtype nosuchtable $$ LANGUAGE testpl;
+                      ^
+psql:testpl_only.sql:247: ERROR:  3F000: schema "nosuchschema" does not exist
+LINE 1: DO $$ rowtype nosuchschema.t $$ LANGUAGE testpl;
+                      ^
+psql:testpl_only.sql:248: ERROR:  42601: improper qualified name (too many dotted names): a.b.c.d
+LINE 1: DO $$ rowtype a.b.c.d $$ LANGUAGE testpl;
+                      ^
+psql:testpl_only.sql:252: ERROR:  42601: testpl command "nosuchcommand" does not exist
+LINE 3: nosuchcommand
+        ^
+TRUNCATE TABLE
+DO
+ a  | b 
+----+---
+ 10 | 
+(1 row)
+
+BEGIN
+psql:testpl_only.sql:264: ERROR:  2D000: invalid transaction termination
+CONTEXT:  testpl anonymous code block
 ROLLBACK

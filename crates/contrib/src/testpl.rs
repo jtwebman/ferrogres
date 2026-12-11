@@ -16,6 +16,9 @@
 //! - a routine of [`ROUTINES`] by name (the ported PL/Python and PL/Perl
 //!   function bodies), taking the rest of the line as its text.
 //!
+//! The validator and DO check each command and the declarations (`type`,
+//! `coltype`, `rowtype`) first, errors pointing into the statement.
+//!
 //! Errors get a `testpl function "name"` CONTEXT line (DO blocks: `testpl
 //! anonymous code block`). Values are text in the language, except types
 //! with a transform: `bool` with [`from_bool`] is a [`Val::Bool`].
@@ -185,6 +188,31 @@ const ROUTINES: &[(&str, Routine)] = &[
     ("sd_calls", sd_calls),
     ("show_args", show_args),
     ("ret_bool", ret_bool),
+    ("commit", |r, rest| end_xact(r, true, rest)),
+    ("rollback", |r, rest| end_xact(r, false, rest)),
+    ("cursor_loop", cursor_loop),
+    ("subxact_commit", subxact_commit),
+    ("type", |r, name| {
+        let (t, typmod) = r.cx.parse_type(name)?;
+        type_notice(r, name, t, typmod)
+    }),
+    ("coltype", |r, name| {
+        let (rel, col) = name.rsplit_once('.').unwrap_or(("", name));
+        let rel: Vec<&str> = rel.split('.').collect();
+        let (t, typmod, coll) = r.cx.column_type(&rel, col)?;
+        r.notice(format!("{name}%TYPE: collation {coll}"));
+        type_notice(r, name, t, typmod)
+    }),
+    ("rowtype", |r, name| {
+        let rel: Vec<&str> = name.split('.').collect();
+        let t = r.cx.relation_rowtype(&rel)?;
+        type_notice(r, name, t, -1)
+    }),
+    ("signature", |r, _| {
+        let oid = r.f.map_or(0, |f| f.oid);
+        r.notice(r.cx.format_procedure(oid));
+        Ok(Out::Nothing)
+    }),
 ];
 
 fn routine(name: &str) -> Option<Routine> {
@@ -207,6 +235,51 @@ fn lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
 
 fn known(cmd: &str) -> bool {
     matches!(cmd, "query" | "plan" | "notice" | "elog" | "error") || routine(cmd).is_some()
+}
+
+/// Check a body as a compiler would (validator, DO): each command exists,
+/// declarations (`type`, `coltype`, `rowtype`) name what exists; errors
+/// point into the body (`plpgsql_scanner_errposition`) and then into the
+/// statement ([`Cx::parse_error_transpose`]).
+fn compile(cx: &dyn Cx, src: &str) -> Result<()> {
+    let mut at = 0;
+    for line in src.split_inclusive('\n') {
+        let start = at;
+        at += line.chars().count();
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("--") {
+            continue;
+        }
+        // 1-based character positions of the command and its argument
+        let (cmd, rest) = split(line);
+        let ws = |s: &str| s.chars().take_while(|c| c.is_whitespace()).count();
+        let cmd_pos = start + ws(line) + 1;
+        let rest_pos = cmd_pos + cmd.chars().count() + ws(&line.trim_start()[cmd.len()..]);
+        let at_pos = |mut e: Error, base: usize| {
+            let p = e.position.take().filter(|&p| p > 0).unwrap_or(1);
+            e.internal_position = Some((base as u32) + p - 1);
+            e.internal_query = Some(src.to_string());
+            e
+        };
+        if !known(cmd) {
+            return Err(at_pos(no_command(cmd), cmd_pos));
+        }
+        let r = match cmd {
+            "type" => cx.parse_type(rest).map(drop),
+            "coltype" => {
+                let (rel, col) = rest.rsplit_once('.').unwrap_or(("", rest));
+                let rel: Vec<&str> = rel.split('.').collect();
+                cx.column_type(&rel, col).map(drop)
+            }
+            "rowtype" => {
+                let rel: Vec<&str> = rest.split('.').collect();
+                cx.relation_rowtype(&rel).map(drop)
+            }
+            _ => Ok(()),
+        };
+        r.map_err(|e| at_pos(e, rest_pos))?;
+    }
+    Ok(())
 }
 
 fn no_command(cmd: &str) -> Error {
@@ -431,6 +504,7 @@ impl Language for TestPl {
     }
 
     fn inline(&self, cx: &dyn Cx, source: &str) -> Result<()> {
+        compile(cx, source).map_err(|e| cx.parse_error_transpose(e, source))?;
         let run = Run {
             cx,
             f: None,
@@ -445,13 +519,7 @@ impl Language for TestPl {
         if cx.guc("check_function_bodies")?.as_deref() == Some("off") {
             return Ok(());
         }
-        for (_, line) in lines(&f.source) {
-            let (cmd, _) = split(line);
-            if !known(cmd) {
-                return Err(context(Some(f), no_command(cmd)));
-            }
-        }
-        Ok(())
+        compile(cx, &f.source).map_err(|e| cx.parse_error_transpose(e, &f.source))
     }
 }
 
@@ -789,6 +857,97 @@ fn execute(r: &Run, sql: &str) -> Result<Out> {
     let q =
         r.cx.execute_oneshot(sql, &r.params(), r.read_only(), 0, &mut check)?;
     Ok(Out::Rows(q))
+}
+
+/// `commit [and chain]` / `rollback [and chain]` (plpython's
+/// `plpy.commit()`, PL/pgSQL's COMMIT).
+fn end_xact(r: &Run, commit: bool, rest: &str) -> Result<Out> {
+    r.cx.end_transaction(commit, rest.eq_ignore_ascii_case("and chain"))?;
+    Ok(Out::Nothing)
+}
+
+/// `cursor_loop commit|rollback|alternate QUERY ;; BODY`: for each row of
+/// QUERY (a pinned cursor, as PL/pgSQL's FOR and plpython's
+/// `plpy.cursor` loops), run BODY with the row's first value as `$1`,
+/// then commit, roll back, or commit when that value is even and roll
+/// back when odd. On error the cursor is closed (plpython's cursor
+/// object going away).
+fn cursor_loop(r: &Run, rest: &str) -> Result<Out> {
+    let (action, rest) = split(rest);
+    let (query, body) = rest.split_once(";;").unwrap_or((rest, ""));
+    let cx = r.cx;
+    let plan = cx.prepare(query, &[])?;
+    let c = cx.cursor_open(&plan, Params::Values(&[]), r.read_only(), None, None)?;
+    cx.cursor_pin(&c, true)?;
+    let run = || -> Result<()> {
+        loop {
+            let q = cx.cursor_fetch(&c, FetchDirection::Forward, 1)?;
+            let Some(row) = q.rows.first() else {
+                return Ok(());
+            };
+            let typ = q.columns[0].typid;
+            cx.query(body, &[(typ, row[0].clone())], false, 0)?;
+            let commit = match action {
+                "commit" => true,
+                "rollback" => false,
+                _ => {
+                    q.text(cx, 0, 0)?
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        % 2
+                        == 0
+                }
+            };
+            cx.end_transaction(commit, false)?;
+        }
+    };
+    let res = run();
+    let unpinned = cx.cursor_pin(&c, false);
+    let closed = cx.cursor_close(c);
+    res.and(unpinned).and(closed)?;
+    Ok(Out::Nothing)
+}
+
+/// plpython_transaction's commit inside a subtransaction (refused); the
+/// host rolls the subtransaction back.
+fn subxact_commit(r: &Run, _: &str) -> Result<Out> {
+    let _s = r.cx.begin_subxact()?;
+    r.cx.end_transaction(true, false)?;
+    Ok(Out::Nothing)
+}
+
+/// What type `t` (with `typmod`) is, as a notice.
+fn type_notice(r: &Run, name: &str, t: Oid, typmod: i32) -> Result<Out> {
+    let cx = r.cx;
+    let i = cx.type_info(t)?;
+    let fmt = |t: Oid| match t {
+        0 => "-".to_string(),
+        t => cx.format_type(t, -1),
+    };
+    r.notice(format!(
+        "{name}: {} typtype {} len {} byval {} element {} array {} base {}",
+        cx.format_type(t, typmod),
+        i.typtype as char,
+        i.len,
+        i.byval,
+        fmt(i.element),
+        fmt(i.array),
+        fmt(i.base),
+    ));
+    if cx.type_info(i.base)?.relid != 0 {
+        for a in cx.type_columns(t)? {
+            r.notice(match a.dropped {
+                true => "  (dropped)".to_string(),
+                false => format!(
+                    "  {} {} collation {}",
+                    a.name,
+                    cx.format_type(a.typid, a.typmod),
+                    a.collation
+                ),
+            });
+        }
+    }
+    Ok(Out::Nothing)
 }
 
 /// `cursor_named NAME|- scroll|noscroll|default SQL`: open a cursor

@@ -119,3 +119,44 @@ SELECT * FROM subtransaction_tbl;
 SELECT raise_full('stop on error', 'some detail', 'some hint', 'XX987');
 SELECT raise_full('only a message');
 SELECT nested_error_1();
+
+-- plpython_transaction / plpgsql_transaction
+CALL transaction_test1();
+SELECT * FROM test1;
+TRUNCATE test1;
+-- not in a transaction block, a function, or a function's CALL or DO
+BEGIN;
+CALL transaction_test1();
+ROLLBACK;
+SELECT transaction_test2();
+SELECT transaction_test3();
+SELECT transaction_test4();
+SELECT * FROM test1;
+-- a procedure's CALL statement may (5); a query running CALL may not (6)
+CALL transaction_test5();
+SELECT * FROM test1;
+TRUNCATE test1;
+CALL transaction_test6();
+CALL transaction_subxact();
+-- AND CHAIN keeps the isolation level
+CALL transaction_chain();
+SELECT * FROM test1 ORDER BY a;
+TRUNCATE test1;
+-- cursor loops go on after COMMIT and ROLLBACK (the cursor is held)
+CALL cursor_loop_commit();
+SELECT * FROM test1;
+SELECT name FROM pg_cursors WHERE name <> '';
+TRUNCATE test1;
+CALL cursor_loop_error();
+SELECT * FROM test1;
+SELECT name FROM pg_cursors WHERE name <> '';
+TRUNCATE test1;
+CALL cursor_loop_rollback();
+SELECT * FROM test1;
+SELECT name FROM pg_cursors WHERE name <> '';
+TRUNCATE test1;
+CALL cursor_loop_alternate();
+SELECT * FROM test1;
+SELECT name FROM pg_cursors WHERE name <> '';
+CALL cursor_loop_dml();
+SELECT * FROM test2;

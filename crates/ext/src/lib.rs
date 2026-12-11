@@ -277,9 +277,16 @@
 //! language's to add ([`Error::context`]). Tested with `testpl`
 //! (crates/contrib/src/testpl.rs, the `testpl` feature) and the
 //! server-side cases of src/pl/plpython and src/pl/plperl ported to it.
-//! Not yet: transaction control (`plpy.commit()`), anonymous records
-//! (`RETURNS record` without OUT parameters, called with a column
-//! definition list), backward/absolute cursor moves.
+//! Procedures (a CALL or DO outside a transaction block, not
+//! [`Cx::atomic`]) end transactions with [`Cx::end_transaction`]; cursors
+//! a loop pins ([`Cx::cursor_pin`]) are held across it. A compiler's
+//! lookups: [`Cx::parse_type`], [`Cx::column_type`] (`%TYPE`),
+//! [`Cx::relation_rowtype`] (`%ROWTYPE`), [`Cx::type_info`],
+//! [`Cx::type_columns`], [`Cx::format_procedure`], and
+//! [`Cx::parse_error_transpose`] to point a syntax error at the CREATE
+//! FUNCTION or DO text ([`Error::internal_position`] into the body).
+//! Not yet: anonymous records (`RETURNS record` without OUT parameters,
+//! called with a column definition list).
 //!
 //! **Transaction events** ([`Registry::xact_hook`], a
 //! [`hooks::XactHook`]): upstream's `RegisterXactCallback` and
@@ -553,6 +560,12 @@ pub struct Error {
     /// CONTEXT lines the extension added ([`Error::context`]), innermost
     /// first; they follow the server's own when the error came from it.
     pub context: Vec<Msg>,
+    /// `errposition`: 1-based character in the client's statement.
+    pub position: Option<u32>,
+    /// `internalerrposition` and `internalerrquery`: a position in a query
+    /// the language ran or parsed (its own code).
+    pub internal_position: Option<u32>,
+    pub internal_query: Option<String>,
     /// The server's error this one came from, returned as is.
     host: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -568,6 +581,9 @@ impl Error {
             detail: None,
             hint: None,
             context: Vec::new(),
+            position: None,
+            internal_position: None,
+            internal_query: None,
             host: None,
         }
     }
@@ -889,6 +905,46 @@ pub trait Cx {
     fn format_type(&self, _typ: Oid, _typmod: i32) -> String {
         "???".into()
     }
+    /// `format_procedure`: `name(argtypes)`, schema-qualified when not
+    /// visible (the OID as text for no such function).
+    fn format_procedure(&self, oid: Oid) -> String {
+        oid.to_string()
+    }
+
+    // Compile-time lookups (a language's declarations).
+
+    /// `parseTypeString`: the type and typmod a type name (`varchar(10)`,
+    /// `myschema.t[]`) means. A syntax error has its position in `name`
+    /// ([`Error::position`]); "type \"%s\" does not exist" has none.
+    fn parse_type(&self, _name: &str) -> Result<(Oid, i32)> {
+        Err(needs_session())
+    }
+    /// PL/pgSQL's `relation.column%TYPE`: the type, typmod and collation of
+    /// column `column` of relation `relation` (a qualified name list).
+    fn column_type(&self, _relation: &[&str], _column: &str) -> Result<(Oid, i32, Oid)> {
+        Err(needs_session())
+    }
+    /// PL/pgSQL's `relation%ROWTYPE`: the relation's row type.
+    fn relation_rowtype(&self, _relation: &[&str]) -> Result<Oid> {
+        Err(needs_session())
+    }
+    /// A type's `pg_type` row as a language needs it ("cache lookup
+    /// failed for type %u" if there is none).
+    fn type_info(&self, _typ: Oid) -> Result<lang::TypeInfo> {
+        Err(needs_session())
+    }
+    /// The columns of composite type `typ` (a domain over one: its base's),
+    /// dropped ones included (`lookup_rowtype_tupdesc`).
+    fn type_columns(&self, _typ: Oid) -> Result<Vec<lang::Attribute>> {
+        Err(needs_session())
+    }
+    /// `function_parse_error_transpose`: `e`'s position (else its internal
+    /// position) in the function body `source` as one in the statement
+    /// that brought it (CREATE FUNCTION, DO); failing that, an internal
+    /// position with `source` as the internal query.
+    fn parse_error_transpose(&self, e: Error, _source: &str) -> Error {
+        e
+    }
     /// `IsBinaryCoercible` (amvalidate's signature checks).
     fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
         src == target
@@ -1066,6 +1122,34 @@ pub trait Cx {
     }
     /// `SPI_cursor_close`.
     fn cursor_close(&self, _c: lang::Cursor) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `PinPortal` (`pin`) / `UnpinPortal`: a cursor a loop of the
+    /// language iterates. [`Cx::end_transaction`] holds it, so the loop
+    /// goes on in the next transaction; it cannot be closed meanwhile.
+    fn cursor_pin(&self, _c: &lang::Cursor, _pin: bool) -> Result<()> {
+        Err(needs_session())
+    }
+
+    // Transaction control (procedures).
+
+    /// The call may not end the transaction (`CallContext.atomic`, SPI's
+    /// `atomic`): it is anything but a CALL or DO outside a transaction
+    /// block, or a CALL such a call runs as a [`lang::PlanKind::Call`]
+    /// plan ([`Cx::execute_plan`], PL/pgSQL's CALL; other queries run
+    /// their CALL and DO atomically).
+    fn atomic(&self) -> bool {
+        true
+    }
+    /// `SPI_commit` / `SPI_rollback` (`chain`: `SPI_commit_and_chain`, the
+    /// next transaction keeps this one's characteristics): end the
+    /// transaction and start the next. Pinned cursors ([`Cx::cursor_pin`])
+    /// are held first (`HoldPinnedPortals`: "cannot perform transaction
+    /// commands inside a cursor loop that is not read-only" for DML ones);
+    /// other cursors close. Errors "invalid transaction termination" when
+    /// [`Cx::atomic`], "cannot commit while a subtransaction is active"
+    /// (and roll back) in a subtransaction.
+    fn end_transaction(&self, _commit: bool, _chain: bool) -> Result<()> {
         Err(needs_session())
     }
 

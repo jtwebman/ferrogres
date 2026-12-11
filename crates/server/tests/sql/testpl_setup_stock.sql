@@ -136,3 +136,41 @@ END $$ LANGUAGE plpgsql;
 CREATE FUNCTION nested_error_raise() RETURNS text AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$ LANGUAGE plpgsql;
 CREATE FUNCTION nested_error_2() RETURNS text AS $$ BEGIN RETURN nested_error_raise(); END $$ LANGUAGE plpgsql;
 CREATE FUNCTION nested_error_1() RETURNS text AS $$ BEGIN RETURN nested_error_2(); END $$ LANGUAGE plpgsql;
+
+CREATE TABLE test1 (a int, b text);
+CREATE TABLE test2 (x int);
+INSERT INTO test2 VALUES (0), (1), (2), (3), (4);
+CREATE PROCEDURE transaction_test1() AS $$
+BEGIN
+  INSERT INTO test1 (a) VALUES (0);
+  COMMIT;
+  INSERT INTO test1 (a) VALUES (1);
+  ROLLBACK;
+  INSERT INTO test1 (a) VALUES (2);
+  COMMIT;
+  INSERT INTO test1 (a) VALUES (3);
+  ROLLBACK;
+END $$ LANGUAGE plpgsql;
+CREATE FUNCTION transaction_test2() RETURNS int AS $$ BEGIN INSERT INTO test1 (a) VALUES (0); COMMIT; RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION transaction_test3() RETURNS int AS $$ BEGIN CALL transaction_test1(); RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION transaction_test4() RETURNS int AS $$ BEGIN EXECUTE 'DO LANGUAGE plpgsql $x$ BEGIN COMMIT; END $x$'; RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE transaction_test5() AS $$ BEGIN CALL transaction_test1(); END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE transaction_test6() AS $$ BEGIN EXECUTE 'CALL transaction_test1()'; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE transaction_subxact() AS $$ BEGIN BEGIN COMMIT; EXCEPTION WHEN division_by_zero THEN NULL; END; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE transaction_chain() AS $$
+BEGIN
+  ROLLBACK;
+  SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+  INSERT INTO test1 VALUES (1, current_setting('transaction_isolation'));
+  COMMIT AND CHAIN;
+  INSERT INTO test1 VALUES (2, current_setting('transaction_isolation'));
+  ROLLBACK AND CHAIN;
+  INSERT INTO test1 VALUES (3, current_setting('transaction_isolation'));
+  COMMIT;
+  INSERT INTO test1 VALUES (4, current_setting('transaction_isolation'));
+END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE cursor_loop_commit() AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM test2 ORDER BY x LOOP INSERT INTO test1 (a) VALUES (r.x); COMMIT; END LOOP; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE cursor_loop_error() AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM test2 ORDER BY x LOOP INSERT INTO test1 (a) VALUES (12/(r.x-2)); COMMIT; END LOOP; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE cursor_loop_rollback() AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM test2 ORDER BY x LOOP INSERT INTO test1 (a) VALUES (r.x); ROLLBACK; END LOOP; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE cursor_loop_alternate() AS $$ DECLARE r record; BEGIN FOR r IN SELECT * FROM test2 ORDER BY x LOOP INSERT INTO test1 (a) VALUES (r.x); IF r.x % 2 = 0 THEN COMMIT; ELSE ROLLBACK; END IF; END LOOP; END $$ LANGUAGE plpgsql;
+CREATE PROCEDURE cursor_loop_dml() AS $$ DECLARE r record; BEGIN FOR r IN UPDATE test2 SET x = x RETURNING x LOOP COMMIT; END LOOP; END $$ LANGUAGE plpgsql;
