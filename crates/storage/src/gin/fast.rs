@@ -53,7 +53,7 @@ pub fn insert(
     let sumsize: usize = tuples.iter().map(|t| t.len()).sum();
     let need = sumsize + tuples.len() * 4;
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut rel = Rel {
         pool: &mut pool,
         c,
@@ -136,7 +136,7 @@ fn add_failed(ix: &GinIndex) -> errors::PgError {
 /// `ginInsertCleanup(must_empty_list = true, fill_fsm = true)` as
 /// `gin_clean_pending_list` calls it: the number of list pages deleted.
 pub fn clean_pending_list(c: &Cluster, ix: &GinIndex, work_mem_kb: usize) -> Result<u32> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut rel = Rel {
         pool: &mut pool,
         c,

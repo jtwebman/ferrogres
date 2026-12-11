@@ -44,7 +44,7 @@ impl<'a> Index<'a> {
             rel: crate::funccmds::relation(cat, c, index)?,
             loc: cat.locator(c, index)?,
             reloptions: (cat.rel(index).and_then(|r| r.reloptions.clone())).unwrap_or_default(),
-            pool: RefCell::new(c.buffers().write()),
+            pool: RefCell::new(c.buffers().write(&c.io)),
         })
     }
 
@@ -152,7 +152,7 @@ impl IndexRelation for Index<'_> {
     }
 
     fn bulk_read(&self) -> Box<dyn std::any::Any> {
-        Box::new(storage::bufmgr::bulkread_ring())
+        Box::new(self.x.cluster().io.bulkread_ring())
     }
 
     fn check_interrupts(&self) -> ext::Result<()> {

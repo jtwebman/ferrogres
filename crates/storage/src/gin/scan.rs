@@ -20,7 +20,7 @@ pub enum Walk<'a> {
 /// serializable transaction `ssi` (if any) reads them: it SIREAD-locks
 /// the key's posting tree root, else its entry leaf page (`startScanEntry`).
 pub fn entry_tids(c: &Cluster, ix: &GinIndex, key: &Key, ssi: Option<u64>) -> Result<Vec<Tid>> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let rel = Rel {
         pool: &mut pool,
         c,
@@ -64,7 +64,7 @@ pub fn matching_tids(
     if matches!(walk, Walk::Partial(_)) && start.cat != GIN_CAT_NORM_KEY {
         return Ok(Vec::new());
     }
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let rel = Rel {
         pool: &mut pool,
         c,
@@ -182,12 +182,12 @@ impl Rel<'_> {
 /// deletes no pinned page, and none past one, so the list read stays
 /// whole.
 pub fn pending_rows(c: &Cluster, ix: &GinIndex, ssi: Option<u64>) -> Result<Vec<(Tid, Vec<Key>)>> {
-    let pool = c.buffers.share();
+    let pool = c.buffers.share(&c.io);
     crate::predicate::lock_page(c, ssi, &ix.loc, Some(GIN_METAPAGE_BLKNO));
     let head = |pool: &Pool| -> Result<u32> {
         Ok(read_meta(&read_page(pool, c, ix, GIN_METAPAGE_BLKNO)?[..]).head)
     };
-    let pin = |blk| c.buffers.pin_block(&c.smgr, ix.loc, Fork::Main, blk);
+    let pin = |blk| c.buffers.pin_block(&c.io, &c.smgr, ix.loc, Fork::Main, blk);
     // the head, pinned while it still is the head
     let mut blk = head(&pool)?;
     let mut pinned = None;

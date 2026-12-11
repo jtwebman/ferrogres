@@ -52,7 +52,7 @@ pub fn insert(x: &Transaction, ix: &GistIndex, values: &[Key], tid: Tid) -> Resu
     let mut t = ix.form_tuple(values, true)?;
     write_tid(&mut t, 0, tid);
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut rel = Rel::new(&mut pool, c, ix);
     rel.x = Some(x);
     rel.prng ^= ((tid.0 as u64) << 16 | tid.1 as u64).wrapping_mul(0x9E37_79B9);

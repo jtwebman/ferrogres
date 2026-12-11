@@ -1268,7 +1268,7 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
     }
 
     fn bulk_read(&self) -> Box<dyn std::any::Any> {
-        Box::new(storage::bufmgr::bulkread_ring())
+        Box::new(self.cluster().unwrap().io.bulkread_ring())
     }
 
     fn fork_exists(

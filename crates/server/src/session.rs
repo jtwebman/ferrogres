@@ -125,7 +125,7 @@ impl Session {
             search_path: None,
             guc,
             xact: Xact::new(Some(crate::xact::Storage {
-                cluster: shared.cluster(),
+                cluster: Arc::new(shared.cluster().session()),
                 catalogs: shared.catalogs(),
                 db,
                 dbname: dbname.into(),

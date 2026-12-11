@@ -227,6 +227,11 @@ pub fn page_hole(p: &[u8]) -> Option<(usize, usize)> {
 /// the CRC still unset: see [`Wal::insert`]), given each block's page and
 /// `RedoRecPtr`.
 pub fn assemble(rec: &Record, pages: &[&[u8]], redo: Lsn) -> Vec<u8> {
+    assemble_counted(rec, pages, redo, &mut WalUsage::default())
+}
+
+/// [`assemble`], adding the full page images it took to `usage`.
+pub fn assemble_counted(rec: &Record, pages: &[&[u8]], redo: Lsn, usage: &mut WalUsage) -> Vec<u8> {
     let mut hdr: Vec<u8> = vec![0; RECORD_HEADER];
     let mut payload: Vec<u8> = Vec::new();
     let mut prev_rel: Option<RelFileLocator> = None;
@@ -260,10 +265,8 @@ pub fn assemble(rec: &Record, pages: &[&[u8]], redo: Lsn) -> Vec<u8> {
                 info |= BKPIMAGE_HAS_HOLE;
             }
             image = Some(((BLCKSZ - hole_len) as u16, hole_off as u16, info));
-            count_wal(|u| {
-                u.fpi += 1;
-                u.fpi_bytes += (BLCKSZ - hole_len) as u64;
-            });
+            usage.fpi += 1;
+            usage.fpi_bytes += (BLCKSZ - hole_len) as u64;
         }
         if needs_data {
             fork_flags |= BKPBLOCK_HAS_DATA;
@@ -341,6 +344,8 @@ pub struct Wal {
     pub writing: bool,
     /// What `pg_stat_wal` counts, since this WAL was opened.
     pub stats: WalStats,
+    /// What the last [`Self::insert`] added to `pgWalUsage` (no images).
+    pub last: WalUsage,
     /// The GUCs segment recycling and WAL-volume checkpoints follow.
     pub settings: WalSettings,
     /// `CheckPointDistanceEstimate`: WAL bytes per checkpoint cycle.
@@ -382,24 +387,21 @@ pub struct WalUsage {
     pub fpi_bytes: u64,
 }
 
-thread_local! {
-    // ponytail: per thread like bufmgr's BufferUsage.
-    static WAL_USAGE: std::cell::Cell<WalUsage> = const {
-        std::cell::Cell::new(WalUsage { records: 0, fpi: 0, bytes: 0, fpi_bytes: 0 })
-    };
-}
-
-/// This thread's [`WalUsage`] so far.
-pub fn wal_usage() -> WalUsage {
-    WAL_USAGE.with(|u| u.get())
-}
-
-fn count_wal(f: impl FnOnce(&mut WalUsage)) {
-    WAL_USAGE.with(|u| {
-        let mut v = u.get();
-        f(&mut v);
-        u.set(v);
-    });
+/// Assemble `rec` and insert it, adding what it took to `io`.
+pub(crate) fn insert_counted(
+    w: &mut Wal,
+    smgr: &Smgr,
+    rec: &Record,
+    pages: &[&[u8]],
+    io: &crate::bufmgr::SessionIo,
+) -> Result<Lsn> {
+    let mut u = WalUsage::default();
+    let bytes = assemble_counted(rec, pages, w.redo, &mut u);
+    let lsn = w.insert(smgr, bytes)?;
+    u.records = w.last.records;
+    u.bytes = w.last.bytes;
+    io.add_wal(u);
+    Ok(lsn)
 }
 
 /// `WalUsage` and the WAL I/O counts.
@@ -476,6 +478,7 @@ impl Wal {
             control: control[..CONTROL_DATA_SIZE].to_vec(),
             writing: false,
             stats: WalStats::default(),
+            last: WalUsage::default(),
             settings: WalSettings::default(),
             distance_estimate: 0.0,
             checkpoint_wanted: false,
@@ -606,10 +609,11 @@ impl Wal {
         let start = self.insert_lsn();
         self.stats.records += 1;
         self.stats.bytes += rec.len() as u64;
-        count_wal(|u| {
-            u.records += 1;
-            u.bytes += rec.len() as u64;
-        });
+        self.last = WalUsage {
+            records: 1,
+            bytes: rec.len() as u64,
+            ..Default::default()
+        };
         rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
         let crc = record_crc(&rec);
         rec[20..24].copy_from_slice(&crc.to_le_bytes());
@@ -1041,6 +1045,7 @@ mod tests {
             control,
             writing: false,
             stats: WalStats::default(),
+            last: WalUsage::default(),
             settings: WalSettings {
                 max_wal_size_mb: 32,
                 min_wal_size_mb: 32,

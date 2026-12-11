@@ -133,7 +133,7 @@ impl BtParallel {
 /// `_bt_getrootheight`: the level of the fast root (0 with no root yet),
 /// for the planner's descent costs.
 pub fn tree_height(c: &Cluster, ix: &BtIndex) -> Result<u32> {
-    let p = read_page(&c.buffers.share(), c, ix, BTREE_METAPAGE)?;
+    let p = read_page(&c.buffers.share(&c.io), c, ix, BTREE_METAPAGE)?;
     let m = read_meta(&p[..], &ix.name)?;
     Ok(if m.root == P_NONE { 0 } else { m.fastlevel })
 }
@@ -309,8 +309,8 @@ impl<'a> BtScan<'a> {
     /// holds the leaf's share lock meanwhile; ours is the exclusive one).
     fn page(&self, blk: u32) -> Result<Page> {
         let mut pool = match self.ssi {
-            Some(_) => self.c.buffers.write(),
-            None => self.c.buffers.share(),
+            Some(_) => self.c.buffers.write(&self.c.io),
+            None => self.c.buffers.share(&self.c.io),
         };
         if self.ssi.is_some() {
             pool.lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
@@ -393,8 +393,8 @@ impl<'a> BtScan<'a> {
         };
         let found = {
             let mut pool = match self.ssi {
-                Some(_) => self.c.buffers.write(),
-                None => self.c.buffers.share(),
+                Some(_) => self.c.buffers.write(&self.c.io),
+                None => self.c.buffers.share(&self.c.io),
             };
             let mut r = Rel {
                 pool: &mut pool,
@@ -562,7 +562,7 @@ impl<'a> BtScan<'a> {
         }
         let killed = std::mem::take(&mut self.killed);
         let (c, ix) = (&self.c, &self.ix);
-        let mut pool = c.buffers.write();
+        let mut pool = c.buffers.write(&c.io);
         pool.lock_page(&c.smgr, ix.loc, Fork::Main, self.cur)?;
         let p = read_page(&pool, c, ix, self.cur)?;
         // (so->dropPin: changed since we read it, or deleted)

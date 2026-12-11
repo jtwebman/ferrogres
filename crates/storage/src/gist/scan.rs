@@ -223,7 +223,7 @@ pub fn search(
     mode: Mode,
     ssi: Option<u64>,
 ) -> Result<Vec<Hit>> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let rel = Rel::new(&mut pool, c, ix);
     let mut s = Search {
         rel: &rel,

@@ -187,7 +187,7 @@ fn insert_once(
     let xid = x.xid()?;
     // Pages are locked child before parent, left before right, the
     // metapage last (nbtinsert.c).
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = Rel {
         pool: &mut pool,
         c,
@@ -341,7 +341,7 @@ fn find_once(
 ) -> Result<Result<Option<Tid>, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
     let itup = ix.form(values, (0, 0))?;
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let mut r = Rel {
         pool: &mut pool,
         c,

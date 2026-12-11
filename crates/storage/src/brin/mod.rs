@@ -959,7 +959,7 @@ fn xid(x: &Transaction) -> u32 {
 /// 0 and an `XLOG_BRIN_CREATE_INDEX` record.
 pub fn create(x: &Transaction, ix: &BrinIndex, ppr: u32) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     if pool.nblocks(&c.smgr, ix.loc, Fork::Main)? != 0 {
         pool.truncate(&c.smgr, ix.loc)?;
     }
@@ -983,7 +983,7 @@ pub fn create(x: &Transaction, ix: &BrinIndex, ppr: u32) -> Result<()> {
 
 /// `brinbuildempty`: the metapage only (logged whole).
 pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork, ppr: u32) -> Result<()> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     pool.extend(&c.smgr, loc, fork, |p| meta_init(p, ppr, CURRENT_VERSION))?;
     Ok(())
 }
@@ -1005,7 +1005,7 @@ pub fn build_empty_table(x: &Transaction, ix: &BrinIndex, ppr: u32, natts: usize
 /// The line pointer count of heap page `blk` (0 past the end): the
 /// tuples a lossy bitmap page stands for.
 pub fn heap_max_offset(c: &Cluster, loc: RelFileLocator, blk: u32) -> Result<u16> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     if blk >= pool.nblocks(&c.smgr, loc, Fork::Main)? {
         return Ok(0);
     }
@@ -1016,13 +1016,13 @@ pub fn heap_max_offset(c: &Cluster, loc: RelFileLocator, blk: u32) -> Result<u16
 
 /// `pagesPerRange` from the metapage.
 pub fn pages_per_range(c: &Cluster, ix: &BrinIndex) -> Result<u32> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     Ok(Op::new(&mut pool, c, ix, 0)?.ppr)
 }
 
 /// `brinGetStats`: (pagesPerRange, lastRevmapPage).
 pub fn stats(c: &Cluster, ix: &BrinIndex) -> Result<(u32, u32)> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let op = Op::new(&mut pool, c, ix, 0)?;
     Ok((op.ppr, op.last_revmap))
 }
@@ -1030,13 +1030,13 @@ pub fn stats(c: &Cluster, ix: &BrinIndex) -> Result<(u32, u32)> {
 /// `brinGetTupleForHeapBlock`: the summary tuple of the range holding
 /// `heap_blk` and its TID.
 pub fn get_tuple(c: &Cluster, ix: &BrinIndex, heap_blk: u32) -> Result<Option<(Tid, Vec<u8>)>> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     Op::new(&mut pool, c, ix, 0)?.get_tuple(heap_blk)
 }
 
 /// Every range's tuple, for ranges starting below `nblocks` (a scan).
 pub fn ranges(c: &Cluster, ix: &BrinIndex, nblocks: u32) -> Result<(u32, Vec<Option<Vec<u8>>>)> {
-    let mut pool = c.buffers.share();
+    let mut pool = c.buffers.share(&c.io);
     let mut op = Op::new(&mut pool, c, ix, 0)?;
     let ppr = op.ppr;
     let mut out = Vec::new();
@@ -1051,7 +1051,7 @@ pub fn ranges(c: &Cluster, ix: &BrinIndex, nblocks: u32) -> Result<(u32, Vec<Opt
 /// `brin_doinsert`: a new tuple for the range at `heap_blk`.
 pub fn insert_tuple(x: &Transaction, ix: &BrinIndex, heap_blk: u32, t: &[u8]) -> Result<Tid> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     Op::new(&mut pool, c, ix, xid(x))?.doinsert(heap_blk, t)
 }
 
@@ -1066,7 +1066,7 @@ pub fn update_tuple(
     new: &[u8],
 ) -> Result<bool> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     Op::new(&mut pool, c, ix, xid(x))?.doupdate(heap_blk, old, orig, new)
 }
 
@@ -1074,7 +1074,7 @@ pub fn update_tuple(
 /// to the FSM; the index's relcache invalidation (its `pg_class` update)
 /// forgets the insert target block.
 pub fn finish_build(c: &Cluster, ix: &BrinIndex) -> Result<()> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     if let Some(blk) = c.target_block(ix.loc) {
         let mut op = Op::new(&mut pool, c, ix, 0)?;
         let free = nbtree::free_space(&op.read(blk)?[..]);
@@ -1089,7 +1089,7 @@ pub fn finish_build(c: &Cluster, ix: &BrinIndex) -> Result<()> {
 /// its upper levels. (ponytail: an uninitialized page, left by a crash
 /// after extension, isn't initialized here.)
 pub fn vacuum_scan(c: &Cluster, ix: &BrinIndex) -> Result<()> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut op = Op::new(&mut pool, c, ix, 0)?;
     for blk in 0..op.nblocks()? {
         let p = op.read(blk)?;
@@ -1103,7 +1103,7 @@ pub fn vacuum_scan(c: &Cluster, ix: &BrinIndex) -> Result<()> {
 /// `brinRevmapDesummarizeRange` (true: done).
 pub fn desummarize(x: &Transaction, ix: &BrinIndex, heap_blk: u32) -> Result<bool> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     Op::new(&mut pool, c, ix, xid(x))?.desummarize(heap_blk)
 }
 

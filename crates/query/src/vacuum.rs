@@ -799,7 +799,7 @@ fn exec_vacuum_inner(
                 // former one) left them: there is no visibility map to count.
                 let base = cur.as_ref().unwrap_or(cat);
                 let start = crate::pgstat::now();
-                let usage = Usage::start();
+                let usage = Usage::start(ctx);
                 if o.verbose {
                     analyzing(cat, r, false, notices);
                 }
@@ -834,7 +834,7 @@ fn exec_vacuum_inner(
             // do_analyze_rel's second pass over an inheritance tree
             if had_children {
                 let base = cur.as_ref().unwrap_or(cat);
-                let usage = Usage::start();
+                let usage = Usage::start(ctx);
                 if o.verbose {
                     analyzing(cat, r, true, notices);
                 }
@@ -855,7 +855,7 @@ fn exec_vacuum_inner(
             } else if r.relkind == b'p' && r.relhassubclass {
                 // no partitions left: do_analyze_rel still stores 0 rows
                 if o.verbose {
-                    let usage = Usage::start();
+                    let usage = Usage::start(ctx);
                     analyzing(cat, r, true, notices);
                     analyze_report(ctx, cat, r, &usage, true, notices);
                 }
@@ -935,7 +935,7 @@ fn lazy_vacuum_rel(
     o: &Opts,
 ) -> Result<(Vec<RelStats>, i64, i64)> {
     use storage::{gin::GIN_AM_OID, gist::GIST_AM_OID, hash::HASH_AM_OID, spgist::SPGIST_AM_OID};
-    let usage = Usage::start();
+    let usage = Usage::start(ctx);
     let c = ctx.xact.cluster();
     let r = cat.rel(relid).unwrap();
     let loc = cat.locator(c, relid)?;
@@ -1023,7 +1023,11 @@ fn lazy_vacuum_rel(
     } else {
         ctx.guc.guc().int("vacuum_buffer_usage_limit")
     };
-    let _ring = storage::bufmgr::vacuum_ring(ring_kb, ctx.guc.guc().int("shared_buffers") as usize);
+    let _ring = ctx
+        .xact
+        .cluster()
+        .io
+        .vacuum_ring(ring_kb, ctx.guc.guc().int("shared_buffers") as usize);
     let out = {
         let mut bulk = |gone: &std::collections::HashSet<storage::Tid>| -> Result<()> {
             for (k, &(i, am)) in indexes.iter().enumerate() {
@@ -1654,11 +1658,11 @@ struct Usage {
 }
 
 impl Usage {
-    fn start() -> Usage {
+    fn start(ctx: &QueryCtx) -> Usage {
         Usage {
             at: std::time::Instant::now(),
-            buf: storage::bufmgr::buffer_usage(),
-            wal: storage::xlog::wal_usage(),
+            buf: ctx.xact.cluster().io.buffer_usage(),
+            wal: ctx.xact.cluster().io.wal_usage(),
         }
     }
 
@@ -1678,8 +1682,8 @@ impl Usage {
         {
             return None;
         }
-        let b = storage::bufmgr::buffer_usage();
-        let w = storage::xlog::wal_usage();
+        let b = ctx.xact.cluster().io.buffer_usage();
+        let w = ctx.xact.cluster().io.wal_usage();
         let (hits, reads, dirtied) = (
             b.hits - self.buf.hits,
             b.reads - self.buf.reads,

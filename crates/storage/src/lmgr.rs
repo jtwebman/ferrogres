@@ -495,6 +495,8 @@ pub struct VacuumCost {
     pub page_miss: u32,
     pub page_dirty: u32,
     pub balance: std::rc::Rc<std::cell::Cell<(u64, crate::bufmgr::BufferUsage)>>,
+    /// The session whose buffer usage the balance follows.
+    pub io: std::sync::Arc<crate::bufmgr::SessionIo>,
 }
 
 /// [`LockWait::accept_invalidations`]: (relation, waited) -> relation changed.
@@ -684,7 +686,7 @@ impl Transaction {
             return Ok(());
         };
         let (bal, last) = v.balance.get();
-        let now = crate::bufmgr::buffer_usage();
+        let now = v.io.buffer_usage();
         let b = bal
             + (now.hits - last.hits) * u64::from(v.page_hit)
             + (now.reads - last.reads) * u64::from(v.page_miss)

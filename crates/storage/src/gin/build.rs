@@ -57,7 +57,7 @@ pub struct BuildRow {
 /// `ginbuild` into the empty index `ix`: returns the number of entries
 /// (`index_tuples`).
 pub fn build(c: &Cluster, ix: &GinIndex, rows: Vec<BuildRow>) -> Result<f64> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut rel = Rel {
         pool: &mut pool,
         c,
@@ -110,7 +110,7 @@ pub fn build(c: &Cluster, ix: &GinIndex, rows: Vec<BuildRow>) -> Result<f64> {
 /// An empty index in `fork` of `loc` (what `ginbuild` makes of an empty
 /// table; `ginbuildempty` for the init fork).
 pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut p = new_page();
     init_metapage(&mut p[..]);
     if fork == Fork::Main {
@@ -129,7 +129,7 @@ pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
 /// `gininsert` (as with `fastupdate = off`): index heap row `tid`.
 pub fn insert(x: &Transaction, ix: &GinIndex, entries: &[Key], tid: Tid) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut rel = Rel {
         pool: &mut pool,
         c,

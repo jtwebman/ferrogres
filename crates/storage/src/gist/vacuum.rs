@@ -55,7 +55,7 @@ pub fn vacuum_scan_by(
     ix: &GistIndex,
     gone: Option<&dyn Fn(Tid) -> bool>,
 ) -> Result<Stats> {
-    let mut pool = c.buffers.write();
+    let mut pool = c.buffers.write(&c.io);
     let mut r = Rel::new(&mut pool, c, ix);
     let start_nsn = if r.pool.needs_wal(&c.smgr, ix.loc, Fork::Main) {
         c.insert_lsn()?
