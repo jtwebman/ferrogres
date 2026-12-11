@@ -16,6 +16,7 @@ mod pgarch;
 mod repl_gram;
 mod session;
 mod signals;
+mod sockopt;
 mod stmtlog;
 mod tcop;
 mod timer;
@@ -53,6 +54,9 @@ pub struct Flags {
     /// A recovery conflict (and set `cancel`): hot standby replay needs
     /// rows its snapshot may see removed.
     pub conflict: AtomicBool,
+    /// `client_connection_check_interval` found the client gone (and set
+    /// `cancel`): end the session.
+    pub client_gone: AtomicBool,
 }
 
 /// A live session as other threads see it.
@@ -1734,6 +1738,31 @@ fn arm_xact_timeout(
         flags.cancel.store(true, Ordering::SeqCst);
         hub.wake(pid);
     })
+}
+
+/// One `CLIENT_CONNECTION_CHECK_TIMEOUT` expiry: if the client at `fd` hung
+/// up, cancel the session's statement; else check again in `ms` until `stop`.
+pub(crate) fn conn_check_tick(
+    timer: Arc<timer::Timer>,
+    hub: Arc<query::NotifyHub>,
+    (fd, pid): (i32, i32),
+    ms: i32,
+    flags: Arc<Flags>,
+    stop: Arc<AtomicBool>,
+) {
+    let t = timer.clone();
+    timer.arm(ms, move || {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if sockopt::peer_closed(fd) {
+            flags.client_gone.store(true, Ordering::SeqCst);
+            flags.cancel.store(true, Ordering::SeqCst);
+            hub.wake(pid);
+        } else {
+            conn_check_tick(t.clone(), hub, (fd, pid), ms, flags, stop);
+        }
+    });
 }
 
 #[cfg(test)]

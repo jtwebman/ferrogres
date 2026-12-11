@@ -57,6 +57,12 @@ pub struct Session {
     pub shared: Arc<Shared>,
     /// The armed `statement_timeout`.
     pub stmt_timer: Option<crate::timer::Key>,
+    /// The client socket's keepalive state (TCP clients only).
+    pub ka: Option<Ka>,
+    /// The client socket, and the armed `client_connection_check_interval`
+    /// poll (set to stop it).
+    pub conn_fd: RawFd,
+    pub conn_check: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// `transaction_timeout`: the transaction it belongs to
     /// ([`crate::xact::Xact::live`]), its timer (`None`: not armed or
     /// disabled by an error), and the setting as last seen.
@@ -157,6 +163,9 @@ impl Session {
             query,
             shared: shared.clone(),
             stmt_timer: None,
+            ka: None,
+            conn_fd: -1,
+            conn_check: None,
             xact_timer: (None, xact_key, 0),
             abbrevs: None,
             temp_buffers: 0,
@@ -239,6 +248,10 @@ pub fn serve<S: Read + Write + AsRawFd>(
     kill: Box<dyn Fn() + Send + Sync>,
     shared: Arc<Shared>,
 ) {
+    if client.is_some() {
+        // StreamConnection: SO_KEEPALIVE on every TCP connection.
+        let _ = crate::sockopt::enable_keepalive(stream.as_raw_fd());
+    }
     let mut c = Conn {
         fd: stream.as_raw_fd(),
         wake_rx: None,
@@ -934,6 +947,11 @@ fn run<S: Read + Write>(
         flags,
     );
     sess.sock = c.sock.clone();
+    sess.conn_fd = c.fd;
+    if client.is_some() {
+        sess.ka = Some(Ka::new(c.fd));
+        sess.sync_keepalives();
+    }
     sess.log = c.log.clone();
     sess.reloads = reloads;
     // pgstat_bestart, pgstat_report_connect
@@ -1604,6 +1622,15 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
                 return c.report(&terminated(&sess.shared));
             }
+            // ProcessInterrupts' ClientConnectionLost: nobody to tell; the
+            // session ends and its locks go with it.
+            if e.code == sqlstate::QUERY_CANCELED && sess.flags.client_gone.load(Ordering::SeqCst) {
+                return c.report(&report!(
+                    Fatal,
+                    sqlstate::CONNECTION_FAILURE,
+                    "connection to client lost"
+                ));
+            }
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.xact_timeout.load(Ordering::SeqCst)
             {
                 return c.report(&xact_timeout());
@@ -1639,8 +1666,141 @@ pub(crate) fn panic_error(p: &(dyn std::any::Any + Send)) -> PgError {
     error!(sqlstate::INTERNAL_ERROR, "%s", msg)
 }
 
+/// The keepalive state of a TCP client socket (pqcomm.c `Port`'s
+/// `keepalives_*`, `default_keepalives_*`, `tcp_user_timeout`).
+pub struct Ka {
+    fd: RawFd,
+    /// What was set (0: the system default stands); the GUC values last applied.
+    seen: [i32; 4],
+    want: [i32; 4],
+    /// The system default of each, read on demand (0: not read, -1: unknown).
+    default: [i32; 4],
+}
+
+impl Ka {
+    pub fn new(fd: RawFd) -> Ka {
+        Ka {
+            fd,
+            seen: [0; 4],
+            want: [-1; 4],
+            default: [0; 4],
+        }
+    }
+
+    fn log_err(log: &mut Vec<PgError>, i: usize, how: &str, e: Option<io::Error>) {
+        let name = crate::sockopt::OPT_NAMES[i];
+        log.push(match e {
+            Some(e) => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "%s(%s) failed: %m",
+                how,
+                name,
+                crate::auth::strerror(&e)
+            ),
+            None => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "%s(%s) not supported",
+                how,
+                name
+            ),
+        });
+    }
+
+    /// pq_getkeepalives*: the value the socket has now.
+    fn get(&mut self, i: usize, log: &mut Vec<PgError>) -> i32 {
+        if !crate::sockopt::supported(i) {
+            return 0;
+        }
+        if self.seen[i] != 0 {
+            return self.seen[i];
+        }
+        if self.default[i] == 0 {
+            self.default[i] = crate::sockopt::get(self.fd, i).unwrap_or_else(|e| {
+                Self::log_err(log, i, "getsockopt", Some(e));
+                -1
+            });
+        }
+        self.default[i]
+    }
+
+    /// pq_setkeepalives*; a failure is logged.
+    fn set(&mut self, i: usize, v: i32, log: &mut Vec<PgError>) {
+        if v == self.seen[i] {
+            return;
+        }
+        if !crate::sockopt::supported(i) {
+            return Self::log_err(log, i, "setsockopt", None);
+        }
+        if self.default[i] <= 0 && self.get(i, log) < 0 {
+            return;
+        }
+        let v = if v == 0 { self.default[i] } else { v };
+        match crate::sockopt::set(self.fd, i, v) {
+            Ok(()) => self.seen[i] = v,
+            Err(e) => Self::log_err(log, i, "setsockopt", Some(e)),
+        }
+    }
+}
+
+impl Session {
+    /// `assign_tcp_keepalives_*` / `assign_tcp_user_timeout`: apply the four
+    /// settings to the client socket when they changed, and keep what SHOW
+    /// reports current. Runs at statement starts (like
+    /// [`Self::sync_xact_timeout`]: guc has no assign hooks to reach the socket).
+    pub(crate) fn sync_keepalives(&mut self) {
+        let Some(mut ka) = self.ka.take() else { return };
+        let want = crate::sockopt::NAMES.map(|n| self.guc.int(n));
+        if want != ka.want {
+            let mut log = Vec::new();
+            for (i, v) in want.into_iter().enumerate() {
+                ka.set(i, v, &mut log);
+            }
+            ka.want = want;
+            self.guc.ka_shown = [0, 1, 2, 3].map(|i| ka.get(i, &mut log));
+            for e in &log {
+                self.log.log(e);
+            }
+        }
+        self.ka = Some(ka);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// pq_setkeepalives*: the values reach the socket (getsockopt), 0 puts
+    /// the system default back, an option the OS lacks is refused.
+    #[test]
+    fn keepalive_options_reach_the_socket() {
+        use crate::sockopt;
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let fd = c.as_raw_fd();
+        let mut ka = super::Ka::new(fd);
+        let mut log = Vec::new();
+        let defaults = [0, 1, 2].map(|i| ka.get(i, &mut log));
+        for (i, v) in [(0, 61), (1, 7), (2, 4)] {
+            ka.set(i, v, &mut log);
+            assert_eq!(sockopt::get(fd, i).unwrap(), v);
+            assert_eq!(ka.get(i, &mut log), v);
+        }
+        for i in 0..3 {
+            ka.set(i, 0, &mut log);
+            assert_eq!(sockopt::get(fd, i).unwrap(), defaults[i]);
+            assert_eq!(ka.get(i, &mut log), defaults[i]);
+        }
+        ka.set(3, 5000, &mut log);
+        if cfg!(target_os = "linux") {
+            assert_eq!(sockopt::get(fd, 3).unwrap(), 5000);
+            assert!(log.is_empty());
+        } else {
+            assert_eq!(ka.get(3, &mut log), 0);
+            assert_eq!(log.len(), 1);
+        }
+    }
+
     #[test]
     fn panic_becomes_internal_error() {
         let p = std::panic::catch_unwind(|| panic!("boom")).unwrap_err();

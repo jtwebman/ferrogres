@@ -847,7 +847,7 @@ impl<S: Read + Write> Auth<'_, S> {
     }
 }
 
-fn strerror(e: &std::io::Error) -> String {
+pub(crate) fn strerror(e: &std::io::Error) -> String {
     let s = e.to_string();
     s.find(" (os error ")
         .map_or(s.clone(), |i| s[..i].to_string())
