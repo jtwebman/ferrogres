@@ -117,6 +117,13 @@ impl WalSnds {
     pub fn is_empty(&self) -> bool {
         lk(&self.table).is_empty()
     }
+    /// Hot standby feedback xmins of senders without a slot.
+    pub(crate) fn xmins(&self) -> Vec<u32> {
+        (lk(&self.table).iter())
+            .filter(|w| w.xmin != 0)
+            .map(|w| w.xmin)
+            .collect()
+    }
 }
 
 /// One slot: its `ReplicationSlotPersistentData` and the in-memory rest.
@@ -342,6 +349,15 @@ impl Slots {
     /// Every slot.
     pub fn list(&self) -> Vec<Slot> {
         lk(&self.slots).clone()
+    }
+
+    /// The slots' xmins and catalog_xmins that hold back VACUUM
+    /// (`ReplicationSlotsComputeRequiredXmin`).
+    pub(crate) fn xmins(&self) -> Vec<u32> {
+        (lk(&self.slots).iter())
+            .flat_map(|s| [s.xmin(), s.catalog_xmin()])
+            .filter(|&x| x != 0)
+            .collect()
     }
 
     /// `ReplicationSlotCreate` for a physical slot, then (`reserve`)

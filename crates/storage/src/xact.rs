@@ -478,8 +478,8 @@ impl Cluster {
     /// database (and those of none known: never too new a horizon), `None`:
     /// all; `skip_vacuum`: leave out backends running lazy VACUUM.
     // matches src/backend/storage/ipc/procarray.c ComputeXidHorizons
-    // (no replication slots, no hot standby: no slot xmins, no
-    // KnownAssignedXids)
+    // (no hot standby: no KnownAssignedXids; the catalog horizon is the
+    // data horizon, slots' catalog_xmin counting for both)
     fn horizon(
         &self,
         db: Option<Oid>,
@@ -505,6 +505,11 @@ impl Cluster {
             {
                 h = older(h, x);
             }
+        }
+        // replication_slot_xmin, and walsenders' hot standby feedback
+        // (a walsender has no database: it counts for all)
+        for x in self.slots.xmins().into_iter().chain(self.walsnds.xmins()) {
+            h = older(h, x);
         }
         h
     }

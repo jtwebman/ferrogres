@@ -11469,7 +11469,7 @@ fn stream_to_stock_standby() {
     let conf = dir.join("data/postgresql.conf");
     let mut c = std::fs::read_to_string(&conf).unwrap();
     c += &format!(
-        "primary_conninfo = 'host={} port={} user=postgres application_name=standby1'\nprimary_slot_name = 's1'\n",
+        "primary_conninfo = 'host={} port={} user=postgres application_name=standby1'\nprimary_slot_name = 's1'\nhot_standby_feedback = on\n",
         ours.dir.display(),
         ours.port
     );
@@ -11518,6 +11518,12 @@ fn stream_to_stock_standby() {
          restart_lsn = (select flush_lsn from pg_stat_replication), wal_status \
          from pg_replication_slots",
         "s1|physical|t|t|reserved\n",
+    );
+    // hot standby feedback lands in the slot (and holds back VACUUM)
+    poll(
+        &ours,
+        "select xmin::text::int8 <= txid_current() from pg_replication_slots",
+        "t\n",
     );
     assert_eq!(
         standby.psql(&[

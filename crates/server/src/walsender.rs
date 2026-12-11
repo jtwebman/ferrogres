@@ -11,8 +11,7 @@
 //! ponytail: physical only (replication=database runs plain SQL, P9-6);
 //! no BASE_BACKUP (P9-5), no synchronous replication (synchronous_standby_names
 //! is ignored, sync_state is always "async"), no cascading (we are never a
-//! standby yet); hot standby feedback is stored and shown, not yet
-//! honoured by VACUUM's horizon.
+//! standby yet).
 
 use crate::Shared;
 use crate::repl_gram::{self, Command, OptVal};
@@ -993,8 +992,7 @@ fn standby_message<S: Read + Write>(
             else {
                 return bad_message(d[0]);
             };
-            // ponytail: no TransactionIdInRecentPast check; the xmin is
-            // shown, not yet held by VACUUM
+            // ponytail: no TransactionIdInRecentPast check
             let normal = |x: u32| x >= 3;
             let (xmin, catalog_xmin) = match (normal(xmin), normal(catalog_xmin)) {
                 (false, false) => (0, 0),
