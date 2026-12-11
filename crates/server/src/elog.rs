@@ -86,6 +86,11 @@ pub struct Ctx {
     pub vxid: Option<(u32, u32)>,
     pub query: Option<String>,
     pub ps: String,
+    /// `errhidestmt(true)` for the message being logged.
+    hide: bool,
+    /// Bound portals: (statement name, `$n` values for the log).
+    portals: std::collections::HashMap<String, (String, String)>,
+    sampled: bool,
     /// Session overrides of log_error_verbosity, log_min_error_statement and
     /// log_min_messages.
     pub verbosity: Option<u8>,
@@ -107,6 +112,9 @@ impl Ctx {
             vxid: None,
             query: None,
             ps: String::new(),
+            hide: false,
+            portals: Default::default(),
+            sampled: false,
             verbosity: None,
             min_error_statement: None,
             min_messages: None,
@@ -122,6 +130,44 @@ thread_local! {
 /// Changes this thread's [`Ctx`].
 pub fn with(f: impl FnOnce(&mut Ctx)) {
     CTX.with(|c| f(&mut c.borrow_mut()));
+}
+
+/// Logs `e` without the STATEMENT line (`errhidestmt(true)`).
+pub fn log_hide(e: &PgError) {
+    with(|c| c.hide = true);
+    log(e);
+    with(|c| c.hide = false);
+}
+
+/// Remembers what a Bind message bound (for "Parameters:" in the log).
+pub fn set_portal(portal: &str, stmt: &str, params: String) {
+    with(|c| {
+        c.portals
+            .insert(portal.to_string(), (stmt.to_string(), params));
+    });
+}
+
+/// (statement name, parameters) a portal was bound with.
+pub fn portal_params(portal: &str) -> Option<(String, String)> {
+    CTX.with(|c| c.borrow().portals.get(portal).cloned())
+}
+
+/// Decides, at the start of a transaction, whether it is logged
+/// (`log_transaction_sample_rate`).
+pub fn sample_xact(rate: f64) {
+    let s = rate != 0.0 && (rate == 1.0 || random() <= rate);
+    with(|c| c.sampled = s);
+}
+
+pub fn xact_sampled() -> bool {
+    CTX.with(|c| c.borrow().sampled)
+}
+
+/// A uniform number in [0, 1].
+pub fn random() -> f64 {
+    let mut b = [0u8; 8];
+    let _ = types::uuid::strong_random(&mut b);
+    (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// A background thread (checkpointer, archiver, ...) names itself.
@@ -524,7 +570,7 @@ fn fields(e: &PgError) -> Fields {
 /// Whether the statement is logged with the message (`check_log_of_query`).
 fn log_of_query(e: &PgError, c: &Ctx, cfg: &Cfg) -> bool {
     let min = c.min_error_statement.unwrap_or(cfg.min_error_statement);
-    is_log_level_output(e.severity, min) && c.query.is_some()
+    !c.hide && is_log_level_output(e.severity, min) && c.query.is_some()
 }
 
 fn format_stderr(cfg: &Cfg, c: &mut Ctx, e: &PgError, f: &Fields, t: (i64, i64)) -> String {
@@ -832,7 +878,6 @@ pub fn strftime(fmt: &str, secs: i64, tz: Option<&Tz>) -> String {
             'n' => o.push('\n'),
             'p' => o += if t.hour >= 12 { "PM" } else { "AM" },
             'R' => o += &format!("{:02}:{:02}", t.hour, t.min),
-            's' => o += &secs.to_string(),
             'S' => o += &format!("{:02}", t.sec),
             't' => o.push('\t'),
             'T' | 'X' => o += &format!("{:02}:{:02}:{:02}", t.hour, t.min, t.sec),
@@ -850,10 +895,12 @@ pub fn strftime(fmt: &str, secs: i64, tz: Option<&Tz>) -> String {
             }
             'Z' => o += t.zone.as_deref().unwrap_or(""),
             '%' => o.push('%'),
-            c => {
-                o.push('%');
-                o.push(c);
-            }
+            'c' => o += &strftime("%a %b %e %H:%M:%S %Y", secs, tz),
+            'x' => o += &strftime("%m/%d/%y", secs, tz),
+            'r' => o += &strftime("%I:%M:%S %p", secs, tz),
+            'v' => o += &strftime("%e-%b-%Y", secs, tz),
+            // strftime.c: an unknown conversion is copied without the '%'
+            c => o.push(c),
         }
     }
     o

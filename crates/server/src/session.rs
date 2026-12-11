@@ -4,6 +4,7 @@
 //! `ProcessStartupPacket`), authentication (auth.rs) and `InitPostgres`;
 //! the loop matches `src/backend/tcop/postgres.c` `PostgresMain`.
 
+use crate::stmtlog::Kind;
 use crate::xact::Xact;
 use crate::{Flags, Handle, Shared, tcop};
 use catalog::{CatalogSnapshot, SearchPath};
@@ -1234,6 +1235,10 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
             },
         ));
     });
+    // the start of a transaction decides whether it is sampled
+    if idle && new_command {
+        crate::elog::sample_xact(g.real("log_transaction_sample_rate"));
+    }
 }
 
 /// `pgstat_report_activity(STATE_IDLE...)` before ReadyForQuery.
@@ -1359,11 +1364,18 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
                 F::Query(q) => {
                     report_active(sess, &String::from_utf8_lossy(&q));
-                    set_log_query(&String::from_utf8_lossy(&q));
+                    let sql = String::from_utf8_lossy(&q).into_owned();
+                    set_log_query(&sql);
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
-                    sess.simple_query(out, &mut c.r, &q)
+                    let t0 = Instant::now();
+                    let logged = crate::stmtlog::statement(sess, &sql);
+                    let r = sess.simple_query(out, &mut c.r, &q);
+                    if r.is_ok() {
+                        crate::stmtlog::duration(sess, t0, logged, Kind::Statement(&sql));
+                    }
+                    r
                 }
                 F::FunctionCall {
                     oid,
@@ -1379,8 +1391,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     query,
                     param_types,
                 } => {
-                    set_log_query(&String::from_utf8_lossy(&query));
-                    sess.parse_message(out, name, &query, param_types)
+                    let (t0, sql) = (Instant::now(), String::from_utf8_lossy(&query).into_owned());
+                    set_log_query(&sql);
+                    let stmt = String::from_utf8_lossy(&name).into_owned();
+                    let r = sess.parse_message(out, name, &query, param_types);
+                    if r.is_ok() {
+                        crate::stmtlog::duration(sess, t0, false, Kind::Parse(&stmt, &sql));
+                    }
+                    r
                 }
                 F::Bind {
                     portal,
@@ -1388,20 +1406,43 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     param_formats,
                     params,
                     result_formats,
-                } => sess.bind_message(
-                    out,
-                    portal,
-                    &statement,
-                    &param_formats,
-                    &params,
-                    result_formats,
-                ),
+                } => {
+                    let t0 = Instant::now();
+                    let (pn, sn) = (
+                        String::from_utf8_lossy(&portal).into_owned(),
+                        String::from_utf8_lossy(&statement).into_owned(),
+                    );
+                    let sql = sess.prepared(&statement).map(|p| p.sql.to_string());
+                    let r = sess.bind_message(
+                        out,
+                        portal,
+                        &statement,
+                        &param_formats,
+                        &params,
+                        result_formats,
+                    );
+                    if let (Ok(()), Ok(sql)) = (&r, &sql) {
+                        let max = sess.guc.int("log_parameter_max_length");
+                        let p = crate::stmtlog::param_string(&params, &param_formats, max);
+                        crate::elog::set_portal(&pn, &sn, p);
+                        crate::stmtlog::duration(sess, t0, false, Kind::Bind(&sn, &pn, sql));
+                    }
+                    r
+                }
                 F::Describe(t, name) => sess.describe_message(out, t, &name),
                 F::Execute { portal, max_rows } => {
                     let q = sess.portal_query(&portal);
                     report_active(sess, &q);
                     set_log_query(&q);
-                    sess.execute_message(out, &mut c.r, &portal, max_rows)
+                    let t0 = Instant::now();
+                    let pn = String::from_utf8_lossy(&portal).into_owned();
+                    let sn = crate::elog::portal_params(&pn).map_or(String::new(), |p| p.0);
+                    let logged = crate::stmtlog::execute(sess, &sn, &pn, &q);
+                    let r = sess.execute_message(out, &mut c.r, &portal, max_rows);
+                    if r.is_ok() {
+                        crate::stmtlog::duration(sess, t0, logged, Kind::Execute(&sn, &pn, &q));
+                    }
+                    r
                 }
                 // Closing something that doesn't exist is not an error.
                 F::Close(t, name) => {

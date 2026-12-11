@@ -16,6 +16,7 @@ mod pgarch;
 mod repl_gram;
 mod session;
 mod signals;
+mod stmtlog;
 mod tcop;
 mod timer;
 mod tls;

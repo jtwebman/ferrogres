@@ -5777,6 +5777,313 @@ fn poll(s: &Server, sql: &str, want: &str, secs: u64) -> String {
     }
 }
 
+/// The session lines of a server log (those the prefix's `%q` lets through:
+/// they start with `<`), durations masked.
+fn session_log_lines(text: &str) -> String {
+    let mut out = String::new();
+    for l in text.lines().filter(|l| l.starts_with('<')) {
+        match l.find("duration: ") {
+            Some(i) => {
+                let rest = &l[i + 10..];
+                let end = rest.find(" ms").unwrap_or(0);
+                out += &format!("{}duration: # ms{}\n", &l[..i], &rest[end + 3..]);
+            }
+            None => out += &format!("{l}\n"),
+        }
+    }
+    out
+}
+
+/// P9-8: log_line_prefix (%u %d %a %h %e %b %l, %q), the STATEMENT and
+/// HINT lines, log_error_verbosity, log_min_error_statement, log_statement
+/// (mod) and log_min_duration_statement, on stock and ours: the same lines.
+#[test]
+fn log_line_prefix_and_statements() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut logs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "log_line_prefix = '%q<%u|%d|%a|%h|%e|%b|%l> '\nlog_statement = 'mod'\n",
+        );
+        s.psql(&[
+            "-c",
+            "create table lg (a int)",
+            "-c",
+            "insert into lg values (1)",
+            "-c",
+            "select * from lg",
+            "-c",
+            "select 1/0",
+            "-c",
+            "create table lg (a int)",
+            "-c",
+            "select * from nosuch",
+            "-c",
+            "select pg_current_logfile('x')",
+            "-c",
+            "set log_error_verbosity = terse",
+            "-c",
+            "select pg_current_logfile('x')",
+            "-c",
+            "set log_min_error_statement = panic",
+            "-c",
+            "select 1/0",
+            "-c",
+            "reset log_min_error_statement",
+            "-c",
+            "set log_min_duration_statement = 0",
+            "-c",
+            "select 2",
+            "-c",
+            "set log_statement = 'all'",
+            "-c",
+            "select 3",
+        ]);
+        stop(&bin, s);
+        logs.push(session_log_lines(
+            &std::fs::read_to_string(&log).unwrap_or_default(),
+        ));
+    }
+    assert!(logs[0].contains("<postgres|postgres|psql|[local]|00000|client backend|1> LOG:  statement: create table lg (a int)\n"), "{}", logs[0]);
+    assert!(
+        logs[0].contains("HINT:  The supported log formats"),
+        "{}",
+        logs[0]
+    );
+    assert!(
+        logs[0].contains("duration: # ms  statement: select 2\n"),
+        "{}",
+        logs[0]
+    );
+    assert!(
+        logs[0].contains("LOG:  statement: select 3\n"),
+        "{}",
+        logs[0]
+    );
+    assert!(logs[0] == logs[1], "{}", first_diff(&logs[0], &logs[1]));
+}
+
+/// P9-8: the time, pid, session and client escapes of log_line_prefix
+/// (%m %t %p %n %s %c %r %x %v %Q %P %%), on stock and ours: the same
+/// shape once the timestamps, pid and session ids are masked.
+#[test]
+fn log_line_prefix_escapes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut logs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "log_line_prefix = '%q%m|%t|%p|%n|%s|%c|%r|%x|%v|%Q|%P|%%|%e|'\n",
+        );
+        s.psql(&["-c", "select 1/0"]);
+        stop(&bin, s);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let line = text
+            .lines()
+            .find(|l| l.contains("ERROR:  division by zero"))
+            .unwrap_or_else(|| panic!("no error line: {text}"))
+            .to_string();
+        let f: Vec<&str> = line.splitn(14, '|').collect();
+        assert_eq!(f.len(), 14, "{line}");
+        let (m, t, p, n, st, c) = (f[0], f[1], f[2], f[3], f[4], f[5]);
+        assert!(
+            m.len() >= 25
+                && m.as_bytes()[19] == b'.'
+                && t.len() == m.len() - 4
+                && t.as_bytes()[19] == b' ',
+            "{line}"
+        );
+        assert!(p.parse::<u32>().is_ok(), "{line}");
+        assert!(
+            n.split_once('.')
+                .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.len() == 3),
+            "{line}"
+        );
+        assert!(st.len() == t.len(), "{line}");
+        assert!(
+            c.split_once('.')
+                .is_some_and(|(a, b)| u64::from_str_radix(a, 16).is_ok()
+                    && u32::from_str_radix(b, 16).is_ok()),
+            "{line}"
+        );
+        // r, x, (v masked), Q, P, %, e
+        logs.push(format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            f[6], f[7], f[9], f[10], f[11], f[12], f[13]
+        ));
+    }
+    assert_eq!(logs[0], "[local]|0|0||%|22012|ERROR:  division by zero");
+    assert_eq!(logs[0], logs[1]);
+}
+
+/// One CSV record's fields (RFC 4180, as csvlog writes them).
+fn csv_fields(l: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    let mut it = l.chars().peekable();
+    while let Some(c) = it.next() {
+        match (c, quoted) {
+            ('"', true) if it.peek() == Some(&'"') => {
+                cur.push('"');
+                it.next();
+            }
+            ('"', _) => quoted = !quoted,
+            (',', false) => out.push(std::mem::take(&mut cur)),
+            (c, _) => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// A jsonlog line with the values that differ between runs masked.
+fn json_masked(l: &str) -> String {
+    let mut s = l.to_string();
+    for key in ["timestamp", "pid", "session_id", "session_start", "vxid"] {
+        let pat = format!("\"{key}\":");
+        if let Some(i) = s.find(&pat) {
+            let v = i + pat.len();
+            let b = s.as_bytes();
+            let end = if b[v] == b'"' {
+                let mut j = v + 1;
+                while b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                j + 1
+            } else {
+                v + s[v..].find([',', '}']).unwrap()
+            };
+            s.replace_range(v..end, "#");
+        }
+    }
+    s
+}
+
+/// Polls pg_current_logfile(`kind`) until it differs from `old`.
+fn poll_file(s: &Server, kind: &str, old: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let out = s.psql(&["-At", "-c", &format!("select pg_current_logfile('{kind}')")]);
+        if out.trim() != old && out.contains("lc-") {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+/// P9-8: the logging collector with log_destination = stderr, csvlog and
+/// jsonlog, on stock and ours: the same records in the three files (times,
+/// pids and session ids masked), pg_current_logfile and current_logfiles,
+/// and pg_rotate_logfile() starts new files.
+#[test]
+fn logging_collector_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "logging_collector = on\nlog_destination = 'stderr,csvlog,jsonlog'\n\
+             log_filename = 'lc-%H%M%S.log'\nlog_line_prefix = '%q<%u|%e> '\n",
+        );
+        let data = s.dir.join("data");
+        let file = |kind: &str| -> String {
+            let sql = format!("select pg_current_logfile('{kind}')");
+            let out = poll(s, &sql, "lc-", 20);
+            out.lines()
+                .find(|l| l.contains("lc-"))
+                .unwrap_or("")
+                .to_string()
+        };
+        let mut out = String::new();
+        s.psql(&["-c", "select 1/0", "-c", "select pg_current_logfile('x')"]);
+        let (e, c, j) = (file("stderr"), file("csvlog"), file("jsonlog"));
+        let digits = |p: &str| {
+            p.chars()
+                .filter(|c| !c.is_ascii_digit())
+                .collect::<String>()
+        };
+        out += &format!("{} {} {}\n", digits(&e), digits(&c), digits(&j));
+        let cur = std::fs::read_to_string(data.join("current_logfiles")).unwrap();
+        out += &format!("{}\n", digits(&cur));
+        let text = wait_log(&data.join(&e), "supported log formats", 20);
+        out += &session_log_lines(&text);
+        let csv = wait_log(&data.join(&c), "supported log formats", 20);
+        for l in csv
+            .lines()
+            .filter(|l| l.contains("division by zero") || l.contains("is not supported"))
+        {
+            let mut f = csv_fields(l);
+            for i in [0, 3, 5, 8, 9] {
+                f[i] = "#".into();
+            }
+            out += &format!("csv {f:?}\n");
+        }
+        let json = wait_log(&data.join(&j), "supported log formats", 20);
+        for l in json
+            .lines()
+            .filter(|l| l.contains("division by zero") || l.contains("is not supported"))
+        {
+            out += &format!("json {}\n", json_masked(l));
+        }
+        // rotation: a new file name once the clock has moved on
+        std::thread::sleep(Duration::from_millis(1200));
+        let r = s.psql(&["-At", "-c", "select pg_rotate_logfile()"]);
+        out += &format!("rotate {}", r.trim());
+        let moved = poll_file(s, "stderr", &e);
+        out += &format!(" moved {moved}\n");
+        outs.push(out);
+    }
+    assert!(
+        outs[0].contains("<postgres|22012> ERROR:  division by zero\n"),
+        "{}",
+        outs[0]
+    );
+    assert!(outs[0].ends_with("rotate t moved true\n"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// P9-8: without the collector pg_current_logfile() is NULL and
+/// pg_rotate_logfile() warns, on stock and ours.
+#[test]
+fn log_rotate_without_collector() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let q = [
+        "-c",
+        "select pg_current_logfile() is null",
+        "-c",
+        "select pg_rotate_logfile()",
+    ];
+    let want = stock.psql(&q);
+    assert!(
+        want.contains("WARNING:  rotation not possible because log collection not active"),
+        "{want}"
+    );
+    assert_eq!(want, ours.psql(&q));
+}
+
 /// P2-64: autovacuum (autovacuum_naptime = 1s), on stock and ours: after
 /// a DELETE the table is vacuumed (no dead tuples left, last_autovacuum
 /// set) and analyzed (reltuples = the live rows), and pg_stat_activity

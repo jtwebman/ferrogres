@@ -793,7 +793,7 @@ impl Session {
         Ok(())
     }
 
-    fn lexer_options(&self) -> LexerOptions {
+    pub(crate) fn lexer_options(&self) -> LexerOptions {
         LexerOptions {
             backslash_quote: match self.guc.enum_str("backslash_quote") {
                 "on" => BackslashQuote::On,
@@ -827,7 +827,7 @@ impl Session {
     }
 
     /// `pg_parse_query`; notices raised while parsing are queued.
-    fn parse(&mut self, sql: &str) -> Result<Vec<RawStmt>, PgError> {
+    pub(crate) fn parse(&mut self, sql: &str) -> Result<Vec<RawStmt>, PgError> {
         let opts = self.lexer_options();
         parser::raw_parser(sql, opts, &mut self.notices)
     }
@@ -2041,7 +2041,7 @@ impl Session {
         self.portals.get_mut(name)
     }
 
-    fn prepared(&self, name: &[u8]) -> Result<Prepared, PgError> {
+    pub(crate) fn prepared(&self, name: &[u8]) -> Result<Prepared, PgError> {
         let found = if name.is_empty() {
             self.prepared.get(name).cloned()
         } else {
