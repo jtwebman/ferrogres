@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-3 (TLS, ML-KEM only), P9-4b (walreceiver, hot standby, promotion).
+- In flight: P9-8 (logging), P9-4b (walreceiver, hot standby, promotion).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3932,7 +3932,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: src/test/authentication TAP tests (via P9-1) that don't need LDAP/Kerberos pass; stock test for each method.
 
 ### P9-3 TLS
-- status: doing (p9-3) (owner 2026-12-10, plan.md 'Post-quantum only': TLS 1.3 only, key exchange only hybrid ML-KEM groups (X25519MLKEM768; SecP256r1MLKEM768/SecP384r1MLKEM1024 if the provider has them), default ssl_groups = those, classical groups and ssl_min_protocol_version below TLSv1.3 refused; check the rustls crypto provider (native and WASM) offers ML-KEM before picking it; DEVIATIONS.md + ssl TAP overrides; certificate signatures per Q11)
+- status: done (rustls + aws-lc-rs (only provider with X25519MLKEM768 + SecP256r1MLKEM768 + ML-DSA certs; C built by cc, no cmake), Cargo feature `tls` default on. server/tls.rs: SSLRequest + direct SSL/ALPN, ssl/cert/key/ca/crl GUCs, defaults ssl_groups=X25519MLKEM768:SecP256r1MLKEM768 and ssl_min_protocol_version=TLSv1.3, classical groups/TLS1.2 FATAL without ferrogres.allow_classical_crypto (with it they are really offered), SIGHUP cert reload; hostssl/hostnossl, clientcert, cert method; SCRAM-SHA-256-PLUS (tls-server-end-point); pg_stat_ssl; sslinfo contrib (reads pg_stat_ssl). Test certs in crates/server/tests/certs (gen.sh). Stock psql uses Homebrew OpenSSL 3.5 (has ML-KEM). TAP ssl 0 -> 16/24, libpq/005_negotiate_encryption 52/52. Deviations in DEVIATIONS.md TLS section. Left -> P9-25)
 - deps: P9-2
 - owns: crates/server (SSL negotiation), crates/wire
 - do: SSLRequest and direct SSL (ALPN), ssl/ssl_cert_file/ssl_key_file/ssl_ca_file/ssl_crl_file/ssl_min_protocol_version GUCs, clientcert/hostssl in pg_hba, pg_stat_ssl, sslinfo contrib. Library: rustls (Q7), behind a default-on Cargo feature; check the crypto provider builds for the WASM target.
@@ -3967,7 +3967,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: `initdb` + `pg_ctl` from our build run the regress suite; src/bin TAP tests for these tools pass.
 
 ### P9-8 logging
-- status: todo
+- status: doing (p9-8)
 - deps: none
 - owns: crates/server (syslogger), crates/errors (log formatting)
 - do: logging_collector with log_directory/log_filename/rotation (age/size, pg_rotate_logfile), log_destination stderr/csvlog/jsonlog/syslog, log_line_prefix escapes, log_min_duration_statement / log_statement / log_connections / log_lock_waits etc. behaving like stock; check which GUCs exist without behaviour.
@@ -4036,6 +4036,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P9-23: no archiver (archive_mode/archive_command/archive_library, archive_status .ready/.done, pg_stat_archiver; recovery/020 and most PITR TAP tests need it — overlaps P9-5); track_commit_timestamp does nothing (pg_commit_ts stays empty; pg_xact_commit_timestamp, pg_last_committed_xact; pg_resetwal/001 end); pg_stat_checkpointer.buffers_written / pg_stat_bgwriter counters zero (storage checkpoint returns no counts); recovery/017 live-server detection via shared memory.
 - done when: recovery/020, pg_resetwal/001 pass; stock tests for commit timestamps and pg_stat_archiver.
 
+### P9-25 TLS leftovers: passphrase command, SNI, ssl TAP certs
+- status: todo
+- deps: none
+- owns: crates/server/src/tls.rs, tests/overrides (ssl TAP certs)
+- do: from P9-3: ssl_passphrase_command (+ _supports_reload) for encrypted private keys; ssl_sni / pg_hosts.conf (004_sni); upstream's ssl TAP test certs/CRLs are X.509 v1, which rustls refuses (001-003 bail at server start): regenerate as v3 under tests/overrides with a note in DEVIATIONS.md, or see whether rustls/webpki can be configured to accept v1; ssl_library shows "OpenSSL"; WASM build of the TLS provider unverified (feature off there is fine).
+- done when: `PG_TEST_EXTRA=ssl FERRO_TAP_ONLY=ssl scripts/tap.sh` runs all four files to completion; failures each in DEVIATIONS.md.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4088,6 +4095,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-3: TLS (rustls + aws-lc-rs), ML-KEM-only key exchange by default, SCRAM-PLUS, hostssl/cert auth, pg_stat_ssl; TAP ssl 16/24, libpq/005 52/52.
 - 2026-12-11 P9-4a: walsender + physical slots: a stock standby streams from a ferrogres primary.
 - 2026-12-11 P9-24: WAL archiver + pg_stat_archiver, track_commit_timestamp (crash-safe), buffers_written; TAP pg_resetwal/001, commit_ts/001+004 pass.
 - 2026-12-11 P9-2: real authentication: pg_hba.conf, SCRAM-SHA-256, peer, post-quantum rules; TAP authentication 61/85 -> 318/323.
