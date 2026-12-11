@@ -85,3 +85,10 @@ SELECT wt.k, ss FROM wt JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a
 SELECT wt.k, ss FROM wt JOIN (SELECT a, b FROM wa WHERE a > 5 UNION SELECT a, b FROM wb) ss ON wt.k = ss.a ORDER BY 1, 2;
 SELECT wt.k, u FROM wt JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a ORDER BY 1, 2;
 SELECT ss FROM (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ORDER BY 1;
+-- the row read by a sublink, a LATERAL item, a GROUP BY
+SELECT wt.k, (SELECT ss IS NULL), (SELECT row_to_json(ss)) FROM wt LEFT JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ON wt.k = ss.a ORDER BY 1, 2, 3;
+SELECT wt.k, x FROM wt LEFT JOIN (SELECT a, b FROM wa WHERE a > 5 UNION ALL SELECT a, b FROM wb) ss ON wt.k = ss.a LEFT JOIN LATERAL (SELECT ss AS r, ss.a AS a) x ON true ORDER BY 1, 2;
+SELECT ss, count(*) FROM wt LEFT JOIN (SELECT a, b FROM wa WHERE a > 5 UNION SELECT a, b FROM wb) ss ON wt.k = ss.a GROUP BY ss ORDER BY 1;
+SELECT wt.k, u, (SELECT u IS NULL) FROM wt LEFT JOIN unnest(ARRAY[2, 4], ARRAY['x', 'y']) u(a, b) ON wt.k = u.a ORDER BY 1, 2;
+SELECT wt.k, ss FROM wt LEFT JOIN (SELECT a, b FROM wa WHERE a > 5 INTERSECT SELECT a, b FROM wb) ss ON wt.k = ss.a ORDER BY 1, 2;
+SELECT wt.k, ss FROM wt LEFT JOIN (SELECT a, b FROM wa EXCEPT SELECT a, b FROM wb) ss ON wt.k = ss.a WHERE wt.k > 8 ORDER BY 1, 2;

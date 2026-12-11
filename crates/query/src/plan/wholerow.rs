@@ -185,8 +185,9 @@ fn replace_rows_in(cat: &catalog::CatalogSnapshot, q: &mut Query, nulls: &BTreeS
         })
     });
     // a kept subquery's or a function's row is its whole-row Var at its
-    // scan (`ss.*`; a UNION ALL's members translate it,
-    // adjust_appendrel_attrs)
+    // scan (`ss.*`; a UNION ALL's members translate it)
+    // matches src/backend/optimizer/util/appendinfo.c
+    // adjust_appendrel_attrs_mutator (a whole-row Var of the parent)
     for p in &mut q.placeholders[n0..] {
         if let Expr::Row(r) = &mut p.expr
             && matches!(
