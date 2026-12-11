@@ -406,7 +406,8 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
         });
     }
     let tag = command_name(stmt);
-    if ctx.read_only {
+    // CHECKPOINT is strictly read-only (a restartpoint in recovery)
+    if ctx.read_only && !matches!(stmt, Stmt::CheckPoint(_)) {
         return Err(error!(
             sqlstate::READ_ONLY_SQL_TRANSACTION,
             "cannot execute %s in a read-only transaction", tag

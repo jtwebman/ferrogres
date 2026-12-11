@@ -645,6 +645,19 @@ impl Session {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
+        // ProcessRecoveryConflictInterrupt (PROCSIG_RECOVERY_CONFLICT_SNAPSHOT)
+        if e.code == sqlstate::QUERY_CANCELED && self.flags.conflict.swap(false, Ordering::SeqCst) {
+            e = PgError::new(
+                Severity::Error,
+                sqlstate::T_R_SERIALIZATION_FAILURE,
+                "canceling statement due to conflict with recovery",
+                vec![],
+            )
+            .detail(
+                "User query might have needed to see row versions that must be removed.",
+                vec![],
+            );
+        }
         // Rows a statement produced before a panic are still in `shadow`
         // (`stream_rows` didn't get to move them): they go before the
         // ErrorResponse, never after it. matches pqcomm.c: printtup's rows
@@ -2027,7 +2040,21 @@ impl Session {
     /// and `transaction_deferrable` (commands/variable.c).
     fn check_transaction_setting(&self, name: &str, v: &str) -> Result<(), PgError> {
         let (sub, snap) = (self.xact.is_sub(), self.xact.snapshot_set());
-        query::varcmds::check_transaction_setting(&self.guc, sub, snap, name, v)
+        query::varcmds::check_transaction_setting(&self.guc, sub, snap, name, v)?;
+        // check_transaction_read_only's RecoveryInProgress()
+        let in_recovery = self.shared.cluster().in_recovery();
+        if in_recovery
+            && name.eq_ignore_ascii_case("transaction_read_only")
+            && types::parse_bool(v) == Some(false)
+        {
+            return Err(PgError::new(
+                errors::Severity::Error,
+                errors::sqlstate::ACTIVE_SQL_TRANSACTION,
+                "cannot set transaction read-write mode during recovery",
+                vec![],
+            ));
+        }
+        Ok(())
     }
 
     /// A live portal (one from an ended transaction is gone).

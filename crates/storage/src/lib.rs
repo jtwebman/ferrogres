@@ -82,6 +82,7 @@ pub mod sequence;
 pub mod slot;
 pub mod smgr;
 pub mod spgist;
+pub mod standby;
 pub mod subtrans;
 pub mod toast;
 pub mod twophase;
@@ -170,6 +171,8 @@ pub struct ClusterState {
     pub slots: slot::Slots,
     /// The walsenders ([`slot::WalSnds`]).
     pub walsnds: slot::WalSnds,
+    /// Standby / archive recovery state ([`standby`]).
+    pub recovery: standby::Recovery,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
     pub record_types: std::sync::Arc<heap::RecordTypes>,
     /// BRIN's `smgr_targblock` by index: where the last insert went
@@ -267,6 +270,7 @@ impl Cluster {
                 twophase: Default::default(),
                 slots: Default::default(),
                 walsnds: Default::default(),
+                recovery: Default::default(),
                 record_types: Default::default(),
                 target_blocks: Default::default(),
                 target_gens: Default::default(),

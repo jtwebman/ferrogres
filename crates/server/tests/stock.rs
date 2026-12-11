@@ -11950,6 +11950,265 @@ fn stream_to_stock_standby() {
     );
 }
 
+/// P9-4b: a copy of a cleanly stopped primary's folder, with
+/// standby.signal and primary_conninfo (and `slot`), started as our
+/// standby; returns once the hot standby takes connections.
+fn ferro_standby(bin: &Path, primary: &Server, extra: &str) -> Server {
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = Command::new("cp")
+        .arg("-R")
+        .arg(primary.dir.join("data"))
+        .arg(dir.join("data"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let _ = std::fs::remove_dir_all(dir.join("data/pg_replslot"));
+    std::fs::create_dir_all(dir.join("data/pg_replslot")).unwrap();
+    std::fs::write(dir.join("data/standby.signal"), "").unwrap();
+    let conf = dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += &format!(
+        "primary_conninfo = 'host={} port={} user=postgres application_name=standby1'\nwal_receiver_status_interval = 1\n{extra}",
+        primary.dir.display(),
+        primary.port
+    );
+    std::fs::write(&conf, c).unwrap();
+    let mut s = Server {
+        bin: bin.to_path_buf(),
+        dir,
+        port: free_port(),
+        child: None,
+    };
+    s.child = Some(spawn_ours(&s));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while s.psql(&["-At", "-c", "select 1"]) != "1\n" {
+        let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+        assert!(Instant::now() < deadline, "standby did not start: {log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    s
+}
+
+/// Run `q` on `s` until it prints `want` (60 s at most).
+fn poll_until(s: &Server, q: &str, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let got = s.psql(&["-At", "-c", q]);
+        if got == want {
+            return;
+        }
+        let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+        assert!(Instant::now() < deadline, "{q}: {got}\n{log}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// P9-4b: our standby of our primary: rows written on the primary show
+/// up on the hot standby, which refuses writes like stock;
+/// pg_stat_wal_receiver and pg_stat_replication report the stream, DDL
+/// replays (new tables, catalogs reloaded); pg_promote() then ends
+/// recovery on timeline 2 and the old standby takes writes.
+#[test]
+fn ferro_standby_streams_and_promotes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "select pg_create_physical_replication_slot('s1')",
+        "-c",
+        "create table r (a int primary key, b text)",
+        "-c",
+        "insert into r values (1, 'one')",
+    ]);
+    stop(&bin, &mut ours);
+    let start_ours = |s: &mut Server| {
+        let _ = std::fs::remove_file(s.socket());
+        s.child = Some(spawn_ours(s));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !s.socket().exists() {
+            assert!(Instant::now() < deadline, "ferrogres did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut standby = ferro_standby(
+        &bin,
+        &ours,
+        "primary_slot_name = 's1'\nhot_standby_feedback = on\n",
+    );
+    start_ours(&mut ours);
+    ours.psql(&[
+        "-c",
+        "insert into r select g, g::text from generate_series(2, 1000) g",
+        "-c",
+        "create table t2 (x text)",
+        "-c",
+        "insert into t2 values ('replicated')",
+    ]);
+    poll_until(&standby, "select count(*), sum(a) from r", "1000|500500\n");
+    poll_until(&standby, "select x from t2", "replicated\n");
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        "select pg_is_in_recovery(), pg_last_wal_receive_lsn() >= pg_last_wal_replay_lsn(), \
+         pg_last_xact_replay_timestamp() is not null",
+        "-c",
+        "insert into r values (0)",
+        "-c",
+        "create table nope (a int)",
+        "-c",
+        "set transaction_read_only = off",
+        "-c",
+        "select status, sender_port > 0, slot_name, flushed_lsn is not null from pg_stat_wal_receiver",
+        "-c",
+        "select pg_get_wal_replay_pause_state()",
+    ]);
+    assert_eq!(
+        got,
+        "t|t|t\n\
+         streaming|t|s1|t\n\
+         not paused\n\
+         ERROR:  cannot execute INSERT in a read-only transaction\n\
+         ERROR:  cannot execute CREATE TABLE in a read-only transaction\n\
+         ERROR:  cannot set transaction read-write mode during recovery\n"
+    );
+    poll_until(
+        &ours,
+        "select application_name, state, sent_lsn = replay_lsn from pg_stat_replication",
+        "standby1|streaming|t\n",
+    );
+    poll_until(
+        &ours,
+        "select active, xmin is not null from pg_replication_slots",
+        "t|t\n",
+    );
+    assert_eq!(
+        ours.psql(&["-At", "-c", "select pg_promote()"]),
+        "ERROR:  recovery is not in progress\nHINT:  Recovery control functions can only be executed during recovery.\n"
+    );
+    // promotion: timeline 2, writes work, the history file names the switch
+    let got = standby.psql(&[
+        "-At",
+        "-c",
+        "select pg_promote()",
+        "-c",
+        "select pg_is_in_recovery()",
+        "-c",
+        "insert into r values (1001, 'after')",
+        "-c",
+        "select count(*), max(a) from r",
+        "-c",
+        "select timeline_id from pg_control_checkpoint()",
+    ]);
+    assert_eq!(got, "t\nf\nINSERT 0 1\n1001|1001\n2\n");
+    let hist = std::fs::read_to_string(standby.dir.join("data/pg_wal/00000002.history")).unwrap();
+    assert!(
+        hist.starts_with("1\t0/") && hist.ends_with("\tno recovery target specified\n"),
+        "{hist}"
+    );
+    assert!(!standby.dir.join("data/standby.signal").exists());
+    // the promoted server restarts as a primary on timeline 2
+    stop(&bin, &mut standby);
+    start_ours(&mut standby);
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select count(*), pg_is_in_recovery() from r",
+            "-c",
+            "select timeline_id from pg_control_checkpoint()",
+        ]),
+        "1001|f\n2\n"
+    );
+    let log = std::fs::read_to_string(standby.dir.join("ferro.log")).unwrap();
+    for l in [
+        "LOG:  entering standby mode",
+        "LOG:  database system is ready to accept read-only connections",
+        "LOG:  started streaming WAL from primary at 0/",
+        "LOG:  selected new timeline ID: 2",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+}
+
+/// P9-4b: our standby of a stock primary (the WAL format is shared):
+/// stock's rows, DDL and commits replay here and read through hot standby.
+#[test]
+fn ferro_standby_of_stock_primary() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut stock = Server::start(&bin, true, next_tag());
+    stock.psql(&["-c", "create table r (a int primary key, b text)"]);
+    stop(&bin, &mut stock);
+    let standby = ferro_standby(&bin, &stock, "max_standby_streaming_delay = 100\n");
+    restart(&bin, &mut stock, true);
+    stock.psql(&[
+        "-c",
+        "insert into r select g, g::text from generate_series(1, 2000) g",
+        "-c",
+        "delete from r where a > 1500",
+        "-c",
+        "create table t2 as select 'from stock'::text as x",
+        "-c",
+        "create index on r (b)",
+    ]);
+    poll_until(&standby, "select x from t2", "from stock\n");
+    poll_until(&standby, "select count(*), sum(a) from r", "1500|1125750\n");
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "set enable_seqscan = off",
+            "-c",
+            "select a from r where b = '777'",
+            "-c",
+            "update r set b = 'x'",
+        ]),
+        "SET\n777\nERROR:  cannot execute UPDATE in a read-only transaction\n"
+    );
+    poll_until(
+        &stock,
+        "select application_name, state from pg_stat_replication",
+        "standby1|streaming\n",
+    );
+    // a query whose snapshot may see rows VACUUM removes on the primary is
+    // canceled once max_standby_streaming_delay passes
+    let q = Command::new(bin.join("psql"))
+        .args(["-X", "-At", "-h"])
+        .arg(&standby.dir)
+        .args([
+            "-p",
+            &standby.port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ])
+        .args(["-c", "select count(*), pg_sleep(30) from r"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()",
+        "1\n",
+    );
+    stock.psql(&["-c", "delete from r where a <= 100", "-c", "vacuum r"]);
+    let out = q.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "ERROR:  canceling statement due to conflict with recovery\nDETAIL:  User query might have needed to see row versions that must be removed.\n"
+    );
+    poll_until(&standby, "select count(*) from r", "1400\n");
+}
+
 /// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;
 /// on, commits (subtransactions and prepared ones too) get their time in
 /// `pg_commit_ts`, which survives a crash (replayed from the commit

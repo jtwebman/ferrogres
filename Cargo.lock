@@ -449,6 +449,7 @@ dependencies = [
  "guc",
  "hello_ext",
  "parser",
+ "pgclient",
  "plpgsql",
  "query",
  "rustls",

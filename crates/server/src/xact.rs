@@ -830,8 +830,16 @@ impl Xact {
     /// else the `default_transaction_*` settings.
     fn start_transaction(&mut self, guc: &mut Guc, chars: Option<Chars>) {
         self.pipelining = false;
-        let chars = chars
+        let mut chars = chars
             .unwrap_or_else(|| CHARS.map(|n| guc.get(&format!("default_{n}")).unwrap_or_default()));
+        // XactReadOnly = DefaultXactReadOnly || RecoveryInProgress()
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|s| s.cluster.in_recovery())
+        {
+            chars[1] = "on".into();
+        }
         restore_chars(guc, &chars);
         guc.start_transaction();
         self.tx = self

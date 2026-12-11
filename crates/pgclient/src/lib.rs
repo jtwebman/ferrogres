@@ -333,6 +333,7 @@ impl Conn {
             ("options", get("options")),
             ("application_name", appname),
             ("client_encoding", get("client_encoding")),
+            ("replication", get("replication")),
         ] {
             if let Some(v) = v {
                 params.push((k.as_bytes().to_vec(), v.into_bytes()));
@@ -818,6 +819,21 @@ impl Conn {
                 }
             }
         }
+    }
+
+    /// A row of a COPY OUT / COPY BOTH already received, if any (the
+    /// non-blocking `PQgetCopyData`; [`Conn::wait`] receives).
+    pub fn try_copy_data(&mut self) -> Option<Vec<u8>> {
+        self.copy_out.pop_front()
+    }
+
+    /// The error a COPY BOTH ended with, if the server sent one.
+    pub fn take_error(&mut self) -> Option<PgResult> {
+        let i = self
+            .done
+            .iter()
+            .position(|r| r.status == Status::FatalError)?;
+        self.done.remove(i)
     }
 
     /// `PQcancel`: ask the server to cancel the running query. The error

@@ -99,7 +99,8 @@ pub fn launcher(shared: Arc<Shared>) {
             }
             thread::sleep(MIN_SLEEP.min(until.saturating_duration_since(Instant::now())));
         }
-        if shared.autovac.lock().unwrap().len() >= max_workers {
+        // stock starts the launcher only after recovery (PM_RUN)
+        if shared.autovac.lock().unwrap().len() >= max_workers || shared.cluster().in_recovery() {
             continue;
         }
         let pick;

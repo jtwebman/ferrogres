@@ -368,7 +368,7 @@ impl MultiXact {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, (Pages, Counters)> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, (Pages, Counters)> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 

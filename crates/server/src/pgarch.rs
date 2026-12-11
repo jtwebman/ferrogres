@@ -284,7 +284,12 @@ fn signal_name(sig: i32) -> &'static str {
 }
 
 /// common/percentrepl.c `replace_percent_placeholders` with letters "fp".
-fn replace_placeholders(s: &str, param: &str, f: &str, p: &str) -> Result<String, PgError> {
+pub(crate) fn replace_placeholders(
+    s: &str,
+    param: &str,
+    f: &str,
+    p: &str,
+) -> Result<String, PgError> {
     let bad = |d: &'static str, a: Vec<errors::Arg>| {
         report!(
             Error,

@@ -16,6 +16,7 @@ errors = { path = "../errors" }
 ext = { path = "../ext" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
+pgclient = { path = "../pgclient" }
 plpgsql = { path = "../plpgsql" }
 query = { path = "../query" }
 storage = { path = "../storage" }

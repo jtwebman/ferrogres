@@ -42,52 +42,61 @@ fn lo(l: Lsn) -> u32 {
 /// Pages being replayed, and the counters replay moves.
 pub struct Redo<'a> {
     pub smgr: &'a Smgr,
-    pool: Pool,
-    pub clog: Clog,
-    commit_ts: crate::commit_ts::CommitTs,
+    pub(crate) pool: Pool,
+    pub clog: &'a Clog,
+    commit_ts: &'a crate::commit_ts::CommitTs,
     /// `TransamVariables->nextXid` (full) and `nextOid`.
     pub next_xid: u64,
     pub next_oid: u32,
-    mxact: crate::multixact::Pages,
-    multi: crate::multixact::Counters,
+    mxact: &'a crate::multixact::MultiXact,
     /// `oldestXid`, `oldestXidDB` (from checkpoint records).
-    oldest_xid: (u32, u32),
+    pub(crate) oldest_xid: (u32, u32),
     /// Blocks of the current record restored from their image, and the
     /// pages handed out for it (their LSN is set after the record).
     restored: Vec<u8>,
     handed: Vec<Tag>,
     /// Prepared transactions: `(fxid, state, has its file)`.
-    twophase: Vec<(u64, Vec<u8>, bool)>,
+    pub(crate) twophase: Vec<(u64, Vec<u8>, bool)>,
     /// What replay has to say, for the log.
-    warnings: Vec<PgError>,
+    pub(crate) warnings: Vec<PgError>,
     /// The last `XLOG_PARAMETER_CHANGE`'s settings, in `pg_control`'s
     /// order: wal_level, wal_log_hints, MaxConnections,
     /// max_worker_processes, max_wal_senders, max_prepared_xacts,
     /// max_locks_per_xact, track_commit_timestamp.
-    params: Option<[u32; 8]>,
+    pub(crate) params: Option<[u32; 8]>,
     /// `XLogHintBitIsNeeded()`: data checksums or `wal_log_hints`.
     hints_logged: bool,
+    /// The transaction the last record ended (commit or abort): its
+    /// xids, end time and whether it committed, for hot standby.
+    pub(crate) ended: Option<(Vec<u32>, i64, bool)>,
+    /// Hot standby: xids that changed system catalogs, and whether a
+    /// record since asked for every cache to go (relation map, database,
+    /// a commit's invalidation messages).
+    pub(crate) catalog_xids: std::collections::HashSet<u32>,
+    pub(crate) invals: bool,
 }
 
 impl<'a> Redo<'a> {
-    fn new(smgr: &'a Smgr, control: &ControlFile, nbuffers: usize) -> Redo<'a> {
+    /// Replay through `pool` into `pg_xact`, `pg_commit_ts` and
+    /// `pg_multixact` as `clog`, `commit_ts` and `mxact` cache them.
+    pub(crate) fn new(
+        smgr: &'a Smgr,
+        control: &ControlFile,
+        pool: Pool,
+        (clog, commit_ts, mxact): (
+            &'a Clog,
+            &'a crate::commit_ts::CommitTs,
+            &'a crate::multixact::MultiXact,
+        ),
+    ) -> Redo<'a> {
         Redo {
             smgr,
-            pool: Pool::for_redo(smgr, nbuffers, control.data_checksum_version > 0),
-            clog: Clog::default(),
-            commit_ts: crate::commit_ts::CommitTs::new(
-                u32_at(&control.raw, xlog::CONTROL_CHECKPOINT_COPY + 80),
-                u32_at(&control.raw, xlog::CONTROL_CHECKPOINT_COPY + 84),
-            ),
+            pool,
+            clog,
+            commit_ts,
             next_xid: control.next_xid,
             next_oid: control.next_oid,
-            mxact: Default::default(),
-            multi: crate::multixact::Counters {
-                next: control.next_multi,
-                next_offset: control.next_multi_offset,
-                oldest: control.oldest_multi,
-                oldest_db: control.oldest_multi_db,
-            },
+            mxact,
             oldest_xid: (control.oldest_xid, control.oldest_xid_db),
             restored: Vec::new(),
             handed: Vec::new(),
@@ -95,6 +104,9 @@ impl<'a> Redo<'a> {
             warnings: Vec::new(),
             params: None,
             hints_logged: control.data_checksum_version > 0 || control.raw[184] != 0,
+            ended: None,
+            catalog_xids: Default::default(),
+            invals: false,
         }
     }
 
@@ -283,8 +295,17 @@ impl<'a> Redo<'a> {
     }
 
     /// Replay one record.
-    fn apply(&mut self, r: &Rec) -> Result<()> {
+    pub(crate) fn apply(&mut self, r: &Rec) -> Result<()> {
         self.advance_xid(r.xid);
+        // catalog relations keep their initdb file numbers (ponytail: a
+        // rewritten catalog's new file isn't noticed)
+        if r.xid != 0 && (r.blocks.iter()).any(|b| b.rel.rel < crate::xact::FIRST_NORMAL_OBJECT_ID)
+        {
+            self.catalog_xids.insert(r.xid);
+        }
+        if matches!(r.rmid, xlog::RM_RELMAP_ID | xlog::RM_DBASE_ID) {
+            self.invals = true;
+        }
         self.restored.clear();
         self.handed.clear();
         for b in &r.blocks {
@@ -303,10 +324,12 @@ impl<'a> Redo<'a> {
             xlog::RM_MULTIXACT_ID => {
                 let next_xid = &mut self.next_xid;
                 let warnings = &mut self.warnings;
+                let mut g = self.mxact.lock();
+                let (pages, counters) = &mut *g;
                 crate::multixact::redo(
                     self.smgr,
-                    &mut self.mxact,
-                    &mut self.multi,
+                    pages,
+                    counters,
                     r,
                     &mut |x| advance_xid(next_xid, x),
                     &mut |e| warnings.push(e),
@@ -364,7 +387,7 @@ impl<'a> Redo<'a> {
                 self.next_oid = u32_at(m, 40);
                 // SetTransactionIdLimit(checkPoint.oldestXid, ...)
                 self.oldest_xid = (u32_at(m, 56), u32_at(m, 60));
-                self.multi = crate::multixact::Counters {
+                self.mxact.lock().1 = crate::multixact::Counters {
                     next: u32_at(m, 44),
                     next_offset: u64_at(m, 48),
                     oldest: u32_at(m, 64),
@@ -378,14 +401,15 @@ impl<'a> Redo<'a> {
                 if x > self.next_xid {
                     self.next_xid = x;
                 }
-                self.multi.advance(u32_at(m, 44), u64_at(m, 48));
+                let mut g = self.mxact.lock();
+                g.1.advance(u32_at(m, 44), u64_at(m, 48));
                 if crate::xact::xid_precedes(self.oldest_xid.0, u32_at(m, 56)) {
                     self.oldest_xid = (u32_at(m, 56), u32_at(m, 60));
                 }
                 // MultiXactAdvanceOldest
                 let oldest = u32_at(m, 64);
-                if (self.multi.oldest.wrapping_sub(oldest) as i32) < 0 {
-                    (self.multi.oldest, self.multi.oldest_db) = (oldest, u32_at(m, 68));
+                if (g.1.oldest.wrapping_sub(oldest) as i32) < 0 {
+                    (g.1.oldest, g.1.oldest_db) = (oldest, u32_at(m, 68));
                 }
             }
             xlog::XLOG_FPI | XLOG_FPI_FOR_HINT => {
@@ -485,6 +509,9 @@ impl<'a> Redo<'a> {
             }
             at += 4 + 12 * n;
         }
+        if xinfo & (1 << 3) != 0 {
+            self.invals = true;
+        }
         // XACT_XINFO_HAS_DROPPED_STATS, then XACT_XINFO_HAS_INVALS: 16
         // bytes an item.
         for bit in [1 << 8, 1 << 3] {
@@ -514,6 +541,8 @@ impl<'a> Redo<'a> {
             self.commit_ts.set_tree(self.smgr, &xids, ts, 0);
         }
         self.clog.set_tree(self.smgr, &xids, status)?;
+        let ts = i64::from_le_bytes(m[..8].try_into().unwrap());
+        self.ended = Some((xids.clone(), ts, status == XidStatus::Committed));
         for rel in rels {
             self.drop_rel(rel)?;
         }
@@ -808,13 +837,20 @@ pub fn recover(
             ));
         }
     };
-    let mut redo = Redo::new(smgr, &control, nbuffers);
+    let clog = Clog::default();
+    let commit_ts = crate::commit_ts::CommitTs::new(
+        u32_at(&control.raw, xlog::CONTROL_CHECKPOINT_COPY + 80),
+        u32_at(&control.raw, xlog::CONTROL_CHECKPOINT_COPY + 84),
+    );
+    let mxact = crate::multixact::MultiXact::new(&control);
+    let pool = Pool::for_redo(smgr, nbuffers, control.data_checksum_version > 0);
+    let mut redo = Redo::new(smgr, &control, pool, (&clog, &commit_ts, &mxact));
     // StartupCommitTs
     if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
         redo.commit_ts.activate(smgr, redo.next_xid as u32)?;
     }
     // restoreTwoPhaseData
-    let clog = &redo.clog;
+    let clog = redo.clog;
     let states = crate::twophase::read_dir(
         smgr,
         redo.next_xid,
@@ -928,11 +964,12 @@ pub fn recover(
         }
     }
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
-    wal.set_multi(redo.multi);
+    wal.set_multi(mxact.counters());
     wal.set_oldest_xid(redo.oldest_xid.0, redo.oldest_xid.1);
     wal.set_commit_ts(redo.commit_ts.limits());
     // the slots keep their WAL (StartupReplicationSlots runs before redo)
     wal.slot_min_lsn = crate::slot::Slots::load(smgr)?.checkpoint(smgr)?;
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
-    Ok(Some((redo.pool, redo.commit_ts.last())))
+    let last = redo.commit_ts.last();
+    Ok(Some((redo.pool, last)))
 }

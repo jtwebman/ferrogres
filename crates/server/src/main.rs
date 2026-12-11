@@ -20,6 +20,7 @@ mod stmtlog;
 mod tcop;
 mod timer;
 mod tls;
+mod walreceiver;
 mod walsender;
 mod xact;
 
@@ -49,6 +50,9 @@ pub struct Flags {
     pub timeout: AtomicBool,
     /// `transaction_timeout` expired (and set `cancel`): end the session.
     pub xact_timeout: AtomicBool,
+    /// A recovery conflict (and set `cancel`): hot standby replay needs
+    /// rows its snapshot may see removed.
+    pub conflict: AtomicBool,
 }
 
 /// A live session as other threads see it.
@@ -555,8 +559,17 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
         let shared = shared.clone();
         spawn_session(move || autovacuum::launcher(shared));
     }
+    // the startup process of a standby / archive recovery
+    if shared.cluster().in_recovery() {
+        let shared = shared.clone();
+        spawn_session(move || walreceiver::startup(shared));
+    }
     // postmaster.c PgArchStartupAllowed (no standby: archive_mode on or always)
-    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
+    // ponytail: a standby that gets promoted starts no archiver until restart
+    let mode = pgarch::mode(&shared.guc());
+    if mode == storage::xlogarchive::ARCHIVE_MODE_ALWAYS
+        || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !shared.cluster().in_recovery()
+    {
         let (shared, dir) = (shared.clone(), data_dir.clone());
         spawn_session(move || pgarch::archiver(shared, &dir));
     }
@@ -663,11 +676,14 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
 
     write_opts_file(&data_dir, &log);
     lock.set_status("ready   ");
-    log(&report!(
-        Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        "database system is ready to accept connections"
-    ));
+    // (a standby's startup thread says when it takes connections)
+    if !shared.cluster().in_recovery() {
+        log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "database system is ready to accept connections"
+        ));
+    }
     // postmaster.c process_pm_shutdown_request: SIGTERM smart, SIGINT
     // fast, SIGQUIT immediate; a later, more immediate one wins.
     let mut smart = false;
@@ -684,10 +700,17 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
                 }
             }
             Ok(SIGHUP) => reload(&shared),
-            // CheckLogrotateSignal: pg_ctl logrotate leaves a file behind
+            // pg_ctl logrotate / pg_ctl promote leave a file behind
             Ok(SIGUSR1) => {
+                // CheckLogrotateSignal
                 if std::fs::remove_file(data_dir.join("logrotate")).is_ok() {
                     shared.logger.rotate();
+                }
+                // CheckPromoteSignal: the startup thread looks for the file
+                let c = shared.cluster();
+                if c.in_recovery() && data_dir.join(storage::standby::PROMOTE_SIGNAL).exists() {
+                    c.recovery.promote.store(true, Ordering::SeqCst);
+                    c.recovery.wake();
                 }
             }
             Ok(SIGTERM) if !smart => {
@@ -740,7 +763,7 @@ fn write_opts_file(data_dir: &Path, log: &dyn Fn(&PgError)) {
     }
 }
 
-fn log_msg(shared: &Shared, m: &'static str) {
+pub(crate) fn log_msg(shared: &Shared, m: &'static str) {
     shared.logger.log_as(
         "postmaster",
         &PgError::new(Severity::Log, sqlstate::SUCCESSFUL_COMPLETION, m, vec![]),
@@ -865,13 +888,19 @@ fn startup(
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
     log_interrupted(data_dir, guc, log);
-    let cluster = Arc::new(Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?);
+    let recovery = walreceiver::signal_file(data_dir);
+    let cluster = Arc::new(match recovery {
+        Some(standby) => Cluster::open_recovery(data_dir, wal, nbuffers, standby)?,
+        None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,
+    });
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
-    cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
-    // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
-    // the end of startup, not from the first WAL write
-    cluster.insert_lsn()?;
+    if recovery.is_none() {
+        cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
+        // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
+        // the end of startup, not from the first WAL write
+        cluster.insert_lsn()?;
+    }
     let load = |name: &str| CatalogSnapshot::load_with(&cluster, name, libraries.clone());
     let template1 = Arc::new(load("template1")?);
     // restored prepared transactions' SIREAD locks name relations by OID
@@ -1245,10 +1274,24 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
         cluster.wal_wakeup().wake();
     };
     walsnd_stop(walsender::STOP_INIT);
+    // A standby: replay stops, then a shutdown restartpoint.
+    let rec = &cluster.recovery;
+    let standby = cluster.in_recovery();
+    if standby {
+        rec.stop.store(true, Ordering::SeqCst);
+        rec.wake();
+        while !rec.ended.load(Ordering::SeqCst) || rec.walrcv.lock().unwrap().is_some() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     // The shutdown checkpoint, so stock can open the folder.
     let mut stopped = shared.checkpointing.lock().unwrap();
     *stopped = true;
-    if let Err(mut e) = shared.cluster().shutdown() {
+    let done = match standby && cluster.in_recovery() {
+        true => cluster.restartpoint(true),
+        false => shared.cluster().shutdown(),
+    };
+    if let Err(mut e) = done {
         e.severity = Severity::Log;
         log(&e);
     }
@@ -1258,7 +1301,10 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
     while !cluster.walsnds.is_empty() {
         thread::sleep(Duration::from_millis(10));
     }
-    if pgarch::mode(&shared.guc()) != storage::xlogarchive::ARCHIVE_MODE_OFF {
+    let mode = pgarch::mode(&shared.guc());
+    if mode == storage::xlogarchive::ARCHIVE_MODE_ALWAYS
+        || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !standby
+    {
         pgarch::last_pass(shared, shared.cluster().smgr.root());
     }
     log(&report!(
@@ -1297,6 +1343,9 @@ fn checkpointer(shared: &Shared) {
         if cluster.crashed() {
             crash(shared, "checkpointer", pid);
             continue;
+        }
+        if cluster.in_recovery() {
+            continue; // restartpoints are replay's
         }
         check_archive_timeout(shared, &cluster, &mut switched);
         let requested = cluster.take_checkpoint_request();

@@ -50,6 +50,8 @@ const INVALID_COMMAND_ID: CommandId = u32::MAX;
 pub const FIRST_NORMAL_OBJECT_ID: Oid = 16384;
 /// `VAR_OID_PREFETCH`: OIDs covered by one `XLOG_NEXTOID` record.
 const VAR_OID_PREFETCH: u32 = 8192;
+/// The lock owner of hot standby's known-assigned xids (no backend).
+pub(crate) const KNOWN_ASSIGNED: u64 = u64::MAX;
 
 /// `TransactionIdPrecedes` for normal xids (modulo-2^32 comparison).
 pub fn xid_precedes(a: TransactionId, b: TransactionId) -> bool {
@@ -84,7 +86,7 @@ pub(crate) struct TransamState {
     /// (`PGPROC.databaseId`, 0: unknown, holds back every horizon).
     // ponytail: never advances within a transaction (stock's does as
     // snapshots are released); READ COMMITTED blocks keep more dead rows.
-    xmins: Vec<(u64, TransactionId, u64, Oid)>,
+    pub(crate) xmins: Vec<(u64, TransactionId, u64, Oid)>,
     /// The last serial given to an `xmins` entry: `(owner, serial)` names
     /// one transaction of the owner (a virtual xid, `VirtualTransactionId`).
     xmin_serial: u64,
@@ -266,6 +268,13 @@ impl Cluster {
     /// the end of WAL, and mark `pg_control` "in production" so a crash is
     /// visible to stock (it then replays our WAL; see `Cluster::shutdown`).
     pub(crate) fn begin_writing(&self) -> Result<()> {
+        if self.in_recovery() {
+            // matches varsup.c GetNewTransactionId
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cannot assign TransactionIds during recovery"
+            ));
+        }
         self.buffers.with_wal(true, |_, _| Ok(()))
     }
 
@@ -612,6 +621,89 @@ impl Cluster {
         self.transam.ended.notify_all();
     }
 
+    /// Hot standby's `RecordKnownAssignedTransactionIds`: xids from
+    /// `*latest + 1` through `xid` may be running on the primary (seen in
+    /// WAL, or assigned before it); each gets a dummy proc array entry
+    /// (owner [`KNOWN_ASSIGNED`]) until its commit or abort is replayed,
+    /// so snapshots, `TransactionIdIsInProgress` and the horizons see
+    /// them. `nextXid` moves past `xid`.
+    // ponytail: KnownAssignedXids as proc array entries, one per xid
+    // (subxids too, no pg_subtrans); a sorted array if replay of many
+    // concurrent transactions gets slow.
+    pub(crate) fn known_assigned_add(&self, latest: &mut TransactionId, xid: TransactionId) {
+        if xid < FIRST_NORMAL_XID || !xid_precedes(*latest, xid) {
+            return;
+        }
+        let mut st = self.transam.lock();
+        let mut x = latest.wrapping_add(1);
+        loop {
+            if x >= FIRST_NORMAL_XID {
+                st.running.push(Proc {
+                    xid: x,
+                    owner: KNOWN_ASSIGNED,
+                    subxids: Vec::new(),
+                    overflowed: false,
+                    prepared: false,
+                    mxact: 0,
+                    db: 0,
+                });
+            }
+            if x == xid {
+                break;
+            }
+            x = x.wrapping_add(1);
+        }
+        crate::xlogrecovery::advance_xid(&mut st.next_xid, xid);
+        *latest = xid;
+    }
+
+    /// `ExpireTreeKnownAssignedTransactionIds`: `xids` ended (replayed
+    /// commit or abort).
+    pub(crate) fn known_assigned_end(&self, xids: &[TransactionId]) {
+        let mut st = self.transam.lock();
+        st.running
+            .retain(|p| p.owner != KNOWN_ASSIGNED || !xids.contains(&p.xid));
+        for &x in xids {
+            if xid_precedes(st.latest_completed, x) {
+                st.latest_completed = x;
+            }
+        }
+        drop(st);
+        self.transam.ended.notify_all();
+    }
+
+    /// `ExpireOldKnownAssignedTransactionIds`: xids before `oldest` (an
+    /// `XLOG_RUNNING_XACTS`' oldest running one) ended without a record
+    /// (a crash on the primary); `None`: all of them (end of recovery).
+    pub(crate) fn known_assigned_expire(&self, oldest: Option<TransactionId>) {
+        let mut st = self.transam.lock();
+        st.running.retain(|p| {
+            p.owner != KNOWN_ASSIGNED || oldest.is_some_and(|o| !xid_precedes(p.xid, o))
+        });
+        drop(st);
+        self.transam.ended.notify_all();
+    }
+
+    /// Replay moved `nextXid` / `nextOid` on.
+    pub(crate) fn set_next_ids(&self, next_xid: u64, next_oid: Oid) {
+        let mut st = self.transam.lock();
+        if next_xid > st.next_xid {
+            st.next_xid = next_xid;
+        }
+        st.next_oid = next_oid;
+        st.oid_count = 0;
+    }
+
+    /// The oldest xmin of the snapshots taken here (hot standby feedback's
+    /// xmin, `GetOldestXmin` of the standby's own backends): `None` if none.
+    pub fn oldest_snapshot_xmin(&self) -> Option<TransactionId> {
+        let st = self.transam.lock();
+        st.xmins
+            .iter()
+            .map(|e| e.1)
+            .reduce(|m, x| if xid_precedes(x, m) { x } else { m })
+    }
+
     /// `MarkAsPrepared` for a restored transaction: a dummy proc array
     /// entry for `xid` held by lock owner `owner`, `nextXid` past its
     /// subxids (`PrescanPreparedTransactions`).
@@ -719,6 +811,10 @@ impl Cluster {
     /// fsync) stops the WAL, so no later checkpoint passes what it lost.
     /// Returns the buffers it wrote (`CheckpointStats.ckpt_bufs_written`).
     pub fn checkpoint(&self) -> Result<u64> {
+        // a standby's CHECKPOINT is a restartpoint
+        if self.in_recovery() {
+            return self.restartpoint(false).map(|()| 0);
+        }
         (self.online_checkpoint()).map_err(|e| self.buffers.stop_wal_on_panic(e))
     }
 
