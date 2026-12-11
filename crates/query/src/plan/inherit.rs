@@ -1911,7 +1911,7 @@ impl Planner<'_, '_> {
                     Plan::SeqScan { cols, .. } => cols.clone(),
                     _ => Vec::new(),
                 };
-                let paths = self.member_paths(rti, c, seq, &child_attnos(c, &target), want)?;
+                let paths = self.member_paths(rti, c, seq, want)?;
                 // a UNION ALL member computes the parent's columns
                 let computed: Vec<Expr> = (cols.iter())
                     .filter(|_| !c.exprs.is_empty())
@@ -2569,14 +2569,12 @@ impl Planner<'_, '_> {
     /// A member table's scan chosen by cost among `seq` and its index
     /// paths, like a plain table's (`set_plain_rel_pathlist` per child);
     /// with `want` (the parent's ORDER BY) all the paths kept for it,
-    /// cheapest total first, with their pathkeys (a foreign member's
-    /// scan fetching `fdw_cols`).
+    /// cheapest total first, with their pathkeys.
     fn member_paths(
         &self,
         rti: usize,
         c: &InhChild,
         seq: Plan,
-        fdw_cols: &[i16],
         want: Option<&super::indxpath::Want>,
     ) -> Result<Vec<(Plan, Vec<super::indxpath::PathKey>)>> {
         // a foreign member: the wrapper's scan sorted on the order too
@@ -2598,7 +2596,7 @@ impl Planner<'_, '_> {
             }
             let mut keys = w.pathkeys.clone();
             keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
-            let sorted = self.foreign_sorted_scan(c.rti, &seq, fdw_cols, &keys);
+            let sorted = self.foreign_sorted_scan(c.rti, &seq, &keys);
             return Ok(std::iter::once((seq, Vec::new()))
                 .chain(sorted.map(|p| (p, keys)))
                 .collect());

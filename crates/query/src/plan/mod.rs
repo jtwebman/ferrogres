@@ -5068,6 +5068,7 @@ fn direct_scan(
                 keys: Vec::new(),
                 lock: "",
                 async_capable: false,
+                attrs: Vec::new(),
             }),
             cost: *cost,
             outer: None,
@@ -5096,6 +5097,7 @@ fn direct_scan(
             keys: Vec::new(),
             lock: "",
             async_capable: false,
+            attrs: Vec::new(),
         })),
     }))
 }
@@ -8202,8 +8204,7 @@ impl Planner<'_, '_> {
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
         // (a UNION ALL appendrel too: its Merge Appends, inh_scan)
         if q.command_type == CmdType::Select
-            && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) && !self.inh.contains_key(rti)
-                || self.union_rel(*rti))
+            && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
             && !q.has_window_funcs
             && (grouped || !q.distinct_clause.is_empty())
         {

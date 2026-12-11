@@ -7057,10 +7057,7 @@ impl Planner<'_, '_> {
         }
         let sorted: Vec<_> = (lists.into_iter())
             .filter_map(|keys| {
-                let Plan::SeqScan { cols, .. } = &paths[0].0 else {
-                    return None;
-                };
-                let plan = self.foreign_sorted_scan(r, &paths[0].0, cols, &keys)?;
+                let plan = self.foreign_sorted_scan(r, &paths[0].0, &keys)?;
                 Some((plan, keys, paths[0].2))
             })
             .collect();
@@ -7069,12 +7066,11 @@ impl Planner<'_, '_> {
 
     /// Foreign scan `plan` of `r` sorted on `keys` by the wrapper
     /// (`add_paths_with_pathkeys_for_rel`'s path for one useful order),
-    /// fetching columns `cols`, if it can.
+    /// if it can.
     pub(super) fn foreign_sorted_scan(
         &self,
         r: usize,
         plan: &Plan,
-        cols: &[i16],
         keys: &[super::indxpath::PathKey],
     ) -> Option<Plan> {
         let cat = self.cat;
@@ -7103,7 +7099,7 @@ impl Planner<'_, '_> {
             cat,
             relid: *relid,
             rti: r,
-            cols,
+            cols: &f.attrs,
             width: 0,
             lock: f.lock,
         };
@@ -9625,6 +9621,7 @@ impl Builder<'_> {
                 keys: Vec::new(),
                 lock: "",
                 async_capable: false,
+                attrs: Vec::new(),
             }),
             cost: (est.startup, est.total, est.rows),
             outer: fr.epq.as_ref().map(|s| Box::new(self.build(&s.0))),

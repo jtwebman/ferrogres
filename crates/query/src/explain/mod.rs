@@ -4196,6 +4196,7 @@ impl<'a> Ex<'a> {
                 keys: Vec::new(),
                 lock: "",
                 async_capable: false,
+                attrs: Vec::new(),
             };
             self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
         }
