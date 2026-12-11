@@ -209,7 +209,11 @@ only":
 
 - **Defaults:** `ssl_groups` is `X25519MLKEM768:SecP256r1MLKEM768` (stock:
   `X25519:prime256v1`) and `ssl_min_protocol_version` is `TLSv1.3` (stock:
-  `TLSv1.2`). Classical groups / TLS 1.2 are startup-check items (see
+  `TLSv1.2`). These are the boot values (SHOW, pg_settings boot_val and
+  reset_val) when the server starts without `ferrogres.allow_classical_crypto`;
+  with the flag on the command line they are stock's (`X25519:prime256v1`,
+  `TLSv1.2`), decided before postgresql.conf is read, so SHOW shows what is
+  offered. Explicit settings are honoured either way. Classical groups / TLS 1.2 are startup-check items (see
   above); with `ferrogres.allow_classical_crypto` they are offered as
   configured (rustls has X25519, P-256, P-384 for TLS 1.2 and 1.3). Clients
   whose TLS library has no ML-KEM (libpq on OpenSSL before 3.5) can't
@@ -263,10 +267,6 @@ only":
   and issuer as DETAIL) for revoked, unknown-issuer, expired and not-yet-valid
   certificates; other rustls verification errors show rustls's name for the
   reason.
-- **`ssl_min_protocol_version` default:** `TLSv1.3`, but with
-  `ferrogres.allow_classical_crypto = on` and no explicit setting the
-  server also offers TLS 1.2 (stock's default), so stock's tests that pin a
-  client to TLS 1.2 work. `SHOW` still says `TLSv1.3` there.
 - **`ssl_crl_dir`** that doesn't exist is no error (OpenSSL looks the
   directory up at verification time).
 - **RSA-PSS keys** (`openssl genpkey -algorithm rsa-pss`, certificates

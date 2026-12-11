@@ -888,6 +888,12 @@ impl Guc {
         };
         self.data_dir = Some(PathBuf::from(&dd));
         self.set_internal("data_directory", &dd, Context::Postmaster, Source::Override);
+        // the flag (command line) decides these boot values before the file is read
+        if self.bool("ferrogres.allow_classical_crypto") {
+            for n in ["ssl_groups", "ssl_min_protocol_version"] {
+                let _ = self.set(n, None, Context::Postmaster, Source::Default, Action::Set);
+            }
+        }
         self.process_config_file(Context::Postmaster)?;
         self.set_internal(
             "timezone_abbreviations",

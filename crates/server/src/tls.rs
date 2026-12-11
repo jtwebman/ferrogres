@@ -388,13 +388,7 @@ mod imp {
                 }
             })
         };
-        let mut min = version("ssl_min_protocol_version")?.unwrap_or(2);
-        // with the classical-crypto flag an unset minimum is stock's TLSv1.2
-        if g.bool("ferrogres.allow_classical_crypto")
-            && g.source("ssl_min_protocol_version") == Some(guc::Source::Default)
-        {
-            min = 2;
-        }
+        let min = version("ssl_min_protocol_version")?.unwrap_or(2);
         let max = version("ssl_max_protocol_version")?.unwrap_or(3);
         if min > max {
             return Err(

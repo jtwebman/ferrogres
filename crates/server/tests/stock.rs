@@ -235,14 +235,7 @@ impl Server {
             .lines()
             .map(|l| {
                 let name = l.split('|').next().unwrap_or("").trim();
-                // ssl_groups, ssl_min_protocol_version: our post-quantum
-                // defaults (DEVIATIONS.md)
-                let masked = [
-                    "num_os_semaphores",
-                    "shared_memory_size",
-                    "ssl_groups",
-                    "ssl_min_protocol_version",
-                ];
+                let masked = ["num_os_semaphores", "shared_memory_size"];
                 if l.contains('|') && masked.contains(&name) {
                     format!("{name} (masked)\n")
                 } else {
