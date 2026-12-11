@@ -371,6 +371,9 @@ impl Decoding {
         let h = |cb, lsn| cb_error(&names, cb, lsn);
         let t = dec::Txn {
             xid: txn.xid,
+            commit_lsn: txn.commit_lsn,
+            origin_id: 0,
+            origin_lsn: 0,
             commit_time: txn.commit_time,
             first_lsn: txn.first_lsn,
             end_lsn: txn.end_lsn,
@@ -590,8 +593,9 @@ fn deform(
 }
 
 /// What the plugin learns of relation `relid`.
-fn relation(cat: &CatalogSnapshot, relid: Oid) -> Option<dec::Relation> {
+pub(crate) fn relation(cat: &CatalogSnapshot, relid: Oid) -> Option<dec::Relation> {
     let r = cat.rel(relid)?;
+    let keys = crate::publicationcmds::identity_key_attrs(cat, r);
     let nsp = |o| {
         cat.namespace(o)
             .map_or(String::new(), |n| n.nspname.clone())
@@ -609,8 +613,14 @@ fn relation(cat: &CatalogSnapshot, relid: Oid) -> Option<dec::Relation> {
                 typ: a.atttypid,
                 typmod: a.atttypmod,
                 dropped: a.attisdropped,
+                key: r.relreplident == b'f' || keys.contains(&a.attnum),
+                generated: a.attgenerated,
+                attnum: a.attnum,
             })
             .collect(),
+        kind: r.relkind,
+        is_partition: r.relispartition,
+        replident: r.relreplident,
     })
 }
 
@@ -667,7 +677,7 @@ fn create_logical(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             .and_then(|d| d.as_ref())
             .is_some_and(|d| d.as_bool())
     };
-    let at = create_logical_slot(cx.io, &name, &plugin, (flag(2), flag(3), flag(4)))?;
+    let (at, _) = create_logical_slot(cx.io, &name, &plugin, (flag(2), flag(3), flag(4)))?;
     Ok(Box::new(std::iter::once(Ok(vec![
         Some(Datum::from_bytes(types::name_padded(&name))),
         lsn(at),
@@ -683,7 +693,7 @@ pub fn create_logical_slot(
     name: &str,
     plugin: &str,
     (temporary, two_phase, failover): (bool, bool, bool),
-) -> Result<Lsn> {
+) -> Result<(Lsn, storage::xact::Snapshot)> {
     let env = io.env.ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
@@ -739,7 +749,12 @@ pub fn create_logical_slot(
 /// `DecodingContextFindStartpoint`: log a running-transactions record
 /// and decode from it until the snapshot is consistent; the slot then
 /// restarts at that record and starts sending at the consistent point.
-fn find_start_point(io: &IoCx, c: &storage::Cluster, name: &str, pid: i32) -> Result<Lsn> {
+fn find_start_point(
+    io: &IoCx,
+    c: &storage::Cluster,
+    name: &str,
+    pid: i32,
+) -> Result<(Lsn, storage::xact::Snapshot)> {
     let (start, end, xmin) = c.log_standby_snapshot()?;
     c.flush_wal(end)?;
     let slot = c.slots.acquire(name, pid)?;
@@ -768,7 +783,16 @@ fn find_start_point(io: &IoCx, c: &storage::Cluster, name: &str, pid: i32) -> Re
                 Some((start, d.dec.catalog_xmin(), state)),
                 true,
             )?;
-            return Ok(at);
+            let (xmin, xmax, xip) = d.dec.initial_snapshot();
+            let snap = storage::xact::Snapshot {
+                xmin,
+                xmax,
+                xip,
+                subxip: Vec::new(),
+                suboverflowed: false,
+                curcid: 0,
+            };
+            return Ok((at, snap));
         }
         // XLOG_RUNNING_XACTS again later, once some have ended
         std::thread::sleep(std::time::Duration::from_millis(10));

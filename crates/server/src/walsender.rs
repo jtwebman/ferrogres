@@ -654,7 +654,12 @@ fn exec_command<S: Read + Write>(
             let r = start_logical(c, s, sess, &slot, start, &options);
             s.cluster.slots.release(&slot, s.pid);
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
-            return r;
+            match r? {
+                Flow::Exit => return Ok(Flow::Exit),
+                Flow::Continue => {}
+            }
+            // "dupe, but necessary per libpqrcv_endstreaming"
+            "START_REPLICATION"
         }
         Command::StartReplication {
             slot,
@@ -817,13 +822,38 @@ fn create_logical<S: Read + Write>(
             ));
         }
         "export" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'export')")),
-        "use" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')")),
+        "use" => {
+            let what = "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')";
+            let fail = |m: &'static str| {
+                Err(errors::PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::INTERNAL_ERROR,
+                    m,
+                    errors::args![what],
+                ))
+            };
+            if sess.guc.enum_str("transaction_isolation") != "repeatable read" {
+                return fail("%s must be called in REPEATABLE READ isolation mode transaction");
+            }
+            if !sess.guc.bool("transaction_read_only") {
+                return fail("%s must be called in a read-only transaction");
+            }
+            if sess.xact.snapshot_set() {
+                return fail("%s must be called before any query");
+            }
+            if sess.xact.is_sub() {
+                return fail("%s must not be called in a subtransaction");
+            }
+        }
         _ => {}
     }
     let flags = (temporary, o.two_phase, o.failover);
-    let at = in_xact(sess, |io| {
+    let (at, snap) = in_xact(sess, |io| {
         query::exec::logicalfuncs::create_logical_slot(io, name, plugin, flags)
     })?;
+    if o.snapshot.as_deref() == Some("use") {
+        sess.xact.import_snapshot(snap)?;
+    }
     send_row(
         c,
         &[

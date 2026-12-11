@@ -1766,6 +1766,20 @@ impl Transaction {
         self.snapshot_data(true)
     }
 
+    /// `RestoreTransactionSnapshot`: take `s` as the transaction's
+    /// snapshot, our xmin held at its xmin.
+    pub fn import_snapshot(&self, s: &Snapshot) {
+        let mut st = self.cluster.transam.lock();
+        st.xmins.retain(|e| e.0 != self.lock_owner);
+        st.visible_mxacts.retain(|e| e.0 != self.lock_owner);
+        st.xmin_serial += 1;
+        let serial = st.xmin_serial;
+        st.xmins
+            .push((self.lock_owner, s.xmin, serial, self.db.get()));
+        let m = self.cluster.multixact.counters().next;
+        st.visible_mxacts.push((self.lock_owner, m));
+    }
+
     /// A snapshot that doesn't set our xmin: for the utility statements
     /// stock runs without one (pquery.c `PlannedStmtRequiresSnapshot`:
     /// LOCK, SET CONSTRAINTS, ...), which read no table data with it.

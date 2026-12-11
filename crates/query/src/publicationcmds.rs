@@ -315,7 +315,7 @@ pub(crate) fn table_publishable_in(cat: &CatalogSnapshot, relid: Oid, p: &PgPubl
 
 /// The columns of the REPLICA IDENTITY index
 /// (`RelationGetIndexAttrBitmap(INDEX_ATTR_BITMAP_IDENTITY_KEY)`).
-fn identity_key_attrs(cat: &CatalogSnapshot, rel: &PgClass) -> BTreeSet<i16> {
+pub(crate) fn identity_key_attrs(cat: &CatalogSnapshot, rel: &PgClass) -> BTreeSet<i16> {
     let idx = cat.indexes_of(rel.oid).find(|i| match rel.relreplident {
         b'd' => i.indisprimary && i.indisvalid && i.indimmediate,
         b'i' => i.indisreplident && i.indisvalid && i.indimmediate && i.indislive,

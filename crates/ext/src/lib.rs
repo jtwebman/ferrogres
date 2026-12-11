@@ -1082,6 +1082,41 @@ pub trait Cx {
         Err(needs_session())
     }
 
+    // Logical decoding (output plugins), with the catalogs of the change.
+
+    /// What publications `names` publish of relation `relid` (pgoutput.c
+    /// `get_rel_sync_entry`); publications that don't exist are skipped.
+    /// Errors as stock for publications with different column lists.
+    fn published(&self, _names: &[String], _relid: Oid) -> Result<decoding::Published> {
+        Err(needs_session())
+    }
+
+    /// Does `row` (relation `relid`'s columns, dropped ones included) pass
+    /// any of the row filters `filters` (`prqual`s; a NULL result fails)?
+    fn row_filter(
+        &self,
+        _relid: Oid,
+        _filters: &[String],
+        _row: &[decoding::Value],
+    ) -> Result<bool> {
+        Err(needs_session())
+    }
+
+    /// Relation `relid` as decoding describes it (`RelationIdGetRelation`).
+    fn decoding_relation(&self, _relid: Oid) -> Result<decoding::Relation> {
+        Err(needs_session())
+    }
+
+    /// `typsend` of `d` (`None`: type `typ` has no binary output).
+    fn type_send(&self, _typ: Oid, _d: &Datum) -> Result<Option<Vec<u8>>> {
+        Err(needs_session())
+    }
+
+    /// `replorigin_by_oid`: replication origin `id`'s name.
+    fn origin_name(&self, _id: u16) -> Result<Option<String>> {
+        Err(needs_session())
+    }
+
     // The query runner (SPI).
 
     /// `SPI_execute_with_args`: run `sql` (one or more statements; the

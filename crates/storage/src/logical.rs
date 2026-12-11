@@ -756,6 +756,29 @@ impl Decoder {
         self.builder.serialize()
     }
 
+    /// `SnapBuildInitialSnapshot`: an MVCC snapshot that sees exactly the
+    /// transactions that committed before the consistent point (later ones
+    /// are decoded): `(xmin, xmax, xip)`.
+    pub fn initial_snapshot(&self) -> (TransactionId, TransactionId, Vec<TransactionId>) {
+        let b = &self.builder;
+        let mut xmax = b.xmin;
+        for &(x, _) in &b.committed {
+            if !precedes(x, xmax) {
+                xmax = x.wrapping_add(1).max(3);
+            }
+        }
+        let committed: HashSet<TransactionId> = b.committed.iter().map(|c| c.0).collect();
+        let mut xip = Vec::new();
+        let mut x = b.xmin;
+        while precedes(x, xmax) {
+            if !committed.contains(&x) {
+                xip.push(x);
+            }
+            x = x.wrapping_add(1).max(3);
+        }
+        (b.xmin, xmax, xip)
+    }
+
     /// The catalog horizon decoding from here needs.
     pub fn catalog_xmin(&self) -> TransactionId {
         self.builder.xmin

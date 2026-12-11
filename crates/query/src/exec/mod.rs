@@ -18,6 +18,7 @@ pub mod instr;
 pub mod jsonfuncs;
 pub mod lofuncs;
 pub mod logicalfuncs;
+pub mod logicalrep;
 mod memoize;
 mod mergejoin;
 pub mod modify;
