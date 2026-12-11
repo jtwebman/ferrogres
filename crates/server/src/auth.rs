@@ -6,7 +6,7 @@
 // crypt.rs).
 
 use crate::Shared;
-use crate::session::{Conn, log};
+use crate::session::Conn;
 use catalog::CatalogSnapshot;
 use errors::{Msg, PgError, Severity, args, report, sqlstate};
 use query::hba::{HbaLine, Method};
@@ -39,8 +39,9 @@ pub fn log_connections(s: &str) -> u32 {
     flags
 }
 
-fn log_line(m: PgError) {
-    log(&m);
+/// Logs `m` for a thread with no session of its own (the postmaster's).
+fn shared_log(shared: &Shared, m: PgError) {
+    shared.logger.log_as("postmaster", &m);
 }
 
 /// The client side of a connection.
@@ -276,7 +277,7 @@ pub fn client_authentication<S: Read + Write>(
         }
     }
     if a.log_auth && a.out.authn_id.is_none() {
-        log_line(report!(
+        a.log_line(report!(
             Log,
             sqlstate::SUCCESSFUL_COMPLETION,
             "connection authenticated: user=\"%s\" method=%s (%s:%d)",
@@ -291,6 +292,10 @@ pub fn client_authentication<S: Read + Write>(
 }
 
 impl<S: Read + Write> Auth<'_, S> {
+    fn log_line(&self, m: PgError) {
+        self.c.log.log(&m);
+    }
+
     /// `auth_failed`: the FATAL goes to the client; the log also gets the
     /// detail and the matched line.
     fn failed(&mut self, detail: Option<String>) {
@@ -348,7 +353,7 @@ impl<S: Read + Write> Auth<'_, S> {
             None => matched,
         };
         // errdetail_log: the log only
-        log(&e.clone().detail("%s", args![detail]));
+        self.c.log.log(&e.clone().detail("%s", args![detail]));
         e.severity = Severity::Fatal;
         if self.c.proto >> 16 < 3 {
             wire::encode_error_v2(&e, &mut self.c.out);
@@ -363,7 +368,7 @@ impl<S: Read + Write> Auth<'_, S> {
     fn set_authn_id(&mut self, id: &str) {
         self.out.authn_id = Some(id.to_string());
         if self.log_auth {
-            log_line(report!(
+            self.log_line(report!(
                 Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "connection authenticated: identity=\"%s\" method=%s (%s:%d)",
@@ -388,9 +393,10 @@ impl<S: Read + Write> Auth<'_, S> {
             Ok(Some(t)) => return Err(protocol(what, args![t as i32])),
             _ => return Err(Status::Eof),
         }
+        let log = self.c.log.clone();
         wire::read_body(&mut self.c.r, max).map_err(|e| match e {
             wire::Error::Comm(e) => {
-                log(&e);
+                log.log(&e);
                 Status::Eof
             }
             _ => Status::Eof,
@@ -556,7 +562,7 @@ impl<S: Read + Write> Auth<'_, S> {
     fn md5(&mut self, shadow: Option<&str>, detail: Option<String>) -> Status {
         let mut salt = [0u8; 4];
         if types::uuid::strong_random(&mut salt).is_err() {
-            log_line(report!(
+            self.log_line(report!(
                 Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "could not generate random MD5 salt"
@@ -742,7 +748,7 @@ impl<S: Read + Write> Auth<'_, S> {
             peer.cn.clone()
         };
         let Some(name) = name.filter(|n| !n.is_empty()) else {
-            log_line(report!(
+            self.log_line(report!(
                 Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "certificate authentication failed for user \"%s\": client certificate contains no user name",
@@ -765,12 +771,12 @@ impl<S: Read + Write> Auth<'_, S> {
             is_member,
             &mut msgs,
         );
-        msgs.iter().for_each(log);
+        msgs.iter().for_each(|m| self.c.log.log(m));
         if ok {
             return Status::Ok;
         }
         if self.hba.method != Method::Cert {
-            log_line(if self.hba.clientname_dn {
+            self.log_line(if self.hba.clientname_dn {
                 report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
@@ -794,7 +800,7 @@ impl<S: Read + Write> Auth<'_, S> {
         let uid = match crate::peer::peer_uid(self.port.fd) {
             Ok(u) => u,
             Err(e) => {
-                log_line(report!(
+                self.log_line(report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "could not get peer credentials: %m",
@@ -806,7 +812,7 @@ impl<S: Read + Write> Auth<'_, S> {
         let name = match crate::peer::user_name(uid) {
             Ok(Some(n)) => n,
             Ok(None) => {
-                log_line(report!(
+                self.log_line(report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "local user with ID %ld does not exist",
@@ -815,7 +821,7 @@ impl<S: Read + Write> Auth<'_, S> {
                 return Status::Error(None);
             }
             Err(e) => {
-                log_line(report!(
+                self.log_line(report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "could not look up local user ID %ld: %m",
@@ -836,7 +842,7 @@ impl<S: Read + Write> Auth<'_, S> {
             is_member,
             &mut msgs,
         );
-        msgs.iter().for_each(log);
+        msgs.iter().for_each(|m| self.c.log.log(m));
         if ok { Status::Ok } else { Status::Error(None) }
     }
 }
@@ -1076,21 +1082,24 @@ pub fn log_receipt(shared: &Shared, client: Option<SocketAddr>) {
     if log_connections(shared.guc().str("log_connections")) & LOG_RECEIPT == 0 {
         return;
     }
-    log_line(match client {
-        Some(a) => report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "connection received: host=%s port=%s",
-            a.ip().to_string(),
-            a.port().to_string()
-        ),
-        None => report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "connection received: host=%s",
-            "[local]"
-        ),
-    });
+    shared_log(
+        shared,
+        match client {
+            Some(a) => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "connection received: host=%s port=%s",
+                a.ip().to_string(),
+                a.port().to_string()
+            ),
+            None => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "connection received: host=%s",
+                "[local]"
+            ),
+        },
+    );
 }
 
 /// `connection authorized` (log_connections authorization).
@@ -1108,7 +1117,10 @@ pub fn log_authorized(shared: &Shared, user: &str, db: &str, application_name: O
     if let Some(a) = application_name {
         m += &detail_text(" application_name=%s", args![a]);
     }
-    log_line(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", m));
+    shared_log(
+        shared,
+        report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", m),
+    );
 }
 
 /// The pg_hba.conf lines refused without `ferrogres.allow_classical_crypto`

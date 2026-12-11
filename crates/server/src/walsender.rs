@@ -15,7 +15,7 @@
 
 use crate::Shared;
 use crate::repl_gram::{self, Command, OptVal};
-use crate::session::{Conn, log};
+use crate::session::Conn;
 use errors::{PgError, Severity, error, report, sqlstate};
 use guc::Guc;
 use std::collections::VecDeque;
@@ -122,6 +122,7 @@ pub(crate) fn run<S: Read + Write>(
     options: &[(String, String)],
     client: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
+    c.log.with(|x| x.backend = "walsender");
     let fatal = |c: &mut Conn<S>, e: PgError| {
         let mut e = e;
         e.severity = Severity::Fatal;
@@ -300,7 +301,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, s: &mut Sender) -> io::Result<
 }
 
 fn error_reply<S: Read + Write>(c: &mut Conn<S>, e: &PgError) {
-    log(e);
+    c.log.log(e);
     c.send(B::from_error(e));
 }
 
@@ -344,7 +345,7 @@ fn exec_command<S: Read + Write>(
         b.state_change = now;
     });
     if s.guc.bool("log_replication_commands") {
-        log(&report!(
+        c.log.log(&report!(
             Log,
             sqlstate::SUCCESSFUL_COMPLETION,
             "received replication command: %s",
@@ -772,7 +773,7 @@ fn stream_loop<S: Read + Write>(
         let timeout = s.guc.int("wal_sender_timeout") as i64 * 1000;
         // WalSndCheckTimeOut
         if timeout > 0 && st.last_reply > 0 && st.last_processing >= st.last_reply + timeout {
-            log(&report!(
+            c.log.log(&report!(
                 Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "terminating walsender process due to replication timeout"
@@ -884,8 +885,9 @@ fn process_replies<S: Read + Write>(
 ) -> Result<bool, PgError> {
     st.last_processing = types::datetime::current_timestamp();
     let mut received = false;
+    let log = c.log.clone();
     let eof = || {
-        log(&report!(
+        log.log(&report!(
             Log,
             sqlstate::PROTOCOL_VIOLATION,
             "unexpected EOF on standby connection"
@@ -952,7 +954,7 @@ fn standby_message<S: Read + Write>(
             let (Some(write), Some(flush), Some(apply), Some(time)) =
                 (be64(d, 1), be64(d, 9), be64(d, 17), be64(d, 25))
             else {
-                return bad_message(d[0]);
+                return bad_message(&c.log, d[0]);
             };
             let reply_requested = d.get(33).is_some_and(|&b| b != 0);
             let now = types::datetime::current_timestamp();
@@ -990,7 +992,7 @@ fn standby_message<S: Read + Write>(
             let (Some(time), Some(xmin), Some(catalog_xmin)) =
                 (be64(d, 1), be32(d, 9), be32(d, 17))
             else {
-                return bad_message(d[0]);
+                return bad_message(&c.log, d[0]);
             };
             // ponytail: no TransactionIdInRecentPast check
             let normal = |x: u32| x >= 3;
@@ -1019,13 +1021,13 @@ fn standby_message<S: Read + Write>(
         // PrimaryStatusRequest: only logical replication's conflict
         // detection asks; nothing to report without it.
         Some(b'p') => true,
-        Some(&t) => bad_message(t),
-        None => bad_message(0),
+        Some(&t) => bad_message(&c.log, t),
+        None => bad_message(&c.log, 0),
     }
 }
 
-fn bad_message(t: u8) -> bool {
-    log(&report!(
+fn bad_message(log: &crate::elog::Log, t: u8) -> bool {
+    log.log(&report!(
         Log,
         sqlstate::PROTOCOL_VIOLATION,
         "unexpected message type \"%c\"",

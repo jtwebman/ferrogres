@@ -603,6 +603,9 @@ impl Session {
     /// lets through. Err: one has no equivalent in the client encoding (the
     /// rest are dropped, as the statement fails).
     pub fn send_notices(&mut self, out: &mut Vec<u8>) -> Result<(), PgError> {
+        for e in self.xact.take_log() {
+            self.log.log(&e);
+        }
         let min = self.min_messages();
         let cat = self.client_catalog();
         let conv = self.conv();
@@ -617,14 +620,12 @@ impl Session {
             // an autovacuum worker has no client: its WARNINGs and LOGs
             // (log_min_messages' default) go to the server log
             if self.query.autovacuum {
-                if matches!(n.severity, Severity::Log | Severity::Warning) {
-                    crate::session::log(&n);
-                }
+                self.log.log(&n);
             } else {
-                // is_log_level_output (log_min_messages = warning): LOGs
-                // go to the server log too
-                if n.severity == Severity::Log {
-                    crate::session::log(&n);
+                // is_log_level_output: what reaches log_min_messages
+                // also goes to the server log
+                if n.severity != Severity::Info {
+                    self.log.log(&n);
                 }
                 if n.severity >= min || n.severity == Severity::Info {
                     conv.notice(&n, cat.as_deref())?.encode(out);
@@ -653,6 +654,9 @@ impl Session {
         if let Err(e2) = self.send_notices(out) {
             e = e2;
         }
+        // EmitErrorReport: the server log (with the statement) as well
+        crate::session::refresh_log(self, false);
+        self.log.log(&e);
         (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
         self.xact_started = false;
@@ -792,7 +796,7 @@ impl Session {
         Ok(())
     }
 
-    fn lexer_options(&self) -> LexerOptions {
+    pub(crate) fn lexer_options(&self) -> LexerOptions {
         LexerOptions {
             backslash_quote: match self.guc.enum_str("backslash_quote") {
                 "on" => BackslashQuote::On,
@@ -826,7 +830,7 @@ impl Session {
     }
 
     /// `pg_parse_query`; notices raised while parsing are queued.
-    fn parse(&mut self, sql: &str) -> Result<Vec<RawStmt>, PgError> {
+    pub(crate) fn parse(&mut self, sql: &str) -> Result<Vec<RawStmt>, PgError> {
         let opts = self.lexer_options();
         parser::raw_parser(sql, opts, &mut self.notices)
     }
@@ -1435,7 +1439,7 @@ impl Session {
             self.finish_xact_command()
         })();
         if let Err(e) = r {
-            crate::session::log(&e);
+            self.log.log(&e);
             self.xact.abort_out_of_any(&mut self.guc);
         }
         self.disarm_all();
@@ -2040,7 +2044,7 @@ impl Session {
         self.portals.get_mut(name)
     }
 
-    fn prepared(&self, name: &[u8]) -> Result<Prepared, PgError> {
+    pub(crate) fn prepared(&self, name: &[u8]) -> Result<Prepared, PgError> {
         let found = if name.is_empty() {
             self.prepared.get(name).cloned()
         } else {
