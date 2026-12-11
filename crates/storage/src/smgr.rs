@@ -94,6 +94,7 @@ pub fn tablespace_path(spc: Oid) -> String {
 pub fn file_error(e: &io::Error) -> (errors::SqlState, String) {
     let code = match e.kind() {
         io::ErrorKind::NotFound => sqlstate::UNDEFINED_FILE,
+        io::ErrorKind::StorageFull => sqlstate::DISK_FULL,
         io::ErrorKind::PermissionDenied => sqlstate::INSUFFICIENT_PRIVILEGE,
         _ => sqlstate::IO_ERROR,
     };
@@ -111,6 +112,12 @@ fn open_error(path: &str, e: &io::Error) -> PgError {
     error!(code, "could not open file \"%s\": %m", path, m)
 }
 
+/// md.c `mdextend`/`mdzeroextend`'s failure.
+fn extend_error(path: &str, e: &io::Error) -> PgError {
+    let (code, m) = file_error(e);
+    error!(code, "could not extend file \"%s\": %m", path, m).hint("Check free disk space.", vec![])
+}
+
 fn write_error(path: &str, e: &io::Error) -> PgError {
     let (code, m) = file_error(e);
     error!(code, "could not write to file \"%s\": %m", path, m)
@@ -124,7 +131,8 @@ fn fsync_error(path: &str, e: &io::Error) -> PgError {
     report!(Panic, code, "could not fsync file \"%s\": %m", path, m)
 }
 
-/// `max_files_per_process`: how many files [`Smgr`] keeps open.
+/// `max_files_per_process`'s default: how many files [`Smgr`] keeps
+/// open ([`Smgr::set_max_files`]).
 const MAX_FILES: usize = 1000;
 
 /// Files kept open for reuse, by path (fd.c's VFD cache, which md.c's
@@ -135,6 +143,8 @@ const MAX_FILES: usize = 1000;
 struct Fds {
     files: HashMap<String, (Arc<File>, u64)>,
     clock: u64,
+    /// At most this many kept open.
+    max: usize,
 }
 
 impl Fds {
@@ -168,6 +178,8 @@ pub struct Smgr {
     fds: Arc<Mutex<Fds>>,
     /// Tests' fault injection ([`Smgr::fail_once`]).
     fault: Arc<Mutex<Option<(String, bool)>>>,
+    /// Tests' disk full ([`Smgr::disk_full_while`]).
+    full_switch: Arc<std::sync::OnceLock<PathBuf>>,
     /// [`Smgr::stop`] was called.
     stopped: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -176,10 +188,40 @@ impl Smgr {
     pub fn new(root: impl Into<PathBuf>) -> Smgr {
         Smgr {
             root: root.into(),
-            fds: Arc::default(),
+            fds: Arc::new(Mutex::new(Fds {
+                max: MAX_FILES,
+                ..Default::default()
+            })),
             fault: Arc::default(),
+            full_switch: Arc::default(),
             stopped: Arc::default(),
         }
+    }
+
+    /// `max_files_per_process`: keep at most `n` files open.
+    pub fn set_max_files(&self, n: usize) {
+        let mut fds = self.fds();
+        fds.max = n.max(1);
+        while fds.files.len() > fds.max && fds.release_lru() {}
+    }
+
+    /// Tests: while file `switch` exists, writes that need new disk space
+    /// (growing a file, a new file) fail with ENOSPC, as on a full disk;
+    /// overwriting allocated bytes still works.
+    pub fn disk_full_while(&self, switch: PathBuf) {
+        let _ = self.full_switch.set(switch);
+    }
+
+    /// ENOSPC if the disk-full switch is on and writing up to `end` would
+    /// grow `f` (no file: a new one).
+    fn space_for(&self, f: Option<&File>, end: u64) -> io::Result<()> {
+        if !self.full_switch.get().is_some_and(|p| p.exists()) {
+            return Ok(());
+        }
+        if f.is_none_or(|f| f.metadata().is_ok_and(|m| m.len() < end)) {
+            return Err(io::Error::from_raw_os_error(28)); // ENOSPC
+        }
+        Ok(())
     }
 
     /// No more writes, fsyncs or new files through this `Smgr` or its
@@ -244,7 +286,7 @@ impl Smgr {
                 r => break Arc::new(r?),
             }
         };
-        while fds.files.len() >= MAX_FILES && fds.release_lru() {}
+        while fds.files.len() >= fds.max && fds.release_lru() {}
         fds.files.insert(path.to_string(), (f.clone(), now));
         Ok(f)
     }
@@ -297,22 +339,46 @@ impl Smgr {
     /// Write `buf` to `path` at `offset`, creating the file (not its
     /// directory) if missing. Not synced; see [`Smgr::sync`].
     pub fn write_at(&self, path: &str, offset: u64, buf: &[u8]) -> Result<()> {
-        let f = self.file(path, true).map_err(|e| open_error(path, &e))?;
-        (self.injected(path, false))
-            .and_then(|()| f.write_all_at(buf, offset))
-            .map_err(|e| write_error(path, &e))
+        self.file(path, true).map_err(|e| open_error(path, &e))?;
+        (self.try_write_at(path, offset, buf)).map_err(|e| write_error(path, &e))
     }
 
-    /// Make the file at `path` at least `len` bytes (new bytes read as zeros).
+    /// [`Smgr::write_at`] leaving the wording of an error to the caller.
+    pub fn try_write_at(&self, path: &str, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let f = self.file(path, true)?;
+        self.injected(path, false)?;
+        self.space_for(Some(&f), offset + buf.len() as u64)?;
+        f.write_all_at(buf, offset)
+    }
+
+    /// Make the file at `path` at least `len` bytes by writing zeros, so
+    /// the space is really allocated (xlog.c `XLogFileInitInternal` with
+    /// `wal_init_zero`): a full disk fails here, not in a later write. On
+    /// failure a file this call created is removed, to give the space back.
+    // ponytail: always zero-filled; wal_init_zero = off isn't honoured.
     pub fn extend_file(&self, path: &str, len: u64) -> Result<()> {
         self.injected("", false)
             .map_err(|e| write_error(path, &e))?;
         let f = self.file(path, true).map_err(|e| open_error(path, &e))?;
         let cur = f.metadata().map_err(|e| open_error(path, &e))?.len();
-        if cur < len {
-            f.set_len(len).map_err(|e| write_error(path, &e))?;
-        }
-        Ok(())
+        let zeros = vec![0u8; 64 * 1024];
+        let mut at = cur;
+        let r = (|| {
+            while at < len {
+                let n = (len - at).min(zeros.len() as u64);
+                self.space_for(Some(&f), at + n)?;
+                f.write_all_at(&zeros[..n as usize], at)?;
+                at += n;
+            }
+            Ok(())
+        })();
+        r.map_err(|e: io::Error| {
+            if cur == 0 {
+                self.fds().forget(path);
+                let _ = std::fs::remove_file(self.root.join(path));
+            }
+            write_error(path, &e)
+        })
     }
 
     /// Replace the small file `path` by `buf`, crash-safely: write and
@@ -320,7 +386,9 @@ impl Smgr {
     pub fn replace_file(&self, tmp: &str, path: &str, buf: &[u8]) -> Result<()> {
         self.injected("", false).map_err(|e| write_error(tmp, &e))?;
         let f = File::create(self.root.join(tmp)).map_err(|e| open_error(tmp, &e))?;
-        (&f).write_all(buf).map_err(|e| write_error(tmp, &e))?;
+        (self.space_for(None, 0))
+            .and_then(|()| (&f).write_all(buf))
+            .map_err(|e| write_error(tmp, &e))?;
         crate::fsync::fsync_file(&f).map_err(|e| fsync_error(tmp, &e))?;
         let mut fds = self.fds();
         fds.forget(tmp);
@@ -750,7 +818,27 @@ impl Smgr {
     ) -> Result<()> {
         let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
         let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
-        self.write_at(&path, offset, buf)
+        self.write_at(&path, offset, buf).map_err(|e| {
+            // only a block past the end needs new space (mdextend)
+            if e.code == sqlstate::DISK_FULL {
+                extend_error(&path, &io::Error::from_raw_os_error(28))
+            } else {
+                e
+            }
+        })
+    }
+
+    /// Writes a zero block at `blkno`, the fork's new end, before the
+    /// buffer for it is handed out (`smgrzeroextend`), so a full disk is
+    /// an ERROR here rather than a failed write at checkpoint.
+    pub fn zero_extend(&self, rel: &RelFileLocator, fork: Fork, blkno: u32) -> Result<()> {
+        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
+        let f = self.file(&path, true).map_err(|e| open_error(&path, &e))?;
+        (self.injected(&path, false))
+            .and_then(|()| self.space_for(Some(&f), offset + BLCKSZ as u64))
+            .and_then(|()| f.write_all_at(&[0; BLCKSZ], offset))
+            .map_err(|e| extend_error(&path, &e))
     }
 
     /// `fsync` every segment of a fork.

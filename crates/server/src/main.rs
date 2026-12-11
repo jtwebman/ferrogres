@@ -98,6 +98,8 @@ pub struct Shared {
     /// Free proc numbers (`ProcGlobal->freeProcs`: taken from the front,
     /// given back at the end), which name temp namespaces `pg_temp_N`.
     pub procs: Mutex<std::collections::VecDeque<u32>>,
+    /// Connection threads alive (pmchild.c's B_BACKEND slots in use).
+    pub children: std::sync::atomic::AtomicUsize,
     /// Held by a checkpoint; `true` once shut down (no more checkpoints).
     pub checkpointing: Mutex<bool>,
     /// Held by an archiver pass (the thread's, or shutdown's last one).
@@ -527,6 +529,7 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new((1 << 22) + std::process::id() as i32),
         procs: Mutex::new(procs),
+        children: Default::default(),
         db: RwLock::new(catalogs),
         crashed: AtomicBool::new(false),
         checkpointing: Mutex::new(false),
@@ -894,6 +897,11 @@ fn startup(
         None => Cluster::startup(data_dir, wal, nbuffers, &mut |m| log(&m))?,
     });
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    // ponytail: the fd cache is per process, not per session; set after
+    // recovery, which runs with the default
+    cluster
+        .smgr
+        .set_max_files(guc.int("max_files_per_process") as usize);
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
     if recovery.is_none() {
         cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
@@ -977,6 +985,16 @@ fn test_faults(c: &Cluster) {
     if let Ok(path) = std::env::var("FERROGRES_TEST_FAIL_FSYNC") {
         c.smgr.fail_once(&path, true);
     }
+    test_disk_full(c);
+}
+
+/// `FERROGRES_TEST_DISK_FULL=<file>`: while that file exists the disk
+/// is full ([`storage::Smgr::disk_full_while`]). Applies once startup
+/// (and its recovery) is done, again after a crash restart.
+fn test_disk_full(c: &Cluster) {
+    if let Some(p) = std::env::var_os("FERROGRES_TEST_DISK_FULL") {
+        c.smgr.disk_full_while(p.into());
+    }
 }
 
 /// The postmaster's crash cycle (postmaster.c HandleChildCrash, then
@@ -1033,6 +1051,7 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
         }
     };
     drop(old);
+    test_disk_full(&new.cluster);
     *shared.db.write().unwrap_or_else(|e| e.into_inner()) = new;
     shared.crashed.store(false, Ordering::SeqCst);
     lock.set_status("ready   ");

@@ -198,6 +198,7 @@ impl LocalBuffers {
         stats: &mut LocalCounters,
         tag: Tag,
     ) -> Result<&mut [u8; BLCKSZ]> {
+        smgr.zero_extend(&tag.0, tag.1, tag.2)?;
         let (i, _) = self.alloc(smgr, checksums, stats, tag, false)?;
         stats.extends += 1;
         let b = &mut self.bufs[i];

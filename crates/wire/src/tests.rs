@@ -567,8 +567,10 @@ fn error_response_fields() {
     );
 }
 
-/// Truncations, byte flips and random bytes never panic (cheap stand-in for
-/// a fuzzer; no fuzz target needed while the crate stays safe Rust).
+/// Truncations, mutations and random bytes never panic, and a stream of
+/// them always ends (deterministic stand-in for a fuzzer: no cargo-fuzz
+/// here, and the crate is safe Rust). Covers the pre-auth trust boundary:
+/// startup packets, SSL/GSS/cancel requests, password and SASL messages.
 #[test]
 fn garbage_never_panics() {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -594,13 +596,31 @@ fn garbage_never_panics() {
         s.encode(&mut b);
         inputs.push(b);
     }
+    for (mech, data) in [
+        (&b"SCRAM-SHA-256"[..], Some(&b"n,,n=,r=abcdef"[..])),
+        (b"SCRAM-SHA-256-PLUS", None),
+    ] {
+        let mut b = Vec::new();
+        SaslInitialResponse {
+            mechanism: mech.to_vec(),
+            data: data.map(<[u8]>::to_vec),
+        }
+        .to_message()
+        .encode(&mut b);
+        inputs.push(b);
+    }
     for _ in 0..200 {
         inputs.push((0..rand() % 64).map(|_| rand() as u8).collect());
     }
+    // A startup packet, then the messages a client sends before
+    // ReadyForQuery, as one stream.
+    let mut stream = Vec::new();
+    startup_samples()[0].encode(&mut stream);
+    FrontendMessage::password(b"secret").encode(&mut stream);
+    FrontendMessage::Query(b("select 1")).encode(&mut stream);
+    inputs.push(stream);
     let poke = |bytes: &[u8]| {
-        let _ = read_frontend(&mut &bytes[..]);
         let _ = read_backend(&mut &bytes[..]);
-        let _ = read_startup(&mut &bytes[..]);
         if let Some((&tag, body)) = bytes.split_first() {
             let _ = FrontendMessage::decode(tag, body);
             let _ = BackendMessage::decode(tag, body);
@@ -608,16 +628,56 @@ fn garbage_never_panics() {
         let _ = Startup::decode(bytes);
         let _ = password(bytes);
         let _ = SaslInitialResponse::decode(bytes);
+        let _ = check_protocol_version(bytes.iter().fold(0, |a, &x| a << 8 | u32::from(x)));
+        // As a connection reads: startup packets until a StartupMessage,
+        // then frontend messages until an error; each read consumes bytes.
+        let mut r = bytes;
+        loop {
+            let before = r.len();
+            match read_startup(&mut r) {
+                Ok(Startup::Message { .. }) => break,
+                Ok(_) => assert!(r.len() < before),
+                Err(_) => return,
+            }
+        }
+        loop {
+            let before = r.len();
+            match read_frontend(&mut r) {
+                Ok(_) => assert!(r.len() < before),
+                Err(_) => return,
+            }
+        }
     };
     for input in &inputs {
         for n in 0..=input.len() {
             poke(&input[..n]);
         }
-        for _ in 0..50 {
+        for _ in 0..300 {
             let mut x = input.clone();
-            if !x.is_empty() {
-                let i = rand() as usize % x.len();
-                x[i] = rand() as u8;
+            // 1-4 mutations: byte flip, insert, delete, length-word smash,
+            // splice from another input.
+            for _ in 0..1 + rand() % 4 {
+                let i = if x.is_empty() {
+                    0
+                } else {
+                    rand() as usize % x.len()
+                };
+                match rand() % 5 {
+                    0 if !x.is_empty() => x[i] = rand() as u8,
+                    1 => x.insert(i, rand() as u8),
+                    2 if !x.is_empty() => {
+                        x.remove(i);
+                    }
+                    3 if x.len() >= i + 4 => {
+                        let v = [0, 4, 0x7fff_ffff, u32::MAX, rand() as u32][rand() as usize % 5];
+                        x[i..i + 4].copy_from_slice(&v.to_be_bytes());
+                    }
+                    _ => {
+                        let other = &inputs[rand() as usize % inputs.len()];
+                        let at = rand() as usize % (other.len() + 1);
+                        x.splice(i..i, other[at..].iter().copied());
+                    }
+                }
             }
             poke(&x);
             if x.len() > 5 {
