@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-21 (post-quantum startup check), P8-11f (ext::lang transition tables).
+- In flight: none (batch running).
 - batch-1210c6 (main 342a63ed): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw, 1724 diff lines), stock binary green (406).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3774,7 +3774,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: testpl covers COMMIT/ROLLBACK in a procedure; ext tests for lookups.
 
 ### P8-11f ext::lang: trigger transition tables
-- status: doing (p8-11f)
+- status: done (ext::TriggerData old_table/new_table names (columns = row type); host registers them for the call like SPI_register_trigger_data, so prepare/query/execute_oneshot/cursors see them; prepare_with falls back to the registry when Resolver::transition_table returns None; plans reused across trigger calls read the tables at run time; testpl vs stock plpgsql. Gap: registry is session-wide, so a non-trigger function called inside a trigger also resolves the names (stock scopes per SPI connection))
 - deps: none
 - owns: crates/plpgsql, crates/ext/src/lang.rs, crates/query/src/spi.rs
 - do: REFERENCING transition-table names on ext TriggerData.
@@ -3946,7 +3946,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: all four timeouts match stock's errors and session states (stock tests); no per-statement thread.
 
 ### P9-21 post-quantum startup check and ferrogres.allow_classical_crypto
-- status: doing (p9-21)
+- status: done (crates/server/src/classical.rs: list of check fns (P9-2/P9-3 append theirs); config pass before recovery (password_encryption=md5 from file:line / command line / PGOPTIONS), catalog pass after (md5 hashes in pg_authid); flag off -> one FATAL 0A000 listing items + HINT, exit 1; flag on -> WARNING per item. Runtime: guc check hook refuses md5 for SET/set_config/ALTER ROLE|DATABASE SET/ALTER SYSTEM; rolecmds hash_password refuses md5 hashes. Flag hidden from SHOW ALL/sample (guc build.rs). Harnesses: scripts, crashtest, stock.rs/handshake.rs spawns, guc stock test pass the flag. DEVIATIONS.md section. Stock tests classical_crypto_config_refused, classical_crypto_runtime)
 - deps: none (TLS checks join when P9-3 lands, pg_hba checks with P9-2)
 - owns: crates/guc, crates/server (startup), crates/query (rolecmds.rs, password_encryption use), scripts (harness flags), crates/server/tests, DEVIATIONS.md
 - do: owner 2026-12-10, plan.md 'Post-quantum only'. GUC ferrogres.allow_classical_crypto (PGC_POSTMASTER, default off). Startup: after config load and after recovery, collect classical items (password_encryption = md5 in the config files with file:line; roles whose pg_authid hash is md5); none -> start; some and flag off -> FATAL listing each, HINT naming the flag, exit nonzero; flag on -> start, one WARNING per item. Runtime without the flag: SET password_encryption = 'md5' and storing an md5 hash (CREATE/ALTER ROLE PASSWORD 'md5...', or md5 encryption) refused with an error naming the flag. Harnesses (stock tests' ferrogres start, ferro-regress/isolation/contrib/direct scripts, crashtest) pass -c ferrogres.allow_classical_crypto=on so stock output still applies. Unencrypted connections never count. Leave hooks (a list of checks) for P9-2 (pg_hba md5 lines) and P9-3 (ssl_groups, ssl_min_protocol_version).
@@ -4004,6 +4004,8 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P9-21: classical crypto (md5) refused at startup and runtime unless ferrogres.allow_classical_crypto.
+- 2026-12-10 P8-11f: ext languages read trigger transition tables.
 - 2026-12-10 P8-11e: ext::lang transaction control in procedures + compile-time lookups.
 - 2026-12-10 P1-340k: postgres_fdw 2012 -> 1724 lines: direct modify per foreign partition.
 - 2026-12-10 P8-11d: public ext::lang execution API (fetched params, simple-expression path, oneshot, cast, cursors).
