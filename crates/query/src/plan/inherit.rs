@@ -1024,6 +1024,16 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// Column `a` of appendrel `rti` is its whole row (or a placeholder
+    /// of it the scan computes).
+    fn whole_row_attno(&self, rti: usize, a: i16) -> bool {
+        a == 0
+            || (self.q.placeholders.iter()).any(|p| {
+                (p.rti, p.attno) == (rti, a)
+                    && matches!(&p.expr, Expr::Row(r) if r.wholerow.0 == rti)
+            })
+    }
+
     /// The member of `rti` that Append member plan `p` scans.
     pub(super) fn member(&self, rti: usize, p: &Plan) -> Option<&InhChild> {
         let r = crate::explain::member_rti(p)?;
@@ -1457,6 +1467,10 @@ impl Planner<'_, '_> {
         qual: &[Expr],
     ) -> Result<Vec<(usize, Expr)>> {
         let q = self.q;
+        // the parent's whole row read above: each member's scan returns
+        // its own (use_physical_tlist refuses whole-row Vars)
+        let whole = (self.upper_needed.get(&rti).into_iter().flatten())
+            .any(|&a| self.whole_row_attno(rti, a));
         let ordered = !q.sort_clause.is_empty()
             || !q.distinct_clause.is_empty()
             || !q.group_clause.is_empty()
@@ -1595,9 +1609,10 @@ impl Planner<'_, '_> {
                     child: Box::new(child),
                     qual: mq,
                     level: Some(level),
-                    projects: sub.target_list.iter().any(|t| t.resjunk)
+                    projects: whole
+                        || sub.target_list.iter().any(|t| t.resjunk)
                         || !sub.row_marks.is_empty(),
-                    wholerow: false,
+                    wholerow: whole,
                 };
                 if paths.is_empty() {
                     params.extend(pp);
@@ -1852,13 +1867,7 @@ impl Planner<'_, '_> {
                 // (the parent's whole row: the member's, all its columns;
                 // adjust_appendrel_attrs of a whole-row Var)
                 // (or a placeholder of it the scan computes)
-                let whole = |a: &i16| {
-                    *a == 0
-                        || (self.q.placeholders.iter()).any(|p| {
-                            (p.rti, p.attno) == (rti, *a)
-                                && matches!(&p.expr, Expr::Row(r) if r.wholerow.0 == rti)
-                        })
-                };
+                let whole = |a: &i16| self.whole_row_attno(rti, *a);
                 // (not the target's in RETURNING: that reads the row the
                 // modify returns)
                 let mut row_ref = false;
