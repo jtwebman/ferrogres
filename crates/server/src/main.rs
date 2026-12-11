@@ -951,6 +951,16 @@ fn test_faults(c: &Cluster) {
     if let Ok(path) = std::env::var("FERROGRES_TEST_FAIL_FSYNC") {
         c.smgr.fail_once(&path, true);
     }
+    test_disk_full(c);
+}
+
+/// `FERROGRES_TEST_DISK_FULL=<file>`: while that file exists the disk
+/// is full ([`storage::Smgr::disk_full_while`]). Applies once startup
+/// (and its recovery) is done, again after a crash restart.
+fn test_disk_full(c: &Cluster) {
+    if let Some(p) = std::env::var_os("FERROGRES_TEST_DISK_FULL") {
+        c.smgr.disk_full_while(p.into());
+    }
 }
 
 /// The postmaster's crash cycle (postmaster.c HandleChildCrash, then
@@ -1007,6 +1017,7 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
         }
     };
     drop(old);
+    test_disk_full(&new.cluster);
     *shared.db.write().unwrap_or_else(|e| e.into_inner()) = new;
     shared.crashed.store(false, Ordering::SeqCst);
     lock.set_status("ready   ");

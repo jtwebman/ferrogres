@@ -13837,6 +13837,119 @@ fn crash_restart_with_blocked_session() {
     // is abandoned, depends on the OS; either way the restart went on.)
 }
 
+/// P9-9: a full disk (`FERROGRES_TEST_DISK_FULL` switch file). Extending a
+/// table is an ERROR like stock's mdzeroextend ("could not extend file",
+/// HINT, SQLSTATE 53100) and the server carries on; a WAL segment that
+/// can't be made is a PANIC and a crash restart. Once space is back the
+/// committed rows are all there, the failed ones aren't, amcheck is clean,
+/// and writes work again.
+#[test]
+fn disk_full_wal_and_data() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    // no recycled segments: the next one must be made
+    let out = s.psql(&["-c", "alter system set wal_recycle = off"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    stop(&bin, &mut s);
+    let switch = s.dir.join("disk-full");
+    let _ = std::fs::remove_file(s.socket());
+    let mut cmd = spawn_ours_cmd(&s);
+    cmd.env("FERROGRES_TEST_DISK_FULL", &switch);
+    s.child = Some(cmd.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = s.psql(&[
+        "-c",
+        "create extension amcheck",
+        "-c",
+        "create table t (id int primary key, pad text)",
+        "-c",
+        "insert into t select g, repeat('x', 100) from generate_series(1, 1000) g",
+        // the visibility map exists before the disk fills
+        "-c",
+        "vacuum t",
+        "-c",
+        "select pg_switch_wal() is not null",
+        "-c",
+        "checkpoint",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    std::fs::write(&switch, "").unwrap();
+
+    // data: an ERROR, the session goes on
+    let out = s.psql(&[
+        "-v",
+        "VERBOSITY=verbose",
+        "-c",
+        "insert into t select g, repeat('x', 500) from generate_series(1001, 100000) g",
+        "-c",
+        "select 'still here'",
+    ]);
+    // (a scan now would prune the failed rows and pin the visibility map,
+    // which needs space too: stock's heap_page_prune_opt does the same)
+    assert!(
+        out.contains("ERROR:  53100: could not extend file \"base/")
+            && out.contains("\": No space left on device\nHINT:  Check free disk space.")
+            && out.contains("still here"),
+        "{out}"
+    );
+
+    // WAL: the next segment can't be made
+    let out = s.psql(&[
+        "-c",
+        "select pg_switch_wal() is not null",
+        "-c",
+        "delete from t where id = 1",
+    ]);
+    assert!(
+        out.contains("PANIC:  could not write to file \"pg_wal/")
+            && out.contains("No space left on device"),
+        "{out}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "no restart");
+        let (_w, mut r) = s.connect();
+        if !matches!(wire::read_backend(&mut r), Ok(B::ErrorResponse(_)) | Err(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    // still full after the restart
+    let out = s.psql(&[
+        "-c",
+        "insert into t select g, repeat('x', 500) from generate_series(1001, 100000) g",
+    ]);
+    assert!(out.contains("could not extend file"), "{out}");
+
+    // space is back
+    std::fs::remove_file(&switch).unwrap();
+    let out = s.psql(&[
+        "-At",
+        "-c",
+        "select count(*), min(id), max(id) from t",
+        "-c",
+        "select bt_index_check('t_pkey', true)",
+        "-c",
+        "select count(*) from verify_heapam('t')",
+        "-c",
+        "insert into t select g, repeat('x', 500) from generate_series(1001, 5000) g",
+        "-c",
+        "checkpoint",
+        "-c",
+        "select count(*) from t",
+    ]);
+    assert_eq!(out, "1000|1|1000\n\n0\nINSERT 0 4000\nCHECKPOINT\n5000\n");
+    stop(&bin, &mut s);
+}
+
 /// P2-3b: like [`we_recover_stock_wal`], with the records of the other
 /// rmgrs stock's plain workloads write: `wal_compression = pglz` full-page
 /// images, CREATE DATABASE (WAL_LOG strategy), sequences, VACUUM deleting

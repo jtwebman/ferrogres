@@ -1671,6 +1671,7 @@ impl Pool {
         let k = (rel, fork);
         self.sh.lock_ext(k);
         let r = self.nblocks(smgr, rel, fork).and_then(|blk| {
+            smgr.zero_extend(&rel, fork, blk)?;
             self.hold(smgr, (rel, fork, blk), true)?;
             self.sh.set_nblocks(rel, fork, blk + 1);
             Ok(blk)

@@ -18,7 +18,7 @@
 use crate::control::{self, CONTROL_DATA_SIZE, CRC_OFFSET};
 use crate::xlogarchive;
 use crate::{BLCKSZ, Fork, Oid, RelFileLocator, Smgr, crc32c_parts, u16_at, u32_at, u64_at};
-use errors::{PgError, Result, error, sqlstate};
+use errors::{PgError, Result, Severity, error, report, sqlstate};
 
 pub type Lsn = u64;
 
@@ -718,11 +718,28 @@ impl Wal {
             let seg = pos / self.seg_size;
             let n = ((self.seg_size - pos % self.seg_size) as usize).min(upto - off);
             let path = self.seg_path(pos);
+            // matches xlog.c XLogWrite: failing to make or write a
+            // segment is a PANIC (in a critical section)
             if self.ready_seg != Some(seg) {
-                smgr.extend_file(&path, self.seg_size)?;
+                smgr.extend_file(&path, self.seg_size).map_err(|mut e| {
+                    e.severity = Severity::Panic;
+                    e
+                })?;
                 self.ready_seg = Some(seg);
             }
-            smgr.write_at(&path, pos % self.seg_size, &data[off..off + n])?;
+            let at = pos % self.seg_size;
+            (smgr.try_write_at(&path, at, &data[off..off + n])).map_err(|e| {
+                let (code, m) = crate::smgr::file_error(&e);
+                report!(
+                    Panic,
+                    code,
+                    "could not write to log file \"%s\" at offset %u, length %zu: %m",
+                    path.rsplit('/').next().unwrap_or(&path),
+                    at as u32,
+                    n,
+                    m
+                )
+            })?;
             if !self.unsynced.contains(&path) {
                 self.unsynced.push(path.clone());
             }
