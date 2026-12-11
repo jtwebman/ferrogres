@@ -1308,15 +1308,80 @@ fn checkpointer(shared: &Shared) {
         if *stopped {
             return;
         }
+        let log_cp = shared.guc().bool("log_checkpoints");
+        let flags = if requested { " wal" } else { " time" };
+        if log_cp {
+            log(&report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "checkpoint starting:%s",
+                flags
+            ));
+        }
+        let t0 = Instant::now();
         match cluster.checkpoint() {
-            Ok(n) if requested => shared.stats.count_checkpoint(n),
-            Ok(n) => shared.stats.count_timed_checkpoint(n),
+            Ok(n) => {
+                if requested {
+                    shared.stats.count_checkpoint(n)
+                } else {
+                    shared.stats.count_timed_checkpoint(n)
+                }
+                if log_cp {
+                    log_checkpoint_end(shared, &log, flags, n, t0);
+                }
+            }
             Err(mut e) => {
                 e.severity = Severity::Log;
                 log(&e);
             }
         }
     }
+}
+
+/// xlog.c `LogCheckpointEnd`.
+// ponytail: only the buffer count and the total time are known; the SLRU,
+// WAL file, sync and distance figures read as 0.
+fn log_checkpoint_end(
+    shared: &Shared,
+    log: &dyn Fn(&PgError),
+    flags: &str,
+    bufs: u64,
+    t0: Instant,
+) {
+    let g = shared.guc();
+    let total = t0.elapsed().as_millis() as i64;
+    let nbuf = i64::from(g.int("shared_buffers")).max(1);
+    let (lsn, redo) = storage::control::ControlFile::read(&shared.cluster().smgr)
+        .map_or((0, 0), |c| (c.checkpoint, c.redo));
+    log(&report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "checkpoint complete:%s: wrote %d buffers (%.1f%%), wrote %d SLRU buffers; %d WAL file(s) added, %d removed, %d recycled; write=%ld.%03d s, sync=%ld.%03d s, total=%ld.%03d s; sync files=%d, longest=%ld.%03d s, average=%ld.%03d s; distance=%d kB, estimate=%d kB; lsn=%X/%08X, redo lsn=%X/%08X",
+        flags,
+        bufs,
+        bufs as f64 * 100.0 / nbuf as f64,
+        0,
+        0,
+        0,
+        0,
+        total / 1000,
+        total % 1000,
+        0,
+        0,
+        total / 1000,
+        total % 1000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        lsn >> 32,
+        lsn & 0xffff_ffff,
+        redo >> 32,
+        redo & 0xffff_ffff
+    ));
 }
 
 /// checkpointer.c `CheckArchiveTimeout`: switch to a new segment when

@@ -911,6 +911,27 @@ fn run<S: Read + Write>(
     }
     let r = command_loop(c, &mut sess);
     sess.end_session();
+    // postgres.c log_disconnections
+    if sess.guc.bool("log_disconnections") {
+        let secs = start.elapsed().as_secs();
+        let (host, port) = client.map_or(("[local]".to_string(), String::new()), |a| {
+            (a.ip().to_string(), a.port().to_string())
+        });
+        c.log.log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "disconnection: session time: %d:%02d:%02d.%03d user=%s database=%s host=%s%s%s",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60,
+            start.elapsed().subsec_millis(),
+            user.as_str(),
+            database.as_str(),
+            host,
+            if port.is_empty() { "" } else { " port=" },
+            port
+        ));
+    }
     // pgstat_shutdown_hook
     sess.query.stats.borrow_mut().report(&shared.stats, true);
     // Abort an open transaction before leaving the session list, so

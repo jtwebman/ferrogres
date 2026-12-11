@@ -5788,7 +5788,15 @@ fn session_log_lines(text: &str) -> String {
                 let end = rest.find(" ms").unwrap_or(0);
                 out += &format!("{}duration: # ms{}\n", &l[..i], &rest[end + 3..]);
             }
-            None => out += &format!("{l}\n"),
+            None => match l.find("session time: ") {
+                // log_disconnections: the elapsed time varies
+                Some(i) => {
+                    let rest = &l[i + 14..];
+                    let end = rest.find(' ').unwrap_or(0);
+                    out += &format!("{}session time: #{}\n", &l[..i], &rest[end..]);
+                }
+                None => out += &format!("{l}\n"),
+            },
         }
     }
     out
@@ -5810,7 +5818,8 @@ fn log_line_prefix_and_statements() {
             &bin,
             s,
             is_stock,
-            "log_line_prefix = '%q<%u|%d|%a|%h|%e|%b|%l> '\nlog_statement = 'mod'\n",
+            "log_line_prefix = '%q<%u|%d|%a|%h|%e|%b|%l> '\nlog_statement = 'mod'\n\
+             log_disconnections = on\n",
         );
         s.psql(&[
             "-c",
@@ -5864,6 +5873,13 @@ fn log_line_prefix_and_statements() {
     );
     assert!(
         logs[0].contains("LOG:  statement: select 3\n"),
+        "{}",
+        logs[0]
+    );
+    assert!(
+        logs[0].contains(
+            "LOG:  disconnection: session time: # user=postgres database=postgres host=[local]\n"
+        ),
         "{}",
         logs[0]
     );
@@ -6059,6 +6075,63 @@ fn logging_collector_files() {
     );
     assert!(outs[0].ends_with("rotate t moved true\n"), "{}", outs[0]);
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// A checkpoint report with its numbers masked: runs of digits become `#`,
+/// and the LSNs at the end are cut.
+fn mask_checkpoint_line(l: &str) -> String {
+    let l = l.split("; lsn=").next().unwrap();
+    let mut out = String::new();
+    for c in l.chars() {
+        if c.is_ascii_digit() {
+            if !out.ends_with('#') {
+                out.push('#');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// P9-8: log_checkpoints, on stock and ours: the "checkpoint starting: time"
+/// and "checkpoint complete" lines of a timed checkpoint, numbers masked.
+#[test]
+fn log_checkpoints_lines() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut logs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "log_checkpoints = on\ncheckpoint_timeout = 30\n",
+        );
+        s.psql(&[
+            "-c",
+            "create table cpl as select generate_series(1, 1000) a",
+        ]);
+        logs.push(log);
+    }
+    let mut got = Vec::new();
+    for log in &logs {
+        let text = wait_log(log, "checkpoint complete: wrote", 90);
+        let lines: Vec<String> = text
+            .lines()
+            .filter(|l| {
+                l.contains("checkpoint starting: time") || l.contains("checkpoint complete: wrote")
+            })
+            .map(|l| mask_checkpoint_line(l.split_once("LOG:  ").map_or(l, |x| x.1)))
+            .collect();
+        got.push(lines.into_iter().take(2).collect::<Vec<_>>());
+    }
+    assert_eq!(got[0].len(), 2, "{:?}", got[0]);
+    assert_eq!(got[0][0], "checkpoint starting: time");
+    assert_eq!(got[0], got[1]);
 }
 
 /// P9-8: without the collector pg_current_logfile() is NULL and
