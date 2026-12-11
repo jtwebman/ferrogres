@@ -159,6 +159,7 @@ pub(super) fn expand_inherited_tables(
                 false => kids.push(kid),
             }
         }
+        child_mark_columns(cat, q, rti, &kids);
         out.insert(rti, kids);
         if !mids.is_empty() {
             mid_out.insert(rti, mids);
@@ -268,6 +269,67 @@ pub(super) fn expand_inherited_tables(
         super::renumber_junk(&mut q.target_list);
     }
     Ok((out, mid_out, parts))
+}
+
+/// The row-mark junk columns parent `rti`'s members need beyond its own
+/// mark's (expand_inherited_rtentry's allMarkTypes): a foreign member's
+/// mark is ROW_MARK_COPY (select_rowmark_type; ext::fdw has no
+/// GetForeignRowMarkType), so it adds the parent's whole row, a table
+/// member under a foreign parent its ctid; both before the parent's
+/// `tableoid<n>` (preprocess_targetlist added that as the mark's).
+fn child_mark_columns(cat: &CatalogSnapshot, q: &mut Query, rti: usize, kids: &[InhChild]) {
+    let Some(at) = q.target_list.iter().position(|t| {
+        t.resjunk
+            && matches!(&t.expr, Expr::Var(v) if v.varno == rti && v.varattno == -6 && v.varlevelsup == 0)
+            && (t.resname.as_deref())
+                .and_then(|n| n.strip_prefix("tableoid"))
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+    }) else {
+        return;
+    };
+    let id = q.target_list[at].resname.as_deref().unwrap()["tableoid".len()..].to_string();
+    let has = |name: &str| (q.target_list.iter()).any(|t| t.resjunk && t.resname.as_deref() == Some(name));
+    let foreign = |c: &InhChild| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f');
+    let mut add = Vec::new();
+    let (ctid, wholerow) = (format!("ctid{id}"), format!("wholerow{id}"));
+    if kids.iter().any(|c| !foreign(c)) && !has(&ctid) {
+        add.push((var(rti, -1, crate::exec::typeio::oid::TID, -1, 0), ctid));
+    }
+    if kids.iter().any(foreign) && !has(&wholerow) {
+        let RteKind::Relation { relid, .. } = q.rte(rti).kind else {
+            return;
+        };
+        add.push((super::foreign_copy_mark(cat, relid, rti), wholerow.clone()));
+    }
+    q.target_list.splice(
+        at..at,
+        add.into_iter().map(|(expr, name)| TargetEntry {
+            expr,
+            resno: 0,
+            resname: Some(name),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        }),
+    );
+    super::renumber_junk(&mut q.target_list);
+    // the parent's whole row, where the level joins: computed at its scan
+    // (stock's whole-row Var in the parent's reltarget, translated per
+    // member), as wholerow.rs scan_whole_rows does for other whole rows
+    let mut rels = BTreeSet::new();
+    (q.jointree.fromlist.iter()).for_each(|n| super::rels_of(n, &mut rels));
+    if rels.len() < 2 {
+        return;
+    }
+    if let Some(i) = (q.target_list.iter()).position(|t| {
+        t.resjunk
+            && t.resname.as_deref() == Some(&wholerow)
+            && matches!(&t.expr, Expr::Row(r) if r.wholerow.0 == rti)
+    }) {
+        let row = std::mem::replace(&mut q.target_list[i].expr, crate::analyze::null_const(BOOLOID));
+        q.target_list[i].expr = super::wholerow::placeholder(q, rti, row);
+    }
 }
 
 /// A partitioned UNION ALL leaf flattened into its appendrel: `leaf` is
@@ -1543,9 +1605,22 @@ impl Planner<'_, '_> {
                 let lock = self.lock_clause(rti);
                 // (a foreign member's reltarget: not the columns only its
                 // quals read)
-                let target: Vec<i16> = (read.iter().copied())
+                let mut target: Vec<i16> = (read.iter().copied())
                     .filter(|&a| !self.scan_only.contains(&(rti, a)))
                     .collect();
+                // (the parent's whole row: the member's, all its columns;
+                // adjust_appendrel_attrs of a whole-row Var)
+                // (or a placeholder of it the scan computes)
+                let whole = |a: &i16| {
+                    *a == 0
+                        || (self.q.placeholders.iter()).any(|p| {
+                            (p.rti, p.attno) == (rti, *a)
+                                && matches!(&p.expr, Expr::Row(r) if r.wholerow.0 == rti)
+                        })
+                };
+                if self.upper_needed.get(&rti).is_some_and(|s| s.iter().any(whole)) {
+                    target.push(0);
+                }
                 let (qual0, fdw) = super::super::fdw::scan_node(
                     self.cat,
                     self.g.env.and_then(|e| e.fdw.as_deref()),

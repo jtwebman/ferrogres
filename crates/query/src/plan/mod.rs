@@ -2608,7 +2608,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 marked.push(r);
                 q.target_list.push(TargetEntry {
                     expr,
-                    resname: Some("wholerow".into()),
+                    resname: Some(format!("wholerow{}", marked.len())),
                     ..junk(r, -1, 0, String::new())
                 });
             }
@@ -6912,8 +6912,12 @@ impl Planner<'_, '_> {
             if !q.row_marks.is_empty() && !crate::fdw::scans_all(&plan) {
                 // create_lockrows_path, under the LIMIT
                 let marks = (q.row_marks.iter().enumerate())
-                    .filter(|(_, m)| {
+                    // (a foreign parent's: if a table member added a ctid)
+                    .filter(|(i, m)| {
                         !matches!(q.rte(m.rti).kind, RteKind::Relation { relkind: b'f', .. })
+                            || (q.target_list.iter()).any(|t| {
+                                t.resjunk && t.resname.as_deref() == Some(&format!("ctid{}", i + 1))
+                            })
                     })
                     .map(|(i, m)| {
                         let name = format!("ctid{}", i + 1);
@@ -6937,18 +6941,23 @@ impl Planner<'_, '_> {
                     .collect();
                 // (an inheritance parent's members aren't found by its ctid)
                 let n = q.row_marks.len();
+                let unlocked = |t: &TargetEntry, kind: &str| {
+                    t.resjunk
+                        && (t.resname.as_deref())
+                            .and_then(|s| s.strip_prefix(kind))
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some_and(|k| k > n)
+                };
                 let copies = (q.target_list.iter().enumerate())
                     .filter_map(|(i, t)| match &t.expr {
-                        Expr::Row(r) if t.resjunk && t.resname.as_deref() == Some("wholerow") => {
+                        Expr::Row(r)
+                            if unlocked(t, "wholerow")
+                                && !is_inh_parent(cat, &q.rte(r.wholerow.0).kind) =>
+                        {
                             Some((r.wholerow.0, i, true))
                         }
                         Expr::Var(v)
-                            if t.resjunk
-                                && (t.resname.as_deref())
-                                    .and_then(|s| s.strip_prefix("ctid"))
-                                    .and_then(|s| s.parse::<usize>().ok())
-                                    .is_some_and(|k| k > n)
-                                && !is_inh_parent(cat, &q.rte(v.varno).kind) =>
+                            if unlocked(t, "ctid") && !is_inh_parent(cat, &q.rte(v.varno).kind) =>
                         {
                             Some((v.varno, i, false))
                         }
@@ -7975,9 +7984,21 @@ impl Planner<'_, '_> {
         kept.reverse();
         // expand_inherited_rtentry adds a parent's tableoid (and a target
         // parent's row identity) to its reltarget after the rest
+        // (and the ctid / whole row its members' row marks add:
+        // inherit.rs child_mark_columns)
         let late = |k: &(usize, i16)| {
+            let foreign = matches!(q.rte(k.0).kind, RteKind::Relation { relkind: b'f', .. });
+            let mark_row = || {
+                (q.target_list.iter()).any(|t| {
+                    t.resjunk
+                        && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
+                        && matches!(&t.expr, Expr::Var(v) if (v.varno, v.varattno) == *k)
+                })
+            };
             is_inh_parent(cat, &q.rte(k.0).kind)
-                && (k.1 == -6 || k.1 == -1 && k.0 == q.result_relation)
+                && (k.1 == -6
+                    || k.1 == -1 && (k.0 == q.result_relation || foreign)
+                    || k.1 >= PHV_ATTNO && !foreign && mark_row())
         };
         let (early, late): (Vec<_>, Vec<_>) = kept.into_iter().partition(|k| !late(k));
         for k in early.into_iter().chain(late) {
@@ -10816,7 +10837,7 @@ impl Planner<'_, '_> {
 /// transition table. EvalPlanQual's scan of it returns the stored row.
 /// The whole-row junk of foreign table `relid` (`rti`), a `ROW_MARK_COPY`
 /// mark (`makeWholeRowVar`).
-fn foreign_copy_mark(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> Expr {
+pub(super) fn foreign_copy_mark(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> Expr {
     Expr::Row(RowExpr {
         args: (cat.columns(relid).iter())
             .map(|a| match a.attisdropped {
