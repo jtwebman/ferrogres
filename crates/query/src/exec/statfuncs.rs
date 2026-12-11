@@ -966,10 +966,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_archiver" => Set(stat_archiver),
         "pg_stat_get_recovery_prefetch" => Set(stat_prefetch),
         "pg_stat_get_lock" => Set(stat_lock),
-        // no standby, replication slot statistics or subscription
-        "pg_stat_get_recovery" | "pg_stat_get_replication_slot" | "pg_stat_get_subscription" => {
-            Set(|_, _| empty())
-        }
+        // no replication slot statistics or subscription
+        "pg_stat_get_replication_slot" | "pg_stat_get_subscription" => Set(|_, _| empty()),
         "pg_stat_get_bgwriter_buf_written_clean"
         | "pg_stat_get_bgwriter_maxwritten_clean"
         | "pg_stat_get_buf_alloc"

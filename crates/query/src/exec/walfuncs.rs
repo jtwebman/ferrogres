@@ -201,6 +201,51 @@ fn wal_receiver(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     one(r)
 }
 
+/// `GetRecoveryPauseStateString`.
+fn pause_state(c: &storage::Cluster) -> Option<Datum> {
+    text(
+        match c.recovery.pause.load(Ordering::SeqCst) {
+            storage::standby::NOT_PAUSED => "not paused",
+            storage::standby::PAUSE_REQUESTED => "pause requested",
+            _ => "paused",
+        }
+        .to_string(),
+    )
+}
+
+/// xlogfuncs.c `pg_stat_get_recovery`: no row out of recovery or without
+/// `pg_read_all_stats`.
+// ponytail: replayEndRecPtr (the record being replayed) is the last
+// replayed one's end; no currentChunkStartTime.
+fn stat_recovery(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
+    const ROLE_PG_READ_ALL_STATS: storage::Oid = 3375;
+    let env = cx.env()?;
+    let c = env.xact.cluster();
+    if !c.in_recovery()
+        || !cx
+            .io
+            .cat
+            .has_privs_of_role(env.role, ROLE_PG_READ_ALL_STATS)
+    {
+        return Ok(Box::new(std::iter::empty()));
+    }
+    let r = &c.recovery;
+    let end = r.replay_end.load(Ordering::SeqCst);
+    let tli = (end != 0).then(|| Datum::from_i32(r.replay_tli.load(Ordering::SeqCst) as i32));
+    let xtime = r.last_xact_time.load(Ordering::SeqCst);
+    one(vec![
+        Some(Datum::from_bool(r.promote.load(Ordering::SeqCst))),
+        lsn_or_null(r.replay_read.load(Ordering::SeqCst)),
+        lsn_or_null(end),
+        tli.clone(),
+        lsn_or_null(end),
+        tli,
+        (xtime != 0).then(|| Datum::from_i64(xtime)),
+        None,
+        pause_state(c),
+    ])
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     Some(match prosrc {
         // xlogfuncs.c recovery information and control
@@ -287,16 +332,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_get_wal_replay_pause_state" => Native::Scalar(|cx, _| {
             let c = cx.env()?.xact.cluster().clone();
             check_recovery(&c)?;
-            Ok(text(
-                match c.recovery.pause.load(Ordering::SeqCst) {
-                    storage::standby::NOT_PAUSED => "not paused",
-                    storage::standby::PAUSE_REQUESTED => "pause requested",
-                    _ => "paused",
-                }
-                .to_string(),
-            ))
+            Ok(pause_state(&c))
         }),
         "pg_stat_get_wal_receiver" => Native::Set(wal_receiver),
+        "pg_stat_get_recovery" => Native::Set(stat_recovery),
         "pg_split_walfile_name" => Native::Set(split_walfile_name),
         // xlogfuncs.c pg_current_wal_insert_lsn, pg_current_wal_flush_lsn
         "pg_current_wal_insert_lsn" => Native::Scalar(|cx, _| {

@@ -869,7 +869,7 @@ pub fn recover(
         }
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
-        backup.replayed(&r, log);
+        backup.replayed(&r, r.end, log);
         (prev, last) = (Some(r.lsn), r.lsn);
         pos = if r.rmid == RM_XLOG_ID && r.op() == 0x40 {
             // XLOG_SWITCH: the rest of the segment is unused.

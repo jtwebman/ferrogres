@@ -16,10 +16,11 @@
 //! timelines in the target timeline's history (`expectedTLEs`), picked
 //! at startup (`recovery_target_timeline`).
 //!
-//! ponytail: the target timeline is fixed for the run (no rescanning for a
-//! newer one, no following the primary across a timeline switch while
-//! streaming: P9-4c); `xlp_tli` isn't checked against the history;
-//! restartpoints at every replayed checkpoint, in the replay
+//! With `recovery_target_timeline = 'latest'`, a newer timeline found
+//! when the stream ends its own (`rescanLatestTimeLine`) becomes the
+//! target.
+//!
+//! ponytail: restartpoints at every replayed checkpoint, in the replay
 //! thread, and they keep old WAL segments; no replay
 //! conflicts (a cleanup record doesn't wait for or cancel queries: rows
 //! a standby query still needs may go, as with `max_standby_*_delay = 0`
@@ -90,6 +91,8 @@ pub struct Recovery {
     /// timeline.
     pub replay_end: AtomicU64,
     pub replay_tli: AtomicU32,
+    /// Where the last record replayed starts (`lastReplayedReadRecPtr`).
+    pub replay_read: AtomicU64,
     /// `recoveryLastXTime` (0: none yet).
     pub last_xact_time: AtomicI64,
     /// Flushed by the walreceiver (`flushedUpto`).
@@ -206,9 +209,8 @@ struct Stop {
 pub trait Hooks {
     /// No valid record at `pos`: fetch or wait for more WAL
     /// (`WaitForWALToBecomeAvailable`) from the segment of one of the
-    /// timelines `tlis` (newest first). `false`: recovery ends here
-    /// (promotion, the end of archive recovery, shutdown).
-    fn need_wal(&mut self, pos: Lsn, tlis: &[u32]) -> bool;
+    /// timelines `tlis` (newest first).
+    fn need_wal(&mut self, pos: Lsn, tlis: &[u32]) -> NeedWal;
     /// Is `<tli>.history` in `pg_wal` (restored from the archive first)?
     /// (timeline.c `existsTimeLineHistory` + `restoreTimeLineHistoryFiles`)
     fn history(&mut self, tli: u32) -> bool;
@@ -229,6 +231,19 @@ pub trait Hooks {
     fn conflict(&mut self, horizon: u32, db: crate::Oid);
 }
 
+/// What [`Hooks::need_wal`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NeedWal {
+    /// Read again: there may be more WAL.
+    Retry,
+    /// Recovery ends here (promotion, the end of archive recovery,
+    /// shutdown).
+    End,
+    /// The stream ended its timeline: look for a newer one
+    /// (`rescanLatestTimeLine`), then read again.
+    Rescan,
+}
+
 /// How replay ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -245,6 +260,22 @@ impl Cluster {
     /// `RecoveryInProgress()`.
     pub fn in_recovery(&self) -> bool {
         self.buffers.recovery.load(Ordering::SeqCst)
+    }
+
+    /// walsender.c `GetStandbyFlushRecPtr`: how far a cascading walsender
+    /// may send, and the replay timeline. What was replayed is valid; so is
+    /// what the walreceiver flushed on that same timeline.
+    pub fn standby_flush(&self) -> (Lsn, u32) {
+        let r = &self.recovery;
+        let (replay, tli) = (
+            r.replay_end.load(Ordering::SeqCst),
+            r.replay_tli.load(Ordering::SeqCst),
+        );
+        let received = r.received.load(Ordering::SeqCst);
+        if r.received_tli.load(Ordering::SeqCst) == tli && received > replay {
+            return (received, tli);
+        }
+        (replay, tli)
     }
 
     /// Open a folder for standby mode or archive recovery (a signal file
@@ -381,10 +412,10 @@ pub fn run(
     log: &mut dyn FnMut(PgError),
 ) -> Result<Outcome> {
     let smgr = &c.smgr;
-    let control = ControlFile::read(smgr)?;
+    let mut control = ControlFile::read(smgr)?;
     let rec = &c.recovery;
     // validateRecoveryParameters: the target timeline
-    let target_tli = match targets.timeline {
+    let mut target_tli = match targets.timeline {
         TimelineGoal::Current => control.timeline,
         TimelineGoal::Numeric(t) => {
             if t != 1 && !hooks.history(t) {
@@ -414,8 +445,25 @@ pub fn run(
     start_message(rec, targets, hooks, log);
     let mut reader = Reader::new(smgr, &control);
     reader.set_timelines(tles.clone());
+    let latest = targets.timeline == TimelineGoal::Latest;
+    let mut tl = (latest, &mut target_tli);
+    // the redo point's WAL first (fetching_ckpt: a walreceiver then
+    // streams from its segment on)
+    if control.redo < control.checkpoint
+        && read_rec(c, &mut reader, hooks, log, control.redo, None, &mut tl)?.is_none()
+    {
+        return Ok(Outcome::Stopped);
+    }
     // ReadCheckpointRecord
-    let ckpt: Rec = match read_rec(rec, &mut reader, hooks, log, control.checkpoint, None)? {
+    let ckpt: Rec = match read_rec(
+        c,
+        &mut reader,
+        hooks,
+        log,
+        control.checkpoint,
+        None,
+        &mut tl,
+    )? {
         Some(r)
             if r.rmid == RM_XLOG_ID
                 && matches!(
@@ -436,6 +484,15 @@ pub fn run(
         }
         None => return Ok(Outcome::Stopped),
     };
+    // a backup_label's checkpoint that wasn't in pg_wal before: pg_control
+    // gets its copy now
+    let cp = xlog::CONTROL_CHECKPOINT_COPY;
+    if ckpt.main.len() >= 96 && control.raw[cp..cp + 96] != ckpt.main[..96] {
+        let mut w = xlog::Wal::new(smgr, &control.raw)?;
+        w.control[cp..cp + 96].copy_from_slice(&ckpt.main[..96]);
+        w.set_state(smgr, DB_IN_ARCHIVE_RECOVERY)?;
+        control = ControlFile::read(smgr)?;
+    }
     // the checkpoint must be in the requested timeline's history
     let ckpt_tli = u32_at(&ckpt.main, 8);
     let point = tli_of_point(&tles, ckpt.lsn);
@@ -450,7 +507,7 @@ pub fn run(
             Fatal,
             sqlstate::INTERNAL_ERROR,
             "requested timeline %u is not a child of this server's history",
-            target_tli
+            *tl.1
         )
         .detail(
             "Latest checkpoint in file \"%s\" is at %X/%08X on timeline %u, but in the history of the requested timeline, the server forked off from that timeline at %X/%08X.",
@@ -525,13 +582,13 @@ pub fn run(
             // promotion ends a pause (the trigger is checked for WAL next)
             if pause_here(c, log, false)
                 && !rec.stop.load(Ordering::SeqCst)
-                && !hooks.need_wal(pos, &reader.candidates(pos))
+                && hooks.need_wal(pos, &reader.candidates(pos)) == NeedWal::End
             {
                 break !rec.stop.load(Ordering::SeqCst);
             }
             continue;
         }
-        let Some(r) = read_rec(rec, &mut reader, hooks, log, pos, prev)? else {
+        let Some(r) = read_rec(c, &mut reader, hooks, log, pos, prev, &mut tl)? else {
             break !rec.stop.load(Ordering::SeqCst);
         };
         read_at = r.lsn;
@@ -586,8 +643,14 @@ pub fn run(
                 vec![],
             ));
         }
-        if backup.replayed(&r, log) {
-            c.reached_end_of_backup(r.end, tli)?;
+        // EndRecPtr: an XLOG_SWITCH "extends to the end of the segment"
+        let end = if r.rmid == RM_XLOG_ID && r.op() == XLOG_SWITCH {
+            r.end.next_multiple_of(reader.seg_size())
+        } else {
+            r.end
+        };
+        if backup.replayed(&r, end, log) {
+            c.reached_end_of_backup(end, tli)?;
         }
         let mut catalog = false;
         if let Some((xids, ts, commit)) = redo.ended.take() {
@@ -628,15 +691,15 @@ pub fn run(
         {
             *rec.restart.lock().unwrap() = Some((r.lsn, r.main.clone()));
         }
-        (prev, last) = (Some(r.lsn), r.lsn);
-        pos = if r.rmid == RM_XLOG_ID && r.op() == XLOG_SWITCH {
-            r.end.next_multiple_of(reader.seg_size())
-        } else {
-            r.end
-        };
-        // an XLOG_SWITCH "extends to the end of the segment" (EndRecPtr)
+        (prev, last, pos) = (Some(r.lsn), r.lsn, end);
+        rec.replay_read.store(r.lsn, Ordering::SeqCst);
         rec.replay_end.store(pos, Ordering::SeqCst);
         rec.notify_progress();
+        // cascading walsenders send what was replayed (the walreceiver
+        // wakes them for what it flushes)
+        if pos > rec.received.load(Ordering::SeqCst) {
+            c.wal_wakeup().wake();
+        }
         if rec.restart.lock().unwrap().is_some() {
             // CheckPointTwoPhase: prepared transactions replayed so far
             // get their state files
@@ -648,7 +711,7 @@ pub fn run(
             }
             c.restartpoint(false)?;
         }
-        check_consistent(r.end, &mut consistent, &backup, hooks);
+        check_consistent(end, &mut consistent, &backup, hooks);
         hooks.replayed(r.end, catalog);
         if let Some(s) = stops_after(targets, &r, consistent, &*hooks, log) {
             stopped = Some(s);
@@ -711,7 +774,7 @@ pub fn run(
     };
     let reason = stop_reason(targets, stopped.as_ref(), &*hooks);
     let tlis = Tlis {
-        target: target_tli,
+        target: *tl.1,
         last: tli,
         file: reader.seg_tli(end),
     };
@@ -991,15 +1054,18 @@ fn pause_here(c: &Cluster, log: &mut dyn FnMut(PgError), end: bool) -> bool {
 
 /// The record at `pos` (`prev`: the one before), waiting for WAL through
 /// `hooks`; `None` if recovery ends first. Why WAL ended is logged once
-/// (xlogrecovery.c `emode_for_corrupt_record`).
+/// (xlogrecovery.c `emode_for_corrupt_record`). `tl`: whether the target
+/// timeline is `latest`, and the target timeline, which a rescan moves.
 fn read_rec(
-    rec: &Recovery,
+    c: &Cluster,
     reader: &mut Reader,
     hooks: &mut dyn Hooks,
     log: &mut dyn FnMut(PgError),
     pos: Lsn,
     prev: Option<Lsn>,
+    tl: &mut (bool, &mut u32),
 ) -> Result<Option<Rec>> {
+    let rec = &c.recovery;
     let mut logged = false;
     loop {
         match reader.read(pos, prev)? {
@@ -1011,12 +1077,66 @@ fn read_rec(
                 {
                     log(why);
                 }
-                if !hooks.need_wal(pos, &reader.candidates(pos)) {
-                    return Ok(None);
+                match hooks.need_wal(pos, &reader.candidates(pos)) {
+                    NeedWal::End => return Ok(None),
+                    NeedWal::Rescan if tl.0 => {
+                        if let Some(tles) = rescan(c, hooks, *tl.1, log) {
+                            *tl.1 = tles[0].0;
+                            reader.set_timelines(tles);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
+}
+
+/// `rescanLatestTimeLine`: a timeline newer than `target` (history files
+/// in `pg_wal` or the archive) that forked off it after what was
+/// replayed; its history (`expectedTLEs`) if so.
+fn rescan(
+    c: &Cluster,
+    hooks: &mut dyn Hooks,
+    target: u32,
+    log: &mut dyn FnMut(PgError),
+) -> Option<Vec<(u32, Lsn)>> {
+    // findNewestTimeLine
+    let mut newest = target;
+    while hooks.history(newest + 1) {
+        newest += 1;
+    }
+    if newest == target {
+        return None;
+    }
+    let rec = &c.recovery;
+    let replay_tli = rec.replay_tli.load(Ordering::SeqCst);
+    let replay = rec.replay_end.load(Ordering::SeqCst);
+    let s = sqlstate::SUCCESSFUL_COMPLETION;
+    let Some(&(_, end)) = read_history(&c.smgr, newest).iter().find(|e| e.0 == target) else {
+        log(report!(
+            Log,
+            s,
+            "new timeline %u is not a child of database system timeline %u",
+            newest,
+            replay_tli
+        ));
+        return None;
+    };
+    if end < replay {
+        log(report!(
+            Log,
+            s,
+            "new timeline %u forked off current database system timeline %u before current recovery point %X/%08X",
+            newest,
+            replay_tli,
+            hi(replay),
+            lo(replay)
+        ));
+        return None;
+    }
+    log(report!(Log, s, "new target timeline is %u", newest));
+    Some(expected_tles(&c.smgr, newest))
 }
 
 /// `StartupXLOG` after redo: a new timeline from `end` (the end of the
@@ -1056,6 +1176,10 @@ fn end_of_recovery(
     // writeTimeLineHistory: the parent's (the target timeline's) file,
     // then a line on the switch
     let parent = format!("pg_wal/{:08X}.history", tlis.target);
+    // (from the archive first)
+    if tlis.target > 1 {
+        hooks.history(tlis.target);
+    }
     let mut hist = Vec::new();
     if smgr.file_exists(&parent) {
         let mut buf = vec![0u8; 1 << 16];
@@ -1086,6 +1210,33 @@ fn end_of_recovery(
     }
     smgr.write_at(&to, 0, &data)?;
     smgr.sync(&to)?;
+    // CleanupAfterArchiveRecovery: with archiving on, the old timeline's
+    // last segment, cut short by the switch, is renamed `.partial` and
+    // archived so; unless already known complete (`.ready`/`.done`)
+    let orig = xlog::seg_file_name(tlis.file, segno, seg);
+    let status = |s: &str| smgr.file_exists(&format!("pg_wal/archive_status/{orig}{s}"));
+    if !end.is_multiple_of(seg)
+        && c.buffers.wal_settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_OFF
+        && smgr.file_exists(&from)
+        && !status(".ready")
+        && !status(".done")
+    {
+        let partial = format!("{orig}.partial");
+        crate::xlogarchive::cleanup(smgr, &partial);
+        smgr.rename_file(&from, &format!("pg_wal/{partial}"))
+            .map_err(|e| {
+                let (code, m) = crate::smgr::file_error(&e);
+                errors::error!(
+                    code,
+                    "could not rename file \"%s\" to \"%s\": %m",
+                    from.clone(),
+                    format!("pg_wal/{partial}"),
+                    m
+                )
+            })?;
+        smgr.sync_dir("pg_wal")?;
+        crate::xlogarchive::notify(smgr, &partial);
+    }
     // Everything replayed reaches the disk before the new timeline's
     // checkpoint (the end-of-recovery checkpoint's CheckPointGuts).
     *c.recovery.restart.lock().unwrap() = None;
@@ -1131,6 +1282,8 @@ fn end_of_recovery(
     c.recovery.replay_tli.store(tli, Ordering::SeqCst);
     c.buffers.recovery.store(false, Ordering::SeqCst);
     c.recovery.notify_progress();
+    // cascading walsenders end the old timeline
+    c.wal_wakeup().wake();
     // the signal files go (stock removes them before the new timeline)
     for f in [STANDBY_SIGNAL, RECOVERY_SIGNAL, PROMOTE_SIGNAL] {
         let _ = smgr.remove_file(f);

@@ -1139,7 +1139,9 @@ pub(crate) fn base_backup<S: Read + Write>(
     }
     sink.send_dir(&mut w, ".", 1, !opt.tblspc_map, 0)?;
     cluster.check_backup_promotion(&state)?;
-    // pg_control last
+    // pg_control last; a standby's minRecoveryPoint first covers what
+    // the copied files may hold (the backup's end)
+    cluster.update_min_recovery_point()?;
     let mut control =
         smgr.read_file(storage::control::PATH, storage::control::CONTROL_DATA_SIZE)?;
     control.resize(xlog::PG_CONTROL_FILE_SIZE, 0);

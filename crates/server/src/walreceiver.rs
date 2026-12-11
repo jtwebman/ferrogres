@@ -5,10 +5,12 @@
 //! `restore_command` and the walreceiver, which streams from
 //! `primary_conninfo` (a replication connection through `pgclient`) into
 //! `pg_wal` and answers with standby status and hot standby feedback.
+//! When the upstream ends the timeline it streams (it was promoted, or
+//! follows a newer one), the walreceiver waits; the startup thread looks
+//! for the newer timeline's history file (which the walreceiver fetches
+//! from the upstream) and has it stream that one.
 //!
-//! ponytail: the walreceiver writes segments sparse (no zero-filled
-//! XLogFileInit) and marks none `.ready`/`.done` (no archive_mode=always);
-//! it polls its socket every 100 ms.
+//! ponytail: the walreceiver polls its socket every 100 ms.
 
 use crate::Shared;
 use errors::{PgError, Severity, report, sqlstate};
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use storage::Cluster;
-use storage::standby::{self, Hooks, Outcome, WalRcvStatus};
+use storage::standby::{self, Hooks, NeedWal, Outcome, WalRcvStatus};
 use storage::xlog::{self, Lsn};
 
 fn hi(l: Lsn) -> u32 {
@@ -152,6 +154,7 @@ pub fn startup(shared: Arc<Shared>) {
     let mut hooks = Startup {
         shared: shared.clone(),
         last_stream: None,
+        rescanned: false,
         restore_failed: None,
         dt: datetime_config(&shared.guc()),
     };
@@ -224,8 +227,12 @@ pub fn startup(shared: Arc<Shared>) {
 
 struct Startup {
     shared: Arc<Shared>,
-    /// When the last walreceiver was started (`wal_retrieve_retry_interval`).
+    /// When the last walreceiver was started or restarted
+    /// (`wal_retrieve_retry_interval`).
     last_stream: Option<Instant>,
+    /// Looked for a newer timeline since the walreceiver last stopped at
+    /// the end of one.
+    rescanned: bool,
     /// The segment `restore_command` last failed for, and when.
     restore_failed: Option<(String, Instant)>,
     /// For timestamps in messages.
@@ -238,7 +245,9 @@ impl Startup {
         let cmd = self.shared.guc().str("restore_command").to_string();
         // the archive goes before pg_wal (XLogFileReadAnyTLI), which may
         // hold a stale partial copy; not while streaming into it
-        if cmd.is_empty() || c.recovery.walrcv.lock().unwrap().is_some() {
+        let streaming =
+            (c.recovery.walrcv.lock().unwrap().as_ref()).is_some_and(|w| w.status != "waiting");
+        if cmd.is_empty() || streaming {
             return false;
         }
         if let Some((n, at)) = &self.restore_failed
@@ -312,13 +321,15 @@ impl Hooks for Startup {
         types::datetime::timestamp::timestamptz_out(t, &self.dt).unwrap_or_default()
     }
 
-    fn need_wal(&mut self, pos: Lsn, tlis: &[u32]) -> bool {
+    fn need_wal(&mut self, pos: Lsn, tlis: &[u32]) -> NeedWal {
         let c = self.shared.cluster();
         let rec = &c.recovery;
         let tli = tlis.first().copied().unwrap_or(1);
+        let seg_size = c.seg_size();
+        let start = pos - pos % seg_size;
         loop {
             if rec.stop.load(Ordering::SeqCst) {
-                return false;
+                return NeedWal::End;
             }
             // CheckForStandbyTrigger
             if rec.promote.load(Ordering::SeqCst) || c.smgr.file_exists(standby::PROMOTE_SIGNAL) {
@@ -326,54 +337,77 @@ impl Hooks for Startup {
                 self.shared
                     .logger
                     .log_as("startup", &msg("received promote request", vec![]));
-                return false;
+                return NeedWal::End;
             }
-            let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
             // XLogFileReadAnyTLI: the newest timeline's segment first
             for &t in tlis {
                 let name = xlog::seg_file_name(t, pos / seg_size, seg_size);
                 if self.restore(&c, &name) {
-                    return true;
+                    return NeedWal::Retry;
                 }
             }
             if !rec.standby.load(Ordering::SeqCst) {
                 // archive recovery ends with the WAL there is
-                return false;
+                return NeedWal::End;
             }
-            // the walreceiver, unless running or restarted too recently
             let g = self.shared.guc();
             let retry = Duration::from_millis(g.int("wal_retrieve_retry_interval").max(1) as u64);
-            if !g.str("primary_conninfo").is_empty()
-                && rec.walrcv.lock().unwrap().is_none()
-                && self.last_stream.is_none_or(|t| t.elapsed() >= retry)
-            {
-                self.last_stream = Some(Instant::now());
-                let start = pos - pos % seg_size;
-                *rec.walrcv.lock().unwrap() = Some(WalRcvStatus {
-                    status: "starting",
-                    ..Default::default()
-                });
-                let shared = self.shared.clone();
-                let spawned = errors::stack::spawn_server_thread(
-                    "walreceiver",
-                    || {},
-                    move || {
-                        walreceiver(&shared, start, tli);
-                        let c = shared.cluster();
-                        *c.recovery.walrcv.lock().unwrap() = None;
-                        c.recovery.wake();
-                    },
-                );
-                if spawned.is_err() {
-                    *rec.walrcv.lock().unwrap() = None;
+            let retry_due = self.last_stream.is_none_or(|t| t.elapsed() >= retry);
+            let state =
+                (rec.walrcv.lock().unwrap().as_ref()).map(|w| (w.status, w.receive_start_tli));
+            match state {
+                // the walreceiver, unless restarted too recently
+                None if !g.str("primary_conninfo").is_empty() && retry_due => {
+                    self.last_stream = Some(Instant::now());
+                    self.rescanned = false;
+                    *rec.walrcv.lock().unwrap() = Some(WalRcvStatus {
+                        status: "starting",
+                        ..Default::default()
+                    });
+                    let shared = self.shared.clone();
+                    let spawned = errors::stack::spawn_server_thread(
+                        "walreceiver",
+                        || {},
+                        move || {
+                            walreceiver(&shared, start, tli);
+                            let c = shared.cluster();
+                            *c.recovery.walrcv.lock().unwrap() = None;
+                            c.recovery.wake();
+                        },
+                    );
+                    if spawned.is_err() {
+                        *rec.walrcv.lock().unwrap() = None;
+                    }
                 }
+                // it ended its timeline (WAITING): first look for a newer
+                // one, then ask it to go on (RequestXLogStreaming; on the
+                // same timeline it fetches the upstream's new history
+                // files)
+                Some(("waiting", rtli)) => {
+                    if rtli == tli && !std::mem::replace(&mut self.rescanned, true) {
+                        return NeedWal::Rescan;
+                    }
+                    if rtli != tli || retry_due {
+                        self.last_stream = Some(Instant::now());
+                        self.rescanned = false;
+                        if let Some(w) = rec.walrcv.lock().unwrap().as_mut() {
+                            w.status = "restarting";
+                            w.receive_start_lsn = start;
+                            w.receive_start_tli = tli;
+                        }
+                        rec.notify_progress();
+                    }
+                }
+                _ => {}
             }
+            drop(g);
             // new WAL may be there now: the caller reads again
             let before = rec.received.load(Ordering::SeqCst);
             rec.wait(Duration::from_millis(500));
-            if rec.received.load(Ordering::SeqCst) != before || rec.walrcv.lock().unwrap().is_some()
-            {
-                return true;
+            let streaming =
+                (rec.walrcv.lock().unwrap().as_ref()).is_some_and(|w| w.status != "waiting");
+            if rec.received.load(Ordering::SeqCst) != before || streaming {
+                return NeedWal::Retry;
             }
         }
     }
@@ -451,7 +485,10 @@ fn be64(b: &[u8], at: usize) -> u64 {
 }
 
 /// `WalReceiverMain`: stream from `start` (a segment start) on timeline
-/// `tli` until the connection breaks or recovery ends.
+/// `tli`; at the end of that timeline on the upstream, wait for the
+/// startup thread to ask for more (`WalRcvWaitForStartPosition`: status
+/// "waiting", then "restarting" with a new start), and go on over the same
+/// connection. Ends when the connection breaks or recovery ends.
 fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     let log = |e: &PgError| shared.logger.log_as("walreceiver", e);
     let c = shared.cluster();
@@ -460,7 +497,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     shared.stats.set_backend(pid, |b| b.aux = "walreceiver");
     let g = shared.guc();
     let conninfo = g.str("primary_conninfo").to_string();
-    let slot = g.str("primary_slot_name").to_string();
+    let mut slot = g.str("primary_slot_name").to_string();
     let set = |f: &dyn Fn(&mut WalRcvStatus)| {
         if let Some(s) = rec.walrcv.lock().unwrap().as_mut() {
             f(s)
@@ -471,7 +508,6 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
         s.receive_start_lsn = start;
         s.receive_start_tli = tli;
         s.slot_name = slot.clone();
-        s.conninfo = conninfo.clone();
     });
     let fatal = |m: &'static str, a: Vec<errors::Arg>| {
         log(&PgError::new(
@@ -521,80 +557,247 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
         .find(|(k, _)| k == "port")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(5432);
+    // libpqrcv_get_conninfo: what is in effect, secrets hidden
+    let shown = (conn.options.iter())
+        .filter(|(k, v)| {
+            !v.is_empty()
+                && !matches!(
+                    k.as_str(),
+                    "replication" | "scram_client_key" | "scram_server_key" | "sslkeylogfile"
+                )
+        })
+        .map(|(k, v)| match k.as_str() {
+            "password" | "sslpassword" | "oauth_client_secret" => format!("{k}=********"),
+            _ => format!("{k}={v}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     set(&|s| {
         s.sender_host = host.clone();
         s.sender_port = port;
+        s.conninfo = shown.clone();
     });
-    // IDENTIFY_SYSTEM
-    let r = conn.exec("IDENTIFY_SYSTEM");
-    if !r.ok() || r.rows.len() != 1 || r.fields.len() < 3 {
-        fatal(
-            "could not receive database system identifier and timeline ID from the primary server: %s",
-            errors::args![r.error_message().trim_end().to_string()],
-        );
-        return;
+    let archive_mode = crate::pgarch::mode(&g);
+    let temp_slot = slot.is_empty() && g.bool("wal_receiver_create_temp_slot");
+    drop(g);
+    let (mut start, mut tli) = (start, tli);
+    let mut first = true;
+    let mut temp_created = false;
+    loop {
+        // IDENTIFY_SYSTEM
+        let r = conn.exec("IDENTIFY_SYSTEM");
+        if !r.ok() || r.rows.len() != 1 || r.fields.len() < 3 {
+            fatal(
+                "could not receive database system identifier and timeline ID from the primary server: %s",
+                errors::args![r.error_message().trim_end().to_string()],
+            );
+            return;
+        }
+        let ours = c.control.system_identifier.to_string();
+        let theirs = r.value(0, 0).unwrap_or("").to_string();
+        if theirs != ours {
+            log(&PgError::new(
+                Severity::Fatal,
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "database system identifier differs between the primary and standby",
+                vec![],
+            )
+            .detail(
+                "The primary's identifier is %s, the standby's identifier is %s.",
+                errors::args![theirs, ours],
+            ));
+            return;
+        }
+        let primary_tli: u32 = r.value(0, 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        if primary_tli < tli {
+            log(&PgError::new(
+                Severity::Fatal,
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "highest timeline %u of the primary is behind recovery timeline %u",
+                errors::args![primary_tli, tli],
+            ));
+            return;
+        }
+        // WalRcvFetchTimeLineHistoryFiles: the history files we lack, so
+        // a promotion here won't pick a timeline the primary has used
+        for t in tli.max(2)..=primary_tli {
+            if let Err(e) = fetch_history(&mut conn, &c.smgr, t, archive_mode, &log) {
+                log(&e);
+                return;
+            }
+        }
+        // a temporary slot, once per connection
+        if temp_slot && !temp_created {
+            slot = format!("pg_walreceiver_{}", conn.backend_pid());
+            let r = conn.exec(&format!(
+                "CREATE_REPLICATION_SLOT \"{slot}\" TEMPORARY PHYSICAL (RESERVE_WAL)"
+            ));
+            if r.status != pgclient::Status::TuplesOk {
+                log(&PgError::new(
+                    Severity::Fatal,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "could not create replication slot \"%s\": %s",
+                    errors::args![slot.clone(), r.error_message().trim_end().to_string()],
+                ));
+                return;
+            }
+            temp_created = true;
+            set(&|s| s.slot_name = slot.clone());
+        }
+        let cmd = match slot.as_str() {
+            "" => format!(
+                "START_REPLICATION {:X}/{:08X} TIMELINE {tli}",
+                hi(start),
+                lo(start)
+            ),
+            s => format!(
+                "START_REPLICATION SLOT \"{s}\" {:X}/{:08X} TIMELINE {tli}",
+                hi(start),
+                lo(start)
+            ),
+        };
+        let r = conn.exec(&cmd);
+        match r.status {
+            pgclient::Status::CopyOut => {
+                log(&msg(
+                    if first {
+                        "started streaming WAL from primary at %X/%08X on timeline %u"
+                    } else {
+                        "restarted WAL streaming at %X/%08X on timeline %u"
+                    },
+                    errors::args![hi(start), lo(start), tli],
+                ));
+                first = false;
+                set(&|s| {
+                    s.status = "streaming";
+                    s.received_tli = tli;
+                    s.written = start;
+                    s.flushed = start;
+                });
+                // RequestXLogStreaming: a new timeline's flushedUpto
+                // starts at the request
+                if rec.received_tli.swap(tli, Ordering::SeqCst) != tli {
+                    rec.received.store(start, Ordering::SeqCst);
+                }
+                if !stream(shared, &mut conn, start, tli, archive_mode) {
+                    return;
+                }
+            }
+            // nothing to send on that timeline (libpqrcv_startstreaming)
+            pgclient::Status::CommandOk => log(&msg(
+                "primary server contains no more WAL on requested timeline %u",
+                errors::args![tli],
+            )),
+            _ => {
+                fatal(
+                    "could not start WAL streaming: %s",
+                    errors::args![r.error_message().trim_end().to_string()],
+                );
+                return;
+            }
+        }
+        // WalRcvWaitForStartPosition
+        set(&|s| s.status = "waiting");
+        rec.wake();
+        let restart = || {
+            (rec.walrcv.lock().unwrap().as_ref())
+                .filter(|s| s.status == "restarting")
+                .map(|s| (s.receive_start_lsn, s.receive_start_tli))
+        };
+        loop {
+            if rec.stop.load(Ordering::SeqCst)
+                || rec.ended.load(Ordering::SeqCst)
+                || shared.shutting_down.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if let Some(r) = restart() {
+                (start, tli) = r;
+                break;
+            }
+            rec.wait_progress(Duration::from_millis(100), || restart().is_some());
+        }
     }
-    let ours = c.control.system_identifier.to_string();
-    let theirs = r.value(0, 0).unwrap_or("").to_string();
-    if theirs != ours {
-        log(&PgError::new(
+}
+
+/// `WalRcvFetchTimeLineHistoryFiles` for timeline `tli`: unless
+/// `pg_wal` has its history file, get it with TIMELINE_HISTORY
+/// (`libpqrcv_readtimelinehistoryfile`) and write it
+/// (`writeTimeLineHistoryFile`).
+fn fetch_history(
+    conn: &mut pgclient::Conn,
+    smgr: &storage::Smgr,
+    tli: u32,
+    archive_mode: u8,
+    log: &dyn Fn(&PgError),
+) -> Result<(), PgError> {
+    let name = format!("{tli:08X}.history");
+    let path = format!("pg_wal/{name}");
+    if smgr.file_exists(&path) {
+        return Ok(());
+    }
+    log(&msg(
+        "fetching timeline history file for timeline %u from primary server",
+        errors::args![tli],
+    ));
+    let r = conn.exec(&format!("TIMELINE_HISTORY {tli}"));
+    if r.status != pgclient::Status::TuplesOk {
+        return Err(PgError::new(
             Severity::Fatal,
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "database system identifier differs between the primary and standby",
+            sqlstate::PROTOCOL_VIOLATION,
+            "could not receive timeline history file from the primary server: %s",
+            errors::args![r.error_message().trim_end().to_string()],
+        ));
+    }
+    if r.rows.len() != 1 || r.fields.len() != 2 {
+        return Err(PgError::new(
+            Severity::Fatal,
+            sqlstate::PROTOCOL_VIOLATION,
+            "invalid response from primary server",
             vec![],
         )
         .detail(
-            "The primary's identifier is %s, the standby's identifier is %s.",
-            errors::args![theirs, ours],
+            "Expected 1 tuple with 2 fields, got %d tuples with %d fields.",
+            errors::args![r.rows.len() as i32, r.fields.len() as i32],
         ));
-        return;
     }
-    let primary_tli: u32 = r.value(0, 1).and_then(|v| v.parse().ok()).unwrap_or(0);
-    if primary_tli < tli {
-        log(&PgError::new(
+    if r.value(0, 0) != Some(name.as_str()) {
+        return Err(PgError::new(
             Severity::Fatal,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "highest timeline %u of the primary is behind recovery timeline %u",
-            errors::args![primary_tli, tli],
+            sqlstate::PROTOCOL_VIOLATION,
+            "primary reported unexpected file name for timeline history file of timeline %u",
+            errors::args![tli],
         ));
-        return;
     }
-    let cmd = match slot.as_str() {
-        "" => format!(
-            "START_REPLICATION {:X}/{:08X} TIMELINE {tli}",
-            hi(start),
-            lo(start)
-        ),
-        s => format!(
-            "START_REPLICATION SLOT \"{s}\" {:X}/{:08X} TIMELINE {tli}",
-            hi(start),
-            lo(start)
-        ),
+    let content = r.rows[0][1].clone().unwrap_or_default();
+    smgr.replace_file(&format!("{path}.tmp"), &path, &content)?;
+    storage::xlogarchive::received(smgr, &name, archive_mode);
+    Ok(())
+}
+
+/// The streaming part of `WalReceiverMain` from `start` on timeline `tli`:
+/// write and flush what comes into `pg_wal`, answer with status and hot
+/// standby feedback. `true`: the upstream ended the timeline (CopyDone,
+/// then `libpqrcv_endstreaming`); `false`: stop (logged if an error).
+fn stream(
+    shared: &Shared,
+    conn: &mut pgclient::Conn,
+    start: Lsn,
+    tli: u32,
+    archive_mode: u8,
+) -> bool {
+    let log = |e: &PgError| shared.logger.log_as("walreceiver", e);
+    let c = shared.cluster();
+    let rec = &c.recovery;
+    let set = |f: &dyn Fn(&mut WalRcvStatus)| {
+        if let Some(s) = rec.walrcv.lock().unwrap().as_mut() {
+            f(s)
+        }
     };
-    let r = conn.exec(&cmd);
-    if r.status != pgclient::Status::CopyOut {
-        fatal(
-            "could not start WAL streaming: %s",
-            errors::args![r.error_message().trim_end().to_string()],
-        );
-        return;
-    }
-    log(&msg(
-        "started streaming WAL from primary at %X/%08X on timeline %u",
-        errors::args![hi(start), lo(start), tli],
-    ));
-    set(&|s| {
-        s.status = "streaming";
-        s.received_tli = tli;
-        s.written = start;
-        s.flushed = start;
-    });
-    rec.received_tli.store(tli, Ordering::SeqCst);
-    let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
+    let seg_size = c.seg_size();
     let (mut written, mut flushed) = (start, start);
     let mut unsynced: Vec<String> = Vec::new();
     let mut cur_seg: Option<u64> = None;
-    let archive_mode = crate::pgarch::mode(&g);
     let mut last_recv = Instant::now();
     let mut last_reply = Instant::now() - Duration::from_secs(3600);
     let mut last_feedback = Instant::now() - Duration::from_secs(3600);
@@ -614,7 +817,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
             || rec.promote.load(Ordering::SeqCst)
             || shared.shutting_down.load(Ordering::SeqCst)
         {
-            break None;
+            return false;
         }
         if !conn.wait(Duration::from_millis(100)) {
             break Some(conn.error_message().trim_end().to_string());
@@ -631,25 +834,29 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                     let (mut pos, send) = (be64(&d, 1), be64(&d, 17) as i64);
                     let mut data = &d[25..];
                     while !data.is_empty() {
-                        let off = pos % seg_size;
+                        let (segno, off) = (pos / seg_size, pos % seg_size);
                         let n = data.len().min((seg_size - off) as usize);
-                        let path = format!(
-                            "pg_wal/{}",
-                            xlog::seg_file_name(tli, pos / seg_size, seg_size)
-                        );
-                        if let Err(mut e) = c.smgr.write_at(&path, off, &data[..n]) {
-                            e.severity = Severity::Fatal;
-                            log(&e);
-                            return;
-                        }
-                        if !unsynced.contains(&path) {
-                            // XLogWalRcvClose: the segment before is complete
-                            if let Some(prev) = cur_seg.replace(pos / seg_size)
-                                && prev < pos / seg_size
+                        let path = format!("pg_wal/{}", xlog::seg_file_name(tli, segno, seg_size));
+                        // XLogWalRcvWrite: a new segment is opened
+                        // zero-filled (XLogFileInit); the one before is
+                        // complete (XLogWalRcvClose)
+                        let mut r = Ok(());
+                        if cur_seg != Some(segno) {
+                            if let Some(prev) = cur_seg.replace(segno)
+                                && prev < segno
                             {
                                 let name = xlog::seg_file_name(tli, prev, seg_size);
                                 storage::xlogarchive::received(&c.smgr, &name, archive_mode);
                             }
+                            r = c.smgr.extend_file(&path, seg_size);
+                        }
+                        if let Err(mut e) = r.and_then(|()| c.smgr.write_at(&path, off, &data[..n]))
+                        {
+                            e.severity = Severity::Fatal;
+                            log(&e);
+                            return false;
+                        }
+                        if !unsynced.contains(&path) {
                             unsynced.push(path);
                         }
                         pos += n as u64;
@@ -686,7 +893,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                 if let Err(mut e) = c.smgr.sync(&p) {
                     e.severity = Severity::Fatal;
                     log(&e);
-                    return;
+                    return false;
                 }
             }
             flushed = written;
@@ -694,13 +901,29 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
             rec.received.store(flushed, Ordering::SeqCst);
             rec.notify_progress();
             rec.wake();
+            // cascading walsenders (WalSndWakeup)
+            c.wal_wakeup().wake();
             reply_now = true;
+        }
+        // the upstream ended this timeline
+        if conn.take_copy_done() {
+            log(
+                &msg("replication terminated by primary server", vec![]).detail(
+                    "End of WAL reached on timeline %u at %X/%08X.",
+                    errors::args![tli, hi(written), lo(written)],
+                ),
+            );
+            if let Some(s) = cur_seg {
+                let name = xlog::seg_file_name(tli, s, seg_size);
+                storage::xlogarchive::received(&c.smgr, &name, archive_mode);
+            }
+            return end_streaming(conn, &log);
         }
         let g = shared.guc();
         let interval = Duration::from_secs(g.int("wal_receiver_status_interval").max(0) as u64);
         // XLogWalRcvSendReply: on request, after a flush, or every interval
         if reply_now || (!interval.is_zero() && last_reply.elapsed() >= interval) {
-            if !send_reply(&mut conn, written, flushed, false) {
+            if !send_reply(conn, written, flushed, false) {
                 break Some(conn.error_message().trim_end().to_string());
             }
             last_reply = Instant::now();
@@ -733,11 +956,11 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                     "terminating walreceiver due to timeout",
                     vec![],
                 ));
-                return;
+                return false;
             }
             if !ping_sent && last_recv.elapsed() >= t / 2 {
                 ping_sent = true;
-                send_reply(&mut conn, written, flushed, true);
+                send_reply(conn, written, flushed, true);
             }
         }
     };
@@ -749,4 +972,54 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
             errors::args![e],
         ));
     }
+    false
+}
+
+/// `libpqrcv_endstreaming`: our CopyDone, then the next timeline's result
+/// set (ignored: the startup thread finds it in the history file) and the
+/// command's end. `false` (logged): the connection is unusable.
+fn end_streaming(conn: &mut pgclient::Conn, log: &dyn Fn(&PgError)) -> bool {
+    let err = |m: &'static str, e: String| {
+        log(&PgError::new(
+            Severity::Fatal,
+            sqlstate::PROTOCOL_VIOLATION,
+            m,
+            errors::args![e.trim_end().to_string()],
+        ));
+        false
+    };
+    if !conn.put_copy_end(None) {
+        let e = conn.error_message().to_string();
+        return err("could not send end-of-streaming message to primary: %s", e);
+    }
+    let mut r = conn.get_result();
+    if let Some(t) = r
+        .as_ref()
+        .filter(|r| r.status == pgclient::Status::TuplesOk)
+    {
+        if t.rows.len() != 1 || t.fields.len() < 2 {
+            log(&PgError::new(
+                Severity::Fatal,
+                sqlstate::PROTOCOL_VIOLATION,
+                "unexpected result set after end-of-streaming",
+                vec![],
+            ));
+            return false;
+        }
+        r = conn.get_result();
+    }
+    match r {
+        Some(r) if r.status == pgclient::Status::CommandOk => {}
+        r => {
+            let e = r.map_or_else(|| conn.error_message().to_string(), |r| r.error_message());
+            return err("error reading result of streaming command: %s", e);
+        }
+    }
+    if let Some(r) = conn.get_result() {
+        return err(
+            "unexpected result after CommandComplete: %s",
+            r.error_message(),
+        );
+    }
+    true
 }

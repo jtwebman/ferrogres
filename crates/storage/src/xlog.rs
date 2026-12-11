@@ -588,8 +588,13 @@ impl Wal {
             wakeup: Default::default(),
             slot_min_lsn: 0,
         };
-        let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
-        w.magic = u16_at(&page, 0);
+        w.magic = match w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ) {
+            Ok(page) => u16_at(&page, 0),
+            // no WAL yet (a backup restored without it, which recovery
+            // fetches): the magic this version writes
+            Err(_) if !smgr.file_exists(&w.seg_path(ckpt)) => crate::xlogreader::XLOG_PAGE_MAGIC,
+            Err(e) => return Err(e),
+        };
         Ok(w)
     }
 

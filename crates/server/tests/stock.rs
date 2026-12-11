@@ -12483,6 +12483,88 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-4c: cascading replication (recovery/004's scenario): primary ->
+/// standby 1 -> standby 2 streams rows, standby 1's pg_stat_replication
+/// follows standby 2; then the primary stops, standby 1 is promoted and
+/// standby 2 follows it to timeline 2 with the same walreceiver; standby
+/// 1 archives its old timeline's last segment as `.partial`.
+#[test]
+fn ferro_standby_cascades_and_follows_timeline() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&["-c", "create table c (a int)"]);
+    stop(&bin, &mut ours);
+    let s1 = ferro_standby(&bin, &ours, "archive_mode = on\narchive_command = 'true'\n");
+    let s2 = ferro_standby(
+        &bin,
+        &ours,
+        &format!(
+            "primary_conninfo = 'host={} port={} user=postgres application_name=standby2'\n",
+            s1.dir.display(),
+            s1.port
+        ),
+    );
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&["-c", "insert into c select generate_series(1, 1000)"]);
+    poll_until(&s2, "select count(*) from c", "1000\n");
+    poll_until(
+        &s1,
+        "select application_name, state, sent_lsn = pg_last_wal_replay_lsn() from pg_stat_replication",
+        "standby2|streaming|t\n",
+    );
+    let identify = s1.psql(&[
+        "-At",
+        "-d",
+        "dbname=replication replication=true",
+        "-c",
+        "IDENTIFY_SYSTEM",
+    ]);
+    assert!(identify.contains("|1|0/"), "{identify}");
+    let pid = s2.psql(&["-At", "-c", "select pid from pg_stat_wal_receiver"]);
+    // the primary goes, standby 1 is promoted: standby 2 follows
+    stop(&bin, &mut ours);
+    assert_eq!(s1.psql(&["-At", "-c", "select pg_promote()"]), "t\n");
+    s1.psql(&["-c", "insert into c select generate_series(1001, 2000)"]);
+    poll_until(&s2, "select count(*) from c", "2000\n");
+    poll_until(
+        &s2,
+        "select received_tli, status from pg_stat_wal_receiver",
+        "2|streaming\n",
+    );
+    assert_eq!(
+        s2.psql(&["-At", "-c", "select pid from pg_stat_wal_receiver"]),
+        pid
+    );
+    assert!(s2.dir.join("data/pg_wal/00000002.history").exists());
+    // standby 1 renamed its old timeline's last segment .partial and
+    // archived it so
+    let partial: Vec<_> = std::fs::read_dir(s1.dir.join("data/pg_wal"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("00000001") && n.ends_with(".partial"))
+        .collect();
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    poll_until(
+        &s1,
+        "select last_archived_wal like '%.partial' or exists (select from pg_ls_archive_statusdir() where name like '%.partial.done') from pg_stat_archiver",
+        "t\n",
+    );
+    let log = std::fs::read_to_string(s2.dir.join("ferro.log")).unwrap();
+    for l in [
+        "LOG:  replication terminated by primary server",
+        "DETAIL:  End of WAL reached on timeline 1 at 0/",
+        "LOG:  fetching timeline history file for timeline 2 from primary server",
+        "LOG:  new target timeline is 2",
+        "LOG:  restarted WAL streaming at 0/",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+}
+
 /// P9-26: WAIT FOR LSN on a primary is stock's (errors, options), and on
 /// our standby it waits for replay, times out, honours statement_timeout
 /// and ends with an error at promotion.
@@ -12698,6 +12780,95 @@ fn base_backup_standby() {
     }
     assert!(standby.dir.join("data/backup_label.old").exists());
     assert!(!standby.dir.join("data/backup_label").exists());
+}
+
+/// P9-4c: stock pg_basebackup of our standby (BACKUP FROM: standby, the
+/// end from its pg_control, WAL streamed by a cascading walsender) starts
+/// as our standby cascading from it, consistent at the backup's end; a
+/// -X none backup of it starts too, its WAL coming from the stream; and a
+/// stock standby cascades from ours.
+#[test]
+fn base_backup_from_standby() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&["-c", "create table r (a int)"]);
+    stop(&bin, &mut ours);
+    let s1 = ferro_standby(&bin, &ours, "");
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&["-c", "insert into r select generate_series(1, 100)"]);
+    poll_until(&s1, "select count(*) from r", "100\n");
+    let run = |prog: &str, args: &[&str]| {
+        let out = Command::new(bin.join(prog)).args(args).output().unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{prog}: {s}");
+        s
+    };
+    let (host, port) = (s1.dir.display().to_string(), s1.port.to_string());
+    let conn = ["-h", &host, "-p", &port, "-U", "postgres"];
+    let mut nodes = Vec::new();
+    // the last one is a stock standby
+    for (wal, stock) in [("stream", false), ("none", false), ("stream", true)] {
+        let dir = PathBuf::from(format!("/tmp/fgst-{}-{}b", std::process::id(), next_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("data").display().to_string();
+        run(
+            "pg_basebackup",
+            &[&conn[..], &["-D", &data, "-X", wal, "-R", "-c", "fast"]].concat(),
+        );
+        let label = std::fs::read_to_string(dir.join("data/backup_label")).unwrap();
+        assert!(label.contains("BACKUP FROM: standby\n"), "{label}");
+        if wal == "stream" {
+            assert_eq!(
+                run("pg_verifybackup", &[&data]),
+                "backup successfully verified\n"
+            );
+        }
+        let mut n = Server {
+            bin: bin.clone(),
+            dir,
+            port: free_port(),
+            child: None,
+        };
+        if stock {
+            restart(&bin, &mut n, true);
+        } else {
+            n.child = Some(spawn_ours(&n));
+        }
+        poll_until(&n, "select count(*) from r", "100\n");
+        nodes.push(n);
+    }
+    ours.psql(&["-c", "insert into r select generate_series(101, 200)"]);
+    for n in &nodes {
+        poll_until(n, "select count(*), sum(a) from r", "200|20100\n");
+        if n.child.is_none() {
+            continue;
+        }
+        let log = std::fs::read_to_string(n.dir.join("ferro.log")).unwrap();
+        for l in [
+            "LOG:  starting backup recovery with redo LSN 0/",
+            "LOG:  completed backup recovery with redo LSN 0/",
+            "LOG:  consistent recovery state reached at 0/",
+        ] {
+            assert!(log.contains(l), "{l}\n{log}");
+        }
+        // consistent at the backup's end, not later
+        let after = |p: &str| {
+            log.split(p)
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+        };
+        assert_eq!(
+            after("and end LSN "),
+            after("consistent recovery state reached at "),
+            "{log}"
+        );
+    }
 }
 
 /// P9-5a: the low-level API: pg_backup_start/pg_backup_stop in one
