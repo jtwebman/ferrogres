@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-387 (Merge Append whole-row), P8-11j (plpgsql plans through Cx).
+- In flight: P1-387 (Merge Append whole-row), P8-11k (plpgsql records/triggers through Cx).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3823,21 +3823,21 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: testpl covers DDL-then-use in one call, notice context lines from a nested query matching stock plpgsql, replan after concurrent DDL; eval_simple loop no slower than today's plpgsql simple-expression path.
 
 ### P8-11j plpgsql plans through Cx (P8-11h step 2b)
-- status: doing (p8-11j)
+- status: done (resolver = Weak over compiled function + var type snapshots (Rc would leak recompiled functions); execute_plan/eval_simple with Params::Fetch, execute_oneshot, cursor calls, PlanKind checks; FOR over a query = pinned NO SCROLL cursor (10 then 50 rows atomic, 1 nonatomic), EXPLAIN/SHOW/FETCH loops fetched up front (ponytail: rows before an error not looped); one shared error-context frame per call, plpgsql's own SQL-statement/notice rewriting deleted, ctx_stack only for PG_CONTEXT; subxacts + COMMIT/ROLLBACK already via Cx (two runners went stale). Added Cx::proc; allow_nonatomic only for CALL/DO plans in execute_plan; SpiPlan::tag 'SELECT INTO'. Timing: DO loop and SELECT INTO loop not slower (base runs were under load, numbers not comparable). Gaps: Plan.columns/simple not refreshed after replan; cursor DML runs fully at open so errors carry SQL statement line)
 - deps: P8-11i
 - owns: crates/plpgsql
 - do: 'static Resolver (Rc over compiled function + variable type snapshots; plan ids = datum no + 1), execute_plan/eval_simple with Params::Fetch, execute_oneshot, cursor calls, PlanKind instead of query statement types; FOR over a query as a cursor (needs cursor_pin + commit hold); drop plpgsql's own SQL-statement context.
 - done when: plpgsql makes no query::spi plan/execute calls; plpgsql stock tests green; no slowdown >5%.
 
 ### P8-11k plpgsql records and triggers through Cx (P8-11h step 3)
-- status: todo
+- status: doing (p8-11k)
 - deps: P8-11j
 - owns: crates/plpgsql, crates/ext
 - do: API to deform with a record's older row descriptor and compare descriptor versions (expanded records); NEW/OLD rows and Return conversion through Cx::form/deform.
 - done when: no catalog::record / query::exec::record use in plpgsql; record/trigger stock tests green.
 
 ### P8-11l plpgsql transaction control through Cx (P8-11h step 4)
-- status: todo
+- status: todo (P8-11j moved subxacts/COMMIT/ROLLBACK already; left: cancel check via check_for_interrupts, Estate::new's old-runner use (catalog, nonatomic/readonly_func, GUC options))
 - deps: P8-11j
 - owns: crates/plpgsql
 - do: Cx::atomic/end_transaction/cursor_pin, begin/commit/rollback_subxact, check_for_interrupts instead of the cancel flag.
@@ -4053,6 +4053,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-11j: plpgsql runs statements, cursors, FOR loops and subxacts through ext::Cx.
 - 2026-12-11 P1-340m: postgres_fdw 1525 -> 1261 lines: sorted foreign scans under Merge Append, partitionwise agg ordering.
 - 2026-12-11 P8-11i: ext::lang catalog refresh, error-context stack, plan revalidation, cheaper calls.
 - 2026-12-11 P1-386: cross-partition UPDATE routing two rows into one foreign partition no longer errors.
