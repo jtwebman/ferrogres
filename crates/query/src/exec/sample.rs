@@ -1,27 +1,29 @@
 //! TABLESAMPLE's built-in methods (src/backend/access/tablesample/system.c,
 //! bernoulli.c) and the Sample Scan's parameter handling
-//! (nodeSamplescan.c tablesample_init). Both methods pick rows by hashing
-//! their TID with the seed, so a sample scan is a sequential scan that
-//! drops the rows not picked.
+//! (nodeSamplescan.c tablesample_init). Both built-in methods pick rows by
+//! hashing their TID with the seed, so their sample scan is a sequential
+//! scan that drops the rows not picked. An extension's method
+//! ([`ext::tablesample`]) chooses the blocks and offsets itself
+//! (heapam_handler.c's heapam_scan_sample_next_block/_tuple).
 
 use super::ExecCx;
 use super::expr::ExprState;
 use crate::nodes::TableSampleClause;
 use errors::{Result, error, sqlstate};
+use storage::heap::{HeapScan, HeapTuple};
 use storage::{Oid, Tid};
 use types::hashfn::hash_bytes;
 
 const BERNOULLI: Oid = 3313;
 pub(crate) const SYSTEM: Oid = 3314;
 
-/// A sampling method: the built-in ones, and contrib's tsm_system_rows and
-/// tsm_system_time (identified by their handler's C symbol).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A sampling method: a built-in one, or an extension's
+/// ([`ext::tablesample::TableSampleMethod`]).
+#[derive(Clone, Copy)]
 pub enum Method {
     Bernoulli,
     System,
-    Rows,
-    Time,
+    Ext(&'static dyn ext::tablesample::TableSampleMethod),
 }
 
 impl Method {
@@ -36,46 +38,52 @@ impl Method {
         if p.prolang != catalog::C_LANGUAGE_ID {
             return None;
         }
-        match (ext::library_stem(p.probin.as_deref()?), p.prosrc.as_str()) {
-            ("tsm_system_rows", "tsm_system_rows_handler") => Some(Method::Rows),
-            ("tsm_system_time", "tsm_system_time_handler") => Some(Method::Time),
+        match crate::funccmds::ext_function(cat, p.probin.as_deref()?, &p.prosrc)? {
+            ext::Function::TableSample(m) => Some(Method::Ext(m)),
             _ => None,
         }
     }
 
     /// `TsmRoutine.parameterTypes`.
-    pub fn param_type(self) -> Oid {
+    pub fn param_types(self) -> &'static [Oid] {
         match self {
-            Method::Bernoulli | Method::System => types::typoid::FLOAT4,
-            Method::Rows => types::typoid::INT8,
-            Method::Time => types::typoid::FLOAT8,
+            Method::Bernoulli | Method::System => &[types::typoid::FLOAT4],
+            Method::Ext(m) => m.parameter_types(),
         }
     }
 
     /// `TsmRoutine.repeatable_across_scans`.
     pub fn repeatable_across_scans(self) -> bool {
-        self != Method::Time
+        match self {
+            Method::Ext(m) => m.repeatable_across_scans(),
+            _ => true,
+        }
     }
 
     /// `TsmRoutine.repeatable_across_queries`.
     pub fn repeatable(self) -> bool {
-        matches!(self, Method::Bernoulli | Method::System)
+        match self {
+            Method::Ext(m) => m.repeatable_across_queries(),
+            _ => true,
+        }
     }
+}
+
+/// An extension method's scan: its state and where it is.
+struct ExtScan {
+    scan: Box<dyn ext::tablesample::SampleScan>,
+    /// The block being read.
+    block: Option<u32>,
+    /// `donetuples`: tuples returned.
+    done: i64,
+    finished: bool,
 }
 
 /// A Sample Scan's state: the compiled parameters, then the sampler once
 /// the scan starts.
 pub struct SampleState {
     method: Method,
-    /// SYSTEM_ROWS / SYSTEM_TIME: tuples returned so far and the limit,
-    /// the block being read, and when the scan began.
-    // ponytail: these two read from the start of the table in physical
-    // order (stock starts at a random block and probes with a random step)
-    done_tuples: i64,
-    limit: f64,
-    cur_block: Option<u32>,
-    started: Option<std::time::Instant>,
-    stopped: bool,
+    ext: Option<ExtScan>,
     args: Vec<ExprState>,
     repeatable: Option<ExprState>,
     /// The seed without REPEATABLE, picked once (ExecInitSampleScan).
@@ -88,13 +96,19 @@ impl SampleState {
     pub fn new(cat: &catalog::CatalogSnapshot, ts: &TableSampleClause) -> Result<Self> {
         let l = super::Layout::new();
         use std::hash::{BuildHasher, Hasher};
+        let method = Method::of(cat, ts.tsmhandler).unwrap_or(Method::Bernoulli);
         Ok(SampleState {
-            method: Method::of(cat, ts.tsmhandler).unwrap_or(Method::Bernoulli),
-            done_tuples: 0,
-            limit: 0.0,
-            cur_block: None,
-            started: None,
-            stopped: false,
+            method,
+            ext: match method {
+                // InitSampleScan
+                Method::Ext(m) => Some(ExtScan {
+                    scan: m.init_sample_scan(),
+                    block: None,
+                    done: 0,
+                    finished: false,
+                }),
+                _ => None,
+            },
             args: ts
                 .args
                 .iter()
@@ -112,7 +126,9 @@ impl SampleState {
         })
     }
 
-    /// `tablesample_init` + `BeginSampleScan`: evaluate the parameters.
+    /// `tablesample_init` + `BeginSampleScan`: evaluate the parameters and
+    /// the seed; an extension method's scan begins, a built-in one's
+    /// cutoff is returned.
     fn begin(&mut self, cx: &ExecCx) -> Result<(u64, u32)> {
         let mut params = Vec::new();
         for a in &self.args {
@@ -143,31 +159,10 @@ impl SampleState {
             },
             None => self.random_seed,
         };
-        // system_rows_beginsamplescan / system_time_beginsamplescan
-        match self.method {
-            Method::Rows => {
-                let n = params[0].as_i64();
-                if n < 0 {
-                    return Err(error!(
-                        sqlstate::INVALID_TABLESAMPLE_ARGUMENT,
-                        "sample size must not be negative"
-                    ));
-                }
-                self.limit = n as f64;
-                return Ok((0, seed));
-            }
-            Method::Time => {
-                let ms = params[0].as_f64();
-                if ms < 0.0 || ms.is_nan() {
-                    return Err(error!(
-                        sqlstate::INVALID_TABLESAMPLE_ARGUMENT,
-                        "sample collection time must not be negative"
-                    ));
-                }
-                self.limit = ms;
-                return Ok((0, seed));
-            }
-            _ => {}
+        if let Some(e) = &mut self.ext {
+            let ps: Vec<ext::Datum> = params.iter().map(ext::host::datum).collect();
+            ext::host::host_result(e.scan.begin(&ps, seed))?;
+            return Ok((0, seed));
         }
         // system_beginsamplescan / bernoulli_beginsamplescan
         let percent = params[0].as_f32() as f64;
@@ -179,6 +174,46 @@ impl SampleState {
         }
         let cutoff = ((u32::MAX as f64 + 1.0) * percent / 100.0).round_ties_even() as u64;
         Ok((cutoff, seed))
+    }
+
+    /// Whether the scan picks its own blocks and tuples
+    /// ([`Self::next_ext`]).
+    pub fn is_ext(&self) -> bool {
+        self.ext.is_some()
+    }
+
+    /// The next tuple an extension method picks, visible to the scan's
+    /// snapshot (heapam_scan_sample_next_block/_tuple); `None` at the end.
+    pub fn next_ext(&mut self, cx: &ExecCx, scan: &mut HeapScan) -> Result<Option<HeapTuple>> {
+        if self.sampler.is_none() {
+            self.sampler = Some(self.begin(cx)?);
+        }
+        let Some(e) = &mut self.ext else {
+            return Ok(None);
+        };
+        while !e.finished {
+            let Some(b) = e.block else {
+                match e.scan.next_block(scan.nblocks(), e.done) {
+                    Some(b) => {
+                        scan.goto_block(b)?;
+                        e.block = Some(b);
+                    }
+                    None => e.finished = true,
+                }
+                continue;
+            };
+            let Some(off) = e.scan.next_tuple(b, scan.max_offset(), e.done) else {
+                e.block = None;
+                continue;
+            };
+            if let Some(t) = scan.tuple_at(off)?
+                && storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)?
+            {
+                e.done += 1;
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the row at `tid` is in the sample: SYSTEM hashes the block
@@ -195,30 +230,9 @@ impl SampleState {
         let Some(tid) = tid else {
             return Ok(false);
         };
-        match self.method {
-            Method::Rows => {
-                if self.done_tuples as f64 >= self.limit {
-                    return Ok(false);
-                }
-                self.done_tuples += 1;
-                return Ok(true);
-            }
-            Method::Time => {
-                // the clock is read when a block starts (NextSampleBlock)
-                let started = *self.started.get_or_insert_with(std::time::Instant::now);
-                if self.cur_block != Some(tid.0) {
-                    self.cur_block = Some(tid.0);
-                    if started.elapsed().as_secs_f64() * 1000.0 >= self.limit {
-                        self.stopped = true;
-                    }
-                }
-                return Ok(!self.stopped);
-            }
-            _ => {}
-        }
         let mut buf = Vec::with_capacity(12);
         buf.extend(tid.0.to_le_bytes());
-        if self.method == Method::Bernoulli {
+        if matches!(self.method, Method::Bernoulli) {
             buf.extend((tid.1 as u32).to_le_bytes());
         }
         buf.extend(seed.to_le_bytes());

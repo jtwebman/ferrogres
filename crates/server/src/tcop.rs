@@ -1597,15 +1597,6 @@ impl Session {
                     ));
                 }
                 query::modules::load(libs, &mut self.guc, &l.filename);
-                // ponytail: passwordcheck's GUC stays a placeholder (no range check,
-                // prefix not reserved)
-                if l.filename
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|f| f.split('.').next() == Some("passwordcheck"))
-                {
-                    self.query.password_check.set(true);
-                }
                 Ok(Done::tag("LOAD"))
             }
             // standard_ProcessUtility T_AlterSystemStmt

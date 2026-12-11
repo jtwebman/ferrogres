@@ -26,6 +26,7 @@ mod isn_tables;
 mod lo;
 mod ltree;
 mod pageinspect;
+mod passwordcheck;
 mod pg_buffercache;
 mod pg_overexplain;
 mod pg_plan_advice;
@@ -42,12 +43,12 @@ mod spi;
 mod tablefunc;
 #[cfg(any(test, feature = "testpl"))]
 mod testpl;
+mod tsm_system;
 mod unaccent;
 mod xml2;
 
 /// The libraries on the extension API ([`ext`]); the server links them in
-/// (its `contrib` feature). passwordcheck and tsm_system_* live in
-/// crates/query.
+/// (its `contrib` feature).
 pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
     auto_explain::LIBRARY,
@@ -67,6 +68,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     isn::LIBRARY,
     ltree::LIBRARY,
     pageinspect::LIBRARY,
+    passwordcheck::LIBRARY,
     pg_buffercache::LIBRARY,
     pg_overexplain::LIBRARY,
     pg_plan_advice::LIBRARY,
@@ -87,6 +89,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     tablefunc::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     testpl::LIBRARY,
+    tsm_system::ROWS,
+    tsm_system::TIME,
     unaccent::LIBRARY,
     xml2::LIBRARY,
 ];

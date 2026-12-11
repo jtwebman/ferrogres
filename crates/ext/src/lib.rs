@@ -306,11 +306,11 @@
 //! which entry points the server calls so far.
 //!
 //! # Not yet (P8-3, P8-4, sketch)
-//! - More hooks: `PasswordCheckHook` (passwordcheck), executor hooks for
+//! - More hooks: executor hooks for
 //!   nested statements (SPI, SQL functions); dblink on the query runner
 //!   (a client connection kept per session, as postgres_fdw keeps its own
 //!   in [`Cx::session_state`]).
-//! - More storage: table-sample methods (tsm_system_rows/time); for
+//! - More storage: for
 //!   index AMs, `amgettuple` (index and index-only scans), ordering
 //!   operators and the planner reading the AM's flags (ivfflat/hnsw).
 
@@ -327,6 +327,7 @@ pub mod host;
 pub mod indexam;
 pub mod lang;
 pub mod storage;
+pub mod tablesample;
 pub mod tsearch;
 pub mod xml;
 
@@ -1024,6 +1025,12 @@ pub trait Cx {
     }
 
     // Libraries.
+
+    /// `plain_crypt_verify` (crypt.c): does the stored `shadow_pass` (plain,
+    /// MD5 or SCRAM) of `role` match `client_pass`?
+    fn plain_crypt_verify(&self, _role: &str, _shadow_pass: &str, _client_pass: &str) -> bool {
+        false
+    }
 
     /// Library `name` is loaded in the session (its hooks are active).
     fn library_loaded(&self, _name: &str) -> bool {
@@ -1780,6 +1787,8 @@ pub enum Function {
     Language(&'static dyn lang::Language),
     /// A foreign-data wrapper's handler (`RETURNS fdw_handler`).
     Fdw(&'static dyn fdw::Fdw),
+    /// A table-sample method's handler (`RETURNS tsm_handler`).
+    TableSample(&'static dyn tablesample::TableSampleMethod),
     /// A transform's from-SQL function (`(internal) RETURNS internal`).
     FromSql(lang::FromSqlFn),
     /// A transform's to-SQL function (`(internal) RETURNS type`).
