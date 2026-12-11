@@ -133,3 +133,23 @@ $$ LANGUAGE testpl;
 CREATE FUNCTION tt_missing() RETURNS trigger AS $$
 show SELECT count(*) FROM nosuchtab
 $$ LANGUAGE testpl;
+
+-- error context (Cx::push_error_context): the CONTEXT lines of notices
+-- and errors from nested queries, as PL/pgSQL's
+CREATE FUNCTION ctx_inner() RETURNS int AS $$ BEGIN RAISE NOTICE 'inner notice'; RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_inner_err() RETURNS int AS $$ BEGIN RAISE EXCEPTION 'inner error'; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_query() RETURNS int AS 'query SELECT ctx_inner()' LANGUAGE testpl;
+CREATE FUNCTION ctx_plan() RETURNS int AS 'plan SELECT ctx_inner()' LANGUAGE testpl;
+CREATE FUNCTION ctx_simple() RETURNS int AS 'simple ctx_inner()' LANGUAGE testpl;
+CREATE FUNCTION ctx_nested() RETURNS int AS 'query SELECT ctx_query()' LANGUAGE testpl;
+CREATE FUNCTION ctx_query_err() RETURNS int AS 'query SELECT ctx_inner_err()' LANGUAGE testpl;
+CREATE FUNCTION ctx_own() RETURNS void AS $$
+notice own notice
+error own error
+$$ LANGUAGE testpl;
+CREATE FUNCTION ctx_ddl() RETURNS void AS 'query DROP TABLE IF EXISTS ctx_nosuch' LANGUAGE testpl;
+
+-- a kept plan revalidated under its locks (testpl_replan)
+CREATE TABLE replan_t (a int);
+INSERT INTO replan_t VALUES (1);
+CREATE FUNCTION replan_show() RETURNS void AS 'show_plan SELECT * FROM replan_t' LANGUAGE testpl;

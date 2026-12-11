@@ -164,6 +164,9 @@ const ROUTINES: &[(&str, Routine)] = &[
     ("resolve_expr", |r, sql| r.resolve(sql, ParseMode::Expr)),
     ("resolve_fetch", |r, sql| r.resolve_fetch(sql)),
     ("simple", |r, e| r.simple(e)),
+    ("simple_loop", simple_loop),
+    ("record", remake_record),
+    ("subxact_ddl", subxact_ddl),
     ("cast", cast),
     ("execute", execute),
     ("cursor_named", cursor_named),
@@ -292,6 +295,18 @@ fn no_command(cmd: &str) -> Error {
 }
 
 impl Run<'_> {
+    /// Run `src` with the call's line on the error context stack
+    /// (`plpgsql_exec_error_callback`): the notices and errors of its
+    /// queries get it, as do its own errors.
+    fn framed(&self, src: &str) -> Result<Out> {
+        let name = self.f.map(|f| f.name.clone());
+        let c =
+            (self.cx).push_error_context(std::rc::Rc::new(move |e| context(name.as_deref(), e)));
+        let r = self.body(src);
+        self.cx.pop_error_context(c);
+        r.map_err(|e| context(self.f.map(|f| f.name.as_str()), e))
+    }
+
     fn read_only(&self) -> bool {
         self.f.is_some_and(Proc::read_only)
     }
@@ -447,11 +462,24 @@ impl Run<'_> {
     }
 }
 
-fn context(f: Option<&Proc>, e: Error) -> Error {
-    match f {
-        Some(f) => e.context("testpl function \"%s\"", args![&f.name]),
-        None => e.context("testpl anonymous code block", args![]),
+/// The call's CONTEXT line added to `e` (`testpl anonymous code block`
+/// for a DO block), unless it is there: an error from a Cx call got it
+/// from the error context callback ([`Run::framed`]).
+fn context(name: Option<&str>, mut e: Error) -> Error {
+    let line = match name {
+        Some(n) => ext::Msg {
+            id: "testpl function \"%s\"",
+            args: args![n],
+        },
+        None => ext::Msg {
+            id: "testpl anonymous code block",
+            args: vec![],
+        },
+    };
+    if e.context.last() != Some(&line) {
+        e.context.push(line);
     }
+    e
 }
 
 impl Language for TestPl {
@@ -463,7 +491,7 @@ impl Language for TestPl {
             trigger: None,
             event: None,
         };
-        let out = run.body(&f.source).map_err(|e| context(Some(f), e))?;
+        let out = run.framed(&f.source)?;
         match out {
             Out::Rows(r) => run.result(r),
             Out::Return(r) => Ok(r),
@@ -484,7 +512,7 @@ impl Language for TestPl {
             trigger: Some(t),
             event: None,
         };
-        match run.body(&f.source).map_err(|e| context(Some(f), e))? {
+        match run.framed(&f.source)? {
             Out::Trigger(row) => Ok(row),
             // like plpython's `return None`: the row as it is
             _ if t.for_row() && !t.after() => Ok(t.new.clone().or_else(|| t.old.clone())),
@@ -500,9 +528,7 @@ impl Language for TestPl {
             trigger: None,
             event: Some(e),
         };
-        run.body(&f.source)
-            .map(drop)
-            .map_err(|e| context(Some(f), e))
+        run.framed(&f.source).map(drop)
     }
 
     fn inline(&self, cx: &dyn Cx, source: &str) -> Result<()> {
@@ -514,7 +540,7 @@ impl Language for TestPl {
             trigger: None,
             event: None,
         };
-        run.body(source).map(drop).map_err(|e| context(None, e))
+        run.framed(source).map(drop)
     }
 
     fn validate(&self, cx: &dyn Cx, f: &Proc) -> Result<()> {
@@ -559,6 +585,43 @@ fn fields(r: &Run, _: &str) -> Result<Out> {
     };
     let rec = r.cx.deform(&d)?;
     r.value_text(&row_text(r.cx, &rec.columns, &rec.values)?)
+}
+
+/// `record SQL`: the query's first value, a composite: its fields as a
+/// notice, and the value made again from them as text (deform,
+/// null_record, form).
+fn remake_record(r: &Run, sql: &str) -> Result<Out> {
+    let q = r.query(sql)?;
+    let first = q
+        .rows
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next());
+    let Some(d) = first.flatten() else {
+        return Ok(Out::Return(Return::Value(None)));
+    };
+    let rec = r.cx.deform(&d)?;
+    r.notice(row_text(r.cx, &rec.columns, &rec.values)?);
+    let mut again = r.cx.null_record(rec.typid)?;
+    again.values = rec.values;
+    let d = r.cx.form(&again)?;
+    r.value_text(&r.cx.type_output(again.typid, &d)?)
+}
+
+/// `subxact_ddl`: a type made in a subtransaction is seen, then gone
+/// once it rolls back.
+fn subxact_ddl(r: &Run, _: &str) -> Result<Out> {
+    let s = r.cx.begin_subxact()?;
+    r.cx.query("CREATE TYPE ddl_gone AS (x int)", &[], false, 0)?;
+    let (t, _) = r.cx.parse_type("ddl_gone")?;
+    r.notice(format!("made {}", r.cx.type_info(t)?.name));
+    r.cx.rollback_subxact(s)?;
+    let after = r.cx.parse_type("ddl_gone");
+    r.notice(format!(
+        "after rollback: {}",
+        after.map_or_else(|e| e.message.render(), |_| "still there".into())
+    ));
+    Ok(Out::Nothing)
 }
 
 /// plpython_composite: a composite result built in the language from the
@@ -833,6 +896,21 @@ impl Run<'_> {
             .cast(v, c.typid, c.typmod, self.cx.result_type(), -1)?;
         Ok(Out::Return(Return::Value(v)))
     }
+}
+
+/// `simple_loop N EXPR`: `simple EXPR` N times (the eval_simple hot path
+/// of a PL/pgSQL loop); the last value.
+fn simple_loop(r: &Run, rest: &str) -> Result<Out> {
+    let (n, expr) = split(rest);
+    let n: u64 = n.parse().unwrap_or(0);
+    let plan = r.resolved(expr, ParseMode::Expr)?;
+    let fetch = |id: usize| Ok(r.args.get(id - 1).cloned().flatten());
+    let mut v = None;
+    for _ in 0..n {
+        v =
+            r.cx.eval_simple(&plan, Params::Fetch(&fetch), r.read_only())?;
+    }
+    Ok(Out::Return(Return::Value(v)))
 }
 
 /// `cast`: argument 1 as the result type with typmod argument 2 (-1 if

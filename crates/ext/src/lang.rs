@@ -285,6 +285,14 @@ pub const FETCH_ALL: i64 = i64::MAX;
 #[must_use]
 pub struct SubXact(u32);
 
+/// An error context callback ([`Cx::push_error_context`]): the error or
+/// notice with the language's CONTEXT lines added.
+pub type ContextFn = dyn Fn(crate::Error) -> crate::Error;
+
+/// A pushed error context callback ([`Cx::push_error_context`]).
+#[must_use]
+pub struct ErrorContext(usize);
+
 /// A from-SQL transform function: a SQL value as the language's own
 /// object.
 pub type FromSqlFn = fn(&dyn Cx, &Datum) -> Result<Box<dyn Any>>;
@@ -394,4 +402,12 @@ pub(crate) fn subxact(level: u32) -> SubXact {
 
 pub(crate) fn subxact_level(s: SubXact) -> u32 {
     s.0
+}
+
+pub(crate) fn error_context(depth: usize) -> ErrorContext {
+    ErrorContext(depth)
+}
+
+pub(crate) fn error_context_depth(c: ErrorContext) -> usize {
+    c.0
 }

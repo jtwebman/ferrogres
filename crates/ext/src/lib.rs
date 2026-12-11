@@ -1193,6 +1193,23 @@ pub trait Cx {
 
     // Procedural languages.
 
+    /// `error_context_stack`: push `callback` (an `ErrorContextCallback`),
+    /// which adds the language's CONTEXT lines ([`Error::context`]) to
+    /// the errors and notices of what runs under it, until
+    /// [`Cx::pop_error_context`]. The callbacks run innermost first, on
+    /// the errors the call's Cx calls return and the notices they raise
+    /// (those of the queries and functions they run too, after the
+    /// queries' own `SQL statement` line), and on [`Cx::notice`]s. An
+    /// error the language raises itself it annotates itself. What a call
+    /// leaves pushed goes when it returns.
+    fn push_error_context(&self, callback: std::rc::Rc<lang::ContextFn>) -> lang::ErrorContext {
+        let _ = callback;
+        lang::error_context(0)
+    }
+    /// Pop `c` (and whatever was pushed after it).
+    fn pop_error_context(&self, c: lang::ErrorContext) {
+        let _ = c;
+    }
     /// The transform for type `typ` the called function uses (`TRANSFORM
     /// FOR TYPE`, `get_transform_fromsql`/`get_transform_tosql`): `None`
     /// when it lists no transform for `typ` (and in DO blocks).

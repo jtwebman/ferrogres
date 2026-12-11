@@ -231,6 +231,28 @@ rowtype public.named_pair
 $$ LANGUAGE testpl;
 CREATE FUNCTION lookup_sig(a int, b text[]) RETURNS void AS 'signature' LANGUAGE testpl;
 SELECT lookup_sig(1, NULL);
+-- lookups, records and output see the DDL the call ran before them (the
+-- validator, with check_function_bodies, the catalogs it was called with)
+SET check_function_bodies = off;
+CREATE FUNCTION ddl_then_use() RETURNS text AS $$
+query CREATE TYPE ddl_pair AS (x int, y text)
+type ddl_pair
+query CREATE TABLE ddl_tab (p ddl_pair, n int)
+rowtype ddl_tab
+coltype ddl_tab.p
+query ALTER TYPE ddl_pair ADD ATTRIBUTE z numeric(4,1)
+record SELECT ROW(1, 'one', 2.5)::ddl_pair
+$$ LANGUAGE testpl;
+RESET check_function_bodies;
+SELECT ddl_then_use();
+-- in a DO block too
+DO $$
+query CREATE TYPE ddl_pair2 AS (x int)
+record SELECT ROW(5)::ddl_pair2
+$$ LANGUAGE testpl;
+-- a statement it ran rolled back with a subtransaction: no longer seen
+CREATE FUNCTION ddl_rolled_back() RETURNS void AS 'subxact_ddl' LANGUAGE testpl;
+SELECT ddl_rolled_back();
 -- errors at CREATE FUNCTION and DO point into the statement, as stock's
 -- PL/pgSQL errors do (CREATE FUNCTION f() RETURNS int AS $$declare x
 -- nosuchtype; ...: "nosuchtype" is where the caret is here)

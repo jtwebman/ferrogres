@@ -150,36 +150,39 @@ pub(crate) struct ExtCx<'a, 'b> {
     /// The statement a DO block or validator runs for (CREATE FUNCTION,
     /// DO), for [`ext::Cx::parse_error_transpose`].
     sql: Option<&'a str>,
-    /// [`crate::Session::xact_gen`] when the call started, and once a
-    /// transaction ended under it, where the last query runner of the
-    /// current one left off ([`ExtSpi`]).
-    born: u64,
-    xact: std::cell::RefCell<Option<(u64, XactState)>>,
+    /// [`crate::Session::xact_gen`] as the query runner last saw it: a
+    /// transaction ended elsewhere (a procedure it called) since when it
+    /// differs.
+    xact_gen: std::cell::Cell<u64>,
+    /// The query runner, made on first use and kept for the call (stock's
+    /// SPI connection).
+    spi: std::cell::OnceCell<crate::spi::Spi<'b>>,
+    /// The error context stack ([`ext::Cx::push_error_context`]),
+    /// innermost last.
+    error_context: std::cell::RefCell<Vec<std::rc::Rc<ext::lang::ContextFn>>>,
+    /// A statement is running ([`ExtCx::running`]): it adds the context
+    /// to the notices raised meanwhile.
+    in_statement: std::cell::Cell<bool>,
+    /// A statement ran since lookups last read the catalogs: they take up
+    /// the session's ([`ExtCx::cat`]).
+    stale: std::cell::Cell<bool>,
+    /// The catalogs lookups see once a statement ran (until then the
+    /// call's: a validator's include the function being created).
+    now: std::cell::RefCell<Option<Arc<CatalogSnapshot>>>,
 }
 
-type XactState = (storage::Snapshot, bool, bool);
-
-/// A query runner of an [`ExtCx`]: once the call ended a transaction
-/// (or a procedure it called did), each goes on where the last one left
-/// off in the new transaction ([`crate::spi::Spi::resume`]).
-struct ExtSpi<'c, 'b> {
-    spi: crate::spi::Spi<'b>,
-    state: &'c std::cell::RefCell<Option<(u64, XactState)>>,
-    born: u64,
+/// The catalogs lookups see ([`ExtCx::cat`]).
+enum CatNow<'b> {
+    Call(&'b CatalogSnapshot),
+    Now(Arc<CatalogSnapshot>),
 }
 
-impl<'b> std::ops::Deref for ExtSpi<'_, 'b> {
-    type Target = crate::spi::Spi<'b>;
-    fn deref(&self) -> &Self::Target {
-        &self.spi
-    }
-}
-
-impl Drop for ExtSpi<'_, '_> {
-    fn drop(&mut self) {
-        let g = self.spi.session().xact_gen.get();
-        if g != self.born {
-            *self.state.borrow_mut() = Some((g, self.spi.xact_state()));
+impl std::ops::Deref for CatNow<'_> {
+    type Target = CatalogSnapshot;
+    fn deref(&self) -> &CatalogSnapshot {
+        match self {
+            CatNow::Call(c) => c,
+            CatNow::Now(c) => c,
         }
     }
 }
@@ -195,6 +198,8 @@ struct HostPlan {
     /// `prepare_with`'s resolver and parse mode.
     resolver: Option<(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
     plan: std::cell::RefCell<crate::spi::SpiPlan>,
+    /// The catalogs the plan was last found good with (first its own).
+    valid_for: std::cell::RefCell<Arc<CatalogSnapshot>>,
     /// The current plan's parameter types by id (0: an id not used).
     ids: std::cell::RefCell<Vec<Oid>>,
     /// A simple plan's compiled expression and the transaction
@@ -225,13 +230,14 @@ impl HostPlan {
         Ok((plan, hooks.types.take()))
     }
 
+    /// The parse mode of its text.
+    fn mode(&self) -> parser::RawParseMode {
+        (self.resolver.as_ref()).map_or(parser::RawParseMode::Default, |r| r.1)
+    }
+
     /// `_SPI_error_callback` for its statements.
     fn context(&self, e: PgError) -> PgError {
-        let mode = self
-            .resolver
-            .as_ref()
-            .map_or(parser::RawParseMode::Default, |r| r.1);
-        crate::spi::spi_error_context(e, mode, &self.sql)
+        crate::spi::spi_error_context(e, self.mode(), &self.sql)
     }
 
     /// A new one, as the extension API has it.
@@ -246,6 +252,7 @@ impl HostPlan {
             sql: sql.into(),
             types: types.to_vec(),
             resolver,
+            valid_for: std::cell::RefCell::new(plan.catalog.clone()),
             plan: std::cell::RefCell::new(plan),
             ids: std::cell::RefCell::new(ids.clone()),
             simple: Default::default(),
@@ -499,10 +506,15 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             casts: Default::default(),
             nonatomic: false,
             sql: None,
-            born: io
-                .and_then(|io| io.env)
-                .map_or(0, |e| e.session.xact_gen.get()),
-            xact: Default::default(),
+            xact_gen: std::cell::Cell::new(
+                io.and_then(|io| io.env)
+                    .map_or(0, |e| e.session.xact_gen.get()),
+            ),
+            spi: Default::default(),
+            error_context: Default::default(),
+            in_statement: Default::default(),
+            stale: Default::default(),
+            now: Default::default(),
         }
     }
 
@@ -579,23 +591,33 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         Ok(open.pop().unwrap())
     }
 
-    /// `plan`'s statement, planned again if the catalogs it used changed.
+    /// `plan`'s statement, planned again if the catalogs it used changed:
+    /// first locking its relations, which takes up the catalogs committed
+    /// meanwhile (a simple expression has none, `CachedPlanIsSimplyValid`).
+    // matches src/backend/utils/cache/plancache.c RevalidateCachedQuery
     fn current_plan<'p>(
         &self,
         spi: &crate::spi::Spi,
         plan: &'p ext::lang::Plan,
     ) -> Result<&'p HostPlan> {
         let h = host_plan(plan)?;
-        let now = spi.catalog()?;
-        let stale = {
-            let p = h.plan.borrow();
-            !p.catalog_valid(&p.catalog, &now)
+        let good = {
+            let then = h.valid_for.borrow();
+            spi.recheck(&h.plan.borrow(), &then)?
         };
-        if stale {
-            let (p, ids) = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref())?;
-            *h.plan.borrow_mut() = p;
-            *h.ids.borrow_mut() = ids;
-            *h.simple.borrow_mut() = None;
+        match good {
+            Some(now) => {
+                if !Arc::ptr_eq(&now, &h.valid_for.borrow()) {
+                    *h.valid_for.borrow_mut() = now;
+                }
+            }
+            None => {
+                let (p, ids) = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref())?;
+                *h.valid_for.borrow_mut() = p.catalog.clone();
+                *h.plan.borrow_mut() = p;
+                *h.ids.borrow_mut() = ids;
+                *h.simple.borrow_mut() = None;
+            }
         }
         Ok(h)
     }
@@ -633,43 +655,126 @@ impl<'a, 'b> ExtCx<'a, 'b> {
         }
     }
 
-    /// The query runner: the executor's snapshot where there is one, else
-    /// (read-only only) the transaction's.
-    fn spi(&self, read_only: bool) -> Result<ExtSpi<'_, 'b>> {
+    /// The query runner for a statement: the executor's snapshot where
+    /// there is one, else (read-only only) the transaction's. Made once
+    /// per call (stock's SPI connection); a transaction ended elsewhere
+    /// (by a procedure it called) has it go on in the next one.
+    fn spi(&self, read_only: bool) -> Result<&crate::spi::Spi<'b>> {
         use crate::spi::Spi;
-        let s = if let Some(ctx) = self.ctx {
-            let mut s = Spi::from_ctx(ctx);
-            s.readonly_func = read_only;
-            s
-        } else {
-            match self.exec {
-                Some(cx) => Spi::from_exec(cx, read_only),
-                None if read_only => Spi::from_io(self.io()?),
-                None => None,
-            }
-            .ok_or_else(|| {
-                error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "function needs a session but has none"
-                )
-            })?
+        let none = || {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
         };
-        let g = s.session().xact_gen.get();
-        if g != self.born {
-            match &*self.xact.borrow() {
-                Some((x, st)) if *x == g => s.resume(st),
-                // a procedure it called ended it
-                _ => {
-                    s.refresh_settings();
-                    s.resume(&(s.xact.snapshot(), true, s.xact_snapshot.get()));
-                }
-            }
+        if !read_only && self.ctx.is_none() && self.exec.is_none() {
+            return Err(none());
         }
-        Ok(ExtSpi {
-            spi: s,
-            state: &self.xact,
-            born: self.born,
+        let s = match self.spi.get() {
+            Some(s) => s,
+            None => {
+                let s = match (self.ctx, self.exec) {
+                    (Some(ctx), _) => Spi::from_ctx(ctx),
+                    (None, Some(cx)) => Spi::from_exec(cx, read_only).ok_or_else(none)?,
+                    (None, None) => Spi::from_io(self.io()?).ok_or_else(none)?,
+                };
+                self.spi.get_or_init(|| s)
+            }
+        };
+        s.readonly_func.set(read_only);
+        s.next_statement();
+        let g = s.session().xact_gen.get();
+        if g != self.xact_gen.get() {
+            s.refresh_settings();
+            s.resume(&(s.xact.snapshot(), true, s.xact_snapshot.get()));
+            self.xact_gen.set(g);
+        }
+        Ok(s)
+    }
+
+    /// The catalogs lookups see: the call's until it ran a statement,
+    /// then the session's as the statements left them (stock's syscache
+    /// after `CommandCounterIncrement`).
+    fn cat(&self) -> Result<CatNow<'b>> {
+        let io = self.io()?;
+        if self.stale.take()
+            && let Some(c) = io.current_catalog()
+        {
+            *self.now.borrow_mut() = Some(c);
+        }
+        Ok(match &*self.now.borrow() {
+            Some(c) => CatNow::Now(c.clone()),
+            None => CatNow::Call(io.cat),
         })
+    }
+
+    /// `f` with the call's [`crate::exec::typeio::IoCx`] for lookups: the
+    /// catalogs of [`Self::cat`], the search path its statements left.
+    fn lookup<T>(&self, f: impl FnOnce(&crate::exec::typeio::IoCx) -> Result<T>) -> Result<T> {
+        let cat = self.cat()?;
+        f(&self.io_on(&cat)?)
+    }
+
+    /// The call's [`crate::exec::typeio::IoCx`] over `cat` ([`Self::cat`]),
+    /// with the search path its statements left.
+    fn io_on<'c>(&'c self, cat: &'c CatalogSnapshot) -> Result<crate::exec::typeio::IoCx<'c>> {
+        let io = self.io()?;
+        Ok(crate::exec::typeio::IoCx {
+            cat,
+            sp: self.spi.get().map_or(io.sp, |s| s.sp()),
+            cfg: io.cfg,
+            dt: io.dt,
+            env: io.env,
+        })
+    }
+
+    /// `e` through the error context stack, innermost first.
+    fn context(&self, e: ext::Error) -> ext::Error {
+        let stack = self.error_context.borrow().clone();
+        stack.iter().rev().fold(e, |e, f| f(e))
+    }
+
+    /// `r` for the extension, an error through the error context stack.
+    fn ctx<T>(&self, r: Result<T>) -> ext::Result<T> {
+        ext::host::result(r).map_err(|e| self.context(e))
+    }
+
+    /// Run `f`, which runs statements (`sql`: their parse mode and text,
+    /// for `_SPI_error_callback`'s line): lookups after it see what they
+    /// did, and its error and the notices raised meanwhile get the
+    /// context.
+    fn running<T>(
+        &self,
+        sql: Option<(parser::RawParseMode, &str)>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> ext::Result<T> {
+        let session = self.io.and_then(|io| io.env).map(|e| e.session);
+        let mark = session.map(|s| s.notices.borrow().len());
+        let outer = self.in_statement.replace(true);
+        let r = f();
+        self.in_statement.set(outer);
+        self.stale.set(true);
+        if let (Some(s), Some(mark)) = (session, mark)
+            && !outer
+            && (sql.is_some() || !self.error_context.borrow().is_empty())
+            && s.notices.borrow().len() > mark
+        {
+            let raised: Vec<PgError> = s.notices.borrow_mut().drain(mark..).collect();
+            let raised: Vec<PgError> = (raised.into_iter())
+                .map(|e| {
+                    let e = match sql {
+                        Some((mode, sql)) => crate::spi::spi_error_context(e, mode, sql),
+                        None => e,
+                    };
+                    if self.error_context.borrow().is_empty() {
+                        return e;
+                    }
+                    ext::host::host_error(self.context(ext::host::error(e)))
+                })
+                .collect();
+            s.notices.borrow_mut().extend(raised);
+        }
+        self.ctx(r)
     }
 
     /// The executor's context (a foreign scan, ANALYZE's sampling).
@@ -765,8 +870,27 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn notice(&self, notice: ext::Error) {
         if let Some(env) = self.io.and_then(|io| io.env) {
+            // (in a statement: it adds the context when it ends)
+            let notice = match self.in_statement.get() {
+                true => notice,
+                false => self.context(notice),
+            };
             (env.session.notices.borrow_mut()).push(ext::host::host_error(notice));
         }
+    }
+
+    fn push_error_context(
+        &self,
+        callback: std::rc::Rc<ext::lang::ContextFn>,
+    ) -> ext::lang::ErrorContext {
+        let mut stack = self.error_context.borrow_mut();
+        stack.push(callback);
+        ext::host::error_context(stack.len() - 1)
+    }
+
+    fn pop_error_context(&self, c: ext::lang::ErrorContext) {
+        let depth = ext::host::error_context_depth(c);
+        self.error_context.borrow_mut().truncate(depth);
     }
 
     fn arg_type(&self, n: usize) -> Oid {
@@ -782,53 +906,50 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn is_rowtype(&self, typ: Oid) -> bool {
-        let Some(io) = self.io else { return false };
-        let base = io.cat.base_type(typ);
-        base == catalog::pseudo::RECORD || io.cat.typ(base).is_some_and(|t| t.typtype == b'c')
+        self.lookup(|io| {
+            let base = io.cat.base_type(typ);
+            Ok(base == catalog::pseudo::RECORD
+                || io.cat.typ(base).is_some_and(|t| t.typtype == b'c'))
+        })
+        .unwrap_or(false)
     }
 
     fn deform(&self, d: &ext::Datum) -> ext::Result<ext::Record> {
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let r = catalog::record::deform(io.cat, &ext::host::host_datum(d.clone()))?;
             let cols = self.columns(io, r.typid, &r.desc);
             let vals = ext::host::opt_datums(&r.vals);
             Ok(ext::host::record(r.typid, cols, vals, Arc::new(r.desc)))
-        })())
+        }))
     }
 
     fn null_record(&self, typ: Oid) -> ext::Result<ext::Record> {
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let t = io.cat.base_type(typ);
             let desc = catalog::record::named_desc(io.cat, t)?;
             let cols = self.columns(io, t, &desc);
             let vals = vec![None; desc.len()];
             Ok(ext::host::record(t, cols, vals, Arc::new(desc)))
-        })())
+        }))
     }
 
     fn form(&self, rec: &ext::Record) -> ext::Result<ext::Datum> {
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let desc = ext::host::record_desc::<Vec<storage::heap::Attr>>(rec)
                 .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))?;
             let vals = ext::host::host_opt_datums(rec.values.clone());
             catalog::record::form_as(io.cat, rec.typid, desc, &vals)
-        })())
+        }))
         .map(|d| ext::host::datum(&d))
     }
 
     fn type_output(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
         let d = ext::host::host_datum(d.clone());
-        ext::host::result(
-            self.io()
-                .and_then(|io| crate::exec::typeio::output(io, typ, &d)),
-        )
+        ext::host::result(self.lookup(|io| crate::exec::typeio::output(io, typ, &d)))
     }
 
     fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> ext::Result<ext::Datum> {
-        ext::host::result((self.io()).and_then(|io| crate::exec::typeio::input(io, typ, s, typmod)))
+        ext::host::result(self.lookup(|io| crate::exec::typeio::input(io, typ, s, typmod)))
             .map(|d| ext::host::datum(&d))
     }
 
@@ -839,8 +960,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         typmod: i32,
         settings: &[(&str, &str)],
     ) -> ext::Result<ext::Datum> {
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let mut dt = io.dt.clone();
             for (name, v) in settings {
                 if name.eq_ignore_ascii_case("DateStyle") {
@@ -866,54 +986,49 @@ impl ext::Cx for ExtCx<'_, '_> {
                 env: io.env,
             };
             crate::exec::typeio::input(&under, typ, s, typmod)
-        })())
+        }))
         .map(|d| ext::host::datum(&d))
     }
 
     fn type_input_null(&self, typ: Oid) -> ext::Result<()> {
-        ext::host::result(
-            self.io()
-                .and_then(|io| crate::exec::typeio::input_null(io, typ)),
-        )
+        ext::host::result(self.lookup(|io| crate::exec::typeio::input_null(io, typ)))
     }
 
     fn check_domain(&self, typ: Oid, v: Option<ext::Datum>) -> ext::Result<()> {
         let v = v.map(ext::host::host_datum);
-        ext::host::result(
-            self.io()
-                .and_then(|io| crate::exec::expr::domain_check(io, typ, v)),
-        )
+        ext::host::result(self.lookup(|io| crate::exec::expr::domain_check(io, typ, v)))
     }
 
     fn format_type(&self, typ: Oid, typmod: i32) -> String {
-        let Some(io) = self.io else {
-            return "???".into();
-        };
-        crate::analyze::format_type_with_typemod(&analyze_cx(io), typ, typmod)
+        self.lookup(|io| {
+            Ok(crate::analyze::format_type_with_typemod(
+                &analyze_cx(io),
+                typ,
+                typmod,
+            ))
+        })
+        .unwrap_or_else(|_| "???".into())
     }
 
     fn format_type_be(&self, typ: Oid) -> String {
-        match self.io {
-            Some(io) => crate::analyze::format_type_be(io.cat, io.sp, typ),
-            None => "???".into(),
-        }
+        self.lookup(|io| Ok(crate::analyze::format_type_be(io.cat, io.sp, typ)))
+            .unwrap_or_else(|_| "???".into())
     }
 
     fn format_procedure(&self, oid: Oid) -> String {
-        match self.io {
-            Some(io) => format_procedure(&analyze_cx(io), oid),
-            None => oid.to_string(),
-        }
+        self.lookup(|io| Ok(format_procedure(&analyze_cx(io), oid)))
+            .unwrap_or_else(|_| oid.to_string())
     }
 
     fn parse_type(&self, name: &str) -> ext::Result<(Oid, i32)> {
         // matches src/backend/parser/parse_type.c typeStringToTypeName
-        let io = ext::host::result(self.io())?;
         let tn = parser::raw_parse_type_name(name, Default::default()).map_err(|e| {
             ext::host::error(e).context("invalid type name \"%s\"", ext::args![name])
         })?;
         // typenameTypeIdAndMod without a ParseState: no position
-        crate::analyze::type_name_type_id_and_mod(io.cat, io.sp, name, &tn).map_err(|mut e| {
+        let r =
+            self.lookup(|io| crate::analyze::type_name_type_id_and_mod(io.cat, io.sp, name, &tn));
+        r.map_err(|mut e| {
             e.position = None;
             ext::host::error(e)
         })
@@ -921,8 +1036,7 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn column_type(&self, relation: &[&str], column: &str) -> ext::Result<(Oid, i32, Oid)> {
         // matches src/pl/plpgsql/src/pl_comp.c plpgsql_parse_cwordtype
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let relid = range_var_relid(io, relation)?;
             let a = (io.cat.attribute_by_name(relid, column))
                 .filter(|a| !a.attisdropped)
@@ -935,14 +1049,13 @@ impl ext::Cx for ExtCx<'_, '_> {
                     )
                 })?;
             Ok((a.atttypid, a.atttypmod, a.attcollation))
-        })())
+        }))
     }
 
     fn relation_rowtype(&self, relation: &[&str]) -> ext::Result<Oid> {
         // matches src/pl/plpgsql/src/pl_comp.c plpgsql_parse_wordrowtype,
         // plpgsql_parse_cwordrowtype
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let relid = match relation {
                 [name] => io.cat.relname_get_relid(io.sp, name).ok_or_else(|| {
                     error!(
@@ -960,13 +1073,12 @@ impl ext::Cx for ExtCx<'_, '_> {
                 )),
                 t => Ok(t),
             }
-        })())
+        }))
     }
 
     fn collation_oid(&self, names: &[&str]) -> ext::Result<Oid> {
         // matches src/backend/catalog/namespace.c get_collation_oid
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let (nsps, name) = match *names {
                 [n] => {
                     let mut v = io.sp.path.clone();
@@ -992,12 +1104,12 @@ impl ext::Cx for ExtCx<'_, '_> {
                 names.join("."),
                 "UTF8"
             ))
-        })())
+        }))
     }
 
     fn type_info(&self, typ: Oid) -> ext::Result<ext::lang::TypeInfo> {
-        ext::host::result((|| {
-            let cat = self.io()?.cat;
+        ext::host::result(self.lookup(|io| {
+            let cat = io.cat;
             let t = cat.typ(typ).ok_or_else(|| {
                 error!(
                     sqlstate::INTERNAL_ERROR,
@@ -1021,12 +1133,11 @@ impl ext::Cx for ExtCx<'_, '_> {
                 range_subtype: cat.get_range_subtype(typ),
                 multirange_range: cat.get_multirange_range(typ),
             })
-        })())
+        }))
     }
 
     fn type_columns(&self, typ: Oid) -> ext::Result<Vec<ext::lang::Attribute>> {
-        ext::host::result((|| {
-            let io = self.io()?;
+        ext::host::result(self.lookup(|io| {
             let base = io.cat.base_type(typ);
             let relid = io.cat.typ(base).map_or(0, |t| t.typrelid);
             if relid == 0 {
@@ -1045,7 +1156,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                     dropped: a.attisdropped,
                 })
                 .collect())
-        })())
+        }))
     }
 
     fn parse_error_transpose(&self, mut e: ext::Error, source: &str) -> ext::Error {
@@ -1066,10 +1177,8 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
-        match self.io {
-            Some(io) => io.cat.is_binary_coercible(src, target),
-            None => src == target,
-        }
+        self.lookup(|io| Ok(io.cat.is_binary_coercible(src, target)))
+            .unwrap_or(src == target)
     }
 
     fn result_columns(&self) -> ext::Result<Vec<ext::Column>> {
@@ -1162,19 +1271,20 @@ impl ext::Cx for ExtCx<'_, '_> {
         let (types, vals): (Vec<Oid>, Vec<Option<Datum>>) = (params.iter().cloned())
             .map(|(t, v)| (t, v.map(ext::host::host_datum)))
             .unzip();
-        let r = ext::host::result(
-            (self.spi(read_only)).and_then(|s| s.execute_with_args(sql, &types, &vals, limit)),
-        )?;
+        let r = self.running(Some((parser::RawParseMode::Default, sql)), || {
+            self.spi(read_only)?
+                .execute_with_args(sql, &types, &vals, limit)
+        })?;
         Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
     }
 
     fn check_query(&self, sql: &str, types: &[Oid]) -> ext::Result<()> {
-        ext::host::result((self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)))
+        self.ctx((self.spi(true)).and_then(|s| s.prepare_with_args(sql, types).map(drop)))
     }
 
     fn prepare(&self, sql: &str, types: &[Oid]) -> ext::Result<ext::lang::Plan> {
-        ext::host::result((|| {
-            let (plan, ids) = HostPlan::prepare(&*self.spi(true)?, sql, types, None)?;
+        self.ctx((|| {
+            let (plan, ids) = HostPlan::prepare(self.spi(true)?, sql, types, None)?;
             Ok(HostPlan::ext_plan(sql, types, None, plan, ids))
         })())
     }
@@ -1194,9 +1304,9 @@ impl ext::Cx for ExtCx<'_, '_> {
             M::Assign2 => R::PlpgsqlAssign2,
             M::Assign3 => R::PlpgsqlAssign3,
         };
-        ext::host::result((|| {
+        self.ctx((|| {
             let resolver = Some((resolver, mode));
-            let (plan, ids) = HostPlan::prepare(&*self.spi(true)?, sql, &[], resolver.as_ref())?;
+            let (plan, ids) = HostPlan::prepare(self.spi(true)?, sql, &[], resolver.as_ref())?;
             Ok(HostPlan::ext_plan(sql, &[], resolver, plan, ids))
         })())
     }
@@ -1208,9 +1318,10 @@ impl ext::Cx for ExtCx<'_, '_> {
         read_only: bool,
         limit: u64,
     ) -> ext::Result<ext::QueryResult> {
-        ext::host::result((|| {
+        let stmt = host_plan(plan).ok().map(|h| (h.mode(), h.sql.as_str()));
+        self.running(stmt, || {
             let spi = self.spi(read_only)?;
-            let h = self.current_plan(&spi, plan)?;
+            let h = self.current_plan(spi, plan)?;
             let vals = h.values(plan, params)?;
             // pl_exec.c exec_stmt_call: allow_nonatomic, SPI keeping it
             // for a non-atomic caller outside a subtransaction
@@ -1222,7 +1333,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                 .execute(&h.plan.borrow(), &vals, limit)
                 .map_err(|e| h.context(e))?;
             Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
-        })())
+        })
     }
 
     fn eval_simple(
@@ -1231,10 +1342,11 @@ impl ext::Cx for ExtCx<'_, '_> {
         params: ext::lang::Params,
         read_only: bool,
     ) -> ext::Result<Option<ext::Datum>> {
-        ext::host::result((|| {
+        // (exec_eval_simple_expr runs no SPI: no statement context)
+        self.running(None, || {
             let spi = self.spi(read_only)?;
-            let h = self.current_plan(&spi, plan)?;
-            let Some(e) = h.simple_expr(&spi)? else {
+            let h = self.current_plan(spi, plan)?;
+            let Some(e) = h.simple_expr(spi)? else {
                 return Err(error!(
                     sqlstate::INTERNAL_ERROR,
                     "plan is not a simple expression"
@@ -1251,7 +1363,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                 v
             };
             Ok(v?.as_ref().map(ext::host::datum))
-        })())
+        })
     }
 
     fn execute_oneshot(
@@ -1267,7 +1379,7 @@ impl ext::Cx for ExtCx<'_, '_> {
             .unzip();
         // the check's own error, returned as is
         let mut vetoed = None;
-        let r = (|| {
+        let r = self.running(Some((parser::RawParseMode::Default, sql)), || {
             let spi = self.spi(read_only)?;
             let pp = crate::analyze::ParseParams {
                 types: std::cell::RefCell::new(types.clone()),
@@ -1290,11 +1402,11 @@ impl ext::Cx for ExtCx<'_, '_> {
                 &mut check,
             )
             .map_err(|e| crate::spi::sql_statement_context(e, sql))
-        })();
+        });
         if let Some(e) = vetoed {
             return Err(e);
         }
-        let r = ext::host::result(r)?;
+        let r = r?;
         Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
     }
 
@@ -1310,7 +1422,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         if from == to && (from_typmod == to_typmod || to_typmod == -1) {
             return Ok(v);
         }
-        ext::host::result((|| {
+        self.running(None, || {
             let spi = self.spi(true)?;
             let cat = spi.catalog()?;
             // a NULL still meets a domain's NOT NULL
@@ -1335,7 +1447,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                 Some(e) => spi.eval(&cat, &e, vec![v])?,
             };
             Ok(v.as_ref().map(ext::host::datum))
-        })())
+        })
     }
 
     fn cursor_open(
@@ -1346,7 +1458,8 @@ impl ext::Cx for ExtCx<'_, '_> {
         name: Option<&str>,
         scroll: Option<bool>,
     ) -> ext::Result<ext::lang::Cursor> {
-        ext::host::result((|| {
+        let stmt = host_plan(plan).ok().map(|h| (h.mode(), h.sql.as_str()));
+        self.running(stmt, || {
             let spi = self.spi(read_only)?;
             // matches src/backend/executor/spi.c SPI_cursor_open_internal
             let h = host_plan(plan)?;
@@ -1374,7 +1487,7 @@ impl ext::Cx for ExtCx<'_, '_> {
             let setting_up = &spi.session().setting_up;
             setting_up.borrow_mut().push(name.clone());
             let r = (|| {
-                let h = self.current_plan(&spi, plan)?;
+                let h = self.current_plan(spi, plan)?;
                 let vals = h.values(plan, params)?;
                 let ctx = |e| h.context(e);
                 crate::spi::Spi::check_cursor_plan(&h.plan.borrow()).map_err(ctx)?;
@@ -1389,11 +1502,11 @@ impl ext::Cx for ExtCx<'_, '_> {
             setting_up.borrow_mut().pop();
             r?;
             Ok(ext::lang::Cursor { name })
-        })())
+        })
     }
 
     fn cursor_exists(&self, name: &str) -> ext::Result<bool> {
-        ext::host::result(self.spi(true).and_then(|s| s.cursor_exists(name)))
+        self.ctx(self.spi(true).and_then(|s| s.cursor_exists(name)))
     }
 
     fn cursor_fetch(
@@ -1402,11 +1515,11 @@ impl ext::Cx for ExtCx<'_, '_> {
         dir: ext::lang::FetchDirection,
         count: i64,
     ) -> ext::Result<ext::QueryResult> {
-        ext::host::result((|| {
+        self.running(None, || {
             let spi = self.spi(true)?;
             let (cols, rows, n) = spi.cursor_fetch(&c.name, fetch_dir(dir), count, false)?;
             Ok(query_result(crate::spi::SpiKind::Select, cols, &rows, n))
-        })())
+        })
     }
 
     fn cursor_move(
@@ -1415,18 +1528,18 @@ impl ext::Cx for ExtCx<'_, '_> {
         dir: ext::lang::FetchDirection,
         count: i64,
     ) -> ext::Result<u64> {
-        ext::host::result((|| {
+        self.running(None, || {
             let spi = self.spi(true)?;
             Ok(spi.cursor_fetch(&c.name, fetch_dir(dir), count, true)?.2)
-        })())
+        })
     }
 
     fn cursor_close(&self, c: ext::lang::Cursor) -> ext::Result<()> {
-        ext::host::result(self.spi(true).and_then(|s| s.cursor_close(&c.name)))
+        self.running(None, || self.spi(true)?.cursor_close(&c.name))
     }
 
     fn cursor_pin(&self, c: &ext::lang::Cursor, pin: bool) -> ext::Result<()> {
-        ext::host::result(self.spi(true).and_then(|s| s.cursor_pin(&c.name, pin)))
+        self.ctx(self.spi(true).and_then(|s| s.cursor_pin(&c.name, pin)))
     }
 
     fn atomic(&self) -> bool {
@@ -1434,7 +1547,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn end_transaction(&self, commit: bool, chain: bool) -> ext::Result<()> {
-        ext::host::result((|| {
+        self.running(None, || {
             // matches src/backend/executor/spi.c _SPI_commit, _SPI_rollback
             if !self.nonatomic {
                 return Err(error!(
@@ -1456,30 +1569,33 @@ impl ext::Cx for ExtCx<'_, '_> {
                     )
                 });
             }
-            spi.end_transaction(commit, chain)
-        })())
+            let r = spi.end_transaction(commit, chain);
+            // (its query runner goes on in the next one as it is)
+            self.xact_gen.set(spi.session().xact_gen.get());
+            r
+        })
     }
 
     fn begin_subxact(&self) -> ext::Result<ext::lang::SubXact> {
-        let spi = ext::host::result(self.spi(false))?;
+        let spi = self.ctx(self.spi(false))?;
         let mut open = self.subxacts.borrow_mut();
         open.push(spi.begin_subxact());
         Ok(ext::host::subxact(open.len() as u32))
     }
 
     fn commit_subxact(&self, s: ext::lang::SubXact) -> ext::Result<()> {
-        ext::host::result((|| {
+        self.running(None, || {
             let sub = self.pop_subxact(s)?;
             self.spi(false)?.release_subxact(sub);
             Ok(())
-        })())
+        })
     }
 
     fn rollback_subxact(&self, s: ext::lang::SubXact) -> ext::Result<()> {
-        ext::host::result((|| {
+        self.running(None, || {
             let sub = self.pop_subxact(s)?;
             self.spi(false)?.rollback_subxact(sub)
-        })())
+        })
     }
 
     fn transform(&self, typ: Oid) -> ext::Result<Option<ext::lang::Transform>> {
