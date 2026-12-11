@@ -338,9 +338,6 @@ pub struct Session {
     pub(crate) local_userid_change: Cell<u32>,
     /// The role the session logged in as (`GetAuthenticatedUserId`).
     pub auth_role: Cell<Oid>,
-    /// `SYSTEM_USER`: `auth_method:authn_id` from authentication, `None`
-    /// without an authenticated identity (trust).
-    pub system_user: Option<String>,
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
@@ -474,6 +471,8 @@ pub struct Session {
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
     /// Signals another session (`kill`): set by the server.
     pub signal: Option<SignalHook>,
+    /// `GetSystemUser`: `method:identity` the client authenticated as (None: trust).
+    pub system_user: Option<String>,
     /// The temporary files sorts and hash joins spill to, made on first
     /// use ([`exec::spill`]).
     pub(crate) temp_files: RefCell<Option<std::rc::Rc<storage::buffile::TempFiles>>>,

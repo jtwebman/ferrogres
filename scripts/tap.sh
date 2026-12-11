@@ -15,7 +15,7 @@
 # build's tmp_install (meson test -C build/pg --suite setup).
 # Env: FERRO_TAP_ONLY (regex on "suite/file", e.g. 'recovery/00[12]|authentication'),
 # FERRO_TAP_TIMEOUT (seconds per test file, default 300), PG_TEST_EXTRA (passed through).
-# Output: build/tap/<stock|ferro>/{summary.tsv,passed.txt,<suite>/<file>/{tap,stderr}};
+# Output: build/tap/<stock|ferro-<checkout>>/{summary.tsv,passed.txt,<suite>/<file>/{tap,stderr}};
 # summary.tsv: "suite/file<TAB>passed/total<TAB>status<TAB>first error".
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,7 +25,9 @@ case "${1:-}" in --check|--save) mode=$1 ;; --stock) stock=1 ;; esac
 tmpi="$build/pg/tmp_install$build/pg-install"
 [ -x "$tmpi/bin/initdb" ] || { echo "tap: no $tmpi (run: meson test -C build/pg --suite setup)"; exit 1; }
 if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
-  name=ferro; inst="$build/tap-install"
+  # per checkout: the wrapper points at this checkout's binary, and runs from
+  # several worktrees at once must not share (or delete) each other's dirs
+  name=ferro-$(basename "$root"); inst="$build/tap-install-$(basename "$root")"
   cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml" || exit 1
   rm -rf "$inst" && mkdir -p "$inst" && cp -R "$tmpi/." "$inst/"
   mv "$inst/bin/postgres" "$inst/bin/postgres.stock"

@@ -166,6 +166,15 @@ pub fn regex_native(prosrc: &str) -> Option<Native> {
     }
 }
 
+fn server_time(
+    cx: &FnCx,
+    f: impl Fn(&crate::pgstat::StatsHub) -> &std::sync::atomic::AtomicI64,
+) -> Option<Datum> {
+    let h = cx.env().ok()?.session.stats_hub.as_ref()?;
+    let t = f(h).load(std::sync::atomic::Ordering::Relaxed);
+    (t != 0).then(|| Datum::from_i64(t))
+}
+
 /// The implementation of `prosrc`, if it lives here.
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
@@ -689,6 +698,23 @@ pub fn native(prosrc: &str) -> Option<Native> {
             ));
             Ok(Some(Datum::from_bool(false)))
         }),
+        // xlogfuncs.c pg_switch_wal
+        "pg_switch_wal" => Scalar(|cx, _| {
+            let lsn = cx.env()?.xact.cluster().switch_wal()?;
+            Ok(Some(Datum::from_i64(lsn as i64)))
+        }),
+        // miscadmin.h GetSystemUser (NULL under trust)
+        "system_user" => Scalar(|cx, _| {
+            Ok(cx
+                .env()?
+                .session
+                .system_user
+                .as_deref()
+                .map(|s| Datum::from_bytes(s.as_bytes())))
+        }),
+        // misc.c pg_postmaster_start_time, pg_conf_load_time (set by the server)
+        "pg_postmaster_start_time" => Scalar(|cx, _| Ok(server_time(cx, |h| &h.postmaster_start))),
+        "pg_conf_load_time" => Scalar(|cx, _| Ok(server_time(cx, |h| &h.conf_load))),
         // signalfuncs.c
         "pg_reload_conf" => Scalar(|cx, _| {
             let env = cx.env()?;

@@ -11221,6 +11221,55 @@ fn wal_segments_recycled() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-23: pg_switch_wal() returns the end of the switch record (in the segment
+/// it switched from), the next insert is in the next segment, a second
+/// call at a segment start does nothing; pg_postmaster_start_time(),
+/// pg_conf_load_time() and system_user (NULL under trust) answer.
+#[test]
+fn wal_switch_and_server_times() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let qs = [
+        "-At",
+        "-c",
+        "create table sw (a int)",
+        "-c",
+        "insert into sw values (1)",
+        "-c",
+        "select pg_walfile_name(pg_switch_wal()) = pg_walfile_name(pg_current_wal_lsn() - 1)",
+        "-c",
+        "select pg_current_wal_lsn() - (pg_walfile_name_offset(pg_current_wal_lsn())).file_offset = pg_current_wal_lsn()",
+        "-c",
+        "select pg_switch_wal() = pg_current_wal_lsn()",
+        "-c",
+        "insert into sw values (2)",
+        "-c",
+        "select count(*) from sw",
+        "-c",
+        "select pg_postmaster_start_time() <= pg_conf_load_time(), pg_conf_load_time() <= now(), system_user is null",
+    ];
+    let want = stock.psql(&qs);
+    let got = ours.psql(&qs);
+    assert!(!got.contains("ERROR"), "{got}\n--stock--\n{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // the switch record replays: SIGKILL, restart, and the rows (before and
+    // after the switch) are there
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ours.psql(&["-At", "-c", "select count(*) from sw"]), "2\n");
+}
+
 /// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
 /// (rmgr, record and total length, record type), are stock's. Both start
 /// from a clean shutdown, so full-page images fall on the same records.
@@ -16995,6 +17044,92 @@ fn config_reload() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P9-23: max_connections with reserved_connections and
+/// superuser_reserved_connections: the FATAL a connection gets when the
+/// slots left are reserved, per role, and "too many clients" at the end.
+#[test]
+fn connection_slot_limits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "max_connections = 6\nreserved_connections = 2\nsuperuser_reserved_connections = 1\n",
+        );
+        let out = s.psql(&[
+            "-c",
+            "create user regress_regular login",
+            "-c",
+            "create user regress_reserved login",
+            "-c",
+            "grant pg_use_reserved_connections to regress_reserved",
+            "-c",
+            "create user regress_superuser login superuser",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        // the setup session's slot is free by now
+        std::thread::sleep(Duration::from_millis(500));
+        let mut held = Vec::new();
+        let mut out = String::new();
+        for user in [
+            "regress_regular",
+            "regress_regular",
+            "regress_regular",
+            "regress_regular",
+            "regress_reserved",
+            "regress_reserved",
+            "regress_reserved",
+            "regress_superuser",
+            "regress_superuser",
+        ] {
+            let mut c = Command::new(s.bin.join("psql"))
+                .args(["-X", "-At", "-h"])
+                .arg(&s.dir)
+                .args(["-p", &s.port.to_string(), "-U", user, "-d", "postgres"])
+                .args(["-c", "select pg_sleep(600)"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // a refused connection exits at once; an accepted one sleeps
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut failed = false;
+            while Instant::now() < deadline {
+                if c.try_wait().unwrap().is_some() {
+                    failed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if failed {
+                use std::io::Read;
+                let mut e = String::new();
+                c.stderr.take().unwrap().read_to_string(&mut e).unwrap();
+                let _ = c.wait();
+                out += &format!("{user}: {e}");
+            } else {
+                out += &format!("{user}: connected\n");
+                held.push(c);
+            }
+        }
+        for mut c in held {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let dir = s.dir.display().to_string();
+        let masked = format!("{}X", &dir[..dir.len() - 1]);
+        outs.push(mask_port(&out.replace(&dir, &masked), s.port));
+    }
+    assert!(outs[0].contains("SUPERUSER attribute"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P9-18: pg_ctl stop -m smart waits for the clients (new ones are
 /// refused meanwhile), fast ends their sessions, immediate skips the
 /// shutdown checkpoint (the next start recovers, committed rows kept).
@@ -17076,7 +17211,14 @@ fn shutdown_modes() {
             "-c",
             "insert into sd values (1)",
         ]);
+        // (a running client gets quickdie's WARNING)
+        let sl = sleeper(s, "60");
+        out += &poll(s, active, "1", 10);
         out += &format!("immediate stopped: {}\n", pg_ctl_stop(&bin, s, "immediate"));
+        out += &output(sl);
+        // the control file still says in production (StartupXLOG set it)
+        out += &controldata(&bin, &s.dir.join("data"), "Database cluster state");
+        out += "\n";
         start(s, is_stock);
         out += &s.psql(&["-At", "-c", "select a from sd"]);
         let keys = [
@@ -17089,6 +17231,11 @@ fn shutdown_modes() {
         outs.push(out);
     }
     assert!(outs[0].contains("smart stopped: true"), "{}", outs[0]);
+    assert!(
+        outs[0].contains("due to immediate shutdown command") && outs[0].contains("production"),
+        "{}",
+        outs[0]
+    );
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 

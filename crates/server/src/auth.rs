@@ -292,6 +292,7 @@ impl<S: Read + Write> Auth<'_, S> {
         } else {
             self.c.send(B::from_error(&e));
         }
+        self.c.fatal = true;
         let _ = self.c.flush();
     }
 
