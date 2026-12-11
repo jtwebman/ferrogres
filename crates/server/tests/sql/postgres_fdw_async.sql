@@ -132,3 +132,13 @@ create foreign table si_fv (c1 int) server loopback options (table_name 'si_v', 
 analyze si_fv;
 create statistics si_s (dependencies) on c1, c2 from si_ft;
 analyze si_ft;
+-- column aliases skip dropped columns (buildRelationAliases)
+create table da_t (c0 int, c1 int, c2 int);
+insert into da_t values (0, 1, 2);
+alter table da_t drop column c0;
+select * from da_t x(a, b);
+select a, b, x from da_t x(a, b);
+select * from da_t x(a, b, c);
+create foreign table da_ft (c0 int, c1 int, c2 int) server loopback options (table_name 'da_t');
+alter foreign table da_ft drop column c0;
+select x1, x2 from da_ft ftx(x1, x2) where x1 = 1;
