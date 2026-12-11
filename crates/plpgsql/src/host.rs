@@ -5,6 +5,8 @@
 use ext::Datum;
 
 pub type Row = Vec<Option<Datum>>;
+/// A row of server datums (query internals take these).
+pub type HostRow = Vec<Option<types::Datum>>;
 
 pub fn to_host(d: &Datum) -> types::Datum {
     ext::host::host_datum(d.clone())
@@ -22,7 +24,7 @@ pub fn from_host_opt(d: &Option<types::Datum>) -> Option<Datum> {
     d.as_ref().map(from_host)
 }
 
-pub fn to_host_row(r: &[Option<Datum>]) -> Vec<Option<types::Datum>> {
+pub fn to_host_row(r: &[Option<Datum>]) -> HostRow {
     r.iter().map(to_host_opt).collect()
 }
 

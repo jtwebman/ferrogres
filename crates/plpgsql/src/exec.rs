@@ -1204,10 +1204,10 @@ impl<'f, 'a> Estate<'f, 'a> {
     }
 
     /// The parameter values a plan reads (`setup_param_list`).
-    fn param_values(&self, p: &CachedPlan) -> Result<Vec<Option<Datum>>> {
+    fn param_values(&self, p: &CachedPlan) -> Result<Vec<Option<types::Datum>>> {
         let mut v = vec![None; self.func.datums.len()];
         for &(d, _) in &p.params {
-            v[d] = self.datum_value(d)?;
+            v[d] = host::to_host_opt(&self.datum_value(d)?);
         }
         Ok(v)
     }
@@ -1246,9 +1246,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         // keeps its row layouts, as stock's cached ExprState does); name
         // lookups read the session's current ones themselves.
         let r = self.spi_call(mode, &q, spi_ctx, |s| {
-            s.spi
-                .execute(&p.plan, &host::to_host_row(&params), limit)
-                .map(host::res)
+            s.spi.execute(&p.plan, &params, limit).map(host::res)
         });
         if simple {
             e.simple_in_use.set(false);
@@ -2926,8 +2924,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         Spi::check_cursor_plan(&p.plan)?;
         let vals = self.param_values(&p)?;
         self.spi_call(mode, &sql, true, |s| {
-            s.spi
-                .cursor_open(name, &p.plan, &host::to_host_row(&vals), opts)
+            s.spi.cursor_open(name, &p.plan, &vals, opts)
         })
     }
 
