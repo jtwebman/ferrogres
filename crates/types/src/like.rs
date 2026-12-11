@@ -22,7 +22,7 @@ fn ends_with_escape() -> errors::PgError {
 /// Advance `t` one character: a byte, or a UTF8 sequence.
 fn next_char(t: &[u8], utf8: bool) -> &[u8] {
     let mut i = 1;
-    if utf8 && !crate::mb::byte_chars() {
+    if utf8 {
         while i < t.len() && t[i] & 0xC0 == 0x80 {
             i += 1;
         }
@@ -160,9 +160,10 @@ fn match_nd(
     })
 }
 
-/// `textlike` (also `bpcharlike`): `s LIKE pat` in UTF8.
-pub fn textlike(s: &[u8], pat: &[u8]) -> Result<bool> {
-    Ok(match_text(s, pat, true, false)? == Like::True)
+/// `textlike` (also `bpcharlike`): `s LIKE pat` in UTF8, by bytes if `bytes`
+/// (a SQL_ASCII database).
+pub fn textlike(s: &[u8], pat: &[u8], bytes: bool) -> Result<bool> {
+    Ok(match_text(s, pat, !bytes, false)? == Like::True)
 }
 
 /// `textlike` under a nondeterministic collation with equality `eq`.
@@ -177,9 +178,9 @@ pub fn bytealike(s: &[u8], pat: &[u8]) -> Result<bool> {
 
 /// `texticlike`: in the C locale with a multibyte encoding both sides are
 /// lowered (ASCII only) and matched as UTF8.
-pub fn texticlike(s: &[u8], pat: &[u8]) -> Result<bool> {
+pub fn texticlike(s: &[u8], pat: &[u8], bytes: bool) -> Result<bool> {
     let lo = |x: &[u8]| x.to_ascii_lowercase();
-    Ok(match_text(&lo(s), &lo(pat), true, false)? == Like::True)
+    Ok(match_text(&lo(s), &lo(pat), !bytes, false)? == Like::True)
 }
 
 fn invalid_escape_string() -> errors::PgError {
@@ -231,8 +232,8 @@ fn do_like_escape(pat: &[u8], esc: &[u8], utf8: bool) -> Result<Vec<u8>> {
 }
 
 /// `like_escape(pattern, escape)`.
-pub fn like_escape(pat: &[u8], esc: &[u8]) -> Result<Vec<u8>> {
-    do_like_escape(pat, esc, true)
+pub fn like_escape(pat: &[u8], esc: &[u8], bytes: bool) -> Result<Vec<u8>> {
+    do_like_escape(pat, esc, !bytes)
 }
 
 /// `like_escape(bytea, bytea)`.
@@ -248,7 +249,8 @@ pub fn similar_escape(pat: &[u8], esc: Option<&[u8]>) -> Result<Vec<u8>> {
         None => Some(b"\\"),
         Some(b"") => None,
         Some(e) => {
-            if crate::text::mbstrlen(e) > 1 {
+            // ponytail: UTF8 characters even in SQL_ASCII (no caller has it)
+            if crate::text::mbstrlen(e, false) > 1 {
                 return Err(invalid_escape_string());
             }
             Some(e)
@@ -340,7 +342,7 @@ mod tests {
 
     #[test]
     fn like() {
-        let l = |s: &str, p: &str| textlike(s.as_bytes(), p.as_bytes()).unwrap();
+        let l = |s: &str, p: &str| textlike(s.as_bytes(), p.as_bytes(), false).unwrap();
         assert!(l("hawkeye", "h%"));
         assert!(!l("hawkeye", "H%"));
         assert!(l("indio", "_ndio"));
@@ -350,15 +352,15 @@ mod tests {
         assert!(l("aéb", "a_b"));
         assert!(l("", "%"));
         assert!(!l("", "_"));
-        assert!(!textlike(b"a", b"a\\").unwrap());
-        let e = textlike(b"ab", b"a\\").unwrap_err();
+        assert!(!textlike(b"a", b"a\\", false).unwrap());
+        let e = textlike(b"ab", b"a\\", false).unwrap_err();
         assert_eq!(
             e.message.render(),
             "LIKE pattern must not end with escape character"
         );
-        assert!(texticlike(b"HAWKeye", b"h%E").unwrap());
-        assert_eq!(like_escape(b"a#%b\\", b"#").unwrap(), b"a\\%b\\\\");
-        assert_eq!(like_escape(b"a\\b", b"").unwrap(), b"a\\\\b");
-        assert!(like_escape(b"a", b"ab").is_err());
+        assert!(texticlike(b"HAWKeye", b"h%E", false).unwrap());
+        assert_eq!(like_escape(b"a#%b\\", b"#", false).unwrap(), b"a\\%b\\\\");
+        assert_eq!(like_escape(b"a\\b", b"", false).unwrap(), b"a\\\\b");
+        assert!(like_escape(b"a", b"ab", false).is_err());
     }
 }

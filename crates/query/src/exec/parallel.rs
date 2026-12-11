@@ -458,10 +458,9 @@ impl Gather {
             };
             let stop = stop.clone();
             let cluster = s.cluster.clone();
-            let key_enc = types::mb::raw_encoding(); // P1-350e
             let spawned = errors::stack::spawn_server_thread(
                 "parallel worker",
-                move || types::mb::set_db_encoding(key_enc),
+                || {},
                 move || {
                     worker_main(s, n, tx, &stop);
                     cluster.parallel_workers.fetch_sub(1, Ordering::Relaxed);

@@ -1528,7 +1528,7 @@ fn like_regex(expr: Item, pattern: String, flags: Option<&str>) -> Result<Item> 
         }
     }
     let cflags = convert_regex_flags(f)?;
-    let (w, _) = crate::regexp::mb2wchar(pattern.as_bytes());
+    let (w, _) = crate::regexp::mb2wchar(pattern.as_bytes(), false);
     regex::Regex::new(&w, cflags).map_err(|e| {
         error!(
             sqlstate::INVALID_REGULAR_EXPRESSION,

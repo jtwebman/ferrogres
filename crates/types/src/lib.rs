@@ -117,8 +117,9 @@ pub mod xid;
 
 pub use boolean::*;
 pub use builtins::{
-    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, encoded_array,
-    encoded_builtin, encoded_gin, encoded_hash, icu_builtin, libc_builtin, regexp_call,
+    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, builtin_sql_ascii,
+    encoded_array, encoded_builtin, encoded_gin, encoded_hash, icu_builtin, libc_builtin,
+    regexp_call,
 };
 pub use bytea::*;
 pub use datetime::DateTimeConfig;
@@ -478,18 +479,29 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |b, _| textrecv(b).map(Datum::from_bytes),
             text_send
         ),
-        VARCHAR => io!(
-            |s, m| varcharin(s, m).map(Datum::from_bytes),
-            text_out,
-            |b, m| varcharrecv(b, m).map(Datum::from_bytes),
-            text_send
-        ),
-        BPCHAR => io!(
-            |s, m| bpcharin(s, m).map(Datum::from_bytes),
-            text_out,
-            |b, m| bpcharrecv(b, m).map(Datum::from_bytes),
-            text_send
-        ),
+        // SQL_ASCII counts bytes (P1-350f)
+        VARCHAR => TypeIo {
+            input_cx: Some(|s, m, c| {
+                varcharin(s, m, c.encoding == "SQL_ASCII").map(Datum::from_bytes)
+            }),
+            ..io!(
+                |s, m| varcharin(s, m, false).map(Datum::from_bytes),
+                text_out,
+                |b, m| varcharrecv(b, m).map(Datum::from_bytes),
+                text_send
+            )
+        },
+        BPCHAR => TypeIo {
+            input_cx: Some(|s, m, c| {
+                bpcharin(s, m, c.encoding == "SQL_ASCII").map(Datum::from_bytes)
+            }),
+            ..io!(
+                |s, m| bpcharin(s, m, false).map(Datum::from_bytes),
+                text_out,
+                |b, m| bpcharrecv(b, m).map(Datum::from_bytes),
+                text_send
+            )
+        },
         NAME => TypeIo {
             input_cx: Some(|s, _, c| Ok(Datum::from_bytes(namein_enc(s, c.encoding)))),
             ..io!(

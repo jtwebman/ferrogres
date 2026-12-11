@@ -188,7 +188,7 @@ fn mb_strchr(s: &[u8], c: &[u8]) -> bool {
 impl Regis {
     /// `RS_execute`.
     fn execute(&self, s: &[u8]) -> bool {
-        let len = crate::mbstrlen(s);
+        let len = crate::mbstrlen(s, false);
         let nchar = self.nodes.len();
         if len < nchar {
             return false;

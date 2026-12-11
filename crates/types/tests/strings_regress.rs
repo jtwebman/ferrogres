@@ -60,7 +60,7 @@ fn eval_like(expr: &str) -> Option<bool> {
             if ta == "bytea" {
                 like_escape_bytea(p.as_bytes(), e.as_bytes()).unwrap()
             } else {
-                like_escape(p.as_bytes(), e.as_bytes()).unwrap()
+                like_escape(p.as_bytes(), e.as_bytes(), false).unwrap()
             }
         }
         None => p.into_bytes(),
@@ -68,8 +68,8 @@ fn eval_like(expr: &str) -> Option<bool> {
     let a = a.into_bytes();
     let r = match (ta, ilike) {
         ("bytea", _) => bytealike(&a, &p),
-        (_, true) => texticlike(&a, &p),
-        (_, false) => textlike(&a, &p),
+        (_, true) => texticlike(&a, &p, false),
+        (_, false) => textlike(&a, &p, false),
     }
     .unwrap();
     Some(r != not)

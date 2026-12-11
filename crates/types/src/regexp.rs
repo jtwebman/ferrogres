@@ -16,6 +16,7 @@ struct CachedRe {
     pat: Vec<u8>,
     cflags: i32,
     ct: Ctype,
+    bytes: bool,
     re: Regex,
 }
 
@@ -27,6 +28,9 @@ pub struct RegexCache {
     /// Character classification of the collation of the call in progress
     /// (`pg_set_regex_collation`); part of the cache key.
     ct: Ctype,
+    /// A SQL_ASCII database: a byte is a character (P1-350f). Set by the
+    /// session; part of the cache key.
+    pub bytes: bool,
 }
 
 /// The regex ctype of a builtin-provider locale (`pg_locale_builtin.c`
@@ -107,18 +111,16 @@ impl RegexCache {
     /// `RE_compile_and_cache`: the compiled form of `pat`, moved to the
     /// front of the list.
     pub fn compile(&mut self, pat: &[u8], cflags: i32) -> Result<&Regex> {
-        if let Some(i) = self
-            .res
-            .iter()
-            .position(|c| c.cflags == cflags && c.ct == self.ct && c.pat == pat)
-        {
+        if let Some(i) = self.res.iter().position(|c| {
+            c.cflags == cflags && c.ct == self.ct && c.bytes == self.bytes && c.pat == pat
+        }) {
             if i > 0 {
                 let c = self.res.remove(i);
                 self.res.insert(0, c);
             }
             return Ok(&self.res[0].re);
         }
-        let re = Regex::with_ctype(&wchars(pat), cflags, self.ct).map_err(|e| {
+        let re = Regex::with_ctype(&wchars(pat, self.bytes), cflags, self.ct).map_err(|e| {
             error!(
                 sqlstate::INVALID_REGULAR_EXPRESSION,
                 "invalid regular expression: %s",
@@ -132,6 +134,7 @@ impl RegexCache {
                 pat: pat.to_vec(),
                 cflags,
                 ct: self.ct,
+                bytes: self.bytes,
                 re,
             },
         );
@@ -142,11 +145,10 @@ impl RegexCache {
 /// `pg_utf2wchar_with_len`: code points, plus each one's byte offset (and
 /// the end offset). Bad lead bytes count as one character; a truncated
 /// sequence at the end is dropped, as upstream.
-pub fn mb2wchar(s: &[u8]) -> (Vec<Chr>, Vec<usize>) {
+pub fn mb2wchar(s: &[u8], bytes: bool) -> (Vec<Chr>, Vec<usize>) {
     let mut chrs = Vec::with_capacity(s.len());
     let mut offs = Vec::with_capacity(s.len() + 1);
     let mut i = 0;
-    let bytes = crate::mb::byte_chars(); // SQL_ASCII: a byte is a character
     while i < s.len() && s[i] != 0 {
         let b = s[i];
         let (n, lead) = match b {
@@ -172,11 +174,11 @@ pub fn mb2wchar(s: &[u8]) -> (Vec<Chr>, Vec<usize>) {
 }
 
 /// Just the code points of [`mb2wchar`].
-fn wchars(s: &[u8]) -> Vec<Chr> {
+fn wchars(s: &[u8], bytes: bool) -> Vec<Chr> {
     if s.is_ascii() && !s.contains(&0) {
         return s.iter().map(|&b| b as Chr).collect();
     }
-    mb2wchar(s).0
+    mb2wchar(s, bytes).0
 }
 
 fn exec_failed(e: regex::Error) -> PgError {
@@ -204,8 +206,9 @@ pub fn re_compile_and_execute(
     dat: &[u8],
     cflags: i32,
 ) -> Result<bool> {
+    let bytes = cache.bytes;
     let re = cache.compile(pat, cflags | REG_NOSUB)?;
-    Ok(wexec(re, &wchars(dat), 0, 0)?.is_some())
+    Ok(wexec(re, &wchars(dat, bytes), 0, 0)?.is_some())
 }
 
 /// `parse_re_flags`: (compile flags, global).
@@ -298,8 +301,9 @@ pub fn texticregexeq(cache: &mut RegexCache, s: &[u8], p: &[u8]) -> Result<bool>
 /// `textregexsubstr`: the first parenthesized subexpression's match, or
 /// the whole match if there is none; NULL if no match.
 pub fn textregexsubstr(cache: &mut RegexCache, s: &[u8], p: &[u8]) -> Result<Option<Vec<u8>>> {
+    let bytes = cache.bytes;
     let re = cache.compile(p, REG_ADVANCED)?;
-    let (data, offs) = mb2wchar(s);
+    let (data, offs) = mb2wchar(s, bytes);
     let Some(pm) = wexec(re, &data, 0, 2)? else {
         return Ok(None);
     };
@@ -384,7 +388,7 @@ pub fn replace_text_regexp(
     mut search_start: usize,
     n: i32,
 ) -> Result<Vec<u8>> {
-    let (data, offs) = mb2wchar(src);
+    let (data, offs) = mb2wchar(src, cache.bytes);
     let escape_status = replace_escape_status(r);
     let mut nmatch = 10;
     if escape_status < 2 {
@@ -500,7 +504,7 @@ fn setup_matches(
     use_subpatterns: bool,
     ignore_degenerate: bool,
 ) -> Result<Matches> {
-    let (data, offs) = mb2wchar(s);
+    let (data, offs) = mb2wchar(s, cache.bytes);
     let wide_len = data.len();
     let cflags = if use_subpatterns {
         cflags
@@ -793,13 +797,14 @@ pub fn regexp_fixed_prefix(
     if case_insensitive {
         cflags |= REG_ICASE;
     }
+    let bytes = cache.bytes;
     let re = cache.compile(pat, cflags)?;
     let (s, exact) = match re.prefix() {
         Prefix::None => return Ok(None),
         Prefix::Prefix(s) => (s, false),
         Prefix::Exact(s) => (s, true),
     };
-    if crate::mb::byte_chars() {
+    if bytes {
         return Ok(Some((s.iter().map(|&c| c as u8).collect(), exact)));
     }
     let s: String = s.iter().filter_map(|&c| char::from_u32(c)).collect();

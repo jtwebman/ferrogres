@@ -1081,7 +1081,7 @@ impl<'a> Cx<'a> {
                     unreachable!()
                 };
                 let cflags = super::convert_regex_flags(*flags)?;
-                let (w, _) = crate::regexp::mb2wchar(pattern.as_bytes());
+                let (w, _) = crate::regexp::mb2wchar(pattern.as_bytes(), false);
                 let re = regex::Regex::new(&w, cflags).map_err(|e| {
                     error!(
                         sqlstate::INVALID_REGULAR_EXPRESSION,
@@ -1321,9 +1321,9 @@ impl<'a> Cx<'a> {
                 Some(a) => {
                     let set = a.str().as_bytes();
                     match jsp.t {
-                        jpi::StrLtrim => crate::ltrim(b, set).to_vec(),
-                        jpi::StrRtrim => crate::rtrim(b, set).to_vec(),
-                        _ => crate::btrim(b, set).to_vec(),
+                        jpi::StrLtrim => crate::ltrim(b, set, false).to_vec(),
+                        jpi::StrRtrim => crate::rtrim(b, set, false).to_vec(),
+                        _ => crate::btrim(b, set, false).to_vec(),
                     }
                 }
                 None => match jsp.t {
@@ -1786,7 +1786,7 @@ fn like_regex(re: &regex::Regex, s: &JV) -> Result<B> {
     let Some(s) = s.str() else {
         return Ok(B::Unknown);
     };
-    let (w, _) = crate::regexp::mb2wchar(s.as_bytes());
+    let (w, _) = crate::regexp::mb2wchar(s.as_bytes(), false);
     let m = re.is_match(&w).map_err(|e| {
         error!(
             sqlstate::INVALID_REGULAR_EXPRESSION,
