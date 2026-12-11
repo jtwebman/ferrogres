@@ -617,7 +617,7 @@ pub(crate) fn whole_row_junk(
 
 /// An UPDATE/DELETE of a foreign table with row triggers reads the old row
 /// whole (`wholerow`, after the FDW's `ctid`: `add_row_identity_columns`).
-fn foreign_wholerow(
+pub(crate) fn foreign_wholerow(
     cat: &catalog::CatalogSnapshot,
     relid: storage::Oid,
     rti: usize,

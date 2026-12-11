@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
+const RECORDOID: storage::Oid = 2249;
 
 /// Each inheritance parent's scanned members, each partitioned
 /// table's sub-partitioned partitions (at any depth), and each UNION ALL
@@ -38,7 +39,7 @@ pub(super) fn expand_inherited_tables(
     let temp_nsp = env.map(|e| e.temp_nsp);
     let no_pins = HashMap::new();
     let pins = env.map_or(&no_pins, |e| &e.inh_pins);
-    let mut out = HashMap::new();
+    let mut out: HashMap<usize, Vec<InhChild>> = HashMap::new();
     let mut mid_out = HashMap::new();
     let unions = match env {
         Some(_) => add_union_leaves(cat, q, flat),
@@ -49,8 +50,8 @@ pub(super) fn expand_inherited_tables(
         // (the target's row identity before the later parents' marks)
         if !identity && rti > q.result_relation {
             identity = true;
-            if out.contains_key(&q.result_relation) {
-                target_identity(q);
+            if let Some(kids) = out.get(&q.result_relation) {
+                target_identity(cat, q, kids, env);
             }
         }
         let RteKind::Relation {
@@ -237,15 +238,77 @@ pub(super) fn expand_inherited_tables(
         }
         out.insert(rti, members);
     }
-    if !identity && out.contains_key(&q.result_relation) {
-        target_identity(q);
+    if !identity && let Some(kids) = out.get(&q.result_relation) {
+        target_identity(cat, q, kids, env);
     }
     Ok((out, mid_out, parts))
 }
 
 /// A parent target's row identity: its `tableoid` and `ctid`
-/// (add_row_identity_columns at its expansion).
-fn target_identity(q: &mut Query) {
+/// (add_row_identity_columns at its expansion), and `wholerow` when a
+/// member reads its old row whole ([`rowid_wholerow`]): a PlaceHolderVar
+/// of NULL::record that such a member's scan computes as its whole row
+/// instead (`ROWID_VAR`, adjust_appendrel_attrs; `Planner::virtual_scan`).
+fn target_identity(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    kids: &[InhChild],
+    env: Option<&super::indxpath::Env>,
+) {
+    let cmd = q.command_type;
+    let rti = q.result_relation;
+    // (of the partitions pruning leaves: stock expands only those,
+    // expand_partitioned_rtentry. ponytail: by the WHERE's own conjuncts
+    // on the target, not ones equivalence classes derive)
+    let mut quals = Vec::new();
+    if let Some(w) = &q.jointree.quals {
+        super::conjuncts(w.clone(), &mut quals);
+    }
+    quals.retain(|e| {
+        !super::has_sublink(e) && (e.vars().iter()).all(|v| v.varno == rti && v.varlevelsup == 0)
+    });
+    let live = match q.rte(rti).kind {
+        RteKind::Relation {
+            relid,
+            relkind: b'p',
+            ..
+        } if !quals.is_empty() && env.is_some_and(|e| e.enable.partition_pruning) => {
+            use super::partprune::{Target, prune};
+            prune(
+                cat,
+                relid,
+                rti,
+                &quals,
+                Target::Planner,
+                &mut |_| Ok(None),
+                None,
+            )
+            .ok()
+            .map(|p| p.leaves)
+        }
+        _ => None,
+    };
+    if (kids.iter())
+        .filter(|c| live.as_ref().is_none_or(|l| l.contains(&c.relid)))
+        .any(|c| rowid_wholerow(cat, cmd, c.relid))
+    {
+        let at = (q.target_list.iter())
+            .position(|t| t.resjunk && t.resname.as_deref() == Some("ctid"))
+            .unwrap();
+        let row = super::wholerow::placeholder(q, rti, crate::analyze::null_const(RECORDOID));
+        q.target_list.insert(
+            at + 1,
+            TargetEntry {
+                expr: row,
+                resno: 0,
+                resname: Some("wholerow".into()),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: true,
+            },
+        );
+    }
     {
         // Before the ctid, as preprocess_targetlist orders the row
         // identity columns.
@@ -271,7 +334,12 @@ fn target_identity(q: &mut Query) {
         // (add_row_identity_columns runs at the expansion, after
         // preprocess_targetlist), among the parents' tableoid marks in range
         // table order (add_other_rels_to_query expands them in that order)
-        let ids: Vec<TargetEntry> = q.target_list.drain(at..at + 2).collect();
+        let n = 2 + usize::from(
+            q.target_list
+                .get(at + 2)
+                .is_some_and(|t| t.resjunk && t.resname.as_deref() == Some("wholerow")),
+        );
+        let ids: Vec<TargetEntry> = q.target_list.drain(at..at + n).collect();
         let rti = q.result_relation;
         let tail = (q.target_list.iter())
             .position(|t| {
@@ -285,6 +353,48 @@ fn target_identity(q: &mut Query) {
         q.target_list.splice(tail..tail, ids);
         super::renumber_junk(&mut q.target_list);
     }
+}
+
+/// Target member `relid` reads its old row whole (add_row_identity_columns'
+/// `wholerow`): a foreign table in an UPDATE (its unchanged columns), or
+/// in a DELETE with row triggers (their OLD).
+pub(super) fn rowid_wholerow(cat: &CatalogSnapshot, cmd: CmdType, relid: storage::Oid) -> bool {
+    use parser::ast::{TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_ROW};
+    let ev = crate::trigger::event_of(cmd);
+    cat.rel(relid).is_some_and(|r| r.relkind == b'f')
+        && (cmd == CmdType::Update
+            || cmd == CmdType::Delete
+                && cat.triggers(relid).iter().any(|t| {
+                    t.tgtype & (TRIGGER_TYPE_ROW | TRIGGER_TYPE_INSTEAD | ev)
+                        == TRIGGER_TYPE_ROW | ev
+                }))
+}
+
+/// Target member `c`'s `wholerow`: its whole row, typed record as the
+/// ROWID_VAR's Var is (EXPLAIN shows it above the Append as the parent's
+/// `x.*`, no conversion).
+pub(super) fn rowid_row(cat: &CatalogSnapshot, c: &InhChild) -> Expr {
+    let mut row = super::foreign_copy_mark(cat, c.relid, c.rti);
+    if let Expr::Row(r) = &mut row {
+        r.row_typeid = RECORDOID;
+    }
+    row
+}
+
+/// The attno of a parent target's `wholerow` PlaceHolderVar
+/// ([`target_identity`]).
+pub(super) fn rowid_attno(q: &Query) -> Option<i16> {
+    q.target_list.iter().find_map(|t| match &t.expr {
+        Expr::Var(v)
+            if t.resjunk
+                && t.resname.as_deref() == Some("wholerow")
+                && v.varno == q.result_relation
+                && v.varattno >= PHV_ATTNO =>
+        {
+            Some(v.varattno)
+        }
+        _ => None,
+    })
 }
 
 /// The row-mark junk columns parent `rti`'s members need beyond its own
@@ -1157,10 +1267,27 @@ impl Planner<'_, '_> {
             .map(|(scan, ic)| {
                 // (a descending ordered Append has them backwards)
                 let ic = self.member(rti, &scan).unwrap_or(ic);
+                // (a PlaceHolderVar the member's scan computes,
+                // `virtual_scan`: its expression there)
+                let inner = match &scan {
+                    Plan::Result {
+                        tlist: inner,
+                        child: Some(_),
+                        ..
+                    } if inner.len() == cols.len() => &inner[..],
+                    _ => &[],
+                };
                 let tlist: Vec<Expr> = (tlist.iter())
                     .map(|e| {
                         let mut e = e.clone();
                         translate(&mut e, rti, ic);
+                        crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                            if v.varno != ic.rti || v.varlevelsup != d || v.varattno < PHV_ATTNO {
+                                return None;
+                            }
+                            let i = cols.iter().position(|&a| a == v.varattno)?;
+                            Some(crate::nodes::read::level_copy(inner.get(i)?, d))
+                        });
                         e
                     })
                     .collect();
@@ -1609,7 +1736,21 @@ impl Planner<'_, '_> {
                         .and_then(|(p, _)| super::parallel::ungather(self.cat, p));
                     return Ok((paths, partial));
                 }
-                let cols0 = child_attnos(c, &read);
+                // (the target's `wholerow` a member reads whole: all its
+                // columns)
+                let rowid = (rti == self.q.result_relation)
+                    .then(|| rowid_attno(self.q))
+                    .flatten()
+                    .filter(|a| self.upper_needed.get(&rti).is_some_and(|s| s.contains(a)))
+                    .filter(|_| rowid_wholerow(self.cat, self.q.command_type, c.relid));
+                let mut cols0 = child_attnos(c, &read);
+                if rowid.is_some() {
+                    for a in self.cat.columns(c.relid).iter().filter(|a| !a.attisdropped) {
+                        if !cols0.contains(&a.attnum) {
+                            cols0.push(a.attnum);
+                        }
+                    }
+                }
                 let qual0 = match c.exprs.is_empty() {
                     true => (qual.iter())
                         .filter(|q| member_qual_const(self.cat, rti, c, q) != Some(true))
@@ -1658,6 +1799,7 @@ impl Planner<'_, '_> {
                         .upper_needed
                         .get(&rti)
                         .is_some_and(|s| s.iter().any(whole))
+                    || rowid.is_some()
                 {
                     target.push(0);
                 }

@@ -829,9 +829,6 @@ pub struct ModifyRel<'a> {
     pub do_nothing: bool,
     /// No RETURNING and no check options (rows may go in batches).
     pub plain: bool,
-    /// UPDATE: the executor passes the old row whole, so the new row's
-    /// other columns are the old values (not for an inheritance member).
-    pub old_row: bool,
 }
 
 /// An UPDATE or DELETE the wrapper may do itself (`PlanDirectModify`):
@@ -887,8 +884,8 @@ pub trait ForeignModify {
         rows.iter().try_for_each(|r| self.insert(cx, r).map(|_| ()))
     }
     /// `ExecForeignUpdate`: `junk` is the row identity (the scan's
-    /// [`ForeignScan::ctid`]), `row` the new row (columns not SET may be
-    /// NULL unless [`ModifyRel::old_row`]).
+    /// [`ForeignScan::ctid`]), `row` the new row (its columns not SET are
+    /// the old row's: the executor reads it whole).
     fn update(
         &mut self,
         cx: &dyn Cx,

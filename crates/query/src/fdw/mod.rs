@@ -56,10 +56,6 @@ pub(crate) struct ModifyRel<'a> {
     pub do_nothing: bool,
     /// No RETURNING and no check options (a batch of rows may go at once).
     pub plain: bool,
-    /// UPDATE: the executor has the old row whole (`wholerow`), so the
-    /// new row's other columns are the old values. ponytail: not for an
-    /// inheritance member (no per-member `wholerow` row identity yet).
-    pub old_row: bool,
 }
 
 /// What `PlanDirectModify` is given: an UPDATE or DELETE of one foreign
@@ -554,7 +550,6 @@ pub(crate) fn begin_insert(cx: &ExecCx, relid: Oid) -> Result<Box<dyn ForeignMod
         returning: Vec::new(),
         do_nothing: false,
         plain: true,
-        old_row: true,
     };
     match r.plan_modify(&m)? {
         Some(private) => r.begin_modify(cx, relid, CmdType::Insert, &private),

@@ -1209,7 +1209,7 @@ struct Mt<'c, 'p> {
     /// The foreign result relations' wrapper state (`ri_FdwState`).
     fdw: std::collections::HashMap<storage::Oid, Box<dyn crate::fdw::ForeignModifyState>>,
     /// A foreign UPDATE/DELETE's old row: its remote ctid, and the whole
-    /// row where the statement reads it (row triggers).
+    /// row (in the table's own columns) where the statement reads it.
     fdw_old: Option<(Datum, Option<Row>)>,
 }
 
@@ -1860,11 +1860,19 @@ impl<'c> Plain<'c, '_> {
                         if foreign {
                             // a foreign table's old row: the remote ctid, and
                             // the whole row for its triggers
+                            // (an inheritance member's whole row is its own;
+                            // the new row starts as its columns of the parent's)
                             let old = match whole {
                                 Some(w) => Some(super::record::deform_io(&cx.io, &w)?.vals),
                                 None => None,
                             };
-                            let mut new = old.clone().unwrap_or_else(|| vec![None; attrs.len()]);
+                            let member = (mt.others.iter().find(|o| o.0 == tableoid))
+                                .and_then(|o| o.1.map.as_deref());
+                            let mut new = match (&old, member) {
+                                (Some(o), Some(map)) => to_root(map, o),
+                                (Some(o), None) => o.clone(),
+                                (None, _) => vec![None; attrs.len()],
+                            };
                             for (v, &a) in row.into_iter().zip(attnums) {
                                 new[a as usize - 1] = v;
                             }
@@ -3172,10 +3180,15 @@ impl<'c> Mt<'c, '_> {
                 None => (None, None),
             },
         };
+        // (the new row's unchanged columns are the old row's)
+        if operation == CmdType::Update && old_whole.is_none() {
+            return Err(error!(sqlstate::INTERNAL_ERROR, "wholerow is NULL"));
+        }
+        // (the old row is the member's own: its other columns stay)
         let to_child = |r: &Row| -> Row {
             match &t.map {
                 Some(map) => {
-                    let mut c = vec![None; t.attrs.len()];
+                    let mut c = (old_whole.clone()).unwrap_or_else(|| vec![None; t.attrs.len()]);
                     for (i, &m) in map.iter().enumerate() {
                         if m > 0 {
                             c[m as usize - 1] = r[i].clone();
@@ -3189,12 +3202,12 @@ impl<'c> Mt<'c, '_> {
         let (mut wrow, mut oldrow) = match routed {
             Some(leaf) => (leaf, None),
             None if operation == CmdType::Insert => (row, None),
-            None => (to_child(&row), old_whole.as_ref().map(to_child)),
+            None => (to_child(&row), old_whole.clone()),
         };
         if self.want_old
             && let Some(o) = &old_whole
         {
-            self.old = Some((o.clone(), INVALID_TID, toid));
+            self.old = Some((in_main(t, o), INVALID_TID, toid));
         }
         if let Some(rt) = t.trigs.as_ref() {
             // BEFORE triggers see generated columns as NULL
@@ -3232,7 +3245,6 @@ impl<'c> Mt<'c, '_> {
                     .as_ref()
                     .is_some_and(|c| c.plan.action == OnConflictKind::Nothing),
                 plain: !self.want_returning,
-                old_row: true,
             };
             let Some(private) = r.plan_modify(&m)? else {
                 return Err(crate::fdw::result_rel_error(cat, toid, operation));

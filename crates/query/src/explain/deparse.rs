@@ -582,13 +582,15 @@ impl<'a> Ex<'a> {
             // The parent's whole-row Var its members compute: shown as the
             // parent's, a partitioned one's converted to its row type
             // (adjust_appendrel_attrs' ConvertRowtypeExpr, which get_variable
-            // shows with its cast)
+            // shows with its cast; not an UPDATE/DELETE target's `wholerow`,
+            // a record)
             let whole = crate::analyze::var(varno, 0, 0, -1, 0);
+            let record = matches!(&*c.expr, Expr::Row(r) if r.row_typeid == 2249);
             let rel = (self.p.levels.get(lvl))
                 .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
                 .and_then(|r| self.cat.rel(r.relid));
             let expr = match rel {
-                Some(r) if r.relkind == b'p' => {
+                Some(r) if r.relkind == b'p' && !record => {
                     Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
                         arg: whole,
                         resulttype: r.reltype,
