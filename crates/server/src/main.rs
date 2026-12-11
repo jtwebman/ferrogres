@@ -333,9 +333,11 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
-        // the synchronous replication wait comes after the catalogs are
-        // published and unlocked
-        tx.defer_sync_rep();
+        // a catalog change waits for synchronous replication after the
+        // catalogs are published and unlocked
+        if ddl.is_some() || shared {
+            tx.defer_sync_rep();
+        }
         let r = self.commit_locked(tx, commit, db, ddl, shared);
         tx.finish_sync_rep();
         r
