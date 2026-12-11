@@ -609,6 +609,7 @@ impl Slots {
             if *s.snapbuild != b {
                 s.snapbuild = std::sync::Arc::new(b);
                 snap = Some(s.snapbuild.clone());
+                s.dirty = true;
             }
         }
         if save && (s.dirty || snap.is_some()) && !s.temporary() {
@@ -641,6 +642,14 @@ impl Slots {
         for s in slots.iter_mut() {
             if s.dirty && !s.temporary() {
                 let dir = format!("{DIR}/{}", s.name());
+                if s.database() != 0 {
+                    // (the builder state first, as in set_logical_progress)
+                    smgr.replace_file(
+                        &format!("{dir}/{SNAPBUILD_FILE}.tmp"),
+                        &format!("{dir}/{SNAPBUILD_FILE}"),
+                        &s.snapbuild,
+                    )?;
+                }
                 smgr.replace_file(
                     &format!("{dir}/state.tmp"),
                     &format!("{dir}/state"),

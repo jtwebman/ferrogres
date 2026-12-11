@@ -12198,7 +12198,10 @@ fn logical_decoding_test_decoding() {
     };
     let want = run(&stock);
     let got = run(&ours);
-    assert!(want.contains("table public.t: UPDATE: old-key: id[integer]:2 new-tuple:"), "{want}");
+    assert!(
+        want.contains("table public.t: UPDATE: old-key: id[integer]:2 new-tuple:"),
+        "{want}"
+    );
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
