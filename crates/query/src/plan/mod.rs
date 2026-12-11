@@ -2636,6 +2636,19 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
         }
         renumber_junk(&mut q.target_list);
+        // (a whole row stands for stock's whole-row Var, nulled by the
+        // outer joins above its relation)
+        let rows: Vec<&Expr> = (q.target_list.iter())
+            .filter(|t| t.resjunk && matches!(t.expr, Expr::Row(_)))
+            .filter(|t| {
+                t.resname
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("wholerow"))
+            })
+            .map(|t| &t.expr)
+            .collect();
+        let ids = wholerow::var_ids(&rows);
+        wholerow::remark(&mut q, &ids);
     }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
