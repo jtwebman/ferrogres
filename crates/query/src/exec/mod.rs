@@ -105,6 +105,10 @@ pub struct ExecCx<'a> {
     /// The running ModifyTable's target columns (`modifiedCols` of
     /// `ExecBuildSlotValueDescription`).
     pub(crate) modified_cols: RefCell<Vec<i16>>,
+    /// The row a direct modify scan under an Append returned last, as the
+    /// wrapper sent it: what the ModifyTable's RETURNING reads
+    /// (IterateDirectModify's `ecxt_scantuple`).
+    pub(crate) direct_row: RefCell<Option<Row>>,
     /// The relations the plan's nodes opened (`ExecOpenScanRelation`,
     /// `ExecOpenIndices`), in the session's `rels_open` until this drops.
     pub(crate) held: RefCell<Vec<Oid>>,
@@ -230,6 +234,7 @@ impl<'a> ExecCx<'a> {
             cte_runs: Default::default(),
             select_after: Default::default(),
             modified_cols: RefCell::new(Vec::new()),
+            direct_row: Default::default(),
             held: Default::default(),
             param_gen: Default::default(),
             procs: Default::default(),
@@ -748,6 +753,41 @@ impl ForeignNode {
     }
 }
 
+/// A direct modify scan of an Append's member (`BeginDirectModify`,
+/// `IterateDirectModify`): the wrapper's statement runs at the first row;
+/// one row per row changed, each left in `cx.direct_row` for RETURNING.
+struct DirectScan {
+    relid: Oid,
+    private: Vec<String>,
+    args: Vec<(Oid, Option<Datum>)>,
+    natts: usize,
+    rows: Option<std::vec::IntoIter<Row>>,
+}
+
+impl crate::fdw::ForeignScanState for DirectScan {
+    fn iterate(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        if self.rows.is_none() {
+            let r = crate::fdw::routine_by_relid(cx.io.cat, self.relid)?;
+            let (n, mut got) = r.exec_direct(cx, self.relid, &self.private, &self.args)?;
+            // (no RETURNING: rows without columns, counted)
+            if got.is_empty() {
+                got = vec![Row::new(); n as usize];
+            }
+            self.rows = Some(got.into_iter());
+        }
+        let Some(mut r) = self.rows.as_mut().and_then(|r| r.next()) else {
+            return Ok(None);
+        };
+        r.resize(self.natts, None);
+        cx.direct_row.replace(Some(r.clone()));
+        Ok(Some(r))
+    }
+
+    fn end(&mut self, _cx: &ExecCx) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
 pub struct SetOp {
     op: SetOpKind,
@@ -1252,8 +1292,20 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             crate::fdw::check_restricted(cx, *relid)?;
             let r = crate::fdw::routine_by_relid(cat, *relid)?;
             let args = fdw_args(cx, fdw)?;
+            let state: Box<dyn crate::fdw::ForeignScanState> = match fdw.operation {
+                // a direct modify member (ExecForeignScan with operation
+                // != CMD_SELECT)
+                Some(_) => Box::new(DirectScan {
+                    relid: *relid,
+                    private: fdw.private.clone(),
+                    args,
+                    natts: cat.columns(*relid).len(),
+                    rows: None,
+                }),
+                None => r.begin_scan(cx, *relid, cols, fdw, &args)?,
+            };
             Node::ForeignScan(Box::new(ForeignNode {
-                state: r.begin_scan(cx, *relid, cols, fdw, &args)?,
+                state,
                 relid: *relid,
                 cols: cols.clone(),
                 qual: quals(qual, &layout_of(&plan.layout()))?,

@@ -131,7 +131,19 @@ select tableoid::regclass, * from bar order by 1,2;
 
 -- P1-385: UPDATE/DELETE with inherited target and row-level triggers on the
 -- foreign child (its old row is the wholerow junk column)
+-- P1-340k: without them, the foreign member is modified directly
+explain (verbose, costs off)
 update bar set f2 = f2 + 100 returning *;
+update bar set f2 = f2 + 100 returning *;
+explain (verbose, costs off)
+update bar set f2 = f2 + 100;
+update bar set f2 = f2 + 100;
+begin;
+explain (verbose, costs off)
+delete from foo where f1 < 5 returning *;
+delete from foo where f1 < 5 returning *;
+delete from foo where f1 < 5;
+rollback;
 CREATE TRIGGER trig_row_before
 BEFORE UPDATE OR DELETE ON bar2
 FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo');
@@ -237,3 +249,28 @@ select t.c1, q.* from phv_loc t left join (select 13, phv_f1.c1, phv_f2.c1 from 
 select t.c1, ss.* from phv_loc t left join (select phv_f1.c1, coalesce(phv_f1.c2 + phv_f2.c2, 0) from phv_f1 inner join phv_f2 on (phv_f1.c1 = phv_f2.c1 and phv_f1.c1 < 5)) ss on (t.c1 = ss.c1) where t.c1 < 8 order by 1;
 -- FOR UPDATE OF one table: the subquery is flattened, its foreign tables' whole rows are row marks
 select t.c1, ss.* from phv_loc t left join (select phv_f1.c1, coalesce(phv_f1.c2 + phv_f2.c2, 0) from phv_f1 inner join phv_f2 on (phv_f1.c1 = phv_f2.c1 and phv_f1.c1 < 5)) ss on (t.c1 = ss.c1) where t.c1 < 8 order by 1 for update of t;
+-- P1-340k: direct modify of a foreign partition; no routing into it
+create table utrtest (a int, b text) partition by list (a);
+create table loct (a int check (a in (1)), b text);
+create foreign table remp (a int check (a in (1)), b text) server loopback options (table_name 'loct');
+create table locp (a int check (a in (2)), b text);
+alter table utrtest attach partition remp for values in (1);
+alter table utrtest attach partition locp for values in (2);
+insert into utrtest values (1, 'foo');
+insert into utrtest values (2, 'qux');
+update utrtest set a = 1 where b = 'qux' returning *;
+explain (verbose, costs off)
+update utrtest set a = 1 where a = 1 or a = 2 returning *;
+update utrtest set a = 1 where a = 1 or a = 2 returning *;
+explain (verbose, costs off)
+update utrtest set a = 1 returning *;
+update utrtest set a = 1 returning *;
+explain (verbose, costs off)
+update utrtest set b = b || '!' where a = 1 returning *;
+update utrtest set b = b || '!' where a = 1 returning *;
+prepare upd(int) as update utrtest set b = b || '?' where a = $1 returning tableoid::regclass, a, b;
+explain (verbose, costs off) execute upd(1);
+execute upd(1);
+select tableoid::regclass, * from utrtest order by 2, 3;
+drop table utrtest;
+drop table loct;

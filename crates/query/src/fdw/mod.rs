@@ -488,12 +488,27 @@ pub(crate) fn drop_outer(p: &mut crate::nodes::Plan) {
     }
 }
 
-/// Is `child`, the input of a ModifyTable, a direct modify scan (of a
-/// table or a join)?
-pub(crate) fn is_direct(child: &crate::nodes::Plan) -> bool {
+/// The result relations a ModifyTable's input `p` modifies directly
+/// (`fdwDirectModifyPlans`): its direct modify scan, or its Append's.
+pub(crate) fn direct_members(p: &crate::nodes::Plan, out: &mut Vec<Oid>) {
     use crate::nodes::Plan;
-    matches!(child, Plan::SeqScan { fdw: Some(f), .. } | Plan::ForeignRel { fdw: f, .. }
-        if f.operation.is_some())
+    match p {
+        Plan::SeqScan {
+            relid,
+            fdw: Some(f),
+            ..
+        }
+        | Plan::ForeignRel { relid, fdw: f, .. }
+            if f.operation.is_some() =>
+        {
+            out.push(*relid)
+        }
+        Plan::Result { child: Some(c), .. } | Plan::Project { child: c, .. } => {
+            direct_members(c, out)
+        }
+        Plan::Append { children, .. } => children.iter().for_each(|c| direct_members(c, out)),
+        _ => {}
+    }
 }
 
 /// The other relations' Vars the RETURNING list of a direct modify of a

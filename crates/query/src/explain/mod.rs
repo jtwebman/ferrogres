@@ -3513,6 +3513,12 @@ impl<'a> Ex<'a> {
 
     /// `show_plan_tlist`.
     fn show_tlist(&mut self, sh: &Shown<'a>, flags: u8) {
+        // (a direct modify's: suppressed)
+        if let Plan::SeqScan { fdw: Some(f), .. } = sh.p
+            && f.operation.is_some()
+        {
+            return;
+        }
         let items = self.tlist_items(sh, flags);
         if !items.is_empty() {
             self.out.list("Output", &items);
@@ -4168,7 +4174,9 @@ impl<'a> Ex<'a> {
         else {
             return;
         };
-        if crate::fdw::is_direct(child) {
+        let mut direct = Vec::new();
+        crate::fdw::direct_members(child, &mut direct);
+        if direct.contains(&relid) {
             return;
         }
         if let Some((_, private)) = fdw_modify.iter().find(|f| f.0 == relid)
