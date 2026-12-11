@@ -86,6 +86,7 @@ pub mod twophase;
 pub mod vacuumlazy;
 pub mod xact;
 pub mod xlog;
+pub mod xlogarchive;
 pub mod xlogreader;
 pub mod xlogrecovery;
 

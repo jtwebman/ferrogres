@@ -255,7 +255,7 @@ impl IoView {
 /// The fixed-amount statistics (archiver, bgwriter, checkpointer, I/O,
 /// lock, recovery prefetch, SLRU and WAL; pgstat_*.c): reset times, the
 /// counts we have activity for, and the bases a reset leaves.
-// ponytail: no archiver, bgwriter, lock, SLRU or prefetch activity to
+// ponytail: no bgwriter, lock, SLRU or prefetch activity to
 // count: those report zeros, with stock's shape and reset behaviour.
 #[derive(Clone, Debug)]
 pub struct Fixed {
@@ -268,6 +268,7 @@ pub struct Fixed {
     pub ckpt_timed: i64,
     pub ckpt_requested: i64,
     pub ckpt_performed: i64,
+    pub archiver: Archiver,
     /// Block hits and reads the sessions flushed (since the last reset).
     pub hits: i64,
     pub reads: i64,
@@ -286,6 +287,7 @@ impl Default for Fixed {
             ckpt_timed: 0,
             ckpt_requested: 0,
             ckpt_performed: 0,
+            archiver: Archiver::default(),
             hits: 0,
             reads: 0,
             io_base: IoView::default(),
@@ -293,6 +295,17 @@ impl Default for Fixed {
             lock_base: IoView::default(),
         }
     }
+}
+
+/// `PgStat_ArchiverStats`: times are timestamptz, 0 = never.
+#[derive(Clone, Debug, Default)]
+pub struct Archiver {
+    pub archived_count: i64,
+    pub last_archived_wal: String,
+    pub last_archived_time: i64,
+    pub failed_count: i64,
+    pub last_failed_wal: String,
+    pub last_failed_time: i64,
 }
 
 /// The kinds `pg_stat_reset_shared` takes, in [`Fixed::reset`] order.
@@ -543,6 +556,7 @@ impl StatsHub {
             }
             f.reset[i] = ts;
             match *k {
+                "archiver" => f.archiver = Archiver::default(),
                 "checkpointer" => (f.ckpt_timed, f.ckpt_requested, f.ckpt_performed) = (0, 0, 0),
                 "io" => {
                     f.hits = 0;
@@ -585,6 +599,21 @@ impl StatsHub {
         let mut s = self.store();
         s.fixed.ckpt_requested += 1;
         s.fixed.ckpt_performed += 1;
+    }
+
+    /// `pgstat_report_archiver`: WAL file `xlog` was archived, or failed to be.
+    pub fn report_archiver(&self, xlog: &str, failed: bool) {
+        let t = now();
+        let a = &mut self.store().fixed.archiver;
+        if failed {
+            a.failed_count += 1;
+            a.last_failed_wal = xlog.to_string();
+            a.last_failed_time = t;
+        } else {
+            a.archived_count += 1;
+            a.last_archived_wal = xlog.to_string();
+            a.last_archived_time = t;
+        }
     }
 
     /// The checkpointer's `checkpoint_timeout` checkpoint was performed.

@@ -11187,6 +11187,119 @@ fn wal_switch_and_server_times() {
     assert_eq!(ours.psql(&["-At", "-c", "select count(*) from sw"]), "2\n");
 }
 
+/// P9-24: with `archive_mode = on`, a switched-out segment gets its
+/// `.ready`; a failing `archive_command` is counted in `pg_stat_archiver`
+/// and logged, and checkpoints keep the segment; after a reload with a
+/// working command it is copied, marked `.done` and counted.
+#[test]
+fn wal_archive_command() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        std::fs::create_dir(s.dir.join("arch")).unwrap();
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "archive_mode = on\narchive_command = 'exit 3'\n";
+        std::fs::write(&conf, c).unwrap();
+        if is_stock {
+            restart(&bin, s, true);
+        } else {
+            // spawn_ours: its log goes to ferro.log
+            let _ = std::fs::remove_file(s.socket());
+            s.child = Some(spawn_ours(s));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !s.socket().exists() {
+                assert!(Instant::now() < deadline, "ferrogres did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let poll = |s: &Server, q: &str, want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.psql(&["-At", "-c", q]) != want {
+            assert!(Instant::now() < deadline, "timed out waiting for {q}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let run = |s: &Server| -> String {
+        let seg = s.psql(&["-At", "-c", "select pg_walfile_name(pg_current_wal_lsn())"]);
+        let seg = seg.trim();
+        let data = s.dir.join("data/pg_wal");
+        let status = |sfx: &str| data.join(format!("archive_status/{seg}{sfx}")).exists();
+        s.psql(&[
+            "-c",
+            "create table ar as select generate_series(1, 10) x",
+            "-c",
+            "select pg_switch_wal()",
+            "-c",
+            "checkpoint",
+            "-c",
+            "insert into ar values (11)",
+            "-c",
+            "select pg_switch_wal()",
+            "-c",
+            "checkpoint",
+        ]);
+        poll(s, "select failed_count > 0 from pg_stat_archiver", "t\n");
+        let mut out = s.psql(&[
+            "-At",
+            "-c",
+            &format!(
+                "select archived_count, last_failed_wal = '{seg}', last_failed_time is not null, \
+                 last_archived_wal is null from pg_stat_archiver"
+            ),
+        ]);
+        out += &format!(
+            "ready {} done {} kept {}\n",
+            status(".ready"),
+            status(".done"),
+            data.join(seg).exists()
+        );
+        let arch = s.dir.join("arch");
+        let cmd = format!(
+            "ALTER SYSTEM SET archive_command = 'cp %p \"{}/%f\"'",
+            arch.display()
+        );
+        s.psql(&["-c", &cmd, "-c", "select pg_reload_conf()"]);
+        poll(
+            s,
+            &format!("select last_archived_wal >= '{seg}' from pg_stat_archiver"),
+            "t\n",
+        );
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            &format!(
+                "select archived_count > 0, last_archived_wal >= '{seg}', last_archived_time is not null \
+                 from pg_stat_archiver"
+            ),
+            "-c",
+            "select pg_stat_reset_shared('archiver')",
+            "-c",
+            "select archived_count, failed_count, last_archived_wal from pg_stat_archiver",
+        ]);
+        let copied = std::fs::metadata(arch.join(seg)).map(|m| m.len()).ok();
+        out += &format!(
+            "ready {} done {} copied {copied:?}\n",
+            status(".ready"),
+            status(".done")
+        );
+        out
+    };
+    let want = run(&stock);
+    let got = run(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+    assert!(
+        log.contains("archive command failed with exit code 3\nDETAIL:  The failed archive command was: exit 3"),
+        "{log}"
+    );
+}
+
 /// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
 /// (rmgr, record and total length, record type), are stock's. Both start
 /// from a clean shutdown, so full-page images fall on the same records.
