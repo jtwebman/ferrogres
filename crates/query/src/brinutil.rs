@@ -66,11 +66,15 @@ enum Kind {
     Inclusion,
     Bloom,
     Multi,
+    /// An extension's ([`Col::ext`]).
+    Ext,
 }
 
 /// One index column's opclass (`BrinOpcInfo` + its cached procs).
 struct Col {
     kind: Kind,
+    /// [`Kind::Ext`]'s opclass.
+    ext: Option<std::sync::Arc<dyn ext::brin::BrinOpclass>>,
     fam: Oid,
     opcintype: Oid,
     /// The index attribute's type (`opckeytype`, maybe polymorphic).
@@ -161,14 +165,24 @@ pub(crate) fn brin_index(
             .amproc(o.opcfamily, o.opcintype, o.opcintype, PROCNUM_OPCINFO)
             .and_then(|p| cat.proc(p.amproc))
             .ok_or_else(|| unsupported(&o.opcname))?;
-        let kind = match p.prosrc.as_str() {
-            "brin_minmax_opcinfo" => Kind::Minmax,
-            "brin_inclusion_opcinfo" => Kind::Inclusion,
-            "brin_bloom_opcinfo" => Kind::Bloom,
-            "brin_minmax_multi_opcinfo" => Kind::Multi,
+        let a = atts.get(i).ok_or_else(|| unsupported(&o.opcname))?;
+        // by the opcinfo function's symbol: a built-in's prosrc or an
+        // extension's registered BRIN opclass
+        use crate::plan::support::{Sym, sym};
+        let mut ext = None;
+        let kind = match sym(cat, p.oid) {
+            Some(Sym::Internal("brin_minmax_opcinfo")) => Kind::Minmax,
+            Some(Sym::Internal("brin_inclusion_opcinfo")) => Kind::Inclusion,
+            Some(Sym::Internal("brin_bloom_opcinfo")) => Kind::Bloom,
+            Some(Sym::Internal("brin_minmax_multi_opcinfo")) => Kind::Multi,
+            Some(Sym::Ext(ext::Function::Brin(f))) => {
+                let opts: Vec<String> = a.attoptions.iter().flatten().cloned().collect();
+                let cx = crate::funccmds::ExtCx::new(None);
+                ext = Some(ext::host::host_result(f(&cx, &opts))?);
+                Kind::Ext
+            }
             _ => return Err(unsupported(&o.opcname)),
         };
-        let a = atts.get(i).ok_or_else(|| unsupported(&o.opcname))?;
         let input = match ind.indkey[i] {
             0 => exprs.next().map_or(a.atttypid, Expr::typ),
             k => cat
@@ -192,9 +206,13 @@ pub(crate) fn brin_index(
             Kind::Inclusion => vec![attr, b.clone(), b],
             Kind::Bloom => summary(types::typoid::PG_BRIN_BLOOM_SUMMARY),
             Kind::Multi => summary(types::typoid::PG_BRIN_MINMAX_MULTI_SUMMARY),
+            Kind::Ext => (ext.iter().flat_map(|e| e.stored_types(a.atttypid)))
+                .map(|t| catalog::record::attr_of_type(cat, t))
+                .collect(),
         });
         cols.push(Col {
             kind,
+            ext,
             fam: o.opcfamily,
             opcintype: o.opcintype,
             typ: a.atttypid,
@@ -384,9 +402,23 @@ impl Col {
         types::brin::range_deserialize(stored_max, b, self.attr.len, self.attr.byval)
     }
 
+    fn ext(&self) -> &dyn ext::brin::BrinOpclass {
+        self.ext.as_deref().expect("an extension's BRIN opclass")
+    }
+
     /// The opclass's `add_value`.
     fn add_value(&self, cx: &ExecCx, col: &mut Values, v: &Datum) -> Result<bool> {
         match self.kind {
+            Kind::Ext => {
+                let mut s = (!col.allnulls).then(|| ext::host::datums(&col.values));
+                let changed =
+                    ext::host::host_result(self.ext().add_value(&mut s, &ext::host::datum(v)))?;
+                if let Some(s) = s {
+                    col.values = s.into_iter().map(ext::host::host_datum).collect();
+                    col.allnulls = false;
+                }
+                Ok(changed)
+            }
             // brin_minmax_add_value
             Kind::Minmax => {
                 if col.allnulls {
@@ -489,6 +521,12 @@ impl Col {
     ) -> Result<bool> {
         let v = &col.values;
         match self.kind {
+            Kind::Ext => ext::host::host_result(self.ext().consistent(
+                &ext::host::datums(v),
+                strategy as u16,
+                subtype,
+                &ext::host::datum(q),
+            )),
             // brin_minmax_consistent
             Kind::Minmax => match strategy {
                 BT_LT | BT_LE => self.op(cx, subtype, strategy, &v[0], q),
@@ -552,6 +590,11 @@ impl Col {
     /// The opclass's `union`: fold `b` into `a` (neither all nulls).
     fn union(&self, cx: &ExecCx, a: &mut Values, b: &Values) -> Result<()> {
         match self.kind {
+            Kind::Ext => {
+                let mut s = ext::host::datums(&a.values);
+                ext::host::host_result(self.ext().union(&mut s, &ext::host::datums(&b.values)))?;
+                a.values = s.into_iter().map(ext::host::host_datum).collect();
+            }
             // brin_minmax_union
             Kind::Minmax => {
                 if self.op(cx, self.typ, BT_LT, &b.values[0], &a.values[0])? {

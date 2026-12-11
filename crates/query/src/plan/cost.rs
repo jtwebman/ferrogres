@@ -8,6 +8,7 @@
 //! support-function row counts and spill costs of sorts that exceed
 //! `work_mem` beyond the run count are not modeled.
 
+use super::support::Rest;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use parser::ast::{BoolExprType, NullTestType};
@@ -272,6 +273,25 @@ impl Params {
         cat.proc(f).map_or(1.0, |p| p.procost as f64) * self.cpu_operator_cost
     }
 
+    /// `add_function_cost` of a call of `f` with `args`: the support
+    /// function's `SupportRequestCost` (startup, per call), else
+    /// [`Self::function_cost`] per call.
+    pub fn call_cost(&self, cat: &CatalogSnapshot, f: Oid, args: &[Expr], coll: Oid) -> QualCost {
+        let per_call = || QualCost {
+            startup: 0.0,
+            per_tuple: self.function_cost(cat, f),
+        };
+        let Some(s) = super::support::ext_support(cat, f) else {
+            return per_call();
+        };
+        let col = &super::support::no_col;
+        let ask = |cx: &dyn ext::Cx, c: &ext::planner::Call| s.cost(cx, c);
+        match super::support::with_call(cat, f, args, coll, col, self.cpu_operator_cost, ask) {
+            Some((startup, per_tuple)) => QualCost { startup, per_tuple },
+            None => per_call(),
+        }
+    }
+
     /// `cost_qual_eval_walker` over `e`, added to `c`. SubPlans count as
     /// `subplan(sp)` says (their startup and per-call cost).
     pub fn expr_cost<'e>(
@@ -282,8 +302,16 @@ impl Params {
         subplan: &dyn Fn(&'e SubPlan) -> QualCost,
     ) {
         match e {
-            Expr::Func(f) => c.per_tuple += self.function_cost(cat, f.funcid),
-            Expr::Op(o) => c.per_tuple += self.function_cost(cat, o.opfuncid),
+            Expr::Func(f) => {
+                let fc = self.call_cost(cat, f.funcid, &f.args, f.inputcollid);
+                c.startup += fc.startup;
+                c.per_tuple += fc.per_tuple;
+            }
+            Expr::Op(o) => {
+                let fc = self.call_cost(cat, o.opfuncid, &o.args, o.inputcollid);
+                c.startup += fc.startup;
+                c.per_tuple += fc.per_tuple;
+            }
             // matches costsize.c cost_qual_eval_walker: assume all the
             // columns are checked
             Expr::RowCompare(r) => {
@@ -1197,7 +1225,7 @@ pub fn numdistinct_ex(v: &Var, stat: Option<ColStat>) -> (f64, bool) {
 
 /// [`strip`], also of domain coercions (estimate_expression_value's
 /// estimation mode assumes they succeed).
-fn est_strip(e: &Expr) -> &Expr {
+pub(crate) fn est_strip(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(r) => est_strip(&r.arg),
         Expr::CoerceToDomain(d) => est_strip(&d.arg),
@@ -1324,6 +1352,9 @@ pub(crate) fn clause_sel(cat: &CatalogSnapshot, e: &Expr, col: ColInfo, ext: Ext
         Expr::Func(f) if crate::funccmds::is_test_support_func(cat, f.funcid) => {
             op_selectivity(cat, 96, &f.args, col)
         }
+        // function_selectivity: the support function's
+        // SupportRequestSelectivity, else the default
+        Expr::Func(f) => function_selectivity(cat, f, col),
         Expr::ScalarArrayOp(s) => scalararraysel(cat, s, col),
         // matches selfuncs.c rowcomparesel: the first column's operator
         Expr::RowCompare(r) => op_selectivity(
@@ -1392,11 +1423,8 @@ fn booltestsel(cat: &CatalogSnapshot, b: &BooleanTest, col: ColInfo) -> f64 {
 /// `scalararraysel` without statistics: per element, combined as OR
 /// (ANY) or AND (ALL); disjoint for `= ANY` and `<> ALL`.
 fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) -> f64 {
-    let rest = cat
-        .oper(s.opno)
-        .and_then(|o| cat.proc(o.oprrest))
-        .map_or("", |p| p.proname.as_str());
-    let (eq, neq) = (rest == "eqsel", rest == "neqsel");
+    let rest = super::support::rest(cat, s.opno);
+    let (eq, neq) = (rest == Rest::Eq, rest == Rest::Neq);
     if let Some(sel) = scalararraysel_containment(cat, s, col) {
         return sel;
     }
@@ -1738,13 +1766,9 @@ fn range_clause<'e>(cat: &CatalogSnapshot, e: &'e Expr) -> Option<(&'e Expr, boo
     } else {
         return None;
     };
-    let rest = cat
-        .oper(o.opno)
-        .and_then(|op| cat.proc(op.oprrest))
-        .map_or("", |p| p.proname.as_str());
-    let lt = match rest {
-        "scalarltsel" | "scalarlesel" => true,
-        "scalargtsel" | "scalargesel" => false,
+    let lt = match super::support::rest(cat, o.opno) {
+        Rest::ScalarLt | Rest::ScalarLe => true,
+        Rest::ScalarGt | Rest::ScalarGe => false,
         _ => return None,
     };
     Some(if varonleft {
@@ -2115,7 +2139,7 @@ fn tsmatchsel(args: &[Expr]) -> f64 {
 
 /// `scalarineqsel` without statistics on `ctid < const` and friends: the
 /// constant's position in the table (selfuncs.c).
-fn tid_ineq_sel(rest: &str, args: &[Expr], col: ColInfo) -> Option<f64> {
+fn tid_ineq_sel(rest: Rest, args: &[Expr], col: ColInfo) -> Option<f64> {
     let [l, r] = args else { return None };
     let (v, c, var_left) = match (strip(l), strip(r)) {
         (Expr::Var(v), Expr::Const(c)) => (v, c, true),
@@ -2128,12 +2152,7 @@ fn tid_ineq_sel(rest: &str, args: &[Expr], col: ColInfo) -> Option<f64> {
     let st = col(v).filter(|s| s.pages > 0.0)?;
     let (blk, off) = types::tid::tid_parts(c.value.as_ref()?.as_bytes());
     // the caller commutes the clause so the variable is on the left
-    let (mut isgt, iseq) = match rest {
-        "scalarltsel" => (false, false),
-        "scalarlesel" => (false, true),
-        "scalargtsel" => (true, false),
-        _ => (true, true),
-    };
+    let (mut isgt, iseq) = rest.ineq();
     if !var_left {
         isgt = !isgt;
     }
@@ -2189,7 +2208,7 @@ fn rangesel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
 /// `scalarineqsel_wrapper` on an analyzed column against a constant.
 fn ineq_sel(
     cat: &CatalogSnapshot,
-    rest: &str,
+    rest: Rest,
     opno: Oid,
     args: &[Expr],
     col: ColInfo,
@@ -2200,12 +2219,7 @@ fn ineq_sel(
     let Expr::Const(c) = strip(other) else {
         return None;
     };
-    let (mut isgt, iseq) = match rest {
-        "scalarltsel" => (false, false),
-        "scalarlesel" => (false, true),
-        "scalargtsel" => (true, false),
-        _ => (true, true),
-    };
+    let (mut isgt, iseq) = rest.ineq();
     let mut op = opno;
     if args[0].vars().is_empty() {
         op = cat.oper(opno).map_or(0, |o| o.oprcom);
@@ -2217,12 +2231,72 @@ fn ineq_sel(
     super::selfuncs::scalarineqsel(cat, v, col(v), op, isgt, iseq, c)
 }
 
-/// An operator clause by its `oprrest` estimator.
+/// The base relations the Vars of `args` read (this query level).
+fn varnos(args: &[Expr]) -> std::collections::BTreeSet<usize> {
+    (args.iter())
+        .flat_map(|a| a.vars())
+        .filter(|v| v.varlevelsup == 0)
+        .map(|v| v.varno)
+        .collect()
+}
+
+/// `function_selectivity` (plancat.c): the support function's
+/// `SupportRequestSelectivity`, else the default.
+fn function_selectivity(cat: &CatalogSnapshot, f: &FuncExpr, col: ColInfo) -> f64 {
+    const DEFAULT: f64 = 0.3333333333333333;
+    let Some(s) = super::support::ext_support(cat, f.funcid) else {
+        return DEFAULT;
+    };
+    let is_join = varnos(&f.args).len() > 1;
+    let cpu = super::support::CPU_OPERATOR_COST;
+    let ask = |cx: &dyn ext::Cx, c: &ext::planner::Call| s.selectivity(cx, c, is_join);
+    super::support::with_call(cat, f.funcid, &f.args, f.inputcollid, col, cpu, ask)
+        .map_or(DEFAULT, |s| s.clamp(0.0, 1.0))
+}
+
+/// [`op_selectivity`] for a support function's `restriction_selectivity`.
+pub(crate) fn op_clause_selectivity(
+    cat: &CatalogSnapshot,
+    opno: Oid,
+    args: &[Expr],
+    col: ColInfo,
+) -> f64 {
+    op_selectivity(cat, opno, args, col)
+}
+
+/// An extension's estimator of `opno` (`oprjoin` for a join clause,
+/// else `oprrest`), if it has one.
+fn ext_op_selectivity(
+    cat: &CatalogSnapshot,
+    rest: Rest,
+    opno: Oid,
+    args: &[Expr],
+    col: ColInfo,
+) -> Option<f64> {
+    use super::support as sp;
+    let f = match (varnos(args).len() > 1, rest) {
+        (true, _) => sp::ext_join(cat, opno)?,
+        (false, Rest::Ext(f)) => f,
+        _ => return None,
+    };
+    let xargs: Vec<_> = args.iter().map(|a| sp::arg(cat, a, col)).collect();
+    let clause = ext::planner::OpClause {
+        operator: opno,
+        args: &xargs,
+        collation: (args.iter().map(|e| e.collation()))
+            .find(|c| *c != 0)
+            .unwrap_or(0),
+    };
+    Some(sp::sel(f(&sp::no_cx(), &clause), 0.5))
+}
+
+/// An operator clause by its `oprrest` estimator (or an extension's
+/// `oprjoin` for a join clause).
 fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo) -> f64 {
-    let rest = cat
-        .oper(opno)
-        .and_then(|o| cat.proc(o.oprrest))
-        .map_or("", |p| p.proname.as_str());
+    let rest = super::support::rest(cat, opno);
+    if let Some(s) = ext_op_selectivity(cat, rest, opno, args, col) {
+        return s;
+    }
     let null_other = restriction_var(args).is_some_and(|(_, o)| is_null_const(o));
     let eqsel = |opno: Oid, negate: bool| {
         // var_eq_const / var_eq_non_const: 1 / ndistinct of the column
@@ -2260,12 +2334,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         }
         // both sides read the one relation: a restriction clause that
         // get_restriction_variable can't split (eqsel_internal's default)
-        let rels: std::collections::BTreeSet<usize> = (args.iter())
-            .flat_map(|a| a.vars())
-            .filter(|v| v.varlevelsup == 0)
-            .map(|v| v.varno)
-            .collect();
-        if rels.len() == 1 {
+        if varnos(args).len() == 1 {
             return flip(DEFAULT_EQ_SEL);
         }
         let vars: Vec<&Var> = args
@@ -2325,53 +2394,51 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
     };
     let eq = || eqsel(opno, false);
     match rest {
-        "eqsel" | "neqsel" | "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel"
-            if null_other =>
-        {
-            0.0
-        }
-        "eqsel" => eq(),
-        "neqsel" => match cat.oper(opno).map_or(0, |o| o.oprnegate) {
+        _ if rest.is_scalar_ineq() && null_other => 0.0,
+        Rest::Eq | Rest::Neq if null_other => 0.0,
+        Rest::Eq => eq(),
+        Rest::Neq => match cat.oper(opno).map_or(0, |o| o.oprnegate) {
             0 => 1.0 - DEFAULT_EQ_SEL,
             neg => eqsel(neg, true),
         },
-        "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel" => {
+        Rest::ScalarLt | Rest::ScalarLe | Rest::ScalarGt | Rest::ScalarGe => {
             ineq_sel(cat, rest, opno, args, col)
                 .or_else(|| tid_ineq_sel(rest, args, col))
                 .unwrap_or(DEFAULT_INEQ_SEL)
         }
-        "likesel" | "iclikesel" | "regexeqsel" | "icregexeqsel" | "prefixsel" => {
+        Rest::Like | Rest::ICLike | Rest::RegexEq | Rest::ICRegexEq | Rest::Prefix => {
             let pat = match rest {
-                "likesel" | "iclikesel" => Pat::Like,
-                "prefixsel" => Pat::Prefix,
+                Rest::Like | Rest::ICLike => Pat::Like,
+                Rest::Prefix => Pat::Prefix,
                 _ => Pat::Regex,
             };
-            let ci = rest.starts_with("ic");
+            let ci = matches!(rest, Rest::ICLike | Rest::ICRegexEq);
             pattern_sel(cat, opno, args, pat, ci, false, col, &eq)
         }
-        "nlikesel" | "icnlikesel" | "regexnesel" | "icregexnesel" => {
-            let pat = if rest.ends_with("likesel") {
+        Rest::NLike | Rest::ICNLike | Rest::RegexNe | Rest::ICRegexNe => {
+            let pat = if matches!(rest, Rest::NLike | Rest::ICNLike) {
                 Pat::Like
             } else {
                 Pat::Regex
             };
+            let ci = matches!(rest, Rest::ICNLike | Rest::ICRegexNe);
             let neg = cat.oper(opno).map_or(0, |o| o.oprnegate);
-            pattern_sel(cat, neg, args, pat, rest.starts_with("ic"), true, col, &eq)
+            pattern_sel(cat, neg, args, pat, ci, true, col, &eq)
         }
-        "arraycontsel" => arraycontsel(cat, opno, args, col),
-        "tsmatchsel" => tsmatchsel(args),
-        "matchingsel" => 0.010,
-        "areasel" => 0.005,
-        "contsel" => 0.001,
-        "rangesel" => rangesel(cat, opno, args),
+        Rest::ArrayCont => arraycontsel(cat, opno, args, col),
+        Rest::TsMatch => tsmatchsel(args),
+        Rest::Matching => 0.010,
+        Rest::Area => 0.005,
+        Rest::Cont => 0.001,
+        Rest::Range => rangesel(cat, opno, args),
         // network_selfuncs.c networksel without statistics
-        "networksel" => match restriction_const(args) {
+        Rest::Network => match restriction_const(args) {
             Ok((_, c)) if c.value.is_none() => 0.0,
             _ if opno == 3552 => 0.01,
             _ => 0.005,
         },
-        "positionsel" => 0.1,
-        _ => 0.5,
+        Rest::Position => 0.1,
+        Rest::Ext(_) | Rest::Other => 0.5,
     }
 }
 
@@ -2407,10 +2474,7 @@ fn semi_clause_selectivity(
     if o.kind != OpKind::Op || o.args.len() != 2 {
         return normal();
     }
-    let rest = cat
-        .oper(o.opno)
-        .and_then(|op| cat.proc(op.oprrest))
-        .map_or("", |p| p.proname.as_str());
+    let rest = super::support::rest(cat, o.opno);
     let side_of = |a: &Expr| {
         let vs = a.vars();
         if vs.is_empty() {
@@ -2430,8 +2494,8 @@ fn semi_clause_selectivity(
         _ => return normal(),
     };
     match rest {
-        "neqsel" => return 1.0,
-        "eqsel" => {}
+        Rest::Neq => return 1.0,
+        Rest::Eq => {}
         _ => return normal(),
     }
     // get_variable_numdistinct of a side, and its base relation's rows

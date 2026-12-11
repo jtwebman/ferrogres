@@ -42,6 +42,8 @@ mod seg;
 mod spi;
 mod tablefunc;
 #[cfg(any(test, feature = "testpl"))]
+mod test_planner;
+#[cfg(any(test, feature = "testpl"))]
 mod testpl;
 mod tsm_system;
 mod unaccent;
@@ -87,6 +89,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    test_planner::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     testpl::LIBRARY,
     tsm_system::ROWS,

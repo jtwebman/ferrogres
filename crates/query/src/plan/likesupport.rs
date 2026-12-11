@@ -42,11 +42,32 @@ pub(super) fn index_condition(
     indexarg: usize,
     opfamily: Oid,
     indexcollation: Oid,
-) -> Option<Vec<Expr>> {
-    let support = cat.proc(funcid)?.prosupport;
-    let sname = cat.proc(support)?.proname.as_str();
+) -> Option<(Vec<Expr>, bool)> {
+    let args = match clause {
+        Expr::Op(o) => &o.args,
+        Expr::Func(f) => &f.args,
+        _ => return None,
+    };
+    if let Some(s) = super::support::ext_support(cat, funcid) {
+        let col = &super::support::no_col;
+        let cpu = super::support::CPU_OPERATOR_COST;
+        let index = ext::planner::IndexColumn {
+            indexarg,
+            opfamily,
+            collation: indexcollation,
+        };
+        let coll = clause.collation();
+        let c = super::support::with_call(cat, funcid, args, coll, col, cpu, |cx, c| {
+            s.index_condition(cx, c, &index)
+        })?;
+        let quals = (c.quals.iter())
+            .map(|q| super::support::host_expr(cat, q, args))
+            .collect::<Option<Vec<_>>>()?;
+        return Some((quals, c.lossy));
+    }
+    let sname = super::support::internal_support(cat, funcid);
     if sname == "network_subset_support" {
-        return network_subset(cat, clause, funcid, indexarg, opfamily);
+        return network_subset(cat, clause, funcid, indexarg, opfamily).map(|q| (q, true));
     }
     let ptype = match sname {
         "textlike_support" => Ptype::Like,
@@ -59,15 +80,10 @@ pub(super) fn index_condition(
     if indexarg != 0 {
         return None;
     }
-    let args = match clause {
-        Expr::Op(o) => &o.args,
-        Expr::Func(f) => &f.args,
-        _ => return None,
-    };
     let [left, right] = args.as_slice() else {
         return None;
     };
-    match_pattern_prefix(cat, left, right, ptype, opfamily, indexcollation)
+    match_pattern_prefix(cat, left, right, ptype, opfamily, indexcollation).map(|q| (q, true))
 }
 
 /// `network_subset_support` / `match_network_function` /
@@ -89,7 +105,7 @@ fn network_subset(
     let [l, r] = args.as_slice() else {
         return None;
     };
-    let (sub_side, is_eq) = match (cat.proc(funcid)?.proname.as_str(), indexarg) {
+    let (sub_side, is_eq) = match (super::support::internal(cat, funcid), indexarg) {
         ("network_sub", 0) => (true, false),
         ("network_subeq", 0) => (true, true),
         ("network_sup", 1) => (false, false),

@@ -1982,7 +1982,7 @@ impl Rel<'_, '_> {
         };
         // get_index_clause_from_support
         let support = |funcid: Oid, indexarg: usize| {
-            let quals = super::likesupport::index_condition(
+            let (quals, lossy) = super::likesupport::index_condition(
                 self.cat,
                 clause,
                 funcid,
@@ -1995,7 +1995,7 @@ impl Rel<'_, '_> {
                 id: clause,
                 quals,
                 col,
-                lossy: true,
+                lossy,
             })
         };
         match clause {

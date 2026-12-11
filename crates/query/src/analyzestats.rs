@@ -59,6 +59,8 @@ enum Compute {
     Range(Oid),
     /// `ts_typanalyze`.
     Tsvector,
+    /// An extension's `typanalyze`.
+    Ext(&'static dyn ext::planner::TypAnalyze),
 }
 
 /// `VacAttrStats` for one column.
@@ -134,9 +136,22 @@ pub(crate) fn examine_target<'a>(
     if ty.typlen == -2 {
         return Ok(None);
     }
-    let custom = (ty.typanalyze != 0)
-        .then(|| cat.proc(ty.typanalyze).map(|p| p.proname.as_str()))
-        .flatten();
+    // the function's symbol, never its name
+    let custom = match crate::plan::support::sym(cat, ty.typanalyze) {
+        _ if ty.typanalyze == 0 => None,
+        Some(crate::plan::support::Sym::Internal(s)) => Some(s),
+        Some(crate::plan::support::Sym::Ext(ext::Function::TypAnalyze(t))) => {
+            return Ok(Some(Col {
+                att,
+                target,
+                compute: Compute::Ext(t),
+                eqopr: 0,
+                ltopr: 0,
+                array: None,
+            }));
+        }
+        _ => Some(""),
+    };
     if matches!(custom, Some("range_typanalyze" | "multirange_typanalyze")) {
         return Ok(Some(Col {
             att,
@@ -300,7 +315,10 @@ pub(crate) fn analyze_rel(
     let targrows = (cols
         .iter()
         .chain(indexes.iter().flat_map(|i| i.1.iter().map(|c| &c.1))))
-    .map(|c| 300 * c.target)
+    .map(|c| match &c.compute {
+        Compute::Ext(t) => t.min_rows(&ext_column(c)) as i32,
+        _ => 300 * c.target,
+    })
     .fold(100, i32::max) as usize;
     let (ext_entries, ext_rows) =
         crate::extstats_build::entries(cat, relid, &cols, default_target)?;
@@ -735,11 +753,59 @@ pub(crate) fn compute(
         Compute::Trivial => compute_trivial_stats(c, vals),
         Compute::Distinct(eq) => compute_distinct_stats(c, eq, vals, totalrows)?,
         Compute::Scalar(cmp) => compute_scalar_stats(c, cmp, vals, totalrows)?,
+        Compute::Ext(t) => ext_stats(cat, c, *t, vals, totalrows)?,
     };
     if let Some(ae) = &c.array {
         compute_array_stats(cat, c, ae, vals, &mut st)?;
     }
     Ok(st)
+}
+
+/// The column as an extension's `typanalyze` sees it.
+fn ext_column(c: &Col) -> ext::planner::AnalyzeColumn {
+    ext::planner::AnalyzeColumn {
+        typ: c.att.atttypid,
+        typmod: c.att.atttypmod,
+        collation: c.att.attcollation,
+        target: c.target,
+    }
+}
+
+/// An extension's `compute_stats`.
+fn ext_stats(
+    cat: &CatalogSnapshot,
+    c: &Col,
+    t: &dyn ext::planner::TypAnalyze,
+    vals: &[Option<&Datum>],
+    totalrows: f64,
+) -> Result<Stats> {
+    let sample: Vec<_> = vals.iter().map(|v| v.map(ext::host::datum)).collect();
+    let cx = crate::plan::support::no_cx();
+    let st = ext::host::host_result(t.compute(&cx, &ext_column(c), &sample, totalrows))?;
+    let Some(st) = st else {
+        return Ok(Stats::default());
+    };
+    let slots = (st.slots.into_iter())
+        .map(|s| {
+            let ty = (s.values_type != 0).then(|| {
+                let ty = cat.typ(s.values_type);
+                let (len, align) = ty.map_or((-1, b'i'), |t| (t.typlen, t.typalign));
+                (s.values_type, len, align, s.coll)
+            });
+            let nums =
+                (!s.numbers.is_empty()).then(|| s.numbers.iter().map(|n| *n as f32).collect());
+            let vals = (!s.values.is_empty())
+                .then(|| s.values.into_iter().map(ext::host::host_datum).collect());
+            (s.kind, s.op, nums, vals, ty)
+        })
+        .collect();
+    Ok(Stats {
+        valid: true,
+        nullfrac: st.nullfrac as f32,
+        width: st.width,
+        distinct: st.distinct as f32,
+        slots,
+    })
 }
 
 /// `compute_array_stats`: after the standard statistics, the most common

@@ -36,16 +36,18 @@ pub(crate) fn spgist_index(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let vt = crate::gistutil::value_types(cat, index)?;
-    let ops: Arc<dyn types::spgist::SpgOpclass> = if config.prosrc == "spg_range_quad_config" {
+    // the built-in opclass by the config function's symbol (an internal row's)
+    let sym = crate::plan::support::internal(cat, config.oid);
+    let ops: Arc<dyn types::spgist::SpgOpclass> = if sym == "spg_range_quad_config" {
         Arc::new(types::spgist_range::RangeQuad {
             t: crate::gistutil::range_type(cat, cat.base_type(vt[0]))?,
         })
-    } else if config.prosrc == "spg_text_config" && types::mb::stored_differently(cat.encoding()) {
+    } else if sym == "spg_text_config" && types::mb::stored_differently(cat.encoding()) {
         Arc::new(types::spgist_text::StoredTextOps {
             enc: cat.encoding(),
         })
     } else {
-        types::spgist::opclass(&config.prosrc)
+        types::spgist::opclass(sym)
             .ok_or_else(|| unsupported(&o.opcname))?
             .into()
     };
