@@ -3199,6 +3199,20 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 "cannot rewrite temporary tables of other sessions"
             ));
         }
+        // RelationIsUsedAsCatalogTable
+        if let Some(r) = tab.old.rel(relid)
+            && (r.reloptions.iter().flatten()).any(|o| {
+                o.split_once('=').is_some_and(|(n, v)| {
+                    n == "user_catalog_table" && types::parse_bool(v) == Some(true)
+                })
+            })
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot rewrite table \"%s\" used as a catalog table",
+                r.relname.as_str()
+            ));
+        }
         // The new row: kept columns read from the old row, changed and
         // added ones computed.
         let natts = tab.cur.columns(relid).len();

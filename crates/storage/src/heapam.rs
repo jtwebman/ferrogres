@@ -558,7 +558,7 @@ const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
 // user_catalog_table isn't supported.
 fn logical(c: &Cluster, rel: RelFileLocator) -> Option<bool> {
     (rel.backend.is_none() && c.slots.logical_info_active())
-        .then_some(rel.rel < crate::xact::FIRST_NORMAL_OBJECT_ID)
+        .then(|| c.is_catalog_file(rel))
 }
 
 /// `log_heap_new_cid`: the command ids of catalog tuple `t` (header as now
@@ -606,26 +606,32 @@ fn replica_identity(
         .map(|i| (*i).clone())
         .into_iter()
         .collect();
+    // the values, and which were stored out of line
     let deform = || {
         let mut v = old.deform_with(desc, &mut |p| crate::toast::detoast(c, &rels, p))?;
+        let mut external = vec![false; v.len()];
         // stored as plain values again (toast_flatten_tuple)
-        for d in v.iter_mut().flatten() {
-            if let Datum::Toasted(t) = d {
-                *d = Datum::ByRef(t.bytes.clone());
+        for (i, d) in v.iter_mut().enumerate() {
+            if let Some(Datum::Toasted(t)) = d {
+                external[i] = t.chunk_id.is_some();
+                *d = Some(Datum::ByRef(t.bytes.clone()));
             }
         }
-        Ok::<_, errors::PgError>(v)
+        Ok::<_, errors::PgError>((v, external))
     };
     let tuple = match &ident {
         ReplIdent::Nothing => return Ok(None),
         ReplIdent::Full if old.infomask & HEAP_HASEXTERNAL == 0 => old.data.clone(),
-        ReplIdent::Full => heap::form_tuple(desc, &deform()?)?,
+        ReplIdent::Full => heap::form_tuple(desc, &deform()?.0)?,
         ReplIdent::Key(cols) if cols.is_empty() => return Ok(None),
         ReplIdent::Key(cols) => {
-            let mut v = deform()?;
-            if let Some(new) = changed {
+            let (mut v, external) = deform()?;
+            // (an out-of-line key is logged even unchanged: id_has_external)
+            if let Some(new) = changed
+                && !cols.iter().any(|&i| external.get(i) == Some(&true))
+            {
                 let same = |i: &usize| match (v.get(*i), new.get(*i)) {
-                    (Some(Some(a)), Some(Some(b))) => a.as_bytes() == b.as_bytes(),
+                    (Some(Some(a)), Some(Some(b))) => a == b,
                     (Some(None), Some(None)) => true,
                     _ => false,
                 };

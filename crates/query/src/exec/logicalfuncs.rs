@@ -29,8 +29,25 @@ fn name_arg(d: &Option<Datum>) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
-/// `LoadOutputPlugin`: the plugin library `name`'s `_PG_output_plugin_init`.
-fn output_plugin(cat: &CatalogSnapshot, name: &str) -> Result<&'static dyn dec::OutputPlugin> {
+/// `LoadOutputPlugin`: the plugin library `name`'s `_PG_output_plugin_init`,
+/// if `output_plugin_libraries` (when set) names it.
+fn output_plugin(io: &IoCx, name: &str) -> Result<&'static dyn dec::OutputPlugin> {
+    let cat = io.cat;
+    let allowed = (io.env)
+        .and_then(|e| e.guc.guc().show_opt("output_plugin_libraries"))
+        .filter(|l| !l.is_empty());
+    if let Some(l) = allowed
+        && !guc::split_guc_list(&l, b',').is_some_and(|l| l.iter().any(|a| a == name))
+    {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "library \"%s\" may not be used as an output plugin", name
+        )
+        .hint(
+            "If it is safe for all REPLICATION users to use this library as an output plugin, add it to \"%s\" and reload the server configuration.",
+            errors::args!["output_plugin_libraries"],
+        ));
+    }
     if (cat.rows.libraries).library(name).is_none() {
         return Err(error!(
             sqlstate::UNDEFINED_FILE,
@@ -46,6 +63,28 @@ fn output_plugin(cat: &CatalogSnapshot, name: &str) -> Result<&'static dyn dec::
     }
 }
 
+/// `output_plugin_error_callback`: an error of slot `names.0`'s plugin
+/// `names.1` in callback `cb` (at `lsn`, if any).
+fn cb_error(names: &(String, String), cb: &'static str, lsn: Lsn) -> impl Fn(ext::Error) -> errors::PgError {
+    let m = match lsn {
+        0 => errors::Msg {
+            id: "slot \"%s\", output plugin \"%s\", in the %s callback",
+            args: errors::args![names.0.as_str(), names.1.as_str(), cb],
+        },
+        _ => errors::Msg {
+            id: "slot \"%s\", output plugin \"%s\", in the %s callback, associated LSN %X/%08X",
+            args: errors::args![
+                names.0.as_str(),
+                names.1.as_str(),
+                cb,
+                (lsn >> 32) as u32,
+                lsn as u32
+            ],
+        },
+    };
+    move |e| super::sqlfunc::add_context(ext::host::host_error(e), m.clone())
+}
+
 /// A WAL reader over the server's current timeline.
 fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
     let mut r = storage::xlogreader::Reader::new(&c.smgr, &c.control);
@@ -54,12 +93,17 @@ fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
     Ok(r)
 }
 
+/// `FirstNormalObjectId`: below are the system catalogs.
+const FIRST_NORMAL_OBJECT_ID: Oid = 16384;
+
 /// Historic catalogs, with relations by (tablespace, file).
 type HistCat = (Arc<CatalogSnapshot>, Arc<HashMap<(Oid, Oid), Oid>>);
 
 /// A decoding session (`LogicalDecodingContext`) on one slot.
 pub struct Decoding {
     pub slot: String,
+    /// The slot's and its plugin's names (error context).
+    names: Arc<(String, String)>,
     db: Oid,
     dec: storage::logical::Decoder,
     plugin: Option<Box<dyn dec::Decoder>>,
@@ -88,6 +132,7 @@ impl Decoding {
         let cat = io.cat;
         let mut d = Decoding {
             slot: s.name(),
+            names: Arc::new((s.name(), s.plugin())),
             db: s.database(),
             dec: storage::logical::Decoder::new(s.database(), &s.snapbuild),
             plugin: None,
@@ -100,11 +145,11 @@ impl Decoding {
             libraries: cat.rows.libraries.clone(),
         };
         if let Some(opts) = plugin {
-            let p = output_plugin(cat, &s.plugin())?;
+            let p = output_plugin(io, &s.plugin())?;
             let ecx = crate::funccmds::ExtCx::new(Some(io));
             let (state, o) = p
                 .startup(&ecx, opts, false)
-                .map_err(ext::host::host_error)?;
+                .map_err(cb_error(&d.names, "startup", 0))?;
             d.plugin = Some(state);
             d.options = o;
         }
@@ -197,7 +242,7 @@ impl Decoding {
                     let ecx = crate::funccmds::ExtCx::new(Some(io));
                     self.out.set_position(lsn, xid);
                     p.message(&ecx, &mut self.out, None, lsn, false, &prefix, &content)
-                        .map_err(ext::host::host_error)?;
+                        .map_err(cb_error(&self.names, "message", lsn))?;
                 }
             }
             Event::Consistent(_) => {}
@@ -205,15 +250,18 @@ impl Decoding {
         Ok(())
     }
 
-    /// The catalogs as change `q` of `txn` saw them, at command id `cid`.
+    /// The catalogs as change `q` of `txn` saw them, at command id `cid`
+    /// (`own`: with `txn`'s own catalog changes, else as before it).
     fn catalog(
         &mut self,
         c: &storage::Cluster,
         txn: &Txn,
         q: &Queued,
         cid: u32,
+        own: bool,
     ) -> Result<HistCat> {
-        let key = match txn.catalog_changes {
+        let own = own && txn.catalog_changes;
+        let key = match own {
             true => (q.cat_seq, txn.xid, cid),
             false => (q.cat_seq, 0, 0),
         };
@@ -223,7 +271,11 @@ impl Decoding {
         if self.cats.len() > 64 {
             self.cats.clear();
         }
-        let snap = Arc::new(self.dec.snapshot(txn, q, cid));
+        let mut snap = self.dec.snapshot(txn, q, cid);
+        if !own {
+            snap.own.clear();
+        }
+        let snap = Arc::new(snap);
         let cat = CatalogSnapshot::load_historic(c, self.db, self.libraries.clone(), snap)?;
         let dbspc = cat.db.tablespace;
         let files = (cat.rows.class.iter())
@@ -257,7 +309,8 @@ impl Decoding {
         txn: &Txn,
         p: &mut dyn dec::Decoder,
     ) -> Result<()> {
-        let h = ext::host::host_error;
+        let names = self.names.clone();
+        let h = |cb, lsn| cb_error(&names, cb, lsn);
         let t = dec::Txn {
             xid: txn.xid,
             commit_time: txn.commit_time,
@@ -267,11 +320,13 @@ impl Decoding {
         {
             let ecx = crate::funccmds::ExtCx::new(Some(io));
             self.out.set_position(txn.first_lsn, txn.xid);
-            p.begin(&ecx, &mut self.out, &t).map_err(h)?;
+            p.begin(&ecx, &mut self.out, &t).map_err(h("begin", txn.first_lsn))?;
         }
         let mut cid = 0;
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
         let mut toast: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
+        // tables this transaction truncated so far (new files that aren't a rewrite's)
+        let mut truncated = std::collections::HashSet::new();
         for q in &txn.changes {
             let rel = match &q.change {
                 Change::CommandId(c) => {
@@ -279,12 +334,12 @@ impl Decoding {
                     continue;
                 }
                 Change::Message { prefix, content } => {
-                    let (cat, _) = self.catalog(c, txn, q, cid)?;
+                    let (cat, _) = self.catalog(c, txn, q, cid, true)?;
                     let io2 = with_catalog(io, &cat);
                     let ecx = crate::funccmds::ExtCx::new(Some(&io2));
                     self.out.set_position(q.lsn, txn.xid);
                     p.message(&ecx, &mut self.out, Some(&t), q.lsn, true, prefix, content)
-                        .map_err(h)?;
+                        .map_err(h("message", q.lsn))?;
                     continue;
                 }
                 Change::Truncate {
@@ -292,7 +347,8 @@ impl Decoding {
                     cascade,
                     restart_seqs,
                 } => {
-                    let (cat, _) = self.catalog(c, txn, q, cid)?;
+                    truncated.extend(relids.iter().copied());
+                    let (cat, _) = self.catalog(c, txn, q, cid, true)?;
                     let rels: Vec<dec::Relation> =
                         (relids.iter()).filter_map(|&o| relation(&cat, o)).collect();
                     if rels.is_empty() {
@@ -302,14 +358,14 @@ impl Decoding {
                     let ecx = crate::funccmds::ExtCx::new(Some(&io2));
                     self.out.set_position(q.lsn, txn.xid);
                     p.truncate(&ecx, &mut self.out, &t, &rels, *cascade, *restart_seqs)
-                        .map_err(h)?;
+                        .map_err(h("truncate", q.lsn))?;
                     continue;
                 }
                 Change::Insert { rel, .. }
                 | Change::Update { rel, .. }
                 | Change::Delete { rel, .. } => *rel,
             };
-            let (cat, files) = self.catalog(c, txn, q, cid)?;
+            let (cat, files) = self.catalog(c, txn, q, cid, true)?;
             let Some(&relid) = files.get(&(rel.spc, rel.rel)) else {
                 continue; // a file the catalogs don't know then (a rewrite's)
             };
@@ -332,10 +388,24 @@ impl Decoding {
                 }
                 continue;
             }
+            // RelationIsLogicallyLogged: not a system catalog
             if class.relkind != b'r'
                 || class.relpersistence != b'p'
-                || (class.relrewrite != 0 && !self.options.receive_rewrites)
+                || relid < FIRST_NORMAL_OBJECT_ID
             {
+                continue;
+            }
+            // A table rewrite's rows (stock writes them to a transient heap
+            // marked relrewrite; here they go to the table's new file): an
+            // insert into a file other than the one the table had before
+            // this transaction, not after a TRUNCATE.
+            let rewrite = class.relrewrite != 0
+                || (txn.catalog_changes
+                    && matches!(q.change, Change::Insert { .. })
+                    && !truncated.contains(&relid)
+                    && (self.catalog(c, txn, q, cid, false)?.0.rel(relid))
+                        .is_some_and(|b| b.relfilenode != rel.rel));
+            if rewrite && !self.options.receive_rewrites {
                 continue;
             }
             let mut used = Vec::new();
@@ -379,7 +449,7 @@ impl Decoding {
             let io2 = with_catalog(io, &cat);
             let ecx = crate::funccmds::ExtCx::new(Some(&io2));
             self.out.set_position(q.lsn, txn.xid);
-            p.change(&ecx, &mut self.out, &t, &r, &change).map_err(h)?;
+            p.change(&ecx, &mut self.out, &t, &r, &change).map_err(h("change", q.lsn))?;
             // ReorderBufferToastReset: the values this row used are done
             for id in used {
                 toast.remove(&id);
@@ -387,7 +457,7 @@ impl Decoding {
         }
         let ecx = crate::funccmds::ExtCx::new(Some(io));
         self.out.set_position(txn.end_lsn, txn.xid);
-        p.commit(&ecx, &mut self.out, &t, txn.commit_lsn).map_err(h)
+        p.commit(&ecx, &mut self.out, &t, txn.commit_lsn).map_err(h("commit", txn.commit_lsn))
     }
 
     /// `FreeDecodingContext`: the plugin's `shutdown_cb`.
@@ -557,7 +627,7 @@ fn create_logical(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         Some((db, &plugin, two_phase, failover)),
     )?;
     let made = (|| {
-        let p = output_plugin(cx.io.cat, &plugin)?;
+        let p = output_plugin(cx.io, &plugin)?;
         let ecx = crate::funccmds::ExtCx::new(Some(cx.io));
         let (mut st, _) = p.startup(&ecx, &[], true).map_err(ext::host::host_error)?;
         st.shutdown(&ecx);

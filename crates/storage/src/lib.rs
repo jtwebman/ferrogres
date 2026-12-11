@@ -193,6 +193,10 @@ pub struct ClusterState {
     // ponytail: never shrinks (a few bytes per DROP/TRUNCATE/rewrite);
     // prune entries older than every live catalog snapshot if it matters.
     pub(crate) dropped_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
+    /// System catalog files numbered like user relations (a catalog that
+    /// VACUUM FULL / CLUSTER rewrote), seen by [`Cluster::locator`]: logical
+    /// decoding logs their changes as a catalog's ([`Cluster::is_catalog_file`]).
+    catalog_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
     /// Temporary relations' heap pages someone holds on to (pins: a scan's current
     /// page, a row an AFTER trigger is running for), by pin count: such a
     /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
@@ -280,6 +284,7 @@ impl Cluster {
                 target_blocks: Default::default(),
                 target_gens: Default::default(),
                 dropped_files: Default::default(),
+                catalog_files: Default::default(),
                 pins: Default::default(),
                 btree_vacuum: Default::default(),
                 parallel_workers: Default::default(),
@@ -612,7 +617,17 @@ impl Cluster {
         {
             return self.locator(db, relid, relname, node, spc);
         }
+        if relid < xact::FIRST_NORMAL_OBJECT_ID && rel >= xact::FIRST_NORMAL_OBJECT_ID {
+            self.catalog_files.lock().unwrap_or_else(|e| e.into_inner()).insert(loc);
+        }
         Ok(loc)
+    }
+
+    /// `RelationIsAccessibleInLogicalDecoding` by file: a system catalog's
+    /// (numbered below `FirstNormalObjectId`, or rewritten).
+    // ponytail: user_catalog_table relations count as user tables.
+    pub fn is_catalog_file(&self, rel: RelFileLocator) -> bool {
+        rel.rel < xact::FIRST_NORMAL_OBJECT_ID || self.catalog_files.lock().unwrap_or_else(|e| e.into_inner()).contains(&rel)
     }
 
     /// The file (`relfilenode`, `reltablespace`) of relation `relid` in

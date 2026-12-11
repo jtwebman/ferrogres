@@ -43,7 +43,8 @@ trap cleanup EXIT
 start_server() {
   rm -rf "$1" "$sock/.s.PGSQL.$2" && mkdir -p "$sock"
   "$build/pg-install/bin/initdb" -D "$1" -U postgres -A trust --no-instructions > "$1.initdb.log" 2>&1 || { cat "$1.initdb.log"; exit 1; }
-  [ -n "${3:-}" ] && cat "$3" >> "$1/postgresql.conf"
+  # (as pg_regress --temp-instance: its max_prepared_transactions, then the --temp-config)
+  [ -n "${3:-}" ] && { echo "max_prepared_transactions = 2"; cat "$3"; } >> "$1/postgresql.conf"
   "$root/target/release/ferrogres" -D "$1" -c ferrogres.allow_classical_crypto=on -p "$2" -k "$sock" -h localhost > "$1.log" 2>&1 &
   started=$!
   i=0; until [ -S "$sock/.s.PGSQL.$2" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; cat "$1.log"; exit 1; }; sleep 0.1; done
