@@ -2,8 +2,7 @@
 //! (src/backend/executor/spi.c): prepare a statement or expression with
 //! the language's name-resolution hooks ([`ParamHooks`]), run it with
 //! parameter values, cast values between types the way PL/pgSQL does
-//! (`exec_cast_value`), and the [`ProcLanguage`] hooks the executor and
-//! the function commands call (`fmgr` handler, validator, inline handler).
+//! (`exec_cast_value`).
 //!
 //! Statements run in the caller's transaction. A volatile caller gets a
 //! CommandCounterIncrement and (READ COMMITTED) a new snapshot before each
@@ -29,96 +28,15 @@ use std::sync::atomic::AtomicBool;
 use storage::{Oid, Snapshot, Transaction};
 use types::{Datum, OutputConfig};
 
-/// A procedural language's entry points (its call handler, validator and
-/// inline handler).
-pub trait ProcLanguage: std::fmt::Debug + Sync {
-    /// The C library its handler symbols live in (`$libdir/<library>`): a
-    /// language whose `lanplcallfoid` is a C function there is this one.
-    fn library(&self) -> &'static str {
-        ""
-    }
-    /// Call function `f` with `args` (evaluated, in parameter order). The
-    /// rows (one row of one value for a scalar result; all rows for a set
-    /// unless `!set`, when the first will do) and whether they are whole
-    /// rows of a composite result.
-    fn call(&self, cx: &ExecCx, f: &FnCall, args: Row, set: bool) -> Result<(Vec<Row>, bool)>;
-    /// CREATE FUNCTION's validator: function `funcid` in `cat` (the
-    /// catalogs with the new row), created by statement `sql`.
-    fn validate(&self, ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, funcid: Oid)
-    -> Result<()>;
-    /// DO: run `source`, the code block of statement `sql`.
-    fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()>;
-    /// Call trigger function `t.trigger.tgfoid` (`ExecCallTriggerFunc`):
-    /// the row it returned (in `t.cols` order), `None` for NULL.
-    fn call_trigger(&self, cx: &ExecCx, t: &TriggerCall) -> Result<Option<Row>>;
-    /// Call event trigger function `funcid` (`EventTriggerInvoke`) for
-    /// `event` (`TG_EVENT`) and command `tag` (`TG_TAG`).
-    fn call_event_trigger(&self, ctx: &QueryCtx, funcid: Oid, event: &str, tag: &str)
-    -> Result<()>;
-}
-
-/// A trigger call (`TriggerData`). `event` has the `TRIGGER_TYPE_*` bits
-/// of this firing: row or statement, timing, and the one event. The rows
-/// hold the table's non-dropped columns, `cols`.
-pub struct TriggerCall<'a> {
-    pub trigger: &'a catalog::PgTrigger,
-    pub args: &'a [String],
-    pub event: i16,
-    pub rel: &'a catalog::PgClass,
-    pub cols: &'a [SpiColumn],
-    pub old: Option<Row>,
-    pub new: Option<Row>,
-}
-
-/// The call being made (`FmgrInfo` + `fcinfo` basics).
-pub struct FnCall<'a> {
-    pub funcid: Oid,
-    /// The resolved result type.
-    pub rettype: Oid,
-    pub inputcollid: Oid,
-    /// The actual argument types.
-    pub argtypes: &'a [Oid],
-    /// A procedure that may end transactions (`!atomic`).
-    pub nonatomic: bool,
-}
-
-/// A language's [`ProcLanguage`] hooks: PL/pgSQL's, or those of a
-/// language on the extension API ([`crate::extlang`]).
-pub(crate) enum Handler {
-    Pl(&'static dyn ProcLanguage),
-    Ext(crate::extlang::ExtLanguage),
-}
-
-impl std::ops::Deref for Handler {
-    type Target = dyn ProcLanguage;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Handler::Pl(p) => *p,
-            Handler::Ext(e) => e,
-        }
-    }
-}
-
-/// The handler for `prolang`, if it is a language the session has one for:
-/// the session's built-in language ([`Session::pl`]) when the language's
-/// call handler is a C function in its library, else one on the extension
-/// API.
+/// The call handler of language `prolang`, if the session has one: an
+/// extension's [`ext::lang::Language`] ([`crate::extlang`]).
 pub(crate) fn language_handler(
     cat: &CatalogSnapshot,
     session: Option<&Session>,
     prolang: Oid,
-) -> Option<Handler> {
-    let s = session?;
-    let l = cat.language(prolang)?;
-    if let Some(pl) = s.pl
-        && cat.proc(l.lanplcallfoid).is_some_and(|h| {
-            h.prolang == catalog::C_LANGUAGE_ID
-                && h.probin.as_deref().map(crate::funccmds::library_stem) == Some(pl.library())
-        })
-    {
-        return Some(Handler::Pl(pl));
-    }
-    crate::extlang::ExtLanguage::of(cat, l).map(Handler::Ext)
+) -> Option<crate::extlang::ExtLanguage> {
+    session?;
+    crate::extlang::ExtLanguage::of(cat, cat.language(prolang)?)
 }
 
 /// Whether functions in `prolang` run through a call handler

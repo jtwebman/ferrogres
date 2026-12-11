@@ -1102,14 +1102,7 @@ impl SqlFnCall {
                 "functions in language \"%s\" are not supported yet", lang
             ));
         };
-        let f = crate::spi::FnCall {
-            funcid: self.funcid,
-            rettype: self.rettype,
-            inputcollid: self.inputcollid,
-            argtypes: &self.argtypes,
-            nonatomic: self.nonatomic,
-        };
-        h.call(cx, &f, vals, all)
+        h.call(cx, self, vals, all)
     }
 
     fn run_inner(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {

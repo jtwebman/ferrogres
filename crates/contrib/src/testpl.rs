@@ -442,7 +442,7 @@ impl Run<'_> {
         if f.retset {
             let rows: Vec<_> = (r.rows.into_iter())
                 .map(|mut row| {
-                    if !rowtype {
+                    if !rowtype && f.rettype != ext::typoid::RECORD {
                         row.truncate(1);
                     }
                     Ok(row)

@@ -11,9 +11,9 @@
 use crate::nodes::*;
 use crate::scanner::{Kw, Lookup, Scanner, Tok, TokInfo};
 use errors::{Arg, Msg, PgError, Result, Severity, error, sqlstate};
+use ext::Oid;
 use parser::RawParseMode;
 use std::cell::RefCell;
-use types::Oid;
 
 pub const RECORD: Oid = 2249;
 pub const REFCURSOR: Oid = 1790;
@@ -3042,7 +3042,4 @@ pub fn valid_sqlstate(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
 }
 
-/// `quote_identifier`.
-pub fn quote_identifier(s: &str) -> String {
-    String::from_utf8_lossy(&types::quote_identifier(s.as_bytes())).into_owned()
-}
+pub use ext::hooks::quote_identifier;

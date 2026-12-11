@@ -15,12 +15,12 @@ use crate::gram::{BOOL, Compiler, INT4, RECORD, REFCURSOR, TEXT, valid_sqlstate}
 use crate::nodes::{self, *};
 use crate::{VOID, add_context};
 use errors::{Arg, Msg, PgError, Result, Severity, SqlState, args, error, sqlstate};
+use ext::Oid;
 use ext::lang::{Cursor, FetchDirection, Params, PlanKind};
 use ext::{Column, Datum};
 use parser::RawParseMode;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use types::Oid;
 
 const UNKNOWN: Oid = 705;
 
@@ -327,15 +327,13 @@ impl Drop for InUse<'_> {
     }
 }
 
-/// `plpgsql_exec_function` (and the inline handler's run): the result
-/// rows and whether they are whole rows.
+/// `plpgsql_exec_function` (and the inline handler's run).
 pub fn exec_function<'f>(
     func: &'f Rc<Function>,
     cx: &'f dyn ext::Cx,
     args: Row,
-    set: bool,
-) -> Result<(Vec<Row>, bool)> {
-    Estate::new(func, cx)?.framed(|es| es.run(args, set))
+) -> Result<ext::lang::Return> {
+    Estate::new(func, cx)?.framed(|es| es.run(args))
 }
 
 /// `plpgsql_exec_trigger`: the row to use instead of the one the
@@ -368,7 +366,12 @@ fn matches_conditions(code: SqlState, conds: &[Condition]) -> bool {
 }
 
 fn text_datum(s: &str) -> Datum {
-    Datum::from_bytes(types::textin(s))
+    Datum::from_bytes(s.as_bytes())
+}
+
+/// A text datum's string (`TextDatumGetCString`).
+fn text_out(d: &Datum) -> String {
+    String::from_utf8_lossy(d.as_bytes()).into_owned()
 }
 
 fn spi_context(mode: RawParseMode, query: &str) -> Msg {
@@ -567,7 +570,8 @@ impl<'f> Estate<'f> {
         }
     }
 
-    fn run(&mut self, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
+    fn run(&mut self, args: Row) -> Result<ext::lang::Return> {
+        use ext::lang::Return;
         let func = self.func;
         self.frame
             .text
@@ -612,9 +616,8 @@ impl<'f> Estate<'f> {
             self.check_row_types(&cols)?;
         }
         if func.fn_retset {
-            let _ = set;
-            let tuple = func.fn_retistuple;
-            return Ok((std::mem::take(&mut self.tuple_rows), tuple));
+            let rows = std::mem::take(&mut self.tuple_rows);
+            return Ok(Return::Set(Box::new(rows.into_iter().map(Ok))));
         }
         if func.fn_retistuple && self.result_cols.is_none() {
             // RECORD with no declared columns: the value carries its own.
@@ -628,12 +631,12 @@ impl<'f> Estate<'f> {
                 })?,
                 None => None,
             };
-            return Ok((vec![vec![v]], false));
+            return Ok(Return::Value(v));
         }
         if func.fn_retistuple {
             let n = self.result_cols.as_ref().map_or(0, Vec::len);
             let row = self.rettuple.take().unwrap_or_else(|| vec![None; n]);
-            return Ok((vec![row], true));
+            return Ok(Return::Row(row));
         }
         let v = match self.retval.take() {
             Some(v) if func.fn_rettype != VOID => {
@@ -645,7 +648,7 @@ impl<'f> Estate<'f> {
             _ => None,
         };
         self.frame.text.set(Some("during function exit"));
-        Ok((vec![vec![v]], false))
+        Ok(Return::Value(v))
     }
 
     fn run_event_trigger(&mut self, event: &str, tag: &str) -> Result<()> {
@@ -700,7 +703,7 @@ impl<'f> Estate<'f> {
         let v = &func.trig_varnos;
         self.vals[v[0]] = rec(t.new.clone());
         self.vals[v[1]] = rec(t.old.clone());
-        let name = |s: &str| Some(Datum::from_bytes(types::namein(s)));
+        let name = |s: &str| Some(Datum::from_name(s));
         let txt = |s: &str| Some(text_datum(s));
         let argv = (!t.args.is_empty()).then(|| {
             let items = t.args.iter().map(|a| Some(text_datum(a))).collect();
@@ -2856,7 +2859,7 @@ impl<'f> Estate<'f> {
     /// The portal name in a cursor variable.
     fn cursor_name(&self, curvar: Dno) -> Result<String> {
         match &self.vals[curvar] {
-            Val::Scalar { value: Some(v), .. } => Ok(types::textout(v.as_bytes())),
+            Val::Scalar { value: Some(v), .. } => Ok(text_out(v)),
             _ => Err(error!(
                 sqlstate::NULL_VALUE_NOT_ALLOWED,
                 "cursor variable \"%s\" is null",
@@ -2879,7 +2882,7 @@ impl<'f> Estate<'f> {
         let func = self.func;
         let name = match &self.vals[curvar] {
             Val::Scalar { value: Some(v), .. } => {
-                let n = types::textout(v.as_bytes());
+                let n = text_out(v);
                 if self.in_stmt(Sql::None, |s| s.cx.cursor_exists(&n))? {
                     return Err(error!(
                         sqlstate::DUPLICATE_CURSOR,

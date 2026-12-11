@@ -6,12 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-catalog = { path = "../catalog" }
 errors = { path = "../errors" }
 ext = { path = "../ext" }
 parser = { path = "../parser" }
-query = { path = "../query" }
-types = { path = "../types" }
 
 [lints]
 workspace = true

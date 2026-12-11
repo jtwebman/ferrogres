@@ -659,7 +659,7 @@ fn invoke(
                     cat.language(p.prolang).map_or("?", |l| l.lanname.as_str())
                 ));
             };
-            pl.call_event_trigger(ctx, f, event, tag)?;
+            pl.event_trigger(ctx, f, event, tag)?;
         }
         Ok(())
     };

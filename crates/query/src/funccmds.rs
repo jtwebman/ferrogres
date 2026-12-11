@@ -9,8 +9,8 @@
 //!
 //! Not here yet: shell types, TRANSFORM, `%TYPE` arguments, ACLs (every
 //! check acts as superuser or owner), DROP ... CASCADE of anything but
-//! functions. PL/pgSQL (validator, DO, calls) is the session's
-//! [`crate::spi::ProcLanguage`] handler.
+//! functions. Procedural languages (validator, DO, calls) run through
+//! [`crate::extlang`].
 
 use crate::analyze::{Cx, ExprKind, FnParams, ParseState};
 use crate::exec::sqlfunc::{add_context, check_retval, result_columns};
