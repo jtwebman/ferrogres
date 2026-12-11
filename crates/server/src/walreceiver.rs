@@ -611,7 +611,11 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     let archive_mode = crate::pgarch::mode(&g);
     let temp_slot = slot.is_empty() && g.bool("wal_receiver_create_temp_slot");
     // what a reload must not change under a running walreceiver
-    let started_with = (conninfo.clone(), slot.clone(), g.bool("wal_receiver_create_temp_slot"));
+    let started_with = (
+        conninfo.clone(),
+        slot.clone(),
+        g.bool("wal_receiver_create_temp_slot"),
+    );
     drop(g);
     let (mut start, mut tli) = (start, tli);
     let mut first = true;

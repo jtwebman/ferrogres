@@ -20551,6 +20551,159 @@ fn config_reload() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P9-9b: SIGHUP settings changed by ALTER SYSTEM + pg_reload_conf() take
+/// effect in running sessions and background threads, as in stock:
+/// allow_alter_system, log_line_prefix (a session's next message),
+/// autovacuum_naptime and thresholds (the launcher was asleep for an
+/// hour), archive_command (the archiver retried a failing command),
+/// max_wal_size (a WAL-volume checkpoint appears).
+#[test]
+fn reload_sighup_gucs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(
+            &bin,
+            s,
+            is_stock,
+            "autovacuum_naptime = 3600\nlog_checkpoints = on\narchive_mode = on\n\
+             archive_command = 'false'\nautovacuum_vacuum_threshold = 100000\n\
+             log_min_messages = log\n",
+        );
+        let arch = s.dir.join("arch");
+        std::fs::create_dir_all(&arch).unwrap();
+        let from = std::fs::read_to_string(&log).unwrap_or_default().len();
+        // a failing archive_command, a table the launcher would vacuum
+        // (once its naptime and the threshold change)
+        let out = s.psql(&[
+            "-c",
+            "create table rt (a int) with (autovacuum_enabled = on)",
+            "-c",
+            "insert into rt select generate_series(1, 1000)",
+            "-c",
+            "delete from rt where a <= 100",
+            "-c",
+            "select pg_switch_wal() is not null",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        // one session sees the new prefix at its next command
+        let out = s.psql(&[
+            "-c",
+            &format!(
+                "alter system set archive_command = 'cp %p {}/%f'",
+                arch.display()
+            ),
+            "-c",
+            "alter system set autovacuum_naptime = 1",
+            "-c",
+            "alter system set autovacuum_vacuum_threshold = 5",
+            "-c",
+            "alter system set log_line_prefix = 'RELOAD:%u '",
+            "-c",
+            "alter system set max_wal_size = '32MB'",
+            "-c",
+            "select pg_reload_conf()",
+            "-c",
+            "select pg_sleep(0.5)",
+            "-c",
+            "do $$ begin raise log 'after reload'; end $$",
+            "-c",
+            "show max_wal_size",
+        ]);
+        assert!(out.contains("32MB"), "{out}");
+        let t = wait_log(&log, "RELOAD:postgres LOG:  after reload", 10);
+        assert!(
+            t[from..].contains("RELOAD:postgres LOG:  after reload"),
+            "{}",
+            &t[from..]
+        );
+        // autovacuum: the launcher woke at the new naptime
+        let out = poll(
+            s,
+            "select count(*) from pg_stat_user_tables where relname = 'rt' and last_autovacuum is not null",
+            "1\n",
+            60,
+        );
+        assert_eq!(out, "1\n", "autovacuum after reload");
+        // the archiver's next attempt uses the new command
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while std::fs::read_dir(&arch).unwrap().count() == 0 {
+            assert!(Instant::now() < deadline, "nothing archived after reload");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // max_wal_size 32MB: ~100MB of WAL asks for a checkpoint by volume
+        s.psql(&[
+            "-c",
+            "create table big as select g, repeat('x', 100) from generate_series(1, 600000) g",
+        ]);
+        let t = wait_log(&log, "checkpoint starting: wal", 60);
+        assert!(
+            t[from..].contains("checkpoint starting: wal"),
+            "no WAL-volume checkpoint (stock: {is_stock})"
+        );
+        // allow_alter_system off in the file: refused like stock
+        let conf = s.dir.join("data/postgresql.conf");
+        let c = std::fs::read_to_string(&conf).unwrap() + "allow_alter_system = off\n";
+        std::fs::write(&conf, c).unwrap();
+        let out = s.psql(&[
+            "-c",
+            "select pg_reload_conf()",
+            "-c",
+            "select pg_sleep(0.5)",
+            "-c",
+            "alter system set work_mem = '8MB'",
+        ]);
+        assert!(
+            out.contains("ERROR:  ALTER SYSTEM is not allowed in this environment"),
+            "{out}"
+        );
+    }
+}
+
+/// P9-9b: a standby's walreceiver restarts when a reload changes
+/// primary_slot_name (StartupRereadConfig): the primary sees the new slot
+/// become active and the old one inactive.
+#[test]
+fn reload_restarts_walreceiver() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&[
+        "-c",
+        "select pg_create_physical_replication_slot('s1')",
+        "-c",
+        "select pg_create_physical_replication_slot('s2')",
+    ]);
+    stop(&bin, &mut ours);
+    let standby = ferro_standby(
+        &bin,
+        &ours,
+        "primary_slot_name = 's1'\nwal_retrieve_retry_interval = 100ms\n",
+    );
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let active = "select string_agg(slot_name || ':' || active, ',' order by slot_name) \
+                  from pg_replication_slots";
+    poll_until(&ours, active, "s1:true,s2:false\n");
+    standby.psql(&[
+        "-c",
+        "alter system set primary_slot_name = 's2'",
+        "-c",
+        "select pg_reload_conf()",
+    ]);
+    poll_until(&ours, active, "s1:false,s2:true\n");
+}
+
 /// P9-23: max_connections with reserved_connections and
 /// superuser_reserved_connections: the FATAL a connection gets when the
 /// slots left are reserved, per role, and "too many clients" at the end.
