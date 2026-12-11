@@ -83,44 +83,6 @@ impl<S: std::io::Read + std::io::Write> ClientIo for std::io::BufReader<S> {
     }
 }
 
-/// [`ClientIo`] on the client connection that also wakes on the session's
-/// wake pipe, so a stalled COPY FROM STDIN read sees a timeout or cancel
-/// (ProcessClientReadInterrupt: CHECK_FOR_INTERRUPTS while blocked).
-pub struct Waking<'a, S> {
-    pub r: &'a mut std::io::BufReader<S>,
-    pub fd: i32,
-    pub rx: Option<&'a mut std::os::unix::net::UnixStream>,
-    pub flags: Arc<crate::Flags>,
-}
-
-impl<S: std::io::Read + std::io::Write> ClientIo for Waking<'_, S> {
-    fn flush_out(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
-        self.r.flush_out(out)
-    }
-    fn read_msg(&mut self) -> Result<wire::FrontendMessage, wire::Error> {
-        use std::io::Read;
-        use std::os::fd::AsRawFd;
-        while let (true, Some(rx)) = (self.r.buffer().is_empty(), self.rx.as_mut()) {
-            if self.flags.cancel.load(Ordering::SeqCst) {
-                return Err(wire::Error::Report(error!(
-                    sqlstate::QUERY_CANCELED,
-                    "canceling statement due to user request"
-                )));
-            }
-            let (msg, woken) = crate::signals::wait_readable(self.fd, rx.as_raw_fd(), -1)
-                .map_err(wire::Error::Io)?;
-            if woken {
-                let mut b = [0; 64];
-                while matches!(rx.read(&mut b), Ok(n) if n > 0) {}
-            }
-            if msg {
-                break;
-            }
-        }
-        wire::read_frontend(self.r)
-    }
-}
-
 /// A [`ClientIo`] that keeps what would be sent (fastpath calls run SQL and
 /// pick the value out).
 struct Capture(Vec<u8>);
@@ -718,11 +680,10 @@ impl Session {
             return self.disarm_timeout();
         }
         if self.stmt_timer.is_none() {
-            let (flags, hub, pid) = (self.flags.clone(), self.shared.hub.clone(), self.pid);
+            let flags = self.flags.clone();
             self.stmt_timer = Some(self.shared.timer.arm(ms, move || {
                 flags.timeout.store(true, Ordering::SeqCst);
                 flags.cancel.store(true, Ordering::SeqCst);
-                hub.wake(pid);
             }));
         }
     }
@@ -746,11 +707,17 @@ impl Session {
     /// StartTransaction), disarmed when it ends; changing the setting
     /// inside one arms or disarms it (assign_transaction_timeout). Runs
     /// at statement boundaries.
-    // ponytail: a procedure's COMMIT doesn't restart it until the CALL
-    // ends; hook Xact::restarted if that matters.
+    // A procedure's COMMIT restarts it through `EndHook::started`.
+    // ponytail: set_config() of it mid-statement takes effect at the
+    // statement's end (stock re-arms in assign_transaction_timeout); guc
+    // has no assign hooks to reach the timer from.
     fn sync_xact_timeout(&mut self) {
         let tt = self.guc.int("transaction_timeout");
-        let (id, key, seen) = (self.xact_timer.0, self.xact_timer.1.get(), self.xact_timer.2);
+        let (id, key, seen) = (
+            self.xact_timer.0,
+            self.xact_timer.1.get(),
+            self.xact_timer.2,
+        );
         let live = self.xact.live();
         let timer = self.shared.timer.clone();
         let key = if live.is_some() && id == live {
@@ -773,7 +740,13 @@ impl Session {
     }
 
     fn arm_xact_timeout(&self, ms: i32) -> crate::timer::Key {
-        crate::arm_xact_timeout(&self.shared.timer, &self.flags, &self.shared.hub, self.pid, ms)
+        crate::arm_xact_timeout(
+            &self.shared.timer,
+            &self.flags,
+            &self.shared.hub,
+            self.pid,
+            ms,
+        )
     }
 
     /// `start_xact_command`.

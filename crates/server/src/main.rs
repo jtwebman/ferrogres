@@ -365,7 +365,13 @@ impl query::XactEnd for EndHook {
             self.timer.cancel(k);
         }
         if ms > 0 {
-            self.key.set(Some(arm_xact_timeout(&self.timer, &self.flags, &self.hub, self.pid, ms)));
+            self.key.set(Some(arm_xact_timeout(
+                &self.timer,
+                &self.flags,
+                &self.hub,
+                self.pid,
+                ms,
+            )));
         }
     }
 }
@@ -1179,6 +1185,22 @@ fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
     set(g, "huge_pages_status", "off".into());
 }
 
+/// `transaction_timeout` expiry: cancel the statement, end the session.
+fn arm_xact_timeout(
+    timer: &timer::Timer,
+    flags: &Arc<Flags>,
+    hub: &Arc<query::NotifyHub>,
+    pid: i32,
+    ms: i32,
+) -> timer::Key {
+    let (flags, hub) = (flags.clone(), hub.clone());
+    timer.arm(ms, move || {
+        flags.xact_timeout.store(true, Ordering::SeqCst);
+        flags.cancel.store(true, Ordering::SeqCst);
+        hub.wake(pid);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1201,20 +1223,4 @@ mod tests {
         assert!(g.is_loaded("hello"));
         assert_eq!(g.show("hello.step").unwrap().1, "1");
     }
-}
-
-/// `transaction_timeout` expiry: cancel the statement, end the session.
-fn arm_xact_timeout(
-    timer: &timer::Timer,
-    flags: &Arc<Flags>,
-    hub: &Arc<query::NotifyHub>,
-    pid: i32,
-    ms: i32,
-) -> timer::Key {
-    let (flags, hub) = (flags.clone(), hub.clone());
-    timer.arm(ms, move || {
-        flags.xact_timeout.store(true, Ordering::SeqCst);
-        flags.cancel.store(true, Ordering::SeqCst);
-        hub.wake(pid);
-    })
 }

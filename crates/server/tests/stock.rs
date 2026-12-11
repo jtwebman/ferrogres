@@ -16401,6 +16401,24 @@ fn session_timeouts() {
             None,
             Some("commit"),
         ],
+        // SET inside a block, then a long statement: it is armed already
+        &[
+            Some("begin"),
+            Some("set transaction_timeout = '200ms'"),
+            Some("select pg_sleep(5)"),
+        ],
+        // a procedure's COMMIT starts a fresh transaction, and a fresh
+        // timeout: short ones in a loop outlive transaction_timeout
+        &[
+            Some("set transaction_timeout = '300ms'"),
+            Some(
+                "create procedure p9_20(n int, s float8) language plpgsql as $$ begin \
+                 for i in 1..n loop perform pg_sleep(s); commit; end loop; end $$",
+            ),
+            Some("call p9_20(6, 0.1)"),
+            Some("select 1"),
+            Some("call p9_20(2, 0.5)"),
+        ],
         // an error in the block stops it (disable_all_timeouts)
         &[
             Some("set transaction_timeout = '200ms'"),
@@ -16503,6 +16521,97 @@ fn session_timeouts() {
     ] {
         assert!(a.contains(m), "{m}\n{a}");
     }
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
+/// P9-20: statement_timeout and transaction_timeout fire while the server
+/// waits for COPY FROM STDIN data the client has stopped sending.
+#[test]
+fn copy_in_timeouts() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let steps: &[(&str, &[&str])] = &[
+        ("statement_timeout", &["set statement_timeout = '300ms'"]),
+        (
+            "transaction_timeout",
+            &["set transaction_timeout = '300ms'"],
+        ),
+    ];
+    let run = |srv: &Server| {
+        let mut out = String::new();
+        for (name, pre) in steps {
+            out += &format!("== {name}\n");
+            let (mut s, mut r) = srv.connect();
+            until_ready(&mut r);
+            for q in pre.iter().chain(&["create temp table cin(a int)"]) {
+                F::Query((*q).into()).write(&mut s).unwrap();
+                until_ready(&mut r);
+            }
+            F::Query("copy cin from stdin".into())
+                .write(&mut s)
+                .unwrap();
+            F::CopyData(b"1\n".to_vec()).write(&mut s).unwrap();
+            // the client stalls: read what comes
+            r.get_ref()
+                .set_read_timeout(Some(Duration::from_millis(1500)))
+                .unwrap();
+            loop {
+                match wire::read_backend(&mut r) {
+                    Ok(m) => {
+                        let done = matches!(m, B::ReadyForQuery(_));
+                        out += &match comparable(m) {
+                            B::ErrorResponse(f) => {
+                                (f.iter())
+                                    .map(|(c, v)| {
+                                        format!(" {}={}", *c as char, String::from_utf8_lossy(v))
+                                    })
+                                    .collect::<String>()
+                                    + "\n"
+                            }
+                            m => format!("  {m:?}\n"),
+                        };
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        out += "  closed\n";
+                        break;
+                    }
+                }
+            }
+            // the rest of the data and a new query: the session lives on
+            // (statement_timeout) or is gone (transaction_timeout)
+            let _ = F::CopyData(b"2\n".to_vec()).write(&mut s);
+            let _ = F::CopyDone.write(&mut s);
+            let _ = F::Query("select count(*) from cin".into()).write(&mut s);
+            while let Ok(m) = wire::read_backend(&mut r) {
+                let done = matches!(m, B::ReadyForQuery(_));
+                out += &match comparable(m) {
+                    B::ErrorResponse(f) => {
+                        (f.iter())
+                            .map(|(c, v)| format!(" {}={}", *c as char, String::from_utf8_lossy(v)))
+                            .collect::<String>()
+                            + "\n"
+                    }
+                    m => format!("  {m:?}\n"),
+                };
+                if done {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&stock));
+        let b = s.spawn(|| run(&ours));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("due to statement timeout"), "{a}");
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 

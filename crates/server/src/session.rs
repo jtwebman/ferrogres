@@ -1075,7 +1075,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
-                    sess.simple_query(out, &mut waking(&mut c.r, c.fd, c.wake_rx.as_mut(), sess), &q)
+                    sess.simple_query(out, &mut c.r, &q)
                 }
                 F::FunctionCall {
                     oid,
@@ -1109,7 +1109,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 F::Execute { portal, max_rows } => {
                     let q = sess.portal_query(&portal);
                     report_active(sess, &q);
-                    sess.execute_message(out, &mut waking(&mut c.r, c.fd, c.wake_rx.as_mut(), sess), &portal, max_rows)
+                    sess.execute_message(out, &mut c.r, &portal, max_rows)
                 }
                 // Closing something that doesn't exist is not an error.
                 F::Close(t, name) => {
@@ -1177,20 +1177,5 @@ mod tests {
         let p = std::panic::catch_unwind(|| panic!("boom")).unwrap_err();
         let e = super::panic_error(&*p);
         assert_eq!(e.code, super::sqlstate::INTERNAL_ERROR);
-    }
-}
-
-/// The connection as COPY FROM STDIN reads it: also waking on timers.
-fn waking<'a, S>(
-    r: &'a mut BufReader<S>,
-    fd: RawFd,
-    rx: Option<&'a mut UnixStream>,
-    sess: &Session,
-) -> crate::tcop::Waking<'a, S> {
-    crate::tcop::Waking {
-        r,
-        fd,
-        rx,
-        flags: sess.flags.clone(),
     }
 }
