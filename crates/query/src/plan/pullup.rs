@@ -123,8 +123,9 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
     if q.command_type == CmdType::Insert || q.set_operations.is_some() {
         return;
     }
-    // ponytail: under FOR UPDATE only FROM-less subqueries are flattened
-    // (stock flattens any, appending their row marks to the query's)
+    // (under FOR UPDATE a subquery is flattened unless it locks rows
+    // itself, is_simple_subquery's hasForUpdate: preprocess_rowmarks then
+    // marks its relations)
     let locking = !q.row_marks.is_empty() || !q.locked.is_empty();
     if !locking {
         // a query of a lone one-row VALUES (e.g. a set operation's leaf)
@@ -156,11 +157,6 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
         };
         tried.insert(s.rti);
         let n0 = q.rtable.len();
-        if locking
-            && !matches!(&q.rte(s.rti).kind, RteKind::Subquery(sq) if sq.jointree.fromlist.is_empty())
-        {
-            continue;
-        }
         pull_up_one(cat, q, &s, &mut top_at);
         // (the RESULT entries made, here or in it)
         tried.extend((n0 + 1..=q.rtable.len()).filter(|&r| q.rte(r).eref.aliasname == "*RESULT*"));
@@ -416,7 +412,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     super::sublinks::pull_up_sublinks(cat, &mut sub);
     pull_up_subqueries(cat, &mut sub);
     simple_values_to_result(cat, &mut sub);
-    if !is_simple(cat, &sub) || !sub.row_marks.is_empty() {
+    if !is_simple(cat, &sub) || !sub.row_marks.is_empty() || !sub.locked.is_empty() {
         return;
     }
     // is_simple_subquery's LATERAL rules

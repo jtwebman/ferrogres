@@ -1204,7 +1204,9 @@ struct Mt<'c, 'p> {
     /// deleted the row (READ COMMITTED): MERGE runs its NOT MATCHED
     /// actions then.
     gone: bool,
-    /// RETURNING is not empty.
+    /// RETURNING or the check options read the written row (a routed
+    /// foreign partition's wrapper sends it back:
+    /// postgresBeginForeignInsert's ri_WithCheckOptions, ri_returningList).
     want_returning: bool,
     /// The foreign result relations' wrapper state (`ri_FdwState`).
     fdw: std::collections::HashMap<storage::Oid, Box<dyn crate::fdw::ForeignModifyState>>,
@@ -1521,7 +1523,7 @@ fn start_rows<'c, 'p>(
             gone: false,
             fdw: Default::default(),
             fdw_old: None,
-            want_returning: !returning.is_empty(),
+            want_returning: !returning.is_empty() || !wcos.is_empty(),
         };
         let key = super::instr::key(plan);
         let (n, rows) = run_merge(
@@ -1664,7 +1666,7 @@ fn start_rows<'c, 'p>(
         gone: false,
         fdw: Default::default(),
         fdw_old: None,
-        want_returning: !returning.is_empty(),
+        want_returning: !returning.is_empty() || !wcos.is_empty(),
     };
     let mut mt = mt;
     // ExecInitModifyTable: BeginForeignModify of the foreign result relations

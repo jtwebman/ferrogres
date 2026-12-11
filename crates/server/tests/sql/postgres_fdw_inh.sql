@@ -212,3 +212,28 @@ explain (verbose, costs off)
 update vv set b = b + 1;
 update vv set b = b + 1;
 select * from loctv order by 1;
+-- P1-340j: check option of a row routed into a foreign partition: checked on the row the remote returns
+create function wco_trig() returns trigger as $$begin new.a := new.a + 10; return new; end$$ language plpgsql;
+create table wco_loc (a int, b int);
+create trigger wco_trig before insert or update on wco_loc for each row execute procedure wco_trig();
+create foreign table wco_ft (a int, b int) server loopback options (table_name 'wco_loc');
+create table wco_parent (a int, b int) partition by range(a);
+alter table wco_parent attach partition wco_ft for values from (0) to (100);
+create view wco_v as select * from wco_parent where a < b with check option;
+explain (verbose, costs off) insert into wco_v values (0, 5);
+insert into wco_v values (0, 5);
+insert into wco_v values (0, 15);
+alter server loopback options (add batch_size '10');
+explain (verbose, costs off) insert into wco_v values (0, 15), (0, 5);
+insert into wco_v values (0, 15), (0, 5);
+alter server loopback options (drop batch_size);
+select * from wco_loc order by 1, 2;
+-- P1-340j: a PlaceHolderVar evaluated at the top of a foreign join is computed by its Foreign Scan
+create table phv_loc (c1 int, c2 int);
+insert into phv_loc select i, i from generate_series(1, 30) i;
+create foreign table phv_f1 (c1 int, c2 int) server loopback options (table_name 'phv_loc');
+create foreign table phv_f2 (c1 int, c2 int) server loopback options (table_name 'phv_loc');
+select t.c1, q.* from phv_loc t left join (select 13, phv_f1.c1, phv_f2.c1 from phv_f1 right join phv_f2 on (phv_f1.c1 = phv_f2.c1) where phv_f1.c1 = 12) q(a, b, c) on (t.c1 = q.b) where t.c1 between 10 and 15 order by 1;
+select t.c1, ss.* from phv_loc t left join (select phv_f1.c1, coalesce(phv_f1.c2 + phv_f2.c2, 0) from phv_f1 inner join phv_f2 on (phv_f1.c1 = phv_f2.c1 and phv_f1.c1 < 5)) ss on (t.c1 = ss.c1) where t.c1 < 8 order by 1;
+-- FOR UPDATE OF one table: the subquery is flattened, its foreign tables' whole rows are row marks
+select t.c1, ss.* from phv_loc t left join (select phv_f1.c1, coalesce(phv_f1.c2 + phv_f2.c2, 0) from phv_f1 inner join phv_f2 on (phv_f1.c1 = phv_f2.c1 and phv_f1.c1 < 5)) ss on (t.c1 = ss.c1) where t.c1 < 8 order by 1 for update of t;
