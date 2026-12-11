@@ -383,13 +383,12 @@ impl Cluster {
     /// `UpdateMinRecoveryPoint` on a standby: `minRecoveryPoint` covers
     /// everything replayed so far, so the pages a backup copied (and the
     /// `pg_control` it copies last) are consistent once replay passes it.
-    // ponytail: buffer writes don't advance it (stock's XLogFlush in
-    // recovery); a backup and pg_backup_stop do.
     pub fn update_min_recovery_point(&self) -> Result<()> {
         if !self.in_recovery() {
             return Ok(());
         }
         let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
+        let _control = (self.buffers.min_recovery.lock.lock()).unwrap_or_else(|e| e.into_inner());
         let end = self
             .recovery
             .replay_end
@@ -412,6 +411,7 @@ impl Cluster {
     /// `tli`): `pg_control` forgets the backup.
     pub(crate) fn reached_end_of_backup(&self, end: Lsn, tli: u32) -> Result<()> {
         let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
+        let _control = (self.buffers.min_recovery.lock.lock()).unwrap_or_else(|e| e.into_inner());
         let control = ControlFile::read(&self.smgr)?;
         let mut w = xlog::Wal::new(&self.smgr, &control.raw)?;
         let c = &mut w.control;

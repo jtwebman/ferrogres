@@ -175,6 +175,7 @@ pub struct Buffers {
     pub(crate) wakeup: Arc<crate::slot::WalSndWakeup>,
     /// `RecoveryInProgress()`: a standby replaying; no WAL may be written.
     pub(crate) recovery: std::sync::atomic::AtomicBool,
+    pub(crate) min_recovery: Arc<MinRecovery>,
 }
 
 impl std::fmt::Debug for Buffers {
@@ -241,6 +242,58 @@ struct Shared {
     /// in µs (0: off), and a counter its coin flips come from.
     jitter: AtomicU32,
     jitter_seq: AtomicU64,
+    min_recovery: Arc<MinRecovery>,
+}
+
+/// `minRecoveryPoint` upkeep during archive recovery (xlog.c
+/// `UpdateMinRecoveryPoint`): no page may reach the disk with an LSN past
+/// `pg_control`'s `minRecoveryPoint`, or a standby restarted after a crash
+/// would call itself consistent before replaying up to that page.
+#[derive(Debug, Default)]
+pub(crate) struct MinRecovery {
+    /// `updateMinRecoveryPoint`: archive recovery, before its end.
+    pub active: std::sync::atomic::AtomicBool,
+    /// `replayEndRecPtr` and its timeline: the end of the record being
+    /// replayed (set before its redo), so no page holds a later LSN.
+    pub replaying: AtomicU64,
+    pub replaying_tli: AtomicU32,
+    /// `LocalMinRecoveryPoint`: `pg_control`'s value as last seen.
+    local: AtomicU64,
+    /// `ControlFileLock`: every rewrite of `pg_control` during recovery.
+    pub lock: Mutex<()>,
+}
+
+impl MinRecovery {
+    /// `UpdateMinRecoveryPoint(lsn, false)`: before a page with LSN `lsn`
+    /// is written, `minRecoveryPoint` covers it (moved to the record being
+    /// replayed, so it moves rarely).
+    // matches src/backend/access/transam/xlog.c UpdateMinRecoveryPoint
+    pub(crate) fn update(&self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
+        if !self.active.load(Ordering::SeqCst) || lsn <= self.local.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _g = lk(&self.lock);
+        if !self.active.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut c = crate::ControlFile::read(smgr)?.raw;
+        let cur = crate::u64_at(&c, xlog::CONTROL_MIN_RECOVERY);
+        self.local.store(cur, Ordering::SeqCst);
+        // ponytail: no "xlog min recovery request ... is past current
+        // point" WARNING for a page LSN beyond replay (a corrupt page): the
+        // replay position is used, as stock does
+        let new = self.replaying.load(Ordering::SeqCst);
+        if cur < lsn && cur < new {
+            let at = xlog::CONTROL_MIN_RECOVERY;
+            c[at..at + 8].copy_from_slice(&new.to_le_bytes());
+            let tli = self.replaying_tli.load(Ordering::SeqCst);
+            c[at + 8..at + 12].copy_from_slice(&tli.to_le_bytes());
+            let state = crate::u32_at(&c, 16);
+            xlog::write_control(smgr, &mut c, state)?;
+            self.local.store(new, Ordering::SeqCst);
+        }
+        Ok(())
+    }
 }
 
 /// Relation block I/O done by the pool.
@@ -435,6 +488,7 @@ impl Shared {
             smgr,
             jitter: AtomicU32::new(0),
             jitter_seq: AtomicU64::new(0),
+            min_recovery: Default::default(),
         }
     }
 
@@ -661,11 +715,13 @@ impl Shared {
         }
     }
 
+    /// `XLogFlush(lsn)` before a page write; during recovery (no WAL to
+    /// write) `minRecoveryPoint` moves past `lsn` instead.
     fn flush_wal(&self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
         if let Some(w) = lk(&self.wal).as_mut() {
-            w.flush_to(smgr, lsn)?;
+            return w.flush_to(smgr, lsn);
         }
-        Ok(())
+        self.min_recovery.update(smgr, lsn)
     }
 
     /// Write a page with its checksum set (the WAL behind it flushed
@@ -1964,6 +2020,7 @@ impl Buffers {
             wal_settings: Default::default(),
             wakeup: Default::default(),
             recovery: Default::default(),
+            min_recovery: Default::default(),
         }
     }
 
@@ -1987,7 +2044,9 @@ impl Buffers {
     }
 
     fn make_shared(&self, n: usize) -> Shared {
-        Shared::new(n, self.wal.clone(), self.checksums, self.smgr.clone())
+        let mut sh = Shared::new(n, self.wal.clone(), self.checksums, self.smgr.clone());
+        sh.min_recovery = self.min_recovery.clone();
+        sh
     }
 
     /// Make the pool `n` frames (`shared_buffers`, at least 16). Only
@@ -2004,6 +2063,7 @@ impl Buffers {
         let sh = match Arc::try_unwrap(redo.into_shared()) {
             Ok(mut sh) => {
                 sh.reset(self.wal.clone());
+                sh.min_recovery = self.min_recovery.clone();
                 sh
             }
             Err(sh) => self.make_shared(sh.nbuffers()),

@@ -174,6 +174,8 @@ pub const MAX_BLOCKS: usize = 33;
 const SIZEOF_CHECKPOINT: usize = 96;
 /// `offsetof(ControlFileData, checkPointCopy)`.
 pub(crate) const CONTROL_CHECKPOINT_COPY: usize = 40;
+/// `minRecoveryPoint`, then `minRecoveryPointTLI`.
+pub(crate) const CONTROL_MIN_RECOVERY: usize = 144;
 /// `ControlFileData.track_commit_timestamp`.
 pub(crate) const CONTROL_TRACK_COMMIT_TS: usize = 208;
 pub const PG_CONTROL_FILE_SIZE: usize = 8192;
@@ -1193,16 +1195,21 @@ impl Wal {
 
     /// Rewrite `pg_control` with a new `state` (`UpdateControlFile`).
     pub fn set_state(&mut self, smgr: &Smgr, state: u32) -> Result<()> {
-        let c = &mut self.control;
-        c[16..20].copy_from_slice(&state.to_le_bytes());
-        c[24..32].copy_from_slice(&unix_now().to_le_bytes());
-        let crc = crate::crc32c(&c[..CRC_OFFSET]);
-        c[CRC_OFFSET..CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        let mut file = vec![0u8; PG_CONTROL_FILE_SIZE];
-        file[..CONTROL_DATA_SIZE].copy_from_slice(c);
-        smgr.write_at(control::PATH, 0, &file)?;
-        smgr.sync(control::PATH)
+        write_control(smgr, &mut self.control, state)
     }
+}
+
+/// Write `pg_control` (`ControlFileData` bytes `c`) with `state`, the
+/// time and its CRC set (`UpdateControlFile`).
+pub(crate) fn write_control(smgr: &Smgr, c: &mut [u8], state: u32) -> Result<()> {
+    c[16..20].copy_from_slice(&state.to_le_bytes());
+    c[24..32].copy_from_slice(&unix_now().to_le_bytes());
+    let crc = crate::crc32c(&c[..CRC_OFFSET]);
+    c[CRC_OFFSET..CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+    let mut file = vec![0u8; PG_CONTROL_FILE_SIZE];
+    file[..CONTROL_DATA_SIZE].copy_from_slice(c);
+    smgr.write_at(control::PATH, 0, &file)?;
+    smgr.sync(control::PATH)
 }
 
 /// `xl_crc`: CRC-32C of the data after the header, then the header up to

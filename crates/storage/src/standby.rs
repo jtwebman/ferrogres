@@ -316,6 +316,8 @@ impl Cluster {
         self.commit_ts.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
+        let mr = &self.buffers.min_recovery;
+        let control_lock = mr.lock.lock().unwrap_or_else(|e| e.into_inner());
         let control = ControlFile::read(&self.smgr)?;
         let mut w = xlog::Wal::new(&self.smgr, &control.raw)?;
         let c = &mut w.control;
@@ -336,6 +338,7 @@ impl Cluster {
             DB_IN_ARCHIVE_RECOVERY
         };
         w.set_state(&self.smgr, state)?;
+        drop(control_lock);
         // the segments before its redo point go (KeepLogSeg)
         let redo = u64_at(&w.control, xlog::CONTROL_CHECKPOINT_COPY);
         w.settings = self.buffers.wal_settings;
@@ -514,6 +517,25 @@ pub fn run(
             errors::args![file, hi(ckpt.lsn), lo(ckpt.lsn), ckpt_tli, hi(switch), lo(switch)],
         ));
     }
+    // InitWalRecovery: minRecoveryPoint at least the redo point; from
+    // here on no page is written past it (UpdateMinRecoveryPoint)
+    let mr = &c.buffers.min_recovery;
+    {
+        let _g = mr.lock.lock().unwrap_or_else(|e| e.into_inner());
+        control = ControlFile::read(smgr)?;
+        let at = xlog::CONTROL_MIN_RECOVERY;
+        if u64_at(&control.raw, at) < control.redo {
+            let mut raw = control.raw.clone();
+            raw[at..at + 8].copy_from_slice(&control.redo.to_le_bytes());
+            raw[at + 8..at + 12].copy_from_slice(&control.timeline.to_le_bytes());
+            xlog::write_control(smgr, &mut raw, DB_IN_ARCHIVE_RECOVERY)?;
+            control = ControlFile::read(smgr)?;
+        }
+        mr.replaying
+            .store(control.redo.max(ckpt.end), Ordering::SeqCst);
+        mr.replaying_tli.store(ckpt_tli, Ordering::SeqCst);
+        mr.active.store(true, Ordering::SeqCst);
+    }
     let pool = c.buffers.redo_pool();
     let mut redo = Redo::new(smgr, &control, pool, (&c.clog, &c.commit_ts, &c.multixact));
     if control.raw[xlog::CONTROL_TRACK_COMMIT_TS] != 0 {
@@ -613,6 +635,7 @@ pub fn run(
         {
             hooks.conflict(horizon, db);
         }
+        mr.replaying.store(r.end, Ordering::SeqCst);
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
         // a timeline switch (ApplyWalRecord's checkTimeLineSwitch)
@@ -625,6 +648,7 @@ pub fn run(
         {
             tli = u32_at(&r.main, 8);
             rec.replay_tli.store(tli, Ordering::SeqCst);
+            mr.replaying_tli.store(tli, Ordering::SeqCst);
         }
         // xlog.c CheckRequiredParameterValues after an
         // XLOG_PARAMETER_CHANGE: not through WAL of wal_level minimal
@@ -1245,6 +1269,11 @@ fn end_of_recovery(
     c.commit_ts.flush(smgr)?;
     c.subtrans.flush(smgr)?;
     c.multixact.flush(smgr)?;
+    // the end-of-recovery checkpoint resets minRecoveryPoint: no page
+    // write moves it from here on
+    let mr = &c.buffers.min_recovery;
+    mr.active.store(false, Ordering::SeqCst);
+    drop(mr.lock.lock().unwrap_or_else(|e| e.into_inner()));
     let mut wal = xlog::Wal::new(smgr, &control.raw)?;
     wal.set_timeline(tli, tlis.last);
     let mut wal = wal.at(smgr, end, last)?;
