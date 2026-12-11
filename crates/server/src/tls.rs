@@ -111,7 +111,13 @@ pub struct Info {
     /// The client negotiated ALPN "postgresql".
     pub alpn: bool,
     pub cert_hash: Vec<u8>,
+    /// The host's `ssl_ca_file` was loaded (`secure_loaded_verify_locations`).
+    pub ca: bool,
 }
+
+/// Why `accept` failed: the reason for "could not accept SSL connection:
+/// %s" and the detail (certificate verification failure data).
+pub type AcceptError = (String, Option<String>);
 
 #[cfg(feature = "tls")]
 pub use imp::*;
@@ -128,7 +134,6 @@ mod none {
     #[derive(Clone)]
     pub enum Conn {}
     pub struct Config {
-        pub ca: bool,
         pub sni: bool,
         never: Conn,
     }
@@ -188,7 +193,11 @@ mod none {
         }
     }
 
-    pub fn accept<S>(cfg: &Config, _: &mut Stream<S>, _: &[u8]) -> Result<(Conn, Info), String> {
+    pub fn accept<S>(
+        cfg: &Config,
+        _: &mut Stream<S>,
+        _: &[u8],
+    ) -> Result<(Conn, Info), AcceptError> {
         match cfg.never {}
     }
 }
@@ -214,8 +223,6 @@ mod imp {
         default_host: Option<Arc<Host>>,
         /// The `/no_sni/` entry.
         no_sni: Option<Arc<Host>>,
-        /// A CA file was loaded (`secure_loaded_verify_locations`).
-        pub ca: bool,
     }
 
     /// One host's TLS configuration (`HostsLine` with its `ssl_ctx`).
@@ -224,6 +231,8 @@ mod imp {
         /// tls-server-end-point channel binding data: its certificate's
         /// hash (`be_tls_get_certificate_hash`).
         cert_hash: Vec<u8>,
+        /// `ssl_ca_file` was loaded (`secure_loaded_verify_locations`).
+        ca: bool,
     }
 
     /// A `HostsLine`: the settings of one host.
@@ -237,6 +246,111 @@ mod imp {
         /// pg_hosts.conf position, for messages.
         line: i32,
         file: String,
+    }
+
+    thread_local! {
+        /// The last client certificate failure of this thread's handshake
+        /// (`CallbackErr.cert_errdetail`).
+        static VERIFY_FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Wraps the client certificate verifier to keep `verify_cb`'s detail:
+    /// the failing certificate's depth and subject/serial/issuer.
+    #[derive(Debug)]
+    struct LoggingVerifier(Arc<dyn rustls::server::danger::ClientCertVerifier>);
+
+    /// `prepare_cert_name`: the last 71 characters ("..." in front), ASCII only.
+    fn prepare_cert_name(n: &str) -> String {
+        let mut n = n.to_string();
+        if n.len() > 71 {
+            let mut at = n.len() - 71;
+            while !n.is_char_boundary(at) {
+                at += 1;
+            }
+            n = format!("...{}", &n[at + 3.min(n.len() - at)..]);
+        }
+        // pg_clean_ascii (escapes bytes >= 0x80 and controls as \xNN)
+        n.bytes()
+            .map(|b| match b {
+                32..=126 => (b as char).to_string(),
+                _ => format!("\\x{b:02x}"),
+            })
+            .collect()
+    }
+
+    impl rustls::server::danger::ClientCertVerifier for LoggingVerifier {
+        fn offer_client_auth(&self) -> bool {
+            self.0.offer_client_auth()
+        }
+        fn client_auth_mandatory(&self) -> bool {
+            self.0.client_auth_mandatory()
+        }
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            self.0.root_hint_subjects()
+        }
+        fn verify_client_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            let r = self.0.verify_client_cert(end_entity, intermediates, now);
+            if let Err(rustls::Error::InvalidCertificate(why)) = &r {
+                use rustls::CertificateError as C;
+                let chain: Vec<_> = std::iter::once(end_entity)
+                    .chain(intermediates)
+                    .filter_map(|c| x509::parse(c).map(|p| p.peer()))
+                    .collect();
+                // an unknown issuer is reported for the last certificate
+                // that chains up from ours
+                let (depth, msg) = match why {
+                    C::Revoked => (0, "certificate revoked".to_string()),
+                    C::UnknownIssuer => {
+                        let mut i = 0;
+                        while i + 1 < chain.len() && chain[i].issuer == chain[i + 1].subject {
+                            i += 1;
+                        }
+                        (i, "unable to get local issuer certificate".to_string())
+                    }
+                    C::Expired | C::ExpiredContext { .. } => (0, "certificate has expired".into()),
+                    C::NotValidYet | C::NotValidYetContext { .. } => {
+                        (0, "certificate is not yet valid".into())
+                    }
+                    C::BadSignature => (0, "certificate signature failure".into()),
+                    e => (0, format!("{e:?}")),
+                };
+                if let Some(c) = chain.get(depth) {
+                    VERIFY_FAILED.with(|v| {
+                        *v.borrow_mut() = Some(format!(
+                            "Client certificate verification failed at depth {depth}: {msg}.\nFailed certificate data (unverified): subject \"{}\", serial number {}, issuer \"{}\".",
+                            prepare_cert_name(&c.subject),
+                            c.serial,
+                            prepare_cert_name(&c.issuer)
+                        ));
+                    });
+                }
+            }
+            r
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls12_signature(message, cert, dss)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls13_signature(message, cert, dss)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
     }
 
     /// What every host shares: crypto provider and protocol versions.
@@ -387,7 +501,6 @@ mod imp {
             hosts: vec![],
             default_host: None,
             no_sni: None,
-            ca: false,
         };
         let mut seen: Vec<String> = vec![];
         for h in lines {
@@ -422,7 +535,6 @@ mod imp {
                 _ => {}
             }
             let host = Arc::new(load_host(g, &common, &h, is_start)?);
-            cfg.ca |= !h.ca.is_empty();
             match kind {
                 None | Some("*") => cfg.default_host = Some(host),
                 Some("/no_sni/") => cfg.no_sni = Some(host),
@@ -438,12 +550,7 @@ mod imp {
     }
 
     /// `init_host_context`: one host's certificate, key and client CA.
-    fn load_host(
-        g: &Guc,
-        common: &Common,
-        h: &HostLine,
-        is_start: bool,
-    ) -> Result<Host, PgError> {
+    fn load_host(g: &Guc, common: &Common, h: &HostLine, is_start: bool) -> Result<Host, PgError> {
         let provider = &common.provider;
         // certificate and key
         let cert_file = h.cert.as_str();
@@ -525,7 +632,7 @@ mod imp {
                     errors::args![ca_file, e.to_string()],
                 )
             })?;
-            builder.with_client_cert_verifier(v)
+            builder.with_client_cert_verifier(Arc::new(LoggingVerifier(v)))
         };
         let mut server =
             builder.with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
@@ -536,6 +643,7 @@ mod imp {
         Ok(Host {
             server: Arc::new(server),
             cert_hash,
+            ca: !ca_file.is_empty(),
         })
     }
 
@@ -715,7 +823,11 @@ mod imp {
         let mut out = Vec::new();
         for t in toks {
             if let Some(e) = &t.err {
-                return Err(at_line(cfe("%s", errors::args![e.clone()]), t.line, &t.file));
+                return Err(at_line(
+                    cfe("%s", errors::args![e.clone()]),
+                    t.line,
+                    &t.file,
+                ));
             }
             let err = |id: &'static str| at_line(cfe(id, vec![]), t.line, &t.file);
             let mut f = t.fields.iter();
@@ -857,8 +969,11 @@ mod imp {
             read(path(g, "ssl_crl_file")).map_err(fail)?;
         }
         if !dir.is_empty() {
+            // OpenSSL looks the directory up at verification time: a missing
+            // one is no error here
             let entries = std::fs::read_dir(path(g, "ssl_crl_dir"))
-                .map_err(|e| fail(storage::smgr::file_error(&e).1))?;
+                .into_iter()
+                .flatten();
             for e in entries.flatten() {
                 // a c_rehash folder: CRLs are <hash>.r<n>
                 if e.file_name().to_string_lossy().contains(".r") {
@@ -950,11 +1065,7 @@ mod imp {
                 .map(|(_, h)| h)
                 .or(cfg.default_host.as_ref())
                 .ok_or(112),
-            None => cfg
-                .no_sni
-                .as_ref()
-                .or(cfg.default_host.as_ref())
-                .ok_or(40),
+            None => cfg.no_sni.as_ref().or(cfg.default_host.as_ref()).ok_or(40),
         }
     }
 
@@ -964,21 +1075,37 @@ mod imp {
     pub fn accept<S: Read + Write>(
         cfg: &Config,
         s: &mut Stream<S>,
+        initial: &[u8],
+    ) -> Result<(Conn, Info), AcceptError> {
+        // the verifier's failure data goes with the failure
+        accept_inner(cfg, s, initial).map_err(|(e, d)| {
+            (
+                e,
+                d.or_else(|| VERIFY_FAILED.with(|v| v.borrow_mut().take())),
+            )
+        })
+    }
+
+    fn accept_inner<S: Read + Write>(
+        cfg: &Config,
+        s: &mut Stream<S>,
         mut initial: &[u8],
-    ) -> Result<(Conn, Info), String> {
+    ) -> Result<(Conn, Info), AcceptError> {
+        VERIFY_FAILED.with(|v| v.borrow_mut().take());
         // read the ClientHello, pick the host, continue with its config
         let mut acc = rustls::server::Acceptor::default();
         let accepted = loop {
             if !initial.is_empty() {
-                acc.read_tls(&mut initial).map_err(|e| e.to_string())?;
+                acc.read_tls(&mut initial)
+                    .map_err(|e| (e.to_string(), None))?;
             } else {
                 match acc.read_tls(&mut s.sock) {
-                    Ok(0) => return Err("EOF detected".into()),
+                    Ok(0) => return Err(("EOF detected".into(), None)),
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                        return Err("EOF detected".into());
+                        return Err(("EOF detected".into(), None));
                     }
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err((e.to_string(), None)),
                 }
             }
             match acc.accept() {
@@ -986,7 +1113,7 @@ mod imp {
                 Ok(None) => {}
                 Err((e, mut alert)) => {
                     let _ = alert.write(&mut s.sock);
-                    return Err(e.to_string());
+                    return Err((e.to_string(), None));
                 }
             }
         };
@@ -997,27 +1124,32 @@ mod imp {
                 // a fatal alert record (TLS 1.2 record layer, accepted by all)
                 let code = if code == 80 { 40 } else { code };
                 let _ = s.sock.write_all(&[21, 3, 3, 0, 2, 2, code]);
-                return Err(match name {
-                    Some(_) => "no SSL configuration for the host name".into(),
-                    None => "no hostname provided in callback, and no fallback configured".into(),
-                });
+                return Err((
+                    match name {
+                        Some(_) => "no SSL configuration for the host name".into(),
+                        None => {
+                            "no hostname provided in callback, and no fallback configured".into()
+                        }
+                    },
+                    None,
+                ));
             }
         };
         let mut c = match accepted.into_connection(host.server.clone()) {
             Ok(c) => c,
             Err((e, mut alert)) => {
                 let _ = alert.write(&mut s.sock);
-                return Err(e.to_string());
+                return Err((e.to_string(), None));
             }
         };
         while c.is_handshaking() {
             match c.complete_io(&mut s.sock) {
-                Ok((0, 0)) => return Err("EOF detected".into()),
+                Ok((0, 0)) => return Err(("EOF detected".into(), None)),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err("EOF detected".into());
+                    return Err(("EOF detected".into(), None));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err((e.to_string(), None)),
             }
         }
         let suite = c.negotiated_cipher_suite();
@@ -1038,6 +1170,7 @@ mod imp {
                 .map(|p| p.peer()),
             alpn: c.alpn_protocol() == Some(b"postgresql"),
             cert_hash: host.cert_hash.clone(),
+            ca: host.ca,
         };
         let t = Rc::new(RefCell::new(c));
         s.tls = Some(t.clone());

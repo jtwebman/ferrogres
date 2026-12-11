@@ -504,13 +504,17 @@ fn open_server<S: Read + Write>(
             c.tls = Some(conn);
             Some(())
         }
-        Err(e) => {
-            c.log.log(&report!(
+        Err((e, detail)) => {
+            let mut err = report!(
                 Log,
                 sqlstate::PROTOCOL_VIOLATION,
                 "could not accept SSL connection: %s",
                 e
-            ));
+            );
+            if let Some(d) = detail {
+                err = err.detail("%s", errors::args![d]);
+            }
+            c.log.log(&err);
             None
         }
     }

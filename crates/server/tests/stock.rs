@@ -19366,6 +19366,7 @@ fn ssl_setup(s: &Server, conf: &str) {
         "server.key",
         "server-mldsa.crt",
         "server-mldsa.key",
+        "server-enc.key",
         "client.crt",
         "client.key",
     ] {
@@ -19597,6 +19598,148 @@ fn ssl_tls_connections() {
         "select ssl from pg_stat_ssl where pid = pg_backend_pid()",
     );
     assert_eq!(o, "t\n");
+    stop(&bin, &mut s);
+}
+
+/// P9-25: `ssl_passphrase_command` unlocks an encrypted key (PKCS#8 PBES2);
+/// a wrong passphrase stops the server ("could not load private key file");
+/// a reload re-runs the command only with `..._supports_reload`, else the
+/// old configuration stays ("cannot be reloaded because it requires a
+/// passphrase").
+#[test]
+fn ssl_passphrase_command() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut s);
+    ssl_setup(
+        &s,
+        "ssl_key_file = 'server-enc.key'\nssl_passphrase_command = 'echo wrong'\n\
+         ssl_passphrase_command_supports_reload = off\n",
+    );
+    let err = refused_start(&s);
+    assert!(
+        err.contains("could not load private key file \"server-enc.key\": bad decrypt"),
+        "{err}"
+    );
+    let conf = s.dir.join("data/postgresql.conf");
+    let edit = |a: &str, b: &str| {
+        let t = std::fs::read_to_string(&conf).unwrap();
+        assert!(t.contains(a), "{a}");
+        std::fs::write(&conf, t.replace(a, b)).unwrap();
+    };
+    edit("echo wrong", "echo secret1");
+    let log = start_tcp(&mut s, false);
+    let on = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
+    let o = psql_tcp(&s, "user=postgres sslmode=require sslcert=", None, on);
+    assert_eq!(o, "t\n");
+    // no reload support: the reload fails, the old configuration stays
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    let t = wait_log(&log, "SSL configuration was not reloaded", 10);
+    assert!(
+        t.contains("private key file \"server-enc.key\" cannot be reloaded because it requires a passphrase"),
+        "{t}"
+    );
+    let o = psql_tcp(&s, "user=postgres sslmode=require sslcert=", None, on);
+    assert_eq!(o, "t\n");
+    // with reload support the command runs again; a wrong one keeps the old context
+    edit("supports_reload = off", "supports_reload = on");
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    wait_log(&log, "supports_reload\" changed to \"on\"", 10);
+    edit("echo secret1", "echo wrong");
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    let t = wait_log(&log, "server-enc.key\": bad decrypt", 10);
+    assert!(t.contains("could not load private key file"), "{t}");
+    let o = psql_tcp(&s, "user=postgres sslmode=require sslcert=", None, on);
+    assert_eq!(o, "t\n");
+    // a failing command at start is reported with its status
+    stop(&bin, &mut s);
+    edit("echo wrong", "exit 3");
+    let err = refused_start(&s);
+    assert!(
+        err.contains("command \"exit 3\" failed")
+            && err.contains("child process exited with exit code 3"),
+        "{err}"
+    );
+}
+
+/// P9-25: `ssl_sni` with pg_hosts.conf: the certificate follows the SNI
+/// name (case-insensitive), `*` is the default, without one an unknown or
+/// missing name fails the handshake ("unrecognized name"); a reload picks
+/// up the file.
+#[test]
+fn ssl_sni_hosts() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut s);
+    ssl_setup(&s, "ssl_sni = on\n");
+    let data = s.dir.join("data");
+    let certs = data.display().to_string();
+    // by name: the CA-signed cert for localhost, the self-signed ML-DSA one for other.example
+    std::fs::write(
+        data.join("pg_hosts.conf"),
+        "localhost server.crt server.key\nother.example server-mldsa.crt server-mldsa.key\n",
+    )
+    .unwrap();
+    let log = start_tcp(&mut s, false);
+    let on = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
+    let via = |name: &str, root: &str| {
+        psql_tcp(
+            &s,
+            &format!(
+                "user=postgres hostaddr=127.0.0.1 host={name} sslmode=verify-ca sslrootcert={certs}/{root} sslcert="
+            ),
+            None,
+            on,
+        )
+    };
+    assert_eq!(via("localhost", "ca.crt"), "t\n");
+    assert_eq!(via("LocalHost", "ca.crt"), "t\n");
+    assert_eq!(via("other.example", "server-mldsa.crt"), "t\n");
+    // the name selects the certificate: the CA doesn't know the ML-DSA one
+    assert!(via("other.example", "ca.crt").contains("certificate verify failed"));
+    let o = via("nowhere.example", "ca.crt");
+    assert!(o.contains("unrecognized name"), "{o}");
+    let t = wait_log(&log, "no SSL configuration for the host name", 10);
+    assert!(t.contains("could not accept SSL connection"), "{t}");
+    // no name at all and no default or /no_sni/ entry
+    let o = psql_tcp(
+        &s,
+        "user=postgres sslmode=require sslsni=0 sslcert=",
+        None,
+        on,
+    );
+    assert!(o.contains("handshake failure"), "{o}");
+    // a default entry, picked up by a reload
+    std::fs::write(
+        data.join("pg_hosts.conf"),
+        "* server-mldsa.crt server-mldsa.key\nlocalhost server.crt server.key\n",
+    )
+    .unwrap();
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    wait_log(&log, "received SIGHUP", 10);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(via("nowhere.example", "server-mldsa.crt"), "t\n");
+    let o = psql_tcp(
+        &s,
+        &format!(
+            "user=postgres sslmode=verify-ca sslsni=0 sslrootcert={certs}/server-mldsa.crt sslcert="
+        ),
+        None,
+        on,
+    );
+    assert_eq!(o, "t\n");
+    // a broken pg_hosts.conf fails the reload and keeps the old configuration
+    std::fs::write(data.join("pg_hosts.conf"), "localhost server.crt\n").unwrap();
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    let t = wait_log(&log, "missing entry at end of line", 10);
+    assert!(t.contains("SSL configuration was not reloaded"), "{t}");
+    assert_eq!(via("localhost", "ca.crt"), "t\n");
     stop(&bin, &mut s);
 }
 
