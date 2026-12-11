@@ -162,7 +162,7 @@ impl Spool {
         if !self.part.is_empty() {
             self.first = Some(first.clone());
         }
-        self.push(first)?;
+        self.push(first, cx)?;
         Ok(true)
     }
 
@@ -179,24 +179,24 @@ impl Spool {
             return Ok(false);
         };
         if let Some(f) = &self.first
-            && compare(&self.part, f, &r)? != Ordering::Equal
+            && compare(Some(cx), &self.part, f, &r)? != Ordering::Equal
         {
             self.pending = Some(r);
             self.spooled = true;
             return Ok(false);
         }
         if keep {
-            self.push(r)?;
+            self.push(r, cx)?;
         }
         Ok(true)
     }
 
-    fn push(&mut self, r: Row) -> Result<()> {
+    fn push(&mut self, r: Row, cx: &ExecCx) -> Result<()> {
         let i = self.buf.len();
         if i == 0 {
             self.gstarts.push_back(0);
         } else if let Some(l) = &self.last
-            && compare(&self.order, l, &r)? != Ordering::Equal
+            && compare(Some(cx), &self.order, l, &r)? != Ordering::Equal
         {
             self.gstarts.push_back(i);
         }

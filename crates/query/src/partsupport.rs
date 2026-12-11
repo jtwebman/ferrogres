@@ -168,7 +168,9 @@ pub(crate) fn btree(
     c: &storage::Cluster,
     index: Oid,
 ) -> Result<storage::nbtree::BtIndex> {
-    cat.btree_with(c, index, &|p| sql_support(cat, p))
+    cat.btree_with(c, index, &|p| {
+        Ok(sql_support(cat, p)?.filter(|s| !s.is_proc()))
+    })
 }
 
 /// The support function `proc` (a SQL function of `nargs` arguments of
@@ -179,7 +181,7 @@ pub(crate) fn sql_support(cat: &CatalogSnapshot, proc: Oid) -> Result<Option<Sup
         return Ok(None);
     };
     if p.prolang != catalog::SQL_LANGUAGE_ID {
-        return Ok(None);
+        return Ok(crate::spi::is_proc_language(cat, p.prolang).then(|| Support::proc(proc)));
     }
     let sp = cat.search_path("pg_catalog, public", 10, None)?;
     let dt = types::DateTimeConfig::default();
@@ -197,10 +199,10 @@ pub(crate) fn sql_support(cat: &CatalogSnapshot, proc: Oid) -> Result<Option<Sup
         .collect();
     let Some(call) = crate::inline::inline_call_lax(cat, &sp, &dt, proc, p.prorettype, &args)?
     else {
-        return Ok(None);
+        return Ok(Some(Support::proc(proc)));
     };
     let Some(node) = compile(cat, &call) else {
-        return Ok(None);
+        return Ok(Some(Support::proc(proc)));
     };
     Ok(Some(Support::new(move |a| {
         eval(&node, a, &None, &dt)?

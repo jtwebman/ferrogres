@@ -303,7 +303,7 @@ impl<'a> MergeJoin {
     }
 
     /// `MJCompare`.
-    fn compare(&self) -> Result<Ordering> {
+    fn compare(&self, cx: &ExecCx<'a>) -> Result<Ordering> {
         let mut result = Ordering::Equal;
         let mut nulleqnull = false;
         for (c, (l, r)) in self.clauses.iter().zip(self.okeys.iter().zip(&self.ikeys)) {
@@ -317,7 +317,11 @@ impl<'a> MergeJoin {
                 (_, None) if c.nulls_first => Ordering::Greater,
                 (_, None) => Ordering::Less,
                 (Some(x), Some(y)) => {
-                    let o = c.cmp.call(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                    let o = c
+                        .cmp
+                        .call_cx(Some(cx), &[x.clone(), y.clone()])?
+                        .as_i32()
+                        .cmp(&0);
                     if c.reverse { o.reverse() } else { o }
                 }
             };
@@ -437,7 +441,7 @@ impl<'a> MergeJoin {
                     self.matched_inner = false;
                     match self.eval(false, cx)? {
                         Eval::Matchable => {
-                            self.state = match self.compare()? {
+                            self.state = match self.compare(cx)? {
                                 Ordering::Equal => State::JoinTuples,
                                 Ordering::Less => State::NextOuter,
                                 Ordering::Greater => return Err(Self::out_of_order()),
@@ -473,7 +477,7 @@ impl<'a> MergeJoin {
                 }
                 State::TestOuter => {
                     self.eval_marked(cx)?;
-                    match self.compare()? {
+                    match self.compare(cx)? {
                         Ordering::Equal => {
                             // ExecRestrPos
                             self.pos = self.mark + 1;
@@ -491,7 +495,7 @@ impl<'a> MergeJoin {
                         Ordering::Less => return Err(Self::out_of_order()),
                     }
                 }
-                State::SkipTest => match self.compare()? {
+                State::SkipTest => match self.compare(cx)? {
                     Ordering::Equal => {
                         self.mark(cx)?;
                         self.state = State::JoinTuples;

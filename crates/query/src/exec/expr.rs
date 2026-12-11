@@ -1206,6 +1206,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         modified_cols: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
+        procs: Default::default(),
         fn_cache: Default::default(),
         initplans: Default::default(),
     };

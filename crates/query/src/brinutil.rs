@@ -1062,6 +1062,7 @@ pub(crate) fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         modified_cols: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
+        procs: Default::default(),
         fn_cache: Default::default(),
         initplans: Default::default(),
     })

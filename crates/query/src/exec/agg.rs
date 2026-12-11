@@ -873,6 +873,7 @@ impl AggRun {
         next: &mut dyn FnMut() -> Result<Option<Row>>,
         n: usize,
         direct: &[Option<Datum>],
+        cx: &ExecCx,
     ) -> Result<Option<Datum>> {
         let out_of_range = |p: f64| {
             error!(
@@ -892,14 +893,14 @@ impl AggRun {
                 let (mut rank, mut dups) = (1i64, 0i64);
                 let mut prev: Option<Row> = None;
                 while let Some(r) = next()? {
-                    let o = compare(&self.order, &r, &h)?;
+                    let o = compare(Some(cx), &self.order, &r, &h)?;
                     if o == Ordering::Less || (o == Ordering::Equal && kind == OrderedSet::CumeDist)
                     {
                         rank += 1;
                         if kind == OrderedSet::DenseRank {
                             // minus the duplicates among the rows before
                             if let Some(p) = &prev
-                                && compare(&self.order, p, &r)? == Ordering::Equal
+                                && compare(Some(cx), &self.order, p, &r)? == Ordering::Equal
                             {
                                 dups += 1;
                             }
@@ -929,7 +930,10 @@ impl AggRun {
                         continue;
                     };
                     match &last {
-                        Some(l) if compare(&self.order, &one(&v), &one(l))? == Ordering::Equal => {
+                        Some(l)
+                            if compare(Some(cx), &self.order, &one(&v), &one(l))?
+                                == Ordering::Equal =>
+                        {
                             freq += 1
                         }
                         _ => {
@@ -1485,7 +1489,7 @@ impl<'a> AggNode {
                 // Presorted DISTINCT only skips repeats of the last input.
                 if a.distinct {
                     if let Some(p) = g.rows.last()
-                        && compare(&a.order, p, &vals)? == Ordering::Equal
+                        && compare(Some(cx), &a.order, p, &vals)? == Ordering::Equal
                     {
                         continue;
                     }
@@ -1518,7 +1522,7 @@ impl<'a> AggNode {
                         vals.len() == 1 && !hypothetical,
                     ))),
                 };
-                sort.put(vals)?;
+                sort.put(Some(cx), vals)?;
                 g.n += 1;
             }
         }
@@ -1590,11 +1594,11 @@ impl<'a> AggNode {
                 let mut sort =
                     Tuplesort::with_mem(keys, spill::work_mem(cx) as i64, Spill::new(cx)?, false);
                 for i in 0..rows.len() {
-                    sort.put(rows.get(i)?.unwrap())?;
+                    sort.put(Some(cx), rows.get(i)?.unwrap())?;
                 }
-                sort.perform()?;
+                sort.perform(Some(cx))?;
                 rows = Tuplestore::new(cx)?;
-                while let Some(r) = sort.next()? {
+                while let Some(r) = sort.next(Some(cx))? {
                     rows.put(r)?;
                 }
             }
@@ -1616,13 +1620,16 @@ impl<'a> AggNode {
             for n in 0..rows.len() {
                 cx.check_cancel()?;
                 let r = rows.get(n)?.unwrap();
-                if n > 0 && lens[0] > 0 && compare(&keys[..lens[0]], &first, &r)? != Ordering::Equal
+                if n > 0
+                    && lens[0] > 0
+                    && compare(Some(cx), &keys[..lens[0]], &first, &r)? != Ordering::Equal
                 {
                     // The sets whose group ends here, finest first.
                     for i in 0..lens.len() {
                         if i > 0
                             && (lens[i] == 0
-                                || compare(&keys[..lens[i]], &first, &r)? == Ordering::Equal)
+                                || compare(Some(cx), &keys[..lens[i]], &first, &r)?
+                                    == Ordering::Equal)
                         {
                             break;
                         }
@@ -1662,8 +1669,8 @@ impl<'a> AggNode {
                     .map(|e| e.eval(&out, cx, None))
                     .collect::<Result<_>>()?;
                 let mut sort = g.sort.map_or_else(|| Tuplesort::new(&a.order), |s| *s);
-                sort.perform()?;
-                let v = a.finish_ordered_set(*kind, &mut || sort.next(), g.n, &d)?;
+                sort.perform(Some(cx))?;
+                let v = a.finish_ordered_set(*kind, &mut || sort.next(Some(cx)), g.n, &d, cx)?;
                 out.push(v);
                 continue;
             }
@@ -1671,12 +1678,12 @@ impl<'a> AggNode {
             if !a.order.is_empty() && !a.presorted {
                 // process_ordered_aggregate_{single,multi}
                 let mut sort = g.sort.map_or_else(|| Tuplesort::new(&a.order), |s| *s);
-                sort.perform()?;
+                sort.perform(Some(cx))?;
                 let mut prev: Option<Row> = None;
-                while let Some(r) = sort.next()? {
+                while let Some(r) = sort.next(Some(cx))? {
                     if a.distinct
                         && let Some(p) = &prev
-                        && compare(&a.order, p, &r)? == Ordering::Equal
+                        && compare(Some(cx), &a.order, p, &r)? == Ordering::Equal
                     {
                         continue;
                     }
@@ -1937,7 +1944,7 @@ impl<'a> AggNode {
                 }
                 Some(n) => {
                     let same = match &first {
-                        Some(f) => compare(&self.group, f, &n)? == Ordering::Equal,
+                        Some(f) => compare(Some(cx), &self.group, f, &n)? == Ordering::Equal,
                         None => true,
                     };
                     if same {
