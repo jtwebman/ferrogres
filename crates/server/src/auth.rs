@@ -2,11 +2,11 @@
 //! password, md5 and peer), `auth-sasl.c` `CheckSASLAuth` and the server side
 //! of SCRAM-SHA-256 in `auth-scram.c`, `crypt.c` `get_role_password`, and the
 //! `log_connections` lines of `backend_startup.c` / `postinit.c`.
-// ponytail: no SCRAM-SHA-256-PLUS (channel binding) until TLS (P9-3); no
-// SASLprep of the password (same as CREATE ROLE's hashing, crypt.rs).
+// ponytail: no SASLprep of the password (same as CREATE ROLE's hashing,
+// crypt.rs).
 
 use crate::Shared;
-use crate::session::{Conn, log};
+use crate::session::Conn;
 use catalog::CatalogSnapshot;
 use errors::{Msg, PgError, Severity, args, report, sqlstate};
 use query::hba::{HbaLine, Method};
@@ -39,8 +39,9 @@ pub fn log_connections(s: &str) -> u32 {
     flags
 }
 
-fn log_line(m: PgError) {
-    log(&m);
+/// Logs `m` for a thread with no session of its own (the postmaster's).
+fn shared_log(shared: &Shared, m: PgError) {
+    shared.logger.log_as("postmaster", &m);
 }
 
 /// The client side of a connection.
@@ -156,9 +157,18 @@ pub fn client_authentication<S: Read + Write>(
         _ => false,
     };
     let host = port.host();
+    let ssl = c.ssl.is_some();
+    let encryption = || {
+        Msg::new(if ssl {
+            "SSL encryption"
+        } else {
+            "no encryption"
+        })
+    };
     let Some(hba) = query::hba::check_hba(
         &hba_lines,
         port.client.map(|a| a.ip()),
+        ssl,
         port.database,
         port.user,
         &is_member,
@@ -171,7 +181,7 @@ pub fn client_authentication<S: Read + Write>(
                 "no pg_hba.conf entry for replication connection from host \"%s\", user \"%s\", %s",
                 host.as_str(),
                 port.user,
-                Msg::new("no encryption")
+                encryption()
             )
         } else {
             report!(
@@ -181,7 +191,7 @@ pub fn client_authentication<S: Read + Write>(
                 host.as_str(),
                 port.user,
                 port.database,
-                Msg::new("no encryption")
+                encryption()
             )
         });
         return None;
@@ -198,7 +208,28 @@ pub fn client_authentication<S: Read + Write>(
             warnings: Vec::new(),
         },
     };
-    let status = match hba.method {
+    // options checked before authenticating
+    if hba.clientcert.is_some() {
+        let ca = shared.tls().is_some_and(|t| t.ca);
+        if !ca {
+            let _ = a.c.report(&report!(
+                Fatal,
+                sqlstate::CONFIG_FILE_ERROR,
+                "client certificates can only be checked if a root certificate store is available"
+            ));
+            return None;
+        }
+        // a certificate the client sent was verified in the handshake
+        if !a.c.ssl.as_ref().is_some_and(|s| s.peer.is_some()) {
+            let _ = a.c.report(&report!(
+                Fatal,
+                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                "connection requires a valid client certificate"
+            ));
+            return None;
+        }
+    }
+    let mut status = match hba.method {
         Method::Reject => {
             let _ = a.c.report(&if port.database.is_empty() {
                 report!(
@@ -207,7 +238,7 @@ pub fn client_authentication<S: Read + Write>(
                     "pg_hba.conf rejects replication connection for host \"%s\", user \"%s\", %s",
                     host.as_str(),
                     port.user,
-                    Msg::new("no encryption")
+                    encryption()
                 )
             } else {
                 report!(
@@ -217,18 +248,22 @@ pub fn client_authentication<S: Read + Write>(
                     host.as_str(),
                     port.user,
                     port.database,
-                    Msg::new("no encryption")
+                    encryption()
                 )
             });
             return None;
         }
-        Method::Trust => Status::Ok,
+        // cert is checked below, as if clientcert=verify-full with trust
+        Method::Trust | Method::Cert => Status::Ok,
         Method::Peer => a.peer(cat, &is_member),
         Method::Password => a.password(cat),
         Method::Md5 | Method::Scram => a.challenge(cat),
         // ponytail: no ident (RFC 1413) client (P9-16).
         Method::Ident | Method::OAuth | Method::ImplicitReject => Status::Error(None),
     };
+    if matches!(status, Status::Ok) && hba.clientcert == Some(true) {
+        status = a.cert_auth(&is_member);
+    }
     match status {
         Status::Ok => {}
         Status::Eof => return None,
@@ -242,7 +277,7 @@ pub fn client_authentication<S: Read + Write>(
         }
     }
     if a.log_auth && a.out.authn_id.is_none() {
-        log_line(report!(
+        a.log_line(report!(
             Log,
             sqlstate::SUCCESSFUL_COMPLETION,
             "connection authenticated: user=\"%s\" method=%s (%s:%d)",
@@ -257,6 +292,10 @@ pub fn client_authentication<S: Read + Write>(
 }
 
 impl<S: Read + Write> Auth<'_, S> {
+    fn log_line(&self, m: PgError) {
+        self.c.log.log(&m);
+    }
+
     /// `auth_failed`: the FATAL goes to the client; the log also gets the
     /// detail and the matched line.
     fn failed(&mut self, detail: Option<String>) {
@@ -286,6 +325,12 @@ impl<S: Read + Write> Auth<'_, S> {
                 "OAuth bearer authentication failed for user \"%s\"",
                 user
             ),
+            Method::Cert => report!(
+                Fatal,
+                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                "certificate authentication failed for user \"%s\"",
+                user
+            ),
             Method::Reject | Method::ImplicitReject => report!(
                 Fatal,
                 sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
@@ -308,7 +353,7 @@ impl<S: Read + Write> Auth<'_, S> {
             None => matched,
         };
         // errdetail_log: the log only
-        log(&e.clone().detail("%s", args![detail]));
+        self.c.log.log(&e.clone().detail("%s", args![detail]));
         e.severity = Severity::Fatal;
         if self.c.proto >> 16 < 3 {
             wire::encode_error_v2(&e, &mut self.c.out);
@@ -323,7 +368,7 @@ impl<S: Read + Write> Auth<'_, S> {
     fn set_authn_id(&mut self, id: &str) {
         self.out.authn_id = Some(id.to_string());
         if self.log_auth {
-            log_line(report!(
+            self.log_line(report!(
                 Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "connection authenticated: identity=\"%s\" method=%s (%s:%d)",
@@ -348,9 +393,10 @@ impl<S: Read + Write> Auth<'_, S> {
             Ok(Some(t)) => return Err(protocol(what, args![t as i32])),
             _ => return Err(Status::Eof),
         }
+        let log = self.c.log.clone();
         wire::read_body(&mut self.c.r, max).map_err(|e| match e {
             wire::Error::Comm(e) => {
-                log(&e);
+                log.log(&e);
                 Status::Eof
             }
             _ => Status::Eof,
@@ -516,7 +562,7 @@ impl<S: Read + Write> Auth<'_, S> {
     fn md5(&mut self, shadow: Option<&str>, detail: Option<String>) -> Status {
         let mut salt = [0u8; 4];
         if types::uuid::strong_random(&mut salt).is_err() {
-            log_line(report!(
+            self.log_line(report!(
                 Log,
                 sqlstate::SUCCESSFUL_COMPLETION,
                 "could not generate random MD5 salt"
@@ -578,7 +624,13 @@ impl<S: Read + Write> Auth<'_, S> {
             let iters = self.shared.guc().int("scram_iterations").max(1) as u32;
             (iters, b64(&sha256(&m)[..16]), vec![0; 32], vec![0; 32])
         });
-        if let Err(s) = self.request(Authentication::Sasl(vec![b"SCRAM-SHA-256".to_vec()])) {
+        // scram_get_mechanisms: the channel-binding variant first, with TLS
+        let cbind = self.c.ssl.as_ref().map(|s| s.cert_hash.clone());
+        let mut mechs = vec![b"SCRAM-SHA-256".to_vec()];
+        if cbind.is_some() {
+            mechs.insert(0, b"SCRAM-SHA-256-PLUS".to_vec());
+        }
+        if let Err(s) = self.request(Authentication::Sasl(mechs)) {
             return s;
         }
         const MAX_SASL: usize = 1024; // PG_MAX_SASL_MESSAGE_LENGTH
@@ -597,7 +649,9 @@ impl<S: Read + Write> Auth<'_, S> {
                 return fatal(e);
             }
         };
-        if init.mechanism != b"SCRAM-SHA-256" {
+        // scram_init: PLUS only when it was offered
+        let plus = init.mechanism == b"SCRAM-SHA-256-PLUS" && cbind.is_some();
+        if init.mechanism != b"SCRAM-SHA-256" && !plus {
             return fatal(report!(
                 Fatal,
                 sqlstate::PROTOCOL_VIOLATION,
@@ -621,7 +675,7 @@ impl<S: Read + Write> Auth<'_, S> {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let (bare, client_nonce) = match read_client_first(&first) {
+        let (bare, client_nonce) = match read_client_first(&first, plus, cbind.is_some()) {
             Ok(x) => x,
             Err(s) => return s,
         };
@@ -648,11 +702,12 @@ impl<S: Read + Write> Auth<'_, S> {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let (without_proof, final_nonce, proof) = match read_client_final(&fin, first.as_bytes()[0])
-        {
-            Ok(x) => x,
-            Err(s) => return s,
-        };
+        let cb = (plus).then_some(cbind.as_deref()).flatten();
+        let (without_proof, final_nonce, proof) =
+            match read_client_final(&fin, first.as_bytes()[0], cb) {
+                Ok(x) => x,
+                Err(s) => return s,
+            };
         if !same(
             final_nonce.as_bytes(),
             format!("{client_nonce}{server_nonce}").as_bytes(),
@@ -680,12 +735,72 @@ impl<S: Read + Write> Auth<'_, S> {
         Status::Ok
     }
 
+    /// `CheckCertAuth`: the client certificate's CN (or DN) must map to
+    /// the user.
+    fn cert_auth(&mut self, is_member: &dyn Fn(&str) -> bool) -> Status {
+        let user = self.port.user;
+        let Some(peer) = self.c.ssl.as_ref().and_then(|s| s.peer.clone()) else {
+            return Status::Error(None);
+        };
+        let name = if self.hba.clientname_dn {
+            Some(peer.dn.clone())
+        } else {
+            peer.cn.clone()
+        };
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            self.log_line(report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "certificate authentication failed for user \"%s\": client certificate contains no user name",
+                user
+            ));
+            return Status::Error(None);
+        };
+        // for cert, the subject DN is the identity even when the CN is
+        // what's compared
+        if self.hba.method == Method::Cert {
+            self.set_authn_id(&peer.dn);
+        }
+        let mut msgs = Vec::new();
+        let ok = query::hba::check_usermap(
+            &self.shared.ident(),
+            self.hba.usermap.as_deref(),
+            user,
+            &name,
+            false,
+            is_member,
+            &mut msgs,
+        );
+        msgs.iter().for_each(|m| self.c.log.log(m));
+        if ok {
+            return Status::Ok;
+        }
+        if self.hba.method != Method::Cert {
+            self.log_line(if self.hba.clientname_dn {
+                report!(
+                    Log,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "certificate validation (clientcert=verify-full) failed for user \"%s\": DN mismatch",
+                    user
+                )
+            } else {
+                report!(
+                    Log,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "certificate validation (clientcert=verify-full) failed for user \"%s\": CN mismatch",
+                    user
+                )
+            });
+        }
+        Status::Error(None)
+    }
+
     /// `auth_peer`.
     fn peer(&mut self, _cat: &CatalogSnapshot, is_member: &dyn Fn(&str) -> bool) -> Status {
         let uid = match crate::peer::peer_uid(self.port.fd) {
             Ok(u) => u,
             Err(e) => {
-                log_line(report!(
+                self.log_line(report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "could not get peer credentials: %m",
@@ -697,7 +812,7 @@ impl<S: Read + Write> Auth<'_, S> {
         let name = match crate::peer::user_name(uid) {
             Ok(Some(n)) => n,
             Ok(None) => {
-                log_line(report!(
+                self.log_line(report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "local user with ID %ld does not exist",
@@ -706,7 +821,7 @@ impl<S: Read + Write> Auth<'_, S> {
                 return Status::Error(None);
             }
             Err(e) => {
-                log_line(report!(
+                self.log_line(report!(
                     Log,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "could not look up local user ID %ld: %m",
@@ -727,7 +842,7 @@ impl<S: Read + Write> Auth<'_, S> {
             is_member,
             &mut msgs,
         );
-        msgs.iter().for_each(log);
+        msgs.iter().for_each(|m| self.c.log.log(m));
         if ok { Status::Ok } else { Status::Error(None) }
     }
 }
@@ -758,6 +873,19 @@ fn sanitize_char(c: Option<u8>) -> String {
         c @ 0x21..=0x7e => format!("'{}'", c as char),
         c => format!("0x{c:02x}"),
     }
+}
+
+/// `sanitize_str`: at most 30 characters, unprintable ones as '?'.
+fn sanitize_str(s: &str) -> String {
+    (s.bytes().take(30))
+        .map(|c| {
+            if (0x21..=0x7e).contains(&c) {
+                c as char
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// `read_attr_value`: `attr=value`, then past the comma.
@@ -802,22 +930,59 @@ fn read_any_attr<'a>(p: &mut &'a str) -> Result<(u8, &'a str), Status> {
 }
 
 /// `read_client_first_message`: (client-first-message-bare, nonce).
-fn read_client_first(input: &str) -> Result<(String, String), Status> {
+/// `plus`: SCRAM-SHA-256-PLUS was selected; `ssl`: TLS is in use.
+fn read_client_first(input: &str, plus: bool, ssl: bool) -> Result<(String, String), Status> {
     let b = input.as_bytes();
-    match b[0] {
-        b'n' | b'y' => {
+    let no_cbind = || {
+        malformed(
+            "The client selected SCRAM-SHA-256-PLUS, but the SCRAM message does not include channel binding data.",
+            args![],
+        )
+    };
+    let mut p = match b[0] {
+        c @ (b'n' | b'y') => {
+            if plus {
+                return Err(no_cbind());
+            }
+            if c == b'y' && ssl {
+                return Err(fatal(
+                    report!(
+                        Fatal,
+                        sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                        "SCRAM channel binding negotiation error"
+                    )
+                    .detail(
+                        "The client supports SCRAM channel binding but thinks the server does not.  However, this server does support channel binding.",
+                        args![],
+                    ),
+                ));
+            }
             if b.get(1) != Some(&b',') {
                 return Err(malformed(
                     "Comma expected, but found character \"%s\".",
                     args![sanitize_char(b.get(1).copied())],
                 ));
             }
+            &input[2..]
         }
         b'p' => {
-            return Err(malformed(
-                "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.",
-                args![],
-            ));
+            if !plus {
+                return Err(malformed(
+                    "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.",
+                    args![],
+                ));
+            }
+            let mut p = input;
+            let ty = read_attr(&mut p, b'p')?;
+            if ty != "tls-server-end-point" {
+                return Err(fatal(report!(
+                    Fatal,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "unsupported SCRAM channel-binding type \"%s\"",
+                    sanitize_str(ty)
+                )));
+            }
+            p
         }
         c => {
             return Err(malformed(
@@ -825,8 +990,7 @@ fn read_client_first(input: &str) -> Result<(String, String), Status> {
                 args![sanitize_char(Some(c))],
             ));
         }
-    }
-    let mut p = &input[2..];
+    };
     if p.starts_with('a') {
         return Err(fatal(report!(
             Fatal,
@@ -868,10 +1032,25 @@ fn read_client_first(input: &str) -> Result<(String, String), Status> {
 }
 
 /// `read_client_final_message`: (message without proof, nonce, proof).
-fn read_client_final(input: &str, cbind_flag: u8) -> Result<(String, String, Vec<u8>), Status> {
+/// `cbind`: our certificate hash when channel binding is in use.
+fn read_client_final(
+    input: &str,
+    cbind_flag: u8,
+    cbind: Option<&[u8]>,
+) -> Result<(String, String, Vec<u8>), Status> {
     let mut p = input;
     let cb = read_attr(&mut p, b'c')?;
-    if !((cb == "biws" && cbind_flag == b'n') || (cb == "eSws" && cbind_flag == b'y')) {
+    if let Some(hash) = cbind {
+        let mut want = b"p=tls-server-end-point,,".to_vec();
+        want.extend_from_slice(hash);
+        if cb != b64(&want) {
+            return Err(fatal(report!(
+                Fatal,
+                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                "SCRAM channel binding check failed"
+            )));
+        }
+    } else if !((cb == "biws" && cbind_flag == b'n') || (cb == "eSws" && cbind_flag == b'y')) {
         return Err(fatal(report!(
             Fatal,
             sqlstate::PROTOCOL_VIOLATION,
@@ -903,21 +1082,24 @@ pub fn log_receipt(shared: &Shared, client: Option<SocketAddr>) {
     if log_connections(shared.guc().str("log_connections")) & LOG_RECEIPT == 0 {
         return;
     }
-    log_line(match client {
-        Some(a) => report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "connection received: host=%s port=%s",
-            a.ip().to_string(),
-            a.port().to_string()
-        ),
-        None => report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "connection received: host=%s",
-            "[local]"
-        ),
-    });
+    shared_log(
+        shared,
+        match client {
+            Some(a) => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "connection received: host=%s port=%s",
+                a.ip().to_string(),
+                a.port().to_string()
+            ),
+            None => report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "connection received: host=%s",
+                "[local]"
+            ),
+        },
+    );
 }
 
 /// `connection authorized` (log_connections authorization).
@@ -935,7 +1117,10 @@ pub fn log_authorized(shared: &Shared, user: &str, db: &str, application_name: O
     if let Some(a) = application_name {
         m += &detail_text(" application_name=%s", args![a]);
     }
-    log_line(report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", m));
+    shared_log(
+        shared,
+        report!(Log, sqlstate::SUCCESSFUL_COMPLETION, "%s", m),
+    );
 }
 
 /// The pg_hba.conf lines refused without `ferrogres.allow_classical_crypto`
@@ -966,7 +1151,7 @@ mod tests {
     /// RFC 7677's exchange, server side.
     #[test]
     fn scram_messages() {
-        let (bare, nonce) = read_client_first("n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+        let (bare, nonce) = read_client_first("n,,n=user,r=rOprNGfwEbeRWgbNEkqO", false, false)
             .ok()
             .unwrap();
         assert_eq!(
@@ -974,7 +1159,7 @@ mod tests {
             ("n=user,r=rOprNGfwEbeRWgbNEkqO", "rOprNGfwEbeRWgbNEkqO")
         );
         let fin = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
-        let (without, n, proof) = read_client_final(fin, b'n').ok().unwrap();
+        let (without, n, proof) = read_client_final(fin, b'n', None).ok().unwrap();
         assert_eq!(
             without,
             "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
@@ -996,7 +1181,7 @@ mod tests {
         ));
         assert_eq!(v, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
         assert!(matches!(
-            read_client_first("p=x,,n=,r=a"),
+            read_client_first("p=x,,n=,r=a", false, false),
             Err(Status::Fatal(_))
         ));
         assert_eq!(log_connections("on"), 7);

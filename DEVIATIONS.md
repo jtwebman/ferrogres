@@ -163,8 +163,11 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
   line listed) or on the command line, and roles whose `pg_authid` password
   is an md5 hash. Items with the flag off: FATAL (SQLSTATE 0A000) listing
   all of them with a HINT naming the flag, exit status 1. With the flag: one
-  WARNING per item. P9-3 (TLS groups/version) adds to the same list
-  (`crates/server/src/classical.rs`).
+  WARNING per item. With `ssl = on`, each classical group in `ssl_groups`
+  and an `ssl_min_protocol_version` (or `ssl_max_protocol_version`) below
+  TLSv1.3 are items too (`crates/server/src/classical.rs`); a reload with
+  such settings and no flag logs the refusal and "SSL configuration was not
+  reloaded", keeping the old TLS configuration.
 - **pg_hba.conf (P9-2):** an `md5` line, and a cleartext `password` line
   on anything but `hostssl` (BACKLOG Q11(b): a password in the clear only
   inside ML-KEM TLS), are startup-check items ("md5 authentication in
@@ -173,8 +176,8 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
   refusal (LOG) and "FILE was not reloaded", keeping the old rules, as a
   parse error does. With the flag both methods work as in stock (an md5
   line still does SCRAM for a SCRAM secret).
-- **SCRAM:** only `SCRAM-SHA-256` is advertised; `SCRAM-SHA-256-PLUS`
-  (channel binding) waits for TLS (P9-3). SASLprep checks only control,
+- **SCRAM:** `SCRAM-SHA-256`, and `SCRAM-SHA-256-PLUS`
+  (tls-server-end-point channel binding) over TLS, as in stock. SASLprep checks only control,
   private-use and non-character code points as prohibited output (not
   RFC 3454's C.6-C.9 tables or the bidi rule), so such a non-ASCII
   password is hashed normalized where libpq uses it unchanged.
@@ -182,9 +185,9 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
   start, not pg_control's `mock_authentication_nonce`, so it changes across
   restarts.
 - **Not in this build** (`invalid authentication method "%s": not
-  supported by this build`): gss, sspi, pam, bsd, ldap, cert; `ident` lines
-  parse but always fail (no RFC 1413 client); `hostssl`/`hostgssenc` lines
-  log "cannot match because ... not supported by this build" (P9-3, P9-16).
+  supported by this build`): gss, sspi, pam, bsd, ldap; `ident` lines
+  parse but always fail (no RFC 1413 client); `hostgssenc` lines log
+  "cannot match because GSSAPI is not supported by this build" (P9-16).
   Host names in the address field never match (no reverse DNS) and
   `samenet` never matches (no interface netmasks); `samehost` does.
 - **Runtime without the flag:** `SET`/`set_config`/`ALTER SYSTEM`/`ALTER
@@ -196,3 +199,53 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
   `isolation.sh`, `contrib-regress.sh`, `ferro-direct.sh`, `qfuzz.sh`,
   `crashtest`) passes `-c ferrogres.allow_classical_crypto=on`, so stock's
   expected output still applies; no expected-file overrides.
+
+## TLS: rustls with post-quantum key exchange (P9-3)
+
+Stock links OpenSSL; we use rustls with the aws-lc-rs crypto provider
+(BACKLOG Q7; a Cargo feature `tls`, on by default; a build without it
+answers SSLRequest with 'N' and refuses `ssl = on`). plan.md "Post-quantum
+only":
+
+- **Defaults:** `ssl_groups` is `X25519MLKEM768:SecP256r1MLKEM768` (stock:
+  `X25519:prime256v1`) and `ssl_min_protocol_version` is `TLSv1.3` (stock:
+  `TLSv1.2`). Classical groups / TLS 1.2 are startup-check items (see
+  above); with `ferrogres.allow_classical_crypto` they are offered as
+  configured (rustls has X25519, P-256, P-384 for TLS 1.2 and 1.3). Clients
+  whose TLS library has no ML-KEM (libpq on OpenSSL before 3.5) can't
+  connect over TLS to a default server.
+- **`ssl_groups` names:** OpenSSL's names (case-insensitive, `:`/`/`
+  separated, `?`/`*` prefixes ignored). Names OpenSSL knows that aws-lc-rs
+  lacks (`SecP384r1MLKEM1024`, `X448MLKEM1024`, `secp521r1`, `X448`,
+  `ffdhe*`, brainpool) are skipped; unknown names, or nothing usable, fail
+  with stock's "could not set group names specified in ssl_groups". Pure
+  `MLKEM768`/`MLKEM1024` are accepted (post-quantum, not classical).
+- **Protocol versions:** TLSv1 and TLSv1.1 are "not supported by this
+  build" (rustls has TLS 1.2 and 1.3 only).
+- **Ciphers:** `ssl_ciphers` (OpenSSL TLS 1.2 cipher strings) is accepted and
+  ignored: rustls has only ECDHE AEAD suites. `ssl_tls13_ciphers` filters
+  the TLS 1.3 suites by their IANA names. `ssl_prefer_server_ciphers`,
+  `ssl_dh_params_file` and `ssl_ecdh_curve` have no effect. pg_stat_ssl's
+  TLS 1.2 cipher names are rustls's IANA names
+  (`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`), not OpenSSL's.
+- **Certificates:** server certificates may be RSA, ECDSA, Ed25519 or ML-DSA
+  (BACKLOG Q11(a)). rustls/webpki accept only X.509 v3 client certificates
+  and v2 CRLs: an X.509 v1 client certificate fails the handshake, and a v1
+  CRL in `ssl_crl_file`/`ssl_crl_dir` stops the server ("could not load root
+  certificate file ...: provided CRL could not be parsed"). `ssl_crl_dir`
+  reads every `*.r*` file of the folder. Client certificates must carry the
+  clientAuth extended key usage if they have one.
+- **Not supported:** `ssl_passphrase_command` (encrypted private keys fail
+  with "could not load private key file"), `ssl_sni` / pg_hosts.conf, TLS
+  session resumption (each connection does a full handshake). `ssl_library`
+  still shows `OpenSSL`.
+- **sslinfo** reads pg_stat_ssl: `ssl_extension_info()` returns no rows,
+  and `ssl_client_dn_field`/`ssl_issuer_field` know only the usual name
+  attributes (CN, O, OU, C, L, ST, emailAddress, DC, UID, ...); other
+  OpenSSL names are "invalid X.509 field name".
+- **Messages:** OpenSSL's reasons in "could not accept SSL connection: %s"
+  and the load errors are rustls's texts (e.g. `peer is incompatible:
+  NoKxGroupsInCommon`).
+- **TAP `src/test/ssl`** (PG_TEST_EXTRA=ssl): its PKI is X.509 v1
+  certificates and v1 CRLs and an encrypted key, so most of 001-003 bail out
+  at server start; 004_sni needs ssl_sni.

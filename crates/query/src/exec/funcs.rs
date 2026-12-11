@@ -715,6 +715,26 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // misc.c pg_postmaster_start_time, pg_conf_load_time (set by the server)
         "pg_postmaster_start_time" => Scalar(|cx, _| Ok(server_time(cx, |h| &h.postmaster_start))),
         "pg_conf_load_time" => Scalar(|cx, _| Ok(server_time(cx, |h| &h.conf_load))),
+        "pg_rotate_logfile" => Scalar(|cx, _| {
+            // signalfuncs.c pg_rotate_logfile
+            let env = cx.env()?;
+            let on = env.guc.guc().bool("logging_collector");
+            if on
+                && env
+                    .session
+                    .signal
+                    .as_ref()
+                    .is_some_and(|f| f(0, crate::Sig::RotateLog))
+            {
+                return Ok(Some(Datum::from_bool(true)));
+            }
+            env.session.notices.borrow_mut().push(errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "rotation not possible because log collection not active"
+            ));
+            Ok(Some(Datum::from_bool(false)))
+        }),
         // signalfuncs.c
         "pg_reload_conf" => Scalar(|cx, _| {
             let env = cx.env()?;

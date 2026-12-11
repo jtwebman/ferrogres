@@ -1,15 +1,14 @@
 //! Startup check for classical (not post-quantum safe) crypto (plan.md
 //! "Post-quantum only"; Ferrogres-only, see DEVIATIONS.md). pg_hba.conf
-//! md5 / non-TLS password lines are checked here and at reload (main.rs);
-//! P9-3 (ssl_groups, ssl_min_protocol_version) add a function
-//! to `CHECKS`.
+//! md5 / non-TLS password lines and the TLS settings (classical groups in
+//! ssl_groups, TLS below 1.3) are checked here and at reload (main.rs).
 use catalog::CatalogSnapshot;
 use errors::{PgError, Severity, report, sqlstate};
 use guc::{Guc, Source};
 
 type Check = fn(&Guc, Option<&CatalogSnapshot>) -> Vec<String>;
 
-const CHECKS: &[Check] = &[md5_setting, md5_roles, hba_lines];
+const CHECKS: &[Check] = &[md5_setting, md5_roles, hba_lines, tls_settings];
 
 /// `password_encryption = md5` where it was configured: file and line, or
 /// the command line.
@@ -28,6 +27,19 @@ fn md5_setting(g: &Guc, _: Option<&CatalogSnapshot>) -> Vec<String> {
     }
 }
 
+/// With `ssl` on: classical groups in `ssl_groups`, TLS versions below
+/// 1.3; where each was set.
+fn tls_settings(g: &Guc, _: Option<&CatalogSnapshot>) -> Vec<String> {
+    (crate::tls::classical_items(g).into_iter())
+        .map(|(name, item)| match (g.source(name), g.sourcefile(name)) {
+            (Some(Source::File), Some((f, l))) => format!("{item} in \"{f}\" line {l}"),
+            (Some(Source::Argv), _) => format!("{item} on the command line"),
+            (Some(Source::EnvVar), _) => format!("{item} from PGOPTIONS"),
+            _ => item,
+        })
+        .collect()
+}
+
 /// Roles whose stored password is an md5 hash.
 fn md5_roles(_: &Guc, cat: Option<&CatalogSnapshot>) -> Vec<String> {
     let Some(cat) = cat else { return vec![] };
@@ -44,7 +56,7 @@ fn md5_roles(_: &Guc, cat: Option<&CatalogSnapshot>) -> Vec<String> {
 /// (BACKLOG Q11). A file that doesn't parse lists nothing: loading it
 /// fails anyway.
 fn hba_lines(g: &Guc, _: Option<&CatalogSnapshot>) -> Vec<String> {
-    let lines = query::hba::load_hba(g.str("hba_file"), &mut Vec::new());
+    let lines = query::hba::load_hba(g.str("hba_file"), g.bool("ssl"), &mut Vec::new());
     lines.map_or(vec![], |l| crate::auth::classical_hba_items(&l))
 }
 

@@ -376,6 +376,7 @@ pub enum Method {
     Scram,
     Peer,
     OAuth,
+    Cert,
 }
 
 impl Method {
@@ -391,6 +392,7 @@ impl Method {
             Method::Scram => "scram-sha-256",
             Method::Peer => "peer",
             Method::OAuth => "oauth",
+            Method::Cert => "cert",
         }
     }
 }
@@ -421,6 +423,8 @@ pub struct HbaLine {
     pub usermap: Option<String>,
     /// `clientcert`: Some(true) verify-full, Some(false) verify-ca.
     pub clientcert: Option<bool>,
+    /// `clientname=DN` (else the certificate's CN is compared).
+    pub clientname_dn: bool,
 }
 
 /// A parsed pg_ident.conf line (`IdentLine`).
@@ -515,7 +519,10 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
     };
     match name {
         "map" => {
-            if !matches!(h.method, Method::Ident | Method::Peer | Method::OAuth) {
+            if !matches!(
+                h.method,
+                Method::Ident | Method::Peer | Method::OAuth | Method::Cert
+            ) {
                 return Err(fail(invalid(
                     "map",
                     "ident, peer, gssapi, sspi, cert, and oauth",
@@ -541,8 +548,19 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
             }
             match (name, val) {
                 ("clientcert", "verify-full") => h.clientcert = Some(true),
+                ("clientcert", "verify-ca") if h.method == Method::Cert => {
+                    fail(log_err(
+                        sqlstate::CONFIG_FILE_ERROR,
+                        "clientcert only accepts \"verify-full\" when using \"cert\" authentication",
+                        args![],
+                    ));
+                    return Err(
+                        "clientcert can only be set to \"verify-full\" when using \"cert\" authentication"
+                            .into(),
+                    );
+                }
                 ("clientcert", "verify-ca") => h.clientcert = Some(false),
-                ("clientname", "CN" | "DN") => {}
+                ("clientname", "CN" | "DN") => h.clientname_dn = val == "DN",
                 ("clientcert", _) => {
                     fail(log_err(
                         sqlstate::CONFIG_FILE_ERROR,
@@ -580,8 +598,9 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
 
 /// `parse_hba_line`. On an error, `tl.err` is set (and logged); a line can
 /// come back parsed with `tl.err` set (a `hostssl` line that can't match).
-pub fn parse_hba_line(tl: &mut TokLine, log: &mut Vec<PgError>) -> Option<HbaLine> {
-    let r = parse_hba_line_inner(tl, log);
+/// `ssl`: the `ssl` setting (`EnableSSL`).
+pub fn parse_hba_line(tl: &mut TokLine, ssl: bool, log: &mut Vec<PgError>) -> Option<HbaLine> {
+    let r = parse_hba_line_inner(tl, ssl, log);
     match r {
         Ok(h) => h,
         Err(e) => {
@@ -593,6 +612,7 @@ pub fn parse_hba_line(tl: &mut TokLine, log: &mut Vec<PgError>) -> Option<HbaLin
 
 fn parse_hba_line_inner(
     tl: &mut TokLine,
+    ssl: bool,
     log: &mut Vec<PgError>,
 ) -> Result<Option<HbaLine>, String> {
     let (file, line) = (tl.file.clone(), tl.line);
@@ -621,12 +641,15 @@ fn parse_hba_line_inner(
             )));
         }
     };
-    // P9-3 adds TLS; no GSSAPI in this build.
+    // no GSSAPI in this build
     let mut line_err = match conntype {
-        ConnType::HostSsl => Some(fail(cfe(
-            "hostssl record cannot match because SSL is not supported by this build",
-            args![],
-        ))),
+        ConnType::HostSsl if !ssl => Some(fail(
+            cfe(
+                "hostssl record cannot match because SSL is disabled",
+                args![],
+            )
+            .hint("Set \"ssl = on\" in postgresql.conf.", args![]),
+        )),
         ConnType::HostGss => Some(fail(cfe(
             "hostgssenc record cannot match because GSSAPI is not supported by this build",
             args![],
@@ -747,7 +770,8 @@ fn parse_hba_line_inner(
         "md5" => Method::Md5,
         "scram-sha-256" => Method::Scram,
         "oauth" => Method::OAuth,
-        "gss" | "sspi" | "pam" | "bsd" | "ldap" | "cert" => {
+        "cert" => Method::Cert,
+        "gss" | "sspi" | "pam" | "bsd" | "ldap" => {
             return Err(fail(cfe(
                 "invalid authentication method \"%s\": not supported by this build",
                 args![m],
@@ -764,6 +788,12 @@ fn parse_hba_line_inner(
             args![],
         )));
     }
+    if conntype != ConnType::HostSsl && method == Method::Cert {
+        return Err(fail(cfe(
+            "cert authentication is only supported on hostssl connections",
+            args![],
+        )));
+    }
     let mut h = HbaLine {
         file: tl.file.clone(),
         line: tl.line,
@@ -775,6 +805,7 @@ fn parse_hba_line_inner(
         method,
         usermap: None,
         clientcert: None,
+        clientname_dn: false,
     };
     for tokens in fields {
         for t in tokens {
@@ -791,6 +822,10 @@ fn parse_hba_line_inner(
             };
             parse_opt(name, val, &mut h, log)?;
         }
+    }
+    // cert implies clientcert=verify-full
+    if method == Method::Cert {
+        h.clientcert = Some(true);
     }
     if method == Method::OAuth {
         // ponytail: OAuth (P9-16): the scope/issuer checks come first upstream.
@@ -859,7 +894,7 @@ fn open_top_failed(path: &str, e: &std::io::Error) -> PgError {
 }
 
 /// `load_hba`: `None` if the file has errors (logged) or no entries.
-pub fn load_hba(path: &str, log: &mut Vec<PgError>) -> Option<Vec<HbaLine>> {
+pub fn load_hba(path: &str, ssl: bool, log: &mut Vec<PgError>) -> Option<Vec<HbaLine>> {
     let lines = match tokenize_top(path, log) {
         Ok(l) => l,
         Err(e) => {
@@ -874,7 +909,7 @@ pub fn load_hba(path: &str, log: &mut Vec<PgError>) -> Option<Vec<HbaLine>> {
             ok = false;
             continue;
         }
-        match parse_hba_line(&mut tl, log) {
+        match parse_hba_line(&mut tl, ssl, log) {
             Some(h) => out.push(h),
             None => ok = false,
         }
@@ -970,10 +1005,11 @@ fn is_local_addr(a: IpAddr) -> bool {
 }
 
 /// `check_hba`: the first line matching a connection from `client`
-/// (`None`: Unix socket); `None` means an implicit reject.
+/// (`None`: Unix socket) over TLS or not; `None` means an implicit reject.
 pub fn check_hba<'a>(
     lines: &'a [HbaLine],
     client: Option<IpAddr>,
+    ssl_in_use: bool,
     db: &str,
     user: &str,
     is_member: &dyn Fn(&str) -> bool,
@@ -982,8 +1018,10 @@ pub fn check_hba<'a>(
         let addr_ok = match (h.conntype, client) {
             (ConnType::Local, c) => c.is_none(),
             (_, None) => false,
-            // no TLS or GSS encryption yet
-            (ConnType::HostSsl | ConnType::HostGss, _) => false,
+            (ConnType::HostSsl, _) if !ssl_in_use => false,
+            (ConnType::HostNoSsl, _) if ssl_in_use => false,
+            // no GSS encryption
+            (ConnType::HostGss, _) => false,
             (_, Some(ip)) => match &h.addr {
                 Addr::All => true,
                 Addr::SameHost => is_local_addr(ip),
@@ -1104,7 +1142,7 @@ impl HbaLine {
 pub type HbaRow = (Option<i32>, String, i32, Option<HbaLine>, Option<String>);
 
 /// `fill_hba_view`: every line of the hba file, freshly read.
-pub fn hba_file_rules(path: &str) -> Result<Vec<HbaRow>, PgError> {
+pub fn hba_file_rules(path: &str, ssl: bool) -> Result<Vec<HbaRow>, PgError> {
     let mut log = Vec::new();
     let lines = tokenize_top(path, &mut log).map_err(|e| {
         let mut e = open_top_failed(path, &e);
@@ -1116,7 +1154,7 @@ pub fn hba_file_rules(path: &str) -> Result<Vec<HbaRow>, PgError> {
         .into_iter()
         .map(|mut tl| {
             let h = if tl.err.is_none() {
-                parse_hba_line(&mut tl, &mut log)
+                parse_hba_line(&mut tl, ssl, &mut log)
             } else {
                 None
             };
@@ -1203,10 +1241,10 @@ mod tests {
         let mut l = lines("local all all reject\nlocal replication all trust\n");
         let h: Vec<HbaLine> = l
             .iter_mut()
-            .filter_map(|t| parse_hba_line(t, &mut log))
+            .filter_map(|t| parse_hba_line(t, false, &mut log))
             .collect();
         let no = |_: &str| false;
-        let m = |db| check_hba(&h, None, db, "u", &no).map(|x| x.method);
+        let m = |db| check_hba(&h, None, false, db, "u", &no).map(|x| x.method);
         assert_eq!(
             (m("replication"), m("")),
             (Some(Method::Reject), Some(Method::Trust))
@@ -1221,7 +1259,7 @@ mod tests {
         );
         let h: Vec<HbaLine> = l
             .iter_mut()
-            .filter_map(|t| parse_hba_line(t, &mut log))
+            .filter_map(|t| parse_hba_line(t, false, &mut log))
             .collect();
         assert_eq!(h.len(), 4);
         assert_eq!(
@@ -1230,22 +1268,24 @@ mod tests {
         );
         assert_eq!(
             l[4].err.as_deref(),
-            Some("hostssl record cannot match because SSL is not supported by this build")
+            Some("hostssl record cannot match because SSL is disabled")
         );
         let no = |_: &str| false;
         let yes = |r: &str| r == "grp";
         assert!(
-            check_hba(&h, None, "d", "scram_role", &no)
+            check_hba(&h, None, false, "d", "scram_role", &no)
                 .is_some_and(|x| x.method == Method::Password)
         );
-        assert!(check_hba(&h, None, "d", "other", &no).is_none());
+        assert!(check_hba(&h, None, false, "d", "other", &no).is_none());
         let ip = |s: &str| Some(s.parse().unwrap());
         assert!(
-            check_hba(&h, ip("10.1.2.3"), "d", "u", &no).is_some_and(|x| x.method == Method::Trust)
+            check_hba(&h, ip("10.1.2.3"), false, "d", "u", &no)
+                .is_some_and(|x| x.method == Method::Trust)
         );
-        assert!(check_hba(&h, ip("11.1.2.3"), "d", "u", &no).is_none());
+        assert!(check_hba(&h, ip("11.1.2.3"), false, "d", "u", &no).is_none());
         assert!(
-            check_hba(&h, ip("::1"), "d", "u", &yes).is_some_and(|x| x.method == Method::Scram)
+            check_hba(&h, ip("::1"), false, "d", "u", &yes)
+                .is_some_and(|x| x.method == Method::Scram)
         );
         assert_eq!(
             h[2].addr_columns().1.as_deref(),

@@ -10,13 +10,16 @@ mod autovacuum;
 mod classical;
 mod clientenc;
 mod dbcommands;
+mod elog;
 mod peer;
 mod pgarch;
 mod repl_gram;
 mod session;
 mod signals;
+mod stmtlog;
 mod tcop;
 mod timer;
+mod tls;
 mod walreceiver;
 mod walsender;
 mod xact;
@@ -24,7 +27,6 @@ mod xact;
 use catalog::CatalogSnapshot;
 use errors::{PgError, Severity, report, sqlstate};
 use guc::{Action, Context, Guc, Source};
-use session::log;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, TcpListener, ToSocketAddrs};
@@ -73,6 +75,8 @@ pub struct Handle {
 
 /// State shared by all connections.
 pub struct Shared {
+    /// The server log (elog.c, syslogger.c).
+    pub logger: Arc<elog::Logger>,
     /// Settings after the command line and config files, replaced by a
     /// reload ([`Shared::guc`]); each session starts from a clone.
     guc: RwLock<Arc<Guc>>,
@@ -123,6 +127,9 @@ pub struct Shared {
     /// `mock_authentication_nonce` in pg_control).
     // ponytail: random per start, so a mock salt changes across restarts.
     pub mock_nonce: [u8; 32],
+    /// The TLS configuration (`SSL_context`), `None` with `ssl` off; a
+    /// reload replaces it.
+    tls: RwLock<Option<Arc<tls::Config>>>,
 }
 
 impl Shared {
@@ -146,6 +153,11 @@ impl Shared {
         self.hba.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The loaded TLS configuration (`LoadedSSL`).
+    pub fn tls(&self) -> Option<Arc<tls::Config>> {
+        self.tls.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The loaded pg_ident.conf lines.
     pub fn ident(&self) -> Arc<Vec<query::hba::IdentLine>> {
         self.ident.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -155,12 +167,13 @@ impl Shared {
 /// `load_hba` and `load_ident`, their messages logged.
 fn load_auth_files(
     g: &Guc,
+    log: &dyn Fn(&PgError),
 ) -> (
     Option<Vec<query::hba::HbaLine>>,
     Option<Vec<query::hba::IdentLine>>,
 ) {
     let mut msgs = Vec::new();
-    let hba = query::hba::load_hba(g.str("hba_file"), &mut msgs);
+    let hba = query::hba::load_hba(g.str("hba_file"), g.bool("ssl"), &mut msgs);
     let ident = query::hba::load_ident(g.str("ident_file"), &mut msgs);
     msgs.iter().for_each(log);
     (hba, ident)
@@ -435,13 +448,18 @@ impl query::XactEnd for EndHook {
 }
 
 fn main() {
-    if let Err(e) = start() {
-        log(&e);
+    let logger = Arc::new(elog::Logger::default());
+    if let Err(e) = start(&logger) {
+        elog::Log::new(logger.clone(), "postmaster").log(&e);
+        logger.flush();
         std::process::exit(1);
     }
+    logger.flush();
 }
 
-fn start() -> Result<(), PgError> {
+fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
+    let plog = elog::Log::new(logger.clone(), "postmaster");
+    let log = |e: &PgError| plog.log(e);
     // Before any thread exists, so every thread inherits the blocked mask.
     use signals::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
     let signals = signals::Signals::block(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2])
@@ -476,7 +494,9 @@ fn start() -> Result<(), PgError> {
             "WAL archival cannot be enabled when \"wal_level\" is \"minimal\""
         ));
     }
-    let (hba, ident) = load_auth_files(&guc);
+    // secure_initialize(true): FATAL if it doesn't load
+    let tls = tls::load(&guc)?;
+    let (hba, ident) = load_auth_files(&guc, &log);
     // postmaster.c: no way to connect without the hba file
     let Some(hba) = hba else {
         return Err(report!(
@@ -489,10 +509,12 @@ fn start() -> Result<(), PgError> {
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
     let lock = LockFile::create(&data_dir, &guc)?;
+    // SysLogger_Start, after the lock file: the log goes to the collector's files
+    logger.init(&guc, &data_dir)?;
     // postmaster.c PostmasterMain: "Remove old temporary files."
     storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
     let libraries = Arc::new(ext::Libraries::new(libraries()));
-    let catalogs = startup(&data_dir, &guc, &libraries).map_err(fatal)?;
+    let catalogs = startup(&data_dir, &guc, &libraries, &log).map_err(fatal)?;
     classical::check(&guc, Some(&*catalogs.shared().map_err(fatal)?), log)?;
     test_faults(&catalogs.cluster);
     runtime_gucs(&mut guc, &data_dir, &catalogs.cluster);
@@ -500,6 +522,7 @@ fn start() -> Result<(), PgError> {
     let procs = (0..guc.int("max_connections").max(1) as u32).collect();
     let shared = Arc::new(Shared {
         guc: RwLock::new(Arc::new(guc)),
+        logger: logger.clone(),
         reloads: AtomicU64::new(0),
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new((1 << 22) + std::process::id() as i32),
@@ -523,6 +546,7 @@ fn start() -> Result<(), PgError> {
             let _ = types::uuid::strong_random(&mut n);
             n
         },
+        tls: RwLock::new(tls),
     });
     let now = std::time::SystemTime::now();
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, now);
@@ -650,7 +674,7 @@ fn start() -> Result<(), PgError> {
         ));
     }
 
-    write_opts_file(&data_dir);
+    write_opts_file(&data_dir, &log);
     lock.set_status("ready   ");
     // (a standby's startup thread says when it takes connections)
     if !shared.cluster().in_recovery() {
@@ -671,12 +695,18 @@ fn start() -> Result<(), PgError> {
                         let _ = std::fs::remove_file(f);
                     }
                     drop(lock);
+                    shared.logger.flush();
                     std::process::exit(1);
                 }
             }
             Ok(SIGHUP) => reload(&shared),
-            // pg_ctl promote: the startup thread looks for the file
+            // pg_ctl logrotate / pg_ctl promote leave a file behind
             Ok(SIGUSR1) => {
+                // CheckLogrotateSignal
+                if std::fs::remove_file(data_dir.join("logrotate")).is_ok() {
+                    shared.logger.rotate();
+                }
+                // CheckPromoteSignal: the startup thread looks for the file
                 let c = shared.cluster();
                 if c.in_recovery() && data_dir.join(storage::standby::PROMOTE_SIGNAL).exists() {
                     c.recovery.promote.store(true, Ordering::SeqCst);
@@ -685,7 +715,7 @@ fn start() -> Result<(), PgError> {
             }
             Ok(SIGTERM) if !smart => {
                 smart = true;
-                log_msg("received smart shutdown request");
+                log_msg(&shared, "received smart shutdown request");
                 lock.set_status("stopping");
                 // connsAllowed = false
                 shared.shutting_down.store(true, Ordering::SeqCst);
@@ -714,7 +744,7 @@ fn start() -> Result<(), PgError> {
 
 /// postmaster.c CreateOptsFile: `postmaster.opts`, the program and its
 /// arguments, which `pg_ctl restart` starts the server with again.
-fn write_opts_file(data_dir: &Path) {
+fn write_opts_file(data_dir: &Path, log: &dyn Fn(&PgError)) {
     const NAME: &str = "postmaster.opts";
     let exe =
         std::env::current_exe().map_or_else(|_| "ferrogres".into(), |p| p.display().to_string());
@@ -733,13 +763,11 @@ fn write_opts_file(data_dir: &Path) {
     }
 }
 
-fn log_msg(m: &'static str) {
-    log(&PgError::new(
-        Severity::Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        m,
-        vec![],
-    ));
+pub(crate) fn log_msg(shared: &Shared, m: &'static str) {
+    shared.logger.log_as(
+        "postmaster",
+        &PgError::new(Severity::Log, sqlstate::SUCCESSFUL_COMPLETION, m, vec![]),
+    );
 }
 
 /// Client sessions still connected (autovacuum workers don't count).
@@ -752,15 +780,18 @@ fn clients(shared: &Shared) -> usize {
 /// postmaster's copy logs what changed and what needs a restart); each
 /// session rereads them at its next command.
 fn reload(shared: &Shared) {
-    log_msg("received SIGHUP, reloading configuration files");
+    let log = |e: &PgError| shared.logger.log_as("postmaster", e);
+
+    log_msg(shared, "received SIGHUP, reloading configuration files");
     let mut g = (*shared.guc()).clone();
     let _ = g.process_config_file(Context::Sighup);
+    shared.logger.reload(&g);
     for m in g.take_messages() {
         log(&m);
     }
     // hba lines refused without ferrogres.allow_classical_crypto keep
     // the old file, like a parse error does
-    let (hba, ident) = load_auth_files(&g);
+    let (hba, ident) = load_auth_files(&g, &log);
     let hba = hba.filter(|h| {
         let items = auth::classical_hba_items(h);
         if items.is_empty() || g.bool("ferrogres.allow_classical_crypto") {
@@ -787,6 +818,22 @@ fn reload(shared: &Shared) {
             g.str("ident_file")
         )),
     }
+    // SSL: classical settings refused without the flag, like hba lines;
+    // a failed load keeps the old configuration
+    let items: Vec<String> = tls::classical_items(&g).into_iter().map(|i| i.1).collect();
+    let loaded = if !items.is_empty() && !g.bool("ferrogres.allow_classical_crypto") {
+        Err(classical::refused(items, Severity::Log))
+    } else {
+        tls::load(&g)
+    };
+    match loaded {
+        Ok(t) => *shared.tls.write().unwrap_or_else(|e| e.into_inner()) = t,
+        Err(mut e) => {
+            e.severity = Severity::Log;
+            log(&e);
+            log_msg(shared, "SSL configuration was not reloaded");
+        }
+    }
     *shared.guc.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(g);
     query::pgstat::StatsHub::set_time(&shared.stats.conf_load, std::time::SystemTime::now());
     shared.reloads.fetch_add(1, Ordering::SeqCst);
@@ -795,7 +842,7 @@ fn reload(shared: &Shared) {
 /// Immediate shutdown (SIGQUIT): no checkpoint, the next start runs crash
 /// recovery. Sessions just end with the process.
 fn immediate_shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) -> ! {
-    log_msg("received immediate shutdown request");
+    log_msg(shared, "received immediate shutdown request");
     lock.set_status("stopping");
     shared.shutting_down.store(true, Ordering::SeqCst);
     // Nothing reaches the disk from here on (as after a PANIC).
@@ -805,8 +852,9 @@ fn immediate_shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile)
     for f in socket_files {
         let _ = std::fs::remove_file(f);
     }
-    log_msg("database system is shut down");
+    log_msg(shared, "database system is shut down");
     drop(lock);
+    shared.logger.flush();
     std::process::exit(0);
 }
 
@@ -828,6 +876,7 @@ fn startup(
     data_dir: &Path,
     guc: &Guc,
     libraries: &Arc<ext::Libraries>,
+    log: &dyn Fn(&PgError),
 ) -> Result<Arc<Catalogs>, PgError> {
     let wal = storage::xlog::WalSettings {
         max_wal_size_mb: guc.int("max_wal_size") as u64,
@@ -838,7 +887,7 @@ fn startup(
         archive_mode: pgarch::mode(guc),
     };
     let nbuffers = guc.int("shared_buffers").max(16) as usize;
-    log_interrupted(data_dir, guc);
+    log_interrupted(data_dir, guc, log);
     let recovery = walreceiver::signal_file(data_dir);
     let cluster = Arc::new(match recovery {
         Some(standby) => Cluster::open_recovery(data_dir, wal, nbuffers, standby)?,
@@ -878,7 +927,7 @@ fn startup(
 /// StartupXLOG's report of a control file that isn't marked shut down
 /// (xlog.c, `switch (ControlFile->state)`): when the server was last up, in
 /// `log_timezone`. Recovery's own message follows.
-fn log_interrupted(data_dir: &Path, guc: &Guc) {
+fn log_interrupted(data_dir: &Path, guc: &Guc, log: &dyn Fn(&PgError)) {
     use storage::control::{ControlFile, DbState};
     let Ok(c) = ControlFile::read(&storage::Smgr::new(data_dir)) else {
         return; // recovery reports it
@@ -937,6 +986,8 @@ fn test_faults(c: &Cluster) {
 /// again. `false`: the server must exit (restart_after_crash off, a session
 /// recovery failed).
 fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
+    let log = |e: &PgError| shared.logger.log_as("postmaster", e);
+
     let msg = |m: &'static str| {
         log(&PgError::new(
             Severity::Log,
@@ -972,7 +1023,7 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    let new = match startup(data_dir, &shared.guc(), &shared.libraries) {
+    let new = match startup(data_dir, &shared.guc(), &shared.libraries, &log) {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Log;
@@ -995,6 +1046,8 @@ fn crash_restart(shared: &Shared, data_dir: &Path, lock: &LockFile) -> bool {
 /// `proc`/`pid`: who PANICked. Stock's PANIC abort()s the process, so the
 /// postmaster logs LogChildExit's "terminated by signal 6: Aborted" for it.
 pub fn crash(shared: &Shared, proc: &str, pid: i32) {
+    let log = |e: &PgError| shared.logger.log_as("postmaster", e);
+
     // Nothing the crashed cluster holds reaches the disk from here on: no
     // commit after a PANIC, no old page written over a replayed one.
     shared.cluster().smgr.stop();
@@ -1022,6 +1075,8 @@ pub fn crash(shared: &Shared, proc: &str, pid: i32) {
 /// Flag every session to end with a FATAL and wait for them
 /// (PM_WAIT_BACKENDS). `false` if some didn't end within 5 seconds.
 fn end_sessions(shared: &Shared) -> bool {
+    let log = |e: &PgError| shared.logger.log_as("postmaster", e);
+
     for h in shared.sessions.lock().unwrap().values() {
         h.flags.terminate.store(true, Ordering::SeqCst);
         h.flags.cancel.store(true, Ordering::SeqCst);
@@ -1201,9 +1256,11 @@ impl Drop for LockFile {
 /// session didn't end, the lock file stays: the process is gone once we
 /// return, and the next server finds the file stale.
 fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: bool) {
+    let log = |e: &PgError| shared.logger.log_as("postmaster", e);
+
     if fast {
-        log_msg("received fast shutdown request");
-        log_msg("aborting any active transactions");
+        log_msg(shared, "received fast shutdown request");
+        log_msg(shared, "aborting any active transactions");
     }
     lock.set_status("stopping");
     // Set before the sweep: a session registering now either is in the
@@ -1269,6 +1326,8 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
 /// and the segments kept in `pg_wal`.
 // ponytail: polls for WAL-volume requests once a second (upstream sets a latch).
 fn checkpointer(shared: &Shared) {
+    let log_cx = elog::Log::new(shared.logger.clone(), "checkpointer");
+    let log = |e: &PgError| log_cx.log(e);
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
     let mut last = Instant::now();
@@ -1298,9 +1357,28 @@ fn checkpointer(shared: &Shared) {
         if *stopped {
             return;
         }
+        let log_cp = shared.guc().bool("log_checkpoints");
+        let flags = if requested { " wal" } else { " time" };
+        if log_cp {
+            log(&report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "checkpoint starting:%s",
+                flags
+            ));
+        }
+        let t0 = Instant::now();
         match cluster.checkpoint() {
-            Ok(n) if requested => shared.stats.count_checkpoint(n),
-            Ok(n) => shared.stats.count_timed_checkpoint(n),
+            Ok(n) => {
+                if requested {
+                    shared.stats.count_checkpoint(n)
+                } else {
+                    shared.stats.count_timed_checkpoint(n)
+                }
+                if log_cp {
+                    log_checkpoint_end(shared, &log, flags, n, t0);
+                }
+            }
             Err(mut e) => {
                 e.severity = Severity::Log;
                 log(&e);
@@ -1309,11 +1387,59 @@ fn checkpointer(shared: &Shared) {
     }
 }
 
+/// xlog.c `LogCheckpointEnd`.
+// ponytail: only the buffer count and the total time are known; the SLRU,
+// WAL file, sync and distance figures read as 0.
+fn log_checkpoint_end(
+    shared: &Shared,
+    log: &dyn Fn(&PgError),
+    flags: &str,
+    bufs: u64,
+    t0: Instant,
+) {
+    let g = shared.guc();
+    let total = t0.elapsed().as_millis() as i64;
+    let nbuf = i64::from(g.int("shared_buffers")).max(1);
+    let (lsn, redo) = storage::control::ControlFile::read(&shared.cluster().smgr)
+        .map_or((0, 0), |c| (c.checkpoint, c.redo));
+    log(&report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "checkpoint complete:%s: wrote %d buffers (%.1f%%), wrote %d SLRU buffers; %d WAL file(s) added, %d removed, %d recycled; write=%ld.%03d s, sync=%ld.%03d s, total=%ld.%03d s; sync files=%d, longest=%ld.%03d s, average=%ld.%03d s; distance=%d kB, estimate=%d kB; lsn=%X/%08X, redo lsn=%X/%08X",
+        flags,
+        bufs,
+        bufs as f64 * 100.0 / nbuf as f64,
+        0,
+        0,
+        0,
+        0,
+        total / 1000,
+        total % 1000,
+        0,
+        0,
+        total / 1000,
+        total % 1000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        lsn >> 32,
+        lsn & 0xffff_ffff,
+        redo >> 32,
+        redo & 0xffff_ffff
+    ));
+}
+
 /// checkpointer.c `CheckArchiveTimeout`: switch to a new segment when
 /// `archive_timeout` passed and WAL was written since the last switch.
 // ponytail: any WAL counts, stock only "important" records (an idle
 // server's checkpoint records don't force a switch there).
 fn check_archive_timeout(shared: &Shared, cluster: &Cluster, switched: &mut (Instant, u64)) {
+    let log = |e: &PgError| shared.logger.log_as("postmaster", e);
+
     let timeout = shared.guc().int("archive_timeout");
     if timeout <= 0 || switched.0.elapsed() < Duration::from_secs(timeout as u64) {
         return;

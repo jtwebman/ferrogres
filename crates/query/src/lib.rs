@@ -497,6 +497,8 @@ pub enum Sig {
     Terminate,
     /// SIGHUP to the postmaster (`pg_reload_conf`; the pid is ignored).
     Reload,
+    /// `PMSIGNAL_ROTATE_LOGFILE` (`pg_rotate_logfile`; the pid is ignored).
+    RotateLog,
 }
 
 /// `kill(pid, sig)` on a client backend: false if there is none.

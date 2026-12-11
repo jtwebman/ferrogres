@@ -15,7 +15,8 @@ pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
 /// Smart shutdown.
 pub const SIGTERM: i32 = 15;
-/// pg_ctl promote (with the `promote` file).
+/// `pg_ctl logrotate` (with the `logrotate` file) and `pg_ctl promote`
+/// (with the `promote` file).
 #[cfg(target_os = "linux")]
 pub const SIGUSR1: i32 = 10;
 #[cfg(not(target_os = "linux"))]

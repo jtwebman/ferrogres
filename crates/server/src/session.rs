@@ -4,6 +4,7 @@
 //! `ProcessStartupPacket`), authentication (auth.rs) and `InitPostgres`;
 //! the loop matches `src/backend/tcop/postgres.c` `PostgresMain`.
 
+use crate::stmtlog::Kind;
 use crate::xact::Xact;
 use crate::{Flags, Handle, Shared, tcop};
 use catalog::{CatalogSnapshot, SearchPath};
@@ -72,6 +73,8 @@ pub struct Session {
     pub shadow: Rc<RefCell<Vec<u8>>>,
     /// The config reload ([`Shared::reloads`]) `guc` has seen.
     pub reloads: u64,
+    /// The session's server log context (the connection's).
+    pub log: crate::elog::Log,
 }
 
 impl Session {
@@ -100,6 +103,9 @@ impl Session {
             if sig == query::Sig::Reload {
                 crate::signals::raise(crate::signals::SIGHUP);
                 return true;
+            }
+            if sig == query::Sig::RotateLog {
+                return sh.logger.rotate();
             }
             let s = sh.sessions.lock().unwrap();
             let Some(h) = s.get(&pid) else { return false };
@@ -157,6 +163,7 @@ impl Session {
             sock: None,
             shadow: Default::default(),
             reloads: shared.reloads.load(Ordering::SeqCst),
+            log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
@@ -186,6 +193,12 @@ pub(crate) struct Conn<S> {
     /// The proc number claimed when the connection began (`InitProcess`
     /// runs before the startup packet is read); None: no free slot.
     proc: Option<u32>,
+    /// TLS in use (`port->ssl_in_use`): what the handshake gave, and the
+    /// connection (for bytes decrypted but not read yet).
+    pub(crate) ssl: Option<crate::tls::Info>,
+    tls: Option<crate::tls::Conn>,
+    /// The connection's server log context (shared with its session).
+    pub(crate) log: crate::elog::Log,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -202,7 +215,7 @@ impl<S: Read + Write> Conn<S> {
     pub(crate) fn report(&mut self, e: &PgError) -> io::Result<()> {
         if e.severity >= Severity::Fatal {
             self.fatal = true;
-            log(e);
+            self.log.log(e);
         }
         if self.proto >> 16 < 3 {
             wire::encode_error_v2(e, &mut self.out);
@@ -215,25 +228,6 @@ impl<S: Read + Write> Conn<S> {
 
 /// `ROLE_PG_USE_RESERVED_CONNECTIONS` (pg_authid.dat).
 const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;
-
-/// elog.c `send_message_to_server_log`: the message, then its DETAIL,
-/// HINT and CONTEXT lines.
-pub fn log(e: &PgError) {
-    // ponytail: plain stderr, English, no log_line_prefix; a real logger later.
-    // append_with_tabs: a tab after each newline in a message
-    let tabs = |s: String| s.replace('\n', "\n\t");
-    let mut out = tabs(e.to_string());
-    for (label, m) in [
-        ("DETAIL", &e.detail),
-        ("HINT", &e.hint),
-        ("CONTEXT", &e.context),
-    ] {
-        if let Some(m) = m {
-            out += &format!("\n{label}:  {}", tabs(m.render()));
-        }
-    }
-    eprintln!("{out}");
-}
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
 /// `client`: the TCP peer, `None` on a Unix socket.
@@ -248,21 +242,30 @@ pub fn serve<S: Read + Write + AsRawFd>(
     let mut c = Conn {
         fd: stream.as_raw_fd(),
         wake_rx: None,
-        r: BufReader::new(stream),
+        r: BufReader::new(crate::tls::Stream::new(stream)),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
         sock: Some(Rc::new(RefCell::new(sock))),
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
         fatal: false,
         proc: shared.procs.lock().unwrap().pop_front(),
+        ssl: None,
+        tls: None,
+        log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
     };
     let start = Instant::now();
+    c.log.with(|x| {
+        x.pid = c.pid;
+        x.remote = Some(client.map_or(("[local]".into(), String::new()), |a| {
+            (a.ip().to_string(), a.port().to_string())
+        }));
+    });
     let debug2 = matches!(
         shared.guc().str("log_min_messages"),
         "debug2" | "debug3" | "debug4" | "debug5"
     );
     if debug2 {
-        log(&report!(
+        c.log.log(&report!(
             Debug2,
             sqlstate::SUCCESSFUL_COMPLETION,
             "forked new %s, pid=%d socket=%d",
@@ -273,12 +276,12 @@ pub fn serve<S: Read + Write + AsRawFd>(
     }
     crate::auth::log_receipt(&shared, client);
     let _proc = c.proc.map(|p| ProcSlot(&shared, p));
-    if let Some(startup) = startup(&mut c, &shared) {
+    if let Some(startup) = startup(&mut c, &shared, client.is_some()) {
         let _ = run(&mut c, startup, (client, start), wake, kill, &shared);
     }
     // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
     if debug2 {
-        log(&report!(
+        c.log.log(&report!(
             Debug2,
             sqlstate::SUCCESSFUL_COMPLETION,
             "%s (PID %d) exited with exit code %d",
@@ -332,12 +335,50 @@ fn terminated(shared: &Shared) -> PgError {
 }
 
 /// Reads the startup packet. `None`: the connection is done (cancel
-/// request, refusal, or error already reported).
-fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wire::Params)> {
+/// request, refusal, or error already reported). `tcp`: not a Unix
+/// socket (TLS is only offered there).
+fn startup<S: Read + Write>(
+    c: &mut Conn<crate::tls::Stream<S>>,
+    shared: &Shared,
+    tcp: bool,
+) -> Option<(u32, wire::Params)> {
+    let trace = shared.guc().bool("trace_connection_negotiation");
+    let tlog = c.log.clone();
+    let trace_log = |m: &'static str| {
+        if trace {
+            tlog.log(&PgError::new(
+                Severity::Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                m,
+                vec![],
+            ));
+        }
+    };
     // ProcessSSLStartup: a TLS ClientHello (direct SSL) starts with 0x16.
-    // We have no TLS, so drop it without a word, as a build without SSL does.
     match c.r.fill_buf() {
-        Ok(b) if b.first().is_some_and(|&b| b != 0x16) => {}
+        Ok(b) if b.first() == Some(&0x16) => {
+            let Some(cfg) = shared.tls().filter(|_| tcp) else {
+                trace_log("direct SSL connection rejected");
+                return None;
+            };
+            let initial = c.r.buffer().to_vec();
+            c.r.consume(initial.len());
+            if open_server(c, &cfg, &initial).is_none() {
+                trace_log("direct SSL connection rejected");
+                return None;
+            }
+            if !c.ssl.as_ref().is_some_and(|s| s.alpn) {
+                c.log.log(&report!(
+                    Log,
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "received direct SSL connection request without ALPN protocol negotiation extension"
+                ));
+                trace_log("direct SSL connection rejected");
+                return None;
+            }
+            trace_log("direct SSL connection accepted");
+        }
+        Ok(b) if !b.is_empty() => {}
         _ => return None,
     }
     let (mut ssl_done, mut gss_done) = (false, false);
@@ -354,15 +395,41 @@ fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wi
                 cancel(shared, pid, &key);
                 return None;
             }
-            // Refuse encryption; the client may go on unencrypted.
+            // No SSL on Unix sockets, when off, or once in use (direct).
             Startup::SslRequest if !ssl_done => {
                 ssl_done = true;
-                c.out.push(b'N');
+                let cfg = shared.tls().filter(|_| tcp && c.ssl.is_none());
+                trace_log(match cfg {
+                    Some(_) => "SSLRequest accepted",
+                    None => "SSLRequest rejected",
+                });
+                c.out.push(if cfg.is_some() { b'S' } else { b'N' });
                 c.flush().ok()?;
+                if let Some(cfg) = cfg {
+                    // bytes after the request came unencrypted
+                    let injected = !c.r.buffer().is_empty();
+                    open_server(c, &cfg, &[])?;
+                    if injected {
+                        let _ = c.report(
+                            &report!(
+                                Fatal,
+                                sqlstate::PROTOCOL_VIOLATION,
+                                "received unencrypted data after SSL request"
+                            )
+                            .detail(
+                                "This could be either a client-software bug or evidence of an attempted man-in-the-middle attack.",
+                                vec![],
+                            ),
+                        );
+                        return None;
+                    }
+                    gss_done = true;
+                }
                 continue;
             }
             Startup::GssEncRequest if !gss_done => {
                 gss_done = true;
+                trace_log("GSSENCRequest rejected");
                 c.out.push(b'N');
                 c.flush().ok()?;
                 continue;
@@ -381,9 +448,43 @@ fn startup<S: Read + Write>(c: &mut Conn<S>, shared: &Shared) -> Option<(u32, wi
     }
 }
 
+/// `secure_open_server`: the TLS handshake (after `initial`, bytes of it
+/// already read); from here the stream and the lock-wait notice writer
+/// go through TLS. `None`: it failed (logged).
+#[cfg_attr(not(feature = "tls"), allow(unreachable_code, unused_variables))]
+fn open_server<S: Read + Write>(
+    c: &mut Conn<crate::tls::Stream<S>>,
+    cfg: &crate::tls::Config,
+    initial: &[u8],
+) -> Option<()> {
+    match crate::tls::accept(cfg, c.r.get_mut(), initial) {
+        Ok((conn, info)) => {
+            if let Some(w) = &c.sock {
+                let sock = std::mem::replace(&mut *w.borrow_mut(), Box::new(io::sink()));
+                *w.borrow_mut() = Box::new(crate::tls::Writer {
+                    tls: conn.clone(),
+                    sock,
+                });
+            }
+            c.ssl = Some(info);
+            c.tls = Some(conn);
+            Some(())
+        }
+        Err(e) => {
+            c.log.log(&report!(
+                Log,
+                sqlstate::PROTOCOL_VIOLATION,
+                "could not accept SSL connection: %s",
+                e
+            ));
+            None
+        }
+    }
+}
+
 fn fail<S: Read + Write>(c: &mut Conn<S>, e: wire::Error) {
     match e {
-        wire::Error::Comm(e) => log(&e),
+        wire::Error::Comm(e) => c.log.log(&e),
         wire::Error::Report(e) => {
             let _ = c.report(&e);
         }
@@ -402,18 +503,24 @@ fn cancel(shared: &Shared, pid: i32, key: &[u8]) {
         {
             h.flags.cancel.store(true, Ordering::SeqCst);
         }
-        Some(_) => log(&report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "wrong key in cancel request for process %d",
-            pid
-        )),
-        None => log(&report!(
-            Log,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "PID %d in cancel request did not match any process",
-            pid
-        )),
+        Some(_) => shared.logger.log_as(
+            "postmaster",
+            &report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "wrong key in cancel request for process %d",
+                pid
+            ),
+        ),
+        None => shared.logger.log_as(
+            "postmaster",
+            &report!(
+                Log,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "PID %d in cancel request did not match any process",
+                pid
+            ),
+        ),
     }
 }
 
@@ -512,6 +619,8 @@ fn run<S: Read + Write>(
     switches.append(&mut options);
     let options = switches;
     truncate_name(&mut user);
+    c.log
+        .with(|x| x.login = Some((user.clone(), database.clone())));
     truncate_name(&mut database);
 
     // InitProcess (claimed in `serve`): before authentication, so a full
@@ -648,7 +757,7 @@ fn run<S: Read + Write>(
         e.severity = Severity::Fatal;
         return c.report(&e);
     }
-    apply_settings(&mut guc, &catalog, db.oid, role.oid);
+    apply_settings(&mut guc, &catalog, db.oid, role.oid, &c.log);
     // process_shared_preload_libraries / process_session_preload_libraries
     // ponytail: shared_preload_libraries are loaded per session, not in
     // the postmaster (no module here needs shared memory set up first).
@@ -739,6 +848,7 @@ fn run<S: Read + Write>(
         flags,
     );
     sess.sock = c.sock.clone();
+    sess.log = c.log.clone();
     sess.reloads = reloads;
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
@@ -751,6 +861,14 @@ fn run<S: Read + Write>(
         b.state = "idle";
         b.state_change = now;
         b.client = client.map(|a| (a.ip().to_string(), a.port() as i32));
+        b.ssl = c.ssl.as_ref().map(|i| query::pgstat::SslStatus {
+            version: i.version,
+            cipher: i.cipher.clone(),
+            bits: i.bits,
+            client_dn: i.peer.as_ref().map(|p| p.subject.clone()),
+            client_serial: i.peer.as_ref().map(|p| p.serial.clone()),
+            issuer_dn: i.peer.as_ref().map(|p| p.issuer.clone()),
+        });
     });
     // EmitConnectionWarnings
     let md5_warnings = sess.guc.bool("md5_password_warnings");
@@ -796,7 +914,7 @@ fn run<S: Read + Write>(
         != 0
     {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        log(&report!(
+        c.log.log(&report!(
             Log,
             sqlstate::SUCCESSFUL_COMPLETION,
             "connection ready: setup total=%.3f ms, fork=%.3f ms, authentication=%.3f ms",
@@ -807,6 +925,27 @@ fn run<S: Read + Write>(
     }
     let r = command_loop(c, &mut sess);
     sess.end_session();
+    // postgres.c log_disconnections
+    if sess.guc.bool("log_disconnections") {
+        let secs = start.elapsed().as_secs();
+        let (host, port) = client.map_or(("[local]".to_string(), String::new()), |a| {
+            (a.ip().to_string(), a.port().to_string())
+        });
+        c.log.log(&report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "disconnection: session time: %d:%02d:%02d.%03d user=%s database=%s host=%s%s%s",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60,
+            start.elapsed().subsec_millis(),
+            user.as_str(),
+            database.as_str(),
+            host,
+            if port.is_empty() { "" } else { " port=" },
+            port
+        ));
+    }
     // pgstat_shutdown_hook
     sess.query.stats.borrow_mut().report(&shared.stats, true);
     // Abort an open transaction before leaving the session list, so
@@ -889,7 +1028,13 @@ fn startup_switches(s: &str) -> Result<Vec<(String, String)>, PgError> {
 
 /// postinit.c `process_settings`: ALTER DATABASE/ROLE SET values, each
 /// source ranked below the client's options (bad ones are WARNINGs).
-fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: storage::Oid) {
+fn apply_settings(
+    guc: &mut Guc,
+    cat: &CatalogSnapshot,
+    db: storage::Oid,
+    role: storage::Oid,
+    log: &crate::elog::Log,
+) {
     use guc::{Action, Context, Source};
     const SOURCES: [Source; 4] = [
         Source::DatabaseUser,
@@ -907,10 +1052,10 @@ fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: 
                             guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set)
                         });
                     if let Err(e) = r {
-                        log(&e);
+                        log.log(&e);
                     }
                 }
-                (name, None) => log(&report!(
+                (name, None) => log.log(&report!(
                     Warning,
                     sqlstate::SYNTAX_ERROR,
                     "could not parse setting for parameter \"%s\"",
@@ -1017,7 +1162,8 @@ fn wait_for_message<S: Read + Write>(
     let Some(rx) = c.wake_rx.as_ref().map(|r| r.as_raw_fd()) else {
         return Ok(None);
     };
-    if !c.r.buffer().is_empty() && !fired() {
+    let decrypted = c.tls.as_ref().is_some_and(crate::tls::pending);
+    if (!c.r.buffer().is_empty() || decrypted) && !fired() {
         return Ok(None);
     }
     loop {
@@ -1103,6 +1249,48 @@ fn report_active(sess: &Session, q: &str) {
     });
 }
 
+/// The statement errors are logged with (`debug_query_string`) and the
+/// `%i` display.
+fn set_log_query(log: &crate::elog::Log, q: &str) {
+    log.with(|x| {
+        x.query = Some(q.to_string());
+        // ps display: the first word of the command, like a command tag
+        // ponytail: not the real tag (CREATE TABLE shows CREATE)
+        x.ps = q.split_whitespace().next().unwrap_or("").to_uppercase();
+    });
+}
+
+/// What the log shows of the session: the settings that may be changed
+/// per session, the application name and the transaction ids.
+pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
+    let g = &sess.guc;
+    let xid = sess.xact.tx().ok().and_then(|t| t.top_xid_if_any());
+    let idle = sess.xact.status() == wire::TransactionStatus::Idle;
+    sess.log.with(|x| {
+        x.app = g.str("application_name").to_string();
+        x.verbosity = Some(crate::elog::verbosity_of(g));
+        x.min_error_statement = Some(crate::elog::severity_of(
+            g.enum_str("log_min_error_statement"),
+        ));
+        x.min_messages = Some(g.str("log_min_messages").to_string());
+        x.xid = xid.unwrap_or(0);
+        // ponytail: a virtual transaction id per command outside a transaction block
+        let lx = x.vxid.map_or(0, |v| v.1);
+        x.vxid = Some((
+            sess.query.proc_number,
+            if (idle && new_command) || lx == 0 {
+                lx + 1
+            } else {
+                lx
+            },
+        ));
+    });
+    // the start of a transaction decides whether it is sampled
+    if idle && new_command {
+        sess.log.sample_xact(g.real("log_transaction_sample_rate"));
+    }
+}
+
 /// `pgstat_report_activity(STATE_IDLE...)` before ReadyForQuery.
 fn report_idle(sess: &Session, status: wire::TransactionStatus) {
     let now = types::datetime::current_timestamp();
@@ -1147,6 +1335,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             c.flush()?;
             send_ready = false;
         }
+        c.log.with(|x| x.query = None);
         if let Some(e) = wait_for_message(c, sess, idle.take())? {
             return c.report(&e);
         }
@@ -1178,6 +1367,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 return Ok(());
             }
         };
+        refresh_log(sess, true);
         // postgres.c (6): ConfigReloadPending
         let reloads = sess.shared.reloads.load(Ordering::SeqCst);
         if sess.reloads != reloads {
@@ -1224,10 +1414,18 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
                 F::Query(q) => {
                     report_active(sess, &String::from_utf8_lossy(&q));
+                    let sql = String::from_utf8_lossy(&q).into_owned();
+                    set_log_query(&sess.log, &sql);
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
-                    sess.simple_query(out, &mut c.r, &q)
+                    let t0 = Instant::now();
+                    let logged = crate::stmtlog::statement(sess, &sql);
+                    let r = sess.simple_query(out, &mut c.r, &q);
+                    if r.is_ok() {
+                        crate::stmtlog::duration(sess, t0, logged, Kind::Statement(&sql));
+                    }
+                    r
                 }
                 F::FunctionCall {
                     oid,
@@ -1242,26 +1440,59 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     name,
                     query,
                     param_types,
-                } => sess.parse_message(out, name, &query, param_types),
+                } => {
+                    let (t0, sql) = (Instant::now(), String::from_utf8_lossy(&query).into_owned());
+                    set_log_query(&sess.log, &sql);
+                    let stmt = String::from_utf8_lossy(&name).into_owned();
+                    let r = sess.parse_message(out, name, &query, param_types);
+                    if r.is_ok() {
+                        crate::stmtlog::duration(sess, t0, false, Kind::Parse(&stmt, &sql));
+                    }
+                    r
+                }
                 F::Bind {
                     portal,
                     statement,
                     param_formats,
                     params,
                     result_formats,
-                } => sess.bind_message(
-                    out,
-                    portal,
-                    &statement,
-                    &param_formats,
-                    &params,
-                    result_formats,
-                ),
+                } => {
+                    let t0 = Instant::now();
+                    let (pn, sn) = (
+                        String::from_utf8_lossy(&portal).into_owned(),
+                        String::from_utf8_lossy(&statement).into_owned(),
+                    );
+                    let sql = sess.prepared(&statement).map(|p| p.sql.to_string());
+                    let r = sess.bind_message(
+                        out,
+                        portal,
+                        &statement,
+                        &param_formats,
+                        &params,
+                        result_formats,
+                    );
+                    if let (Ok(()), Ok(sql)) = (&r, &sql) {
+                        let max = sess.guc.int("log_parameter_max_length");
+                        let p = crate::stmtlog::param_string(&params, &param_formats, max);
+                        sess.log.set_portal(&pn, &sn, p);
+                        crate::stmtlog::duration(sess, t0, false, Kind::Bind(&sn, &pn, sql));
+                    }
+                    r
+                }
                 F::Describe(t, name) => sess.describe_message(out, t, &name),
                 F::Execute { portal, max_rows } => {
                     let q = sess.portal_query(&portal);
                     report_active(sess, &q);
-                    sess.execute_message(out, &mut c.r, &portal, max_rows)
+                    set_log_query(&sess.log, &q);
+                    let t0 = Instant::now();
+                    let pn = String::from_utf8_lossy(&portal).into_owned();
+                    let sn = sess.log.portal_params(&pn).map_or(String::new(), |p| p.0);
+                    let logged = crate::stmtlog::execute(sess, &sn, &pn, &q);
+                    let r = sess.execute_message(out, &mut c.r, &portal, max_rows);
+                    if r.is_ok() {
+                        crate::stmtlog::duration(sess, t0, logged, Kind::Execute(&sn, &pn, &q));
+                    }
+                    r
                 }
                 // Closing something that doesn't exist is not an error.
                 F::Close(t, name) => {

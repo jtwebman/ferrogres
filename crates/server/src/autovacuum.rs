@@ -15,7 +15,7 @@
 //! cleanup, and the configuration is read once at start
 //! (there is no reload).
 
-use crate::session::{Registered, Session, encoding_name, log, panic_error};
+use crate::session::{Registered, Session, encoding_name, panic_error};
 use crate::{Flags, Handle, Shared};
 use catalog::{CatalogSnapshot, PgClass};
 use errors::{Msg, PgError, Severity, args};
@@ -424,7 +424,7 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
             crate::crash(shared, "autovacuum worker", pid);
         }
         e.severity = Severity::Log;
-        log(&e);
+        shared.logger.log_as("autovacuum worker", &e);
     };
     let catalog = match shared.catalogs().get(db, dbname) {
         Ok(c) => c,
@@ -486,6 +486,10 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         flags.clone(),
     );
     sess.query.autovacuum = true;
+    sess.log.with(|c| {
+        c.backend = "autovacuum worker";
+        c.pid = pid;
+    });
     let tables = tables_to_process(shared, db, &catalog);
     let (mut did_vacuum, mut concurrent) = (false, false);
     let mut out = Vec::new();
@@ -716,7 +720,7 @@ fn run_table(
             });
         }
         e.severity = Severity::Error;
-        log(&e);
+        sess.log.log(&e);
     }
 }
 

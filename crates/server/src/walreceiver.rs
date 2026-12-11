@@ -11,7 +11,6 @@
 //! it polls its socket every 100 ms.
 
 use crate::Shared;
-use crate::session::log;
 use errors::{PgError, Severity, report, sqlstate};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -72,6 +71,7 @@ pub fn refuse_connection(shared: &Shared) -> Option<PgError> {
 
 /// The startup thread: replay until promotion or shutdown.
 pub fn startup(shared: Arc<Shared>) {
+    let log = |e: &PgError| shared.logger.log_as("startup", e);
     let cluster = shared.cluster();
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "startup");
@@ -86,23 +86,19 @@ pub fn startup(shared: Arc<Shared>) {
     match r {
         Ok(Outcome::Promoted(_)) => {
             shared.catalogs().invalidate_all();
-            log(&msg(
-                "database system is ready to accept connections",
-                vec![],
-            ));
+            crate::log_msg(&shared, "database system is ready to accept connections");
         }
         Ok(Outcome::Stopped) => {}
         Err(mut e) => {
             e.severity = Severity::Fatal;
             log(&e);
-            log(&msg(
+            let pm = |e: &PgError| shared.logger.log_as("postmaster", e);
+            pm(&msg(
                 "startup process (PID %d) exited with exit code %d",
                 errors::args![pid, 1],
             ));
-            log(&msg(
-                "aborting startup due to startup process failure",
-                vec![],
-            ));
+            crate::log_msg(&shared, "aborting startup due to startup process failure");
+            shared.logger.flush();
             std::process::exit(1);
         }
     }
@@ -150,10 +146,13 @@ impl Startup {
             // KeepFileRestoredFromArchive
             let mode = crate::pgarch::mode(&self.shared.guc());
             storage::xlogarchive::received(&c.smgr, name, mode);
-            log(&msg(
-                "restored log file \"%s\" from archive",
-                errors::args![name.to_string()],
-            ));
+            self.shared.logger.log_as(
+                "startup",
+                &msg(
+                    "restored log file \"%s\" from archive",
+                    errors::args![name.to_string()],
+                ),
+            );
             return true;
         }
         self.restore_failed = Some((name.to_string(), Instant::now()));
@@ -172,7 +171,9 @@ impl Hooks for Startup {
             // CheckForStandbyTrigger
             if rec.promote.load(Ordering::SeqCst) || c.smgr.file_exists(standby::PROMOTE_SIGNAL) {
                 rec.promote.store(true, Ordering::SeqCst);
-                log(&msg("received promote request", vec![]));
+                self.shared
+                    .logger
+                    .log_as("startup", &msg("received promote request", vec![]));
                 return false;
             }
             let seg_size = u32::from_le_bytes(c.control.raw[240..244].try_into().unwrap()) as u64;
@@ -266,15 +267,18 @@ impl Hooks for Startup {
     }
 
     fn consistent(&mut self, lsn: Lsn) {
-        log(&msg(
-            "consistent recovery state reached at %X/%08X",
-            errors::args![hi(lsn), lo(lsn)],
-        ));
+        self.shared.logger.log_as(
+            "startup",
+            &msg(
+                "consistent recovery state reached at %X/%08X",
+                errors::args![hi(lsn), lo(lsn)],
+            ),
+        );
         if self.shared.guc().bool("hot_standby") {
-            log(&msg(
+            crate::log_msg(
+                &self.shared,
                 "database system is ready to accept read-only connections",
-                vec![],
-            ));
+            );
         }
     }
 }
@@ -294,6 +298,7 @@ fn be64(b: &[u8], at: usize) -> u64 {
 /// `WalReceiverMain`: stream from `start` (a segment start) on timeline
 /// `tli` until the connection breaks or recovery ends.
 fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
+    let log = |e: &PgError| shared.logger.log_as("walreceiver", e);
     let c = shared.cluster();
     let rec = &c.recovery;
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);

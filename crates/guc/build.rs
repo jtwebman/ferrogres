@@ -106,6 +106,16 @@ fn main() {
             })
             .collect()
     };
+    // Ferrogres defaults (DEVIATIONS.md, plan.md "Post-quantum only"): TLS
+    // 1.3 with the hybrid ML-KEM groups our provider has.
+    for e in entries.iter_mut() {
+        let boot = match e["name"].as_str() {
+            "ssl_groups" => "\"X25519MLKEM768:SecP256r1MLKEM768\"",
+            "ssl_min_protocol_version" => "PG_TLS1_3_VERSION",
+            _ => continue,
+        };
+        e.insert("boot_val".into(), boot.into());
+    }
     let mut out = String::new();
     let mut opts_done = HashMap::new();
     let mut defs = String::new();

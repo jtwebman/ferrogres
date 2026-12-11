@@ -226,7 +226,16 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
                 }
                 None => r[14] = Some(Datum::from_i32(-1)),
             }
-            r[18] = Some(Datum::from_bool(false));
+            r[18] = Some(Datum::from_bool(b.ssl.is_some()));
+            if let Some(ssl) = &b.ssl {
+                r[19] = t(ssl.version);
+                r[20] = t(&ssl.cipher);
+                r[21] = Some(Datum::from_i32(ssl.bits));
+                r[22] = ssl.client_dn.as_deref().and_then(t);
+                r[23] = (ssl.client_serial.as_deref())
+                    .and_then(|v| types::numeric_in(v, -1).ok().map(Datum::from_bytes));
+                r[24] = ssl.issuer_dn.as_deref().and_then(t);
+            }
             r[25] = Some(Datum::from_bool(false));
             r[27] = Some(Datum::from_bool(false));
             r[28] = Some(Datum::from_bool(false));
