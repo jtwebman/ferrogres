@@ -212,3 +212,19 @@ explain (verbose, costs off)
 update vv set b = b + 1;
 update vv set b = b + 1;
 select * from loctv order by 1;
+-- P1-340j: check option of a row routed into a foreign partition: checked on the row the remote returns
+create function wco_trig() returns trigger as $$begin new.a := new.a + 10; return new; end$$ language plpgsql;
+create table wco_loc (a int, b int);
+create trigger wco_trig before insert or update on wco_loc for each row execute procedure wco_trig();
+create foreign table wco_ft (a int, b int) server loopback options (table_name 'wco_loc');
+create table wco_parent (a int, b int) partition by range(a);
+alter table wco_parent attach partition wco_ft for values from (0) to (100);
+create view wco_v as select * from wco_parent where a < b with check option;
+explain (verbose, costs off) insert into wco_v values (0, 5);
+insert into wco_v values (0, 5);
+insert into wco_v values (0, 15);
+alter server loopback options (add batch_size '10');
+explain (verbose, costs off) insert into wco_v values (0, 15), (0, 5);
+insert into wco_v values (0, 15), (0, 5);
+alter server loopback options (drop batch_size);
+select * from wco_loc order by 1, 2;
