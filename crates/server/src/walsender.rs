@@ -137,7 +137,7 @@ pub(crate) struct Sender {
 impl Drop for Sender {
     fn drop(&mut self) {
         self.cluster.wal_wakeup().unregister(self.pid);
-        self.cluster.slots.cleanup(self.pid);
+        self.cluster.slots.cleanup(&self.cluster.smgr, self.pid);
         self.cluster.walsnds.remove(self.pid);
         self.shared.stats.remove_backend(self.pid);
     }

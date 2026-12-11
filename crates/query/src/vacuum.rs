@@ -671,7 +671,8 @@ fn exec_vacuum_inner(
                     };
                     let base = cur.as_ref().unwrap_or(cat);
                     if target != 0
-                        && let Some(n) = crate::cluster::vacuum_full(ctx, base, target, notices)?
+                        && let Some(n) =
+                            crate::cluster::vacuum_full(ctx, base, target, o.verbose, notices)?
                     {
                         cur = Some(n);
                     }

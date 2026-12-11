@@ -652,7 +652,10 @@ impl Drop for Registered<'_> {
         self.0.sessions.lock().unwrap().remove(&self.1);
         self.0.stats.remove_backend(self.1);
         // ReplicationSlotCleanup: temporary slots go with the session
-        self.0.cluster().slots.cleanup(self.1);
+        {
+            let c = self.0.cluster();
+            c.slots.cleanup(&c.smgr, self.1)
+        };
     }
 }
 

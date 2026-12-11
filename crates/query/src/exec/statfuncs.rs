@@ -314,7 +314,7 @@ fn progress_info(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let cmd = match name.to_ascii_lowercase().as_str() {
         "vacuum" => P::Vacuum,
         "analyze" => P::Analyze,
-        "cluster" => P::Cluster,
+        "repack" => P::Repack,
         "create index" => P::CreateIndex,
         "basebackup" => P::Basebackup,
         "copy" => P::Copy,

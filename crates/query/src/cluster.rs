@@ -31,6 +31,26 @@ use storage::nbtree::scan::BtScan;
 use storage::{Oid, heapam};
 
 const BTREE_AM_OID: Oid = 403;
+
+// matches src/include/commands/progress.h PROGRESS_REPACK_*
+const P_COMMAND: usize = 0;
+pub(crate) const P_PHASE: usize = 1;
+const P_INDEX_RELID: usize = 2;
+const P_TUPLES_SCANNED: usize = 3;
+pub(crate) const P_TUPLES_INSERTED: usize = 4;
+pub(crate) const P_TUPLES_UPDATED: usize = 5;
+pub(crate) const P_TUPLES_DELETED: usize = 6;
+const P_TOTAL_HEAP_BLKS: usize = 7;
+const P_HEAP_BLKS_SCANNED: usize = 8;
+const P_INDEX_REBUILD_COUNT: usize = 9;
+const PHASE_SEQ_SCAN_HEAP: i64 = 1;
+const PHASE_INDEX_SCAN_HEAP: i64 = 2;
+const PHASE_SORT_TUPLES: i64 = 3;
+const PHASE_WRITE_NEW_HEAP: i64 = 4;
+pub(crate) const PHASE_CATCH_UP: i64 = 5;
+const PHASE_SWAP_REL_FILES: i64 = 6;
+const PHASE_REBUILD_INDEX: i64 = 7;
+const PHASE_FINAL_CLEANUP: i64 = 8;
 pub(crate) const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,7 +269,7 @@ fn cluster_rel(
     relid: Oid,
     index: Oid,
     recheck: Recheck,
-    concurrent: bool,
+    (concurrent, verbose): (bool, bool),
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     // cluster_rel / vacuum_rel: the rewrite shuts out readers and writers
@@ -342,8 +362,25 @@ fn cluster_rel(
     // cluster_rel: index expressions run as the owner in a
     // security-restricted operation
     // matches src/backend/commands/cluster.c cluster_rel
+    let prog = crate::pgstat::Progress::start(
+        &ctx.session.stats_hub,
+        ctx.session.backend_pid,
+        crate::pgstat::ProgressCommand::Repack,
+        relid,
+    );
+    // RepackCommand
+    prog.set(
+        P_COMMAND,
+        match cmd {
+            Cmd::Cluster => 1,
+            Cmd::Repack => 2,
+            Cmd::VacuumFull => 3,
+        },
+    );
+    prog.set(P_INDEX_RELID, index.into());
     let (ctx, _restricted) = ctx.restricted_as(rel.relowner);
-    rebuild_relation(&ctx, cat, relid, index, ident).map(Some)
+    let notices = verbose.then_some(notices);
+    rebuild_relation(&ctx, cat, relid, index, ident, &prog, notices).map(Some)
 }
 
 /// A tuple of the old heap: to copy, with its column values, or dead.
@@ -353,7 +390,7 @@ enum Scanned {
 }
 
 /// heapam_relation_copy_for_cluster's `HeapTupleSatisfiesVacuum` test of
-/// `t`: whether it's dead.
+/// `t`: whether it's dead, and whether it counts as recently dead.
 // matches src/backend/access/heap/heapam_handler.c heapam_relation_copy_for_cluster
 fn is_dead(
     x: &storage::Transaction,
@@ -361,13 +398,14 @@ fn is_dead(
     oldest_xmin: storage::TransactionId,
     catalog: bool,
     relname: &str,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     use storage::heap::{self, VacStatus};
     let c = x.cluster();
     let st = storage::rewriteheap::satisfies_vacuum(x, t, oldest_xmin)?;
     Ok(match st {
-        VacStatus::Dead => true,
-        VacStatus::Live | VacStatus::RecentlyDead => false,
+        VacStatus::Dead => (true, false),
+        VacStatus::Live => (false, false),
+        VacStatus::RecentlyDead => (false, true),
         VacStatus::InsertInProgress => {
             if !catalog && !x.is_current(t.xmin) {
                 x.notice(report!(
@@ -377,7 +415,7 @@ fn is_dead(
                     relname
                 ));
             }
-            false
+            (false, false)
         }
         VacStatus::DeleteInProgress => {
             if !catalog && !x.is_current(heap::update_xid(t, c)?) {
@@ -388,7 +426,7 @@ fn is_dead(
                     relname
                 ));
             }
-            false
+            (false, true)
         }
     })
 }
@@ -404,7 +442,8 @@ fn read_rows(
     index: Oid,
     oldest_xmin: storage::TransactionId,
     hist: Option<&storage::logical::HistoricSnapshot>,
-) -> Result<Vec<Scanned>> {
+    prog: &crate::pgstat::Progress,
+) -> Result<(Vec<Scanned>, f64)> {
     let x = ctx.xact;
     let c = x.cluster();
     let loc = cat.locator(c, relid)?;
@@ -413,12 +452,19 @@ fn read_rows(
     let relname = cat.rel(relid).map_or("", |r| r.relname.as_str());
     // IsSystemRelation
     let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
+    let recently_dead = std::cell::Cell::new(0.0);
     let scanned = |mut t: storage::HeapTuple| -> Result<Scanned> {
         // REPACK (CONCURRENTLY): the rows of its snapshot (the others come
         // through decoding)
         let dead = match hist {
             Some(h) => !storage::heap::satisfies_historic(&t, loc, h, c)?,
-            None => is_dead(x, &mut t, oldest_xmin, catalog, relname)?,
+            None => {
+                let (dead, recent) = is_dead(x, &mut t, oldest_xmin, catalog, relname)?;
+                if recent {
+                    recently_dead.set(recently_dead.get() + 1.0);
+                }
+                dead
+            }
         };
         if dead {
             return Ok(Scanned::Dead(t));
@@ -436,11 +482,7 @@ fn read_rows(
     // off (the cost comparison itself isn't modelled). A catalog's rows
     // are sorted on the index's key columns (the same order; also right
     // for folders whose catalog indexes predate P2-4c).
-    let use_sort = index != 0
-        && (catalog
-            || !(ctx.guc.guc().get("enable_indexscan"))
-                .and_then(|v| crate::utility::guc_bool(&v))
-                .unwrap_or(true));
+    let use_sort = index != 0 && (catalog || !index_scans_on(ctx));
     // An expression index: a heap scan sorted on the key values, which the
     // sort computes once per row (copytup_cluster); a plain index is walked.
     let infos = if index == 0 || catalog {
@@ -450,7 +492,9 @@ fn read_rows(
     };
     let expr = infos.iter().find(|i| i.oid == index && !i.exprs.is_empty());
     let mut out = Vec::new();
+    let mut live = 0;
     if index != 0 && !use_sort && expr.is_none() {
+        prog.set(P_PHASE, PHASE_INDEX_SCAN_HEAP);
         // an index scan with SnapshotAny: every member of each HOT chain
         let bt = crate::partsupport::btree(cat, c, index)?;
         for r in BtScan::new(c, &bt, Vec::new(), false) {
@@ -462,18 +506,40 @@ fn read_rows(
                 Ok(false)
             })?;
             for t in chain {
-                out.push(scanned(t)?);
+                let s = scanned(t)?;
+                live += matches!(s, Scanned::Live(..)) as i64;
+                out.push(s);
+            }
+            if live % 1000 == 0 {
+                prog.set(P_TUPLES_SCANNED, live);
             }
         }
-        return Ok(out);
+        prog.set(P_TUPLES_SCANNED, live);
+        return Ok((out, recently_dead.get()));
     }
+    prog.set(P_PHASE, PHASE_SEQ_SCAN_HEAP);
+    let nblocks = c.nblocks(loc)?;
+    prog.set(P_TOTAL_HEAP_BLKS, nblocks.into());
+    let mut blk = None;
     for t in storage::HeapScan::shared(c.clone(), loc)? {
         crate::indexcmds::ctx_check_cancel(ctx)?;
-        out.push(scanned(t?)?);
+        let s = scanned(t?)?;
+        if let Scanned::Live(t, _) | Scanned::Dead(t) = &s
+            && blk != Some(t.tid.0)
+        {
+            blk = Some(t.tid.0);
+            prog.set(P_HEAP_BLKS_SCANNED, (t.tid.0 + 1).into());
+            prog.set(P_TUPLES_SCANNED, live);
+        }
+        live += matches!(s, Scanned::Live(..)) as i64;
+        out.push(s);
     }
+    prog.set(P_HEAP_BLKS_SCANNED, nblocks.into());
+    prog.set(P_TUPLES_SCANNED, live);
     if index == 0 {
-        return Ok(out);
+        return Ok((out, recently_dead.get()));
     }
+    prog.set(P_PHASE, PHASE_SORT_TUPLES);
     let (mut dead, live): (Vec<_>, Vec<_>) =
         (out.into_iter()).partition(|s| matches!(s, Scanned::Dead(_)));
     let live: Vec<(storage::HeapTuple, Row)> = (live.into_iter())
@@ -506,7 +572,8 @@ fn read_rows(
             return Err(e);
         }
         dead.extend(keyed.into_iter().map(|(_, t, r)| Scanned::Live(t, r)));
-        return Ok(dead);
+        prog.set(P_PHASE, PHASE_WRITE_NEW_HEAP);
+        return Ok((dead, recently_dead.get()));
     }
     let bt = crate::partsupport::btree(cat, c, index)?;
     let ind = cat.index(index).unwrap();
@@ -551,18 +618,29 @@ fn read_rows(
         let n = r.pop().flatten().map_or(0, |d| d.as_i64()) as usize;
         dead.push(Scanned::Live(tups[n].take().unwrap(), r));
     }
-    Ok(dead)
+    prog.set(P_PHASE, PHASE_WRITE_NEW_HEAP);
+    Ok((dead, recently_dead.get()))
+}
+
+/// `enable_indexscan`: plan_cluster_use_sort's choice (no cost model).
+fn index_scans_on(ctx: &QueryCtx) -> bool {
+    (ctx.guc.guc().get("enable_indexscan"))
+        .and_then(|v| crate::utility::guc_bool(&v))
+        .unwrap_or(true)
 }
 
 /// `rebuild_relation`: mark the index, copy the rows into a new file,
 /// rebuild the indexes. `ident`: REPACK (CONCURRENTLY) by this replica
-/// identity index (`rebuild_relation_finish_concurrent`).
+/// identity index (`rebuild_relation_finish_concurrent`). `verbose`:
+/// where VERBOSE's INFO messages go.
 fn rebuild_relation(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
     index: Oid,
     ident: Option<Oid>,
+    prog: &crate::pgstat::Progress,
+    mut verbose: Option<&mut Vec<PgError>>,
 ) -> Result<CatalogSnapshot> {
     let x = ctx.xact;
     // the decoding starts before this transaction has an xid
@@ -581,7 +659,44 @@ fn rebuild_relation(
     };
     let k = cutoffs(ctx, cat, relid)?;
     let hist = conc.as_ref().map(|c| &c.1);
-    let rows = read_rows(ctx, cat, relid, index, k.oldest_xmin, hist)?;
+    // copy_table_data's "Log what we're doing"
+    let started = std::time::Instant::now();
+    let rel = cat.rel(relid).unwrap();
+    let nsp = (cat.namespace(rel.relnamespace)).map_or(String::new(), |n| n.nspname.clone());
+    let relname = rel.relname.clone();
+    if let Some(n) = verbose.as_deref_mut() {
+        let ok = sqlstate::SUCCESSFUL_COMPLETION;
+        n.push(match cat.rel(index) {
+            Some(_) if !index_scans_on(ctx) => report!(
+                Info,
+                ok,
+                "repacking \"%s.%s\" using sequential scan and sort",
+                &nsp,
+                &relname
+            ),
+            Some(ix) => report!(
+                Info,
+                ok,
+                "repacking \"%s.%s\" using index scan on \"%s\"",
+                &nsp,
+                &relname,
+                &ix.relname
+            ),
+            None => report!(
+                Info,
+                ok,
+                "repacking \"%s.%s\" in physical order",
+                &nsp,
+                &relname
+            ),
+        });
+    }
+    let old_pages = x.cluster().nblocks(cat.locator(x.cluster(), relid)?)?;
+    let (rows, recently_dead) = read_rows(ctx, cat, relid, index, k.oldest_xmin, hist, prog)?;
+    let removable = rows
+        .iter()
+        .filter(|s| matches!(s, Scanned::Dead(_)))
+        .count() as f64;
     let (st, mut cur) = match conc {
         // heap_insert_for_repack: the rows get this transaction's xid
         Some(_) => cat.rewrite_table(x, relid)?,
@@ -616,6 +731,9 @@ fn rebuild_relation(
                     }
                 }
                 heapam::insert_bulk(x, st.new, &desc, &r, &mut bi)?;
+                if num_tuples % 1000 == 0 {
+                    prog.set(P_TUPLES_INSERTED, num_tuples);
+                }
             }
         }
     } else {
@@ -625,6 +743,9 @@ fn rebuild_relation(
                 Scanned::Live(t, r) => {
                     num_tuples += 1;
                     rw.tuple(t, r)?;
+                    if num_tuples % 1000 == 0 {
+                        prog.set(P_TUPLES_INSERTED, num_tuples);
+                    }
                 }
                 Scanned::Dead(t) => {
                     rw.dead_tuple(t);
@@ -632,6 +753,32 @@ fn rebuild_relation(
             }
         }
         rw.end()?;
+    }
+    prog.set(P_TUPLES_INSERTED, num_tuples);
+    // copy_table_data's "Log what we did"
+    if let Some(n) = verbose {
+        let ok = sqlstate::SUCCESSFUL_COMPLETION;
+        let secs = started.elapsed().as_millis() / 10;
+        let usage = errors::Msg {
+            id: "CPU: user: %d.%02d s, system: %d.%02d s, elapsed: %d.%02d s",
+            args: errors::args![0, 0, 0, 0, (secs / 100) as i32, (secs % 100) as i32],
+        };
+        n.push(
+            report!(
+                Info,
+                ok,
+                "\"%s.%s\": found %.0f removable, %.0f nonremovable row versions in %u pages",
+                &nsp,
+                &relname,
+                removable,
+                num_tuples as f64,
+                old_pages
+            )
+            .detail(
+                "%.0f dead row versions cannot be removed yet.\n%s.",
+                errors::args![recently_dead, usage],
+            ),
+        );
     }
     x.command_counter_increment()?;
     crate::tablecmds::note_created(ctx, relid)?;
@@ -649,7 +796,12 @@ fn rebuild_relation(
         cur = n;
         x.command_counter_increment()?;
     }
-    // finish_heap_swap's reindex_relation
+    // finish_heap_swap's reindex_relation (build_new_indexes when
+    // concurrent: the swap comes after the catch-up)
+    if conc.is_none() {
+        prog.set(P_PHASE, PHASE_SWAP_REL_FILES);
+    }
+    prog.set(P_PHASE, PHASE_REBUILD_INDEX);
     let mut ixs: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     ixs.sort_unstable();
     for ix in ixs {
@@ -669,20 +821,33 @@ fn rebuild_relation(
             }
             r => r?,
         };
+        prog.add(P_INDEX_REBUILD_COUNT, 1);
     }
     if let Some((dec, _)) = conc.as_mut() {
         // rebuild_relation_finish_concurrent: catch up once, then again
         // with the table shut, for good
-        dec.catch_up(ctx, orig, &cur)?;
+        dec.catch_up(ctx, orig, &cur, prog)?;
         crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         let toast = orig.rel(relid).map_or(0, |r| r.reltoastrelid);
         if toast != 0 {
             crate::lockcmds::lock_rel(ctx, toast, storage::lmgr::ACCESS_EXCLUSIVE)?;
         }
-        dec.catch_up(ctx, orig, &cur)?;
+        dec.catch_up(ctx, orig, &cur, prog)?;
+        // TransferPredicateLocksToHeapRelation of the table and its
+        // indexes now that nobody reads them: SIREAD locks taken during
+        // the copy are on the old files (rewrite_table moved the earlier
+        // ones)
+        let c = x.cluster();
+        let new = cur.locator(c, relid)?;
+        let old_ixs = orig.indexes_of(relid).map(|i| i.indexrelid);
+        for r in std::iter::once(relid).chain(old_ixs) {
+            storage::predicate::transfer_to_heap(c, &orig.locator(c, r)?, &new);
+        }
+        prog.set(P_PHASE, PHASE_SWAP_REL_FILES);
         cur = cur.set_relrewrite(x, relid, 0)?;
         x.command_counter_increment()?;
     }
+    prog.set(P_PHASE, PHASE_FINAL_CLEANUP);
     Ok(cur)
 }
 
@@ -730,6 +895,7 @@ pub(crate) fn vacuum_full(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
+    verbose: bool,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     cluster_rel(
@@ -739,7 +905,7 @@ pub(crate) fn vacuum_full(
         relid,
         0,
         Recheck::default(),
-        false,
+        (false, verbose),
         notices,
     )
 }
@@ -766,11 +932,11 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         warnings: Default::default(),
         opened: Default::default(),
     };
-    let (mut analyze, mut concurrently) = (false, false);
+    let (mut analyze, mut concurrently, mut verbose) = (false, false, false);
     for p in &s.params {
         match p.defname.as_str() {
             "verbose" => {
-                crate::copy::def_bool(p)?;
+                verbose = crate::copy::def_bool(p)?;
             }
             "analyze" | "analyse" => {
                 if cmd != Cmd::Repack {
@@ -867,7 +1033,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 relid,
                 index,
                 Recheck::default(),
-                concurrently,
+                (concurrently, verbose),
                 &mut notices,
             )?;
             if analyze {
@@ -1004,7 +1170,16 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         if !matches!(r.relkind, b'r' | b'm') {
             continue;
         }
-        if let Some(n) = cluster_rel(ctx, base, cmd, table, index, recheck, false, &mut notices)? {
+        if let Some(n) = cluster_rel(
+            ctx,
+            base,
+            cmd,
+            table,
+            index,
+            recheck,
+            (false, verbose),
+            &mut notices,
+        )? {
             cur = Some(n);
         }
     }
