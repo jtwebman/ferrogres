@@ -299,6 +299,15 @@ impl Xact {
         Ok(snap)
     }
 
+    /// `RestoreTransactionSnapshot`: `s` becomes the transaction's
+    /// snapshot (REPEATABLE READ keeps it).
+    pub fn import_snapshot(&mut self, s: Snapshot) -> Result<(), PgError> {
+        let tx = self.tx.as_ref().ok_or_else(no_tx)?;
+        tx.import_snapshot(&s);
+        self.snapshot = Some(s);
+        Ok(())
+    }
+
     /// `FirstSnapshotSet`.
     pub fn snapshot_set(&self) -> bool {
         self.snapshot.is_some()

@@ -1,10 +1,10 @@
 //! Subscriptions (src/backend/commands/subscriptioncmds.c,
 //! catalog/pg_subscription.c, replication/libpqwalreceiver
 //! `libpqrcv_check_conninfo`): CREATE/ALTER/DROP SUBSCRIPTION with their
-//! option checks, ALTER ... RENAME / OWNER TO. There is no replication
-//! worker and no libpq client: anything that would connect to the publisher
-//! (refreshing, creating or dropping slots) fails the way an unreachable
-//! publisher does. Rows are written by `catalog::publication`.
+//! option checks, ALTER ... RENAME / OWNER TO. The publisher is reached
+//! through [`crate::walrcv`] (refreshing, creating, altering and dropping
+//! slots); the server's logical replication workers do the rest. Rows are
+//! written by `catalog::publication`.
 
 use crate::QueryCtx;
 use crate::analyze::Cx;
@@ -521,13 +521,13 @@ fn check_conninfo(conninfo: &str, must_use_password: bool) -> Result<()> {
     Ok(())
 }
 
-/// `walrcv_connect`: there is no libpq here, so this checks what libpq and
-/// the walreceiver check before connecting and then fails like an
-/// unreachable publisher: the error message of libpq (`Err` inside).
+/// `walrcv_connect`: the connection, or libpq's error message (`Err`
+/// inside).
 fn walrcv_connect(
     conninfo: &str,
     must_use_password: bool,
-) -> Result<std::result::Result<std::convert::Infallible, String>> {
+    appname: &str,
+) -> Result<std::result::Result<pgclient::Conn, String>> {
     check_conninfo(conninfo, must_use_password)?;
     let opts = conninfo_parse(conninfo).unwrap_or_default();
     // libpqsrv_check_proxy_conninfo
@@ -547,25 +547,96 @@ fn walrcv_connect(
     {
         return Ok(Err(format!("invalid port number: \"{p}\"")));
     }
-    let port = port.filter(|p| !p.is_empty()).unwrap_or("5432");
-    Ok(Err(format!(
-        "connection to server on socket \"/tmp/.s.PGSQL.{port}\" failed: No such file or directory\n\tIs the server running locally and accepting connections on that socket?"
-    )))
+    crate::walrcv::connect(conninfo, appname, must_use_password)
 }
 
-/// `ereport(ERROR, ... could not connect to the publisher ...)` after a
-/// failed [`walrcv_connect`].
-fn connect_error(sub: &str, conninfo: &str, must_use_password: bool) -> PgError {
-    match walrcv_connect(conninfo, must_use_password) {
-        Err(e) => e,
-        Ok(Err(msg)) => error!(
+/// [`walrcv_connect`] or `ereport(ERROR, ... could not connect to the
+/// publisher ...)`.
+fn publisher(sub: &str, conninfo: &str, must_use_password: bool) -> Result<pgclient::Conn> {
+    match walrcv_connect(conninfo, must_use_password, sub)? {
+        Ok(c) => Ok(c),
+        Err(msg) => Err(error!(
             sqlstate::CONNECTION_FAILURE,
             "subscription \"%s\" could not connect to the publisher: %s",
             sub,
             msg.as_str()
-        ),
-        Ok(Ok(never)) => match never {},
+        )),
     }
+}
+
+/// The local table a published one is replicated into
+/// (`RangeVarGetRelid` + `CheckSubscriptionTargetRel`).
+fn target_rel(cat: &CatalogSnapshot, nsp: &str, rel: &str) -> Result<Oid> {
+    let r = (cat.namespace_by_name(nsp)).and_then(|n| cat.rel_by_name(rel, n.oid));
+    let Some(r) = r else {
+        return Err(error!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"%s.%s\" does not exist", nsp, rel
+        ));
+    };
+    if !matches!(r.relkind, b'r' | b'p') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot use relation \"%s.%s\" as logical replication target", nsp, rel
+        ));
+    }
+    Ok(r.oid)
+}
+
+/// `AlterSubscription_refresh` (and CREATE's table list): new published
+/// tables get a state (`i` to copy, else `r`), ones no longer published
+/// lose theirs.
+fn refresh(
+    x: &storage::Transaction,
+    mut snap: CatalogSnapshot,
+    subid: Oid,
+    pubs: &[String],
+    copy_data: bool,
+    conn: &mut pgclient::Conn,
+) -> Result<CatalogSnapshot> {
+    let mut keep = Vec::new();
+    for (nsp, rel) in crate::walrcv::fetch_relation_list(conn, pubs)? {
+        let relid = target_rel(&snap, &nsp, &rel)?;
+        keep.push(relid);
+        let have =
+            (snap.rows.subscription_rel.iter()).any(|r| r.srsubid == subid && r.srrelid == relid);
+        if !have {
+            let state = if copy_data { b'i' } else { b'r' };
+            snap = snap.sub_rel_set(x, subid, relid, state, None)?;
+        }
+    }
+    let gone: Vec<Oid> = (snap.rows.subscription_rel.iter())
+        .filter(|r| r.srsubid == subid && !keep.contains(&r.srrelid))
+        .map(|r| r.srrelid)
+        .collect();
+    for relid in gone {
+        snap = snap.sub_rel_delete(x, subid, relid)?;
+    }
+    Ok(snap)
+}
+
+/// `CheckPubDeadTupleRetention`.
+fn check_pub_dead_tuple_retention(conn: &mut pgclient::Conn) -> Result<()> {
+    if conn.server_version() < 190000 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot enable retain_dead_tuples if the publisher is running a version earlier than PostgreSQL 19"
+        ));
+    }
+    let r = crate::walrcv::exec(conn, "SELECT pg_is_in_recovery()").map_err(|e| {
+        error!(
+            sqlstate::CONNECTION_FAILURE,
+            "could not obtain recovery progress from the publisher: %s",
+            e.as_str()
+        )
+    })?;
+    if r.value(0, 0) == Some("t") {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot enable retain_dead_tuples if the publisher is in recovery"
+        ));
+    }
+    Ok(())
 }
 
 // --- foreign servers --------------------------------------------------------------------------
@@ -976,14 +1047,51 @@ fn create_subscription(
         publications: s.publication.clone(),
         origin: o.origin.clone(),
     };
-    let (_, snap) = cat.sub_insert(ctx.xact, &new)?;
+    let (subid, mut snap) = cat.sub_insert(ctx.xact, &new)?;
+    // ReplicationOriginNameForLogicalRep
+    crate::exec::originfuncs::create(&snap, ctx.xact, &format!("pg_{subid}"))?;
     if o.connect {
         let c = conninfo.unwrap();
-        return Err(connect_error(
+        let mut conn = publisher(
             &s.subname,
             &c,
             o.passwordrequired && !cat.is_superuser(owner),
-        ));
+        )?;
+        notices.extend(crate::walrcv::check_publications(
+            &mut conn,
+            &s.publication,
+        )?);
+        if o.retaindeadtuples {
+            check_pub_dead_tuple_retention(&mut conn)?;
+        }
+        snap = refresh(
+            ctx.xact,
+            snap,
+            subid,
+            &s.publication,
+            o.copy_data,
+            &mut conn,
+        )?;
+        if o.create_slot {
+            let slot = o.slot_name.clone().unwrap_or_default();
+            crate::walrcv::create_slot(&mut conn, &slot, false, o.failover, "nothing").map_err(
+                |e| {
+                    error!(
+                        sqlstate::PROTOCOL_VIOLATION,
+                        "could not create replication slot \"%s\": %s",
+                        slot.as_str(),
+                        e.as_str()
+                    )
+                },
+            )?;
+            notices.push(PgError::new(
+                errors::Severity::Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "created replication slot \"%s\" on publisher",
+                args![slot.as_str()],
+            ));
+        }
+        return Ok(snap);
     }
     notices.push(
         warning(
@@ -1103,6 +1211,8 @@ fn alter_subscription(
     let mut new_conninfo: Option<String> = None;
     let mut check_pub_rdt = false;
     let mut update_slot = false;
+    // AlterSubscription_refresh: (publications, copy_data, validate them)
+    let mut do_refresh: Option<(Vec<String>, bool, Vec<String>)> = None;
     let mut retain_dead_tuples = sub.subretaindeadtuples;
     // the update, applied at the end
     let mut edits: Vec<Edit> = Vec::new();
@@ -1329,12 +1439,12 @@ fn alter_subscription(
                         ),
                     });
                 }
-                // AlterSubscription_refresh needs the publisher
-                return Err(connect_error(
-                    &sub.subname,
-                    orig_conninfo.as_deref().unwrap_or_default(),
-                    must_use_password,
-                ));
+                // only the publications the user named are validated
+                let validate = match s.kind {
+                    A::DropPublication => vec![],
+                    _ => s.publication.clone(),
+                };
+                do_refresh = Some((publist.clone(), o.copy_data, validate));
             }
         }
         A::RefreshPublication => {
@@ -1355,11 +1465,7 @@ fn alter_subscription(
                     vec![],
                 ));
             }
-            return Err(connect_error(
-                &sub.subname,
-                orig_conninfo.as_deref().unwrap_or_default(),
-                must_use_password,
-            ));
+            do_refresh = Some((sub.subpublications.clone(), o.copy_data, vec![]));
         }
         A::RefreshSequences => {
             if !sub.subenabled {
@@ -1369,10 +1475,15 @@ fn alter_subscription(
                     "ALTER SUBSCRIPTION ... REFRESH SEQUENCES"
                 ));
             }
-            return Err(connect_error(
+            // ponytail: no sequence synchronization
+            publisher(
                 &sub.subname,
                 orig_conninfo.as_deref().unwrap_or_default(),
                 must_use_password,
+            )?;
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not supported yet", "ALTER SUBSCRIPTION ... REFRESH SEQUENCES"
             ));
         }
         A::Skip => {
@@ -1380,11 +1491,19 @@ fn alter_subscription(
             edits.push(Box::new(move |e| e.lsn(lsn)));
         }
     }
-    let cur = cat.sub_update(ctx.xact, id, |e| {
+    let mut cur = cat.sub_update(ctx.xact, id, |e| {
         for f in &edits {
             f(e);
         }
     })?;
+    if let Some((pubs, copy_data, validate)) = do_refresh {
+        let c = orig_conninfo.as_deref().unwrap_or_default();
+        let mut conn = publisher(&sub.subname, c, must_use_password)?;
+        if !validate.is_empty() {
+            notices.extend(crate::walrcv::check_publications(&mut conn, &validate)?);
+        }
+        cur = refresh(ctx.xact, cur, id, &pubs, copy_data, &mut conn)?;
+    }
     // the connection for modifying the slot or checking the publisher
     if update_slot || check_pub_rdt {
         let c = new_conninfo
@@ -1392,7 +1511,33 @@ fn alter_subscription(
             .or(orig_conninfo.as_deref())
             .map(str::to_string)
             .map_or_else(|| subscription_conninfo(cat, &sub), Ok)?;
-        return Err(connect_error(&sub.subname, &c, must_use_password));
+        let mut conn = publisher(&sub.subname, &c, must_use_password)?;
+        if check_pub_rdt {
+            check_pub_dead_tuple_retention(&mut conn)?;
+        }
+        if update_slot && let Some(slot) = &sub.subslotname {
+            // libpqrcv_alter_slot
+            let mut opts = Vec::new();
+            if o.is(FAILOVER) {
+                opts.push(format!("FAILOVER {}", o.failover));
+            }
+            if o.is(TWOPHASE_COMMIT) && !o.twophase {
+                opts.push("TWO_PHASE false".to_string());
+            }
+            let sql = format!(
+                "ALTER_REPLICATION_SLOT {} ( {} )",
+                crate::walrcv::quote_ident(slot),
+                opts.join(", ")
+            );
+            crate::walrcv::exec(&mut conn, &sql).map_err(|e| {
+                error!(
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "could not alter replication slot \"%s\": %s",
+                    slot.as_str(),
+                    e.as_str()
+                )
+            })?;
+        }
     }
     Ok(Some(cur))
 }
@@ -1425,6 +1570,18 @@ fn drop_subscription(
         ));
     }
     let must_use_password = !cat.is_superuser(sub.subowner) && sub.subpasswordrequired;
+    // the workers stop first; the lock keeps the launcher from starting new
+    // ones before this commits
+    let x = ctx.xact;
+    x.lock_object(
+        0,
+        PG_SUBSCRIPTION,
+        sub.oid,
+        storage::lmgr::ACCESS_EXCLUSIVE,
+        false,
+    )?;
+    (x.cluster().repworkers).stop(sub.oid, std::time::Duration::from_secs(60));
+    crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}", sub.oid), true)?;
     // with a slot (or tablesync slots) the publisher must be reached
     if let Some(slot) = &sub.subslotname {
         // construct_subserver_conninfo: a lost USAGE is reported as the error
@@ -1444,9 +1601,33 @@ fn drop_subscription(
             } else {
                 sub.subconninfo.clone().unwrap_or_default()
             };
-            match walrcv_connect(&c, must_use_password)? {
+            match walrcv_connect(&c, must_use_password, &d.subname)? {
                 Err(msg) => msg,
-                Ok(never) => match never {},
+                Ok(mut conn) => {
+                    // ReplicationSlotDropAtPubNode
+                    let sql = format!(
+                        "DROP_REPLICATION_SLOT {} WAIT",
+                        crate::walrcv::quote_ident(slot)
+                    );
+                    if let Err(e) = crate::walrcv::exec(&mut conn, &sql) {
+                        return Err(error!(
+                            sqlstate::CONNECTION_FAILURE,
+                            "could not drop replication slot \"%s\" on publisher: %s",
+                            slot.as_str(),
+                            e.as_str()
+                        ));
+                    }
+                    notices.push(PgError::new(
+                        errors::Severity::Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "dropped replication slot \"%s\" on publisher",
+                        args![slot.as_str()],
+                    ));
+                    let plan = DropPlan {
+                        objects: vec![((PG_SUBSCRIPTION, sub.oid, 0), None, b'n')],
+                    };
+                    return Ok(Some(cat.drop_subscription(ctx.xact, &plan, sub.oid)?));
+                }
             }
         };
         return Err(error!(

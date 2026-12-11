@@ -271,7 +271,7 @@ impl Concurrent {
         loop {
             let (flushed, ..) = c.wal_flush_info()?;
             if me.decode(ctx, flushed, true, &mut |_, _| Ok(()))? {
-                let snap = me.dec.initial_snapshot();
+                let snap = me.dec.initial_historic_snapshot();
                 return Ok((me, snap));
             }
             // SnapBuildWaitSnapshot: through the lock manager, so the

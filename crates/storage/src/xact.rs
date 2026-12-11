@@ -856,6 +856,7 @@ impl Cluster {
         st.oid_count = 0;
         let commit_ts = self.commit_ts.limits();
         let slot_min = self.slots.checkpoint(&self.smgr)?;
+        self.origins.checkpoint(&self.smgr)?;
         self.buffers.with_wal(false, |w, smgr| {
             w.set_multi(multi);
             w.set_oldest_xid(oldest, oldest_db);
@@ -925,6 +926,7 @@ impl Cluster {
             .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
         let commit_ts = self.commit_ts.limits();
         let slot_min = self.slots.checkpoint(&self.smgr)?;
+        self.origins.checkpoint(&self.smgr)?;
         self.buffers.with_wal(true, |w, smgr| {
             w.insert_simple(smgr, &r)?;
             w.set_multi(multi);
@@ -1060,6 +1062,11 @@ pub struct Transaction {
     toast_compression: Cell<u8>,
     /// How the commit waits for its WAL ([`Transaction::set_commit_wait`]).
     commit_wait: Cell<CommitWait>,
+    /// `replorigin_xact_state` ([`Transaction::set_origin`]).
+    pub(crate) origin: Cell<(u16, u64, i64)>,
+    /// [`Transaction::defer_sync_rep`]: the next commit leaves its
+    /// synchronous replication wait (commit end, mode) here.
+    sync_rep_deferred: Cell<Option<Option<(xlog::Lsn, u8)>>>,
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
@@ -1214,6 +1221,8 @@ impl Transaction {
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             commit_wait: Cell::new(CommitWait::default()),
+            origin: Cell::new((0, 0, 0)),
+            sync_rep_deferred: Cell::new(None),
             fillfactors: RefCell::default(),
             repl_idents: RefCell::default(),
             targets: RefCell::default(),
@@ -1330,6 +1339,37 @@ impl Transaction {
     /// `commit_siblings` as of the commit (set before it).
     pub fn set_commit_wait(&self, w: CommitWait) {
         self.commit_wait.set(w);
+    }
+
+    /// `replorigin_xact_state`, set before the commit: the session's
+    /// replication origin (0: none), the remote commit's LSN and time
+    /// (0: unknown). The end record carries them and the origin's
+    /// progress moves to them.
+    pub fn set_origin(&self, origin: (u16, u64, i64)) {
+        self.origin.set(origin);
+    }
+
+    /// The next commit doesn't wait for synchronous replication itself:
+    /// [`Transaction::finish_sync_rep`] does, once the caller let go of
+    /// what others need meanwhile (the catalogs a commit publishes, which
+    /// a logical walsender reads to send that very commit). The deviation:
+    /// others see the commit before the standbys confirm it.
+    pub fn defer_sync_rep(&self) {
+        self.sync_rep_deferred.set(Some(None));
+    }
+
+    /// The wait [`Transaction::defer_sync_rep`] put off, if the commit
+    /// had one.
+    pub fn finish_sync_rep(&self) {
+        if let Some(Some((lsn, mode))) = self.sync_rep_deferred.take() {
+            self.sync_rep_wait(lsn, mode);
+        }
+    }
+
+    /// What [`Transaction::set_origin`] set (the session's origin from
+    /// the start).
+    pub fn origin(&self) -> (u16, u64, i64) {
+        self.origin.get()
     }
 
     pub fn default_toast_compression(&self) -> u8 {
@@ -1764,6 +1804,20 @@ impl Transaction {
     /// the caller decides when to take a new one.
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot_data(true)
+    }
+
+    /// `RestoreTransactionSnapshot`: take `s` as the transaction's
+    /// snapshot, our xmin held at its xmin.
+    pub fn import_snapshot(&self, s: &Snapshot) {
+        let mut st = self.cluster.transam.lock();
+        st.xmins.retain(|e| e.0 != self.lock_owner);
+        st.visible_mxacts.retain(|e| e.0 != self.lock_owner);
+        st.xmin_serial += 1;
+        let serial = st.xmin_serial;
+        st.xmins
+            .push((self.lock_owner, s.xmin, serial, self.db.get()));
+        let m = self.cluster.multixact.counters().next;
+        st.visible_mxacts.push((self.lock_owner, m));
     }
 
     /// A snapshot that doesn't set our xmin: for the utility statements
@@ -2225,13 +2279,26 @@ impl Transaction {
             if c.slots.logical_info_active() && self.db.get() != 0 {
                 add_dbinfo(&mut rec, self.db.get());
             }
+            let origin = self.origin.get();
+            if origin.0 != 0 {
+                add_origin(&mut rec, origin);
+            }
             let mut commit_end = 0;
             let r = pending
                 .and_then(|_| c.log_commit(&rec, commit.then_some((sync, wait))))
                 .and_then(|end| {
                     commit_end = end;
                     if commit {
-                        c.commit_ts.set_tree(&c.smgr, &xids, xact_time(&rec), 0);
+                        let ts = if origin.0 != 0 && origin.2 != 0 {
+                            origin.2
+                        } else {
+                            xact_time(&rec)
+                        };
+                        c.commit_ts.set_tree(&c.smgr, &xids, ts, origin.0);
+                    }
+                    if origin.0 != 0 {
+                        // replorigin_session_advance
+                        c.origins.advance(origin.0, origin.1, end, false);
                     }
                     // matches xact.c RecordTransactionCommit
                     // (TransactionIdAsyncCommitTree)
@@ -2245,7 +2312,10 @@ impl Transaction {
                 && r.is_ok()
                 && let Some(mode) = wait.remote
             {
-                self.sync_rep_wait(commit_end, mode);
+                match self.sync_rep_deferred.get() {
+                    Some(_) => self.sync_rep_deferred.set(Some(Some((commit_end, mode)))),
+                    None => self.sync_rep_wait(commit_end, mode),
+                }
             }
             c.proc_array_end(top, &xids);
             r?;
@@ -2581,6 +2651,22 @@ fn add_dbinfo(rec: &mut Record, db: Oid) {
     m.extend_from_slice(&rec.main[rest..]);
     rec.main = m;
     rec.info |= 0x80;
+}
+
+/// `XACT_XINFO_HAS_ORIGIN` on an [`end_record`] (`xl_xact_origin` last,
+/// the origin in the record's header).
+fn add_origin(rec: &mut Record, (id, lsn, ts): (u16, u64, i64)) {
+    if rec.info & 0x80 == 0 {
+        let mut m = rec.main[..8].to_vec();
+        m.u32(0);
+        m.extend_from_slice(&rec.main[8..]);
+        rec.main = m;
+        rec.info |= 0x80;
+    }
+    let xinfo = u32::from_le_bytes(rec.main[8..12].try_into().unwrap()) | 1 << 5;
+    rec.main[8..12].copy_from_slice(&xinfo.to_le_bytes());
+    rec.main.u64(lsn).u64(ts as u64);
+    rec.origin = id;
 }
 
 impl Drop for Transaction {

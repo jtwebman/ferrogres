@@ -65,6 +65,8 @@ pub struct Rec {
     pub xid: u32,
     pub blocks: Vec<Block>,
     pub main: Vec<u8>,
+    /// `XLogRecGetOrigin` (0: none).
+    pub origin: u16,
 }
 
 impl Rec {
@@ -415,6 +417,7 @@ pub(crate) fn decode(rec: &[u8], lsn: Lsn, end: Lsn) -> Option<Rec> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut lens: Vec<(usize, usize)> = Vec::new(); // (image, data) per block
     let mut main_len = 0;
+    let mut origin = 0;
     let mut datatotal = 0;
     let mut last_rel: Option<RelFileLocator> = None;
     while rec.len() - p > datatotal {
@@ -431,7 +434,7 @@ pub(crate) fn decode(rec: &[u8], lsn: Lsn, end: Lsn) -> Option<Rec> {
                 break;
             }
             253 => {
-                get(&mut p, 2)?; // XLR_BLOCK_ID_ORIGIN
+                origin = u16_at(get(&mut p, 2)?, 0); // XLR_BLOCK_ID_ORIGIN
             }
             252 => {
                 get(&mut p, 4)?; // XLR_BLOCK_ID_TOPLEVEL_XID
@@ -533,6 +536,7 @@ pub(crate) fn decode(rec: &[u8], lsn: Lsn, end: Lsn) -> Option<Rec> {
         xid: u32_at(rec, 4),
         blocks,
         main,
+        origin,
     })
 }
 

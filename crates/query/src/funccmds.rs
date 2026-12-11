@@ -979,6 +979,54 @@ impl ext::Cx for ExtCx<'_, '_> {
         }
     }
 
+    fn published(&self, names: &[String], relid: Oid) -> ext::Result<ext::decoding::Published> {
+        self.ctx(self.lookup(|io| crate::exec::logicalrep::published(io.cat, names, relid)))
+    }
+
+    fn row_filter(
+        &self,
+        relid: Oid,
+        filters: &[String],
+        row: &[ext::decoding::Value],
+    ) -> ext::Result<bool> {
+        self.ctx(self.lookup(|io| crate::exec::logicalrep::row_filter(io, relid, filters, row)))
+    }
+
+    fn decoding_relation(&self, relid: Oid) -> ext::Result<ext::decoding::Relation> {
+        self.ctx(self.lookup(|io| {
+            crate::exec::logicalfuncs::relation(io.cat, relid).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not open relation with OID %u", relid
+                )
+            })
+        }))
+    }
+
+    fn origin_name(&self, id: u16) -> ext::Result<Option<String>> {
+        self.ctx(self.lookup(|io| {
+            let env = io.env.ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
+            })?;
+            Ok((io.cat.replication_origins(env.xact)?.into_iter())
+                .find(|o| o.0 == id as u32)
+                .map(|o| o.1))
+        }))
+    }
+
+    fn type_send(&self, typ: Oid, d: &ext::Datum) -> ext::Result<Option<Vec<u8>>> {
+        let d = ext::host::host_datum(d.clone());
+        self.ctx(self.lookup(|io| {
+            if io.cat.typ(typ).is_none_or(|t| t.typsend == 0) {
+                return Ok(None);
+            }
+            crate::copy::bin_send(io, typ, &d).map(Some)
+        }))
+    }
+
     fn type_output(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
         let d = ext::host::host_datum(d.clone());
         self.ctx(self.lookup(|io| crate::exec::typeio::output(io, typ, &d)))
@@ -1167,6 +1215,8 @@ impl ext::Cx for ExtCx<'_, '_> {
             })?;
             Ok(ext::lang::TypeInfo {
                 name: t.typname.clone(),
+                namespace: (cat.namespace(t.typnamespace))
+                    .map_or(String::new(), |n| n.nspname.clone()),
                 typtype: t.typtype,
                 len: t.typlen,
                 byval: t.typbyval,

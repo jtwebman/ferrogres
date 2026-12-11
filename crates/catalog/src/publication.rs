@@ -13,7 +13,7 @@ use crate::rows::make_array;
 use crate::tablecmds::swap_in;
 use crate::{
     CatalogSnapshot, DropPlan, PgPublication, PgPublicationNamespace, PgPublicationRel,
-    PgSubscription,
+    PgSubscription, PgSubscriptionRel,
 };
 use errors::Result;
 use storage::{Oid, Transaction};
@@ -446,6 +446,52 @@ impl CatalogSnapshot {
             self.update::<PgSubscription>(x, |r| r.oid == id, |_, e| edit(&mut SubEd { e }))?;
         let mut rows = self.rows.clone();
         swap_in(&mut rows.subscription, new, |r| r.oid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `AddSubscriptionRelState` / `UpdateSubscriptionRelState`.
+    pub fn sub_rel_set(
+        &self,
+        x: &Transaction,
+        subid: Oid,
+        relid: Oid,
+        state: u8,
+        lsn: Option<i64>,
+    ) -> Result<CatalogSnapshot> {
+        let is = |r: &PgSubscriptionRel| r.srsubid == subid && r.srrelid == relid;
+        let mut rows = self.rows.clone();
+        if self.rows.subscription_rel.iter().any(is) {
+            let new = self.update::<PgSubscriptionRel>(x, is, |_, e| {
+                e.set("srsubstate", ch(state));
+                e.set("srsublsn", lsn.map(Datum::from_i64));
+            })?;
+            swap_in(&mut rows.subscription_rel, new, |r| (r.srsubid, r.srrelid));
+        } else {
+            let w = Writer { snap: self, x };
+            rows.subscription_rel.push(w.insert_row(vec![
+                ("srsubid", oid(subid)),
+                ("srrelid", oid(relid)),
+                ("srsubstate", ch(state)),
+                ("srsublsn", lsn.map(Datum::from_i64)),
+            ])?);
+        }
+        x.command_counter_increment()?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `RemoveSubscriptionRel` of one relation.
+    pub fn sub_rel_delete(
+        &self,
+        x: &Transaction,
+        subid: Oid,
+        relid: Oid,
+    ) -> Result<CatalogSnapshot> {
+        self.delete_where(x, PG_SUBSCRIPTION_REL, 2, |v| {
+            o(v, 0) == subid && o(v, 1) == relid
+        })?;
+        let mut rows = self.rows.clone();
+        (rows.subscription_rel).retain(|r| !(r.srsubid == subid && r.srrelid == relid));
+        x.command_counter_increment()?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

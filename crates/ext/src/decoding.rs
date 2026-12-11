@@ -38,6 +38,12 @@ pub struct Column {
     pub typ: Oid,
     pub typmod: i32,
     pub dropped: bool,
+    /// Part of the replica identity (every column with `REPLICA IDENTITY
+    /// FULL`; `RelationGetIdentityKeyBitmap`).
+    pub key: bool,
+    /// `attgenerated`: 0, `s` stored or `v` virtual.
+    pub generated: u8,
+    pub attnum: i16,
 }
 
 /// The relation a change is for, as the catalogs were then.
@@ -49,6 +55,32 @@ pub struct Relation {
     /// `relrewrite`'s name, for the transient heap of a table rewrite.
     pub rewrite_of: Option<String>,
     pub columns: Vec<Column>,
+    /// `relkind` (`r`, or `p` for a partitioned table in a TRUNCATE).
+    pub kind: u8,
+    pub is_partition: bool,
+    /// `relreplident`: `d`, `n`, `f` or `i`.
+    pub replident: u8,
+}
+
+/// What a client's publications publish of a relation (pgoutput.c
+/// `get_rel_sync_entry`: `pg_publication`, `pg_publication_rel`,
+/// `pg_publication_namespace`, partition ancestors).
+#[derive(Clone, Debug, Default)]
+pub struct Published {
+    pub insert: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub truncate: bool,
+    /// The relation changes go out as: the topmost published ancestor of a
+    /// partition with `publish_via_partition_root`, else the relation.
+    pub publish_as: Oid,
+    /// Row filters (`prqual`s, OR-ed) for INSERT, UPDATE and DELETE:
+    /// empty for no filter.
+    pub filters: [Vec<String>; 3],
+    /// The column list (attnums of `publish_as`), if any.
+    pub columns: Option<Vec<i16>>,
+    /// `publish_generated_columns = stored`.
+    pub stored_gencols: bool,
 }
 
 /// One column's value in a decoded row.
@@ -82,6 +114,11 @@ pub enum Change<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Txn {
     pub xid: u32,
+    /// `final_lsn`: the commit record's start.
+    pub commit_lsn: u64,
+    /// `origin_id` (0: local) and `origin_lsn` of the commit.
+    pub origin_id: u16,
+    pub origin_lsn: u64,
     /// `commit_time` (a timestamptz).
     pub commit_time: i64,
     pub first_lsn: u64,
@@ -138,6 +175,12 @@ pub trait OutputPlugin: Send + Sync {
 
 /// A decoding session's plugin state and callbacks.
 pub trait Decoder {
+    /// `filter_by_origin_cb`: `true` skips what came from replication
+    /// origin `origin` (non-zero): its transactions entirely, and its
+    /// non-transactional messages.
+    fn filter_by_origin(&mut self, _origin: u16) -> bool {
+        false
+    }
     /// `begin_cb`.
     fn begin(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()>;
     /// `change_cb`.

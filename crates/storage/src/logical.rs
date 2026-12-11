@@ -65,6 +65,7 @@ pub fn log_message(
         x.top_xid_if_any().unwrap_or(0)
     };
     let mut r = Record::new(RM_LOGICALMSG_ID, 0, xid);
+    r.origin = x.origin().0;
     // xl_logical_message: dbId, transactional (+ padding), prefix_size,
     // message_size, then the prefix with its NUL and the message
     (r.main)
@@ -182,6 +183,9 @@ pub struct Txn {
     pub commit_lsn: Lsn,
     pub end_lsn: Lsn,
     pub commit_time: i64,
+    /// The commit's replication origin (0: local) and `origin_lsn`.
+    pub origin_id: u16,
+    pub origin_lsn: Lsn,
     /// The changes in memory (the others are in `spilled`).
     changes: Vec<Queued>,
     pub tuplecids: HashMap<TupleKey, (CommandId, CommandId)>,
@@ -617,6 +621,8 @@ pub enum Event {
     Message {
         lsn: Lsn,
         xid: TransactionId,
+        /// The record's replication origin (0: local).
+        origin: u16,
         prefix: String,
         content: Vec<u8>,
     },
@@ -768,6 +774,29 @@ impl Decoder {
         self.builder.serialize()
     }
 
+    /// `SnapBuildInitialSnapshot`: an MVCC snapshot that sees exactly the
+    /// transactions that committed before the consistent point (later ones
+    /// are decoded): `(xmin, xmax, xip)`.
+    pub fn initial_snapshot(&self) -> (TransactionId, TransactionId, Vec<TransactionId>) {
+        let b = &self.builder;
+        let mut xmax = b.xmin;
+        for &(x, _) in &b.committed {
+            if !precedes(x, xmax) {
+                xmax = x.wrapping_add(1).max(3);
+            }
+        }
+        let committed: HashSet<TransactionId> = b.committed.iter().map(|c| c.0).collect();
+        let mut xip = Vec::new();
+        let mut x = b.xmin;
+        while precedes(x, xmax) {
+            if !committed.contains(&x) {
+                xip.push(x);
+            }
+            x = x.wrapping_add(1).max(3);
+        }
+        (b.xmin, xmax, xip)
+    }
+
     /// The catalog horizon decoding from here needs.
     pub fn catalog_xmin(&self) -> TransactionId {
         self.builder.xmin
@@ -802,7 +831,7 @@ impl Decoder {
     /// `SnapBuildInitialSnapshot`: once consistent, what committed before
     /// the record just processed (REPACK (CONCURRENTLY) copies the table
     /// as of then; later commits are decoded).
-    pub fn initial_snapshot(&self) -> HistoricSnapshot {
+    pub fn initial_historic_snapshot(&self) -> HistoricSnapshot {
         let b = &self.builder;
         HistoricSnapshot {
             xmin: b.xmin,
@@ -976,6 +1005,7 @@ impl Decoder {
             txn.commit_lsn = r.lsn;
             txn.end_lsn = r.end;
             txn.commit_time = e.ts;
+            (txn.origin_id, txn.origin_lsn) = (e.origin.0, e.origin.1);
             if txn.first_lsn == 0 {
                 txn.first_lsn = r.lsn;
             }
@@ -1211,6 +1241,7 @@ impl Decoder {
             ev.push(Event::Message {
                 lsn: r.lsn,
                 xid: r.xid,
+                origin: r.origin,
                 prefix,
                 content,
             });

@@ -160,6 +160,19 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .and_then(|d| cx.io.cat.rel(d.as_oid()))
                 .map(|r| Datum::from_bool(is_publishable_class(r))))
         }),
+        // matches utils/adt/misc.c pg_get_replica_identity_index
+        "pg_get_replica_identity_index" => Native::Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some(r) = a[0].as_ref().and_then(|d| cat.rel(d.as_oid())) else {
+                return Ok(None);
+            };
+            let idx = cat.indexes_of(r.oid).find(|i| match r.relreplident {
+                b'd' => i.indisprimary,
+                b'i' => i.indisreplident,
+                _ => false,
+            });
+            Ok(idx.map(|i| Datum::from_oid(i.indexrelid)))
+        }),
         _ => return None,
     })
 }

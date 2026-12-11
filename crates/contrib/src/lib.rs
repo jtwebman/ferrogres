@@ -36,6 +36,7 @@ mod pg_surgery;
 mod pg_trgm;
 mod pg_visibility;
 mod pgcrypto;
+mod pgoutput;
 mod pgstattuple;
 mod postgres_fdw;
 #[cfg(any(test, feature = "testpl"))]
@@ -94,6 +95,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     spi::REFINT,
     lo::LIBRARY,
     tablefunc::LIBRARY,
+    pgoutput::LIBRARY,
     test_decoding::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]
     regress::LIBRARY,

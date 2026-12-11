@@ -13230,6 +13230,143 @@ fn logical_decoding_pg_recvlogical() {
     assert!(grew < 64 * 1024, "server grew by {grew} kB while decoding");
 }
 
+/// Logical replication from `publ` to `sub` (both started with
+/// wal_level = logical): initial sync of two tables (one with a row filter
+/// and a column list), then INSERT/UPDATE/DELETE (one UPDATE leaving the
+/// filter, one entering it) and TRUNCATE; the subscriber's rows at each step.
+fn logical_rep_scenario(publ: &Server, sub: &Server) -> String {
+    let wait_applied = || {
+        let at = publ.psql(&["-At", "-c", "select pg_current_wal_lsn()"]);
+        poll_until(
+            publ,
+            &format!(
+                "select bool_and(confirmed_flush_lsn >= '{}') from pg_replication_slots where slot_name = 's'",
+                at.trim()
+            ),
+            "t\n",
+        );
+    };
+    let rows = || {
+        sub.psql(&[
+            "-c",
+            "select * from t order by id",
+            "-c",
+            "select * from r order by id",
+        ])
+    };
+    let mut out = publ.psql(&[
+        "-c",
+        "create table t (id int primary key, v text)",
+        "-c",
+        "create table r (id int primary key, a int, b text, c text)",
+        "-c",
+        "insert into t values (1, 'one'), (2, 'two')",
+        "-c",
+        "insert into r values (1, 1, 'b1', 'c1'), (2, 2, 'b2', 'c2'), (4, 4, 'b4', 'c4')",
+        "-c",
+        "create publication p for table t, r (id, a, b) where (id % 2 = 0)",
+    ]);
+    out += &sub.psql(&[
+        "-c",
+        "create table t (id int primary key, v text)",
+        "-c",
+        "create table r (id int primary key, a int, b text, c text default 'sub')",
+        "-c",
+        &format!(
+            "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p",
+            publ.dir.display(),
+            publ.port
+        ),
+    ]);
+    poll_until(
+        sub,
+        "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+        "0\n",
+    );
+    out += &rows();
+    out += &publ.psql(&[
+        "-c",
+        "insert into t values (3, 'three')",
+        "-c",
+        "update t set v = 'uno' where id = 1",
+        "-c",
+        "delete from t where id = 2",
+        "-c",
+        "insert into r values (5, 5, 'no', 'x'), (6, 6, 'yes', 'x')",
+        "-c",
+        "update r set b = 'b4!' where id = 4",
+        "-c",
+        "update r set id = 3 where id = 2",
+        "-c",
+        "update r set id = 8 where id = 1",
+        "-c",
+        "begin; insert into t values (4, 'four'); delete from r where id = 6; commit",
+    ]);
+    wait_applied();
+    out += &rows();
+    out += &publ.psql(&["-c", "truncate t", "-c", "insert into t values (9, 'nine')"]);
+    wait_applied();
+    out += &rows();
+    out += &sub.psql(&["-c", "drop subscription s"]);
+    out += &publ.psql(&["-At", "-c", "select count(*) from pg_replication_slots"]);
+    out
+}
+
+/// Two servers with wal_level = logical: `pub_stock`/`sub_stock` pick stock
+/// or ours for the publisher and the subscriber.
+fn logical_pair(bin: &Path, pub_stock: bool, sub_stock: bool) -> (Server, Server) {
+    let mut p = Server::start(bin, pub_stock, next_tag());
+    let mut s = Server::start(bin, sub_stock, next_tag());
+    for (sv, stock) in [(&mut p, pub_stock), (&mut s, sub_stock)] {
+        stop(bin, sv);
+        let conf = sv.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = logical\nmax_replication_slots = 10\nmax_wal_senders = 10\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(bin, sv, stock);
+    }
+    (p, s)
+}
+
+/// P9-6c: a stock subscriber of our publisher (pgoutput, tablesync's
+/// CREATE_REPLICATION_SLOT ... SNAPSHOT 'use' + COPY, apply) ends up with
+/// the same rows as a stock subscriber of a stock publisher.
+#[test]
+fn logical_replication_stock_subscriber() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (sp, ss) = logical_pair(&bin, true, true);
+    let want = logical_rep_scenario(&sp, &ss);
+    drop((sp, ss));
+    let (op, ss) = logical_pair(&bin, false, true);
+    let got = logical_rep_scenario(&op, &ss);
+    assert!(want.contains(" 9 | nine"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P9-6c: our subscriber (launcher, apply worker, table sync) of a stock
+/// publisher and of ours ends up with what a stock subscriber has.
+#[test]
+fn logical_replication_our_subscriber() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (sp, ss) = logical_pair(&bin, true, true);
+    let want = logical_rep_scenario(&sp, &ss);
+    drop((sp, ss));
+    assert!(want.contains(" 9 | nine"), "{want}");
+    let (sp, os) = logical_pair(&bin, true, false);
+    let got = logical_rep_scenario(&sp, &os);
+    assert!(want == got, "stock publisher: {}", first_diff(&want, &got));
+    drop((sp, os));
+    let (op, os) = logical_pair(&bin, false, false);
+    let got = logical_rep_scenario(&op, &os);
+    assert!(want == got, "our publisher: {}", first_diff(&want, &got));
+}
+
 /// FNV-1a, to compare big outputs.
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| {

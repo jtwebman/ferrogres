@@ -317,6 +317,8 @@ pub struct Transform {
 pub struct TypeInfo {
     /// `typname`.
     pub name: String,
+    /// `typnamespace`'s name.
+    pub namespace: String,
     /// `typtype`: `b` base, `c` composite, `d` domain, `e` enum, `p`
     /// pseudo, `r` range, `m` multirange.
     pub typtype: u8,

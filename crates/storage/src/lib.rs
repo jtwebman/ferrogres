@@ -76,6 +76,7 @@ pub mod localbuf;
 pub mod logical;
 pub mod multixact;
 pub mod nbtree;
+pub mod origin;
 pub mod page;
 pub mod predicate;
 pub mod relmap;
@@ -172,6 +173,9 @@ pub struct ClusterState {
     pub(crate) twophase: twophase::TwoPhase,
     /// Replication slots ([`slot`]), loaded by [`Cluster::startup`].
     pub slots: slot::Slots,
+    /// Replication origins' progress ([`origin`]), loaded by [`Cluster::startup`].
+    pub origins: origin::Origins,
+    pub repworkers: origin::RepWorkers,
     /// The walsenders ([`slot::WalSnds`]).
     pub walsnds: slot::WalSnds,
     pub syncrep: syncrep::SyncRep,
@@ -277,6 +281,8 @@ impl Cluster {
                 predicate: Default::default(),
                 twophase: Default::default(),
                 slots: Default::default(),
+                origins: Default::default(),
+                repworkers: Default::default(),
                 walsnds: Default::default(),
                 syncrep: Default::default(),
                 recovery: Default::default(),
@@ -387,6 +393,7 @@ impl Cluster {
         let st = std::sync::Arc::get_mut(&mut c.st).expect("not shared yet");
         st.buffers.wal_settings = wal;
         st.slots = slot::Slots::load(&st.smgr)?;
+        st.origins = origin::Origins::load(&st.smgr)?;
         match redo {
             Some((pool, last)) => {
                 c.buffers.adopt(pool);

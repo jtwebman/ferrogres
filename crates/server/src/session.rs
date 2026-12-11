@@ -625,7 +625,7 @@ impl Drop for Child<'_> {
 }
 
 /// Gives the proc number back however the thread ends (`ProcKill`).
-struct ProcSlot<'a>(&'a Shared, u32);
+pub(crate) struct ProcSlot<'a>(pub &'a Shared, pub u32);
 
 impl Drop for ProcSlot<'_> {
     fn drop(&mut self) {
@@ -654,8 +654,10 @@ impl Drop for Registered<'_> {
         // ReplicationSlotCleanup: temporary slots go with the session
         {
             let c = self.0.cluster();
-            c.slots.cleanup(&c.smgr, self.1)
-        };
+            c.slots.cleanup(&c.smgr, self.1);
+            // ReplicationOriginExitCleanup
+            c.origins.release_all(self.1);
+        }
     }
 }
 

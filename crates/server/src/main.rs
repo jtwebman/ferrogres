@@ -14,6 +14,7 @@ mod cli;
 mod clientenc;
 mod dbcommands;
 mod elog;
+mod logrep;
 mod peer;
 mod pgarch;
 mod repl_gram;
@@ -325,6 +326,24 @@ impl Catalogs {
     /// [`Catalogs::commit`] with the commit done by `commit` on `tx`
     /// (which stays, as COMMIT in a procedure restarts it).
     pub fn commit_as(
+        &self,
+        tx: &storage::Transaction,
+        commit: impl FnOnce() -> storage::Result<()>,
+        db: Oid,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        shared: bool,
+    ) -> Result<(), PgError> {
+        // a catalog change waits for synchronous replication after the
+        // catalogs are published and unlocked
+        if ddl.is_some() || shared {
+            tx.defer_sync_rep();
+        }
+        let r = self.commit_locked(tx, commit, db, ddl, shared);
+        tx.finish_sync_rep();
+        r
+    }
+
+    fn commit_locked(
         &self,
         tx: &storage::Transaction,
         commit: impl FnOnce() -> storage::Result<()>,
@@ -677,6 +696,10 @@ fn start(
     {
         let shared = shared.clone();
         spawn_session(move || autovacuum::launcher(shared));
+    }
+    {
+        let shared = shared.clone();
+        spawn_session(move || logrep::launcher(shared));
     }
     // the startup process of a standby / archive recovery
     if shared.cluster().in_recovery() {

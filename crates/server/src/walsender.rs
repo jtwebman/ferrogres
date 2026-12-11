@@ -654,7 +654,12 @@ fn exec_command<S: Read + Write>(
             let r = start_logical(c, s, sess, &slot, start, &options);
             s.cluster.slots.release(&slot, s.pid);
             s.cluster.walsnds.update(s.pid, |w| w.state = "startup");
-            return r;
+            match r? {
+                Flow::Exit => return Ok(Flow::Exit),
+                Flow::Continue => {}
+            }
+            // "dupe, but necessary per libpqrcv_endstreaming"
+            "START_REPLICATION"
         }
         Command::StartReplication {
             slot,
@@ -671,6 +676,7 @@ fn exec_command<S: Read + Write>(
                         "cannot use a logical replication slot for physical replication"
                     ));
                 }
+                log_acquired(c, s, false, n);
             }
             let r = start_replication(c, s, slot.as_deref(), start, timeline);
             if let Some(n) = &slot {
@@ -817,13 +823,38 @@ fn create_logical<S: Read + Write>(
             ));
         }
         "export" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'export')")),
-        "use" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')")),
+        "use" => {
+            let what = "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')";
+            let fail = |m: &'static str| {
+                Err(errors::PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::INTERNAL_ERROR,
+                    m,
+                    errors::args![what],
+                ))
+            };
+            if sess.guc.enum_str("transaction_isolation") != "repeatable read" {
+                return fail("%s must be called in REPEATABLE READ isolation mode transaction");
+            }
+            if !sess.guc.bool("transaction_read_only") {
+                return fail("%s must be called in a read-only transaction");
+            }
+            if sess.xact.snapshot_set() {
+                return fail("%s must be called before any query");
+            }
+            if sess.xact.is_sub() {
+                return fail("%s must not be called in a subtransaction");
+            }
+        }
         _ => {}
     }
     let flags = (temporary, o.two_phase, o.failover);
-    let at = in_xact(sess, |io| {
+    let (at, snap) = in_xact(sess, |io| {
         query::exec::logicalfuncs::create_logical_slot(io, name, plugin, flags)
     })?;
+    if o.snapshot.as_deref() == Some("use") {
+        sess.xact.import_snapshot(snap)?;
+    }
     send_row(
         c,
         &[
@@ -886,6 +917,28 @@ fn alter_slot(s: &Sender, name: &str, options: &[(String, OptVal)]) -> Result<()
     r
 }
 
+/// slot.c `ReplicationSlotAcquire`'s report in a walsender.
+fn log_acquired<S: Read + Write>(c: &Conn<S>, s: &Sender, logical: bool, name: &str) {
+    let mut e = match logical {
+        true => report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "acquired logical replication slot \"%s\"",
+            name
+        ),
+        false => report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "acquired physical replication slot \"%s\"",
+            name
+        ),
+    };
+    if !s.guc.bool("log_replication_commands") {
+        e.severity = errors::Severity::Debug1;
+    }
+    c.log.log(&e);
+}
+
 /// `StartLogicalReplication`: the slot's plugin output as XLogData from
 /// `start` (or its `confirmed_flush`) on, until the client ends the copy.
 fn start_logical<S: Read + Write>(
@@ -904,6 +957,7 @@ fn start_logical<S: Read + Write>(
             "cannot use physical replication slot for logical decoding"
         ));
     }
+    log_acquired(c, s, true, slot);
     if sl.database() != sess.catalog.db.oid {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -1024,12 +1078,21 @@ fn start_logical<S: Read + Write>(
                 )
             })?;
             write(d.out.take())?;
+            // the output plugin's reports (elog in a walsender: the log)
+            for n in sess.query.notices.borrow_mut().drain(..) {
+                c.log.log(&n);
+            }
             st.sent = st.sent.max(end);
             let sent = st.sent;
             s.cluster.walsnds.update(s.pid, |w| w.sent = sent);
             st.lag.write(sent, types::datetime::current_timestamp());
         }
         st.caught_up = d.next_lsn() >= flushed;
+        // WalSndWaitForWal pings before it sleeps too: a batch that sent
+        // nothing (no published change) still moves the client's position
+        if st.caught_up && st.flush < st.sent && st.write < st.sent && !st.waiting_for_ping {
+            keepalive(c, st, false);
+        }
         Ok(())
     });
     // the client's last reply may have come with its CopyDone
