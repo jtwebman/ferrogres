@@ -857,6 +857,10 @@ impl Xact {
             tx.set_default_toast_compression(if lz4 { b'l' } else { b'p' });
             // (a procedure's COMMIT ends it with these)
             tx.set_commit_wait(commit_wait(guc));
+            // ponytail: a SET wal_compression applies from the next
+            // transaction on
+            let m = storage::xlog::wal_compression(&guc.get("wal_compression").unwrap_or_default());
+            (s.cluster.io.wal_compression).store(m, std::sync::atomic::Ordering::Relaxed);
         }
         self.snapshot = None;
         self.ddl = None;

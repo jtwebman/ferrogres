@@ -11809,6 +11809,89 @@ fn async_commit_crash_hint_bits() {
     assert_eq!(got, ours.psql(&check));
 }
 
+/// P9-15: `wal_compression` = pglz, lz4 and zstd full-page images (heap and
+/// btree pages changed after a checkpoint, one session per method) in
+/// stock's format: after a crash of each, stock recovers our folder and
+/// ferrogres recovers stock's, with the same rows and clean indexes.
+#[test]
+fn compressed_wal_cross_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let methods = ["pglz", "lz4", "zstd"];
+    let sql = |f: &dyn Fn(&str) -> Vec<String>| -> Vec<String> {
+        methods.iter().flat_map(|m| f(m)).collect()
+    };
+    let setup = sql(&|m| {
+        vec![
+            format!("create table z_{m} (g int primary key, v text)"),
+            format!("insert into z_{m} select g, md5(g::text) from generate_series(1, 3000) g"),
+        ]
+    });
+    for s in [&stock, &ours] {
+        let mut args = vec!["-c", "create extension amcheck"];
+        for q in &setup {
+            args.extend(["-c", q]);
+        }
+        args.extend(["-c", "checkpoint"]);
+        let out = s.psql(&args);
+        assert!(!out.contains("ERROR"), "{out}");
+        for m in methods {
+            let set = format!("set wal_compression = {m}");
+            let upd = format!("update z_{m} set v = v || 'x' where g % 5 = 0");
+            let ins = format!(
+                "insert into z_{m} select g, md5(g::text) from generate_series(3001, 3500) g"
+            );
+            let out = s.psql(&["-c", &set, "-c", &upd, "-c", &ins]);
+            assert!(!out.contains("ERROR"), "{out}");
+        }
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let data = ours.dir.join("data");
+    let redo = controldata(&bin, &data, "Latest checkpoint's REDO location");
+    let dump = Command::new(bin.join("pg_waldump"))
+        .args(["-b", "-s", &redo, "-p"])
+        .arg(data.join("pg_wal"))
+        .output()
+        .unwrap();
+    let dump = String::from_utf8_lossy(&dump.stdout);
+    for m in methods {
+        assert!(
+            dump.contains(&format!("method: {m}")),
+            "no {m} image in our WAL"
+        );
+    }
+    // each recovers the other's crash
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    restart(&bin, &mut stock, false);
+    let check = sql(&|m| {
+        vec![
+            format!("select count(*), sum(g), sum(length(v)) from z_{m}"),
+            format!("select bt_index_check('z_{m}_pkey', true)"),
+        ]
+    });
+    let mut args = vec!["-At"];
+    for q in &check {
+        args.extend(["-c", q]);
+    }
+    let (a, b) = (ours.psql(&args), stock.psql(&args));
+    assert!(!a.contains("ERROR") && a.contains("3500|6126750|"), "{a}");
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// P2-27: with `max_wal_size = min_wal_size = 32MB` (two segments), a
 /// checkpoint after a few segments of WAL leaves stock's `pg_wal`: the
 /// redo point's segment and one older segment recycled as the next.

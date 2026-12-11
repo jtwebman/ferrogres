@@ -304,6 +304,8 @@ pub struct SessionIo {
     ring: Mutex<Option<Ring>>,
     usage: Mutex<BufferUsage>,
     wal: Mutex<xlog::WalUsage>,
+    /// This session's `wal_compression` ([`xlog::wal_compression`]).
+    pub wal_compression: std::sync::atomic::AtomicU8,
 }
 
 impl SessionIo {
