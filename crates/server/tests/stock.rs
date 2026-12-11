@@ -12445,6 +12445,62 @@ fn panic_restarts_into_recovery() {
     assert_eq!(out, "202\n");
 }
 
+/// P2-78: a session blocked writing to a client that doesn't read can't see
+/// the crash flag; stock SIGKILLs it after 5 s. The restart shuts down its
+/// socket and carries on instead of exiting.
+#[test]
+fn crash_restart_with_blocked_session() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create table t (id int); insert into t select generate_series(1, 100); checkpoint",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let path = s.psql(&["-Atc", "select pg_relation_filepath('t')"]);
+    let path = path.trim().to_string();
+    stop(&bin, &mut s);
+    let _ = std::fs::remove_file(s.socket());
+    let mut cmd = spawn_ours_cmd(&s);
+    cmd.env("FERROGRES_TEST_FAIL_FSYNC", &path);
+    s.child = Some(cmd.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A client that asks for ~1 GB and never reads it.
+    let (mut w, mut stuck) = s.connect();
+    until_ready(&mut stuck);
+    F::Query("select repeat('x', 1000) from generate_series(1, 1000000)".into())
+        .write(&mut w)
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let out = s.psql(&["-c", "insert into t select generate_series(101, 200)"]);
+    assert_eq!(out, "INSERT 0 100\n");
+    let out = s.psql(&["-c", "checkpoint"]);
+    assert!(out.contains("PANIC:"), "{out}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "no restart");
+        let (_w, mut r) = s.connect();
+        if !matches!(wire::read_backend(&mut r).unwrap(), B::ErrorResponse(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
+    let out = s.psql(&["-Atc", "select count(*) from t"]);
+    assert_eq!(out, "200\n");
+    drop((w, stuck));
+    stop(&bin, &mut s);
+    // (Whether the socket shutdown wakes the blocked write, or the thread
+    // is abandoned, depends on the OS; either way the restart went on.)
+}
+
 /// P2-3b: like [`we_recover_stock_wal`], with the records of the other
 /// rmgrs stock's plain workloads write: `wal_compression = pglz` full-page
 /// images, CREATE DATABASE (WAL_LOG strategy), sequences, VACUUM deleting
