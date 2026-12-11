@@ -1378,6 +1378,17 @@ impl Planner<'_, '_> {
                         let moved: Option<Vec<SortKey>> = (keys.iter())
                             .map(|k| {
                                 let col = match layout.get(k.col) {
+                                    // (a member's projection below the Sort:
+                                    // the expression it sorts on, `(b.a + 1)`
+                                    // of a UNION ALL leaf)
+                                    Some(_) if let Plan::Result { tlist: ct, .. } = &*child => {
+                                        match &ct[k.col] {
+                                            Expr::Var(c) => tlist.iter().position(|t| {
+                                                matches!(t, Expr::Var(v) if (v.varno, v.varattno, v.varlevelsup) == (c.varno, c.varattno, c.varlevelsup))
+                                            }),
+                                            e => pos(e),
+                                        }
+                                    }
                                     Some(&(r, a)) => tlist.iter().position(|t| {
                                         matches!(t, Expr::Var(v) if v.varno == r && v.varattno == a && v.varlevelsup == 0)
                                     }),

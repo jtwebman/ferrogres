@@ -18745,6 +18745,18 @@ fn merge_append() {
     difftest_file("merge_append.sql", include_str!("sql/merge_append.sql"), 20);
 }
 
+/// `sql/merge_append_wholerow.sql` (P1-387: whole rows of UNION ALL
+/// subqueries and inheritance/partitioned parents over Merge Appends whose
+/// members sort themselves; SELECT, merge joins, UPDATE/DELETE RETURNING).
+#[test]
+fn merge_append_wholerow() {
+    difftest_file(
+        "merge_append_wholerow.sql",
+        include_str!("sql/merge_append_wholerow.sql"),
+        40,
+    );
+}
+
 /// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
 /// parameters, cstring literals, `array_larger` over row arrays.
 #[test]

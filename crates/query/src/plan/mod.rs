@@ -8807,6 +8807,21 @@ impl Planner<'_, '_> {
             .collect::<Vec<Expr>>();
         // an inheritance parent's members compute them themselves
         // (set_append_rel_size translates the reltarget's PlaceHolderVars)
+        // (the columns only the members' own quals read stay below)
+        let keep: Vec<usize> = (0..out.len())
+            .filter(|&i| !self.scan_only.contains(&(rti, out[i])))
+            .collect();
+        // a Merge Append's keys (its members' Sorts' too: the members
+        // return `cols`) on the projected columns
+        let moved = |keys: &[SortKey], cols: &[i16], exprs: &[Expr]| {
+            (keys.iter())
+                .map(|k| {
+                    let a = cols.get(k.col).filter(|_| exprs.is_empty())?;
+                    let col = keep.iter().position(|&i| out[i] == *a)?;
+                    Some(SortKey { col, ..k.clone() })
+                })
+                .collect::<Option<Vec<SortKey>>>()
+        };
         if let Plan::Append {
             children,
             apprelid,
@@ -8815,26 +8830,28 @@ impl Planner<'_, '_> {
             ordered,
             parallel,
             aware,
+            cols,
+            exprs,
             ..
         } = &scan
             && *apprelid == rti
-            && merge.is_empty()
             && let Some(members) = self.inh.get(&rti)
             && members.len() == children.len()
+            && let Some(merge) = moved(merge, cols, exprs)
         {
-            // (the columns only the members' own quals read stay below)
-            let keep: Vec<usize> = (0..out.len())
-                .filter(|&i| !self.scan_only.contains(&(rti, out[i])))
-                .collect();
             // (the target's `wholerow`: the member's own whole row, or
             // NULL::record; adjust_appendrel_attrs of a ROWID_VAR)
             let rowid = (rti == self.q.result_relation)
                 .then(|| inherit::rowid_attno(self.q))
                 .flatten();
+            let unwrap = |c: &Plan| match c {
+                Plan::Result { child: Some(s), .. } => (**s).clone(),
+                s => s.clone(),
+            };
             let children = (children.iter().zip(members))
                 .map(|(c, ic)| (c, self.member(rti, c).unwrap_or(ic)))
-                .map(|(c, ic)| Plan::Result {
-                    tlist: (keep.iter().map(|&i| (out[i], &tlist[i])))
+                .map(|(c, ic)| {
+                    let tlist = (keep.iter().map(|&i| (out[i], &tlist[i])))
                         .map(|(a, e)| {
                             if Some(a) == rowid
                                 && inherit::rowid_wholerow(self.cat, self.q.command_type, ic.relid)
@@ -8845,26 +8862,54 @@ impl Planner<'_, '_> {
                             inherit::translate(&mut e, rti, ic);
                             e
                         })
-                        .collect(),
-                    qual: Vec::new(),
-                    child: Some(Box::new(match c {
-                        Plan::Result { child: Some(s), .. } => (**s).clone(),
-                        s => s.clone(),
-                    })),
+                        .collect();
+                    // (a sub-partitioned partition's own Merge Append: the
+                    // projection over the whole one instead)
+                    if !merge.is_empty() && matches!(c, Plan::Append { .. }) {
+                        return None;
+                    }
+                    // a member sorted for the Merge Append: projected below
+                    // its Sort
+                    if let Plan::Sort {
+                        keys,
+                        exprs,
+                        presorted,
+                        child,
+                    } = c
+                        && !merge.is_empty()
+                    {
+                        return Some(Plan::Sort {
+                            keys: moved(keys, cols, exprs)?,
+                            exprs: Vec::new(),
+                            presorted: *presorted,
+                            child: Box::new(Plan::Result {
+                                tlist,
+                                qual: Vec::new(),
+                                child: Some(Box::new(unwrap(child))),
+                            }),
+                        });
+                    }
+                    Some(Plan::Result {
+                        tlist,
+                        qual: Vec::new(),
+                        child: Some(Box::new(unwrap(c))),
+                    })
                 })
-                .collect();
-            return Plan::Append {
-                children,
-                apprelid: rti,
-                relid: self.q.rte_relid(rti),
-                cols: keep.iter().map(|&i| out[i]).collect(),
-                prune: prune.clone(),
-                merge: Vec::new(),
-                exprs: Vec::new(),
-                ordered: *ordered,
-                parallel: *parallel,
-                aware: *aware,
-            };
+                .collect::<Option<Vec<Plan>>>();
+            if let Some(children) = children {
+                return Plan::Append {
+                    children,
+                    apprelid: rti,
+                    relid: self.q.rte_relid(rti),
+                    cols: keep.iter().map(|&i| out[i]).collect(),
+                    prune: prune.clone(),
+                    merge,
+                    exprs: Vec::new(),
+                    ordered: *ordered,
+                    parallel: *parallel,
+                    aware: *aware,
+                };
+            }
         }
         Plan::Append {
             children: vec![Plan::Result {

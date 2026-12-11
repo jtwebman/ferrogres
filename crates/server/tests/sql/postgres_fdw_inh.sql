@@ -438,3 +438,45 @@ SELECT a, count(t1) FROM pagg_tab t1 GROUP BY a HAVING avg(b) < 22 ORDER BY 1;
 EXPLAIN (COSTS OFF)
 SELECT b, avg(a), max(a), count(*) FROM pagg_tab GROUP BY b HAVING sum(a) < 700 ORDER BY 1;
 RESET enable_partitionwise_aggregate;
+-- P1-387: an inherited UPDATE target scanned by a Merge Append (a sorted
+-- foreign member): each member computes its `wholerow` (the foreign one
+-- its own row, the local NULL::record), not one NULL over the Merge Append
+create table mloc1 (f1 int, f2 int, f3 int);
+create table mloc2 (f1 int, f2 int, f3 int);
+create table mfoo (f1 int, f2 int);
+create foreign table mfoo2 (f3 int) inherits (mfoo)
+  server loopback options (table_name 'mloc1', use_remote_estimate 'true');
+create table mbar (f1 int, f2 int);
+create foreign table mbar2 (f3 int) inherits (mbar)
+  server loopback options (table_name 'mloc2', use_remote_estimate 'true');
+insert into mloc1 select g, g, g from generate_series(2, 2000, 2) g;
+insert into mfoo select g, g from generate_series(1, 2000, 2) g;
+insert into mloc2 select g, g, g from generate_series(1, 2000, 3) g;
+insert into mbar select g, g from generate_series(2, 2000, 3) g;
+create index on mloc1 (f1);
+create index on mfoo (f1);
+create index on mloc2 (f1);
+create index on mbar (f1);
+analyze mloc1, mloc2, mfoo, mbar, mfoo2, mbar2;
+set enable_hashjoin = off;
+set enable_nestloop = off;
+set enable_sort = off;
+explain (costs off)
+update mbar set f2 = f2 + 100 from (select f1 from mfoo union all select f1 + 3 from mfoo) ss where mbar.f1 = ss.f1;
+begin;
+update mbar set f2 = f2 + 100 from (select f1 from mfoo union all select f1 + 3 from mfoo) ss
+  where mbar.f1 = ss.f1 and mbar.f1 < 30 returning mbar.*, ss;
+select tableoid::regclass, * from mbar where f1 < 30 order by 1, 2;
+rollback;
+begin;
+update mbar set f2 = mfoo.f2 from mfoo where mbar.f1 = mfoo.f1 and mbar.f1 < 30 returning mbar.*, mfoo;
+rollback;
+explain (costs off)
+select b from mbar b order by f1 limit 5;
+select b from mbar b order by f1 limit 5;
+explain (costs off)
+select ss from (select f1, f2 from mfoo union all select f1 + 1, f2 from mfoo) ss order by f1 limit 5;
+select ss from (select f1, f2 from mfoo union all select f1 + 1, f2 from mfoo) ss order by f1 limit 5;
+reset enable_hashjoin;
+reset enable_nestloop;
+reset enable_sort;
