@@ -90,7 +90,7 @@ mod comment;
 mod constraints;
 mod conversioncmds;
 mod crypt;
-pub use crypt::{PasswordType, get_password_type, parse_scram_secret, verifies};
+pub use crypt::{PasswordType, get_password_type, verifies};
 mod extstats_build;
 pub mod hba;
 mod locmds;

@@ -3174,6 +3174,89 @@ fn classical_crypto_config_refused() {
     );
 }
 
+/// P9-2 (plan.md "Post-quantum only", Q11): an md5 pg_hba.conf line, or a
+/// cleartext `password` line outside hostssl, stops a default server
+/// (FATAL with file and line, HINT naming the flag) and is refused at
+/// reload (old rules kept); with ferrogres.allow_classical_crypto both
+/// work.
+#[test]
+fn classical_crypto_hba_lines() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&["-c", "create role scram_role login password 'pass'"]);
+    assert!(out.contains("CREATE ROLE"), "{out}");
+    stop(&bin, &mut s);
+    let hba = s.dir.join("data/pg_hba.conf");
+    let trust = "local all postgres trust\n";
+    std::fs::write(
+        &hba,
+        format!("{trust}local all scram_role md5\nlocal all all password\n"),
+    )
+    .unwrap();
+    let err = refused_start(&s);
+    assert!(
+        err.contains("FATAL:  classical (not post-quantum safe)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("md5 authentication in \"") && err.contains("pg_hba.conf\" line 2"),
+        "{err}"
+    );
+    assert!(
+        err.contains("password authentication without TLS") && err.contains("line 3"),
+        "{err}"
+    );
+    assert!(err.contains("ferrogres.allow_classical_crypto"), "{err}");
+    // with the flag: an md5 line does SCRAM for a SCRAM secret
+    let log = start_strict(&mut s, true);
+    let login = |s: &Server| {
+        let o = Command::new(bin.join("psql"))
+            .args(["-X", "-At", "-h"])
+            .arg(&s.dir)
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-U",
+                "scram_role",
+                "-d",
+                "postgres",
+            ])
+            .args(["-c", "select current_user"])
+            .env("PGPASSWORD", "pass")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+    };
+    assert_eq!(login(&s), "scram_role\n");
+    let t = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        t.contains("WARNING:  classical cryptography is configured: md5"),
+        "{t}"
+    );
+    stop(&bin, &mut s);
+    // without the flag, a reload that adds an md5 line is refused
+    std::fs::write(&hba, format!("{trust}local all scram_role scram-sha-256\n")).unwrap();
+    let log = start_strict(&mut s, false);
+    assert_eq!(login(&s), "scram_role\n");
+    std::fs::write(
+        &hba,
+        format!("{trust}local all scram_role md5\nlocal all all reject\n"),
+    )
+    .unwrap();
+    s.psql(&["-c", "select pg_reload_conf()"]);
+    let t = wait_log(&log, "was not reloaded", 10);
+    assert!(
+        t.contains("classical (not post-quantum safe)")
+            && t.contains("pg_hba.conf was not reloaded"),
+        "{t}"
+    );
+    assert_eq!(login(&s), "scram_role\n");
+    stop(&bin, &mut s);
+}
+
 /// P9-21: a data dir with an md5-password role refuses to start without
 /// the flag and starts with it; at runtime, without the flag, md5 can't be
 /// chosen or stored (SET, set_config, ALTER SYSTEM, CREATE/ALTER ROLE).
@@ -16745,6 +16828,123 @@ fn socket_dirs_from_config() {
     }
     assert_eq!(outs[0], "700 1\n700 1\n");
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
+/// P9-2: pg_hba.conf methods on a Unix socket, stock vs ours: trust,
+/// reject, implicit reject, password, scram-sha-256 (good and bad
+/// password, unknown role, no password), peer with a pg_ident.conf map;
+/// the `connection authenticated` log lines; pg_hba_file_rules and
+/// pg_ident_file_mappings with bad lines, whose reload is refused (old
+/// rules kept: "was not reloaded").
+#[test]
+fn hba_auth_methods() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let os_user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(&bin, s, is_stock, "log_connections = authentication\n");
+        let out = s.psql(&[
+            "-c",
+            "create role scram_role login password 'pass'; create role pw_role login password 'pass'; \
+             create role rej login; create role nopw login; create role peer_role login",
+        ]);
+        assert!(out.contains("CREATE ROLE"), "{out}");
+        let data = s.dir.join("data");
+        std::fs::write(
+            data.join("pg_hba.conf"),
+            "local all postgres trust\n\
+             local all rej reject\n\
+             local all pw_role password\n\
+             local all scram_role,nopw,nosuch scram-sha-256\n\
+             local all peer_role,other_peer peer map=m\n",
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("pg_ident.conf"),
+            format!("m {os_user} peer_role\n"),
+        )
+        .unwrap();
+        let mut out = s.psql(&["-At", "-c", "select pg_reload_conf()"]);
+        std::thread::sleep(Duration::from_secs(1));
+        let try_as = |user: &str, pw: &str| {
+            let o = Command::new(bin.join("psql"))
+                .args(["-X", "-At", "-h"])
+                .arg(&s.dir)
+                .args(["-p", &s.port.to_string(), "-U", user, "-d", "postgres"])
+                .args(["-c", "select current_user"])
+                .env("PGPASSWORD", pw)
+                .env_remove("PGOPTIONS")
+                .output()
+                .unwrap();
+            let t = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+            mask_port(&t.replace(&s.dir.display().to_string(), "DIR"), s.port)
+        };
+        for (u, p) in [
+            ("scram_role", "pass"),
+            ("scram_role", "bad"),
+            ("nosuch", "pass"),
+            ("nopw", "pass"),
+            ("pw_role", "pass"),
+            ("pw_role", "bad"),
+            ("rej", ""),
+            ("other", ""),
+            ("peer_role", ""),
+            ("other_peer", ""),
+        ] {
+            out += &format!("{u}/{p}: {}", try_as(u, p));
+        }
+        // bad lines: the views show them, the reload keeps the old rules
+        let hba = std::fs::read_to_string(data.join("pg_hba.conf")).unwrap();
+        std::fs::write(
+            data.join("pg_hba.conf"),
+            hba + "local all all bogus\nhost all all 10.0.0.0/99 trust\nlocal db\n\
+                   host \"q\"\"x\",/^a.*$ +grp 192.168.0.0 255.255.0.0 trust\n",
+        )
+        .unwrap();
+        std::fs::write(data.join("pg_ident.conf"), "m a\nm /( b\n").unwrap();
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            "select rule_number, regexp_replace(file_name, '.*/', ''), line_number, type, \
+             database, user_name, address, netmask, auth_method, options, error \
+             from pg_hba_file_rules",
+            "-c",
+            "select map_number, line_number, map_name, sys_name, pg_username, error \
+             from pg_ident_file_mappings",
+            "-c",
+            "select pg_reload_conf()",
+        ]);
+        wait_log(&log, "pg_ident.conf was not reloaded", 10);
+        out += &format!("scram_role/pass: {}", try_as("scram_role", "pass"));
+        out += &log_lines(
+            &log,
+            0,
+            &s.dir,
+            &["connection authenticated", "was not reloaded"],
+        );
+        outs.push(out);
+    }
+    assert!(
+        outs[0].contains("Peer authentication failed"),
+        "{}",
+        outs[0]
+    );
+    assert!(outs[1].contains("method=peer"), "{}", outs[1]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+    // the log-only detail of a failed password
+    let flog = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+    assert!(
+        flog.contains("DETAIL:  Role \"nosuch\" does not exist."),
+        "{flog}"
+    );
+    assert!(flog.contains("Connection matched file"), "{flog}");
 }
 
 /// P9-18: a sighup setting edited in postgresql.conf and pg_reload_conf()
