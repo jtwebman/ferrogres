@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: none (batch running).
+- In flight: P9-2 (pg_hba + SCRAM, post-quantum policy), P9-23 (TAP small gaps).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3925,7 +3925,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: script runs all TAP suites unattended and records a baseline; stock passes its own run of it.
 
 ### P9-2 authentication: pg_hba.conf, SCRAM-SHA-256, md5, password
-- status: todo (owner 2026-12-10, plan.md 'Post-quantum only': SCRAM-SHA-256 only; no md5 storage or auth (password_encryption accepts only scram-sha-256; md5 in pg_hba / md5 hashes refused with a clear error), DEVIATIONS.md entry + override for the password regression file; cleartext `password` method per Q11)
+- status: doing (p9-2) (owner 2026-12-10, plan.md 'Post-quantum only': SCRAM-SHA-256 only; no md5 storage or auth (password_encryption accepts only scram-sha-256; md5 in pg_hba / md5 hashes refused with a clear error), DEVIATIONS.md entry + override for the password regression file; cleartext `password` method per Q11)
 - deps: none
 - owns: crates/server (auth), crates/wire (auth messages), crates/catalog (pg_authid passwords), crates/guc (password_encryption etc.)
 - do: today everyone is trusted (server/src/session.rs). Parse pg_hba.conf/pg_ident.conf like hba.c (incl. pg_hba_file_rules / pg_ident_file_mappings views, reload), auth methods trust/reject/password/md5/scram-sha-256/peer, SCRAM verifiers stored by CREATE/ALTER ROLE PASSWORD (password_encryption), channel binding once TLS lands, connection-time error messages exactly as stock. Upstream: libpq/auth.c, auth-scram.c, hba.c.
@@ -4023,7 +4023,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: FERRO_TAP_ONLY=subscription scripts/tap.sh pass count rises (report before/after); a stock test sets unix_socket_directories in postgresql.conf and connects.
 
 ### P9-23 TAP small gaps from P9-18's runs
-- status: todo
+- status: doing (p9-23)
 - deps: none
 - owns: crates/query (funcs), crates/server, crates/storage (control file)
 - do: from P9-18 TAP runs: pg_switch_wal missing (recovery/020); system_user missing (authentication/003); pg_conf_load_time / pg_postmaster_start_time; connection-slot limits (max_connections, reserved/superuser_reserved_connections: postmaster/002, 003); control file marked 'in production' only at the first WAL write, so after an immediate stop it still says clean shutdown (pg_resetwal/001: stock sets DB_IN_PRODUCTION at startup end); live-server detection via shared memory (recovery/017); immediate shutdown should send 'terminating connection due to immediate shutdown command' to clients; buffers_written / bgwriter counters.
