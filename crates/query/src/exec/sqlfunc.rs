@@ -1092,6 +1092,9 @@ impl SqlFnCall {
     fn run_pl(&self, prolang: Oid, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
         let cat = cx.io.cat;
         let session = cx.io.env.map(|e| e.session);
+        if let Some(e) = cx.io.env {
+            crate::modules::load_for_lang(cat, e.guc, prolang);
+        }
         let Some(h) = crate::spi::language_handler(cat, session, prolang) else {
             let lang = cat.language(prolang).map_or("", |l| l.lanname.as_str());
             return Err(error!(

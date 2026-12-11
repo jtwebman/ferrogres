@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 errors = { path = "../errors" }
+guc = { path = "../guc" }
 types = { path = "../types" }
 xml = { path = "../xml", optional = true }
 

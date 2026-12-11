@@ -29,6 +29,7 @@ const fn def(name: &'static str, short_desc: &'static str, kind: GucKind) -> Guc
         long_desc: None,
         context: GucContext::Suset,
         unit: GucUnit::None,
+        flags: 0,
         kind,
     }
 }
@@ -57,6 +58,7 @@ static GUCS: [GucDef; 15] = [
     GucDef {
         long_desc: Some("-1 disables logging plans. 0 means log all plans."),
         unit: GucUnit::Ms,
+        flags: 0,
         ..def(
             "auto_explain.log_min_duration",
             "Sets the minimum execution time above which plans will be logged.",
@@ -70,6 +72,7 @@ static GUCS: [GucDef; 15] = [
     GucDef {
         long_desc: Some("-1 means log values in full."),
         unit: GucUnit::Byte,
+        flags: 0,
         ..def(
             "auto_explain.log_parameter_max_length",
             "Sets the maximum length of query parameter values to log.",

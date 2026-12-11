@@ -3,7 +3,8 @@
 //! executor, EXPLAIN and planner hooks, and transaction callbacks
 //! ([`XactHook`]). Registered on the [`Registry`] like
 //! symbols; active in a session once the library is loaded (`LOAD`,
-//! `*_preload_libraries`, or the first call of one of its functions), in
+//! `*_preload_libraries`, or the first call of one of its functions or
+//! a DO block of its language), in
 //! load order (upstream's hook chain). Hooks and parameters must not
 //! depend on [`Registry::database`]: they are read without one.
 //!
@@ -202,7 +203,21 @@ pub struct GucDef {
     pub long_desc: Option<&'static str>,
     pub context: GucContext,
     pub unit: GucUnit,
+    /// `GUC_LIST_INPUT` / `GUC_LIST_QUOTE` or'ed (0: none).
+    pub flags: u32,
     pub kind: GucKind,
+}
+
+/// `GUC_LIST_INPUT`: the value is a comma separated list (`SET x TO a, b`).
+pub const GUC_LIST_INPUT: u32 = 0x1;
+/// `GUC_LIST_QUOTE`: list elements are quoted when shown / dumped.
+pub const GUC_LIST_QUOTE: u32 = 0x2;
+
+/// `SplitIdentifierString`: split a list value (for a `GUC_LIST_INPUT`
+/// check hook) on `sep`, honouring double quotes and downcasing unquoted
+/// names; `None` on invalid syntax.
+pub fn split_identifier_string(s: &str, sep: u8, enc: &str) -> Option<Vec<String>> {
+    guc::split_identifier_string(s, sep, enc)
 }
 
 /// A string parameter's check hook: `Err` rejects the value.
@@ -903,6 +918,7 @@ mod tests {
         long_desc: None,
         context: GucContext::Userset,
         unit: GucUnit::None,
+        flags: 0,
         kind: GucKind::Bool { boot: false },
     };
 

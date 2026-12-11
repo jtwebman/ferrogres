@@ -651,6 +651,7 @@ fn invoke(
                     "cache lookup failed for function %u", f
                 )
             })?;
+            crate::modules::load_for_lang(cat, ctx.guc, p.prolang);
             let Some(pl) = crate::spi::language_handler(cat, Some(s), p.prolang) else {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,

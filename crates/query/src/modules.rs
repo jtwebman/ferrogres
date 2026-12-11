@@ -80,6 +80,37 @@ pub fn load(libs: &Arc<ext::Libraries>, g: &mut Guc, file: &str) {
     }
 }
 
+/// First use of a C function: load its library (`load_external_function`
+/// -> `internal_load_library` -> `_PG_init`), once per session.
+pub(crate) fn load_for_func(
+    cat: &catalog::CatalogSnapshot,
+    g: &dyn crate::GucCell,
+    funcid: types::Oid,
+) {
+    let Some(p) = cat.proc(funcid) else { return };
+    if p.prolang != catalog::C_LANGUAGE_ID {
+        return;
+    }
+    if let Some(l) = p.probin.as_deref() {
+        let libs = &cat.rows.libraries;
+        let lib = ext::library_stem(l);
+        if libs.hooks(lib).is_some() && !g.guc().is_loaded(lib) {
+            load(libs, &mut g.guc(), lib);
+        }
+    }
+}
+
+/// First use of a procedural language: its call handler's library.
+pub(crate) fn load_for_lang(
+    cat: &catalog::CatalogSnapshot,
+    g: &dyn crate::GucCell,
+    prolang: types::Oid,
+) {
+    if let Some(l) = cat.language(prolang) {
+        load_for_func(cat, g, l.lanplcallfoid);
+    }
+}
+
 /// An extension's parameter as the server's.
 fn custom_def(libs: &Arc<ext::Libraries>, d: &'static eh::GucDef) -> CustomDef {
     let context = match d.context {
@@ -91,7 +122,7 @@ fn custom_def(libs: &Arc<ext::Libraries>, d: &'static eh::GucDef) -> CustomDef {
         GucContext::Suset => Context::Suset,
         GucContext::Userset => Context::Userset,
     };
-    let flags = match d.unit {
+    let flags = d.flags | match d.unit {
         GucUnit::None => 0,
         GucUnit::Byte => guc::GUC_UNIT_BYTE,
         GucUnit::Kb => guc::GUC_UNIT_KB,

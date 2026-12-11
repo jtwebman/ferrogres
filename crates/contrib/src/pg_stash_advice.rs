@@ -25,6 +25,7 @@ static PERSIST_INTERVAL: GucDef = GucDef {
     long_desc: None,
     context: GucContext::Sighup,
     unit: GucUnit::S,
+    flags: 0,
     kind: GucKind::Int {
         boot: 30,
         min: 0,
@@ -38,6 +39,7 @@ static STASH_NAME: GucDef = GucDef {
     long_desc: None,
     context: GucContext::Userset,
     unit: GucUnit::None,
+    flags: 0,
     kind: GucKind::Str {
         boot: Some(""),
         check: Some(check_name_guc),

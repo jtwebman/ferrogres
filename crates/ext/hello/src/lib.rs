@@ -17,6 +17,7 @@ static STEP: GucDef = GucDef {
     long_desc: None,
     context: GucContext::Userset,
     unit: GucUnit::None,
+    flags: 0,
     kind: GucKind::Int {
         boot: 1,
         min: 0,
