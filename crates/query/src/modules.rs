@@ -122,16 +122,17 @@ fn custom_def(libs: &Arc<ext::Libraries>, d: &'static eh::GucDef) -> CustomDef {
         GucContext::Suset => Context::Suset,
         GucContext::Userset => Context::Userset,
     };
-    let flags = d.flags | match d.unit {
-        GucUnit::None => 0,
-        GucUnit::Byte => guc::GUC_UNIT_BYTE,
-        GucUnit::Kb => guc::GUC_UNIT_KB,
-        GucUnit::Mb => guc::GUC_UNIT_MB,
-        GucUnit::Blocks => guc::GUC_UNIT_BLOCKS,
-        GucUnit::Ms => guc::GUC_UNIT_MS,
-        GucUnit::S => guc::GUC_UNIT_S,
-        GucUnit::Min => guc::GUC_UNIT_MIN,
-    };
+    let flags = d.flags
+        | match d.unit {
+            GucUnit::None => 0,
+            GucUnit::Byte => guc::GUC_UNIT_BYTE,
+            GucUnit::Kb => guc::GUC_UNIT_KB,
+            GucUnit::Mb => guc::GUC_UNIT_MB,
+            GucUnit::Blocks => guc::GUC_UNIT_BLOCKS,
+            GucUnit::Ms => guc::GUC_UNIT_MS,
+            GucUnit::S => guc::GUC_UNIT_S,
+            GucUnit::Min => guc::GUC_UNIT_MIN,
+        };
     let (kind, check) = match d.kind {
         GucKind::Bool { boot } => (Kind::Bool { boot }, None),
         GucKind::Int { boot, min, max } => (Kind::Int { boot, min, max }, None),
