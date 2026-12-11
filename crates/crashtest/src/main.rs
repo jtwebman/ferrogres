@@ -548,6 +548,7 @@ fn start_ferro(o: &Opts, run: &Path) -> Result<(Ferro, Client), String> {
         .arg(run)
         .args(["-c", "listen_addresses=", "-c", "fsync=on"])
         .args(["-c", "synchronous_commit=on"])
+        .args(["-c", "ferrogres.allow_classical_crypto=on"])
         .args(
             (o.shared_buffers.iter())
                 .flat_map(|v| ["-c".to_string(), format!("shared_buffers={v}")]),

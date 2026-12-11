@@ -37,7 +37,7 @@ else
   rm -rf "$data" "$sock/.s.PGSQL.$fport" && mkdir -p "$sock"
   # Same encoding and locale as the stock server, so text sorts alike.
   "$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust -E UTF8 --locale=C --no-instructions > "$data.initdb.log" 2>&1 || { cat "$data.initdb.log"; exit 1; }
-  "$root/target/release/ferrogres" -D "$data" -p "$fport" -k "$sock" > "$data.log" 2>&1 &
+  "$root/target/release/ferrogres" -D "$data" -c ferrogres.allow_classical_crypto=on -p "$fport" -k "$sock" > "$data.log" 2>&1 &
   fpid=$!
   i=0; until [ -S "$sock/.s.PGSQL.$fport" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; cat "$data.log"; exit 1; }; sleep 0.1; done
   a="$build/sock:$sport"; b="$sock:$fport"

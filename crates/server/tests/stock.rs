@@ -177,7 +177,15 @@ impl Server {
                 Command::new(env!("CARGO_BIN_EXE_ferrogres"))
                     .arg("-D")
                     .arg(&data)
-                    .args(["-p", &port.to_string(), "-c", "listen_addresses=", "-k"])
+                    .args([
+                        "-p",
+                        &port.to_string(),
+                        "-c",
+                        "listen_addresses=",
+                        "-c",
+                        "ferrogres.allow_classical_crypto=on",
+                        "-k",
+                    ])
                     .arg(&s.dir)
                     .stderr(std::process::Stdio::null())
                     .spawn()
@@ -3090,6 +3098,138 @@ fn password_storage() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// Our server on `s`'s folder without the harness flag (every other test
+/// passes `ferrogres.allow_classical_crypto=on`); `flag` adds it back.
+fn strict_cmd(s: &Server, flag: bool) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ferrogres"));
+    c.arg("-D")
+        .arg(s.dir.join("data"))
+        .args(["-p", &s.port.to_string(), "-c", "listen_addresses=", "-k"])
+        .arg(&s.dir);
+    if flag {
+        c.args(["-c", "ferrogres.allow_classical_crypto=on"]);
+    }
+    c
+}
+
+/// Starts [`strict_cmd`] and waits for its socket; the server's stderr file.
+fn start_strict(s: &mut Server, flag: bool) -> PathBuf {
+    let log = s.dir.join("strict.log");
+    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(s.socket());
+    let f = std::fs::File::create(&log).unwrap();
+    s.child = Some(strict_cmd(s, flag).stderr(f).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    log
+}
+
+/// A strict (flag off) start must fail; its stderr.
+fn refused_start(s: &Server) -> String {
+    let out = strict_cmd(s, false).output().unwrap();
+    assert!(!out.status.success());
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// P9-21: `password_encryption = md5` in postgresql.conf stops a default
+/// server (FATAL naming file and line and the flag); with
+/// `ferrogres.allow_classical_crypto` it starts and logs a WARNING.
+#[test]
+fn classical_crypto_config_refused() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut s);
+    let conf = s.dir.join("data/postgresql.conf");
+    let text = std::fs::read_to_string(&conf).unwrap();
+    let line = text.lines().count() + 1;
+    std::fs::write(&conf, text + "password_encryption = md5\n").unwrap();
+    let err = refused_start(&s);
+    assert!(
+        err.contains("FATAL:  classical (not post-quantum safe)"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("postgresql.conf\" line {line}")),
+        "{err}"
+    );
+    assert!(
+        err.contains("HINT:") && err.contains("ferrogres.allow_classical_crypto"),
+        "{err}"
+    );
+    let log = start_strict(&mut s, true);
+    let err = std::fs::read_to_string(log).unwrap();
+    assert!(
+        err.contains("WARNING:  classical cryptography is configured: password_encryption = md5"),
+        "{err}"
+    );
+    assert!(
+        s.psql(&["-At", "-c", "show password_encryption"])
+            .contains("md5")
+    );
+}
+
+/// P9-21: a data dir with an md5-password role refuses to start without
+/// the flag and starts with it; at runtime, without the flag, md5 can't be
+/// chosen or stored (SET, set_config, ALTER SYSTEM, CREATE/ALTER ROLE).
+#[test]
+fn classical_crypto_runtime() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create role md5r password 'md5cd3578025fe2c3d7ed1b9a9b26238b70'",
+    ]);
+    assert!(out.contains("CREATE ROLE"), "{out}");
+    stop(&bin, &mut s);
+    let err = refused_start(&s);
+    assert!(
+        err.contains("role \"md5r\" has an md5 password hash"),
+        "{err}"
+    );
+    assert!(err.contains("ferrogres.allow_classical_crypto"), "{err}");
+    let log = start_strict(&mut s, true);
+    let err = std::fs::read_to_string(log).unwrap();
+    assert!(
+        err.contains("WARNING:  classical cryptography is configured: role \"md5r\""),
+        "{err}"
+    );
+    let out = s.psql(&["-c", "drop role md5r"]);
+    assert!(out.contains("DROP ROLE"), "{out}");
+    stop(&bin, &mut s);
+    // clean folder, no flag: starts, and md5 is refused at runtime
+    start_strict(&mut s, false);
+    for sql in [
+        "set password_encryption = 'md5'",
+        "select set_config('password_encryption', 'md5', false)",
+        "alter system set password_encryption = 'md5'",
+        "create role r2 password 'md5cd3578025fe2c3d7ed1b9a9b26238b70'",
+        "create role r3 password 'x'; alter role r3 password 'md5cd3578025fe2c3d7ed1b9a9b26238b70'",
+    ] {
+        let out = s.psql(&["-c", sql]);
+        assert!(out.contains("ERROR:"), "{sql}: {out}");
+        assert!(
+            out.contains("ferrogres.allow_classical_crypto"),
+            "{sql}: {out}"
+        );
+    }
+    let out = s.psql(&[
+        "-c",
+        "set password_encryption = 'scram-sha-256'",
+        "-c",
+        "create role ok password 'x'",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+}
+
 /// `sql/plpgsql.sql` (P1-55: DO, PL/pgSQL functions and procedures)
 /// through `difftest`, simple and extended protocol: zero differences.
 #[test]
@@ -4836,7 +4976,15 @@ fn sequences_across_servers() {
         Command::new(env!("CARGO_BIN_EXE_ferrogres"))
             .arg("-D")
             .arg(ours.dir.join("data"))
-            .args(["-p", &port.to_string(), "-c", "listen_addresses=", "-k"])
+            .args([
+                "-p",
+                &port.to_string(),
+                "-c",
+                "listen_addresses=",
+                "-c",
+                "ferrogres.allow_classical_crypto=on",
+                "-k",
+            ])
             .arg(&ours.dir)
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -10415,7 +10563,15 @@ fn restart(bin: &Path, s: &mut Server, stock: bool) {
         Command::new(env!("CARGO_BIN_EXE_ferrogres"))
             .arg("-D")
             .arg(s.dir.join("data"))
-            .args(["-p", &s.port.to_string(), "-c", "listen_addresses=", "-k"])
+            .args([
+                "-p",
+                &s.port.to_string(),
+                "-c",
+                "listen_addresses=",
+                "-c",
+                "ferrogres.allow_classical_crypto=on",
+                "-k",
+            ])
             .arg(&s.dir)
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -10469,7 +10625,15 @@ fn spawn_ours_cmd(s: &Server) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ferrogres"));
     c.arg("-D")
         .arg(s.dir.join("data"))
-        .args(["-p", &s.port.to_string(), "-c", "listen_addresses=", "-k"])
+        .args([
+            "-p",
+            &s.port.to_string(),
+            "-c",
+            "listen_addresses=",
+            "-c",
+            "ferrogres.allow_classical_crypto=on",
+            "-k",
+        ])
         .arg(&s.dir)
         .stderr(log);
     c

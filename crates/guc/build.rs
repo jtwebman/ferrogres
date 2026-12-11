@@ -73,8 +73,9 @@ fn main() {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let at =
-            entries.partition_point(|x| x["name"].as_str() < "ferrogres.allow_classical_crypto");
+        let at = entries.partition_point(|x| {
+            x["name"].to_lowercase().as_str() < "ferrogres.allow_classical_crypto"
+        });
         entries.insert(at, e);
     }
     let csrc: String = [
