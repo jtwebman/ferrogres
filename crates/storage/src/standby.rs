@@ -616,7 +616,8 @@ pub fn run(
         } else {
             r.end
         };
-        rec.replay_end.store(r.end, Ordering::SeqCst);
+        // an XLOG_SWITCH "extends to the end of the segment" (EndRecPtr)
+        rec.replay_end.store(pos, Ordering::SeqCst);
         if rec.restart.lock().unwrap().is_some() {
             // CheckPointTwoPhase: prepared transactions replayed so far
             // get their state files
