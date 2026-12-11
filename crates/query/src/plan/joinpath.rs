@@ -3699,18 +3699,21 @@ impl<'a> Solver<'_, 'a> {
             // its wrapper's parameterized paths
             // (generate_implied_equalities_for_column): its member first;
             // else as the parent's, the outer member first)
+            let own = |e: Expr, k: Option<usize>| match (e, k, sr) {
+                (Expr::Op(op), Some(k), Some(sr))
+                    if op.args.len() == 2 && self.member_first((r, sr), &op.args[1], k, req) =>
+                {
+                    commute(self.est.cat, &Expr::Op(op))
+                }
+                (e, ..) => e,
+            };
             let cppi: Vec<Expr> = (ppi.iter().zip(classes))
-                .map(|(e, k)| match (tr(e), k, sr) {
-                    (Expr::Op(op), Some(k), Some(sr))
-                        if op.args.len() == 2
-                            && self.member_first((r, sr), &op.args[1], *k, req) =>
-                    {
-                        commute(self.est.cat, &Expr::Op(op))
-                    }
-                    (e, ..) => e,
-                })
+                .map(|(e, k)| own(tr(e), *k))
                 .collect();
-            let cecs: Vec<(Expr, usize)> = ecs.iter().map(|(e, k)| (tr(e), *k)).collect();
+            let cecs: Vec<(Expr, usize)> = ecs
+                .iter()
+                .map(|(e, k)| (own(tr(e), Some(*k)), *k))
+                .collect();
             // a RESULT member: its Result, the join clauses gating it
             // (create_resultscan_path / cost_resultscan with the
             // ParamPathInfo; create_resultscan_plan's resconstantqual)
