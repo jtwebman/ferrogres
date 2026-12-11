@@ -410,7 +410,7 @@ pub struct Spi<'a> {
     pub read_only: bool,
     /// The caller isn't volatile: no CommandCounterIncrement or new
     /// snapshots, and no writes.
-    pub readonly_func: bool,
+    pub readonly_func: Cell<bool>,
     sp: Cell<&'a SearchPath>,
     pub cfg: OutputConfig,
     pub dt: &'a types::DateTimeConfig,
@@ -438,7 +438,7 @@ impl<'a> Spi<'a> {
             xact: cx.xact,
             xact_snapshot: Cell::new(cx.xact_snapshot),
             read_only: cx.read_only,
-            readonly_func,
+            readonly_func: Cell::new(readonly_func),
             sp: Cell::new(cx.io.sp),
             cfg: cx.io.cfg,
             dt: cx.io.dt,
@@ -463,7 +463,7 @@ impl<'a> Spi<'a> {
             xact: env.xact,
             xact_snapshot: Cell::new(false),
             read_only: env.read_only,
-            readonly_func: true,
+            readonly_func: Cell::new(true),
             sp: Cell::new(io.sp),
             cfg: io.cfg,
             dt: io.dt,
@@ -484,7 +484,7 @@ impl<'a> Spi<'a> {
             xact: ctx.xact,
             xact_snapshot: Cell::new(ctx.xact_snapshot),
             read_only: ctx.read_only,
-            readonly_func: false,
+            readonly_func: Cell::new(false),
             sp: Cell::new(ctx.search_path),
             cfg: ctx.output,
             dt: ctx.dt,
@@ -720,7 +720,10 @@ impl<'a> Spi<'a> {
             return Ok(None);
         }
         for s in &plan.stmts {
-            if let SpiStmt::Planned { query, .. } = s {
+            // (none to lock: a simple expression's plan)
+            if let SpiStmt::Planned { query, perms, .. } = s
+                && !perms.relids().is_empty()
+            {
                 self.lock_query(query)?;
             }
         }
@@ -885,7 +888,7 @@ impl<'a> Spi<'a> {
     /// a new snapshot (READ COMMITTED) or the old one with the new command
     /// id, unless the caller is read-only.
     fn next_snapshot(&self) -> Result<Snapshot> {
-        if !self.readonly_func {
+        if !self.readonly_func.get() {
             self.xact.command_counter_increment()?;
             let mut snap = self.snapshot.borrow_mut();
             if !self.snapshot_set.get() {
@@ -996,7 +999,7 @@ impl<'a> Spi<'a> {
                 });
             }
         };
-        if self.readonly_func
+        if self.readonly_func.get()
             && let Some(what) = query.not_read_only()
         {
             return Err(error!(
@@ -1131,7 +1134,7 @@ impl<'a> Spi<'a> {
         options: i32,
     ) -> Result<()> {
         let (query, planned, perms) = cursor_stmt(plan)?;
-        if self.readonly_func
+        if self.readonly_func.get()
             && let Some(what) = query.not_read_only()
         {
             return Err(error!(
@@ -1208,18 +1211,14 @@ impl<'a> Spi<'a> {
         self.with_ctx_nosnap(|ctx| crate::portalcmds::pin(ctx, name, pin))
     }
 
-    /// Where this one is in its transaction (the snapshot, whether one was
-    /// taken since [`Spi::end_transaction`], the isolation's): for a later
-    /// `Spi` of the same call to go on from ([`Spi::resume`]).
-    pub(crate) fn xact_state(&self) -> (Snapshot, bool, bool) {
-        (
-            self.snapshot.borrow().clone(),
-            self.snapshot_set.get(),
-            self.xact_snapshot.get(),
-        )
+    /// A statement of the caller's starts: its first query takes a new
+    /// snapshot (READ COMMITTED), as a new `Spi` would.
+    pub(crate) fn next_statement(&self) {
+        self.fresh.set(false);
     }
 
-    /// Go on from [`Spi::xact_state`] (a transaction the caller's started).
+    /// Go on in a transaction another `Spi` started (a procedure the caller
+    /// ran ended the last): its snapshot state `st`.
     pub(crate) fn resume(&self, st: &(Snapshot, bool, bool)) {
         *self.snapshot.borrow_mut() = st.0.clone();
         self.snapshot_set.set(st.1);
@@ -1303,7 +1302,7 @@ impl<'a> Spi<'a> {
                 "%s cannot be executed from a function or procedure", n
             ));
         }
-        if self.readonly_func {
+        if self.readonly_func.get() {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "%s is not allowed in a non-volatile function",

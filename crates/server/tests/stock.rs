@@ -3412,7 +3412,9 @@ fn plpgsql_xact() {
 /// language on the extension API (`sql/testpl_setup.sql`), against stock
 /// running the same functions in PL/pgSQL (`sql/testpl_setup_stock.sql`),
 /// simple and extended protocol: zero differences, CONTEXT lines and
-/// error positions aside (each language has its own).
+/// error positions aside (each language has its own), except CONTEXT of
+/// `/* ctx */` statements with each function's own line as `<fn name>`
+/// ([`testpl_context`]).
 #[test]
 fn testpl() {
     let Some(bin) = bindir() else {
@@ -3441,6 +3443,7 @@ fn testpl() {
         let mut out = String::new();
         for st in &script.statements {
             let ordered = difftest::diff::ordered(&st.sql);
+            let ctx = st.sql.contains("/* ctx */");
             let reply = |s: &mut difftest::Session| -> Vec<String> {
                 let o = s.run(&st.sql, None, extended, false);
                 (difftest::diff::render(&o, ordered, &Default::default()).into_iter())
@@ -3448,7 +3451,9 @@ fn testpl() {
                         !["  context:", "  position:", "  internal "]
                             .iter()
                             .any(|p| l.starts_with(p))
+                            || ctx && l.starts_with("  context:")
                     })
+                    .map(|l| testpl_context(&l))
                     .collect()
             };
             let (ra, rb) = (reply(a), reply(b));
@@ -3464,6 +3469,72 @@ fn testpl() {
         assert!(script.statements.len() > 90, "{}", script.statements.len());
         assert!(out.is_empty(), "extended={extended}:\n{out}");
     }
+}
+
+/// A rendered CONTEXT field with each function's own line (`PL/pgSQL
+/// function f() line 1 at PERFORM`, `testpl function "f"`) as `<fn f>`.
+fn testpl_context(l: &str) -> String {
+    let Some(ctx) = l.strip_prefix("  context: ") else {
+        return l.to_string();
+    };
+    let ctx = ctx.strip_prefix('"').and_then(|c| c.strip_suffix('"'));
+    let lines: Vec<String> = (ctx.unwrap_or_default().split("\\n"))
+        .map(|line| {
+            let name = (line.strip_prefix("PL/pgSQL function "))
+                .and_then(|r| r.split('(').next())
+                .or_else(|| {
+                    (line.strip_prefix("testpl function \\\"")).and_then(|r| r.split("\\\"").next())
+                });
+            name.map_or_else(|| line.to_string(), |n| format!("<fn {n}>"))
+        })
+        .collect();
+    format!("  context: {}", lines.join(" / "))
+}
+
+/// P8-11i: a testpl function's kept plan locks its relations before it
+/// runs, so DDL another session commits while the call waits for the
+/// lock replans it (plancache.c `RevalidateCachedQuery`), as stock's
+/// PL/pgSQL `FOR` query does: both show the new column.
+#[test]
+fn testpl_replan() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let setups = [
+        include_str!("sql/testpl_setup_stock.sql"),
+        include_str!("sql/testpl_setup.sql"),
+    ];
+    let run = |s: &mut difftest::Session, sql: &str| -> Vec<String> {
+        let o = s.run(sql, None, false, false);
+        (difftest::diff::render(&o, false, &Default::default()).into_iter())
+            .filter(|l| !l.starts_with("  context:"))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (server, setup) in [(&stock, setups[0]), (&ours, setups[1])] {
+        let mut a = difftest::Session::connect(config(server)).unwrap();
+        let mut b = difftest::Session::connect(config(server)).unwrap();
+        for st in difftest::split::split(setup).statements {
+            run(&mut a, &st.sql);
+        }
+        let mut lines = run(&mut a, "SELECT replan_show()");
+        run(&mut b, "BEGIN");
+        lines.extend(run(
+            &mut b,
+            "ALTER TABLE replan_t ADD COLUMN b int DEFAULT 7",
+        ));
+        lines.extend(std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| run(&mut a, "SELECT replan_show()"));
+            std::thread::sleep(Duration::from_millis(500));
+            run(&mut b, "COMMIT");
+            waiter.join().unwrap()
+        }));
+        out.push(lines);
+    }
+    assert!(out[0].iter().any(|l| l.contains("a=1 b=7")), "{:?}", out[0]);
+    assert_eq!(out[0], out[1]);
 }
 
 /// P8-7: `sql/testpl_only.sql` (testpl cases stock has no counterpart for:

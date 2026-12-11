@@ -284,3 +284,14 @@ pub fn subxact(level: u32) -> crate::lang::SubXact {
 pub fn subxact_level(s: crate::lang::SubXact) -> u32 {
     crate::lang::subxact_level(s)
 }
+
+/// The handle of a pushed [`ErrorContext`](crate::lang::ErrorContext):
+/// the stack's depth before the push.
+pub fn error_context(depth: usize) -> crate::lang::ErrorContext {
+    crate::lang::error_context(depth)
+}
+
+/// The depth passed to [`error_context`].
+pub fn error_context_depth(c: crate::lang::ErrorContext) -> usize {
+    crate::lang::error_context_depth(c)
+}

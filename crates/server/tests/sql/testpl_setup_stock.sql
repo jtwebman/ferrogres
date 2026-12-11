@@ -208,3 +208,25 @@ BEGIN
   FOR r IN SELECT count(*) FROM nosuchtab LOOP END LOOP;
   RETURN NULL;
 END $$ LANGUAGE plpgsql;
+
+-- error context
+CREATE FUNCTION ctx_inner() RETURNS int AS $$ BEGIN RAISE NOTICE 'inner notice'; RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_inner_err() RETURNS int AS $$ BEGIN RAISE EXCEPTION 'inner error'; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_query() RETURNS int AS $$ BEGIN PERFORM ctx_inner(); RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_plan() RETURNS int AS $$ BEGIN PERFORM ctx_inner(); RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_simple() RETURNS int AS $$ BEGIN RETURN ctx_inner(); END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_nested() RETURNS int AS $$ BEGIN PERFORM ctx_query(); RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_query_err() RETURNS int AS $$ BEGIN PERFORM ctx_inner_err(); RETURN 1; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_own() RETURNS void AS $$ BEGIN RAISE NOTICE 'own notice'; RAISE EXCEPTION 'own error'; END $$ LANGUAGE plpgsql;
+CREATE FUNCTION ctx_ddl() RETURNS void AS $$ BEGIN DROP TABLE IF EXISTS ctx_nosuch; END $$ LANGUAGE plpgsql;
+
+-- a kept plan revalidated under its locks (testpl_replan)
+CREATE TABLE replan_t (a int);
+INSERT INTO replan_t VALUES (1);
+CREATE FUNCTION replan_show() RETURNS void AS $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT * FROM replan_t LOOP
+    RAISE NOTICE '%', (SELECT string_agg(key || '=' || coalesce(value, 'NULL'), ' ') FROM json_each_text(row_to_json(r)));
+  END LOOP;
+END $$ LANGUAGE plpgsql;

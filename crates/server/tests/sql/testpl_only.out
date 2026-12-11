@@ -420,32 +420,61 @@ psql:testpl_only.sql:233: NOTICE:  00000: lookup_sig(integer,text[])
  
 (1 row)
 
-psql:testpl_only.sql:237: ERROR:  42704: type "nosuchtype" does not exist
+SET
+CREATE FUNCTION
+RESET
+psql:testpl_only.sql:247: NOTICE:  00000: ddl_pair: ddl_pair typtype c len -1 byval false element - array ddl_pair[] base ddl_pair
+psql:testpl_only.sql:247: NOTICE:  00000:   x integer collation 0
+psql:testpl_only.sql:247: NOTICE:  00000:   y text collation 100
+psql:testpl_only.sql:247: NOTICE:  00000: ddl_tab: ddl_tab typtype c len -1 byval false element - array ddl_tab[] base ddl_tab
+psql:testpl_only.sql:247: NOTICE:  00000:   p ddl_pair collation 0
+psql:testpl_only.sql:247: NOTICE:  00000:   n integer collation 0
+psql:testpl_only.sql:247: NOTICE:  00000: ddl_tab.p%TYPE: collation 0
+psql:testpl_only.sql:247: NOTICE:  00000: ddl_tab.p: ddl_pair typtype c len -1 byval false element - array ddl_pair[] base ddl_pair
+psql:testpl_only.sql:247: NOTICE:  00000:   x integer collation 0
+psql:testpl_only.sql:247: NOTICE:  00000:   y text collation 100
+psql:testpl_only.sql:247: NOTICE:  00000: x=1 y=one z=2.5
+ ddl_then_use 
+--------------
+ (1,one,2.5)
+(1 row)
+
+psql:testpl_only.sql:252: NOTICE:  00000: x=5
+DO
+CREATE FUNCTION
+psql:testpl_only.sql:255: NOTICE:  00000: made ddl_gone
+psql:testpl_only.sql:255: NOTICE:  00000: after rollback: type "ddl_gone" does not exist
+ ddl_rolled_back 
+-----------------
+ 
+(1 row)
+
+psql:testpl_only.sql:259: ERROR:  42704: type "nosuchtype" does not exist
 LINE 1: ...TE FUNCTION bad_type() RETURNS int AS $$type      nosuchtype...
                                                              ^
-psql:testpl_only.sql:241: ERROR:  42601: syntax error at end of input
+psql:testpl_only.sql:263: ERROR:  42601: syntax error at end of input
 LINE 3: type varchar(
                      ^
 CONTEXT:  invalid type name "varchar("
-psql:testpl_only.sql:243: ERROR:  42704: type "nosuchtype" does not exist
+psql:testpl_only.sql:265: ERROR:  42704: type "nosuchtype" does not exist
 LINE 2:   type nosuchtype' LANGUAGE testpl;
                ^
-psql:testpl_only.sql:244: ERROR:  42704: type "lookup_shell" is only a shell
+psql:testpl_only.sql:266: ERROR:  42704: type "lookup_shell" is only a shell
 LINE 1: DO $$ type lookup_shell $$ LANGUAGE testpl;
                    ^
-psql:testpl_only.sql:245: ERROR:  42703: column "nosuchcol" of relation "users" does not exist
+psql:testpl_only.sql:267: ERROR:  42703: column "nosuchcol" of relation "users" does not exist
 LINE 1: DO $$ coltype users.nosuchcol $$ LANGUAGE testpl;
                       ^
-psql:testpl_only.sql:246: ERROR:  42P01: relation "nosuchtable" does not exist
+psql:testpl_only.sql:268: ERROR:  42P01: relation "nosuchtable" does not exist
 LINE 1: DO $$ rowtype nosuchtable $$ LANGUAGE testpl;
                       ^
-psql:testpl_only.sql:247: ERROR:  3F000: schema "nosuchschema" does not exist
+psql:testpl_only.sql:269: ERROR:  3F000: schema "nosuchschema" does not exist
 LINE 1: DO $$ rowtype nosuchschema.t $$ LANGUAGE testpl;
                       ^
-psql:testpl_only.sql:248: ERROR:  42601: improper qualified name (too many dotted names): a.b.c.d
+psql:testpl_only.sql:270: ERROR:  42601: improper qualified name (too many dotted names): a.b.c.d
 LINE 1: DO $$ rowtype a.b.c.d $$ LANGUAGE testpl;
                       ^
-psql:testpl_only.sql:252: ERROR:  42601: testpl command "nosuchcommand" does not exist
+psql:testpl_only.sql:274: ERROR:  42601: testpl command "nosuchcommand" does not exist
 LINE 3: nosuchcommand
         ^
 TRUNCATE TABLE
@@ -456,6 +485,6 @@ DO
 (1 row)
 
 BEGIN
-psql:testpl_only.sql:264: ERROR:  2D000: invalid transaction termination
+psql:testpl_only.sql:286: ERROR:  2D000: invalid transaction termination
 CONTEXT:  testpl anonymous code block
 ROLLBACK

@@ -183,3 +183,14 @@ DROP TRIGGER tt_pl ON tt_test;
 CREATE TRIGGER tt_bad AFTER INSERT ON tt_test REFERENCING NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE PROCEDURE tt_missing();
 INSERT INTO tt_test VALUES (40, 'z');
 DROP TRIGGER tt_bad ON tt_test;
+
+-- CONTEXT lines of notices and errors from nested queries (compared for
+-- /* ctx */ statements; each function's own line as <fn name>)
+SELECT /* ctx */ ctx_query();
+SELECT /* ctx */ ctx_plan();
+SELECT /* ctx */ ctx_plan();
+SELECT /* ctx */ ctx_simple();
+SELECT /* ctx */ ctx_nested();
+SELECT /* ctx */ ctx_query_err();
+SELECT /* ctx */ ctx_own();
+SELECT /* ctx */ ctx_ddl();
