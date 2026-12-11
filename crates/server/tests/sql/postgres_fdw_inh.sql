@@ -370,3 +370,18 @@ SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE 
 explain (verbose, costs off) select t1.a+1, t2.c||'x' from fprt1 t1 join fprt1 t2 on t1.a=t2.a;
 select t1.a+1, t2.c||'x' from fprt1 t1 join fprt1 t2 on t1.a=t2.a order by 1 limit 3;
 RESET enable_partitionwise_join;
+-- cross-partition UPDATE into a foreign partition pruned from the result relations
+create table bcu (a int) partition by list (a);
+create table bcu1 (like bcu);
+create foreign table bcu1_f partition of bcu for values in (1) server loopback options (table_name 'bcu1', batch_size '10');
+create table bcu2 partition of bcu for values in (2);
+create table bcu3 (like bcu);
+create foreign table bcu3_f partition of bcu for values in (3) server loopback options (table_name 'bcu3', batch_size '1');
+insert into bcu values (2), (2);
+update bcu t set a = 1 from (values (1), (2)) s(a) where t.a = s.a and s.a = 2;
+insert into bcu values (2), (2);
+update bcu t set a = 3 from (values (1), (2)) s(a) where t.a = s.a and s.a = 2;
+select tableoid::regclass, * from bcu order by 1;
+drop table bcu;
+drop table bcu1;
+drop table bcu3;
