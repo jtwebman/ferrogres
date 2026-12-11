@@ -15,8 +15,8 @@
 //! ponytail: entries aren't created by CREATE nor removed by DROP
 //! (`pgstat_create_transactional`/`pgstat_drop_transactional`): an object
 //! has stats once something is counted for it; shared relations count
-//! under the session's database; nothing is written to `pg_stat/` at
-//! shutdown.
+//! under the session's database. A clean shutdown saves it all
+//! (`pgstat_file.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -622,6 +622,12 @@ impl StatsHub {
         s.fixed.ckpt_requested += 1;
         s.fixed.ckpt_performed += 1;
         s.fixed.ckpt_buffers_written += written as i64;
+    }
+
+    /// The shutdown checkpoint counts as requested (checkpointer.c
+    /// `ShutdownXLOGPending`).
+    pub fn count_shutdown_checkpoint(&self) {
+        self.store().fixed.ckpt_requested += 1;
     }
 
     /// `pgstat_report_archiver`: WAL file `xlog` was archived, or failed to be.

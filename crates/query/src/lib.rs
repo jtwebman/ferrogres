@@ -134,6 +134,7 @@ pub(crate) mod partcmds;
 pub(crate) mod partition;
 mod partsupport;
 pub mod pgstat;
+mod pgstat_file;
 pub mod plan;
 mod policycmds;
 pub mod portalcmds;
