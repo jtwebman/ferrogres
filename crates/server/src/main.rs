@@ -71,7 +71,10 @@ pub struct Shared {
     /// move rereads the files at its next command (ConfigReloadPending).
     pub reloads: AtomicU64,
     pub sessions: Mutex<HashMap<i32, Handle>>,
-    /// Session ids double as the "process id" in BackendKeyData.
+    /// Session ids double as the "process id" in BackendKeyData. Above
+    /// any real pid (Linux pid_max <= 2^22, macOS 99998): a test that
+    /// `kill`s pg_backend_pid() (TAP recovery/022) must not hit some
+    /// other process.
     pub next_pid: AtomicI32,
     /// The data folder and each database's committed catalog snapshot
     /// ([`Shared::catalogs`]); a crash restart replaces them.
@@ -434,7 +437,7 @@ fn start() -> Result<(), PgError> {
         guc: RwLock::new(Arc::new(guc)),
         reloads: AtomicU64::new(0),
         sessions: Mutex::new(HashMap::new()),
-        next_pid: AtomicI32::new(std::process::id() as i32),
+        next_pid: AtomicI32::new((1 << 22) + std::process::id() as i32),
         procs: Mutex::new(procs),
         db: RwLock::new(catalogs),
         crashed: AtomicBool::new(false),
