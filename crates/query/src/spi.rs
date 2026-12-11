@@ -1487,12 +1487,18 @@ impl<'a> Spi<'a> {
 
     /// A simple plan's ([`SpiPlan::is_simple`]) expression compiled
     /// (pl_exec.c `exec_prepare_plan`'s `expr_simple_expr`), `None` if
-    /// its plan is not a bare Result.
+    /// its plan is not a bare Result (under Gather or Material:
+    /// debug_parallel_query, a scrollable cursor).
+    // matches src/pl/plpgsql/src/pl_exec.c exec_save_simple_expr
     pub fn simple_expr(plan: &SpiPlan) -> Result<Option<ExprState>> {
         let [SpiStmt::Planned { planned, .. }] = &plan.stmts[..] else {
             return Ok(None);
         };
-        match &planned.plan {
+        let mut top = &planned.plan;
+        while let Plan::Gather { child, .. } | Plan::Material { child, .. } = top {
+            top = child;
+        }
+        match top {
             Plan::Result {
                 tlist,
                 qual,

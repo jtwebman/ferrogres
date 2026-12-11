@@ -197,7 +197,8 @@ struct HostPlan {
     types: Vec<Oid>,
     /// `prepare_with`'s resolver and parse mode.
     resolver: Option<(std::rc::Rc<dyn ext::lang::Resolver>, parser::RawParseMode)>,
-    plan: std::cell::RefCell<crate::spi::SpiPlan>,
+    /// (an `Rc`: a run keeps its plan while a nested call plans again)
+    plan: std::cell::RefCell<std::rc::Rc<crate::spi::SpiPlan>>,
     /// The catalogs the plan was last found good with (first its own).
     valid_for: std::cell::RefCell<Arc<CatalogSnapshot>>,
     /// The current plan's parameter types by id (0: an id not used).
@@ -253,7 +254,7 @@ impl HostPlan {
             types: types.to_vec(),
             resolver,
             valid_for: std::cell::RefCell::new(plan.catalog.clone()),
-            plan: std::cell::RefCell::new(plan),
+            plan: std::cell::RefCell::new(std::rc::Rc::new(plan)),
             ids: std::cell::RefCell::new(ids.clone()),
             simple: Default::default(),
         });
@@ -621,7 +622,7 @@ impl<'a, 'b> ExtCx<'a, 'b> {
             None => {
                 let (p, ids) = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref())?;
                 *h.valid_for.borrow_mut() = p.catalog.clone();
-                *h.plan.borrow_mut() = p;
+                *h.plan.borrow_mut() = std::rc::Rc::new(p);
                 *h.ids.borrow_mut() = ids;
                 *h.simple.borrow_mut() = None;
             }
@@ -1357,9 +1358,8 @@ impl ext::Cx for ExtCx<'_, '_> {
             let call = matches!(plan.kind, ext::lang::PlanKind::Call { .. }) || plan.tag == "DO";
             spi.nonatomic
                 .set(call && self.nonatomic && spi.xact.nest_level() == 0);
-            let r = spi
-                .execute(&h.plan.borrow(), &vals, limit)
-                .map_err(|e| h.context(e))?;
+            let p = h.plan.borrow().clone();
+            let r = spi.execute(&p, &vals, limit).map_err(|e| h.context(e))?;
             Ok(query_result(r.kind, r.columns, &r.rows, r.processed))
         })
     }
@@ -1374,14 +1374,16 @@ impl ext::Cx for ExtCx<'_, '_> {
         self.running(None, || {
             let spi = self.spi(read_only)?;
             let h = self.current_plan(spi, plan)?;
-            let Some(e) = h.simple_expr(spi)? else {
-                return Err(error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "plan is not a simple expression"
-                ));
-            };
             let vals = h.values(plan, params)?;
-            let v = spi.eval_simple(&h.plan.borrow(), &e, vals);
+            let p = h.plan.borrow().clone();
+            let Some(e) = h.simple_expr(spi)? else {
+                // planned again into something else: run it through SPI
+                // (exec_eval_simple_expr returning false)
+                let r = spi.execute(&p, &vals, 0).map_err(|e| h.context(e))?;
+                let v = r.rows.into_iter().next().and_then(|r| r.into_iter().next());
+                return Ok(v.flatten().as_ref().map(ext::host::datum));
+            };
+            let v = spi.eval_simple(&p, &e, vals);
             // ponytail: stock folds a simple expression without parameters
             // while planning, inside SPI (its context line); we only run it
             let folded = h.ids.borrow().iter().all(|&t| t == 0);
@@ -1527,8 +1529,8 @@ impl ext::Cx for ExtCx<'_, '_> {
                     Some(true) => parser::ast::CURSOR_OPT_SCROLL,
                     Some(false) => parser::ast::CURSOR_OPT_NO_SCROLL,
                 };
-                spi.cursor_open(&name, &h.plan.borrow(), &vals, opts)
-                    .map_err(ctx)
+                let p = h.plan.borrow().clone();
+                spi.cursor_open(&name, &p, &vals, opts).map_err(ctx)
             })();
             setting_up.borrow_mut().pop();
             r?;

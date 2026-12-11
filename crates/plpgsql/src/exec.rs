@@ -301,12 +301,40 @@ impl<'f, 'a> Estate<'f, 'a> {
             st.ctx_stack.push(self.frame.clone());
             st.ctx_stack.len() - 1
         };
+        // (popped however this ends, a panic included)
+        let _pop = PopFrames(self.st.clone(), depth);
         let frame = self.frame.clone();
         let c = (self.cx).push_error_context(Rc::new(move |e| frame.callback(e)));
         let r = f(self);
         self.cx.pop_error_context(c);
-        self.st.borrow_mut().ctx_stack.truncate(depth);
         r.map_err(|e| self.annotate(e))
+    }
+}
+
+/// Drops the session's frames from depth `.1` on.
+struct PopFrames(Rc<RefCell<crate::State>>, usize);
+
+impl Drop for PopFrames {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.try_borrow_mut() {
+            st.ctx_stack.truncate(self.1);
+        }
+    }
+}
+
+/// `expr_simple_in_use` while it lives.
+struct InUse<'e>(&'e Cell<bool>);
+
+impl<'e> InUse<'e> {
+    fn set(c: &'e Cell<bool>) -> Self {
+        c.set(true);
+        InUse(c)
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -1315,12 +1343,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                 true => Sql::Expr(id),
                 false => Sql::None,
             };
-            e.simple_in_use.set(true);
+            let _in_use = InUse::set(&e.simple_in_use);
             let v = self.in_stmt(sql, |s| {
                 let fetch = |i| s.fetch_param(i);
                 (s.cx).eval_simple(&p.plan, Params::Fetch(&fetch), s.read_only)
             });
-            e.simple_in_use.set(false);
             return Ok((v?, t, m));
         }
         let r = self.exec_plan(id, &p, 0)?;

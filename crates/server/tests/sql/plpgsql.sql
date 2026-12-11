@@ -123,3 +123,58 @@ drop table exec_multi;
 create table sq_multi(a int); insert into sq_multi values (1);
 select * from sq_multi;
 drop table sq_multi;
+
+-- P8-11j: a trigger whose UPDATE fires itself again, the nested call
+-- planning it again (no plan borrow held across execution); error context
+-- frames popped after errors; simple expressions planned under a Gather
+create table rlink (name text primary key, link text);
+insert into rlink values ('a', ''), ('b', '');
+create function rlink_set(myname text, blname text) returns int language plpgsql as $$
+begin
+  if blname = '' then return 0; end if;
+  -- (a catalog change: the nested call plans the UPDATE again)
+  create or replace function rlink_dummy() returns int language sql as 'select 1';
+  update rlink set link = myname where name = blname and link <> myname;
+  if not found and not exists (select 1 from rlink where name = blname) then
+    raise exception '% does not exist', blname;
+  end if;
+  return 0;
+end $$;
+create function rlink_trig() returns trigger language plpgsql as $$
+declare dummy int;
+begin
+  if new.link <> old.link then
+    dummy := rlink_set(new.name, new.link);
+  end if;
+  return new;
+end $$;
+create trigger rlink_t after update on rlink for each row execute function rlink_trig();
+update rlink set link = 'b' where name = 'a';
+select * from rlink order by name;
+update rlink set link = 'zz' where name = 'a';
+create function ctx_show() returns text language plpgsql as $$
+declare c text;
+begin
+  get diagnostics c = pg_context;
+  return c;
+end $$;
+select ctx_show();
+-- a simple expression under debug_parallel_query (planned under a Gather)
+create function zdiv() returns int language plpgsql parallel safe as $$
+declare v int := 1/0;
+begin return v; end $$;
+create function ztrap() returns text language plpgsql as $$
+begin
+  perform zdiv();
+  return 'no error';
+exception when division_by_zero then return 'division_by_zero';
+end $$;
+create function mkrec(n int) returns record language plpgsql parallel safe as $$
+begin
+  return case n when 1 then row(1) else row(1, 2) end;
+end $$;
+begin;
+set local debug_parallel_query = 1;
+select ztrap();
+select mkrec(x) from generate_series(1, 2) x order by x;
+rollback;
