@@ -9,9 +9,15 @@
 //! (new files for it and its index); a mapped one (pg_class, the shared
 //! catalogs...) gets its new file through `pg_filenode.map` at commit
 //! (`CatalogSnapshot::rewrite_table`).
+//!
+//! REPACK (CONCURRENTLY) copies the rows visible at a logical decoding
+//! snapshot's consistent point under a ShareUpdateExclusiveLock, builds the
+//! indexes, applies the changes decoded since ([`crate::repack`]), then
+//! takes AccessExclusiveLock for a last catch-up; the new files become
+//! the table's at commit.
 // ponytail: no VERBOSE report (its
 // plan and CPU numbers can't match); everything of a multi-table command
-// runs in the one transaction (stock commits per table); no CONCURRENTLY.
+// runs in the one transaction (stock commits per table).
 
 use crate::QueryCtx;
 use crate::aclchk::{aclcheck_error, relkind_objtype};
@@ -25,7 +31,7 @@ use storage::nbtree::scan::BtScan;
 use storage::{Oid, heapam};
 
 const BTREE_AM_OID: Oid = 403;
-const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+pub(crate) const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cmd {
@@ -68,6 +74,9 @@ fn option_true(s: &RepackStmt, name: &str) -> bool {
 pub(crate) fn top_level_only(stmt: &Stmt, cat: &CatalogSnapshot) -> Option<&'static str> {
     let Stmt::Repack(s) = stmt else { return None };
     let cmd = cmd_of(s);
+    if cmd == Cmd::Repack && option_true(s, "concurrently") {
+        return Some("REPACK (CONCURRENTLY)");
+    }
     if cmd == Cmd::Repack && option_true(s, "analyze") {
         return Some("REPACK (ANALYZE)");
     }
@@ -232,6 +241,7 @@ struct Recheck {
 }
 
 /// `cluster_rel`: the catalogs after, `None` if nothing changed.
+#[allow(clippy::too_many_arguments)]
 fn cluster_rel(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
@@ -239,11 +249,29 @@ fn cluster_rel(
     relid: Oid,
     index: Oid,
     recheck: Recheck,
+    concurrent: bool,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     // cluster_rel / vacuum_rel: the rewrite shuts out readers and writers
-    // (a catalog's: every DDL's catalog writes)
-    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+    // (a catalog's: every DDL's catalog writes); RepackLockLevel: only
+    // other maintenance and DDL when concurrent
+    let mode = if concurrent {
+        storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+    } else {
+        storage::lmgr::ACCESS_EXCLUSIVE
+    };
+    crate::lockcmds::lock_rel(ctx, relid, mode)?;
+    let ident = if concurrent {
+        let i = crate::repack::check_requirements(ctx, cat, relid)?;
+        // the TOAST table's file must not change under the decoding
+        let toast = cat.rel(relid).map_or(0, |r| r.reltoastrelid);
+        if toast != 0 {
+            crate::lockcmds::lock_rel(ctx, toast, mode)?;
+        }
+        Some(i)
+    } else {
+        None
+    };
     if cmd == Cmd::Repack {
         check_index_requirements(cat, cmd, relid)?;
     }
@@ -315,7 +343,7 @@ fn cluster_rel(
     // security-restricted operation
     // matches src/backend/commands/cluster.c cluster_rel
     let (ctx, _restricted) = ctx.restricted_as(rel.relowner);
-    rebuild_relation(&ctx, cat, relid, index).map(Some)
+    rebuild_relation(&ctx, cat, relid, index, ident).map(Some)
 }
 
 /// A tuple of the old heap: to copy, with its column values, or dead.
@@ -375,6 +403,7 @@ fn read_rows(
     relid: Oid,
     index: Oid,
     oldest_xmin: storage::TransactionId,
+    hist: Option<&storage::logical::HistoricSnapshot>,
 ) -> Result<Vec<Scanned>> {
     let x = ctx.xact;
     let c = x.cluster();
@@ -385,7 +414,13 @@ fn read_rows(
     // IsSystemRelation
     let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
     let scanned = |mut t: storage::HeapTuple| -> Result<Scanned> {
-        if is_dead(x, &mut t, oldest_xmin, catalog, relname)? {
+        // REPACK (CONCURRENTLY): the rows of its snapshot (the others come
+        // through decoding)
+        let dead = match hist {
+            Some(h) => !storage::heap::satisfies_historic(&t, loc, h, c)?,
+            None => is_dead(x, &mut t, oldest_xmin, catalog, relname)?,
+        };
+        if dead {
             return Ok(Scanned::Dead(t));
         }
         let vals = t.deform(c, cat, &desc)?;
@@ -520,14 +555,22 @@ fn read_rows(
 }
 
 /// `rebuild_relation`: mark the index, copy the rows into a new file,
-/// rebuild the indexes.
+/// rebuild the indexes. `ident`: REPACK (CONCURRENTLY) by this replica
+/// identity index (`rebuild_relation_finish_concurrent`).
 fn rebuild_relation(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
     index: Oid,
+    ident: Option<Oid>,
 ) -> Result<CatalogSnapshot> {
     let x = ctx.xact;
+    // the decoding starts before this transaction has an xid
+    let mut conc = match ident {
+        Some(i) => Some(crate::repack::Concurrent::start(ctx, cat, relid, i)?),
+        None => None,
+    };
+    let orig = cat;
     let marked;
     let cat = if index != 0 {
         marked = cat.set_index_clustered(x, relid, index)?;
@@ -537,9 +580,20 @@ fn rebuild_relation(
         cat
     };
     let k = cutoffs(ctx, cat, relid)?;
-    let rows = read_rows(ctx, cat, relid, index, k.oldest_xmin)?;
-    let (st, mut cur) = cat.rewrite_table_frozen(x, relid, (k.freeze_limit, k.multixact_cutoff))?;
+    let hist = conc.as_ref().map(|c| &c.1);
+    let rows = read_rows(ctx, cat, relid, index, k.oldest_xmin, hist)?;
+    let (st, mut cur) = match conc {
+        // heap_insert_for_repack: the rows get this transaction's xid
+        Some(_) => cat.rewrite_table(x, relid)?,
+        None => cat.rewrite_table_frozen(x, relid, (k.freeze_limit, k.multixact_cutoff))?,
+    };
     x.command_counter_increment()?;
+    if conc.is_some() {
+        // HEAP_INSERT_NO_LOGICAL: other slots skip the new file's rows
+        // (relrewrite, as for an ALTER TABLE rewrite)
+        cur = cur.set_relrewrite(x, relid, relid)?;
+        x.command_counter_increment()?;
+    }
     // reindex_relation's REINDEX_REL_SUPPRESS_INDEX_USE: the indexes point
     // into the old file, so catalog writes skip them until rebuilt
     cur.rows.pending_reindex = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
@@ -548,20 +602,37 @@ fn rebuild_relation(
         crate::exec::modify::note_fillfactor(x, st.new, rel);
         cur.open_toast(x, st.new, relid)?;
     }
-    let mut rw = storage::rewriteheap::Rewrite::begin(x, st.new, &desc, k)?;
     let mut num_tuples = 0;
-    for s in &rows {
-        match s {
-            Scanned::Live(t, r) => {
+    if conc.is_some() {
+        let mut bi = heapam::BulkInsert::new(true);
+        let cols = cur.columns(relid);
+        for s in rows {
+            if let Scanned::Live(_, mut r) = s {
                 num_tuples += 1;
-                rw.tuple(t, r)?;
-            }
-            Scanned::Dead(t) => {
-                rw.dead_tuple(t);
+                // reform_tuple: dropped columns' values go
+                for (v, a) in r.iter_mut().zip(cols) {
+                    if a.attisdropped {
+                        *v = None;
+                    }
+                }
+                heapam::insert_bulk(x, st.new, &desc, &r, &mut bi)?;
             }
         }
+    } else {
+        let mut rw = storage::rewriteheap::Rewrite::begin(x, st.new, &desc, k)?;
+        for s in &rows {
+            match s {
+                Scanned::Live(t, r) => {
+                    num_tuples += 1;
+                    rw.tuple(t, r)?;
+                }
+                Scanned::Dead(t) => {
+                    rw.dead_tuple(t);
+                }
+            }
+        }
+        rw.end()?;
     }
-    rw.end()?;
     x.command_counter_increment()?;
     crate::tablecmds::note_created(ctx, relid)?;
     // copy_table_data's statistics
@@ -598,6 +669,19 @@ fn rebuild_relation(
             }
             r => r?,
         };
+    }
+    if let Some((dec, _)) = conc.as_mut() {
+        // rebuild_relation_finish_concurrent: catch up once, then again
+        // with the table shut, for good
+        dec.catch_up(ctx, orig, &cur)?;
+        crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        let toast = orig.rel(relid).map_or(0, |r| r.reltoastrelid);
+        if toast != 0 {
+            crate::lockcmds::lock_rel(ctx, toast, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        }
+        dec.catch_up(ctx, orig, &cur)?;
+        cur = cur.set_relrewrite(x, relid, 0)?;
+        x.command_counter_increment()?;
     }
     Ok(cur)
 }
@@ -655,6 +739,7 @@ pub(crate) fn vacuum_full(
         relid,
         0,
         Recheck::default(),
+        false,
         notices,
     )
 }
@@ -720,12 +805,6 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             }
         }
     }
-    if concurrently {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "REPACK (CONCURRENTLY) is not supported yet"
-        ));
-    }
     let mut notices = Vec::new();
     let mut cur: Option<CatalogSnapshot> = None;
     let mut partitioned: Option<Oid> = None;
@@ -783,6 +862,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 relid,
                 index,
                 Recheck::default(),
+                concurrently,
                 &mut notices,
             )?;
             if analyze {
@@ -818,6 +898,22 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot execute %s on multiple tables", "REPACK (ANALYZE)"
         ));
+    }
+    if concurrently {
+        return Err(match partitioned {
+            Some(_) => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not supported for partitioned tables", "REPACK (CONCURRENTLY)"
+            )
+            .hint(
+                "Consider running the command on individual partitions.",
+                errors::args![],
+            ),
+            None => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s requires an explicit table name", "REPACK (CONCURRENTLY)"
+            ),
+        });
     }
     // The tables to process, each with its index (0: none).
     let cat = ctx.catalog;
@@ -903,7 +999,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         if !matches!(r.relkind, b'r' | b'm') {
             continue;
         }
-        if let Some(n) = cluster_rel(ctx, base, cmd, table, index, recheck, &mut notices)? {
+        if let Some(n) = cluster_rel(ctx, base, cmd, table, index, recheck, false, &mut notices)? {
             cur = Some(n);
         }
     }
