@@ -989,6 +989,12 @@ fn start_logical<S: Read + Write>(
             d.confirm(&s.cluster, st.flush, true)?;
             acked = st.flush;
         }
+        // WalSndWaitForWal: before reading more, a ping with where we
+        // are, so an idle client replies (pg_recvlogical stops at its
+        // --endpos on it)
+        if st.flush < st.sent && st.write < st.sent && !st.waiting_for_ping {
+            keepalive(c, st, false);
+        }
         let (flushed, ..) = s.cluster.wal_flush_info()?;
         if d.next_lsn() < flushed {
             // XLogSendLogical, a batch at a time between client replies
@@ -1024,11 +1030,6 @@ fn start_logical<S: Read + Write>(
             st.lag.write(sent, types::datetime::current_timestamp());
         }
         st.caught_up = d.next_lsn() >= flushed;
-        // WalSndWaitForWal: a ping with the position, so an idle client
-        // replies (and learns where we are)
-        if st.caught_up && st.flush < st.sent && st.write < st.sent && !st.waiting_for_ping {
-            keepalive(c, st, false);
-        }
         Ok(())
     });
     // the client's last reply may have come with its CopyDone

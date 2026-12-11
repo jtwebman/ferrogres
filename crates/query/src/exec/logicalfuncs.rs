@@ -89,11 +89,11 @@ fn cb_error(
     move |e| super::sqlfunc::add_context(ext::host::host_error(e), m.clone())
 }
 
-/// A WAL reader over the server's current timeline.
+/// A WAL reader over the server's timeline and those before it.
 fn reader(c: &storage::Cluster) -> Result<storage::xlogreader::Reader<'_>> {
     let mut r = storage::xlogreader::Reader::new(&c.smgr, &c.control);
     let (_, tli, _, _) = c.wal_flush_info()?;
-    r.set_timelines(vec![(tli, 0)]);
+    r.set_timelines(storage::standby::expected_tles(&c.smgr, tli));
     Ok(r)
 }
 

@@ -662,6 +662,14 @@ pub fn run(
         mr.replaying.store(r.end, Ordering::SeqCst);
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
+        // dbase_redo's ReplicationSlotsDropDBSlots: a dropped database's
+        // logical slots go with it
+        if r.rmid == xlog::RM_DBASE_ID && r.op() == 0x20 && r.main.len() >= 4 {
+            let db = u32_at(&r.main, 0);
+            for s in c.slots.list().iter().filter(|s| s.database() == db) {
+                let _ = c.slots.drop_slot(&c.smgr, &s.name(), 0);
+            }
+        }
         // a timeline switch (ApplyWalRecord's checkTimeLineSwitch)
         if r.rmid == RM_XLOG_ID
             && matches!(
@@ -842,7 +850,7 @@ struct Tlis {
 }
 
 /// `readTimeLineHistory(tli)`: `(timeline, where it begins)`, newest first.
-fn expected_tles(smgr: &Smgr, tli: u32) -> Vec<(u32, Lsn)> {
+pub fn expected_tles(smgr: &Smgr, tli: u32) -> Vec<(u32, Lsn)> {
     let h = read_history(smgr, tli);
     let mut v = vec![(tli, h.last().map_or(0, |e| e.1))];
     for i in (0..h.len()).rev() {
