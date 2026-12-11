@@ -113,8 +113,13 @@ impl Transaction {
             Err(e)
         };
         let mut told = false;
+        let mut wl = WaitLog::new(self);
+        let lw = self.lock_wait.borrow().clone();
+        let me = c.locks.procs().get(&self.lock_owner).map_or(0, |p| p.0);
+        let what = (SHARE, LockTag::Xid(xid));
         loop {
             if !c.xid_in_progress(xid) {
+                wl.report(&lw, me, WaitEvent::Acquired, what, Default::default);
                 return Ok(());
             }
             if !std::mem::replace(&mut told, true) {
@@ -133,12 +138,31 @@ impl Transaction {
                     "canceling statement due to lock timeout"
                 ));
             }
-            if check_at.take_if(|t| Instant::now() >= *t).is_some()
-                && let Err(mut e) = c.check_deadlock(self.lock_owner)
-            {
-                // (DeadLockReport runs after WaitOnLock pops its context)
-                e.context = Some(w.context(oper, tid));
-                return Err(e);
+            if check_at.take_if(|t| Instant::now() >= *t).is_some() {
+                let lists = || {
+                    let procs = c.locks.procs().clone();
+                    let held: Vec<u64> = (c.running_xids().into_iter())
+                        .filter(|r| r.1 == xid)
+                        .map(|r| r.0)
+                        .collect();
+                    let mut waiting: Vec<(i32, u64)> = (procs.iter())
+                        .filter(|p| p.1.1 == Some(xid))
+                        .map(|(o, p)| (p.0, *o))
+                        .collect();
+                    waiting.sort();
+                    let holders = pid_list(held.into_iter(), &procs, me);
+                    let waiters = pid_list(waiting.into_iter().map(|w| w.1), &procs, -1);
+                    (join_pids(&holders), join_pids(&waiters), holders.len())
+                };
+                match c.check_deadlock(self.lock_owner) {
+                    Err(mut e) => {
+                        wl.report(&lw, me, WaitEvent::Deadlock, what, lists);
+                        // (DeadLockReport runs after WaitOnLock pops its context)
+                        e.context = Some(w.context(oper, tid));
+                        return Err(e);
+                    }
+                    Ok(()) => wl.report(&lw, me, WaitEvent::Check, what, lists),
+                }
             }
             // The cancel flag isn't tied to the condition variable: wake
             // now and then to look at it.
@@ -489,6 +513,122 @@ pub struct LockWait {
     /// Sends a WARNING to the client now (after the commit, the
     /// transaction's own queue is gone).
     pub notice: Option<std::rc::Rc<dyn Fn(PgError)>>,
+    /// `log_lock_waits`, and where its LOG lines go (the server log, at
+    /// once: the wait is still going on).
+    pub log_lock_waits: bool,
+    pub log: Option<std::rc::Rc<dyn Fn(PgError)>>,
+}
+
+/// What proc.c `ProcSleep` reports under `log_lock_waits` for one wait.
+struct WaitLog {
+    start: Instant,
+    /// `deadlock_timeout` passed (`deadlock_state != DS_NOT_YET_CHECKED`).
+    checked: bool,
+    /// "still waiting" was logged (`logged_lock_wait`).
+    logged: bool,
+    position: Option<u32>,
+}
+
+/// What [`WaitLog::report`] is told happened.
+enum WaitEvent {
+    /// The deadlock check ran and found nothing: still waiting.
+    Check,
+    /// The lock was granted.
+    Acquired,
+    /// The deadlock check found a hard deadlock.
+    Deadlock,
+}
+
+impl WaitLog {
+    fn new(x: &Transaction) -> WaitLog {
+        WaitLog {
+            start: Instant::now(),
+            checked: false,
+            logged: false,
+            position: x.wait_position.get(),
+        }
+    }
+
+    /// `lists`: the pids of the holders, of the waiters (as
+    /// `GetLockHoldersAndWaiters`) and the number of holders.
+    // matches src/backend/storage/lmgr/proc.c ProcSleep
+    fn report(
+        &mut self,
+        w: &LockWait,
+        me: i32,
+        ev: WaitEvent,
+        (mode, tag): (i32, LockTag),
+        lists: impl FnOnce() -> (String, String, usize),
+    ) {
+        match ev {
+            WaitEvent::Check => self.checked = true,
+            WaitEvent::Acquired if !self.checked => return,
+            _ => {}
+        }
+        let Some(log) = w.log.as_ref().filter(|_| w.log_lock_waits) else {
+            return;
+        };
+        if matches!(ev, WaitEvent::Check) && std::mem::replace(&mut self.logged, true) {
+            return;
+        }
+        let us = self.start.elapsed().as_micros() as i64;
+        let id = match ev {
+            WaitEvent::Check => "process %d still waiting for %s on %s after %ld.%03d ms",
+            WaitEvent::Acquired => "process %d acquired %s on %s after %ld.%03d ms",
+            WaitEvent::Deadlock => {
+                "process %d detected deadlock while waiting for %s on %s after %ld.%03d ms"
+            }
+        };
+        let mut e = PgError::new(
+            errors::Severity::Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            id,
+            errors::args![
+                me,
+                mode_name(mode),
+                describe(tag),
+                us / 1000,
+                (us % 1000) as i32
+            ],
+        );
+        e.position = self.position;
+        if !matches!(ev, WaitEvent::Acquired) {
+            let (holders, waiters, n) = lists();
+            e = e.detail(
+                if n == 1 {
+                    "Process holding the lock: %s. Wait queue: %s."
+                } else {
+                    "Processes holding the lock: %s. Wait queue: %s."
+                },
+                errors::args![holders, waiters],
+            );
+        }
+        log(e);
+    }
+}
+
+/// The pids of `owners`, once each, in order, as `GetLockHoldersAndWaiters`
+/// lists them.
+fn pid_list(
+    owners: impl Iterator<Item = u64>,
+    procs: &HashMap<u64, (i32, Option<TransactionId>)>,
+    skip: i32,
+) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    for o in owners {
+        if let Some(&(pid, _)) = procs.get(&o)
+            && pid != skip
+            && !v.contains(&pid)
+        {
+            v.push(pid);
+        }
+    }
+    v
+}
+
+fn join_pids(v: &[i32]) -> String {
+    let v: Vec<String> = v.iter().map(i32::to_string).collect();
+    v.join(", ")
 }
 
 /// `VacuumCostDelay` (ms), `VacuumCostLimit`, `VacuumCostPageHit`,
@@ -743,6 +883,12 @@ impl Transaction {
         }
     }
 
+    /// The statement position of the relation about to be locked (parse
+    /// analysis); `log_lock_waits` reports it. `None` after.
+    pub fn set_wait_position(&self, pos: Option<u32>) {
+        self.wait_position.set(pos);
+    }
+
     /// Set what lock waits honour from now on.
     pub fn set_lock_wait(&self, w: LockWait) {
         *self.lock_wait.borrow_mut() = w;
@@ -901,6 +1047,9 @@ impl Transaction {
             let mut check_at = Some(w.check_at());
             let deadline = (w.lock_timeout > 0)
                 .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
+            let mut wl = WaitLog::new(self);
+            let me = lt.procs().get(&owner).map_or(0, |p| p.0);
+            let what = (mode, LockTag::Rel(tag));
             loop {
                 let e = m.get_mut(&tag).unwrap();
                 let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
@@ -929,7 +1078,24 @@ impl Transaction {
                     {
                         self.cancel_blocking_autovacuum(tag, mode, &own, &**f);
                     }
+                    let procs = lt.procs().clone();
                     m = lt.lock();
+                    let lists = || {
+                        let e = m.get(&tag);
+                        let granted = e.iter().flat_map(|e| e.granted.iter().map(|g| g.0));
+                        let holders = pid_list(granted, &procs, me);
+                        let waiting = e.iter().flat_map(|e| e.waiting.iter().map(|q| q.0));
+                        // a deadlock victim is off the queue already
+                        let waiters = pid_list(waiting, &procs, if r.is_err() { me } else { -1 });
+                        (join_pids(&holders), join_pids(&waiters), holders.len())
+                    };
+                    match &r {
+                        Ok(()) => wl.report(&w, me, WaitEvent::Check, what, lists),
+                        Err(e) if e.code == sqlstate::T_R_DEADLOCK_DETECTED => {
+                            wl.report(&w, me, WaitEvent::Deadlock, what, lists)
+                        }
+                        Err(_) => {}
+                    }
                     r.err()
                 } else {
                     None
@@ -960,6 +1126,7 @@ impl Transaction {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
+            wl.report(&w, me, WaitEvent::Acquired, what, Default::default);
             Got::Waited
         };
         drop(m);

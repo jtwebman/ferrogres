@@ -20704,6 +20704,154 @@ fn reload_restarts_walreceiver() {
     poll_until(&ours, active, "s1:false,s2:true\n");
 }
 
+/// P9-9b: `log_lock_waits`: after deadlock_timeout a waiter logs "process
+/// %d still waiting for %s on %s after %ld.%03d ms" with the holders and
+/// the wait queue, "process %d acquired ..." when it gets the lock, and a
+/// deadlock victim "process %d detected deadlock while waiting ..."; the
+/// lines (pids and times masked) match stock's for a table lock, a row's
+/// transaction lock and a two-table deadlock.
+#[test]
+fn log_lock_waits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    // pids, times and xids masked
+    let mask = |l: &str| -> String {
+        let body = ["LOG:  ", "DETAIL:  "]
+            .iter()
+            .find_map(|k| l.find(k).map(|i| &l[i..]))
+            .unwrap_or(l);
+        let mut out = String::new();
+        let mut digits = false;
+        for ch in body.chars() {
+            if ch.is_ascii_digit() {
+                if !digits {
+                    out.push('#');
+                }
+                digits = true;
+            } else {
+                digits = false;
+                out.push(ch);
+            }
+        }
+        out
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let log = reconfigure_logged(&bin, s, is_stock, "log_lock_waits = on\n");
+        let out = s.psql(&[
+            "-c",
+            "create table lw1 (a int primary key)",
+            "-c",
+            "create table lw2 (a int)",
+            "-c",
+            "create table lw3 (a int)",
+            "-c",
+            "insert into lw1 values (1)",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        let from = std::fs::read_to_string(&log).unwrap_or_default().len();
+        let holder = |sql: &str| {
+            Command::new(s.bin.join("psql"))
+                .args(["-X", "-At", "-h"])
+                .arg(&s.dir)
+                .args([
+                    "-p",
+                    &s.port.to_string(),
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                ])
+                .args(["-c", sql])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // a table lock
+        let mut h = holder("begin; lock table lw2; select pg_sleep(1.5)");
+        poll(
+            s,
+            "select count(*) from pg_locks where relation = 'lw2'::regclass and granted",
+            "1\n",
+            20,
+        );
+        let out = s.psql(&[
+            "-c",
+            "set deadlock_timeout = '200ms'",
+            "-c",
+            "select count(*) from lw2",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        h.wait().unwrap();
+        // a row: the wait is for the updater's transaction
+        let mut h = holder("begin; update lw1 set a = a; select pg_sleep(1.5)");
+        poll(
+            s,
+            "select count(*) from pg_locks where locktype = 'transactionid' and granted \
+             and pid <> pg_backend_pid()",
+            "1\n",
+            20,
+        );
+        let out = s.psql(&[
+            "-c",
+            "set deadlock_timeout = '200ms'",
+            "-c",
+            "update lw1 set a = a",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        h.wait().unwrap();
+        // a deadlock between two tables: the later waiter's check finds it
+        let mut a = holder(
+            "set deadlock_timeout = '200ms'; begin; lock table lw2; select pg_sleep(1.0); \
+             lock table lw3",
+        );
+        poll(
+            s,
+            "select count(*) from pg_locks where relation = 'lw2'::regclass and granted",
+            "1\n",
+            20,
+        );
+        let mut b = holder(
+            "set deadlock_timeout = '200ms'; begin; lock table lw3; select pg_sleep(0.3); \
+             lock table lw2",
+        );
+        a.wait().unwrap();
+        b.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let t = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: String = t[from..]
+            .lines()
+            .filter(|l| {
+                [
+                    "still waiting",
+                    "acquired ",
+                    "detected deadlock",
+                    "holding the lock",
+                ]
+                .iter()
+                .any(|k| l.contains(k))
+            })
+            .map(|l| format!("{}\n", mask(l)))
+            .collect();
+        outs.push(lines);
+    }
+    for m in [
+        "still waiting for AccessShareLock on relation",
+        "acquired AccessShareLock on relation",
+        "still waiting for ShareLock on transaction",
+        "acquired ShareLock on transaction",
+        "detected deadlock while waiting for AccessExclusiveLock on relation",
+        "Process holding the lock: #. Wait queue: #.",
+    ] {
+        assert!(outs[0].contains(m), "{m}\n{}", outs[0]);
+    }
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P9-23: max_connections with reserved_connections and
 /// superuser_reserved_connections: the FATAL a connection gets when the
 /// slots left are reserved, per role, and "too many clients" at the end.

@@ -1269,6 +1269,11 @@ impl Session {
                 let notices = self.query.notices.clone();
                 Some(Rc::new(move |e| notices.borrow_mut().push(e)))
             },
+            log_lock_waits: self.guc.bool("log_lock_waits"),
+            log: {
+                let log = self.log.clone();
+                Some(Rc::new(move |e| log.log(&e)))
+            },
             cancel_autovacuum: {
                 let shared = self.shared.clone();
                 Some(Rc::new(move |pid| {
