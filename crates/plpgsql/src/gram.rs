@@ -10,7 +10,6 @@
 
 use crate::nodes::*;
 use crate::scanner::{Kw, Lookup, Scanner, Tok, TokInfo};
-use catalog::{CatalogSnapshot, SearchPath};
 use errors::{Arg, Msg, PgError, Result, Severity, error, sqlstate};
 use parser::RawParseMode;
 use std::cell::RefCell;
@@ -55,8 +54,7 @@ struct ForVar {
 }
 
 pub struct Compiler<'a> {
-    pub cat: &'a CatalogSnapshot,
-    pub sp: &'a SearchPath,
+    pub cx: &'a dyn ext::Cx,
     pub sc: Scanner<'a>,
     pub lookup: Lookup,
     /// The last token yylex returned (`plpgsql_yytoken`, `yylloc`, `yyleng`).
@@ -76,10 +74,9 @@ fn tok_text<'s>(src: &'s str, t: &TokInfo) -> &'s str {
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(cat: &'a CatalogSnapshot, sp: &'a SearchPath, src: &'a str, f: FnProps) -> Self {
+    pub fn new(cx: &'a dyn ext::Cx, src: &'a str, f: FnProps) -> Self {
         Compiler {
-            cat,
-            sp,
+            cx,
             sc: Scanner::new(src),
             lookup: Lookup::Normal,
             last: TokInfo {
@@ -250,65 +247,50 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn format_type(&self, t: Oid) -> String {
-        query::analyze::format_type_be(self.cat, self.sp, t)
+        self.cx.format_type_be(t)
     }
 
     /// `plpgsql_build_datatype`.
     pub fn build_datatype(&self, typoid: Oid, typmod: i32, collation: Oid) -> Result<PlType> {
-        let cat = self.cat;
-        let t = cat.typ(typoid).ok_or_else(|| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "cache lookup failed for type %u", typoid
-            )
-        })?;
-        if !t.typisdefined {
+        let cx = self.cx;
+        let t = cx.type_info(typoid).map_err(crate::pg)?;
+        if !t.defined {
             return Err(error!(
                 sqlstate::UNDEFINED_OBJECT,
-                "type \"%s\" is only a shell", &t.typname
+                "type \"%s\" is only a shell", &t.name
             ));
         }
+        let base = || cx.type_info(t.base).ok();
         let ttype = match t.typtype {
             b'b' | b'e' | b'r' | b'm' => TType::Scalar,
             b'c' => TType::Rec,
-            b'd' if cat.typ(t.typbasetype).is_some_and(|b| b.typrelid != 0)
-                || t.typbasetype == RECORD =>
-            {
-                TType::Rec
-            }
+            b'd' if t.base == RECORD || base().is_some_and(|b| b.relid != 0) => TType::Rec,
             b'd' => TType::Scalar,
             _ if typoid == RECORD => TType::Rec,
             _ => TType::Pseudo,
         };
-        let mut coll = t.typcollation;
+        let mut coll = t.collation;
         if collation != 0 && coll != 0 {
             coll = collation;
         }
         let typisarray = match t.typtype {
-            b'b' => t.typelem != 0 && t.typlen == -1 && t.typstorage != b'p',
-            b'd' => {
-                t.typlen == -1
-                    && t.typstorage != b'p'
-                    && cat.element_type(cat.base_type(typoid)) != 0
-            }
+            b'b' => t.element != 0 && t.len == -1 && t.storage != b'p',
+            b'd' => t.len == -1 && t.storage != b'p' && base().is_some_and(|b| b.element != 0),
             _ => false,
         };
-        if ttype == TType::Rec && typoid != RECORD {
-            let base = cat.base_type(typoid);
-            if cat.typ(base).is_none_or(|b| b.typrelid == 0) {
-                return Err(error!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "type %s is not composite",
-                    self.format_type(typoid)
-                ));
-            }
+        if ttype == TType::Rec && typoid != RECORD && base().is_none_or(|b| b.relid == 0) {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "type %s is not composite",
+                self.format_type(typoid)
+            ));
         }
         Ok(PlType {
-            typname: t.typname.clone(),
+            typname: t.name,
             typoid,
             ttype,
-            typlen: t.typlen,
-            typbyval: t.typbyval,
+            typlen: t.len,
+            typbyval: t.byval,
             typtype: t.typtype,
             collation: coll,
             typisarray,
@@ -321,7 +303,7 @@ impl<'a> Compiler<'a> {
         if d.typisarray {
             return Ok(d);
         }
-        let arr = self.cat.typ(d.typoid).map_or(0, |t| t.typarray);
+        let arr = self.cx.type_info(d.typoid).map_or(0, |t| t.array);
         if arr == 0 {
             return Err(error!(
                 sqlstate::UNDEFINED_OBJECT,
@@ -372,98 +354,22 @@ impl<'a> Compiler<'a> {
         } else {
             (&idents[..idents.len() - 1], idents.last().unwrap())
         };
-        let relid = self.range_var_relid(rv)?;
-        let relname = rv.last().unwrap();
-        let Some(a) = self
-            .cat
-            .attribute_by_name(relid, fld)
-            .filter(|a| !a.attisdropped)
-        else {
-            return Err(error!(
-                sqlstate::UNDEFINED_COLUMN,
-                "column \"%s\" of relation \"%s\" does not exist", fld, relname
-            ));
-        };
-        self.build_datatype(a.atttypid, a.atttypmod, a.attcollation)
-    }
-
-    /// `RangeVarGetRelid` of a name list.
-    fn range_var_relid(&self, names: &[String]) -> Result<Oid> {
-        let (catname, schema, rel) = match names {
-            [r] => (None, None, r),
-            [s, r] => (None, Some(s.as_str()), r),
-            [c, s, r] => (Some(c.as_str()), Some(s.as_str()), r),
-            _ => {
-                return Err(error!(
-                    sqlstate::SYNTAX_ERROR,
-                    "improper qualified name (too many dotted names): %s",
-                    names.join(".")
-                ));
-            }
-        };
-        Ok(self
-            .cat
-            .range_var_get_relid(self.sp, catname, schema, rel, false)?
-            .expect("missing_ok is false"))
+        let rv: Vec<&str> = rv.iter().map(String::as_str).collect();
+        let (t, typmod, coll) = self.cx.column_type(&rv, fld).map_err(crate::pg)?;
+        self.build_datatype(t, typmod, coll)
     }
 
     /// `plpgsql_parse_wordrowtype` / `plpgsql_parse_cwordrowtype`.
     fn parse_rowtype(&self, names: &[String]) -> Result<PlType> {
-        let relid = if names.len() == 1 {
-            match self.cat.relname_get_relid(self.sp, &names[0]) {
-                Some(r) => r,
-                None => {
-                    return Err(error!(
-                        sqlstate::UNDEFINED_TABLE,
-                        "relation \"%s\" does not exist", &names[0]
-                    ));
-                }
-            }
-        } else {
-            self.range_var_relid(names)?
-        };
-        let typ = self.cat.rel(relid).map_or(0, |r| r.reltype);
-        if typ == 0 {
-            return Err(error!(
-                sqlstate::WRONG_OBJECT_TYPE,
-                "relation \"%s\" does not have a composite type",
-                names.last().unwrap()
-            ));
-        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let typ = self.cx.relation_rowtype(&names).map_err(crate::pg)?;
         self.build_datatype(typ, -1, 0)
     }
 
     /// `get_collation_oid`.
     fn collation_oid(&self, names: &[String]) -> Result<Oid> {
-        let (nsps, name): (Vec<Oid>, &String) = match names {
-            [n] => {
-                let mut v = self.sp.path.clone();
-                v.push(11);
-                (v, n)
-            }
-            [s, n] => (
-                vec![
-                    self.cat
-                        .lookup_explicit_namespace(self.sp, s, false)?
-                        .unwrap_or(0),
-                ],
-                n,
-            ),
-            _ => (Vec::new(), names.last().unwrap()),
-        };
-        for nsp in nsps {
-            for enc in [6, -1] {
-                if let Some(c) = self.cat.collation_by_name(name, enc, nsp) {
-                    return Ok(c.oid);
-                }
-            }
-        }
-        Err(error!(
-            sqlstate::UNDEFINED_OBJECT,
-            "collation \"%s\" for encoding \"%s\" does not exist",
-            names.join("."),
-            "UTF8"
-        ))
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.cx.collation_oid(&names).map_err(crate::pg)
     }
 
     /// `parse_datatype`: a type name from the source text at `loc`.
@@ -477,20 +383,7 @@ impl<'a> Compiler<'a> {
             e.internal_query = Some(self.src().to_string());
             e
         };
-        let tn = parser::raw_parse_type_name(s, Default::default()).map_err(|e| {
-            transpose(crate::add_context(
-                e,
-                Msg {
-                    id: "invalid type name \"%s\"",
-                    args: vec![Arg::from(s)],
-                },
-            ))
-        })?;
-        let (t, typmod) = query::analyze::type_name_type_id_and_mod(self.cat, self.sp, s, &tn)
-            .map_err(|mut e| {
-                e.position = None;
-                transpose(e)
-            })?;
+        let (t, typmod) = self.cx.parse_type(s).map_err(|e| transpose(crate::pg(e)))?;
         self.build_datatype(t, typmod, self.f.input_collation)
             .map_err(transpose)
     }

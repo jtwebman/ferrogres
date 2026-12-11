@@ -44,7 +44,7 @@ impl ArgMode {
 }
 
 /// One parameter of a [`Proc`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcArg {
     /// `proargnames` (`None`: unnamed).
     pub name: Option<String>,
@@ -62,7 +62,7 @@ pub enum Volatility {
 
 /// The function being called, validated or fired as a trigger: its
 /// `pg_proc` row as the language needs it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Proc {
     pub oid: Oid,
     pub name: String,
@@ -325,6 +325,10 @@ pub struct TypeInfo {
     pub element: Oid,
     /// `typarray`: its array type (0: none).
     pub array: Oid,
+    /// `get_range_subtype`: a range type's subtype (0: not a range).
+    pub range_subtype: Oid,
+    /// `get_multirange_range`: a multirange type's range type (0: not one).
+    pub multirange_range: Oid,
 }
 
 /// A column of a composite type ([`Cx::type_columns`]).
