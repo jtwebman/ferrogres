@@ -12493,7 +12493,8 @@ fn ferro_standby_streams_and_promotes() {
 /// P9-4c: cascading replication (recovery/004's scenario): primary ->
 /// standby 1 -> standby 2 streams rows, standby 1's pg_stat_replication
 /// follows standby 2; then the primary stops, standby 1 is promoted and
-/// standby 2 follows it to timeline 2 with the same walreceiver.
+/// standby 2 follows it to timeline 2 with the same walreceiver; standby
+/// 1 archives its old timeline's last segment as `.partial`.
 #[test]
 fn ferro_standby_cascades_and_follows_timeline() {
     let Some(bin) = bindir() else {
@@ -12502,7 +12503,7 @@ fn ferro_standby_cascades_and_follows_timeline() {
     let mut ours = Server::start(&bin, false, next_tag());
     ours.psql(&["-c", "create table c (a int)"]);
     stop(&bin, &mut ours);
-    let s1 = ferro_standby(&bin, &ours, "");
+    let s1 = ferro_standby(&bin, &ours, "archive_mode = on\narchive_command = 'true'\n");
     let s2 = ferro_standby(
         &bin,
         &ours,
@@ -12546,6 +12547,19 @@ fn ferro_standby_cascades_and_follows_timeline() {
         pid
     );
     assert!(s2.dir.join("data/pg_wal/00000002.history").exists());
+    // standby 1 renamed its old timeline's last segment .partial and
+    // archived it so
+    let partial: Vec<_> = std::fs::read_dir(s1.dir.join("data/pg_wal"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("00000001") && n.ends_with(".partial"))
+        .collect();
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    poll_until(
+        &s1,
+        "select last_archived_wal like '%.partial' or exists (select from pg_ls_archive_statusdir() where name like '%.partial.done') from pg_stat_archiver",
+        "t\n",
+    );
     let log = std::fs::read_to_string(s2.dir.join("ferro.log")).unwrap();
     for l in [
         "LOG:  replication terminated by primary server",

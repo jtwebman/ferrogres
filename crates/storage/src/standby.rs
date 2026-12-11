@@ -1176,6 +1176,10 @@ fn end_of_recovery(
     // writeTimeLineHistory: the parent's (the target timeline's) file,
     // then a line on the switch
     let parent = format!("pg_wal/{:08X}.history", tlis.target);
+    // (from the archive first)
+    if tlis.target > 1 {
+        hooks.history(tlis.target);
+    }
     let mut hist = Vec::new();
     if smgr.file_exists(&parent) {
         let mut buf = vec![0u8; 1 << 16];
@@ -1206,6 +1210,33 @@ fn end_of_recovery(
     }
     smgr.write_at(&to, 0, &data)?;
     smgr.sync(&to)?;
+    // CleanupAfterArchiveRecovery: with archiving on, the old timeline's
+    // last segment, cut short by the switch, is renamed `.partial` and
+    // archived so; unless already known complete (`.ready`/`.done`)
+    let orig = xlog::seg_file_name(tlis.file, segno, seg);
+    let status = |s: &str| smgr.file_exists(&format!("pg_wal/archive_status/{orig}{s}"));
+    if !end.is_multiple_of(seg)
+        && c.buffers.wal_settings.archive_mode != crate::xlogarchive::ARCHIVE_MODE_OFF
+        && smgr.file_exists(&from)
+        && !status(".ready")
+        && !status(".done")
+    {
+        let partial = format!("{orig}.partial");
+        crate::xlogarchive::cleanup(smgr, &partial);
+        smgr.rename_file(&from, &format!("pg_wal/{partial}"))
+            .map_err(|e| {
+                let (code, m) = crate::smgr::file_error(&e);
+                errors::error!(
+                    code,
+                    "could not rename file \"%s\" to \"%s\": %m",
+                    from.clone(),
+                    format!("pg_wal/{partial}"),
+                    m
+                )
+            })?;
+        smgr.sync_dir("pg_wal")?;
+        crate::xlogarchive::notify(smgr, &partial);
+    }
     // Everything replayed reaches the disk before the new timeline's
     // checkpoint (the end-of-recovery checkpoint's CheckPointGuts).
     *c.recovery.restart.lock().unwrap() = None;

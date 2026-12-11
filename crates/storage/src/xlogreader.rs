@@ -94,6 +94,11 @@ pub struct Reader<'a> {
     tles: Vec<(u32, Lsn)>,
     /// The timeline of the segment last read (`curFileTLI`); 0: none yet.
     file_tli: u32,
+    /// Page headers' timelines must be in `tles` (archive recovery).
+    check_tli: bool,
+    /// The newest page read and its `xlp_tli` (`latestPagePtr`,
+    /// `latestPageTLI`).
+    latest_page: (u64, u32),
     sysid: u64,
     /// The page last read: its address and bytes.
     page: Option<(u64, Vec<u8>)>,
@@ -106,6 +111,8 @@ impl<'a> Reader<'a> {
             seg_size: u32_at(&control.raw, 240) as u64,
             tles: vec![(control.timeline, 0)],
             file_tli: 0,
+            check_tli: false,
+            latest_page: (0, 0),
             sysid: control.system_identifier,
             page: None,
         }
@@ -124,6 +131,7 @@ impl<'a> Reader<'a> {
     /// begins) instead of `pg_control`'s alone.
     pub fn set_timelines(&mut self, tles: Vec<(u32, Lsn)>) {
         self.tles = tles;
+        self.check_tli = true;
         self.page = None;
     }
 
@@ -241,7 +249,28 @@ impl<'a> Reader<'a> {
                     ],
                 )));
             }
-            // ponytail: xlp_tli isn't checked against the history.
+            // timelines never go back on later pages
+            // (XLogReaderValidatePageHeader), and are in the history
+            // (xlogrecovery.c ReadRecord)
+            let page_tli = u32_at(&buf, 4);
+            let latest = self.latest_page;
+            if addr > latest.0 && page_tli < latest.1 {
+                return Ok(Err(PgError::new(
+                    errors::Severity::Log,
+                    sqlstate::DATA_CORRUPTED,
+                    "out-of-sequence timeline ID %u (after %u) in WAL segment %s, LSN %X/%08X, offset %u",
+                    errors::args![page_tli, latest.1, seg.as_str(), hi(addr), lo(addr), off],
+                )));
+            }
+            if self.check_tli && !self.tles.iter().any(|t| t.0 == page_tli) {
+                return Ok(Err(bad(
+                    "unexpected timeline ID %u in WAL segment %s, LSN %X/%08X, offset %u",
+                    page_tli,
+                )));
+            }
+            if addr > latest.0 {
+                self.latest_page = (addr, page_tli);
+            }
             self.file_tli = tli;
             self.page = Some((addr, buf));
         }
