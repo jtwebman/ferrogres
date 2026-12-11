@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-6c (pgoutput, subscription workers), P9-30 (REPACK leftovers: deadlock detection, spill).
+- In flight: P9-6c (pgoutput, subscription workers).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4086,11 +4086,25 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: recovery/029_stats_restart and the stats part of recovery/006 pass; stock test: counters survive a clean restart, are reset after a crash restart, autovacuum picks up a table whose dead tuples were counted before restart.
 
 ### P9-30 REPACK CONCURRENTLY leftovers: deadlock detection, memory, progress
-- status: doing (p9-30)
+- status: done (waits on running xacts' xact locks like SnapBuildWaitSnapshot -> deadlock detector sees it, stock message + CONTEXT 'REPACK decoding worker'; decoder applies as it reads and spills past logical_decoding_work_mem (temp logical slots now get pg_replslot/<slot> dirs; 50 MB xact: +2 MB RSS); pg_stat_progress_repack/cluster phases + VERBOSE INFO for REPACK/CLUSTER/VACUUM FULL; max_repack_replication_slots like PG19; lock_timeout honoured; predicate locks moved to new files at final lock. Stock tests repack_concurrently_{deadlock,spills,slots}, repack_progress. Left -> P9-31: injection_points SQL functions + module spec runner; plan_cluster_use_sort cost choice (we always index-scan); find_start_point in logicalfuncs.rs still polls 10 ms)
 - deps: none
 - owns: crates/query/src/repack.rs, crates/storage (lmgr deadlock graph, logical.rs spill)
 - do: from P9-19: (1) a transaction that waits on REPACK's final lock while REPACK waits for it is a deadlock nothing detects (stock's deadlock detector sees it); only cancel/timeout ends it — make the wait visible to the deadlock checker; (2) decoded changes for the table are held in memory (temp slot has no spill dir) — spill like the reorder buffer does; (3) polling every 10 ms while the slot gets ready; (4) pg_stat_progress_repack + VERBOSE output; (5) max_replication_slots=0 message; predicate locks moved at start instead of at final lock; (6) injection_points SQL functions (injection_points_attach/wakeup) + a runner for src/test/modules isolation specs (repack*.spec).
 - done when: a stock test shows the deadlock reported with stock's message; a big concurrent-write REPACK stays within bounded memory.
+
+### P9-31 injection_points SQL module and src/test/modules isolation specs
+- status: todo
+- deps: none
+- owns: crates/ext (Cx host methods for injection points), crates/contrib (injection_points module, feature-gated), crates/storage (injection point registry: per-session points, wait visible to pg_isolation_test_session_is_blocked), scripts/isolation.sh (module-spec option)
+- do: from P9-30: SQL functions injection_points_attach/detach/wakeup/set_local/run/stats (src/test/modules/injection_points), our own extension control/sql files (stock pg-install doesn't ship it), the 'wait' action as a wait event that pg_isolation_test_session_is_blocked sees, named points used by upstream specs (repack-concurrently-before-lock, ...), and a runner for module isolation specs + regress (injection_points/specs/repack*.spec, basic, inplace, syscache-update-pruned, ...). Today injection points are env-var only (FERROGRES_TEST_INJECT).
+- done when: injection_points module regress + the repack* isolation specs pass, counted by a script with a passcount file.
+
+### P9-32 plan_cluster_use_sort: cost-based index scan vs seqscan+sort for CLUSTER/REPACK
+- status: todo
+- deps: none
+- owns: crates/query/src/cluster.rs, crates/query/src/plan (cost helpers)
+- do: from P9-30: stock decides with plan_cluster_use_sort (planner.c) comparing index-scan vs seqscan+sort cost; we always index-scan while enable_indexscan is on (slower on big unordered tables; VERBOSE says "using index scan" where stock says "using sequential scan and sort").
+- done when: CLUSTER/REPACK VERBOSE on a big unordered table matches stock's choice; regress cluster stays green.
 
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
@@ -4144,6 +4158,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-30: REPACK CONCURRENTLY deadlock detection, bounded memory (spill), progress view, VERBOSE.
 - 2026-12-11 P9-19: REPACK (CONCURRENTLY) on our logical decoding; crash-safe; test_decoding repack passes.
 - 2026-12-11 P9-29: cumulative statistics survive clean restarts (autovacuum keeps its counters), discarded after crashes.
 - 2026-12-11 P9-28: statement_timeout / cancel / fast shutdown interrupt runaway regex and big string builtins.
