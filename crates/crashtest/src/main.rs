@@ -224,6 +224,8 @@ fn ddl_sql(rng: &mut Rng) -> Vec<String> {
             format!("CREATE INDEX {conc}docs_k ON docs (k)"),
         ],
         8 => vec!["VACUUM FULL side".into()],
+        // P9-19: decoding the workers' changes while the table is copied
+        9 if t != "side" => vec![format!("REPACK (CONCURRENTLY) {t}")],
         _ => vec![format!("VACUUM (ANALYZE) {t}")],
     }
 }
