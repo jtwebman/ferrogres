@@ -13066,8 +13066,11 @@ fn pitr_errors_match_stock() {
         std::fs::write(&conf, c).unwrap();
         restart(&bin, s, is_stock);
         got.push(s.psql(&["-At", "-c", "select pg_create_restore_point('a')"]));
+        // XLogReportParameters recorded it
+        got.push(controldata(&bin, &s.dir.join("data"), "wal_level setting"));
     }
-    assert_eq!(got[1], got[0]);
+    assert_eq!(got[3], "minimal");
+    assert_eq!(got[2..], got[..2]);
 }
 
 /// P9-5b: recovery_target_timeline 'latest' (recovery/028's setup): the

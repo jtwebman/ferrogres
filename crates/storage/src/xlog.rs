@@ -958,21 +958,51 @@ impl Wal {
         cp[60..64].copy_from_slice(&db.to_le_bytes());
     }
 
-    /// xlog.c `XLogReportParameters` for a changed `track_commit_timestamp`
-    /// (the other settings as `pg_control` has them).
-    pub(crate) fn report_track_commit_ts(&mut self, smgr: &Smgr, on: bool) -> Result<()> {
+    /// xlog.c `XLogReportParameters`: the settings archive recovery and
+    /// hot standby depend on, `[wal_level, wal_log_hints, MaxConnections,
+    /// max_worker_processes, max_wal_senders, max_prepared_xacts,
+    /// max_locks_per_xact, track_commit_timestamp]`; a change from what
+    /// `pg_control` says is WAL-logged (`XLOG_PARAMETER_CHANGE`; not just
+    /// the counts at wal_level minimal) and recorded.
+    pub(crate) fn report_parameters(&mut self, smgr: &Smgr, p: [u32; 8]) -> Result<()> {
         let c = &self.control;
-        // xl_parameter_change {MaxConnections, max_worker_processes,
-        // max_wal_senders, max_prepared_xacts, max_locks_per_xact,
-        // wal_level, wal_log_hints, track_commit_timestamp}
-        let mut r = Record::new(RM_XLOG_ID, XLOG_PARAMETER_CHANGE, 0);
-        for at in [188, 192, 196, 200, 204, 180] {
-            r.main.u32(u32_at(c, at));
+        let now = [
+            u32_at(c, 180),
+            c[184] as u32,
+            u32_at(c, 188),
+            u32_at(c, 192),
+            u32_at(c, 196),
+            u32_at(c, 200),
+            u32_at(c, 204),
+            c[CONTROL_TRACK_COMMIT_TS] as u32,
+        ];
+        if p == now {
+            return Ok(());
         }
-        r.main.u8(c[184]).u8(on as u8);
-        self.insert_simple(smgr, &r)?;
-        self.flush(smgr)?;
-        self.control[CONTROL_TRACK_COMMIT_TS] = on as u8;
+        if p[0] != now[0] || p[0] >= 1 {
+            // xl_parameter_change {MaxConnections, max_worker_processes,
+            // max_wal_senders, max_prepared_xacts, max_locks_per_xact,
+            // wal_level, wal_log_hints, track_commit_timestamp}
+            let mut r = Record::new(RM_XLOG_ID, XLOG_PARAMETER_CHANGE, 0);
+            for v in [p[2], p[3], p[4], p[5], p[6], p[0]] {
+                r.main.u32(v);
+            }
+            r.main.u8(p[1] as u8).u8(p[7] as u8);
+            self.insert_simple(smgr, &r)?;
+            self.flush(smgr)?;
+        }
+        for (k, at) in [180, 184, 188, 192, 196, 200, 204, CONTROL_TRACK_COMMIT_TS]
+            .into_iter()
+            .enumerate()
+        {
+            if k == 1 || k == 7 {
+                self.control[at] = p[k] as u8;
+            } else {
+                self.control[at..at + 4].copy_from_slice(&p[k].to_le_bytes());
+            }
+        }
+        // the next checkpoint's CheckPoint.wal_level
+        self.checkpoint[20..24].copy_from_slice(&p[0].to_le_bytes());
         let state = u32_at(&self.control, 16);
         self.set_state(smgr, state)
     }

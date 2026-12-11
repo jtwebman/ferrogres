@@ -943,6 +943,21 @@ fn startup(
     cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"))?;
     if recovery.is_none() {
         cluster.set_track_commit_timestamp(guc.bool("track_commit_timestamp"))?;
+        let wal_level = match guc.enum_str("wal_level") {
+            "minimal" => 0,
+            "replica" => 1,
+            _ => 2,
+        };
+        cluster.report_parameters([
+            wal_level,
+            guc.bool("wal_log_hints") as u32,
+            guc.int("max_connections") as u32,
+            guc.int("max_worker_processes") as u32,
+            guc.int("max_wal_senders") as u32,
+            guc.int("max_prepared_transactions") as u32,
+            guc.int("max_locks_per_transaction") as u32,
+            guc.bool("track_commit_timestamp") as u32,
+        ])?;
         // matches xlog.c StartupXLOG: the control file says DB_IN_PRODUCTION from
         // the end of startup, not from the first WAL write
         cluster.insert_lsn()?;
