@@ -1639,8 +1639,14 @@ impl Planner<'_, '_> {
                                 && matches!(&p.expr, Expr::Row(r) if r.wholerow.0 == rti)
                         })
                 };
+                // (not the target's in RETURNING: that reads the row the
+                // modify returns)
                 let mut row_ref = false;
-                for e in self.q.exprs() {
+                let ret = |e: &Expr| {
+                    rti == self.q.result_relation
+                        && (self.q.returning_list.iter()).any(|t| std::ptr::eq(&t.expr, e))
+                };
+                for e in self.q.exprs().into_iter().filter(|e| !ret(e)) {
                     walk_expr(e, 0, &mut |e, d| {
                         row_ref |=
                             matches!(e, Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == d);
