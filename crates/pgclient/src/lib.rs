@@ -230,6 +230,8 @@ pub struct Conn {
     cur: Option<PgResult>,
     /// Rows of a COPY OUT.
     copy_out: VecDeque<Vec<u8>>,
+    /// The server ended its side of a COPY BOTH (CopyDone).
+    copy_done: bool,
     /// A query is out and its ReadyForQuery hasn't come.
     busy: bool,
     /// The query out is a `PQsendPrepare`: its ParseComplete is the result.
@@ -319,6 +321,7 @@ impl Conn {
             done: VecDeque::new(),
             cur: None,
             copy_out: VecDeque::new(),
+            copy_done: false,
             busy: false,
             prepare_only: false,
             broken: false,
@@ -553,6 +556,7 @@ impl Conn {
                 self.done.push_back(PgResult::new(Status::CopyOut))
             }
             B::CopyData(d) => self.copy_out.push_back(d),
+            B::CopyDone => self.copy_done = true,
             _ => {}
         }
     }
@@ -568,6 +572,7 @@ impl Conn {
         }
         self.error.clear();
         self.done.clear();
+        self.copy_done = false;
         self.busy = true;
         self.prepare_only = false;
         true
@@ -825,6 +830,12 @@ impl Conn {
     /// non-blocking `PQgetCopyData`; [`Conn::wait`] receives).
     pub fn try_copy_data(&mut self) -> Option<Vec<u8>> {
         self.copy_out.pop_front()
+    }
+
+    /// Did the server end its side of the COPY BOTH (CopyDone), with all
+    /// its rows taken? Clears the flag.
+    pub fn take_copy_done(&mut self) -> bool {
+        self.copy_out.is_empty() && std::mem::take(&mut self.copy_done)
     }
 
     /// The error a COPY BOTH ended with, if the server sent one.

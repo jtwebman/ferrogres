@@ -12490,6 +12490,74 @@ fn ferro_standby_streams_and_promotes() {
     }
 }
 
+/// P9-4c: cascading replication (recovery/004's scenario): primary ->
+/// standby 1 -> standby 2 streams rows, standby 1's pg_stat_replication
+/// follows standby 2; then the primary stops, standby 1 is promoted and
+/// standby 2 follows it to timeline 2 with the same walreceiver.
+#[test]
+fn ferro_standby_cascades_and_follows_timeline() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    ours.psql(&["-c", "create table c (a int)"]);
+    stop(&bin, &mut ours);
+    let s1 = ferro_standby(&bin, &ours, "");
+    let s2 = ferro_standby(
+        &bin,
+        &ours,
+        &format!(
+            "primary_conninfo = 'host={} port={} user=postgres application_name=standby2'\n",
+            s1.dir.display(),
+            s1.port
+        ),
+    );
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&["-c", "insert into c select generate_series(1, 1000)"]);
+    poll_until(&s2, "select count(*) from c", "1000\n");
+    poll_until(
+        &s1,
+        "select application_name, state, sent_lsn = pg_last_wal_replay_lsn() from pg_stat_replication",
+        "standby2|streaming|t\n",
+    );
+    let identify = s1.psql(&[
+        "-At",
+        "-d",
+        "dbname=replication replication=true",
+        "-c",
+        "IDENTIFY_SYSTEM",
+    ]);
+    assert!(identify.contains("|1|0/"), "{identify}");
+    let pid = s2.psql(&["-At", "-c", "select pid from pg_stat_wal_receiver"]);
+    // the primary goes, standby 1 is promoted: standby 2 follows
+    stop(&bin, &mut ours);
+    assert_eq!(s1.psql(&["-At", "-c", "select pg_promote()"]), "t\n");
+    s1.psql(&["-c", "insert into c select generate_series(1001, 2000)"]);
+    poll_until(&s2, "select count(*) from c", "2000\n");
+    poll_until(
+        &s2,
+        "select received_tli, status from pg_stat_wal_receiver",
+        "2|streaming\n",
+    );
+    assert_eq!(
+        s2.psql(&["-At", "-c", "select pid from pg_stat_wal_receiver"]),
+        pid
+    );
+    assert!(s2.dir.join("data/pg_wal/00000002.history").exists());
+    let log = std::fs::read_to_string(s2.dir.join("ferro.log")).unwrap();
+    for l in [
+        "LOG:  replication terminated by primary server",
+        "DETAIL:  End of WAL reached on timeline 1 at 0/",
+        "LOG:  fetching timeline history file for timeline 2 from primary server",
+        "LOG:  new target timeline is 2",
+        "LOG:  restarted WAL streaming at 0/",
+    ] {
+        assert!(log.contains(l), "{l}\n{log}");
+    }
+}
+
 /// P9-26: WAIT FOR LSN on a primary is stock's (errors, options), and on
 /// our standby it waits for replay, times out, honours statement_timeout
 /// and ends with an error at promotion.

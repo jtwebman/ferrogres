@@ -8,10 +8,15 @@
 //! ([`storage::slot::WalSndWakeup`]), so a caught-up sender sleeps in
 //! `poll` on the client socket and that pipe until there is more to send.
 //!
+//! On a standby (cascading replication) it sends what was replayed, or
+//! flushed by the walreceiver on the replay timeline
+//! ([`Cluster::standby_flush`]), woken by replay and the walreceiver; when
+//! that timeline ends (promotion, or replay moved on to a newer one) it
+//! ends the stream there and names the next timeline.
+//!
 //! ponytail: physical only (replication=database runs plain SQL, P9-6);
 //! no synchronous replication (synchronous_standby_names
-//! is ignored, sync_state is always "async"), no cascading (we are never a
-//! standby yet).
+//! is ignored, sync_state is always "async").
 
 use crate::Shared;
 use crate::repl_gram::{self, Command, OptVal};
@@ -89,6 +94,17 @@ fn send_row<S: Read + Write>(c: &mut Conn<S>, cols: &[(&str, u32)], vals: Vec<Op
 
 fn complete<S: Read + Write>(c: &mut Conn<S>, tag: &str) {
     c.send(B::CommandComplete(tag.as_bytes().to_vec()));
+}
+
+/// `GetFlushRecPtr` on a primary, `GetStandbyFlushRecPtr` on a standby
+/// (`am_cascading_walsender`): `(position, timeline, cascading)`.
+fn flush_ptr(cluster: &Cluster) -> Result<(Lsn, u32, bool), PgError> {
+    if cluster.in_recovery() {
+        let (l, t) = cluster.standby_flush();
+        return Ok((l, t, true));
+    }
+    let (l, t, ..) = cluster.wal_flush_info()?;
+    Ok((l, t, false))
 }
 
 /// The walsender's state, removed from the shared tables however it ends
@@ -357,7 +373,7 @@ fn exec_command<S: Read + Write>(
     }
     let tag = match cmd {
         Command::IdentifySystem => {
-            let (flush, tli, ..) = s.cluster.wal_flush_info()?;
+            let (flush, tli, _) = flush_ptr(&s.cluster)?;
             send_row(
                 c,
                 &[
@@ -393,7 +409,7 @@ fn exec_command<S: Read + Write>(
                 vals[0] = Some("physical".to_string());
                 if sl.restart_lsn() != 0 {
                     // ponytail: the current timeline, not tliOfPointInHistory
-                    let (_, tli, ..) = s.cluster.wal_flush_info()?;
+                    let (_, tli, _) = flush_ptr(&s.cluster)?;
                     vals[1] = Some(lsn_text(sl.restart_lsn()));
                     vals[2] = Some(tli.to_string());
                 }
@@ -438,7 +454,9 @@ fn exec_command<S: Read + Write>(
             }
             let reserve = create_slot_options(&options)?;
             query::exec::slotfuncs::check_slot_requirements(&s.guc)?;
+            // ReplicationSlotReserveWal: a standby's replay position
             let redo = match reserve {
+                true if s.cluster.in_recovery() => Some(s.cluster.standby_flush().0),
                 true => Some(s.cluster.wal_flush_info()?.3),
                 false => None,
             };
@@ -625,6 +643,8 @@ impl Lag {
 /// The streaming state (`StartReplication` .. `WalSndLoop`).
 struct Stream<'a> {
     slot: Option<&'a str>,
+    /// `am_cascading_walsender`: sending from a standby.
+    cascading: bool,
     tli: u32,
     seg_size: u64,
     sent: Lsn,
@@ -651,9 +671,11 @@ fn start_replication<S: Read + Write>(
     start: Lsn,
     timeline: u32,
 ) -> Result<Flow, PgError> {
-    let (flush, flush_tli, seg_size, _) = s.cluster.wal_flush_info()?;
+    let (flush, flush_tli, cascading) = flush_ptr(&s.cluster)?;
+    let seg_size = s.cluster.seg_size();
     let mut st = Stream {
         slot,
+        cascading,
         tli: flush_tli,
         seg_size,
         sent: start,
@@ -846,6 +868,26 @@ fn send_data<S: Read + Write>(
     }
     let upto = match st.valid_upto {
         Some((u, _)) => u,
+        None if st.cascading => {
+            let (mut upto, mut rqst_tli) = s.cluster.standby_flush();
+            // promoted, or replay moved to another timeline: ours became
+            // historic, valid up to where the new one forked off
+            if !s.cluster.in_recovery() {
+                rqst_tli = s.cluster.wal_flush_info()?.1;
+                st.cascading = false;
+            }
+            if rqst_tli != st.tli {
+                let sw = tli_switch_point(s, rqst_tli, st.tli).ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "requested timeline %u is not in this server's history", st.tli
+                    )
+                })?;
+                st.valid_upto = Some(sw);
+                upto = sw.0;
+            }
+            upto
+        }
         None => s.cluster.wal_flush_info()?.0,
     };
     st.lag.write(upto, types::datetime::current_timestamp());
@@ -874,7 +916,19 @@ fn send_data<S: Read + Write>(
     m.extend_from_slice(&upto.to_be_bytes());
     m.extend_from_slice(&types::datetime::current_timestamp().to_be_bytes());
     m.resize(25 + n, 0);
-    storage::xlog::read_wal(&s.cluster.smgr, st.seg_size, st.tli, st.sent, &mut m[25..])?;
+    // WalSndSegmentOpen: per segment; the one an old timeline ended in is
+    // read from the next timeline's file
+    let mut at = st.sent;
+    while at < end {
+        let k = (end.min((at / st.seg_size + 1) * st.seg_size) - at) as usize;
+        let tli = match st.valid_upto {
+            Some((u, next)) if at / st.seg_size == u / st.seg_size => next,
+            _ => st.tli,
+        };
+        let o = 25 + (at - st.sent) as usize;
+        storage::xlog::read_wal(&s.cluster.smgr, st.seg_size, tli, at, &mut m[o..o + k])?;
+        at += k as u64;
+    }
     c.send(B::CopyData(m));
     st.sent = end;
     s.cluster.walsnds.update(s.pid, |w| w.sent = end);
