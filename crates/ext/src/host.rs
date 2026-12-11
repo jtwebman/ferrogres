@@ -255,7 +255,8 @@ pub fn datetime_config(c: &types::DateTimeConfig) -> crate::datetime::Config {
     crate::datetime::Config(c.clone())
 }
 
-/// A kept plan whose host state is `host` ([`plan_host`]).
+/// A kept plan whose host state is `host` ([`plan_host`]); the host
+/// fills in what it is (kind `Select`, no tag, not simple so far).
 pub fn plan(
     types: Vec<Oid>,
     columns: Option<Vec<Column>>,

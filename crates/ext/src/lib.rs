@@ -956,6 +956,21 @@ pub trait Cx {
     fn prepare(&self, _sql: &str, _types: &[Oid]) -> Result<lang::Plan> {
         Err(needs_session())
     }
+    /// `SPI_prepare_extended` with a parser setup hook: a kept plan of
+    /// `sql` parsed in `mode`, its names and `$n` resolved by `resolver`
+    /// first ([`lang::Resolver`]; kept to plan again after catalog
+    /// changes). Errors get the mode's context line (`SQL statement`,
+    /// `PL/pgSQL expression`, `PL/pgSQL assignment`), as do its runs.
+    /// [`Cx::execute_plan`] takes its parameters by [`lang::ParamRef::id`],
+    /// at least [`lang::Plan::types`] of them.
+    fn prepare_with(
+        &self,
+        _sql: &str,
+        _mode: lang::ParseMode,
+        _resolver: std::rc::Rc<dyn lang::Resolver>,
+    ) -> Result<lang::Plan> {
+        Err(needs_session())
+    }
     /// `SPI_execute_plan`: run `plan` with `params` (one per parameter
     /// type), as [`Cx::query`].
     fn execute_plan(

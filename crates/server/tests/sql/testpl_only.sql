@@ -93,3 +93,45 @@ CREATE LANGUAGE testpl2 HANDLER testpl_call_handler;
 DO $$ notice x $$ LANGUAGE testpl2;
 CREATE FUNCTION no_validator() RETURNS int AS 'nosuchcommand' LANGUAGE testpl2;
 SELECT no_validator();
+
+-- ext Cx::prepare_with: a resolver's variables (testpl's Args) and what
+-- the plan is
+CREATE TABLE rsv (x int, y text);
+INSERT INTO rsv VALUES (1, 'one'), (2, 'two'), (3, 'three');
+CREATE FUNCTION rsv_get(y text, n int) RETURNS SETOF int
+AS 'resolve SELECT x FROM rsv WHERE rsv.y = arg.y OR x = $2' LANGUAGE testpl;
+SELECT * FROM rsv_get('one', 3);
+CREATE FUNCTION rsv_pre(y text) RETURNS text
+AS 'resolve SELECT arg.y FROM rsv AS arg LIMIT 1' LANGUAGE testpl;
+SELECT rsv_pre('the variable');
+SELECT * FROM rsv_get('two', 0);
+-- the kept plan is planned again (with the resolver) on the new table
+DROP TABLE rsv;
+CREATE TABLE rsv (y text, x int);
+INSERT INTO rsv VALUES ('two', 20);
+SELECT * FROM rsv_get('two', 0);
+CREATE FUNCTION rsv_post(n int) RETURNS int AS 'resolve SELECT n + 1' LANGUAGE testpl;
+SELECT rsv_post(41);
+CREATE FUNCTION rsv_ambiguous(y text) RETURNS text
+AS 'resolve SELECT y FROM rsv' LANGUAGE testpl;
+SELECT rsv_ambiguous('a');
+CREATE FUNCTION rsv_noparam(n int) RETURNS int AS 'resolve SELECT $2' LANGUAGE testpl;
+SELECT rsv_noparam(1);
+CREATE FUNCTION rsv_expr(n int) RETURNS int AS 'resolve_expr n * 10' LANGUAGE testpl;
+SELECT rsv_expr(4);
+CREATE FUNCTION rsv_expr_err(n int) RETURNS int AS 'resolve_expr n / 0' LANGUAGE testpl;
+SELECT rsv_expr_err(4);
+CREATE PROCEDURE rsv_proc(INOUT a int, b int, OUT c text)
+LANGUAGE sql AS $$ SELECT a + b, 'x' $$;
+CREATE FUNCTION rsv_describe(y text, n int) RETURNS void AS $$
+describe SELECT n + 1 AS v
+describe SELECT x FROM rsv WHERE x = n
+describe SELECT * FROM tt
+describe INSERT INTO rsv VALUES (n, y) RETURNING x, rsv.y
+describe UPDATE rsv SET x = n
+describe COMMIT
+describe CREATE TABLE rsv2 (a int)
+describe EXPLAIN SELECT 1
+describe CALL rsv_proc(n, 1, NULL)
+$$ LANGUAGE testpl;
+SELECT rsv_describe('a', 1);
