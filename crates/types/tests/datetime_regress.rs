@@ -1569,7 +1569,7 @@ impl Db {
                     d: Some(if t == 114 {
                         Datum::from_bytes(s.as_bytes().to_vec())
                     } else {
-                        types::jsonb::to_datum(&types::jsonb::parse(s, false, 2048)?)?
+                        types::jsonb::to_datum(&types::jsonb::parse(s, false, 2048, "UTF8")?)?
                     }),
                 }));
             }

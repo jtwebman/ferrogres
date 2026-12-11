@@ -1024,7 +1024,7 @@ impl ext::Cx for ExtCx<'_, '_> {
                 extra_float_digits: 3,
                 ..Default::default()
             },
-            dt: crate::exec::typeio::default_dt(),
+            dt: crate::exec::typeio::default_dt_in(io.cat.encoding()),
             env: None,
         };
         let d = ext::host::host_datum(d.clone());

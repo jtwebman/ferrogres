@@ -104,7 +104,7 @@ impl JsonCtor {
                 Some(d) => {
                     let s = String::from_utf8_lossy(d.as_bytes());
                     if self.jsonb {
-                        jb(&jsonb::parse(&s, true, MAX_STACK_KB)?)?
+                        jb(&jsonb::parse(&s, true, MAX_STACK_KB, cx.io.cat.encoding())?)?
                     } else {
                         tj::json_validate(&s, true, true)?;
                         Some(d.clone())

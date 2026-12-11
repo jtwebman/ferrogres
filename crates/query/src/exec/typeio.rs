@@ -97,6 +97,20 @@ pub fn default_dt() -> &'static types::DateTimeConfig {
     &D
 }
 
+/// [`default_dt`] in a database of encoding `enc` (names, jsonb keys).
+pub fn default_dt_in(enc: &'static str) -> &'static types::DateTimeConfig {
+    const N: usize = types::mb::ENCODINGS.len();
+    static D: [std::sync::OnceLock<types::DateTimeConfig>; N] =
+        [const { std::sync::OnceLock::new() }; N];
+    let Some(i) = types::mb::ENCODINGS.iter().position(|e| *e == enc) else {
+        return default_dt();
+    };
+    D[i].get_or_init(|| types::DateTimeConfig {
+        encoding: enc,
+        ..Default::default()
+    })
+}
+
 /// Move the WARNINGs functions left in the `DateTimeConfig` to the session.
 pub fn drain_dt_warnings(io: &IoCx) {
     let mut w = io.dt.warnings.lock().unwrap();

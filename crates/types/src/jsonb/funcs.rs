@@ -198,7 +198,7 @@ pub fn strip_nulls(v: &Jv, strip_in_arrays: bool) -> Jv {
 }
 
 /// `jsonb_concat` (`||`).
-pub fn concat(a: &Jv, b: &Jv) -> Result<Jv> {
+pub fn concat(a: &Jv, b: &Jv, enc: &str) -> Result<Jv> {
     let count = |v: &Jv| match v {
         Jv::Array(x) => x.len(),
         Jv::Object(x) => x.len(),
@@ -220,7 +220,7 @@ pub fn concat(a: &Jv, b: &Jv) -> Result<Jv> {
         (Jv::Object(x), Jv::Object(y)) => {
             let mut p = x.clone();
             p.extend(y.iter().cloned());
-            Jv::Object(uniqueify(p, false, false)?)
+            Jv::Object(uniqueify(p, false, false, enc)?)
         }
         (Jv::Object(_), _) => {
             let mut v = vec![a.clone()];
@@ -325,6 +325,7 @@ fn set_path(
     level: usize,
     newval: Option<&Jv>,
     op: u32,
+    enc: &str,
 ) -> Result<Jv> {
     if path[level].is_none() {
         return Err(error!(
@@ -338,12 +339,13 @@ fn set_path(
             if op & JB_PATH_FILL_GAPS != 0 && raw {
                 return Err(scalar_key());
             }
-            Ok(Jv::Array(set_path_array(a, path, level, newval, op)?))
+            Ok(Jv::Array(set_path_array(a, path, level, newval, op, enc)?))
         }
         Jv::Object(p) => Ok(Jv::Object(uniqueify(
-            set_path_object(p, path, level, newval, op)?,
+            set_path_object(p, path, level, newval, op, enc)?,
             false,
             false,
+            enc,
         )?)),
         s => {
             if op & JB_PATH_FILL_GAPS != 0 {
@@ -360,6 +362,7 @@ fn set_path_object(
     level: usize,
     newval: Option<&Jv>,
     op: u32,
+    enc: &str,
 ) -> Result<Vec<(String, Jv)>> {
     let last = level + 1 == path.len();
     let pathelem = path[level].clone().unwrap_or_default();
@@ -389,7 +392,7 @@ fn set_path_object(
             } else {
                 out.push((
                     k.clone(),
-                    set_path(val, false, path, level + 1, newval, op)?,
+                    set_path(val, false, path, level + 1, newval, op, enc)?,
                 ));
             }
         } else {
@@ -411,6 +414,7 @@ fn set_path_array(
     level: usize,
     newval: Option<&Jv>,
     op: u32,
+    enc: &str,
 ) -> Result<Vec<Jv>> {
     let nelems = elems.len() as i64;
     let last = level + 1 == path.len();
@@ -471,7 +475,7 @@ fn set_path_array(
                     out.push(nv());
                 }
             } else {
-                out.push(set_path(e, false, path, level + 1, newval, op)?);
+                out.push(set_path(e, false, path, level + 1, newval, op, enc)?);
             }
         } else {
             out.push(e.clone());
@@ -534,7 +538,14 @@ fn root_count(v: &Jv) -> usize {
 }
 
 /// `jsonb_set(target, path, new_value, create_if_missing)`.
-pub fn set(v: &Jv, path: &[Option<String>], ndim: usize, newval: &Jv, create: bool) -> Result<Jv> {
+pub fn set(
+    v: &Jv,
+    path: &[Option<String>],
+    ndim: usize,
+    newval: &Jv,
+    create: bool,
+    enc: &str,
+) -> Result<Jv> {
     set_checks(v, ndim, "cannot set path in scalar")?;
     if (root_count(v) == 0 && !create) || path.is_empty() {
         return Ok(v.clone());
@@ -550,6 +561,7 @@ pub fn set(v: &Jv, path: &[Option<String>], ndim: usize, newval: &Jv, create: bo
         } else {
             JB_PATH_REPLACE
         },
+        enc,
     )
 }
 
@@ -561,6 +573,7 @@ pub fn set_lax_null(
     ndim: usize,
     create: bool,
     treatment: Option<&str>,
+    enc: &str,
 ) -> Result<Jv> {
     let bad = || {
         param(
@@ -580,20 +593,20 @@ pub fn set_lax_null(
             "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.",
             vec![],
         )),
-        "use_json_null" => set(v, path, ndim, &Jv::Null, create),
-        "delete_key" => delete_path(v, path, ndim),
+        "use_json_null" => set(v, path, ndim, &Jv::Null, create, enc),
+        "delete_key" => delete_path(v, path, ndim, enc),
         "return_target" => Ok(v.clone()),
         _ => Err(bad()),
     }
 }
 
 /// `jsonb_delete_path` (`#-`).
-pub fn delete_path(v: &Jv, path: &[Option<String>], ndim: usize) -> Result<Jv> {
+pub fn delete_path(v: &Jv, path: &[Option<String>], ndim: usize, enc: &str) -> Result<Jv> {
     set_checks(v, ndim, "cannot delete path in scalar")?;
     if root_count(v) == 0 || path.is_empty() {
         return Ok(v.clone());
     }
-    set_path(v, false, path, 0, None, JB_PATH_DELETE)
+    set_path(v, false, path, 0, None, JB_PATH_DELETE, enc)
 }
 
 /// `jsonb_insert(target, path, new_value, insert_after)`.
@@ -603,6 +616,7 @@ pub fn insert(
     ndim: usize,
     newval: &Jv,
     after: bool,
+    enc: &str,
 ) -> Result<Jv> {
     set_checks(v, ndim, "cannot set path in scalar")?;
     if path.is_empty() {
@@ -619,11 +633,12 @@ pub fn insert(
         } else {
             JB_PATH_INSERT_BEFORE
         },
+        enc,
     )
 }
 
 /// `jsonb_set_element`: subscript assignment `jb[path] = newval`.
-pub fn set_element(v: &Jv, path: &[Option<String>], newval: &Jv) -> Result<Jv> {
+pub fn set_element(v: &Jv, path: &[Option<String>], newval: &Jv, enc: &str) -> Result<Jv> {
     let raw = v.is_scalar();
     let root = if raw {
         Jv::Array(vec![v.clone()])
@@ -637,6 +652,7 @@ pub fn set_element(v: &Jv, path: &[Option<String>], newval: &Jv) -> Result<Jv> {
         0,
         Some(newval),
         JB_PATH_CREATE | JB_PATH_FILL_GAPS | JB_PATH_CONSISTENT_POSITION,
+        enc,
     )?;
     Ok(out)
 }

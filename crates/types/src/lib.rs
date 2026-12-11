@@ -631,13 +631,13 @@ fn json_io(typ: Oid) -> Option<TypeIo> {
         },
         JSONB => TypeIo {
             input: |s, _| {
-                jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB).map(Datum::from_bytes)
+                jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB, "UTF8").map(Datum::from_bytes)
             },
             output: |d, _| jsonb::jsonb_out(d.as_bytes()),
             recv: |b, _| jsonb::jsonb_recv(b).map(Datum::from_bytes),
             send: |d| jsonb::jsonb_send(d.as_bytes()),
             input_cx: Some(|s, _, c| {
-                jsonb::jsonb_in(s, c.max_stack_depth_kb).map(Datum::from_bytes)
+                jsonb::jsonb_in(s, c.max_stack_depth_kb, c.encoding).map(Datum::from_bytes)
             }),
             output_cx: None,
         },

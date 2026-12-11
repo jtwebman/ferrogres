@@ -1014,7 +1014,7 @@ fn bare_cx<'a>(cat: &'a CatalogSnapshot, sp: &'a catalog::SearchPath) -> crate::
         cat,
         sp,
         sql: "",
-        dt: crate::exec::typeio::default_dt(),
+        dt: crate::exec::typeio::default_dt_in(cat.encoding()),
         params: None,
         warnings: Default::default(),
         opened: Default::default(),
@@ -2495,7 +2495,12 @@ impl SubscriptState {
             }
         });
         let path: Vec<Option<String>> = path.into_iter().map(Some).collect();
-        Ok(Some(jsonb::to_datum(&jf::set_element(&src, &path, &new)?)?))
+        Ok(Some(jsonb::to_datum(&jf::set_element(
+            &src,
+            &path,
+            &new,
+            cx.io.cat.encoding(),
+        )?)?))
     }
 
     /// `ExecEvalSubscriptingRef` with an extension's handler.

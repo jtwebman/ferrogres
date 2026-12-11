@@ -112,7 +112,6 @@ strict_fns! {
     "jsonb_exists_all" => |a: &[Datum]| {
         Ok(Datum::from_bool(jf::exists_all(&jv(&a[0])?, &strings(&a[1])?.0)))
     },
-    "jsonb_concat" => |a: &[Datum]| out(&jf::concat(&jv(&a[0])?, &jv(&a[1])?)?),
     "jsonb_delete" => |a: &[Datum]| out(&jf::delete_key(&jv(&a[0])?, txt(&a[1]))?),
     "jsonb_delete_idx" => |a: &[Datum]| out(&jf::delete_idx(&jv(&a[0])?, a[1].as_i32())?),
     "jsonb_delete_array" => |a: &[Datum]| {
@@ -123,18 +122,6 @@ strict_fns! {
             return Err(errors::error!(errors::sqlstate::INVALID_PARAMETER_VALUE, "cannot delete from scalar"));
         }
         out(&jf::delete_keys(&v, &keys)?)
-    },
-    "jsonb_delete_path" => |a: &[Datum]| {
-        let (p, nd) = strings(&a[1])?;
-        out(&jf::delete_path(&jv(&a[0])?, &p, nd)?)
-    },
-    "jsonb_set" => |a: &[Datum]| {
-        let (p, nd) = strings(&a[1])?;
-        out(&jf::set(&jv(&a[0])?, &p, nd, &jv(&a[2])?, a[3].as_bool())?)
-    },
-    "jsonb_insert" => |a: &[Datum]| {
-        let (p, nd) = strings(&a[1])?;
-        out(&jf::insert(&jv(&a[0])?, &p, nd, &jv(&a[2])?, a[3].as_bool())?)
     },
     "jsonb_strip_nulls" => |a: &[Datum]| {
         out(&jf::strip_nulls(&jv(&a[0])?, a.get(1).is_some_and(|b| b.as_bool())))
@@ -154,17 +141,59 @@ strict_fns! {
         let p = super::object_pairs_two(&text_array(&a[0])?, &text_array(&a[1])?)?;
         Ok(text(super::json_object_text(&p)))
     },
-    "jsonb_object" => |a: &[Datum]| {
-        out(&super::jsonb_object_from(super::object_pairs_one(&text_array(&a[0])?)?)?)
-    },
-    "jsonb_object_two_arg" => |a: &[Datum]| {
-        let p = super::object_pairs_two(&text_array(&a[0])?, &text_array(&a[1])?)?;
-        out(&super::jsonb_object_from(p)?)
-    },
     "json_build_array_noargs" => |_: &[Datum]| Ok(text("[]")),
     "json_build_object_noargs" => |_: &[Datum]| Ok(text("{}")),
     "jsonb_build_array_noargs" => |_: &[Datum]| out(&Jv::Array(vec![])),
     "jsonb_build_object_noargs" => |_: &[Datum]| out(&Jv::Object(vec![])),
+}
+
+// ---- strict functions ordering object keys in the database encoding -------
+
+macro_rules! cx_fns {
+    ($($name:literal => $f:expr),* $(,)?) => {
+        /// Strict json built-ins that build objects, whose key order depends
+        /// on the database encoding (P1-350e), for [`crate::builtin_cx`].
+        fn cx_strict(m: &mut HashMap<&'static str, BuiltinCx>) {
+            $( m.insert($name, (|a: &[Datum], c: &DateTimeConfig| {
+                crate::json::lex::maybe_deep(big(a.iter()), || ($f as BuiltinCx)(a, c))
+            }) as BuiltinCx); )*
+        }
+        /// The same, NULL-in-NULL-out, for [`crate::builtin_full`].
+        fn cx_as_full(m: &mut HashMap<&'static str, BuiltinFull>) {
+            $( m.insert($name, (|a: &[Option<Datum>], c: &DateTimeConfig| {
+                let Some(v) = a.iter().cloned().collect::<Option<Vec<Datum>>>() else {
+                    return Ok(None);
+                };
+                crate::json::lex::maybe_deep(big(v.iter()), || ($f as BuiltinCx)(&v, c).map(Some))
+            }) as BuiltinFull); )*
+        }
+    };
+}
+
+cx_fns! {
+    "jsonb_concat" => |a: &[Datum], c: &DateTimeConfig| {
+        out(&jf::concat(&jv(&a[0])?, &jv(&a[1])?, c.encoding)?)
+    },
+    "jsonb_delete_path" => |a: &[Datum], c: &DateTimeConfig| {
+        let (p, nd) = strings(&a[1])?;
+        out(&jf::delete_path(&jv(&a[0])?, &p, nd, c.encoding)?)
+    },
+    "jsonb_set" => |a: &[Datum], c: &DateTimeConfig| {
+        let (p, nd) = strings(&a[1])?;
+        out(&jf::set(&jv(&a[0])?, &p, nd, &jv(&a[2])?, a[3].as_bool(), c.encoding)?)
+    },
+    "jsonb_insert" => |a: &[Datum], c: &DateTimeConfig| {
+        let (p, nd) = strings(&a[1])?;
+        out(&jf::insert(&jv(&a[0])?, &p, nd, &jv(&a[2])?, a[3].as_bool(), c.encoding)?)
+    },
+    "jsonb_object" => |a: &[Datum], c: &DateTimeConfig| {
+        let p = super::object_pairs_one(&text_array(&a[0])?)?;
+        out(&super::jsonb_object_from(p, c.encoding)?)
+    },
+    "jsonb_object_two_arg" => |a: &[Datum], c: &DateTimeConfig| {
+        let p = super::object_pairs_two(&text_array(&a[0])?, &text_array(&a[1])?)?;
+        out(&super::jsonb_object_from(p, c.encoding)?)
+    },
 }
 
 // ---- functions that may return NULL ---------------------------------------
@@ -310,18 +339,29 @@ const FULL: &[(&str, Full)] = &[
     ),
     (
         "jsonb_set_lax",
-        |v: &[Option<Datum>], _: &DateTimeConfig| {
+        |v: &[Option<Datum>], cfg: &DateTimeConfig| {
             let (Some(a), Some(b), Some(c)) = (&v[0], &v[1], &v[3]) else {
                 return Ok(None);
             };
             let (p, nd) = strings(b)?;
             let t = v[4].as_ref().map(txt);
             if t.is_none() {
-                jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), None)?;
+                jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), None, cfg.encoding)?;
             }
             match &v[2] {
-                Some(n) => out(&jf::set(&jv(a)?, &p, nd, &jv(n)?, c.as_bool())?).map(Some),
-                None => out(&jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), t)?).map(Some),
+                Some(n) => out(&jf::set(
+                    &jv(a)?,
+                    &p,
+                    nd,
+                    &jv(n)?,
+                    c.as_bool(),
+                    cfg.encoding,
+                )?)
+                .map(Some),
+                None => {
+                    let r = jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), t, cfg.encoding)?;
+                    out(&r).map(Some)
+                }
             }
         },
     ),
@@ -330,6 +370,7 @@ const FULL: &[(&str, Full)] = &[
 /// json built-ins for [`crate::builtin_full`].
 pub(crate) fn full(m: &mut HashMap<&'static str, BuiltinFull>) {
     strict_as_full(m);
+    cx_as_full(m);
     for (n, f) in FULL {
         m.insert(n, *f);
     }
@@ -366,5 +407,6 @@ pub(crate) fn strict_of_full(m: &mut HashMap<&'static str, Builtin>) {
 
 /// jsonpath's session-aware built-ins for [`crate::builtin_cx`].
 pub(crate) fn cx(m: &mut HashMap<&'static str, BuiltinCx>) {
+    cx_strict(m);
     crate::jsonpath::registry::cx(m);
 }

@@ -1121,7 +1121,7 @@ fn json_against_stock() {
         let cname = r.pick(&["english", "simple"]);
         let cfg = ts.cfg(cname);
         let j = jdoc(&mut r, 3);
-        let Ok(jb) = types::jsonb::jsonb_in(&j, 2048) else {
+        let Ok(jb) = types::jsonb::jsonb_in(&j, 2048, "UTF8") else {
             continue;
         };
         let jv = |x: Result<Vec<Vec<u8>>>| {
@@ -1140,7 +1140,7 @@ fn json_against_stock() {
             ),
         );
         let fl = r.pick(&flagsets);
-        let flb = types::jsonb::jsonb_in(fl, 2048).unwrap();
+        let flb = types::jsonb::jsonb_in(fl, 2048, "UTF8").unwrap();
         let ours = tc::jsonb_index_flags(&flb).and_then(|f| {
             Ok((
                 v::tsvectorout(&jv(tc::jsonb_values(&jb, f))?),

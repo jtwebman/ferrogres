@@ -1475,7 +1475,7 @@ impl<'a> Cx<'a> {
                 let var = &list[pos];
                 let v = match &var.value {
                     None => JV::Null,
-                    Some(d) => item_from_datum(d, var.typ, var.typmod)?,
+                    Some(d) => item_from_datum(d, var.typ, var.typmod, self.dt.encoding)?,
                 };
                 self.set_base(&v, pos as i32 + 1);
                 Ok(v)
@@ -1907,7 +1907,7 @@ fn compare_datetime(
 }
 
 /// `JsonItemFromDatum` for built-in types.
-pub fn item_from_datum(d: &Datum, typ: Oid, typmod: i32) -> Result<JV> {
+pub fn item_from_datum(d: &Datum, typ: Oid, typmod: i32, enc: &'static str) -> Result<JV> {
     use typoid::*;
     Ok(match typ {
         BOOL => JV::Bool(d.as_bool()),
@@ -1930,6 +1930,7 @@ pub fn item_from_datum(d: &Datum, typ: Oid, typmod: i32) -> Result<JV> {
             let b = crate::jsonb::jsonb_in(
                 std::str::from_utf8(d.as_bytes()).unwrap_or(""),
                 crate::json::lex::DEFAULT_MAX_STACK_KB,
+                enc,
             )?;
             JV::root(b.into())?
         }

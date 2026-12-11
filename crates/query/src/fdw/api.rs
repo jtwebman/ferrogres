@@ -367,7 +367,7 @@ fn with_plan_cx<R>(cat: &CatalogSnapshot, pcx: Option<&PlanCx>, f: impl FnOnce(&
         cat,
         sp: &sp,
         cfg: Default::default(),
-        dt: crate::exec::typeio::default_dt(),
+        dt: crate::exec::typeio::default_dt_in(cat.encoding()),
         env: pcx.map(|p| p.env),
     };
     f(&ExtCx::new(Some(&io)))
