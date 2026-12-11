@@ -66,8 +66,8 @@ pub struct RecVal {
     /// A named row type's descriptor as of when the variable got its
     /// first value (the expanded record's `er_tupdesc`), as an all-NULL
     /// record of it: its values are formed with it, so a later ALTER of
-    /// the type shows on reading.
-    pub desc: Option<Rc<ext::Record>>,
+    /// the type shows on reading. (Its values are scratch for forming.)
+    pub desc: Option<Rc<RefCell<ext::Record>>>,
 }
 
 /// A datum's run-time value.
@@ -233,8 +233,9 @@ struct Estate<'f> {
     exitlabel: Option<String>,
     /// Cursor variables OPEN gave a generated portal name.
     unnamed_bound: Vec<Dno>,
-    /// `plpgsql.extra_warnings` / `plpgsql.extra_errors` at call time.
-    opts: crate::comp::Options,
+    /// `plpgsql.extra_errors` / `plpgsql.extra_warnings` as of the call's
+    /// first extra check.
+    xchecks: std::cell::OnceCell<(u8, u8)>,
     /// The USING values of the last EXECUTE (`format_preparedparamsdata`).
     dyn_params: Vec<(Option<Datum>, Oid)>,
     /// `estate->atomic`: false only for a top-level CALL or DO (and what
@@ -274,7 +275,7 @@ impl<'f> Estate<'f> {
             eval_processed: 0,
             exitlabel: None,
             unnamed_bound: Vec::new(),
-            opts: crate::comp::Options::from_cx(cx),
+            xchecks: Default::default(),
             dyn_params: Vec::new(),
             atomic: cx.atomic(),
             enrs: Vec::new(),
@@ -491,9 +492,13 @@ impl<'f> Estate<'f> {
 
     /// The level an extra check `bit` reports at: ERROR, WARNING or off.
     fn xcheck(&self, bit: u8) -> Option<Severity> {
-        if self.opts.extra_errors & bit != 0 {
+        let &(errors, warnings) = self.xchecks.get_or_init(|| {
+            let o = crate::comp::Options::from_cx(self.cx);
+            (o.extra_errors, o.extra_warnings)
+        });
+        if errors & bit != 0 {
             Some(Severity::Error)
-        } else if self.opts.extra_warnings & bit != 0 {
+        } else if warnings & bit != 0 {
             Some(Severity::Warning)
         } else {
             None
@@ -873,6 +878,15 @@ impl<'f> Estate<'f> {
         self.cx.type_output(typ, v).map_err(crate::pg)
     }
 
+    /// Datum `dno`'s type (0: none), without the lookups of
+    /// [`Self::datum_type_info`] (a plan's parameter check).
+    fn datum_type(&self, dno: Dno) -> Oid {
+        match &self.func.datums[dno] {
+            nodes::Datum::RecField(f) => self.recfield(f).map_or(0, |(_, c)| c.typid),
+            _ => self.datum_type_info(dno).map_or(0, |t| t.0),
+        }
+    }
+
     /// `plpgsql_exec_get_datum_type_info`: type, typmod, collation.
     fn datum_type_info(&self, dno: Dno) -> Result<(Oid, i32, Oid)> {
         match (&self.func.datums[dno], &self.vals[dno]) {
@@ -941,20 +955,27 @@ impl<'f> Estate<'f> {
     /// named type) or its columns (`record`).
     fn form_record(&self, r: &RecVal) -> Result<Option<Datum>> {
         let values = r.values.as_deref().unwrap_or_default();
+        let fill = |rec: &mut ext::Record| {
+            // dropped columns stay NULL
+            let mut it = values.iter();
+            for (c, v) in rec.columns.iter().zip(&mut rec.values) {
+                if c.typid != 0 {
+                    *v = it.next().cloned().flatten();
+                }
+            }
+        };
         let mut rec = match &r.desc {
-            Some(d) => (**d).clone(),
+            Some(d) => {
+                let mut rec = d.borrow_mut();
+                fill(&mut rec);
+                return self.cx.form(&rec).map(Some).map_err(crate::pg);
+            }
             None if r.typid != RECORD && self.typ(r.typid).is_some_and(|t| t.relid != 0) => {
                 self.cx.null_record(r.typid).map_err(crate::pg)?
             }
             None => (self.cx.anonymous_record((*r.cols).clone())).map_err(crate::pg)?,
         };
-        // dropped columns stay NULL
-        let mut it = values.iter();
-        for (c, v) in rec.columns.iter().zip(&mut rec.values) {
-            if c.typid != 0 {
-                *v = it.next().cloned().flatten();
-            }
-        }
+        fill(&mut rec);
         self.cx.form(&rec).map(Some).map_err(crate::pg)
     }
 
@@ -990,7 +1011,8 @@ impl<'f> Estate<'f> {
                             && r.typid != RECORD
                             && self.named_rowtype(r.typid).is_some() =>
                     {
-                        Some(Rc::new(self.cx.null_record(r.typid).map_err(crate::pg)?))
+                        let rec = self.cx.null_record(r.typid).map_err(crate::pg)?;
+                        Some(Rc::new(RefCell::new(rec)))
                     }
                     _ => None,
                 };
@@ -1043,7 +1065,7 @@ impl<'f> Estate<'f> {
             typid,
             cols: Rc::new(cols.collect()),
             values: None,
-            desc: Some(Rc::new(rec)),
+            desc: Some(Rc::new(RefCell::new(rec))),
         })
     }
 
@@ -1082,6 +1104,7 @@ impl<'f> Estate<'f> {
         };
         let mut er = self.er_for(target, et)?;
         let desc = er.desc.clone().unwrap();
+        let desc = desc.borrow();
         let vals = self.cx.deform_like(d, &desc).map_err(crate::pg)?;
         let vals = desc.columns.iter().zip(vals);
         er.values = Some(vals.filter(|(c, _)| c.typid != 0).map(|(_, v)| v).collect());
@@ -1105,7 +1128,7 @@ impl<'f> Estate<'f> {
         };
         let mut er = self.er_for(target, et)?;
         let dd = er.desc.clone().unwrap();
-        if !self.cx.records_compatible(&sd, &dd) {
+        if !self.cx.records_compatible(&sd.borrow(), &dd.borrow()) {
             return Err(error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 "assigned value is incompatible with the variable's type"
@@ -1243,9 +1266,7 @@ impl<'f> Estate<'f> {
         let cached = e.plan.borrow().clone();
         if let Some(p) = cached
             && p.enrs == self.enrs
-            && p.params
-                .iter()
-                .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t)
+            && p.params.iter().all(|&(d, t)| self.datum_type(d) == t)
         {
             return Ok(p);
         }
