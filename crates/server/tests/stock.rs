@@ -2629,6 +2629,69 @@ fn repack_concurrently_spills() {
     assert!(grew < 24 * 1024, "server grew by {grew} kB during REPACK");
 }
 
+/// P9-30: REPACK / CLUSTER / VACUUM FULL (VERBOSE) INFO lines (scan
+/// kind, removable / nonremovable counts); pg_stat_progress_repack and
+/// pg_stat_progress_cluster while REPACK (CONCURRENTLY) waits for its
+/// final lock (phase catch-up, counts, index rebuilds), gone after;
+/// pg_stat_get_progress_info('cluster') refused like stock. Same replies
+/// as stock.
+#[test]
+fn repack_progress() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let progress = "select relid::regclass, command, phase, repack_index_relid::regclass, \
+                    heap_tuples_scanned, heap_tuples_inserted, heap_tuples_updated, \
+                    heap_tuples_deleted, heap_blks_total, heap_blks_scanned, \
+                    index_rebuild_count, datname from pg_stat_progress_repack";
+    let steps: &[(usize, Lk)] = &[
+        (
+            0,
+            Run("create table rpp (id int primary key, v text) with (autovacuum_enabled = off)"),
+        ),
+        (0, Run("create index rpp_v on rpp (v)")),
+        (
+            0,
+            Run("insert into rpp select g, 'v' || g from generate_series(1, 500) g"),
+        ),
+        (0, Run("delete from rpp where id % 4 = 0")),
+        (0, Run("repack (verbose) rpp")),
+        // (plain: whether stock scans the index or sorts is its cost model's call)
+        (0, Run("repack rpp using index rpp_pkey")),
+        (0, Run("set enable_indexscan = off")),
+        (0, Run("cluster (verbose) rpp")),
+        (0, Run("reset enable_indexscan")),
+        (0, Run("vacuum (full, verbose) rpp")),
+        (0, Run("select pg_stat_get_progress_info('cluster')")),
+        (0, Run(progress)),
+        (1, Run("begin")),
+        (1, Run("select count(*) from rpp")),
+        (0, Blocks("repack (verbose, concurrently) rpp")),
+        (2, Run(progress)),
+        (
+            2,
+            Run(
+                "select relid::regclass, command, phase, cluster_index_relid::regclass, \
+                 heap_tuples_scanned, heap_tuples_written, heap_blks_total, \
+                 heap_blks_scanned, index_rebuild_count from pg_stat_progress_cluster",
+            ),
+        ),
+        (1, Run("insert into rpp values (1000, 'n')")),
+        (1, Run("update rpp set v = 'u' where id = 1")),
+        (1, Run("delete from rpp where id = 2")),
+        (1, Run("commit")),
+        (0, Await),
+        (2, Run(progress)),
+        (0, Run("select count(*), sum(id) from rpp")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
+    assert!(a.iter().any(|l| l.contains("catch-up")), "{}", a.join("\n"));
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

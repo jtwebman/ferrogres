@@ -380,7 +380,7 @@ pub struct SslStatus {
 pub enum ProgressCommand {
     Vacuum = 1,
     Analyze,
-    Cluster,
+    Repack,
     CreateIndex,
     Basebackup,
     Copy,

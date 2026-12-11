@@ -443,7 +443,10 @@ impl Concurrent {
         ctx: &QueryCtx,
         old: &CatalogSnapshot,
         cur: &CatalogSnapshot,
+        prog: &crate::pgstat::Progress,
     ) -> Result<()> {
+        use crate::cluster::{P_TUPLES_DELETED, P_TUPLES_INSERTED, P_TUPLES_UPDATED};
+        prog.set(crate::cluster::P_PHASE, crate::cluster::PHASE_CATCH_UP);
         let c = self.c.clone();
         // XLogFlush(GetXLogInsertEndRecPtr()): asynchronous commits too
         c.flush_wal(c.end_lsn()?)?;
@@ -488,6 +491,7 @@ impl Concurrent {
                     Op::Insert(row) => {
                         let tid = heapam::insert(x, heap, &desc, &row)?;
                         index(&row, tid)?;
+                        prog.add(P_TUPLES_INSERTED, 1);
                     }
                     Op::Update(key, mut row, unchanged) => {
                         let tid = find(key.as_ref().unwrap_or(&row))?;
@@ -504,11 +508,13 @@ impl Concurrent {
                         let new = heapam::update(x, heap, tid, &desc, &row)?
                             .map_err(|_| failed("UPDATE"))?;
                         index(&row, new)?;
+                        prog.add(P_TUPLES_UPDATED, 1);
                     }
                     Op::Delete(key) => {
                         let tid = find(&key)?;
                         heapam::delete_wait(x, None, heap, tid, false, Some(&desc))?
                             .map_err(|_| failed("DELETE"))?;
+                        prog.add(P_TUPLES_DELETED, 1);
                     }
                 }
                 Ok(())
