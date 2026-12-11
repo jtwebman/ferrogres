@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-340j (postgres_fdw), P9-20 (timeout leftovers).
+- In flight: P1-340j (postgres_fdw).
 - batch-1210c4 (main b8853a9f): regress **243/243**, isolation **139/139** (c3), contrib **154/155** (only postgres_fdw, 2119 diff lines), stock binary green, qfuzz clean, crashtest green. Last full check.sh ran on 8c0aa6ba (txid flake there, since fixed).
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3945,7 +3945,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: all four timeouts match stock's errors and session states (stock tests); no per-statement thread.
 
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
-- status: doing (p9-20)
+- status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
 - owns: crates/server (tcop.rs, session.rs, copy-in read path), crates/query (procedure COMMIT hook)
 - do: from P9-13: a procedure that COMMITs inside CALL only re-arms transaction_timeout when the CALL ends (ponytail in tcop.rs); a transaction_timeout change inside a transaction takes effect at statement end, stock mid-statement; no timeout fires while blocked reading COPY FROM STDIN data (no wake checked there); idle timeouts are Unix-only (poll).
@@ -3996,6 +3996,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-10 P9-20: fresh transaction_timeout per procedure COMMIT; COPY FROM STDIN timeouts like stock.
 - 2026-12-10 P1-385b: file_fdw regression from P1-385 fixed (all-members-excluded check sees through the wholerow Append). Flaky regress txid fixed on main: pg_current_xact_id read nextXid before assigning the xid (concurrent assignment -> previous epoch, negative txid).
 - 2026-12-10 P1-385: inherited DELETE/UPDATE with triggers on a foreign child no longer loses rows (row-identity wholerow per member); postgres_fdw diff -> 2119.
 - 2026-12-10 P8-16: libraries load on first use like stock; GUC_LIST_INPUT for ext GUCs.
