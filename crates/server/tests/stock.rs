@@ -13070,6 +13070,148 @@ fn pitr_errors_match_stock() {
     assert_eq!(got[1], got[0]);
 }
 
+/// P9-5b: recovery_target_timeline 'latest' (recovery/028's setup): the
+/// restore point's WAL is archived only in timeline 2's copy of the
+/// segment; a PITR to it reads that segment (not following timeline 2)
+/// and branches off timeline 3 with stock's history file (stock writes the
+/// same file from the same archive); a later archive recovery follows
+/// timeline 1 -> 3 and sees the row written there.
+#[test]
+fn pitr_timeline_latest() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let arch = ours.dir.join("arch");
+    std::fs::create_dir(&arch).unwrap();
+    let archiving = format!(
+        "archive_mode = on\narchive_command = 'cp %p \"{}/%f\"'\n",
+        arch.display()
+    );
+    let base = ours.dir.join("base");
+    let cp = |from: &Path, to: &Path| {
+        let st = Command::new("cp")
+            .arg("-R")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    // the base backup doesn't archive (stock's recovery of it mustn't)
+    cp(&ours.dir.join("data"), &base);
+    let conf = ours.dir.join("data/postgresql.conf");
+    let c = std::fs::read_to_string(&conf).unwrap() + &archiving;
+    std::fs::write(&conf, c).unwrap();
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    let got = ours.psql(&[
+        "-At",
+        "-c",
+        "create table foo (i int)",
+        "-c",
+        "insert into foo values (1)",
+        "-c",
+        "select pg_create_restore_point('rp') > '0/0'",
+        "-c",
+        "insert into foo values (2)",
+        "-c",
+        "select pg_walfile_name(pg_current_wal_lsn()), pg_current_wal_lsn()",
+    ]);
+    let last = got.lines().last().unwrap().to_string();
+    let (seg, lsn) = last.split_once('|').unwrap();
+    // the primary dies before archiving the segment; "timeline 2" has a
+    // copy of it, branching off after the restore point
+    ours.child.as_mut().unwrap().kill().unwrap();
+    std::fs::copy(
+        ours.dir.join("data/pg_wal").join(seg),
+        arch.join(format!("00000002{}", &seg[8..])),
+    )
+    .unwrap();
+    std::fs::write(
+        arch.join("00000002.history"),
+        format!("1\t{lsn}\tno recovery target specified\n"),
+    )
+    .unwrap();
+    assert!(!arch.join(seg).exists());
+    let recover = |tag: &str, settings: &str, stock: bool| {
+        let dir = PathBuf::from(format!(
+            "/tmp/fgst-{}-{}{tag}",
+            std::process::id(),
+            next_tag()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        cp(&base, &dir.join("data"));
+        std::fs::write(dir.join("data/recovery.signal"), "").unwrap();
+        let conf = dir.join("data/postgresql.conf");
+        let c = std::fs::read_to_string(&conf).unwrap()
+            + &format!(
+                "restore_command = 'cp \"{}/%f\" %p'\n{settings}\n",
+                arch.display()
+            );
+        std::fs::write(&conf, c).unwrap();
+        let mut s = Server {
+            bin: bin.clone(),
+            dir,
+            port: free_port(),
+            child: None,
+        };
+        if stock {
+            let opts = format!("-p {} -k {} -c listen_addresses=", s.port, s.dir.display());
+            let st = Command::new(bin.join("pg_ctl"))
+                .arg("-D")
+                .arg(s.dir.join("data"))
+                .args(["-w", "-o", &opts, "-l"])
+                .arg(s.dir.join("log"))
+                .arg("start")
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+        } else {
+            s.child = Some(spawn_ours(&s));
+        }
+        poll_until(&s, "select pg_is_in_recovery()", "f\n");
+        s
+    };
+    let target = "recovery_target_name = 'rp'\nrecovery_target_action = 'promote'";
+    // stock, for the history file it writes (its archive_mode stays off)
+    let mut st = recover("s", target, true);
+    let want = std::fs::read_to_string(st.dir.join("data/pg_wal/00000003.history")).unwrap();
+    stop(&bin, &mut st);
+    let mut s = recover("p", &format!("{target}\n{archiving}"), false);
+    let h = std::fs::read_to_string(s.dir.join("data/pg_wal/00000003.history")).unwrap();
+    assert_eq!(h, want);
+    assert!(h.starts_with(&format!("1\t{lsn}\tno recovery target specified\n\n2\t")));
+    assert_eq!(
+        s.psql(&[
+            "-At",
+            "-c",
+            "select max(i) from foo",
+            "-c",
+            "insert into foo values (3)"
+        ]),
+        "1\nINSERT 0 1\n"
+    );
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(log.contains("LOG:  selected new timeline ID: 3\n"), "{log}");
+    // the shutdown switches out the last segment and archives it
+    poll_until(
+        &s,
+        "select last_archived_wal is not null from pg_stat_archiver",
+        "t\n",
+    );
+    stop(&bin, &mut s);
+    assert!(arch.join("00000003.history").exists());
+    let mut s = recover("q", "recovery_target_action = 'promote'", false);
+    assert_eq!(s.psql(&["-At", "-c", "select max(i) from foo"]), "3\n");
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap();
+    assert!(log.contains("LOG:  selected new timeline ID: 4\n"), "{log}");
+    stop(&bin, &mut s);
+}
+
 /// P9-4b: our standby of a stock primary (the WAL format is shared):
 /// stock's rows, DDL and commits replay here and read through hot standby.
 #[test]

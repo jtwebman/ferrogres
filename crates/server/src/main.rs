@@ -589,7 +589,6 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
         spawn_session(move || walreceiver::startup(shared));
     }
     // postmaster.c PgArchStartupAllowed (no standby: archive_mode on or always)
-    // ponytail: a standby that gets promoted starts no archiver until restart
     let mode = pgarch::mode(&shared.guc());
     if mode == storage::xlogarchive::ARCHIVE_MODE_ALWAYS
         || mode != storage::xlogarchive::ARCHIVE_MODE_OFF && !shared.cluster().in_recovery()

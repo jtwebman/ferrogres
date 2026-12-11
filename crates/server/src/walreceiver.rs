@@ -190,6 +190,12 @@ pub fn startup(shared: Arc<Shared>) {
     match r {
         Ok(Outcome::Promoted(_)) => {
             shared.catalogs().invalidate_all();
+            // PgArchStartupAllowed: archive_mode=on archives from now on
+            // (always: the archiver runs already)
+            if crate::pgarch::mode(&shared.guc()) == storage::xlogarchive::ARCHIVE_MODE_ON {
+                let (s, dir) = (shared.clone(), cluster.smgr.root().to_path_buf());
+                crate::spawn_session(move || crate::pgarch::archiver(s, &dir));
+            }
             crate::log_msg(&shared, "database system is ready to accept connections");
         }
         Ok(Outcome::Stopped) => {}
