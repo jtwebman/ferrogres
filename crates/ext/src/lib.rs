@@ -864,7 +864,12 @@ pub trait Cx {
         0
     }
 
-    // Types and rows (hstore's `populate_record`/`hstore(record)`).
+    // Types and rows (hstore's `populate_record`/`hstore(record)`). These
+    // and the lookups below see the catalogs the call started with until
+    // it runs a statement (a query, a cast, a transaction or
+    // subtransaction end), then the session's as it left them: DDL the
+    // call ran, not yet committed (a validator sees the function being
+    // created).
 
     /// `type_is_rowtype`: a composite type, a domain over one, or `record`.
     fn is_rowtype(&self, _typ: Oid) -> bool {
@@ -1197,11 +1202,13 @@ pub trait Cx {
     /// which adds the language's CONTEXT lines ([`Error::context`]) to
     /// the errors and notices of what runs under it, until
     /// [`Cx::pop_error_context`]. The callbacks run innermost first, on
-    /// the errors the call's Cx calls return and the notices they raise
-    /// (those of the queries and functions they run too, after the
-    /// queries' own `SQL statement` line), and on [`Cx::notice`]s. An
-    /// error the language raises itself it annotates itself. What a call
-    /// leaves pushed goes when it returns.
+    /// the errors the call's Cx calls return (queries, plans, casts,
+    /// cursors, transaction control, type lookups and I/O), the notices
+    /// those raise (the queries' and the functions' they run too, after a
+    /// query's own `SQL statement` line) and [`Cx::notice`]s. An error
+    /// the language raises itself it annotates itself (one from a Cx call
+    /// ends with the callbacks' lines). What a call leaves pushed goes
+    /// when it returns.
     fn push_error_context(&self, callback: std::rc::Rc<lang::ContextFn>) -> lang::ErrorContext {
         let _ = callback;
         lang::error_context(0)

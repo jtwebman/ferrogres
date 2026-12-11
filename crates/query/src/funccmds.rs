@@ -915,7 +915,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn deform(&self, d: &ext::Datum) -> ext::Result<ext::Record> {
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let r = catalog::record::deform(io.cat, &ext::host::host_datum(d.clone()))?;
             let cols = self.columns(io, r.typid, &r.desc);
             let vals = ext::host::opt_datums(&r.vals);
@@ -924,7 +924,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn null_record(&self, typ: Oid) -> ext::Result<ext::Record> {
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let t = io.cat.base_type(typ);
             let desc = catalog::record::named_desc(io.cat, t)?;
             let cols = self.columns(io, t, &desc);
@@ -934,7 +934,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn form(&self, rec: &ext::Record) -> ext::Result<ext::Datum> {
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let desc = ext::host::record_desc::<Vec<storage::heap::Attr>>(rec)
                 .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "record has no descriptor"))?;
             let vals = ext::host::host_opt_datums(rec.values.clone());
@@ -945,11 +945,11 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn type_output(&self, typ: Oid, d: &ext::Datum) -> ext::Result<String> {
         let d = ext::host::host_datum(d.clone());
-        ext::host::result(self.lookup(|io| crate::exec::typeio::output(io, typ, &d)))
+        self.ctx(self.lookup(|io| crate::exec::typeio::output(io, typ, &d)))
     }
 
     fn type_input(&self, typ: Oid, s: &str, typmod: i32) -> ext::Result<ext::Datum> {
-        ext::host::result(self.lookup(|io| crate::exec::typeio::input(io, typ, s, typmod)))
+        self.ctx(self.lookup(|io| crate::exec::typeio::input(io, typ, s, typmod)))
             .map(|d| ext::host::datum(&d))
     }
 
@@ -960,7 +960,7 @@ impl ext::Cx for ExtCx<'_, '_> {
         typmod: i32,
         settings: &[(&str, &str)],
     ) -> ext::Result<ext::Datum> {
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let mut dt = io.dt.clone();
             for (name, v) in settings {
                 if name.eq_ignore_ascii_case("DateStyle") {
@@ -991,12 +991,12 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn type_input_null(&self, typ: Oid) -> ext::Result<()> {
-        ext::host::result(self.lookup(|io| crate::exec::typeio::input_null(io, typ)))
+        self.ctx(self.lookup(|io| crate::exec::typeio::input_null(io, typ)))
     }
 
     fn check_domain(&self, typ: Oid, v: Option<ext::Datum>) -> ext::Result<()> {
         let v = v.map(ext::host::host_datum);
-        ext::host::result(self.lookup(|io| crate::exec::expr::domain_check(io, typ, v)))
+        self.ctx(self.lookup(|io| crate::exec::expr::domain_check(io, typ, v)))
     }
 
     fn format_type(&self, typ: Oid, typmod: i32) -> String {
@@ -1023,20 +1023,21 @@ impl ext::Cx for ExtCx<'_, '_> {
     fn parse_type(&self, name: &str) -> ext::Result<(Oid, i32)> {
         // matches src/backend/parser/parse_type.c typeStringToTypeName
         let tn = parser::raw_parse_type_name(name, Default::default()).map_err(|e| {
-            ext::host::error(e).context("invalid type name \"%s\"", ext::args![name])
+            let e = ext::host::error(e).context("invalid type name \"%s\"", ext::args![name]);
+            self.context(e)
         })?;
         // typenameTypeIdAndMod without a ParseState: no position
         let r =
             self.lookup(|io| crate::analyze::type_name_type_id_and_mod(io.cat, io.sp, name, &tn));
-        r.map_err(|mut e| {
+        self.ctx(r.map_err(|mut e| {
             e.position = None;
-            ext::host::error(e)
-        })
+            e
+        }))
     }
 
     fn column_type(&self, relation: &[&str], column: &str) -> ext::Result<(Oid, i32, Oid)> {
         // matches src/pl/plpgsql/src/pl_comp.c plpgsql_parse_cwordtype
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let relid = range_var_relid(io, relation)?;
             let a = (io.cat.attribute_by_name(relid, column))
                 .filter(|a| !a.attisdropped)
@@ -1055,7 +1056,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     fn relation_rowtype(&self, relation: &[&str]) -> ext::Result<Oid> {
         // matches src/pl/plpgsql/src/pl_comp.c plpgsql_parse_wordrowtype,
         // plpgsql_parse_cwordrowtype
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let relid = match relation {
                 [name] => io.cat.relname_get_relid(io.sp, name).ok_or_else(|| {
                     error!(
@@ -1078,7 +1079,7 @@ impl ext::Cx for ExtCx<'_, '_> {
 
     fn collation_oid(&self, names: &[&str]) -> ext::Result<Oid> {
         // matches src/backend/catalog/namespace.c get_collation_oid
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let (nsps, name) = match *names {
                 [n] => {
                     let mut v = io.sp.path.clone();
@@ -1108,7 +1109,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn type_info(&self, typ: Oid) -> ext::Result<ext::lang::TypeInfo> {
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let cat = io.cat;
             let t = cat.typ(typ).ok_or_else(|| {
                 error!(
@@ -1137,7 +1138,7 @@ impl ext::Cx for ExtCx<'_, '_> {
     }
 
     fn type_columns(&self, typ: Oid) -> ext::Result<Vec<ext::lang::Attribute>> {
-        ext::host::result(self.lookup(|io| {
+        self.ctx(self.lookup(|io| {
             let base = io.cat.base_type(typ);
             let relid = io.cat.typ(base).map_or(0, |t| t.typrelid);
             if relid == 0 {

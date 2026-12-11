@@ -11,7 +11,7 @@
 //! language's variables [`Cx::prepare_with`], run with values fetched on
 //! demand [`Params::Fetch`], simple expressions [`Cx::eval_simple`],
 //! dynamic SQL [`Cx::execute_oneshot`], cursors [`Cx::cursor_open`]),
-//! casts ([`Cx::cast`]),
+//! casts ([`Cx::cast`]), CONTEXT lines ([`Cx::push_error_context`]),
 //! subtransactions ([`Cx::begin_subxact`]), transforms ([`Cx::transform`])
 //! and its per-session state ([`session_state`]: the interpreter, cached
 //! code, plpython's `GD`/`SD`; no global state in the server).
@@ -149,8 +149,9 @@ pub trait Language: Send + Sync {
 }
 
 /// A kept plan ([`Cx::prepare`], [`Cx::prepare_with`]): usable for the
-/// rest of the session (the host plans it again when the catalogs it used
-/// changed). What it is describes its last statement.
+/// rest of the session (before each run the host locks its relations and
+/// plans it again if the catalogs it used changed, committed DDL of other
+/// sessions included). What it is describes its last statement.
 #[derive(Clone)]
 pub struct Plan {
     /// Its parameter types. With a [`Resolver`]: the type of each
