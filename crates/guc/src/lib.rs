@@ -396,9 +396,9 @@ fn enum_hint(options: &[EnumOpt]) -> String {
     format!("Available values: {}.", names.join(", "))
 }
 
-/// `truncate_identifier`: at most NAMEDATALEN-1 bytes of the database encoding.
-pub(crate) fn truncate_identifier(s: &mut String) -> bool {
-    let n = types::mb::clip_stored(s, 63).0.len();
+/// `truncate_identifier`: at most NAMEDATALEN-1 bytes of database encoding `enc`.
+pub(crate) fn truncate_identifier(s: &mut String, enc: &str) -> bool {
+    let n = types::mb::clip_stored(s, 63, enc).0.len();
     if n == s.len() {
         return false;
     }
@@ -806,7 +806,9 @@ impl Guc {
             },
             Kind::Str { .. } => {
                 let mut s = value.to_string();
-                if def.flags & GUC_IS_NAME != 0 && truncate_identifier(&mut s) {
+                if def.flags & GUC_IS_NAME != 0
+                    && truncate_identifier(&mut s, self.str("server_encoding"))
+                {
                     self.messages.push(errors::report!(
                         Notice,
                         sqlstate::NAME_TOO_LONG,

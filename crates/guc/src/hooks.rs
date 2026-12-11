@@ -66,7 +66,7 @@ fn is_space(c: u8) -> bool {
 }
 
 /// `SplitIdentifierString` / `SplitGUCList`: `None` on a syntax error.
-fn split(s: &str, sep: u8, downcase: bool) -> Option<Vec<String>> {
+fn split(s: &str, sep: u8, downcase: bool, enc: &str) -> Option<Vec<String>> {
     let b = s.as_bytes();
     let mut i = 0;
     let skip = |i: &mut usize| {
@@ -121,7 +121,7 @@ fn split(s: &str, sep: u8, downcase: bool) -> Option<Vec<String>> {
             return None;
         };
         if downcase {
-            crate::truncate_identifier(&mut name);
+            crate::truncate_identifier(&mut name, enc);
         }
         out.push(name);
         if done {
@@ -130,14 +130,15 @@ fn split(s: &str, sep: u8, downcase: bool) -> Option<Vec<String>> {
     }
 }
 
-/// `SplitIdentifierString`: unquoted names are downcased and truncated.
-pub fn split_identifier_string(s: &str, sep: u8) -> Option<Vec<String>> {
-    split(s, sep, true)
+/// `SplitIdentifierString`: unquoted names are downcased and truncated to
+/// 63 bytes of database encoding `enc`.
+pub fn split_identifier_string(s: &str, sep: u8, enc: &str) -> Option<Vec<String>> {
+    split(s, sep, true, enc)
 }
 
 /// `SplitGUCList`: like [`split_identifier_string`] without case folding.
 pub fn split_guc_list(s: &str, sep: u8) -> Option<Vec<String>> {
-    split(s, sep, false)
+    split(s, sep, false, "UTF8")
 }
 
 /// `pg_clean_ascii`: bytes outside printable ASCII become `\xNN`.
@@ -197,7 +198,7 @@ fn datestyle(g: &Guc, s: &str) -> Result<String, HookErr> {
     let (style, order) = cur.split_once(", ").unwrap_or(("ISO", "MDY"));
     let (mut style, mut order) = (style.to_string(), order.to_string());
     let (mut have_style, mut have_order, mut ok) = (false, false, true);
-    let list = split_identifier_string(s, b',').ok_or_else(list_invalid)?;
+    let list = split_identifier_string(s, b',', "UTF8").ok_or_else(list_invalid)?;
     let starts = |t: &str, p: &str| t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p);
     for tok in &list {
         let t = tok.as_str();
@@ -441,7 +442,7 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
             })?
         }
         ("search_path" | "temp_tablespaces", Val::Str(Some(s))) => {
-            split_identifier_string(s, b',').ok_or_else(list_invalid)?;
+            split_identifier_string(s, b',', "UTF8").ok_or_else(list_invalid)?;
         }
         // tableamapi.c check_default_table_access_method; the catalog lookup
         // is query::varcmds::check_table_am_setting
@@ -461,7 +462,7 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
             split_guc_list(s, b',').ok_or_else(list_invalid)?;
         }
         ("log_destination", Val::Str(Some(s))) => {
-            for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
+            for t in split_identifier_string(s, b',', "UTF8").ok_or_else(list_invalid)? {
                 if !["stderr", "csvlog", "jsonlog", "syslog"]
                     .contains(&t.to_ascii_lowercase().as_str())
                 {
@@ -471,7 +472,7 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
         }
         ("createrole_self_grant", Val::Str(Some(s))) => {
             // user.c check_createrole_self_grant
-            for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
+            for t in split_identifier_string(s, b',', "UTF8").ok_or_else(list_invalid)? {
                 if !["set", "inherit"].contains(&t.to_ascii_lowercase().as_str()) {
                     return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
                 }
@@ -479,7 +480,7 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
         }
         ("restrict_nonsystem_relation_kind", Val::Str(Some(s))) => {
             // matches tcop/postgres.c check_restrict_nonsystem_relation_kind
-            for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
+            for t in split_identifier_string(s, b',', "UTF8").ok_or_else(list_invalid)? {
                 if !["view", "foreign-table"].contains(&t.to_ascii_lowercase().as_str()) {
                     return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
                 }
@@ -625,15 +626,21 @@ mod tests {
     fn splitting() {
         let v = |x: &[&str]| Some(x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(
-            split_identifier_string(" a , \"B c\",D ", b','),
+            split_identifier_string(" a , \"B c\",D ", b',', "UTF8"),
             v(&["a", "B c", "d"])
         );
-        assert_eq!(split_identifier_string("", b','), v(&[]));
-        assert_eq!(split_identifier_string("\"\"", b','), v(&[""]));
-        assert_eq!(split_identifier_string("a\"\"b", b','), v(&["a\"\"b"]));
-        assert_eq!(split_identifier_string("\"a\"\"b\"", b','), v(&["a\"b"]));
-        assert_eq!(split_identifier_string("a,", b','), None);
-        assert_eq!(split_identifier_string("a b", b','), None);
+        assert_eq!(split_identifier_string("", b',', "UTF8"), v(&[]));
+        assert_eq!(split_identifier_string("\"\"", b',', "UTF8"), v(&[""]));
+        assert_eq!(
+            split_identifier_string("a\"\"b", b',', "UTF8"),
+            v(&["a\"\"b"])
+        );
+        assert_eq!(
+            split_identifier_string("\"a\"\"b\"", b',', "UTF8"),
+            v(&["a\"b"])
+        );
+        assert_eq!(split_identifier_string("a,", b',', "UTF8"), None);
+        assert_eq!(split_identifier_string("a b", b',', "UTF8"), None);
         assert_eq!(split_guc_list("pgoutput,", b','), None);
         assert_eq!(split_guc_list("Foo", b','), v(&["Foo"]));
     }

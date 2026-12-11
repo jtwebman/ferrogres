@@ -714,6 +714,12 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
         }
     }
 
+    // names clipped at 63 bytes of the database encoding (P1-350e)
+    add! {
+        "text_name" => c1!(|t, c: &DateTimeConfig| text::text_name(t, c.encoding)),
+        "bpchar_name" => c1!(|t, c: &DateTimeConfig| text::bpchar_name(t, c.encoding)),
+    }
+
     // formatting.c (formatting.rs); the NULL-returning ones are also in TABLE_FULL
     {
         use formatting::*;
@@ -865,8 +871,7 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "bpchar_larger" => f2!(|x, y| if bpchar_cmp(x, y) != Ordering::Less { x } else { y }),
         "bpchar_smaller" => f2!(|x, y| if bpchar_cmp(x, y) != Ordering::Greater { x } else { y }),
         "rtrim1" => f1!(rtrim1),
-        "text_name" => f1!(text_name), "name_text" => f1!(name_text),
-        "bpchar_name" => f1!(bpchar_name), "name_bpchar" => f1!(name_text),
+        "name_text" => f1!(name_text), "name_bpchar" => f1!(name_text),
         "char_text" => f1!(char_text), "text_char" => f1!(text_char), "char_bpchar" => f1!(char_bpchar),
         "chartoi4" => f1!(chartoi4), "i4tochar" => f1!(i4tochar),
     }

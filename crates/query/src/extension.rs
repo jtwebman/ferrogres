@@ -182,7 +182,7 @@ fn parse_bool(item: &str, v: &str) -> Result<bool> {
 }
 
 fn name_list(item: &str, v: &str) -> Result<Vec<String>> {
-    guc::split_identifier_string(v, b',').ok_or_else(|| {
+    guc::split_identifier_string(v, b',', "UTF8").ok_or_else(|| {
         error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "parameter \"%s\" must be a list of extension names", item

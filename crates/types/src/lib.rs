@@ -490,12 +490,15 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |b, m| bpcharrecv(b, m).map(Datum::from_bytes),
             text_send
         ),
-        NAME => io!(
-            |s, _| Ok(Datum::from_bytes(namein(s))),
-            |d, _| nameout(d.as_bytes()),
-            |b, _| namerecv(b).map(Datum::from_bytes),
-            |d| namesend(d.as_bytes())
-        ),
+        NAME => TypeIo {
+            input_cx: Some(|s, _, c| Ok(Datum::from_bytes(namein_enc(s, c.encoding)))),
+            ..io!(
+                |s, _| Ok(Datum::from_bytes(namein(s))),
+                |d, _| nameout(d.as_bytes()),
+                |b, _| namerecv(b).map(Datum::from_bytes),
+                |d| namesend(d.as_bytes())
+            )
+        },
         BYTEA => io!(
             |s, _| byteain(s).map(Datum::from_bytes),
             |d, c| byteaout(d.as_bytes(), c.bytea_output),

@@ -1156,7 +1156,7 @@ fn text(b: Vec<u8>) -> Datum {
 }
 
 fn name(s: &str) -> Datum {
-    Datum::from_bytes(types::namein(s))
+    Datum::from_bytes(types::name_padded(s))
 }
 
 /// The bytes of a strict function's argument.

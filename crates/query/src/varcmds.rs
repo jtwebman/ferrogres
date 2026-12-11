@@ -146,7 +146,7 @@ pub fn check_ts_config_setting(
     if !name.eq_ignore_ascii_case("default_text_search_config") {
         return Ok(None);
     }
-    let cfg = guc::split_identifier_string(v, b'.')
+    let cfg = guc::split_identifier_string(v, b'.', cat.encoding())
         .filter(|n| !n.is_empty())
         .and_then(|n| {
             let refs: Vec<&str> = n.iter().map(String::as_str).collect();
@@ -233,7 +233,7 @@ pub fn check_tablespace_setting(
             .detail("Tablespace \"%s\" does not exist.", errors::args![v]));
         }
     } else if name.eq_ignore_ascii_case("temp_tablespaces") {
-        for n in guc::split_identifier_string(v, b',').unwrap_or_default() {
+        for n in guc::split_identifier_string(v, b',', cat.encoding()).unwrap_or_default() {
             if n.is_empty() {
                 continue;
             }

@@ -112,22 +112,23 @@ pub fn byte_chars() -> bool {
     DB_ENC.get() == Some("SQL_ASCII")
 }
 
-/// The length of `s` in the database's stored form (P1-350e; `s.len()` in a
-/// UTF8 or SQL_ASCII database), for NAMEDATALEN limits.
-pub fn stored_len(s: &str) -> usize {
-    clip_stored(s, usize::MAX).1
+/// The length of `s` stored in database encoding `enc` (P1-350e; `s.len()`
+/// in a UTF8 or SQL_ASCII database), for NAMEDATALEN limits.
+pub fn stored_len(s: &str, enc: &str) -> usize {
+    clip_stored(s, usize::MAX, enc).1
 }
 
-/// The longest prefix of `s` that fits `limit` stored bytes (`pg_mbcliplen`
-/// of the stored form, every encoding being stateless) and its stored length.
-pub fn clip_stored(s: &str, limit: usize) -> (&str, usize) {
-    let Some(enc) = db_encoding().filter(|_| !s.is_ascii()) else {
+/// The longest prefix of `s` that fits `limit` bytes stored in database
+/// encoding `enc` (`pg_mbcliplen` of the stored form, every encoding being
+/// stateless) and its stored length.
+pub fn clip_stored<'a>(s: &'a str, limit: usize, enc: &str) -> (&'a str, usize) {
+    if !stored_differently(enc) || s.is_ascii() {
         let mut n = limit.min(s.len());
         while !s.is_char_boundary(n) {
             n -= 1;
         }
         return (&s[..n], n);
-    };
+    }
     let mut stored = 0;
     for (i, c) in s.char_indices() {
         let l =

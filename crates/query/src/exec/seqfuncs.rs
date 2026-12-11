@@ -468,7 +468,7 @@ fn text_regclass(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let s = String::from_utf8_lossy(a[0].as_ref().unwrap().as_bytes()).into_owned();
     // textToQualifiedNameList + RangeVarGetRelid(missing_ok = false): a
     // missing schema is its own error, unlike regclassin's.
-    let names = typeio::qualified_name_list(&s)?;
+    let names = typeio::qualified_name_list(&s, cx.io.cat.encoding())?;
     let (cat, schema, rel) = match names.as_slice() {
         [r] => (None, None, r),
         [s, r] => (None, Some(s.as_str()), r),

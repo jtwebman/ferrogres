@@ -171,7 +171,7 @@ pub(crate) fn name_list(n: &[String]) -> String {
 }
 
 fn name_datum(s: &str) -> Option<Datum> {
-    Some(Datum::from_bytes(types::namein(s)))
+    Some(Datum::from_bytes(types::name_padded(s)))
 }
 
 fn oid_datum(o: Oid) -> Option<Datum> {

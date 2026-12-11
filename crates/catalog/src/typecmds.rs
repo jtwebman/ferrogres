@@ -68,11 +68,11 @@ impl CatalogSnapshot {
 
     /// `makeArrayTypeName`.
     pub fn make_array_type_name(&self, typname: &str, nsp: Oid) -> String {
-        let mut n = clip(&format!("_{typname}"), NAMEDATALEN - 1).to_string();
+        let mut n = clip(&format!("_{typname}"), NAMEDATALEN - 1, self.encoding()).to_string();
         let mut pass = 0;
         while self.typ_by_name(&n, nsp).is_some() {
             pass += 1;
-            n = crate::ddl::make_object_name("", typname, &pass.to_string());
+            n = crate::ddl::make_object_name("", typname, &pass.to_string(), self.encoding());
         }
         n
     }
@@ -108,9 +108,12 @@ impl CatalogSnapshot {
     pub fn multirange_type_name(&self, rangename: &str, nsp: Oid) -> Result<String> {
         let mut buf = match rangename.find("range") {
             Some(i) => format!("{}multi{}", &rangename[..i], &rangename[i..]),
-            None => format!("{}_multirange", clip(rangename, NAMEDATALEN - 12)),
+            None => format!(
+                "{}_multirange",
+                clip(rangename, NAMEDATALEN - 12, self.encoding())
+            ),
         };
-        buf = clip(&buf, NAMEDATALEN - 1).to_string();
+        buf = clip(&buf, NAMEDATALEN - 1, self.encoding()).to_string();
         if self.typ_by_name(&buf, nsp).is_some() {
             return Err(error!(
                 sqlstate::DUPLICATE_OBJECT,

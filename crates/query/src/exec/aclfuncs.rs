@@ -198,7 +198,7 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
             }
         },
         Kind::Type => {
-            let names = guc::split_identifier_string(&n, b'.').unwrap_or_default();
+            let names = guc::split_identifier_string(&n, b'.', cat.encoding()).unwrap_or_default();
             let v: Vec<&str> = names.iter().map(String::as_str).collect();
             match cat.lookup_type_name(cx.io.sp, &v, false, true)? {
                 Some(t) => t,

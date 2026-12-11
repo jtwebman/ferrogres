@@ -42,14 +42,14 @@ fn mbcharcliplen(s: &[u8], limit: usize) -> usize {
     s.len()
 }
 
-/// `pg_mbcliplen`: longest prefix of at most `limit` bytes (of the stored
-/// form in a non-UTF8 database) that ends on a character boundary.
-fn mbcliplen(s: &[u8], limit: usize) -> usize {
-    if crate::mb::byte_chars() {
+/// `pg_mbcliplen`: longest prefix of at most `limit` bytes (of the form
+/// stored in database encoding `enc`) that ends on a character boundary.
+fn mbcliplen(s: &[u8], limit: usize, enc: &str) -> usize {
+    if enc == "SQL_ASCII" {
         return s.len().min(limit);
     }
     match std::str::from_utf8(s) {
-        Ok(u) => crate::mb::clip_stored(u, limit).0.len(),
+        Ok(u) => crate::mb::clip_stored(u, limit, enc).0.len(),
         Err(_) => s.len().min(limit),
     }
 }
@@ -311,19 +311,34 @@ pub fn name_str(n: &[u8]) -> &[u8] {
     n.iter().position(|&c| c == 0).map_or(n, |i| &n[..i])
 }
 
-/// A `name` datum: `s` clipped to 63 bytes on a character boundary, then
-/// NUL-padded to 64 bytes (longer in memory when the database encoding makes
-/// the UTF8 form longer than 63 bytes, P1-350e).
-fn make_name(s: &[u8]) -> Vec<u8> {
-    let mut v = s[..mbcliplen(s, NAMEDATALEN - 1)].to_vec();
+/// A `name` datum: `s` clipped to 63 bytes of database encoding `enc` on a
+/// character boundary, then NUL-padded to 64 bytes (longer in memory when
+/// `enc` makes the UTF8 form longer than 63 bytes, P1-350e).
+fn make_name(s: &[u8], enc: &str) -> Vec<u8> {
+    let mut v = s[..mbcliplen(s, NAMEDATALEN - 1, enc)].to_vec();
     if v.len() < NAMEDATALEN {
         v.resize(NAMEDATALEN, 0);
     }
     v
 }
 
+/// `namein` in a UTF8 database; [`namein_enc`] for others.
 pub fn namein(s: &str) -> Vec<u8> {
-    make_name(name_str(s.as_bytes()))
+    namein_enc(s, "UTF8")
+}
+
+/// `namein` in a database of encoding `enc`.
+pub fn namein_enc(s: &str, enc: &str) -> Vec<u8> {
+    make_name(name_str(s.as_bytes()), enc)
+}
+
+/// A `name` datum of `s`, already truncated (by the lexer or
+/// `truncate_identifier`) in the database encoding: NUL-padded, not clipped,
+/// which a UTF8 clip would get wrong in another encoding (P1-350e).
+pub fn name_padded(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.resize(v.len().max(NAMEDATALEN), 0);
+    v
 }
 
 pub fn nameout(n: &[u8]) -> String {
@@ -332,7 +347,9 @@ pub fn nameout(n: &[u8]) -> String {
 
 pub fn namerecv(buf: &mut &[u8]) -> Result<Vec<u8>> {
     let s = getmsgtext(buf)?;
-    if crate::mb::stored_len(s) >= NAMEDATALEN {
+    // ponytail: recv has no session, so the length is of UTF8 (a non-UTF8
+    // database stores some 63-byte names in fewer); add a recv_cx if needed
+    if s.len() >= NAMEDATALEN {
         return Err(
             error!(sqlstate::NAME_TOO_LONG, "identifier too long").detail(
                 "Identifier must be less than %d characters.",
@@ -340,7 +357,7 @@ pub fn namerecv(buf: &mut &[u8]) -> Result<Vec<u8>> {
             ),
         );
     }
-    Ok(make_name(s.as_bytes()))
+    Ok(make_name(s.as_bytes(), "UTF8"))
 }
 
 pub fn namesend(n: &[u8]) -> Vec<u8> {
@@ -352,15 +369,15 @@ pub fn name_cmp(a: &[u8], b: &[u8]) -> Ordering {
     name_str(a).cmp(name_str(b))
 }
 
-/// `name(text)`, also `name(varchar)`.
-pub fn text_name(t: &[u8]) -> Vec<u8> {
-    make_name(name_str(t))
+/// `name(text)`, also `name(varchar)`, in a database of encoding `enc`.
+pub fn text_name(t: &[u8], enc: &str) -> Vec<u8> {
+    make_name(name_str(t), enc)
 }
 
 /// `name(bpchar)`: clip, then drop trailing blanks.
-pub fn bpchar_name(s: &[u8]) -> Vec<u8> {
-    let s = &s[..mbcliplen(s, NAMEDATALEN - 1)];
-    make_name(&s[..bpchartruelen(s)])
+pub fn bpchar_name(s: &[u8], enc: &str) -> Vec<u8> {
+    let s = &s[..mbcliplen(s, NAMEDATALEN - 1, enc)];
+    make_name(&s[..bpchartruelen(s)], enc)
 }
 
 /// `text(name)`, also `bpchar(name)` and `varchar(name)`.
@@ -503,14 +520,15 @@ mod tests {
         assert_eq!(nameout(&namein(&s)), "a".repeat(62));
         assert_eq!(name_cmp(&namein("ab"), &namein("abc")), Ordering::Less);
         // P1-350e: 63 bytes of the database encoding, not of UTF8
-        crate::mb::set_db_encoding(Some("LATIN1"));
         let e = "é".repeat(70);
-        let n = namein(&e);
+        let n = namein_enc(&e, "LATIN1");
         assert_eq!(nameout(&n), "é".repeat(63));
-        assert_eq!(nameout(&namein(&"é".repeat(40))), "é".repeat(40));
-        crate::mb::set_db_encoding(Some("EUC_JP"));
-        assert_eq!(nameout(&namein(&"é".repeat(40))), "é".repeat(21)); // 3 bytes each
-        crate::mb::set_db_encoding(None);
+        assert_eq!(
+            nameout(&namein_enc(&"é".repeat(40), "LATIN1")),
+            "é".repeat(40)
+        );
+        let n = namein_enc(&"é".repeat(40), "EUC_JP");
+        assert_eq!(nameout(&n), "é".repeat(21)); // 3 bytes each
         let mut buf: &[u8] = long.as_bytes();
         let e = namerecv(&mut buf).unwrap_err();
         assert_eq!(e.message.render(), "identifier too long");
@@ -518,7 +536,7 @@ mod tests {
             e.detail.unwrap().render(),
             "Identifier must be less than 64 characters."
         );
-        assert_eq!(bpchar_name(b"ab   "), namein("ab"));
+        assert_eq!(bpchar_name(b"ab   ", "UTF8"), namein("ab"));
     }
 
     #[test]

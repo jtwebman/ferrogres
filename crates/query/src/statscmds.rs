@@ -142,7 +142,7 @@ fn choose_name(cat: &CatalogSnapshot, name1: &str, name2: &str, label: &str, ns:
     let mut pass = 0;
     let mut modlabel = label.to_string();
     loop {
-        let n = crate::indexcmds::catalog_make_object_name(name1, name2, &modlabel);
+        let n = catalog::make_object_name(name1, name2, &modlabel, cat.encoding());
         if cat.statext_by_name(&n, ns).is_none() {
             return n;
         }
@@ -762,7 +762,7 @@ fn drop_statistics(
 }
 
 fn name_datum(s: &str) -> Option<Datum> {
-    Some(Datum::from_bytes(types::namein(s)))
+    Some(Datum::from_bytes(types::name_padded(s)))
 }
 
 fn already_exists(cx: &Cx, name: &str, ns: Oid) -> PgError {

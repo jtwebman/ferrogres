@@ -1922,7 +1922,7 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
 }
 
 fn name_datum(s: &str) -> Option<types::Datum> {
-    Some(types::Datum::from_bytes(types::namein(s)))
+    Some(types::Datum::from_bytes(types::name_padded(s)))
 }
 
 fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {

@@ -707,7 +707,7 @@ impl St<'_, '_> {
                 args!["CREATEROLE", "ADMIN", old],
             ));
         }
-        let mut sets = vec![("rolname", Some(Datum::from_bytes(types::namein(new))))];
+        let mut sets = vec![("rolname", Some(Datum::from_bytes(types::name_padded(new))))];
         // MD5 uses the user name as salt, so clear it on a rename.
         let md5 = self
             .cat()
