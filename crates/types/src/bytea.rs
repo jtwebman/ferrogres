@@ -373,8 +373,8 @@ pub fn binary_encode(data: &[u8], name: &[u8]) -> Result<Vec<u8>> {
     let n = data.len();
     let resultlen = match name.to_ascii_lowercase().as_slice() {
         b"hex" => 2 * n,
-        b"base64" | b"base64url" => (n + 2) / 3 * 4 + n / 57,
-        b"base32hex" => (n + 4) / 5 * 8,
+        b"base64" | b"base64url" => n.div_ceil(3) * 4 + n / 57,
+        b"base32hex" => n.div_ceil(5) * 8,
         _ => 0,
     };
     if resultlen > crate::array::MAX_ALLOC_SIZE - 4 {
