@@ -26,7 +26,7 @@ tmpi="$build/pg/tmp_install$build/pg-install"
 [ -x "$tmpi/bin/initdb" ] || { echo "tap: no $tmpi (run: meson test -C build/pg --suite setup)"; exit 1; }
 if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   name=ferro; inst="$build/tap-install"
-  cargo build -q --release -p server --manifest-path "$root/Cargo.toml" || exit 1
+  cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml" || exit 1
   rm -rf "$inst" && mkdir -p "$inst" && cp -R "$tmpi/." "$inst/"
   mv "$inst/bin/postgres" "$inst/bin/postgres.stock"
   cat > "$inst/bin/postgres" <<W
