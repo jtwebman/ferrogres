@@ -473,9 +473,10 @@ pub struct Session {
     /// Ends the transaction on behalf of procedural COMMIT/ROLLBACK.
     pub xact_end: Option<std::rc::Rc<dyn XactEnd>>,
     /// Search paths procedural code switched to (`SET search_path`),
-    /// kept for the session's life so statements can borrow them.
-    // ponytail: one small leak per distinct path per session.
-    pub(crate) sp_intern: RefCell<Vec<&'static SearchPath>>,
+    /// kept for the session's life so statements can borrow them (freed
+    /// with the session; the boxes never move or drop before it).
+    #[allow(clippy::vec_box)] // boxes keep addresses stable while the Vec grows
+    pub(crate) sp_intern: RefCell<Vec<Box<SearchPath>>>,
     /// Pending statistics and the stats snapshot; shared with the
     /// server's transaction state, which reports (sub)transaction ends.
     pub stats: std::rc::Rc<RefCell<pgstat::Local>>,
@@ -720,18 +721,21 @@ impl Session {
         }
     }
 
-    /// A search path kept for the life of the process (equal ones shared).
+    /// A search path kept for the life of the session (equal ones shared).
     pub(crate) fn intern_search_path(&self, mut sp: SearchPath) -> &'static SearchPath {
         sp.backend = Some(self.proc_number);
         let mut known = self.sp_intern.borrow_mut();
-        match known.iter().find(|k| ***k == sp) {
-            Some(k) => k,
+        let i = match known.iter().position(|k| **k == sp) {
+            Some(i) => i,
             None => {
-                let k: &'static SearchPath = Box::leak(Box::new(sp));
-                known.push(k);
-                k
+                known.push(Box::new(sp));
+                known.len() - 1
             }
-        }
+        };
+        let p: *const SearchPath = &*known[i];
+        // SAFETY: the box is never removed or moved out before the session
+        // drops, and nothing borrowed from it outlives the session.
+        unsafe { &*p }
     }
 
     /// The columns (name, type, typmod) of the registered transition table

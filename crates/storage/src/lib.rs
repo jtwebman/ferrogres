@@ -132,6 +132,28 @@ pub struct BufPin {
     frame: Option<usize>,
 }
 
+/// Recently removed relation files, oldest first (bounded).
+#[derive(Default, Debug)]
+pub(crate) struct DroppedFiles(
+    std::collections::HashSet<RelFileLocator>,
+    std::collections::VecDeque<RelFileLocator>,
+);
+
+const DROPPED_FILES_KEEP: usize = 4096;
+
+impl DroppedFiles {
+    pub(crate) fn insert(&mut self, l: RelFileLocator) {
+        if self.0.insert(l) {
+            self.1.push_back(l);
+            if self.1.len() > DROPPED_FILES_KEEP
+                && let Some(old) = self.1.pop_front()
+            {
+                self.0.remove(&old);
+            }
+        }
+    }
+}
+
 /// An opened data folder and the state shared by everyone using it
 /// (upstream's shared memory): page cache, `pg_xact` buffers, xid/OID
 /// counters and running transactions. Share it as `Arc<Cluster>`. It
@@ -191,16 +213,17 @@ pub struct ClusterState {
     /// How many times each relation's target block was forgotten (the
     /// smgr / relcache invalidation every backend gets): a session's
     /// [`TargetBlocks`] entry from an earlier count is stale.
-    target_gens: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u64>>,
+    pub(crate) target_gens: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u64>>,
     /// Relation files removed by an ended transaction (`backend` cleared):
     /// a catalog snapshot that still names one is stale ([`Cluster::locator`]).
-    // ponytail: never shrinks (a few bytes per DROP/TRUNCATE/rewrite);
-    // prune entries older than every live catalog snapshot if it matters.
-    pub(crate) dropped_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
+    // ponytail: only the newest DROPPED_FILES_KEEP are remembered (a stale
+    // snapshot older than that many drops would miss one); exact pruning
+    // needs the oldest live catalog snapshot.
+    pub(crate) dropped_files: std::sync::Mutex<DroppedFiles>,
     /// System catalog files numbered like user relations (a catalog that
     /// VACUUM FULL / CLUSTER rewrote), seen by [`Cluster::locator`]: logical
     /// decoding logs their changes as a catalog's ([`Cluster::is_catalog_file`]).
-    catalog_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
+    pub(crate) catalog_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
     /// Temporary relations' heap pages someone holds on to (pins: a scan's current
     /// page, a row an AFTER trigger is running for), by pin count: such a
     /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
@@ -676,7 +699,7 @@ impl Cluster {
     /// Whether an ended transaction removed `rel`'s files.
     fn file_dropped(&self, rel: RelFileLocator) -> bool {
         let m = self.dropped_files.lock().unwrap_or_else(|e| e.into_inner());
-        m.contains(&RelFileLocator {
+        m.0.contains(&RelFileLocator {
             backend: None,
             ..rel
         })
