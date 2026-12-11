@@ -4201,8 +4201,8 @@ fn catalogs_equal(bin: &Path, stock: &Path, ours: &Path) {
     ]
     .concat();
     let (a, b) = (
-        single(&stock, "template1", &sql),
-        single(&ours, "template1", &sql),
+        single(stock, "template1", &sql),
+        single(ours, "template1", &sql),
     );
     assert!(a.lines().count() > 7000, "{a}");
     assert!(a == b, "{}", first_diff(&a, &b));
@@ -4210,7 +4210,7 @@ fn catalogs_equal(bin: &Path, stock: &Path, ours: &Path) {
         SELECT count(*) FROM pg_class c, verify_heapam(c.oid) WHERE c.relkind IN ('r', 't', 'm')\n\
         SELECT count(bt_index_parent_check(c.oid, true, true)) FROM pg_class c WHERE c.relam = 403 AND c.relkind = 'i'\n";
     for db in ["template1", "postgres"] {
-        let out = single(&ours, db, amcheck);
+        let out = single(ours, db, amcheck);
         assert!(out.starts_with("0\n"), "{db}: {out}");
     }
 }
