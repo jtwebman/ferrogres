@@ -360,6 +360,8 @@ impl Slots {
                 continue;
             }
             let mut slot = slot;
+            // StartupReorderBuffer
+            crate::logical::remove_spill_files(smgr, &name);
             if let Ok(b) = smgr.read_file_all(&format!("{dir}/{SNAPBUILD_FILE}")) {
                 slot.snapbuild = std::sync::Arc::new(b);
             }

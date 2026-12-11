@@ -160,6 +160,9 @@ pub struct Store {
     /// anything), 0 when never reset.
     // ponytail: entries of dropped subscriptions stay until restart
     pub subs: HashMap<Oid, i64>,
+    /// Replication slot stats by slot name (`PgStat_StatReplSlotEntry`),
+    /// with their reset time (0: never). Creating a slot clears its entry.
+    pub slots: HashMap<String, (storage::logical::Stats, i64)>,
     pub fixed: Fixed,
 }
 
@@ -692,6 +695,30 @@ impl StatsHub {
     /// `pgstat_reset` of a subscription's counters.
     pub fn reset_sub(&self, sub: Oid) {
         self.store().subs.insert(sub, now());
+    }
+
+    /// `pgstat_report_replslot`: slot `name`'s decoding counts.
+    pub fn report_slot(&self, name: &str, d: &storage::logical::Stats) {
+        let mut s = self.store();
+        let e = &mut s.slots.entry(name.to_string()).or_default().0;
+        e.spill_txns += d.spill_txns;
+        e.spill_count += d.spill_count;
+        e.spill_bytes += d.spill_bytes;
+        e.mem_exceeded_count += d.mem_exceeded_count;
+        e.total_txns += d.total_txns;
+        e.total_bytes += d.total_bytes;
+    }
+
+    /// `pgstat_reset_replslot` (`reset`), or `pgstat_create_replslot`:
+    /// slot `name`'s counts start again.
+    pub fn reset_slot(&self, name: &str, reset: bool) {
+        let mut s = self.store();
+        match reset {
+            true => s
+                .slots
+                .insert(name.to_string(), (Default::default(), now())),
+            false => s.slots.remove(name),
+        };
     }
 
     /// `pgstat_reset` of one relation or function (and the database's

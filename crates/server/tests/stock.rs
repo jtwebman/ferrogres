@@ -12409,6 +12409,64 @@ fn logical_decoding_test_decoding() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P9-6b: transactions far past logical_decoding_work_mem (64kB) spill to
+/// pg_replslot/<slot>/xid-*.spill and decode the same as stock's: a big
+/// top-level transaction with subtransactions (one rolled back), TOAST
+/// values, updates and deletes, interleaved with another session's
+/// transaction; pg_stat_replication_slots counts the spills, the files
+/// are gone afterwards, and pg_stat_reset_replication_slot clears them.
+#[test]
+fn logical_decoding_spill() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut stock = Server::start(&bin, true, next_tag());
+    let mut ours = Server::start(&bin, false, next_tag());
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "wal_level = logical\nmax_replication_slots = 4\nlogical_decoding_work_mem = 64kB\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+    }
+    let sql = "\
+        select 'init' from pg_create_logical_replication_slot('s', 'test_decoding');\n\
+        create table big (id int primary key, v text, t text);\n\
+        create table other (a int);\n\
+        begin;\n\
+        insert into big select g, 'row ' || g, null from generate_series(1, 20000) g;\n\
+        savepoint a;\n\
+        insert into big select g, 'gone ' || g, null from generate_series(20001, 25000) g;\n\
+        rollback to a;\n\
+        savepoint b;\n\
+        insert into big select g, 'sub ' || g, null from generate_series(30001, 40000) g;\n\
+        release b;\n\
+        insert into big values (0, 'toast', (select string_agg(md5(i::text), '') from generate_series(1, 400) i));\n\
+        update big set v = v || '!' where id % 7 = 0;\n\
+        delete from big where id % 11 = 0;\n\
+        commit;\n\
+        insert into other values (1);\n\
+        select count(*), md5(string_agg(data, E'\\n')) from pg_logical_slot_peek_changes('s', null, null, 'include-xids', '0');\n\
+        select pg_stat_force_next_flush();\n\
+        select slot_name, spill_txns > 0, spill_count > 0, spill_bytes > 0, total_txns > 0, total_bytes > 0, stats_reset is null from pg_stat_replication_slots;\n\
+        select data from pg_logical_slot_get_changes('s', null, null, 'include-xids', '0') where data !~ '^table public.big';\n\
+        select pg_stat_reset_replication_slot('s');\n\
+        select spill_txns, spill_count, total_txns, stats_reset is not null from pg_stat_replication_slots;\n\
+        select count(*) from pg_ls_replslotdir('s') where name like 'xid%';\n\
+        select pg_drop_replication_slot('s');\n";
+    let run = |s: &Server| {
+        let f = s.dir.join("spill.sql");
+        std::fs::write(&f, sql).unwrap();
+        s.psql(&["-At", "-f", f.to_str().unwrap()])
+    };
+    let want = run(&stock);
+    let got = run(&ours);
+    assert!(want.contains("\ns|t|t|t|t|t|t\n"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P9-4a: a stock standby streams from our primary. Our cleanly stopped
 /// folder, copied, becomes the standby (standby.signal, primary_conninfo,
 /// primary_slot_name); rows written on ours show up there;

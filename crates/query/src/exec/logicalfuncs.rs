@@ -134,11 +134,21 @@ impl Decoding {
         plugin: Option<&[(String, Option<String>)]>,
     ) -> Result<Decoding> {
         let cat = io.cat;
+        let mut dec = storage::logical::Decoder::new(s.database(), &s.snapbuild);
+        dec.fast_forward = plugin.is_none();
+        if let Some(e) = io.env {
+            let kb = e.guc.guc().int("logical_decoding_work_mem").max(64) as usize;
+            dec.set_spill(storage::logical::Spill {
+                cluster: e.xact.cluster().clone(),
+                slot: s.name(),
+                limit: kb * 1024,
+            });
+        }
         let mut d = Decoding {
             slot: s.name(),
             names: Arc::new((s.name(), s.plugin())),
             db: s.database(),
-            dec: storage::logical::Decoder::new(s.database(), &s.snapbuild),
+            dec,
             plugin: None,
             options: dec::Options::default(),
             out: dec::Writer::default(),
@@ -232,6 +242,10 @@ impl Decoding {
             Event::Commit(txn) => {
                 if txn.commit_lsn >= self.start_at && self.plugin.is_some() {
                     self.replay(io, c, &txn)?;
+                    if txn.has_changes() {
+                        self.dec.stats.total_txns += 1;
+                        self.dec.stats.total_bytes += txn.total_size as i64;
+                    }
                 }
             }
             Event::Message {
@@ -328,7 +342,9 @@ impl Decoding {
         let mut cid = 0;
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
         let mut toast: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
-        for q in &txn.changes {
+        let mut changes = txn.changes();
+        while let Some(q) = changes.next()? {
+            let q = &*q;
             let rel = match &q.change {
                 Change::CommandId(c) => {
                     cid = *c;
@@ -454,8 +470,19 @@ impl Decoding {
             .map_err(h("commit", txn.commit_lsn))
     }
 
+    /// `UpdateDecodingStats`: the counts so far to the slot's statistics.
+    pub fn report_stats(&mut self, io: &IoCx) {
+        let st = self.dec.take_stats();
+        if st != Default::default()
+            && let Some(h) = io.env.and_then(|e| e.session.stats_hub.as_ref())
+        {
+            h.report_slot(&self.slot, &st);
+        }
+    }
+
     /// `FreeDecodingContext`: the plugin's `shutdown_cb`.
     pub fn finish(&mut self, io: &IoCx) {
+        self.report_stats(io);
         if let Some(mut p) = self.plugin.take() {
             p.shutdown(&crate::funccmds::ExtCx::new(Some(io)));
         }
@@ -635,6 +662,9 @@ fn create_logical(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         }
     };
     c.slots.release(&name, pid);
+    if let Some(h) = &env.session.stats_hub {
+        h.reset_slot(&name, false); // pgstat_create_replslot
+    }
     Ok(Box::new(std::iter::once(Ok(vec![
         Some(Datum::from_bytes(types::name_padded(&name))),
         lsn(at),
@@ -944,6 +974,9 @@ fn copy_slot(cx: &FnCx, a: &[Option<Datum>], logical: bool) -> Result<Rows> {
         return Err(e);
     }
     c.slots.release(&dst, pid);
+    if let (true, Some(h)) = (logical, &env.session.stats_hub) {
+        h.reset_slot(&dst, false);
+    }
     let confirmed = if logical { s.confirmed_flush() } else { 0 };
     Ok(Box::new(std::iter::once(Ok(vec![
         Some(Datum::from_bytes(types::name_padded(&dst))),
