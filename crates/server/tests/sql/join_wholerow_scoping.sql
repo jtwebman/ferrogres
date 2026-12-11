@@ -134,3 +134,32 @@ SELECT count(*) FROM wr_i4 t1 LEFT JOIN
   LEFT JOIN LATERAL
     (SELECT c.f1 AS cnt FROM wr_i4 c WHERE c.f1 = t2.one OFFSET 0) t3
     ON t2.bx = t3.cnt;
+
+-- P1-380: a whole row inside a pulled-up subquery's placeholder is the
+-- scan's whole-row value, passed down as a nestloop param
+CREATE TABLE wr_i2 (f1 int2);
+INSERT INTO wr_i2 VALUES (0), (1234), (-1234), (32767), (-32767);
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT * FROM wr_i4 i LEFT JOIN
+  LATERAL (SELECT coalesce(i, i) FROM wr_i2 j WHERE i.f1 = j.f1) k ON true;
+SELECT * FROM wr_i4 i LEFT JOIN
+  LATERAL (SELECT coalesce(i, i) FROM wr_i2 j WHERE i.f1 = j.f1) k ON true
+ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT * FROM wr_i4 i JOIN
+  LATERAL (SELECT coalesce(i, i) FROM wr_i2 j WHERE i.f1 = j.f1) k ON true;
+SELECT * FROM wr_i4 i JOIN
+  LATERAL (SELECT coalesce(i, i) FROM wr_i2 j WHERE i.f1 = j.f1) k ON true
+ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT * FROM wr_i4 i LEFT JOIN
+  (SELECT coalesce(j, j) c, f1 FROM wr_i2 j) k ON i.f1 = k.f1;
+SELECT * FROM wr_i4 i LEFT JOIN
+  (SELECT coalesce(j, j) c, f1 FROM wr_i2 j) k ON i.f1 = k.f1 ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT * FROM wr_i4 i LEFT JOIN
+  LATERAL (SELECT coalesce(i, i), coalesce(j, j) FROM wr_i2 j, wr_i8 t
+           WHERE i.f1 = j.f1 AND t.q1 = j.f1) k ON true;
+SELECT * FROM wr_i4 i LEFT JOIN
+  LATERAL (SELECT coalesce(i, i), coalesce(j, j) FROM wr_i2 j, wr_i8 t
+           WHERE i.f1 = j.f1 AND t.q1 = j.f1) k ON true ORDER BY 1;
