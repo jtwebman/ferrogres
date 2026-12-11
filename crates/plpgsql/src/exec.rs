@@ -20,11 +20,9 @@ use ext::Datum;
 use parser::RawParseMode;
 use parser::ast::{self, ColumnField};
 use query::analyze::{Cx, ParamHooks};
-use query::exec::expr::ExprState;
 use query::nodes as qn;
 use query::spi::{Spi, SpiColumn, SpiKind, SpiPlan, TriggerCall};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use types::Oid;
@@ -85,6 +83,8 @@ enum Rc_ {
 struct Estate<'f, 'a> {
     func: &'f Function,
     spi: Spi<'a>,
+    /// The call as the extension API has it.
+    cx: &'f dyn ext::Cx,
     cat: Arc<CatalogSnapshot>,
     vals: Vec<Val>,
     retval: Option<Datum>,
@@ -112,7 +112,6 @@ struct Estate<'f, 'a> {
     exitlabel: Option<String>,
     /// The error passing through now already has this frame's line.
     annotated: bool,
-    casts: HashMap<(Oid, Oid, i32), Option<Rc<ExprState>>>,
     /// Cursor variables OPEN gave a generated portal name.
     unnamed_bound: Vec<Dno>,
     /// `plpgsql.extra_warnings` / `plpgsql.extra_errors` at call time.
@@ -138,13 +137,14 @@ struct Estate<'f, 'a> {
 }
 
 impl<'f, 'a> Estate<'f, 'a> {
-    fn new(func: &'f Function, spi: Spi<'a>) -> Result<Self> {
+    fn new(func: &'f Function, spi: Spi<'a>, cx: &'f dyn ext::Cx) -> Result<Self> {
         let cat = spi.catalog()?;
         let opts = crate::comp::Options::from_guc(spi.env.guc);
         let atomic = !spi.nonatomic.get();
         Ok(Estate {
             func,
             spi,
+            cx,
             cat,
             vals: Vec::new(),
             retval: None,
@@ -162,7 +162,6 @@ impl<'f, 'a> Estate<'f, 'a> {
             eval_processed: 0,
             exitlabel: None,
             annotated: false,
-            casts: HashMap::new(),
             unnamed_bound: Vec::new(),
             opts,
             dyn_params: Vec::new(),
@@ -178,23 +177,40 @@ impl<'f, 'a> Estate<'f, 'a> {
 
 /// `plpgsql_exec_function` (and the inline handler's run): the result
 /// rows and whether they are whole rows.
-pub fn exec_function(func: &Function, spi: Spi, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
-    let mut es = Estate::new(func, spi)?;
+pub fn exec_function<'f, 'a>(
+    func: &'f Function,
+    spi: Spi<'a>,
+    cx: &'f dyn ext::Cx,
+    args: Row,
+    set: bool,
+) -> Result<(Vec<Row>, bool)> {
+    let mut es = Estate::new(func, spi, cx)?;
     let r = es.run(args, set);
     r.map_err(|e| es.annotate(e))
 }
 
 /// `plpgsql_exec_trigger`: the row to use instead of the one the
 /// trigger fired for (`None`: NULL, skip it).
-pub fn exec_trigger(func: &Function, spi: Spi, t: &TriggerCall) -> Result<Option<Row>> {
-    let mut es = Estate::new(func, spi)?;
+pub fn exec_trigger<'f, 'a>(
+    func: &'f Function,
+    spi: Spi<'a>,
+    cx: &'f dyn ext::Cx,
+    t: &TriggerCall,
+) -> Result<Option<Row>> {
+    let mut es = Estate::new(func, spi, cx)?;
     let r = es.run_trigger(t);
     r.map_err(|e| es.annotate(e))
 }
 
 /// `plpgsql_exec_event_trigger`.
-pub fn exec_event_trigger(func: &Function, spi: Spi, event: &str, tag: &str) -> Result<()> {
-    let mut es = Estate::new(func, spi)?;
+pub fn exec_event_trigger<'f, 'a>(
+    func: &'f Function,
+    spi: Spi<'a>,
+    cx: &'f dyn ext::Cx,
+    event: &str,
+    tag: &str,
+) -> Result<()> {
+    let mut es = Estate::new(func, spi, cx)?;
     let r = es.run_event_trigger(event, tag);
     r.map_err(|e| es.annotate(e))
 }
@@ -540,7 +556,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         let nsp = (self.cat.namespace(t.rel.relnamespace))
             .map_or("", |n| n.nspname.as_str())
             .to_string();
-        let argv = (!t.args.is_empty()).then(|| host::text_array(t.args));
+        let argv = (!t.args.is_empty()).then(|| {
+            let items = t.args.iter().map(|a| Some(text_datum(a))).collect();
+            // TG_ARGV is zero-based
+            let mut a = ext::array::Array::from_items(TEXT, items);
+            a.lbounds = vec![0];
+            a.encode(&ext::array::TEXT)
+        });
         let values = [
             name(&t.trigger.tgname),
             txt(match ev & (2 | 64) {
@@ -596,20 +618,11 @@ impl<'f, 'a> Estate<'f, 'a> {
         for (i, want) in t.cols.iter().enumerate() {
             let Some(g) = got.get(i) else { break };
             if g.typ != want.typ || (g.typmod != want.typmod && want.typmod >= 0) {
-                let cx = Cx {
-                    cat: &self.cat,
-                    sp: self.spi.sp(),
-                    dt: self.spi.dt,
-                    sql: "",
-                    params: None,
-                    warnings: Default::default(),
-                    opened: Default::default(),
-                };
                 return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
                     "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
                     args![
-                        query::analyze::format_type_with_typemod(&cx, g.typ, g.typmod),
-                        query::analyze::format_type_with_typemod(&cx, want.typ, want.typmod),
+                        self.cx.format_type(g.typ, g.typmod),
+                        self.cx.format_type(want.typ, want.typmod),
                         want.name.as_str(),
                         i as i32 + 1
                     ],
@@ -704,29 +717,12 @@ impl<'f, 'a> Estate<'f, 'a> {
         if from == to && (fromtypmod == totypmod || totypmod == -1) {
             return Ok(v);
         }
-        // a NULL still meets a domain's NOT NULL
-        if v.is_none() && self.cat.typ(to).is_none_or(|t| t.typtype != b'd') {
-            return Ok(None);
-        }
-        let key = (from, to, totypmod);
-        let e = match self.casts.get(&key) {
-            Some(e) => e.clone(),
-            None => {
-                let e = self
-                    .spi
-                    .compile_cast(&self.cat, from, to, totypmod)?
-                    .map(Rc::new);
-                self.casts.insert(key, e.clone());
-                e
-            }
-        };
-        match e {
-            None => Ok(v),
-            Some(e) => self
-                .spi
-                .eval(&self.cat, &e, vec![host::to_host_opt(&v)])
-                .map(|r| host::from_host_opt(&r)),
-        }
+        (self.cx.cast(v, from, fromtypmod, to, totypmod)).map_err(crate::pg)
+    }
+
+    /// `typ`'s `pg_type` row.
+    fn type_info(&self, typ: Oid) -> Result<ext::lang::TypeInfo> {
+        self.cx.type_info(typ).map_err(crate::pg)
     }
 
     /// `Spi::cursor_fetch` with plpgsql's values.
@@ -743,7 +739,7 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     /// `convert_value_to_string`.
     fn to_text(&self, v: &Datum, typ: Oid) -> Result<String> {
-        self.spi.output(&self.cat, typ, &host::to_host(v))
+        self.cx.type_output(typ, v).map_err(crate::pg)
     }
 
     /// `plpgsql_exec_get_datum_type_info`: type, typmod, collation.
@@ -1992,17 +1988,17 @@ impl<'f, 'a> Estate<'f, 'a> {
                 "FOREACH expression must not be null"
             ));
         };
-        let cat = self.cat.clone();
-        let elem = cat.element_type(cat.base_type(t));
+        let arrtype = self.type_info(t)?.base;
+        let elem = self.type_info(arrtype)?.element;
         if elem == 0 {
             return Err(error!(
                 sqlstate::DATATYPE_MISMATCH,
                 "FOREACH expression must yield an array, not type %s",
-                self.spi.format_type(&cat, t)
+                self.cx.format_type_be(t)
             ));
         }
-        let einfo = query::exec::typeio::elem_info(&cat, elem)?;
-        let arr = types::array::Array::decode(v.as_bytes(), &einfo)?;
+        let einfo = self.type_info(elem)?.elem(elem);
+        let arr = ext::array::Array::decode(v.as_bytes(), &einfo).map_err(crate::pg)?;
         let ndim = arr.dims.len() as i32;
         if slice < 0 || slice > ndim {
             return Err(error!(
@@ -2012,7 +2008,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         let (vt, _, _) = self.datum_type_info(varno)?;
         let var_is_array = matches!(&self.func.datums[varno], nodes::Datum::Var(_))
-            && cat.element_type(cat.base_type(vt)) != 0;
+            && self.type_info(self.type_info(vt)?.base)?.element != 0;
         if slice > 0 && !var_is_array {
             return Err(error!(
                 sqlstate::DATATYPE_MISMATCH,
@@ -2032,26 +2028,25 @@ impl<'f, 'a> Estate<'f, 'a> {
             let dims = arr.dims[k..].to_vec();
             let lbounds = arr.lbounds[k..].to_vec();
             let n: usize = dims.iter().map(|&d| d as usize).product();
-            let arrtype = cat.base_type(t);
             let items = if n == 0 {
                 Vec::new()
             } else {
                 arr.items
                     .chunks(n)
                     .map(|c| {
-                        let a = types::array::Array {
+                        let a = ext::array::Array {
                             elemtype: arr.elemtype,
                             dims: dims.clone(),
                             lbounds: lbounds.clone(),
                             items: c.to_vec(),
                         };
-                        Some(host::from_host(&a.encode(&einfo)))
+                        Some(a.encode(&einfo))
                     })
                     .collect()
             };
             (items, arrtype)
         } else {
-            (host::from_host_row(&arr.items), elem)
+            (arr.items, elem)
         };
         let mut rc = Rc_::Ok;
         let mut found = false;
@@ -2151,7 +2146,6 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         for (i, (a, c)) in want.zip(cols).enumerate() {
             if a.atttypid != c.typ {
-                let sp = self.spi.sp();
                 return Err(error!(
                     sqlstate::DATATYPE_MISMATCH,
                     "returned record type does not match expected record type"
@@ -2159,8 +2153,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                 .detail(
                     "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
                     vec![
-                        Arg::from(query::analyze::format_type_be(&cat, sp, c.typ)),
-                        Arg::from(query::analyze::format_type_be(&cat, sp, a.atttypid)),
+                        Arg::from(self.cx.format_type_be(c.typ)),
+                        Arg::from(self.cx.format_type_be(a.atttypid)),
                         Arg::from(a.attname.clone()),
                         Arg::from(i as i32 + 1),
                     ],
@@ -2300,8 +2294,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                 .detail(
                     "Returned type %s does not match expected type %s in column %d.",
                     vec![
-                        Arg::from(self.spi.format_type(&self.cat, c.typ)),
-                        Arg::from(self.spi.format_type(&self.cat, *t)),
+                        Arg::from(self.cx.format_type_be(c.typ)),
+                        Arg::from(self.cx.format_type_be(*t)),
                         Arg::from(i as i32 + 1),
                     ],
                 ));

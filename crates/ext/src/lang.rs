@@ -313,6 +313,9 @@ pub struct TypeInfo {
     pub byval: bool,
     /// `typstorage` (`p`: plain).
     pub storage: u8,
+    /// `typalign` and `typdelim` (an array's [`Elem`](crate::array::Elem)).
+    pub align: u8,
+    pub delim: u8,
     /// `typisdefined` (false: a shell type).
     pub defined: bool,
     pub collation: Oid,
@@ -329,6 +332,19 @@ pub struct TypeInfo {
     pub range_subtype: Oid,
     /// `get_multirange_range`: a multirange type's range type (0: not one).
     pub multirange_range: Oid,
+}
+
+impl TypeInfo {
+    /// The type (`typ`) as an array element.
+    pub fn elem(&self, typ: Oid) -> crate::array::Elem {
+        crate::array::Elem {
+            typ,
+            len: self.len,
+            byval: self.byval,
+            align: self.align,
+            delim: self.delim,
+        }
+    }
 }
 
 /// A column of a composite type ([`Cx::type_columns`]).

@@ -319,11 +319,14 @@ impl ProcLanguage for Plpgsql {
         };
         let view = query::extlang::proc_view(cat, p);
         let key = (f.funcid, f.argtypes.to_vec(), f.rettype, f.inputcollid);
-        let func = query::extlang::with_call_cx(cx, f, |ecx| {
-            compiled(ecx, &view, key, true).map_err(ext::host::error)
-        })?;
         spi.nonatomic.set(f.nonatomic);
-        let (rows, more) = exec::exec_function(&func, spi, host::from_host_row(&args), set)?;
+        let (rows, more) = query::extlang::with_call_cx(cx, f, |ecx| {
+            (|| {
+                let func = compiled(ecx, &view, key, true)?;
+                exec::exec_function(&func, spi, ecx, host::from_host_row(&args), set)
+            })()
+            .map_err(ext::host::error)
+        })?;
         Ok((rows.iter().map(|r| host::to_host_row(r)).collect(), more))
     }
 
@@ -342,15 +345,17 @@ impl ProcLanguage for Plpgsql {
     }
 
     fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()> {
-        let func = query::extlang::with_statement_cx(ctx, ctx.catalog, 0, Some(sql), |ecx| {
-            let check = guc_bool(ecx, "check_function_bodies", true);
-            let opts = comp::Options::from_cx(ecx);
-            comp::compile_inline(ecx, source, check, &opts).map_err(ext::host::error)
-        })?;
         let spi = Spi::from_ctx(ctx);
         spi.nonatomic.set(ctx.session.nonatomic.get());
-        exec::exec_function(&func, spi, Vec::new(), false)?;
-        Ok(())
+        query::extlang::with_statement_cx(ctx, ctx.catalog, 0, Some(sql), |ecx| {
+            (|| {
+                let check = guc_bool(ecx, "check_function_bodies", true);
+                let opts = comp::Options::from_cx(ecx);
+                let func = comp::compile_inline(ecx, source, check, &opts)?;
+                exec::exec_function(&func, spi, ecx, Vec::new(), false).map(drop)
+            })()
+            .map_err(ext::host::error)
+        })
     }
 
     fn call_event_trigger(
@@ -365,10 +370,13 @@ impl ProcLanguage for Plpgsql {
         let p = cat.proc(funcid).ok_or_else(|| cache_lookup(funcid))?;
         let view = query::extlang::proc_view(&cat, p);
         let key = (funcid, Vec::new(), comp::EVENT_TRIGGER, 0);
-        let func = query::extlang::with_statement_cx(ctx, &cat, funcid, None, |ecx| {
-            compiled(ecx, &view, key, false).map_err(ext::host::error)
-        })?;
-        exec::exec_event_trigger(&func, spi, event, tag)
+        query::extlang::with_statement_cx(ctx, &cat, funcid, None, |ecx| {
+            (|| {
+                let func = compiled(ecx, &view, key, false)?;
+                exec::exec_event_trigger(&func, spi, ecx, event, tag)
+            })()
+            .map_err(ext::host::error)
+        })
     }
 
     fn call_trigger(&self, cx: &ExecCx, t: &TriggerCall) -> Result<Option<Row>> {
@@ -391,10 +399,14 @@ impl ProcLanguage for Plpgsql {
             nonatomic: false,
         };
         let key = (funcid, vec![t.rel.oid], comp::TRIGGER, 0);
-        let func = query::extlang::with_call_cx(cx, &call, |ecx| {
-            compiled(ecx, &view, key, false).map_err(ext::host::error)
+        let r = query::extlang::with_call_cx(cx, &call, |ecx| {
+            (|| {
+                let func = compiled(ecx, &view, key, false)?;
+                exec::exec_trigger(&func, spi, ecx, t)
+            })()
+            .map_err(ext::host::error)
         })?;
-        exec::exec_trigger(&func, spi, t).map(|r| r.map(|r| host::to_host_row(&r)))
+        Ok(r.map(|r| host::to_host_row(&r)))
     }
 }
 

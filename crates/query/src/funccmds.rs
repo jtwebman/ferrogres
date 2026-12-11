@@ -1010,6 +1010,8 @@ impl ext::Cx for ExtCx<'_, '_> {
                 len: t.typlen,
                 byval: t.typbyval,
                 storage: t.typstorage,
+                align: t.typalign,
+                delim: t.typdelim,
                 defined: t.typisdefined,
                 collation: t.typcollation,
                 base: cat.base_type(typ),
