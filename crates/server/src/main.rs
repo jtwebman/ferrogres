@@ -10,6 +10,7 @@ mod autovacuum;
 mod basebackup;
 mod bootstrap;
 mod classical;
+mod cli;
 mod clientenc;
 mod dbcommands;
 mod elog;
@@ -465,6 +466,36 @@ impl query::XactEnd for EndHook {
 fn main() {
     let logger = Arc::new(elog::Logger::default());
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // main.c: standard options, before anything else
+    if let Some(code) = cli::early(&args) {
+        std::process::exit(code);
+    }
+    let fail = |e: PgError| {
+        let mut e = e;
+        e.severity = e.severity.max(Severity::Fatal);
+        elog::Log::new(logger.clone(), "postmaster").log(&e);
+        logger.flush();
+        std::process::exit(1);
+    };
+    if args.first().is_some_and(|a| a == "--check") {
+        cli::check(&args[1..]).unwrap_or_else(fail);
+        return;
+    }
+    // postmaster.c: -C name anywhere in the arguments
+    if let Some(i) = args
+        .iter()
+        .position(|a| a.starts_with("-C"))
+        .filter(|_| args[0] != "--single")
+    {
+        let mut rest = args.clone();
+        let var = rest.remove(i);
+        let var = match &var[2..] {
+            "" if i < rest.len() => rest.remove(i),
+            v => v.to_string(),
+        };
+        cli::print_config(rest, &var).unwrap_or_else(fail);
+        return;
+    }
     // postgres.c main: the modes picked by the first argument
     if args.first().is_some_and(|a| a == "--boot") {
         let libraries = Arc::new(ext::Libraries::new(libraries()));
@@ -568,7 +599,7 @@ fn start(
     let catalogs = startup(&data_dir, &guc, &libraries, &log).map_err(fatal)?;
     classical::check(&guc, Some(&*catalogs.shared().map_err(fatal)?), log)?;
     test_faults(&catalogs.cluster);
-    runtime_gucs(&mut guc, &data_dir, &catalogs.cluster);
+    runtime_gucs(&mut guc, &data_dir, &catalogs.cluster.control);
     let port = guc.int("port") as u16;
     let procs = (0..guc.int("max_connections").max(1) as u32).collect();
     let shared = Arc::new(Shared {
@@ -1798,7 +1829,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc), 
 /// value from the command line or a config file wins.
 // ponytail: shared_memory_size and num_os_semaphores aren't computed (no
 // shared memory); no huge pages.
-fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
+fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &storage::control::ControlFile) {
     let set = |g: &mut Guc, name: &str, v: String| {
         let ctx = Guc::definition(name).map_or(Context::Internal, |d| d.context);
         let _ = g.set(name, Some(&v), ctx, Source::DynamicDefault, Action::Set);
@@ -1806,10 +1837,15 @@ fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
     set(
         g,
         "data_checksums",
-        (if c.checksums() { "on" } else { "off" }).into(),
+        (if c.data_checksum_version > 0 {
+            "on"
+        } else {
+            "off"
+        })
+        .into(),
     );
     // ControlFileData.xlog_seg_size (offsetof 240, see storage's control.rs).
-    let seg = &c.control.raw[240..244];
+    let seg = &c.raw[240..244];
     set(
         g,
         "wal_segment_size",
