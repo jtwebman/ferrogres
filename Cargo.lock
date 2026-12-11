@@ -254,6 +254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "initdb"
+version = "0.1.0"
+dependencies = [
+ "types",
+ "uca",
+]
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

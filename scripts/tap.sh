@@ -10,8 +10,7 @@
 # initdb/pg_ctl/postgres on PATH, so ferrogres mode copies the stock install into
 # build/tap-install (copies, not symlinks: pg_ctl finds `postgres` next to its resolved
 # path) and replaces `postgres` with a wrapper that execs ferrogres with
-# `-c ferrogres.allow_classical_crypto=on`; `postgres -V/--check/-C` (initdb, pg_ctl) are answered by the stock binary;
-# initdb's `--boot` and `--single` run ferrogres.
+# `-c ferrogres.allow_classical_crypto=on`; everything (-V, --check, -C, --boot, --single) is answered by ferrogres; `initdb` is ours too.
 # tests/overrides/<suite>/<dir>/ files replace upstream's <dir>/ files for that suite (a patched copy
 # of the suite's source dir is used; ssl: v3 certs, see DEVIATIONS.md).
 # Needs IPC::Run (found in ~/perl5/lib/perl5 if not installed system-wide) and the stock
@@ -31,14 +30,15 @@ if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   # per checkout: the wrapper points at this checkout's binary, and runs from
   # several worktrees at once must not share (or delete) each other's dirs
   name=ferro-$(basename "$root"); inst="$build/tap-install-$(basename "$root")"
-  cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml" || exit 1
+  cargo build -q --release -p server --features test-libs -p initdb --manifest-path "$root/Cargo.toml" || exit 1
   rm -rf "$inst" && mkdir -p "$inst" && cp -R "$tmpi/." "$inst/"
-  mv "$inst/bin/postgres" "$inst/bin/postgres.stock"
+  rm "$inst/bin/postgres"
+  # our initdb (finds the `postgres` wrapper below next to itself, the share dir in ../share/postgresql)
+  cp "$root/target/release/initdb" "$inst/bin/initdb"
   cat > "$inst/bin/postgres" <<W
 #!/bin/sh
 case "\${1:-}" in
--V|--version|--check|--describe-config|-C) exec "$inst/bin/postgres.stock" "\$@" ;;
---boot|--single) exec "$root/target/release/ferrogres" "\$@" ;;
+-V|--version|-\?|--help|--check|--describe-config|--boot|--single) exec "$root/target/release/ferrogres" "\$@" ;;
 esac
 exec "$root/target/release/ferrogres" -c ferrogres.allow_classical_crypto=on "\$@"
 W

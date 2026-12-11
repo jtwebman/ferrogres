@@ -314,3 +314,36 @@ when the cluster has them, but basebackup.c's verify-on-send is not done):
 server with `summarize_wal = off`; `UPLOAD_MANIFEST` is not implemented.
 
 No expected-file overrides.
+
+## initdb (P9-7b)
+
+Our own `initdb` (`crates/initdb`, binary `target/<profile>/initdb`, next to
+`ferrogres`; it finds the server as `postgres` or `ferrogres` in its own
+directory and the share files in `-L`, `../share/postgresql`, or, in a dev
+build, `build/pg-install/share/postgresql` of an ancestor directory, the
+stock install `scripts/build-upstream.sh` makes). Same options, output text,
+file contents and post-bootstrap order as initdb.c, except:
+
+- **No classical authentication.** `-A md5` / `--auth-host=md5` /
+  `--auth-local=md5` is refused ("md5 authentication is not supported for
+  \"host\" connections; use scram-sha-256"), and so is `password` (a
+  cleartext password line outside `hostssl` is a startup-check item, see the
+  post-quantum section). Without `-A`, local connections are `trust` (with
+  stock's warning) and host connections are `scram-sha-256` (stock: `trust`
+  for both). `password_encryption` is never set to md5.
+- `-W/--pwprompt` is refused ("password prompt is not supported"); use
+  `--pwfile`.
+- The default time zone is TZ or where `/etc/localtime` points when the
+  share directory has that zone, else GMT (stock also matches the C
+  library's local time against every zone); `dynamic_shared_memory_type`
+  is always `posix`; the `max_connections`/`shared_buffers` probe succeeds on
+  its first try (`ferrogres --check` has no shared memory to run out of).
+- `--sync-method=syncfs` syncs file by file (Linux) / is refused (elsewhere).
+- Signals (INT/TERM) are not trapped: an interrupted run leaves the folder
+  as it was (use `-n`/`--no-clean` semantics by hand).
+
+The server side: `ferrogres -V`, `--help`, `--describe-config`, `--check`
+and `-C name` answer like postgres. `--describe-config` prints stock's
+quirk (booleans FALSE, numbers 0 as reset values before GUC initialization),
+and differs only in the post-quantum defaults of `ssl_groups` and
+`ssl_min_protocol_version`.

@@ -1,0 +1,17 @@
+[package]
+name = "initdb"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "initdb"
+path = "src/main.rs"
+
+[dependencies]
+types = { path = "../types" }
+uca = { path = "../uca" }
+
+[lints]
+workspace = true

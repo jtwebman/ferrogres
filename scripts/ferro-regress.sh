@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build ferrogres, start it on a scratch data dir, run the regression suite
 # against it, stop it. Usage: scripts/ferro-regress.sh [--check|--save] [port]
-# FERRO_INITDB=ours: the data dir comes from stock initdb driving ferrogres (--boot/--single).
+# FERRO_INITDB=ours: the data dir comes from stock initdb driving ferrogres (--boot/--single);
+# FERRO_INITDB=ownbin: from our own initdb (crates/initdb, target/release/initdb).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
@@ -16,6 +17,7 @@ if [ -z "${2:-}" ]; then
   lock="$build/flock-$port"
 fi
 cargo build -q --release -p server --features test-libs --manifest-path "$root/Cargo.toml"
+[ "${FERRO_INITDB:-}" = ownbin ] && cargo build -q --release -p initdb --manifest-path "$root/Cargo.toml"
 data="$build/ferro-$port"; sock="$build/fsock-$port"
 # A stock initdb data folder: ferrogres reads its postgresql.conf (and later its catalogs).
 rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"
@@ -29,12 +31,12 @@ if [ "${FERRO_INITDB:-}" = ours ]; then
   cp "$build/pg-install/bin/initdb" "$inst/bin/initdb"
   cat > "$inst/bin/postgres" <<W
 #!/bin/sh
-case "\${1:-}" in -V|--version|--check|--describe-config|-C) exec "$build/pg-install/bin/postgres" "\$@" ;; esac
 exec "$root/target/release/ferrogres" "\$@"
 W
   chmod +x "$inst/bin/postgres"
   initdb="$inst/bin/initdb"
 fi
+[ "${FERRO_INITDB:-}" = ownbin ] && initdb="$root/target/release/initdb"
 "$initdb" -D "$data" -U postgres -A trust --no-instructions > "$data.initdb.log" 2>&1 || { cat "$data.initdb.log"; exit 1; }
 "$root/target/release/ferrogres" -D "$data" -c ferrogres.allow_classical_crypto=on -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
 pid=$!
