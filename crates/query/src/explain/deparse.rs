@@ -220,6 +220,20 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),
+        // a partitionwise join's Append computing the target in its child
+        // joins: the target, over the parent join
+        Plan::Append {
+            apprelid: 0,
+            exprs,
+            children,
+            ..
+        } if super::pw_join_append(p) && matches!(children.first(), Some(Plan::Result { .. })) => {
+            Some(Col {
+                expr: Cow::Borrowed(exprs.get(i)?),
+                ctx: p,
+                lvl,
+            })
+        }
         // a partitionwise join's Merge Append's computed sort key
         Plan::Append {
             apprelid: 0,

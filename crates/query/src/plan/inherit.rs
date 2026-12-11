@@ -873,6 +873,9 @@ pub(super) struct MemberScan {
     pub reltarget: super::AttSet,
     pub phv_quals: Vec<Expr>,
     pub is_target: bool,
+    /// A foreign member's scan (its wrapper's one path): no
+    /// parameterized or index paths of `scanrel`.
+    pub foreign: Option<Plan>,
 }
 
 impl MemberScan {
@@ -1017,6 +1020,7 @@ impl Planner<'_, '_> {
                 .collect(),
             is_target: rti == self.q.result_relation
                 || self.q.row_marks.iter().any(|m| m.rti == rti),
+            foreign: None,
         }
     }
 
@@ -1168,6 +1172,70 @@ impl Planner<'_, '_> {
                         qual: Vec::new(),
                         child: Some(scan.clone()),
                     }];
+                }
+                return c;
+            }
+        }
+        // a partitionwise join's Append (its child joins projected to the
+        // parent join's columns): each child join computes the target
+        // (apply_scanjoin_target_to_paths of a partitioned join relation)
+        if let Plan::Append {
+            apprelid: 0,
+            children,
+            merge,
+            ..
+        } = &*c
+            && qual.is_empty()
+            && merge.is_empty()
+            && let Some(Plan::Project { layout: canon, .. }) = children.first()
+            && !(tlist.len() == canon.len()
+                && (tlist.iter().zip(canon)).all(|(e, &(r, a))| {
+                    matches!(e, Expr::Var(v) if (v.varno, v.varattno, v.varlevelsup) == (r, a, 0))
+                }))
+        {
+            let mut ok = true;
+            let kids: Vec<Plan> = (children.iter())
+                .map(|ch| {
+                    let Plan::Project {
+                        tlist: ct,
+                        layout,
+                        child,
+                    } = ch
+                    else {
+                        ok = false;
+                        return ch.clone();
+                    };
+                    ok &= layout == canon;
+                    let tl = (tlist.iter().cloned())
+                        .map(|mut e| {
+                            crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                                if v.varlevelsup != d {
+                                    return None;
+                                }
+                                let i = layout.iter().position(|&k| k == (v.varno, v.varattno));
+                                ok &= i.is_some();
+                                Some(crate::nodes::read::level_copy(ct.get(i?)?, d))
+                            });
+                            e
+                        })
+                        .collect();
+                    Plan::Result {
+                        tlist: tl,
+                        qual: Vec::new(),
+                        child: Some(child.clone()),
+                    }
+                })
+                .collect();
+            if ok {
+                let mut c = *c;
+                // (`exprs`: the target over the parent join, as EXPLAIN
+                // shows the Append's columns: ruleutils' appendparents)
+                if let Plan::Append {
+                    children, exprs, ..
+                } = &mut c
+                {
+                    *children = kids;
+                    *exprs = tlist;
                 }
                 return c;
             }
@@ -1826,12 +1894,17 @@ impl Planner<'_, '_> {
                         cols,
                         qual,
                         sample: None,
-                        fdw: None,
+                        fdw,
                         ..
                     },
                 ) = (scans.as_deref_mut(), &seq)
                 {
-                    out.push(self.member_scan(rti, c, cols.clone(), qual.clone()));
+                    let mut m = self.member_scan(rti, c, cols.clone(), qual.clone());
+                    if let Some(f) = fdw {
+                        m.quals.extend(f.remote.iter().cloned());
+                        m.foreign = Some(seq.clone());
+                    }
+                    out.push(m);
                 }
                 let partial = self.member_partial(rti, c, &seq)?;
                 let scan_cols = match &seq {
