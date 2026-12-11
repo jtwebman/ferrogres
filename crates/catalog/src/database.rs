@@ -12,8 +12,7 @@
 //! databases other sessions just created or dropped. Like all our DDL, no
 //! catalog index entries are written (see [`crate::ddl`]).
 //!
-//! Not here: tablespaces other than `pg_default`, ICU (no ICU library:
-//! `ICU is not supported in this build`), locale names checked against
+//! Not here: tablespaces other than `pg_default`, locale names checked against
 //! the OS (`check_locale`), role membership (only superusers and the owner
 //! itself pass ownership and `SET ROLE` checks).
 
@@ -118,10 +117,32 @@ fn builtin_validate_locale(encoding: i32, locale: &str) -> Result<&'static str> 
 /// `get_collation_actual_version`.
 // ponytail: libc is macOS's answer (no version); glibc and FreeBSD report
 // one upstream.
-fn collation_actual_version(provider: u8, locale: &str) -> Option<String> {
+fn collation_actual_version(cat: &CatalogSnapshot, provider: u8, locale: &str) -> Option<String> {
     match provider {
         b'b' if matches!(locale, "C" | "C.UTF-8" | "PG_UNICODE_FAST") => Some("1".into()),
+        b'i' => Some(cat.icu_actual_version(locale)),
         _ => None,
+    }
+}
+
+impl CatalogSnapshot {
+    /// pg_locale_icu.c `get_collation_actual_version`: `ucol_getVersion`,
+    /// which differs only between root (and locales without a tailoring)
+    /// and tailored locales: the version initdb recorded for the locale or
+    /// the nearest one it falls back to (sv-SE -> sv), else root's.
+    pub fn icu_actual_version(&self, locale: &str) -> String {
+        let mut l = locale.split('@').next().unwrap_or_default();
+        loop {
+            let rec = (self.rows.collation.iter())
+                .find(|c| c.collprovider == b'i' && c.colllocale.as_deref() == Some(l));
+            if let Some(v) = rec.and_then(|c| c.collversion.clone()) {
+                return v;
+            }
+            match l.rsplit_once('-') {
+                Some((head, _)) => l = head,
+                None => return uca::ICU_COLLATOR_VERSION.into(),
+            }
+        }
     }
 }
 
@@ -375,11 +396,49 @@ impl CatalogSnapshot {
                 })?;
                 locale = Some(builtin_validate_locale(encoding, l)?.into());
             }
+            // matches src/backend/commands/dbcommands.c createdb (ICU)
             b'i' => {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "ICU is not supported in this build"
-                ));
+                // is_encoding_supported_by_icu: SQL_ASCII, EUC_JIS_2004,
+                // MULE_INTERNAL, LATIN10 and WIN874 have no ICU converter
+                let name = encoding_name(encoding);
+                if [
+                    "SQL_ASCII",
+                    "EUC_JIS_2004",
+                    "MULE_INTERNAL",
+                    "LATIN10",
+                    "WIN874",
+                ]
+                .contains(&name)
+                {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "encoding \"%s\" is not supported with ICU provider", name
+                    ));
+                }
+                let Some(l) = locale.clone() else {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "LOCALE or ICU_LOCALE must be specified"
+                    ));
+                };
+                // a locale not from the template: its language tag
+                // ponytail: no "using standard form" NOTICE, no
+                // icu_validate_locale language check (query's)
+                let l = match (d.locale.is_some(), uca::language_tag(&l)) {
+                    (true, Ok(t)) => t,
+                    _ => l,
+                };
+                let opened = match &icu_rules {
+                    Some(r) => uca::Collator::with_rules(&l, r),
+                    None => uca::Collator::open(&l),
+                };
+                if let Err(e) = opened {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "could not open collator for locale \"%s\": %s", &l, e
+                    ));
+                }
+                locale = Some(l);
             }
             _ => locale = None,
         }
@@ -434,7 +493,7 @@ impl CatalogSnapshot {
         if let Some(srcv) = &src.datcollversion
             && d.collation_version.is_none()
         {
-            let Some(actual) = collation_actual_version(provider, &version_locale) else {
+            let Some(actual) = collation_actual_version(self, provider, &version_locale) else {
                 return Err(error!(
                     sqlstate::INTERNAL_ERROR,
                     "template database \"%s\" has a collation version, but no actual collation version could be determined",
@@ -458,7 +517,7 @@ impl CatalogSnapshot {
         }
         let collversion = (d.collation_version.clone())
             .or(src.datcollversion.clone())
-            .or_else(|| collation_actual_version(provider, &version_locale));
+            .or_else(|| collation_actual_version(self, provider, &version_locale));
 
         let tablespace = match d.tablespace.as_deref() {
             None => src.dattablespace,

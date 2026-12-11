@@ -48,6 +48,10 @@ pub const FIRST_COMMAND_ID: CommandId = 0;
 const INVALID_COMMAND_ID: CommandId = u32::MAX;
 /// `FirstNormalObjectId`: OIDs below are assigned by initdb.
 pub const FIRST_NORMAL_OBJECT_ID: Oid = 16384;
+/// `FirstGenbkiObjectId`: where bootstrap's own OIDs start.
+pub const FIRST_GENBKI_OBJECT_ID: Oid = 10000;
+/// `FirstUnpinnedObjectId`: objects initdb makes from here on aren't pinned.
+pub const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
 /// `VAR_OID_PREFETCH`: OIDs covered by one `XLOG_NEXTOID` record.
 const VAR_OID_PREFETCH: u32 = 8192;
 /// The lock owner of hot standby's known-assigned xids (no backend).
@@ -77,6 +81,9 @@ pub(crate) struct TransamState {
     pub next_oid: Oid,
     /// OIDs left before the next `XLOG_NEXTOID` (`oidCount`).
     oid_count: u32,
+    /// Not under a postmaster (`!IsPostmasterEnvironment`: bootstrap and
+    /// single-user mode): OIDs below `FirstNormalObjectId` are handed out.
+    standalone: bool,
     /// `latestCompletedXid`.
     latest_completed: TransactionId,
     /// Running transactions (the proc array).
@@ -241,6 +248,7 @@ impl Transam {
                 next_xid,
                 next_oid,
                 oid_count: 0,
+                standalone: false,
                 latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
                 xmins: Vec::new(),
@@ -323,7 +331,13 @@ impl Cluster {
     pub fn new_oid(&self) -> Result<Oid> {
         let mut st = self.transam.lock();
         self.begin_writing()?;
-        if st.next_oid < FIRST_NORMAL_OBJECT_ID {
+        // standalone, only a wraparound below FirstGenbkiObjectId wraps
+        let floor = if st.standalone {
+            FIRST_GENBKI_OBJECT_ID
+        } else {
+            FIRST_NORMAL_OBJECT_ID
+        };
+        if st.next_oid < floor {
             st.next_oid = FIRST_NORMAL_OBJECT_ID;
             st.oid_count = 0;
         }
@@ -337,6 +351,36 @@ impl Cluster {
         st.next_oid = st.next_oid.wrapping_add(1);
         st.oid_count -= 1;
         Ok(oid)
+    }
+
+    /// Bootstrap or single-user mode (`IsPostmasterEnvironment` false):
+    /// [`Cluster::new_oid`] hands out OIDs from `FirstGenbkiObjectId` on.
+    pub fn set_standalone(&self) {
+        self.transam.lock().standalone = true;
+    }
+
+    /// `StopGeneratingPinnedObjectIds`: OIDs from here on are at least
+    /// `FirstUnpinnedObjectId` (initdb, after the objects it pins).
+    // matches src/backend/access/transam/varsup.c StopGeneratingPinnedObjectIds, SetNextObjectId
+    pub fn stop_generating_pinned_oids(&self) -> Result<()> {
+        let mut st = self.transam.lock();
+        if !st.standalone {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cannot advance OID counter anymore"
+            ));
+        }
+        if st.next_oid > FIRST_UNPINNED_OBJECT_ID {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "too late to advance OID counter to %u, it is now %u",
+                FIRST_UNPINNED_OBJECT_ID,
+                st.next_oid
+            ));
+        }
+        st.next_oid = FIRST_UNPINNED_OBJECT_ID;
+        st.oid_count = 0;
+        Ok(())
     }
 
     /// `GetXLogInsertRecPtr`, which upstream uses as the attribute version
@@ -1375,6 +1419,13 @@ impl Transaction {
     pub fn top_xid(&self) -> Result<TransactionId> {
         self.check_not_worker(0)?;
         self.assign_xid(0)
+    }
+
+    /// Bootstrap mode's xid: `GetNewTransactionId` hands out
+    /// `BootstrapTransactionId` (rows count as frozen; no xid consumed).
+    // matches src/backend/access/transam/varsup.c GetNewTransactionId
+    pub fn use_bootstrap_xid(&self) {
+        self.levels.borrow_mut()[0].xid = Some(crate::clog::BOOTSTRAP_XID);
     }
 
     /// `GetCurrentTransactionId`: the current (sub)transaction's xid,

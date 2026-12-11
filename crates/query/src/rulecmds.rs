@@ -343,7 +343,9 @@ fn define_rule(cx: &Cx, ctx: &QueryCtx, s: &ast::RuleStmt) -> Result<CatalogSnap
         )
         .detail(crate::tablecmds::relkind_detail(rel.relkind), vec![]));
     }
-    if crate::tablecmds::is_system_class(cat, relid) {
+    if crate::tablecmds::is_system_class(cat, relid)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog", relname

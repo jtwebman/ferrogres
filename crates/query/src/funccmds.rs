@@ -4359,6 +4359,13 @@ fn validate(
         }
         C_LANGUAGE_ID => {
             let lib = p.probin.as_deref().unwrap_or_default();
+            // stock's snowball module (snowball_create.sql, run by initdb):
+            // the text search code has these built in (types::tsearch)
+            if lib == "$libdir/dict_snowball"
+                && matches!(p.prosrc.as_str(), "dsnowball_init" | "dsnowball_lexize")
+            {
+                return Ok(());
+            }
             // fmgr_c_validator loads the library (its _PG_init)
             let libs = &cat.rows.libraries;
             if is_contrib_library(libs, lib) {

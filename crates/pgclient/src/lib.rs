@@ -258,8 +258,22 @@ impl Conn {
 
     /// `PQconnectdbParams` with options `opts` (later ones win).
     pub fn connect_opts(
+        opts: Vec<(String, String)>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Conn, String> {
+        Conn::connect_over(opts, env, None)
+    }
+
+    /// [`Conn::connect_opts`] over a connected socket `stream` instead of
+    /// the address in `opts` (a server in the same process: single-user mode).
+    pub fn connect_stream(opts: Vec<(String, String)>, stream: UnixStream) -> Result<Conn, String> {
+        Conn::connect_over(opts, &|_| None, Some(stream))
+    }
+
+    fn connect_over(
         mut opts: Vec<(String, String)>,
         env: &dyn Fn(&str) -> Option<String>,
+        given: Option<UnixStream>,
     ) -> Result<Conn, String> {
         let env = &|k: &str| getenv(env, k);
         conninfo::apply_service(&mut opts, env).map_err(|e| e + "\n")?;
@@ -291,7 +305,11 @@ impl Conn {
                 h.unwrap_or_else(|| "/tmp".into())
             )),
         };
-        let stream = addr.open().map_err(|e| {
+        let stream = match given {
+            Some(s) => Ok(Stream::Unix(s)),
+            None => addr.open(),
+        };
+        let stream = stream.map_err(|e| {
             let mut m = format!("{}{}", addr.failed(), io_text(&e));
             if let Addr::Unix(_) = addr {
                 if e.kind() == io::ErrorKind::NotFound

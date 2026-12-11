@@ -4103,6 +4103,113 @@ fn databases_in_use() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
+/// P9-7a: stock initdb driving our binary (`--boot`, `--single`) makes the
+/// same catalogs as with stock's: per-catalog row counts and the key
+/// columns of pg_class, pg_attribute and pg_proc (OIDs included) in
+/// template1, read by stock's single-user backend; amcheck is clean on
+/// every catalog of ours.
+#[test]
+fn initdb_with_ours() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let dir = PathBuf::from(format!("/tmp/fgst-{}-{}i", std::process::id(), next_tag()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // an install whose `postgres` is ours (initdb runs the one next to it),
+    // but for the version and configuration checks
+    let inst = dir.join("inst");
+    std::fs::create_dir_all(inst.join("bin")).unwrap();
+    let stock_root = bin.parent().unwrap();
+    for d in ["share", "lib"] {
+        std::os::unix::fs::symlink(stock_root.join(d), inst.join(d)).unwrap();
+    }
+    std::fs::copy(bin.join("initdb"), inst.join("bin/initdb")).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\ncase \"$1\" in -V|--version|--check|--describe-config|-C) exec \"{}\" \"$@\" ;; esac\nexec \"{}\" \"$@\"\n",
+        bin.join("postgres").display(),
+        env!("CARGO_BIN_EXE_ferrogres")
+    );
+    std::fs::write(inst.join("bin/postgres"), wrapper).unwrap();
+    let st = Command::new("chmod")
+        .arg("+x")
+        .arg(inst.join("bin/postgres"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let initdb = |initdb: &Path, data: &Path| {
+        let st = Command::new(initdb)
+            .arg("-D")
+            .arg(data)
+            .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
+            .args(["-E", "UTF8", "--locale=C"])
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "initdb: {}{}",
+            String::from_utf8_lossy(&st.stdout),
+            String::from_utf8_lossy(&st.stderr)
+        );
+    };
+    let (ours, stock) = (dir.join("ours"), dir.join("stock"));
+    initdb(&inst.join("bin/initdb"), &ours);
+    initdb(&bin.join("initdb"), &stock);
+    // stock's single-user backend: the values printed, in order
+    let single = |data: &Path, db: &str, sql: &str| -> String {
+        let mut c = Command::new(bin.join("postgres"))
+            .args(["--single", "-D"])
+            .arg(data)
+            .arg(db)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        c.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("ERROR"), "{err}");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let (_, v) = l.split_once(" = \"")?;
+                Some(v.rsplit_once("\"\t(typeid")?.0.to_string() + "\n")
+            })
+            .collect()
+    };
+    let key = |cols: &str, from: &str| format!("SELECT ({cols})::text FROM {from} ORDER BY 1\n");
+    let sql = [
+        // a count per catalog, then the key columns
+        "SELECT string_agg(c.relname || '=' || (xpath('/row/n/text()', query_to_xml('SELECT count(*) AS n FROM pg_catalog.' || c.relname, false, true, '')))[1]::text, ' ' ORDER BY c.relname) FROM pg_class c WHERE c.relnamespace = 11 AND c.relkind = 'r'\n".to_string(),
+        key(
+            "oid, relname, relnamespace, relkind, relnatts, relfilenode, reltoastrelid, relhasindex, relpersistence, reltablespace",
+            "pg_class",
+        ),
+        key(
+            "attrelid, attname, atttypid, attnum, attlen, attnotnull, attndims, attcollation",
+            "pg_attribute",
+        ),
+        key("oid, proname, pronamespace, prorettype, proargtypes, prokind", "pg_proc"),
+    ]
+    .concat();
+    let (a, b) = (
+        single(&stock, "template1", &sql),
+        single(&ours, "template1", &sql),
+    );
+    assert!(a.lines().count() > 7000, "{a}");
+    assert!(a == b, "{}", first_diff(&a, &b));
+    let amcheck = "CREATE EXTENSION amcheck\n\
+        SELECT count(*) FROM pg_class c, verify_heapam(c.oid) WHERE c.relkind IN ('r', 't', 'm')\n\
+        SELECT count(bt_index_parent_check(c.oid, true, true)) FROM pg_class c WHERE c.relam = 403 AND c.relkind = 'i'\n";
+    for db in ["template1", "postgres"] {
+        let out = single(&ours, db, amcheck);
+        assert!(out.starts_with("0\n"), "{db}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Writes through ferrogres, a fast shutdown (SIGINT), then stock opens the
 /// same folder and reads the committed rows.
 #[test]

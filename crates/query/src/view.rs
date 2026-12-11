@@ -634,6 +634,7 @@ pub(crate) fn create_view(
         reserved_constraint_names: Vec::new(),
         kind: b'v',
         am: 0,
+        allow_anyarray: ctx.guc.guc().bool("allow_system_table_mods"),
     };
     let (_, snap) = cat.create_view(ctx.xact, &def, &action, &refs)?;
     Ok(Some(snap))

@@ -8,6 +8,7 @@
 mod auth;
 mod autovacuum;
 mod basebackup;
+mod bootstrap;
 mod classical;
 mod clientenc;
 mod dbcommands;
@@ -17,6 +18,7 @@ mod pgarch;
 mod repl_gram;
 mod session;
 mod signals;
+mod single;
 mod sockopt;
 mod stmtlog;
 mod tcop;
@@ -462,7 +464,28 @@ impl query::XactEnd for EndHook {
 
 fn main() {
     let logger = Arc::new(elog::Logger::default());
-    if let Err(e) = start(&logger) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // postgres.c main: the modes picked by the first argument
+    if args.first().is_some_and(|a| a == "--boot") {
+        let libraries = Arc::new(ext::Libraries::new(libraries()));
+        if let Err(e) = bootstrap::main(&args[1..], libraries) {
+            let mut e = e;
+            e.severity = e.severity.max(Severity::Fatal);
+            elog::Log::new(logger.clone(), "postmaster").log(&e);
+            logger.flush();
+            std::process::exit(1);
+        }
+        logger.flush();
+        return;
+    }
+    // postgres.c main: --single is a standalone backend
+    let single =
+        (args.first().is_some_and(|a| a == "--single")).then(|| single::Opts::parse(&args[1..]));
+    let args = match &single {
+        Some(o) => o.server_args.clone(),
+        None => args,
+    };
+    if let Err(e) = start(&logger, args, single) {
         elog::Log::new(logger.clone(), "postmaster").log(&e);
         logger.flush();
         std::process::exit(1);
@@ -470,7 +493,11 @@ fn main() {
     logger.flush();
 }
 
-fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
+fn start(
+    logger: &Arc<elog::Logger>,
+    args: Vec<String>,
+    single: Option<single::Opts>,
+) -> Result<(), PgError> {
     let plog = elog::Log::new(logger.clone(), "postmaster");
     let log = |e: &PgError| plog.log(e);
     // Before any thread exists, so every thread inherits the blocked mask.
@@ -484,7 +511,7 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
                 e.to_string()
             )
         })?;
-    let (data_dir, mut guc) = parse_args(std::env::args().skip(1))?;
+    let (data_dir, mut guc) = parse_args(args.into_iter())?;
     if let Some(d) = types::datetime::TzDb::find_share_dir() {
         guc.set_share_dir(d);
     }
@@ -511,7 +538,11 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
     walreceiver::recovery_targets(&guc)?;
     // secure_initialize(true): FATAL if it doesn't load
     let tls = tls::load(&guc, true)?;
-    let (hba, ident) = load_auth_files(&guc, &log);
+    let (hba, ident) = match single {
+        // a standalone backend has no client authentication
+        Some(_) => (Some(single::trust()), None),
+        None => load_auth_files(&guc, &log),
+    };
     // postmaster.c: no way to connect without the hba file
     let Some(hba) = hba else {
         return Err(report!(
@@ -580,6 +611,10 @@ fn start(logger: &Arc<elog::Logger>) -> Result<(), PgError> {
     {
         let shared = shared.clone();
         spawn_session(move || walwriter(&shared));
+    }
+    if let Some(o) = single {
+        shared.cluster().set_standalone();
+        return single::run(shared, lock, o);
     }
     {
         let shared = shared.clone();
