@@ -28,3 +28,25 @@ vacuum full wd;
 select id, pg_column_size(wd) from wd order by id;
 drop function wd_size;
 drop table wd, wd2;
+-- RETURNING, joins and outer joins
+create table we (id int, a text, b text);
+alter table we alter column b set storage external;
+insert into we values (1, 'one', repeat('z', 3000));
+alter table we drop column b;
+select pg_column_size(we) from we;
+update we set a = 'one' returning pg_column_size(we), pg_column_size(old), pg_column_size(new);
+select pg_column_size(we) from we, generate_series(1, 2) g order by g;
+select g, pg_column_size(we) from generate_series(1, 2) g left join we on g = 1 order by g;
+delete from we returning pg_column_size(we);
+drop table we;
+-- ON CONFLICT DO UPDATE and MERGE write NULL there too
+create table wf (id int primary key, a text, b text);
+alter table wf alter column b set storage external;
+insert into wf values (1, 'one', repeat('q', 3000)), (2, 'two', repeat('r', 3000));
+alter table wf drop column b;
+insert into wf values (1, 'x') on conflict (id) do update set a = 'uno';
+merge into wf using (values (2)) v(id) on wf.id = v.id when matched then update set a = 'dos';
+set enable_seqscan = off;
+select id, a, pg_column_size(wf) from wf where id in (1, 2) order by id;
+reset enable_seqscan;
+drop table wf;

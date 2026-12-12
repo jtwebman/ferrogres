@@ -797,6 +797,17 @@ fn fetch_tuple(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<storage::heap
     cx.xact.fetch(t.loc, tid, cx.snapshot)
 }
 
+/// An UPDATE's new row has NULL in the dropped columns, not the old
+/// row's stored values.
+// matches src/backend/executor/execExpr.c ExecBuildUpdateProjection
+fn null_dropped(attrs: &[PgAttribute], row: &mut Row) {
+    for (v, a) in row.iter_mut().zip(attrs) {
+        if a.attisdropped {
+            *v = None;
+        }
+    }
+}
+
 /// `GetTupleForTrigger`: the row at `tid` as the statement sees it.
 fn fetch_row(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<Row>> {
     let Some(tup) = fetch_tuple(cx, t, tid)? else {
@@ -1101,6 +1112,7 @@ fn on_conflict_update(
     for (i, e) in &c.set {
         new[*i] = e.eval(&both, cx, None)?;
     }
+    null_dropped(&t.attrs, &mut new);
     let upd = Some(&c.set_cols[..]);
     if let Some(rt) = &t.trigs
         && !rt.before_row(cx, BEFORE, UPDATE, Some(&old), Some(&mut new), upd)?
@@ -2662,6 +2674,9 @@ impl<'c> Mt<'c, '_> {
             (Some(full), _) | (None, Some(full)) => (full, Some(row)),
             (None, None) => (row, None),
         };
+        if operation == CmdType::Update {
+            null_dropped(&t.attrs, &mut wrow);
+        }
         // Row triggers see the old row (GetTupleForTrigger).
         let trig = t.trigs.as_ref();
         // GetTupleForTrigger: BEFORE ROW triggers get the row locked
