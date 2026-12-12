@@ -1,0 +1,10 @@
+basic
+hashagg
+injection_points
+multixact-aborted-updater
+portal_bind
+reindex_conc
+reindex_concurrently_deferred
+repack
+repack_toast
+vacuum
