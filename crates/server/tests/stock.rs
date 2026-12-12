@@ -14066,6 +14066,166 @@ fn sync_rep_commit_waits() {
     assert_eq!(w.join().unwrap(), "INSERT 0 1\n");
 }
 
+/// `s.psql(args)` on another thread (the server isn't its to stop).
+fn psql_bg(s: &Server, args: &[&str]) -> std::thread::JoinHandle<String> {
+    let s = Server {
+        bin: s.bin.clone(),
+        dir: s.dir.clone(),
+        port: s.port,
+        child: None,
+    };
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    std::thread::spawn(move || {
+        let a: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        let out = s.psql(&a);
+        std::mem::forget(s);
+        out
+    })
+}
+
+/// P9-33: with the synchronous standby away, a DDL commit waits before
+/// anyone else sees it, like stock: session B still runs queries and its
+/// own DDL (which waits for the standby too, not for A), and sees neither
+/// table; a cancel ends A's wait with stock's WARNING and then its table
+/// shows; emptying synchronous_standby_names releases B.
+#[test]
+fn sync_rep_ddl_waits_before_visible() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let tag = next_tag();
+    let run = |s: &Server| {
+        let set = |v: &str| {
+            let q = format!("alter system set synchronous_standby_names = '{v}'");
+            s.psql(&["-At", "-c", &q, "-c", "select pg_reload_conf()"])
+        };
+        let tables = "select string_agg(relname, ',' order by relname) from pg_class \
+                      where relname in ('a1', 'b1')";
+        let waiting = |q: &str| {
+            poll_until(
+                s,
+                &format!("select count(*) from pg_stat_activity where query = '{q}'"),
+                "1\n",
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        let mut out = set("standby1");
+        let a = psql_bg(s, &["-c", "create table a1 (x int)"]);
+        waiting("create table a1 (x int)");
+        out += &s.psql(&[
+            "-c",
+            tables,
+            "-c",
+            "select * from a1",
+            "-c",
+            "select 1 as b",
+        ]);
+        let b = psql_bg(s, &["-c", "create table b1 (x int)"]);
+        waiting("create table b1 (x int)");
+        assert!(!a.is_finished() && !b.is_finished());
+        out += &s.psql(&["-c", tables]);
+        out += &s.psql(&[
+            "-At",
+            "-c",
+            "select pg_cancel_backend(pid) from pg_stat_activity \
+             where query = 'create table a1 (x int)'",
+        ]);
+        out += &a.join().unwrap();
+        out += &s.psql(&["-c", tables, "-c", "select count(*) from a1"]);
+        assert!(!b.is_finished());
+        out += &set("");
+        out += &b.join().unwrap();
+        out += &s.psql(&["-c", tables]);
+        out
+    };
+    let stock = Server::start(&bin, true, tag);
+    let want = run(&stock);
+    drop(stock);
+    let ours = Server::start(&bin, false, tag);
+    let got = run(&ours);
+    assert!(want.contains("canceling wait"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P9-33 (P9-6c's deadlock): a logical subscriber as the synchronous
+/// standby; DDL and DML on the publisher wait for it and go through (the
+/// walsender decodes a DDL commit that waits for it before others see it).
+#[test]
+fn sync_rep_logical_subscriber_ddl() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let run = |publ: &Server, sub: &Server| {
+        let mut out = publ.psql(&[
+            "-c",
+            "create table t (id int primary key, v text)",
+            "-c",
+            "create publication p for table t",
+        ]);
+        out += &sub.psql(&[
+            "-c",
+            "create table t (id int primary key, v text, w int)",
+            "-c",
+            &format!(
+                "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p",
+                publ.dir.display(),
+                publ.port
+            ),
+        ]);
+        poll_until(
+            sub,
+            "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+            "0\n",
+        );
+        out += &publ.psql(&[
+            "-At",
+            "-c",
+            "alter system set synchronous_standby_names = 's'",
+            "-c",
+            "select pg_reload_conf()",
+        ]);
+        let q = "select sync_state from pg_stat_replication where application_name = 's'";
+        poll_until(publ, q, "sync\n");
+        let w = psql_bg(
+            publ,
+            &[
+                "-c",
+                "create table u (x int)",
+                "-c",
+                "alter table t add column w int",
+                "-c",
+                "insert into t values (1, 'one', 1)",
+                "-c",
+                "begin; create table u2 (x int); insert into t values (2, 'two', 2); commit",
+                "-c",
+                "drop table u, u2",
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !w.is_finished() {
+            let log = std::fs::read_to_string(publ.dir.join("ferro.log")).unwrap_or_default();
+            assert!(Instant::now() < deadline, "publisher stuck\n{log}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        out += &w.join().unwrap();
+        poll_until(sub, "select count(*) from t", "2\n");
+        out += &sub.psql(&[
+            "-c",
+            "select * from t order by id",
+            "-c",
+            "drop subscription s",
+        ]);
+        out
+    };
+    let (sp, ss) = logical_pair(&bin, true, true);
+    let want = run(&sp, &ss);
+    drop((sp, ss));
+    let (op, os) = logical_pair(&bin, false, false);
+    let got = run(&op, &os);
+    assert!(want.contains(" 2 | two | 2"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P9-4c: cascading replication (recovery/004's scenario): primary ->
 /// standby 1 -> standby 2 streams rows, standby 1's pg_stat_replication
 /// follows standby 2; then the primary stops, standby 1 is promoted and

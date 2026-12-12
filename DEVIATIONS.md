@@ -315,22 +315,6 @@ server with `summarize_wal = off`; `UPLOAD_MANIFEST` is not implemented.
 
 No expected-file overrides.
 
-## Synchronous replication: catalog-changing commits become visible before the standby confirms (P9-6c)
-
-Stock waits for synchronous standbys (`SyncRepWaitForLSN`) before the
-committing transaction is visible to others, holding only that
-transaction's own locks. Ferrogres publishes catalog changes under one
-shared catalog lock; waiting there blocked every session, and with a
-logical subscriber as the synchronous standby it deadlocked (the
-walsender's decoding needs the catalogs). So a commit that changed
-catalogs (DDL) waits for the standby after its catalog changes are
-published: other sessions can see the DDL before the standby has
-confirmed it. The committing session still waits, and the commit is
-locally durable either way. Plain commits (no catalog changes) behave as
-in stock. Fix: P9-33.
-
-No expected-file overrides.
-
 ## initdb (P9-7b)
 
 Our own `initdb` (`crates/initdb`, binary `target/<profile>/initdb`, next to

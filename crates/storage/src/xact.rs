@@ -1045,6 +1045,15 @@ enum Pending {
     Db(Db),
 }
 
+/// A transaction end past its outcome ([`Transaction::hold_visibility`]).
+struct Ending {
+    commit: bool,
+    /// The top xid and all, still in the running set.
+    xids: Option<(TransactionId, Vec<TransactionId>)>,
+    /// Recording the outcome failed.
+    r: Result<()>,
+}
+
 /// A top-level transaction (xact.c `TransactionState`, without the block
 /// state machine, which is the server's). Methods take `&self` so a scan
 /// (borrowing the transaction) can run while the same transaction updates
@@ -1077,9 +1086,9 @@ pub struct Transaction {
     commit_wait: Cell<CommitWait>,
     /// `replorigin_xact_state` ([`Transaction::set_origin`]).
     pub(crate) origin: Cell<(u16, u64, i64)>,
-    /// [`Transaction::defer_sync_rep`]: the next commit leaves its
-    /// synchronous replication wait (commit end, mode) here.
-    sync_rep_deferred: Cell<Option<Option<(xlog::Lsn, u8)>>>,
+    /// [`Transaction::hold_visibility`]: the next end stops before
+    /// others see it and leaves the rest here.
+    held: RefCell<Option<Option<Ending>>>,
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
@@ -1235,7 +1244,7 @@ impl Transaction {
             toast_compression: Cell::new(b'l'),
             commit_wait: Cell::new(CommitWait::default()),
             origin: Cell::new((0, 0, 0)),
-            sync_rep_deferred: Cell::new(None),
+            held: RefCell::new(None),
             fillfactors: RefCell::default(),
             repl_idents: RefCell::default(),
             targets: RefCell::default(),
@@ -1362,20 +1371,21 @@ impl Transaction {
         self.origin.set(origin);
     }
 
-    /// The next commit doesn't wait for synchronous replication itself:
-    /// [`Transaction::finish_sync_rep`] does, once the caller let go of
-    /// what others need meanwhile (the catalogs a commit publishes, which
-    /// a logical walsender reads to send that very commit). The deviation:
-    /// others see the commit before the standbys confirm it.
-    pub fn defer_sync_rep(&self) {
-        self.sync_rep_deferred.set(Some(None));
+    /// The next end (commit, restart) stops once it is durable and, if
+    /// synchronous, replicated: still running for everyone else, its locks
+    /// held, until [`Transaction::end_held`]. So a caller can wait for the
+    /// standbys without holding what others need meanwhile (the catalogs
+    /// a commit publishes) and still publish atomically with visibility.
+    pub fn hold_visibility(&self) {
+        *self.held.borrow_mut() = Some(None);
     }
 
-    /// The wait [`Transaction::defer_sync_rep`] put off, if the commit
-    /// had one.
-    pub fn finish_sync_rep(&self) {
-        if let Some(Some((lsn, mode))) = self.sync_rep_deferred.take() {
-            self.sync_rep_wait(lsn, mode);
+    /// Finish what [`Transaction::hold_visibility`] held: the transaction
+    /// leaves the running set, its locks go. Returns the end's outcome.
+    pub fn end_held(&self) -> Result<()> {
+        match self.held.take() {
+            Some(Some(e)) => self.end(e),
+            _ => Ok(()),
         }
     }
 
@@ -2240,16 +2250,46 @@ impl Transaction {
     fn finish(&self, commit: bool) -> Result<()> {
         // PreCommit_CheckForSerializationFailure: a failure rolls back.
         if commit && let Err(e) = crate::predicate::pre_commit(self) {
-            let _ = self.finish(false);
+            let ending = self.finish_xact(false);
+            let _ = self.end(ending);
             return Err(e);
         }
-        let r = self.finish_xact(commit);
-        crate::predicate::release(self, commit && r.is_ok());
+        let ending = self.finish_xact(commit);
+        if let Some(slot) = self.held.borrow_mut().as_mut() {
+            *slot = Some(ending);
+            return Ok(());
+        }
+        self.end(ending)
+    }
+
+    /// The end after the outcome is recorded: out of the running set
+    /// (`ProcArrayEndTransaction`), files dropped, locks released.
+    fn end(&self, e: Ending) -> Result<()> {
+        let r = (|| {
+            if let Some((top, xids)) = &e.xids {
+                self.cluster.proc_array_end(*top, xids);
+            }
+            e.r?;
+            for (p, at_commit, _) in self.pending_deletes.take() {
+                if at_commit == e.commit {
+                    self.do_pending(p)?;
+                }
+            }
+            Ok(())
+        })();
+        crate::predicate::release(self, e.commit && r.is_ok());
         self.release_locks(0);
         r
     }
 
-    fn finish_xact(&self, commit: bool) -> Result<()> {
+    /// The outcome recorded (and a commit flushed and replicated as
+    /// configured); [`Transaction::end`] does the rest.
+    fn finish_xact(&self, commit: bool) -> Ending {
+        let mut ending = Ending {
+            commit,
+            xids: None,
+            r: Ok(()),
+        };
         self.done.set(true);
         let c = &self.cluster;
         c.transam.lock().forget_xmin(self.lock_owner);
@@ -2325,26 +2365,18 @@ impl Transaction {
                 && r.is_ok()
                 && let Some(mode) = wait.remote
             {
-                match self.sync_rep_deferred.get() {
-                    Some(_) => self.sync_rep_deferred.set(Some(Some((commit_end, mode)))),
-                    None => self.sync_rep_wait(commit_end, mode),
-                }
+                self.sync_rep_wait(commit_end, mode);
             }
-            c.proc_array_end(top, &xids);
-            r?;
+            ending.xids = Some((top, xids));
+            ending.r = r;
         } else if commit && c.buffers.wal_open() && self.commit_wait.get().sync {
             // A commit without an xid flushes what was logged (VACUUM's
             // records, in-place updates) when synchronous_commit is on,
             // where stock leaves it to the WAL writer; costs an fsync only
             // when something is unflushed.
-            c.buffers.with_wal(false, |w, s| w.flush(s))?;
+            ending.r = c.buffers.with_wal(false, |w, s| w.flush(s));
         }
-        for (p, at_commit, _) in self.pending_deletes.take() {
-            if at_commit == commit {
-                self.do_pending(p)?;
-            }
-        }
-        Ok(())
+        ending
     }
 
     /// A procedure's COMMIT or ROLLBACK (`SPI_commit`/`SPI_rollback`): end

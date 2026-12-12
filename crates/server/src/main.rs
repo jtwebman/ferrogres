@@ -305,12 +305,15 @@ impl Catalogs {
     /// `shared`: shared catalogs changed, which every snapshot holds, so
     /// each rereads them (`CatalogSnapshot::reread_shared`): before the
     /// commit, as `tx` sees them, so that the map's lock is held only
-    /// across the commit itself.
-    /// One committer at a time (`committing`), so none thinks it's first
-    /// when it isn't and nothing changes the catalogs between a reread
-    /// and its commit. The map's lock across the commit keeps a session
-    /// whose lock wait the commit ends from taking up the catalogs from
-    /// before it.
+    /// across the commit's end. A snapshot replaced meanwhile rereads
+    /// after it instead.
+    /// The commit is durable and, if synchronous, replicated before any
+    /// lock here is taken (`RecordTransactionCommit`'s `SyncRepWaitForLSN`
+    /// precedes `ProcArrayEndTransaction`): a commit waiting for its
+    /// standbys stalls no one else, and is still running for them. Then
+    /// one committer at a time (`committing`) leaves the running set and
+    /// publishes, under the map's lock, so a session whose lock wait the
+    /// commit ends doesn't take up the catalogs from before it.
     // ponytail: no catalog locks, so concurrent DDL on the same names can
     // conflict (stock blocks on the unique indexes; P2-4/P2-5).
     pub fn commit(
@@ -333,50 +336,26 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
-        // a catalog change waits for synchronous replication after the
-        // catalogs are published and unlocked
-        if ddl.is_some() || shared {
-            tx.defer_sync_rep();
+        let next = match shared {
+            true => self.reread_shared(tx, db, &ddl),
+            false => HashMap::new(),
+        };
+        tx.hold_visibility();
+        if let Err(e) = commit() {
+            tx.end_held()?;
+            return Err(e);
         }
-        let r = self.commit_locked(tx, commit, db, ddl, shared);
-        tx.finish_sync_rep();
-        r
-    }
-
-    fn commit_locked(
-        &self,
-        tx: &storage::Transaction,
-        commit: impl FnOnce() -> storage::Result<()>,
-        db: Oid,
-        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
-        shared: bool,
-    ) -> Result<(), PgError> {
         let _one = self.committing.lock().unwrap();
+        let end = || tx.end_held();
         if !shared {
-            return self.publish(commit, db, ddl);
+            return self.publish(end, db, ddl);
         }
         let c = &self.cluster;
-        let have: Vec<_> = (self.map.lock().unwrap().iter())
-            .map(|(&d, s)| (d, s.clone()))
-            .collect();
-        let mut next = HashMap::new();
-        for (d, cur) in have {
-            let from = match &ddl {
-                Some((base, ours)) if d == db => match Arc::ptr_eq(&cur, base) {
-                    true => ours,
-                    false => continue,
-                },
-                _ => &cur,
-            };
-            if let Ok(Some(new)) = from.reread_shared(c, Some(tx), None) {
-                next.insert(d, (cur, Arc::new(new)));
-            }
-        }
         let mut m = self.map.lock().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
-        commit()?;
-        // The rest (loaded meanwhile, failed, or this database's after
-        // someone else's DDL) rereads now, as committed.
+        end()?;
+        // The rest (loaded or replaced meanwhile, failed, or this
+        // database's after someone else's DDL) rereads now, as committed.
         m.retain(|&d, cur| {
             if let Some((from, new)) = next.get(&d)
                 && Arc::ptr_eq(cur, from)
@@ -396,6 +375,34 @@ impl Catalogs {
             }
         });
         Ok(())
+    }
+
+    /// Each loaded snapshot's shared catalogs as `tx` sees them, by the
+    /// snapshot they replace.
+    fn reread_shared(
+        &self,
+        tx: &storage::Transaction,
+        db: Oid,
+        ddl: &Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+    ) -> HashMap<Oid, (Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)> {
+        let _one = self.committing.lock().unwrap();
+        let have: Vec<_> = (self.map.lock().unwrap().iter())
+            .map(|(&d, s)| (d, s.clone()))
+            .collect();
+        let mut next = HashMap::new();
+        for (d, cur) in have {
+            let from = match ddl {
+                Some((base, ours)) if d == db => match Arc::ptr_eq(&cur, base) {
+                    true => ours,
+                    false => continue,
+                },
+                _ => &cur,
+            };
+            if let Ok(Some(new)) = from.reread_shared(&self.cluster, Some(tx), None) {
+                next.insert(d, (cur, Arc::new(new)));
+            }
+        }
+        next
     }
 
     /// `commit`, then database `db`'s changes published (`committing` held).
