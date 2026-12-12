@@ -2395,7 +2395,22 @@ impl<'a> Ex<'a> {
                             }),
                             Err(_) => false,
                         };
-                if using {
+                // a sort operator of another family than the type's
+                // default one: its own name (ponytail: never qualified)
+                let fam_op = k.opfamily.and_then(|(fam, ity)| {
+                    let t = if typ != 0 { typ } else { ity };
+                    let def = (self.cat.default_opclass(t, 403).ok().flatten())
+                        .and_then(|o| self.cat.opclass(o))
+                        .map(|o| o.opcfamily);
+                    if def.is_none_or(|d| d == fam) {
+                        return None;
+                    }
+                    let a = self.cat.amop(fam, ity, ity, strategy)?;
+                    self.cat.oper(a.amopopr).map(|o| o.oprname.clone())
+                });
+                if let Some(op) = fam_op {
+                    s.push_str(&format!(" USING {op}"));
+                } else if using {
                     s.push_str(if k.reverse { " USING >" } else { " USING <" });
                 } else if k.reverse {
                     s.push_str(" DESC");
@@ -3412,17 +3427,23 @@ impl<'a> Ex<'a> {
             out.extend(ind.indkey.iter().map(|&a| var(rti, a)));
             return Some(out);
         }
-        // build_physical_tlist punts on dropped and missing columns;
         // VIRTUAL columns read above the scan are PlaceHolderVars in stock
-        for a in self.cat.columns(relid) {
-            if a.attisdropped
-                || a.atthasmissing
-                || (a.attgenerated == b'v' && needed.is_some_and(|n| n.contains(&a.attnum)))
-            {
-                return None;
-            }
-            out.push(var(rti, a.attnum));
+        // (no physical tlist)
+        let cols = self.cat.columns(relid);
+        if (cols.iter())
+            .any(|a| a.attgenerated == b'v' && needed.is_some_and(|n| n.contains(&a.attnum)))
+        {
+            return None;
         }
+        // build_physical_tlist punts on dropped and missing columns: the
+        // scan returns its path's target (create_scan_plan), the reltarget,
+        // and the projection above keeps it (create_projection_plan)
+        if cols.iter().any(|a| a.attisdropped || a.atthasmissing) {
+            return Some(
+                needed.map_or_else(Vec::new, |n| n.iter().map(|&a| var(rti, a)).collect()),
+            );
+        }
+        out.extend(cols.iter().map(|a| var(rti, a.attnum)));
         Some(out)
     }
 
@@ -3547,6 +3568,21 @@ impl<'a> Ex<'a> {
             return (tl.iter())
                 .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false))
                 .collect();
+        }
+        // a merge join's Material copies its input's tlist, a physical
+        // one too (create_mergejoin_plan make_material)
+        if let Plan::Material {
+            for_merge: true,
+            child,
+            ..
+        } = sh.p
+        {
+            let c = shown(child, sh.lvl);
+            if let Some(tl) = self.physical_tlist(&c, flags) {
+                return (tl.iter())
+                    .map(|e| self.deparse(e, c.p, c.lvl, prefix, false))
+                    .collect();
+            }
         }
         let jrels = Self::join_rels(sh.p);
         // (a join only the columns needed above it: build_joinrel_tlist)
@@ -3766,7 +3802,8 @@ impl<'a> Ex<'a> {
                         None => s,
                     }
                 } else {
-                    self.deparse_ref(&c, prefix, false)
+                    // (get_variable: the referent shows implicit casts)
+                    self.deparse_ref(&c, prefix, true)
                 }
             })
             .collect(),
@@ -4203,6 +4240,7 @@ impl<'a> Ex<'a> {
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: 0,
             };
             self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
         }
@@ -5638,6 +5676,7 @@ impl<'a> Estimator<'a> {
                     cols,
                     width,
                     lock: f.lock,
+                    user: f.user,
                 };
                 let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
                 let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))

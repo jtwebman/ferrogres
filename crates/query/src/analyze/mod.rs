@@ -1027,6 +1027,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         rls_perms: Vec::new(),
         locked: Vec::new(),
         pushed_lock: None,
+        row_locking: false,
         row_marks: Vec::new(),
         placeholders: Vec::new(),
         nulled_lateral: Vec::new(),
@@ -1258,7 +1259,9 @@ fn transform_select_stmt(
         check_select_locking(&q, l.strength)?;
     }
     // transformLockingClause: FOR UPDATE OF names relations of the FROM clause
-    // (not a rule's OLD and NEW)
+    // (not a rule's OLD and NEW); the subqueries it reaches lock their
+    // relations too (pushedDown)
+    let mut pushed = Vec::new();
     for l in &s.locking_clause {
         fn in_from(n: &JoinNode, out: &mut Vec<usize>) {
             match n {
@@ -1301,6 +1304,7 @@ fn transform_select_stmt(
                 && let RteKind::Subquery(sq) = &q.rtable[i - 1].kind
             {
                 lock_subquery(sq, l.strength, false)?;
+                pushed.push((i, l.strength, l.wait_policy));
             }
             if let Some(i) = found
                 && matches!(q.rtable[i - 1].kind, RteKind::Join { .. })
@@ -1333,7 +1337,13 @@ fn transform_select_stmt(
         for r in from_rtindexes(&q) {
             if let RteKind::Subquery(sq) = &q.rtable[r - 1].kind {
                 lock_subquery(sq, l.strength, false)?;
+                pushed.push((r, l.strength, l.wait_policy));
             }
+        }
+    }
+    for (r, strength, wait) in pushed {
+        if let RteKind::Subquery(sq) = &mut q.rtable[r - 1].kind {
+            push_row_marks(sq, strength, wait);
         }
     }
     // the row marks of a subquery too (a top-level SELECT's are set again
@@ -1396,6 +1406,43 @@ pub(crate) fn from_rtindexes(q: &Query) -> Vec<usize> {
     let mut out = Vec::new();
     q.jointree.fromlist.iter().for_each(|n| go(n, &mut out));
     out
+}
+
+/// `transformLockingClause(pstate, subquery, allrels, pushedDown = true)`:
+/// a FOR UPDATE reaching subquery `sq` marks every relation of its FROM
+/// (and of its subqueries'); `applyLockingClause` merges a mark already
+/// there.
+pub(crate) fn push_row_marks(
+    sq: &mut Query,
+    strength: ast::LockClauseStrength,
+    wait: ast::LockWaitPolicy,
+) {
+    use ast::LockWaitPolicy as W;
+    let rank = |w: W| match w {
+        W::Block => 0,
+        W::Skip => 1,
+        W::Error => 2,
+    };
+    for r in from_rtindexes(sq) {
+        match &mut sq.rtable[r - 1].kind {
+            RteKind::Relation { .. } => match sq.row_marks.iter_mut().find(|m| m.rti == r) {
+                Some(m) => {
+                    m.strength = m.strength.max(strength);
+                    if rank(wait) > rank(m.wait) {
+                        m.wait = wait;
+                    }
+                }
+                None => sq.row_marks.push(crate::nodes::RowMark {
+                    rti: r,
+                    strength,
+                    wait,
+                    pushed: true,
+                }),
+            },
+            RteKind::Subquery(s2) => push_row_marks(s2, strength, wait),
+            _ => {}
+        }
+    }
 }
 
 /// The locking pushed down into a subquery: `transformLockingClause` on it

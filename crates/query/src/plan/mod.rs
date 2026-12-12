@@ -2571,6 +2571,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
         let cat = g.cat;
+        q.row_locking = true;
         q.row_marks.retain(|m| {
             matches!(
                 q.rtable[m.rti - 1].kind,
@@ -3122,7 +3123,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 hashed = Some(order);
             }
             let (mut plan, post) = make_sort_input_target(cat, q, plan);
-            if q.command_type == CmdType::Select {
+            // (an INSERT's columns it doesn't give are a projection too,
+            // over a SELECT stock can't pull up: ours never pulls it up)
+            let kept_insert_select = q.command_type == CmdType::Insert
+                && matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)]
+                    if matches!(&q.rte(*r).kind, RteKind::Subquery(sq)
+                        if !sublinks::is_simple(cat, sq)));
+            if q.command_type == CmdType::Select || kept_insert_select {
                 // the top target list's junk columns (create_plan's
                 // apply_tlist_labeling reaches the scan through the Sort,
                 // Unique and Limit sharing its target list)
@@ -5089,6 +5096,7 @@ fn direct_scan(
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: f.user,
             }),
             cost: *cost,
             outer: None,
@@ -5118,6 +5126,7 @@ fn direct_scan(
             lock: "",
             async_capable: false,
             attrs: Vec::new(),
+            user: f.user,
         })),
     }))
 }
@@ -5682,7 +5691,7 @@ pub(crate) fn sort_key(
     Ok(SortKey {
         col,
         cmp_proc: cmp.amproc,
-        opfamily: None,
+        opfamily: Some((family, intype)),
         reverse: strategy == 5,
         nulls_first: sc.nulls_first,
         collation,
@@ -6508,9 +6517,16 @@ impl Planner<'_, '_> {
         let (mut found, mut found_gfs) = (Vec::new(), Vec::new());
         let mut computed: Vec<Expr> = Vec::new();
         for e in &upper {
+            // (an expression's aggregates' columns come with it:
+            // pull_var_clause recurses into them where they are)
+            let n0 = found.len();
             computed.push(upper_expr(e, &groups, &mut found, &mut found_gfs, gsets));
+            computed.extend(
+                found[n0..]
+                    .iter()
+                    .map(|a| Expr::Aggref(Box::new(a.clone()))),
+            );
         }
-        computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
         for a in found_gfs.iter().flat_map(|g| &g.args) {
             computed.push(upper_expr(
                 a,
@@ -6888,10 +6904,14 @@ impl Planner<'_, '_> {
         }
         // pathkey_is_redundant: a key an equivalence class makes equal to
         // an earlier one
-        let mut ec_dup = HashSet::new();
-        if q.set_operations.is_none() {
+        // (the ORDER BY's, then the DISTINCT's own list)
+        let ec_dups = |list: &[SortGroupClause]| {
+            let mut ec_dup = HashSet::new();
+            if q.set_operations.is_some() {
+                return ec_dup;
+            }
             let mut seen: Vec<(Oid, usize)> = Vec::new();
-            for sc in &q.sort_clause {
+            for sc in list {
                 let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
                 let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) else {
                     continue;
@@ -6913,8 +6933,10 @@ impl Planner<'_, '_> {
                     seen.push((pk.opfamily, c));
                 }
             }
-        }
-        let redundant = |sc: &SortGroupClause| {
+            ec_dup
+        };
+        let (ec_dup, ec_dup_distinct) = (ec_dups(&q.sort_clause), ec_dups(&q.distinct_clause));
+        let redundant_in = |sc: &SortGroupClause, ec_dup: &HashSet<u32>| {
             q.set_operations.is_none()
                 && (const_sort_key(cat, q, sc)
                     || ec_dup.contains(&sc.tle_sort_group_ref)
@@ -6927,6 +6949,7 @@ impl Planner<'_, '_> {
                         )
                         .is_some_and(|k| k.is_empty())))
         };
+        let redundant = |sc: &SortGroupClause| redundant_in(sc, &ec_dup);
         sorted.retain(|sc| !redundant(sc));
         let order: Vec<&SortGroupClause> =
             q.sort_clause.iter().filter(|sc| !redundant(sc)).collect();
@@ -6936,8 +6959,12 @@ impl Planner<'_, '_> {
         } else {
             let all: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
             // distinct_pathkeys
-            let dclauses: Vec<&SortGroupClause> =
-                drop_repeated(q, all.iter().copied().filter(|sc| !redundant(sc)).collect());
+            let dclauses: Vec<&SortGroupClause> = drop_repeated(
+                q,
+                (all.iter().copied())
+                    .filter(|sc| !redundant_in(sc, &ec_dup_distinct))
+                    .collect(),
+            );
             let can_sort = all.iter().all(|c| c.sortop != 0);
             let procs: Option<Vec<(Oid, Oid)>> = all
                 .iter()
@@ -7081,7 +7108,7 @@ impl Planner<'_, '_> {
             if !q.row_marks.is_empty() && crate::fdw::scans_all(&plan) {
                 crate::fdw::drop_outer(&mut plan);
             }
-            if !q.row_marks.is_empty() && !crate::fdw::scans_all(&plan) {
+            if q.row_locking && !crate::fdw::scans_all(&plan) {
                 // create_lockrows_path, under the LIMIT
                 let marks = (q.row_marks.iter().enumerate())
                     // (a foreign parent's: if a table member added a ctid)
@@ -8134,9 +8161,39 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // a join clause's columns are needed at the join even when a
+        // class makes the clause redundant (distribute_qual_to_rels adds
+        // them before process_equivalence)
+        let mut join_cols: HashSet<(usize, i16)> = HashSet::new();
+        fn join_quals<'e>(n: &'e JoinNode, out: &mut Vec<&'e Expr>) {
+            if let JoinNode::Join(j) = n {
+                join_quals(&j.larg, out);
+                join_quals(&j.rarg, out);
+                out.extend(&j.quals);
+            }
+        }
+        let mut quals: Vec<&Expr> = q.jointree.quals.iter().collect();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| join_quals(n, &mut quals));
+        for e in quals {
+            let mut cs = Vec::new();
+            conjuncts(e.clone(), &mut cs);
+            for c in cs {
+                let vs: Vec<_> = c
+                    .vars()
+                    .into_iter()
+                    .filter(|v| v.varlevelsup == 0)
+                    .collect();
+                if vs.iter().any(|v| v.varno != vs[0].varno) {
+                    join_cols.extend(vs.iter().map(|v| (v.varno, v.varattno)));
+                }
+            }
+        }
         for (k, all) in &skip {
             let own = own.get(k).copied().unwrap_or(0);
-            if all - own <= 0 {
+            if all - own <= 0 && !join_cols.contains(k) {
                 self.scan_only.insert(*k);
             } else if non_phv.get(k).copied().unwrap_or(0) - own <= 0 {
                 self.phv_only.insert(*k);
@@ -9652,6 +9709,7 @@ impl Planner<'_, '_> {
                                 &target,
                                 qual,
                                 lock,
+                                self.q.rte(rti).perm.as_ref().map_or(0, |p| p.check_as),
                             )?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
@@ -9667,6 +9725,22 @@ impl Planner<'_, '_> {
                                     child: Box::new(plan),
                                     for_merge: false,
                                 };
+                            }
+                            // a lone table under a grouping: its wrapper's
+                            // scan sorted on the query pathkeys too
+                            // (add_paths_with_pathkeys_for_rel), for `input_paths`
+                            if self.g.env.is_some()
+                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
+                                && let Some(w) = self.join_wants.get(&rti)
+                                && !w.pathkeys.is_empty()
+                                && let Some(sorted) =
+                                    self.foreign_sorted_scan(rti, &plan, &w.pathkeys)
+                            {
+                                let keys = w.pathkeys.clone();
+                                self.scan_paths.insert(
+                                    rti,
+                                    vec![(plan.clone(), Vec::new(), 0), (sorted, keys, 0)],
+                                );
                             }
                             return Ok((plan, params));
                         }

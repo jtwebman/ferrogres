@@ -63,3 +63,14 @@ select * from fl1 join fl2 using (a) for update of fl1;
 select * from fl1 join (select a from fl2) s using (a) for update;
 select * from fv_plain join fl2 using (a) for update of fv_plain;
 select * from (select a from fl1 order by a limit 2) s for update;
+-- P1-340o: the subqueries and views FOR UPDATE reaches lock their tables
+-- (pushed-down row marks), pulled up or not
+explain (verbose, costs off) select * from (select a from fl1 where a = 1) s for update;
+explain (verbose, costs off) select * from (select a from fl1) s, fl2 for update of s;
+explain (verbose, costs off) select * from (select a from fl1 offset 0) s for update of s;
+explain (verbose, costs off) select * from fv_plain for update;
+explain (verbose, costs off) select * from fv_plain, fl2 for share of fv_plain nowait;
+explain (verbose, costs off) select * from (select * from fv_plain) s, fl2 for update of s skip locked;
+create view fv_of as select s.a from (select a from fl1) s for update of s;
+select pg_get_viewdef('fv_of');
+explain (verbose, costs off) select * from fv_of;

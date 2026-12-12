@@ -296,6 +296,8 @@ pub type ExtShared = std::sync::Arc<
 pub struct Session {
     /// `pg_backend_pid()`.
     pub backend_pid: i32,
+    /// `MyStartTimestamp` (its pg_stat_activity `backend_start`).
+    pub start_time: i64,
     /// Nesting of security-restricted operations (`SecurityRestrictionContext`
     /// & SECURITY_RESTRICTED_OPERATION): see [`Session::restricted`].
     pub(crate) sec_restricted: Cell<u32>,

@@ -830,7 +830,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         }
         // FOR [KEY] UPDATE/SHARE clauses (matches ruleutils.c
         // get_select_query_def, get_lock_clause_strength)
-        for m in &q.row_marks {
+        for m in q.row_marks.iter().filter(|m| !m.pushed) {
             use parser::ast::{LockClauseStrength as S, LockWaitPolicy as W};
             let kw = match m.strength {
                 S::None => "",

@@ -1019,6 +1019,7 @@ fn run<S: Read + Write>(
     sess.reloads = reloads;
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
+    sess.query.start_time = now;
     shared.stats.set_backend(sess.pid, |b| {
         b.db = db.oid;
         b.user = role.oid;

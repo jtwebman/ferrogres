@@ -11,7 +11,7 @@ use ext::{Cx, Datum, Oid, typoid};
 const DEFAULT_COLLATION: Oid = 100;
 const PG_CATALOG: Oid = 11;
 const PG_PROC: Oid = 1255;
-const PG_OPERATOR: Oid = 2617;
+pub(super) const PG_OPERATOR: Oid = 2617;
 const PG_TYPE: Oid = 1247;
 const NUMERIC: Oid = 1700;
 const UNKNOWN: Oid = 705;
@@ -71,7 +71,7 @@ impl<'a> Ctx<'a> {
 
     /// `is_shippable`.
     // matches contrib/postgres_fdw/shippable.c is_shippable
-    fn shippable(&self, oid: Oid, class: Oid) -> bool {
+    pub(super) fn shippable(&self, oid: Oid, class: Oid) -> bool {
         if oid < 10000 {
             return true;
         }
@@ -220,7 +220,13 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
                 {
                     return false;
                 }
-                if matches!(*typid, 3734 | 3769) && d.as_oid() >= 16384 {
+                // text search objects: any below FirstNormalObjectId
+                let ts = match *typid {
+                    3734 => 3602,
+                    3769 => 3600,
+                    _ => 0,
+                };
+                if ts != 0 && d.as_oid() >= 16384 && !cx.shippable(d.as_oid(), ts) {
                     return false;
                 }
             }

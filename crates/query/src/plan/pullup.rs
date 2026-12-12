@@ -412,9 +412,15 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     super::sublinks::pull_up_sublinks(cat, &mut sub);
     pull_up_subqueries(cat, &mut sub);
     simple_values_to_result(cat, &mut sub);
-    if !is_simple(cat, &sub) || !sub.row_marks.is_empty() || !sub.locked.is_empty() {
+    // (row marks pushed down into it go up with its relations; its own
+    // FOR UPDATE keeps it: hasForUpdate)
+    let marks = std::mem::take(&mut sub.row_marks);
+    let locked = std::mem::take(&mut sub.locked);
+    if !is_simple(cat, &sub) || marks.iter().any(|m| !m.pushed) {
         return;
     }
+    sub.row_marks = marks;
+    sub.locked = locked;
     // is_simple_subquery's LATERAL rules
     let lat = super::sublinks::query_level_varnos(&sub, 1);
     if !lat.is_empty() {
@@ -751,6 +757,14 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     }
     let off = merge_level(q, &mut sub);
     let own = off + 1..=q.rtable.len();
+    // (its row marks are the parent's now)
+    for m in std::mem::take(&mut sub.row_marks) {
+        q.row_marks.push(RowMark {
+            rti: m.rti + off,
+            ..m
+        });
+    }
+    q.locked.extend(sub.locked.iter().map(|r| r + off));
     let top_nulling = crate::nodes::nullingrels::top_nulling(q);
     // the join PlaceHolderVars' scopes have its relations now
     for p in &mut q.placeholders {
@@ -864,7 +878,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     if own_where {
         let at = s.path.top;
         let n = match items.len() {
-            1 => one_item_from(q, items.pop().unwrap()),
+            1 => one_item_from(q, items.pop().unwrap(), s.rti),
             _ => from_node(items),
         };
         let mut n = n;
@@ -910,7 +924,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             j.quals = Some(and_of(wq));
             *node_at(q, &s.path) = items.pop().unwrap();
         } else {
-            let mut n = one_item_from(q, items.pop().unwrap());
+            let mut n = one_item_from(q, items.pop().unwrap(), s.rti);
             if let JoinNode::Join(j) = &mut n {
                 j.quals = Some(and_of(wq));
             }
@@ -932,7 +946,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             // a lone join's quals are its ON's, not the WHERE's: a
             // FromExpr of its own holds those
             1 if matches!(items[0], JoinNode::Join(_)) && wq.iter().any(is_const) => {
-                one_item_from(q, items.pop().unwrap())
+                one_item_from(q, items.pop().unwrap(), s.rti)
             }
             _ => from_node(items),
         };
@@ -1170,16 +1184,18 @@ fn collapse_relabels(e: &mut Expr) {
 /// inner join with an empty RESULT entry, which the join search skips.
 // matches src/backend/optimizer/prep/prepjointree.c pull_up_simple_subquery
 // (the subquery's FromExpr replaces its RangeTblRef whole)
-fn one_item_from(q: &mut Query, item: JoinNode) -> JoinNode {
-    q.rtable.push(RangeTblEntry::new(
+// (the entry takes the pulled-up subquery's slot, which nothing reads any
+// more, so later entries keep stock's range table numbers)
+fn one_item_from(q: &mut Query, item: JoinNode, slot: usize) -> JoinNode {
+    q.rtable[slot - 1] = RangeTblEntry::new(
         RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
         None,
         Alias {
             aliasname: "*RESULT*".into(),
             colnames: Vec::new(),
         },
-    ));
-    from_node(vec![item, JoinNode::Rel(q.rtable.len())])
+    );
+    from_node(vec![item, JoinNode::Rel(slot)])
 }
 
 fn prepend(quals: &mut Option<Expr>, mut wq: Vec<Expr>) {

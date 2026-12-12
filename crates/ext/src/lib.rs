@@ -1495,6 +1495,10 @@ pub trait Cx {
     fn backend_pid(&self) -> i32 {
         0
     }
+    /// `MyStartTimestamp`: when the session started (a timestamptz).
+    fn session_start(&self) -> i64 {
+        0
+    }
     /// The session's environment variable `name` (libpq's `PG*` defaults).
     fn env_var(&self, _name: &str) -> Option<String> {
         None

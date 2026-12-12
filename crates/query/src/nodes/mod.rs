@@ -1696,6 +1696,9 @@ pub struct ForeignScan {
     /// The table's columns it fetches (`GetForeignPlan`'s reltarget; 0:
     /// the whole row): a sorted variant is planned on the same.
     pub attrs: Vec<i16>,
+    /// `checkAsUser`: the user it reads the table as (a view's owner; 0:
+    /// the current user).
+    pub user: Oid,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
@@ -1850,6 +1853,10 @@ pub struct Query {
     pub locked: Vec<usize>,
     /// The strength a view's locking was pushed down with (`markQueryForLocking`).
     pub pushed_lock: Option<parser::ast::LockClauseStrength>,
+    /// The planner's `root->rowMarks` is not empty: a LockRows node even
+    /// when only subqueries were marked (their rows are copied for
+    /// EvalPlanQual). Planner only.
+    pub row_locking: bool,
     /// `rowMarks`: what SELECT ... FOR UPDATE/SHARE locks of the relations
     /// in this query's own FROM.
     pub row_marks: Vec<RowMark>,
@@ -1909,6 +1916,9 @@ pub struct RowMark {
     pub rti: usize,
     pub strength: parser::ast::LockClauseStrength,
     pub wait: parser::ast::LockWaitPolicy,
+    /// `pushedDown`: from a FOR UPDATE of the enclosing query (not printed
+    /// back by ruleutils).
+    pub pushed: bool,
 }
 
 /// A LockRows plan's row mark (`PlanRowMark` + `ExecAuxRowMark`): the

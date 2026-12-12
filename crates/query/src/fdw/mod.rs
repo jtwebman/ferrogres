@@ -39,6 +39,9 @@ pub(crate) struct ForeignRel<'a> {
     /// The locking clause of its rows (`" FOR UPDATE"`, `" FOR SHARE"` or
     /// empty; an UPDATE/DELETE target: FOR UPDATE).
     pub lock: &'static str,
+    /// `RelOptInfo.userid`: the user it reads the table as (0: the
+    /// current user).
+    pub user: Oid,
 }
 
 /// What the planner knows of a foreign result relation
@@ -409,6 +412,7 @@ pub(crate) fn scan_node(
     cols: &[i16],
     qual: Vec<Expr>,
     lock: &'static str,
+    user: Oid,
 ) -> Result<(Vec<Expr>, Option<Box<ForeignScan>>)> {
     if cat.rel(relid).is_none_or(|r| r.relkind != b'f') {
         return Ok((qual, None));
@@ -421,6 +425,7 @@ pub(crate) fn scan_node(
         cols,
         width: 0,
         lock,
+        user,
     };
     let (local, private, exprs) = r.get_plan(&rel, qual.clone(), pcx)?;
     let remote = qual.into_iter().filter(|q| !local.contains(q)).collect();
@@ -437,6 +442,7 @@ pub(crate) fn scan_node(
             lock,
             async_capable: false,
             attrs: cols.to_vec(),
+            user,
         })),
     ))
 }

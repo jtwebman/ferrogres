@@ -242,7 +242,10 @@ pub(super) fn push_final(cx: &dyn Cx, u: &fdw::UpperRel) -> Result<Vec<fdw::Fore
     let mut sort = Vec::new();
     for k in u.sort {
         match k.members.first() {
-            Some(e) if deparse::is_foreign_expr(&dcx, e) && k.sortop < 10000 => {
+            Some(e)
+                if deparse::is_foreign_expr(&dcx, e)
+                    && dcx.shippable(k.sortop, deparse::PG_OPERATOR) =>
+            {
                 sort.push((e, k.sortop, k.nulls_first))
             }
             _ => return Ok(Vec::new()),
@@ -303,7 +306,8 @@ pub(super) fn push_final(cx: &dyn Cx, u: &fdw::UpperRel) -> Result<Vec<fdw::Fore
     let remote_est = match o.use_remote_estimate && base_scan && !u.input_local_quals {
         true => {
             let sql = explain.clone().unwrap_or_else(|| new_sql.clone());
-            super::remote_estimate(cx, u.planner, table, &sql)?
+            // ponytail: as the current user, not the input's view owner
+            super::remote_estimate(cx, u.planner, table, 0, &sql)?
         }
         false => None,
     };

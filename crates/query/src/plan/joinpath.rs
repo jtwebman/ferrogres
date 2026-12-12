@@ -930,7 +930,13 @@ impl Build<'_> {
                 // the LHS joins this problem; quals of one side alone go
                 // below the join (an anti join keeps its LHS ones)
                 let mut lp = Problem::default();
+                let mark = pool.len();
                 self.flatten(&j.larg, &mut lp, pool);
+                // (the LHS's own join quals go first: deconstruct_jointree
+                // distributes a join's after its children's)
+                for c in pool.drain(mark..).collect::<Vec<_>>() {
+                    self.distribute(&mut lp, c);
+                }
                 let mut lrels = BTreeSet::new();
                 rels_of(&j.larg, &mut lrels);
                 let mut rrels = BTreeSet::new();
@@ -2220,6 +2226,8 @@ struct JoinRel {
 struct FdwRel {
     relid: Oid,
     server: Oid,
+    /// `RelOptInfo.userid` (0: the current user).
+    user: Oid,
     private: crate::fdw::RelPrivate,
     /// A join's: its foreign path's estimates.
     est: Option<Est>,
@@ -2370,6 +2378,8 @@ struct Solver<'s, 'a> {
     /// Each join relation's first pair of input relations
     /// ([`super::JoinOrder`]).
     pairs: &'s RefCell<Vec<(BTreeSet<usize>, BTreeSet<usize>)>>,
+    /// The level's range table length.
+    nrtable: usize,
     /// The join clauses of the problem being joined (for parameterized
     /// paths).
     /// `None`: no parameterized join paths here.
@@ -3614,6 +3624,7 @@ impl<'a> Solver<'_, 'a> {
             cols: &f.attrs,
             width: self.est.est(plain, LVL).width,
             lock: f.lock,
+            user: f.user,
         };
         let quals = super::order_qual_clauses(
             cat,
@@ -5149,7 +5160,8 @@ impl<'a> Solver<'_, 'a> {
                     jt,
                     restrict,
                     (rows, widths.0 + widths.1),
-                    jrels.len(),
+                    // (this join relation isn't among `pairs`)
+                    self.nrtable + self.pairs.borrow().len() + 1,
                 );
                 made.map(|(fr, paths)| {
                     for path in paths {
@@ -6168,6 +6180,7 @@ impl<'a> Solver<'_, 'a> {
                 cols,
                 width: self.est.est(plan, LVL).width,
                 lock: f.lock,
+                user: f.user,
             },
             remote: &f.remote,
             local: qual,
@@ -6178,6 +6191,7 @@ impl<'a> Solver<'_, 'a> {
         Some(FdwRel {
             relid: *relid,
             server: cat.foreign_table(*relid)?.ftserver,
+            user: f.user,
             private,
             est: None,
             sorted: false,
@@ -6211,7 +6225,7 @@ impl<'a> Solver<'_, 'a> {
             jointype,
             restrict,
             (rels[j].rows, width),
-            j,
+            self.nrtable + self.pairs.borrow().len(),
         ) else {
             return;
         };
@@ -6268,7 +6282,8 @@ impl<'a> Solver<'_, 'a> {
         jointype: JoinType,
         restrict: Vec<(usize, bool)>,
         (rows, width): (f64, i32),
-        j: usize,
+        // stock: list_length(rtable) + list_length(join_rel_list)
+        index: usize,
     ) -> Option<(FdwRel, Vec<Path>)> {
         // (a unique-ified side's join: stock passes JOIN_UNIQUE_INNER /
         // OUTER, which postgres_fdw's foreign_join_ok refuses)
@@ -6280,6 +6295,14 @@ impl<'a> Solver<'_, 'a> {
         {
             return None;
         }
+        // set_foreign_rel_properties: both sides read as the same user (a
+        // view owner's or the current user's)
+        let user = match (o.user, i.user) {
+            (a, b) if a == b => a,
+            (a, 0) if a == self.env.role => a,
+            (0, b) if b == self.env.role => b,
+            _ => return None,
+        };
         // postgres_fdw's GetExistingLocalJoinPath: the cheapest local join
         // path, its foreign join inputs replaced by their own local paths
         let epq = match self.epq {
@@ -6331,7 +6354,7 @@ impl<'a> Solver<'_, 'a> {
             rows,
             width,
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
-            index: jrels.last().copied().unwrap_or(0) + j,
+            index,
             lvl: LVL,
             target: &|s| self.fdw_target(s),
         };
@@ -6348,6 +6371,7 @@ impl<'a> Solver<'_, 'a> {
                 let fr = FdwRel {
                     relid: o.relid,
                     server: o.server,
+                    user,
                     private,
                     est: Some(est),
                     sorted: !keys.is_empty(),
@@ -7256,6 +7280,7 @@ impl Planner<'_, '_> {
             cols: &f.attrs,
             width: 0,
             lock: f.lock,
+            user: f.user,
         };
         let quals: Vec<&Expr> = qual.iter().chain(&f.remote).collect();
         let env = self.g.env;
@@ -8404,6 +8429,7 @@ impl Planner<'_, '_> {
                     top_fdw: RefCell::default(),
                     lat_quals: &lat_quals,
                     pairs: &pairs,
+                    nrtable: q.rtable.len(),
                     joininfo: RefCell::default(),
                     ec_made: &ec_made,
                     sel_cache: RefCell::default(),
@@ -9832,6 +9858,7 @@ impl Builder<'_> {
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: fr.user,
             }),
             cost: (est.startup, est.total, est.rows),
             outer: fr.epq.as_ref().map(|s| Box::new(self.build(&s.0))),

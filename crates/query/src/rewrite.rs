@@ -1174,15 +1174,20 @@ fn fire_rir_rules(
                     cat.rel(relid).map_or("", |r| &r.relname),
                 )?;
                 let mut view = view_query(cat, sp, relid)?;
-                if q.locked.contains(&(i + 1)) {
-                    let strength = (q.row_marks.iter())
-                        .find(|m| m.rti == i + 1)
-                        .map(|m| m.strength)
-                        .or(q.pushed_lock);
-                    if let Some(st) = strength {
+                let mark = (q.row_marks.iter())
+                    .find(|m| m.rti == i + 1)
+                    .map(|m| (m.strength, m.wait));
+                if q.locked.contains(&(i + 1)) || mark.is_some() {
+                    let mark = mark.or(q
+                        .pushed_lock
+                        .map(|st| (st, parser::ast::LockWaitPolicy::Block)));
+                    if let Some((st, wait)) = mark {
                         // planner.c preprocess_rowmarks: CheckSelectLocking
                         crate::analyze::lock_subquery(&view, st, true)?;
                         view.pushed_lock = Some(st);
+                        // ApplyRetrieveRule's markQueryForLocking: the
+                        // view's relations get (pushed-down) row marks
+                        crate::analyze::push_row_marks(&mut view, st, wait);
                     }
                     mark_for_locking(&mut view);
                 }

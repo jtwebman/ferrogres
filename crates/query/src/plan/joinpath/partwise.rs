@@ -880,6 +880,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             top_pw: RefCell::default(),
             top_fdw: RefCell::default(),
             pairs: self.pairs,
+            nrtable: self.nrtable,
             joininfo: RefCell::default(),
             ec_made: self.ec_made,
             sel_cache: RefCell::default(),

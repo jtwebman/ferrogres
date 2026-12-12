@@ -1127,7 +1127,8 @@ fn file_fdw_scan() {
 
 /// `sql/postgres_fdw_inh.sql` (P1-340i: postgres_fdw.sql's inheritance
 /// section: FOR UPDATE/SHARE and UPDATE/DELETE through parents with foreign
-/// children, their whole-row row-mark columns and per-child row identity)
+/// children, their whole-row row-mark columns and per-child row identity;
+/// P1-340o: scans read as the view owner, no join pushdown across users)
 /// through `difftest`: zero differences.
 #[test]
 fn postgres_fdw_inh() {

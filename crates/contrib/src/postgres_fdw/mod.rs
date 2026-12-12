@@ -137,7 +137,10 @@ fn sort_order(dcx: &Ctx, keys: &[PathKey], hidden: &[usize]) -> Option<Vec<(Expr
                 e.vars().iter().all(|v| !hidden.contains(&v.rti))
                     && deparse::is_foreign_expr(dcx, e)
             })?;
-            (k.sortop < 10000).then(|| (em.clone(), k.sortop, k.nulls_first))
+            // (is_foreign_pathkey's opfamily test; ponytail: the sort
+            // operator's own, which an extension holds with its family)
+            (dcx.shippable(k.sortop, deparse::PG_OPERATOR))
+                .then(|| (em.clone(), k.sortop, k.nulls_first))
         })
         .collect()
 }
@@ -261,7 +264,7 @@ fn param_path(
     let jlocal = pick(p.param_clauses, &li);
     let attrs = scan_attrs(rel, local);
     let sql = base_sql(dcx, &attrs, &remote, &[], lock_clause(rel.lock), None).sql;
-    let Some(r) = remote_estimate(cx, p.planner, rel.table, &sql)? else {
+    let Some(r) = remote_estimate(cx, p.planner, rel.table, rel.user, &sql)? else {
         return Ok(None);
     };
     let sel = p.planner.selectivity(local) * p.planner.selectivity(&jlocal);
@@ -315,6 +318,7 @@ fn remote_estimate(
     cx: &dyn Cx,
     planner: &dyn fdw::Planner,
     t: &ForeignTable,
+    user: Oid,
     sql: &str,
 ) -> Result<Option<RemoteEst>> {
     if connection::cache(cx).is_err() {
@@ -322,7 +326,7 @@ fn remote_estimate(
     }
     let sql = format!("EXPLAIN {sql}");
     let ask = || -> Result<RemoteEst> {
-        let conn = connection::connect_server(cx, t.server.oid, false)?;
+        let conn = connection::connect_as(cx, user, t.server.oid, false)?;
         let res = connection::query_rows(&mut conn.borrow_mut(), &sql, cx)?;
         // the topmost plan node's numbers: the last "(" of the first line
         let line = (!res.rows.is_empty())
@@ -420,7 +424,7 @@ impl fdw::Fdw for PostgresFdw {
                     let attrs = scan_attrs(rel, &local);
                     let lock = lock_clause(rel.lock);
                     let sql = base_sql(&dcx, &attrs, &remote, &order, lock, None).sql;
-                    remote_estimate(cx, p.planner, t, &sql)?
+                    remote_estimate(cx, p.planner, t, rel.user, &sql)?
                 }
                 false => None,
             };
@@ -507,7 +511,7 @@ impl fdw::Fdw for PostgresFdw {
     /// `postgresBeginForeignScan`.
     fn begin_scan(&self, cx: &dyn Cx, scan: &fdw::ScanDesc) -> Result<Box<dyn fdw::ForeignScan>> {
         let t = scan.table;
-        let conn = connection::connect_server(cx, t.server.oid, false)?;
+        let conn = connection::connect_as(cx, scan.user, t.server.oid, false)?;
         let cursor = connection::cursor_number(cx)?;
         let p = scan.private;
         let at = |i: usize| p.get(i).map_or("", String::as_str);
