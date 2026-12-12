@@ -344,8 +344,8 @@ pub(crate) struct LockTable {
     snapshot_waits: Mutex<HashMap<u64, Vec<u64>>>,
 }
 
-/// Per waiting owner: the relation tag, the mode, the holders awaited.
-type LockersWaits = HashMap<u64, (RelTag, i32, Vec<u64>)>;
+/// Per waiting owner: the relation tags, the mode, the holders awaited.
+type LockersWaits = HashMap<u64, (Vec<RelTag>, i32, Vec<u64>)>;
 
 /// One lockable relation: who holds which modes (bit masks) and who
 /// waits for what, in arrival order.
@@ -1185,10 +1185,10 @@ impl Transaction {
     }
 
     fn wait_for_lockers_inner(&self, rels: &[(Oid, Oid)], mode: i32, peer: u64) -> Result<Got> {
-        let Some(&(db, relid)) = rels.first() else {
+        if rels.is_empty() {
             return Ok(Got::Now);
-        };
-        let tag = (db, relid, 0, 0);
+        }
+        let tags: Vec<RelTag> = rels.iter().map(|&(d, r)| (d, r, 0, 0)).collect();
         let owner = self.lock_owner;
         let lt = &self.cluster().locks;
         let c = CONFLICTS[mode as usize];
@@ -1216,7 +1216,7 @@ impl Transaction {
                 self.0.lockers_waits().remove(&self.1);
             }
         }
-        lt.lockers_waits().insert(owner, (tag, mode, left.clone()));
+        lt.lockers_waits().insert(owner, (tags, mode, left.clone()));
         let _registered = Registered(lt, owner);
         // WaitForLockers sleeps in VirtualXactLock
         let _w = self.cluster().io.wait.start(we::LOCK_VIRTUALXID);

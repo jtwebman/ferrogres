@@ -38,7 +38,9 @@ fn removable_cutoff(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
         ));
     };
     let (i, r) = crate::inspect::open(cx, rel.as_oid())?;
-    Ok(Some(Datum::from_i64(i.oldest_nonremovable(&r, false)? as i64)))
+    Ok(Some(Datum::from_i64(
+        i.oldest_nonremovable(&r, false)? as i64
+    )))
 }
 
 type Args<'a> = &'a [Option<Datum>];

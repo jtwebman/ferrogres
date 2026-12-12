@@ -355,7 +355,7 @@ impl Catalogs {
         if !shared {
             self.publish(end, db, ddl)?;
             drop(_one);
-            return Ok(tx.eoxact_inval_point()?);
+            return tx.eoxact_inval_point();
         }
         let c = &self.cluster;
         let mut m = self.map.lock().unwrap();
