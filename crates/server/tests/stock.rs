@@ -22061,6 +22061,62 @@ fn hba_oauth_lines() {
     assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
 }
 
+/// P9-16b: `ldap` pg_hba.conf lines as stock parses them
+/// (pg_hba_file_rules options and errors): simple bind vs search+bind
+/// options, ldapurl parts and parse errors, ldapport/ldapscheme checks.
+#[test]
+fn hba_ldap_lines() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&mut stock, &mut ours] {
+        std::fs::write(
+            s.dir.join("data").join("pg_hba.conf"),
+            "local all postgres trust\n\
+             local all a ldap ldapserver=h ldapprefix=\"uid=\" ldapsuffix=\",dc=x\"\n\
+             local all b ldap ldapurl=\"ldap://h:1234/dc=example,dc=net?uid?sub\"\n\
+             local all c ldap ldapurl=\"ldaps://h/dc=x??one?(|(uid=$username)(mail=$username))\" ldaptls=1\n\
+             local all d ldap ldapurl=\"ldap:///dc=x\"\n\
+             local all e ldap ldapserver=\"h1 h2\" ldapbasedn=\"dc=x\" ldapbinddn=\"cn=M\" ldapbindpasswd=pw ldapsearchattribute=cn ldapscheme=ldaps ldapport=636abc\n\
+             local all f ldap ldapserver=h ldapprefix=p ldapbasedn=dc=x\n\
+             local all g ldap ldapserver=h\n\
+             local all h ldap ldapbasedn=dc=x ldapsearchattribute=a ldapsearchfilter=(a=b)\n\
+             local all i ldap ldapserver=h ldapport=abc ldapbasedn=x\n\
+             local all j ldap ldapscheme=foo ldapbasedn=x\n\
+             local all k ldap ldapurl=http://x/\n\
+             local all l ldap ldapurl=\"ldapi:///x\"\n\
+             local all m ldap ldapurl=\"ldap://h:99999/\"\n\
+             local all n ldap ldapurl=\"ldap://h/x?a?bogus\"\n\
+             local all o trust ldapserver=h\n\
+             local all p ldap ldapurl=\"ldap://h/x?a?sub?(f)?ext,!crit\" ldapbasedn=dc=y\n\
+             local all q ldap ldapurl=\"ldap://h/x?a?sub?(f)?a?b\"\n\
+             local all r ldap ldapurl=\"ldap://[::1]:389/dc=x\"\n\
+             local all s ldap ldapurl=\"LDAP://H/dc=x?A,B?BASE\"\n\
+             local all t ldap ldapurl=\"ldap://h/%64c=x?ui%64\"\n\
+             local all u ldap ldaptls=0 ldapport=-5 ldapbasedn=x\n\
+             host all v 127.0.0.1/32 ldap ldapurl=\"ldap://h\" ldapprefix=x\n\
+             local all w ldap ldapurl=\"ldap://h/x??sub?\"\n\
+             local all x ldap ldapurl=\"<ldap://h/dc=x>\"\n\
+             local all y ldap ldapurl=\"ldap://h:/x\"\n\
+             local all z ldap ldapurl=\"ldaps://h/dc=x?uid?one\"\n\
+             local all z ldap ldapurl=\"ldap://h/dc=x??subordinate?(uid=a)\"\n\
+             local all z ldap ldapport=1 ldapurl=\"ldap://h/dc=x??base?(uid=a)\"\n\
+             local all z ldap ldapurl=\"ldap://h/dc=x??one?(uid=a)\" ldaptls=1\n",
+        )
+        .unwrap();
+        outs.push(s.psql(&[
+            "-At",
+            "-c",
+            "select line_number, auth_method, options, error from pg_hba_file_rules",
+        ]));
+    }
+    assert!(outs[0].contains("ldapscope=3"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P9-3: copies the test certificates (crates/server/tests/certs) into
 /// `s`'s data folder (keys 0600, git doesn't keep modes) and appends `conf`
 /// to its postgresql.conf.
