@@ -197,8 +197,32 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
     option \"%s\" is only valid for authentication methods gssapi and
     sspi" as on stock.
   - `pam` and `bsd` (no PAM/BSD auth library binding).
-  - `ldap` (P9-16, not yet: needs an LDAP client; the `ldap*` options give
-    the "only valid for authentication methods ldap" error).
+- **`ldap`** (P9-16b): our own LDAPv3 client (`crates/server/src/auth/ldap.rs`,
+  no libldap): simple bind, search, StartTLS, unbind; filters parsed as
+  OpenLDAP does. Post-quantum: an `ldap` line on anything but `hostssl`
+  ("LDAP authentication without TLS in ...": the client sends the
+  password in the clear) and one without `ldapscheme=ldaps`/`ldaptls=1`
+  ("LDAP server connection without TLS (ldaps or ldaptls) in ...": we send
+  it on to the LDAP server in the clear) are startup-check items, like a
+  cleartext `password` line. TLS to the LDAP server is rustls with the
+  hybrid ML-KEM groups and TLS 1.3 only (classical groups and TLS 1.2 too
+  with `ferrogres.allow_classical_crypto`), so an LDAP server whose TLS
+  library lacks ML-KEM can't be reached over TLS. Of libldap's settings
+  only the `LDAPTLS_REQCERT` (`never`/`allow` = no certificate check, else
+  `demand`) and `LDAPTLS_CACERT` environment variables are read
+  (no ldap.conf/.ldaprc; without `LDAPTLS_CACERT` the system CA bundle
+  /etc/ssl/cert.pem or its Linux equivalents); with no certificate check
+  the handshake signature isn't checked either. Every connect, read and
+  write gives up after `authentication_timeout` (libldap: no timeout).
+  Without `ldapserver`, the `_ldap._tcp.<domain>` SRV records come from a
+  UDP query to the nameservers of /etc/resolv.conf (no TCP fallback,
+  same-priority records heavier first instead of RFC 2782's random
+  weighting), and a base DN that isn't valid DN syntax isn't refused
+  ("could not extract domain name from ldapbasedn" never appears).
+  `ldapurl` parses as the reference build's libldap 2.4 (macOS): a port
+  out of 1..65535 is accepted (and then reaches no server); OpenLDAP 2.5+
+  refuses it. The `ldap_password_hook` (src/test/modules/ldap_password_func)
+  isn't there: C modules can't load (TAP `ldap_password_func` skipped).
 - **`ident`** (P9-16) asks the client host's port 113 without first
   binding to the address the client connected to (the kernel picks the
   source address; differs only when the server listens on an IP alias).

@@ -824,6 +824,114 @@ fn dn2domain(dn: &str) -> Option<String> {
     (!dom.is_empty()).then(|| dom.join("."))
 }
 
+/// `ldap_domain2hostlist`: the `_ldap._tcp.<domain>` SRV records (host,
+/// port) by priority, asking the nameservers of /etc/resolv.conf.
+// ponytail: UDP only (a truncated answer is used as far as it goes), no
+// RFC 2782 random weighting (heavier first); enough for a fallback that
+// names no server.
+fn srv_hosts(domain: &str, timeout: Duration) -> Option<Vec<(String, u16)>> {
+    let conf = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u16);
+    let q = dns_query(&format!("_ldap._tcp.{domain}"), id)?;
+    for ns in conf
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+    {
+        let Ok(ip) = ns.trim().parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let any = if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let Ok(sock) = std::net::UdpSocket::bind(any) else {
+            continue;
+        };
+        let _ = sock.set_read_timeout(Some(timeout));
+        if sock.send_to(&q, (ip, 53)).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if from.ip() == ip
+                && let Some(h) = parse_srv(&buf[..n], id)
+            {
+                return (!h.is_empty()).then_some(h);
+            }
+        }
+    }
+    None
+}
+
+/// A DNS query (recursion desired) for `name`'s SRV records.
+fn dns_query(name: &str, id: u16) -> Option<Vec<u8>> {
+    let mut q = id.to_be_bytes().to_vec();
+    q.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for l in name.split('.').filter(|l| !l.is_empty()) {
+        if l.len() > 63 {
+            return None;
+        }
+        q.push(l.len() as u8);
+        q.extend_from_slice(l.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 33, 0, 1]);
+    Some(q)
+}
+
+/// A (possibly compressed) domain name at `pos`; `pos` moves past it.
+fn dns_name(b: &[u8], pos: &mut usize) -> Option<String> {
+    let (mut at, mut out, mut jumped) = (*pos, Vec::new(), false);
+    for _ in 0..128 {
+        let len = *b.get(at)? as usize;
+        if len & 0xc0 == 0xc0 {
+            let to = ((len & 0x3f) << 8) | *b.get(at + 1)? as usize;
+            if !jumped {
+                *pos = at + 2;
+            }
+            (at, jumped) = (to, true);
+        } else if len == 0 {
+            if !jumped {
+                *pos = at + 1;
+            }
+            return Some(out.join("."));
+        } else {
+            out.push(String::from_utf8_lossy(b.get(at + 1..at + 1 + len)?).into_owned());
+            at += 1 + len;
+        }
+    }
+    None
+}
+
+/// The SRV answers of a DNS response to query `id`, best first.
+fn parse_srv(b: &[u8], id: u16) -> Option<Vec<(String, u16)>> {
+    let u16_at = |i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]));
+    if u16_at(0)? != id || b.get(2)? & 0x80 == 0 || b.get(3)? & 0x0f != 0 {
+        return None;
+    }
+    let mut pos = 12;
+    for _ in 0..u16_at(4)? {
+        dns_name(b, &mut pos)?;
+        pos += 4;
+    }
+    let mut srv = Vec::new();
+    for _ in 0..u16_at(6)? {
+        dns_name(b, &mut pos)?;
+        let (ty, rdlen) = (u16_at(pos)?, u16_at(pos + 8)? as usize);
+        let rd = pos + 10;
+        b.get(rd..rd + rdlen)?;
+        if ty == 33 && rdlen >= 7 {
+            let mut t = rd + 6;
+            let target = dns_name(b, &mut t)?;
+            // "." = no service there
+            if !target.is_empty() {
+                srv.push((u16_at(rd)?, u16_at(rd + 2)?, target, u16_at(rd + 4)?));
+            }
+        }
+        pos = rd + rdlen;
+    }
+    srv.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    Some(srv.into_iter().map(|(_, _, h, p)| (h, p)).collect())
+}
+
 fn log(id: &'static str, a: Vec<errors::Arg>) -> PgError {
     PgError::new(
         errors::Severity::Log,
@@ -867,18 +975,19 @@ pub fn authenticate(
     };
     // InitializeLDAPConnection: the URI list
     let hosts: Vec<(String, u16)> = if server_name.is_empty() {
-        let Some(domain) = o.basedn.as_deref().and_then(dn2domain) else {
-            return Err(log(
-                "could not extract domain name from ldapbasedn",
-                args![],
-            ));
-        };
-        // ponytail: no DNS SRV lookup (ldap_domain2hostlist); DEVIATIONS.md
-        return Err(log(
-            "LDAP authentication could not find DNS SRV records for \"%s\"",
-            args![domain],
-        )
-        .hint("Set an LDAP server name explicitly.", args![]));
+        // ponytail: the base DN isn't checked for DN syntax, so stock's
+        // "could not extract domain name from ldapbasedn" never comes
+        let domain = o.basedn.as_deref().and_then(dn2domain);
+        match domain.as_deref().and_then(|d| srv_hosts(d, timeout)) {
+            Some(h) => h,
+            None => {
+                return Err(log(
+                    "LDAP authentication could not find DNS SRV records for \"%s\"",
+                    args![domain.unwrap_or_else(|| "(null)".into())],
+                )
+                .hint("Set an LDAP server name explicitly.", args![]));
+            }
+        }
     } else {
         server_name
             .split(' ')
@@ -1087,6 +1196,11 @@ mod tests {
                 b[i] = rnd() as u8;
             }
             let _ = Client::result(&b);
+            let id = u16::from_be_bytes([
+                b.first().copied().unwrap_or(0),
+                b.get(1).copied().unwrap_or(0),
+            ]);
+            let _ = parse_srv(&b, id);
             let mut r = Reader(&b);
             while let Some((_, c)) = r.next() {
                 let _ = ber::to_int(c);
@@ -1095,6 +1209,39 @@ mod tests {
             }
             let _ = ber::read_element(&mut &b[..], 1 << 16);
         }
+    }
+
+    #[test]
+    fn srv_answers() {
+        let mut r = dns_query("_ldap._tcp.x.y", 7).unwrap();
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 2; // two answers
+        let x_y = 12 + 6 + 5; // "x.y" inside the question's name
+        for (prio, port, target) in [
+            (10u16, 389u16, &b"\x01b\x01x\x01y\x00"[..]),
+            (0, 636, &[1, b'a', 0xc0, x_y as u8][..]),
+        ] {
+            r.extend_from_slice(&[0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 0]);
+            r.extend_from_slice(&(6 + target.len() as u16).to_be_bytes());
+            for v in [prio, 0, port] {
+                r.extend_from_slice(&v.to_be_bytes());
+            }
+            r.extend_from_slice(target);
+        }
+        assert_eq!(
+            parse_srv(&r, 7).unwrap(),
+            [("a.x.y".to_string(), 636), ("b.x.y".to_string(), 389)]
+        );
+        assert_eq!(parse_srv(&r, 8), None);
+        assert_eq!(parse_srv(&r[..r.len() - 1], 7), None);
+        // a pointer loop
+        let mut l = r.clone();
+        let n = l.len();
+        l[n - 2] = 0xc0;
+        l[n - 1] = (n - 2) as u8;
+        assert_eq!(parse_srv(&l, 7), None);
+        assert_eq!(dns_query(&"a".repeat(64), 1), None);
     }
 
     #[test]
