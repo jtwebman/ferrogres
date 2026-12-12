@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P0-14 (flaky stock tests).
+- In flight: P0-14 (flaky stock tests), P1-376 (missing admin builtins).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3492,7 +3492,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a soak (reconnect loop with distinct search paths + temp tables, 1h) shows flat RSS; crashtest --soak reports it.
 
 ### P1-376 admin/monitoring builtins (~80 missing)
-- status: todo
+- status: doing (p1-376)
 - deps: none
 - owns: crates/query/src/exec (sysviewfuncs, statfuncs, aclfuncs), crates/types
 - do: (2026-12-10 audit) static scan of pg_proc.dat: ~80 SQL-callable functions missing outside replication/backup (P9 tasks): pg_is_in_recovery, pg_postmaster_start_time, pg_conf_load_time, pg_reload_conf, pg_current_wal_insert_lsn/_flush_lsn, pg_switch_wal, pg_create_restore_point, inet_client_addr/port, inet_server_addr/port, current_query, pg_client_encoding, pg_get_keywords, has_tablespace_privilege (6), has_parameter_privilege (3), pg_get_loaded_modules, to_ascii (3), length(bytea,name), oidvectortypes, pg_get_replica_identity_index, pg_get_wal_resource_managers, pg_ls_logdir/replslotdir, pg_stat_get_backend_client_addr/_port/_subxact, pg_stat_get_autovacuum_scores, numrange_subdiff, pg_import_system_collations, pg_database_collation_actual_version, icu_unicode_version; pg_show_all_file_settings returns no rows. Monitoring tools (Patroni, pgAdmin, exporters) call pg_is_in_recovery/pg_postmaster_start_time every poll.
