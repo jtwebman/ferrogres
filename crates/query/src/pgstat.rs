@@ -367,6 +367,8 @@ pub struct Backend {
     pub aux: &'static str,
     /// TLS in use (`PgBackendSSLStatus`).
     pub ssl: Option<SslStatus>,
+    /// What it waits on (`wait_event_info`), shared with the process.
+    pub wait: storage::wait_event::WaitSlot,
 }
 
 /// `PgBackendSSLStatus`: what pg_stat_ssl shows of a TLS connection.
@@ -550,6 +552,12 @@ impl StatsHub {
     /// `pgstat_bestart` / `pgstat_report_activity`.
     pub fn set_backend(&self, pid: i32, f: impl FnOnce(&mut Backend)) {
         f(self.backends.lock().unwrap().entry(pid).or_default());
+    }
+
+    /// Process `pid`'s wait event slot, for a process without a session
+    /// cluster handle (an auxiliary process's `my_wait_event_info`).
+    pub fn wait_slot(&self, pid: i32) -> storage::wait_event::WaitSlot {
+        (self.backends.lock().unwrap().entry(pid).or_default().wait).clone()
     }
 
     /// The session ended (`pgstat_beshutdown_hook`).

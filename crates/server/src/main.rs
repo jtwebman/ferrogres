@@ -1612,11 +1612,15 @@ fn checkpointer(shared: &Shared) {
     let log = |e: &PgError| log_cx.log(e);
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
+    let wait = shared.stats.wait_slot(pid);
     let mut last = Instant::now();
     // the last archive_timeout switch: when, and the insert LSN after it
     let mut switched = (Instant::now(), 0);
     loop {
-        thread::sleep(Duration::from_secs(1));
+        {
+            let _w = wait.start(storage::wait_event::CHECKPOINTER_MAIN);
+            thread::sleep(Duration::from_secs(1));
+        }
         // a reload can change it
         let every = Duration::from_secs(shared.guc().int("checkpoint_timeout").max(1) as u64);
         let cluster = shared.cluster();
@@ -1680,9 +1684,13 @@ fn walwriter(shared: &Shared) {
     let log_cx = elog::Log::new(shared.logger.clone(), "walwriter");
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "walwriter");
+    let wait = shared.stats.wait_slot(pid);
     loop {
         let delay = shared.guc().int("wal_writer_delay").max(1) as u64;
-        thread::sleep(Duration::from_millis(delay));
+        {
+            let _w = wait.start(storage::wait_event::WAL_WRITER_MAIN);
+            thread::sleep(Duration::from_millis(delay));
+        }
         // (held during a checkpoint, which mustn't hold us up)
         if shared.checkpointing.try_lock().is_ok_and(|s| *s) {
             return; // shut down: the shutdown checkpoint flushed it all

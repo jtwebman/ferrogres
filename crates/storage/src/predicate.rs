@@ -818,6 +818,7 @@ impl Transaction {
             // GetSafeSnapshot: wait until every concurrent writer ended, or
             // one made us unsafe.
             let w = self.lock_wait.borrow().clone();
+            let _w = c.io.wait.start(crate::wait_event::SAFE_SNAPSHOT);
             if let Some(f) = &w.before_wait {
                 drop(st);
                 f();

@@ -39,6 +39,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use storage::Cluster;
+use storage::wait_event::{self, WaitEvent, WaitSlot};
 use storage::xlog::Lsn;
 use wire::{BackendMessage as B, FieldDescription, FrontendMessage as F};
 
@@ -135,6 +136,8 @@ pub(crate) struct Sender {
     /// CREATE_REPLICATION_SLOT's exported snapshot until the next command:
     /// the transaction holding its xmin and its file.
     export: Option<(storage::Transaction, String)>,
+    /// Its wait event (a database walsender's is its session's).
+    wait: WaitSlot,
 }
 
 impl Sender {
@@ -225,6 +228,7 @@ pub(crate) fn run<S: Read + Write>(
         flags: None,
         dbname: None,
         export: None,
+        wait: WaitSlot::default(),
     };
     if shared.shutting_down.load(Ordering::SeqCst)
         || s.cluster.walsnds.stop.load(Ordering::SeqCst) > 0
@@ -245,6 +249,7 @@ pub(crate) fn run<S: Read + Write>(
         b.state_change = now;
         b.client = client.map(|a| (a.ip().to_string(), a.port() as i32));
         b.aux = "walsender";
+        b.wait = s.wait.clone();
     });
     for (name, value) in s.guc.begin_reporting() {
         c.send(B::ParameterStatus {
@@ -305,6 +310,7 @@ pub(crate) fn db_sender(
         flags: Some(sess.flags.clone()),
         dbname: Some(dbname.to_string()),
         export: None,
+        wait: sess.wait.clone(),
     }))
 }
 
@@ -346,11 +352,13 @@ fn terminating() -> PgError {
     )
 }
 
-/// Waits for a client message or the latch; `false`: the latch.
-fn wait<S: Read + Write>(c: &Conn<S>, s: &Sender, ms: i32) -> io::Result<bool> {
+/// Waits for a client message or the latch, showing wait event `ev`;
+/// `false`: the latch.
+fn wait<S: Read + Write>(c: &Conn<S>, s: &Sender, ms: i32, ev: WaitEvent) -> io::Result<bool> {
     if !c.r.buffer().is_empty() {
         return Ok(true);
     }
+    let _w = (ms != 0).then(|| s.wait.start(ev));
     let (msg, woken) = crate::signals::wait_readable(c.fd, s.wake_rx.as_raw_fd(), ms)?;
     if woken {
         let mut b = [0; 64];
@@ -379,7 +387,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, s: &mut Sender) -> io::Result<
                     "terminating connection due to administrator command"
                 ));
             }
-            if wait(c, s, -1)? {
+            if wait(c, s, -1, wait_event::CLIENT_READ)? {
                 break;
             }
         }
@@ -1446,7 +1454,7 @@ fn stream_loop<S: Read + Write>(
                     };
                 sleep = ((at - now()) / 1000).clamp(0, 10_000);
             }
-            wait(c, s, sleep as i32).map_err(io_err)?;
+            wait(c, s, sleep as i32, wait_event::WAL_SENDER_MAIN).map_err(io_err)?;
         }
     }
 }
@@ -1573,7 +1581,7 @@ fn process_replies<S: Read + Write>(
     };
     while !st.done_receiving {
         // (macOS poll reports a descriptor listed twice only once)
-        if !wait(c, s, 0).map_err(io_err)? {
+        if !wait(c, s, 0, wait_event::CLIENT_READ).map_err(io_err)? {
             break;
         }
         // a closed socket reads as EOF (also a terminate's wakeup)

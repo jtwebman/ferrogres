@@ -316,9 +316,13 @@ impl Cluster {
         let Some((true, wait)) = commit else {
             return Ok(end);
         };
+        use crate::wait_event as we;
         if wait.delay_us > 0 && self.transam.lock().running.len() > wait.siblings as usize {
+            let _w = self.io.wait.start(we::COMMIT_DELAY);
             std::thread::sleep(std::time::Duration::from_micros(wait.delay_us as u64));
         }
+        // ponytail: the write and the fsync both show as WalSync
+        let _w = self.io.wait.start(we::WAL_SYNC);
         self.buffers
             .with_wal(false, |w, smgr| w.flush_to(smgr, end))?;
         Ok(end)
@@ -2466,7 +2470,10 @@ impl Transaction {
             (w.sync_rep_interrupt.clone(), w.notice.clone())
         };
         let check = || interrupted.as_ref().and_then(|f| f());
-        let warning = match self.cluster.syncrep.wait(lsn, mode, &check) {
+        let w = self.cluster.io.wait.start(crate::wait_event::SYNC_REP);
+        let waited = self.cluster.syncrep.wait(lsn, mode, &check);
+        drop(w);
+        let warning = match waited {
             Waited::Done => return,
             Waited::Canceled => errors::report!(
                 Warning,

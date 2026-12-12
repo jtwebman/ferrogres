@@ -77,11 +77,13 @@ pub fn launcher(shared: Arc<Shared>) {
     let g = &shared.guc();
     // with autovacuum off stock starts a launcher only for wraparound,
     // which exits after starting one worker; ours stays, unlisted
+    let mut wait = storage::wait_event::WaitSlot::default();
     if active(g) {
         let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
         shared
             .stats
             .set_backend(pid, |b| b.aux = "autovacuum launcher");
+        wait = shared.stats.wait_slot(pid);
     }
     // when each database last got a worker (`adl_next_worker` - naptime)
     let mut started: HashMap<Oid, Instant> = HashMap::new();
@@ -104,6 +106,7 @@ pub fn launcher(shared: Arc<Shared>) {
             if shared.reloads.load(Ordering::SeqCst) != seen {
                 continue 'round;
             }
+            let _w = wait.start(storage::wait_event::AUTOVACUUM_MAIN);
             thread::sleep(MIN_SLEEP.min(until.saturating_duration_since(Instant::now())));
         }
         // stock starts the launcher only after recovery (PM_RUN)
@@ -501,6 +504,9 @@ fn worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, template: bool)
         flags.clone(),
     );
     sess.query.autovacuum = true;
+    shared
+        .stats
+        .set_backend(pid, |b| b.wait = sess.wait.clone());
     sess.log.with(|c| {
         c.backend = "autovacuum worker";
         c.pid = pid;

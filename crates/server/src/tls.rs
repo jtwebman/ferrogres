@@ -7,6 +7,7 @@
 //! DEVIATIONS.md.
 use errors::{PgError, report, sqlstate};
 use guc::Guc;
+use storage::wait_event::{self, WaitSlot};
 
 /// How a `ssl_groups` name counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,25 +152,32 @@ mod none {
 
     pub struct Stream<S> {
         pub sock: S,
+        pub wait: WaitSlot,
     }
 
     impl<S> Stream<S> {
         pub fn new(sock: S) -> Stream<S> {
-            Stream { sock }
+            Stream {
+                sock,
+                wait: WaitSlot::default(),
+            }
         }
     }
 
     impl<S: Read> Read for Stream<S> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let _w = self.wait.start(wait_event::CLIENT_READ);
             self.sock.read(buf)
         }
     }
 
     impl<S: Write> Write for Stream<S> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _w = self.wait.start(wait_event::CLIENT_WRITE);
             self.sock.write(buf)
         }
         fn flush(&mut self) -> io::Result<()> {
+            let _w = self.wait.start(wait_event::CLIENT_WRITE);
             self.sock.flush()
         }
     }
@@ -974,16 +982,24 @@ mod imp {
     pub struct Stream<S> {
         pub sock: S,
         tls: Option<Conn>,
+        /// The session's wait event: ClientRead / ClientWrite while in a
+        /// socket call (be-secure.c secure_read / secure_write).
+        pub wait: WaitSlot,
     }
 
     impl<S> Stream<S> {
         pub fn new(sock: S) -> Stream<S> {
-            Stream { sock, tls: None }
+            Stream {
+                sock,
+                tls: None,
+                wait: WaitSlot::default(),
+            }
         }
     }
 
     impl<S: Read + Write> Read for Stream<S> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let _w = self.wait.start(wait_event::CLIENT_READ);
             match &self.tls {
                 None => self.sock.read(buf),
                 Some(t) => rustls::Stream::new(&mut *t.borrow_mut(), &mut self.sock).read(buf),
@@ -993,12 +1009,14 @@ mod imp {
 
     impl<S: Read + Write> Write for Stream<S> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _w = self.wait.start(wait_event::CLIENT_WRITE);
             match &self.tls {
                 None => self.sock.write(buf),
                 Some(t) => rustls::Stream::new(&mut *t.borrow_mut(), &mut self.sock).write(buf),
             }
         }
         fn flush(&mut self) -> io::Result<()> {
+            let _w = self.wait.start(wait_event::CLIENT_WRITE);
             match &self.tls {
                 None => self.sock.flush(),
                 Some(t) => rustls::Stream::new(&mut *t.borrow_mut(), &mut self.sock).flush(),

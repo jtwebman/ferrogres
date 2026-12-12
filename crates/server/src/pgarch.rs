@@ -34,11 +34,15 @@ pub fn mode(g: &guc::Guc) -> u8 {
 pub fn archiver(shared: Arc<Shared>, data_dir: &Path) {
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "archiver");
+    let wait = shared.stats.wait_slot(pid);
     let smgr = Smgr::new(data_dir);
     // (when, reloads, ready files) of the last give-up
     let mut gave_up: Option<(Instant, u64, usize)> = None;
     loop {
-        thread::sleep(Duration::from_secs(1));
+        {
+            let _w = wait.start(storage::wait_event::ARCHIVER_MAIN);
+            thread::sleep(Duration::from_secs(1));
+        }
         if *shared.checkpointing.lock().unwrap() {
             return; // shut down: the main thread ran the last pass
         }

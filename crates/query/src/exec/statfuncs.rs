@@ -257,6 +257,9 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
                 continue;
             }
             r[17] = t(b.aux);
+            if let Some((ty, ev)) = b.wait.get().map(storage::wait_event::WaitEvent::names) {
+                (r[6], r[7]) = (t(ty), t(ev));
+            }
             // an autovacuum worker: its database and what it runs
             if b.db != 0 {
                 r[0] = Some(Datum::from_oid(b.db));
@@ -285,9 +288,9 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             r[3] = t(&b.application_name);
             r[4] = t(b.state);
             r[5] = t(&b.query);
-            if b.state != "active" {
-                r[6] = t("Client");
-                r[7] = t("ClientRead");
+            // matches src/backend/utils/adt/pgstatfuncs.c pg_stat_get_activity
+            if let Some((ty, ev)) = b.wait.get().map(storage::wait_event::WaitEvent::names) {
+                (r[6], r[7]) = (t(ty), t(ev));
             }
             r[8] = ts(b.xact_start);
             r[9] = ts(b.query_start);
@@ -780,6 +783,18 @@ fn backend_field(
     Ok(backend_by_id(cx, a)?.and_then(|(_, b)| f(&b, has_pgstat_permissions(cx, b.user))))
 }
 
+/// `pg_stat_get_backend_wait_event_type` / `_wait_event` (`name`).
+// matches src/backend/utils/adt/pgstatfuncs.c pg_stat_get_backend_wait_event_type
+fn backend_wait(cx: &FnCx, a: &[Option<Datum>], name: bool) -> Result<Option<Datum>> {
+    Ok(match backend_by_id(cx, a)? {
+        None => txt("<backend information not available>"),
+        Some((_, b)) if !has_pgstat_permissions(cx, b.user) => txt("<insufficient privilege>"),
+        Some((_, b)) => (b.wait.get())
+            .map(storage::wait_event::WaitEvent::names)
+            .and_then(|(ty, ev)| txt(if name { ev } else { ty })),
+    })
+}
+
 /// The calling session's own status entry (`MyProcPort` data).
 fn own_backend(cx: &FnCx) -> Result<Option<Backend>> {
     let env = cx.env()?;
@@ -1174,9 +1189,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "inet_client_port" => Scalar(|cx, _| inet_endpoint(cx, false, true)),
         "inet_server_addr" => Scalar(|cx, _| inet_endpoint(cx, true, false)),
         "inet_server_port" => Scalar(|cx, _| inet_endpoint(cx, true, true)),
-        "pg_stat_get_backend_wait_event_type" | "pg_stat_get_backend_wait_event" => {
-            Scalar(|_, _| Ok(None))
-        }
+        "pg_stat_get_backend_wait_event_type" => Scalar(|cx, a| backend_wait(cx, a, false)),
+        "pg_stat_get_backend_wait_event" => Scalar(|cx, a| backend_wait(cx, a, true)),
         "pg_stat_reset_shared" => Scalar(reset_shared),
         "pg_stat_reset_slru" => Scalar(reset_slru),
         "pg_stat_reset_backend_stats" => Scalar(reset_backend),
