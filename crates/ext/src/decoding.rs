@@ -16,6 +16,13 @@
 //! (the transaction's first change for `begin`, the change's LSN, the end
 //! of the commit record for `commit`).
 //!
+//! A plugin that sets [`Options::streaming`] may get a big transaction
+//! before it ends (`logical_decoding_work_mem`): blocks of its changes
+//! between `stream_start` and `stream_stop` (`stream_change`,
+//! `stream_truncate`, `stream_message`), then `stream_commit` (after a
+//! last block) or `stream_abort`, also for each of its subtransactions
+//! that rolled back after being streamed.
+//!
 //! Values come as the catalogs were when the change was made (dropped
 //! columns included, flagged); type output and names go through the
 //! [`crate::Cx`] as usual.
@@ -29,6 +36,9 @@ pub struct Options {
     pub binary: bool,
     /// `receive_rewrites`: changes to a table rewrite's transient heap too.
     pub receive_rewrites: bool,
+    /// `ctx->streaming`: in-progress transactions are streamed (the
+    /// `stream_*` callbacks).
+    pub streaming: bool,
 }
 
 /// A column of a [`Relation`] (`pg_attribute`).
@@ -220,6 +230,79 @@ pub trait Decoder {
     }
     /// `commit_cb`.
     fn commit(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn, commit_lsn: u64) -> Result<()>;
+    /// `stream_start_cb`: a block of the in-progress `txn` follows.
+    fn stream_start(&mut self, _cx: &dyn Cx, _out: &mut Writer, _txn: &Txn) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_stop_cb`: the block ends.
+    fn stream_stop(&mut self, _cx: &dyn Cx, _out: &mut Writer, _txn: &Txn) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_abort_cb`: streamed (sub)transaction `xid` of `txn`
+    /// (`txn.xid` itself: the whole transaction) rolled back at
+    /// `abort_lsn`, at `abort_time`.
+    fn stream_abort(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _xid: u32,
+        _abort_lsn: u64,
+        _abort_time: i64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_commit_cb`: the streamed `txn` committed.
+    fn stream_commit(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _commit_lsn: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_change_cb`: a change of (sub)transaction `xid` of `txn`.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_change(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _xid: u32,
+        _rel: &Relation,
+        _change: &Change,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_truncate_cb`: a TRUNCATE of (sub)transaction `xid`.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_truncate(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _xid: u32,
+        _rels: &[Relation],
+        _cascade: bool,
+        _restart_seqs: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_message_cb`: a transactional message in a streamed block.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_message(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _lsn: u64,
+        _transactional: bool,
+        _prefix: &str,
+        _content: &[u8],
+    ) -> Result<()> {
+        Ok(())
+    }
     /// `shutdown_cb`.
     fn shutdown(&mut self, _cx: &dyn Cx) {}
 }

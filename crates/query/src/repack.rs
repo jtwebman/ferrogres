@@ -340,7 +340,7 @@ impl Concurrent {
                 match ev {
                     Event::Commit(txn) => apply(self, &txn)?,
                     Event::Consistent(_) => consistent = true,
-                    Event::Message { .. } => {}
+                    Event::Message { .. } | Event::Stream(_) | Event::StreamAbort { .. } => {}
                 }
             }
             if until_consistent && consistent {

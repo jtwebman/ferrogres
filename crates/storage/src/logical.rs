@@ -18,8 +18,13 @@
 //! segment, like `ReorderBufferSerializeTXN`), read back a block at a time
 //! at its commit ([`Txn::changes`]) and removed when it is done.
 //!
-//! ponytail: no
-//! streaming of in-progress transactions, no two-phase decoding (a
+//! When the output plugin can stream (`ctx->streaming`), the largest
+//! top-level transaction goes to it instead, in progress
+//! (`ReorderBufferStreamTXN`: [`Event::Stream`] blocks, then
+//! [`Event::StreamAbort`] or a streamed [`Event::Commit`]). Subtransactions
+//! are tied to their top-level transaction by `XLOG_XACT_ASSIGNMENT`.
+//!
+//! ponytail: no two-phase decoding (a
 //! prepared transaction is decoded at COMMIT PREPARED), no catalog rewrite
 //! mappings (VACUUM FULL of a catalog while decoding); a change's catalog
 //! snapshot is right about other transactions' commits but its `xmin` is
@@ -166,6 +171,8 @@ pub enum Change {
 #[derive(Debug, Clone)]
 pub struct Queued {
     pub lsn: Lsn,
+    /// The (sub)transaction that made it.
+    pub xid: TransactionId,
     pub change: Change,
     pub seq: u64,
     pub cat_seq: u64,
@@ -201,6 +208,14 @@ pub struct Txn {
     spilled: Vec<SpillFiles>,
     /// Found aborted while over the memory limit: changes dropped.
     aborted: bool,
+    /// Sent to the plugin in progress (`RBTXN_IS_STREAMED`). In an
+    /// [`Event::Stream`]: before this block.
+    pub streamed: bool,
+    /// A top-level transaction (with its subtransactions') with a change
+    /// the plugin gets (`RBTXN_HAS_STREAMABLE_CHANGE`), or with TOAST
+    /// chunks whose row hasn't come yet (`RBTXN_HAS_PARTIAL_CHANGE`).
+    streamable: bool,
+    partial: bool,
 }
 
 impl Txn {
@@ -482,7 +497,7 @@ impl Queued {
             Change::Update { old, new, .. } => len(old) + len(new),
             Change::Delete { old, .. } => len(old),
             Change::Truncate { relids, .. } => 4 * relids.len(),
-            Change::Message { prefix, content } => prefix.len() + 1 + content.len(),
+            Change::Message { prefix, content } => prefix.len() + 1 + content.len() + 16,
             Change::CommandId(_) => 0,
         }
     }
@@ -490,6 +505,7 @@ impl Queued {
     /// `ReorderBufferSerializeChange`.
     fn encode(&self, b: &mut Vec<u8>) {
         b.u64(self.lsn)
+            .u32(self.xid)
             .u64(self.seq)
             .u64(self.cat_seq)
             .u32(self.xmin);
@@ -538,7 +554,8 @@ impl Queued {
     /// `ReorderBufferRestoreChange`.
     fn decode(b: &[u8]) -> Option<Queued> {
         let mut g = Get(b, 0);
-        let (lsn, seq, cat_seq, xmin) = (g.u64()?, g.u64()?, g.u64()?, g.u32()?);
+        let (lsn, xid) = (g.u64()?, g.u32()?);
+        let (seq, cat_seq, xmin) = (g.u64()?, g.u64()?, g.u32()?);
         let change = match g.u8()? {
             0 => Change::Insert {
                 rel: g.rel()?,
@@ -572,6 +589,7 @@ impl Queued {
         };
         Some(Queued {
             lsn,
+            xid,
             change,
             seq,
             cat_seq,
@@ -610,6 +628,9 @@ pub struct Stats {
     pub mem_exceeded_count: i64,
     pub total_txns: i64,
     pub total_bytes: i64,
+    pub stream_txns: i64,
+    pub stream_count: i64,
+    pub stream_bytes: i64,
 }
 
 /// What [`Decoder::process`] found.
@@ -617,6 +638,18 @@ pub struct Stats {
 pub enum Event {
     /// A transaction to hand to the output plugin.
     Commit(Box<Txn>),
+    /// The changes so far of an in-progress transaction (and its
+    /// subtransactions'), to stream (`ReorderBufferStreamTXN`); its
+    /// `streamed` says whether blocks went before.
+    Stream(Box<Txn>),
+    /// A streamed (sub)transaction `xid` of top-level `top` aborted
+    /// (`stream_abort_cb`) at `lsn` (the end of its abort record).
+    StreamAbort {
+        top: TransactionId,
+        xid: TransactionId,
+        lsn: Lsn,
+        time: i64,
+    },
     /// A non-transactional message.
     Message {
         lsn: Lsn,
@@ -720,6 +753,15 @@ pub struct Decoder {
     /// Only these relation files' changes are kept (REPACK (CONCURRENTLY):
     /// the table and its TOAST table, `change_useless_for_repack`).
     pub only: Option<Vec<Oid>>,
+    /// Subtransactions' top-level transactions (`ReorderBufferAssignChild`).
+    top_of: HashMap<TransactionId, TransactionId>,
+    /// The plugin streams in-progress transactions (`ctx->streaming`).
+    pub streaming: bool,
+    /// Nothing is streamed from records before this
+    /// (`SnapBuildXactNeedsSkip`: `start_decoding_at`).
+    pub stream_from: Lsn,
+    /// `debug_logical_replication_streaming = immediate`.
+    pub immediate: bool,
 }
 
 /// `DecodeXLogTuple`: `xl_heap_header` + data to a whole heap tuple.
@@ -875,22 +917,80 @@ impl Decoder {
         self.builder.state != 0 && xid != 0 && !precedes(xid, self.builder.horizon)
     }
 
-    fn queue(&mut self, xid: TransactionId, lsn: Lsn, change: Change) {
+    /// The top-level transaction of `xid` (itself if it is one).
+    fn top(&self, xid: TransactionId) -> TransactionId {
+        self.top_of.get(&xid).copied().unwrap_or(xid)
+    }
+
+    /// Top-level `top` and its known subtransactions with an entry.
+    fn family(&self, top: TransactionId) -> Vec<TransactionId> {
+        let mut f: Vec<TransactionId> = (self.top_of.iter())
+            .filter(|&(s, &t)| t == top && self.txns.contains_key(s))
+            .map(|(&s, _)| s)
+            .collect();
+        f.sort_unstable();
+        f.insert(0, top);
+        f
+    }
+
+    /// `ReorderBufferQueueChange` (+ `ReorderBufferProcessPartialChange`
+    /// and `ReorderBufferCheckMemoryLimit`). `toast`: 1 for a TOAST
+    /// chunk, 2 for a row that isn't the last of a multi-insert (neither
+    /// ends a run of chunks: `clear_toast_afterwards`).
+    fn queue(
+        &mut self,
+        xid: TransactionId,
+        lsn: Lsn,
+        change: Change,
+        toast: u8,
+        ev: &mut Vec<Event>,
+    ) -> Result<()> {
         if !self.wanted(xid) || self.fast_forward {
-            return;
+            return Ok(());
         }
         let b = &self.builder;
+        let streamable = !matches!(change, Change::CommandId(_));
+        let row = matches!(change, Change::Insert { .. } | Change::Update { .. });
         let q = Queued {
             lsn,
+            xid,
             change,
             seq: b.seq,
             cat_seq: b.cat_seq,
             xmin: if b.state == 2 { b.xmin } else { b.horizon },
         };
         let t = self.txn(xid, lsn);
-        if !t.aborted {
-            self.mem += t.push(q);
+        if t.aborted {
+            return Ok(());
         }
+        self.mem += t.push(q);
+        let top = self.top(xid);
+        let can_stream = self.streaming;
+        let tt = self.txn(top, lsn);
+        tt.streamable |= streamable;
+        if can_stream {
+            if toast == 1 {
+                tt.partial = true;
+            } else if row && toast == 0 {
+                tt.partial = false;
+            }
+            // a transaction held back by a partial change streams once the
+            // change is whole
+            let (partial, streamable) = (tt.partial, tt.streamable);
+            if self.can_start_streaming(lsn)
+                && !partial
+                && streamable
+                && self.txns.get(&xid).is_some_and(|t| !t.spilled.is_empty())
+            {
+                self.stream(top, ev);
+            }
+        }
+        self.check_memory(lsn, ev)
+    }
+
+    /// `ReorderBufferCanStartStreaming` for the record at `lsn`.
+    fn can_start_streaming(&self, lsn: Lsn) -> bool {
+        self.streaming && self.consistent() && lsn >= self.stream_from
     }
 
     /// `rb->size` again after transactions went away.
@@ -898,15 +998,126 @@ impl Decoder {
         self.mem = self.txns.values().map(|t| t.size).sum();
     }
 
+    /// `ReorderBufferLargestStreamableTopTXN` (ties: the oldest).
+    fn largest_streamable_top(&self) -> Option<TransactionId> {
+        let mut best: Option<(usize, Lsn, TransactionId)> = None;
+        for (&x, t) in &self.txns {
+            if self.top_of.contains_key(&x) || t.partial || !t.streamable || t.aborted {
+                continue;
+            }
+            let total: usize = self.family(x).iter().map(|f| self.txns[f].total_size).sum();
+            if total > 0
+                && best.is_none_or(|(b, l, _)| total > b || (total == b && t.first_lsn < l))
+            {
+                best = Some((total, t.first_lsn, x));
+            }
+        }
+        best.map(|b| b.2)
+    }
+
+    /// `ReorderBufferCheckAndTruncateAbortedTXN`: whether `xid` aborted
+    /// (its changes, and a top-level one's subtransactions', dropped).
+    fn check_aborted(&mut self, xid: TransactionId) -> bool {
+        if self.immediate {
+            return false;
+        }
+        let Some(sp) = &self.spill else { return false };
+        let c = &sp.cluster;
+        if c.clog.status(&c.smgr, xid).ok() != Some(crate::clog::XidStatus::Aborted) {
+            return false;
+        }
+        let fam = match self.top_of.contains_key(&xid) {
+            true => vec![xid],
+            false => self.family(xid),
+        };
+        for f in fam {
+            let t = self.txns.get_mut(&f).expect("txn");
+            self.mem -= t.size;
+            t.changes = Vec::new();
+            t.spilled.clear();
+            (t.size, t.total_size) = (0, 0);
+        }
+        self.txns.get_mut(&xid).expect("txn").aborted = true;
+        true
+    }
+
+    /// Whether `xid` is known aborted (`TransactionIdDidAbort`, for
+    /// `SetupCheckXidLive` while streaming).
+    pub fn did_abort(&self, xid: TransactionId) -> bool {
+        self.spill.as_ref().is_some_and(|sp| {
+            let c = &sp.cluster;
+            c.clog.status(&c.smgr, xid).ok() == Some(crate::clog::XidStatus::Aborted)
+        })
+    }
+
+    /// A concurrent abort found while streaming (`ReorderBufferResetTXN`):
+    /// `xid`'s later changes aren't kept.
+    pub fn mark_aborted(&mut self, xid: TransactionId) {
+        if let Some(t) = self.txns.get_mut(&xid) {
+            self.mem -= t.size;
+            t.changes = Vec::new();
+            t.spilled.clear();
+            (t.size, t.total_size, t.aborted) = (0, 0, true);
+        }
+    }
+
+    /// `ReorderBufferStreamTXN`: top-level `top`'s changes so far (its
+    /// subtransactions' merged in) leave as an [`Event::Stream`].
+    fn stream(&mut self, top: TransactionId, ev: &mut Vec<Event>) {
+        let fam = self.family(top);
+        let mut out = Txn {
+            xid: top,
+            subxids: fam[1..].to_vec(),
+            ..Default::default()
+        };
+        for &f in &fam {
+            let t = self.txns.get_mut(&f).expect("txn");
+            let had = !t.changes.is_empty() || !t.spilled.is_empty();
+            if f == top {
+                out.streamed = t.streamed;
+                out.tuplecids = t.tuplecids.clone();
+                out.first_lsn = t.first_lsn;
+            }
+            out.catalog_changes |= t.catalog_changes;
+            out.changes.append(&mut t.changes);
+            out.spilled.append(&mut t.spilled);
+            out.size += t.size;
+            out.total_size += t.total_size;
+            (t.size, t.total_size) = (0, 0);
+            // ReorderBufferMaybeMarkTXNStreamed
+            t.streamed |= f == top || had;
+        }
+        out.changes.sort_by_key(|q| q.lsn);
+        self.mem -= out.size;
+        let st = &mut self.stats;
+        st.stream_count += 1;
+        st.stream_bytes += out.total_size as i64;
+        st.stream_txns += !out.streamed as i64;
+        st.total_txns += !out.streamed as i64;
+        st.total_bytes += out.total_size as i64;
+        ev.push(Event::Stream(Box::new(out)));
+    }
+
     /// `ReorderBufferCheckMemoryLimit`: while over the limit, the largest
-    /// transaction's changes go to disk (or away, if it aborted).
-    fn check_memory(&mut self) -> Result<()> {
+    /// top-level transaction is streamed if it can be, else the largest
+    /// (sub)transaction's changes go to disk (or away, if it aborted).
+    fn check_memory(&mut self, lsn: Lsn, ev: &mut Vec<Event>) -> Result<()> {
         let Some(sp) = &self.spill else { return Ok(()) };
-        if self.mem < sp.limit {
+        let limit = sp.limit;
+        if self.mem >= limit {
+            self.stats.mem_exceeded_count += 1;
+        } else if !self.immediate {
             return Ok(());
         }
-        self.stats.mem_exceeded_count += 1;
-        while self.mem >= sp.limit {
+        while self.mem >= limit || (self.immediate && self.mem > 0) {
+            if self.can_start_streaming(lsn)
+                && let Some(top) = self.largest_streamable_top()
+            {
+                if !self.check_aborted(top) {
+                    self.stream(top, ev);
+                }
+                continue;
+            }
             // ReorderBufferLargestTXN
             let Some((&xid, _)) = (self.txns.iter())
                 .filter(|(_, t)| t.size > 0)
@@ -914,18 +1125,13 @@ impl Decoder {
             else {
                 break;
             };
-            let c = &sp.cluster;
-            // ReorderBufferCheckAndTruncateAbortedTXN
-            let aborted = c.clog.status(&c.smgr, xid).ok() == Some(crate::clog::XidStatus::Aborted);
-            let t = self.txns.get_mut(&xid).expect("txn");
-            self.mem -= t.size;
-            if aborted {
-                t.aborted = true;
-                t.changes = Vec::new();
-                t.spilled.clear();
-                t.size = 0;
+            if self.check_aborted(xid) {
                 continue;
             }
+            let sp = self.spill.as_ref().expect("spill");
+            let c = &sp.cluster;
+            let t = self.txns.get_mut(&xid).expect("txn");
+            self.mem -= t.size;
             let first = t.spilled.is_empty();
             let seg = (u32_at(&c.control.raw, 240) as u64).max(1);
             let n = serialize(&c.smgr, seg, &sp.slot, xid, t)?;
@@ -946,16 +1152,28 @@ impl Decoder {
         match r.rmid {
             xlog::RM_XACT_ID => self.xact(r, &mut ev),
             xlog::RM_STANDBY_ID if op == 0x10 => self.running_xacts(r, &mut ev),
-            xlog::RM_HEAP_ID if !self.fast_forward => self.heap(r),
-            xlog::RM_HEAP2_ID if !self.fast_forward => self.heap2(r),
-            RM_LOGICALMSG_ID if op == 0 => self.message(r, &mut ev),
+            xlog::RM_HEAP_ID if !self.fast_forward => self.heap(r, &mut ev)?,
+            xlog::RM_HEAP2_ID if !self.fast_forward => self.heap2(r, &mut ev)?,
+            RM_LOGICALMSG_ID if op == 0 => self.message(r, &mut ev)?,
             _ => {}
         }
-        self.check_memory()?;
         Ok(ev)
     }
 
     fn xact(&mut self, r: &Rec, ev: &mut Vec<Event>) {
+        if r.op() & 0x70 == 0x50 && r.main.len() >= 8 {
+            // XLOG_XACT_ASSIGNMENT: xtop, nsubxacts, xsub[]
+            let (top, n) = (u32_at(&r.main, 0), u32_at(&r.main, 4) as usize);
+            if self.wanted(top) {
+                self.txn(top, r.lsn);
+                for i in 0..n {
+                    if let Some(b) = r.main.get(8 + 4 * i..12 + 4 * i) {
+                        self.top_of.insert(u32_at(b, 0), top);
+                    }
+                }
+            }
+            return;
+        }
         let Some(e) = crate::xlogrecovery::xact_end(r) else {
             return;
         };
@@ -964,8 +1182,31 @@ impl Decoder {
         if b.state == 1 {
             b.remaining.retain(|x| !e.xids.contains(x));
         }
+        if !e.commit {
+            // ReorderBufferAbort, subtransactions first: the plugin hears
+            // of the streamed ones
+            for &x in e.xids[1..].iter().chain([&top]) {
+                if let Some(t) = self.txns.remove(&x) {
+                    self.mem -= t.size;
+                    if t.streamed {
+                        ev.push(Event::StreamAbort {
+                            top: self.top(x),
+                            xid: x,
+                            lsn: r.end,
+                            time: e.ts,
+                        });
+                    }
+                }
+                self.top_of.remove(&x);
+            }
+            if self.builder.state == 1 && self.builder.remaining.is_empty() {
+                self.become_consistent(r.end, ev);
+            }
+            return;
+        }
         let mut txn = self.txns.remove(&top).unwrap_or_default();
         for s in &e.xids[1..] {
+            self.top_of.remove(s);
             if let Some(mut t) = self.txns.remove(s) {
                 txn.first_lsn = if txn.first_lsn == 0 {
                     t.first_lsn
@@ -981,25 +1222,23 @@ impl Decoder {
             }
         }
         self.mem -= txn.size;
-        if e.commit {
-            let b = &mut self.builder;
-            if b.state != 0 {
-                b.seq += 1;
-                for &x in &e.xids {
-                    if !precedes(x, b.xmin) {
-                        b.committed.push((x, b.seq));
-                    }
+        let b = &mut self.builder;
+        if b.state != 0 {
+            b.seq += 1;
+            for &x in &e.xids {
+                if !precedes(x, b.xmin) {
+                    b.committed.push((x, b.seq));
                 }
-                if txn.catalog_changes || txn.first_lsn == 0 || precedes(top, b.horizon) {
-                    b.cat_seq += 1;
-                }
+            }
+            if txn.catalog_changes || txn.first_lsn == 0 || precedes(top, b.horizon) {
+                b.cat_seq += 1;
             }
         }
         if self.builder.state == 1 && self.builder.remaining.is_empty() {
             self.become_consistent(r.end, ev);
         }
         let other_db = e.db.is_some_and(|d| d != self.db);
-        if e.commit && self.consistent() && !precedes(top, self.builder.horizon) && !other_db {
+        if self.consistent() && !precedes(top, self.builder.horizon) && !other_db {
             txn.xid = top;
             txn.subxids = e.xids[1..].to_vec();
             txn.commit_lsn = r.lsn;
@@ -1010,6 +1249,13 @@ impl Decoder {
                 txn.first_lsn = r.lsn;
             }
             txn.changes.sort_by_key(|q| q.lsn);
+            if txn.streamed {
+                // ReorderBufferStreamCommit: the last block's counts
+                let st = &mut self.stats;
+                st.stream_count += 1;
+                st.stream_bytes += txn.total_size as i64;
+                st.total_bytes += txn.total_size as i64;
+            }
             ev.push(Event::Commit(Box::new(txn)));
         }
     }
@@ -1023,6 +1269,7 @@ impl Decoder {
         let h = b.horizon;
         b.committed.retain(|&(x, _)| !precedes(x, h));
         self.txns.retain(|&x, _| !precedes(x, h));
+        self.top_of.retain(|&x, _| !precedes(x, h));
         self.recount();
         ev.push(Event::Consistent(lsn));
     }
@@ -1063,6 +1310,7 @@ impl Decoder {
                 // ReorderBufferAbortOld: what didn't end before the
                 // oldest running xid crashed
                 self.txns.retain(|&x, _| !precedes(x, oldest));
+                self.top_of.retain(|&x, _| !precedes(x, oldest));
                 self.recount();
                 let mut keep = oldest;
                 for t in self.txns.values() {
@@ -1085,7 +1333,7 @@ impl Decoder {
             && self.only.as_ref().is_none_or(|o| o.contains(&rel.rel))
     }
 
-    fn heap(&mut self, r: &Rec) {
+    fn heap(&mut self, r: &Rec, ev: &mut Vec<Event>) -> Result<()> {
         let m = &r.main;
         let Some(b0) = r.block(0) else {
             if r.op() & 0x70 == XLOG_HEAP_TRUNCATE && m.len() >= 12 && u32_at(m, 0) == self.db {
@@ -1098,20 +1346,22 @@ impl Decoder {
                     cascade: m[8] & XLH_TRUNCATE_CASCADE != 0,
                     restart_seqs: m[8] & XLH_TRUNCATE_RESTART_SEQS != 0,
                 };
-                self.queue(r.xid, r.lsn, change);
+                self.queue(r.xid, r.lsn, change, 0, ev)?;
             }
-            return;
+            return Ok(());
         };
         let rel = b0.rel;
         if !self.mine(&rel) || !self.wanted(r.xid) {
-            return;
+            return Ok(());
         }
         match r.op() & 0x70 {
             XLOG_HEAP_INSERT if m.len() >= 3 => {
                 if m[2] & (1 << 3) == 0 {
-                    return; // no XLH_INSERT_CONTAINS_NEW_TUPLE
+                    return Ok(()); // no XLH_INSERT_CONTAINS_NEW_TUPLE
                 }
-                let Some(new) = tuple(&b0.data) else { return };
+                let Some(new) = tuple(&b0.data) else {
+                    return Ok(());
+                };
                 let q = Change::Insert { rel, new };
                 if m[2] & (1 << 2) != 0 {
                     // XLH_INSERT_IS_SPECULATIVE: held until confirmed
@@ -1119,13 +1369,20 @@ impl Decoder {
                     let xmin = self.builder.xmin;
                     self.txn(r.xid, r.lsn).spec = Some(Queued {
                         lsn: r.lsn,
+                        xid: r.xid,
                         change: q,
                         seq,
                         cat_seq,
                         xmin,
                     });
                 } else {
-                    self.queue(r.xid, r.lsn, q);
+                    // XLH_INSERT_ON_TOAST_RELATION, XLH_INSERT_MULTI_MORE
+                    let toast = match m[2] {
+                        f if f & (1 << 4) != 0 => 1,
+                        f if f & crate::heapam::XLH_INSERT_MULTI_MORE != 0 => 2,
+                        _ => 0,
+                    };
+                    self.queue(r.xid, r.lsn, q, toast, ev)?;
                 }
             }
             XLOG_HEAP_CONFIRM => {
@@ -1134,6 +1391,7 @@ impl Decoder {
                     && !t.aborted
                 {
                     self.mem += t.push(q);
+                    self.check_memory(r.lsn, ev)?;
                 }
             }
             XLOG_HEAP_DELETE if m.len() >= 8 => {
@@ -1143,27 +1401,28 @@ impl Decoder {
                     if let Some(t) = self.txns.get_mut(&r.xid) {
                         t.spec = None;
                     }
-                    return;
+                    return Ok(());
                 }
                 let old = (flags & 0b110 != 0).then(|| tuple(&m[8..])).flatten();
-                self.queue(r.xid, r.lsn, Change::Delete { rel, old });
+                self.queue(r.xid, r.lsn, Change::Delete { rel, old }, 0, ev)?;
             }
             XLOG_HEAP_UPDATE | XLOG_HEAP_HOT_UPDATE if m.len() >= 14 => {
                 let flags = m[7];
                 if flags & (1 << 4) == 0 {
-                    return; // no XLH_UPDATE_CONTAINS_NEW_TUPLE
+                    return Ok(()); // no XLH_UPDATE_CONTAINS_NEW_TUPLE
                 }
                 // the block data: prefix/suffix lengths don't occur (never
                 // compressed when logically logged)
                 let new = tuple(&b0.data);
                 let old = (flags & 0b1100 != 0).then(|| tuple(&m[14..])).flatten();
-                self.queue(r.xid, r.lsn, Change::Update { rel, old, new });
+                self.queue(r.xid, r.lsn, Change::Update { rel, old, new }, 0, ev)?;
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn heap2(&mut self, r: &Rec) {
+    fn heap2(&mut self, r: &Rec, ev: &mut Vec<Event>) -> Result<()> {
         let m = &r.main;
         match r.op() & 0x70 {
             XLOG_HEAP2_NEW_CID if m.len() >= 34 => {
@@ -1176,7 +1435,10 @@ impl Decoder {
                     u16_at(m, 32),
                 );
                 if !self.wanted(top) {
-                    return;
+                    return Ok(());
+                }
+                if top != r.xid {
+                    self.top_of.insert(r.xid, top);
                 }
                 let t = self.txn(top, r.lsn);
                 t.catalog_changes = true;
@@ -1188,55 +1450,59 @@ impl Decoder {
                     e.1 = cmax;
                 }
                 let cid = match (cmin, cmax) {
-                    (INVALID_CID, INVALID_CID) => return,
+                    (INVALID_CID, INVALID_CID) => return Ok(()),
                     (INVALID_CID, c) | (c, INVALID_CID) => c,
                     (a, b) => a.max(b),
                 };
-                self.queue(r.xid, r.lsn, Change::CommandId(cid + 1));
+                self.queue(r.xid, r.lsn, Change::CommandId(cid + 1), 0, ev)?;
             }
             XLOG_HEAP2_MULTI_INSERT if m.len() >= 4 => {
-                let Some(b0) = r.block(0) else { return };
+                let Some(b0) = r.block(0) else {
+                    return Ok(());
+                };
                 let rel = b0.rel;
                 if m[0] & (1 << 3) == 0 || !self.mine(&rel) || !self.wanted(r.xid) {
-                    return;
+                    return Ok(());
                 }
                 let n = u16_at(m, 2) as usize;
                 let d = &b0.data;
                 let mut at = 0usize;
-                for _ in 0..n {
+                for i in 0..n {
                     at = at.next_multiple_of(2);
                     let Some(len) = d.get(at..at + 2).map(|b| u16_at(b, 0) as usize) else {
-                        return;
+                        return Ok(());
                     };
                     let Some(t) = d.get(at + 2..at + 7 + len).and_then(tuple) else {
-                        return;
+                        return Ok(());
                     };
                     at += 7 + len;
-                    self.queue(r.xid, r.lsn, Change::Insert { rel, new: t });
+                    let toast = if i + 1 < n { 2 } else { 0 };
+                    self.queue(r.xid, r.lsn, Change::Insert { rel, new: t }, toast, ev)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// `logicalmsg_decode`.
-    fn message(&mut self, r: &Rec, ev: &mut Vec<Event>) {
+    fn message(&mut self, r: &Rec, ev: &mut Vec<Event>) -> Result<()> {
         let m = &r.main;
         if m.len() < 24 || u32_at(m, 0) != self.db || !self.consistent() {
-            return;
+            return Ok(());
         }
         let transactional = m[4] != 0;
         let (plen, mlen) = (u64_at(m, 8) as usize, u64_at(m, 16) as usize);
         let Some(p) = m.get(24..24 + plen) else {
-            return;
+            return Ok(());
         };
         let Some(content) = m.get(24 + plen..24 + plen + mlen) else {
-            return;
+            return Ok(());
         };
         let prefix = String::from_utf8_lossy(p.strip_suffix(&[0]).unwrap_or(p)).into_owned();
         let content = content.to_vec();
         if transactional {
-            self.queue(r.xid, r.lsn, Change::Message { prefix, content });
+            self.queue(r.xid, r.lsn, Change::Message { prefix, content }, 0, ev)?;
         } else {
             ev.push(Event::Message {
                 lsn: r.lsn,
@@ -1246,6 +1512,7 @@ impl Decoder {
                 content,
             });
         }
+        Ok(())
     }
 }
 
@@ -1267,6 +1534,7 @@ mod tests {
         };
         let q = |lsn: Lsn, i: u8| Queued {
             lsn,
+            xid: 10,
             change: match i % 3 {
                 0 => Change::Insert {
                     rel,

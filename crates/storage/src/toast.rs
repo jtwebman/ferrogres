@@ -585,7 +585,7 @@ fn save_datum(
             Some(Datum::from_i32(seq as i32)),
             Some(Datum::from_bytes(chunk)),
         ];
-        let tid = crate::heapam::insert(x, t.toast, &desc, &vals)?;
+        let tid = crate::heapam::insert_toast(x, t.toast, &desc, &vals)?;
         // every ready index (toast_save_datum)
         for index in std::iter::once(&t.index).chain(&t.others) {
             nbtree::insert::insert(x, index, t.toast, &vals[..2], tid, true, &|| {

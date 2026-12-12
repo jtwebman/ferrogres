@@ -1,8 +1,7 @@
 //! contrib/test_decoding/test_decoding.c: the example logical decoding
 //! output plugin, a text line per transaction boundary, row change,
 //! TRUNCATE and message.
-// ponytail: no two-phase or streaming callbacks (the server decodes
-// neither yet).
+// ponytail: no two-phase callbacks (the server doesn't decode PREPARE).
 
 use ext::decoding::{Change, Decoder, Options, OutputPlugin, Relation, Txn, Value, Writer};
 use ext::hooks::quote_identifier;
@@ -27,6 +26,10 @@ struct State {
     only_local: bool,
     /// `TestDecodingTxnData.xact_wrote_changes` of the open transaction.
     wrote: bool,
+    /// Streamed transactions' `xact_wrote_changes`, and
+    /// `stream_wrote_changes` of the open block.
+    streams: std::collections::HashMap<u32, bool>,
+    stream_wrote: bool,
 }
 
 fn bool_opt(name: &str, v: &Option<String>, default: bool) -> Result<bool> {
@@ -54,6 +57,8 @@ impl OutputPlugin for TestDecoding {
             skip_empty_xacts: false,
             only_local: false,
             wrote: false,
+            streams: Default::default(),
+            stream_wrote: false,
         };
         let mut opt = Options::default();
         for (name, v) in options {
@@ -67,7 +72,7 @@ impl OutputPlugin for TestDecoding {
                     opt.receive_rewrites = bool_opt(name, v, false)?;
                 }
                 "stream-changes" if v.is_some() => {
-                    bool_opt(name, v, false)?;
+                    opt.streaming = bool_opt(name, v, false)?;
                 }
                 "force-binary" | "include-rewrites" | "stream-changes" => {}
                 _ => {
@@ -99,6 +104,27 @@ impl State {
             self.output_begin(out, txn);
         }
         self.wrote = true;
+    }
+}
+
+impl State {
+    /// `pg_output_stream_start`.
+    fn output_stream_start(&self, out: &mut Writer, txn: &Txn) {
+        out.write(if self.include_xids {
+            format!("opening a streamed block for transaction TXN {}", txn.xid)
+        } else {
+            "opening a streamed block for transaction".to_string()
+        });
+    }
+
+    /// The stream start skip-empty-xacts held back, before the block's
+    /// first change.
+    fn first_stream_change(&mut self, out: &mut Writer, txn: &Txn) {
+        if self.skip_empty_xacts && !self.stream_wrote {
+            self.output_stream_start(out, txn);
+        }
+        self.stream_wrote = true;
+        self.streams.insert(txn.xid, true);
     }
 }
 
@@ -261,6 +287,135 @@ impl Decoder for State {
             s.push_str(" (no-flags)");
         }
         out.write(s);
+        Ok(())
+    }
+
+    fn stream_start(&mut self, _cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
+        self.streams.entry(txn.xid).or_insert(false);
+        self.stream_wrote = false;
+        if !self.skip_empty_xacts {
+            self.output_stream_start(out, txn);
+        }
+        Ok(())
+    }
+
+    fn stream_stop(&mut self, _cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
+        if self.skip_empty_xacts && !self.stream_wrote {
+            return Ok(());
+        }
+        out.write(if self.include_xids {
+            format!("closing a streamed block for transaction TXN {}", txn.xid)
+        } else {
+            "closing a streamed block for transaction".to_string()
+        });
+        Ok(())
+    }
+
+    fn stream_abort(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        xid: u32,
+        _abort_lsn: u64,
+        _abort_time: i64,
+    ) -> Result<()> {
+        let wrote = self.streams.get(&txn.xid).copied().unwrap_or(false);
+        if xid == txn.xid {
+            self.streams.remove(&xid);
+        }
+        if self.skip_empty_xacts && !wrote {
+            return Ok(());
+        }
+        out.write(if self.include_xids {
+            format!("aborting streamed (sub)transaction TXN {xid}")
+        } else {
+            "aborting streamed (sub)transaction".to_string()
+        });
+        Ok(())
+    }
+
+    fn stream_commit(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn, _lsn: u64) -> Result<()> {
+        let wrote = self.streams.remove(&txn.xid).unwrap_or(false);
+        if self.skip_empty_xacts && !wrote {
+            return Ok(());
+        }
+        let mut s = match self.include_xids {
+            true => format!("committing streamed transaction TXN {}", txn.xid),
+            false => "committing streamed transaction".to_string(),
+        };
+        if self.include_timestamp {
+            let t = cx.type_output(typoid::TIMESTAMPTZ, &Datum::from_i64(txn.commit_time))?;
+            s.push_str(&format!(" (at {t})"));
+        }
+        out.write(s);
+        Ok(())
+    }
+
+    fn stream_change(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        _xid: u32,
+        _rel: &Relation,
+        _change: &Change,
+    ) -> Result<()> {
+        self.first_stream_change(out, txn);
+        let s = match self.include_xids {
+            true => format!("streaming change for TXN {}", txn.xid),
+            false => "streaming change for transaction".to_string(),
+        };
+        out.write(s);
+        Ok(())
+    }
+
+    fn stream_truncate(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        _xid: u32,
+        _rels: &[Relation],
+        _cascade: bool,
+        _restart_seqs: bool,
+    ) -> Result<()> {
+        self.first_stream_change(out, txn);
+        let s = match self.include_xids {
+            true => format!("streaming truncate for TXN {}", txn.xid),
+            false => "streaming truncate for transaction".to_string(),
+        };
+        out.write(s);
+        Ok(())
+    }
+
+    fn stream_message(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        _lsn: u64,
+        transactional: bool,
+        prefix: &str,
+        content: &[u8],
+    ) -> Result<()> {
+        if transactional {
+            self.first_stream_change(out, txn);
+            out.write(format!(
+                "streaming message: transactional: 1 prefix: {}, sz: {}",
+                prefix,
+                content.len()
+            ));
+        } else {
+            let mut b = format!(
+                "streaming message: transactional: 0 prefix: {}, sz: {} content:",
+                prefix,
+                content.len()
+            )
+            .into_bytes();
+            b.extend_from_slice(content);
+            out.write(b);
+        }
         Ok(())
     }
 
