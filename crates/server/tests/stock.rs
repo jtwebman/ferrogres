@@ -14308,9 +14308,10 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
             .parse::<u64>()
             .unwrap_or(0)
     };
-    let wait_applied = || {
+    let wait_applied = |secs| {
         let at = publ.psql(&["-At", "-c", "select pg_current_wal_lsn()"]);
-        poll_until(
+        poll_until_within(
+            secs,
             publ,
             &format!(
                 "select bool_and(confirmed_flush_lsn >= '{}') from pg_replication_slots where slot_name = 's'",
@@ -14354,7 +14355,7 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
         "-c",
         "insert into big values (0, 'after abort')",
     ]);
-    wait_applied();
+    wait_applied(60);
     out += &rows();
     // rolled-back subtransactions inside a streamed transaction
     out += &publ.psql(&[
@@ -14370,7 +14371,7 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
          savepoint e; insert into big select g, 'e ' || g from generate_series(50001, 52000) g; release e;\
          commit",
     ]);
-    wait_applied();
+    wait_applied(60);
     out += &rows();
     // ~100MB
     let base = sub_pid.map_or(0, rss);
@@ -14396,7 +14397,8 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
             "-c",
             "insert into big select g, repeat(md5(g::text), 16) from generate_series(100001, 300000) g",
         ]);
-        wait_applied();
+        // (our apply worker runs a statement per row: minutes in a debug build)
+        wait_applied(600);
         drop(guard);
         h.join().unwrap()
     });
@@ -14687,7 +14689,12 @@ fn wait_lock_waiter(s: &Server) {
 }
 
 fn poll_until(s: &Server, q: &str, want: &str) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    poll_until_within(60, s, q, want)
+}
+
+/// `poll_until` with a deadline of `secs`.
+fn poll_until_within(secs: u64, s: &Server, q: &str, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let got = s.psql(&["-At", "-c", q]);
         if got == want {
