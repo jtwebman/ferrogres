@@ -2334,6 +2334,7 @@ fn ssi_read_conflict(cx: &ExecCx, heap: RelFileLocator, hit: Option<Tid>) -> Res
     if let Some(tid) = hit
         && cx.xact.is_serializable()
     {
+        storage::injection_point!(cx.xact, "check-exclusion-or-unique-constraint-conflict")?;
         cx.xact.fetch(heap, tid, cx.snapshot)?;
     }
     Ok(hit)

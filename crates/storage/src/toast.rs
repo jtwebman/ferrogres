@@ -551,6 +551,7 @@ fn save_datum(
     compressed: bool,
     old: Option<Oid>,
 ) -> Result<Vec<u8>> {
+    crate::injection_point!(x, "toast-save-datum-indexes-opened")?;
     let c = x.cluster();
     let (rawsize, extinfo) = if compressed {
         let tcinfo = u32::from_le_bytes(data[..4].try_into().unwrap());

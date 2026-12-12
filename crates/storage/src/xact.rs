@@ -1140,6 +1140,8 @@ pub struct Transaction {
     /// Something in this transaction wrote a catalog every database
     /// reads (roles, databases, tablespaces): other sessions must reread.
     shared_catalogs: Cell<bool>,
+    /// A catalog row was written (stock: `transInvalInfo` is set).
+    catalog_wrote: Cell<bool>,
     /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
@@ -1301,6 +1303,7 @@ impl Transaction {
             pending_deletes: RefCell::default(),
             unlogged_check: Cell::new(None),
             shared_catalogs: Cell::new(false),
+            catalog_wrote: Cell::new(false),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             commit_wait: Cell::new(CommitWait::default()),
@@ -1715,6 +1718,7 @@ impl Transaction {
     /// `pgstat_count_heap_insert/update/delete` of a catalog write
     /// (kind 0/1/2): queued for the session's pgstat.
     pub fn count_catalog_write(&self, rel: Oid, kind: u8) {
+        self.catalog_wrote.set(true);
         let nest = self.nest_level() + 1;
         self.catalog_stats.borrow_mut().push((rel, kind, nest));
     }
@@ -2357,6 +2361,10 @@ impl Transaction {
         let r = (|| {
             if let Some((top, xids)) = &e.xids {
                 self.cluster.proc_array_end(*top, xids);
+            }
+            // AtEOXact_Inval: after the outcome, before the locks go
+            if self.catalog_wrote.replace(false) {
+                crate::injection_point!(self, "transaction-end-process-inval")?;
             }
             e.r?;
             for (p, at_commit, _) in self.pending_deletes.take() {

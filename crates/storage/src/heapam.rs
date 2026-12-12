@@ -2005,6 +2005,7 @@ pub fn update_wait(
     } else {
         LockMode::NoKeyExclusive
     };
+    crate::injection_point!(x, "heap_update-before-pin")?;
     let (mut pool, mut old, carry) = match lock_for_change(x, w, rel, tid, Oper::Update, mode)? {
         Ok(v) => v,
         Err(f) => return Ok(Err(f)),
