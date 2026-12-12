@@ -3887,16 +3887,7 @@ fn reindex_concurrently(
     }
     let peer = session.owner();
     // WaitForLockersMultiple: the holders on all the tables at once
-    // (a TOAST table's owner too: its writers hold locks on that, ReindexRelationConcurrently's relationOid)
-    let owners: Vec<Oid> = {
-        let cur = snap.as_ref().unwrap_or(cat);
-        (cur.rows.class.iter())
-            .filter(|c| heaps.contains(&c.reltoastrelid))
-            .map(|c| c.oid)
-            .filter(|o| !heaps.contains(o))
-            .collect()
-    };
-    let heap_tags: Vec<(Oid, Oid)> = (heaps.iter().chain(&owners))
+    let heap_tags: Vec<(Oid, Oid)> = (heaps.iter())
         .map(|&h| (crate::lockcmds::lock_db(ctx, h), h))
         .collect();
     let wait_all = |mode: i32| x.wait_for_lockers_multiple(&heap_tags, mode, peer);

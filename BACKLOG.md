@@ -4106,6 +4106,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P9-31b: injection_points specs still failing (ISOLATION_MODULE=injection_points scripts/isolation.sh): repack_decode (decoded change counts), repack_dropped (dropped-column flags), repack_missingval ("could not find target tuple"), repack_commit_race (REPACK finishes too early), repack_temporal / repack_temporal_multirange (we refuse to cluster on a gist range index: "access method does not support clustering"; stock repacks).
 - done when: injection_points module 24/24.
 
+### P9-31d TOAST writes lock the TOAST relation
+- status: todo
+- deps: none
+- owns: crates/storage/src/toast.rs (or the query-side caller that opens it), crates/query/src/indexcmds.rs
+- do: from P9-31b: stock's toast_save_datum / toast_delete_datum open the TOAST table with RowExclusiveLock, so REINDEX CONCURRENTLY on a TOAST table/index (WaitForLockersMultiple on the TOAST table) waits for writers of the owning table. We take no lock on the TOAST relation; P9-31b worked around it by waiting on the owner, which deadlocked isolation reindex-concurrently-toast (lock owner table, REINDEX TOAST CONCURRENTLY, DROP owner) and was reverted. Take the TOAST-table lock where stock does.
+- done when: isolation reindex-concurrently-toast and injection_points reindex_concurrently_toast both pass.
+
 ### P9-32 plan_cluster_use_sort: cost-based index scan vs seqscan+sort for CLUSTER/REPACK
 - status: todo
 - deps: none
