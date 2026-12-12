@@ -1761,6 +1761,19 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             // execExpr.c T_RowExpr: columns added to the named type since
             // the ROW() was parsed read as NULL
             let mut args = all(&r.args)?;
+            // a table's whole row: its dropped columns' stored values when
+            // the scan read them (ExecEvalWholeRowVar copies the tuple)
+            if let Some(v) = r.table_whole_row() {
+                let (varno, _) = var_key(v);
+                for (i, (a, e)) in desc.iter().zip(&r.args).enumerate() {
+                    if a.typid == 0
+                        && matches!(e, Expr::Const(c) if c.value.is_none())
+                        && let Some(&k) = layout.get(&(varno, i as i16 + 1))
+                    {
+                        args[i] = ExprState::Slot(k);
+                    }
+                }
+            }
             if args.len() < desc.len() {
                 args.resize_with(desc.len(), || ExprState::Const(None));
             }

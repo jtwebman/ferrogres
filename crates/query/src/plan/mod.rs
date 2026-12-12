@@ -8702,6 +8702,23 @@ impl Planner<'_, '_> {
                 self.virt.insert(rti, (out, exprs));
             }
         }
+        // A table's whole-row value keeps the stored values of its dropped
+        // columns (ExecEvalWholeRowVar copies the tuple): the scan reads
+        // them too, after the columns EXPLAIN shows (the executor's ROW
+        // picks them up, `compile`).
+        for rti in whole_row_tables(self.q) {
+            if let RteKind::Relation {
+                relid,
+                relkind: b'r' | b'm',
+                ..
+            } = self.q.rte(rti).kind
+                && !is_inh_parent(self.cat, &self.q.rte(rti).kind)
+                && let Some(set) = self.needed.get_mut(&rti)
+            {
+                let cols = self.cat.columns(relid);
+                set.extend(cols.iter().filter(|a| a.attisdropped).map(|a| a.attnum));
+            }
+        }
     }
 
     /// The other relations the lateral PlaceHolderVars evaluated at `rti`'s
@@ -11244,6 +11261,28 @@ fn function_columns(
             _ => None,
         })
         .collect()
+}
+
+/// The relations of `q`'s level a table whole-row ROW of the level reads.
+fn whole_row_tables(q: &Query) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let mut f = |e: &Expr, d: u32| {
+        if let Expr::Row(r) = e
+            && let Some(v) = r.table_whole_row()
+            && v.varlevelsup == d
+            && d == 0
+        {
+            out.insert(v.varno);
+        }
+        true
+    };
+    for e in q.exprs() {
+        walk_expr(e, 0, &mut f);
+    }
+    for p in &q.placeholders {
+        walk_expr(&p.expr, 0, &mut f);
+    }
+    out
 }
 
 fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
