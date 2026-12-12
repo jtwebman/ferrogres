@@ -790,7 +790,41 @@ impl Apply<'_> {
         }
     }
 
+    /// `InitializeLogRepWorker`: the subscription's lock, so a DROP
+    /// SUBSCRIPTION that holds it ends first (its stop request ends the
+    /// wait), then whether the subscription is still there.
+    fn lock_subscription(&mut self) -> R<bool> {
+        let (c, pid, subid) = (self.shared.cluster(), self.pid, self.sub.oid);
+        let flags = self.sess.flags.clone();
+        let stop = {
+            let c = c.clone();
+            move || flags.terminate.load(Ordering::SeqCst) || c.repworkers.should_stop(pid)
+        };
+        self.sql("BEGIN")?;
+        let x = self.sess.xact.tx()?;
+        x.set_lock_wait(storage::lmgr::LockWait {
+            cancel: Some(Rc::new(stop.clone())),
+            ..Default::default()
+        });
+        let locked = x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false);
+        self.sql(if locked.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        if let Err(e) = locked {
+            return if stop() { Ok(false) } else { Err(e) };
+        }
+        if self.catalog()?.subscription_by_oid(subid).is_none() {
+            self.log(
+                "logical replication worker for subscription %u will not start because the subscription was removed during startup",
+                args![subid],
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn run(&mut self) -> R<Stop> {
+        if !self.lock_subscription()? {
+            return Ok(Stop::Exit);
+        }
         if let Some(s) = self.reread()? {
             return Ok(s);
         }

@@ -385,18 +385,22 @@ impl RepWorkers {
     /// workers: ask, then wait (at most `wait`) until they are gone.
     pub fn stop(&self, subid: u32, wait: Duration) {
         let mut l = self.lk();
-        for w in l.iter_mut().filter(|w| w.subid == subid) {
-            w.stop = true;
-        }
         let until = std::time::Instant::now() + wait;
-        while l.iter().any(|w| w.subid == subid) {
+        loop {
+            // one started meanwhile (the launcher's) is asked too
+            for w in l.iter_mut().filter(|w| w.subid == subid) {
+                w.stop = true;
+            }
+            if !l.iter().any(|w| w.subid == subid) {
+                break;
+            }
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
             }
             l = self
                 .gone
-                .wait_timeout(l, left)
+                .wait_timeout(l, left.min(Duration::from_millis(100)))
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
