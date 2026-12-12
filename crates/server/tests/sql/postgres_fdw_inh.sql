@@ -612,3 +612,24 @@ explain (verbose, costs off) select x.a, y.a from fpc x join fpc y on x.a = y.a;
 reset enable_hashjoin; reset enable_nestloop;
 drop foreign table fpc;
 drop table pc;
+-- P1-340o: a grouping over a sorted foreign scan; a semi join's class member order
+create table pg1(a int, b int);
+insert into pg1 select g, g % 10 from generate_series(1, 1000) g;
+analyze pg1;
+create foreign table fpg1(a int, b int) server loopback options (table_name 'pg1');
+create aggregate pg_my_sum(int) (sfunc = int4pl, stype = int);
+set enable_hashagg = off;
+explain (verbose, costs off) select b, pg_my_sum(a) from fpg1 group by b order by b;
+select b, pg_my_sum(a) from fpg1 group by b order by b limit 3;
+reset enable_hashagg;
+create table pg2(c1 int, c2 int); create table pg4(c1 int, c2 int);
+insert into pg2 select g, g % 10 from generate_series(1, 1000) g;
+insert into pg4 select g, g from generate_series(1, 100) g;
+analyze pg2, pg4;
+set enable_mergejoin = off; set enable_nestloop = off;
+explain (verbose, costs off) select pg2.*, pg4.* from pg2 join pg4 on pg2.c2 = pg4.c1
+  where pg2.c1 > 900 and exists (select 1 from pg1 where pg4.c1 = pg1.a) order by pg2.c1;
+reset enable_mergejoin; reset enable_nestloop;
+drop aggregate pg_my_sum(int);
+drop foreign table fpg1;
+drop table pg1, pg2, pg4;

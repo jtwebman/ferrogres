@@ -930,7 +930,13 @@ impl Build<'_> {
                 // the LHS joins this problem; quals of one side alone go
                 // below the join (an anti join keeps its LHS ones)
                 let mut lp = Problem::default();
+                let mark = pool.len();
                 self.flatten(&j.larg, &mut lp, pool);
+                // (the LHS's own join quals go first: deconstruct_jointree
+                // distributes a join's after its children's)
+                for c in pool.drain(mark..).collect::<Vec<_>>() {
+                    self.distribute(&mut lp, c);
+                }
                 let mut lrels = BTreeSet::new();
                 rels_of(&j.larg, &mut lrels);
                 let mut rrels = BTreeSet::new();

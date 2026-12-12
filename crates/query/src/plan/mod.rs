@@ -9690,6 +9690,22 @@ impl Planner<'_, '_> {
                                     for_merge: false,
                                 };
                             }
+                            // a lone table under a grouping: its wrapper's
+                            // scan sorted on the query pathkeys too
+                            // (add_paths_with_pathkeys_for_rel), for `input_paths`
+                            if self.g.env.is_some()
+                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
+                                && let Some(w) = self.join_wants.get(&rti)
+                                && !w.pathkeys.is_empty()
+                                && let Some(sorted) =
+                                    self.foreign_sorted_scan(rti, &plan, &w.pathkeys)
+                            {
+                                let keys = w.pathkeys.clone();
+                                self.scan_paths.insert(
+                                    rti,
+                                    vec![(plan.clone(), Vec::new(), 0), (sorted, keys, 0)],
+                                );
+                            }
                             return Ok((plan, params));
                         }
                     }
