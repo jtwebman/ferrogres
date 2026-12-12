@@ -4127,6 +4127,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P1-375: dropped_files (redirects a stale catalog snapshot's pg_class row to the committed file after a rewrite) is a bounded FIFO: a catalog snapshot older than 65536 drops would read a removed file (wrong/empty result or error) — prune exactly by the oldest live catalog snapshot instead. pgstat dropped set: same with a pending-reference count. RecordTypes (anonymous record typmods) is cluster-wide, deduplicated by shape, never pruned (bounded by distinct shapes; per-session/refcounted like typcache.c's per-backend RecordCacheArray). Also unchecked by P1-375: server sessions map removal on disconnect, Catalogs.map on DROP DATABASE, autovac worker list, storage pins map.
 - done when: a test holding a REPEATABLE READ snapshot across >65536 TRUNCATEs of other tables still reads its table correctly; churn soak still flat.
 
+### P0-14 flaky stock tests under full-suite load
+- status: todo
+- deps: none
+- owns: crates/server/tests/stock.rs (the tests named)
+- do: tests that failed once in a full `--test-threads=4` stock run and pass alone / under filtered parallel load: shared_ddl_no_stall (worst probe over the limit, 2026-12-11), wal_archive_command (want != got at stock.rs ~12942, 2026-12-11, diff not captured). Make the batch's grep keep the lines after `panicked` (first_diff output); find the timing assumption (e.g. last_failed_wal may move to the next segment, buffers_written racing the bgwriter) and make the test wait/compare robustly, or fix the server if ours differs from stock under load.
+- done when: 3 consecutive full stock runs with no failures.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
