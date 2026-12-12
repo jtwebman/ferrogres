@@ -330,6 +330,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "pg_lock_status" => Set(|cx, _| {
             let s = cx.env()?.session;
+            let vx = Vxids::new(s);
+            let me = vx.of(s.backend_pid);
             let rows: Vec<_> = cx
                 .env()?
                 .xact
@@ -347,7 +349,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                         None,
                         None,
                         None,
-                        Some(text(b"1/1".to_vec())),
+                        me.clone(),
                         Some(Datum::from_i32(s.backend_pid)),
                         Some(text(crate::lockcmds::mode_name(mode).as_bytes().to_vec())),
                         Some(Datum::from_bool(true)),
@@ -363,12 +365,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 None,
                 None,
                 None,
-                Some(text(b"1/1".to_vec())),
+                me.clone(),
                 None,
                 None,
                 None,
                 None,
-                Some(text(b"1/1".to_vec())),
+                me.clone(),
                 Some(Datum::from_i32(s.backend_pid)),
                 Some(text(b"ExclusiveLock".to_vec())),
                 Some(Datum::from_bool(true)),
@@ -380,7 +382,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 let mut r: Row = vec![None; 16];
                 r[0] = Some(text(b"transactionid".to_vec()));
                 r[6] = Some(Datum::from_oid(xid));
-                r[10] = Some(text(b"1/1".to_vec()));
+                r[10] = me.clone();
                 r[11] = Some(Datum::from_i32(s.backend_pid));
                 r[12] = Some(text(b"ExclusiveLock".to_vec()));
                 r[13] = Some(Datum::from_bool(true));
@@ -407,7 +409,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                         Some(Datum::from_oid(tag.1)),
                         Some(Datum::from_oid(tag.2)),
                         Some(Datum::from_i16(tag.3 as i16)),
-                        Some(text(b"1/1".to_vec())),
+                        me.clone(),
                         Some(Datum::from_i32(s.backend_pid)),
                         Some(text(crate::lockcmds::mode_name(mode).as_bytes().to_vec())),
                         Some(Datum::from_bool(true)),
@@ -423,7 +425,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                         .map(|(tag, mode)| {
                             let mut r: Row = vec![None; 16];
                             object_lock_cols(&mut r, tag);
-                            r[10] = Some(text(b"1/1".to_vec()));
+                            r[10] = me.clone();
                             r[11] = Some(Datum::from_i32(s.backend_pid));
                             r[12] =
                                 Some(text(crate::lockcmds::mode_name(mode).as_bytes().to_vec()));
@@ -436,8 +438,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     cx.io.cat,
                     cx.env()?.xact,
                     s.backend_pid,
+                    &vx,
                 ))
-                .chain(predicate_locks(cx, cx.env()?.xact))
+                .chain(predicate_locks(cx, cx.env()?.xact, &vx))
                 .collect();
             Ok(Box::new(rows.into_iter()))
         }),
@@ -1968,6 +1971,7 @@ fn other_backend_locks(
     cat: &catalog::CatalogSnapshot,
     x: &storage::Transaction,
     me: i32,
+    vx: &Vxids,
 ) -> Vec<Result<Row>> {
     use storage::lmgr::LockTag;
     let text = |s: &str| Some(text(s.as_bytes().to_vec()));
@@ -2025,7 +2029,7 @@ fn other_backend_locks(
             match l.prepared {
                 Some(xid) => r[10] = text(&format!("-1/{xid}")),
                 None => {
-                    r[10] = text("1/1");
+                    r[10] = vx.of(l.pid);
                     r[11] = Some(Datum::from_i32(l.pid));
                 }
             }
@@ -2034,13 +2038,54 @@ fn other_backend_locks(
             r[14] = Some(Datum::from_bool(false));
             Ok(r)
         })
+        .chain(vx.others(me).map(|(pid, v)| {
+            // lock.c: every backend in a transaction holds its virtualxid
+            let mut r: Row = vec![None; 16];
+            r[0] = text("virtualxid");
+            r[5] = v.clone();
+            r[10] = v;
+            r[11] = Some(Datum::from_i32(pid));
+            r[12] = text("ExclusiveLock");
+            r[13] = Some(Datum::from_bool(true));
+            r[14] = Some(Datum::from_bool(true));
+            Ok(r)
+        }))
         .collect()
+}
+
+/// The virtual transaction ids (`procnumber/lxid`) of the backends in a
+/// transaction, by pid (lock.c `GetLockStatusData`).
+pub(crate) struct Vxids(Vec<(i32, Datum)>);
+
+impl Vxids {
+    fn new(s: &crate::Session) -> Vxids {
+        let v = (s.stats_hub.iter())
+            .flat_map(|h| h.backends())
+            .filter(|(_, b)| b.vxid_active && b.aux.is_empty())
+            .map(|(p, b)| {
+                (
+                    p,
+                    text(format!("{}/{}", b.proc_number, b.lxid).into_bytes()),
+                )
+            })
+            .collect();
+        Vxids(v)
+    }
+
+    /// NULL if `pid` runs no transaction (an idle backend's session locks).
+    fn of(&self, pid: i32) -> Option<Datum> {
+        (self.0.iter().find(|v| v.0 == pid)).map(|v| v.1.clone())
+    }
+
+    fn others(&self, me: i32) -> impl Iterator<Item = (i32, Option<Datum>)> + '_ {
+        (self.0.iter().filter(move |v| v.0 != me)).map(|v| (v.0, Some(v.1.clone())))
+    }
 }
 
 /// `pg_lock_status`'s SIREAD rows (predicate.c `GetPredicateLockStatusData`),
 /// after the others as in stock. Locks name relfilenodes: those of this
 /// database's relations are shown as the relation's OID.
-fn predicate_locks(cx: &FnCx, x: &storage::Transaction) -> Vec<Result<Row>> {
+fn predicate_locks(cx: &FnCx, x: &storage::Transaction, vx: &Vxids) -> Vec<Result<Row>> {
     let cat = cx.io.cat;
     let by_node: std::collections::HashMap<Oid, Oid> = (cat.rows.class.iter())
         .filter(|r| r.relfilenode != 0)
@@ -2065,7 +2110,7 @@ fn predicate_locks(cx: &FnCx, x: &storage::Transaction) -> Vec<Result<Row>> {
             }
             r[10] = match prepared {
                 Some(xid) => text(&format!("-1/{xid}")),
-                None => text("1/1"),
+                None => vx.of(pid),
             };
             r[11] = (pid != 0).then(|| Datum::from_i32(pid));
             r[12] = text("SIReadLock");

@@ -1420,6 +1420,16 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
     let g = &sess.guc;
     let xid = sess.xact.tx().ok().and_then(|t| t.top_xid_if_any());
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
+    // xact.c StartTransaction (VirtualXactLockTableInsert): a transaction's
+    // first command takes the next local xid; report_idle gives it up.
+    let mut lxid = 0;
+    sess.shared.stats.set_backend(sess.pid, |b| {
+        if !b.vxid_active {
+            b.vxid_active = true;
+            b.lxid = b.lxid.wrapping_add(1).max(1);
+        }
+        lxid = b.lxid;
+    });
     sess.log.with(|x| {
         x.app = g.str("application_name").to_string();
         x.verbosity = Some(crate::elog::verbosity_of(g));
@@ -1428,16 +1438,7 @@ pub(crate) fn refresh_log(sess: &Session, new_command: bool) {
         ));
         x.min_messages = Some(g.str("log_min_messages").to_string());
         x.xid = xid.unwrap_or(0);
-        // ponytail: a virtual transaction id per command outside a transaction block
-        let lx = x.vxid.map_or(0, |v| v.1);
-        x.vxid = Some((
-            sess.query.proc_number,
-            if (idle && new_command) || lx == 0 {
-                lx + 1
-            } else {
-                lx
-            },
-        ));
+        x.vxid = Some((sess.query.proc_number, lxid));
     });
     // the start of a transaction decides whether it is sampled
     if idle && new_command {
@@ -1456,6 +1457,7 @@ fn report_idle(sess: &Session, status: wire::TransactionStatus) {
         };
         b.state_change = now;
         if status == wire::TransactionStatus::Idle {
+            b.vxid_active = false;
             b.xact_start = 0;
         }
     });
