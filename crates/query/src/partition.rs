@@ -1238,6 +1238,8 @@ fn partition_op_expr(
                 elements: arg2,
                 multidims: false,
                 location: Loc(-1),
+                list_start: Loc(-1),
+                list_end: Loc(-1),
             });
             return Ok(Expr::ScalarArrayOp(ScalarArrayOpExpr {
                 opno: op,

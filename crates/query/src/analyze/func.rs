@@ -1210,6 +1210,8 @@ impl Cx<'_> {
                 elements,
                 multidims: false,
                 location: Loc(loc),
+                list_start: Loc(-1),
+                list_end: Loc(-1),
             }));
         }
         if vatype == ANY

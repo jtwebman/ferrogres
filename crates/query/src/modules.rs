@@ -218,6 +218,7 @@ struct Desc<'a> {
     instrument: eh::InstrumentOptions,
     total: std::time::Duration,
     stats: Option<Rc<crate::exec::instr::Instrumentation>>,
+    rows: u64,
 }
 
 impl<'a> Desc<'a> {
@@ -230,10 +231,11 @@ impl<'a> Desc<'a> {
             ctx,
             p,
             ext,
-            source: ctx.session.debug_query_string.borrow().clone(),
+            source: p.source.clone(),
             instrument: Default::default(),
             total: Default::default(),
             stats: None,
+            rows: 0,
         }
     }
 }
@@ -243,13 +245,25 @@ impl eh::QueryDesc for Desc<'_> {
         &self.source
     }
     fn nesting_level(&self) -> u32 {
-        0
+        self.ctx.session.nest_level.get()
     }
     fn instrument_options(&self) -> eh::InstrumentOptions {
         self.instrument
     }
     fn total_time(&self) -> std::time::Duration {
         self.total
+    }
+    fn query_id(&self) -> i64 {
+        self.p.query_id
+    }
+    fn stmt_location(&self) -> (i32, i32) {
+        self.p.stmt_span
+    }
+    fn rows_processed(&self) -> u64 {
+        self.rows
+    }
+    fn cached_plan(&self) -> Option<bool> {
+        self.p.generic.get()
     }
     fn explain(&self, opts: &eh::ExplainOptions) -> Box<dyn eh::ExplainPrint + '_> {
         crate::explain::query_explain(self.ctx, self.p, self.ext, self.stats.clone(), opts)
@@ -305,8 +319,10 @@ pub(crate) fn executor_end<'a>(
     ext: &'a [Option<types::Datum>],
     w: Watch,
     stats: Option<crate::exec::instr::Instrumentation>,
+    rows: u64,
 ) -> errors::Result<()> {
     let q = Desc {
+        rows,
         instrument: w.instrument,
         total: w.start.elapsed(),
         stats: stats.map(Rc::new),
@@ -344,19 +360,15 @@ impl std::fmt::Debug for PlannerState {
 
 /// `planner_setup_hook` of the loaded libraries, for the statement the
 /// session runs.
-pub(crate) fn planner_setup(ctx: &crate::QueryCtx) -> errors::Result<PlannerState> {
-    let (hooks, query_id) = {
+pub(crate) fn planner_setup(ctx: &crate::QueryCtx, query_id: i64) -> errors::Result<PlannerState> {
+    let hooks = {
         let g = ctx.guc.guc();
         if g.loaded_libraries().is_empty() {
             return Ok(PlannerState::default());
         }
-        let hooks: Vec<_> = (loaded(&ctx.catalog.rows.libraries, &g))
+        (loaded(&ctx.catalog.rows.libraries, &g))
             .flat_map(|(lib, h)| h.planner.iter().map(move |p| (lib, *p)))
-            .collect();
-        (
-            hooks,
-            g.show_opt("compute_query_id").is_none_or(|v| v != "off"),
-        )
+            .collect::<Vec<_>>()
     };
     if hooks.is_empty() {
         return Ok(PlannerState::default());
@@ -364,7 +376,7 @@ pub(crate) fn planner_setup(ctx: &crate::QueryCtx) -> errors::Result<PlannerStat
     let sql = ctx.session.debug_query_string.borrow().clone();
     let s = eh::PlannerSetup {
         query_string: &sql,
-        query_id: if query_id { crate::query_id(&sql) } else { 0 },
+        query_id,
         explain: ctx.session.planning_explain.get(),
     };
     let io = crate::io_cx(ctx);
@@ -647,4 +659,202 @@ pub fn xact_event(
     }
     log.append(&mut cx.notices.borrow_mut());
     first
+}
+
+// --- statement hooks (post_parse_analyze, planner timing, ProcessUtility) ---
+
+/// The statement hooks of the loaded libraries.
+pub fn statement_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::StatementHook> {
+    if g.loaded_libraries().is_empty() {
+        return Vec::new();
+    }
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.statement.iter().copied())
+        .collect()
+}
+
+/// `IsQueryIdEnabled`: `compute_query_id` is on or regress, or auto and a
+/// loaded library asked for query identifiers (`EnableQueryId`).
+pub fn query_id_enabled(libs: &ext::Libraries, g: &Guc) -> bool {
+    match g.show_opt("compute_query_id").as_deref() {
+        Some("off") => false,
+        Some("auto") | None => {
+            !g.loaded_libraries().is_empty() && loaded(libs, g).any(|(_, h)| h.query_id)
+        }
+        _ => true,
+    }
+}
+
+/// [`crate::queryjumble::JumbleState`] as hooks see it, with the
+/// constants' lengths in `sql` (statement at `stmt_location`).
+pub(crate) fn ext_jumble(
+    j: &crate::queryjumble::JumbleState,
+    sql: &str,
+    stmt_location: i32,
+) -> eh::JumbleState {
+    let mut locs = j.clocations.clone();
+    crate::queryjumble::compute_constant_lengths(sql, stmt_location.max(0), &mut locs);
+    eh::JumbleState {
+        clocations: locs
+            .into_iter()
+            .map(|l| eh::LocationLen {
+                location: l.location,
+                length: l.length,
+                squashed: l.squashed,
+                extern_param: l.extern_param,
+            })
+            .collect(),
+        highest_extern_param_id: j.highest_extern_param_id,
+        has_squashed_lists: j.has_squashed_lists,
+    }
+}
+
+/// `post_parse_analyze_hook` of the loaded libraries.
+pub(crate) fn post_parse_analyze(
+    ctx: &crate::QueryCtx,
+    s: &eh::Statement,
+    j: Option<&crate::queryjumble::JumbleState>,
+) -> errors::Result<()> {
+    let hooks = statement_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc());
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let j = j.map(|j| ext_jumble(j, s.query_string, s.stmt_location));
+    let io = crate::io_cx(ctx);
+    let cx = crate::funccmds::ExtCx::new(Some(&io));
+    for h in hooks {
+        ext::host::host_result(h.post_parse_analyze(&cx, s, j.as_ref()))?;
+    }
+    Ok(())
+}
+
+/// The planner hooks' timing of statement `s`.
+pub(crate) fn planned(
+    ctx: &crate::QueryCtx,
+    s: &eh::Statement,
+    elapsed: std::time::Duration,
+) -> errors::Result<()> {
+    let hooks = statement_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc());
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let io = crate::io_cx(ctx);
+    let cx = crate::funccmds::ExtCx::new(Some(&io));
+    for h in hooks {
+        ext::host::host_result(h.planned(&cx, s, elapsed))?;
+    }
+    Ok(())
+}
+
+/// The kind of utility statement `stmt` for the hooks.
+pub fn utility_kind(stmt: &parser::ast::Stmt) -> eh::UtilityKind {
+    use parser::ast::Stmt;
+    match stmt {
+        Stmt::Execute(_) => eh::UtilityKind::Execute,
+        Stmt::Prepare(_) => eh::UtilityKind::Prepare,
+        // (a Select here is SELECT INTO)
+        Stmt::Copy(_)
+        | Stmt::Fetch(_)
+        | Stmt::CreateTableAs(_)
+        | Stmt::RefreshMatView(_)
+        | Stmt::Select(_) => eh::UtilityKind::Rows,
+        _ => eh::UtilityKind::Other,
+    }
+}
+
+/// The query identifier of utility statement `stmt` with the constants it
+/// ignored. Those holding an optimizable statement have it analyzed (with
+/// `ctx`).
+pub fn utility_jumble(
+    ctx: Option<&crate::QueryCtx>,
+    sql: &str,
+    stmt: &parser::ast::Stmt,
+    stmt_location: i32,
+) -> (i64, eh::JumbleState) {
+    use parser::ast::Stmt;
+    let inner = match stmt {
+        Stmt::Explain(e) => match &*e.query {
+            Stmt::DeclareCursor(d) => Some(&*d.query),
+            Stmt::CreateTableAs(c) => Some(&*c.query),
+            q => Some(q),
+        },
+        Stmt::DeclareCursor(d) => Some(&*d.query),
+        Stmt::CreateTableAs(c) => Some(&*c.query),
+        _ => None,
+    };
+    // SELECT INTO: its query (transformOptionalSelectInto makes it a CTAS)
+    let select_into = match stmt {
+        Stmt::Select(s) if s.into_clause.is_some() => {
+            let mut s = s.clone();
+            s.into_clause = None;
+            Some(Stmt::Select(s))
+        }
+        _ => None,
+    };
+    let inner = inner.or(select_into.as_ref()).filter(|q| crate::handles(q));
+    let analyzed = inner.zip(ctx).and_then(|(q, ctx)| {
+        let cx = crate::analyze::Cx {
+            cat: ctx.catalog,
+            sp: ctx.search_path,
+            dt: ctx.dt,
+            sql,
+            params: None,
+            warnings: Default::default(),
+            opened: Default::default(),
+        };
+        crate::analyze::analyze(&cx, q).ok()
+    });
+    let (id, j) = crate::queryjumble::jumble_utility(stmt, analyzed.as_ref());
+    (id, ext_jumble(&j, sql, stmt_location))
+}
+
+/// A context for hooks outside a statement's transaction (after COMMIT):
+/// settings, shared state, the user and database.
+pub struct SessionCx<'a> {
+    pub session: &'a crate::Session,
+    pub guc: &'a Guc,
+    pub role: storage::Oid,
+    pub database: storage::Oid,
+}
+
+impl ext::Cx for SessionCx<'_> {
+    fn guc(&self, name: &str) -> ext::Result<Option<String>> {
+        Ok(self.guc.get(name))
+    }
+    fn set_guc(&self, _name: &str, _value: &str) -> ext::Result<()> {
+        Err(no_session())
+    }
+    fn notice(&self, _notice: ext::Error) {}
+    fn shared_state(
+        &self,
+        key: &str,
+        init: &mut dyn FnMut() -> Arc<dyn std::any::Any + Send + Sync>,
+    ) -> ext::Result<Arc<dyn std::any::Any + Send + Sync>> {
+        let mut m = self.session.ext_shared.lock().unwrap();
+        Ok(m.entry(key.to_string()).or_insert_with(init).clone())
+    }
+    fn current_user(&self) -> storage::Oid {
+        self.role
+    }
+    fn database_oid(&self) -> storage::Oid {
+        self.database
+    }
+    fn backend_pid(&self) -> i32 {
+        self.session.backend_pid
+    }
+}
+
+/// `ProcessUtility_hook` of the loaded libraries, after utility statement
+/// `s` ran.
+pub fn utility_done(
+    cx: &SessionCx,
+    hooks: &[&'static dyn eh::StatementHook],
+    s: &eh::Statement,
+    elapsed: std::time::Duration,
+    rows: u64,
+) -> errors::Result<()> {
+    for h in hooks {
+        ext::host::host_result(h.utility(cx, s, elapsed, rows))?;
+    }
+    Ok(())
 }

@@ -915,6 +915,7 @@ impl ParseState<'_> {
             all.push((e, row));
         }
         let mut result: Option<Expr> = None;
+        let has_rvars = !rvars.is_empty();
         let mut rest = all;
         if rnonvars.len() > 1 {
             let mut allexprs: Vec<&Expr> = vec![&lexpr];
@@ -940,6 +941,9 @@ impl ParseState<'_> {
                     elements,
                     multidims: false,
                     location: Loc(-1),
+                    // (with Vars in the list, no squashing in query jumbling)
+                    list_start: Loc(if has_rvars { -1 } else { a.rexpr_list_start }),
+                    list_end: Loc(if has_rvars { -1 } else { a.rexpr_list_end }),
                 });
                 result = Some(self.cx.make_scalar_array_op(
                     &a.name,
@@ -1089,6 +1093,8 @@ impl ParseState<'_> {
             elements: out,
             multidims,
             location: Loc(a.location),
+            list_start: Loc(a.list_start),
+            list_end: Loc(a.list_end),
         }))
     }
 

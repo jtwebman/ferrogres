@@ -1860,6 +1860,10 @@ impl ext::Cx for ExtCx<'_, '_> {
             .map_or_else(String::new, |d| d.datname.clone())
     }
 
+    fn database_oid(&self) -> Oid {
+        self.io.map_or(0, |io| io.cat.db.oid)
+    }
+
     fn backend_pid(&self) -> i32 {
         self.env().map_or(0, |e| e.session.backend_pid)
     }

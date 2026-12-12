@@ -29,7 +29,7 @@ if [ -z "$explicit" ] && [ -z "$stock" ]; then
   lock="$build/clock-$port"
 fi
 # modules run on a server of their own with their --temp-config
-TEMPCONF="test_decoding"
+TEMPCONF="test_decoding pg_stat_statements"
 pid=; watchdog=; tpid=
 cleanup() {
   [ -n "$watchdog" ] && kill $watchdog 2>/dev/null

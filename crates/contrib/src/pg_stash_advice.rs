@@ -49,6 +49,8 @@ static STASH_NAME: GucDef = GucDef {
 fn register(r: &mut Registry) {
     // (load_external_function("pg_plan_advice", ...): its advisor list)
     r.requires("pg_plan_advice");
+    // If compute_query_id = auto, we would like query IDs.
+    r.enable_query_id();
     r.guc(&PERSIST_INTERVAL);
     r.guc(&STASH_NAME);
     r.reserve_guc_prefix("pg_stash_advice");

@@ -522,6 +522,10 @@ pub struct ArrayExpr {
     pub elements: Vec<Expr>,
     pub multidims: bool,
     pub location: Loc,
+    /// The brackets (or IN list parentheses) of the source list (-1:
+    /// none): query jumbling squashes constant lists between them.
+    pub list_start: Loc,
+    pub list_end: Loc,
 }
 
 /// `container[...]` (fetch), or with `refassgnexpr` the container with

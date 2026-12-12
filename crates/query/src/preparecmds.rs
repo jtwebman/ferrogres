@@ -145,10 +145,11 @@ pub fn prepare_stmt(sql: &str, s: &PrepareStmt, ctx: &QueryCtx) -> Result<Utilit
         types: RefCell::new(types),
         variable: true,
     };
+    let (stmt_location, stmt_len) = ctx.session.stmt_span.get();
     let raw = RawStmt {
         stmt: (*s.query).clone(),
-        stmt_location: 0,
-        stmt_len: 0,
+        stmt_location,
+        stmt_len,
     };
     // planning errors (constant folding) wait for EXECUTE
     let p = crate::prepare_full(sql, &raw, ctx, true, Some(&pp), None, None)?;
@@ -299,9 +300,12 @@ pub fn plan_execute(
     let p = if custom {
         let p = crate::prepare_full(&ent.sql, &raw, ctx, false, Some(&pp), Some(&vals), None)?;
         ent.cache.custom_plans.set(ent.cache.custom_plans.get() + 1);
+        p.generic.set(Some(false));
         Rc::new(p)
     } else {
-        generic_plan(&ent, &raw, &pp, ctx)?
+        let p = generic_plan(&ent, &raw, &pp, ctx)?;
+        p.generic.set(Some(true));
+        p
     };
     check_result(&ent, &p)?;
     Ok((p, vals))
