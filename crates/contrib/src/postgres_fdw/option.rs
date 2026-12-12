@@ -266,7 +266,15 @@ pub(super) fn extension_list(cx: &dyn Cx, s: &str, warn: bool) -> Result<Vec<Oid
 }
 
 /// `process_pgfdw_appname`: `%` escapes of `application_name`.
-pub(super) fn process_appname(s: &str, app: &str, pid: i32, db: &str, user: &str) -> String {
+pub(super) fn process_appname(
+    s: &str,
+    app: &str,
+    pid: i32,
+    db: &str,
+    user: &str,
+    cluster: &str,
+    start: i64,
+) -> String {
     let mut out = String::new();
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -281,7 +289,13 @@ pub(super) fn process_appname(s: &str, app: &str, pid: i32, db: &str, user: &str
             Some('p') => out.push_str(&pid.to_string()),
             Some('d') => out.push_str(db),
             Some('u') => out.push_str(user),
-            // ponytail: %c (session id) and %C (cluster_name) print nothing
+            Some('C') => out.push_str(cluster),
+            // the session ID: start time (epoch seconds) and pid, in hex
+            // (log_line_prefix's %c)
+            Some('c') => {
+                let secs = start.div_euclid(1_000_000) + 946_684_800;
+                out.push_str(&format!("{secs:x}.{pid:x}"));
+            }
             Some(_) => {}
         }
     }
@@ -299,7 +313,10 @@ mod tests {
             Some(vec!["foo".into(), "Bar\"x".into(), "baz".into()])
         );
         assert_eq!(split_identifiers("a,,b"), None);
-        assert_eq!(process_appname("x%a-%p%%", "app", 7, "d", "u"), "xapp-7%");
+        assert_eq!(
+            process_appname("x%a-%p%%", "app", 7, "d", "u", "", 0),
+            "xapp-7%"
+        );
         assert_eq!(parse_int("2.5"), Some(2));
         assert_eq!(parse_int("x"), None);
     }

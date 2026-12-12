@@ -979,6 +979,9 @@ impl ext::Cx for SessionCx<'_> {
     fn backend_pid(&self) -> i32 {
         self.session.backend_pid
     }
+    fn session_start(&self) -> i64 {
+        self.session.start_time
+    }
 }
 
 /// A utility statement the statement hooks watch ([`utility_begin`]).

@@ -1911,6 +1911,10 @@ impl ext::Cx for ExtCx<'_, '_> {
         self.env().map_or(0, |e| e.session.backend_pid)
     }
 
+    fn session_start(&self) -> i64 {
+        self.env().map_or(0, |e| e.session.start_time)
+    }
+
     fn env_var(&self, name: &str) -> Option<String> {
         self.env()
             .ok()?

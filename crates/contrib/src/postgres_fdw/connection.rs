@@ -223,6 +223,8 @@ fn connect_pg_server(cx: &dyn Cx, um: &UserMapping, server: Option<&Server>) -> 
             cx.backend_pid(),
             &cx.database_name(),
             &user,
+            &cx.guc("cluster_name")?.unwrap_or_default(),
+            cx.session_start(),
         );
         if v.is_empty() {
             opts.remove(i);

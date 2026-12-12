@@ -3123,7 +3123,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 hashed = Some(order);
             }
             let (mut plan, post) = make_sort_input_target(cat, q, plan);
-            if q.command_type == CmdType::Select {
+            // (an INSERT's columns it doesn't give are a projection too)
+            if matches!(q.command_type, CmdType::Select | CmdType::Insert) {
                 // the top target list's junk columns (create_plan's
                 // apply_tlist_labeling reaches the scan through the Sort,
                 // Unique and Limit sharing its target list)
@@ -8155,9 +8156,39 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // a join clause's columns are needed at the join even when a
+        // class makes the clause redundant (distribute_qual_to_rels adds
+        // them before process_equivalence)
+        let mut join_cols: HashSet<(usize, i16)> = HashSet::new();
+        fn join_quals<'e>(n: &'e JoinNode, out: &mut Vec<&'e Expr>) {
+            if let JoinNode::Join(j) = n {
+                join_quals(&j.larg, out);
+                join_quals(&j.rarg, out);
+                out.extend(&j.quals);
+            }
+        }
+        let mut quals: Vec<&Expr> = q.jointree.quals.iter().collect();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| join_quals(n, &mut quals));
+        for e in quals {
+            let mut cs = Vec::new();
+            conjuncts(e.clone(), &mut cs);
+            for c in cs {
+                let vs: Vec<_> = c
+                    .vars()
+                    .into_iter()
+                    .filter(|v| v.varlevelsup == 0)
+                    .collect();
+                if vs.iter().any(|v| v.varno != vs[0].varno) {
+                    join_cols.extend(vs.iter().map(|v| (v.varno, v.varattno)));
+                }
+            }
+        }
         for (k, all) in &skip {
             let own = own.get(k).copied().unwrap_or(0);
-            if all - own <= 0 {
+            if all - own <= 0 && !join_cols.contains(k) {
                 self.scan_only.insert(*k);
             } else if non_phv.get(k).copied().unwrap_or(0) - own <= 0 {
                 self.phv_only.insert(*k);
