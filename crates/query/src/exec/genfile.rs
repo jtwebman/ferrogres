@@ -249,29 +249,48 @@ fn ls_files(cx: &FnCx, rel: &str, missing_ok: bool, keep: fn(&str) -> bool) -> R
 }
 
 /// `pg_tablespace_databases(tablespace)` (misc.c): the databases that have a
-/// directory in the tablespace.
+/// non-empty directory in the tablespace; WARNING and no rows for the
+/// global tablespace or an unknown one.
 fn tablespace_databases(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
-    let root = cx.env()?.xact.cluster().smgr.root().to_path_buf();
+    let env = cx.env()?;
+    let root = env.xact.cluster().smgr.root().to_path_buf();
     let ts = a[0].as_ref().unwrap().as_oid();
-    let dir = match ts {
-        1663 => root.join("base"),
-        1664 => return Ok(Box::new(std::iter::empty())),
-        _ => {
-            let base = root.join("pg_tblspc").join(ts.to_string());
-            let ver = std::fs::read_dir(&base).ok().and_then(|r| {
-                r.filter_map(|e| e.ok())
-                    .find(|e| e.file_name().to_string_lossy().starts_with("PG_"))
-            });
-            match ver {
-                Some(v) => v.path(),
-                None => return Ok(Box::new(std::iter::empty())),
-            }
+    let warn = |m: &'static str, args: Vec<errors::Arg>| {
+        env.session.notices.borrow_mut().push(errors::PgError::new(
+            errors::Severity::Warning,
+            sqlstate::WARNING,
+            m,
+            args,
+        ));
+    };
+    if ts == 1664 {
+        warn("global tablespace never has databases", vec![]);
+        return Ok(Box::new(std::iter::empty()));
+    }
+    let location = storage::smgr::tablespace_path(ts);
+    let rd = match std::fs::read_dir(root.join(&location)) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn("%u is not a tablespace OID", errors::args![ts]);
+            return Ok(Box::new(std::iter::empty()));
+        }
+        Err(e) => {
+            return Err(error!(
+                crate::copy::file_code(&e),
+                "could not open directory \"%s\": %m",
+                location.as_str(),
+                crate::copy::strerror(&e)
+            ));
         }
     };
-    let mut ids: Vec<u32> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+    let mut ids: Vec<u32> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            // atooid: 0 skips ".", ".." and the like; an empty directory is unused
+            let id: u32 = e.file_name().to_str()?.parse().ok().filter(|&n| n != 0)?;
+            let used = std::fs::read_dir(e.path()).ok()?.next().is_some();
+            used.then_some(id)
+        })
         .collect();
     ids.sort();
     Ok(Box::new(
@@ -380,6 +399,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_ls_archive_statusdir" => {
             Set(|cx, _| ls_files(cx, "pg_wal/archive_status", true, |_| true))
         }
+        "pg_ls_logdir" => Set(|cx, _| {
+            let dir = cx.env()?.guc.guc().str("log_directory").to_string();
+            ls_files(cx, &dir, false, |_| true)
+        }),
         "pg_ls_summariesdir" => Set(|cx, _| ls_files(cx, "pg_wal/summaries", true, |_| true)),
         "pg_ls_logicalsnapdir" => Set(|cx, _| ls_files(cx, "pg_logical/snapshots", true, |_| true)),
         // pg_ls_replslotdir

@@ -201,6 +201,17 @@ pub fn intervaltypmodout(typmod: i32) -> String {
     }
 }
 
+/// `intervaltypmodout`, which fails for a field mask that names no range.
+pub fn intervaltypmodout_checked(typmod: i32) -> Result<String> {
+    if typmod >= 0 && !RANGE_NAMES.iter().any(|r| r.0 == interval_range(typmod)) {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "invalid INTERVAL typmod: 0x%x", typmod
+        ));
+    }
+    Ok(intervaltypmodout(typmod))
+}
+
 const SCALES: [i64; 7] = [1000000, 100000, 10000, 1000, 100, 10, 1];
 const OFFSETS: [i64; 7] = [500000, 50000, 5000, 500, 50, 5, 0];
 

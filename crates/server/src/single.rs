@@ -107,7 +107,7 @@ pub fn run(shared: Arc<Shared>, lock: LockFile, o: Opts) -> Result<()> {
             let kill = Box::new(move || {
                 let _ = k.shutdown(Shutdown::Both);
             });
-            crate::session::serve(server, None, Box::new(sock), wake, kill, shared)
+            crate::session::serve(server, None, None, Box::new(sock), wake, kill, shared)
         });
     }
     // InitPostgres in single-user mode: the bootstrap superuser

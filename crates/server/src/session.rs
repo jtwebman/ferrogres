@@ -246,10 +246,11 @@ impl<S: Read + Write> Conn<S> {
 const ROLE_PG_USE_RESERVED_CONNECTIONS: u32 = 4550;
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
-/// `client`: the TCP peer, `None` on a Unix socket.
+/// `client`, `server`: the TCP peer and the local address it connected to, `None` on a Unix socket.
 pub fn serve<S: Read + Write + AsRawFd>(
     stream: S,
     client: Option<std::net::SocketAddr>,
+    server: Option<std::net::SocketAddr>,
     sock: Box<dyn Write>,
     wake: Box<dyn Fn() + Send + Sync>,
     kill: Box<dyn Fn() + Send + Sync>,
@@ -318,7 +319,14 @@ pub fn serve<S: Read + Write + AsRawFd>(
         // half-open connections don't use up max_connections
         c.proc = shared.procs.lock().unwrap().pop_front();
         let _proc = c.proc.map(|p| ProcSlot(&shared, p));
-        let _ = run(&mut c, startup, (client, start), wake, kill, &shared);
+        let _ = run(
+            &mut c,
+            startup,
+            (client, server, start),
+            wake,
+            kill,
+            &shared,
+        );
     }
     // postmaster.c LogChildExit (DEBUG2 for exit code 0 and 1)
     if debug2 {
@@ -666,7 +674,11 @@ impl Drop for Registered<'_> {
 fn run<S: Read + Write>(
     c: &mut Conn<S>,
     (version, params): (u32, wire::Params),
-    (client, start): (Option<std::net::SocketAddr>, Instant),
+    (client, server, start): (
+        Option<std::net::SocketAddr>,
+        Option<std::net::SocketAddr>,
+        Instant,
+    ),
     wake: Box<dyn Fn() + Send + Sync>,
     kill: Arc<dyn Fn() + Send + Sync>,
     shared: &Arc<Shared>,
@@ -1001,6 +1013,7 @@ fn run<S: Read + Write>(
         b.state = "idle";
         b.state_change = now;
         b.client = client.map(|a| (a.ip().to_string(), a.port() as i32));
+        b.server = server.map(|a| (a.ip().to_string(), a.port() as i32));
         b.ssl = c.ssl.as_ref().map(|i| query::pgstat::SslStatus {
             version: i.version,
             cipher: i.cipher.clone(),

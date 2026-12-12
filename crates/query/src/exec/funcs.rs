@@ -1110,6 +1110,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::slotfuncs::native(prosrc))
                 .or_else(|| super::logicalfuncs::native(prosrc))
                 .or_else(|| super::sysviewfuncs::native(prosrc))
+                .or_else(|| super::adminfuncs::native(prosrc))
                 .or_else(|| super::arrayfuncs::native(prosrc))
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))

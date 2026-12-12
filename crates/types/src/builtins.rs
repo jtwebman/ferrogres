@@ -1261,6 +1261,15 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "int4range_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
         "int8range_subdiff" => f2!(|x: i64, y: i64| x as f64 - y as f64),
         // rangetypes.c: date/timestamp range subtype differences
+        // matches src/backend/utils/adt/rangetypes.c numrange_subdiff: saturates instead of failing
+        "numrange_subdiff" => (|a: &[Datum]| {
+            let (x, y) = (a[0].as_bytes(), a[1].as_bytes());
+            Ok(Datum::from_f64(match numeric_sub(x, y) {
+                Ok(d) => numeric_float8_no_overflow(&d),
+                Err(_) if numeric_cmp(x, y).is_lt() => f64::NEG_INFINITY,
+                Err(_) => f64::INFINITY,
+            }))
+        }) as Builtin,
         "daterange_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
         "tsrange_subdiff" => f2!(|x: i64, y: i64| (x as f64 - y as f64) / 1e6),
         "tstzrange_subdiff" => f2!(|x: i64, y: i64| (x as f64 - y as f64) / 1e6),

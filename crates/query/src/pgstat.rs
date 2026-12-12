@@ -351,6 +351,8 @@ pub struct Backend {
     pub state_change: i64,
     /// `client_addr`, `client_port` (None: Unix socket).
     pub client: Option<(String, i32)>,
+    /// The local address the client connected to (None: Unix socket).
+    pub server: Option<(String, i32)>,
     /// `st_progress_command`, `st_progress_command_target` and
     /// `st_progress_param` (backend_progress.c); None: no command reports.
     pub progress: Option<(ProgressCommand, Oid, [i64; 20])>,

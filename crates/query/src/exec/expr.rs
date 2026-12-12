@@ -674,6 +674,9 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             _ if p.prosrc.ends_with("out") && p.prorettype == 2275 && p.proargtypes.len() == 1 => {
                 Impl::Native(Native::Scalar(super::funcs::io_out))
             }
+            _ if p.prosrc.ends_with("send") && p.prorettype == 17 && p.proargtypes.len() == 1 => {
+                Impl::Native(Native::Scalar(super::adminfuncs::io_send))
+            }
             _ => {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
