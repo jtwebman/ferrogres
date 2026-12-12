@@ -2579,9 +2579,15 @@ impl Transaction {
             abort_stats,
         } = args;
         let c = self.cluster.clone();
-        if let Err(e) = crate::predicate::pre_commit(&self) {
+        // a failed PREPARE's abort doesn't move the origin: the remote
+        // transaction comes again (start_apply's replorigin_xact_clear)
+        let fail = |e| {
+            self.origin.set((0, 0, 0));
             let _ = self.finish(false);
-            return Err(e);
+            Err(e)
+        };
+        if let Err(e) = crate::predicate::pre_commit(&self) {
+            return fail(e);
         }
         let mut prepared_end = 0;
         let r = c.prepare_with(gid, catalog_changes, || {
@@ -2652,11 +2658,23 @@ impl Transaction {
                 tabstats,
             }
             .build();
+            // StartPrepare: the replication origin's position and time
+            let origin = self.origin.get();
+            let mut state = state;
+            if origin.0 != 0 {
+                state[56..64].copy_from_slice(&origin.1.to_le_bytes());
+                state[64..72].copy_from_slice(&origin.2.to_le_bytes());
+            }
             // EndPrepare: XLOG_XACT_PREPARE, flushed.
             let mut rec = Record::new(xlog::RM_XACT_ID, 0x10, top);
             rec.main = state.clone();
+            rec.origin = origin.0;
             let end = c.log(&rec, true)?;
             prepared_end = end;
+            if origin.0 != 0 {
+                // replorigin_session_advance
+                c.origins.advance(origin.0, origin.1, end, false);
+            }
             // MarkAsPrepared + PostPrepare_Locks: the dummy owner runs the
             // xid and holds the locks.
             let dummy = c.locks.new_owner();
@@ -2674,8 +2692,7 @@ impl Transaction {
             Ok((fxid, info, dummy, state, end))
         });
         if let Err(e) = r {
-            let _ = self.finish(false);
-            return Err(e);
+            return fail(e);
         }
         // EndPrepare's SyncRepWaitForLSN (not a commit: flush at most)
         if let Some(mode) = self.commit_wait.get().remote {
@@ -2809,7 +2826,7 @@ pub(crate) fn add_dbinfo(rec: &mut Record, db: Oid) {
 
 /// `XACT_XINFO_HAS_ORIGIN` on an [`end_record`] (`xl_xact_origin` last,
 /// the origin in the record's header).
-fn add_origin(rec: &mut Record, (id, lsn, ts): (u16, u64, i64)) {
+pub(crate) fn add_origin(rec: &mut Record, (id, lsn, ts): (u16, u64, i64)) {
     if rec.info & 0x80 == 0 {
         let mut m = rec.main[..8].to_vec();
         m.u32(0);

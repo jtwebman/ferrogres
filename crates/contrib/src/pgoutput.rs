@@ -1,9 +1,6 @@
 //! The logical replication output plugin (replication/pgoutput/pgoutput.c,
 //! the writing half of replication/logical/proto.c): publications'
 //! changes in the binary logical replication protocol, versions 1-4.
-// ponytail: two-phase is accepted as an option but never used (the server
-// doesn't decode PREPARE), so a subscriber asking for it gets whole
-// transactions at COMMIT PREPARED.
 
 use ext::decoding::{
     Change, Decoder, Options, OutputPlugin, Published, Relation, Txn, Value, Writer,
@@ -236,6 +233,9 @@ impl OutputPlugin for PgOutput {
                 PROTO_TWOPHASE as i32
             ));
         }
+        // (slot initialization: none of it)
+        opt.twophase = true;
+        opt.twophase_opt_given = two_phase;
         Ok((Box::new(s), opt))
     }
 }
@@ -311,6 +311,19 @@ impl State {
         }
         self.sent_begin = true;
         Ok(())
+    }
+
+    /// `logicalrep_write_prepare_common` (`P` PREPARE, `p` STREAM PREPARE).
+    fn send_prepare(&self, out: &mut Writer, kind: u8, txn: &Txn, prepare_lsn: u64) {
+        let mut m = Vec::new();
+        m.byte(kind)
+            .byte(0)
+            .i64(prepare_lsn as i64)
+            .i64(txn.end_lsn as i64)
+            .i64(txn.prepare_time)
+            .i32(txn.xid as i32)
+            .string(&txn.gid);
+        out.write(m);
     }
 
     /// `maybe_send_schema`: the ancestor's schema first when changes go
@@ -713,6 +726,93 @@ impl Decoder for State {
             .i64(txn.commit_time);
         out.write(m);
         // cleanup_rel_sync_cache
+        if let Some(sent) = self.stream_schema.remove(&txn.xid) {
+            self.schema_sent.extend(sent);
+        }
+        self.streamed.remove(&txn.xid);
+        Ok(())
+    }
+
+    /// `pgoutput_begin_prepare_txn`: sent at once (no lazy BEGIN).
+    fn begin_prepare(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
+        let mut m = Vec::new();
+        m.byte(b'b')
+            .i64(txn.commit_lsn as i64)
+            .i64(txn.end_lsn as i64)
+            .i64(txn.prepare_time)
+            .i32(txn.xid as i32)
+            .string(&txn.gid);
+        out.write(m);
+        if txn.origin_id != 0
+            && let Some(name) = cx.origin_name(txn.origin_id)?
+        {
+            let mut m = Vec::new();
+            m.byte(b'O').i64(txn.origin_lsn as i64).string(&name);
+            out.write(m);
+        }
+        self.sent_begin = true;
+        Ok(())
+    }
+
+    /// `pgoutput_prepare_txn`.
+    fn prepare(&mut self, _cx: &dyn Cx, out: &mut Writer, txn: &Txn, lsn: u64) -> Result<()> {
+        self.send_prepare(out, b'P', txn, lsn);
+        self.sent_begin = false;
+        Ok(())
+    }
+
+    /// `pgoutput_commit_prepared_txn`.
+    fn commit_prepared(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        commit_lsn: u64,
+    ) -> Result<()> {
+        let mut m = Vec::new();
+        m.byte(b'K')
+            .byte(0)
+            .i64(commit_lsn as i64)
+            .i64(txn.end_lsn as i64)
+            .i64(txn.commit_time)
+            .i32(txn.xid as i32)
+            .string(&txn.gid);
+        out.write(m);
+        Ok(())
+    }
+
+    /// `pgoutput_rollback_prepared_txn`.
+    fn rollback_prepared(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        prepare_end_lsn: u64,
+        prepare_time: i64,
+    ) -> Result<()> {
+        let mut m = Vec::new();
+        m.byte(b'r')
+            .byte(0)
+            .i64(prepare_end_lsn as i64)
+            .i64(txn.end_lsn as i64)
+            .i64(prepare_time)
+            .i64(txn.commit_time)
+            .i32(txn.xid as i32)
+            .string(&txn.gid);
+        out.write(m);
+        Ok(())
+    }
+
+    /// `pgoutput_stream_prepare_txn`.
+    fn stream_prepare(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        prepare_lsn: u64,
+    ) -> Result<()> {
+        self.send_prepare(out, b'p', txn, prepare_lsn);
+        // cleanup_rel_sync_cache: what PREPARE sent survives a rollback
         if let Some(sent) = self.stream_schema.remove(&txn.xid) {
             self.schema_sent.extend(sent);
         }

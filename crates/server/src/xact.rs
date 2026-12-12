@@ -1158,7 +1158,15 @@ impl Xact {
                 tx.sync_rep_wait(lsn, m);
             }
         };
-        let f = (s.cluster).finish_prepared(gid, commit, (user, superuser), s.db, own, &wait)?;
+        let origin = self.tx.as_ref().map_or((0, 0, 0), |t| t.origin());
+        let f = (s.cluster).finish_prepared(
+            gid,
+            commit,
+            (user, superuser),
+            s.db,
+            (own, origin),
+            &wait,
+        )?;
         if commit && f.catalog_changes {
             s.catalogs.invalidate_all();
         }

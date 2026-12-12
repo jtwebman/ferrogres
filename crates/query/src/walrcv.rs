@@ -153,7 +153,7 @@ pub fn create_slot(
     conn: &mut Conn,
     name: &str,
     temporary: bool,
-    failover: bool,
+    (two_phase, failover): (bool, bool),
     snapshot: &str,
 ) -> std::result::Result<String, String> {
     let mut sql = format!("CREATE_REPLICATION_SLOT \"{name}\"");
@@ -161,6 +161,9 @@ pub fn create_slot(
         sql.push_str(" TEMPORARY");
     }
     sql.push_str(" LOGICAL pgoutput (");
+    if two_phase {
+        sql.push_str("TWO_PHASE, ");
+    }
     if failover {
         sql.push_str("FAILOVER, ");
     }

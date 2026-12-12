@@ -570,6 +570,13 @@ impl<'a> Redo<'a> {
             return Ok(());
         }
         self.twophase.push((fxid, r.main.clone(), false));
+        // PrepareRedoAdd: the origin's progress
+        if r.origin != 0
+            && let Some(o) = self.origins
+            && let Some(l) = r.main.get(56..64)
+        {
+            o.advance(r.origin, u64_at(l, 0), r.end, false);
+        }
         Ok(())
     }
 
