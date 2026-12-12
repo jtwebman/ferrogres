@@ -844,6 +844,7 @@ impl Session {
             if let Ok(tx) = self.xact.tx()
                 && self.xact.is_block()
                 && self.portals.is_empty()
+                && self.query.exported_snapshots.borrow().is_empty()
                 && !query::portalcmds::cursors_hold_snapshot(&self.query)
                 && matches!(
                     self.guc.get("transaction_isolation").as_deref(),
@@ -1882,6 +1883,68 @@ impl Session {
         }
     }
 
+    /// `ImportSnapshot` (SET TRANSACTION SNAPSHOT).
+    // matches src/backend/utils/time/snapmgr.c ImportSnapshot
+    fn import_snapshot(&mut self, id: &str) -> Result<(), PgError> {
+        let has_xid = self.xact.tx().is_ok_and(|t| t.top_xid_if_any().is_some());
+        if self.xact.snapshot_set() || has_xid || self.xact.is_sub() {
+            return Err(error!(
+                sqlstate::ACTIVE_SQL_TRANSACTION,
+                "SET TRANSACTION SNAPSHOT must be called before any query"
+            ));
+        }
+        let iso = self.guc.get("transaction_isolation").unwrap_or_default();
+        let serializable = iso == "serializable";
+        if !serializable && iso != "repeatable read" {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ"
+            ));
+        }
+        let c = self.shared.cluster();
+        let e = query::snapmgr::read(&c.smgr, id)?;
+        let read_only = self.guc.bool("transaction_read_only");
+        if serializable {
+            if e.iso != 3 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "a serializable transaction cannot import a snapshot from a non-serializable transaction"
+                ));
+            }
+            if e.read_only && !read_only {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "a non-read-only serializable transaction cannot import a snapshot from a read-only transaction"
+                ));
+            }
+        }
+        if e.db != self.catalog.db.oid {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot import a snapshot from a different database"
+            ));
+        }
+        // predicate.c SetSerializableTransactionSnapshot
+        if serializable && read_only && self.guc.bool("transaction_deferrable") {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "a snapshot-importing transaction must not be READ ONLY DEFERRABLE"
+            ));
+        }
+        let ser = serializable.then_some(read_only);
+        if !self.xact.import_exported(e.snapshot, e.vxid, ser)? {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "could not import the requested snapshot"
+            )
+            .detail(
+                "The source process with PID %d is not running anymore.",
+                errors::args![e.pid],
+            ));
+        }
+        Ok(())
+    }
+
     /// `ExecSetVariableStmt`.
     fn set_stmt(&mut self, s: &VariableSetStmt) -> Result<(), PgError> {
         let action = if s.is_local {
@@ -1913,23 +1976,6 @@ impl Session {
                     ));
                 }
                 self.warn_no_block("SET TRANSACTION");
-                // ImportSnapshot (snapmgr.c). ponytail: nothing exports snapshots
-                // (no pg_export_snapshot), so a well-formed id never exists.
-                if self.xact.snapshot_set() || self.xact.is_sub() {
-                    return Err(error!(
-                        sqlstate::ACTIVE_SQL_TRANSACTION,
-                        "SET TRANSACTION SNAPSHOT must be called before any query"
-                    ));
-                }
-                if !matches!(
-                    self.guc.get("transaction_isolation").as_deref(),
-                    Some("serializable" | "repeatable read")
-                ) {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ"
-                    ));
-                }
                 let id = match s.args.first() {
                     Some(Node::AConst(AConst {
                         val: Some(Value::String(id)),
@@ -1937,21 +1983,7 @@ impl Session {
                     })) => id.clone(),
                     _ => return Err(not_implemented()),
                 };
-                if !id
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c) || c == b'-')
-                {
-                    return Err(error!(
-                        sqlstate::INVALID_PARAMETER_VALUE,
-                        "invalid snapshot identifier: \"%s\"",
-                        id.as_str()
-                    ));
-                }
-                Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "snapshot \"%s\" does not exist",
-                    id.as_str()
-                ))
+                self.import_snapshot(&id)
             }
             V::Multi => {
                 // TRANSACTION sets transaction_*, SESSION CHARACTERISTICS

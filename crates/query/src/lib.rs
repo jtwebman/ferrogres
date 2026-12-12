@@ -151,6 +151,7 @@ mod schemacmds;
 mod searchcycle;
 mod seqcmds;
 mod sessioncmds;
+pub mod snapmgr;
 mod spgistutil;
 pub mod spi;
 mod statscmds;
@@ -442,6 +443,10 @@ pub struct Session {
     /// Names of PL/pgSQL cursors being opened (portals in `PORTAL_NEW` /
     /// `PORTAL_DEFINED`): visible in pg_cursors, not droppable.
     pub setting_up: RefCell<Vec<String>>,
+    /// The running transaction's exported snapshot files
+    /// (`exportedSnapshots`); shared with the server's transaction state,
+    /// which removes them when the transaction ends.
+    pub exported_snapshots: std::rc::Rc<RefCell<Vec<String>>>,
     /// Which top-level transaction this is (the server bumps it at each
     /// transaction end): cursors from an ended one are gone.
     pub xact_gen: Cell<u64>,

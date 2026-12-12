@@ -150,6 +150,9 @@ pub struct Xact {
     pub ext_state: Option<(query::modules::ExtState, Arc<ext::Libraries>)>,
     /// PREPARE TRANSACTION's gid and the user preparing.
     prepare: Option<(String, Oid)>,
+    /// The transaction's exported snapshot files (the query session's
+    /// `exported_snapshots`), removed when it ends.
+    pub exported: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
 }
 
 /// The session's pending NOTIFYs and LISTENs, the listeners to hand them to
@@ -260,6 +263,7 @@ impl Xact {
             inplace_swap: None,
             stmt_start: 0,
             prepare: None,
+            exported: std::rc::Rc::default(),
             to_log: std::cell::RefCell::default(),
         }
     }
@@ -306,6 +310,27 @@ impl Xact {
         tx.import_snapshot(&s);
         self.snapshot = Some(s);
         Ok(())
+    }
+
+    /// `ImportSnapshot`'s `SetTransactionSnapshot`: `s` becomes the
+    /// transaction's snapshot if its exporter `src` still runs (else
+    /// `Ok(false)`); `serializable` (`Some(read_only)`): SSI starts with it.
+    pub fn import_exported(
+        &mut self,
+        mut s: Snapshot,
+        src: (u64, u64),
+        serializable: Option<bool>,
+    ) -> Result<bool, PgError> {
+        let tx = self.tx.as_ref().ok_or_else(no_tx)?;
+        if !tx.import_snapshot_from(&s, src) {
+            return Ok(false);
+        }
+        s.curcid = tx.command_id(false);
+        if let Some(read_only) = serializable {
+            s = tx.serializable_import(&s, read_only)?;
+        }
+        self.snapshot = Some(s);
+        Ok(true)
     }
 
     /// `FirstSnapshotSet`.
@@ -904,6 +929,7 @@ impl Xact {
             },
             None => Ok(()),
         };
+        self.drop_exported();
         if let (Ok(()), Some((l, h)), Some((base, ours))) = (&r, &self.stats, changed) {
             l.borrow_mut().objects_changed(h, true, &base, &ours);
         }
@@ -999,6 +1025,16 @@ impl Xact {
         {
             self.to_log.borrow_mut().push(e);
         }
+        self.drop_exported();
+    }
+
+    /// `AtEOXact_Snapshot`'s removal of the exported snapshot files.
+    fn drop_exported(&self) {
+        if let Some(s) = &self.storage
+            && !self.exported.borrow().is_empty()
+        {
+            query::snapmgr::at_eoxact(&s.cluster.smgr, &self.exported);
+        }
     }
 
     /// `CleanupTransaction`.
@@ -1013,6 +1049,12 @@ impl Xact {
         // matches src/backend/access/transam/xact.c PrepareTransaction
         self.ext_event(guc, Top(XactEvent::PrePrepare))?;
         let (gid, owner) = self.prepare.take().unwrap_or_default();
+        if !self.exported.borrow().is_empty() {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot PREPARE a transaction that has exported snapshots"
+            ));
+        }
         if self.tx.as_ref().is_some_and(|t| t.accessed_temp()) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

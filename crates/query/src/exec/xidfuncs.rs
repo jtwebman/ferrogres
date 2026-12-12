@@ -65,6 +65,31 @@ pub fn native(prosrc: &str) -> Option<Native> {
             };
             Ok(Some(Datum::from_bytes(snap.to_bytes())))
         }),
+        // matches src/backend/utils/time/snapmgr.c pg_export_snapshot
+        "pg_export_snapshot" => Scalar(|cx, _| {
+            let env = cx.io.env.ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "function needs a session but has none"
+                )
+            })?;
+            let snap = env.snapshot.cloned().unwrap_or_else(|| env.xact.snapshot());
+            let iso = env
+                .guc
+                .guc()
+                .get("transaction_isolation")
+                .unwrap_or_default();
+            let db = cx.io.cat.db.oid;
+            let who = (
+                env.session.backend_pid,
+                db,
+                crate::snapmgr::iso_level(&iso),
+                env.read_only,
+            );
+            let name =
+                crate::snapmgr::export(env.xact, &snap, who, &env.session.exported_snapshots)?;
+            Ok(Some(Datum::from_bytes(name.into_bytes())))
+        }),
         "pg_snapshot_xip" => Set(|_, a| {
             let snap = a[0].as_ref().unwrap().as_bytes();
             let rows: Vec<_> = types::xid::pg_snapshot_xip(snap)

@@ -749,10 +749,25 @@ impl Transaction {
     /// leaves SSI. A READ ONLY DEFERRABLE one waits for that
     /// (`GetSafeSnapshot`), with a new snapshot if this one turned unsafe.
     pub fn serializable_snapshot(&self, read_only: bool, deferrable: bool) -> Result<Snapshot> {
+        self.serializable_snapshot_int(read_only, deferrable, None)
+    }
+
+    /// `SetSerializableTransactionSnapshot`: SSI for a transaction that
+    /// imported `snap` (its xmin already installed).
+    pub fn serializable_import(&self, snap: &Snapshot, read_only: bool) -> Result<Snapshot> {
+        self.serializable_snapshot_int(read_only, false, Some(snap))
+    }
+
+    fn serializable_snapshot_int(
+        &self,
+        read_only: bool,
+        deferrable: bool,
+        imported: Option<&Snapshot>,
+    ) -> Result<Snapshot> {
         let c = self.cluster();
         loop {
             let mut st = c.predicate.lock();
-            let snap = self.snapshot();
+            let snap = imported.cloned().unwrap_or_else(|| self.snapshot());
             if self.sxact.get().is_some() {
                 return Ok(snap);
             }

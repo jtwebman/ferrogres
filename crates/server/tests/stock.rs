@@ -4402,6 +4402,180 @@ fn two_sessions() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P1-377: `pg_export_snapshot` + `SET TRANSACTION SNAPSHOT`: the importer
+/// sees exactly the exporter's snapshot (rows a third session commits
+/// meanwhile, the exporter's own rows and subcommitted subtransactions stay
+/// invisible), stock's errors (isolation, identifier, missing file,
+/// serializable source, read-only source, DEFERRABLE, different database,
+/// subtransaction, PREPARE, source gone), files removed at transaction end.
+#[test]
+fn exported_snapshots() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    // (session, statement): `$k` is the k-th exported snapshot; `!save $k` /
+    // `!restore $k` copy its file away and back (a source that went away
+    // without removing it); session 3 is in database es_other.
+    let steps: &[(usize, &str)] = &[
+        (0, "create table es (a int)"),
+        (0, "insert into es values (1)"),
+        (0, "create database es_other"),
+        (0, "begin isolation level repeatable read"),
+        (0, "select pg_export_snapshot()"),
+        (2, "insert into es values (2)"),
+        (1, "begin isolation level repeatable read"),
+        (1, "set transaction snapshot '$0'"),
+        (1, "select * from es order by a"),
+        (2, "select * from es order by a"),
+        (1, "commit"),
+        (1, "begin isolation level repeatable read"),
+        (1, "select 1"),
+        (1, "set transaction snapshot '$0'"),
+        (1, "rollback"),
+        (1, "begin isolation level repeatable read"),
+        (1, "savepoint a"),
+        (1, "set transaction snapshot '$0'"),
+        (1, "rollback"),
+        (1, "begin"),
+        (1, "set transaction snapshot '$0'"),
+        (1, "rollback"),
+        (1, "set transaction snapshot '$0'"),
+        (1, "begin isolation level repeatable read"),
+        (1, "set transaction snapshot 'abc'"),
+        (1, "rollback"),
+        (1, "begin isolation level repeatable read"),
+        (1, "set transaction snapshot 'ABC-1'"),
+        (1, "rollback"),
+        (1, "begin isolation level serializable"),
+        (1, "set transaction snapshot '$0'"),
+        (1, "rollback"),
+        (3, "begin isolation level repeatable read"),
+        (3, "set transaction snapshot '$0'"),
+        (3, "rollback"),
+        (0, "savepoint s"),
+        (0, "select pg_export_snapshot()"),
+        (0, "rollback to s"),
+        (0, "commit"),
+        // the exporter's own rows, incl. a subcommitted subtransaction's
+        (0, "begin isolation level repeatable read"),
+        (0, "insert into es values (3)"),
+        (0, "savepoint s"),
+        (0, "insert into es values (4)"),
+        (0, "release s"),
+        (0, "select pg_export_snapshot()"),
+        (0, "select pg_export_snapshot()"),
+        (1, "begin isolation level repeatable read read only"),
+        (1, "set transaction snapshot '$2'"),
+        (2, "begin isolation level repeatable read"),
+        (2, "set transaction snapshot '$1'"),
+        (0, "commit"),
+        (1, "select * from es order by a"),
+        (2, "select * from es order by a"),
+        (1, "commit"),
+        (2, "commit"),
+        (1, "select * from es order by a"),
+        // gone with the exporter's transaction
+        (1, "begin isolation level repeatable read"),
+        (1, "set transaction snapshot '$1'"),
+        (1, "rollback"),
+        // a READ COMMITTED exporter keeps its snapshot's horizon
+        (0, "begin"),
+        (0, "select pg_export_snapshot()"),
+        (2, "delete from es where a = 4"),
+        (2, "vacuum es"),
+        (0, "select count(*) from es"),
+        (1, "begin isolation level repeatable read"),
+        (1, "set transaction snapshot '$3'"),
+        (1, "select * from es order by a"),
+        (1, "commit"),
+        (0, "!save $3"),
+        (0, "commit"),
+        (0, "!restore $3"),
+        (1, "begin isolation level repeatable read"),
+        (1, "set transaction snapshot '$3'"),
+        (1, "rollback"),
+        // serializable sources
+        (0, "begin isolation level serializable read only"),
+        (0, "select pg_export_snapshot()"),
+        (1, "begin isolation level serializable"),
+        (1, "set transaction snapshot '$4'"),
+        (1, "rollback"),
+        (1, "begin isolation level serializable read only deferrable"),
+        (1, "set transaction snapshot '$4'"),
+        (1, "rollback"),
+        (1, "begin isolation level serializable read only"),
+        (1, "set transaction snapshot '$4'"),
+        (1, "select * from es order by a"),
+        (1, "commit"),
+        (0, "commit"),
+        (0, "begin"),
+        (0, "select pg_export_snapshot()"),
+        (0, "prepare transaction 'es'"),
+        (0, "select count(*) from pg_ls_dir('pg_snapshots')"),
+    ];
+    let run = |srv: &Server| {
+        let mut s: Vec<Option<difftest::Session>> = (0..4).map(|_| None).collect();
+        let mut snaps: Vec<String> = Vec::new();
+        let mut pid0 = String::new();
+        let dir = srv.dir.join("data/pg_snapshots");
+        let mut out = Vec::new();
+        for (i, sql) in steps {
+            let mut q = sql.to_string();
+            for (k, n) in snaps.iter().enumerate().rev() {
+                q = q.replace(&format!("${k}"), n);
+            }
+            out.push(format!("{i}: {sql}"));
+            if let Some(f) = q.strip_prefix("!save ") {
+                std::fs::copy(dir.join(f), srv.dir.join("saved"))
+                    .unwrap_or_else(|e| panic!("{e}: {}", out.join("\n")));
+                continue;
+            }
+            if let Some(f) = q.strip_prefix("!restore ") {
+                std::fs::copy(srv.dir.join("saved"), dir.join(f)).unwrap();
+                continue;
+            }
+            let sess = s[*i].get_or_insert_with(|| {
+                let mut c = config(srv);
+                if *i == 3 {
+                    c.dbname = "es_other".into();
+                }
+                difftest::Session::connect(c).unwrap()
+            });
+            if pid0.is_empty() && *i == 0 {
+                let o = sess.run("select pg_backend_pid()", None, false, false);
+                pid0 = difftest::diff::render(&o, true, &Default::default())
+                    .iter()
+                    .find_map(|l| {
+                        l.strip_prefix("row: ")
+                            .map(|p| p.trim_matches('"').to_string())
+                    })
+                    .unwrap();
+            }
+            let o = sess.run(&q, None, false, false);
+            let mut lines = difftest::diff::render(&o, true, &Default::default());
+            if q == "select pg_export_snapshot()"
+                && let Some(n) = lines.iter().find_map(|l| l.strip_prefix("row: "))
+            {
+                snaps.push(n.trim_matches('"').to_string());
+            }
+            for l in &mut lines {
+                for (k, n) in snaps.iter().enumerate() {
+                    *l = l.replace(n, &format!("${k}"));
+                }
+                *l = l.replace(&pid0, "<pid>");
+            }
+            out.extend(lines);
+        }
+        out
+    };
+    let (a, b) = (run(&stock), run(&ours));
+    let a = a.join("\n");
+    assert!(a.contains("could not import the requested snapshot"), "{a}");
+    assert!(a == b.join("\n"), "{}", first_diff(&a, &b.join("\n")));
+}
+
 /// CREATE/DROP/ALTER DATABASE and ALTER ROLE SET: `sql/databases.sql`
 /// (rows, settings applied at connection start, errors) gives the same
 /// psql output.

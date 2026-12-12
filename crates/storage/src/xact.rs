@@ -1820,14 +1820,59 @@ impl Transaction {
     /// snapshot, our xmin held at its xmin.
     pub fn import_snapshot(&self, s: &Snapshot) {
         let mut st = self.cluster.transam.lock();
+        self.install_xmin(&mut st, s.xmin);
+    }
+
+    /// Our xmin is `xmin` from now on; returns its serial.
+    fn install_xmin(&self, st: &mut TransamState, xmin: TransactionId) -> u64 {
         st.xmins.retain(|e| e.0 != self.lock_owner);
         st.visible_mxacts.retain(|e| e.0 != self.lock_owner);
         st.xmin_serial += 1;
         let serial = st.xmin_serial;
         st.xmins
-            .push((self.lock_owner, s.xmin, serial, self.db.get()));
+            .push((self.lock_owner, xmin, serial, self.db.get()));
         let m = self.cluster.multixact.counters().next;
         st.visible_mxacts.push((self.lock_owner, m));
+        serial
+    }
+
+    /// `ImportSnapshot`'s `ProcArrayInstallImportedXmin` +
+    /// `RestoreTransactionSnapshot`: take `s` as our snapshot if the
+    /// exporting transaction `src` ([`Transaction::export_vxid`]) still
+    /// runs in our database with an xmin that covers `s`'s; atomically, so
+    /// the horizon never goes back. `false`: the source is gone.
+    // matches src/backend/storage/ipc/procarray.c ProcArrayInstallImportedXmin
+    pub fn import_snapshot_from(&self, s: &Snapshot, src: (u64, u64)) -> bool {
+        let mut st = self.cluster.transam.lock();
+        let db = self.db.get();
+        let ok = !st.in_vacuum.iter().any(|v| v.0 == src.0)
+            && st.xmins.iter().any(|e| {
+                (e.0, e.2) == src
+                    && e.3 == db
+                    && e.1 >= FIRST_NORMAL_XID
+                    && !xid_precedes(s.xmin, e.1)
+            });
+        if ok {
+            self.install_xmin(&mut st, s.xmin);
+        }
+        ok
+    }
+
+    /// `ExportSnapshot`: this transaction's virtual xid as (lock owner,
+    /// serial of its xmin), its xmin held until it ends (registered at
+    /// `xmin` if it holds none). The caller must not reset the xmin later.
+    pub fn export_vxid(&self, xmin: TransactionId) -> (u64, u64) {
+        let mut st = self.cluster.transam.lock();
+        let serial = match st.xmins.iter().find(|e| e.0 == self.lock_owner) {
+            Some(e) => e.2,
+            None => self.install_xmin(&mut st, xmin),
+        };
+        (self.lock_owner, serial)
+    }
+
+    /// `xactGetCommittedChildren` of the top transaction.
+    pub fn committed_children(&self) -> Vec<TransactionId> {
+        self.levels.borrow()[0].children.clone()
     }
 
     /// A snapshot that doesn't set our xmin: for the utility statements
