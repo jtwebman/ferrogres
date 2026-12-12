@@ -440,7 +440,7 @@ pub struct HbaLine {
 }
 
 /// The `ldap*` options of an `ldap` line.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LdapOpts {
     /// Space-separated host names.
     pub server: Option<String>,
@@ -456,27 +456,10 @@ pub struct LdapOpts {
     pub bindpasswd: Option<String>,
     pub searchattribute: Option<String>,
     pub searchfilter: Option<String>,
-    /// LDAP_SCOPE_BASE 0, ONELEVEL 1, SUBTREE 2, SUBORDINATE 3.
+    /// LDAP_SCOPE_BASE 0, ONELEVEL 1, SUBTREE 2, SUBORDINATE 3. Every
+    /// option sets SUBTREE first (as upstream), so only a last ldapurl
+    /// gives another scope.
     pub scope: i32,
-}
-
-impl Default for LdapOpts {
-    fn default() -> Self {
-        LdapOpts {
-            server: None,
-            port: 0,
-            scheme: None,
-            tls: false,
-            prefix: None,
-            suffix: None,
-            basedn: None,
-            binddn: None,
-            bindpasswd: None,
-            searchattribute: None,
-            searchfilter: None,
-            scope: 2,
-        }
-    }
 }
 
 /// The parts of an LDAP URL (OpenLDAP's `LDAPURLDesc`).
@@ -577,16 +560,13 @@ pub fn parse_ldap_url(url: &str) -> Result<LdapUrl, &'static str> {
         }
     };
     if let Some(p) = port {
+        // strtol, no range check (the reference build's libldap 2.4)
         let p = hex_unescape(p);
         let n: i64 = p
+            .trim_start_matches(|c: char| c.is_ascii_whitespace())
             .parse()
-            .ok()
-            .filter(|_| p.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or(BADURL)?;
-        if !(1..=65535).contains(&n) {
-            return Err(BADURL);
-        }
-        out.port = n as i32;
+            .map_err(|_| BADURL)?;
+        out.port = n.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     }
     if out.port == 0 {
         out.port = if out.scheme == "ldaps" { 636 } else { 389 };
@@ -776,6 +756,8 @@ pub fn check_oauth_validator(h: &mut HbaLine, libs: &str) -> Result<(), PgError>
 /// `parse_hba_auth_opt`.
 fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> Result<(), String> {
     let (file, line) = (h.file.clone(), h.line);
+    // upstream resets it for every option (LDAP_SCOPE_SUBTREE)
+    h.ldap.scope = 2;
     let mut fail = |e: PgError| conf_err(log, &file, line, e);
     let invalid = |opt: &str, methods: &str| {
         log_err(
@@ -1810,5 +1792,52 @@ mod tests {
             &mut log
         ));
         assert!(check_usermap(&id, None, "a", "a", false, &no, &mut log));
+    }
+
+    #[test]
+    fn ldap_urls() {
+        let u = parse_ldap_url("ldaps://h:1/dc=a%2Cb?uid,cn?one?(x=1)").unwrap();
+        assert_eq!(
+            (
+                u.scheme.as_str(),
+                u.host.as_deref(),
+                u.port,
+                u.dn.as_deref()
+            ),
+            ("ldaps", Some("h"), 1, Some("dc=a,b"))
+        );
+        assert_eq!(
+            (u.attrs, u.scope, u.filter.as_deref()),
+            (vec!["uid".into(), "cn".into()], 1, Some("(x=1)"))
+        );
+        let u = parse_ldap_url("ldap:///x").unwrap();
+        assert_eq!((u.host, u.port, u.scope), (None, 389, 0));
+        assert_eq!(
+            parse_ldap_url("ldap://[::1]:7").unwrap().host.as_deref(),
+            Some("::1")
+        );
+        for bad in [
+            "",
+            "x",
+            "http://h",
+            "ldap://h:",
+            "ldap://h:x/",
+            "ldap://[::1",
+            "<ldap://h",
+            "ldap://h/x??bad",
+            "ldap://h/x????a?b",
+        ] {
+            assert!(parse_ldap_url(bad).is_err(), "{bad}");
+        }
+        // arbitrary input never panics
+        for s in [
+            "ldap://\u{e9}:\u{e9}/%",
+            "%%%",
+            "ldaps://[",
+            "ldap://h/%zz?%?%?%?%",
+            "URL:\u{1f600}",
+        ] {
+            let _ = parse_ldap_url(s);
+        }
     }
 }

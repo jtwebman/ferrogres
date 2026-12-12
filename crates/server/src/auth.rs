@@ -833,11 +833,11 @@ impl<S: Read + Write> Auth<'_, S> {
             Err(s) => return s,
         };
         let g = self.shared.guc();
-        let timeout =
-            std::time::Duration::from_secs(g.int("authentication_timeout").max(1) as u64);
+        let timeout = std::time::Duration::from_secs(g.int("authentication_timeout").max(1) as u64);
         let classical = g.bool("ferrogres.allow_classical_crypto");
         drop(g);
-        match ldap::authenticate(o, self.port.user, &pw, timeout, classical) {
+        let tls = ldap::Tls::from_env(classical);
+        match ldap::authenticate(o, self.port.user, &pw, timeout, tls) {
             Ok(id) => {
                 self.set_authn_id(&id);
                 Status::Ok
@@ -1325,6 +1325,30 @@ pub fn classical_hba_items(lines: &[HbaLine]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ldap lines: the client link outside hostssl and the LDAP server
+    /// link without ldaps/ldaptls are each a classical-crypto item.
+    #[test]
+    fn classical_ldap_items() {
+        let (mut log, mut lines) = (Vec::new(), Vec::new());
+        let text = "local all a ldap ldapserver=h ldapbasedn=x\n\
+                    hostssl all b 0.0.0.0/0 ldap ldapserver=h ldapbasedn=x ldaptls=1\n\
+                    hostssl all c 0.0.0.0/0 ldap ldapurl=\"ldaps://h/x\"\n\
+                    hostssl all d 0.0.0.0/0 ldap ldapserver=h ldapprefix=x\n";
+        query::hba::tokenize("f", text.as_bytes(), &mut lines, 0, &mut log);
+        let h: Vec<_> = (lines.iter_mut())
+            .filter_map(|tl| query::hba::parse_hba_line(tl, true, "", &mut log))
+            .collect();
+        assert_eq!(h.len(), 4);
+        assert_eq!(
+            classical_hba_items(&h),
+            [
+                "LDAP authentication without TLS in \"f\" line 1",
+                "LDAP server connection without TLS (ldaps or ldaptls) in \"f\" line 1",
+                "LDAP server connection without TLS (ldaps or ldaptls) in \"f\" line 4",
+            ]
+        );
+    }
 
     /// `ident_inet` against a fake Ident server: the query names the two
     /// ports, the answer parses like `interpret_ident_response`.

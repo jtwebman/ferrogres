@@ -225,7 +225,9 @@ fn item_end(b: &[u8], start: usize) -> Option<usize> {
 /// `ldap_is_oid`: a numeric OID or a descriptor.
 fn is_oid(s: &[u8]) -> bool {
     match s.first() {
-        Some(c) if c.is_ascii_alphabetic() => s.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'),
+        Some(c) if c.is_ascii_alphabetic() => {
+            s.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        }
         Some(c) if c.is_ascii_digit() => s
             .split(|&c| c == b'.')
             .all(|p| !p.is_empty() && p.iter().all(u8::is_ascii_digit)),
@@ -287,7 +289,10 @@ fn ava(tag: u8, attr: &[u8], v: &[u8]) -> Option<Vec<u8>> {
     }
     Some(ber::seq(
         tag,
-        &[ber::tlv(ber::OCTET_STRING, attr), ber::tlv(ber::OCTET_STRING, &unescape(v)?)],
+        &[
+            ber::tlv(ber::OCTET_STRING, attr),
+            ber::tlv(ber::OCTET_STRING, &unescape(v)?),
+        ],
     ))
 }
 
@@ -328,7 +333,10 @@ fn item(s: &[u8]) -> Option<Vec<u8>> {
             }
             Some(ber::seq(
                 F_SUBSTRINGS,
-                &[ber::tlv(ber::OCTET_STRING, lhs), ber::seq(ber::SEQUENCE, &subs)],
+                &[
+                    ber::tlv(ber::OCTET_STRING, lhs),
+                    ber::seq(ber::SEQUENCE, &subs),
+                ],
             ))
         }
     }
@@ -422,7 +430,7 @@ pub struct Client {
     hosts: Vec<(String, u16)>,
     ldaps: bool,
     timeout: Duration,
-    allow_classical: bool,
+    tls: Tls,
     stream: Option<Stream>,
     /// The host `stream` is connected to (names its certificate).
     host: String,
@@ -430,12 +438,12 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(hosts: Vec<(String, u16)>, ldaps: bool, timeout: Duration, allow_classical: bool) -> Client {
+    pub fn new(hosts: Vec<(String, u16)>, ldaps: bool, timeout: Duration, tls: Tls) -> Client {
         Client {
             hosts,
             ldaps,
             timeout,
-            allow_classical,
+            tls,
             stream: None,
             host: String::new(),
             msgid: 0,
@@ -467,7 +475,7 @@ impl Client {
                     let _ = tcp.set_write_timeout(Some(self.timeout));
                     let _ = tcp.set_nodelay(true);
                     let s = if self.ldaps {
-                        tls_wrap(tcp, host, self.allow_classical)
+                        tls_wrap(tcp, host, &self.tls)
                     } else {
                         Ok(Stream::Plain(tcp))
                     };
@@ -581,7 +589,12 @@ impl Client {
     }
 
     /// `ldap_search_s` asking for no attributes: the DNs found.
-    pub fn search(&mut self, base: &str, scope: i32, filter: &str) -> Result<Vec<String>, LdapError> {
+    pub fn search(
+        &mut self,
+        base: &str,
+        scope: i32,
+        filter: &str,
+    ) -> Result<Vec<String>, LdapError> {
         let f = encode_filter(filter).ok_or(err(FILTER_ERROR))?;
         let id = self.send(ber::seq(
             0x63,
@@ -600,7 +613,9 @@ impl Client {
         loop {
             match self.recv(id)? {
                 (0x64, op) => {
-                    let dn = Reader(&op).expect(ber::OCTET_STRING).ok_or(err(DECODING_ERROR))?;
+                    let dn = Reader(&op)
+                        .expect(ber::OCTET_STRING)
+                        .ok_or(err(DECODING_ERROR))?;
                     dns.push(String::from_utf8_lossy(dn).into_owned());
                 }
                 // a continuation reference: not an entry
@@ -620,18 +635,16 @@ impl Client {
             _ => return Err(err(DECODING_ERROR)),
         }
         match self.stream.take() {
-            Some(Stream::Plain(tcp)) => {
-                match tls_wrap(tcp, &self.host, self.allow_classical) {
-                    Ok(s) => {
-                        self.stream = Some(s);
-                        Ok(())
-                    }
-                    Err(e) => Err(LdapError {
-                        code: CONNECT_ERROR,
-                        diag: Some(e),
-                    }),
+            Some(Stream::Plain(tcp)) => match tls_wrap(tcp, &self.host, &self.tls) {
+                Ok(s) => {
+                    self.stream = Some(s);
+                    Ok(())
                 }
-            }
+                Err(e) => Err(LdapError {
+                    code: CONNECT_ERROR,
+                    diag: Some(e),
+                }),
+            },
             // already TLS: libldap's "TLS already in place"
             other => {
                 self.stream = other;
@@ -653,11 +666,34 @@ impl Client {
     }
 }
 
-/// The TLS handshake over `tcp` with `host`'s certificate checked as
-/// `LDAPTLS_REQCERT` says (default `demand`, against `LDAPTLS_CACERT`
-/// or the system's CA bundle). The error text is the diagnostic.
+/// TLS settings for the LDAP server connection.
+#[derive(Clone)]
+pub struct Tls {
+    /// `ferrogres.allow_classical_crypto`: classical groups and TLS 1.2 too.
+    pub classical: bool,
+    /// Check the server's certificate (`LDAPTLS_REQCERT` other than
+    /// `never`/`allow`; libldap's default is `demand`).
+    pub verify: bool,
+    /// `LDAPTLS_CACERT` (else the system's CA bundle).
+    pub cacert: Option<String>,
+}
+
+impl Tls {
+    /// The `LDAPTLS_*` environment variables, as libldap reads them.
+    pub fn from_env(classical: bool) -> Tls {
+        let req = std::env::var("LDAPTLS_REQCERT").unwrap_or_default();
+        Tls {
+            classical,
+            verify: !matches!(req.to_ascii_lowercase().as_str(), "never" | "allow"),
+            cacert: std::env::var("LDAPTLS_CACERT").ok(),
+        }
+    }
+}
+
+/// The TLS handshake over `tcp`, checking `host`'s certificate as `t`
+/// says. The error text is the diagnostic.
 #[cfg(feature = "tls")]
-fn tls_wrap(mut tcp: TcpStream, host: &str, allow_classical: bool) -> Result<Stream, String> {
+fn tls_wrap(mut tcp: TcpStream, host: &str, t: &Tls) -> Result<Stream, String> {
     use rustls::client::WebPkiServerVerifier;
     use rustls::crypto::aws_lc_rs as p;
     use rustls::pki_types::pem::PemObject;
@@ -667,22 +703,23 @@ fn tls_wrap(mut tcp: TcpStream, host: &str, allow_classical: bool) -> Result<Str
     // post-quantum key exchange only, unless classical crypto is allowed
     provider.kx_groups = vec![p::kx_group::X25519MLKEM768, p::kx_group::SECP256R1MLKEM768];
     let mut versions = vec![&rustls::version::TLS13];
-    if allow_classical {
-        provider
-            .kx_groups
-            .extend([p::kx_group::X25519, p::kx_group::SECP256R1, p::kx_group::SECP384R1]);
+    if t.classical {
+        provider.kx_groups.extend([
+            p::kx_group::X25519,
+            p::kx_group::SECP256R1,
+            p::kx_group::SECP384R1,
+        ]);
         versions.push(&rustls::version::TLS12);
     }
     let provider = Arc::new(provider);
-    let reqcert = std::env::var("LDAPTLS_REQCERT").unwrap_or_default().to_ascii_lowercase();
-    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = if matches!(reqcert.as_str(), "never" | "allow") {
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = if !t.verify {
         Arc::new(NoVerify(provider.clone()))
     } else {
         // ponytail: the CA file is read per connection; cache it if LDAP
         // logins get frequent
-        let files = match std::env::var("LDAPTLS_CACERT") {
-            Ok(f) => vec![f],
-            Err(_) => [
+        let files = match &t.cacert {
+            Some(f) => vec![f.clone()],
+            None => [
                 "/etc/ssl/cert.pem",
                 "/etc/ssl/certs/ca-certificates.crt",
                 "/etc/pki/tls/certs/ca-bundle.crt",
@@ -716,7 +753,7 @@ fn tls_wrap(mut tcp: TcpStream, host: &str, allow_classical: bool) -> Result<Str
 }
 
 #[cfg(not(feature = "tls"))]
-fn tls_wrap(_tcp: TcpStream, _host: &str, _allow_classical: bool) -> Result<Stream, String> {
+fn tls_wrap(_tcp: TcpStream, _host: &str, _t: &Tls) -> Result<Stream, String> {
     Err("TLS is not supported by this build".into())
 }
 
@@ -773,7 +810,12 @@ fn dn2domain(dn: &str) -> Option<String> {
     let mut dom: Vec<&str> = Vec::new();
     for rdn in dn.split(',') {
         match rdn.trim().split_once('=') {
-            Some((a, v)) if !rdn.contains('+') && (a.trim().eq_ignore_ascii_case("dc") || a.trim() == "0.9.2342.19200300.100.1.25") && !v.is_empty() => {
+            Some((a, v))
+                if !rdn.contains('+')
+                    && (a.trim().eq_ignore_ascii_case("dc")
+                        || a.trim() == "0.9.2342.19200300.100.1.25")
+                    && !v.is_empty() =>
+            {
                 dom.push(v.trim())
             }
             _ => dom.clear(),
@@ -783,7 +825,12 @@ fn dn2domain(dn: &str) -> Option<String> {
 }
 
 fn log(id: &'static str, a: Vec<errors::Arg>) -> PgError {
-    PgError::new(errors::Severity::Log, sqlstate::SUCCESSFUL_COMPLETION, id, a)
+    PgError::new(
+        errors::Severity::Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        id,
+        a,
+    )
 }
 
 /// `errdetail_for_ldap`.
@@ -798,12 +845,19 @@ fn with_diag(e: PgError, l: &LdapError) -> PgError {
 /// (`None`: go on): a server or a base DN to find one.
 pub fn precheck(o: &LdapOpts) -> Option<PgError> {
     let empty = |s: &Option<String>| s.as_deref().is_none_or(str::is_empty);
-    (empty(&o.server) && empty(&o.basedn)).then(|| log("LDAP server not specified, and no ldapbasedn", args![]))
+    (empty(&o.server) && empty(&o.basedn))
+        .then(|| log("LDAP server not specified, and no ldapbasedn", args![]))
 }
 
 /// The rest of `CheckLDAPAuth` once the client sent `passwd`: the bind
 /// DN that logged in (the authenticated identity), or the LOG line.
-pub fn authenticate(o: &LdapOpts, user: &str, passwd: &str, timeout: Duration, allow_classical: bool) -> Result<String, PgError> {
+pub fn authenticate(
+    o: &LdapOpts,
+    user: &str,
+    passwd: &str,
+    timeout: Duration,
+    tls: Tls,
+) -> Result<String, PgError> {
     let server_name = o.server.as_deref().unwrap_or("");
     let ldaps = o.scheme.as_deref() == Some("ldaps");
     let port = match o.port {
@@ -814,7 +868,10 @@ pub fn authenticate(o: &LdapOpts, user: &str, passwd: &str, timeout: Duration, a
     // InitializeLDAPConnection: the URI list
     let hosts: Vec<(String, u16)> = if server_name.is_empty() {
         let Some(domain) = o.basedn.as_deref().and_then(dn2domain) else {
-            return Err(log("could not extract domain name from ldapbasedn", args![]));
+            return Err(log(
+                "could not extract domain name from ldapbasedn",
+                args![],
+            ));
         };
         // ponytail: no DNS SRV lookup (ldap_domain2hostlist); DEVIATIONS.md
         return Err(log(
@@ -826,27 +883,40 @@ pub fn authenticate(o: &LdapOpts, user: &str, passwd: &str, timeout: Duration, a
         server_name
             .split(' ')
             .filter(|h| !h.is_empty())
-            .map(|h| (h.to_string(), port as u16))
+            // an out-of-range port (an ldapurl allows one) reaches nothing
+            .filter_map(|h| Some((h.to_string(), u16::try_from(port).ok().filter(|&p| p > 0)?)))
             .collect()
     };
-    let mut l = Client::new(hosts, ldaps, timeout, allow_classical);
+    let mut l = Client::new(hosts, ldaps, timeout, tls);
     let r = run(&mut l, o, user, passwd, server_name);
     l.unbind();
     r
 }
 
-fn run(l: &mut Client, o: &LdapOpts, user: &str, passwd: &str, server_name: &str) -> Result<String, PgError> {
+fn run(
+    l: &mut Client,
+    o: &LdapOpts,
+    user: &str,
+    passwd: &str,
+    server_name: &str,
+) -> Result<String, PgError> {
     if o.tls {
         l.start_tls().map_err(|e| {
             with_diag(
-                log("could not start LDAP TLS session: %s", args![err2string(e.code)]),
+                log(
+                    "could not start LDAP TLS session: %s",
+                    args![err2string(e.code)],
+                ),
                 &e,
             )
         })?;
     }
     let fulluser = if let Some(basedn) = &o.basedn {
         if user.contains(['*', '(', ')', '\\', '/']) {
-            return Err(log("invalid character in user name for LDAP authentication", args![]));
+            return Err(log(
+                "invalid character in user name for LDAP authentication",
+                args![],
+            ));
         }
         let binddn = o.binddn.as_deref().unwrap_or("");
         l.bind(binddn, o.bindpasswd.as_deref().unwrap_or("")).map_err(|e| {
@@ -922,25 +992,37 @@ mod tests {
     #[test]
     fn filters() {
         // RFC 4511 encodings, checked by hand
-        assert_eq!(hex(&encode_filter("(uid=bob)").unwrap()), "a30a04037569640403626f62");
+        assert_eq!(
+            hex(&encode_filter("(uid=bob)").unwrap()),
+            "a30a04037569640403626f62"
+        );
         assert_eq!(encode_filter("uid=bob"), encode_filter("(uid=bob)"));
         assert_eq!(hex(&encode_filter("(cn=*)").unwrap()), "8702636e");
         assert_eq!(
             hex(&encode_filter("(cn=a*b*c)").unwrap()),
             "a40f0402636e3009800161810162820163"
         );
-        assert_eq!(hex(&encode_filter("(cn=*b*)").unwrap()), "a4090402636e3003810162");
+        assert_eq!(
+            hex(&encode_filter("(cn=*b*)").unwrap()),
+            "a4090402636e3003810162"
+        );
         assert_eq!(
             hex(&encode_filter("(|(uid=a)(mail=a))").unwrap()),
             "a115a3080403756964040161a30904046d61696c040161"
         );
-        assert_eq!(hex(&encode_filter("(!(a=1))").unwrap()), "a208a306040161040131");
+        assert_eq!(
+            hex(&encode_filter("(!(a=1))").unwrap()),
+            "a208a306040161040131"
+        );
         assert_eq!(hex(&encode_filter("(&)").unwrap()), "a000");
         assert_eq!(hex(&encode_filter("(a>=1)").unwrap()), "a506040161040131");
         assert_eq!(hex(&encode_filter("(a<=1)").unwrap()), "a606040161040131");
         assert_eq!(hex(&encode_filter("(a~=1)").unwrap()), "a806040161040131");
         // escapes: \2a is '*', legacy \(
-        assert_eq!(hex(&encode_filter("(a=\\2a\\()").unwrap()), "a30704016104022a28");
+        assert_eq!(
+            hex(&encode_filter("(a=\\2a\\()").unwrap()),
+            "a30704016104022a28"
+        );
         assert_eq!(
             hex(&encode_filter("(cn:dn:2.5.13.5:=x)").unwrap()),
             "a9148108322e352e31332e358202636e8301788401ff"
@@ -949,9 +1031,28 @@ mod tests {
         assert!(encode_filter("(cn:dn:=x)").is_some());
         assert!(encode_filter(" ( & (a=1) (b=2) ) ").is_some());
         for bad in [
-            "", "(", ")", "()", "(a=1", "a=1)", "(a=1))", "(=1)", "(a)", "(a=b(c)", "(a=\\)",
-            "(a=\\g0)", "(a=\\2)", "(a=b**c)", "(1a=b)", "(a b=1)", "(!)",
-            "(:dn:=1)", "(a:foo:b:=1)", "(&(a=1)", "(|(a=1)))", "(cn:1..2:=x)",
+            "",
+            "(",
+            ")",
+            "()",
+            "(a=1",
+            "a=1)",
+            "(a=1))",
+            "(=1)",
+            "(a)",
+            "(a=b(c)",
+            "(a=\\)",
+            "(a=\\g0)",
+            "(a=\\2)",
+            "(a=b**c)",
+            "(1a=b)",
+            "(a b=1)",
+            "(!)",
+            "(:dn:=1)",
+            "(a:foo:b:=1)",
+            "(&(a=1)",
+            "(|(a=1)))",
+            "(cn:1..2:=x)",
         ] {
             assert_eq!(encode_filter(bad), None, "{bad}");
         }
@@ -974,7 +1075,9 @@ mod tests {
         let good = encode_filter("(|(uid=a)(mail=b*c))").unwrap();
         for _ in 0..20000 {
             let n = (rnd() % 24) as usize;
-            let s: Vec<u8> = (0..n).map(|_| alphabet[(rnd() % alphabet.len() as u64) as usize]).collect();
+            let s: Vec<u8> = (0..n)
+                .map(|_| alphabet[(rnd() % alphabet.len() as u64) as usize])
+                .collect();
             let _ = encode_filter(&String::from_utf8_lossy(&s));
             let n = (rnd() % 40) as usize;
             let mut b: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
@@ -996,65 +1099,162 @@ mod tests {
 
     #[test]
     fn domains() {
-        assert_eq!(dn2domain("ou=blah,dc=foo,dc=bar").as_deref(), Some("foo.bar"));
+        assert_eq!(
+            dn2domain("ou=blah,dc=foo,dc=bar").as_deref(),
+            Some("foo.bar")
+        );
         assert_eq!(dn2domain("dc=foo,ou=x,dc=bar").as_deref(), Some("bar"));
         assert_eq!(dn2domain("ou=x"), None);
     }
 
-    /// A scripted LDAP server: bind, search with one entry, unbind.
+    /// A scripted LDAP server on `s`: binds (`uid=bob,dc=x`/`pw` or
+    /// anonymous), a search finding that entry; the operations seen.
+    fn fake_server(s: &mut (impl Read + Write)) -> Vec<u8> {
+        let reply = |s: &mut dyn Write, id: i64, op: Vec<u8>| {
+            s.write_all(&ber::seq(ber::SEQUENCE, &[ber::int(ber::INTEGER, id), op]))
+                .unwrap();
+            s.flush().unwrap();
+        };
+        let ok = |tag: u8, code: i64, diag: &[u8]| {
+            ber::seq(
+                tag,
+                &[
+                    ber::int(ber::ENUMERATED, code),
+                    ber::tlv(4, b""),
+                    ber::tlv(4, diag),
+                ],
+            )
+        };
+        let mut ops = Vec::new();
+        while let Ok(m) = ber::read_element(s, 1 << 16) {
+            let body = Reader(&m).expect(ber::SEQUENCE).unwrap().to_vec();
+            let mut r = Reader(&body);
+            let id = ber::to_int(r.expect(2).unwrap()).unwrap();
+            let (tag, op) = r.next().unwrap();
+            ops.push(tag);
+            match tag {
+                0x60 => {
+                    let mut b = Reader(op);
+                    b.next();
+                    let dn = b.next().unwrap().1;
+                    let pw = b.next().unwrap().1;
+                    let good = dn.is_empty() || (dn == b"uid=bob,dc=x" && pw == b"pw");
+                    let (code, diag): (i64, &[u8]) = if good { (0, b"") } else { (49, b"nope") };
+                    reply(s, id, ok(0x61, code, diag));
+                }
+                0x63 => {
+                    let entry =
+                        ber::seq(0x64, &[ber::tlv(4, b"uid=bob,dc=x"), ber::seq(0x30, &[])]);
+                    reply(s, id, entry);
+                    reply(s, id, ok(0x65, 0, b""));
+                }
+                _ => break,
+            }
+        }
+        ops
+    }
+
+    fn opts(port: u16) -> LdapOpts {
+        LdapOpts {
+            server: Some("localhost".into()),
+            port: port as i32,
+            basedn: Some("dc=x".into()),
+            ..Default::default()
+        }
+    }
+
+    const D: Duration = Duration::from_secs(5);
+
+    fn tls(classical: bool) -> Tls {
+        Tls {
+            classical,
+            verify: true,
+            cacert: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certs/ca.crt").into()),
+        }
+    }
+
     #[test]
     fn client_exchange() {
         let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = lis.local_addr().unwrap().port();
-        let srv = std::thread::spawn(move || {
-            let (mut s, _) = lis.accept().unwrap();
-            let reply = |s: &mut TcpStream, id: i64, op: Vec<u8>| {
-                s.write_all(&ber::seq(ber::SEQUENCE, &[ber::int(ber::INTEGER, id), op])).unwrap();
-            };
-            let ok = |tag: u8, code: i64, diag: &[u8]| {
-                ber::seq(
-                    tag,
-                    &[ber::int(ber::ENUMERATED, code), ber::tlv(4, b""), ber::tlv(4, diag)],
-                )
-            };
-            let mut ops = Vec::new();
-            loop {
-                let Ok(m) = ber::read_element(&mut s, 1 << 16) else { break };
-                let body = Reader(&m).expect(ber::SEQUENCE).unwrap().to_vec();
-                let mut r = Reader(&body);
-                let id = ber::to_int(r.expect(2).unwrap()).unwrap();
-                let (tag, op) = r.next().unwrap();
-                ops.push(tag);
-                match tag {
-                    0x60 => {
-                        let mut b = Reader(op);
-                        b.next();
-                        let dn = b.next().unwrap().1;
-                        let pw = b.next().unwrap().1;
-                        let good = dn.is_empty() || (dn == b"uid=bob,dc=x" && pw == b"pw");
-                        reply(&mut s, id, ok(0x61, if good { 0 } else { 49 }, if good { b"" } else { b"nope" }));
-                    }
-                    0x63 => {
-                        reply(&mut s, id, ber::seq(0x64, &[ber::tlv(4, b"uid=bob,dc=x"), ber::seq(0x30, &[])]));
-                        reply(&mut s, id, ok(0x65, 0, b""));
-                    }
-                    _ => break,
-                }
-            }
-            ops
-        });
-        let o = LdapOpts {
-            server: Some("127.0.0.1".into()),
-            port: port as i32,
-            basedn: Some("dc=x".into()),
-            ..Default::default()
-        };
-        let d = Duration::from_secs(5);
-        assert_eq!(authenticate(&o, "bob", "pw", d, false).unwrap(), "uid=bob,dc=x");
+        let srv = std::thread::spawn(move || fake_server(&mut lis.accept().unwrap().0));
+        let mut o = opts(port);
+        o.server = Some("127.0.0.1".into());
+        assert_eq!(
+            authenticate(&o, "bob", "pw", D, tls(false)).unwrap(),
+            "uid=bob,dc=x"
+        );
         assert_eq!(srv.join().unwrap(), vec![0x60, 0x63, 0x60, 0x42]);
         // no server listening there now
-        let e = authenticate(&o, "bob", "pw", d, false).unwrap_err();
-        assert!(e.message.render().contains("Can't contact LDAP server"), "{}", e.message.render());
-        assert_eq!(err2string(49), "Invalid credentials");
+        let e = authenticate(&o, "bob", "pw", D, tls(false)).unwrap_err();
+        let m = e.message.render();
+        assert!(m.contains("Can't contact LDAP server"), "{m}");
+        // simple bind mode, the second host after an unknown one; a wrong
+        // password with the server's diagnostics
+        let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = lis.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || fake_server(&mut lis.accept().unwrap().0));
+        let o = LdapOpts {
+            server: Some("nosuchhost.invalid 127.0.0.1".into()),
+            port: live as i32,
+            prefix: Some("uid=".into()),
+            suffix: Some(",dc=x".into()),
+            ..Default::default()
+        };
+        let e = authenticate(&o, "bob", "bad", D, tls(false)).unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "LDAP login failed for user \"uid=bob,dc=x\" on server \"nosuchhost.invalid 127.0.0.1\": Invalid credentials"
+        );
+        assert_eq!(e.detail.unwrap().render(), "LDAP diagnostics: nope");
+        srv.join().unwrap();
+    }
+
+    /// ldaps against a server offering only `groups`: post-quantum
+    /// groups work without the classical flag, X25519 alone doesn't.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn ldaps_key_exchange() {
+        use rustls::crypto::aws_lc_rs as p;
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use std::sync::Arc;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certs/");
+        let run = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, t: Tls| {
+            let mut prov = p::default_provider();
+            prov.kx_groups = groups;
+            let certs: Vec<_> = CertificateDer::pem_file_iter(format!("{dir}server.crt"))
+                .unwrap()
+                .flatten()
+                .collect();
+            let key = PrivateKeyDer::from_pem_file(format!("{dir}server.key")).unwrap();
+            let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(prov))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+            let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = lis.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                let tcp = lis.accept().unwrap().0;
+                let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+                fake_server(&mut rustls::StreamOwned::new(conn, tcp))
+            });
+            let mut o = opts(port);
+            o.scheme = Some("ldaps".into());
+            let r = authenticate(&o, "bob", "pw", D, t);
+            let _ = srv.join();
+            r.map_err(|e| e.message.render())
+        };
+        let pq = || vec![p::kx_group::X25519MLKEM768];
+        assert_eq!(run(pq(), tls(false)).unwrap(), "uid=bob,dc=x");
+        let e = run(vec![p::kx_group::X25519], tls(false)).unwrap_err();
+        assert!(e.contains("Can't contact LDAP server"), "{e}");
+        assert!(run(vec![p::kx_group::X25519], tls(true)).is_ok());
+        // the certificate is checked: a CA that didn't sign it fails
+        let mut t = tls(false);
+        t.cacert = Some(format!("{dir}client.crt"));
+        assert!(run(pq(), t).is_err());
     }
 }

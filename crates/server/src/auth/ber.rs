@@ -135,7 +135,20 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        for v in [0i64, 1, 127, 128, 255, 256, -1, -128, -129, 65535, i64::MAX, i64::MIN] {
+        for v in [
+            0i64,
+            1,
+            127,
+            128,
+            255,
+            256,
+            -1,
+            -128,
+            -129,
+            65535,
+            i64::MAX,
+            i64::MIN,
+        ] {
             let e = int(INTEGER, v);
             let mut r = Reader(&e);
             assert_eq!(to_int(r.expect(INTEGER).unwrap()), Some(v), "{v}");
