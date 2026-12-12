@@ -22,7 +22,12 @@ pub const LIBRARY: Library = Library {
     register,
 };
 
-const fn def(name: &'static str, short_desc: &'static str, ctx: GucContext, kind: GucKind) -> GucDef {
+const fn def(
+    name: &'static str,
+    short_desc: &'static str,
+    ctx: GucContext,
+    kind: GucKind,
+) -> GucDef {
     GucDef {
         name,
         short_desc,
@@ -105,7 +110,10 @@ fn register(r: &mut Registry) {
     r.executor_hook(&PGSS);
     r.add("pg_stat_statements_reset", Function::WithCx(reset));
     r.add("pg_stat_statements_reset_1_7", Function::WithCx(reset_1_7));
-    r.add("pg_stat_statements_reset_1_11", Function::WithCx(reset_1_11));
+    r.add(
+        "pg_stat_statements_reset_1_11",
+        Function::WithCx(reset_1_11),
+    );
     for (s, f) in [
         ("pg_stat_statements", v1_0 as ext::CxSetFn),
         ("pg_stat_statements_1_2", |cx, a| stats(cx, a, V1_2)),
@@ -260,7 +268,9 @@ fn entry_dealloc(s: &mut Shared) {
     if !keys.is_empty() {
         s.cur_median_usage = keys[keys.len() / 2].1;
     }
-    let n = (keys.len() * USAGE_DEALLOC_PERCENT / 100).max(10).min(keys.len());
+    let n = (keys.len() * USAGE_DEALLOC_PERCENT / 100)
+        .max(10)
+        .min(keys.len());
     for (k, _) in &keys[..n] {
         s.entries.remove(k);
     }
@@ -439,8 +449,7 @@ impl StatementHook for PgStatStatements {
             return Ok(());
         }
         // EXECUTE: its statements count for the PREPARE
-        if s.utility == Some(UtilityKind::Execute) && on(cx, "pg_stat_statements.track_utility")
-        {
+        if s.utility == Some(UtilityKind::Execute) && on(cx, "pg_stat_statements.track_utility") {
             return Ok(());
         }
         match jumble {
@@ -521,7 +530,13 @@ fn oid_arg(a: &[Option<Datum>], i: usize) -> Oid {
 }
 
 // matches pg_stat_statements.c entry_reset
-fn entry_reset(cx: &dyn Cx, userid: Oid, dbid: Oid, queryid: i64, minmax_only: bool) -> Result<i64> {
+fn entry_reset(
+    cx: &dyn Cx,
+    userid: Oid,
+    dbid: Oid,
+    queryid: i64,
+    minmax_only: bool,
+) -> Result<i64> {
     let pgss = table(cx)?;
     let mut sh = pgss.lock().unwrap();
     let num_entries = sh.entries.len();
@@ -564,7 +579,10 @@ fn reset_1_7(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 
 fn reset_1_11(cx: &dyn Cx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let qid = a.get(2).and_then(|d| d.as_ref()).map_or(0, |d| d.as_i64());
-    let minmax = a.get(3).and_then(|d| d.as_ref()).is_some_and(|d| d.as_bool());
+    let minmax = a
+        .get(3)
+        .and_then(|d| d.as_ref())
+        .is_some_and(|d| d.as_bool());
     let t = entry_reset(cx, oid_arg(a, 0), oid_arg(a, 1), qid, minmax)?;
     Ok(Some(Datum::from_i64(t)))
 }
@@ -586,7 +604,10 @@ fn v1_0(cx: &dyn Cx, _a: &[Option<Datum>]) -> Result<Rows> {
 }
 
 fn stats(cx: &dyn Cx, a: &[Option<Datum>], v: u32) -> Result<Rows> {
-    let showtext = a.first().and_then(|d| d.as_ref()).is_none_or(|d| d.as_bool());
+    let showtext = a
+        .first()
+        .and_then(|d| d.as_ref())
+        .is_none_or(|d| d.as_bool());
     internal(cx, v, showtext)
 }
 

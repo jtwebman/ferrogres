@@ -137,11 +137,11 @@ mod partsupport;
 pub mod pgstat;
 mod pgstat_file;
 pub mod plan;
-pub mod queryjumble;
 mod policycmds;
 pub mod portalcmds;
 pub mod preparecmds;
 mod publicationcmds;
+pub mod queryjumble;
 pub(crate) mod rewrite;
 mod ri_triggers;
 mod rolecmds;
@@ -1108,7 +1108,7 @@ pub(crate) fn prepare_full(
         }
     };
     let nest = ctx.session.nest_level.get();
-    if nest == 0 && query_id != 0 {
+    if nest == 0 {
         ctx.session.query_id.set(query_id);
     }
     let stmt_info = ext::hooks::Statement {
@@ -1614,7 +1614,7 @@ fn execute_params_ex(
         })?;
         pending.extend(cx.notices.take());
         if let Some(w) = watch {
-            modules::executor_end(ctx, p, ext, w, cx.instr.take(), count as u64)?;
+            modules::executor_end(ctx, p, ext, w, cx.instr.take(), count)?;
         }
     }
     if p.query.command_type != CmdType::Select && p.query.returning_list.is_empty() {

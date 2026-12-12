@@ -8670,6 +8670,33 @@ fn explain_ctas_partopclass() {
     assert!(sum.statements > 15, "{sum:?}");
 }
 
+/// P8-19: `sql/stat_statements.sql` through psql on stock and ferrogres,
+/// both with `shared_preload_libraries = pg_stat_statements`: identical
+/// output (normalized texts, calls, rows; EXPLAIN VERBOSE's Query
+/// Identifier, its value masked).
+#[test]
+fn query_id_stat_statements() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let conf = "\nshared_preload_libraries = 'pg_stat_statements'\n";
+    reconfigure_logged(&bin, &mut stock, true, conf);
+    reconfigure_logged(&bin, &mut ours, false, conf);
+    let run = |s: &Server| {
+        let out = s.psql(&["-a", "-f", "stat_statements.sql"]);
+        let mask = |l: &str| match l.find("Query Identifier: ") {
+            Some(i) => format!("{}Query Identifier: N", &l[..i]),
+            None => l.to_string(),
+        };
+        out.lines().map(mask).collect::<Vec<_>>().join("\n")
+    };
+    let (want, got) = (run(&stock), run(&ours));
+    assert!(want.contains("Query Identifier: N"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P1-73: `sql/ruleutils.sql` (`pg_get_expr`, `pg_get_indexdef`,
 /// `pg_get_constraintdef`, COLLATE, and psql's `\d` on tables, indexes and
 /// sequences) through psql on fresh stock and ferrogres folders: identical

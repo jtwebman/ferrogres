@@ -347,3 +347,23 @@ and `-C name` answer like postgres. `--describe-config` prints stock's
 quirk (booleans FALSE, numbers 0 as reset values before GUC initialization),
 and differs only in the post-quantum defaults of `ssl_groups` and
 `ssl_min_protocol_version`.
+
+## Query identifiers: same grouping, different numbers (P8-19)
+
+`compute_query_id` jumbles our own analyzed Query tree (and utility parse
+trees) with our own node tags and field encoding, so `queryid` values
+(pg_stat_statements, `EXPLAIN VERBOSE`'s `Query Identifier`,
+pg_stat_activity.query_id) are not the numbers
+stock computes for the same statement. What must hold, and is tested
+(`query_id_stat_statements`): which statements share an identifier, and
+the normalized query text (`$n` placeholders, squashed IN lists).
+
+pg_stat_statements keeps its query texts in its shared table, not in
+`pg_stat_tmp/pgss_query_texts.stat`, and does not save statistics across
+restarts yet (`pg_stat_statements.save` is accepted, no effect). Buffer,
+WAL, JIT and parallel-worker columns are zero. Nested statements
+(`track = all`) are only those of utility statements; statements run
+inside functions, procedures, DO blocks and EXPLAIN are not tracked at
+level > 0. REFRESH MATERIALIZED VIEW reports 0 rows.
+
+No expected-file overrides.

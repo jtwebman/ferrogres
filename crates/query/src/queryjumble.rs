@@ -600,7 +600,10 @@ pub fn jumble_utility(stmt: &ast::Stmt, inner: Option<&Query>) -> (i64, JumbleSt
                         format!("DeclareCursor {} {}", d.portalname, d.options)
                     }
                     ast::Stmt::CreateTableAs(c) => {
-                        format!("CreateTableAs {:?} {:?} {}", c.into, c.objtype, c.if_not_exists)
+                        format!(
+                            "CreateTableAs {:?} {:?} {}",
+                            c.into, c.objtype, c.if_not_exists
+                        )
                     }
                     ast::Stmt::Select(sel) => format!("CreateTableAs {:?}", sel.into_clause),
                     _ => s,

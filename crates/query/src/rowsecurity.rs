@@ -222,7 +222,8 @@ pub(crate) fn row_marks(
         } else {
             (l.locked_rels.iter())
                 .flat_map(|rv| {
-                    (q.rtable.iter().enumerate()).filter(move |(_, r)| rv.relname == r.eref.aliasname)
+                    (q.rtable.iter().enumerate())
+                        .filter(move |(_, r)| rv.relname == r.eref.aliasname)
                 })
                 .collect()
         };
