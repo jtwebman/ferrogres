@@ -296,13 +296,16 @@ mod tests {
 }
 
 /// A logical replication worker (launcher.c `LogicalRepWorker`): the
-/// subscription's apply worker (`relid` 0) or a table's sync, and what
-/// pg_stat_subscription shows of it.
+/// subscription's apply worker (`relid` 0), a table's sync or a parallel
+/// apply worker (`leader_pid` set), and what pg_stat_subscription shows
+/// of it.
 #[derive(Clone, Debug, Default)]
 pub struct RepWorker {
     pub subid: u32,
     pub relid: u32,
     pub pid: i32,
+    /// A parallel apply worker's leader apply worker.
+    pub leader_pid: i32,
     pub db: u32,
     pub received_lsn: Lsn,
     pub last_send_time: i64,
@@ -325,10 +328,13 @@ impl RepWorkers {
         self.w.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Register `w` unless the subscription already has that worker.
+    /// Register `w` unless the subscription already has that worker (any
+    /// number of parallel apply workers).
     pub fn start(&self, w: RepWorker) -> bool {
         let mut l = self.lk();
-        if l.iter().any(|o| o.subid == w.subid && o.relid == w.relid) {
+        if w.leader_pid == 0
+            && (l.iter()).any(|o| o.subid == w.subid && o.relid == w.relid && o.leader_pid == 0)
+        {
             return false;
         }
         l.push(w);

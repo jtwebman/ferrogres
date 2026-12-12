@@ -97,6 +97,7 @@ events! {
     CHECKPOINTER_MAIN = "Activity" "CheckpointerMain";
     LOGICAL_APPLY_MAIN = "Activity" "LogicalApplyMain";
     LOGICAL_LAUNCHER_MAIN = "Activity" "LogicalLauncherMain";
+    LOGICAL_PARALLEL_APPLY_MAIN = "Activity" "LogicalParallelApplyMain";
     RECOVERY_WAL_STREAM = "Activity" "RecoveryWalStream";
     SYSLOGGER_MAIN = "Activity" "SysloggerMain";
     WAL_RECEIVER_MAIN = "Activity" "WalReceiverMain";
@@ -106,6 +107,8 @@ events! {
     CLIENT_WRITE = "Client" "ClientWrite";
     WAL_SENDER_WAIT_FOR_WAL = "Client" "WalSenderWaitForWal";
     WAL_SENDER_WRITE_DATA = "Client" "WalSenderWriteData";
+    LOGICAL_APPLY_SEND_DATA = "IPC" "LogicalApplySendData";
+    LOGICAL_PARALLEL_APPLY_STATE_CHANGE = "IPC" "LogicalParallelApplyStateChange";
     SYNC_REP = "IPC" "SyncRep";
     WAIT_FOR_WAL_REPLAY = "IPC" "WaitForWalReplay";
     WAIT_FOR_WAL_FLUSH = "IPC" "WaitForWalFlush";
