@@ -108,6 +108,7 @@ impl Session {
         query.hub = Some(shared.hub.clone());
         query.ext_shared = shared.ext_shared.clone();
         query.stats_hub = Some(shared.stats.clone());
+        query.stats.borrow_mut().hub = Some(shared.stats.clone());
         let sh = shared.clone();
         query.signal = Some(Arc::new(move |pid, sig| {
             if sig == query::Sig::Reload {
