@@ -26730,6 +26730,18 @@ fn outer_join_wholerow() {
     );
 }
 
+/// `sql/rowmark_wholerow.sql` (P1-340p: ROW_MARK_COPY whole rows of VALUES,
+/// functions and UNION ALL subqueries in UPDATE/DELETE ... FROM and SELECT
+/// ... FOR UPDATE are computed at their scans).
+#[test]
+fn rowmark_wholerow() {
+    difftest_file(
+        "rowmark_wholerow.sql",
+        include_str!("sql/rowmark_wholerow.sql"),
+        20,
+    );
+}
+
 /// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
 /// parameters, cstring literals, `array_larger` over row arrays.
 #[test]
