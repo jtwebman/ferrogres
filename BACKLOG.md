@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-377 (exported snapshots, pg_dump -j), P0-14 (flaky stock tests).
+- In flight: P0-14 (flaky stock tests).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3499,7 +3499,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each is callable; a stock test matches stock on the deterministic ones; the pg_proc scan's 'really missing' list is empty outside P9 areas.
 
 ### P1-377 exported snapshots: pg_export_snapshot, SET TRANSACTION SNAPSHOT
-- status: doing (p1-377)
+- status: done (query/snapmgr.rs: pg_snapshots/ files in stock's text layout via smgr, exporter keeps xmin to xact end, files removed at end/abort/procedural commit/startup; SET TRANSACTION SNAPSHOT with all stock checks, source check + xmin install under one lock, SSI importer (predicate.rs serializable_import); walsender SNAPSHOT 'export' (stock default) kept until next command; aclitem[] equality — stock pg_dump could not dump ferrogres at all before (proacl IS DISTINCT FROM initprivs). Stock tests exported_snapshots, pg_dump_parallel (-j4 -Fd + pg_restore -j4 round trip == stock), logical_slot_export_snapshot. Left: snapshot ids from lock-owner id, rec: always 0, export files fsynced)
 - deps: none
 - owns: crates/query (varcmds, snapshot funcs), crates/storage (procarray/snapshot)
 - do: (2026-12-10 audit) pg_export_snapshot missing, SET TRANSACTION SNAPSHOT -> not_implemented (varcmds.rs:343). Breaks pg_dump -j / --snapshot; needed by logical slot EXPORT_SNAPSHOT (P9-6). snapmgr.c ExportSnapshot/ImportSnapshot (pg_snapshots files, xmin held by the exporter, checks on isolation level / read-only / same database).
@@ -4186,6 +4186,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P1-377: exported snapshots; stock pg_dump (incl. -j) works against ferrogres.
 - 2026-12-11 P9-33: synchronous replication: DDL invisible until the standby confirms, without blocking other sessions.
 - 2026-12-11 P1-375b: exact pruning of dropped files (fixes a stale-catalog read error after many drops) and pgstat dropped set.
 - 2026-12-11 P1-375: no memory growth per reconnect / temp table (search path leak fixed, registries bounded); crashtest --churn.

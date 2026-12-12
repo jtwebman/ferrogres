@@ -4564,7 +4564,15 @@ fn exported_snapshots() {
                 for (k, n) in snaps.iter().enumerate() {
                     *l = l.replace(n, &format!("${k}"));
                 }
-                *l = l.replace(&pid0, "<pid>");
+                // whole numbers only: a pid like 4270 is inside SQLSTATE 42704
+                *l = l
+                    .split_inclusive(|c: char| !c.is_ascii_digit())
+                    .map(|w| match w.strip_suffix(|c: char| !c.is_ascii_digit()) {
+                        Some(d) if d == pid0 => format!("<pid>{}", &w[d.len()..]),
+                        _ if w == pid0 => "<pid>".to_string(),
+                        _ => w.to_string(),
+                    })
+                    .collect();
             }
             out.extend(lines);
         }
