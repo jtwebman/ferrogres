@@ -14095,6 +14095,169 @@ fn logical_replication_our_subscriber() {
     assert!(want == got, "our publisher: {}", first_diff(&want, &got));
 }
 
+/// Streaming of big in-progress transactions from `publ` to `sub`
+/// (publisher's logical_decoding_work_mem = 64kB, subscription with
+/// streaming = on): a streamed transaction that rolls back, one with
+/// rolled-back (nested) subtransactions, and one of ~100MB. Returns the
+/// subscriber's rows at each step and how much `sub_pid` grew (kB) while
+/// the big one was applied.
+fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) -> (String, u64) {
+    let rss = |pid: u32| {
+        let o = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    };
+    let wait_applied = || {
+        let at = publ.psql(&["-At", "-c", "select pg_current_wal_lsn()"]);
+        poll_until(
+            publ,
+            &format!(
+                "select bool_and(confirmed_flush_lsn >= '{}') from pg_replication_slots where slot_name = 's'",
+                at.trim()
+            ),
+            "t\n",
+        );
+    };
+    let rows = || {
+        sub.psql(&[
+            "-At",
+            "-c",
+            "select count(*), coalesce(sum(length(v)), 0), md5(coalesce(string_agg(id || ':' || v, ',' order by id), '')) from big",
+        ])
+    };
+    let mut out = publ.psql(&[
+        "-c",
+        "create table big (id int primary key, v text)",
+        "-c",
+        "create publication p for table big",
+    ]);
+    out += &sub.psql(&[
+        "-c",
+        "create table big (id int primary key, v text)",
+        "-c",
+        &format!(
+            "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p with (streaming = on)",
+            publ.dir.display(),
+            publ.port
+        ),
+    ]);
+    poll_until(
+        sub,
+        "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+        "0\n",
+    );
+    // streamed, then rolled back
+    out += &publ.psql(&[
+        "-c",
+        "begin; insert into big select g, repeat('x', 300) from generate_series(1, 20000) g; rollback",
+        "-c",
+        "insert into big values (0, 'after abort')",
+    ]);
+    wait_applied();
+    out += &rows();
+    // rolled-back subtransactions inside a streamed transaction
+    out += &publ.psql(&[
+        "-c",
+        "begin;\
+         insert into big select g, 'top ' || g from generate_series(1, 5000) g;\
+         savepoint a; insert into big select g, repeat('a', 200) from generate_series(10001, 15000) g; rollback to a;\
+         savepoint b; insert into big select g, 'b ' || g from generate_series(20001, 25000) g; release b;\
+         savepoint c; insert into big select g, 'c ' || g from generate_series(30001, 33000) g;\
+         savepoint d; insert into big select g, 'd ' || g from generate_series(40001, 43000) g; rollback to c;\
+         update big set v = v || '!' where id % 7 = 0;\
+         delete from big where id % 11 = 0;\
+         savepoint e; insert into big select g, 'e ' || g from generate_series(50001, 52000) g; release e;\
+         commit",
+    ]);
+    wait_applied();
+    out += &rows();
+    // ~100MB
+    let base = sub_pid.map_or(0, rss);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let peak = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let mut peak = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                peak = peak.max(sub_pid.map_or(0, rss));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            peak
+        });
+        out += &publ.psql(&[
+            "-c",
+            "insert into big select g, repeat(md5(g::text), 16) from generate_series(100001, 300000) g",
+        ]);
+        wait_applied();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.join().unwrap()
+    });
+    out += &rows();
+    poll_until(
+        publ,
+        "select stream_txns >= 2 and stream_count > 100 and stream_bytes > 50000000 from pg_stat_replication_slots where slot_name = 's'",
+        "t\n",
+    );
+    out += &sub.psql(&["-c", "drop subscription s"]);
+    (out, peak.saturating_sub(base))
+}
+
+/// P9-34a: transactions past the publisher's logical_decoding_work_mem
+/// stream to the subscriber while in progress (pgoutput stream messages,
+/// spooled by the apply worker and applied at stream commit): stock
+/// publisher to our subscriber, ours to a stock subscriber and ours to
+/// ours end up with stock-to-stock's rows; our subscriber's memory stays
+/// flat.
+#[test]
+fn logical_replication_streaming() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    // (a small buffer pool: the subscriber's RSS is its own memory)
+    let pair = |pub_stock, sub_stock| {
+        let (mut p, mut s) = logical_pair(&bin, pub_stock, sub_stock);
+        for (sv, stock, add) in [
+            (&mut p, pub_stock, "logical_decoding_work_mem = 64kB\n"),
+            (&mut s, sub_stock, "shared_buffers = 16MB\n"),
+        ] {
+            stop(&bin, sv);
+            let conf = sv.dir.join("data/postgresql.conf");
+            let c = std::fs::read_to_string(&conf).unwrap() + add;
+            std::fs::write(&conf, c).unwrap();
+            restart(&bin, sv, stock);
+        }
+        (p, s)
+    };
+    let (sp, ss) = pair(true, true);
+    let (want, _) = logical_stream_scenario(&sp, &ss, None);
+    drop((sp, ss));
+    assert!(want.contains("\n211092|"), "{want}");
+    let (sp, os) = pair(true, false);
+    let pid = os.child.as_ref().map(|c| c.id());
+    let (got, grew) = logical_stream_scenario(&sp, &os, pid);
+    assert!(want == got, "stock publisher: {}", first_diff(&want, &got));
+    assert!(grew < 64 * 1024, "subscriber grew by {grew} kB");
+    let left = os.psql(&[
+        "-At",
+        "-c",
+        "select count(*) from pg_ls_dir('base/pgsql_tmp')",
+    ]);
+    assert_eq!(left, "0\n", "spool files left");
+    drop((sp, os));
+    let (op, ss) = pair(false, true);
+    let (got, _) = logical_stream_scenario(&op, &ss, None);
+    assert!(want == got, "our publisher: {}", first_diff(&want, &got));
+    drop((op, ss));
+    let (op, os) = pair(false, false);
+    let (got, _) = logical_stream_scenario(&op, &os, None);
+    assert!(want == got, "ours to ours: {}", first_diff(&want, &got));
+}
+
 /// FNV-1a, to compare big outputs.
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| {

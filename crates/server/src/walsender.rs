@@ -1128,12 +1128,15 @@ fn start_logical<S: Read + Write>(
                 Ok(())
             };
             let end = in_xact(sess, |io| {
-                d.run_with(
+                let end = d.run_with(
                     io,
                     flushed,
                     &mut |_, _| t0.elapsed().as_millis() >= 100,
                     Some(&mut write),
-                )
+                );
+                // UpdateDecodingStats
+                d.report_stats(io);
+                end
             })?;
             write(d.out.take())?;
             // the output plugin's reports (elog in a walsender: the log)

@@ -421,3 +421,24 @@ when it is declared (stock: when the portal is dropped), without the
 rows or time of its FETCHes.
 
 No expected-file overrides.
+
+## Logical replication: no parallel apply; subtransactions in WAL (P9-34a)
+
+A subscription with `streaming = parallel` (the default) is applied as
+with `streaming = on`: our apply worker asks the publisher for `streaming
+'on'`, spools each streamed transaction to a temporary file under
+`base/pgsql_tmp` and applies it at its stream commit. No parallel apply
+workers are started, so their log lines (`finished processing the STREAM
+COMMIT command`, ...) and the leader/parallel-worker deadlock reports
+never appear, and `max_parallel_apply_workers_per_subscription` does
+nothing.
+
+With `wal_level = logical`, a subtransaction that gets an xid logs an
+`XLOG_XACT_ASSIGNMENT` record naming its top-level transaction (stock
+tags the subtransaction's first record with its top-level xid instead).
+Both tell logical decoding which top-level transaction to stream a
+subtransaction's changes with; stock reads ours. Multi-insert rows other
+than the last on a page carry an extra `xl_heap_insert` flag bit (`0x40`)
+that stock ignores.
+
+No expected-file overrides.
