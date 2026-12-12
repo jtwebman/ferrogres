@@ -17876,7 +17876,8 @@ fn catalog_rewrite() {
 
 /// A step of [`lock_steps`]: run `sql` in session `.0` and wait for its
 /// reply; with `Blocks` check it is still waiting after a moment and
-/// collect its reply at the session's next `Await`.
+/// collect its reply at the session's next `Await`. "Waiting" is
+/// polled (backend on a lock or in pg_sleep), not slept for.
 #[derive(Clone, Copy)]
 enum Lk {
     Run(&'static str),
@@ -17892,11 +17893,15 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
     use std::sync::mpsc;
     let mut tx = Vec::new();
     let mut rx = Vec::new();
+    let mut pids = Vec::new();
     let mut threads = Vec::new();
     for _ in 0..n {
         let (qt, qr) = mpsc::channel::<String>();
         let (at, ar) = mpsc::channel::<Vec<String>>();
         let mut s = difftest::Session::connect(config(srv)).unwrap();
+        pids.push(first_value(
+            &s.run("select pg_backend_pid()", None, false, false).msgs,
+        ));
         threads.push(std::thread::spawn(move || {
             for sql in qr {
                 // "ext:": over the extended protocol; "parse:NAME:SQL":
@@ -17947,10 +17952,58 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
     let mut out = Vec::new();
     let reply = |i: usize| {
         rx[i]
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|_| panic!("no reply from session {i}"))
     };
+    // A monitor session, connected on first use: a statement counts as
+    // waiting once its backend waits on a heavyweight lock or runs
+    // pg_sleep (ours has no wait_event columns to ask).
+    let mut monitor: Option<difftest::Session> = None;
+    // Poll (60 s deadline) until session `i` replied or is waiting; the
+    // reply if it came first. No fixed sleep: a slow machine only delays.
+    let mut sleeping = vec![false; n];
+    let mut settle = |i: usize,
+                      sleeping: &[bool],
+                      rx: &Vec<mpsc::Receiver<Vec<String>>>|
+     -> Option<Vec<String>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match rx[i].recv_timeout(Duration::from_millis(20)) {
+                Ok(r) => return Some(r),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => panic!("session {i} gone"),
+            }
+            let m = monitor.get_or_insert_with(|| difftest::Session::connect(config(srv)).unwrap());
+            // only the function: a catalog query would itself wait behind
+            // a test's `lock table pg_class`
+            let q = format!(
+                "select pg_isolation_test_session_is_blocked({p}, '{{{all}}}')",
+                p = pids[i],
+                all = pids.join(",")
+            );
+            let sq = format!(
+                "select exists (select from pg_stat_activity where pid = {} and state = 'active')",
+                pids[i]
+            );
+            if first_value(&m.run(&q, None, false, false).msgs) == "t"
+                || (sleeping[i] && first_value(&m.run(&sq, None, false, false).msgs) == "t")
+            {
+                return rx[i].try_recv().ok();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session {i} neither replied nor waits after 60 s"
+            );
+        }
+    };
     for &(i, step) in steps {
+        eprintln!(
+            "DBG {i} {}",
+            match step {
+                Lk::Run(q) | Lk::Blocks(q) => q,
+                _ => "-",
+            }
+        );
         match step {
             Lk::Run(sql) => {
                 tx[i].send(sql.into()).unwrap();
@@ -17959,14 +18012,13 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
             }
             Lk::Blocks(sql) => {
                 tx[i].send(sql.into()).unwrap();
-                std::thread::sleep(Duration::from_millis(300));
-                let early = rx[i].try_recv().ok();
+                sleeping[i] = sql.starts_with("select pg_sleep(");
+                let early = settle(i, &sleeping, &rx);
                 out.push(format!("{i}: {sql} (blocks: {})", early.is_none()));
                 out.extend(early.unwrap_or_default());
             }
             Lk::Pending => {
-                std::thread::sleep(Duration::from_millis(300));
-                let early = rx[i].try_recv().ok();
+                let early = settle(i, &sleeping, &rx);
                 out.push(format!("{i}: (pending: {})", early.is_none()));
                 out.extend(early.unwrap_or_default());
             }
@@ -20643,7 +20695,7 @@ fn table_locks() {
         (0, Run("begin")),
         (0, Run("select * from tld")),
         (1, Blocks("drop table tld")),
-        (0, Pending),
+        (1, Pending),
         (0, Run("commit")),
         (1, Await),
         (0, Run("select * from tld")),
