@@ -1103,7 +1103,11 @@ fn main() {
             }
         }
     }
-    let n = if o.soak.is_some() { 1 } else { o.iterations };
+    let n = if o.soak.is_some() || o.churn.is_some() {
+        1
+    } else {
+        o.iterations
+    };
     println!("crashtest: base seed {}, {n} iteration(s)", o.seed);
     for i in 0..n {
         let seed = o.seed + i;

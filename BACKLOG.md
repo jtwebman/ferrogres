@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-33 (sync rep DDL visibility), P1-375b (exact registry pruning).
+- In flight: P9-33 (sync rep DDL visibility).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4121,7 +4121,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: subscription/* TAP mostly passes; test_decoding 21/21.
 
 ### P1-375b exact pruning: dropped_files by oldest catalog snapshot, RecordTypes per session
-- status: doing (p1-375b)
+- status: done (storage/dropped.rs: entries stamped with next xid at removal, catalog snapshots carry a CatalogPin (oldest running xid when read), pruned once older than the oldest live pin of the db and the xmin horizon; republished snapshots advance pins; DROP DATABASE forgets its entries. Before: a transaction that did DDL got 58P01 could not open file after >cap drops; stock test stale_catalog_many_drops. pgstat dropped set: per-key drop number + per-session pending registration. RecordTypes kept cluster-wide (bounded by distinct shapes, ~60 B + 64 B/col, like stock's per-backend cache), documented. Autovacuum worker slot freed on any thread exit. Left: idle sessions pin old catalogs (list grows ~50 B per drop while idle); BufPin has no Drop (panic in an AFTER trigger leaks a pin); churn footprint gate noisy under load; crashtest --churn now runs once)
 - deps: none
 - owns: crates/storage/src/lib.rs (dropped_files), crates/storage/src/heap.rs (RecordTypes), crates/query pgstat (dropped set)
 - do: from P1-375: dropped_files (redirects a stale catalog snapshot's pg_class row to the committed file after a rewrite) is a bounded FIFO: a catalog snapshot older than 65536 drops would read a removed file (wrong/empty result or error) — prune exactly by the oldest live catalog snapshot instead. pgstat dropped set: same with a pending-reference count. RecordTypes (anonymous record typmods) is cluster-wide, deduplicated by shape, never pruned (bounded by distinct shapes; per-session/refcounted like typcache.c's per-backend RecordCacheArray). Also unchecked by P1-375: server sessions map removal on disconnect, Catalogs.map on DROP DATABASE, autovac worker list, storage pins map.
@@ -4186,6 +4186,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P1-375b: exact pruning of dropped files (fixes a stale-catalog read error after many drops) and pgstat dropped set.
 - 2026-12-11 P1-375: no memory growth per reconnect / temp table (search path leak fixed, registries bounded); crashtest --churn.
 - 2026-12-11 P9-6c: pgoutput, replication origins, subscription apply worker; stock and ferrogres replicate to each other.
 - 2026-12-11 P9-30: REPACK CONCURRENTLY deadlock detection, bounded memory (spill), progress view, VERBOSE.
