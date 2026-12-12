@@ -321,3 +321,40 @@ impl Transaction {
         cfg!(feature = "injection-points") && self.cluster().injection.attached(name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn attach_run_wait() {
+        let p = Arc::new(Points::default());
+        let r = p.attach("e", "injection_points", "injection_error", 0, 0);
+        if !cfg!(feature = "injection-points") {
+            assert!(r.is_err());
+            return;
+        }
+        let none = |_: PgError| panic!("no notice");
+        let ok = || Ok(());
+        assert!(p.run("e", None, 1, &none, &ok).is_err());
+        assert!(p.attach("e", "x", "y", 0, 0).is_err(), "already defined");
+        // a local point runs only in its backend and goes with it
+        p.attach("l", "injection_points", "injection_error", 0, 7).unwrap();
+        assert!(p.run("l", None, 1, &none, &ok).is_ok());
+        assert!(p.run("l", None, 7, &none, &ok).is_err());
+        p.session_exit(7);
+        assert!(!p.attached("l") && p.detach("e") && !p.detach("e"));
+        // a wait shows until woken; a wakeup with no waiter fails
+        assert!(p.wakeup("w").is_err());
+        p.attach("w", "injection_points", "injection_wait", 0, 0).unwrap();
+        let q = p.clone();
+        let t = std::thread::spawn(move || q.run("w", None, 3, &|_| {}, &|| Ok(())));
+        while p.waiting(3).is_none() {
+            std::thread::yield_now();
+        }
+        p.wakeup("w").unwrap();
+        t.join().unwrap().unwrap();
+        assert!(p.waiting(3).is_none());
+    }
+}
