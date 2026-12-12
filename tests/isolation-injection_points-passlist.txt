@@ -9,6 +9,11 @@ portal_bind
 reindex_conc
 reindex_concurrently_deferred
 repack
+repack_commit_race
+repack_decode
+repack_missingval
+repack_temporal
+repack_temporal_multirange
 repack_toast
 ri_fastpath_reindex
 ri_fastpath_snapshot
