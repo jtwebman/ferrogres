@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-35 (wait events), P9-34a (logical streaming of in-progress xacts).
+- In flight: P1-393 (shared catalog duplicate rows race), P9-34a (logical streaming of in-progress xacts).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4177,11 +4177,18 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: a stock test where two sessions hold relation locks and each filters pg_locks by its own virtualtransaction sees only its own (same as stock, values masked); vxid format/localxid increments match stock (procnumber masked); regress alter_table stable in its parallel group; isolation suite unchanged.
 
 ### P9-35 wait events: pg_stat_activity wait_event_type / wait_event
-- status: doing (p9-35)
+- status: done (storage/wait_event.rs: per-session slot (relaxed AtomicU32 + drop guard) in the session's cluster handle, names table moved to storage with compile-time lookup; Lock/* (relation, tuple, transactionid, spectoken, object, advisory, virtualxid), Client/ClientRead/Write, Timeout/PgSleep/VacuumDelay/CommitDelay/RecoveryApplyDelay, IPC/SyncRep/SafeSnapshot/WaitForWal*/WalReceiverWaitStart, IO/DataFileRead/Write/WalSync, Activity/*Main for checkpointer/walwriter/autovacuum/archiver/walreceiver/startup/apply/walsender; fake ClientRead removed. pgbench -S: no measurable overhead. Stock test wait_events_activity. Left: LWLock/BufferIO events, recovery conflict waits, parallel workers share the leader's slot, background I/O unmarked, WalSenderWaitForWal, extension wait events)
 - deps: none
 - owns: crates/storage (wait-event reporting points), crates/query/src/exec/statfuncs.rs + wait_events.rs, crates/server (backend status)
 - do: pg_stat_get_backend_wait_event(_type) always NULL and pg_stat_activity.wait_event(_type) empty: every monitoring tool and runbook relies on them (Lock/relation, Lock/transactionid, LWLock, IO/DataFileRead, Client/ClientRead, Activity/*Main for background processes, IPC/SyncRep, Timeout/PgSleep). Stock: pgstat_report_wait_start/end (wait_event.h) set a per-backend uint32 read by pg_stat_activity. Add a per-backend AtomicU32 wait event in the shared backend status (no global mutable state: Arc per backend), set it around blocking waits (lock waits, buffer I/O, socket reads, sleeps, condvar waits for sync rep / WAIT FOR LSN / replication), names from exec/wait_events.rs (pg_wait_events already lists them).
 - done when: a stock test comparing pg_stat_activity wait_event_type/wait_event for: a session blocked on a row lock (Lock/transactionid), on LOCK TABLE (Lock/relation), idle (Client/ClientRead), in pg_sleep (Timeout/PgSleep), a sync-rep wait (IPC/SyncRep), background processes (checkpointer/walwriter/autovacuum launcher Activity/*); isolation suite unchanged.
+
+### P1-393 shared catalog snapshot with duplicate pg_attribute rows (CREATE USER assertion)
+- status: doing (p1-393)
+- deps: none
+- owns: crates/catalog (snapshot reread/merge of shared catalogs), crates/server/src/main.rs (Catalogs publish/reread_shared) as needed
+- do: regress security_label failed once (2026-12-11 batch at 50551e0c, parallel group): `CREATE USER regress_seclabel_user1 WITH CREATEROLE` -> ERROR "assertion `left == right` failed: extra values for catalog 1260, left: 12 right: 14" (catalog/src/ddl.rs:192 Writer::insert: the snapshot's tuple_desc(pg_authid) had 14 attributes instead of 12 — duplicated pg_attribute rows for a shared catalog in some session's catalog snapshot). Likely a race in shared-catalog reread/merge (Catalogs::publish / reread_shared / CatalogSnapshot::merge / reread_shared, P9-33 rereads shared catalogs before the sync-rep wait; P1-375b class_pin) when a concurrent session commits DDL touching shared catalogs (CREATE/DROP ROLE in another regress test of the same group). Duplicated rows could also give wrong query results, so treat as correctness. Also: an assertion in catalog code must not surface as a user ERROR with Rust's assertion text — after the fix, keep the check but report stock-style internal error if it ever fires.
+- done when: a stress stock test (many sessions concurrently CREATE/DROP ROLE + CREATE/DROP TABLE + ALTER ROLE + GRANT in several databases) runs N iterations with no assertion and consistent tuple descriptors; root cause explained in the commit.
 
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
@@ -4235,6 +4242,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-35: pg_stat_activity wait events are real (locks, client I/O, sleeps, sync rep, I/O, background loops).
 - 2026-12-11 P1-392: pg_locks shows real per-backend virtual xids (regress alter_table flake).
 - 2026-12-11 P0-15: stock-test lock steps poll for blocked sessions; load-robust bounds; two clean full runs.
 - 2026-12-11 P9-16b: LDAP authentication (TAP ldap 76/76).
