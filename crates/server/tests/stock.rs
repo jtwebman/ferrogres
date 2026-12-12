@@ -12889,6 +12889,13 @@ fn cluster() {
     difftest_file("cluster.sql", include_str!("sql/cluster.sql"), 150);
 }
 
+/// `sql/cluster_sort.sql` (P9-32: plan_cluster_use_sort, CLUSTER/REPACK
+/// VERBOSE's index scan versus seq scan and sort by cost).
+#[test]
+fn cluster_sort() {
+    difftest_file("cluster_sort.sql", include_str!("sql/cluster_sort.sql"), 40);
+}
+
 /// `sql/subscription_reindex_ts.sql` (P1-212: REINDEX (TABLESPACE) / SYSTEM /
 /// DATABASE, partitioned tablespaces, ALL IN TABLESPACE, subscription stats).
 #[test]

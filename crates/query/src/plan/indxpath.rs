@@ -566,6 +566,65 @@ pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) 
     }
 }
 
+/// `plan_cluster_use_sort`: whether CLUSTER/REPACK of `relid` on the
+/// btree `index` should seq scan and sort (with `maintenance_work_mem`
+/// kB) rather than scan the index. An index the planner can't use: sort.
+// matches src/backend/optimizer/plan/planner.c plan_cluster_use_sort
+pub(crate) fn cluster_use_sort(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    relid: Oid,
+    index: Oid,
+    maintenance_work_mem: f64,
+) -> Result<bool> {
+    if !env.enable.indexscan {
+        return Ok(true);
+    }
+    let cur = cat
+        .locator(env.cluster, relid)
+        .and_then(|l| env.cluster.nblocks(l))
+        .unwrap_or(0);
+    let reltarget = super::AttSet::default();
+    let r = ScanRel {
+        rti: 1,
+        relid,
+        cols: Vec::new(),
+        quals: Vec::new(),
+        reltarget: &reltarget,
+        total_table_pages: cost::rel_size(cat, relid, cur).0,
+        is_target: false,
+        security: &[],
+        qual_level: 0,
+        advice: None,
+        phv_quals: Vec::new(),
+    };
+    rel_paths(cat, env, &Want::default(), &r, |rel, _| {
+        let Some(ixno) = rel.indexes.iter().position(|i| i.oid == index) else {
+            return true;
+        };
+        // get_relation_data_width
+        let width = (cat.columns(relid).iter())
+            .filter(|a| a.attnum > 0 && !a.attisdropped)
+            .map(|a| cost::attavgwidth(cat, relid, a.attnum, a.atttypid, a.atttypmod) as i64)
+            .sum::<i64>()
+            .min(i32::MAX as i64) as i32;
+        // tuplesort re-evaluates the index expressions per comparison
+        let ec = rel.qual_cost(&rel.indexes[ixno].exprs);
+        let seq = rel.seqscan();
+        let mut cp = rel.cp;
+        cp.work_mem = maintenance_work_mem;
+        let input = cost::Est {
+            startup: seq.startup,
+            total: seq.total,
+            rows: rel.tuples,
+            width,
+        };
+        let sorted = cp.sort_cmp(input, None, 2.0 * (ec.startup + ec.per_tuple));
+        let ip = rel.cost_index(ixno, Vec::new(), Vec::new(), Vec::new(), false, false);
+        sorted.total < ip.total
+    })
+}
+
 /// Scan plans with their pathkeys and disabled nodes.
 pub(crate) type ScanPaths = Vec<(Plan, Vec<PathKey>, u32)>;
 

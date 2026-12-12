@@ -373,7 +373,13 @@ impl Params {
 
     /// `cost_tuplesort` plus the input cost (`cost_sort`).
     pub fn sort(&self, input: Est, limit: Option<f64>) -> Est {
-        let (startup, run) = self.tuplesort(input.rows, input.width, limit);
+        self.sort_cmp(input, limit, 0.0)
+    }
+
+    /// [`Params::sort`] with `comparison` added to each comparison's cost
+    /// (`cost_sort`'s `comparison_cost`).
+    pub fn sort_cmp(&self, input: Est, limit: Option<f64>, comparison: f64) -> Est {
+        let (startup, run) = self.tuplesort(input.rows, input.width, limit, comparison);
         let startup = startup + input.total;
         Est {
             startup,
@@ -391,7 +397,7 @@ impl Params {
         let input_run = input.total - input.startup;
         let group_tuples = input_tuples / input_groups;
         let group_input_run = input_run / input_groups;
-        let (gs, gr) = self.tuplesort(group_tuples, input.width, limit);
+        let (gs, gr) = self.tuplesort(group_tuples, input.width, limit, 0.0);
         let startup = gs + input.startup + group_input_run;
         let mut run =
             gr + (gr + gs) * (input_groups - 1.0) + group_input_run * (input_groups - 1.0);
@@ -409,9 +415,9 @@ impl Params {
     }
 
     /// `cost_tuplesort`: (startup, run) costs of sorting `rows`.
-    fn tuplesort(&self, rows: f64, width: i32, limit: Option<f64>) -> (f64, f64) {
+    fn tuplesort(&self, rows: f64, width: i32, limit: Option<f64>, cmp: f64) -> (f64, f64) {
         let tuples = rows.max(2.0);
-        let comparison = 2.0 * self.cpu_operator_cost;
+        let comparison = cmp + 2.0 * self.cpu_operator_cost;
         let input_bytes = relation_byte_size(tuples, width);
         let (out_tuples, out_bytes) = match limit {
             Some(l) if l > 0.0 && l < tuples => (l, relation_byte_size(l, width)),
