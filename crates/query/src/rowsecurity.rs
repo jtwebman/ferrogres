@@ -222,8 +222,13 @@ pub(crate) fn row_marks(
         } else {
             (l.locked_rels.iter())
                 .flat_map(|rv| {
-                    (q.rtable.iter().enumerate())
-                        .filter(move |(_, r)| rv.relname == r.eref.aliasname)
+                    // (an unaliased subquery or VALUES is never visible by
+                    // name: transformLockingClause)
+                    (q.rtable.iter().enumerate()).filter(move |(_, r)| {
+                        rv.relname == r.eref.aliasname
+                            && (r.alias.is_some()
+                                || !matches!(r.kind, RteKind::Subquery(_) | RteKind::Values { .. }))
+                    })
                 })
                 .collect()
         };
