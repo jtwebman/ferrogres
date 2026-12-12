@@ -489,7 +489,10 @@ impl Decoding {
                 true => p.begin_prepare(&ecx, &mut self.out, &t),
                 false => p.begin(&ecx, &mut self.out, &t),
             }
-            .map_err(h("begin", txn.first_lsn))?;
+            .map_err(h(
+                if prepare { "begin_prepare" } else { "begin" },
+                txn.first_lsn,
+            ))?;
         }
         // the last change's position once a block is open
         let mut started: Option<u64> = None;
@@ -678,13 +681,19 @@ impl Decoding {
             return Ok(());
         }
         self.out.set_position(t.end_lsn, txn.xid);
-        match mode {
-            Mode::StreamCommit => p.stream_commit(&ecx, &mut self.out, &t, t.commit_lsn),
-            Mode::StreamPrepare => p.stream_prepare(&ecx, &mut self.out, &t, t.commit_lsn),
-            Mode::Prepare => p.prepare(&ecx, &mut self.out, &t, t.commit_lsn),
-            _ => p.commit(&ecx, &mut self.out, &t, t.commit_lsn),
-        }
-        .map_err(h("commit", t.commit_lsn))
+        let (cb, r) = match mode {
+            Mode::StreamCommit => (
+                "stream_commit",
+                p.stream_commit(&ecx, &mut self.out, &t, t.commit_lsn),
+            ),
+            Mode::StreamPrepare => (
+                "stream_prepare",
+                p.stream_prepare(&ecx, &mut self.out, &t, t.commit_lsn),
+            ),
+            Mode::Prepare => ("prepare", p.prepare(&ecx, &mut self.out, &t, t.commit_lsn)),
+            _ => ("commit", p.commit(&ecx, &mut self.out, &t, t.commit_lsn)),
+        };
+        r.map_err(h(cb, t.commit_lsn))
     }
 
     /// `ReorderBufferFinishPrepared`'s `commit_prepared` /

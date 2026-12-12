@@ -26,8 +26,9 @@
 //! is prepared here as `pg_gid_<subid>_<xid>` and finished by COMMIT /
 //! ROLLBACK PREPARED, each carrying the origin.
 //!
-//! ponytail: no parallel apply, text values only (`binary` is not requested), sync runs
-//! inline instead of in tablesync workers, rows are found by the
+//! ponytail: no parallel apply, text values only (`binary` is not
+//! requested), sync runs inline instead of in tablesync workers, rows are
+//! found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
 //! launcher polls every database's catalogs each second, and only
