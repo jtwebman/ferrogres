@@ -633,3 +633,19 @@ reset enable_mergejoin; reset enable_nestloop;
 drop aggregate pg_my_sum(int);
 drop foreign table fpg1;
 drop table pg1, pg2, pg4;
+-- P1-340o: INSERT ... SELECT ... LIMIT keeps its subquery scan; application_name %c and %C
+create table pi1(a int, b int, c int default 5, d text);
+explain (verbose, costs off) insert into pi1 (a, b) select a + 1, b from pi1 limit 3;
+drop table pi1;
+create table pi2(a int);
+create foreign table fpi2(a int) server loopback options (table_name 'pi2');
+alter server loopback options (add application_name 'fdw_%C%c');
+select * from fpi2;
+select count(*) from pg_stat_activity
+  where application_name = substring('fdw_' || current_setting('cluster_name') ||
+    to_hex(trunc(extract(epoch from (select backend_start from
+    pg_stat_get_activity(pg_backend_pid()))))::integer) || '.' ||
+    to_hex(pg_backend_pid()) for current_setting('max_identifier_length')::int);
+alter server loopback options (drop application_name);
+drop foreign table fpi2;
+drop table pi2;
