@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P8-19 (pg_stat_statements), P0-15 (stock-test timing audit).
+- In flight: P8-20 (pg_stat_statements leftovers), P0-15 (stock-test timing audit).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3893,7 +3893,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: an ext test extension with its own estimator, support function, typanalyze and BRIN opclass gets used by the planner (stock-style test); no proname matching in cost.rs.
 
 ### P8-19 pg_stat_statements + query jumbling
-- status: doing (p8-19)
+- status: done (query/queryjumble.rs over analyzed Query + utility parse trees, constant locations/lengths, IN-list squashing (not with Vars), compute_query_id off/on/auto/regress; EXPLAIN VERBOSE Query Identifier, pg_stat_activity.query_id; public ext StatementHook (post_parse_analyze/planned/utility_start/utility), QueryDesc query_id/span/rows/plan kind; contrib pg_stat_statements (API to 1.13, max eviction, normalized text, reset x3, info, GUCs, preload error). Ids' numeric values differ from stock (DEVIATIONS); grouping + normalized text match. contrib pg_stat_statements 10/16 (cursors user_activity entry_timestamp privileges extended cleanup oldextversions select squashing planning). Stock test query_id_stat_statements. Left -> P8-20)
 - deps: none (scripts/contrib-regress.sh TEMPCONF runs temp-config modules)
 - owns: crates/query (queryjumble), crates/contrib (pg_stat_statements), crates/ext (hooks if missing)
 - do: (2026-12-10 audit) no code at all; query_id is a hash of the statement text (query/lib.rs:281), not upstream's jumble. queryjumblefuncs.c with constant locations (normalized text), shared entry table behind Arc, pg_stat_statements(), _reset, _info, GUCs, dump file at shutdown; on the public ext API (hooks).
@@ -4155,6 +4155,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P0-14: Lk::Blocks / Lk::Pending sleep a fixed 300 ms then try_recv (slow server reads as not blocked; every lock-wait test can flake): poll pg_locks / pg_stat_activity wait_event for the session's pid (like isolationtester's pg_isolation_test_session_is_blocked) with a deadline instead. long_builtins_cancel's 3/4/5 s bounds, max_connections half-open 5 s / refusal 10 s; audit the ~85 other sleep-then-assert sites.
 - done when: the lock-step tests pass 20/20 under 16 CPU hogs; full stock run 0 failures twice in a row.
 
+### P8-20 pg_stat_statements leftovers: nested tracking, save file, counters
+- status: doing (p8-20)
+- deps: none
+- owns: crates/contrib/src/pg_stat_statements.rs, crates/ext/src/hooks.rs (public hooks: nesting level, shutdown hook), crates/query (spi.rs / funcs / DO / procedures / EXPLAIN inner query hook calls, matview row count), crates/server/src/tcop.rs (extended protocol hooks)
+- do: from P8-19: (1) statements nested in SQL/PL functions, procedures, DO, EXPLAIN's inner query not tracked at toplevel=false (level_tracking, plancache); (2) pg_stat_statements.save: no ext shutdown hook — add one to the public ext API (and a startup/load point) and dump/load pg_stat/pg_stat_statements.stat; (3) shared/local/temp block, WAL (wal_records/fpi/bytes/buffers_full), JIT, parallel-worker counters always 0 (dml, wal, parallel) — needs executor buffer/WAL usage instrumentation (pgBufferUsage/pgWalUsage) exposed through QueryDesc; (4) REFRESH MATERIALIZED VIEW rows (utility); (5) extended protocol: generic/custom plan counts, utility hooks, CALL proc($1) with parameters.
+- done when: contrib pg_stat_statements 16/16; stats survive a clean restart with save=on.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4207,6 +4214,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-19: query jumbling + pg_stat_statements (contrib 10/16).
 - 2026-12-11 P0-14: flaky stock tests made timing-robust (archive, shared DDL stall, REPACK lock steps).
 - 2026-12-11 P1-390: binary I/O for ranges, multiranges, enums, vectors, composite send.
 - 2026-12-11 P1-376: ~120 missing admin/monitoring builtins added; every internal pg_catalog function now callable outside skipped areas.
