@@ -2591,7 +2591,7 @@ fn repack_concurrently_spills() {
         let o = s.run("repack (concurrently) rps", None, false, false);
         difftest::diff::render(&o, false, &Default::default()).join("\n")
     });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_lock_waiter(&ours);
     run(
         &mut s1,
         "insert into rps select g, repeat(md5(g::text), 32) from generate_series(1001, 50000) g",
@@ -17227,19 +17227,20 @@ fn we_recover_stock_rmgrs() {
         let out = s.psql(&work);
         assert!(!out.contains("ERROR"), "{out}");
         // Two lockers of the same rows: a multixact xmax.
+        // (the first locker waits on an advisory lock the test releases: no
+        // timing assumption)
+        let mut hold = difftest::Session::connect(config(&s)).unwrap();
+        hold.run("select pg_advisory_lock(777)", None, false, false);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| {
                 s.psql(&[
                     "-c",
-                    "begin; select * from t where a < 3 for share; select pg_sleep(3); commit",
+                    "begin; select * from t where a < 3 for share; select pg_advisory_lock(777); commit",
                 ])
             });
-            poll_until(
-                &s,
-                "select exists (select from pg_stat_activity where pid <> pg_backend_pid() and state = 'active' and query like '%pg_sleep(3)%')",
-                "t\n",
-            );
+            wait_lock_waiter(&s);
             let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
+            hold.run("select pg_advisory_unlock(777)", None, false, false);
             let a = a.join().unwrap();
             assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
         });
@@ -17571,19 +17572,20 @@ fn we_recover_slru_truncation() {
     ]);
     assert!(!out.contains("ERROR"), "{out}");
     // Two lockers of the same rows: multixact 65536.
+    // (the first locker waits on an advisory lock the test releases: no
+    // timing assumption)
+    let mut hold = difftest::Session::connect(config(&s)).unwrap();
+    hold.run("select pg_advisory_lock(777)", None, false, false);
     std::thread::scope(|sc| {
         let a = sc.spawn(|| {
             s.psql(&[
                 "-c",
-                "begin; select * from t where a < 3 for share; select pg_sleep(3); commit",
+                "begin; select * from t where a < 3 for share; select pg_advisory_lock(777); commit",
             ])
         });
-        poll_until(
-            &s,
-            "select exists (select from pg_stat_activity where pid <> pg_backend_pid() and state = 'active' and query like '%pg_sleep(3)%')",
-            "t\n",
-        );
+        wait_lock_waiter(&s);
         let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
+        hold.run("select pg_advisory_unlock(777)", None, false, false);
         let a = a.join().unwrap();
         assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
     });
