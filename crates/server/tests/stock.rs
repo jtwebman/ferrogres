@@ -14431,8 +14431,8 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
             "-c",
             "insert into big select g, repeat(md5(g::text), 16) from generate_series(100001, 300000) g",
         ]);
-        // (our apply worker runs a statement per row: minutes in a debug build)
-        wait_applied(600);
+        // (our apply worker: ~30 s in a debug build)
+        wait_applied(60);
         drop(guard);
         h.join().unwrap()
     });

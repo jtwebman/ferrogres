@@ -5,8 +5,11 @@
 //! streams pgoutput (protocol 4, text values) and applies each change as
 //! the statement a user would type, with `session_replication_role =
 //! replica`, so triggers, constraints and partition routing are the
-//! executor's own. Commits carry the subscription's replication origin
-//! (`pg_<subid>`), whose progress is where streaming restarts.
+//! executor's own. Each statement shape is prepared once with the values
+//! as `$n` parameters of the local column types (a protocol prepared
+//! statement's plan cache), so a row costs no parse or plan. Commits
+//! carry the subscription's replication origin (`pg_<subid>`), whose
+//! progress is where streaming restarts.
 //!
 //! Table synchronization runs in the apply worker between remote
 //! transactions: a temporary slot made with `SNAPSHOT 'use'` gives the
@@ -40,6 +43,7 @@ use catalog::{CatalogSnapshot, PgSubscription};
 use errors::{PgError, args, sqlstate};
 use query::walrcv::{qualified, quote_ident, quote_literal};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -168,9 +172,9 @@ struct RemoteRel {
     replident: u8,
     /// The local table, its kind.
     local: Option<(Oid, u8)>,
-    /// The local types of the columns, for the search conditions' literals
-    /// (an unknown literal compared to a composite would be a record).
-    types: Vec<String>,
+    /// The local types of the columns (0 where there is none), the
+    /// statements' parameter types.
+    types: Vec<Oid>,
 }
 
 /// A column of a tuple: `None` unchanged TOAST, `Some(None)` NULL.
@@ -253,7 +257,12 @@ struct Apply<'a> {
     streams: HashMap<u32, Spool>,
     /// The open stream block's transaction.
     stream: Option<u32>,
+    /// The change statements prepared so far, by text and parameter types.
+    plans: HashMap<(String, Vec<Oid>), query::preparecmds::PreparedStmt>,
 }
+
+/// A statement's parameters: (type, text value or NULL).
+type Params = Vec<(Oid, Option<String>)>;
 
 /// A streamed transaction's changes so far (worker.c's changes file and
 /// `subxact_data`): messages without their xid, `[len u32][type][body]`.
@@ -389,6 +398,7 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         temp: None,
         streams: HashMap::new(),
         stream: None,
+        plans: HashMap::new(),
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.run()))
         .unwrap_or_else(|p| Err(panic_error(&*p)));
@@ -431,6 +441,66 @@ impl Apply<'_> {
         let tag = last_tag(&self.out);
         self.out.clear();
         Ok(tag)
+    }
+
+    /// Runs the change statement `sql` with parameters `params` from a
+    /// plan cached for its text and types (`GetCachedPlan`); the rows it
+    /// processed.
+    fn exec(&mut self, sql: String, params: Params) -> R<u64> {
+        let (types, vals): (Vec<Oid>, Vec<Option<String>>) = params.into_iter().unzip();
+        let key = (sql, types);
+        if !self.plans.contains_key(&key) {
+            // ponytail: shapes (NULL keys, unchanged TOAST) of dropped or
+            // altered tables pile up; drop them all now and then
+            if self.plans.len() >= 256 {
+                self.plans.clear();
+            }
+            let raw = self.sess.parse(&key.0)?.pop().expect("one statement");
+            let ent = query::preparecmds::PreparedStmt::new(
+                key.0.as_str().into(),
+                Some(Rc::new(raw)),
+                key.1.clone(),
+                None,
+                None,
+            );
+            self.plans.insert(key.clone(), ent);
+        }
+        let ent = self.plans[&key].clone();
+        // begin_replication_step / end_replication_step: a statement start
+        // and, after it, a CommandCounterIncrement
+        self.sess.flags.cancel.store(false, Ordering::SeqCst);
+        self.sess.xact.stmt_start = types::datetime::current_timestamp();
+        let n = loop {
+            let r = self.sess.with_query_ctx(|ctx| {
+                // a lock wait that took up changes to the table: plan again
+                ctx.xact.arm_lock_retry(false);
+                let params = (vals.iter().zip(&ent.param_types))
+                    .map(|(v, &t)| {
+                        v.as_deref()
+                            .map(|v| query::bind_param(ctx, t, v))
+                            .transpose()
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                let p = query::preparecmds::bind_plan(&ent, &params, ctx)?;
+                query::check_permissions(&p, ctx)?;
+                let (tag, notices) = query::execute_params(&p, ctx, &params, &mut |_, _| Ok(()))?;
+                let n = tag.rsplit(' ').next().and_then(|n| n.parse().ok());
+                Ok((n.unwrap_or(0), notices))
+            });
+            if !self.sess.xact.tx().is_ok_and(|t| t.take_lock_retry()) {
+                break r;
+            }
+        };
+        let (n, notices) = n?;
+        self.sess.xact.command_counter_increment()?;
+        if !notices.is_empty() || !self.sess.query.notices.borrow().is_empty() {
+            self.sess.notices.extend(notices);
+            self.out.clear();
+            let r = self.sess.send_notices(&mut self.out);
+            self.out.clear();
+            r?;
+        }
+        Ok(n)
     }
 
     /// The latest committed catalogs.
@@ -1180,16 +1250,17 @@ impl Apply<'_> {
         let Some(r) = self.target(relid)? else {
             return Ok(());
         };
-        let (mut cols, mut vals) = (Vec::new(), Vec::new());
-        for ((n, _), v) in r.cols.iter().zip(new) {
+        let (mut cols, mut ps) = (Vec::new(), Params::new());
+        for (((n, _), v), &t) in r.cols.iter().zip(new).zip(&r.types) {
             if let Some(v) = v {
                 cols.push(quote_ident(n));
-                vals.push(lit(v));
+                ps.push((t, v.clone()));
             }
         }
         let sql = if cols.is_empty() {
             format!("INSERT INTO {} DEFAULT VALUES", qualified(&r.nsp, &r.name))
         } else {
+            let vals: Vec<String> = (1..=ps.len()).map(|i| format!("${i}")).collect();
             format!(
                 "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE VALUES ({})",
                 qualified(&r.nsp, &r.name),
@@ -1197,24 +1268,26 @@ impl Apply<'_> {
                 vals.join(", ")
             )
         };
-        self.sql(&sql).map(drop)
+        self.exec(sql, ps).map(drop)
     }
 
     fn update(&mut self, relid: u32, old: Option<&[Val]>, new: &[Val]) -> R<()> {
         let Some(r) = self.target(relid)? else {
             return Ok(());
         };
-        let sets: Vec<String> = (r.cols.iter().zip(new))
-            .filter_map(|((n, _), v)| {
-                v.as_ref()
-                    .map(|v| format!("{} = {}", quote_ident(n), lit(v)))
-            })
-            .collect();
-        let (cond, ident) = key_cond(r, old.unwrap_or(new));
+        let mut ps = Params::new();
+        let mut sets = Vec::new();
+        for (((n, _), v), &t) in r.cols.iter().zip(new).zip(&r.types) {
+            if let Some(v) = v {
+                ps.push((t, v.clone()));
+                sets.push(format!("{} = ${}", quote_ident(n), ps.len()));
+            }
+        }
+        let (cond, ident) = key_cond(r, old.unwrap_or(new), &mut ps);
         let target = format!("{}{}", only(r), qualified(&r.nsp, &r.name));
         let (qual, remote) = (format!("{}.{}", r.nsp, r.name), row_desc(new));
         let sql = format!("UPDATE {target} SET {} WHERE {cond}", sets.join(", "));
-        if self.sql(&sql)?.as_deref() == Some("UPDATE 0") {
+        if self.exec(sql, ps)? == 0 {
             let detail = if remote.is_empty() {
                 format!("Could not find the row to be updated: {ident}.")
             } else {
@@ -1229,14 +1302,15 @@ impl Apply<'_> {
         let Some(r) = self.target(relid)? else {
             return Ok(());
         };
-        let (cond, ident) = key_cond(r, old);
+        let mut ps = Params::new();
+        let (cond, ident) = key_cond(r, old, &mut ps);
         let qual = format!("{}.{}", r.nsp, r.name);
         let sql = format!(
             "DELETE FROM {}{} WHERE {cond}",
             only(r),
             qualified(&r.nsp, &r.name)
         );
-        if self.sql(&sql)?.as_deref() == Some("DELETE 0") {
+        if self.exec(sql, ps)? == 0 {
             self.conflict(
                 &qual,
                 "delete_missing",
@@ -1307,33 +1381,10 @@ fn local_target(cat: &CatalogSnapshot, nsp: &str, name: &str) -> Option<(Oid, u8
     Some((r.oid, r.relkind))
 }
 
-/// The local columns' type names (empty where there is none).
-fn col_types(
-    cat: &CatalogSnapshot,
-    local: Option<(Oid, u8)>,
-    cols: &[(String, bool)],
-) -> Vec<String> {
-    let sp = catalog::SearchPath {
-        path: vec![11],
-        creation: None,
-        temp_creation_pending: false,
-        temp: None,
-        role: 0,
-        backend: None,
-    };
+/// The local columns' types (0 where there is none).
+fn col_types(cat: &CatalogSnapshot, local: Option<(Oid, u8)>, cols: &[(String, bool)]) -> Vec<Oid> {
     (cols.iter())
-        .map(|(n, _)| {
-            (local.and_then(|l| cat.attribute_by_name(l.0, n))).map_or(String::new(), |a| {
-                match a.atttypid {
-                    // without a length "character" and "bit" mean (1)
-                    1042 => "pg_catalog.bpchar".into(),
-                    1014 => "pg_catalog.bpchar[]".into(),
-                    1560 => "pg_catalog.\"bit\"".into(),
-                    1561 => "pg_catalog.\"bit\"[]".into(),
-                    t => query::analyze::format_type_be(cat, &sp, t),
-                }
-            })
-        })
+        .map(|(n, _)| (local.and_then(|l| cat.attribute_by_name(l.0, n))).map_or(0, |a| a.atttypid))
         .collect()
 }
 
@@ -1381,10 +1432,6 @@ fn check_cols<'a>(
     ))
 }
 
-fn lit(v: &Option<String>) -> String {
-    v.as_deref().map_or("NULL".into(), quote_literal)
-}
-
 /// A plain table's changes don't go to its inheritance children.
 fn only(r: &RemoteRel) -> &'static str {
     if r.local.is_some_and(|l| l.1 == b'p') {
@@ -1394,18 +1441,19 @@ fn only(r: &RemoteRel) -> &'static str {
     }
 }
 
-/// The search condition on the replica identity columns, and how the
-/// conflict detail shows it.
-fn key_cond(r: &RemoteRel, t: &[Val]) -> (String, String) {
+/// The search condition on the replica identity columns (their values
+/// appended to `ps`), and how the conflict detail shows it.
+fn key_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> (String, String) {
     let (mut conds, mut names, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, ((n, key), v)) in r.cols.iter().zip(t).enumerate() {
+    for (((n, key), v), &ty) in r.cols.iter().zip(t).zip(&r.types) {
         let Some(v) = v.as_ref().filter(|_| *key) else {
             continue;
         };
-        let ty = r.types.get(i).map_or("", String::as_str);
         conds.push(match v {
-            Some(v) if !ty.is_empty() => format!("{} = {}::{ty}", quote_ident(n), quote_literal(v)),
-            Some(v) => format!("{} = {}", quote_ident(n), quote_literal(v)),
+            Some(v) => {
+                ps.push((ty, Some(v.clone())));
+                format!("{} = ${}", quote_ident(n), ps.len())
+            }
             None => format!("{} IS NULL", quote_ident(n)),
         });
         names.push(n.clone());
