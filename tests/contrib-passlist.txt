@@ -155,6 +155,7 @@ test_decoding/messages
 test_decoding/permissions
 test_decoding/prepared
 test_decoding/repack
+test_decoding/replorigin
 test_decoding/rewrite
 test_decoding/rowtypes_alter
 test_decoding/slot
