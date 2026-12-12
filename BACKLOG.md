@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P0-15 (stock-test timing audit), P9-16a (cert/ident auth).
+- In flight: P0-15 (stock-test timing audit), P9-16b (LDAP auth).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4162,6 +4162,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P8-19: (1) statements nested in SQL/PL functions, procedures, DO, EXPLAIN's inner query not tracked at toplevel=false (level_tracking, plancache); (2) pg_stat_statements.save: no ext shutdown hook — add one to the public ext API (and a startup/load point) and dump/load pg_stat/pg_stat_statements.stat; (3) shared/local/temp block, WAL (wal_records/fpi/bytes/buffers_full), JIT, parallel-worker counters always 0 (dml, wal, parallel) — needs executor buffer/WAL usage instrumentation (pgBufferUsage/pgWalUsage) exposed through QueryDesc; (4) REFRESH MATERIALIZED VIEW rows (utility); (5) extended protocol: generic/custom plan counts, utility hooks, CALL proc($1) with parameters.
 - done when: contrib pg_stat_statements 16/16; stats survive a clean restart with save=on.
 
+### P9-16b LDAP authentication
+- status: doing (p9-16b)
+- deps: none
+- owns: crates/server/src/auth (new ldap module), crates/query/src/hba.rs (ldap options), DEVIATIONS.md, scripts/tap.sh (ldap skip list)
+- do: from P9-16a: no small pure-Rust LDAP client (ldap3 pulls tokio): write a minimal LDAPv3 client (BER encode/decode, simple bind, search with full RFC 4515 filter parser for ldapsearchfilter, unbind) ~700-900 lines, ldaps:// and StartTLS through our rustls (ML-KEM groups; honour LDAPTLS_REQCERT=never as the TAP suite sets it), all hba options (ldapserver, ldapport, ldapscheme, ldaptls, ldapprefix/ldapsuffix simple mode, ldapbasedn/ldapbinddn/ldapbindpasswd/ldapsearchattribute/ldapsearchfilter/ldapurl search+bind mode), stock's messages. Classical policy: ldap lines outside hostssl (password sent to the server in clear) and an LDAP server connection without TLS -> classical-crypto items like password lines. TAP: src/test/ldap (slapd at /opt/homebrew/opt/openldap/libexec/slapd, OpenSSL 4 so ML-KEM works; PG_TEST_EXTRA=ldap; remove ldap from tap.sh's skip list).
+- done when: src/test/ldap TAP passes (or the non-passing parts are DEVIATIONS with reasons); fuzz target for the BER decoder if it uses unsafe (it shouldn't).
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4184,7 +4191,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: synchronous_commit=off shows stock's durability window in a crash test (only the last wal_writer_delay of commits may be lost, never corruption); wal_compression=lz4/zstd/pglz produce FPIs stock can read.
 
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
-- status: doing (p9-16a: cert, clientcert, ident, LDAP/OAuth decision) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
+- status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
 - deps: P9-2, P9-3
 - owns: crates/server (auth), DEVIATIONS.md
 - do: (2026-12-10 audit) P9-2 lists trust/reject/password/md5/scram/peer only. Decide per method (implement in Rust vs deviation): cert (with P9-3 TLS), ident, LDAP, GSSAPI + GSS encryption, SSPI (Windows), OAuth (oauth_validator_libraries).
@@ -4214,6 +4221,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P9-16a: ident and OAuth authentication (oauth_validator TAP passes); GSSAPI/SSPI/PAM documented as deviations.
 - 2026-12-11 P8-20: pg_stat_statements 16/16 (nested tracking, counters, save across restarts).
 - 2026-12-11 P8-19: query jumbling + pg_stat_statements (contrib 10/16).
 - 2026-12-11 P0-14: flaky stock tests made timing-robust (archive, shared DDL stall, REPACK lock steps).
