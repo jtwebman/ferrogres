@@ -3333,6 +3333,8 @@ fn reindex(
         )?
         .unwrap();
     let rel = cat.rel(relid).unwrap().clone();
+    // the tables REINDEX TABLE names (ReindexRelationConcurrently's heapRelationIds)
+    let mut tables = Vec::new();
     let indexes: Vec<(Oid, Option<Oid>)> = match stmt.kind {
         // ReindexPartitions: the indexes of the leaf partitions
         ReindexObjectType::Index if rel.relkind == b'I' => {
@@ -3358,6 +3360,7 @@ fn reindex(
             let mut v = Vec::new();
             for t in cat.find_all_inheritors(relid) {
                 if cat.rel(t).is_some_and(|r| matches!(r.relkind, b'r' | b'm')) {
+                    tables.push(t);
                     v.extend(table_indexes(cat, t, spc, concurrent, notices));
                 }
             }
@@ -3393,6 +3396,9 @@ fn reindex(
                 ));
             }
             let v = table_indexes(cat, relid, spc, concurrent, notices);
+            if rel.relkind != b't' {
+                tables.push(relid);
+            }
             if v.is_empty() {
                 let conc = concurrent && rel.relpersistence != b't';
                 notices.push(if conc {
@@ -3415,7 +3421,7 @@ fn reindex(
             v
         }
     };
-    reindex_all(ctx, cat, indexes, concurrent, verbose)
+    reindex_all(ctx, cat, indexes, &tables, concurrent, verbose)
 }
 
 /// `has_privs_of_role(GetUserId(), ROLE_PG_MAINTAIN)`.
@@ -3546,6 +3552,7 @@ fn reindex_multiple(
     // pg_class first: reindexing itself updates it.
     rels.sort_by_key(|&o| o != 1259);
     let mut idxs = Vec::new();
+    let mut tables = Vec::new();
     let (mut concurrent_warning, mut tablespace_warning) = (false, false);
     for t in rels {
         let r = cat.rel(t).unwrap();
@@ -3583,9 +3590,10 @@ fn reindex_multiple(
             tablespace_warning = true;
             continue;
         }
+        tables.push(t);
         idxs.extend(table_indexes(cat, t, spc, concurrent, notices));
     }
-    reindex_all(ctx, cat, idxs, concurrent, false)
+    reindex_all(ctx, cat, idxs, &tables, concurrent, false)
 }
 
 /// The ordinary tables and materialized views of schema `nsp`, other
@@ -3664,6 +3672,7 @@ fn reindex_all(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     indexes: Vec<(Oid, Option<Oid>)>,
+    tables: &[Oid],
     concurrent: bool,
     verbose: bool,
 ) -> Result<Option<CatalogSnapshot>> {
@@ -3788,7 +3797,7 @@ fn reindex_all(
     if phased.is_empty() {
         return Ok(snap);
     }
-    let news = reindex_concurrently(ctx, cat, snap, &phased)?;
+    let news = reindex_concurrently(ctx, cat, snap, &phased, tables)?;
     if verbose {
         let cat = ctx.session.catalog.borrow().clone().unwrap();
         for index in news {
@@ -3838,6 +3847,7 @@ fn reindex_concurrently(
     cat: &CatalogSnapshot,
     ours: Option<CatalogSnapshot>,
     indexes: &[(Oid, Option<Oid>)],
+    tables: &[Oid],
 ) -> Result<Vec<Oid>> {
     let x = ctx.xact;
     let sue = storage::lmgr::SHARE_UPDATE_EXCLUSIVE;
@@ -3884,6 +3894,15 @@ fn reindex_concurrently(
             heaps.push(heap);
         }
         pairs.push((old, new));
+    }
+    // heapRelationIds: the REINDEXed tables themselves too (a table with no
+    // index of its own is still waited for, ReindexRelationConcurrently)
+    for &t in tables {
+        if !heaps.contains(&t) {
+            crate::lockcmds::lock_rel(ctx, t, sue)?;
+            lock_session(t)?;
+            heaps.push(t);
+        }
     }
     let peer = session.owner();
     // WaitForLockersMultiple: the holders on all the tables at once
