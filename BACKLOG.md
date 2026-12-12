@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P0-14 (flaky stock tests), P8-19 (pg_stat_statements).
+- In flight: P8-19 (pg_stat_statements).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4128,7 +4128,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: a test holding a REPEATABLE READ snapshot across >65536 TRUNCATEs of other tables still reads its table correctly; churn soak still flat.
 
 ### P0-14 flaky stock tests under full-suite load
-- status: doing (p0-14)
+- status: done (wal_archive_command polls archived_count >= 2 before resetting; shared_ddl_no_stall measures slow probes against a 200-probe no-DDL baseline (still catches the old stall); lock_steps reply timeout 120 s + Lk::RunUntil polling (repack_progress); repack spill test waits for REPACK's slot; join_search limit 6 s. Under 12-16 CPU hogs + parallel loops: 20/20 / 12/12. Not changed (likely flaky): long_builtins_cancel elapsed bounds, max_connections half-open 5 s, Lk::Blocks/Pending fixed 300 ms sleep before try_recv (any lock-wait test), ~85 other sleeps unaudited -> P0-15)
 - deps: none
 - owns: crates/server/tests/stock.rs (the tests named)
 - do: tests that failed once in a full `--test-threads=4` stock run and pass alone / under filtered parallel load: shared_ddl_no_stall (worst probe over the limit, 2026-12-11), wal_archive_command (want != got at stock.rs ~12942, 2026-12-11, diff not captured). Make the batch's grep keep the lines after `panicked` (first_diff output); find the timing assumption (e.g. last_failed_wal may move to the next segment, buffers_written racing the bgwriter) and make the test wait/compare robustly, or fix the server if ours differs from stock under load.
@@ -4147,6 +4147,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/server/src/autovacuum.rs (expose per-table score components), crates/query/src/exec/statfuncs.rs
 - do: from P1-376: PG19's pg_stat_get_autovacuum_scores / pg_stat_autovacuum_scores view are missing; our autovacuum merges the score components into one number; expose them (vacuum/analyze/wraparound components) to the query crate.
 - done when: the view's columns match stock on a deterministic table set.
+
+### P0-15 stock-test timing audit: Lk::Blocks/Pending and fixed sleeps
+- status: todo
+- deps: none
+- owns: crates/server/tests/stock.rs (helpers + tests touched)
+- do: from P0-14: Lk::Blocks / Lk::Pending sleep a fixed 300 ms then try_recv (slow server reads as not blocked; every lock-wait test can flake): poll pg_locks / pg_stat_activity wait_event for the session's pid (like isolationtester's pg_isolation_test_session_is_blocked) with a deadline instead. long_builtins_cancel's 3/4/5 s bounds, max_connections half-open 5 s / refusal 10 s; audit the ~85 other sleep-then-assert sites.
+- done when: the lock-step tests pass 20/20 under 16 CPU hogs; full stock run 0 failures twice in a row.
 
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
@@ -4200,6 +4207,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P0-14: flaky stock tests made timing-robust (archive, shared DDL stall, REPACK lock steps).
 - 2026-12-11 P1-390: binary I/O for ranges, multiranges, enums, vectors, composite send.
 - 2026-12-11 P1-376: ~120 missing admin/monitoring builtins added; every internal pg_catalog function now callable outside skipped areas.
 - 2026-12-11 P1-377: exported snapshots; stock pg_dump (incl. -j) works against ferrogres.
