@@ -2395,7 +2395,22 @@ impl<'a> Ex<'a> {
                             }),
                             Err(_) => false,
                         };
-                if using {
+                // a sort operator of another family than the type's
+                // default one: its own name (ponytail: never qualified)
+                let fam_op = k.opfamily.and_then(|(fam, ity)| {
+                    let t = if typ != 0 { typ } else { ity };
+                    let def = (self.cat.default_opclass(t, 403).ok().flatten())
+                        .and_then(|o| self.cat.opclass(o))
+                        .map(|o| o.opcfamily);
+                    if def.is_none_or(|d| d == fam) {
+                        return None;
+                    }
+                    let a = self.cat.amop(fam, ity, ity, strategy)?;
+                    self.cat.oper(a.amopopr).map(|o| o.oprname.clone())
+                });
+                if let Some(op) = fam_op {
+                    s.push_str(&format!(" USING {op}"));
+                } else if using {
                     s.push_str(if k.reverse { " USING >" } else { " USING <" });
                 } else if k.reverse {
                     s.push_str(" DESC");
@@ -3412,17 +3427,23 @@ impl<'a> Ex<'a> {
             out.extend(ind.indkey.iter().map(|&a| var(rti, a)));
             return Some(out);
         }
-        // build_physical_tlist punts on dropped and missing columns;
         // VIRTUAL columns read above the scan are PlaceHolderVars in stock
-        for a in self.cat.columns(relid) {
-            if a.attisdropped
-                || a.atthasmissing
-                || (a.attgenerated == b'v' && needed.is_some_and(|n| n.contains(&a.attnum)))
-            {
-                return None;
-            }
-            out.push(var(rti, a.attnum));
+        // (no physical tlist)
+        let cols = self.cat.columns(relid);
+        if (cols.iter())
+            .any(|a| a.attgenerated == b'v' && needed.is_some_and(|n| n.contains(&a.attnum)))
+        {
+            return None;
         }
+        // build_physical_tlist punts on dropped and missing columns: the
+        // scan returns its path's target (create_scan_plan), the reltarget,
+        // and the projection above keeps it (create_projection_plan)
+        if cols.iter().any(|a| a.attisdropped || a.atthasmissing) {
+            return Some(
+                needed.map_or_else(Vec::new, |n| n.iter().map(|&a| var(rti, a)).collect()),
+            );
+        }
+        out.extend(cols.iter().map(|a| var(rti, a.attnum)));
         Some(out)
     }
 

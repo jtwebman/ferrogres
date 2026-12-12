@@ -137,7 +137,10 @@ fn sort_order(dcx: &Ctx, keys: &[PathKey], hidden: &[usize]) -> Option<Vec<(Expr
                 e.vars().iter().all(|v| !hidden.contains(&v.rti))
                     && deparse::is_foreign_expr(dcx, e)
             })?;
-            (k.sortop < 10000).then(|| (em.clone(), k.sortop, k.nulls_first))
+            // (is_foreign_pathkey's opfamily test; ponytail: the sort
+            // operator's own, which an extension holds with its family)
+            (dcx.shippable(k.sortop, deparse::PG_OPERATOR))
+                .then(|| (em.clone(), k.sortop, k.nulls_first))
         })
         .collect()
 }

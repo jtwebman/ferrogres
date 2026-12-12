@@ -242,7 +242,10 @@ pub(super) fn push_final(cx: &dyn Cx, u: &fdw::UpperRel) -> Result<Vec<fdw::Fore
     let mut sort = Vec::new();
     for k in u.sort {
         match k.members.first() {
-            Some(e) if deparse::is_foreign_expr(&dcx, e) && k.sortop < 10000 => {
+            Some(e)
+                if deparse::is_foreign_expr(&dcx, e)
+                    && dcx.shippable(k.sortop, deparse::PG_OPERATOR) =>
+            {
                 sort.push((e, k.sortop, k.nulls_first))
             }
             _ => return Ok(Vec::new()),

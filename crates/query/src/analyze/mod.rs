@@ -1412,7 +1412,11 @@ pub(crate) fn from_rtindexes(q: &Query) -> Vec<usize> {
 /// a FOR UPDATE reaching subquery `sq` marks every relation of its FROM
 /// (and of its subqueries'); `applyLockingClause` merges a mark already
 /// there.
-pub(crate) fn push_row_marks(sq: &mut Query, strength: ast::LockClauseStrength, wait: ast::LockWaitPolicy) {
+pub(crate) fn push_row_marks(
+    sq: &mut Query,
+    strength: ast::LockClauseStrength,
+    wait: ast::LockWaitPolicy,
+) {
     use ast::LockWaitPolicy as W;
     let rank = |w: W| match w {
         W::Block => 0,

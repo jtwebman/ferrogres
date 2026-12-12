@@ -648,6 +648,28 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             let (class, id) = crate::tsearchcmds::comment_target(cx, ctx, c.objtype, &ns)?;
             Ok((class, id, 0))
         }
+        // get_object_address_opcf: the access method, then the name
+        O::Opclass | O::Opfamily => {
+            use crate::opcmds::{index_am_oid, lookup_opcf, name_list, names_of};
+            let list = names_of(&c.object);
+            let Some((amname, names)) = list.split_first() else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let am = index_am_oid(cx, amname)?;
+            let opclass = c.objtype == O::Opclass;
+            let class = if opclass {
+                catalog::PG_OPCLASS
+            } else {
+                catalog::PG_OPFAMILY
+            };
+            let id = lookup_opcf(cx, class, am, names, false)?.unwrap_or(0);
+            let owner = match opclass {
+                true => cat.opclass(id).map_or(0, |c| c.opcowner),
+                false => cat.opfamily(id).map_or(0, |f| f.opfowner),
+            };
+            not_owner(ctx, owner, c.objtype, &name_list(names))?;
+            Ok((class, id, 0))
+        }
         _ => Err(not_supported("COMMENT on this kind of object")),
     }
 }

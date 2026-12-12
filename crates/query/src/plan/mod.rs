@@ -5685,7 +5685,7 @@ pub(crate) fn sort_key(
     Ok(SortKey {
         col,
         cmp_proc: cmp.amproc,
-        opfamily: None,
+        opfamily: Some((family, intype)),
         reverse: strategy == 5,
         nulls_first: sc.nulls_first,
         collation,
@@ -6511,9 +6511,16 @@ impl Planner<'_, '_> {
         let (mut found, mut found_gfs) = (Vec::new(), Vec::new());
         let mut computed: Vec<Expr> = Vec::new();
         for e in &upper {
+            // (an expression's aggregates' columns come with it:
+            // pull_var_clause recurses into them where they are)
+            let n0 = found.len();
             computed.push(upper_expr(e, &groups, &mut found, &mut found_gfs, gsets));
+            computed.extend(
+                found[n0..]
+                    .iter()
+                    .map(|a| Expr::Aggref(Box::new(a.clone()))),
+            );
         }
-        computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
         for a in found_gfs.iter().flat_map(|g| &g.args) {
             computed.push(upper_expr(
                 a,

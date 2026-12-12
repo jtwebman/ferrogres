@@ -759,7 +759,10 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let own = off + 1..=q.rtable.len();
     // (its row marks are the parent's now)
     for m in std::mem::take(&mut sub.row_marks) {
-        q.row_marks.push(RowMark { rti: m.rti + off, ..m });
+        q.row_marks.push(RowMark {
+            rti: m.rti + off,
+            ..m
+        });
     }
     q.locked.extend(sub.locked.iter().map(|r| r + off));
     let top_nulling = crate::nodes::nullingrels::top_nulling(q);

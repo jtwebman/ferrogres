@@ -11,7 +11,7 @@ use ext::{Cx, Datum, Oid, typoid};
 const DEFAULT_COLLATION: Oid = 100;
 const PG_CATALOG: Oid = 11;
 const PG_PROC: Oid = 1255;
-const PG_OPERATOR: Oid = 2617;
+pub(super) const PG_OPERATOR: Oid = 2617;
 const PG_TYPE: Oid = 1247;
 const NUMERIC: Oid = 1700;
 const UNKNOWN: Oid = 705;
@@ -71,7 +71,7 @@ impl<'a> Ctx<'a> {
 
     /// `is_shippable`.
     // matches contrib/postgres_fdw/shippable.c is_shippable
-    fn shippable(&self, oid: Oid, class: Oid) -> bool {
+    pub(super) fn shippable(&self, oid: Oid, class: Oid) -> bool {
         if oid < 10000 {
             return true;
         }
