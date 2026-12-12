@@ -412,10 +412,11 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     super::sublinks::pull_up_sublinks(cat, &mut sub);
     pull_up_subqueries(cat, &mut sub);
     simple_values_to_result(cat, &mut sub);
-    // (row marks pushed down into it go up with its relations)
+    // (row marks pushed down into it go up with its relations; its own
+    // FOR UPDATE keeps it: hasForUpdate)
     let marks = std::mem::take(&mut sub.row_marks);
     let locked = std::mem::take(&mut sub.locked);
-    if !is_simple(cat, &sub) {
+    if !is_simple(cat, &sub) || marks.iter().any(|m| !m.pushed) {
         return;
     }
     sub.row_marks = marks;

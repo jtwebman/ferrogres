@@ -1850,6 +1850,10 @@ pub struct Query {
     pub locked: Vec<usize>,
     /// The strength a view's locking was pushed down with (`markQueryForLocking`).
     pub pushed_lock: Option<parser::ast::LockClauseStrength>,
+    /// The planner's `root->rowMarks` is not empty: a LockRows node even
+    /// when only subqueries were marked (their rows are copied for
+    /// EvalPlanQual). Planner only.
+    pub row_locking: bool,
     /// `rowMarks`: what SELECT ... FOR UPDATE/SHARE locks of the relations
     /// in this query's own FROM.
     pub row_marks: Vec<RowMark>,

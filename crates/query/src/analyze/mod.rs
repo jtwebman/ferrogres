@@ -1027,6 +1027,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         rls_perms: Vec::new(),
         locked: Vec::new(),
         pushed_lock: None,
+        row_locking: false,
         row_marks: Vec::new(),
         placeholders: Vec::new(),
         nulled_lateral: Vec::new(),

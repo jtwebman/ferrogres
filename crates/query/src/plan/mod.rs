@@ -2571,6 +2571,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
         let cat = g.cat;
+        q.row_locking = true;
         q.row_marks.retain(|m| {
             matches!(
                 q.rtable[m.rti - 1].kind,
@@ -7081,7 +7082,7 @@ impl Planner<'_, '_> {
             if !q.row_marks.is_empty() && crate::fdw::scans_all(&plan) {
                 crate::fdw::drop_outer(&mut plan);
             }
-            if !q.row_marks.is_empty() && !crate::fdw::scans_all(&plan) {
+            if q.row_locking && !crate::fdw::scans_all(&plan) {
                 // create_lockrows_path, under the LIMIT
                 let marks = (q.row_marks.iter().enumerate())
                     // (a foreign parent's: if a table member added a ctid)
