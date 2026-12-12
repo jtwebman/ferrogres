@@ -1073,7 +1073,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 tlist,
                 layout,
                 child,
-            } if !projects_append(tlist, &[], child) => {
+            } if !projects_append(tlist, &[], child) && !matches!(**child, Plan::Sort { .. }) => {
                 if proj.is_none() {
                     proj_layout = Some(&layout[..]);
                 }
@@ -1656,6 +1656,12 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
+    /// The nodes of a foreign join's local join plan (EvalPlanQual) and
+    /// the join's scan columns (`fdw_scan_tlist`): `true`, its join returns
+    /// exactly them (postgres_fdw's change_plan_targetlist); `false`, it
+    /// and the Sort over it return their own target and the scan columns
+    /// missing from it (add_paths_with_pathkeys_for_rel).
+    epq_tlists: HashMap<*const Plan, (&'a [(usize, i16)], bool)>,
     /// The nodes the planner hooks disabled
     /// ([`ext::hooks::Planning::disabled_nodes`]).
     hooks_disabled: HashSet<*const Plan>,
@@ -1771,6 +1777,7 @@ impl<'a> Ex<'a> {
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
+            epq_tlists: HashMap::new(),
             hooks_disabled: HashSet::new(),
             nl_outer: RefCell::default(),
             windows: HashMap::new(),
@@ -2603,6 +2610,28 @@ impl<'a> Ex<'a> {
             flags
         };
         let (p, lvl) = (sh.p, sh.lvl);
+        if let Plan::ForeignRel {
+            layout,
+            outer: Some(o),
+            ..
+        } = p
+        {
+            let o = match &**o {
+                Plan::Project { child, .. } if matches!(**child, Plan::Sort { .. }) => child,
+                o => o,
+            };
+            match o {
+                Plan::Sort { child, .. } => {
+                    self.epq_tlists.insert(o as *const Plan, (layout, false));
+                    let j = shown(child, lvl).p;
+                    self.epq_tlists.insert(j as *const Plan, (layout, false));
+                }
+                o => {
+                    let j = shown(o, lvl).p;
+                    self.epq_tlists.insert(j as *const Plan, (layout, true));
+                }
+            }
+        }
         self.cur_window.set(match p {
             Plan::WindowAgg { child, .. } => &**child,
             _ => std::ptr::null(),
@@ -3491,6 +3520,11 @@ impl<'a> Ex<'a> {
                     ..
                 } if layout.is_empty() && aggs.is_empty() => rels(child, out),
                 Plan::Append { apprelid, .. } if *apprelid > 0 => out.insert(*apprelid) || true,
+                // a foreign join (not an upper relation's scan)
+                Plan::ForeignRel { relids, tlist, .. } if tlist.is_empty() => {
+                    out.extend(relids);
+                    true
+                }
                 Plan::FunctionScan { child: Some(_), .. }
                 | Plan::TableFuncScan { child: Some(_), .. } => false,
                 p => deparse::scanrelid(p).is_some_and(|r| out.insert(r) || true),
@@ -3521,7 +3555,8 @@ impl<'a> Ex<'a> {
         if !matches!(
             j,
             Plan::NestLoop { .. } | Plan::HashJoin { .. } | Plan::MergeJoin { .. }
-        ) {
+        ) && !matches!(j, Plan::ForeignRel { relids, tlist, .. } if tlist.is_empty() && relids.len() > 1)
+        {
             return None;
         }
         let mut out = BTreeSet::new();
@@ -3558,6 +3593,30 @@ impl<'a> Ex<'a> {
 
     /// The items [`Self::show_tlist`] shows.
     fn tlist_items(&mut self, sh: &Shown<'a>, flags: u8) -> Vec<String> {
+        let Some(&(scan, exact)) = self.epq_tlists.get(&(sh.p as *const Plan)) else {
+            return self.own_tlist_items(sh, flags);
+        };
+        // (a foreign join's local join plan, `epq_tlists`)
+        let prefix = self.rtable_size > 1;
+        let cols: Vec<String> = (scan.iter())
+            .map(|&(r, a)| {
+                let v = crate::analyze::var(r, a, 0, -1, 0);
+                self.deparse(&v, sh.p, sh.lvl, prefix, false)
+            })
+            .collect();
+        if exact {
+            return cols;
+        }
+        let mut items = self.own_tlist_items(sh, flags);
+        for c in cols {
+            if !items.contains(&c) {
+                items.push(c);
+            }
+        }
+        items
+    }
+
+    fn own_tlist_items(&mut self, sh: &Shown<'a>, flags: u8) -> Vec<String> {
         if matches!(sh.p, Plan::Append { .. } | Plan::RecursiveUnion { .. })
             || matches!(sh.p, Plan::ModifyTable { returning, .. } if returning.is_empty())
         {

@@ -2236,6 +2236,9 @@ struct FdwRel {
     /// A join's local join path EvalPlanQual rechecks a row with
     /// (`fdw_outerpath`), and its pathkeys.
     epq: Option<(Rc<Shape>, Rc<Vec<Pk>>)>,
+    /// A sorted join's: the keys its local join path is sorted on first
+    /// (postgres_fdw's add_paths_with_pathkeys_for_rel `sorted_epq_path`).
+    epq_sort: Option<Rc<Vec<Pk>>>,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -6196,6 +6199,7 @@ impl<'a> Solver<'_, 'a> {
             est: None,
             sorted: false,
             epq: None,
+            epq_sort: None,
         })
     }
 
@@ -6375,6 +6379,14 @@ impl<'a> Solver<'_, 'a> {
                     private,
                     est: Some(est),
                     sorted: !keys.is_empty(),
+                    epq_sort: epq
+                        .as_ref()
+                        .filter(|_| !keys.is_empty())
+                        .and_then(|(_, pks)| {
+                            let contained = keys.len() <= pks.len()
+                                && keys.iter().zip(pks.iter()).all(|(a, b)| same_ec(a, b));
+                            (!contained).then(|| Rc::new(keys.clone()))
+                        }),
                     epq: epq.clone(),
                 };
                 let shape = Shape::Foreign(Rc::new(fr.clone()), jrels.clone(), est);
@@ -6780,6 +6792,7 @@ impl<'a> Solver<'_, 'a> {
             let mut plist = std::mem::take(&mut rels[j].partial);
             let mut pr = std::mem::take(&mut rels[j].param);
             let src = self.param_source(&rels[j].relids, &prels, psjs);
+            let restrict_pd: Vec<(usize, bool)> = restrict.iter().map(|&c| (c, true)).collect();
             for (a, b) in [(r1, r2), (r2, r1)] {
                 let s = JoinSides {
                     jointype: JoinType::Inner,
@@ -6807,9 +6820,14 @@ impl<'a> Solver<'_, 'a> {
                 if rels[j].safe {
                     self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
                 }
+                // GetForeignJoinPaths at the end of the first direction's
+                // add_paths_to_joinrel (GetExistingLocalJoinPath sees its
+                // paths only)
+                if a == r1 {
+                    let pd = restrict_pd.clone();
+                    self.foreign_join(rels, j, (r1, r2), JoinType::Inner, pd, &mut list);
+                }
             }
-            let restrict_pd = restrict.iter().map(|&c| (c, true)).collect();
-            self.foreign_join(rels, j, (r1, r2), JoinType::Inner, restrict_pd, &mut list);
             rels[j].paths = list;
             rels[j].partial = plist;
             rels[j].param = pr;
@@ -9844,7 +9862,7 @@ impl Builder<'_> {
         Plan::ForeignRel {
             relid: fr.relid,
             relids: relids.iter().copied().collect(),
-            layout,
+            layout: layout.clone(),
             tlist: Vec::new(),
             qual,
             fdw: Box::new(ForeignScan {
@@ -9861,7 +9879,26 @@ impl Builder<'_> {
                 user: fr.user,
             }),
             cost: (est.startup, est.total, est.rows),
-            outer: fr.epq.as_ref().map(|s| Box::new(self.build(&s.0))),
+            outer: fr.epq.as_ref().map(|s| {
+                let p = self.build(&s.0);
+                let Some(keys) = &fr.epq_sort else {
+                    return Box::new(p);
+                };
+                // (postgresGetForeignPlan's change_plan_targetlist: a Sort
+                // can't project, so a Result returns the scan's columns
+                // where the join computes PlaceHolderVars)
+                // ponytail: other differences of order from the scan's
+                // columns don't get a Result
+                let p = self.sort(p, keys);
+                Box::new(match self.phvs.iter().any(|ph| ph.3 == *relids) {
+                    true => Plan::Project {
+                        tlist: layout.iter().map(|&(r, a)| self.col_var(r, a)).collect(),
+                        layout: layout.clone(),
+                        child: Box::new(p),
+                    },
+                    false => p,
+                })
+            }),
         }
     }
 
