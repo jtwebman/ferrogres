@@ -2466,7 +2466,10 @@ impl Transaction {
             (w.sync_rep_interrupt.clone(), w.notice.clone())
         };
         let check = || interrupted.as_ref().and_then(|f| f());
-        let warning = match self.cluster.syncrep.wait(lsn, mode, &check) {
+        let w = self.cluster.io.wait.start(crate::wait_event::SYNC_REP);
+        let waited = self.cluster.syncrep.wait(lsn, mode, &check);
+        drop(w);
+        let warning = match waited {
             Waited::Done => return,
             Waited::Canceled => errors::report!(
                 Warning,

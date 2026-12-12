@@ -363,6 +363,8 @@ pub struct Backend {
     pub aux: &'static str,
     /// TLS in use (`PgBackendSSLStatus`).
     pub ssl: Option<SslStatus>,
+    /// What it waits on (`wait_event_info`), shared with the process.
+    pub wait: storage::wait_event::WaitSlot,
 }
 
 /// `PgBackendSSLStatus`: what pg_stat_ssl shows of a TLS connection.

@@ -92,6 +92,7 @@ pub mod syncrep;
 pub mod toast;
 pub mod twophase;
 pub mod vacuumlazy;
+pub mod wait_event;
 pub mod xact;
 pub mod xlog;
 pub mod xlogarchive;

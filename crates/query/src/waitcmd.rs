@@ -80,6 +80,13 @@ enum Res {
 fn wait_for_lsn(ctx: &QueryCtx, mode: Mode, target: u64, timeout_ms: i32) -> Result<Res> {
     let c = ctx.xact.cluster();
     let end = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+    // matches src/backend/access/transam/xlogwait.c WaitLSNWaitEvents
+    use storage::wait_event as we;
+    let _w = c.io.wait.start(match mode {
+        Mode::Replay => we::WAIT_FOR_WAL_REPLAY,
+        Mode::Write => we::WAIT_FOR_WAL_WRITE,
+        Mode::Flush | Mode::PrimaryFlush => we::WAIT_FOR_WAL_FLUSH,
+    });
     loop {
         let cur = current(c, mode)?;
         if mode != Mode::PrimaryFlush && !c.in_recovery() {

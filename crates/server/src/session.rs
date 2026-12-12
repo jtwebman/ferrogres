@@ -83,6 +83,9 @@ pub struct Session {
     pub log: crate::elog::Log,
     /// A `replication=database` session's walsender state.
     pub(crate) walsender: Option<Box<crate::walsender::Sender>>,
+    /// The session's wait event (its cluster handle's, shown in its
+    /// `pg_stat_activity` row).
+    pub(crate) wait: storage::wait_event::WaitSlot,
 }
 
 impl Session {
@@ -143,6 +146,8 @@ impl Session {
             db,
             dbname: dbname.into(),
         }));
+        let cluster = Arc::new(shared.cluster().session());
+        let wait = cluster.io.wait.clone();
         let mut sess = Session {
             pid,
             superuser,
@@ -151,7 +156,7 @@ impl Session {
             search_path: None,
             guc,
             xact: Xact::new(Some(crate::xact::Storage {
-                cluster: Arc::new(shared.cluster().session()),
+                cluster,
                 catalogs: shared.catalogs(),
                 db,
                 dbname: dbname.into(),
@@ -179,6 +184,7 @@ impl Session {
             reloads: shared.reloads.load(Ordering::SeqCst),
             log: crate::elog::Log::new(shared.logger.clone(), "client backend"),
             walsender: None,
+            wait,
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
@@ -672,7 +678,7 @@ impl Drop for Registered<'_> {
 }
 
 fn run<S: Read + Write>(
-    c: &mut Conn<S>,
+    c: &mut Conn<crate::tls::Stream<S>>,
     (version, params): (u32, wire::Params),
     (client, server, start): (
         Option<std::net::SocketAddr>,
@@ -1002,6 +1008,7 @@ fn run<S: Read + Write>(
         sess.sync_keepalives();
     }
     sess.log = c.log.clone();
+    c.r.get_mut().wait = sess.wait.clone();
     sess.reloads = reloads;
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
@@ -1011,6 +1018,7 @@ fn run<S: Read + Write>(
         b.application_name = sess.guc.str("application_name").to_string();
         b.backend_start = now;
         b.proc_number = sess.query.proc_number;
+        b.wait = sess.wait.clone();
         b.state = "idle";
         b.state_change = now;
         b.client = client.map(|a| (a.ip().to_string(), a.port() as i32));
@@ -1490,7 +1498,10 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             send_ready = false;
         }
         c.log.with(|x| x.query = None);
-        if let Some(e) = wait_for_message(c, sess, idle.take())? {
+        let w = sess.wait.start(storage::wait_event::CLIENT_READ);
+        let e = wait_for_message(c, sess, idle.take())?;
+        drop(w);
+        if let Some(e) = e {
             return c.report(&e);
         }
         // The type byte decides whether an error starts skip-till-Sync.

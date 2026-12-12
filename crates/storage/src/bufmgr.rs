@@ -365,6 +365,8 @@ pub struct SessionIo {
     wal: Mutex<xlog::WalUsage>,
     /// This session's `wal_compression` ([`xlog::wal_compression`]).
     pub wal_compression: std::sync::atomic::AtomicU8,
+    /// The session's wait event (`my_wait_event_info`).
+    pub wait: crate::wait_event::WaitSlot,
 }
 
 impl SessionIo {

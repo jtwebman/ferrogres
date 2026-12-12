@@ -2282,6 +2282,7 @@ fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let env = cx.env()?;
     let usecs = (secs * 1e6).ceil().min((i64::MAX / 2) as f64);
     let end = std::time::Instant::now() + std::time::Duration::from_micros(usecs as u64);
+    let _w = (env.xact.cluster().io.wait).start(storage::wait_event::PG_SLEEP);
     loop {
         if env.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(error!(

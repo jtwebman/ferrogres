@@ -25,6 +25,7 @@
 
 mod deadlock;
 
+use crate::wait_event as we;
 use crate::{Cluster, Oid, Result, Tid, Transaction, TransactionId};
 use errors::{Msg, PgError, error, sqlstate};
 use std::collections::HashMap;
@@ -94,6 +95,7 @@ impl Transaction {
     pub fn xact_wait(&self, xid: TransactionId, w: &Wait, oper: Oper, tid: Tid) -> Result<()> {
         let c = self.cluster();
         let _waiting = XidWait::new(&c.locks, self.lock_owner, xid);
+        let _w = c.io.wait.start(we::LOCK_TRANSACTIONID);
         let deadline = (w.lock_timeout > 0)
             .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
         let mut check_at = Some(self.lock_wait.borrow().check_at());
@@ -251,6 +253,19 @@ pub fn mode_name(mode: i32) -> &'static str {
         SHARE_ROW_EXCLUSIVE => "ShareRowExclusiveLock",
         EXCLUSIVE => "ExclusiveLock",
         _ => "AccessExclusiveLock",
+    }
+}
+
+/// The `Lock` wait event for a wait on `tag` (`PG_WAIT_LOCK | locktag_type`,
+/// proc.c ProcSleep via WaitOnLock).
+fn wait_event(tag: LockTag) -> we::WaitEvent {
+    match tag {
+        LockTag::Xid(_) => we::LOCK_TRANSACTIONID,
+        LockTag::Rel(t) if t.3 == 0 => we::LOCK_RELATION,
+        LockTag::Rel(t) if t.3 == SPEC_TOKEN => we::LOCK_SPECTOKEN,
+        LockTag::Rel(t) if t.3 == OBJECT => we::LOCK_OBJECT,
+        LockTag::Rel(t) if t.3 & TUPLE != 0 => we::LOCK_TUPLE,
+        LockTag::Rel(_) => we::LOCK_ADVISORY,
     }
 }
 
@@ -855,6 +870,8 @@ impl Transaction {
         if capped {
             ms = ms.min(v.delay_ms * 4.0);
         }
+        // matches src/backend/commands/vacuum.c vacuum_delay_point
+        let _w = self.cluster().io.wait.start(we::VACUUM_DELAY);
         std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
         Ok(())
     }
@@ -1047,6 +1064,7 @@ impl Transaction {
             return Err(err);
         } else {
             e.waiting.push((owner, mode));
+            let _w = self.cluster().io.wait.start(wait_event(LockTag::Rel(tag)));
             let w = self.lock_wait.borrow().clone();
             // the hook writes to the client: not under the table's mutex
             drop(m);
@@ -1200,6 +1218,8 @@ impl Transaction {
         }
         lt.lockers_waits().insert(owner, (tag, mode, left.clone()));
         let _registered = Registered(lt, owner);
+        // WaitForLockers sleeps in VirtualXactLock
+        let _w = self.cluster().io.wait.start(we::LOCK_VIRTUALXID);
         let w = self.lock_wait.borrow().clone();
         w.before_wait();
         let mut check_at = Some(w.check_at());
@@ -1262,6 +1282,7 @@ impl Transaction {
         };
         register(&left);
         let _registered = Registered(&c.locks, self.lock_owner);
+        let _w = c.io.wait.start(we::LOCK_VIRTUALXID);
         let w = self.lock_wait.borrow().clone();
         w.before_wait();
         let deadline = (w.lock_timeout > 0)

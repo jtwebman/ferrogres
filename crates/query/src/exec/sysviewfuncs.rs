@@ -120,7 +120,7 @@ fn ident_mappings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 
 fn wait_events(_: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     rows(
-        super::wait_events::WAIT_EVENTS
+        storage::wait_event::WAIT_EVENTS
             .iter()
             .map(|(t, n, d)| vec![text(t), text(n), text(d)])
             .collect(),
