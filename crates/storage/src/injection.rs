@@ -28,9 +28,11 @@ macro_rules! injection_point {
 #[cfg(not(feature = "injection-points"))]
 #[macro_export]
 macro_rules! injection_point {
-    ($c:expr, $name:expr) => {
+    // (the closure keeps the arguments used; it never runs)
+    ($c:expr, $name:expr) => {{
+        let _ = || (&$c, $name);
         errors::Result::<()>::Ok(())
-    };
+    }};
 }
 
 const NAME_MAXLEN: usize = 64;
@@ -145,6 +147,11 @@ impl Points {
         let n = s.points.len();
         s.points.retain(|p| p.name != name);
         s.points.len() < n
+    }
+
+    /// `IS_INJECTION_POINT_ATTACHED` (whatever its condition).
+    pub fn attached(&self, name: &str) -> bool {
+        (self.state.lock().unwrap().points.iter()).any(|p| p.name == name)
     }
 
     /// `InjectionPointList`: name, library, function.
@@ -307,5 +314,10 @@ impl Transaction {
         let notice = |e: PgError| self.notice(e);
         c.injection
             .run(name, None, pid, &notice, &|| self.check_cancel())
+    }
+
+    /// `IS_INJECTION_POINT_ATTACHED` (always false without the feature).
+    pub fn injection_attached(&self, name: &str) -> bool {
+        cfg!(feature = "injection-points") && self.cluster().injection.attached(name)
     }
 }

@@ -2369,6 +2369,19 @@ impl Session {
         Ok(())
     }
 
+    /// `INJECTION_POINT` in this session (also in an aborted transaction).
+    fn injection_point(&mut self, name: &str) -> Result<(), PgError> {
+        if !cfg!(feature = "injection-points") {
+            return Ok(());
+        }
+        let c = self.shared.cluster();
+        let notices = std::cell::RefCell::new(Vec::new());
+        let notice = |e: PgError| notices.borrow_mut().push(e);
+        let r = (c.injection_points()).run(name, None, self.query.backend_pid, &notice, &|| Ok(()));
+        self.notices.append(&mut notices.into_inner());
+        r
+    }
+
     /// `exec_bind_message`.
     // ponytail: parameter values aren't converted (no statement we run
     // takes any); P1-8 decodes them with the types crate.
@@ -2420,6 +2433,8 @@ impl Session {
                 lossy(&portal)
             ));
         }
+        // (CreatePortal's checks passed)
+        self.injection_point("bind-portal-created")?;
         if let Some(cols) = &p.result
             && result_formats.len() > 1
             && result_formats.len() != cols.len()
@@ -2508,6 +2523,8 @@ impl Session {
             }
             p.plan = Some(plan);
         }
+        // (PortalDefineQuery)
+        self.injection_point("bind-portal-defined")?;
         let generation = self.xact.generation;
         let subid = self.xact.tx().ok().map(|t| t.subid());
         self.portals.insert(

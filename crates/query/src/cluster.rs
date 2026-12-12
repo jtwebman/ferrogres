@@ -826,6 +826,7 @@ fn rebuild_relation(
     if let Some((dec, _)) = conc.as_mut() {
         // rebuild_relation_finish_concurrent: catch up once, then again
         // with the table shut, for good
+        storage::injection_point!(ctx.xact, "repack-concurrently-before-lock")?;
         dec.catch_up(ctx, orig, &cur, prog)?;
         crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         let toast = orig.rel(relid).map_or(0, |r| r.reltoastrelid);

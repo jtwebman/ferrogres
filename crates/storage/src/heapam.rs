@@ -1788,6 +1788,7 @@ fn lock_updated(
     mut prior: TransactionId,
     mode: LockMode,
 ) -> Result<Result<(), TmFailure>> {
+    crate::injection_point!(x, "heap_lock_updated_tuple")?;
     let c = x.cluster();
     'next: loop {
         if read_tuple(c, rel, tid)?.is_none() {

@@ -1007,6 +1007,21 @@ fn lazy_vacuum_rel(
             .and_then(|v| crate::utility::guc_bool(&v))
             .unwrap_or(true)
     });
+    storage::injection_point!(
+        ctx.xact,
+        match index_cleanup {
+            None => "vacuum-index-cleanup-auto",
+            Some(false) => "vacuum-index-cleanup-disabled",
+            Some(true) => "vacuum-index-cleanup-enabled",
+        }
+    )?;
+    storage::injection_point!(
+        ctx.xact,
+        match truncate {
+            false => "vacuum-truncate-disabled",
+            true => "vacuum-truncate-enabled",
+        }
+    )?;
     let indexes: Vec<(Oid, Oid)> = (cat.indexes_of(relid))
         .filter_map(|i| {
             cat.rel(i.indexrelid)

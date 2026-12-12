@@ -80,6 +80,20 @@ me=$$
 watchdog=$!
 cp "$iso"/expected/*.out "$out/expected/"
 total=0; : > "$out/run.log"; : > "$out/all.diffs"
+# a module's regress files first (pg_regress, like its REGRESS list; a spec failing half way
+# can leave injection points attached); cwd = the module's dir
+if [ -n "$module" ] && [ -d "$iso/sql" ] && [ -z "${ISOLATION_SPECS:-}" ]; then
+  names=$(cd "$iso/sql" && ls ./*.sql | sed 's|^./||;s/\.sql$//')
+  total=$((total + $(echo $names | wc -w)))
+  mkdir -p "$out/regress"
+  # shellcheck disable=SC2086
+  ( cd "$iso" && "$build/pg/src/test/regress/pg_regress" --host="$sock" --port="$port" --user=postgres \
+    --bindir="$build/pg-install/bin" --dlpath="$build/pg/src/test/regress" --inputdir="$iso" \
+    --outputdir="$out/regress" --dbname=contrib_regression $names ) > "$out/regress/run.log" 2>&1
+  # (pg_regress's forked children can repeat its buffered lines)
+  grep -E '^(not )?ok ' "$out/regress/run.log" | awk '!seen[$0]++' >> "$out/run.log"
+  [ -f "$out/regress/regression.diffs" ] && cat "$out/regress/regression.diffs" >> "$out/all.diffs"
+fi
 # One pg_isolation_regress run per spec on a fresh database, so a spec that dies half way
 # (leaving tables behind) can't cascade "already exists" failures into the later ones.
 # pg_isolation_regress finds isolationtester next to itself; specs are read from inputdir/specs.
@@ -94,17 +108,6 @@ for t in ${ISOLATION_SPECS:-$schedule}; do
     --inputdir="$iso" --expecteddir="$out" --outputdir="$out" "$t" 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"
   [ -f "$out/regression.diffs" ] && cat "$out/regression.diffs" >> "$out/all.diffs"
 done
-# a module's regress files (pg_regress, like its REGRESS list); cwd = the module's dir
-if [ -n "$module" ] && [ -d "$iso/sql" ] && [ -z "${ISOLATION_SPECS:-}" ]; then
-  names=$(cd "$iso/sql" && ls ./*.sql | sed 's|^./||;s/\.sql$//')
-  total=$((total + $(echo $names | wc -w)))
-  mkdir -p "$out/regress"
-  # shellcheck disable=SC2086
-  ( cd "$iso" && "$build/pg/src/test/regress/pg_regress" --host="$sock" --port="$port" --user=postgres \
-    --bindir="$build/pg-install/bin" --dlpath="$build/pg/src/test/regress" --inputdir="$iso" \
-    --outputdir="$out/regress" --dbname=contrib_regression $names ) 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"
-  [ -f "$out/regress/regression.diffs" ] && cat "$out/regress/regression.diffs" >> "$out/all.diffs"
-fi
 mv "$out/all.diffs" "$out/regression.diffs"
 passed=$(grep -cE '^ok ' "$out/run.log")
 echo "isolation${module:+ $module}: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
