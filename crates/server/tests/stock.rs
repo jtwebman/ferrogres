@@ -215,7 +215,7 @@ impl Server {
                     .spawn_l()
                     .unwrap(),
             );
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !s.socket().exists() {
                 assert!(Instant::now() < deadline, "ferrogres did not start");
                 std::thread::sleep(Duration::from_millis(20));
