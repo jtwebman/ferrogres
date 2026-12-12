@@ -1629,7 +1629,7 @@ impl Session {
         let jumble = if query::modules::query_id_enabled(&self.shared.libraries, &self.guc) {
             let analyzed = matches!(
                 raw.stmt,
-                Stmt::Explain(_) | Stmt::DeclareCursor(_) | Stmt::CreateTableAs(_)
+                Stmt::Explain(_) | Stmt::DeclareCursor(_) | Stmt::CreateTableAs(_) | Stmt::Select(_)
             ) && !self.xact.is_aborted();
             Some(if analyzed {
                 self.with_query_ctx(|ctx| {

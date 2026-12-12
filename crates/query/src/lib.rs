@@ -916,6 +916,9 @@ pub struct Prepared {
     pub query_id: i64,
     pub(crate) source: std::rc::Rc<str>,
     pub(crate) stmt_span: (i32, i32),
+    /// A prepared statement's plan: generic (true) or custom (false)
+    /// (`queryDesc->cplan->is_generic`).
+    pub(crate) generic: std::cell::Cell<Option<bool>>,
 }
 
 /// What rules made of a statement besides `query` (`QueryRewrite`'s
@@ -1309,6 +1312,7 @@ pub(crate) fn prepare_full(
         query_id,
         source: sql.into(),
         stmt_span: (stmt.stmt_location, stmt.stmt_len),
+        generic: Default::default(),
     })
 }
 

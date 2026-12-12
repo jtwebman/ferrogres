@@ -300,9 +300,12 @@ pub fn plan_execute(
     let p = if custom {
         let p = crate::prepare_full(&ent.sql, &raw, ctx, false, Some(&pp), Some(&vals), None)?;
         ent.cache.custom_plans.set(ent.cache.custom_plans.get() + 1);
+        p.generic.set(Some(false));
         Rc::new(p)
     } else {
-        generic_plan(&ent, &raw, &pp, ctx)?
+        let p = generic_plan(&ent, &raw, &pp, ctx)?;
+        p.generic.set(Some(true));
+        p
     };
     check_result(&ent, &p)?;
     Ok((p, vals))

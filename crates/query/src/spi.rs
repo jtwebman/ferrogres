@@ -1097,6 +1097,7 @@ impl<'a> Spi<'a> {
             query_id: 0,
             source: "".into(),
             stmt_span: (-1, 0),
+            generic: Default::default(),
         };
         self.with_ctx(|ctx| {
             crate::portalcmds::spi_open(ctx, name, p, params.to_vec(), options, &plan.sql)

@@ -262,6 +262,9 @@ impl eh::QueryDesc for Desc<'_> {
     fn rows_processed(&self) -> u64 {
         self.rows
     }
+    fn cached_plan(&self) -> Option<bool> {
+        self.p.generic.get()
+    }
     fn explain(&self, opts: &eh::ExplainOptions) -> Box<dyn eh::ExplainPrint + '_> {
         crate::explain::query_explain(self.ctx, self.p, self.ext, self.stats.clone(), opts)
     }
@@ -778,8 +781,17 @@ pub fn utility_jumble(
         Stmt::DeclareCursor(d) => Some(&*d.query),
         Stmt::CreateTableAs(c) => Some(&*c.query),
         _ => None,
-    }
-    .filter(|q| crate::handles(q));
+    };
+    // SELECT INTO: its query (transformOptionalSelectInto makes it a CTAS)
+    let select_into = match stmt {
+        Stmt::Select(s) if s.into_clause.is_some() => {
+            let mut s = s.clone();
+            s.into_clause = None;
+            Some(Stmt::Select(s))
+        }
+        _ => None,
+    };
+    let inner = inner.or(select_into.as_ref()).filter(|q| crate::handles(q));
     let analyzed = inner.zip(ctx).and_then(|(q, ctx)| {
         let cx = crate::analyze::Cx {
             cat: ctx.catalog,
