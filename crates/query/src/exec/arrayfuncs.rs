@@ -28,6 +28,12 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         contain: Option<(bool, bool)>,
     ) -> Result<Option<Datum>> {
         let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+        if eq
+            && contain.is_none()
+            && let Some(r) = arr::aclitem_array_eq(x, y)
+        {
+            return Ok(Some(Datum::from_bool(r?)));
+        }
         let t = arr::elemtype(x.as_bytes());
         // elements of a collatable type compare under the call's ICU or libc strcoll
         // collation (array_eq / array_cmp pass it to the element functions)

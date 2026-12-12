@@ -182,6 +182,7 @@ impl Session {
         };
         sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
         sess.xact.ext_state = Some((sess.query.ext_state.clone(), shared.libraries.clone()));
+        sess.xact.exported = sess.query.exported_snapshots.clone();
         sess.xact.notify = Some((
             sess.query.notify.clone(),
             shared.hub.clone(),
@@ -1534,6 +1535,9 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         // ProcessNotifyInterrupt: what arrived while idle comes first.
         deliver_notifies(c, sess);
         // a database walsender's replication commands
+        if matches!(msg, F::Query(_)) {
+            crate::walsender::clear_export(sess);
+        }
         let repl = match &msg {
             F::Query(q) if sess.walsender.is_some() => {
                 let q = String::from_utf8_lossy(q).into_owned();

@@ -574,6 +574,7 @@ impl<'a> Spi<'a> {
             _ => None,
         };
         let latest = end.end(self.xact, commit, ddl, types::datetime::current_timestamp());
+        crate::snapmgr::at_eoxact(&self.xact.cluster().smgr, &s.exported_snapshots);
         let ok = commit && latest.is_ok();
         s.stats.borrow_mut().at_eoxact(ok);
         // The next transaction: AND CHAIN keeps the characteristics.
