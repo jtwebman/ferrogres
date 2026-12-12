@@ -439,11 +439,13 @@ fn is_dead(
 /// (0: heap order), the dead ones where the scan met them (a scan with
 /// `SnapshotAny`; with a sort, the dead ones come first: the rewrite sees
 /// them during the scan).
+#[allow(clippy::too_many_arguments)]
 fn read_rows(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
     index: Oid,
+    use_sort: bool,
     oldest_xmin: storage::TransactionId,
     hist: Option<&storage::logical::HistoricSnapshot>,
     prog: &crate::pgstat::Progress,
@@ -482,13 +484,12 @@ fn read_rows(
             .collect();
         Ok(Scanned::Live(t, r))
     };
-    // plan_cluster_use_sort: a heap scan and a sort when index scans are
-    // off (the cost comparison itself isn't modelled). A catalog's rows
-    // are sorted on the index's key columns (the same order; also right
+    // `use_sort`: plan_cluster_use_sort's choice. A catalog's rows are
+    // sorted on the index's key columns too (the same order; also right
     // for folders whose catalog indexes predate P2-4c).
     // Only a btree is ever sorted (copy_table_data); gist is walked.
     let gist = index != 0 && cat.am_kind(cat.rel_am(index)) == storage::gist::GIST_AM_OID;
-    let use_sort = index != 0 && !gist && (catalog || !index_scans_on(ctx));
+    let use_sort = index != 0 && !gist && (catalog || use_sort);
     // An expression index: a heap scan sorted on the key values, which the
     // sort computes once per row (copytup_cluster); a plain index is walked.
     let infos = if index == 0 || catalog {
@@ -637,11 +638,17 @@ fn read_rows(
     Ok((dead, recently_dead.get()))
 }
 
-/// `enable_indexscan`: plan_cluster_use_sort's choice (no cost model).
-fn index_scans_on(ctx: &QueryCtx) -> bool {
-    (ctx.guc.guc().get("enable_indexscan"))
-        .and_then(|v| crate::utility::guc_bool(&v))
-        .unwrap_or(true)
+/// copy_table_data: sort a btree's table (`plan_cluster_use_sort`) or
+/// walk the index.
+fn use_sort(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> Result<bool> {
+    if index == 0 || cat.rel_am(index) != BTREE_AM_OID {
+        return Ok(false);
+    }
+    let g = ctx.guc.guc();
+    let mut env = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &g);
+    env.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact)?;
+    let mwm = g.int("maintenance_work_mem") as f64;
+    crate::plan::indxpath::cluster_use_sort(cat, &env, relid, index, mwm)
 }
 
 /// `rebuild_relation`: mark the index, copy the rows into a new file,
@@ -679,10 +686,11 @@ fn rebuild_relation(
     let rel = cat.rel(relid).unwrap();
     let nsp = (cat.namespace(rel.relnamespace)).map_or(String::new(), |n| n.nspname.clone());
     let relname = rel.relname.clone();
+    let sort = use_sort(ctx, cat, relid, index)?;
     if let Some(n) = verbose.as_deref_mut() {
         let ok = sqlstate::SUCCESSFUL_COMPLETION;
         n.push(match cat.rel(index) {
-            Some(_) if !index_scans_on(ctx) => report!(
+            Some(_) if sort => report!(
                 Info,
                 ok,
                 "repacking \"%s.%s\" using sequential scan and sort",
@@ -707,7 +715,8 @@ fn rebuild_relation(
         });
     }
     let old_pages = x.cluster().nblocks(cat.locator(x.cluster(), relid)?)?;
-    let (mut rows, recently_dead) = read_rows(ctx, cat, relid, index, k.oldest_xmin, hist, prog)?;
+    let (mut rows, recently_dead) =
+        read_rows(ctx, cat, relid, index, sort, k.oldest_xmin, hist, prog)?;
     // reform_and_rewrite_tuple: dropped columns' values go
     let cols = cat.columns(relid);
     for s in &mut rows {
