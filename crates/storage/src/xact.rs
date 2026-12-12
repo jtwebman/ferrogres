@@ -1444,6 +1444,17 @@ impl Transaction {
         *self.held.borrow_mut() = Some(None);
     }
 
+    /// `AtEOXact_Inval`'s injection point, run by the committer once the
+    /// commit is visible and published (stock: visible, invalidations not
+    /// yet sent). ponytail: ours runs after the locks are released and
+    /// not for aborts; waiting inside the end would hold the catalog lock.
+    pub fn eoxact_inval_point(&self) -> Result<()> {
+        if self.catalog_wrote.replace(false) {
+            crate::injection_point!(self, "transaction-end-process-inval")?;
+        }
+        Ok(())
+    }
+
     /// Finish what [`Transaction::hold_visibility`] held: the transaction
     /// leaves the running set, its locks go. Returns the end's outcome.
     pub fn end_held(&self) -> Result<()> {
@@ -2361,10 +2372,6 @@ impl Transaction {
         let r = (|| {
             if let Some((top, xids)) = &e.xids {
                 self.cluster.proc_array_end(*top, xids);
-            }
-            // AtEOXact_Inval: after the outcome, before the locks go
-            if self.catalog_wrote.replace(false) {
-                crate::injection_point!(self, "transaction-end-process-inval")?;
             }
             e.r?;
             for (p, at_commit, _) in self.pending_deletes.take() {
