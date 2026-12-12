@@ -233,7 +233,7 @@ impl OutputPlugin for PgOutput {
                 PROTO_TWOPHASE as i32
             ));
         }
-        // (slot initialization: none of it)
+        // ctx->twophase (off while the slot is made: returned above)
         opt.twophase = true;
         opt.twophase_opt_given = two_phase;
         Ok((Box::new(s), opt))
