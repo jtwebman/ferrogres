@@ -220,7 +220,13 @@ fn walker(cx: &Ctx, e: &Expr, outer: &mut Loc, case: Option<&Loc>) -> bool {
                 {
                     return false;
                 }
-                if matches!(*typid, 3734 | 3769) && d.as_oid() >= 16384 {
+                // text search objects: any below FirstNormalObjectId
+                let ts = match *typid {
+                    3734 => 3602,
+                    3769 => 3600,
+                    _ => 0,
+                };
+                if ts != 0 && d.as_oid() >= 16384 && !cx.shippable(d.as_oid(), ts) {
                     return false;
                 }
             }

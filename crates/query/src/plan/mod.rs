@@ -6898,10 +6898,14 @@ impl Planner<'_, '_> {
         }
         // pathkey_is_redundant: a key an equivalence class makes equal to
         // an earlier one
-        let mut ec_dup = HashSet::new();
-        if q.set_operations.is_none() {
+        // (the ORDER BY's, then the DISTINCT's own list)
+        let ec_dups = |list: &[SortGroupClause]| {
+            let mut ec_dup = HashSet::new();
+            if q.set_operations.is_some() {
+                return ec_dup;
+            }
             let mut seen: Vec<(Oid, usize)> = Vec::new();
-            for sc in &q.sort_clause {
+            for sc in list {
                 let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
                 let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) else {
                     continue;
@@ -6923,8 +6927,10 @@ impl Planner<'_, '_> {
                     seen.push((pk.opfamily, c));
                 }
             }
-        }
-        let redundant = |sc: &SortGroupClause| {
+            ec_dup
+        };
+        let (ec_dup, ec_dup_distinct) = (ec_dups(&q.sort_clause), ec_dups(&q.distinct_clause));
+        let redundant_in = |sc: &SortGroupClause, ec_dup: &HashSet<u32>| {
             q.set_operations.is_none()
                 && (const_sort_key(cat, q, sc)
                     || ec_dup.contains(&sc.tle_sort_group_ref)
@@ -6937,6 +6943,7 @@ impl Planner<'_, '_> {
                         )
                         .is_some_and(|k| k.is_empty())))
         };
+        let redundant = |sc: &SortGroupClause| redundant_in(sc, &ec_dup);
         sorted.retain(|sc| !redundant(sc));
         let order: Vec<&SortGroupClause> =
             q.sort_clause.iter().filter(|sc| !redundant(sc)).collect();
@@ -6946,8 +6953,12 @@ impl Planner<'_, '_> {
         } else {
             let all: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
             // distinct_pathkeys
-            let dclauses: Vec<&SortGroupClause> =
-                drop_repeated(q, all.iter().copied().filter(|sc| !redundant(sc)).collect());
+            let dclauses: Vec<&SortGroupClause> = drop_repeated(
+                q,
+                (all.iter().copied())
+                    .filter(|sc| !redundant_in(sc, &ec_dup_distinct))
+                    .collect(),
+            );
             let can_sort = all.iter().all(|c| c.sortop != 0);
             let procs: Option<Vec<(Oid, Oid)>> = all
                 .iter()

@@ -3569,6 +3569,21 @@ impl<'a> Ex<'a> {
                 .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false))
                 .collect();
         }
+        // a merge join's Material copies its input's tlist, a physical
+        // one too (create_mergejoin_plan make_material)
+        if let Plan::Material {
+            for_merge: true,
+            child,
+            ..
+        } = sh.p
+        {
+            let c = shown(child, sh.lvl);
+            if let Some(tl) = self.physical_tlist(&c, flags) {
+                return (tl.iter())
+                    .map(|e| self.deparse(e, c.p, c.lvl, prefix, false))
+                    .collect();
+            }
+        }
         let jrels = Self::join_rels(sh.p);
         // (a join only the columns needed above it: build_joinrel_tlist)
         let needed_above = |v: &Var, lvl: usize| match (&jrels, self.p.levels.get(lvl)) {
@@ -3787,7 +3802,8 @@ impl<'a> Ex<'a> {
                         None => s,
                     }
                 } else {
-                    self.deparse_ref(&c, prefix, false)
+                    // (get_variable: the referent shows implicit casts)
+                    self.deparse_ref(&c, prefix, true)
                 }
             })
             .collect(),
