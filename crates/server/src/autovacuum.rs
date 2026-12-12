@@ -217,6 +217,12 @@ struct Need {
     analyze: bool,
     wraparound: bool,
     score: f64,
+    /// The components (`AutoVacuumScores`).
+    xid: f64,
+    mxid: f64,
+    vac: f64,
+    vac_ins: f64,
+    anl: f64,
 }
 
 /// A reloption's value (`extract_autovac_opts`).
@@ -322,8 +328,9 @@ fn needs_vacanalyze(
     if f64::from(mxid_age) >= mxid_failsafe && mxid_score > 1.0 {
         mxid_score = mxid_score.powf((f64::from(mxid_age) / 1e8).max(1.0));
     }
-    n.score = (xid_score * weight("autovacuum_freeze_score_weight"))
-        .max(mxid_score * weight("autovacuum_multixact_freeze_score_weight"));
+    n.xid = xid_score * weight("autovacuum_freeze_score_weight");
+    n.mxid = mxid_score * weight("autovacuum_multixact_freeze_score_weight");
+    n.score = n.xid.max(n.mxid);
     let Some(tab) = tab else { return n };
     let reltuples = f64::from(r.reltuples.max(0.0));
     let unfrozen = match r.relpages > 0 && r.relallfrozen > 0 {
@@ -341,20 +348,17 @@ fn needs_vacanalyze(
         tab.ins_since_vacuum as f64,
         tab.mod_since_analyze as f64,
     );
-    n.score = n
-        .score
-        .max(dead / vacthresh.max(1.0) * weight("autovacuum_vacuum_score_weight"));
+    n.vac = dead / vacthresh.max(1.0) * weight("autovacuum_vacuum_score_weight");
+    n.score = n.score.max(n.vac);
     n.vacuum |= enabled && dead > vacthresh;
     if ins_base >= 0 {
-        n.score = n
-            .score
-            .max(ins / insthresh.max(1.0) * weight("autovacuum_vacuum_insert_score_weight"));
+        n.vac_ins = ins / insthresh.max(1.0) * weight("autovacuum_vacuum_insert_score_weight");
+        n.score = n.score.max(n.vac_ins);
         n.vacuum |= enabled && ins > insthresh;
     }
     if r.oid != STATISTIC_RELATION_ID && r.relkind != b't' {
-        n.score = n
-            .score
-            .max(modified / anlthresh.max(1.0) * weight("autovacuum_analyze_score_weight"));
+        n.anl = modified / anlthresh.max(1.0) * weight("autovacuum_analyze_score_weight");
+        n.score = n.score.max(n.anl);
         n.analyze = enabled && modified > anlthresh;
     }
     n
@@ -374,6 +378,40 @@ fn opts_of<'a>(cat: &'a CatalogSnapshot, r: &'a PgClass) -> Option<&'a [String]>
         return parent.reloptions.as_deref();
     }
     r.reloptions.as_deref()
+}
+
+/// `pg_stat_get_autovacuum_scores`: every table, matview and TOAST table of
+/// `db` (not temporary) with its scores.
+// matches src/backend/postmaster/autovacuum.c pg_stat_get_autovacuum_scores
+pub fn all_scores(shared: &Shared, db: Oid, cat: &CatalogSnapshot) -> Vec<query::AvScores> {
+    let h = Horizon::now(shared);
+    let g = shared.guc();
+    cat.rows
+        .class
+        .iter()
+        .filter(|r| b"rmt".contains(&r.relkind) && r.relpersistence != b't')
+        .map(|r| {
+            let n = needs_vacanalyze(
+                &g,
+                &h,
+                r,
+                opts_of(cat, r),
+                tab_entry(shared, db, r).as_ref(),
+            );
+            query::AvScores {
+                relid: r.oid,
+                score: n.score,
+                xid: n.xid,
+                mxid: n.mxid,
+                vac: n.vac,
+                vac_ins: n.vac_ins,
+                anl: n.anl,
+                do_vacuum: n.vacuum,
+                do_analyze: n.analyze,
+                wraparound: n.wraparound,
+            }
+        })
+        .collect()
 }
 
 /// `do_autovacuum`'s list: the tables and matviews, then the TOAST tables

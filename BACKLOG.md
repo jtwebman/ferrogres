@@ -4142,7 +4142,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: a stock test fetching int4range/tstzrange/numrange/datemultirange columns in binary format (extended protocol, result format 1) and COPY ... (FORMAT binary) round-trips match stock byte for byte.
 
 ### P1-391 pg_stat_autovacuum_scores
-- status: todo
+- status: done (query::AvScores + Session.av_scores hook set by the server; autovacuum.rs all_scores exposes the xid/mxid/vac/vac_ins/anl components; stock test autovacuum_scores)
 - deps: none
 - owns: crates/server/src/autovacuum.rs (expose per-table score components), crates/query/src/exec/statfuncs.rs
 - do: from P1-376: PG19's pg_stat_get_autovacuum_scores / pg_stat_autovacuum_scores view are missing; our autovacuum merges the score components into one number; expose them (vacuum/analyze/wraparound components) to the query crate.

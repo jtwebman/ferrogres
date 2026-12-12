@@ -131,6 +131,10 @@ impl Session {
             }
             true
         }));
+        let sh = shared.clone();
+        query.av_scores = Some(Arc::new(move |db, cat| {
+            crate::autovacuum::all_scores(&sh, db, cat)
+        }));
         query.stats.borrow_mut().db = db;
         let xact_key = Rc::new(Cell::new(None));
         query.xact_end = Some(std::rc::Rc::new(crate::EndHook {

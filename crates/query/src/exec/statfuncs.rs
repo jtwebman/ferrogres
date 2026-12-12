@@ -1125,6 +1125,32 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_checkpointer_stat_reset_time" => {
             Scalar(|cx, _| Ok(fixed(cx)?.and_then(|(f, _)| ts(f.reset[2]))))
         }
+        // matches src/backend/postmaster/autovacuum.c pg_stat_get_autovacuum_scores
+        "pg_stat_get_autovacuum_scores" => Set(|cx, _| {
+            let env = cx.env()?;
+            let db = env.session.stats.borrow().db;
+            let rows = env
+                .session
+                .av_scores
+                .as_ref()
+                .map_or_else(Vec::new, |f| f(db, cx.io.cat));
+            Ok(Box::new(rows.into_iter().map(|s| {
+                let f = |v| Some(Datum::from_f64(v));
+                let b = |v| Some(Datum::from_bool(v));
+                Ok(vec![
+                    Some(Datum::from_oid(s.relid)),
+                    f(s.score),
+                    f(s.xid),
+                    f(s.mxid),
+                    f(s.vac),
+                    f(s.vac_ins),
+                    f(s.anl),
+                    b(s.do_vacuum),
+                    b(s.do_analyze),
+                    b(s.wraparound),
+                ])
+            })))
+        }),
         "pg_stat_get_backend_idset" => Set(|cx, _| {
             let env = cx.env()?;
             let mut ids: Vec<u32> = (env.session.stats_hub.as_ref()).map_or_else(Vec::new, |h| {
