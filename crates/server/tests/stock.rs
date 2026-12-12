@@ -4917,6 +4917,173 @@ fn shared_ddl_gaps() {
     assert!(yes(v.run(su, None, false, false)), "pg_authid update");
 }
 
+/// P1-393: concurrent DDL (column GRANTs on the catalogs, which update
+/// their pg_attribute rows, CREATE/DROP TABLE, role DDL, CREATE/DROP
+/// DATABASE) in two databases never gives a session a catalog snapshot
+/// holding two versions of a row: regress once had pg_authid with 14
+/// columns (debug builds also check every snapshot built). Ours only.
+#[test]
+fn catalog_reread_race() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let secs: u64 = std::env::var("RACE_SECS").map_or(10, |s| s.parse().unwrap());
+    let ours = Server::start(&bin, false, next_tag());
+    let mut c = difftest::Session::connect(config(&ours)).unwrap();
+    c.run("create database race_db", None, false, false);
+    let cfg = |db: &str| {
+        let mut c = config(&ours);
+        c.dbname = db.into();
+        c
+    };
+    // initdb packs pg_attribute, so the first column GRANT on a catalog
+    // puts the new row versions on other pages (regress: init_privs's
+    // GRANT on pg_authid): a catalog read racing its commit can meet the
+    // old version before the commit and the new one after it
+    let q = "select c.relname, string_agg(a.attname, ', ' order by a.attnum) \
+             from pg_class c join pg_attribute a on a.attrelid = c.oid \
+             where c.relnamespace = 11 and c.relkind = 'r' and a.attnum > 0 \
+             group by c.oid, c.relname order by c.oid";
+    let grants: Vec<String> = (c.run(q, None, false, false).msgs.into_iter())
+        .filter_map(|m| match m {
+            B::DataRow(r) => {
+                let s = |i: usize| String::from_utf8(r[i].clone().unwrap()).unwrap();
+                Some(format!(
+                    "grant select ({}) on pg_catalog.{} to public",
+                    s(1),
+                    s(0)
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(grants.len() > 50);
+    let done = AtomicBool::new(false);
+    let bad = Mutex::new(Vec::<String>::new());
+    let fail = |m: String| {
+        bad.lock().unwrap().push(m);
+        done.store(true, Relaxed);
+    };
+    // every error is a failure: no two threads touch the same object
+    let run = |s: &mut difftest::Session, q: &str| {
+        for m in s.run(q, None, false, false).msgs {
+            if let B::ErrorResponse(f) = m {
+                let msg = f.iter().find(|f| f.0 == b'M').map(|f| f.1.clone());
+                fail(format!(
+                    "{q}: {}",
+                    String::from_utf8_lossy(&msg.unwrap_or_default())
+                ));
+            }
+        }
+    };
+    let started = Instant::now();
+    let rounds = std::thread::scope(|sc| {
+        let mut hs = Vec::new();
+        for (t, db) in ["postgres", "race_db"].into_iter().enumerate() {
+            let (run, done, fail, grants) = (&run, &done, &fail, &grants);
+            // column GRANTs: pg_attribute rows updated
+            let g = cfg(db);
+            hs.push(sc.spawn(move || {
+                let mut s = difftest::Session::connect(g).unwrap();
+                let mut n = 0;
+                while !done.load(Relaxed) {
+                    match grants.get(n) {
+                        Some(q) => run(&mut s, q),
+                        None => {
+                            run(
+                                &mut s,
+                                "grant select (rolname, rolsuper) on pg_authid to current_user",
+                            );
+                            run(
+                                &mut s,
+                                "revoke select (rolname, rolsuper) on pg_authid from current_user",
+                            );
+                        }
+                    }
+                    n += 1;
+                }
+                n
+            }));
+            // table DDL: commits that reread pg_attribute
+            for k in 0..2 {
+                let g = cfg(db);
+                hs.push(sc.spawn(move || {
+                    let mut s = difftest::Session::connect(g).unwrap();
+                    let mut n = 0;
+                    while !done.load(Relaxed) {
+                        run(
+                            &mut s,
+                            &format!("create table race_t{t}_{k} (a int, b text)"),
+                        );
+                        run(
+                            &mut s,
+                            &format!("alter table race_t{t}_{k} add column c int"),
+                        );
+                        run(&mut s, &format!("drop table race_t{t}_{k}"));
+                        n += 1;
+                    }
+                    n
+                }));
+            }
+            // role DDL: shared catalogs reread in every database
+            let g = cfg(db);
+            hs.push(sc.spawn(move || {
+                let mut s = difftest::Session::connect(g).unwrap();
+                let mut n = 0;
+                while !done.load(Relaxed) {
+                    let r = format!("race_r{t}");
+                    run(&mut s, &format!("create role {r} with createrole"));
+                    run(&mut s, &format!("alter role {r} createdb"));
+                    run(&mut s, &format!("comment on role {r} is 'x'"));
+                    run(&mut s, &format!("grant pg_read_all_data to {r}"));
+                    run(&mut s, &format!("revoke pg_read_all_data from {r}"));
+                    run(&mut s, &format!("drop role {r}"));
+                    if t == 0 && n % 20 == 19 {
+                        run(&mut s, "create database race_tmp template template0");
+                        run(&mut s, "drop database race_tmp");
+                    }
+                    n += 1;
+                }
+                n
+            }));
+            // checker: the snapshot's pg_authid descriptor, also on fresh connections
+            let g = cfg(db);
+            hs.push(sc.spawn(move || {
+                let mut s = difftest::Session::connect(g.clone()).unwrap();
+                let mut n = 0;
+                while !done.load(Relaxed) {
+                    if n % 50 == 49 {
+                        s = difftest::Session::connect(g.clone()).unwrap();
+                    }
+                    let o = s.run("select * from pg_authid limit 0", None, false, false);
+                    let k = o.msgs.iter().find_map(|m| match m {
+                        B::RowDescription(f) => Some(f.len()),
+                        _ => None,
+                    });
+                    if k != Some(12) {
+                        fail(format!("pg_authid has {k:?} columns"));
+                    }
+                    n += 1;
+                }
+                n
+            }));
+        }
+        while !done.load(Relaxed) && started.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done.store(true, Relaxed);
+        hs.into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let bad = bad.into_inner().unwrap();
+    eprintln!("rounds per thread {rounds:?} in {:?}", started.elapsed());
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// Other sessions in the database: CREATE DATABASE from it and DROP
 /// DATABASE wait 5 s, then fail with stock's DETAIL; FORCE ends them.
 #[test]

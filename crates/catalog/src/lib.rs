@@ -1026,6 +1026,28 @@ impl CatalogSnapshot {
     pub fn new(db: Db, mut rows: Rows) -> CatalogSnapshot {
         // The orders syscache lists come in (their index order).
         rows.attribute.sort_by_key(|a| (a.attrelid, a.attnum));
+        #[cfg(debug_assertions)]
+        {
+            // two versions of one row read (P1-393)
+            let dup = (rows.attribute.windows(2))
+                .find(|w| (w[0].attrelid, w[0].attnum) == (w[1].attrelid, w[1].attnum));
+            assert!(
+                dup.is_none(),
+                "duplicate pg_attribute row {:?}",
+                dup.map(|w| (w[0].attrelid, w[0].attnum))
+            );
+            let unique = |oids: Vec<Oid>| {
+                oids.len() == oids.iter().collect::<std::collections::HashSet<_>>().len()
+            };
+            assert!(
+                unique(rows.class.iter().map(|c| c.oid).collect()),
+                "duplicate pg_class row"
+            );
+            assert!(
+                unique(rows.authid.iter().map(|a| a.oid).collect()),
+                "duplicate pg_authid row"
+            );
+        }
         // oidvector sorts by length first (btoidvectorcmp).
         rows.proc.sort_by(|a, b| {
             (a.proname.cmp(&b.proname))

@@ -24,7 +24,7 @@
 //!
 //! # Simplifications
 //!
-//! `Cluster::scan` is "committed as of now" (`heap::visible`);
+//! `Cluster::scan` is "committed when the scan started" (`heap::visible`);
 //! `Transaction::scan` is MVCC (`heap::satisfies_mvcc`). Neither has
 //! subtransactions (`SUB_COMMITTED` counts as not committed) or pre-9.0
 //! `HEAP_MOVED`.
@@ -674,13 +674,14 @@ impl Cluster {
         Ok(None)
     }
 
-    /// Sequential scan of a heap's latest committed tuples (no snapshot;
-    /// see `heap::visible`). For MVCC use `Transaction::scan`.
     /// Whether a main-fork block is in the pool (a buffer hit).
     pub fn block_cached(&self, rel: RelFileLocator, blk: u32) -> bool {
         self.buffers.is_cached(rel, Fork::Main, blk)
     }
 
+    /// Sequential scan of a heap's tuples committed when it starts (a
+    /// snapshot of its own, no transaction; see `heap::visible`). For a
+    /// transaction's MVCC use `Transaction::scan`.
     pub fn scan(&self, rel: RelFileLocator) -> Result<HeapScan<'_>> {
         HeapScan::new(self, rel, heap::Vis::Latest)
     }
