@@ -17193,7 +17193,7 @@ fn we_recover_stock_rmgrs() {
         "-c",
         "select pg_reload_conf()",
         "-c",
-        "create table t (a int primary key, b text)",
+        "create table t (a int primary key, b text) with (autovacuum_enabled = off)",
         "-c",
         "insert into t select g, 'v' || g from generate_series(1, 1000) g",
         "-c",
@@ -22358,7 +22358,15 @@ fn connection_flood() {
         assert!(Instant::now() < deadline, "server did not accept 14");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let (_c, m) = login();
+    // (a refusal closed before its message is read shows as no message at
+    // all under load: ask again)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let m = loop {
+        let (_c, m) = login();
+        if m.is_some() || Instant::now() > deadline {
+            break m;
+        }
+    };
     assert_eq!(err_text(&m), "sorry, too many clients already");
     drop(idle);
     // the slots free up as the server notices the closes
