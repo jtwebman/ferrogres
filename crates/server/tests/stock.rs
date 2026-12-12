@@ -8723,6 +8723,66 @@ fn query_id_stat_statements() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P8-20: pg_stat_statements with track = all sees the statements run
+/// inside PL/pgSQL functions, DO blocks, SQL functions, procedures and
+/// EXPLAIN at toplevel = false; its entries survive a clean restart
+/// (pg_stat_statements.save) as on stock, and are gone after a kill -9.
+#[test]
+fn stat_statements_nested_restart() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let conf = "\nshared_preload_libraries = 'pg_stat_statements'\n\
+                pg_stat_statements.track = all\n";
+    let q = "SELECT toplevel, calls, rows, query FROM pg_stat_statements \
+             WHERE query NOT LIKE '%pg_stat_statements%' ORDER BY query COLLATE \"C\", toplevel";
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        reconfigure_logged(&bin, s, is_stock, conf);
+        let mut out = s.psql(&[
+            "-c",
+            "CREATE EXTENSION pg_stat_statements",
+            "-c",
+            "CREATE TABLE nt (a int)",
+            "-c",
+            "CREATE FUNCTION pl(i int) RETURNS int LANGUAGE plpgsql AS \
+             'BEGIN INSERT INTO nt VALUES (i); RETURN (SELECT count(*) FROM nt WHERE a > 0); END'",
+            "-c",
+            "CREATE FUNCTION sq(i int) RETURNS int LANGUAGE sql AS 'SELECT i * 2 LIMIT 1'",
+            "-c",
+            "CREATE PROCEDURE pr() LANGUAGE sql AS 'DELETE FROM nt WHERE a < 0; SHOW work_mem'",
+            "-c",
+            "SELECT pg_stat_statements_reset() IS NOT NULL",
+            "-c",
+            "SELECT pl(1), pl(2), sq(3)",
+            "-c",
+            "DO $$ BEGIN PERFORM sq(4); UPDATE nt SET a = a + 10; END $$",
+            "-c",
+            "CALL pr()",
+            "-c",
+            "EXPLAIN (COSTS OFF) SELECT a FROM nt WHERE a = 7",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        out += &s.psql(&["-c", q]);
+        // clean restart: the dump file keeps them
+        reconfigure_logged(&bin, s, is_stock, "");
+        out += &s.psql(&["-c", q]);
+        outs.push(out);
+    }
+    assert!(outs[0].contains(" f        |"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+    // kill -9 (stock's pg_ctl -m immediate still dumps: its postmaster
+    // exits normally): no dump file, nothing loaded
+    let mut c = ours.child.take().unwrap();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let got = ours.psql(&["-c", q]);
+    assert!(got.contains("(0 rows)"), "{got}");
+}
+
 /// P1-73: `sql/ruleutils.sql` (`pg_get_expr`, `pg_get_indexdef`,
 /// `pg_get_constraintdef`, COLLATE, and psql's `\d` on tables, indexes and
 /// sequences) through psql on fresh stock and ferrogres folders: identical

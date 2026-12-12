@@ -207,6 +207,56 @@ pub(crate) struct Watch {
     /// What to measure: every hook's request.
     pub instrument: eh::InstrumentOptions,
     start: std::time::Instant,
+    usage: Usage,
+}
+
+/// The session's buffer and WAL usage and parallel workers so far.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    buf: storage::bufmgr::BufferUsage,
+    wal: storage::xlog::WalUsage,
+    workers: (i64, i64),
+}
+
+impl Usage {
+    fn now(ctx: &crate::QueryCtx) -> Usage {
+        let io = &ctx.xact.cluster().io;
+        Usage {
+            buf: io.buffer_usage(),
+            wal: io.wal_usage(),
+            workers: ctx.session.parallel_workers.get(),
+        }
+    }
+
+    /// `BufferUsageAccumDiff`, `WalUsageAccumDiff`: what `self` added to
+    /// `start`.
+    fn since(&self, start: &Usage) -> (eh::BufferUsage, eh::WalUsage, (i64, i64)) {
+        let d = |a: u64, b: u64| a.saturating_sub(b) as i64;
+        let (b, s) = (&self.buf, &start.buf);
+        let buf = eh::BufferUsage {
+            shared_blks_hit: d(b.hits, s.hits),
+            shared_blks_read: d(b.reads, s.reads),
+            shared_blks_dirtied: d(b.dirtied, s.dirtied),
+            shared_blks_written: d(b.written, s.written),
+            local_blks_hit: d(b.local_hits, s.local_hits),
+            local_blks_read: d(b.local_reads, s.local_reads),
+            local_blks_dirtied: d(b.local_dirtied, s.local_dirtied),
+            local_blks_written: d(b.local_written, s.local_written),
+            ..Default::default()
+        };
+        let (w, s) = (&self.wal, &start.wal);
+        let wal = eh::WalUsage {
+            wal_records: d(w.records, s.records),
+            wal_fpi: d(w.fpi, s.fpi),
+            wal_bytes: w.bytes.saturating_sub(s.bytes),
+            wal_buffers_full: 0,
+        };
+        let workers = (
+            self.workers.0 - start.workers.0,
+            self.workers.1 - start.workers.1,
+        );
+        (buf, wal, workers)
+    }
 }
 
 /// A statement as the executor hooks see it.
@@ -219,6 +269,7 @@ struct Desc<'a> {
     total: std::time::Duration,
     stats: Option<Rc<crate::exec::instr::Instrumentation>>,
     rows: u64,
+    usage: (eh::BufferUsage, eh::WalUsage, (i64, i64)),
 }
 
 impl<'a> Desc<'a> {
@@ -236,6 +287,7 @@ impl<'a> Desc<'a> {
             total: Default::default(),
             stats: None,
             rows: 0,
+            usage: Default::default(),
         }
     }
 }
@@ -264,6 +316,15 @@ impl eh::QueryDesc for Desc<'_> {
     }
     fn cached_plan(&self) -> Option<bool> {
         self.p.generic.get()
+    }
+    fn buffer_usage(&self) -> eh::BufferUsage {
+        self.usage.0
+    }
+    fn wal_usage(&self) -> eh::WalUsage {
+        self.usage.1
+    }
+    fn parallel_workers(&self) -> (i64, i64) {
+        self.usage.2
     }
     fn explain(&self, opts: &eh::ExplainOptions) -> Box<dyn eh::ExplainPrint + '_> {
         crate::explain::query_explain(self.ctx, self.p, self.ext, self.stats.clone(), opts)
@@ -306,6 +367,7 @@ pub(crate) fn executor_start<'a>(
         hooks: Vec::new(),
         instrument: Default::default(),
         start: std::time::Instant::now(),
+        usage: Usage::now(ctx),
     };
     for h in hooks {
         if let Some(i) = ext::host::host_result(h.start(&cx, &q))? {
@@ -335,6 +397,7 @@ pub(crate) fn executor_end<'a>(
         rows,
         instrument: w.instrument,
         total: w.start.elapsed(),
+        usage: Usage::now(ctx).since(&w.usage),
         stats: stats.map(Rc::new),
         ..Desc::new(ctx, p, ext)
     };

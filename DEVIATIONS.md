@@ -359,11 +359,14 @@ stock computes for the same statement. What must hold, and is tested
 the normalized query text (`$n` placeholders, squashed IN lists).
 
 pg_stat_statements keeps its query texts in its shared table, not in
-`pg_stat_tmp/pgss_query_texts.stat`, and does not save statistics across
-restarts yet (`pg_stat_statements.save` is accepted, no effect). Buffer,
-WAL, JIT and parallel-worker columns are zero. Nested statements
-(`track = all`) are only those of utility statements; statements run
-inside functions, procedures, DO blocks and EXPLAIN are not tracked at
-level > 0. REFRESH MATERIALIZED VIEW reports 0 rows.
+`pg_stat_tmp/pgss_query_texts.stat`, and its dump file
+`pg_stat/pg_stat_statements.stat` (written at a clean shutdown with
+`pg_stat_statements.save`, read and removed at startup) is in our own
+format: stock ignores ours and we ignore stock's. JIT columns are zero
+(no JIT), and so are the I/O times, temporary-file blocks and
+`wal_buffers_full`; planning and utility statements count no blocks or
+WAL (only the executor reports them). A cursor's statement is counted
+when it is declared (stock: when the portal is dropped), without the
+rows or time of its FETCHes.
 
 No expected-file overrides.

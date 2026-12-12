@@ -805,6 +805,39 @@ pub struct InstrumentOptions {
     pub wal: bool,
 }
 
+/// Blocks a statement used (`BufferUsage`, executor/instrument.h): shared
+/// and local buffer hits, reads, buffers dirtied and written, temporary
+/// file blocks, and the I/O times (`track_io_timing`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BufferUsage {
+    pub shared_blks_hit: i64,
+    pub shared_blks_read: i64,
+    pub shared_blks_dirtied: i64,
+    pub shared_blks_written: i64,
+    pub local_blks_hit: i64,
+    pub local_blks_read: i64,
+    pub local_blks_dirtied: i64,
+    pub local_blks_written: i64,
+    pub temp_blks_read: i64,
+    pub temp_blks_written: i64,
+    pub shared_blk_read_time: Duration,
+    pub shared_blk_write_time: Duration,
+    pub local_blk_read_time: Duration,
+    pub local_blk_write_time: Duration,
+    pub temp_blk_read_time: Duration,
+    pub temp_blk_write_time: Duration,
+}
+
+/// WAL a statement wrote (`WalUsage`): records, full page images, bytes,
+/// and times the WAL buffers were full.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalUsage {
+    pub wal_records: i64,
+    pub wal_fpi: i64,
+    pub wal_bytes: u64,
+    pub wal_buffers_full: i64,
+}
+
 /// A statement the executor runs (`QueryDesc`).
 pub trait QueryDesc {
     /// `sourceText`.
@@ -827,6 +860,20 @@ pub trait QueryDesc {
     /// `es_total_processed` (after the end).
     fn rows_processed(&self) -> u64 {
         0
+    }
+    /// The blocks it used from `ExecutorStart` to `ExecutorEnd`
+    /// (`query_instr->bufusage`; after the end).
+    fn buffer_usage(&self) -> BufferUsage {
+        BufferUsage::default()
+    }
+    /// The WAL it wrote (`query_instr->walusage`; after the end).
+    fn wal_usage(&self) -> WalUsage {
+        WalUsage::default()
+    }
+    /// Parallel workers it planned and launched
+    /// (`es_parallel_workers_to_launch`, `es_parallel_workers_launched`).
+    fn parallel_workers(&self) -> (i64, i64) {
+        (0, 0)
     }
     /// The plan came from a prepared statement's cache
     /// (`PlannedStmtOrigin`): `Some(true)` generic, `Some(false)` custom.

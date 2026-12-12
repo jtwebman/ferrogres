@@ -29,6 +29,8 @@ pub struct LocalCounters {
     pub extends: u64,
     pub hits: u64,
     pub evictions: u64,
+    /// Buffers dirtied (`MarkLocalBufferDirty` of a clean one).
+    pub dirtied: u64,
 }
 
 #[derive(Default)]
@@ -186,6 +188,7 @@ impl LocalBuffers {
     ) -> Result<&mut [u8; BLCKSZ]> {
         let (i, _) = self.alloc(smgr, checksums, stats, tag, true)?;
         let b = &mut self.bufs[i];
+        stats.dirtied += !b.dirty as u64;
         b.dirty = true;
         Ok(b.page.as_mut().unwrap())
     }
@@ -202,6 +205,7 @@ impl LocalBuffers {
         let (i, _) = self.alloc(smgr, checksums, stats, tag, false)?;
         stats.extends += 1;
         let b = &mut self.bufs[i];
+        stats.dirtied += !b.dirty as u64;
         b.dirty = true;
         let p = b.page.as_mut().unwrap();
         p.fill(0);

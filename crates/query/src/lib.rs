@@ -351,6 +351,9 @@ pub struct Session {
     /// The parameter types and values of a CALL run as a protocol portal
     /// (taken by the CALL).
     pub call_params: RefCell<Option<CallParams>>,
+    /// Parallel workers planned and launched by this session so far (for
+    /// the executor hooks' per-statement counts).
+    pub parallel_workers: Cell<(i64, i64)>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
