@@ -185,10 +185,37 @@ postgresql.conf; hidden from SHOW ALL and the sample config).
   start, not pg_control's `mock_authentication_nonce`, so it changes across
   restarts.
 - **Not in this build** (`invalid authentication method "%s": not
-  supported by this build`): gss, sspi, pam, bsd, ldap; `ident` lines
-  parse but always fail (no RFC 1413 client); `hostgssenc` lines log
-  "cannot match because GSSAPI is not supported by this build" (P9-16).
-  Host names in the address field never match (no reverse DNS) and
+  supported by this build`, which is also what a stock server built
+  without those libraries says, e.g. our reference build for gss/sspi/pam/bsd):
+  - `gss` and `sspi`, and GSS encryption (`hostgssenc` lines log
+    "hostgssenc record cannot match because GSSAPI is not supported by this
+    build"; an encryption request from libpq's `gssencmode` is answered
+    'N', as by stock without GSSAPI): no Kerberos library, and Kerberos'
+    key exchange and GSS-API wrapping are classical crypto (plan.md
+    "Post-quantum only"); `sspi` is Windows-only. `krb_realm`,
+    `include_realm`, `compat_realm` and `upn_username` give "authentication
+    option \"%s\" is only valid for authentication methods gssapi and
+    sspi" as on stock.
+  - `pam` and `bsd` (no PAM/BSD auth library binding).
+  - `ldap` (P9-16, not yet: needs an LDAP client; the `ldap*` options give
+    the "only valid for authentication methods ldap" error).
+- **`ident`** (P9-16) asks the client host's port 113 without first
+  binding to the address the client connected to (the kernel picks the
+  source address; differs only when the server listens on an IP alias).
+- **`oauth`** (P9-16): validator modules are Rust libraries on the public
+  extension API (`ext::hooks::OAuthValidator`, registered with
+  `Registry::oauth_validator`; C modules can't load), named in
+  `oauth_validator_libraries` by their library name. The module's
+  `startup` runs per connection and `shutdown` right after the exchange
+  (stock: at the end of the backend's authentication memory context).
+  Its own parameters are read as set in the configuration files (the
+  module isn't loaded into the postmaster). The test modules of
+  src/test/modules/oauth_validator (`validator`, `fail_validator`,
+  `magic_validator`) are in contrib's test-only libraries. Post-quantum:
+  an `oauth` line on anything but `hostssl` is a startup-check item
+  ("OAuth bearer tokens without TLS in ..."), like a cleartext
+  `password` line: the bearer token is a credential in the clear.
+- Host names in the address field never match (no reverse DNS) and
   `samenet` never matches (no interface netmasks); `samehost` does.
 - **Runtime without the flag:** `SET`/`set_config`/`ALTER SYSTEM`/`ALTER
   ROLE ... SET` of `password_encryption = 'md5'`, and storing an md5 hash

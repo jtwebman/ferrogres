@@ -190,7 +190,12 @@ fn load_auth_files(
     Option<Vec<query::hba::IdentLine>>,
 ) {
     let mut msgs = Vec::new();
-    let hba = query::hba::load_hba(g.str("hba_file"), g.bool("ssl"), &mut msgs);
+    let hba = query::hba::load_hba(
+        g.str("hba_file"),
+        g.bool("ssl"),
+        g.str("oauth_validator_libraries"),
+        &mut msgs,
+    );
     let ident = query::hba::load_ident(g.str("ident_file"), &mut msgs);
     msgs.iter().for_each(log);
     (hba, ident)

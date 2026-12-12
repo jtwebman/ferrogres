@@ -5,6 +5,8 @@
 // ponytail: no SASLprep of the password (same as CREATE ROLE's hashing,
 // crypt.rs).
 
+mod oauth;
+
 use crate::Shared;
 use crate::session::Conn;
 use catalog::CatalogSnapshot;
@@ -86,6 +88,9 @@ enum Status {
     Error(Option<String>),
     /// The client went away; end without a word.
     Eof,
+    /// The client gave up after OAuth discovery: FATAL to the client only
+    /// (`FATAL_CLIENT_ONLY`).
+    Abandoned,
     /// A protocol error (an ERROR before the session exists is FATAL).
     Fatal(Box<PgError>),
 }
@@ -261,7 +266,8 @@ pub fn client_authentication<S: Read + Write>(
         Method::Password => a.password(cat),
         Method::Md5 | Method::Scram => a.challenge(cat),
         Method::Ident => a.ident(&is_member),
-        Method::OAuth | Method::ImplicitReject => Status::Error(None),
+        Method::OAuth => a.oauth(&is_member),
+        Method::ImplicitReject => Status::Error(None),
     };
     if matches!(status, Status::Ok) && hba.clientcert == Some(true) {
         status = a.cert_auth(&is_member);
@@ -274,7 +280,11 @@ pub fn client_authentication<S: Read + Write>(
             return None;
         }
         Status::Error(detail) => {
-            a.failed(detail);
+            a.failed(detail, false);
+            return None;
+        }
+        Status::Abandoned => {
+            a.failed(None, true);
             return None;
         }
     }
@@ -300,7 +310,7 @@ impl<S: Read + Write> Auth<'_, S> {
 
     /// `auth_failed`: the FATAL goes to the client; the log also gets the
     /// detail and the matched line.
-    fn failed(&mut self, detail: Option<String>) {
+    fn failed(&mut self, detail: Option<String>, client_only: bool) {
         let user = self.port.user;
         let mut e = match self.hba.method {
             Method::Peer => report!(
@@ -355,7 +365,9 @@ impl<S: Read + Write> Auth<'_, S> {
             None => matched,
         };
         // errdetail_log: the log only
-        self.c.log.log(&e.clone().detail("%s", args![detail]));
+        if !client_only {
+            self.c.log.log(&e.clone().detail("%s", args![detail]));
+        }
         e.severity = Severity::Fatal;
         if self.c.proto >> 16 < 3 {
             wire::encode_error_v2(&e, &mut self.c.out);
@@ -1250,6 +1262,11 @@ pub fn classical_hba_items(lines: &[HbaLine]) -> Vec<String> {
             )),
             Method::Password if h.conntype != ConnType::HostSsl => Some(format!(
                 "password authentication without TLS in \"{}\" line {}",
+                h.file, h.line
+            )),
+            // a bearer token is a credential in the clear like a password
+            Method::OAuth if h.conntype != ConnType::HostSsl => Some(format!(
+                "OAuth bearer tokens without TLS in \"{}\" line {}",
                 h.file, h.line
             )),
             _ => None,

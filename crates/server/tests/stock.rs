@@ -21918,6 +21918,62 @@ fn hba_auth_methods() {
     assert!(flog.contains("Connection matched file"), "{flog}");
 }
 
+/// P9-16: `oauth` pg_hba.conf lines as stock parses them
+/// (pg_hba_file_rules options and errors): issuer/scope required, the
+/// validator from oauth_validator_libraries, `validator.*` names,
+/// map vs delegate_ident_mapping.
+#[test]
+fn hba_oauth_lines() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&mut stock, &mut ours] {
+        let data = s.dir.join("data");
+        std::fs::write(
+            data.join("pg_hba.conf"),
+            "local all postgres trust\n\
+             local all a oauth issuer=https://x scope=\"openid pg\"\n\
+             local all b oauth issuer=https://x scope=s validator=v2 delegate_ident_mapping=1 validator.authn_id=x\n\
+             local all c oauth issuer=https://x\n\
+             local all d oauth scope=s\n\
+             local all e oauth issuer=https://x scope=s validator=nope\n\
+             local all f oauth issuer=https://x scope=s map=m delegate_ident_mapping=1\n\
+             local all g oauth issuer=https://x scope=s validator.bad!name=1\n\
+             local all h trust issuer=https://x\n",
+        )
+        .unwrap();
+        let mut out = String::new();
+        let show = |s: &Server| s.psql(&["-At", "-c", "show oauth_validator_libraries"]);
+        for libs in ["v1", "v1,v2", "   "] {
+            let before = show(s);
+            s.psql(&[
+                "-c",
+                &format!("alter system set oauth_validator_libraries = '{libs}'"),
+                "-c",
+                "select pg_reload_conf()",
+            ]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while show(s) == before {
+                assert!(Instant::now() < deadline, "reload did not happen");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            out += &s.psql(&[
+                "-At",
+                "-c",
+                "show oauth_validator_libraries",
+                "-c",
+                "select line_number, auth_method, options, error from pg_hba_file_rules",
+            ]);
+        }
+        outs.push(out);
+    }
+    assert!(outs[0].contains("validator=v1"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P9-3: copies the test certificates (crates/server/tests/certs) into
 /// `s`'s data folder (keys 0600, git doesn't keep modes) and appends `conf`
 /// to its postgresql.conf.

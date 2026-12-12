@@ -113,6 +113,9 @@
 //! auto_explain's `ExplainPrintPlan` & co). No Run/Finish hooks: the
 //! server reports the nesting level. auto_explain and pg_overexplain use
 //! them; [`Level`] has `Log` and `Debug1`-`Debug5` for such reports.
+//! Authentication: [`Registry::oauth_validator`] makes the library an
+//! OAuth validator module ([`hooks::OAuthValidator`], called with an
+//! [`hooks::OAuthValidatorState`] while a connection authenticates).
 //!
 //! **Planner hooks** (PG19's `planner_setup_hook` & co):
 //! [`Registry::planner_hook`] ([`hooks::PlannerHook`]: `setup` gets a

@@ -63,8 +63,9 @@ fn pg_config(_: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 fn hba_rules(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     let g = cx.env()?.guc.guc();
     let (path, ssl) = (g.str("hba_file").to_string(), g.bool("ssl"));
+    let oauth_libs = g.str("oauth_validator_libraries").to_string();
     let mut out = Vec::new();
-    for (rule, file, line, h, err) in crate::hba::hba_file_rules(&path, ssl)? {
+    for (rule, file, line, h, err) in crate::hba::hba_file_rules(&path, ssl, &oauth_libs)? {
         let names = |t: &[crate::hba::Token]| text_array(t.iter().map(|t| t.s.clone()).collect());
         let mut row = vec![
             rule.map(Datum::from_i32),
