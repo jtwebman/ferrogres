@@ -139,7 +139,9 @@ pub(crate) struct DroppedFiles(
     std::collections::VecDeque<RelFileLocator>,
 );
 
-const DROPPED_FILES_KEEP: usize = 4096;
+// ~2.5 MB at most; a catalog snapshot older than this many drops is
+// very unlikely (exact pruning: P1-375b).
+const DROPPED_FILES_KEEP: usize = 65536;
 
 impl DroppedFiles {
     pub(crate) fn insert(&mut self, l: RelFileLocator) {

@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-375 (memory growth in registries), P9-33 (sync rep DDL visibility).
+- In flight: P9-33 (sync rep DDL visibility).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3485,7 +3485,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: binary results for every type = stock byte for byte (stock test over the extended protocol incl. float8 with extra_float_digits=0, arrays/composites in a non-UTF8 client encoding); FunctionCall matches stock.
 
 ### P1-375 bound process-lifetime registries (memory growth)
-- status: doing (p1-375)
+- status: done (SearchPath interned per session (Session::sp_intern, freed at disconnect; last non-test Box::leak gone); dropped_files FIFO of newest 65536 (lead raised from 4096), pgstat dropped set FIFO 4096; drop_rel_files prunes target_blocks/target_gens/catalog_files; scripts/crashtest.sh --churn N gates on vmmap footprint (5000 reconnects: before +63 MB footprint, after flat). Left -> P1-375b)
 - deps: none
 - owns: crates/query/src/lib.rs (SearchPath), crates/storage (heap.rs RecordTypes, lib.rs dropped_files), crates/query pgstat
 - do: (2026-12-10 audit) Box::leak of one SearchPath per distinct search path per session (query/lib.rs:469,699-708) leaks on every reconnect; RecordTypes never pruned (storage/heap.rs:70); dropped_files never shrinks (storage/lib.rs:174; temp-table-heavy apps); pgstat dropped set grows (pgstat.rs:411). Use Arc / prune at the points stock frees them.
@@ -4120,6 +4120,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: streaming of in-progress xacts (stream, twophase_stream, decoding_in_xact), two-phase decoding + apply, parallel apply, binary apply, conflict types beyond update/delete_missing (insert_exists, update_origin_differs, ...), disable_on_error, pg_stat_subscription_stats counters, ALTER SUBSCRIPTION REFRESH SEQUENCES, apply error CONTEXT lines, separate tablesync workers, apply via local replica identity index instead of SQL text, failover slots + slotsync worker, decoding on a standby (recovery/035), pg_stat_io WAL reads by walsender (subscription/001), the rest of subscription/* TAP (~28 files).
 - done when: subscription/* TAP mostly passes; test_decoding 21/21.
 
+### P1-375b exact pruning: dropped_files by oldest catalog snapshot, RecordTypes per session
+- status: todo
+- deps: none
+- owns: crates/storage/src/lib.rs (dropped_files), crates/storage/src/heap.rs (RecordTypes), crates/query pgstat (dropped set)
+- do: from P1-375: dropped_files (redirects a stale catalog snapshot's pg_class row to the committed file after a rewrite) is a bounded FIFO: a catalog snapshot older than 65536 drops would read a removed file (wrong/empty result or error) — prune exactly by the oldest live catalog snapshot instead. pgstat dropped set: same with a pending-reference count. RecordTypes (anonymous record typmods) is cluster-wide, deduplicated by shape, never pruned (bounded by distinct shapes; per-session/refcounted like typcache.c's per-backend RecordCacheArray). Also unchecked by P1-375: server sessions map removal on disconnect, Catalogs.map on DROP DATABASE, autovac worker list, storage pins map.
+- done when: a test holding a REPEATABLE READ snapshot across >65536 TRUNCATEs of other tables still reads its table correctly; churn soak still flat.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4172,6 +4179,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P1-375: no memory growth per reconnect / temp table (search path leak fixed, registries bounded); crashtest --churn.
 - 2026-12-11 P9-6c: pgoutput, replication origins, subscription apply worker; stock and ferrogres replicate to each other.
 - 2026-12-11 P9-30: REPACK CONCURRENTLY deadlock detection, bounded memory (spill), progress view, VERBOSE.
 - 2026-12-11 P9-19: REPACK (CONCURRENTLY) on our logical decoding; crash-safe; test_decoding repack passes.
