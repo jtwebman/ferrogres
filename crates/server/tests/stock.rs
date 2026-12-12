@@ -2464,7 +2464,7 @@ fn repack_concurrently() {
         let mut s = difftest::Session::connect(cfg).unwrap();
         s.run("repack (concurrently) rp", None, false, false);
     });
-    std::thread::sleep(Duration::from_millis(1000));
+    wait_lock_waiter(&ours);
     let mut child = ours.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
@@ -4109,7 +4109,7 @@ fn testpl_replan() {
         ));
         lines.extend(std::thread::scope(|sc| {
             let waiter = sc.spawn(|| run(&mut a, "SELECT replan_show()"));
-            std::thread::sleep(Duration::from_millis(500));
+            wait_lock_waiter(server);
             run(&mut b, "COMMIT");
             waiter.join().unwrap()
         }));
@@ -5207,9 +5207,17 @@ fn concurrent_build_snapshot() {
             "{:?}\n",
             difftest::diff::render(&o, true, &Default::default())
         );
+        let mut mon = difftest::Session::connect(holder.config.clone()).unwrap();
+        let q = "select exists (select from pg_locks where not granted)";
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                std::thread::sleep(Duration::from_secs(2));
+                // (the builds start waiting; if a server doesn't wait, 20 s)
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline
+                    && first_value(&mon.run(q, None, false, false).msgs) != "t"
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 holder.run("commit", None, false, false);
             });
             for sql in [
@@ -13583,6 +13591,14 @@ fn ferro_standby(bin: &Path, primary: &Server, extra: &str) -> Server {
 }
 
 /// Run `q` on `s` until it prints `want` (60 s at most).
+fn wait_lock_waiter(s: &Server) {
+    poll_until(
+        s,
+        "select exists (select from pg_locks where not granted)",
+        "t\n",
+    );
+}
+
 fn poll_until(s: &Server, q: &str, want: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -14031,7 +14047,7 @@ fn sync_rep_commit_waits() {
     let w = insert(4);
     let pid_q = "select pid from pg_stat_activity where query = 'insert into s values (4)'";
     poll_until(&ours, &format!("select count(*) from ({pid_q}) p"), "1\n");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(
         ours.psql(&[
             "-At",
@@ -17215,10 +17231,14 @@ fn we_recover_stock_rmgrs() {
             let a = sc.spawn(|| {
                 s.psql(&[
                     "-c",
-                    "begin; select * from t where a < 3 for share; select pg_sleep(1); commit",
+                    "begin; select * from t where a < 3 for share; select pg_sleep(3); commit",
                 ])
             });
-            std::thread::sleep(Duration::from_millis(300));
+            poll_until(
+                &s,
+                "select exists (select from pg_stat_activity where pid <> pg_backend_pid() and state = 'active' and query like '%pg_sleep(3)%')",
+                "t\n",
+            );
             let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
             let a = a.join().unwrap();
             assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
@@ -17555,10 +17575,14 @@ fn we_recover_slru_truncation() {
         let a = sc.spawn(|| {
             s.psql(&[
                 "-c",
-                "begin; select * from t where a < 3 for share; select pg_sleep(1); commit",
+                "begin; select * from t where a < 3 for share; select pg_sleep(3); commit",
             ])
         });
-        std::thread::sleep(Duration::from_millis(300));
+        poll_until(
+            &s,
+            "select exists (select from pg_stat_activity where pid <> pg_backend_pid() and state = 'active' and query like '%pg_sleep(3)%')",
+            "t\n",
+        );
         let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
         let a = a.join().unwrap();
         assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
@@ -21386,7 +21410,7 @@ fn ssl_tls_connections() {
     std::fs::write(&conf, c).unwrap();
     s.psql(&["-c", "select pg_reload_conf()"]);
     wait_log(&log, "received SIGHUP", 10);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(2000));
     let o = psql_tcp(
         &s,
         &format!(
@@ -21522,7 +21546,7 @@ fn ssl_sni_hosts() {
     .unwrap();
     s.psql(&["-c", "select pg_reload_conf()"]);
     wait_log(&log, "received SIGHUP", 10);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(2000));
     assert_eq!(via("nowhere.example", "server-mldsa.crt"), "t\n");
     let o = psql_tcp(
         &s,
