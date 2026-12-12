@@ -202,14 +202,14 @@ pub(crate) fn no_cx() -> crate::funccmds::ExtCx<'static, 'static> {
 }
 
 /// [`xp::Planner`] for a call with arguments `args`.
-pub(crate) struct CallPlanner<'a> {
+pub(crate) struct CallPlanner<'a, 'c> {
     pub cat: &'a CatalogSnapshot,
     pub args: &'a [Expr],
-    pub col: ColInfo<'a>,
+    pub col: ColInfo<'a, 'c>,
     pub cpu_operator_cost: f64,
 }
 
-impl xp::Planner for CallPlanner<'_> {
+impl xp::Planner for CallPlanner<'_, '_> {
     fn operator_selectivity(&self, opno: Oid) -> f64 {
         super::cost::op_clause_selectivity(self.cat, opno, self.args, self.col)
     }
@@ -222,7 +222,7 @@ impl xp::Planner for CallPlanner<'_> {
 pub(crate) const CPU_OPERATOR_COST: f64 = 0.0025;
 
 /// No statistics.
-pub(crate) fn no_col(_: &Var) -> Option<super::cost::ColStat> {
+pub(crate) fn no_col(_: &Var) -> Option<super::cost::ColStat<'static>> {
     None
 }
 

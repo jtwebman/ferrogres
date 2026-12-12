@@ -4,10 +4,8 @@
 //! `convert_to_scalar`), `booltestsel`, `eqjoinsel_inner`,
 //! `eqjoinsel_semi`, and `get_attstatsslot` to read the rows.
 //!
-//! ponytail: no `get_actual_variable_range` (the histogram's end points
-//! are never replaced by an index's actual min/max), and operators
-//! without a built-in implementation fall back on the no-statistics
-//! estimates; no collation checks (C collation).
+//! ponytail: operators without a built-in implementation fall back on
+//! the no-statistics estimates; no collation checks (C collation).
 
 use super::cost::{ColStat, numdistinct_ex};
 use crate::analyzestats::{
@@ -340,14 +338,22 @@ fn ineq_histogram_selectivity(
         let nmatch = h.values.iter().filter(|x| call(f, x, cv)).count();
         return cutoff_clamp(nmatch as f64 / n as f64);
     }
-    // (a probe of the first or last entry: get_actual_variable_range's
-    // index end point, here taken to be the histogram's)
-    let end_ok = n > 2 && actual_range_index(cat, s, h.op);
+    // An end of the histogram the search reaches is replaced by the
+    // column's actual least or greatest value (get_actual_variable_range).
+    let mut h = h;
     let mut have_end = false;
+    if n == 2 {
+        let (a, b) = h.values.split_at_mut(1);
+        have_end = actual_variable_range(cat, s, h.op, Some(&mut a[0]), Some(&mut b[0]));
+    }
     let (mut lo, mut hi) = (0, n);
     while lo < hi {
         let probe = (lo + hi) / 2;
-        have_end |= end_ok && (probe == 0 || probe == n - 1);
+        if probe == 0 && n > 2 {
+            have_end = actual_variable_range(cat, s, h.op, Some(&mut h.values[0]), None);
+        } else if probe == n - 1 && n > 2 {
+            have_end = actual_variable_range(cat, s, h.op, None, Some(&mut h.values[probe]));
+        }
         let mut ltcmp = call(f, &h.values[probe], cv);
         if isgt {
             ltcmp = !ltcmp;
@@ -415,22 +421,117 @@ fn ineq_histogram_selectivity(
     }
 }
 
-/// `get_actual_variable_range` can read the column's end points: a plain
-/// table's btree index leads with it, sorted by `sortop`'s family.
-// ponytail: the index's actual min/max are taken to be the histogram's
-fn actual_range_index(cat: &CatalogSnapshot, s: &ColStat, sortop: Oid) -> bool {
-    if s.inh || s.relid == 0 || s.attno <= 0 {
+/// `get_actual_variable_range`: replace `min` and/or `max` with the
+/// column's current least and greatest values by `sortop` (a `<`), read
+/// from the ends of a btree index leading with it; false (`min` perhaps
+/// replaced) if there is none or an end can't be read.
+/// ponytail: errors reading the index count as no data (stock raises them).
+// matches src/backend/utils/adt/selfuncs.c get_actual_variable_range
+fn actual_variable_range(
+    cat: &CatalogSnapshot,
+    s: &ColStat,
+    sortop: Oid,
+    min: Option<&mut Datum>,
+    max: Option<&mut Datum>,
+) -> bool {
+    let Some(c) = s.cluster else {
+        return false;
+    };
+    if s.inh || s.relid == 0 || s.attno <= 0 || cat.rel(s.relid).is_none_or(|r| r.relkind == b'p') {
         return false;
     }
-    cat.indexes_of(s.relid).any(|ind| {
-        ind.indisvalid
-            && ind.indpred.is_none()
-            && ind.indkey.first() == Some(&s.attno)
-            && (ind.indclass.first().and_then(|&c| cat.opclass(c))).is_some_and(|o| {
-                cat.amops_of(sortop)
-                    .any(|a| a.amopmethod == 403 && a.amopfamily == o.opcfamily)
-            })
-    })
+    // the first suitable index of rel->indexlist (newest first)
+    let found = (cat.indexes_of(s.relid))
+        .filter(|ind| {
+            ind.indisvalid && ind.indpred.is_none() && ind.indkey.first() == Some(&s.attno)
+        })
+        .filter_map(|ind| {
+            let fam = cat.opclass(*ind.indclass.first()?)?.opcfamily;
+            let am = cat
+                .amops_of(sortop)
+                .find(|a| a.amopmethod == 403 && a.amopfamily == fam)?;
+            let desc = ind
+                .indoption
+                .first()
+                .is_some_and(|o| o & catalog::INDOPTION_DESC != 0);
+            // the scan direction reaching the least value first
+            let backward = match am.amopstrategy {
+                1 => desc,
+                5 => !desc,
+                _ => return None,
+            };
+            Some((ind.indexrelid, backward))
+        })
+        .max_by_key(|x| x.0);
+    let Some((index, backward)) = found else {
+        return false;
+    };
+    let (Ok(bt), Ok(heap)) = (
+        crate::partsupport::btree(cat, c, index),
+        cat.locator(c, s.relid),
+    ) else {
+        return false;
+    };
+    if let Some(min) = min {
+        match actual_variable_endpoint(c, &bt, heap, backward) {
+            Some(d) => *min = d,
+            None => return false,
+        }
+    }
+    if let Some(max) = max {
+        match actual_variable_endpoint(c, &bt, heap, !backward) {
+            Some(d) => *max = d,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// `get_actual_variable_endpoint`: the first non-null key of index `bt`
+/// in the scan direction whose heap row isn't dead to everyone
+/// (`SnapshotNonVacuumable`, checked only on pages not all-visible);
+/// `None` past `VISITED_PAGES_LIMIT` heap pages with no such row.
+/// ponytail: nulls are skipped one by one (no `IS NOT NULL` scan key).
+// matches src/backend/utils/adt/selfuncs.c get_actual_variable_endpoint
+fn actual_variable_endpoint(
+    c: &storage::Cluster,
+    bt: &storage::nbtree::BtIndex,
+    heap: storage::RelFileLocator,
+    backward: bool,
+) -> Option<Datum> {
+    const VISITED_PAGES_LIMIT: usize = 100;
+    let horizon = c.removable_horizon(heap, 0);
+    let (mut last_block, mut visited) = (None, 0);
+    let mut scan = storage::nbtree::scan::BtScan::new(c, bt, Vec::new(), backward);
+    while let Some(r) = scan.next() {
+        let (tid, itup) = r.ok()?;
+        let Some(d) = bt.deform(&itup, 1).ok()?.into_iter().next().flatten() else {
+            continue;
+        };
+        if !storage::vacuumlazy::vm_all_visible(c, heap, tid.0) {
+            let live = |t: &storage::HeapTuple| {
+                Ok(storage::heap::satisfies_vacuum(t, c, horizon)?
+                    != storage::heap::VacStatus::Dead)
+            };
+            if storage::heapam::hot_search(c, heap, tid, live)
+                .ok()?
+                .is_none()
+            {
+                // dead to everyone: the entry gets killed (index_fetch_heap)
+                scan.kill_prior();
+                if last_block != Some(tid.0) {
+                    last_block = Some(tid.0);
+                    visited += 1;
+                    if visited > VISITED_PAGES_LIMIT {
+                        return None;
+                    }
+                }
+                continue;
+            }
+        }
+        return Some(d);
+    }
+    None
 }
 
 /// `convert_to_scalar`: the value and the bin's bounds on one scale.
@@ -688,7 +789,9 @@ pub(crate) fn eqjoinsel_semi(
     (mut nd1, isdefault1): (f64, bool),
     (mut nd2, isdefault2): (f64, bool),
 ) -> f64 {
-    fn analyzed(s: Option<(&Var, Option<ColStat>)>) -> Option<(&Var, ColStat)> {
+    fn analyzed<'v, 'c>(
+        s: Option<(&'v Var, Option<ColStat<'c>>)>,
+    ) -> Option<(&'v Var, ColStat<'c>)> {
         let (v, st) = s?;
         Some((v, st.filter(|x| x.stats.is_some())?))
     }
@@ -940,13 +1043,13 @@ fn variable_range(
 /// merge clause `op` (`left = right`, sorted by btree `family`, descending
 /// if `reverse`) read before the first join pair and through the last:
 /// (leftstart, leftend, rightstart, rightend). `col`: a Var's statistics.
-pub(crate) fn mergejoinscansel(
+pub(crate) fn mergejoinscansel<'c>(
     cat: &CatalogSnapshot,
     op: &OpExpr,
     family: Oid,
     reverse: bool,
     nulls_first: bool,
-    col: &dyn Fn(&Var) -> Option<ColStat>,
+    col: &dyn Fn(&Var) -> Option<ColStat<'c>>,
 ) -> (f64, f64, f64, f64) {
     use super::cost::{DEFAULT_INEQ_SEL, strip};
     let mut sel = (0.0, 1.0, 0.0, 1.0);

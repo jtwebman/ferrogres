@@ -491,6 +491,7 @@ struct Path {
 /// Planning state for one table.
 struct Rel<'a, 'q> {
     cat: &'a CatalogSnapshot,
+    cluster: &'a storage::Cluster,
     cp: Params,
     en: Enable,
     r: &'a ScanRel<'q>,
@@ -640,6 +641,7 @@ fn rel_paths_ex<T>(
     }
     let mut rel = Rel {
         cat,
+        cluster: env.cluster,
         cp,
         en: env.enable,
         r,
@@ -1130,8 +1132,8 @@ fn bool_const(b: bool) -> Expr {
     })
 }
 
-impl Rel<'_, '_> {
-    fn col_stat(&self, v: &Var) -> Option<ColStat> {
+impl<'a> Rel<'a, '_> {
+    fn col_stat(&self, v: &Var) -> Option<ColStat<'a>> {
         (v.varno == self.r.rti && v.varlevelsup == 0).then(|| {
             let unique = self.indexes.iter().any(|i| {
                 i.unique
@@ -1141,6 +1143,7 @@ impl Rel<'_, '_> {
             });
             ColStat {
                 pages: self.pages,
+                cluster: Some(self.cluster),
                 ..ColStat::of(self.cat, self.r.relid, v.varattno, self.tuples, unique)
             }
         })
