@@ -207,6 +207,56 @@ pub(crate) struct Watch {
     /// What to measure: every hook's request.
     pub instrument: eh::InstrumentOptions,
     start: std::time::Instant,
+    usage: Usage,
+}
+
+/// The session's buffer and WAL usage and parallel workers so far.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    buf: storage::bufmgr::BufferUsage,
+    wal: storage::xlog::WalUsage,
+    workers: (i64, i64),
+}
+
+impl Usage {
+    fn now(ctx: &crate::QueryCtx) -> Usage {
+        let io = &ctx.xact.cluster().io;
+        Usage {
+            buf: io.buffer_usage(),
+            wal: io.wal_usage(),
+            workers: ctx.session.parallel_workers.get(),
+        }
+    }
+
+    /// `BufferUsageAccumDiff`, `WalUsageAccumDiff`: what `self` added to
+    /// `start`.
+    fn since(&self, start: &Usage) -> (eh::BufferUsage, eh::WalUsage, (i64, i64)) {
+        let d = |a: u64, b: u64| a.saturating_sub(b) as i64;
+        let (b, s) = (&self.buf, &start.buf);
+        let buf = eh::BufferUsage {
+            shared_blks_hit: d(b.hits, s.hits),
+            shared_blks_read: d(b.reads, s.reads),
+            shared_blks_dirtied: d(b.dirtied, s.dirtied),
+            shared_blks_written: d(b.written, s.written),
+            local_blks_hit: d(b.local_hits, s.local_hits),
+            local_blks_read: d(b.local_reads, s.local_reads),
+            local_blks_dirtied: d(b.local_dirtied, s.local_dirtied),
+            local_blks_written: d(b.local_written, s.local_written),
+            ..Default::default()
+        };
+        let (w, s) = (&self.wal, &start.wal);
+        let wal = eh::WalUsage {
+            wal_records: d(w.records, s.records),
+            wal_fpi: d(w.fpi, s.fpi),
+            wal_bytes: w.bytes.saturating_sub(s.bytes),
+            wal_buffers_full: 0,
+        };
+        let workers = (
+            self.workers.0 - start.workers.0,
+            self.workers.1 - start.workers.1,
+        );
+        (buf, wal, workers)
+    }
 }
 
 /// A statement as the executor hooks see it.
@@ -219,6 +269,7 @@ struct Desc<'a> {
     total: std::time::Duration,
     stats: Option<Rc<crate::exec::instr::Instrumentation>>,
     rows: u64,
+    usage: (eh::BufferUsage, eh::WalUsage, (i64, i64)),
 }
 
 impl<'a> Desc<'a> {
@@ -236,6 +287,7 @@ impl<'a> Desc<'a> {
             total: Default::default(),
             stats: None,
             rows: 0,
+            usage: Default::default(),
         }
     }
 }
@@ -265,12 +317,31 @@ impl eh::QueryDesc for Desc<'_> {
     fn cached_plan(&self) -> Option<bool> {
         self.p.generic.get()
     }
+    fn buffer_usage(&self) -> eh::BufferUsage {
+        self.usage.0
+    }
+    fn wal_usage(&self) -> eh::WalUsage {
+        self.usage.1
+    }
+    fn parallel_workers(&self) -> (i64, i64) {
+        self.usage.2
+    }
     fn explain(&self, opts: &eh::ExplainOptions) -> Box<dyn eh::ExplainPrint + '_> {
         crate::explain::query_explain(self.ctx, self.p, self.ext, self.stats.clone(), opts)
     }
 }
 
-/// `ExecutorStart_hook` of the loaded libraries for top-level statement
+/// Loaded libraries have executor hooks (a statement planned elsewhere
+/// needs a [`crate::Prepared`] for them).
+pub(crate) fn has_executor_hooks(io: &crate::exec::typeio::IoCx) -> bool {
+    io.env.is_some_and(|e| {
+        let g = e.guc.guc();
+        !g.loaded_libraries().is_empty()
+            && loaded(&io.cat.rows.libraries, &g).any(|(_, h)| !h.executor.is_empty())
+    })
+}
+
+/// `ExecutorStart_hook` of the loaded libraries for statement
 /// `p`: the hooks that watch it.
 pub(crate) fn executor_start<'a>(
     ctx: &'a crate::QueryCtx<'a>,
@@ -296,6 +367,7 @@ pub(crate) fn executor_start<'a>(
         hooks: Vec::new(),
         instrument: Default::default(),
         start: std::time::Instant::now(),
+        usage: Usage::now(ctx),
     };
     for h in hooks {
         if let Some(i) = ext::host::host_result(h.start(&cx, &q))? {
@@ -325,6 +397,7 @@ pub(crate) fn executor_end<'a>(
         rows,
         instrument: w.instrument,
         total: w.start.elapsed(),
+        usage: Usage::now(ctx).since(&w.usage),
         stats: stats.map(Rc::new),
         ..Desc::new(ctx, p, ext)
     };
@@ -673,6 +746,13 @@ pub fn statement_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::S
         .collect()
 }
 
+/// The server hooks of the loaded libraries.
+pub fn server_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::ServerHook> {
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.server.iter().copied())
+        .collect()
+}
+
 /// `IsQueryIdEnabled`: `compute_query_id` is on or regress, or auto and a
 /// loaded library asked for query identifiers (`EnableQueryId`).
 pub fn query_id_enabled(libs: &ext::Libraries, g: &Guc) -> bool {
@@ -709,39 +789,96 @@ pub(crate) fn ext_jumble(
     }
 }
 
+/// The statement hooks of the loaded libraries, for a statement running
+/// with `io`.
+pub(crate) fn io_statement_hooks(
+    io: &crate::exec::typeio::IoCx,
+) -> Vec<&'static dyn eh::StatementHook> {
+    io.env.map_or_else(Vec::new, |e| {
+        statement_hooks(&io.cat.rows.libraries, &e.guc.guc())
+    })
+}
+
+/// `parse_analyze`'s end for query `q` of statement `span` in `sql`:
+/// `JumbleQuery` when query identifiers are computed, then
+/// `post_parse_analyze_hook`. Returns the query identifier (0: none).
+pub(crate) fn analyzed(
+    io: &crate::exec::typeio::IoCx,
+    sql: &str,
+    span: (i32, i32),
+    q: &crate::nodes::Query,
+) -> errors::Result<i64> {
+    let Some(env) = io.env else {
+        return Ok(0);
+    };
+    let (query_id, jumble) = {
+        let g = env.guc.guc();
+        match query_id_enabled(&io.cat.rows.libraries, &g) {
+            true => {
+                let (id, j) = crate::queryjumble::jumble_query(q);
+                (id, Some(j))
+            }
+            false => (0, None),
+        }
+    };
+    let nest = env.session.nest_level.get();
+    if nest == 0 {
+        env.session.query_id.set(query_id);
+    }
+    let s = eh::Statement {
+        query_string: sql,
+        stmt_location: span.0,
+        stmt_len: span.1,
+        query_id,
+        nesting_level: nest,
+        utility: None,
+    };
+    post_parse_analyze(io, &s, jumble.as_ref())?;
+    Ok(query_id)
+}
+
 /// `post_parse_analyze_hook` of the loaded libraries.
 pub(crate) fn post_parse_analyze(
-    ctx: &crate::QueryCtx,
+    io: &crate::exec::typeio::IoCx,
     s: &eh::Statement,
     j: Option<&crate::queryjumble::JumbleState>,
 ) -> errors::Result<()> {
-    let hooks = statement_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc());
+    let hooks = io_statement_hooks(io);
     if hooks.is_empty() {
         return Ok(());
     }
     let j = j.map(|j| ext_jumble(j, s.query_string, s.stmt_location));
-    let io = crate::io_cx(ctx);
-    let cx = crate::funccmds::ExtCx::new(Some(&io));
+    let cx = crate::funccmds::ExtCx::new(Some(io));
     for h in hooks {
         ext::host::host_result(h.post_parse_analyze(&cx, s, j.as_ref()))?;
     }
     Ok(())
 }
 
-/// The planner hooks' timing of statement `s`.
+/// The planner hooks' timing of the statement with query identifier
+/// `query_id` (0: no call), `span` in `sql`.
 pub(crate) fn planned(
-    ctx: &crate::QueryCtx,
-    s: &eh::Statement,
+    io: &crate::exec::typeio::IoCx,
+    sql: &str,
+    span: (i32, i32),
+    query_id: i64,
     elapsed: std::time::Duration,
 ) -> errors::Result<()> {
-    let hooks = statement_hooks(&ctx.catalog.rows.libraries, &ctx.guc.guc());
-    if hooks.is_empty() {
+    let hooks = io_statement_hooks(io);
+    if hooks.is_empty() || query_id == 0 {
         return Ok(());
     }
-    let io = crate::io_cx(ctx);
-    let cx = crate::funccmds::ExtCx::new(Some(&io));
+    let s = eh::Statement {
+        query_string: sql,
+        stmt_location: span.0,
+        stmt_len: span.1,
+        query_id,
+        nesting_level: io.env.map_or(0, |e| e.session.nest_level.get()),
+        utility: None,
+    };
+    let cx = crate::funccmds::ExtCx::new(Some(io));
     for h in hooks {
-        ext::host::host_result(h.planned(&cx, s, elapsed))?;
+        ext::host::host_result(h.planned(&cx, &s, elapsed))?;
     }
     Ok(())
 }
@@ -844,17 +981,103 @@ impl ext::Cx for SessionCx<'_> {
     }
 }
 
-/// `ProcessUtility_hook` of the loaded libraries, after utility statement
-/// `s` ran.
-pub fn utility_done(
-    cx: &SessionCx,
-    hooks: &[&'static dyn eh::StatementHook],
-    s: &eh::Statement,
-    elapsed: std::time::Duration,
-    rows: u64,
-) -> errors::Result<()> {
+/// A utility statement the statement hooks watch ([`utility_begin`]).
+pub struct UtilityWatch {
+    kind: eh::UtilityKind,
+    query_id: i64,
+    span: (i32, i32),
+    level: u32,
+    prev_span: (i32, i32),
+    watching: Vec<&'static dyn eh::StatementHook>,
+    start: std::time::Instant,
+}
+
+/// `ProcessUtility_hook` of the loaded libraries before utility statement
+/// `raw` of `sql` runs (`jumble`: its query identifier, when computed):
+/// `post_parse_analyze` and `utility_start`; then the nesting level is
+/// raised for what it runs (not for EXECUTE and PREPARE, as
+/// pg_stat_statements counts their statements as top level).
+/// [`utility_end`] after it.
+pub fn utility_begin(
+    session: &crate::Session,
+    hooks: Vec<&'static dyn eh::StatementHook>,
+    cx: &dyn ext::Cx,
+    sql: &str,
+    raw: &parser::ast::RawStmt,
+    jumble: Option<(i64, eh::JumbleState)>,
+) -> errors::Result<UtilityWatch> {
+    let kind = utility_kind(&raw.stmt);
+    let level = session.nest_level.get();
+    let query_id = jumble.as_ref().map_or(0, |(id, _)| *id);
+    if level == 0 {
+        session.query_id.set(query_id);
+    }
+    let info = eh::Statement {
+        query_string: sql,
+        stmt_location: raw.stmt_location,
+        stmt_len: raw.stmt_len,
+        query_id,
+        nesting_level: level,
+        utility: Some(kind),
+    };
+    let mut watching = Vec::new();
     for h in hooks {
-        ext::host::host_result(h.utility(cx, s, elapsed, rows))?;
+        let j = jumble.as_ref().map(|(_, j)| j);
+        ext::host::host_result(h.post_parse_analyze(cx, &info, j))?;
+        if ext::host::host_result(h.utility_start(cx, &info))? {
+            watching.push(h);
+        }
+    }
+    let span = (raw.stmt_location, raw.stmt_len);
+    let prev_span = session.stmt_span.replace(span);
+    session.utility_rows.set(None);
+    if !matches!(kind, eh::UtilityKind::Execute | eh::UtilityKind::Prepare) {
+        session.nest_level.set(level + 1);
+    }
+    Ok(UtilityWatch {
+        kind,
+        query_id,
+        span,
+        level,
+        prev_span,
+        watching,
+        start: std::time::Instant::now(),
+    })
+}
+
+/// After the utility statement [`utility_begin`] watched ran: the
+/// nesting level back, and when it succeeded with command tag `tag`, the
+/// hooks' `utility` with its rows.
+pub fn utility_end(
+    session: &crate::Session,
+    w: UtilityWatch,
+    cx: &dyn ext::Cx,
+    sql: &str,
+    tag: Option<&str>,
+) -> errors::Result<()> {
+    session.nest_level.set(w.level);
+    session.stmt_span.set(w.prev_span);
+    let Some(tag) = tag.filter(|_| !w.watching.is_empty()) else {
+        return Ok(());
+    };
+    let rows = match w.kind {
+        eh::UtilityKind::Rows => (tag.rsplit(' ').next())
+            .and_then(|n| n.parse().ok())
+            .or(session.utility_rows.get())
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let info = eh::Statement {
+        query_string: sql,
+        stmt_location: w.span.0,
+        stmt_len: w.span.1,
+        query_id: w.query_id,
+        nesting_level: w.level,
+        utility: Some(w.kind),
+    };
+    let elapsed = w.start.elapsed();
+    for h in w.watching {
+        ext::host::host_result(h.utility(cx, &info, elapsed, rows))?;
     }
     Ok(())
 }

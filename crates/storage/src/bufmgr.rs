@@ -338,14 +338,20 @@ struct Ring {
     cur: usize,
 }
 
-/// This session's shared buffer hits, reads and buffers dirtied
-/// (`pgBufferUsage`'s `shared_blks_hit`, `_read`, `_dirtied`), what
-/// vacuum's cost balance and report count.
+/// This session's shared buffer hits, reads, buffers dirtied and written
+/// (`pgBufferUsage`'s `shared_blks_hit`, `_read`, `_dirtied`, `_written`;
+/// hits, reads and dirtied are what vacuum's cost balance and report
+/// count) and its local buffers' (`local_blks_*`).
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct BufferUsage {
     pub hits: u64,
     pub reads: u64,
     pub dirtied: u64,
+    pub written: u64,
+    pub local_hits: u64,
+    pub local_reads: u64,
+    pub local_dirtied: u64,
+    pub local_written: u64,
 }
 
 /// One session's buffer and WAL accounting (what stock keeps in backend
@@ -911,6 +917,9 @@ impl Shared {
                     cn.evict_writes += (ev == Some(true)) as u64;
                 }
             }
+            if ev == Some(true) {
+                io.count_usage(|u| u.written += 1);
+            }
             return Ok(Some(i));
         }
     }
@@ -1374,7 +1383,14 @@ impl Pool {
             self.sh.put_local(b, lb);
         }
         let io = std::mem::take(self.local_io.get_mut());
-        if io.reads + io.writes + io.extends + io.hits + io.evictions > 0 {
+        if io.reads + io.writes + io.extends + io.hits + io.evictions + io.dirtied > 0 {
+            // (ExtendBufferedRelLocal counts the new block written)
+            self.io.count_usage(|u| {
+                u.local_hits += io.hits;
+                u.local_reads += io.reads;
+                u.local_dirtied += io.dirtied;
+                u.local_written += io.writes + io.extends;
+            });
             let mut c = lk(&self.sh.local_counters);
             c.reads += io.reads;
             c.writes += io.writes;
@@ -1747,6 +1763,8 @@ impl Pool {
                 c.extends += 1;
             }
         }
+        // (ExtendBufferedRelShared counts the new block written)
+        self.io.count_usage(|u| u.written += 1);
         self.touched.insert(tag, None);
         let h = self.held.get_mut(&tag).unwrap();
         h.dirty = true;

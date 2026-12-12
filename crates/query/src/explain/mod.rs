@@ -445,7 +445,10 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     // ExecutorStart checks permissions also for a plain EXPLAIN
     crate::aclchk::check(ctx, &prepared.perms)?;
     crate::fdw::check_result_rels(ctx.catalog, &prepared.plan.plan)?;
+    // ExecutorStart_hook (also without ANALYZE: EXEC_FLAG_EXPLAIN_ONLY)
+    let watch = crate::modules::executor_start(ctx, &prepared, &ext)?;
     if opts.analyze {
+        let _nest = ctx.session.nest();
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
         let mut cx = crate::exec_cx(&prepared, ctx);
@@ -492,6 +495,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         // (the executor's: e.g. file_fdw's skipped rows)
         notices.extend(cx.notices.take());
         exec_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
+    if let Some(w) = watch {
+        crate::modules::executor_end(ctx, &prepared, &ext, w, None, 0)?;
     }
     ex.out.begin();
     ex.out.open_group("Query", None, true);

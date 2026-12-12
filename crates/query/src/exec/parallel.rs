@@ -485,6 +485,10 @@ impl Gather {
         }
         if self.plan.is_some() || self.workers > 0 {
             cx.stat(|s, _| s.count_parallel_workers(self.workers, launched));
+            if let Some(e) = cx.io.env {
+                let (a, b) = e.session.parallel_workers.get();
+                (e.session.parallel_workers).set((a + self.workers as i64, b + launched as i64));
+            }
         }
         let need_local = launched == 0 || (!self.single_copy && participate);
         if self.merge.is_some() {

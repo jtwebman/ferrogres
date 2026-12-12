@@ -281,6 +281,18 @@ pub fn plan_execute(
     let Some(raw) = ent.stmt.clone().filter(|r| crate::handles(&r.stmt)) else {
         return Err(crate::analyze::not_supported("EXECUTE of this statement"));
     };
+    let p = get_cached_plan(&ent, &raw, &vals, ctx)?;
+    Ok((p, vals))
+}
+
+/// `GetCachedPlan`: a custom plan for parameter values `vals` or the
+/// generic one (`choose_custom_plan`), counted.
+fn get_cached_plan(
+    ent: &PreparedStmt,
+    raw: &RawStmt,
+    vals: &[Option<Datum>],
+    ctx: &QueryCtx,
+) -> Result<Rc<Prepared>> {
     let mode = ctx
         .guc
         .guc()
@@ -298,17 +310,17 @@ pub fn plan_execute(
         variable: false,
     };
     let p = if custom {
-        let p = crate::prepare_full(&ent.sql, &raw, ctx, false, Some(&pp), Some(&vals), None)?;
+        let p = crate::prepare_full(&ent.sql, raw, ctx, false, Some(&pp), Some(vals), None)?;
         ent.cache.custom_plans.set(ent.cache.custom_plans.get() + 1);
         p.generic.set(Some(false));
         Rc::new(p)
     } else {
-        let p = generic_plan(&ent, &raw, &pp, ctx)?;
+        let p = generic_plan(ent, raw, &pp, ctx)?;
         p.generic.set(Some(true));
         p
     };
-    check_result(&ent, &p)?;
-    Ok((p, vals))
+    check_result(ent, &p)?;
+    Ok(p)
 }
 
 /// `GetCachedPlan`'s generic plan for `ent`: the kept one if the catalogs
@@ -370,19 +382,16 @@ fn check_result(ent: &PreparedStmt, p: &Prepared) -> Result<()> {
 }
 
 /// `exec_bind_message`'s `GetCachedPlan` for a protocol statement the
-/// query crate runs: its generic plan, rechecked.
-// ponytail: always the generic plan (stock plans custom ones for the
-// first five Binds with parameters), and the first one is Parse's (stock
-// plans at the first Bind, with the settings then).
-pub fn bind_plan(ent: &PreparedStmt, ctx: &QueryCtx) -> Result<Rc<Prepared>> {
+/// query crate runs with parameter values `vals`.
+// ponytail: the first generic plan is Parse's (stock plans at the first
+// Bind, with the settings then).
+pub fn bind_plan(
+    ent: &PreparedStmt,
+    vals: &[Option<Datum>],
+    ctx: &QueryCtx,
+) -> Result<Rc<Prepared>> {
     let raw = ent.stmt.as_ref().expect("planned statement");
-    let pp = ParseParams {
-        types: RefCell::new(ent.param_types.clone()),
-        variable: false,
-    };
-    let p = generic_plan(ent, raw, &pp, ctx)?;
-    check_result(ent, &p)?;
-    Ok(p)
+    get_cached_plan(ent, raw, vals, ctx)
 }
 
 /// `ExecuteQuery`.

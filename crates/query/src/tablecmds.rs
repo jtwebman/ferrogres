@@ -4191,12 +4191,17 @@ pub(crate) fn create_table_as(
 ) -> Result<(String, Option<CatalogSnapshot>)> {
     // CREATE TABLE AS EXECUTE: the prepared statement's plan, run below
     let mut executed = None;
+    // the statement as the executor hooks see it: the prepared one's, or
+    // the whole string's query (ExecCreateTableAs' JumbleQuery)
+    let mut hook_stmt = (cx.sql.into(), (0, 0), 0, None);
     let query = if let Stmt::Execute(e) = query {
         let (p, vals) = crate::preparecmds::plan_execute(cx.sql, e, ctx)?;
         executed = Some((p.plan.clone(), vals));
+        hook_stmt = (p.source.clone(), p.stmt_span, p.query_id, p.generic.get());
         p.query.clone()
     } else {
         let mut q = analyze_query(cx, query)?;
+        hook_stmt.2 = crate::modules::analyzed(&crate::io_cx(ctx), cx.sql, (0, 0), &q)?;
         crate::aclchk::mark(cx.cat, &mut q, Some(query));
         // parserOpenTable's locks
         crate::lockcmds::lock_query(ctx, &q, Some(cx))?;
@@ -4231,7 +4236,13 @@ pub(crate) fn create_table_as(
     } else if let Some((pl, _)) = &executed {
         Some(pl.clone())
     } else {
-        Some(crate::plan::plan(cx.cat, &query)?)
+        let start = std::time::Instant::now();
+        let nest = ctx.session.nest();
+        let plan = crate::plan::plan(cx.cat, &query)?;
+        drop(nest);
+        let (_, span, query_id, _) = hook_stmt;
+        crate::modules::planned(&crate::io_cx(ctx), cx.sql, span, query_id, start.elapsed())?;
+        Some(plan)
     };
     // intorel_startup: the columns from the target list.
     let mut names = into.col_names.iter();
@@ -4319,31 +4330,22 @@ pub(crate) fn create_table_as(
         };
         return Ok((tag.into(), Some(snap)));
     };
-    let p = Prepared {
-        perms: crate::aclchk::perms_of(&query),
-        query,
-        plan,
-        columns: None,
-        notices: Default::default(),
-        plan_error: None,
-        rules: Default::default(),
-        rls_env: None,
-        planner_state: Default::default(),
-        query_id: 0,
-        source: "".into(),
-        stmt_span: (-1, 0),
-        generic: Default::default(),
-    };
+    let (source, span, query_id, generic) = hook_stmt;
+    let p = Prepared::bare(query, plan, source, span, query_id);
+    p.generic.set(generic);
     crate::aclchk::check(ctx, &p.perms)?;
+    let vals = executed.map(|(_, v)| v).unwrap_or_default();
+    let watch = crate::modules::executor_start(ctx, &p, &vals)?;
     let mut ecx = crate::exec_cx(&p, ctx);
-    if let Some((_, vals)) = executed {
-        ecx.ext_params = vals;
-    }
+    ecx.ext_params = vals.clone();
     let mut rows = Vec::new();
     crate::run_datums(&ecx, &p, false, &mut |r| {
         rows.push(r);
         Ok(())
     })?;
+    if let Some(w) = watch {
+        crate::modules::executor_end(ctx, &p, &vals, w, None, rows.len() as u64)?;
+    }
     let desc = snap.tuple_desc(relid);
     let loc = snap.locator(ctx.xact.cluster(), relid)?;
     let n = desc.len();

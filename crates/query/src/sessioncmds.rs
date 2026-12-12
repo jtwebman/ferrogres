@@ -31,7 +31,11 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     match stmt {
         // DiscardCommand
         Stmt::Discard(d) => match d.target {
-            DiscardMode::Plans => done("DISCARD PLANS", None),
+            // ResetPlanCache: SQL functions plan their statements again
+            DiscardMode::Plans => {
+                ctx.session.sql_fns.take();
+                done("DISCARD PLANS", None)
+            }
             DiscardMode::Temp => done(
                 "DISCARD TEMP",
                 crate::tablecmds::remove_temp_relations(ctx)?,
@@ -39,6 +43,7 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             _ => {
                 // DiscardAll: the rest of it (GUCs, portals) ran in the server.
                 ctx.session.prepared.borrow_mut().clear();
+                ctx.session.sql_fns.take();
                 crate::notify::queue_action(ctx.session, crate::notify::Action::UnlistenAll);
                 ctx.session.seqs.take();
                 crate::portalcmds::close(&parser::ast::ClosePortalStmt { portalname: None }, ctx)?;

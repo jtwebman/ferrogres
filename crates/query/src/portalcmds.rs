@@ -614,6 +614,12 @@ pub(crate) fn declare_with(
         stmt_len: 0,
     };
     let p = crate::prepare_full(sql, &raw, ctx, false, None, None, hooks)?;
+    // ExecutorStart_hook .. ExecutorEnd_hook
+    // ponytail: both at DECLARE (stock ends at the portal's drop), so
+    // hooks see no rows or time of its FETCHes
+    if let Some(w) = crate::modules::executor_start(ctx, &p, &[])? {
+        crate::modules::executor_end(ctx, &p, &[], w, None, 0)?;
+    }
     let locking = match &raw.stmt {
         Stmt::Select(s) if !s.locking_clause.is_empty() => Some(&s.locking_clause[..]),
         _ => None,

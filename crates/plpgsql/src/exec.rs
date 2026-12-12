@@ -2615,6 +2615,22 @@ impl<'f> Estate<'f> {
         strict: bool,
         target: Option<Dno>,
     ) -> Result<()> {
+        // "SELECT expr INTO var": a simple expression evaluated directly,
+        // without the executor (and its hooks)
+        // (matches src/pl/plpgsql/src/pl_exec.c exec_stmt_execsql)
+        if into
+            && let Some(t) = target
+            && let nodes::Datum::Row(row) = &self.func.datums[t]
+            && let [var] = row.varnos[..]
+            && self.stmt_plan(id)?.plan.simple
+            && !self.func.exprs[id].simple_in_use.get()
+        {
+            let (v, ty, m) = self.eval_expr(id)?;
+            self.assign_value(var, v, ty, m)?;
+            self.set_found(true);
+            self.eval_processed = 1;
+            return Ok(());
+        }
         let too_many = self.xcheck(crate::comp::XCHECK_TOOMANYROWS);
         let r = self.run_expr(id, 0)?;
         self.eval_processed = r.processed;

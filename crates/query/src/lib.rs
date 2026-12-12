@@ -345,6 +345,15 @@ pub struct Session {
     /// The running utility statement's `stmt_location` and `stmt_len` in
     /// the query string (PREPARE keeps them for its statement).
     pub stmt_span: Cell<(i32, i32)>,
+    /// The rows the running utility statement processed when its command
+    /// tag has no count (REFRESH MATERIALIZED VIEW: `qc->nprocessed`).
+    pub utility_rows: Cell<Option<u64>>,
+    /// The parameter types and values of a CALL run as a protocol portal
+    /// (taken by the CALL).
+    pub call_params: RefCell<Option<CallParams>>,
+    /// Parallel workers planned and launched by this session so far (for
+    /// the executor hooks' per-statement counts).
+    pub parallel_workers: Cell<(i64, i64)>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -642,12 +651,33 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// A protocol CALL's parameter types and values.
+pub type CallParams = (Vec<Oid>, Vec<Option<types::Datum>>);
+
+/// Restores the nesting level [`Session::nest`] raised.
+pub struct NestGuard<'a>(&'a Session, u32);
+
+impl Drop for NestGuard<'_> {
+    fn drop(&mut self) {
+        self.0.nest_level.set(self.1);
+    }
+}
+
 impl Session {
     pub fn new(backend_pid: i32) -> Session {
         Session {
             backend_pid,
             ..Default::default()
         }
+    }
+
+    /// Statements run until the guard drops nest one level deeper
+    /// (pg_stat_statements' `nesting_level++` around the planner, the
+    /// executor and utility statements).
+    pub fn nest(&self) -> NestGuard<'_> {
+        let level = self.nest_level.get();
+        self.nest_level.set(level + 1);
+        NestGuard(self, level)
     }
 
     /// `InSecurityRestrictedOperation`.
@@ -933,6 +963,32 @@ pub(crate) struct RuleStmts {
 }
 
 impl Prepared {
+    /// Query `query` planned as `plan` outside [`prepare`] (procedural
+    /// code, utility statements), its statement at `span` in `source`.
+    pub(crate) fn bare(
+        query: Query,
+        plan: plan::Planned,
+        source: std::rc::Rc<str>,
+        span: (i32, i32),
+        query_id: i64,
+    ) -> Prepared {
+        Prepared {
+            perms: aclchk::perms_of(&query),
+            query,
+            plan,
+            columns: None,
+            notices: Default::default(),
+            plan_error: None,
+            rules: Default::default(),
+            rls_env: None,
+            planner_state: Default::default(),
+            query_id,
+            source,
+            stmt_span: span,
+            generic: Default::default(),
+        }
+    }
+
     /// Still good with catalogs `now`, planned with `then`: unchanged, or
     /// only changed for relations it doesn't use (`PlanCacheRelCallback`).
     pub fn catalog_valid(&self, then: &Arc<CatalogSnapshot>, now: &Arc<CatalogSnapshot>) -> bool {
@@ -1097,29 +1153,8 @@ pub(crate) fn prepare_full(
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
     // parse_analyze: JumbleQuery, then post_parse_analyze_hook
-    let (query_id, jumble) = {
-        let g = ctx.guc.guc();
-        match modules::query_id_enabled(&ctx.catalog.rows.libraries, &g) {
-            true => {
-                let (id, j) = queryjumble::jumble_query(&query);
-                (id, Some(j))
-            }
-            false => (0, None),
-        }
-    };
-    let nest = ctx.session.nest_level.get();
-    if nest == 0 {
-        ctx.session.query_id.set(query_id);
-    }
-    let stmt_info = ext::hooks::Statement {
-        query_string: sql,
-        stmt_location: stmt.stmt_location,
-        stmt_len: stmt.stmt_len,
-        query_id,
-        nesting_level: nest,
-        utility: None,
-    };
-    modules::post_parse_analyze(ctx, &stmt_info, jumble.as_ref())?;
+    let span = (stmt.stmt_location, stmt.stmt_len);
+    let query_id = modules::analyzed(&io_cx(ctx), sql, span, &query)?;
     // enum_in runs at parse time upstream, so an unsafe new value in a
     // literal is reported with a cursor position.
     if !ctx.session.enum_state().2.is_empty() {
@@ -1233,6 +1268,8 @@ pub(crate) fn prepare_full(
     };
     let mut rules = RuleStmts::default();
     let mut main = None;
+    // (functions the planner runs nest deeper)
+    let nest = ctx.session.nest();
     for (i, q) in queries.into_iter().enumerate() {
         let planned = plan_one(q)?;
         match tag {
@@ -1248,9 +1285,8 @@ pub(crate) fn prepare_full(
             plan_one(analyze::empty_query(CmdType::Select))?
         }
     };
-    if query_id != 0 {
-        modules::planned(ctx, &stmt_info, plan_start.elapsed())?;
-    }
+    drop(nest);
+    modules::planned(&io_cx(ctx), sql, span, query_id, plan_start.elapsed())?;
     let none = rules.skip_main.is_some();
     // the rows of a rule's SELECT (or RETURNING) go to the client too
     let rule_tl = || {
@@ -1368,6 +1404,8 @@ fn run_datums(
     sink: &mut dyn FnMut(exec::expr::Row) -> Result<()>,
 ) -> Result<u64> {
     exec::record::check_function_vars(&cx.io, &p.query)?;
+    // (ExecutorRun/ExecutorFinish: what it runs nests deeper)
+    let _nest = cx.io.env.map(|e| e.session.nest());
     if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
         // early: COPY's receiver gets RETURNING rows before the AFTER
         // triggers fire; a portal stores them and sends them at the end

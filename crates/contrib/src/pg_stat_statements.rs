@@ -2,17 +2,17 @@
 //! statements run, by query identifier, with normalized query texts.
 //!
 //! ponytail: query texts live in the shared table, not in an external
-//! file (pgss_query_texts.stat); no dump at shutdown yet
-//! (pg_stat_statements.save has no effect: the server has no shutdown
-//! hook for libraries); buffer, WAL, JIT and parallel-worker counters
-//! are zero; nested statements (track = all) are only those the server
-//! reports below utility statements.
+//! file (pgss_query_texts.stat), and the dump file at shutdown is in our
+//! own format; JIT counters are zero (no JIT), I/O times and temporary
+//! file blocks too, and planning and utility statements count no blocks
+//! or WAL (only the executor reports them).
 
 use ext::hooks::{
-    ExecutorHook, GucContext, GucDef, GucEnumOption, GucKind, GucUnit, InstrumentOptions,
-    JumbleState, QueryDesc, Statement, StatementHook, UtilityKind,
+    BufferUsage, ExecutorHook, GucContext, GucDef, GucEnumOption, GucKind, GucUnit,
+    InstrumentOptions, JumbleState, QueryDesc, ServerHook, Statement, StatementHook, UtilityKind,
+    WalUsage,
 };
-use ext::{Cx, Datum, Function, Library, Oid, Registry, Result, Rows, error, sqlstate};
+use ext::{Cx, Datum, Function, Library, Oid, Registry, Result, Rows, error, report, sqlstate};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -108,6 +108,7 @@ fn register(r: &mut Registry) {
     r.enable_query_id();
     r.statement_hook(&PGSS);
     r.executor_hook(&PGSS);
+    r.server_hook(&PGSS);
     r.add("pg_stat_statements_reset", Function::WithCx(reset));
     r.add("pg_stat_statements_reset_1_7", Function::WithCx(reset_1_7));
     r.add(
@@ -176,8 +177,8 @@ struct Key {
     toplevel: bool,
 }
 
-/// `Counters` (the ones we fill).
-#[derive(Clone, Debug, Default)]
+/// `Counters` (no JIT: always zero).
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Counters {
     calls: [i64; 2],
     total_time: [f64; 2],
@@ -186,6 +187,16 @@ struct Counters {
     mean_time: [f64; 2],
     sum_var_time: [f64; 2],
     rows: i64,
+    /// shared_blks_hit, _read, _dirtied, _written, local_blks_hit, _read,
+    /// _dirtied, _written, temp_blks_read, _written.
+    blks: [i64; 10],
+    /// shared_blk_read_time, _write_time, local_, temp_ (ms).
+    blk_time: [f64; 6],
+    /// wal_records, wal_fpi, wal_buffers_full.
+    wal: [i64; 3],
+    wal_bytes: u64,
+    /// parallel_workers_to_launch, _launched.
+    workers: [i64; 2],
     usage: f64,
     generic_plan_calls: i64,
     custom_plan_calls: i64,
@@ -336,7 +347,8 @@ fn generate_normalized_query(j: &JumbleState, query: &str, query_loc: i32) -> St
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// What `pgss_store` records.
+/// What `pgss_store` records (a short-lived value: its size is fine).
+#[allow(clippy::large_enum_variant)]
 enum Store<'a> {
     /// The normalized text only (a sticky entry).
     Text(&'a JumbleState),
@@ -345,6 +357,7 @@ enum Store<'a> {
         ms: f64,
         rows: u64,
         cached: Option<bool>,
+        usage: Option<(BufferUsage, WalUsage, (i64, i64))>,
     },
 }
 
@@ -390,10 +403,15 @@ fn store(cx: &dyn Cx, s: &Statement, what: Store) -> Result<()> {
             },
         );
     }
-    let (kind, ms, rows, cached) = match what {
+    let (kind, ms, rows, cached, usage) = match what {
         Store::Text(_) => return Ok(()),
-        Store::Plan(ms) => (PLAN, ms, 0, None),
-        Store::Exec { ms, rows, cached } => (EXEC, ms, rows, cached),
+        Store::Plan(ms) => (PLAN, ms, 0, None, None),
+        Store::Exec {
+            ms,
+            rows,
+            cached,
+            usage,
+        } => (EXEC, ms, rows, cached, usage),
     };
     let c = &mut sh.entries.get_mut(&key).unwrap().counters;
     if c.sticky() {
@@ -419,6 +437,39 @@ fn store(cx: &dyn Cx, s: &Statement, what: Store) -> Result<()> {
         }
     }
     c.rows += rows as i64;
+    if let Some((b, w, p)) = usage {
+        let blks = [
+            b.shared_blks_hit,
+            b.shared_blks_read,
+            b.shared_blks_dirtied,
+            b.shared_blks_written,
+            b.local_blks_hit,
+            b.local_blks_read,
+            b.local_blks_dirtied,
+            b.local_blks_written,
+            b.temp_blks_read,
+            b.temp_blks_written,
+        ];
+        let times = [
+            b.shared_blk_read_time,
+            b.shared_blk_write_time,
+            b.local_blk_read_time,
+            b.local_blk_write_time,
+            b.temp_blk_read_time,
+            b.temp_blk_write_time,
+        ];
+        c.blks.iter_mut().zip(blks).for_each(|(c, n)| *c += n);
+        c.blk_time
+            .iter_mut()
+            .zip(times)
+            .for_each(|(c, t)| *c += t.as_secs_f64() * 1000.0);
+        c.wal[0] += w.wal_records;
+        c.wal[1] += w.wal_fpi;
+        c.wal[2] += w.wal_buffers_full;
+        c.wal_bytes += w.wal_bytes;
+        c.workers[0] += p.0;
+        c.workers[1] += p.1;
+    }
     c.usage += 1.0;
     match cached {
         Some(true) => c.generic_plan_calls += 1,
@@ -486,6 +537,7 @@ impl StatementHook for PgStatStatements {
                 ms: ms(elapsed),
                 rows,
                 cached: None,
+                usage: None,
             },
         )
     }
@@ -518,8 +570,197 @@ impl ExecutorHook for PgStatStatements {
                 ms: ms(q.total_time()),
                 rows: q.rows_processed(),
                 cached: q.cached_plan(),
+                usage: Some((q.buffer_usage(), q.wal_usage(), q.parallel_workers())),
             },
         )
+    }
+}
+
+// --- the dump file ---
+
+/// `PGSS_DUMP_FILE`, under the data directory.
+const DUMP_FILE: &str = "pg_stat/pg_stat_statements.stat";
+/// Not stock's `PGSS_FILE_HEADER`: neither reads the other's file.
+const FILE_MAGIC: u32 = 0x4650_5353;
+const FILE_VERSION: u32 = 1;
+
+fn put_f64s(o: &mut Vec<u8>, v: &[f64]) {
+    v.iter().for_each(|x| o.extend(x.to_le_bytes()));
+}
+
+fn put_i64s(o: &mut Vec<u8>, v: &[i64]) {
+    v.iter().for_each(|x| o.extend(x.to_le_bytes()));
+}
+
+/// The table as the dump file holds it.
+fn encode(sh: &Shared) -> Vec<u8> {
+    let mut o = Vec::new();
+    o.extend(FILE_MAGIC.to_le_bytes());
+    o.extend(FILE_VERSION.to_le_bytes());
+    put_i64s(
+        &mut o,
+        &[sh.dealloc, sh.stats_reset, sh.entries.len() as i64],
+    );
+    for (k, e) in &sh.entries {
+        let c = &e.counters;
+        o.extend(k.userid.to_le_bytes());
+        o.extend(k.dbid.to_le_bytes());
+        put_i64s(&mut o, &[k.queryid, k.toplevel as i64]);
+        put_i64s(&mut o, &c.calls);
+        for t in [
+            &c.total_time,
+            &c.min_time,
+            &c.max_time,
+            &c.mean_time,
+            &c.sum_var_time,
+        ] {
+            put_f64s(&mut o, t);
+        }
+        put_i64s(&mut o, &[c.rows]);
+        put_i64s(&mut o, &c.blks);
+        put_f64s(&mut o, &c.blk_time);
+        put_i64s(&mut o, &c.wal);
+        put_i64s(&mut o, &[c.wal_bytes as i64]);
+        put_i64s(&mut o, &c.workers);
+        put_f64s(&mut o, &[c.usage]);
+        put_i64s(&mut o, &[c.generic_plan_calls, c.custom_plan_calls]);
+        put_i64s(&mut o, &[e.stats_since, e.minmax_stats_since]);
+        put_i64s(&mut o, &[e.query.len() as i64]);
+        o.extend(e.query.as_bytes());
+    }
+    o
+}
+
+/// The dump file's table (`None`: not ours or damaged).
+fn decode(mut r: &[u8]) -> Option<Shared> {
+    let r = &mut r;
+    fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (a, b) = (r.len() >= n).then(|| r.split_at(n))?;
+        *r = b;
+        Some(a)
+    }
+    let u32_ = |r: &mut &[u8]| Some(u32::from_le_bytes(take(r, 4)?.try_into().ok()?));
+    let i64_ = |r: &mut &[u8]| Some(i64::from_le_bytes(take(r, 8)?.try_into().ok()?));
+    let f64_ = |r: &mut &[u8]| Some(f64::from_le_bytes(take(r, 8)?.try_into().ok()?));
+    fn arr<T: Default + Copy, const N: usize>(
+        r: &mut &[u8],
+        f: impl Fn(&mut &[u8]) -> Option<T>,
+    ) -> Option<[T; N]> {
+        let mut a = [T::default(); N];
+        for x in &mut a {
+            *x = f(r)?;
+        }
+        Some(a)
+    }
+    (u32_(r)? == FILE_MAGIC && u32_(r)? == FILE_VERSION).then_some(())?;
+    let (dealloc, stats_reset, n) = (i64_(r)?, i64_(r)?, i64_(r)?);
+    let mut entries = HashMap::new();
+    for _ in 0..n {
+        let key = Key {
+            userid: u32_(r)?,
+            dbid: u32_(r)?,
+            queryid: i64_(r)?,
+            toplevel: i64_(r)? != 0,
+        };
+        let counters = Counters {
+            calls: arr(r, i64_)?,
+            total_time: arr(r, f64_)?,
+            min_time: arr(r, f64_)?,
+            max_time: arr(r, f64_)?,
+            mean_time: arr(r, f64_)?,
+            sum_var_time: arr(r, f64_)?,
+            rows: i64_(r)?,
+            blks: arr(r, i64_)?,
+            blk_time: arr(r, f64_)?,
+            wal: arr(r, i64_)?,
+            wal_bytes: i64_(r)? as u64,
+            workers: arr(r, i64_)?,
+            usage: f64_(r)?,
+            generic_plan_calls: i64_(r)?,
+            custom_plan_calls: i64_(r)?,
+        };
+        let (stats_since, minmax_stats_since) = (i64_(r)?, i64_(r)?);
+        let len = usize::try_from(i64_(r)?).ok()?;
+        let query = String::from_utf8(take(r, len)?.to_vec()).ok()?;
+        let e = Entry {
+            counters,
+            query,
+            stats_since,
+            minmax_stats_since,
+        };
+        entries.insert(key, e);
+    }
+    r.is_empty().then_some(Shared {
+        entries,
+        cur_median_usage: ASSUMED_MEDIAN_INIT,
+        dealloc,
+        stats_reset,
+    })
+}
+
+fn file_log(id: &'static str, p: &std::path::Path, e: &std::io::Error) -> ext::Error {
+    ext::Error::new(
+        ext::Level::Log,
+        ext::util::errcode_for_file_access(e),
+        id,
+        ext::args![p.display().to_string(), ext::util::strerror(e)],
+    )
+}
+
+impl ServerHook for PgStatStatements {
+    // matches pg_stat_statements.c pgss_shmem_startup: the dump file a
+    // clean shutdown left, loaded and removed (a crash leaves none)
+    fn startup(&self, cx: &dyn Cx, data_dir: &std::path::Path) -> Result<()> {
+        if !on(cx, "pg_stat_statements.save") {
+            return Ok(());
+        }
+        let p = data_dir.join(DUMP_FILE);
+        let data = match std::fs::read(&p) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(file_log("could not read file \"%s\": %m", &p, &e)),
+        };
+        let _ = std::fs::remove_file(&p);
+        let Some(mut loaded) = decode(&data) else {
+            return Err(report!(
+                Log,
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "ignoring invalid data in file \"%s\"",
+                p.display().to_string()
+            ));
+        };
+        let max: usize = guc(cx, "pg_stat_statements.max").parse().unwrap_or(5000);
+        let pgss = shared(cx)?;
+        let mut sh = pgss.lock().unwrap();
+        // (entry_alloc: no more than pg_stat_statements.max)
+        loaded.cur_median_usage = sh.cur_median_usage;
+        *sh = loaded;
+        while sh.entries.len() > max {
+            entry_dealloc(&mut sh);
+        }
+        Ok(())
+    }
+
+    // matches pg_stat_statements.c pgss_shmem_shutdown
+    fn shutdown(&self, cx: &dyn Cx, data_dir: &std::path::Path) -> Result<()> {
+        if !on(cx, "pg_stat_statements.save") {
+            return Ok(());
+        }
+        let o = encode(&shared(cx)?.lock().unwrap());
+        let (p, tmp) = (
+            data_dir.join(DUMP_FILE),
+            data_dir.join(format!("{DUMP_FILE}.tmp")),
+        );
+        let w = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut f, &o)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &p)
+        })();
+        w.map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            file_log("could not write file \"%s\": %m", &tmp, &e)
+        })
     }
 }
 
@@ -684,23 +925,27 @@ fn internal(cx: &dyn Cx, mut v: u32, showtext: bool) -> Result<Rows> {
         }
         r.push(i64d(c.rows));
         // shared_blks_hit, _read, [_dirtied], _written, local ditto, temp
-        let blks = if v >= V1_1 { 10 } else { 8 };
-        r.extend((0..blks).map(|_| i64d(0)));
+        for (k, n) in c.blks.iter().enumerate() {
+            if v >= V1_1 || !matches!(k, 2 | 6) {
+                r.push(i64d(*n));
+            }
+        }
+        let t = &c.blk_time;
         if v >= V1_1 {
-            r.extend([f64d(0.0), f64d(0.0)]);
+            r.extend([f64d(t[0]), f64d(t[1])]);
         }
         if v >= V1_11 {
-            r.extend([f64d(0.0), f64d(0.0)]);
+            r.extend([f64d(t[2]), f64d(t[3])]);
         }
         if v >= V1_10 {
-            r.extend([f64d(0.0), f64d(0.0)]);
+            r.extend([f64d(t[4]), f64d(t[5])]);
         }
         if v >= V1_8 {
-            r.extend([i64d(0), i64d(0)]);
-            r.push(Some(cx.type_input(1700, "0", -1)?));
+            r.extend([i64d(c.wal[0]), i64d(c.wal[1])]);
+            r.push(Some(cx.type_input(1700, &c.wal_bytes.to_string(), -1)?));
         }
         if v >= V1_12 {
-            r.push(i64d(0));
+            r.push(i64d(c.wal[2]));
         }
         if v >= V1_10 {
             for _ in 0..4 {
@@ -711,7 +956,7 @@ fn internal(cx: &dyn Cx, mut v: u32, showtext: bool) -> Result<Rows> {
             r.extend([i64d(0), f64d(0.0)]);
         }
         if v >= V1_12 {
-            r.extend([i64d(0), i64d(0)]);
+            r.extend([i64d(c.workers[0]), i64d(c.workers[1])]);
         }
         if v >= V1_13 {
             r.extend([i64d(c.generic_plan_calls), i64d(c.custom_plan_calls)]);
@@ -747,6 +992,43 @@ mod tests {
             squashed,
             extern_param: false,
         }
+    }
+
+    #[test]
+    fn dump_file_roundtrip() {
+        let key = Key {
+            userid: 10,
+            dbid: 5,
+            queryid: -7,
+            toplevel: false,
+        };
+        let counters = Counters {
+            calls: [1, 2],
+            total_time: [0.5, 1.5],
+            rows: 9,
+            blks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            wal_bytes: 100,
+            workers: [2, 1],
+            ..Default::default()
+        };
+        let e = Entry {
+            counters: counters.clone(),
+            query: "SELECT $1".into(),
+            stats_since: 1,
+            minmax_stats_since: 2,
+        };
+        let sh = Shared {
+            entries: HashMap::from([(key, e)]),
+            cur_median_usage: ASSUMED_MEDIAN_INIT,
+            dealloc: 3,
+            stats_reset: 42,
+        };
+        let o = encode(&sh);
+        let d = decode(&o).unwrap();
+        assert_eq!((d.dealloc, d.stats_reset), (3, 42));
+        assert_eq!(d.entries[&key].counters, counters);
+        assert_eq!(d.entries[&key].query, "SELECT $1");
+        assert!(decode(&o[..o.len() - 1]).is_none());
     }
 
     #[test]

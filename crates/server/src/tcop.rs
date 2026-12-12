@@ -1621,11 +1621,6 @@ impl Session {
         run: impl FnOnce(&mut Self) -> Result<Done, PgError>,
     ) -> Result<Done, PgError> {
         let hooks = query::modules::statement_hooks(&self.shared.libraries, &self.guc);
-        let kind = query::modules::utility_kind(&raw.stmt);
-        let bump = !matches!(
-            kind,
-            ext::hooks::UtilityKind::Execute | ext::hooks::UtilityKind::Prepare
-        );
         let jumble = if query::modules::query_id_enabled(&self.shared.libraries, &self.guc) {
             let analyzed = matches!(
                 raw.stmt,
@@ -1649,54 +1644,15 @@ impl Session {
         } else {
             None
         };
-        let level = self.query.nest_level.get();
-        if level == 0 {
-            self.query
-                .query_id
-                .set(jumble.as_ref().map_or(0, |(id, _)| *id));
-        }
-        let info = ext::hooks::Statement {
-            query_string: sql,
-            stmt_location: raw.stmt_location,
-            stmt_len: raw.stmt_len,
-            query_id: jumble.as_ref().map_or(0, |(id, _)| *id),
-            nesting_level: level,
-            utility: Some(kind),
+        let w = {
+            let cx = self.session_cx();
+            query::modules::utility_begin(&self.query, hooks, &cx, sql, raw, jumble)?
         };
-        let mut watching = Vec::new();
-        if !hooks.is_empty() {
-            let cx = self.session_cx();
-            for h in hooks {
-                ext::host::host_result(h.post_parse_analyze(
-                    &cx,
-                    &info,
-                    jumble.as_ref().map(|(_, j)| j),
-                ))?;
-                if ext::host::host_result(h.utility_start(&cx, &info))? {
-                    watching.push(h);
-                }
-            }
-        }
-        self.query.stmt_span.set((raw.stmt_location, raw.stmt_len));
-        let start = std::time::Instant::now();
-        if bump {
-            self.query.nest_level.set(level + 1);
-        }
         let r = run(self);
-        self.query.nest_level.set(level);
-        self.query.stmt_span.set((0, 0));
-        let d = r?;
-        if !watching.is_empty() {
-            let rows = match kind {
-                ext::hooks::UtilityKind::Rows => (d.tag.rsplit(' ').next())
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            let cx = self.session_cx();
-            query::modules::utility_done(&cx, &watching, &info, start.elapsed(), rows)?;
-        }
-        Ok(d)
+        let cx = self.session_cx();
+        let tag = r.as_ref().ok().map(|d| d.tag.as_str());
+        query::modules::utility_end(&self.query, w, &cx, sql, tag)?;
+        r
     }
 
     /// A context for hooks between statements ([`query::modules::SessionCx`]).
@@ -2361,8 +2317,9 @@ impl Session {
             if let Stmt::VariableShow(s) = &raw.stmt {
                 result = Some(self.show_columns(&s.name)?);
             } else if let Stmt::Call(c) = &raw.stmt {
-                result = self
-                    .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
+                result = self.with_query_ctx(|ctx| {
+                    query::funccmds::call_columns(sql, &c.funccall, ctx, &mut param_types)
+                })?;
             } else if let Stmt::Fetch(f) = &raw.stmt {
                 result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
             } else if let Stmt::Wait(_) = &raw.stmt {
@@ -2542,7 +2499,8 @@ impl Session {
         // permissions) for plain SELECTs; other statements start at Execute.
         let mut p = p;
         if p.plan.is_some() {
-            let plan = self.with_query_ctx_retry(|ctx| query::preparecmds::bind_plan(&p, ctx))?;
+            let plan =
+                self.with_query_ctx_retry(|ctx| query::preparecmds::bind_plan(&p, &params, ctx))?;
             self.with_query_ctx(|ctx| query::check_view_permissions(&plan, ctx))?;
             plan.check_planned()?;
             if plan.starts_at_bind() {
@@ -2720,10 +2678,18 @@ impl Session {
                 }
                 Some(p) => self.run_plan(p, &ext)?,
                 None => match &raw.stmt {
-                    Stmt::Copy(c) => self.copy_stmt(&sql, c, out, io)?,
+                    Stmt::Copy(c) => {
+                        self.utility_hooked(&sql, &raw, |s| s.copy_stmt(&sql, c, out, io))?
+                    }
                     stmt => {
                         self.active_portal = Some(name.to_vec());
-                        let d = self.execute(&sql, stmt);
+                        if matches!(stmt, Stmt::Call(_)) {
+                            let types = self.portal(name).map(|p| p.stmt.param_types.clone());
+                            *self.query.call_params.borrow_mut() =
+                                Some((types.unwrap_or_default(), ext.clone()));
+                        }
+                        let d = self.utility_hooked(&sql, &raw, |s| s.execute(&sql, stmt));
+                        self.query.call_params.take();
                         self.active_portal = None;
                         d?
                     }

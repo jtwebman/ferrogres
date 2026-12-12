@@ -72,6 +72,10 @@ pub enum SpiStmt {
         columns: Option<Vec<SpiColumn>>,
         /// Checked at each run (`ExecCheckPermissions`).
         perms: crate::aclchk::Perms,
+        /// `queryId` (0: not computed) and the statement's place in the
+        /// source text (`stmt_location`, `stmt_len`).
+        query_id: i64,
+        span: (i32, i32),
     },
     Utility(RawStmt),
     /// CALL, analyzed with the caller's parameters (`CallStmt`).
@@ -114,6 +118,7 @@ fn cursor_stmt(plan: &SpiPlan) -> Result<(&Query, &Planned, &crate::aclchk::Perm
                 planned,
                 perms,
                 columns: Some(_),
+                ..
             },
         ] => Ok((query, planned, perms)),
         [s] => {
@@ -780,6 +785,8 @@ impl<'a> Spi<'a> {
         let mut query = analyzed?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
         crate::aclchk::mark(cat, &mut query, Some(&raw.stmt));
+        let span = (raw.stmt_location, raw.stmt_len);
+        let query_id = crate::modules::analyzed(&self.io(cat), sql, span, &query)?;
         let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
         crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
         // parserOpenTable, AcquireRewriteLocks
@@ -793,14 +800,21 @@ impl<'a> Spi<'a> {
         env.spc_costs = cat.tablespace_page_costs(self.xact)?;
         let pcx = std::rc::Rc::new(crate::fdw::PlanCx::new(cat, self.env));
         env.fdw = Some(pcx.clone());
-        let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
+        let start = std::time::Instant::now();
+        let planned = {
+            let _nest = self.session().nest();
+            crate::plan::plan_with(cat, &query, Some(&env))?
+        };
         pcx.take_error()?;
+        crate::modules::planned(&self.io(cat), sql, span, query_id, start.elapsed())?;
         let columns = columns_of(&query);
         Ok(Some(SpiStmt::Planned {
             perms,
             query: Box::new(query),
             planned: Box::new(planned),
             columns,
+            query_id,
+            span,
         }))
     }
 
@@ -890,13 +904,15 @@ impl<'a> Spi<'a> {
         params: &[Option<Datum>],
         limit: u64,
     ) -> Result<SpiResult> {
-        let (query, planned, columns, perms) = match s {
+        let (query, planned, columns, perms, query_id, span) = match s {
             SpiStmt::Planned {
                 query,
                 planned,
                 columns,
                 perms,
-            } => (query, planned, columns, perms),
+                query_id,
+                span,
+            } => (query, planned, columns, perms, *query_id, *span),
             SpiStmt::Utility(raw) => return self.utility(cat, sql, raw),
             SpiStmt::Call { func, columns, .. } => {
                 let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());
@@ -944,6 +960,30 @@ impl<'a> Spi<'a> {
         cx.xact_snapshot = self.xact_snapshot.get();
         cx.read_only = self.read_only;
         cx.ext_params = params.to_vec();
+        // ExecutorStart_hook .. ExecutorEnd_hook
+        // ponytail: the hooks see a copy of the plan; borrow it if that shows
+        let hooked = crate::modules::has_executor_hooks(&cx.io).then(|| {
+            crate::Prepared::bare(
+                (**query).clone(),
+                (**planned).clone(),
+                sql.into(),
+                span,
+                query_id,
+            )
+        });
+        let watch = match &hooked {
+            Some(p) => {
+                self.ctx_with(&snap, |ctx| crate::modules::executor_start(ctx, p, params))?
+            }
+            None => None,
+        };
+        if let Some(i) = watch.as_ref().map(|w| w.instrument)
+            && (i.rows || i.timer)
+        {
+            cx.instr = Some(crate::exec::instr::Instrumentation::new(i.timer));
+            cx.instrument_ctes()?;
+        }
+        let nest = self.session().nest();
         let kind = match query.command_type {
             CmdType::Select => SpiKind::Select,
             CmdType::Insert => SpiKind::Insert,
@@ -980,6 +1020,13 @@ impl<'a> Spi<'a> {
             }
             (rows.len() as u64, rows)
         };
+        drop(nest);
+        if let (Some(w), Some(p)) = (watch, &hooked) {
+            let stats = cx.instr.take();
+            self.ctx_with(&snap, |ctx| {
+                crate::modules::executor_end(ctx, p, params, w, stats, processed)
+            })?;
+        }
         self.session()
             .notices
             .borrow_mut()
@@ -1019,7 +1066,11 @@ impl<'a> Spi<'a> {
         self.ctx_with(&snap, f)
     }
 
-    fn ctx_with<R>(&self, snap: &Snapshot, f: impl FnOnce(&QueryCtx) -> Result<R>) -> Result<R> {
+    pub(crate) fn ctx_with<R>(
+        &self,
+        snap: &Snapshot,
+        f: impl FnOnce(&QueryCtx) -> Result<R>,
+    ) -> Result<R> {
         let cat = self.catalog()?;
         let ctx = QueryCtx {
             xact: self.xact,
@@ -1172,6 +1223,39 @@ impl<'a> Spi<'a> {
     }
 
     fn utility(&self, cat: &CatalogSnapshot, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
+        let io = self.io(cat);
+        let hooks = crate::modules::io_statement_hooks(&io);
+        let mut tag = String::new();
+        if hooks.is_empty() {
+            return self.utility_inner(cat, sql, raw, &mut tag);
+        }
+        let jumble =
+            match crate::modules::query_id_enabled(&cat.rows.libraries, &self.env.guc.guc()) {
+                true => Some(self.with_ctx_nosnap(|ctx| {
+                    Ok(crate::modules::utility_jumble(
+                        Some(ctx),
+                        sql,
+                        &raw.stmt,
+                        raw.stmt_location,
+                    ))
+                })?),
+                false => None,
+            };
+        let cx = crate::funccmds::ExtCx::new(Some(&io));
+        let w = crate::modules::utility_begin(self.session(), hooks, &cx, sql, raw, jumble)?;
+        let r = self.utility_inner(cat, sql, raw, &mut tag);
+        let done = r.as_ref().ok().map(|_| tag.as_str());
+        crate::modules::utility_end(self.session(), w, &cx, sql, done)?;
+        r
+    }
+
+    fn utility_inner(
+        &self,
+        cat: &CatalogSnapshot,
+        sql: &str,
+        raw: &RawStmt,
+        tag: &mut String,
+    ) -> Result<SpiResult> {
         match &raw.stmt {
             Stmt::VariableSet(v) => {
                 self.with_ctx_nosnap(|ctx| crate::varcmds::set(ctx, v, self.snapshot_set.get()))?;
@@ -1277,6 +1361,7 @@ impl<'a> Spi<'a> {
             )
         });
         let r = r?;
+        *tag = r.tag;
         self.session().notices.borrow_mut().extend(r.notices);
         if let Some(c) = r.catalog {
             self.session().set_catalog(Arc::new(c));
