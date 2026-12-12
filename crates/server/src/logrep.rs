@@ -33,16 +33,19 @@
 //! commits, prepares or rolls back at the stream's end while the leader
 //! waits, which keeps the commit order. When the channel stays full for
 //! 9 s (or `debug_logical_replication_streaming = immediate`) the rest
-//! goes to a file that is fed to the worker at the end
-//! (`pa_switch_to_partial_serialize`).
+//! goes to a file the worker reads once the transaction has ended
+//! (`pa_switch_to_partial_serialize`). The leader's and workers' waits for
+//! each other are session locks the deadlock detector sees (Locking
+//! Considerations atop applyparallelworker.c): the leader holds a stream's
+//! stream lock between its blocks, a worker waits on it when it has no next
+//! block; a worker holds its transaction lock till the end, the leader
+//! waits on it at the end.
 //!
 //! With `two_phase` (enabled once every table is READY), a remote PREPARE
 //! is prepared here as `pg_gid_<subid>_<xid>` and finished by COMMIT /
 //! ROLLBACK PREPARED, each carrying the origin.
 //!
-//! ponytail: no stream-lock / transaction-lock protocol between leader and
-//! parallel workers (a lock wait cycle through the leader hangs instead of
-//! ending in "deadlock detected"), no worker pool (a thread per streamed
+//! ponytail: no parallel worker pool (a thread and session per streamed
 //! transaction), text values only (`binary` is not
 //! requested), sync runs inline instead of in tablesync workers, rows are
 //! found by the
@@ -63,6 +66,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use storage::Oid;
+use storage::buffile::SharedFile;
 use storage::lmgr::{ACCESS_EXCLUSIVE, ACCESS_SHARE, APPLY_STREAM, APPLY_XACT};
 use storage::origin::RepWorker;
 
@@ -305,18 +309,62 @@ struct Pa {
     started: Arc<AtomicBool>,
     /// The leader holds the transaction's stream lock.
     stream_locked: bool,
-    /// PARTIAL_SERIALIZE: the rest of the messages, fed to it at the end.
-    spool: Option<Spool>,
+    /// PARTIAL_SERIALIZE: the rest of the messages, which the worker reads
+    /// once the transaction's end is in it.
+    spool: Option<Arc<SharedFile>>,
+    file: PaFile,
 }
+
+/// The file a parallel apply worker reads after its channel, given to it
+/// complete (`FS_SERIALIZE_DONE`).
+type PaFile = Arc<Mutex<Option<Arc<SharedFile>>>>;
 
 /// What a parallel apply worker starts with.
 struct Feed {
     leader: i32,
     rx: mpsc::Receiver<Vec<u8>>,
+    file: PaFile,
     flags: Arc<Flags>,
     started: Arc<AtomicBool>,
     rels: HashMap<u32, RemoteRel>,
     origin: u16,
+}
+
+/// What a parallel apply worker gets next.
+enum Next {
+    Msg(Vec<u8>),
+    /// Nothing yet.
+    Empty,
+    /// The leader is gone (or the file ended).
+    Gone,
+}
+
+/// `pa_has_spooled_message_pending` and the channel: the leader's next
+/// message, from the file once the channel is drained.
+fn pa_recv(rx: &mpsc::Receiver<Vec<u8>>, file: &PaFile, wait: bool) -> R<Next> {
+    let mut gone = match rx.try_recv() {
+        Ok(d) => return Ok(Next::Msg(d)),
+        Err(e) => e == mpsc::TryRecvError::Disconnected,
+    };
+    let from_file = |gone| -> R<Next> {
+        let f = file.lock().unwrap().clone();
+        Ok(match f {
+            Some(f) => f.next_record()?.map_or(Next::Gone, Next::Msg),
+            None if gone => Next::Gone,
+            None => Next::Empty,
+        })
+    };
+    if gone || !wait {
+        return from_file(gone);
+    }
+    if file.lock().unwrap().is_some() {
+        return from_file(false);
+    }
+    match rx.recv_timeout(Duration::from_millis(100)) {
+        Ok(d) => return Ok(Next::Msg(d)),
+        Err(e) => gone = e == mpsc::RecvTimeoutError::Disconnected,
+    }
+    from_file(gone)
 }
 
 /// Messages a parallel apply worker's channel holds (stock's 16 MB
@@ -520,7 +568,7 @@ fn apply_worker(
         locks: storage::lmgr::SessionLocks::new(&c, pid),
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &feed {
-        Some(f) => a.run_parallel(&f.rx),
+        Some(f) => a.run_parallel(f),
         None => a.run(),
     }))
     .unwrap_or_else(|p| Err(panic_error(&*p)));
@@ -1125,14 +1173,18 @@ impl Apply<'_> {
         Ok(true)
     }
 
-    /// A new spool file.
-    fn spool_file(&mut self) -> R<Spool> {
-        let temp = self.temp.get_or_insert_with(|| {
+    /// Where spool files go.
+    fn temp(&mut self) -> &Rc<storage::buffile::TempFiles> {
+        self.temp.get_or_insert_with(|| {
             let root = self.shared.cluster().smgr.root().to_path_buf();
             storage::buffile::TempFiles::new(root, self.pid, Box::new(|_, _, _| {}))
-        });
+        })
+    }
+
+    /// A new spool file.
+    fn spool_file(&mut self) -> R<Spool> {
         Ok(Spool {
-            file: temp.create(storage::smgr::DEFAULT_TABLESPACE)?,
+            file: self.temp().create(storage::smgr::DEFAULT_TABLESPACE)?,
             subxacts: Vec::new(),
             cut: Vec::new(),
         })
@@ -1154,9 +1206,11 @@ impl Apply<'_> {
         }
         let (tx, rx) = mpsc::sync_channel(PA_QUEUE);
         let (flags, started) = (Arc::new(Flags::default()), Arc::new(AtomicBool::new(false)));
+        let file = PaFile::default();
         let feed = Feed {
             leader: self.pid,
             rx,
+            file: file.clone(),
             flags: flags.clone(),
             started: started.clone(),
             rels: self.rels.clone(),
@@ -1181,6 +1235,7 @@ impl Apply<'_> {
                 started,
                 stream_locked: false,
                 spool: None,
+                file,
             };
             self.pa.insert(xid, p);
         }
@@ -1266,32 +1321,25 @@ impl Apply<'_> {
                 "logical replication apply worker will serialize the remaining changes of remote transaction %u to a file",
                 args![xid],
             );
-            let s = self.spool_file()?;
-            self.pa.get_mut(&xid).expect("worker").spool = Some(s);
+            let on_close: storage::buffile::SharedOnClose = Arc::new(|_, _| {});
+            let s = (self.temp()).create_shared(storage::smgr::DEFAULT_TABLESPACE, on_close)?;
+            self.pa.get_mut(&xid).expect("worker").spool = Some(Arc::new(s));
             // the worker waits for the end of the transaction now
             self.pa_stream_lock(xid, true)?;
         }
         let p = self.pa.get_mut(&xid).expect("worker");
-        p.spool.as_mut().expect("spool").put(&[d])
+        p.spool.as_ref().expect("spool").append(d)
     }
 
-    /// `pa_xact_finish`: feeds the worker what was serialized and waits
+    /// `pa_xact_finish`: hands the worker what was serialized and waits
     /// for it to end the transaction, which keeps the commit order.
     fn pa_finish(&mut self, xid: u32) -> R<()> {
         self.pa_stream_lock(xid, false)?;
-        let Some(mut p) = self.pa.remove(&xid) else {
+        let Some(p) = self.pa.remove(&xid) else {
             return Ok(());
         };
-        // ponytail: a blocking send; a full channel while the worker waits
-        // on a lock is a wait the deadlock detector doesn't see
-        if let Some(s) = &mut p.spool {
-            s.file.rewind()?;
-            while let Some(m) = s.next()? {
-                if p.tx.send(m).is_err() {
-                    break;
-                }
-            }
-        }
+        // FS_SERIALIZE_DONE: read once the channel is drained
+        *p.file.lock().unwrap() = p.spool;
         drop(p.tx);
         // pa_wait_for_xact_finish: the worker's transaction lock, a wait
         // the deadlock detector sees
@@ -1341,7 +1389,7 @@ impl Apply<'_> {
 
     /// `LogicalParallelApplyLoop`: the leader's messages of one streamed
     /// transaction, till it is committed, prepared or rolled back.
-    fn run_parallel(&mut self, rx: &mpsc::Receiver<Vec<u8>>) -> R<Stop> {
+    fn run_parallel(&mut self, f: &Feed) -> R<Stop> {
         if let Some(s) = self.reread()? {
             return Ok(s);
         }
@@ -1359,13 +1407,13 @@ impl Apply<'_> {
                 None => {
                     let w =
                         (self.sess.wait).start(storage::wait_event::LOGICAL_PARALLEL_APPLY_MAIN);
-                    let d = rx.recv_timeout(Duration::from_millis(100));
+                    let d = pa_recv(&f.rx, &f.file, true)?;
                     drop(w);
                     match d {
-                        Ok(d) => d,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Next::Msg(d) => d,
+                        Next::Empty => continue,
                         // the leader is gone
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Stop::Exit),
+                        Next::Gone => return Ok(Stop::Exit),
                     }
                 }
             };
@@ -1378,14 +1426,14 @@ impl Apply<'_> {
             // for the leader's stream lock (a wait the deadlock detector
             // sees: the leader may be waiting for this transaction)
             if std::mem::take(&mut self.pa_block_end) {
-                match rx.try_recv() {
-                    Ok(d) => next = Some(d),
-                    Err(mpsc::TryRecvError::Empty) => {
+                match pa_recv(&f.rx, &f.file, false)? {
+                    Next::Msg(d) => next = Some(d),
+                    Next::Empty => {
                         let xid = self.pa_xid;
                         self.pa_lock(xid, APPLY_STREAM, ACCESS_SHARE, true)?;
                         self.pa_lock(xid, APPLY_STREAM, ACCESS_SHARE, false)?;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => return Ok(Stop::Exit),
+                    Next::Gone => return Ok(Stop::Exit),
                 }
             }
         }
