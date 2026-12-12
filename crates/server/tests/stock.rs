@@ -34,7 +34,7 @@ fn bindir() -> Option<PathBuf> {
             "rev-parse",
             "--git-common-dir",
         ])
-        .output()
+        .output_l()
         .ok()?;
     let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     let common = Path::new(env!("CARGO_MANIFEST_DIR")).join(common);
@@ -72,7 +72,7 @@ impl Drop for Server {
                     .arg("-D")
                     .arg(self.dir.join("data"))
                     .args(["-m", "immediate", "-w", "stop"])
-                    .output();
+                    .output_l();
             }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -82,6 +82,35 @@ impl Drop for Server {
 /// A killed test run (timeout, Ctrl-C) skips `Drop`, leaving its pg_ctl-started
 /// stock servers and `/tmp/fgst-<pid>-*` dirs behind: stop and remove those
 /// whose test process is gone.
+/// macOS std makes a pipe and then sets CLOEXEC on it: a child another
+/// test thread spawns in between inherits the pipe, and a reader waiting
+/// for EOF hangs until that child exits (P1-252; a background psql waiting
+/// on sync rep once held one for 10 hours). Every spawn here takes this lock.
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+trait SpawnLocked {
+    fn spawn_l(&mut self) -> std::io::Result<Child>;
+    /// `output()`: stdin null, stdout and stderr captured.
+    fn output_l(&mut self) -> std::io::Result<std::process::Output>;
+    fn status_l(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.spawn_l()?.wait()
+    }
+}
+
+impl SpawnLocked for Command {
+    fn spawn_l(&mut self) -> std::io::Result<Child> {
+        let _g = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        self.spawn()
+    }
+    fn output_l(&mut self) -> std::io::Result<std::process::Output> {
+        use std::process::Stdio;
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.spawn_l()?.wait_with_output()
+    }
+}
+
 fn sweep_orphans(bin: &Path) {
     let Ok(entries) = std::fs::read_dir("/tmp") else {
         return;
@@ -94,7 +123,7 @@ fn sweep_orphans(bin: &Path) {
         let alive = Command::new("kill")
             .args(["-0", pid])
             .stderr(std::process::Stdio::null())
-            .status()
+            .status_l()
             .is_ok_and(|s| s.success());
         if alive {
             continue;
@@ -105,7 +134,7 @@ fn sweep_orphans(bin: &Path) {
                 .arg("-D")
                 .arg(&data)
                 .args(["-m", "immediate", "-w", "stop"])
-                .output();
+                .output_l();
         }
         let _ = std::fs::remove_dir_all(e.path());
     }
@@ -138,7 +167,7 @@ impl Server {
                 "UTF8",
                 "--locale=C",
             ])
-            .output()
+            .output_l()
             .unwrap();
         assert!(
             st.status.success(),
@@ -152,11 +181,6 @@ impl Server {
             port,
             child: None,
         };
-        // macOS std creates pipes, then sets CLOEXEC: a ferrogres spawned in
-        // between (both() starts the pair at once) inherits pg_ctl's stdout
-        // pipe, and pg_ctl's .output() never sees EOF (P1-252).
-        static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         if stock {
             let opts = format!("-p {port} -k {} -c listen_addresses=", s.dir.display());
             let st = Command::new(bin.join("pg_ctl"))
@@ -165,7 +189,7 @@ impl Server {
                 .args(["-w", "-o", &opts, "-l"])
                 .arg(s.dir.join("log"))
                 .arg("start")
-                .output()
+                .output_l()
                 .unwrap();
             assert!(
                 st.status.success(),
@@ -188,10 +212,9 @@ impl Server {
                     ])
                     .arg(&s.dir)
                     .stderr(std::process::Stdio::null())
-                    .spawn()
+                    .spawn_l()
                     .unwrap(),
             );
-            drop(guard);
             let deadline = Instant::now() + Duration::from_secs(10);
             while !s.socket().exists() {
                 assert!(Instant::now() < deadline, "ferrogres did not start");
@@ -225,7 +248,7 @@ impl Server {
             .env_remove("PGOPTIONS")
             .env_remove("PGCLIENTENCODING")
             .env_remove("PGAPPNAME")
-            .output()
+            .output_l()
             .unwrap();
         let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
         s += &String::from_utf8_lossy(&out.stderr);
@@ -1935,7 +1958,7 @@ fn buffer_eviction() {
         .arg("-D")
         .arg(stock.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut stock, true);
@@ -2616,7 +2639,7 @@ fn repack_concurrently_spills() {
     let rss = || {
         let o = Command::new("ps")
             .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&o.stdout)
             .trim()
@@ -3674,7 +3697,7 @@ fn start_strict(s: &mut Server, flag: bool) -> PathBuf {
     let _ = std::fs::remove_file(&log);
     let _ = std::fs::remove_file(s.socket());
     let f = std::fs::File::create(&log).unwrap();
-    s.child = Some(strict_cmd(s, flag).stderr(f).spawn().unwrap());
+    s.child = Some(strict_cmd(s, flag).stderr(f).spawn_l().unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     while !s.socket().exists() {
         assert!(Instant::now() < deadline, "ferrogres did not start");
@@ -3685,7 +3708,7 @@ fn start_strict(s: &mut Server, flag: bool) -> PathBuf {
 
 /// A strict (flag off) start must fail; its stderr.
 fn refused_start(s: &Server) -> String {
-    let out = strict_cmd(s, false).output().unwrap();
+    let out = strict_cmd(s, false).output_l().unwrap();
     assert!(!out.status.success());
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -3782,7 +3805,7 @@ fn classical_crypto_hba_lines() {
             ])
             .args(["-c", "select current_user"])
             .env("PGPASSWORD", "pass")
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
     };
@@ -4207,7 +4230,7 @@ fn testpl_only() {
         ])
         .args(["-f", "testpl_only.sql"])
         .env_remove("PGOPTIONS")
-        .output()
+        .output_l()
         .unwrap();
     let got = String::from_utf8_lossy(&out.stdout).into_owned();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql/testpl_only.out");
@@ -4234,7 +4257,7 @@ fn function_rows() {
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     assert!(child.wait().unwrap().success());
@@ -4249,7 +4272,7 @@ fn function_rows() {
         .args(["-w", "-o", &opts, "-l"])
         .arg(ours.dir.join("log"))
         .arg("start")
-        .output()
+        .output_l()
         .unwrap();
     assert!(
         st.status.success(),
@@ -4631,7 +4654,7 @@ fn pg_dump_parallel() {
             .arg(&s.dir)
             .args(["-p", &s.port.to_string(), "-U", "postgres"])
             .args(args)
-            .output()
+            .output_l()
             .unwrap();
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
         assert!(o.status.success() && err.is_empty(), "{err}");
@@ -4655,7 +4678,7 @@ fn pg_dump_parallel() {
             .args(["-p", &s.port.to_string(), "-U", "postgres"])
             .args(["-j4", "-d", "dj2"])
             .arg(&dir)
-            .output()
+            .output_l()
             .unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success() && err.is_empty(), "{err}");
@@ -4970,7 +4993,7 @@ fn initdb_with_ours() {
     let st = Command::new("chmod")
         .arg("+x")
         .arg(inst.join("bin/postgres"))
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     let initdb = |initdb: &Path, data: &Path| {
@@ -4979,7 +5002,7 @@ fn initdb_with_ours() {
             .arg(data)
             .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
             .args(["-E", "UTF8", "--locale=C"])
-            .output()
+            .output_l()
             .unwrap();
         assert!(
             st.status.success(),
@@ -5008,7 +5031,7 @@ fn catalogs_equal(bin: &Path, stock: &Path, ours: &Path) {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_l()
             .unwrap();
         use std::io::Write;
         c.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
@@ -5073,7 +5096,7 @@ fn own_initdb() {
             .arg(data)
             .args(["-U", "postgres", "-A", "trust", "-N", "--no-instructions"])
             .args(["-E", "UTF8", "--locale=C"])
-            .output()
+            .output_l()
             .unwrap();
         assert!(
             o.status.success(),
@@ -5108,7 +5131,7 @@ fn own_initdb() {
         .arg("-D")
         .arg(&d)
         .arg("-N")
-        .output()
+        .output_l()
         .unwrap();
     assert!(o.status.success());
     let hba = std::fs::read_to_string(d.join("pg_hba.conf")).unwrap();
@@ -5124,7 +5147,7 @@ fn own_initdb() {
         .arg("-D")
         .arg(dir.join("md5"))
         .args(["-A", "md5", "--pwfile=/dev/null"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("md5 authentication is not supported"));
@@ -5141,7 +5164,7 @@ fn own_initdb_binary() -> PathBuf {
     if dir.file_name().is_some_and(|p| p == "release") {
         cmd.arg("--release");
     }
-    assert!(cmd.status().unwrap().success(), "cargo build -p initdb");
+    assert!(cmd.status_l().unwrap().success(), "cargo build -p initdb");
     dir.join("initdb")
 }
 
@@ -5193,7 +5216,7 @@ fn stock_reads_our_folder() {
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     assert!(child.wait().unwrap().success());
@@ -5209,7 +5232,7 @@ fn stock_reads_our_folder() {
         .args(["-w", "-o", &opts, "-l"])
         .arg(ours.dir.join("log"))
         .arg("start")
-        .output()
+        .output_l()
         .unwrap();
     assert!(
         st.status.success(),
@@ -5300,7 +5323,7 @@ fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     assert!(child.wait().unwrap().success());
@@ -5320,7 +5343,7 @@ fn start_stock_on(bin: &Path, ours: &Server) {
         .args(["-w", "-o", &opts, "-l"])
         .arg(ours.dir.join("log"))
         .arg("start")
-        .output()
+        .output_l()
         .unwrap();
     assert!(
         st.status.success(),
@@ -5407,7 +5430,7 @@ fn ddl_catalog_rows() {
         .arg("-D")
         .arg(stock.dir.join("data"))
         .args(["-m", "fast", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     let (fa, fb) = (files(&stock), files(&ours));
@@ -6168,7 +6191,7 @@ fn sequences_across_servers() {
         .arg("-D")
         .arg(dir.join("data"))
         .args(["-m", "fast", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     let mut ours = Server {
@@ -6192,7 +6215,7 @@ fn sequences_across_servers() {
             ])
             .arg(&ours.dir)
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn_l()
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -6681,7 +6704,7 @@ fn xid_wraparound() {
                 .arg("-D")
                 .arg(&data)
                 .args(["-e", &epoch.to_string(), "-x", &xid.to_string()])
-                .output()
+                .output_l()
                 .unwrap();
             assert!(
                 st.status.success(),
@@ -7345,7 +7368,7 @@ fn stat_autovacuum_shutdown_restart() {
                     .arg("-D")
                     .arg(s.dir.join("data"))
                     .args(["-m", "immediate", "-w", "stop"])
-                    .output()
+                    .output_l()
                     .unwrap();
                 assert!(st.status.success());
             }
@@ -7397,7 +7420,7 @@ fn autovacuum_wraparound() {
             .arg("-D")
             .arg(&data)
             .args(["-x", &xid.to_string()])
-            .output()
+            .output_l()
             .unwrap();
         assert!(
             st.status.success(),
@@ -9409,7 +9432,7 @@ fn tsdicts_exec() {
 fn cpu_time(pid: u32) -> f64 {
     let o = Command::new("ps")
         .args(["-o", "time=", "-p", &pid.to_string()])
-        .output()
+        .output_l()
         .unwrap();
     String::from_utf8_lossy(&o.stdout)
         .trim()
@@ -9445,7 +9468,7 @@ fn stops_on_disconnect() {
     let rss = |pid: u32| {
         let o = Command::new("ps")
             .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&o.stdout)
             .trim()
@@ -9509,7 +9532,7 @@ fn tcp_keepalives_show() {
             .args(["-X", "-A", "-h", &host, "-p", &s.port.to_string()])
             .args(["-U", "postgres", "-d", "postgres"])
             .args(script)
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
     };
@@ -9567,7 +9590,7 @@ fn client_connection_check_interval() {
         .env("PGOPTIONS", opts)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
+        .spawn_l()
         .unwrap();
     let held = || {
         let o = ours.psql(&[
@@ -9692,7 +9715,7 @@ fn set_tablespace_crash() {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn_l()
             .unwrap();
         use std::io::Write;
         let stdin = c.stdin.as_mut().unwrap();
@@ -9715,7 +9738,7 @@ fn set_tablespace_crash() {
             .arg("-D")
             .arg(stock.dir.join("data"))
             .args(["-m", "immediate", "-w", "stop"])
-            .output()
+            .output_l()
             .unwrap();
         assert!(st.status.success());
         for mut h in holders {
@@ -12059,7 +12082,7 @@ fn limited_execute_flat() {
     );
     let o = Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
+        .output_l()
         .unwrap();
     let rss: u64 = String::from_utf8_lossy(&o.stdout)
         .trim()
@@ -12700,7 +12723,7 @@ fn functions_psql() {
 fn controldata(bin: &Path, data: &Path, field: &str) -> String {
     let out = Command::new(bin.join("pg_controldata"))
         .arg(data)
-        .output()
+        .output_l()
         .unwrap();
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
     let line = out
@@ -12717,7 +12740,7 @@ fn waldump(bin: &Path, data: &Path, start: &str) -> String {
         .arg("-p")
         .arg(data.join("pg_wal"))
         .args(["-s", start])
-        .output()
+        .output_l()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -12733,7 +12756,7 @@ fn stop(bin: &Path, s: &mut Server) {
         Some(mut c) => {
             let st = Command::new("kill")
                 .args(["-INT", &c.id().to_string()])
-                .status()
+                .status_l()
                 .unwrap();
             assert!(st.success());
             assert!(c.wait().unwrap().success());
@@ -12743,7 +12766,7 @@ fn stop(bin: &Path, s: &mut Server) {
                 .arg("-D")
                 .arg(s.dir.join("data"))
                 .args(["-m", "fast", "-w", "stop"])
-                .output()
+                .output_l()
                 .unwrap();
             assert!(st.status.success());
         }
@@ -12769,7 +12792,7 @@ fn restart_listening(bin: &Path, s: &mut Server, stock: bool, listen: &str) {
             .args(["-w", "-o", &opts, "-l"])
             .arg(s.dir.join("log"))
             .arg("start")
-            .output()
+            .output_l()
             .unwrap();
         assert!(st.status.success());
         return;
@@ -12791,7 +12814,7 @@ fn restart_listening(bin: &Path, s: &mut Server, stock: bool, listen: &str) {
             ])
             .arg(&s.dir)
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn_l()
             .unwrap(),
     );
     // Recovery can take a while on a loaded machine.
@@ -12829,7 +12852,7 @@ fn first_value(msgs: &[B]) -> String {
 
 /// Our server on `s`'s folder, its log appended to `dir/ferro.log`.
 fn spawn_ours(s: &Server) -> Child {
-    spawn_ours_cmd(s).spawn().unwrap()
+    spawn_ours_cmd(s).spawn_l().unwrap()
 }
 
 /// [`spawn_ours`]' command, not started.
@@ -12998,13 +13021,13 @@ fn durability(cycles: usize) {
         let pid = old.id().to_string();
         match mode {
             1 => {
-                let _ = Command::new("kill").args(["-INT", &pid]).status();
+                let _ = Command::new("kill").args(["-INT", &pid]).status_l();
             }
             2 => {
                 old.kill().unwrap();
             }
             _ => {
-                let _ = Command::new("kill").args(["-INT", &pid]).status();
+                let _ = Command::new("kill").args(["-INT", &pid]).status_l();
                 if mode == 3 {
                     std::thread::sleep(Duration::from_millis(rand(100)));
                     old.kill().unwrap();
@@ -13175,7 +13198,7 @@ fn async_commit_crash_hint_bits() {
         .arg("-D")
         .arg(&data)
         .arg("--disable")
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success(), "{st:?}");
     let conf = data.join("postgresql.conf");
@@ -13287,7 +13310,7 @@ fn compressed_wal_cross_recovery() {
         .arg("-D")
         .arg(stock.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     let data = ours.dir.join("data");
@@ -13295,7 +13318,7 @@ fn compressed_wal_cross_recovery() {
     let dump = Command::new(bin.join("pg_waldump"))
         .args(["-b", "-s", &redo, "-p"])
         .arg(data.join("pg_wal"))
-        .output()
+        .output_l()
         .unwrap();
     let dump = String::from_utf8_lossy(&dump.stdout);
     for m in methods {
@@ -13780,7 +13803,7 @@ fn logical_slot_export_snapshot() {
                 "postgres",
             ])
             .args(["-a", "-t", "lse", "--snapshot", &name])
-            .output()
+            .output_l()
             .unwrap();
         out += &String::from_utf8_lossy(&dump.stdout)
             .lines()
@@ -13844,7 +13867,7 @@ fn logical_decoding_pg_recvlogical() {
             ])
             .args(["--slot", "s"])
             .args(args)
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
     };
@@ -13853,7 +13876,7 @@ fn logical_decoding_pg_recvlogical() {
     let rss = |pid: u32| {
         let o = Command::new("ps")
             .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&o.stdout)
             .trim()
@@ -14105,7 +14128,7 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
     let rss = |pid: u32| {
         let o = Command::new("ps")
             .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&o.stdout)
             .trim()
@@ -14188,12 +14211,20 @@ fn logical_stream_scenario(publ: &Server, sub: &Server, sub_pid: Option<u32>) ->
             }
             peak
         });
+        // stops the poller even if the body panics (else scope() waits forever)
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let guard = Stop(&stop);
         out += &publ.psql(&[
             "-c",
             "insert into big select g, repeat(md5(g::text), 16) from generate_series(100001, 300000) g",
         ]);
         wait_applied();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
         h.join().unwrap()
     });
     out += &rows();
@@ -14286,7 +14317,7 @@ fn stream_to_stock_standby() {
                 s.dir.display(),
                 s.port
             ))
-            .output()
+            .output_l()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
     };
@@ -14332,7 +14363,7 @@ fn stream_to_stock_standby() {
         .arg("-R")
         .arg(ours.dir.join("data"))
         .arg(dir.join("data"))
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     let _ = std::fs::remove_dir_all(dir.join("data/pg_replslot/s1"));
@@ -14443,7 +14474,7 @@ fn ferro_standby(bin: &Path, primary: &Server, extra: &str) -> Server {
         .arg("-R")
         .arg(primary.dir.join("data"))
         .arg(dir.join("data"))
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     let _ = std::fs::remove_dir_all(dir.join("data/pg_replslot"));
@@ -15433,7 +15464,7 @@ fn base_backup_standby() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let run = |prog: &str, args: &[&str]| {
-        let out = Command::new(bin.join(prog)).args(args).output().unwrap();
+        let out = Command::new(bin.join(prog)).args(args).output_l().unwrap();
         let s = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{prog}: {s}");
@@ -15533,7 +15564,7 @@ fn base_backup_from_standby() {
     ours.psql(&["-c", "insert into r select generate_series(1, 100)"]);
     poll_until(&s1, "select count(*) from r", "100\n");
     let run = |prog: &str, args: &[&str]| {
-        let out = Command::new(bin.join(prog)).args(args).output().unwrap();
+        let out = Command::new(bin.join(prog)).args(args).output_l().unwrap();
         let s = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{prog}: {s}");
@@ -15777,7 +15808,7 @@ fn pitr_recovery_targets() {
         .arg("-R")
         .arg(ours.dir.join("data"))
         .arg(&base)
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     ours.child = Some(spawn_ours(&ours));
@@ -15843,7 +15874,7 @@ fn pitr_recovery_targets() {
             .arg("-R")
             .arg(&base)
             .arg(dir.join("data"))
-            .status()
+            .status_l()
             .unwrap();
         assert!(st.success());
         let signal = if standby {
@@ -16057,7 +16088,7 @@ fn pitr_errors_match_stock() {
                 "-c",
                 "recovery_target_xid=5",
             ])
-            .output()
+            .output_l()
             .unwrap();
         assert!(!o.status.success());
         out += &String::from_utf8_lossy(&o.stderr)
@@ -16110,7 +16141,7 @@ fn pitr_timeline_latest() {
             .arg("-R")
             .arg(from)
             .arg(to)
-            .status()
+            .status_l()
             .unwrap();
         assert!(st.success());
     };
@@ -16181,7 +16212,7 @@ fn pitr_timeline_latest() {
                 .args(["-w", "-o", &opts, "-l"])
                 .arg(s.dir.join("log"))
                 .arg("start")
-                .output()
+                .output_l()
                 .unwrap();
             assert!(st.status.success());
         } else {
@@ -16284,7 +16315,7 @@ fn ferro_standby_of_stock_primary() {
         .args(["-c", "select count(*), pg_sleep(30) from r"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .spawn_l()
         .unwrap();
     poll_until(
         &standby,
@@ -16389,7 +16420,7 @@ fn commit_timestamps() {
         .arg("-D")
         .arg(stock.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut stock, true);
@@ -16943,7 +16974,7 @@ fn update_lock_wal_replayed_by_ours() {
         .arg("-D")
         .arg(stock.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     let mut c = ours.child.take().unwrap();
@@ -16955,7 +16986,7 @@ fn update_lock_wal_replayed_by_ours() {
         .arg("-Rp")
         .arg(stock.dir.join("data"))
         .arg(&data)
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     restart(&bin, &mut ours, false);
@@ -17120,7 +17151,7 @@ fn spgist_wal_recovery() {
         .arg("-D")
         .arg(stock_crashed.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut stock_crashed, false);
@@ -17188,7 +17219,7 @@ fn gin_gist_wal_recovery() {
         .arg("-D")
         .arg(&data)
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     let kinds: std::collections::BTreeSet<String> = (waldump(&bin, &data, &start).lines())
@@ -17323,7 +17354,7 @@ fn gin_gist_incomplete_split() {
             .arg("-D")
             .arg(&data)
             .args(["-m", "immediate", "-w", "stop"])
-            .output()
+            .output_l()
             .unwrap();
         assert!(st.status.success());
         let dump = waldump(&bin, &data, &start);
@@ -17450,7 +17481,7 @@ fn btree_incomplete_split() {
             .arg("-D")
             .arg(&data)
             .args(["-m", "immediate", "-w", "stop"])
-            .output()
+            .output_l()
             .unwrap();
         assert!(st.status.success());
         let dump = waldump(&bin, &data, &start);
@@ -17790,7 +17821,7 @@ fn brin_wal_recovery() {
         .arg("-D")
         .arg(stock_crashed.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut stock_crashed, false);
@@ -17865,7 +17896,7 @@ fn bloom_wal_recovery() {
         .arg("-D")
         .arg(stock_crashed.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     let (want, got) = (
@@ -17993,7 +18024,7 @@ fn crash_in_mapped_catalog_rewrite() {
         let _ = std::fs::remove_file(s.socket());
         let mut cmd = spawn_ours_cmd(&s);
         cmd.env("FERROGRES_TEST_INJECT", format!("{point}=kill"));
-        s.child = Some(cmd.spawn().unwrap());
+        s.child = Some(cmd.spawn_l().unwrap());
         let deadline = Instant::now() + Duration::from_secs(60);
         while !s.socket().exists() {
             assert!(Instant::now() < deadline, "ferrogres did not start");
@@ -18041,7 +18072,7 @@ fn panic_restarts_into_recovery() {
         let _ = std::fs::remove_file(s.socket());
         let mut cmd = spawn_ours_cmd(s);
         cmd.args(args).env("FERROGRES_TEST_FAIL_FSYNC", &path);
-        s.child = Some(cmd.spawn().unwrap());
+        s.child = Some(cmd.spawn_l().unwrap());
         let deadline = Instant::now() + Duration::from_secs(60);
         while !s.socket().exists() {
             assert!(Instant::now() < deadline, "ferrogres did not start");
@@ -18154,7 +18185,7 @@ fn crash_restart_with_blocked_session() {
     let _ = std::fs::remove_file(s.socket());
     let mut cmd = spawn_ours_cmd(&s);
     cmd.env("FERROGRES_TEST_FAIL_FSYNC", &path);
-    s.child = Some(cmd.spawn().unwrap());
+    s.child = Some(cmd.spawn_l().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     while !s.socket().exists() {
         assert!(Instant::now() < deadline, "ferrogres did not start");
@@ -18211,7 +18242,7 @@ fn disk_full_wal_and_data() {
     let _ = std::fs::remove_file(s.socket());
     let mut cmd = spawn_ours_cmd(&s);
     cmd.env("FERROGRES_TEST_DISK_FULL", &switch);
-    s.child = Some(cmd.spawn().unwrap());
+    s.child = Some(cmd.spawn_l().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     while !s.socket().exists() {
         assert!(Instant::now() < deadline, "ferrogres did not start");
@@ -18381,7 +18412,7 @@ fn we_recover_stock_rmgrs() {
         .arg("-D")
         .arg(crashed.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut crashed, false);
@@ -18473,7 +18504,7 @@ fn we_recover_stock_zstd_fpi() {
         .arg("-D")
         .arg(crashed.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut crashed, false);
@@ -18536,7 +18567,7 @@ fn twophase_wal_recovery() {
         .arg("-D")
         .arg(a.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     for s in [&mut b, &mut c] {
@@ -18683,7 +18714,7 @@ fn we_recover_slru_truncation() {
     let st = Command::new(bin.join("pg_resetwal"))
         .args(["-x", "2097152", "-m", "65536,65536", "-D"])
         .arg(&data)
-        .output()
+        .output_l()
         .unwrap();
     assert!(
         st.status.success(),
@@ -18728,7 +18759,7 @@ fn we_recover_slru_truncation() {
             .arg("-D")
             .arg(&data)
             .args(["-m", "immediate", "-w", "stop"])
-            .output()
+            .output_l()
             .unwrap();
         assert!(st.status.success());
     };
@@ -18839,7 +18870,7 @@ fn fsm_redo_matches_stock() {
         .arg("-D")
         .arg(&data)
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     // stock recovers a copy (pg_ctl start, then stop: a clean shutdown)
@@ -18848,7 +18879,7 @@ fn fsm_redo_matches_stock() {
         .arg("-R")
         .arg(&data)
         .arg(&copy)
-        .status()
+        .status_l()
         .unwrap();
     assert!(st.success());
     let opts = format!("-p {} -k {} -c listen_addresses=", s.port, s.dir.display());
@@ -18863,7 +18894,7 @@ fn fsm_redo_matches_stock() {
         } else {
             c.arg("stop");
         }
-        assert!(c.output().unwrap().status.success());
+        assert!(c.output_l().unwrap().status.success());
     }
     restart(&bin, &mut s, false);
     stop(&bin, &mut s);
@@ -18923,7 +18954,7 @@ fn we_recover_stock_wal() {
         .arg("-D")
         .arg(crashed.dir.join("data"))
         .args(["-m", "immediate", "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut crashed, false);
@@ -22137,7 +22168,7 @@ fn notice_before_lock_wait() {
             .arg("do $$ begin raise notice 'before the wait'; update nt set a = 6; end $$")
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_l()
             .unwrap();
         let err = psql.stderr.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -22170,7 +22201,7 @@ fn start_from_conf(bin: &Path, s: &mut Server, stock: bool, sock: &Path) {
             .args(["-w", "-l"])
             .arg(s.dir.join("log"))
             .arg("start")
-            .output()
+            .output_l()
             .unwrap();
         assert!(
             st.status.success(),
@@ -22190,7 +22221,7 @@ fn start_from_conf(bin: &Path, s: &mut Server, stock: bool, sock: &Path) {
             .arg(s.dir.join("data"))
             .args(["-c", "ferrogres.allow_classical_crypto=on"])
             .stderr(log)
-            .spawn()
+            .spawn_l()
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -22207,7 +22238,7 @@ fn pg_ctl_stop(bin: &Path, s: &mut Server, mode: &str) -> bool {
         .arg("-D")
         .arg(s.dir.join("data"))
         .args(["-m", mode, "-w", "stop"])
-        .output()
+        .output_l()
         .unwrap();
     if let Some(mut c) = s.child.take() {
         c.wait().unwrap();
@@ -22276,7 +22307,7 @@ fn socket_dirs_from_config() {
                     "postgres",
                 ])
                 .args(["-c", "select 1"])
-                .output()
+                .output_l()
                 .unwrap();
             out += &format!("{mode:o} {}", String::from_utf8_lossy(&o.stdout));
             out += &String::from_utf8_lossy(&o.stderr);
@@ -22299,7 +22330,7 @@ fn hba_auth_methods() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let os_user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+    let os_user = String::from_utf8(Command::new("id").arg("-un").output_l().unwrap().stdout)
         .unwrap()
         .trim()
         .to_string();
@@ -22338,7 +22369,7 @@ fn hba_auth_methods() {
                 .args(["-c", "select current_user"])
                 .env("PGPASSWORD", pw)
                 .env_remove("PGOPTIONS")
-                .output()
+                .output_l()
                 .unwrap();
             let t = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
             mask_port(&t.replace(&s.dir.display().to_string(), "DIR"), s.port)
@@ -22552,7 +22583,7 @@ fn start_tcp(s: &mut Server, flag: bool) -> PathBuf {
     c.args(["-c", "listen_addresses=127.0.0.1"]);
     s.child = Some(
         c.stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
+            .spawn_l()
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -22586,7 +22617,7 @@ fn psql_tcp(s: &Server, conninfo: &str, groups: Option<&str>, sql: &str) -> Stri
         .unwrap();
         c.env("OPENSSL_CONF", cnf);
     }
-    let o = c.output().unwrap();
+    let o = c.output_l().unwrap();
     String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
 }
 
@@ -23300,7 +23331,7 @@ fn log_lock_waits() {
                 .args(["-c", sql])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn()
+                .spawn_l()
                 .unwrap()
         };
         // a table lock
@@ -23489,7 +23520,7 @@ fn connection_slot_limits() {
                 .args(["-c", "select pg_sleep(600)"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
-                .spawn()
+                .spawn_l()
                 .unwrap();
             // a refused connection exits at once; an accepted one sleeps
             let deadline = Instant::now() + Duration::from_millis(1500);
@@ -23527,7 +23558,7 @@ fn connection_slot_limits() {
 /// (threads, open fds) of process `pid` (macOS `ps -M`, `lsof`).
 fn thread_fd_count(pid: u32) -> (usize, usize) {
     let lines = |cmd: &str, args: &[&str]| {
-        let o = Command::new(cmd).args(args).output().unwrap();
+        let o = Command::new(cmd).args(args).output_l().unwrap();
         String::from_utf8_lossy(&o.stdout).lines().count()
     };
     let p = pid.to_string();
@@ -23897,7 +23928,7 @@ fn shutdown_modes() {
             .args(["-c", &format!("select pg_sleep({secs}), 'slept'")])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_l()
             .unwrap()
     };
     let output = |c: Child| {
@@ -23927,7 +23958,7 @@ fn shutdown_modes() {
             .arg(s.dir.join("data"))
             .args(["-m", "smart", "-w", "stop"])
             .stdout(std::process::Stdio::null())
-            .spawn()
+            .spawn_l()
             .unwrap();
         out += &poll(s, "select 1", "shutting down", 10);
         out += &output(sl);
@@ -24434,7 +24465,7 @@ select 'not reached';
             .args(["-c", "begin; lock table lt; select pg_sleep(60)"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn_l()
             .unwrap();
         poll(
             s,
@@ -24481,7 +24512,7 @@ fn spawn_psql(s: &Server, sql: &str) -> std::process::Child {
         .args(["-c", sql])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .spawn_l()
         .unwrap()
 }
 
@@ -24560,7 +24591,7 @@ fn long_builtins_cancel() {
     assert!(
         Command::new("kill")
             .args(["-INT", &c.id().to_string()])
-            .status()
+            .status_l()
             .unwrap()
             .success()
     );
