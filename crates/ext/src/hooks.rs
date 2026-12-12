@@ -140,6 +140,9 @@ pub struct LocationLen {
 pub struct JumbleState {
     pub clocations: Vec<LocationLen>,
     pub highest_extern_param_id: i32,
+    /// A list of constants was squashed (`$n` parameters are then
+    /// renumbered too).
+    pub has_squashed_lists: bool,
 }
 
 /// The kind of a utility statement, for hooks that treat some apart.

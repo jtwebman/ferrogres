@@ -702,6 +702,7 @@ pub(crate) fn ext_jumble(
             })
             .collect(),
         highest_extern_param_id: j.highest_extern_param_id,
+        has_squashed_lists: j.has_squashed_lists,
     }
 }
 

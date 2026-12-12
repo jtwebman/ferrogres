@@ -31,6 +31,7 @@ mod pg_buffercache;
 mod pg_overexplain;
 mod pg_plan_advice;
 mod pg_prewarm;
+mod pg_stat_statements;
 mod pg_stash_advice;
 mod pg_surgery;
 mod pg_trgm;
@@ -80,6 +81,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_overexplain::LIBRARY,
     pg_plan_advice::LIBRARY,
     pg_prewarm::LIBRARY,
+    pg_stat_statements::LIBRARY,
     pg_stash_advice::LIBRARY,
     pg_surgery::LIBRARY,
     pg_trgm::LIBRARY,
