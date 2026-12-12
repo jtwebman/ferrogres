@@ -311,21 +311,7 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
     // AcquireRewriteLocks
     crate::lockcmds::lock_query(ctx, &q, None)?;
     let plan = crate::plan::plan(cat, &q)?;
-    let p = crate::Prepared {
-        perms: crate::aclchk::perms_of(&q),
-        query: q,
-        plan,
-        columns: None,
-        notices: Default::default(),
-        plan_error: None,
-        rules: Default::default(),
-        rls_env: None,
-        planner_state: Default::default(),
-        query_id: 0,
-        source: "".into(),
-        stmt_span: (-1, 0),
-        generic: Default::default(),
-    };
+    let p = crate::Prepared::bare(q, plan, "".into(), (-1, 0), 0);
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);
     let n = cat
@@ -339,6 +325,8 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
         rows.push(r);
         Ok(())
     })?;
+    // (REFRESH's processed count, refresh_matview_datafill)
+    ctx.session.utility_rows.set(Some(rows.len() as u64));
     Ok(rows)
 }
 

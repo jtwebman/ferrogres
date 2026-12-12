@@ -4992,17 +4992,31 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
 
 /// CALL's result columns (`CallStmtResultDesc`), analyzing the call
 /// (errors come from Parse in the extended protocol, as in stock).
-pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Option<Vec<Column>>> {
+///
+/// `param_types`: the types of its `$n` parameters (extended protocol
+/// Parse), those not given deduced.
+pub fn call_columns(
+    sql: &str,
+    fc: &ast::FuncCall,
+    ctx: &QueryCtx,
+    param_types: &mut Vec<Oid>,
+) -> Result<Option<Vec<Column>>> {
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(std::mem::take(param_types)),
+        variable: true,
+    };
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         dt: ctx.dt,
         sql,
-        params: None,
+        params: Some(&pp),
         warnings: Default::default(),
         opened: Default::default(),
     };
-    let (f, p) = analyze_call(&cx, fc)?;
+    let r = analyze_call(&cx, fc);
+    *param_types = pp.types.into_inner();
+    let (f, p) = r?;
     out_columns(ctx.catalog, &p, &f)
 }
 
@@ -5196,8 +5210,20 @@ fn call(
     notices: &mut Vec<PgError>,
 ) -> Result<Option<crate::utility::ResultRows>> {
     let cat = cx.cat;
-    let (f, p) = analyze_call(cx, fc)?;
-    let r = run_call(ctx, &f, &[])?;
+    // a protocol portal's parameters (CALL p($1) through Parse/Bind)
+    let (types, vals) = ctx.session.call_params.take().unwrap_or_default();
+    let pp = crate::analyze::ParseParams {
+        types: std::cell::RefCell::new(types),
+        variable: false,
+    };
+    let pcx = Cx {
+        params: Some(&pp),
+        warnings: Default::default(),
+        opened: Default::default(),
+        ..*cx
+    };
+    let (f, p) = analyze_call(&pcx, fc)?;
+    let r = run_call(ctx, &f, &vals)?;
     notices.extend(r.1);
     let Some(cols) = out_columns(cat, &p, &f)? else {
         return Ok(None);

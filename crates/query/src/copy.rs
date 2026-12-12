@@ -2992,10 +2992,12 @@ fn copy_to(
         (names, prep, attnums.is_empty(), fq, types)
     } else {
         let q = stmt.query.as_ref().unwrap();
+        // (BeginCopyTo: the COPY statement's place in the string)
+        let (stmt_location, stmt_len) = ctx.session.stmt_span.get();
         let raw = RawStmt {
             stmt: (**q).clone(),
-            stmt_location: 0,
-            stmt_len: 0,
+            stmt_location,
+            stmt_len,
         };
         if matches!(&raw.stmt, Stmt::CreateTableAs(_))
             || crate::tablecmds::select_into(&raw.stmt).is_some()

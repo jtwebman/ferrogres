@@ -43,6 +43,8 @@ pub struct Hooks {
     /// `post_parse_analyze_hook`, `planner_hook` timing and
     /// `ProcessUtility_hook`.
     pub statement: Vec<&'static dyn StatementHook>,
+    /// `shmem_startup_hook` / `on_shmem_exit` of a preloaded library.
+    pub server: Vec<&'static dyn ServerHook>,
     /// `EnableQueryId`: query identifiers are computed under
     /// `compute_query_id = auto` while the library is loaded.
     pub query_id: bool,
@@ -89,6 +91,11 @@ impl Registry {
     /// `post_parse_analyze_hook`, planning and `ProcessUtility_hook`.
     pub fn statement_hook(&mut self, h: &'static dyn StatementHook) {
         self.hooks.statement.push(h);
+    }
+
+    /// Server start and clean shutdown ([`ServerHook`]).
+    pub fn server_hook(&mut self, h: &'static dyn ServerHook) {
+        self.hooks.server.push(h);
     }
 
     /// `EnableQueryId`.
@@ -200,6 +207,26 @@ pub trait StatementHook: Send + Sync {
     /// processing `rows` (see [`UtilityKind::Rows`]). Not called when it
     /// failed.
     fn utility(&self, _cx: &dyn Cx, _s: &Statement, _elapsed: Duration, _rows: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+// --- server lifecycle ---
+
+/// What a library in `shared_preload_libraries` does when the server
+/// starts and stops (`shmem_startup_hook`, `on_shmem_exit`). `cx` has the
+/// server's settings and the shared state ([`Cx::shared_state`]), no
+/// session, user or database; `data_dir` is the data directory (for a
+/// file the library keeps across restarts, as pg_stat_statements.stat).
+/// Errors are logged.
+pub trait ServerHook: Send + Sync {
+    /// Startup, after recovery and before connections are accepted.
+    fn startup(&self, _cx: &dyn Cx, _data_dir: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+    /// A clean shutdown, after the shutdown checkpoint (not after a
+    /// crash).
+    fn shutdown(&self, _cx: &dyn Cx, _data_dir: &std::path::Path) -> Result<()> {
         Ok(())
     }
 }

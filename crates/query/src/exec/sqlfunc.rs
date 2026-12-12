@@ -291,6 +291,9 @@ struct Step {
     /// Checked at each run (`ExecCheckPermissions`).
     perms: crate::aclchk::Perms,
     command: CmdType,
+    /// `queryId` (0: not computed) and the statement's place in the body.
+    query_id: i64,
+    span: (i32, i32),
 }
 
 /// One prepared statement of a body.
@@ -309,6 +312,8 @@ struct Prepared {
     /// Row-level security was considered: the plan is only good for this
     /// user and `row_security` setting (`planUserId`, `hasRowSecurity`).
     rls_env: Option<crate::rowsecurity::RlsEnv>,
+    /// How many times the statement was planned (`num_custom_plans`).
+    plans: u32,
 }
 
 /// What a cached body is for: function, resolved argument types, result
@@ -361,12 +366,28 @@ impl Body {
     /// (`prepare_next_query`).
     fn prepare(&self, i: usize, io: &IoCx) -> Result<Rc<Prepared>> {
         let cached = self.stmts.borrow().get(i).cloned();
+        let mut plans = 0;
         if let Some(p) = cached {
-            if p.rls_env
-                .is_none_or(|e| Some(e) == crate::rowsecurity::RlsEnv::of_env(&io.env))
+            // choose_custom_plan: with arguments, the first five calls plan
+            // the statement again (plan_cache_mode)
+            // ponytail: the new plan is the same generic one (arguments
+            // aren't folded in), only the planning is repeated
+            let custom = p.special.is_none()
+                && !self.params.argtypes.is_empty()
+                && io
+                    .env
+                    .is_some_and(|e| match e.guc.guc().get("plan_cache_mode").as_deref() {
+                        Some("force_custom_plan") => true,
+                        Some("force_generic_plan") => false,
+                        _ => p.plans < 5,
+                    });
+            if !custom
+                && p.rls_env
+                    .is_none_or(|e| Some(e) == crate::rowsecurity::RlsEnv::of_env(&io.env))
             {
                 return Ok(p);
             }
+            plans = p.plans;
             // plan invalidated: replan (and so recheck RLS) from here on
             self.stmts.borrow_mut().truncate(i);
         }
@@ -384,6 +405,7 @@ impl Body {
             warnings: Default::default(),
             opened: Default::default(),
         };
+        let (mut query_id, mut span) = (0, (-1, 0));
         let mut query = match &self.src {
             Source::Text(_, raws) => {
                 let raw = &raws[i];
@@ -420,6 +442,7 @@ impl Body {
                         result: None,
                         special: Some(special),
                         rls_env: None,
+                        plans: 0,
                     });
                     let mut stmts = self.stmts.borrow_mut();
                     if stmts.len() == i {
@@ -427,10 +450,13 @@ impl Body {
                     }
                     return Ok(p);
                 }
-                crate::analyze::analyze(&cx, &raw.stmt).map_err(|mut e| {
+                let q = crate::analyze::analyze(&cx, &raw.stmt).map_err(|mut e| {
                     e.position = None; // internalerrposition: no field for it
                     e
-                })?
+                })?;
+                span = (raw.stmt_location, raw.stmt_len);
+                query_id = crate::modules::analyzed(io, sql, span, &q)?;
+                q
             }
             Source::Stored(qs) => {
                 let mut q = qs[i].clone();
@@ -507,6 +533,8 @@ impl Body {
         let (queries, tag) = crate::rewrite::query_rewrite(cat, io.sp, io.dt, rls, query)?;
         let mut steps = Vec::new();
         let mut has_rls = false;
+        let start = std::time::Instant::now();
+        let nest = io.env.map(|e| e.session.nest());
         for q in queries {
             if q.utility.is_some() {
                 return Err(error!(
@@ -522,14 +550,19 @@ impl Body {
                 perms: crate::aclchk::perms_of(&q),
                 command: q.command_type,
                 query: q,
+                query_id,
+                span,
             });
         }
+        drop(nest);
+        crate::modules::planned(io, sql, span, query_id, start.elapsed())?;
         let p = Rc::new(Prepared {
             steps,
             tag,
             result: result.filter(|_| tag.is_some()),
             special: None,
             rls_env: has_rls.then_some(rls).flatten(),
+            plans: plans + 1,
         });
         // (planning may have run the function itself, constant folding)
         let mut stmts = self.stmts.borrow_mut();
@@ -1203,8 +1236,12 @@ impl SqlFnCall {
                     fresh = true;
                     snap.curcid = cx.xact.command_id(false);
                 }
+                let sql = match &body.src {
+                    Source::Text(t, _) => t.as_str(),
+                    Source::Stored(_) => "",
+                };
                 let r = self
-                    .run_statement(step, cx, &io, &snap, &vals, last && !all)
+                    .run_statement(step, cx, &io, &snap, &vals, last && !all, sql)
                     .map_err(ctx)?;
                 if p.tag == Some(k) {
                     rows = r;
@@ -1241,6 +1278,7 @@ impl SqlFnCall {
 
     /// Run one prepared statement with the arguments as parameters; its
     /// rows (just the first if `first_only`).
+    #[allow(clippy::too_many_arguments)]
     fn run_statement(
         &self,
         p: &Step,
@@ -1249,6 +1287,7 @@ impl SqlFnCall {
         snap: &storage::Snapshot,
         vals: &Row,
         first_only: bool,
+        sql: &str,
     ) -> Result<Vec<Row>> {
         let io = IoCx {
             cat: io.cat,
@@ -1264,8 +1303,24 @@ impl SqlFnCall {
         ecx.xact_snapshot = cx.xact_snapshot;
         ecx.read_only = cx.read_only;
         ecx.ext_params = vals.clone();
-        let rows = if p.command != CmdType::Select {
-            super::modify::run(&ecx, &p.planned.plan)?.1
+        // ExecutorStart_hook .. ExecutorEnd_hook (a copy of the plan, as
+        // in Spi::execute_one)
+        let spi = crate::modules::has_executor_hooks(&ecx.io)
+            .then(|| crate::spi::Spi::from_exec(cx, false))
+            .flatten();
+        let hooked = spi.as_ref().map(|_| {
+            let (q, pl) = (p.query.clone(), p.planned.clone());
+            crate::Prepared::bare(q, pl, sql.into(), p.span, p.query_id)
+        });
+        let watch = match (&spi, &hooked) {
+            (Some(spi), Some(bp)) => {
+                spi.ctx_with(snap, |ctx| crate::modules::executor_start(ctx, bp, vals))?
+            }
+            _ => None,
+        };
+        let nest = cx.io.env.map(|e| e.session.nest());
+        let (n, rows) = if p.command != CmdType::Select {
+            super::modify::run(&ecx, &p.planned.plan)?
         } else {
             let mut node = super::init(&ecx, &p.planned.plan)?;
             let mut rows = Vec::new();
@@ -1278,8 +1333,14 @@ impl SqlFnCall {
             }
             // postquel_end: ExecutorFinish
             ecx.finish()?;
-            rows
+            (rows.len() as u64, rows)
         };
+        drop(nest);
+        if let (Some(w), Some(spi), Some(bp)) = (watch, &spi, &hooked) {
+            spi.ctx_with(snap, |ctx| {
+                crate::modules::executor_end(ctx, bp, vals, w, None, n)
+            })?;
+        }
         cx.notices.borrow_mut().extend(ecx.notices.take());
         Ok(rows)
     }

@@ -692,6 +692,8 @@ fn start(
             log(&e);
         }
     }
+    // shmem_startup_hook of the preloaded libraries
+    server_hooks(&shared, true, &log);
     {
         let shared = shared.clone();
         spawn_session(move || checkpointer(&shared));
@@ -1486,6 +1488,40 @@ impl Drop for LockFile {
 /// then remove the sockets and, last (on drop), the lock file. If a
 /// session didn't end, the lock file stays: the process is gone once we
 /// return, and the next server finds the file stale.
+/// The preloaded libraries' [`ext::hooks::ServerHook`]s: `startup` or
+/// shutdown, with the server's settings and the extensions' shared state.
+fn server_hooks(shared: &Shared, startup: bool, log: &dyn Fn(&PgError)) {
+    let mut g = (*shared.guc()).clone();
+    let libs = guc::split_guc_list(g.str("shared_preload_libraries"), b',').unwrap_or_default();
+    for lib in libs {
+        if query::funccmds::library_loadable(&shared.libraries, &lib) {
+            query::modules::load(&shared.libraries, &mut g, &lib);
+        }
+    }
+    let hooks = query::modules::server_hooks(&shared.libraries, &g);
+    if hooks.is_empty() {
+        return;
+    }
+    let mut session = query::Session::new(0);
+    session.ext_shared = shared.ext_shared.clone();
+    let cx = query::modules::SessionCx {
+        session: &session,
+        guc: &g,
+        role: 0,
+        database: 0,
+    };
+    let dir = shared.cluster().smgr.root().to_path_buf();
+    for h in hooks {
+        let r = match startup {
+            true => h.startup(&cx, &dir),
+            false => h.shutdown(&cx, &dir),
+        };
+        if let Err(e) = ext::host::host_result(r) {
+            log(&e);
+        }
+    }
+}
+
 fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: bool) {
     let log = |e: &PgError| shared.logger.log_as("postmaster", e);
 
@@ -1546,6 +1582,8 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile, fast: boo
     {
         log(&e);
     }
+    // on_shmem_exit of the preloaded libraries
+    server_hooks(shared, false, &log);
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
