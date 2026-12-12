@@ -180,16 +180,24 @@ impl Writer<'_> {
     /// `CatalogTupleInsert`; every column must be named in `vals`.
     pub(crate) fn insert(&self, relid: Oid, vals: Vals) -> Result<(Vec<Attr>, Vec<Option<Datum>>)> {
         let desc = self.snap.tuple_desc(relid);
-        let values: Vec<Option<Datum>> = desc
-            .iter()
-            .map(|a| {
-                let v = vals.iter().find(|v| v.0 == a.name);
-                v.unwrap_or_else(|| panic!("no value for {}.{}", relid, a.name))
-                    .1
-                    .clone()
-            })
+        let values: Option<Vec<Option<Datum>>> = (desc.iter())
+            .map(|a| Some(vals.iter().find(|v| v.0 == a.name)?.1.clone()))
             .collect();
-        assert_eq!(vals.len(), desc.len(), "extra values for catalog {relid}");
+        let Some(values) = values.filter(|_| vals.len() == desc.len()) else {
+            // a caller's bug or a broken catalog snapshot (P1-393): an
+            // internal error like stock's elog(ERROR), logged with the
+            // descriptor
+            let e = error!(
+                sqlstate::INTERNAL_ERROR,
+                "%d values for the %d columns of catalog %u",
+                vals.len(),
+                desc.len(),
+                relid
+            );
+            let names: Vec<&str> = desc.iter().map(|a| a.name.as_str()).collect();
+            eprintln!("{e}: columns {names:?}");
+            return Err(e);
+        };
         if relid == PG_DEPEND || relid == PG_SHDEPEND {
             self.lock_referenced(relid, &desc, &values)?;
         }

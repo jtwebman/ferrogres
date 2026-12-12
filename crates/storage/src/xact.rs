@@ -673,6 +673,66 @@ impl Cluster {
         self.oldest_nonremovable(Some(rel), None)
     }
 
+    /// `GetSnapshotData` for lock owner `owner`, whose top xid is `own`;
+    /// with `register = Some(db)`, its xmin (if it holds none yet) holds
+    /// back the horizons of database `db` (0: all) until the owner's
+    /// transaction ends or [`Self::forget_scan_snapshot`].
+    pub(crate) fn snapshot_for(
+        &self,
+        own: Option<TransactionId>,
+        owner: u64,
+        register: Option<Oid>,
+    ) -> Snapshot {
+        let mut st = self.transam.lock();
+        let xmax = st.next_xid as u32;
+        let (mut xip, mut subxip, mut suboverflowed) = (Vec::new(), Vec::new(), false);
+        for p in st.running.iter().filter(|p| Some(p.xid) != own) {
+            xip.push(p.xid);
+            subxip.extend(&p.subxids);
+            suboverflowed |= p.overflowed;
+        }
+        if suboverflowed {
+            subxip.clear();
+        }
+        // Our own xid counts for xmin (procarray.c does it outside the loop).
+        let xmin = st
+            .running
+            .iter()
+            .map(|p| p.xid)
+            .fold(xmax, |m, x| if xid_precedes(x, m) { x } else { m });
+        if let Some(db) = register
+            && !st.xmins.iter().any(|e| e.0 == owner)
+        {
+            st.xmin_serial += 1;
+            let serial = st.xmin_serial;
+            st.xmins.push((owner, xmin, serial, db));
+            // MultiXactIdSetOldestVisible (lock order: transam, multixact)
+            let m = self.multixact.counters().next;
+            st.visible_mxacts.push((owner, m));
+        }
+        Snapshot {
+            xmin,
+            xmax,
+            xip,
+            subxip,
+            suboverflowed,
+            curcid: 0,
+        }
+    }
+
+    /// A snapshot for a scan outside any transaction ([`Cluster::scan`]:
+    /// catalog loads), registered under a new lock owner so that pruning
+    /// keeps what it sees; [`Self::forget_scan_snapshot`] with that owner.
+    // matches src/backend/utils/time/snapmgr.c GetCatalogSnapshot
+    pub(crate) fn scan_snapshot(&self) -> (Snapshot, u64) {
+        let owner = self.locks.new_owner();
+        (self.snapshot_for(None, owner, Some(0)), owner)
+    }
+
+    pub(crate) fn forget_scan_snapshot(&self, owner: u64) {
+        self.transam.lock().forget_xmin(owner);
+    }
+
     /// `TransactionIdDidCommit` (bootstrap and frozen xids always did).
     pub fn xid_did_commit(&self, xid: TransactionId) -> Result<bool> {
         if xid < FIRST_NORMAL_XID {
@@ -1898,40 +1958,10 @@ impl Transaction {
 
     fn snapshot_data(&self, register: bool) -> Snapshot {
         let own = self.top_xid_if_any();
-        let mut st = self.cluster.transam.lock();
-        let xmax = st.next_xid as u32;
-        let (mut xip, mut subxip, mut suboverflowed) = (Vec::new(), Vec::new(), false);
-        for p in st.running.iter().filter(|p| Some(p.xid) != own) {
-            xip.push(p.xid);
-            subxip.extend(&p.subxids);
-            suboverflowed |= p.overflowed;
-        }
-        if suboverflowed {
-            subxip.clear();
-        }
-        // Our own xid counts for xmin (procarray.c does it outside the loop).
-        let xmin = st
-            .running
-            .iter()
-            .map(|p| p.xid)
-            .fold(xmax, |m, x| if xid_precedes(x, m) { x } else { m });
-        if register && !st.xmins.iter().any(|e| e.0 == self.lock_owner) {
-            st.xmin_serial += 1;
-            let serial = st.xmin_serial;
-            st.xmins
-                .push((self.lock_owner, xmin, serial, self.db.get()));
-            // MultiXactIdSetOldestVisible (lock order: transam, multixact)
-            let m = self.cluster.multixact.counters().next;
-            st.visible_mxacts.push((self.lock_owner, m));
-        }
-        drop(st);
+        let db = register.then(|| self.db.get());
         Snapshot {
-            xmin,
-            xmax,
-            xip,
-            subxip,
-            suboverflowed,
             curcid: self.cid.get(),
+            ..self.cluster.snapshot_for(own, self.lock_owner, db)
         }
     }
 

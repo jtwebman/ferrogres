@@ -452,21 +452,23 @@ pub(crate) fn header_update_xid(t: &HeapTuple, c: &Cluster) -> Result<Transactio
     }
 }
 
-/// Simple visibility: the tuple's inserter committed (hint bits, frozen,
-/// or `pg_xact`) and its xmax is invalid, aborted, or only a locker.
-///
-/// Not MVCC: no snapshot, so this is "the latest committed version", right
-/// for a stopped cluster and for loading catalogs. In-progress and
-/// sub-committed xids count as not committed. Hint bits are read, never
-/// set.
-pub fn visible(t: &HeapTuple, c: &Cluster) -> Result<bool> {
+/// Visibility for a scan outside any transaction ([`Vis::Latest`]): the
+/// tuple's inserter committed (hint bits, frozen, or `pg_xact`) and its
+/// xmax is invalid, aborted, or only a locker, as of `snap`, taken when
+/// the scan started. Not "committed as of each tuple's check": a commit
+/// midway through the scan would show both the old and the new version
+/// of a row it updated (P1-393), or neither. Sub-committed xids count as
+/// not committed. Hint bits are read, never set.
+// matches src/backend/access/heap/heapam_visibility.c HeapTupleSatisfiesMVCC
+// (with no current transaction)
+pub fn visible(t: &HeapTuple, snap: &Snapshot, c: &Cluster) -> Result<bool> {
     let m = t.infomask;
-    let xmin_ok = if m & HEAP_XMIN_COMMITTED != 0 {
-        true // also covers HEAP_XMIN_FROZEN
-    } else if m & HEAP_XMIN_INVALID != 0 {
+    let xmin_ok = if m & HEAP_XMIN_FROZEN == HEAP_XMIN_FROZEN {
+        true
+    } else if m & HEAP_XMIN_INVALID != 0 || snap.xid_in_snapshot(c, t.xmin) {
         false
     } else {
-        c.xid_did_commit(t.xmin)?
+        m & HEAP_XMIN_COMMITTED != 0 || c.xid_did_commit(t.xmin)?
     };
     if !xmin_ok {
         return Ok(false);
@@ -474,10 +476,11 @@ pub fn visible(t: &HeapTuple, c: &Cluster) -> Result<bool> {
     if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m) {
         return Ok(true);
     }
-    if m & HEAP_XMAX_COMMITTED != 0 {
-        return Ok(false);
+    let xmax = update_xid(t, c)?;
+    if snap.xid_in_snapshot(c, xmax) {
+        return Ok(true);
     }
-    Ok(!c.xid_did_commit(update_xid(t, c)?)?)
+    Ok(m & HEAP_XMAX_COMMITTED == 0 && !c.xid_did_commit(xmax)?)
 }
 
 impl HeapTuple {
@@ -981,7 +984,8 @@ pub fn satisfies_toast(t: &HeapTuple) -> bool {
 
 /// Which tuples a scan returns.
 pub enum Vis<'a> {
-    /// [`visible`]: latest committed versions.
+    /// [`visible`]: what had committed when the scan started (a
+    /// snapshot of its own, [`HeapScan::latest`]).
     Latest,
     /// [`satisfies_mvcc`].
     Mvcc(&'a Transaction, Snapshot),
@@ -1076,6 +1080,9 @@ pub struct HeapScan<'a> {
     pinned: Option<crate::BufPin>,
     /// A parallel scan's share of the blocks ([`Self::set_parallel`]).
     parallel: Option<ParallelChunk>,
+    /// [`Vis::Latest`]'s snapshot and the lock owner it is registered
+    /// under ([`Cluster::scan_snapshot`]).
+    latest: Option<(Snapshot, u64)>,
 }
 
 /// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
@@ -1141,10 +1148,14 @@ impl<'a> HeapScan<'a> {
     }
 
     fn with(cluster: crate::ClusterRef<'a>, rel: RelFileLocator, vis: Vis<'a>) -> Result<Self> {
+        // before the length: what it sees committed is in those blocks
+        let latest = matches!(vis, Vis::Latest).then(|| cluster.scan_snapshot());
+        let forget = |o| cluster.forget_scan_snapshot(o);
         let nblocks = cluster
             .buffers
             .lock(&cluster.io)
-            .nblocks(&cluster.smgr, rel, Fork::Main)?;
+            .nblocks(&cluster.smgr, rel, Fork::Main)
+            .inspect_err(|_| latest.iter().for_each(|l| forget(l.1)))?;
         Ok(HeapScan {
             cluster,
             vis,
@@ -1163,6 +1174,7 @@ impl<'a> HeapScan<'a> {
             pin: None,
             pinned: None,
             parallel: None,
+            latest,
         })
     }
 
@@ -1344,7 +1356,10 @@ impl<'a> HeapScan<'a> {
                 continue;
             };
             let ok = match &self.vis {
-                Vis::Latest => visible(&t, &self.cluster)?,
+                Vis::Latest => {
+                    let snap = &self.latest.as_ref().expect("Latest scan snapshot").0;
+                    visible(&t, snap, &self.cluster)?
+                }
                 Vis::Raw => true,
                 Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
                 Vis::Toast => satisfies_toast(&t),
@@ -1370,6 +1385,9 @@ impl Drop for HeapScan<'_> {
     fn drop(&mut self) {
         self.release();
         self.unpin();
+        if let Some((_, owner)) = self.latest.take() {
+            self.cluster.forget_scan_snapshot(owner);
+        }
     }
 }
 
