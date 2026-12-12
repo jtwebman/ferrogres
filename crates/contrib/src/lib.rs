@@ -25,6 +25,8 @@ mod isn;
 mod isn_tables;
 mod lo;
 mod ltree;
+#[cfg(any(test, feature = "testpl"))]
+mod oauth_validator;
 mod pageinspect;
 mod passwordcheck;
 mod pg_buffercache;
@@ -99,6 +101,12 @@ pub const LIBRARIES: &[ext::Library] = &[
     tablefunc::LIBRARY,
     pgoutput::LIBRARY,
     test_decoding::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    oauth_validator::VALIDATOR,
+    #[cfg(any(test, feature = "testpl"))]
+    oauth_validator::FAIL_VALIDATOR,
+    #[cfg(any(test, feature = "testpl"))]
+    oauth_validator::MAGIC_VALIDATOR,
     #[cfg(any(test, feature = "testpl"))]
     regress::LIBRARY,
     #[cfg(any(test, feature = "testpl"))]

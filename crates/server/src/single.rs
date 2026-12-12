@@ -78,7 +78,7 @@ pub fn trust() -> Vec<query::hba::HbaLine> {
         &mut msgs,
     );
     (toks.iter_mut())
-        .filter_map(|t| query::hba::parse_hba_line(t, false, &mut msgs))
+        .filter_map(|t| query::hba::parse_hba_line(t, false, "", &mut msgs))
         .collect()
 }
 

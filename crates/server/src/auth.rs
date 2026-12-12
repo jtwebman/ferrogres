@@ -5,6 +5,8 @@
 // ponytail: no SASLprep of the password (same as CREATE ROLE's hashing,
 // crypt.rs).
 
+mod oauth;
+
 use crate::Shared;
 use crate::session::Conn;
 use catalog::CatalogSnapshot;
@@ -48,6 +50,8 @@ fn shared_log(shared: &Shared, m: PgError) {
 pub struct Port<'a> {
     /// `None`: a Unix socket.
     pub client: Option<SocketAddr>,
+    /// The local address the client connected to (TCP only).
+    pub server: Option<SocketAddr>,
     pub fd: i32,
     pub user: &'a str,
     pub database: &'a str,
@@ -84,6 +88,9 @@ enum Status {
     Error(Option<String>),
     /// The client went away; end without a word.
     Eof,
+    /// The client gave up after OAuth discovery: FATAL to the client only
+    /// (`FATAL_CLIENT_ONLY`).
+    Abandoned,
     /// A protocol error (an ERROR before the session exists is FATAL).
     Fatal(Box<PgError>),
 }
@@ -258,8 +265,9 @@ pub fn client_authentication<S: Read + Write>(
         Method::Peer => a.peer(cat, &is_member),
         Method::Password => a.password(cat),
         Method::Md5 | Method::Scram => a.challenge(cat),
-        // ponytail: no ident (RFC 1413) client (P9-16).
-        Method::Ident | Method::OAuth | Method::ImplicitReject => Status::Error(None),
+        Method::Ident => a.ident(&is_member),
+        Method::OAuth => a.oauth(&is_member),
+        Method::ImplicitReject => Status::Error(None),
     };
     if matches!(status, Status::Ok) && hba.clientcert == Some(true) {
         status = a.cert_auth(&is_member);
@@ -272,7 +280,11 @@ pub fn client_authentication<S: Read + Write>(
             return None;
         }
         Status::Error(detail) => {
-            a.failed(detail);
+            a.failed(detail, false);
+            return None;
+        }
+        Status::Abandoned => {
+            a.failed(None, true);
             return None;
         }
     }
@@ -298,7 +310,7 @@ impl<S: Read + Write> Auth<'_, S> {
 
     /// `auth_failed`: the FATAL goes to the client; the log also gets the
     /// detail and the matched line.
-    fn failed(&mut self, detail: Option<String>) {
+    fn failed(&mut self, detail: Option<String>, client_only: bool) {
         let user = self.port.user;
         let mut e = match self.hba.method {
             Method::Peer => report!(
@@ -353,7 +365,9 @@ impl<S: Read + Write> Auth<'_, S> {
             None => matched,
         };
         // errdetail_log: the log only
-        self.c.log.log(&e.clone().detail("%s", args![detail]));
+        if !client_only {
+            self.c.log.log(&e.clone().detail("%s", args![detail]));
+        }
         e.severity = Severity::Fatal;
         if self.c.proto >> 16 < 3 {
             wire::encode_error_v2(&e, &mut self.c.out);
@@ -795,6 +809,37 @@ impl<S: Read + Write> Auth<'_, S> {
         Status::Error(None)
     }
 
+    /// `ident_inet`: asks the client host's Ident server (RFC 1413) who
+    /// owns the connection, then checks the usermap.
+    fn ident(&mut self, is_member: &dyn Fn(&str) -> bool) -> Status {
+        let (Some(remote), Some(local)) = (self.port.client, self.port.server) else {
+            return Status::Error(None);
+        };
+        let timeout = std::time::Duration::from_secs(
+            self.shared.guc().int("authentication_timeout").max(1) as u64,
+        );
+        let name = match ident_query(remote, local, IDENT_PORT, timeout) {
+            Ok(n) => n,
+            Err(e) => {
+                self.log_line(e);
+                return Status::Error(None);
+            }
+        };
+        self.set_authn_id(&name);
+        let mut msgs = Vec::new();
+        let ok = query::hba::check_usermap(
+            &self.shared.ident(),
+            self.hba.usermap.as_deref(),
+            self.port.user,
+            &name,
+            false,
+            is_member,
+            &mut msgs,
+        );
+        msgs.iter().for_each(|m| self.c.log.log(m));
+        if ok { Status::Ok } else { Status::Error(None) }
+    }
+
     /// `auth_peer`.
     fn peer(&mut self, _cat: &CatalogSnapshot, is_member: &dyn Fn(&str) -> bool) -> Status {
         let uid = match crate::peer::peer_uid(self.port.fd) {
@@ -845,6 +890,86 @@ impl<S: Read + Write> Auth<'_, S> {
         msgs.iter().for_each(|m| self.c.log.log(m));
         if ok { Status::Ok } else { Status::Error(None) }
     }
+}
+
+const IDENT_PORT: u16 = 113;
+const IDENT_USERNAME_MAX: usize = 512;
+
+/// The Ident exchange of `ident_inet` with the server on `port` of the
+/// client's host: the user name, or the LOG line saying why not.
+// ponytail: no bind() to `local` first (std has no bind-then-connect); the
+// kernel picks the source address, the same one unless the server listens
+// on an IP alias.
+fn ident_query(
+    remote: SocketAddr,
+    local: SocketAddr,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<String, PgError> {
+    let addr = remote.ip().to_string();
+    let port_s = port.to_string();
+    let err = |id: &'static str, e: std::io::Error| {
+        PgError::new(
+            Severity::Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            id,
+            args![addr.as_str(), port_s.as_str(), strerror(&e)],
+        )
+    };
+    let mut s = std::net::TcpStream::connect_timeout(&SocketAddr::new(remote.ip(), port), timeout)
+        .map_err(|e| {
+            err(
+                "could not connect to Ident server at address \"%s\", port %s: %m",
+                e,
+            )
+        })?;
+    let _ = s.set_read_timeout(Some(timeout));
+    s.write_all(format!("{},{}\r\n", remote.port(), local.port()).as_bytes())
+        .map_err(|e| {
+            err(
+                "could not send query to Ident server at address \"%s\", port %s: %m",
+                e,
+            )
+        })?;
+    // one recv, as upstream
+    let mut buf = vec![0u8; 80 + IDENT_USERNAME_MAX - 1];
+    let n = s.read(&mut buf).map_err(|e| {
+        err(
+            "could not receive response from Ident server at address \"%s\", port %s: %m",
+            e,
+        )
+    })?;
+    let resp = String::from_utf8_lossy(&buf[..n]).into_owned();
+    interpret_ident_response(&resp).ok_or_else(|| {
+        report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "invalidly formatted response from Ident server: \"%s\"",
+            resp
+        )
+    })
+}
+
+/// `interpret_ident_response`: the user name of a `port , port : USERID :
+/// os : name\r\n` answer.
+fn interpret_ident_response(r: &str) -> Option<String> {
+    let r = r.split('\0').next().unwrap_or("");
+    if r.len() < 2 || r.as_bytes()[r.len() - 2] != b'\r' {
+        return None;
+    }
+    let line = &r[..r.find('\r')?];
+    let ws = |c: char| c == ' ' || c == '\t';
+    let (_, rest) = line.split_once(':')?;
+    let rest = rest.trim_start_matches(ws);
+    let end = rest.find(|c: char| c == ':' || ws(c)).unwrap_or(rest.len());
+    // response_type[80]
+    if &rest[..end.min(79)] != "USERID" || end > 79 {
+        return None;
+    }
+    let rest = rest[end..].trim_start_matches(ws).strip_prefix(':')?;
+    let (_os, name) = rest.split_once(':')?;
+    let name = name.trim_start_matches(ws);
+    Some(name.chars().take(IDENT_USERNAME_MAX).collect())
 }
 
 pub(crate) fn strerror(e: &std::io::Error) -> String {
@@ -1139,6 +1264,11 @@ pub fn classical_hba_items(lines: &[HbaLine]) -> Vec<String> {
                 "password authentication without TLS in \"{}\" line {}",
                 h.file, h.line
             )),
+            // a bearer token is a credential in the clear like a password
+            Method::OAuth if h.conntype != ConnType::HostSsl => Some(format!(
+                "OAuth bearer tokens without TLS in \"{}\" line {}",
+                h.file, h.line
+            )),
             _ => None,
         })
         .collect()
@@ -1147,6 +1277,43 @@ pub fn classical_hba_items(lines: &[HbaLine]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ident_inet` against a fake Ident server: the query names the two
+    /// ports, the answer parses like `interpret_ident_response`.
+    #[test]
+    fn ident_exchange() {
+        assert_eq!(
+            interpret_ident_response("6193, 23 : USERID : UNIX : stjohns\r\n").as_deref(),
+            Some("stjohns")
+        );
+        assert_eq!(interpret_ident_response("1,2:USERID:UNIX:x\n"), None);
+        assert_eq!(interpret_ident_response("1,2 : ERROR : NO-USER\r\n"), None);
+        assert_eq!(interpret_ident_response("1,2 : USERID\r\n"), None);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut q = [0u8; 80];
+            let n = s.read(&mut q).unwrap();
+            s.write_all(b"40000 , 5432 : USERID : UNIX :  bob\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&q[..n]).into_owned()
+        });
+        let remote: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:5432".parse().unwrap();
+        let d = std::time::Duration::from_secs(5);
+        assert_eq!(ident_query(remote, local, port, d).unwrap(), "bob");
+        assert_eq!(t.join().unwrap(), "40000,5432\r\n");
+        // nobody listening
+        let e = ident_query(remote, local, port, d).unwrap_err();
+        assert!(
+            e.message
+                .render()
+                .contains("could not connect to Ident server at address \"127.0.0.1\""),
+            "{}",
+            e.message.render()
+        );
+    }
 
     /// RFC 7677's exchange, server side.
     #[test]

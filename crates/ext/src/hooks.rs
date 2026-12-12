@@ -48,6 +48,8 @@ pub struct Hooks {
     /// `EnableQueryId`: query identifiers are computed under
     /// `compute_query_id = auto` while the library is loaded.
     pub query_id: bool,
+    /// Its OAuth validator (`_PG_oauth_validator_module_init`).
+    pub oauth_validator: Option<&'static dyn OAuthValidator>,
     /// Libraries loaded first (`_PG_init`'s `load_external_function`).
     pub requires: Vec<&'static str>,
     /// Its type input functions raise ordinary errors (they don't use
@@ -106,6 +108,11 @@ impl Registry {
     /// `check_password_hook`.
     pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
         self.hooks.password_check.push(h);
+    }
+
+    /// The library is an OAuth validator module (`oauth_validator_libraries`).
+    pub fn oauth_validator(&mut self, v: &'static dyn OAuthValidator) {
+        self.hooks.oauth_validator = Some(v);
     }
 
     /// This library's input functions can't report soft errors
@@ -255,6 +262,69 @@ pub trait PasswordCheckHook: Sync {
         password_type: PasswordType,
         valid_until: Option<i64>,
     ) -> Result<()>;
+}
+
+// --- OAuth validators ---
+
+/// `PG_OAUTH_VALIDATOR_MAGIC`.
+pub const PG_OAUTH_VALIDATOR_MAGIC: u32 = 0x2025_0220;
+
+/// `ValidatorModuleResult`.
+#[derive(Clone, Debug, Default)]
+pub struct OAuthValidatorResult {
+    /// The token carries enough rights for the bearer to connect.
+    pub authorized: bool,
+    /// The identity (SYSTEM_USER) for the usermap; set it even when not
+    /// authorized, for the log.
+    pub authn_id: Option<String>,
+    /// Why validation failed, for the server log only.
+    pub error_detail: Option<String>,
+}
+
+/// What a validator sees of the connection being authenticated
+/// (`ValidatorModuleState` and the server calls around it).
+pub trait OAuthValidatorState {
+    /// `sversion`: the server's `PG_VERSION_NUM`.
+    fn sversion(&self) -> i32;
+    /// `RegisterOAuthHBAOptions` (during [`OAuthValidator::startup`]): the
+    /// `validator.NAME` options of pg_hba.conf this module understands.
+    fn register_hba_options(&mut self, names: &[&str]);
+    /// `GetOAuthHBAOption`: the line's `validator.NAME` (the last one);
+    /// `None` during startup.
+    fn hba_option(&self, name: &str) -> Option<String>;
+    /// The line's `issuer` and `scope`.
+    fn issuer(&self) -> &str;
+    fn scope(&self) -> &str;
+    /// The current value of a parameter (the module's own, defined with
+    /// [`Registry::guc`], read as set in the configuration files).
+    fn guc(&self, name: &str) -> Option<String>;
+    /// `elog(LOG, "%s", msg)`.
+    fn log(&self, msg: &str);
+}
+
+/// `OAuthValidatorCallbacks`: an OAuth validator module, loaded when an
+/// `oauth` pg_hba.conf line names it (or it is the only library in
+/// `oauth_validator_libraries`). An error fails the connection (FATAL).
+pub trait OAuthValidator: Sync {
+    /// `magic`: [`PG_OAUTH_VALIDATOR_MAGIC`] (the ABI the module expects).
+    fn magic(&self) -> u32 {
+        PG_OAUTH_VALIDATOR_MAGIC
+    }
+    /// `startup_cb`, once per connection before validating.
+    fn startup(&self, _state: &mut dyn OAuthValidatorState) -> Result<()> {
+        Ok(())
+    }
+    /// `shutdown_cb`, when the connection's authentication is over.
+    fn shutdown(&self, _state: &dyn OAuthValidatorState) {}
+    /// `validate_cb` for bearer `token` and `role`: fill `res`; `Ok(false)`
+    /// is an internal error of the module.
+    fn validate(
+        &self,
+        state: &dyn OAuthValidatorState,
+        token: &str,
+        role: &str,
+        res: &mut OAuthValidatorResult,
+    ) -> Result<bool>;
 }
 
 // --- transaction events ---

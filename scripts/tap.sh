@@ -56,8 +56,8 @@ root, intro, tmpi, inst, out, only, tmo = sys.argv[1:7] + [int(sys.argv[7])]
 only = re.compile(only)
 tests = [t for t in json.load(open(intro)) if t["protocol"] == "tap"
          and "testwrap" in t["cmd"][1] and "--" in t["cmd"] and t["cmd"][t["cmd"].index("--") + 1].endswith("perl")]
-# external services / not shipped: ldap, kerberos, oauth, selinux, ecpg (C preprocessor)
-skip = re.compile(r"^(ldap|kerberos|oauth_validator|ldap_password_func|libpq-oauth|sepgsql|ecpg)/")
+# external services / not shipped: ldap, kerberos, libpq-oauth (client side), selinux, ecpg (C preprocessor)
+skip = re.compile(r"^(ldap|kerberos|ldap_password_func|libpq-oauth|sepgsql|ecpg)/")
 tests = [t for t in tests if not skip.match(t["name"]) and only.search(t["name"])]
 pat = re.compile(r"(FATAL|ERROR|error:|died|Bail out|Can't locate|could not|unrecognized|syntax|not supported|timed out|Failed test)", re.I)
 

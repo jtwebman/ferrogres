@@ -22005,6 +22005,62 @@ fn hba_auth_methods() {
     assert!(flog.contains("Connection matched file"), "{flog}");
 }
 
+/// P9-16: `oauth` pg_hba.conf lines as stock parses them
+/// (pg_hba_file_rules options and errors): issuer/scope required, the
+/// validator from oauth_validator_libraries, `validator.*` names,
+/// map vs delegate_ident_mapping.
+#[test]
+fn hba_oauth_lines() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&mut stock, &mut ours] {
+        let data = s.dir.join("data");
+        std::fs::write(
+            data.join("pg_hba.conf"),
+            "local all postgres trust\n\
+             local all a oauth issuer=https://x scope=\"openid pg\"\n\
+             local all b oauth issuer=https://x scope=s validator=v2 delegate_ident_mapping=1 validator.authn_id=x\n\
+             local all c oauth issuer=https://x\n\
+             local all d oauth scope=s\n\
+             local all e oauth issuer=https://x scope=s validator=nope\n\
+             local all f oauth issuer=https://x scope=s map=m delegate_ident_mapping=1\n\
+             local all g oauth issuer=https://x scope=s validator.bad!name=1\n\
+             local all h trust issuer=https://x\n",
+        )
+        .unwrap();
+        let mut out = String::new();
+        let show = |s: &Server| s.psql(&["-At", "-c", "show oauth_validator_libraries"]);
+        for libs in ["v1", "v1,v2", "   "] {
+            let before = show(s);
+            s.psql(&[
+                "-c",
+                &format!("alter system set oauth_validator_libraries = '{libs}'"),
+                "-c",
+                "select pg_reload_conf()",
+            ]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while show(s) == before {
+                assert!(Instant::now() < deadline, "reload did not happen");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            out += &s.psql(&[
+                "-At",
+                "-c",
+                "show oauth_validator_libraries",
+                "-c",
+                "select line_number, auth_method, options, error from pg_hba_file_rules",
+            ]);
+        }
+        outs.push(out);
+    }
+    assert!(outs[0].contains("validator=v1"), "{}", outs[0]);
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+}
+
 /// P9-3: copies the test certificates (crates/server/tests/certs) into
 /// `s`'s data folder (keys 0600, git doesn't keep modes) and appends `conf`
 /// to its postgresql.conf.
@@ -22250,6 +22306,83 @@ fn ssl_tls_connections() {
         "select ssl from pg_stat_ssl where pid = pg_backend_pid()",
     );
     assert_eq!(o, "t\n");
+    stop(&bin, &mut s);
+}
+
+/// P9-16: `cert` with `clientname=DN` through a pg_ident map;
+/// `clientcert=verify-full` on a trust line whose user isn't the CN; an
+/// `ident` line whose client host has no Ident server (stock's messages).
+#[test]
+fn ssl_cert_dn_map_and_ident() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create role dnuser login; create role vfuser login; create role ssltestuser login; \
+         create role identuser login",
+    ]);
+    assert!(out.contains("CREATE ROLE"), "{out}");
+    stop(&bin, &mut s);
+    ssl_setup(
+        &s,
+        "ssl_ca_file = 'ca.crt'\nlog_connections = authentication\n",
+    );
+    let data = s.dir.join("data");
+    std::fs::write(
+        data.join("pg_hba.conf"),
+        "local all all trust\n\
+         hostssl all dnuser 127.0.0.1/32 cert clientname=DN map=dn\n\
+         hostssl all vfuser,ssltestuser 127.0.0.1/32 trust clientcert=verify-full\n\
+         hostnossl all identuser 127.0.0.1/32 ident\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("pg_ident.conf"),
+        "dn \"O=Ferrogres,CN=ssltestuser\" dnuser\n",
+    )
+    .unwrap();
+    let log = start_tcp(&mut s, false);
+    let client = format!(
+        "sslmode=require sslcert={0}/client.crt sslkey={0}/client.key",
+        data.display()
+    );
+    let o = psql_tcp(
+        &s,
+        &format!("user=dnuser {client}"),
+        None,
+        "select system_user, client_dn from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(
+        o,
+        "cert:O=Ferrogres,CN=ssltestuser|/CN=ssltestuser/O=Ferrogres\n"
+    );
+    // verify-full: the CN must be the user
+    let o = psql_tcp(&s, &format!("user=ssltestuser {client}"), None, "select 1");
+    assert_eq!(o, "1\n");
+    let o = psql_tcp(&s, &format!("user=vfuser {client}"), None, "select 1");
+    assert!(
+        o.contains("FATAL:  \"trust\" authentication failed for user \"vfuser\""),
+        "{o}"
+    );
+    let t = wait_log(&log, "CN mismatch", 10);
+    assert!(
+        t.contains("LOG:  certificate validation (clientcert=verify-full) failed for user \"vfuser\": CN mismatch"),
+        "{t}"
+    );
+    // ident: nothing answers on the client's port 113
+    let o = psql_tcp(&s, "user=identuser sslmode=disable", None, "select 1");
+    assert!(
+        o.contains("FATAL:  Ident authentication failed for user \"identuser\""),
+        "{o}"
+    );
+    let t = wait_log(&log, "Ident server", 10);
+    assert!(
+        t.contains("LOG:  could not connect to Ident server at address \"127.0.0.1\", port 113: Connection refused"),
+        "{t}"
+    );
     stop(&bin, &mut s);
 }
 

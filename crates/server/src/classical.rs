@@ -56,7 +56,12 @@ fn md5_roles(_: &Guc, cat: Option<&CatalogSnapshot>) -> Vec<String> {
 /// (BACKLOG Q11). A file that doesn't parse lists nothing: loading it
 /// fails anyway.
 fn hba_lines(g: &Guc, _: Option<&CatalogSnapshot>) -> Vec<String> {
-    let lines = query::hba::load_hba(g.str("hba_file"), g.bool("ssl"), &mut Vec::new());
+    let lines = query::hba::load_hba(
+        g.str("hba_file"),
+        g.bool("ssl"),
+        g.str("oauth_validator_libraries"),
+        &mut Vec::new(),
+    );
     lines.map_or(vec![], |l| crate::auth::classical_hba_items(&l))
 }
 

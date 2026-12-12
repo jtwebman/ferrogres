@@ -425,6 +425,15 @@ pub struct HbaLine {
     pub clientcert: Option<bool>,
     /// `clientname=DN` (else the certificate's CN is compared).
     pub clientname_dn: bool,
+    /// oauth: `issuer`, `scope`, `validator` (filled in from
+    /// oauth_validator_libraries when that names one library).
+    pub oauth_issuer: Option<String>,
+    pub oauth_scope: Option<String>,
+    pub oauth_validator: Option<String>,
+    /// oauth: `validator.NAME=value` options, without the prefix.
+    pub oauth_opts: Vec<(String, String)>,
+    /// oauth: `delegate_ident_mapping=1`.
+    pub oauth_skip_usermap: bool,
 }
 
 /// A parsed pg_ident.conf line (`IdentLine`).
@@ -500,11 +509,55 @@ const OTHER_OPTIONS: &[(&str, &str)] = &[
     ("include_realm", "gssapi and sspi"),
     ("compat_realm", "sspi"),
     ("upn_username", "sspi"),
-    ("issuer", "oauth"),
-    ("scope", "oauth"),
-    ("validator", "oauth"),
-    ("delegate_ident_mapping", "oauth"),
 ];
+
+/// `valid_oauth_hba_option_name`.
+pub fn valid_oauth_option_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `check_oauth_validator`: the line's validator must be allowed by
+/// oauth_validator_libraries (`libs`); with one library and no
+/// `validator`, that one. The error, for the log and `err_msg`.
+pub fn check_oauth_validator(h: &mut HbaLine, libs: &str) -> Result<(), PgError> {
+    let cfe = |id: &'static str, a: Vec<Arg>| log_err(sqlstate::CONFIG_FILE_ERROR, id, a);
+    let list_err = || {
+        cfe(
+            "invalid list syntax in parameter \"%s\"",
+            args!["oauth_validator_libraries"],
+        )
+    };
+    let Some(list) = guc::split_guc_list(libs, b',') else {
+        return Err(list_err());
+    };
+    if list.is_empty() {
+        return Err(cfe(
+            "parameter \"%s\" must be set for authentication method \"%s\"",
+            args!["oauth_validator_libraries", "oauth"],
+        ));
+    }
+    if list.iter().any(|l| l.is_empty()) {
+        return Err(list_err());
+    }
+    match &h.oauth_validator {
+        None if list.len() == 1 => {
+            h.oauth_validator = Some(list[0].clone());
+            Ok(())
+        }
+        None => Err(cfe(
+            "authentication method \"oauth\" requires option \"validator\" to be set when \"%s\" contains multiple options",
+            args!["oauth_validator_libraries"],
+        )),
+        Some(v) if list.contains(v) => Ok(()),
+        Some(v) => Err(log_err(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "validator \"%s\" is not permitted by \"%s\"",
+            args![v.as_str(), "oauth_validator_libraries"],
+        )),
+    }
+}
 
 /// `parse_hba_auth_opt`.
 fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> Result<(), String> {
@@ -529,6 +582,34 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
                 )));
             }
             h.usermap = Some(val.to_string());
+        }
+        "issuer" | "scope" | "validator" | "delegate_ident_mapping" => {
+            if h.method != Method::OAuth {
+                return Err(fail(invalid(name, "oauth")));
+            }
+            let v = Some(val.to_string());
+            match name {
+                "issuer" => h.oauth_issuer = v,
+                "scope" => h.oauth_scope = v,
+                "validator" => h.oauth_validator = v,
+                _ => h.oauth_skip_usermap = val == "1",
+            }
+        }
+        _ if name.starts_with("validator.") => {
+            if h.method != Method::OAuth {
+                return Err(fail(invalid(name, "oauth")));
+            }
+            let key = &name["validator.".len()..];
+            if !valid_oauth_option_name(key) {
+                // logged; upstream sets no err_msg here (the view shows none)
+                fail(log_err(
+                    sqlstate::CONFIG_FILE_ERROR,
+                    "invalid OAuth validator option name: \"%s\"",
+                    args![name],
+                ));
+                return Err(String::new());
+            }
+            h.oauth_opts.push((key.to_string(), val.to_string()));
         }
         "clientcert" | "clientname" => {
             if h.conntype != ConnType::HostSsl {
@@ -580,9 +661,7 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
             }
         }
         _ => {
-            let other = OTHER_OPTIONS
-                .iter()
-                .find(|(n, _)| *n == name || (name.starts_with("validator.") && *n == "validator"));
+            let other = OTHER_OPTIONS.iter().find(|(n, _)| *n == name);
             return Err(fail(match other {
                 Some((_, methods)) => invalid(name, methods),
                 None => log_err(
@@ -599,8 +678,14 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
 /// `parse_hba_line`. On an error, `tl.err` is set (and logged); a line can
 /// come back parsed with `tl.err` set (a `hostssl` line that can't match).
 /// `ssl`: the `ssl` setting (`EnableSSL`).
-pub fn parse_hba_line(tl: &mut TokLine, ssl: bool, log: &mut Vec<PgError>) -> Option<HbaLine> {
-    let r = parse_hba_line_inner(tl, ssl, log);
+/// `oauth_libs`: the `oauth_validator_libraries` setting.
+pub fn parse_hba_line(
+    tl: &mut TokLine,
+    ssl: bool,
+    oauth_libs: &str,
+    log: &mut Vec<PgError>,
+) -> Option<HbaLine> {
+    let r = parse_hba_line_inner(tl, ssl, oauth_libs, log);
     match r {
         Ok(h) => h,
         Err(e) => {
@@ -613,6 +698,7 @@ pub fn parse_hba_line(tl: &mut TokLine, ssl: bool, log: &mut Vec<PgError>) -> Op
 fn parse_hba_line_inner(
     tl: &mut TokLine,
     ssl: bool,
+    oauth_libs: &str,
     log: &mut Vec<PgError>,
 ) -> Result<Option<HbaLine>, String> {
     let (file, line) = (tl.file.clone(), tl.line);
@@ -806,6 +892,11 @@ fn parse_hba_line_inner(
         usermap: None,
         clientcert: None,
         clientname_dn: false,
+        oauth_issuer: None,
+        oauth_scope: None,
+        oauth_validator: None,
+        oauth_opts: Vec::new(),
+        oauth_skip_usermap: false,
     };
     for tokens in fields {
         for t in tokens {
@@ -828,16 +919,29 @@ fn parse_hba_line_inner(
         h.clientcert = Some(true);
     }
     if method == Method::OAuth {
-        // ponytail: OAuth (P9-16): the scope/issuer checks come first upstream.
-        return Err(conf_err(
-            log,
-            &tl.file,
-            tl.line,
+        let missing = |arg: &str| {
             cfe(
                 "authentication method \"%s\" requires argument \"%s\" to be set",
-                args!["oauth", "scope"],
-            ),
-        ));
+                args!["oauth", arg],
+            )
+        };
+        let e = if h.oauth_scope.is_none() {
+            Some(missing("scope"))
+        } else if h.oauth_issuer.is_none() {
+            Some(missing("issuer"))
+        } else if let Err(e) = check_oauth_validator(&mut h, oauth_libs) {
+            Some(e)
+        } else if h.oauth_skip_usermap && h.usermap.is_some() {
+            Some(cfe(
+                "%s cannot be used in combination with %s",
+                args!["map", "delegate_ident_mapping"],
+            ))
+        } else {
+            None
+        };
+        if let Some(e) = e {
+            return Err(conf_err(log, &tl.file, tl.line, e));
+        }
     }
     if let Some(e) = line_err.take() {
         tl.err = Some(e);
@@ -894,7 +998,12 @@ fn open_top_failed(path: &str, e: &std::io::Error) -> PgError {
 }
 
 /// `load_hba`: `None` if the file has errors (logged) or no entries.
-pub fn load_hba(path: &str, ssl: bool, log: &mut Vec<PgError>) -> Option<Vec<HbaLine>> {
+pub fn load_hba(
+    path: &str,
+    ssl: bool,
+    oauth_libs: &str,
+    log: &mut Vec<PgError>,
+) -> Option<Vec<HbaLine>> {
     let lines = match tokenize_top(path, log) {
         Ok(l) => l,
         Err(e) => {
@@ -909,7 +1018,7 @@ pub fn load_hba(path: &str, ssl: bool, log: &mut Vec<PgError>) -> Option<Vec<Hba
             ok = false;
             continue;
         }
-        match parse_hba_line(&mut tl, ssl, log) {
+        match parse_hba_line(&mut tl, ssl, oauth_libs, log) {
             Some(h) => out.push(h),
             None => ok = false,
         }
@@ -1133,6 +1242,20 @@ impl HbaLine {
                 if full { "verify-full" } else { "verify-ca" }
             ));
         }
+        if self.method == Method::OAuth {
+            for (k, v) in [
+                ("issuer", &self.oauth_issuer),
+                ("scope", &self.oauth_scope),
+                ("validator", &self.oauth_validator),
+            ] {
+                if let Some(v) = v {
+                    o.push(format!("{k}={v}"));
+                }
+            }
+            if self.oauth_skip_usermap {
+                o.push("delegate_ident_mapping=true".into());
+            }
+        }
         o
     }
 }
@@ -1142,7 +1265,7 @@ impl HbaLine {
 pub type HbaRow = (Option<i32>, String, i32, Option<HbaLine>, Option<String>);
 
 /// `fill_hba_view`: every line of the hba file, freshly read.
-pub fn hba_file_rules(path: &str, ssl: bool) -> Result<Vec<HbaRow>, PgError> {
+pub fn hba_file_rules(path: &str, ssl: bool, oauth_libs: &str) -> Result<Vec<HbaRow>, PgError> {
     let mut log = Vec::new();
     let lines = tokenize_top(path, &mut log).map_err(|e| {
         let mut e = open_top_failed(path, &e);
@@ -1154,7 +1277,7 @@ pub fn hba_file_rules(path: &str, ssl: bool) -> Result<Vec<HbaRow>, PgError> {
         .into_iter()
         .map(|mut tl| {
             let h = if tl.err.is_none() {
-                parse_hba_line(&mut tl, ssl, &mut log)
+                parse_hba_line(&mut tl, ssl, oauth_libs, &mut log)
             } else {
                 None
             };
@@ -1241,7 +1364,7 @@ mod tests {
         let mut l = lines("local all all reject\nlocal replication all trust\n");
         let h: Vec<HbaLine> = l
             .iter_mut()
-            .filter_map(|t| parse_hba_line(t, false, &mut log))
+            .filter_map(|t| parse_hba_line(t, false, "", &mut log))
             .collect();
         let no = |_: &str| false;
         let m = |db| check_hba(&h, None, false, db, "u", &no).map(|x| x.method);
@@ -1259,7 +1382,7 @@ mod tests {
         );
         let h: Vec<HbaLine> = l
             .iter_mut()
-            .filter_map(|t| parse_hba_line(t, false, &mut log))
+            .filter_map(|t| parse_hba_line(t, false, "", &mut log))
             .collect();
         assert_eq!(h.len(), 4);
         assert_eq!(
