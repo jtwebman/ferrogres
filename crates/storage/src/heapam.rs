@@ -535,8 +535,10 @@ pub enum ReplIdent {
     Nothing,
     /// `FULL`: the whole old row.
     Full,
-    /// `DEFAULT` / `USING INDEX`: these columns (0-based) of the old row.
-    Key(Vec<usize>),
+    /// `DEFAULT` / `USING INDEX`: these columns (0-based) of the old row,
+    /// with their `attmissingval` (a row stored before the column was
+    /// added has it: heap_deform_tuple's getmissingattr).
+    Key(Vec<(usize, Option<Datum>)>),
 }
 
 const XLOG_HEAP2_NEW_CID: u8 = 0x70;
@@ -552,6 +554,7 @@ const XLH_UPDATE_CONTAINS_OLD_KEY: u8 = 1 << 3;
 const XLH_UPDATE_CONTAINS_NEW_TUPLE: u8 = 1 << 4;
 const XLH_DELETE_CONTAINS_OLD_TUPLE: u8 = 1 << 1;
 const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
+const XLH_DELETE_NO_LOGICAL: u8 = 1 << 5;
 
 /// What logical decoding needs logged for writes to `rel`:
 /// `RelationIsLogicallyLogged` (`Some(false)`: the new rows' data, old
@@ -562,8 +565,12 @@ const XLH_DELETE_CONTAINS_OLD_KEY: u8 = 1 << 2;
 // FirstNormalObjectId (no relation here, only its locator): a catalog
 // rewritten into a new file (VACUUM FULL pg_class) isn't seen as one, and
 // user_catalog_table isn't supported.
-fn logical(c: &Cluster, rel: RelFileLocator) -> Option<bool> {
-    (rel.backend.is_none() && c.slots.logical_info_active()).then(|| c.is_catalog_file(rel))
+/// `None` too for writes the transaction marked not for decoding
+/// ([`Transaction::set_no_logical`]).
+fn logical(x: &Transaction, rel: RelFileLocator) -> Option<bool> {
+    let c = x.cluster();
+    (rel.backend.is_none() && c.slots.logical_info_active() && !x.no_logical(rel))
+        .then(|| c.is_catalog_file(rel))
 }
 
 /// `log_heap_new_cid`: the command ids of catalog tuple `t` (header as now
@@ -629,8 +636,16 @@ fn replica_identity(
         ReplIdent::Full if old.infomask & HEAP_HASEXTERNAL == 0 => old.data.clone(),
         ReplIdent::Full => heap::form_tuple(desc, &deform()?.0)?,
         ReplIdent::Key(cols) if cols.is_empty() => return Ok(None),
-        ReplIdent::Key(cols) => {
+        ReplIdent::Key(key) => {
             let (mut v, external) = deform()?;
+            for (i, m) in key {
+                if *i >= old.natts()
+                    && let Some(d) = v.get_mut(*i)
+                {
+                    *d = m.clone();
+                }
+            }
+            let cols: Vec<usize> = key.iter().map(|k| k.0).collect();
             // (an out-of-line key is logged even unchanged: id_has_external)
             if let Some(new) = changed
                 && !cols.iter().any(|&i| external.get(i) == Some(&true))
@@ -676,7 +691,7 @@ fn log_insert(
 ) -> Result<()> {
     let c = x.cluster();
     let (mut info, mut flags) = (XLOG_HEAP_INSERT, xlog::REGBUF_STANDARD);
-    let logical = logical(c, rel);
+    let logical = logical(x, rel);
     if logical == Some(true) {
         let mut h = HeapTuple::parse(t.to_vec(), at.tid, 0)?;
         h.infomask |= HEAP_XMAX_INVALID;
@@ -897,7 +912,7 @@ fn log_multi_insert_frozen(
     const XLOG_HEAP2_MULTI_INSERT: u8 = 0x50;
     const XLH_INSERT_ALL_FROZEN_SET: u8 = 1 << 5;
     let c = x.cluster();
-    let logical = logical(c, rel);
+    let logical = logical(x, rel);
     if logical == Some(true) {
         for &(off, i) in on_page {
             let mut h = HeapTuple::parse(tups[i].clone(), (blk, off), 0)?;
@@ -1570,7 +1585,7 @@ pub fn delete_wait(
     };
     crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
     let ctid = if changing_part { MOVED_PARTITIONS } else { tid };
-    let logical = logical(c, rel);
+    let logical = logical(x, rel);
     let old_key = match logical {
         Some(false) => replica_identity(x, rel, desc, &t, None)?,
         _ => None,
@@ -1587,6 +1602,9 @@ pub fn delete_wait(
     let (cleared, vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
     // XLH_DELETE_ALL_VISIBLE_CLEARED, XLH_DELETE_IS_PARTITION_MOVE
     let mut flags = cleared as u8 | (changing_part as u8) << 4;
+    if x.no_logical(rel) {
+        flags |= XLH_DELETE_NO_LOGICAL;
+    }
     match &old_key {
         Some((_, true)) => flags |= XLH_DELETE_CONTAINS_OLD_TUPLE,
         Some((_, false)) => flags |= XLH_DELETE_CONTAINS_OLD_KEY,
@@ -2039,7 +2057,7 @@ pub fn update_wait(
         None
     };
     let cmax = adjust_cmax(x, &old, cid);
-    let logical = logical(c, rel);
+    let logical = logical(x, rel);
     let old_key = match logical {
         Some(false) => replica_identity(x, rel, Some(desc), &old, Some(&vals))?,
         _ => None,

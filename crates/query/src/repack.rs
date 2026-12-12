@@ -272,6 +272,20 @@ impl Concurrent {
             let (flushed, ..) = c.wal_flush_info()?;
             if me.decode(ctx, flushed, true, &mut |_, _| Ok(()))? {
                 let snap = me.dec.initial_historic_snapshot();
+                // SnapBuildInitialSnapshot: a transaction is committed to
+                // the snapshot once its commit record is decoded, but to
+                // MVCC only once it has left the running set: wait for it
+                let w = storage::lmgr::Wait {
+                    cancel: ctx.cancel,
+                    lock_timeout: ctx.guc.guc().int("lock_timeout").max(0) as u32,
+                    rel: "",
+                };
+                for &xid in &snap.committed {
+                    if c.xid_in_progress(xid) {
+                        x.xact_wait(xid, &w, storage::lmgr::Oper::None, (0, 0))
+                            .map_err(worker)?;
+                    }
+                }
                 return Ok((me, snap));
             }
             // SnapBuildWaitSnapshot: through the lock manager, so the

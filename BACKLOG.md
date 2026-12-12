@@ -4113,6 +4113,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P9-31b: stock's toast_save_datum / toast_delete_datum open the TOAST table with RowExclusiveLock, so REINDEX CONCURRENTLY on a TOAST table/index (WaitForLockersMultiple on the TOAST table) waits for writers of the owning table. We take no lock on the TOAST relation; P9-31b worked around it by waiting on the owner, which deadlocked isolation reindex-concurrently-toast (lock owner table, REINDEX TOAST CONCURRENTLY, DROP owner) and was reverted. Take the TOAST-table lock where stock does.
 - done when: isolation reindex-concurrently-toast and injection_points reindex_concurrently_toast both pass.
 
+### P9-31e whole-row values keep dropped columns' data
+- status: todo
+- deps: none
+- owns: crates/query/src/analyze/relation.rs (whole_row_expr), crates/query/src/exec (scan projection)
+- do: from P9-31c: a whole-row reference (`SELECT t FROM t`, `pg_column_size(t)`) makes a ROW of the live columns with NULL for dropped ones; stock's whole-row Var copies the stored tuple (ExecEvalWholeRowVar + toast_flatten_tuple_to_datum), so a dropped column's value (detoasted) is still in the datum until a rewrite. Last diff of injection_points repack_dropped (first `s1_size` says `t` where stock says `f`).
+- done when: injection_points module 24/24.
+
 ### P9-32 plan_cluster_use_sort: cost-based index scan vs seqscan+sort for CLUSTER/REPACK
 - status: todo
 - deps: none

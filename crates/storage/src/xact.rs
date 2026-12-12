@@ -1158,6 +1158,9 @@ pub struct Transaction {
     /// The REPLICA IDENTITY of the heaps written, where logical decoding
     /// needs old rows logged ([`Transaction::set_replica_identity`]).
     repl_idents: RefCell<HashMap<RelFileLocator, crate::heapam::ReplIdent>>,
+    /// Relations written without logical decoding info
+    /// ([`Transaction::set_no_logical`]).
+    no_logical: RefCell<Vec<RelFileLocator>>,
     /// The session's heap insert target blocks.
     targets: RefCell<std::rc::Rc<crate::TargetBlocks>>,
     /// The TOAST tables of the heaps written, as their callers' catalog
@@ -1311,6 +1314,7 @@ impl Transaction {
             held: RefCell::new(None),
             fillfactors: RefCell::default(),
             repl_idents: RefCell::default(),
+            no_logical: RefCell::default(),
             targets: RefCell::default(),
             toast_infos: RefCell::default(),
             start_time: Cell::new(start_time),
@@ -1489,6 +1493,17 @@ impl Transaction {
     /// [`Transaction::set_fillfactor`]); unset: no old row is logged.
     pub fn set_replica_identity(&self, rel: RelFileLocator, ident: crate::heapam::ReplIdent) {
         self.repl_idents.borrow_mut().insert(rel, ident);
+    }
+
+    /// This transaction's writes to `rel` aren't for logical decoding
+    /// (`TABLE_{INSERT,UPDATE,DELETE}_NO_LOGICAL`: REPACK (CONCURRENTLY)'s
+    /// transient table).
+    pub fn set_no_logical(&self, rel: RelFileLocator) {
+        self.no_logical.borrow_mut().push(rel);
+    }
+
+    pub(crate) fn no_logical(&self, rel: RelFileLocator) -> bool {
+        self.no_logical.borrow().contains(&rel)
     }
 
     pub(crate) fn replica_identity(&self, rel: RelFileLocator) -> crate::heapam::ReplIdent {
