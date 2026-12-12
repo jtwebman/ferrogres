@@ -1112,7 +1112,7 @@ fn on_conflict_update(
     for (i, e) in &c.set {
         new[*i] = e.eval(&both, cx, None)?;
     }
-    null_dropped(&t.attrs, &mut new);
+    null_dropped(t.attrs, &mut new);
     let upd = Some(&c.set_cols[..]);
     if let Some(rt) = &t.trigs
         && !rt.before_row(cx, BEFORE, UPDATE, Some(&old), Some(&mut new), upd)?
@@ -2675,7 +2675,7 @@ impl<'c> Mt<'c, '_> {
             (None, None) => (row, None),
         };
         if operation == CmdType::Update {
-            null_dropped(&t.attrs, &mut wrow);
+            null_dropped(t.attrs, &mut wrow);
         }
         // Row triggers see the old row (GetTupleForTrigger).
         let trig = t.trigs.as_ref();
