@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P8-20 (pg_stat_statements leftovers), P0-15 (stock-test timing audit).
+- In flight: P0-15 (stock-test timing audit).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4156,7 +4156,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: the lock-step tests pass 20/20 under 16 CPU hogs; full stock run 0 failures twice in a row.
 
 ### P8-20 pg_stat_statements leftovers: nested tracking, save file, counters
-- status: doing (p8-20)
+- status: done (contrib pg_stat_statements 16/16: statement/executor hooks at every nesting level (SPI, SQL fns, PL/pgSQL, procedures, DO, EXPLAIN, CTAS/SELECT INTO/DECLARE/COPY query), one utility-hook path for SQL and SPI; Bind picks custom/generic like EXECUTE, portal utility hooks, CALL proc($1) via Parse/Bind; SQL functions replan by the custom/generic rule, DISCARD drops their plans, PL/pgSQL SELECT expr INTO var evaluated directly; per-statement shared/local block + WAL + parallel counters (bufmgr/localbuf); public ext startup/shutdown hooks; save file (own format, DEVIATIONS); REFRESH MATVIEW rows. Stock test stat_statements_nested_restart. Left (DEVIATIONS): I/O timings, temp blocks, wal_buffers_full = 0, no planning/utility usage, cursor counted at DECLARE, texts in the shared table)
 - deps: none
 - owns: crates/contrib/src/pg_stat_statements.rs, crates/ext/src/hooks.rs (public hooks: nesting level, shutdown hook), crates/query (spi.rs / funcs / DO / procedures / EXPLAIN inner query hook calls, matview row count), crates/server/src/tcop.rs (extended protocol hooks)
 - do: from P8-19: (1) statements nested in SQL/PL functions, procedures, DO, EXPLAIN's inner query not tracked at toplevel=false (level_tracking, plancache); (2) pg_stat_statements.save: no ext shutdown hook — add one to the public ext API (and a startup/load point) and dump/load pg_stat/pg_stat_statements.stat; (3) shared/local/temp block, WAL (wal_records/fpi/bytes/buffers_full), JIT, parallel-worker counters always 0 (dml, wal, parallel) — needs executor buffer/WAL usage instrumentation (pgBufferUsage/pgWalUsage) exposed through QueryDesc; (4) REFRESH MATERIALIZED VIEW rows (utility); (5) extended protocol: generic/custom plan counts, utility hooks, CALL proc($1) with parameters.
@@ -4214,6 +4214,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P8-20: pg_stat_statements 16/16 (nested tracking, counters, save across restarts).
 - 2026-12-11 P8-19: query jumbling + pg_stat_statements (contrib 10/16).
 - 2026-12-11 P0-14: flaky stock tests made timing-robust (archive, shared DDL stall, REPACK lock steps).
 - 2026-12-11 P1-390: binary I/O for ranges, multiranges, enums, vectors, composite send.
