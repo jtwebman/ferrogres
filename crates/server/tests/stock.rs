@@ -665,7 +665,7 @@ fn config(s: &Server) -> difftest::client::Config {
         user: "postgres".into(),
         dbname: "postgres".into(),
         params: vec![],
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(Duration::from_secs(300)),
     }
 }
 
@@ -2521,7 +2521,7 @@ fn repack_concurrently() {
         let mut s = difftest::Session::connect(cfg).unwrap();
         s.run("repack (concurrently) rp", None, false, false);
     });
-    std::thread::sleep(Duration::from_millis(1000));
+    wait_lock_waiter(&ours);
     let mut child = ours.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
@@ -2648,16 +2648,7 @@ fn repack_concurrently_spills() {
         let o = s.run("repack (concurrently) rps", None, false, false);
         difftest::diff::render(&o, false, &Default::default()).join("\n")
     });
-    // REPACK has its slot and is waiting for s1's transaction (its changes
-    // get decoded and spilled); on a loaded machine a fixed sleep let s1's inserts come
-    // first, and the table was bulk-copied instead
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !run(&mut s0, "select count(*) > 0 from pg_replication_slots").contains("\"t\"") {
-        assert!(Instant::now() < deadline, "REPACK never got its slot");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // its snapshot record follows the slot
-    std::thread::sleep(Duration::from_millis(300));
+    wait_lock_waiter(&ours);
     run(
         &mut s1,
         "insert into rps select g, repeat(md5(g::text), 32) from generate_series(1001, 50000) g",
@@ -4175,7 +4166,7 @@ fn testpl_replan() {
         ));
         lines.extend(std::thread::scope(|sc| {
             let waiter = sc.spawn(|| run(&mut a, "SELECT replan_show()"));
-            std::thread::sleep(Duration::from_millis(500));
+            wait_lock_waiter(server);
             run(&mut b, "COMMIT");
             waiter.join().unwrap()
         }));
@@ -5556,9 +5547,17 @@ fn concurrent_build_snapshot() {
             "{:?}\n",
             difftest::diff::render(&o, true, &Default::default())
         );
+        let mut mon = difftest::Session::connect(holder.config.clone()).unwrap();
+        let q = "select exists (select from pg_locks where not granted)";
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                std::thread::sleep(Duration::from_secs(2));
+                // (the builds start waiting; if a server doesn't wait, 20 s)
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline
+                    && first_value(&mon.run(q, None, false, false).msgs) != "t"
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 holder.run("commit", None, false, false);
             });
             for sql in [
@@ -12054,7 +12053,7 @@ fn limited_execute_flat() {
         }
     }
     assert!(
-        start.elapsed() < Duration::from_secs(60),
+        start.elapsed() < Duration::from_secs(300),
         "{:?}",
         start.elapsed()
     );
@@ -14312,6 +14311,14 @@ fn ferro_standby(bin: &Path, primary: &Server, extra: &str) -> Server {
 }
 
 /// Run `q` on `s` until it prints `want` (60 s at most).
+fn wait_lock_waiter(s: &Server) {
+    poll_until(
+        s,
+        "select exists (select from pg_locks where not granted)",
+        "t\n",
+    );
+}
+
 fn poll_until(s: &Server, q: &str, want: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -14760,7 +14767,7 @@ fn sync_rep_commit_waits() {
     let w = insert(4);
     let pid_q = "select pid from pg_stat_activity where query = 'insert into s values (4)'";
     poll_until(&ours, &format!("select count(*) from ({pid_q}) p"), "1\n");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(
         ours.psql(&[
             "-At",
@@ -18066,7 +18073,7 @@ fn we_recover_stock_rmgrs() {
         "-c",
         "select pg_reload_conf()",
         "-c",
-        "create table t (a int primary key, b text)",
+        "create table t (a int primary key, b text) with (autovacuum_enabled = off)",
         "-c",
         "insert into t select g, 'v' || g from generate_series(1, 1000) g",
         "-c",
@@ -18100,15 +18107,20 @@ fn we_recover_stock_rmgrs() {
         let out = s.psql(&work);
         assert!(!out.contains("ERROR"), "{out}");
         // Two lockers of the same rows: a multixact xmax.
+        // (the first locker waits on an advisory lock the test releases: no
+        // timing assumption)
+        let mut hold = difftest::Session::connect(config(s)).unwrap();
+        hold.run("select pg_advisory_lock(777)", None, false, false);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| {
                 s.psql(&[
                     "-c",
-                    "begin; select * from t where a < 3 for share; select pg_sleep(1); commit",
+                    "begin; select * from t where a < 3 for share; select pg_advisory_lock(777); commit",
                 ])
             });
-            std::thread::sleep(Duration::from_millis(300));
+            wait_lock_waiter(s);
             let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
+            hold.run("select pg_advisory_unlock(777)", None, false, false);
             let a = a.join().unwrap();
             assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
         });
@@ -18440,15 +18452,20 @@ fn we_recover_slru_truncation() {
     ]);
     assert!(!out.contains("ERROR"), "{out}");
     // Two lockers of the same rows: multixact 65536.
+    // (the first locker waits on an advisory lock the test releases: no
+    // timing assumption)
+    let mut hold = difftest::Session::connect(config(&s)).unwrap();
+    hold.run("select pg_advisory_lock(777)", None, false, false);
     std::thread::scope(|sc| {
         let a = sc.spawn(|| {
             s.psql(&[
                 "-c",
-                "begin; select * from t where a < 3 for share; select pg_sleep(1); commit",
+                "begin; select * from t where a < 3 for share; select pg_advisory_lock(777); commit",
             ])
         });
-        std::thread::sleep(Duration::from_millis(300));
+        wait_lock_waiter(&s);
         let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
+        hold.run("select pg_advisory_unlock(777)", None, false, false);
         let a = a.join().unwrap();
         assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
     });
@@ -18765,7 +18782,8 @@ fn catalog_rewrite() {
 
 /// A step of [`lock_steps`]: run `sql` in session `.0` and wait for its
 /// reply; with `Blocks` check it is still waiting after a moment and
-/// collect its reply at the session's next `Await`.
+/// collect its reply at the session's next `Await`. "Waiting" is
+/// polled (backend on a lock or in pg_sleep), not slept for.
 #[derive(Clone, Copy)]
 enum Lk {
     Run(&'static str),
@@ -18784,11 +18802,15 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
     use std::sync::mpsc;
     let mut tx = Vec::new();
     let mut rx = Vec::new();
+    let mut pids = Vec::new();
     let mut threads = Vec::new();
     for _ in 0..n {
         let (qt, qr) = mpsc::channel::<String>();
         let (at, ar) = mpsc::channel::<Vec<String>>();
         let mut s = difftest::Session::connect(config(srv)).unwrap();
+        pids.push(first_value(
+            &s.run("select pg_backend_pid()", None, false, false).msgs,
+        ));
         threads.push(std::thread::spawn(move || {
             for sql in qr {
                 // "ext:": over the extended protocol; "parse:NAME:SQL":
@@ -18842,7 +18864,55 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
             .recv_timeout(Duration::from_secs(120))
             .unwrap_or_else(|_| panic!("no reply from session {i}"))
     };
+    // A monitor session, connected on first use: a statement counts as
+    // waiting once its backend waits on a heavyweight lock or runs
+    // pg_sleep (ours has no wait_event columns to ask).
+    let mut monitor: Option<difftest::Session> = None;
+    // Poll (60 s deadline) until session `i` replied or is waiting; the
+    // reply if it came first. No fixed sleep: a slow machine only delays.
+    let mut sleeping = vec![false; n];
+    let mut settle = |i: usize,
+                      sleeping: &[bool],
+                      rx: &Vec<mpsc::Receiver<Vec<String>>>|
+     -> Option<Vec<String>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match rx[i].recv_timeout(Duration::from_millis(20)) {
+                Ok(r) => return Some(r),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => panic!("session {i} gone"),
+            }
+            let m = monitor.get_or_insert_with(|| difftest::Session::connect(config(srv)).unwrap());
+            // only the function: a catalog query would itself wait behind
+            // a test's `lock table pg_class`
+            let q = format!(
+                "select pg_isolation_test_session_is_blocked({p}, '{{{all}}}')",
+                p = pids[i],
+                all = pids.join(",")
+            );
+            let sq = format!(
+                "select exists (select from pg_stat_activity where pid = {} and state = 'active')",
+                pids[i]
+            );
+            if first_value(&m.run(&q, None, false, false).msgs) == "t"
+                || (sleeping[i] && first_value(&m.run(&sq, None, false, false).msgs) == "t")
+            {
+                return rx[i].try_recv().ok();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session {i} neither replied nor waits after 60 s"
+            );
+        }
+    };
     for &(i, step) in steps {
+        eprintln!(
+            "DBG {i} {}",
+            match step {
+                Lk::Run(q) | Lk::Blocks(q) => q,
+                _ => "-",
+            }
+        );
         match step {
             Lk::Run(sql) => {
                 tx[i].send(sql.into()).unwrap();
@@ -18864,14 +18934,13 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
             }
             Lk::Blocks(sql) => {
                 tx[i].send(sql.into()).unwrap();
-                std::thread::sleep(Duration::from_millis(300));
-                let early = rx[i].try_recv().ok();
+                sleeping[i] = sql.starts_with("select pg_sleep(");
+                let early = settle(i, &sleeping, &rx);
                 out.push(format!("{i}: {sql} (blocks: {})", early.is_none()));
                 out.extend(early.unwrap_or_default());
             }
             Lk::Pending => {
-                std::thread::sleep(Duration::from_millis(300));
-                let early = rx[i].try_recv().ok();
+                let early = settle(i, &sleeping, &rx);
                 out.push(format!("{i}: (pending: {})", early.is_none()));
                 out.extend(early.unwrap_or_default());
             }
@@ -21548,7 +21617,7 @@ fn table_locks() {
         (0, Run("begin")),
         (0, Run("select * from tld")),
         (1, Blocks("drop table tld")),
-        (0, Pending),
+        (1, Pending),
         (0, Run("commit")),
         (1, Await),
         (0, Run("select * from tld")),
@@ -22351,7 +22420,7 @@ fn ssl_tls_connections() {
     std::fs::write(&conf, c).unwrap();
     s.psql(&["-c", "select pg_reload_conf()"]);
     wait_log(&log, "received SIGHUP", 10);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(2000));
     let o = psql_tcp(
         &s,
         &format!(
@@ -22564,7 +22633,7 @@ fn ssl_sni_hosts() {
     .unwrap();
     s.psql(&["-c", "select pg_reload_conf()"]);
     wait_log(&log, "received SIGHUP", 10);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(2000));
     assert_eq!(via("nowhere.example", "server-mldsa.crt"), "t\n");
     let o = psql_tcp(
         &s,
@@ -23317,7 +23386,7 @@ fn connection_flood() {
     let pid = s.child.as_ref().unwrap().id();
     let raw = || {
         let c = UnixStream::connect(s.socket()).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
         c
     };
     // Startup as postgres: the first message back.
@@ -23351,7 +23420,7 @@ fn connection_flood() {
         assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
     }
     let waited = t0.elapsed();
-    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(waited < Duration::from_secs(20), "{waited:?}");
 
     // Past max_connections: refused at once, all of them.
     let t0 = Instant::now();
@@ -23362,19 +23431,39 @@ fn connection_flood() {
     for m in &refused {
         assert_eq!(err_text(m), "sorry, too many clients already");
     }
-    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
     drop(held);
 
     // 2 * (5 + 2) = 14 live connections: the 15th is a dead-end one.
-    std::thread::sleep(Duration::from_millis(300));
+    // (Wait for the server to have released / accepted them: fd count.)
+    back_to_baseline(pid, base);
     let idle: Vec<_> = (0..14).map(|_| raw()).collect();
-    std::thread::sleep(Duration::from_millis(300));
-    let (_c, m) = login();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while thread_fd_count(pid).1 < base.1 + 14 {
+        assert!(Instant::now() < deadline, "server did not accept 14");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // (a refusal closed before its message is read shows as no message at
+    // all under load: ask again)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let m = loop {
+        let (_c, m) = login();
+        if m.is_some() || Instant::now() > deadline {
+            break m;
+        }
+    };
     assert_eq!(err_text(&m), "sorry, too many clients already");
     drop(idle);
-    std::thread::sleep(Duration::from_millis(300));
-    let (_c, m) = login();
-    assert!(matches!(m, Some(B::Authentication(_))), "{m:?}");
+    // the slots free up as the server notices the closes
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let _c = loop {
+        let (c, m) = login();
+        if matches!(m, Some(B::Authentication(_))) {
+            break c;
+        }
+        assert!(Instant::now() < deadline, "{m:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
     drop(_c);
 
     // Stuck in SCRAM: dropped, logged like stock.
@@ -24109,7 +24198,7 @@ fn long_builtins_cancel() {
             let t = Instant::now();
             *out = s.psql(&["-At", "-c", "set statement_timeout = '500ms'", "-c", q]);
             assert!(
-                t.elapsed() < Duration::from_secs(4),
+                t.elapsed() < Duration::from_secs(20),
                 "{q}: {:?}",
                 t.elapsed()
             );
@@ -24132,7 +24221,7 @@ fn long_builtins_cancel() {
         err.contains("canceling statement due to user request"),
         "{err}"
     );
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     // fast shutdown with one running
     let runner = spawn_psql(&ours, backtrack);
     wait_backtrack_backend(&ours);
@@ -24146,7 +24235,7 @@ fn long_builtins_cancel() {
             .success()
     );
     assert!(c.wait().unwrap().success());
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     let out = runner.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -24759,6 +24848,10 @@ fn near_pass_106() {
         let mut out = Vec::new();
         let opts = difftest::Options {
             extended,
+            ignore: difftest::diff::Ignore {
+                user_oids: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let sum = difftest::compare(

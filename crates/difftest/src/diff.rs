@@ -15,6 +15,9 @@ pub struct Ignore {
     pub messages: bool,
     /// Row order: always compare rows as multisets.
     pub order: bool,
+    /// Column type OIDs of user-defined types (>= 16384): stock's OID counter
+    /// moves with timing (autovacuum, retries), so they differ between runs.
+    pub user_oids: bool,
 }
 
 /// Whether row order is defined. Rows compare in order when the statement
@@ -136,7 +139,11 @@ pub fn render(o: &Outcome, ordered: bool, ig: &Ignore) -> Vec<String> {
                     out.push(format!(
                         "  {} type {} typmod {} len {} attnum {} format {}",
                         text(&c.name),
-                        c.type_oid,
+                        if ig.user_oids && c.type_oid >= 16384 {
+                            0
+                        } else {
+                            c.type_oid
+                        },
                         c.type_modifier,
                         c.type_size,
                         c.column,
