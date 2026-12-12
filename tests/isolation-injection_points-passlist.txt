@@ -8,6 +8,7 @@ on_conflict_probe_window
 portal_bind
 reindex_conc
 reindex_concurrently_deferred
+reindex_concurrently_toast
 repack
 repack_toast
 ri_fastpath_reindex
