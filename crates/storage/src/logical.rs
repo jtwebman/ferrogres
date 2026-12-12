@@ -1556,6 +1556,9 @@ impl Decoder {
                     }
                     return Ok(());
                 }
+                if flags & (1 << 5) != 0 {
+                    return Ok(()); // XLH_DELETE_NO_LOGICAL
+                }
                 let old = (flags & 0b110 != 0).then(|| tuple(&m[8..])).flatten();
                 self.queue(r.xid, r.lsn, Change::Delete { rel, old }, 0, ev)?;
             }

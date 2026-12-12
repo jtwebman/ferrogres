@@ -719,8 +719,7 @@ fn rebuild_relation(
     };
     x.command_counter_increment()?;
     if conc.is_some() {
-        // HEAP_INSERT_NO_LOGICAL: other slots skip the new file's rows
-        // (relrewrite, as for an ALTER TABLE rewrite)
+        // relrewrite, as for an ALTER TABLE rewrite
         cur = cur.set_relrewrite(x, relid, relid)?;
         x.command_counter_increment()?;
     }
@@ -731,6 +730,14 @@ fn rebuild_relation(
     if let Some(rel) = cur.rel(relid) {
         crate::exec::modify::note_fillfactor(x, st.new, rel);
         cur.open_toast(x, st.new, relid)?;
+    }
+    if conc.is_some() {
+        // HEAP_INSERT_NO_LOGICAL and TABLE_{UPDATE,DELETE}_NO_LOGICAL:
+        // the transient table's writes (copy and catch-up) aren't decoded
+        x.set_no_logical(st.new);
+        if let Some(t) = cur.rel(relid).map(|r| r.reltoastrelid).filter(|&t| t != 0) {
+            x.set_no_logical(cur.locator(x.cluster(), t)?);
+        }
     }
     let mut num_tuples = 0;
     if conc.is_some() {
