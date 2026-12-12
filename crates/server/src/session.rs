@@ -659,6 +659,9 @@ pub(crate) struct Registered<'a>(pub &'a Shared, pub i32);
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
+        // injection_points_cleanup (before_shmem_exit): the session's local
+        // points, before the session looks gone (regress wait_pid)
+        self.0.cluster().injection_points().session_exit(self.1);
         self.0.sessions.lock().unwrap().remove(&self.1);
         self.0.stats.remove_backend(self.1);
         // ReplicationSlotCleanup: temporary slots go with the session

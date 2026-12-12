@@ -19,6 +19,8 @@ mod earthdistance;
 mod file_fdw;
 mod fuzzystrmatch;
 mod hstore;
+#[cfg(any(test, feature = "testpl"))]
+mod injection_points;
 mod inspect;
 mod intarray;
 mod isn;
@@ -74,6 +76,8 @@ pub const LIBRARIES: &[ext::Library] = &[
     file_fdw::LIBRARY,
     fuzzystrmatch::LIBRARY,
     hstore::LIBRARY,
+    #[cfg(any(test, feature = "testpl"))]
+    injection_points::LIBRARY,
     intarray::LIBRARY,
     isn::LIBRARY,
     ltree::LIBRARY,

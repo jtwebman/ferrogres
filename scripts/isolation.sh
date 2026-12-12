@@ -1,6 +1,9 @@
 #!/bin/sh
 # Run upstream's isolation suite (src/test/isolation) against ferrogres.
 # Usage: scripts/isolation.sh [--check|--save] [port]
+#   ISOLATION_MODULE=<m> runs src/test/modules/<m> instead: its specs/ and its sql/ regress
+#   files (pg_regress), with its extra.conf and our extension files (crates/contrib/share);
+#   pass counts in tests/isolation-<m>-passcount.txt / -passlist.txt.
 #   Starts a release ferrogres on a scratch stock-initdb data dir, runs pg_isolation_regress
 #   with a per-spec watchdog, stops it. Results/diffs: build/isolation/<port>/.
 #   --check: fail if the pass count is below tests/isolation-passcount.txt.
@@ -22,7 +25,9 @@ else
   port=$((56000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900)); mkdir -p "$build"
   until mkdir "$build/isock-$port" 2>/dev/null; do port=$((port + 1)); done
 fi
-iso="$root/upstream/src/test/isolation"
+module=${ISOLATION_MODULE:-}
+iso="$root/upstream/src/test/${module:+modules/}${module:-isolation}"
+counts="$root/tests/isolation${module:+-$module}"
 out="$build/isolation/$port"
 rm -rf "$out" && mkdir -p "$out/expected"
 data="$build/iso-$port"; sock="$build/isock-$port"
@@ -32,6 +37,10 @@ rm -rf "$data"
 # appends src/tools/ci/pg_ci_base.conf (max_prepared_transactions = 10) to every test cluster. Do the same.
 echo "max_prepared_transactions = 10" >> "$data/postgresql.conf"
 [ -n "${TEMP_CONFIG:-}" ] && cat "$TEMP_CONFIG" >> "$data/postgresql.conf"
+if [ -n "$module" ]; then
+  [ -f "$iso/extra.conf" ] && cat "$iso/extra.conf" >> "$data/postgresql.conf"
+  echo "extension_control_path = '\$system:$root/crates/contrib/share'" >> "$data/postgresql.conf"
+fi
 if [ -n "${ISOLATION_STOCK:-}" ]; then
   "$build/pg-install/bin/pg_ctl" -D "$data" -l "$out/server.log" -w -o "-p $port -k $sock -c listen_addresses=" start > /dev/null || exit 1
   stop() { "$build/pg-install/bin/pg_ctl" -D "$data" -m fast -w stop > /dev/null 2>&1; }
@@ -74,7 +83,9 @@ total=0; : > "$out/run.log"; : > "$out/all.diffs"
 # One pg_isolation_regress run per spec on a fresh database, so a spec that dies half way
 # (leaving tables behind) can't cascade "already exists" failures into the later ones.
 # pg_isolation_regress finds isolationtester next to itself; specs are read from inputdir/specs.
-for t in ${ISOLATION_SPECS:-$(grep -E '^test:' "$iso/isolation_schedule" | sed 's/^test://')}; do
+if [ -n "$module" ]; then schedule=$(cd "$iso/specs" && ls ./*.spec | sed 's|^./||;s/\.spec$//')
+else schedule=$(grep -E '^test:' "$iso/isolation_schedule" | sed 's/^test://'); fi
+for t in ${ISOLATION_SPECS:-$schedule}; do
   total=$((total+1))
   "$build/pg-install/bin/dropdb" -h "$sock" -p "$port" -U postgres --force --if-exists isolation_regression > /dev/null 2>&1
   "$build/pg-install/bin/createdb" -h "$sock" -p "$port" -U postgres isolation_regression || exit 1
@@ -83,15 +94,26 @@ for t in ${ISOLATION_SPECS:-$(grep -E '^test:' "$iso/isolation_schedule" | sed '
     --inputdir="$iso" --expecteddir="$out" --outputdir="$out" "$t" 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"
   [ -f "$out/regression.diffs" ] && cat "$out/regression.diffs" >> "$out/all.diffs"
 done
+# a module's regress files (pg_regress, like its REGRESS list); cwd = the module's dir
+if [ -n "$module" ] && [ -d "$iso/sql" ] && [ -z "${ISOLATION_SPECS:-}" ]; then
+  names=$(cd "$iso/sql" && ls ./*.sql | sed 's|^./||;s/\.sql$//')
+  total=$((total + $(echo $names | wc -w)))
+  mkdir -p "$out/regress"
+  # shellcheck disable=SC2086
+  ( cd "$iso" && "$build/pg/src/test/regress/pg_regress" --host="$sock" --port="$port" --user=postgres \
+    --bindir="$build/pg-install/bin" --dlpath="$build/pg/src/test/regress" --inputdir="$iso" \
+    --outputdir="$out/regress" --dbname=contrib_regression $names ) 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"
+  [ -f "$out/regress/regression.diffs" ] && cat "$out/regress/regression.diffs" >> "$out/all.diffs"
+fi
 mv "$out/all.diffs" "$out/regression.diffs"
 passed=$(grep -cE '^ok ' "$out/run.log")
-echo "isolation: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
+echo "isolation${module:+ $module}: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
 sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | sort > "$out/passed.txt"
 if [ "$mode" = --check ]; then
-  want=$(cut -d/ -f1 "$root/tests/isolation-passcount.txt" 2>/dev/null || echo 0)
-  [ -f "$root/tests/isolation-passlist.txt" ] && comm -23 "$root/tests/isolation-passlist.txt" "$out/passed.txt" | sed 's/^/isolation: no longer passes: /'
+  want=$(cut -d/ -f1 "$counts-passcount.txt" 2>/dev/null || echo 0)
+  [ -f "$counts-passlist.txt" ] && comm -23 "$counts-passlist.txt" "$out/passed.txt" | sed 's/^/isolation: no longer passes: /'
   [ "$passed" -ge "$want" ] || { echo "isolation: pass count dropped: $passed < $want"; exit 1; }
 elif [ "$mode" = --save ]; then
-  mkdir -p "$root/tests" && echo "$passed/$total" > "$root/tests/isolation-passcount.txt"
-  cp "$out/passed.txt" "$root/tests/isolation-passlist.txt"
+  mkdir -p "$root/tests" && echo "$passed/$total" > "$counts-passcount.txt"
+  cp "$out/passed.txt" "$counts-passlist.txt"
 fi
