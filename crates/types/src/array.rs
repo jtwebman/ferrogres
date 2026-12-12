@@ -963,8 +963,36 @@ fn elem_cmp(ops: &ElemOps, x: &Datum, y: &Datum) -> Result<i32> {
 
 /// `array_eq`: same shape and pairwise equal (two NULLs are equal).
 pub fn array_eq(a: &Datum, b: &Datum) -> Result<bool> {
+    if let Some(eq) = aclitem_array_eq(a, b) {
+        return eq;
+    }
     let (x, y, ops) = pair(a, b)?;
     eq_items(&x, &y, &|p, q| elem_cmp(&ops, p, q))
+}
+
+/// `array_eq` of two aclitem[] (`aclitem` has only a hash opclass, whose
+/// `aclitemeq` compares all of its 16 bytes): `None` for other arrays.
+pub fn aclitem_array_eq(a: &Datum, b: &Datum) -> Option<Result<bool>> {
+    const ACLITEM: Oid = 1033;
+    let (ta, tb) = (elemtype(a.as_bytes()), elemtype(b.as_bytes()));
+    if ta != ACLITEM || tb != ACLITEM {
+        return None;
+    }
+    let e = Elem {
+        typ: ACLITEM,
+        len: 16,
+        byval: false,
+        align: b'd',
+        delim: b',',
+    };
+    let eq = |p: &Datum, q: &Datum| Ok(if p.as_bytes() == q.as_bytes() { 0 } else { 1 });
+    Some((|| {
+        eq_items(
+            &Array::decode(a.as_bytes(), &e)?,
+            &Array::decode(b.as_bytes(), &e)?,
+            &eq,
+        )
+    })())
 }
 
 /// `array_eq` of two decoded arrays with the element comparison `cmp`.

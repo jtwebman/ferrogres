@@ -132,10 +132,32 @@ pub(crate) struct Sender {
     /// A database walsender's session flags (terminate) and database name.
     flags: Option<Arc<crate::Flags>>,
     dbname: Option<String>,
+    /// CREATE_REPLICATION_SLOT's exported snapshot until the next command:
+    /// the transaction holding its xmin and its file.
+    export: Option<(storage::Transaction, String)>,
+}
+
+impl Sender {
+    /// snapbuild.c `SnapBuildClearExportedSnapshot`.
+    fn clear_export(&mut self) {
+        if let Some((tx, file)) = self.export.take() {
+            drop(tx);
+            let _ = self.cluster.smgr.remove_file(&file);
+        }
+    }
+}
+
+/// A database walsender's next command arrived: an exported snapshot goes
+/// (`exec_replication_command`, SQL commands too).
+pub(crate) fn clear_export(sess: &mut crate::session::Session) {
+    if let Some(s) = sess.walsender.as_mut() {
+        s.clear_export();
+    }
 }
 
 impl Drop for Sender {
     fn drop(&mut self) {
+        self.clear_export();
         self.cluster.wal_wakeup().unregister(self.pid);
         self.cluster.slots.cleanup(&self.cluster.smgr, self.pid);
         self.cluster.walsnds.remove(self.pid);
@@ -202,6 +224,7 @@ pub(crate) fn run<S: Read + Write>(
         reloads,
         flags: None,
         dbname: None,
+        export: None,
     };
     if shared.shutting_down.load(Ordering::SeqCst)
         || s.cluster.walsnds.stop.load(Ordering::SeqCst) > 0
@@ -281,6 +304,7 @@ pub(crate) fn db_sender(
         reloads: sess.reloads,
         flags: Some(sess.flags.clone()),
         dbname: Some(dbname.to_string()),
+        export: None,
     }))
 }
 
@@ -822,7 +846,6 @@ fn create_logical<S: Read + Write>(
                 "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')"
             ));
         }
-        "export" => return Err(not_yet("CREATE_REPLICATION_SLOT ... (SNAPSHOT 'export')")),
         "use" => {
             let what = "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')";
             let fail = |m: &'static str| {
@@ -852,8 +875,11 @@ fn create_logical<S: Read + Write>(
     let (at, snap) = in_xact(sess, |io| {
         query::exec::logicalfuncs::create_logical_slot(io, name, plugin, flags)
     })?;
-    if o.snapshot.as_deref() == Some("use") {
-        sess.xact.import_snapshot(snap)?;
+    let mut snapshot_name = None;
+    match o.snapshot.as_deref().unwrap_or("export") {
+        "use" => sess.xact.import_snapshot(snap)?,
+        "export" => snapshot_name = Some(export_snapshot(c, s, sess, &snap)?),
+        _ => {}
     }
     send_row(
         c,
@@ -866,12 +892,44 @@ fn create_logical<S: Read + Write>(
         vec![
             Some(name.to_string()),
             Some(lsn_text(at)),
-            None,
+            snapshot_name,
             Some(plugin.to_string()),
         ],
     );
     complete(c, "CREATE_REPLICATION_SLOT");
     Ok(())
+}
+
+/// snapbuild.c `SnapBuildExportSnapshot`: `snap` exported from a
+/// REPEATABLE READ READ ONLY transaction kept until the next command.
+fn export_snapshot<S: Read + Write>(
+    c: &Conn<S>,
+    s: &mut Sender,
+    sess: &crate::session::Session,
+    snap: &storage::Snapshot,
+) -> Result<String, PgError> {
+    let tx = storage::Transaction::start_at(&s.cluster, types::datetime::current_timestamp());
+    tx.set_pid(s.pid);
+    tx.set_database(sess.catalog.db.oid);
+    tx.import_snapshot(snap);
+    let files = std::cell::RefCell::new(Vec::new());
+    let who = (s.pid, sess.catalog.db.oid, 2, true);
+    let name = query::snapmgr::export(&tx, snap, who, &files)?;
+    s.export = files.into_inner().pop().map(|f| (tx, f));
+    let n = snap.xip.len() as u64;
+    let mut e = report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "exported logical decoding snapshot"
+    );
+    e.message = errors::Msg::plural(
+        "exported logical decoding snapshot: \"%s\" with %u transaction ID",
+        "exported logical decoding snapshot: \"%s\" with %u transaction IDs",
+        n,
+        errors::args![name.clone(), n as u32],
+    );
+    c.log.log(&e);
+    Ok(name)
 }
 
 /// `AlterReplicationSlot` / `ReplicationSlotAlter`.
