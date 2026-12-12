@@ -145,10 +145,11 @@ pub fn prepare_stmt(sql: &str, s: &PrepareStmt, ctx: &QueryCtx) -> Result<Utilit
         types: RefCell::new(types),
         variable: true,
     };
+    let (stmt_location, stmt_len) = ctx.session.stmt_span.get();
     let raw = RawStmt {
         stmt: (*s.query).clone(),
-        stmt_location: 0,
-        stmt_len: 0,
+        stmt_location,
+        stmt_len,
     };
     // planning errors (constant folding) wait for EXECUTE
     let p = crate::prepare_full(sql, &raw, ctx, true, Some(&pp), None, None)?;

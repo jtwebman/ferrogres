@@ -567,8 +567,31 @@ pub fn jumble_utility(stmt: &ast::Stmt, inner: Option<&Query>) -> (i64, JumbleSt
             j.str(Some(&strip_locations(&format!("{:?}", w.options))));
             j.record(false, w.lsn_location, -1);
         }
+        // CallStmt: upstream jumbles the analyzed call (funcexpr) with its
+        // constants' locations.
+        // ponytail: the raw call; constants told apart only as numbers or
+        // strings (stands in for the resolved function).
+        ast::Stmt::Call(c) => {
+            j.str(Some("call"));
+            j.dbg(&c.funccall.funcname);
+            for a in &c.funccall.args {
+                match a {
+                    ast::Node::AConst(k) => {
+                        let s = matches!(k.val, Some(ast::Value::String(_)));
+                        j.str(Some(if s { "str" } else { "num" }));
+                        j.record(false, k.location, -1);
+                    }
+                    a => j.str(Some(&strip_locations(&format!("{a:?}")))),
+                }
+            }
+        }
         _ => {
             let mut s = format!("{stmt:?}");
+            // a SET clause inside (CREATE FUNCTION ... SET): its value's
+            // location (_jumbleVariableSetStmt's JUMBLE_LOCATION)
+            for l in nested_set_locations(&s) {
+                j.record(false, l, -1);
+            }
             if let Some(q) = inner {
                 // the optimizable statement is jumbled analyzed
                 s = match stmt {
@@ -589,6 +612,36 @@ pub fn jumble_utility(stmt: &ast::Stmt, inner: Option<&Query>) -> (i64, JumbleSt
         }
     }
     (j.finish(true), j)
+}
+
+/// The `location`s of the VariableSetStmts in Debug form `s`.
+fn nested_set_locations(s: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("VariableSetStmt {") {
+        rest = &rest[i + "VariableSetStmt {".len()..];
+        let mut depth = 1;
+        let b = rest.as_bytes();
+        let mut k = 0;
+        while k < b.len() && depth > 0 {
+            match b[k] {
+                b'{' | b'[' | b'(' => depth += 1,
+                b'}' | b']' | b')' => depth -= 1,
+                b'l' if depth == 1 && rest[k..].starts_with("location: ") => {
+                    let n: String = rest[k + 10..]
+                        .chars()
+                        .take_while(|c| *c == '-' || c.is_ascii_digit())
+                        .collect();
+                    if let Ok(n) = n.parse() {
+                        out.push(n);
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    out
 }
 
 /// `s` (a parse tree's Debug form) without the values of location fields.

@@ -460,24 +460,25 @@ impl StatementHook for PgStatStatements {
         Ok(())
     }
 
-    // matches pg_stat_statements.c pgss_ProcessUtility
-    fn utility(&self, cx: &dyn Cx, s: &Statement, elapsed: Duration, rows: u64) -> Result<()> {
-        if preloaded(cx)
+    // matches pg_stat_statements.c pgss_ProcessUtility (the settings as
+    // the statement starts)
+    fn utility_start(&self, cx: &dyn Cx, s: &Statement) -> Result<bool> {
+        Ok(preloaded(cx)
             && on(cx, "pg_stat_statements.track_utility")
             && enabled(cx, s.nesting_level)
-            && !matches!(s.utility, Some(UtilityKind::Execute | UtilityKind::Prepare))
-        {
-            store(
-                cx,
-                s,
-                Store::Exec {
-                    ms: ms(elapsed),
-                    rows,
-                    cached: None,
-                },
-            )?;
-        }
-        Ok(())
+            && !matches!(s.utility, Some(UtilityKind::Execute | UtilityKind::Prepare)))
+    }
+
+    fn utility(&self, cx: &dyn Cx, s: &Statement, elapsed: Duration, rows: u64) -> Result<()> {
+        store(
+            cx,
+            s,
+            Store::Exec {
+                ms: ms(elapsed),
+                rows,
+                cached: None,
+            },
+        )
     }
 }
 

@@ -342,6 +342,9 @@ pub struct Session {
     /// How deep statements run inside utility statements (the statement
     /// hooks' `nesting_level`, pg_stat_statements' `nesting_level`).
     pub nest_level: Cell<u32>,
+    /// The running utility statement's `stmt_location` and `stmt_len` in
+    /// the query string (PREPARE keeps them for its statement).
+    pub stmt_span: Cell<(i32, i32)>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,

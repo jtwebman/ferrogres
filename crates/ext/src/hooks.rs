@@ -190,9 +190,15 @@ pub trait StatementHook: Send + Sync {
     fn planned(&self, _cx: &dyn Cx, _s: &Statement, _elapsed: Duration) -> Result<()> {
         Ok(())
     }
-    /// `ProcessUtility_hook` around `standard_ProcessUtility`: utility
-    /// statement `s` ran in `elapsed`, processing `rows` (see
-    /// [`UtilityKind::Rows`]). Not called when it failed.
+    /// `ProcessUtility_hook` before `standard_ProcessUtility`: whether to
+    /// watch utility statement `s` ([`StatementHook::utility`] after it).
+    fn utility_start(&self, _cx: &dyn Cx, _s: &Statement) -> Result<bool> {
+        Ok(false)
+    }
+    /// `ProcessUtility_hook` after `standard_ProcessUtility`: utility
+    /// statement `s`, which `utility_start` watched, ran in `elapsed`,
+    /// processing `rows` (see [`UtilityKind::Rows`]). Not called when it
+    /// failed.
     fn utility(&self, _cx: &dyn Cx, _s: &Statement, _elapsed: Duration, _rows: u64) -> Result<()> {
         Ok(())
     }

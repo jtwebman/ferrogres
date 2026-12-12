@@ -245,7 +245,7 @@ impl eh::QueryDesc for Desc<'_> {
         &self.source
     }
     fn nesting_level(&self) -> u32 {
-        0
+        self.ctx.session.nest_level.get()
     }
     fn instrument_options(&self) -> eh::InstrumentOptions {
         self.instrument
@@ -749,9 +749,12 @@ pub fn utility_kind(stmt: &parser::ast::Stmt) -> eh::UtilityKind {
     match stmt {
         Stmt::Execute(_) => eh::UtilityKind::Execute,
         Stmt::Prepare(_) => eh::UtilityKind::Prepare,
-        Stmt::Copy(_) | Stmt::Fetch(_) | Stmt::CreateTableAs(_) | Stmt::RefreshMatView(_) => {
-            eh::UtilityKind::Rows
-        }
+        // (a Select here is SELECT INTO)
+        Stmt::Copy(_)
+        | Stmt::Fetch(_)
+        | Stmt::CreateTableAs(_)
+        | Stmt::RefreshMatView(_)
+        | Stmt::Select(_) => eh::UtilityKind::Rows,
         _ => eh::UtilityKind::Other,
     }
 }

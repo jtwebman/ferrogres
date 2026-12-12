@@ -1660,24 +1660,30 @@ impl Session {
             nesting_level: level,
             utility: Some(kind),
         };
+        let mut watching = Vec::new();
         if !hooks.is_empty() {
             let cx = self.session_cx();
-            for h in &hooks {
+            for h in hooks {
                 ext::host::host_result(h.post_parse_analyze(
                     &cx,
                     &info,
                     jumble.as_ref().map(|(_, j)| j),
                 ))?;
+                if ext::host::host_result(h.utility_start(&cx, &info))? {
+                    watching.push(h);
+                }
             }
         }
+        self.query.stmt_span.set((raw.stmt_location, raw.stmt_len));
         let start = std::time::Instant::now();
         if bump {
             self.query.nest_level.set(level + 1);
         }
         let r = run(self);
         self.query.nest_level.set(level);
+        self.query.stmt_span.set((0, 0));
         let d = r?;
-        if !hooks.is_empty() {
+        if !watching.is_empty() {
             let rows = match kind {
                 ext::hooks::UtilityKind::Rows => (d.tag.rsplit(' ').next())
                     .and_then(|n| n.parse().ok())
@@ -1685,7 +1691,7 @@ impl Session {
                 _ => 0,
             };
             let cx = self.session_cx();
-            query::modules::utility_done(&cx, &hooks, &info, start.elapsed(), rows)?;
+            query::modules::utility_done(&cx, &watching, &info, start.elapsed(), rows)?;
         }
         Ok(d)
     }

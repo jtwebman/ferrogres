@@ -215,13 +215,19 @@ pub(crate) fn row_marks(
     let from = in_from(q);
     let mut out: Vec<crate::nodes::RowMark> = Vec::new();
     for l in locking {
-        for (i, rte) in q.rtable.iter().enumerate() {
-            if !from.contains(&(i + 1)) {
-                continue;
-            }
-            let named = l.locked_rels.is_empty()
-                || (l.locked_rels.iter()).any(|rv| rv.relname == rte.eref.aliasname);
-            if !named || !matches!(rte.kind, RteKind::Relation { .. }) {
+        // transformLockingClause: the relations of the OF list in its
+        // order, else all of FROM's
+        let order: Vec<(usize, &crate::nodes::RangeTblEntry)> = if l.locked_rels.is_empty() {
+            q.rtable.iter().enumerate().collect()
+        } else {
+            (l.locked_rels.iter())
+                .flat_map(|rv| {
+                    (q.rtable.iter().enumerate()).filter(move |(_, r)| rv.relname == r.eref.aliasname)
+                })
+                .collect()
+        };
+        for (i, rte) in order {
+            if !from.contains(&(i + 1)) || !matches!(rte.kind, RteKind::Relation { .. }) {
                 continue;
             }
             match out.iter_mut().find(|m| m.rti == i + 1) {
