@@ -148,6 +148,9 @@ pub fn launcher(shared: Arc<Shared>) {
                         if restart_now {
                             st.last.remove(&subid);
                         }
+                        drop(st);
+                        // logicalrep_worker_onexit: restart it at once
+                        shared.cluster().repworkers.wake_launcher();
                     },
                 );
             }

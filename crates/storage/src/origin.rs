@@ -344,12 +344,9 @@ impl RepWorkers {
         true
     }
 
-    /// A worker exited: the launcher may restart it at once
-    /// (`logicalrep_worker_onexit`).
     pub fn finish(&self, pid: i32) {
         self.lk().retain(|w| w.pid != pid);
         self.gone.notify_all();
-        self.wake_launcher();
     }
 
     /// `ApplyLauncherWakeup`.
