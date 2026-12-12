@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P0-14 (flaky stock tests), P1-376 (missing admin builtins).
+- In flight: P0-14 (flaky stock tests), P1-390 (range binary I/O).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3492,7 +3492,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a soak (reconnect loop with distinct search paths + temp tables, 1h) shows flat RSS; crashtest --soak reports it.
 
 ### P1-376 admin/monitoring builtins (~80 missing)
-- status: doing (p1-376)
+- status: done (probe: every internal pg_catalog function compiled with typed NULL args against a running ferrogres; ~122 'not implemented' -> 0 outside skipped areas. New exec/adminfuncs.rs; inet_client/server_addr/port (Backend.server), has_tablespace/parameter_privilege (parameter ones superuser-only, no pg_parameter_acl), 'public' grantee accepted, typmodin/out + *send by name, pg_tablespace_databases like stock. Stock test admin_builtins (sql/admin_builtins.sql). Skipped: binary_upgrade_* (P9-7), pg_nextoid, fmgr validators, AM internals, aggregate support fns called directly. Left -> P1-390 (range binary I/O), P1-391 (pg_stat_autovacuum_scores); WAL summaries never written (P9-17); permission-error order FROM vs select list)
 - deps: none
 - owns: crates/query/src/exec (sysviewfuncs, statfuncs, aclfuncs), crates/types
 - do: (2026-12-10 audit) static scan of pg_proc.dat: ~80 SQL-callable functions missing outside replication/backup (P9 tasks): pg_is_in_recovery, pg_postmaster_start_time, pg_conf_load_time, pg_reload_conf, pg_current_wal_insert_lsn/_flush_lsn, pg_switch_wal, pg_create_restore_point, inet_client_addr/port, inet_server_addr/port, current_query, pg_client_encoding, pg_get_keywords, has_tablespace_privilege (6), has_parameter_privilege (3), pg_get_loaded_modules, to_ascii (3), length(bytea,name), oidvectortypes, pg_get_replica_identity_index, pg_get_wal_resource_managers, pg_ls_logdir/replslotdir, pg_stat_get_backend_client_addr/_port/_subxact, pg_stat_get_autovacuum_scores, numrange_subdiff, pg_import_system_collations, pg_database_collation_actual_version, icu_unicode_version; pg_show_all_file_settings returns no rows. Monitoring tools (Patroni, pgAdmin, exporters) call pg_is_in_recovery/pg_postmaster_start_time every poll.
@@ -4134,6 +4134,20 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: tests that failed once in a full `--test-threads=4` stock run and pass alone / under filtered parallel load: shared_ddl_no_stall (worst probe over the limit, 2026-12-11), wal_archive_command (want != got at stock.rs ~12942, 2026-12-11, diff not captured). Make the batch's grep keep the lines after `panicked` (first_diff output); find the timing assumption (e.g. last_failed_wal may move to the next segment, buffers_written racing the bgwriter) and make the test wait/compare robustly, or fix the server if ours differs from stock under load.
 - done when: 3 consecutive full stock runs with no failures.
 
+### P1-390 binary send/recv for ranges and multiranges
+- status: doing (p1-390)
+- deps: none
+- owns: crates/types (range/multirange send/recv), crates/query (binary output dispatch)
+- do: from P1-376: range_send/range_recv and multirange_send/recv are missing, so a client asking for binary results (JDBC/npgsql/asyncpg use binary for ranges) gets an error / no binary output for range and multirange columns; COPY BINARY of ranges likewise. rangetypes.c range_send/range_recv, multirangetypes.c.
+- done when: a stock test fetching int4range/tstzrange/numrange/datemultirange columns in binary format (extended protocol, result format 1) and COPY ... (FORMAT binary) round-trips match stock byte for byte.
+
+### P1-391 pg_stat_autovacuum_scores
+- status: todo
+- deps: none
+- owns: crates/server/src/autovacuum.rs (expose per-table score components), crates/query/src/exec/statfuncs.rs
+- do: from P1-376: PG19's pg_stat_get_autovacuum_scores / pg_stat_autovacuum_scores view are missing; our autovacuum merges the score components into one number; expose them (vacuum/analyze/wraparound components) to the query crate.
+- done when: the view's columns match stock on a deterministic table set.
+
 ### P9-20 session timeout leftovers: CALL with COMMIT, mid-statement changes, COPY FROM STDIN
 - status: done (XactEnd::started hook: procedure COMMIT/ROLLBACK arms a fresh transaction_timeout via server EndHook; SET inside a block applies before the next statement (stock test); COPY FROM STDIN: stock defers the timeout error until the client sends more data, ours matches (copy_in_timeouts). Gaps: set_config('transaction_timeout') mid-statement arms at statement end (no guc assign hook reaches the timer; ponytail in tcop.rs); idle timeouts Unix-only)
 - deps: P9-13
@@ -4186,6 +4200,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P1-376: ~120 missing admin/monitoring builtins added; every internal pg_catalog function now callable outside skipped areas.
 - 2026-12-11 P1-377: exported snapshots; stock pg_dump (incl. -j) works against ferrogres.
 - 2026-12-11 P9-33: synchronous replication: DDL invisible until the standby confirms, without blocking other sessions.
 - 2026-12-11 P1-375b: exact pruning of dropped files (fixes a stale-catalog read error after many drops) and pgstat dropped set.
