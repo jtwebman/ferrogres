@@ -24378,15 +24378,17 @@ fn session_timeouts() {
         ],
         // a procedure's COMMIT starts a fresh transaction, and a fresh
         // timeout: short ones in a loop outlive transaction_timeout
+        // (created before the timeout is set, and wide margins: a loaded
+        // machine once timed stock out during the CREATE)
         &[
-            Some("set transaction_timeout = '300ms'"),
             Some(
                 "create procedure p9_20(n int, s float8) language plpgsql as $$ begin \
                  for i in 1..n loop perform pg_sleep(s); commit; end loop; end $$",
             ),
-            Some("call p9_20(6, 0.1)"),
+            Some("set transaction_timeout = '1s'"),
+            Some("call p9_20(6, 0.2)"),
             Some("select 1"),
-            Some("call p9_20(2, 0.5)"),
+            Some("call p9_20(2, 1.5)"),
         ],
         // an error in the block stops it (disable_all_timeouts)
         &[
