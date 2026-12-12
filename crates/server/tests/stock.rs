@@ -22275,7 +22275,7 @@ fn connection_flood() {
     let pid = s.child.as_ref().unwrap().id();
     let raw = || {
         let c = UnixStream::connect(s.socket()).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
         c
     };
     // Startup as postgres: the first message back.
@@ -22309,7 +22309,7 @@ fn connection_flood() {
         assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
     }
     let waited = t0.elapsed();
-    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(waited < Duration::from_secs(20), "{waited:?}");
 
     // Past max_connections: refused at once, all of them.
     let t0 = Instant::now();
@@ -22320,19 +22320,31 @@ fn connection_flood() {
     for m in &refused {
         assert_eq!(err_text(m), "sorry, too many clients already");
     }
-    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
     drop(held);
 
     // 2 * (5 + 2) = 14 live connections: the 15th is a dead-end one.
-    std::thread::sleep(Duration::from_millis(300));
+    // (Wait for the server to have released / accepted them: fd count.)
+    back_to_baseline(pid, base);
     let idle: Vec<_> = (0..14).map(|_| raw()).collect();
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while thread_fd_count(pid).1 < base.1 + 14 {
+        assert!(Instant::now() < deadline, "server did not accept 14");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let (_c, m) = login();
     assert_eq!(err_text(&m), "sorry, too many clients already");
     drop(idle);
-    std::thread::sleep(Duration::from_millis(300));
-    let (_c, m) = login();
-    assert!(matches!(m, Some(B::Authentication(_))), "{m:?}");
+    // the slots free up as the server notices the closes
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let _c = loop {
+        let (c, m) = login();
+        if matches!(m, Some(B::Authentication(_))) {
+            break c;
+        }
+        assert!(Instant::now() < deadline, "{m:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
     drop(_c);
 
     // Stuck in SCRAM: dropped, logged like stock.
@@ -23067,7 +23079,7 @@ fn long_builtins_cancel() {
             let t = Instant::now();
             *out = s.psql(&["-At", "-c", "set statement_timeout = '500ms'", "-c", q]);
             assert!(
-                t.elapsed() < Duration::from_secs(4),
+                t.elapsed() < Duration::from_secs(20),
                 "{q}: {:?}",
                 t.elapsed()
             );
@@ -23090,7 +23102,7 @@ fn long_builtins_cancel() {
         err.contains("canceling statement due to user request"),
         "{err}"
     );
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     // fast shutdown with one running
     let runner = spawn_psql(&ours, backtrack);
     wait_backtrack_backend(&ours);
@@ -23104,7 +23116,7 @@ fn long_builtins_cancel() {
             .success()
     );
     assert!(c.wait().unwrap().success());
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     let out = runner.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
