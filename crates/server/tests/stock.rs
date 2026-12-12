@@ -17229,7 +17229,7 @@ fn we_recover_stock_rmgrs() {
         // Two lockers of the same rows: a multixact xmax.
         // (the first locker waits on an advisory lock the test releases: no
         // timing assumption)
-        let mut hold = difftest::Session::connect(config(&s)).unwrap();
+        let mut hold = difftest::Session::connect(config(s)).unwrap();
         hold.run("select pg_advisory_lock(777)", None, false, false);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| {
@@ -17238,7 +17238,7 @@ fn we_recover_stock_rmgrs() {
                     "begin; select * from t where a < 3 for share; select pg_advisory_lock(777); commit",
                 ])
             });
-            wait_lock_waiter(&s);
+            wait_lock_waiter(s);
             let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
             hold.run("select pg_advisory_unlock(777)", None, false, false);
             let a = a.join().unwrap();
