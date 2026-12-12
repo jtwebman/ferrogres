@@ -790,6 +790,9 @@ fn check(
             cat.oper(i.pf[k])
                 .is_some_and(|o| cat.is_binary_coercible(ft, o.oprright))
         });
+    if fast {
+        storage::injection_point!(cx.xact, "ri-before-pk-lock")?;
+    }
     let who = Who::Owner(pk_rel, fast);
     // detectNewRows must be true when a partitioned table is on the
     // referenced side (a fresh snapshot for find_inheritance_children)

@@ -132,6 +132,9 @@ impl CatalogSnapshot {
         let relname = self.rel(R::RELID).map_or("", |r| r.relname.as_str());
         let mut out = Vec::new();
         // systable_inplace_update_begin: after a wait, the rows again
+        if inplace {
+            storage::injection_point!(x, "inplace-before-pin")?;
+        }
         let mut rows = self.scan_rows::<R>(x)?.into_iter();
         while let Some((tid, row, mut vals)) = rows.next() {
             if !pred(&row) {
@@ -162,6 +165,7 @@ impl CatalogSnapshot {
                 }
                 heapam::Inplace::Retry => {
                     out.clear();
+                    storage::injection_point!(x, "inplace-before-pin")?;
                     rows = self.scan_rows::<R>(x)?.into_iter();
                     continue;
                 }

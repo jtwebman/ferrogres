@@ -25,15 +25,22 @@ fn register(r: &mut Registry) {
     r.add("injection_points_set_local", Function::WithCx(set_local));
     r.add("injection_points_detach", Function::WithCx(detach));
     r.add("injection_points_list", Function::WithCxSet(list));
-    r.add(
-        "removable_cutoff",
-        Function::WithCx(|_, _| {
-            Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "removable_cutoff is not supported"
-            ))
-        }),
-    );
+    r.add("removable_cutoff", Function::WithCx(removable_cutoff));
+}
+
+/// `removable_cutoff` (regress_injection.c): `GetOldestNonRemovableTransactionId(rel)`.
+// ponytail: epoch 0 only (xid8 = the 32-bit xid); no autovacuum warning
+fn removable_cutoff(cx: &dyn Cx, a: Args) -> Result<Option<Datum>> {
+    let Some(rel) = a.first().and_then(|d| d.as_ref()) else {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "removable_cutoff(NULL) is not supported"
+        ));
+    };
+    let (i, r) = crate::inspect::open(cx, rel.as_oid())?;
+    Ok(Some(Datum::from_i64(
+        i.oldest_nonremovable(&r, false)? as i64
+    )))
 }
 
 type Args<'a> = &'a [Option<Datum>];

@@ -77,11 +77,15 @@ fn graph(
     // still holding a conflicting mode
     // ponytail: shown as a wait for the relation lock; stock waits for
     // each holder's virtual xid
-    for (&o, &(tag, mode, ref holders)) in lockers {
+    for (&o, &(ref tags, mode, ref holders)) in lockers {
         let Some(pid) = pid_of(&o) else { continue };
         let c = CONFLICTS[mode as usize];
-        let Some(e) = map.get(&tag) else { continue };
-        for &(h, m) in &e.granted {
+        let tag = tags[0];
+        for &(h, m) in tags
+            .iter()
+            .filter_map(|t| map.get(t))
+            .flat_map(|e| &e.granted)
+        {
             if m & c != 0
                 && holders.contains(&h)
                 && let Some(to) = pid_of(&h).filter(|&p| p != pid)

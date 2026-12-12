@@ -240,6 +240,15 @@ fn reset_subs(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     void()
 }
 
+/// A backend's wait event; one waiting in an injection point reports it
+/// (wait event type `InjectionPoint`, event = the point name).
+fn wait_names(c: &storage::Cluster, pid: i32, b: &Backend) -> Option<(String, String)> {
+    if let Some(p) = c.injection_points().waiting(pid) {
+        return Some(("InjectionPoint".into(), p));
+    }
+    (b.wait.get().map(storage::wait_event::WaitEvent::names)).map(|(a, b)| (a.into(), b.into()))
+}
+
 /// `pg_stat_get_activity`: one row per session (`pid` NULL: all).
 fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let env = cx.env()?;
@@ -264,8 +273,8 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
                 continue;
             }
             r[17] = t(b.aux);
-            if let Some((ty, ev)) = b.wait.get().map(storage::wait_event::WaitEvent::names) {
-                (r[6], r[7]) = (t(ty), t(ev));
+            if let Some((ty, ev)) = wait_names(env.xact.cluster(), pid, &b) {
+                (r[6], r[7]) = (t(&ty), t(&ev));
             }
             // an autovacuum worker: its database and what it runs
             if b.db != 0 {
@@ -296,8 +305,8 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             r[4] = t(b.state);
             r[5] = t(&b.query);
             // matches src/backend/utils/adt/pgstatfuncs.c pg_stat_get_activity
-            if let Some((ty, ev)) = b.wait.get().map(storage::wait_event::WaitEvent::names) {
-                (r[6], r[7]) = (t(ty), t(ev));
+            if let Some((ty, ev)) = wait_names(env.xact.cluster(), pid, &b) {
+                (r[6], r[7]) = (t(&ty), t(&ev));
             }
             r[8] = ts(b.xact_start);
             r[9] = ts(b.query_start);
@@ -796,9 +805,8 @@ fn backend_wait(cx: &FnCx, a: &[Option<Datum>], name: bool) -> Result<Option<Dat
     Ok(match backend_by_id(cx, a)? {
         None => txt("<backend information not available>"),
         Some((_, b)) if !has_pgstat_permissions(cx, b.user) => txt("<insufficient privilege>"),
-        Some((_, b)) => (b.wait.get())
-            .map(storage::wait_event::WaitEvent::names)
-            .and_then(|(ty, ev)| txt(if name { ev } else { ty })),
+        Some((pid, b)) => wait_names(cx.env()?.xact.cluster(), pid, &b)
+            .and_then(|(ty, ev)| txt(if name { &ev } else { &ty })),
     })
 }
 

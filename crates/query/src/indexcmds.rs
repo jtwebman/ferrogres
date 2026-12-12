@@ -2334,6 +2334,7 @@ fn ssi_read_conflict(cx: &ExecCx, heap: RelFileLocator, hit: Option<Tid>) -> Res
     if let Some(tid) = hit
         && cx.xact.is_serializable()
     {
+        storage::injection_point!(cx.xact, "check-exclusion-or-unique-constraint-conflict")?;
         cx.xact.fetch(heap, tid, cx.snapshot)?;
     }
     Ok(hit)
@@ -3886,7 +3887,16 @@ fn reindex_concurrently(
     }
     let peer = session.owner();
     // WaitForLockersMultiple: the holders on all the tables at once
-    let heap_tags: Vec<(Oid, Oid)> = (heaps.iter())
+    // (a TOAST table's owner too: its writers hold locks on that, ReindexRelationConcurrently's relationOid)
+    let owners: Vec<Oid> = {
+        let cur = snap.as_ref().unwrap_or(cat);
+        (cur.rows.class.iter())
+            .filter(|c| heaps.contains(&c.reltoastrelid))
+            .map(|c| c.oid)
+            .filter(|o| !heaps.contains(o))
+            .collect()
+    };
+    let heap_tags: Vec<(Oid, Oid)> = (heaps.iter().chain(&owners))
         .map(|&h| (crate::lockcmds::lock_db(ctx, h), h))
         .collect();
     let wait_all = |mode: i32| x.wait_for_lockers_multiple(&heap_tags, mode, peer);

@@ -1717,6 +1717,11 @@ pub fn lock_tuple(
                 if matches!(f, TmFailure::Updated { .. } | TmFailure::Deleted { .. }) {
                     return Ok(Err(f));
                 }
+                // heap_lock_tuple: after the wait, an update chain is followed
+                // (even when the updater aborted)
+                let follow = (!locked_only && t.ctid != tid)
+                    .then(|| Ok::<_, errors::PgError>((t.ctid, heap::header_update_xid(&t, c)?)))
+                    .transpose()?;
                 drop(pool);
                 if !skip_tuple_lock && !tuplock.acquire(policy, w.rel)? {
                     return Ok(Err(TmFailure::WouldBlock));
@@ -1735,6 +1740,15 @@ pub fn lock_tuple(
                         WaitPolicy::Skip => return Ok(Err(TmFailure::WouldBlock)),
                         WaitPolicy::Error => return Err(would_block()),
                     }
+                }
+                if let Some((ctid, upd)) = follow
+                    && let Err(f) = lock_updated(x, w, rel, ctid, upd, mode)?
+                {
+                    let (_, t) = locked_tuple(c, rel, tid)?;
+                    return Ok(Err(match f {
+                        TmFailure::Updated { .. } | TmFailure::Deleted { .. } => gone(c, &t)?,
+                        f => f,
+                    }));
                 }
                 (pool, t) = locked_tuple(c, rel, tid)?;
                 if xmax_changed(&t, xwait, m) {
@@ -2005,6 +2019,7 @@ pub fn update_wait(
     } else {
         LockMode::NoKeyExclusive
     };
+    crate::injection_point!(x, "heap_update-before-pin")?;
     let (mut pool, mut old, carry) = match lock_for_change(x, w, rel, tid, Oper::Update, mode)? {
         Ok(v) => v,
         Err(f) => return Ok(Err(f)),
