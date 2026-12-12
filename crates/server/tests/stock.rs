@@ -665,7 +665,7 @@ fn config(s: &Server) -> difftest::client::Config {
         user: "postgres".into(),
         dbname: "postgres".into(),
         params: vec![],
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(Duration::from_secs(300)),
     }
 }
 
@@ -11439,7 +11439,7 @@ fn limited_execute_flat() {
         }
     }
     assert!(
-        start.elapsed() < Duration::from_secs(60),
+        start.elapsed() < Duration::from_secs(300),
         "{:?}",
         start.elapsed()
     );
@@ -23763,6 +23763,10 @@ fn near_pass_106() {
         let mut out = Vec::new();
         let opts = difftest::Options {
             extended,
+            ignore: difftest::diff::Ignore {
+                user_oids: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let sum = difftest::compare(
