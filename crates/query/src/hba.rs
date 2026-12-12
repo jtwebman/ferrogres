@@ -377,6 +377,7 @@ pub enum Method {
     Peer,
     OAuth,
     Cert,
+    Ldap,
 }
 
 impl Method {
@@ -393,6 +394,7 @@ impl Method {
             Method::Peer => "peer",
             Method::OAuth => "oauth",
             Method::Cert => "cert",
+            Method::Ldap => "ldap",
         }
     }
 }
@@ -434,6 +436,215 @@ pub struct HbaLine {
     pub oauth_opts: Vec<(String, String)>,
     /// oauth: `delegate_ident_mapping=1`.
     pub oauth_skip_usermap: bool,
+    pub ldap: LdapOpts,
+}
+
+/// The `ldap*` options of an `ldap` line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LdapOpts {
+    /// Space-separated host names.
+    pub server: Option<String>,
+    /// 0: the scheme's default.
+    pub port: i32,
+    pub scheme: Option<String>,
+    /// StartTLS.
+    pub tls: bool,
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+    pub basedn: Option<String>,
+    pub binddn: Option<String>,
+    pub bindpasswd: Option<String>,
+    pub searchattribute: Option<String>,
+    pub searchfilter: Option<String>,
+    /// LDAP_SCOPE_BASE 0, ONELEVEL 1, SUBTREE 2, SUBORDINATE 3.
+    pub scope: i32,
+}
+
+impl Default for LdapOpts {
+    fn default() -> Self {
+        LdapOpts {
+            server: None,
+            port: 0,
+            scheme: None,
+            tls: false,
+            prefix: None,
+            suffix: None,
+            basedn: None,
+            binddn: None,
+            bindpasswd: None,
+            searchattribute: None,
+            searchfilter: None,
+            scope: 2,
+        }
+    }
+}
+
+/// The parts of an LDAP URL (OpenLDAP's `LDAPURLDesc`).
+#[derive(Debug, PartialEq, Default)]
+pub struct LdapUrl {
+    pub scheme: String,
+    pub host: Option<String>,
+    pub port: i32,
+    pub dn: Option<String>,
+    pub attrs: Vec<String>,
+    pub scope: i32,
+    pub filter: Option<String>,
+}
+
+/// `%XX` decoding (`ldap_pvt_hex_unescape`).
+fn hex_unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+            match (h(b.get(i + 1)), h(b.get(i + 2))) {
+                (Some(x), Some(y)) => {
+                    out.push((x * 16 + y) as u8);
+                    i += 3;
+                }
+                // OpenLDAP stops at a truncated escape
+                _ => break,
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `ldap_url_parse` (OpenLDAP, LDAP_PVT_URL_PARSE_HISTORIC: an empty host
+/// is none, the scheme's default port, base scope by default). The error
+/// is OpenLDAP's `LDAP_URL_ERR_*` code as `ldap_err2string` shows it.
+// matches OpenLDAP libraries/libldap/url.c ldap_url_parse_ext
+pub fn parse_ldap_url(url: &str) -> Result<LdapUrl, &'static str> {
+    // LDAP_URL_ERR_BADSCHEME 3, BADENCLOSURE 4, BADURL 5, BADSCOPE 8,
+    // BADFILTER 9, BADEXTS 10
+    const BADSCHEME: &str = "Time limit exceeded";
+    const BADENCLOSURE: &str = "Size limit exceeded";
+    const BADURL: &str = "Compare False";
+    const BADSCOPE: &str = "Strong(er) authentication required";
+    const BADFILTER: &str = "Partial results and referral received";
+    const BADEXTS: &str = "Referral";
+    let mut u = url.trim_start_matches([' ', '\t']);
+    let enclosed = u.starts_with('<');
+    if enclosed {
+        u = &u[1..];
+    }
+    if u.len() >= 4 && u.is_char_boundary(4) && u[..4].eq_ignore_ascii_case("URL:") {
+        u = &u[4..];
+    }
+    let mut scheme = None;
+    for s in ["ldap", "ldaps", "ldapi", "cldap"] {
+        let n = s.len();
+        if u.len() >= n + 3
+            && u.is_char_boundary(n + 3)
+            && u[..n].eq_ignore_ascii_case(s)
+            && &u[n..n + 3] == "://"
+        {
+            scheme = Some(u[..n].to_ascii_lowercase());
+            u = &u[n + 3..];
+            break;
+        }
+    }
+    let Some(scheme) = scheme else {
+        return Err(BADSCHEME);
+    };
+    if enclosed {
+        u = u.strip_suffix('>').ok_or(BADENCLOSURE)?;
+    }
+    let mut out = LdapUrl {
+        scheme,
+        ..Default::default()
+    };
+    let (hostport, rest) = match u.find('/') {
+        Some(i) => (&u[..i], Some(&u[i + 1..])),
+        // a '?' also ends the host part
+        None => (u.split('?').next().unwrap_or(""), None),
+    };
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        let (h, after) = h.split_once(']').ok_or(BADURL)?;
+        match after {
+            "" => (h, None),
+            a => (h, Some(a.strip_prefix(':').ok_or(BADURL)?)),
+        }
+    } else {
+        match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    if let Some(p) = port {
+        let p = hex_unescape(p);
+        let n: i64 = p
+            .parse()
+            .ok()
+            .filter(|_| p.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or(BADURL)?;
+        if !(1..=65535).contains(&n) {
+            return Err(BADURL);
+        }
+        out.port = n as i32;
+    }
+    if out.port == 0 {
+        out.port = if out.scheme == "ldaps" { 636 } else { 389 };
+    }
+    let host = hex_unescape(host);
+    out.host = (!host.is_empty()).then_some(host);
+    let Some(rest) = rest else {
+        return Ok(out);
+    };
+    let mut parts = rest.splitn(5, '?');
+    out.dn = Some(hex_unescape(parts.next().unwrap_or("")));
+    if let Some(a) = parts.next().filter(|a| !a.is_empty()) {
+        out.attrs = hex_unescape(a)
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+    }
+    if let Some(sc) = parts.next().filter(|s| !s.is_empty()) {
+        out.scope = match hex_unescape(sc).to_ascii_lowercase().as_str() {
+            "base" => 0,
+            "one" | "onelevel" => 1,
+            "sub" | "subtree" => 2,
+            "subord" | "subordinate" | "children" => 3,
+            _ => return Err(BADSCOPE),
+        };
+    }
+    if let Some(f) = parts.next().filter(|s| !s.is_empty()) {
+        let f = hex_unescape(f);
+        if f.is_empty() {
+            return Err(BADFILTER);
+        }
+        out.filter = Some(f);
+    }
+    if let Some(e) = parts.next() {
+        if e.contains('?') {
+            return Err(BADURL);
+        }
+        if e.split(',').all(str::is_empty) {
+            return Err(BADEXTS);
+        }
+    }
+    Ok(out)
+}
+
+/// C `atoi`.
+fn atoi(s: &str) -> i32 {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let n = t
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0i64, |a, d| (a * 10 + (d - b'0') as i64).min(1 << 40));
+    (if neg { -n } else { n }) as i32
 }
 
 /// A parsed pg_ident.conf line (`IdentLine`).
@@ -493,22 +704,25 @@ fn cidr_mask(bits: &str, v6: bool) -> Option<IpAddr> {
 const OTHER_OPTIONS: &[(&str, &str)] = &[
     ("pamservice", "pam"),
     ("pam_use_hostname", "pam"),
-    ("ldapurl", "ldap"),
-    ("ldaptls", "ldap"),
-    ("ldapscheme", "ldap"),
-    ("ldapserver", "ldap"),
-    ("ldapport", "ldap"),
-    ("ldapbinddn", "ldap"),
-    ("ldapbindpasswd", "ldap"),
-    ("ldapsearchattribute", "ldap"),
-    ("ldapsearchfilter", "ldap"),
-    ("ldapbasedn", "ldap"),
-    ("ldapprefix", "ldap"),
-    ("ldapsuffix", "ldap"),
     ("krb_realm", "gssapi and sspi"),
     ("include_realm", "gssapi and sspi"),
     ("compat_realm", "sspi"),
     ("upn_username", "sspi"),
+];
+
+const LDAP_OPTIONS: &[&str] = &[
+    "ldapurl",
+    "ldaptls",
+    "ldapscheme",
+    "ldapserver",
+    "ldapport",
+    "ldapbinddn",
+    "ldapbindpasswd",
+    "ldapsearchattribute",
+    "ldapsearchfilter",
+    "ldapbasedn",
+    "ldapprefix",
+    "ldapsuffix",
 ];
 
 /// `valid_oauth_hba_option_name`.
@@ -610,6 +824,85 @@ fn parse_opt(name: &str, val: &str, h: &mut HbaLine, log: &mut Vec<PgError>) -> 
                 return Err(String::new());
             }
             h.oauth_opts.push((key.to_string(), val.to_string()));
+        }
+        _ if LDAP_OPTIONS.contains(&name) => {
+            if h.method != Method::Ldap {
+                return Err(fail(invalid(name, "ldap")));
+            }
+            let l = &mut h.ldap;
+            let v = Some(val.to_string());
+            match name {
+                "ldapurl" => {
+                    // logged without errcontext, as upstream
+                    let mut no_ctx = |e: PgError| {
+                        let s = e.message.render();
+                        log.push(e);
+                        s
+                    };
+                    let u = match parse_ldap_url(val) {
+                        Ok(u) => u,
+                        Err(why) => {
+                            return Err(no_ctx(log_err(
+                                sqlstate::CONFIG_FILE_ERROR,
+                                "could not parse LDAP URL \"%s\": %s",
+                                args![val, why],
+                            )));
+                        }
+                    };
+                    if u.scheme != "ldap" && u.scheme != "ldaps" {
+                        return Err(no_ctx(log_err(
+                            sqlstate::CONFIG_FILE_ERROR,
+                            "unsupported LDAP URL scheme: %s",
+                            args![u.scheme.as_str()],
+                        )));
+                    }
+                    l.scheme = Some(u.scheme);
+                    if u.host.is_some() {
+                        l.server = u.host;
+                    }
+                    l.port = u.port;
+                    if u.dn.is_some() {
+                        l.basedn = u.dn;
+                    }
+                    if let Some(a) = u.attrs.into_iter().next() {
+                        l.searchattribute = Some(a);
+                    }
+                    l.scope = u.scope;
+                    if u.filter.is_some() {
+                        l.searchfilter = u.filter;
+                    }
+                }
+                "ldaptls" => l.tls = val == "1",
+                "ldapscheme" => {
+                    if val != "ldap" && val != "ldaps" {
+                        // logged, but the line stays valid (as upstream)
+                        fail(log_err(
+                            sqlstate::CONFIG_FILE_ERROR,
+                            "invalid ldapscheme value: \"%s\"",
+                            args![val],
+                        ));
+                    }
+                    l.scheme = v;
+                }
+                "ldapserver" => l.server = v,
+                "ldapport" => {
+                    l.port = atoi(val);
+                    if l.port == 0 {
+                        return Err(fail(log_err(
+                            sqlstate::CONFIG_FILE_ERROR,
+                            "invalid LDAP port number: \"%s\"",
+                            args![val],
+                        )));
+                    }
+                }
+                "ldapbinddn" => l.binddn = v,
+                "ldapbindpasswd" => l.bindpasswd = v,
+                "ldapsearchattribute" => l.searchattribute = v,
+                "ldapsearchfilter" => l.searchfilter = v,
+                "ldapbasedn" => l.basedn = v,
+                "ldapprefix" => l.prefix = v,
+                _ => l.suffix = v,
+            }
         }
         "clientcert" | "clientname" => {
             if h.conntype != ConnType::HostSsl {
@@ -857,7 +1150,8 @@ fn parse_hba_line_inner(
         "scram-sha-256" => Method::Scram,
         "oauth" => Method::OAuth,
         "cert" => Method::Cert,
-        "gss" | "sspi" | "pam" | "bsd" | "ldap" => {
+        "ldap" => Method::Ldap,
+        "gss" | "sspi" | "pam" | "bsd" => {
             return Err(fail(cfe(
                 "invalid authentication method \"%s\": not supported by this build",
                 args![m],
@@ -897,6 +1191,7 @@ fn parse_hba_line_inner(
         oauth_validator: None,
         oauth_opts: Vec::new(),
         oauth_skip_usermap: false,
+        ldap: LdapOpts::default(),
     };
     for tokens in fields {
         for t in tokens {
@@ -917,6 +1212,41 @@ fn parse_hba_line_inner(
     // cert implies clientcert=verify-full
     if method == Method::Cert {
         h.clientcert = Some(true);
+    }
+    if method == Method::Ldap {
+        // ldapserver isn't mandatory: DNS SRV records (HAVE_LDAP_INITIALIZE)
+        let l = &h.ldap;
+        let e = if l.prefix.is_some() || l.suffix.is_some() {
+            (l.basedn.is_some()
+                || l.binddn.is_some()
+                || l.bindpasswd.is_some()
+                || l.searchattribute.is_some()
+                || l.searchfilter.is_some())
+            .then(|| {
+                cfe(
+                    "cannot mix options for simple bind and search+bind modes",
+                    args![],
+                )
+            })
+        } else if l.basedn.is_none() {
+            Some(cfe(
+                "authentication method \"ldap\" requires argument \"ldapbasedn\", \"ldapprefix\", or \"ldapsuffix\" to be set",
+                args![],
+            ))
+        } else {
+            None
+        };
+        let e = e.or_else(|| {
+            (l.searchattribute.is_some() && l.searchfilter.is_some()).then(|| {
+                cfe(
+                    "cannot use ldapsearchattribute together with ldapsearchfilter",
+                    args![],
+                )
+            })
+        });
+        if let Some(e) = e {
+            return Err(conf_err(log, &tl.file, tl.line, e));
+        }
     }
     if method == Method::OAuth {
         let missing = |arg: &str| {
@@ -1241,6 +1571,26 @@ impl HbaLine {
                 "clientcert={}",
                 if full { "verify-full" } else { "verify-ca" }
             ));
+        }
+        if self.method == Method::Ldap {
+            let l = &self.ldap;
+            let mut opt = |k: &str, v: Option<String>| {
+                if let Some(v) = v {
+                    o.push(format!("{k}={v}"));
+                }
+            };
+            opt("ldapserver", l.server.clone());
+            opt("ldapport", (l.port != 0).then(|| l.port.to_string()));
+            opt("ldapscheme", l.scheme.clone());
+            opt("ldaptls", l.tls.then(|| "true".into()));
+            opt("ldapprefix", l.prefix.clone());
+            opt("ldapsuffix", l.suffix.clone());
+            opt("ldapbasedn", l.basedn.clone());
+            opt("ldapbinddn", l.binddn.clone());
+            opt("ldapbindpasswd", l.bindpasswd.clone());
+            opt("ldapsearchattribute", l.searchattribute.clone());
+            opt("ldapsearchfilter", l.searchfilter.clone());
+            opt("ldapscope", (l.scope != 0).then(|| l.scope.to_string()));
         }
         if self.method == Method::OAuth {
             for (k, v) in [

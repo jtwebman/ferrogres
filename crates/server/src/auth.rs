@@ -5,6 +5,8 @@
 // ponytail: no SASLprep of the password (same as CREATE ROLE's hashing,
 // crypt.rs).
 
+mod ber;
+mod ldap;
 mod oauth;
 
 use crate::Shared;
@@ -267,6 +269,7 @@ pub fn client_authentication<S: Read + Write>(
         Method::Md5 | Method::Scram => a.challenge(cat),
         Method::Ident => a.ident(&is_member),
         Method::OAuth => a.oauth(&is_member),
+        Method::Ldap => a.ldap(),
         Method::ImplicitReject => Status::Error(None),
     };
     if matches!(status, Status::Ok) && hba.clientcert == Some(true) {
@@ -341,6 +344,12 @@ impl<S: Read + Write> Auth<'_, S> {
                 Fatal,
                 sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
                 "certificate authentication failed for user \"%s\"",
+                user
+            ),
+            Method::Ldap => report!(
+                Fatal,
+                sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+                "LDAP authentication failed for user \"%s\"",
                 user
             ),
             Method::Reject | Method::ImplicitReject => report!(
@@ -809,6 +818,37 @@ impl<S: Read + Write> Auth<'_, S> {
         Status::Error(None)
     }
 
+    /// `CheckLDAPAuth` (auth/ldap.rs).
+    fn ldap(&mut self) -> Status {
+        let o = &self.hba.ldap;
+        if let Some(e) = ldap::precheck(o) {
+            self.log_line(e);
+            return Status::Error(None);
+        }
+        if let Err(s) = self.request(Authentication::CleartextPassword) {
+            return s;
+        }
+        let pw = match self.recv_password() {
+            Ok(p) => p,
+            Err(s) => return s,
+        };
+        let g = self.shared.guc();
+        let timeout =
+            std::time::Duration::from_secs(g.int("authentication_timeout").max(1) as u64);
+        let classical = g.bool("ferrogres.allow_classical_crypto");
+        drop(g);
+        match ldap::authenticate(o, self.port.user, &pw, timeout, classical) {
+            Ok(id) => {
+                self.set_authn_id(&id);
+                Status::Ok
+            }
+            Err(e) => {
+                self.log_line(e);
+                Status::Error(None)
+            }
+        }
+    }
+
     /// `ident_inet`: asks the client host's Ident server (RFC 1413) who
     /// owns the connection, then checks the usermap.
     fn ident(&mut self, is_member: &dyn Fn(&str) -> bool) -> Status {
@@ -1253,25 +1293,33 @@ pub fn log_authorized(shared: &Shared, user: &str, db: &str, application_name: O
 /// outside `hostssl`.
 pub fn classical_hba_items(lines: &[HbaLine]) -> Vec<String> {
     use query::hba::ConnType;
-    lines
-        .iter()
-        .filter_map(|h| match h.method {
-            Method::Md5 => Some(format!(
-                "md5 authentication in \"{}\" line {}",
-                h.file, h.line
-            )),
-            Method::Password if h.conntype != ConnType::HostSsl => Some(format!(
-                "password authentication without TLS in \"{}\" line {}",
-                h.file, h.line
-            )),
+    let mut out = Vec::new();
+    for h in lines {
+        let at = format!("in \"{}\" line {}", h.file, h.line);
+        let tls = h.conntype == ConnType::HostSsl;
+        match h.method {
+            Method::Md5 => out.push(format!("md5 authentication {at}")),
+            Method::Password if !tls => {
+                out.push(format!("password authentication without TLS {at}"))
+            }
             // a bearer token is a credential in the clear like a password
-            Method::OAuth if h.conntype != ConnType::HostSsl => Some(format!(
-                "OAuth bearer tokens without TLS in \"{}\" line {}",
-                h.file, h.line
-            )),
-            _ => None,
-        })
-        .collect()
+            Method::OAuth if !tls => out.push(format!("OAuth bearer tokens without TLS {at}")),
+            // the password crosses two links: client -> us, us -> the LDAP
+            // server; each one in the clear is an item
+            Method::Ldap => {
+                if !tls {
+                    out.push(format!("LDAP authentication without TLS {at}"));
+                }
+                if !h.ldap.tls && h.ldap.scheme.as_deref() != Some("ldaps") {
+                    out.push(format!(
+                        "LDAP server connection without TLS (ldaps or ldaptls) {at}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
