@@ -88,7 +88,19 @@ pub(super) fn user_mapping(cx: &dyn Cx, user: Oid, server: Oid) -> Result<UserMa
 
 /// `GetConnection` of server `server` for the current user.
 pub(super) fn connect_server(cx: &dyn Cx, server: Oid, will_prep_stmt: bool) -> Result<PgConn> {
-    let um = user_mapping(cx, cx.current_user(), server)?;
+    connect_as(cx, 0, server, will_prep_stmt)
+}
+
+/// `GetConnection` of server `server` for `user` (a scan's
+/// `checkAsUser`; 0: the current user).
+pub(super) fn connect_as(
+    cx: &dyn Cx,
+    user: Oid,
+    server: Oid,
+    will_prep_stmt: bool,
+) -> Result<PgConn> {
+    let user = if user == 0 { cx.current_user() } else { user };
+    let um = user_mapping(cx, user, server)?;
     get_connection(cx, &um, will_prep_stmt)
 }
 

@@ -536,6 +536,7 @@ impl Routine {
             attrs: rel.cols,
             quals,
             width: rel.width,
+            user: rel.user,
             lock: match rel.lock {
                 " FOR UPDATE" => api::RowLock::Update,
                 " FOR SHARE" => api::RowLock::Share,
@@ -736,6 +737,7 @@ impl Routine {
             lock: rel.lock,
             async_capable: false,
             attrs: rel.cols.to_vec(),
+            user: rel.user,
         };
         Some((scan, local, est))
     }
@@ -973,6 +975,7 @@ impl Routine {
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: g.scan.user,
             },
             tlist: unview_all(&plan.tlist, &roots).ok()?,
             local: unview_all(&plan.local_quals, &roots).ok()?,
@@ -1080,6 +1083,7 @@ impl Routine {
             attrs: cols,
             private: &scan.private,
             params: &params,
+            user: scan.user,
         };
         let state = host_result(self.0.begin_scan(&ExtCx::exec(cx), &desc))?;
         Ok(Box::new(ExtScan(state)))
@@ -1100,6 +1104,7 @@ impl Routine {
             attrs: &[],
             private: &scan.private,
             params: &[],
+            user: scan.user,
         };
         host_result(self.0.explain_scan(cx, &desc, es))
     }
@@ -1269,6 +1274,9 @@ impl Routine {
             attrs: &[],
             private,
             params: &params,
+            // ponytail: direct modify runs as the current user, not a
+            // view owner (stock: the target's checkAsUser)
+            user: 0,
         };
         let (n, rows) = host_result(self.0.begin_direct_modify(&ExtCx::exec(cx), &desc))?;
         Ok((n, rows.into_iter().map(row).collect()))

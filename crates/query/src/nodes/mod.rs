@@ -1696,6 +1696,9 @@ pub struct ForeignScan {
     /// The table's columns it fetches (`GetForeignPlan`'s reltarget; 0:
     /// the whole row): a sorted variant is planned on the same.
     pub attrs: Vec<i16>,
+    /// `checkAsUser`: the user it reads the table as (a view's owner; 0:
+    /// the current user).
+    pub user: Oid,
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).

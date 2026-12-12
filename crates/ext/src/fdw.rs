@@ -577,6 +577,9 @@ pub struct ForeignRel<'a> {
     pub width: i32,
     /// How it locks the rows it reads.
     pub lock: RowLock,
+    /// The user it reads the table as (`RelOptInfo.userid`: a view's
+    /// owner when read through a view; 0: the current user).
+    pub user: Oid,
 }
 
 /// A scan's row locking (`FOR SHARE`/`FOR UPDATE`; the target of an
@@ -798,6 +801,8 @@ pub struct ScanDesc<'a> {
     pub private: &'a [String],
     /// The values of [`ForeignPlan::exprs`], with their types.
     pub params: &'a [(Oid, Option<Datum>)],
+    /// The user it reads as (`checkAsUser`; 0: the current user).
+    pub user: Oid,
 }
 
 /// `ForeignScanState`'s wrapper part (`fdw_state`).

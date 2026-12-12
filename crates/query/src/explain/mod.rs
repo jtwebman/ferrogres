@@ -4203,6 +4203,7 @@ impl<'a> Ex<'a> {
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: 0,
             };
             self.ext_fdw_explain(r, relid, &scan, true, &|_| (0, String::new()));
         }
@@ -5638,6 +5639,7 @@ impl<'a> Estimator<'a> {
                     cols,
                     width,
                     lock: f.lock,
+                    user: f.user,
                 };
                 let routine = crate::fdw::routine_by_relid(self.cat, *relid).ok();
                 let quals: Vec<&Expr> = (qual.iter().chain(&f.remote))

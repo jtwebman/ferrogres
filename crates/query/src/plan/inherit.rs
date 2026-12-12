@@ -518,10 +518,8 @@ fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query, flat: Option<usize>) -
         order.sort_by_key(|&i| leaves[i].member.unwrap_or(usize::MAX));
         let mut lrtis = vec![0; leaves.len()];
         for &i in &order {
-            let mut rte = RangeTblEntry {
-                perm: None,
-                ..leaves[i].rte.clone()
-            };
+            // (its permission entry stays: RelOptInfo.userid reads it)
+            let mut rte = leaves[i].rte.clone();
             // a subquery member: its outer references come one level
             // closer (pull_up_simple_union_all)
             if let RteKind::Subquery(lq) = &mut rte.kind {
@@ -1898,6 +1896,11 @@ impl Planner<'_, '_> {
                     &child_attnos(c, &target),
                     qual0,
                     lock,
+                    // (a member reads as its parent unless it has its own
+                    // permission entry, a UNION ALL leaf's: build_simple_rel)
+                    (self.q.rte(c.rti).perm.as_ref())
+                        .or(self.q.rte(rti).perm.as_ref())
+                        .map_or(0, |p| p.check_as),
                 )?;
                 let seq = Plan::SeqScan {
                     parallel: 0,

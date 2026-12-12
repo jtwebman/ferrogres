@@ -20,6 +20,8 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(super) struct RelInfo {
     server: Oid,
+    /// `fpinfo->user`'s user (0: the current user).
+    user: Oid,
     relids: BTreeSet<usize>,
     kind: Kind,
     remote_conds: Vec<Expr>,
@@ -77,6 +79,7 @@ pub(super) fn base(
     };
     Rc::new(RelInfo {
         server: rel.table.server.oid,
+        user: rel.user,
         relids: BTreeSet::from([rel.rti]),
         kind: Kind::Base {
             table: Box::new(rel.table.clone()),
@@ -277,6 +280,9 @@ pub(super) fn join_paths(cx: &dyn Cx, j: &fdw::JoinRel) -> Result<Vec<fdw::Forei
     locks.extend(i.locks.iter().copied());
     let mut info = RelInfo {
         server: o.server,
+        // (the planner joins only sides read as the same user, or one as
+        // the current user explicitly)
+        user: if o.user != 0 { o.user } else { i.user },
         relids: all.iter().copied().collect(),
         name: format!("({}) {} JOIN ({})", o.name, jointype_name(jt), i.name),
         kind: Kind::Join {
@@ -303,7 +309,7 @@ pub(super) fn join_paths(cx: &dyn Cx, j: &fdw::JoinRel) -> Result<Vec<fdw::Forei
     // use_remote_estimate: the remote server's EXPLAIN of the join
     if info.o.use_remote_estimate {
         let sql = select_sql(cx, &info, planner, None).sql;
-        let Some(r) = remote_estimate(cx, planner, &rels[0].1, &sql)? else {
+        let Some(r) = remote_estimate(cx, planner, &rels[0].1, info.user, &sql)? else {
             return Ok(Vec::new());
         };
         let startup = r.startup + local_cost.startup;
@@ -347,7 +353,7 @@ fn sorted_join(
     let mut path = match info.o.use_remote_estimate {
         true => {
             let sql = select_sql(cx, &sorted, j.planner, None).sql;
-            let Some(r) = remote_estimate(cx, j.planner, &rels[0].1, &sql)? else {
+            let Some(r) = remote_estimate(cx, j.planner, &rels[0].1, info.user, &sql)? else {
                 return Ok(None);
             };
             let local = j.planner.qual_cost(&info.local_conds);

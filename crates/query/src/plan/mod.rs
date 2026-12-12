@@ -5090,6 +5090,7 @@ fn direct_scan(
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: f.user,
             }),
             cost: *cost,
             outer: None,
@@ -5119,6 +5120,7 @@ fn direct_scan(
             lock: "",
             async_capable: false,
             attrs: Vec::new(),
+            user: f.user,
         })),
     }))
 }
@@ -9653,6 +9655,7 @@ impl Planner<'_, '_> {
                                 &target,
                                 qual,
                                 lock,
+                                self.q.rte(rti).perm.as_ref().map_or(0, |p| p.check_as),
                             )?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,

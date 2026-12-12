@@ -2220,6 +2220,8 @@ struct JoinRel {
 struct FdwRel {
     relid: Oid,
     server: Oid,
+    /// `RelOptInfo.userid` (0: the current user).
+    user: Oid,
     private: crate::fdw::RelPrivate,
     /// A join's: its foreign path's estimates.
     est: Option<Est>,
@@ -3616,6 +3618,7 @@ impl<'a> Solver<'_, 'a> {
             cols: &f.attrs,
             width: self.est.est(plain, LVL).width,
             lock: f.lock,
+            user: f.user,
         };
         let quals = super::order_qual_clauses(
             cat,
@@ -6171,6 +6174,7 @@ impl<'a> Solver<'_, 'a> {
                 cols,
                 width: self.est.est(plan, LVL).width,
                 lock: f.lock,
+                user: f.user,
             },
             remote: &f.remote,
             local: qual,
@@ -6181,6 +6185,7 @@ impl<'a> Solver<'_, 'a> {
         Some(FdwRel {
             relid: *relid,
             server: cat.foreign_table(*relid)?.ftserver,
+            user: f.user,
             private,
             est: None,
             sorted: false,
@@ -6284,6 +6289,14 @@ impl<'a> Solver<'_, 'a> {
         {
             return None;
         }
+        // set_foreign_rel_properties: both sides read as the same user (a
+        // view owner's or the current user's)
+        let user = match (o.user, i.user) {
+            (a, b) if a == b => a,
+            (a, 0) if a == self.env.role => a,
+            (0, b) if b == self.env.role => b,
+            _ => return None,
+        };
         // postgres_fdw's GetExistingLocalJoinPath: the cheapest local join
         // path, its foreign join inputs replaced by their own local paths
         let epq = match self.epq {
@@ -6352,6 +6365,7 @@ impl<'a> Solver<'_, 'a> {
                 let fr = FdwRel {
                     relid: o.relid,
                     server: o.server,
+                    user,
                     private,
                     est: Some(est),
                     sorted: !keys.is_empty(),
@@ -7260,6 +7274,7 @@ impl Planner<'_, '_> {
             cols: &f.attrs,
             width: 0,
             lock: f.lock,
+            user: f.user,
         };
         let quals: Vec<&Expr> = qual.iter().chain(&f.remote).collect();
         let env = self.g.env;
@@ -9837,6 +9852,7 @@ impl Builder<'_> {
                 lock: "",
                 async_capable: false,
                 attrs: Vec::new(),
+                user: fr.user,
             }),
             cost: (est.startup, est.total, est.rows),
             outer: fr.epq.as_ref().map(|s| Box::new(self.build(&s.0))),
