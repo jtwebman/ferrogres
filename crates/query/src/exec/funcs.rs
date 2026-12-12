@@ -456,10 +456,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let pids = cx.env()?.xact.cluster().safe_snapshot_blocking_pids(pid);
             Ok(Some(int4_array(pids)))
         }),
-        // waitfuncs.c pg_isolation_test_session_is_blocked (no injection
-        // points here)
+        // waitfuncs.c pg_isolation_test_session_is_blocked
         "pg_isolation_test_session_is_blocked" => Scalar(|cx, a| {
             let pid = a[0].as_ref().unwrap().as_i32();
+            // (wait event type InjectionPoint)
+            let c = cx.env()?.xact.cluster();
+            if c.injection_points().waiting(pid).is_some() {
+                return Ok(Some(Datum::from_bool(true)));
+            }
             let arr = a[1].as_ref().unwrap();
             let items = types::array::Array::decode(arr.as_bytes(), &INT4_ELEM)?.items;
             if items.iter().any(Option::is_none) {
@@ -468,7 +472,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     "array must not contain nulls"
                 ));
             }
-            let c = cx.env()?.xact.cluster();
             let blocking = c.blocking_pids(pid);
             let hit = (items.iter().flatten()).any(|d| blocking.contains(&d.as_i32()));
             Ok(Some(Datum::from_bool(

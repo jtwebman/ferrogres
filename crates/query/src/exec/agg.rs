@@ -1811,9 +1811,18 @@ impl<'a> AggNode {
                             // hash_agg_check_limits
                             let meta: usize = tables.iter().map(SimpleHash::buckets).sum();
                             let meta = (meta * TUPLE_HASH_ENTRY) as f64;
+                            let forced =
+                                ngroups >= 1000 && attached(cx, "hash-aggregate-spill-1000");
+                            if forced {
+                                inject(cx, "hash-aggregate-spill-1000")?;
+                            }
                             spill_mode = spill.is_some()
-                                && (meta + entry_mem + 8192.0 > mem_limit
+                                && (forced
+                                    || meta + entry_mem + 8192.0 > mem_limit
                                     || ngroups as f64 > ngroups_limit);
+                            if spill_mode {
+                                inject(cx, "hash-aggregate-enter-spill-mode")?;
+                            }
                         }
                         Some(g)
                     };
@@ -1823,7 +1832,7 @@ impl<'a> AggNode {
                             let out = match &mut outs[set] {
                                 Some(o) => o,
                                 None => {
-                                    let (np, bits) = match &source {
+                                    let (mut np, mut bits) = match &source {
                                         None => choose_num_partitions(
                                             hash_mem,
                                             hp.sets[set].groups,
@@ -1834,6 +1843,10 @@ impl<'a> AggNode {
                                             hash_mem, card, entrysize, used_bits,
                                         ),
                                     };
+                                    if attached(cx, "hash-aggregate-single-partition") {
+                                        (np, bits) = (1, 0);
+                                        inject(cx, "hash-aggregate-single-partition")?;
+                                    }
                                     let sp = spill.as_ref().unwrap();
                                     outs[set].insert(HashSpill::new(sp, np, bits, used_bits)?)
                                 }
@@ -1880,6 +1893,7 @@ impl<'a> AggNode {
                 return Ok(());
             };
             (mem_limit, ngroups_limit) = set_limits(hash_mem, entrysize, b.input_card, b.used_bits);
+            inject(cx, "hash-aggregate-process-batch")?;
             source = Some(b);
         }
     }
@@ -1997,6 +2011,19 @@ fn choose_num_partitions(
         bits = 32 - used_bits;
     }
     (1 << bits, bits)
+}
+
+/// `INJECTION_POINT` in the statement's transaction.
+fn inject(cx: &ExecCx, name: &str) -> Result<()> {
+    match cx.io.env.as_ref() {
+        Some(e) => storage::injection_point!(e.xact, name),
+        None => Ok(()),
+    }
+}
+
+/// `IS_INJECTION_POINT_ATTACHED`.
+fn attached(cx: &ExecCx, name: &str) -> bool {
+    (cx.io.env.as_ref()).is_some_and(|e| e.xact.injection_attached(name))
 }
 
 /// `hash_agg_set_limits`' memory limit with `npartitions` files open.

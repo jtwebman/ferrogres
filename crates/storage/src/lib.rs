@@ -165,7 +165,7 @@ pub struct ClusterState {
     pub(crate) relmap_pending: std::sync::Mutex<Vec<relmap::Pending>>,
     /// One map file writer at a time (`RelationMappingLock`).
     pub(crate) relmap_write: std::sync::Mutex<()>,
-    #[cfg(feature = "injection-points")]
+    /// Attached injection points ([`injection`]).
     pub(crate) injection: injection::Points,
     /// The relation lock table ([`lmgr`]).
     pub(crate) locks: lmgr::LockTable,
@@ -276,7 +276,6 @@ impl Cluster {
                 delay_checkpoint: Default::default(),
                 relmap_pending: Default::default(),
                 relmap_write: Default::default(),
-                #[cfg(feature = "injection-points")]
                 injection: Default::default(),
                 locks: Default::default(),
                 predicate: Default::default(),

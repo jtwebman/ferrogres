@@ -3855,6 +3855,15 @@ fn reindex_concurrently(
         // (the table first, as ReindexIndex's / ReindexTable's lookups lock it)
         crate::lockcmds::lock_rel(ctx, heap, sue)?;
         crate::lockcmds::lock_rel(ctx, old, sue)?;
+        // idx->safe (set_indexsafe_procflags)
+        let ind = cur.index(old).unwrap();
+        storage::injection_point!(
+            x,
+            match ind.indexprs.is_none() && ind.indpred.is_none() {
+                true => "reindex-conc-index-safe",
+                false => "reindex-conc-index-not-safe",
+            }
+        )?;
         let oc = cur.rel(old).unwrap();
         let nsp = cur.rel(heap).unwrap().relnamespace;
         let name = choose_relation_name(cur, &oc.relname, "", "ccnew", nsp, false);
@@ -3897,6 +3906,7 @@ fn reindex_concurrently(
         let ready = built.set_index_ready(x, new)?;
         cat = commit_and_restart(ctx, Some(ready))?;
     }
+    storage::injection_point!(x, "reindex-conc-index-built")?;
     // Phase 3: wait out the writers that may not know they're ready, then
     // add what a reference snapshot sees and each lacks
     wait_all(storage::lmgr::SHARE)?;
@@ -3909,6 +3919,7 @@ fn reindex_concurrently(
     }
     // Phase 4: each copy takes its old index's place (the session holds
     // the ShareUpdateExclusiveLock index_concurrently_swap takes on both)
+    storage::injection_point!(x, "reindex-relation-concurrently-before-swap")?;
     let swapped = each_index(ctx, &cat, &olds, |snap, old| {
         let new = pairs.iter().find(|p| p.0 == old).unwrap().1;
         let heap = snap.index(old).unwrap().indrelid;
@@ -3929,6 +3940,7 @@ fn reindex_concurrently(
     let dead = each_index(ctx, &cat, &olds, |snap, old| snap.index_set_dead(x, old))?;
     let cat = commit_and_restart(ctx, dead)?;
     // Phase 6: the writers that may insert into them end; they go
+    storage::injection_point!(x, "reindex-relation-concurrently-before-drop")?;
     wait_all(storage::lmgr::ACCESS_EXCLUSIVE)?;
     let dropped = drop_dead(ctx, &session, &cat, &olds)?;
     commit_and_restart(ctx, dropped)?;

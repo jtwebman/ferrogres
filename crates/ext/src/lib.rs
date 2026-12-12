@@ -1373,6 +1373,40 @@ pub trait Cx {
         Err(needs_session())
     }
 
+    // Injection points (src/backend/utils/misc/injection_point.c), whose
+    // callbacks are src/test/modules/injection_points' (`injection_error`,
+    // `injection_notice`, `injection_wait`).
+
+    /// `InjectionPointAttach` with `data` bytes of private data; `local`:
+    /// it runs only in this session and goes when the session ends
+    /// (`INJ_CONDITION_PID`).
+    fn injection_point_attach(
+        &self,
+        _name: &str,
+        _library: &str,
+        _function: &str,
+        _data: usize,
+        _local: bool,
+    ) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `InjectionPointDetach`: whether it was attached.
+    fn injection_point_detach(&self, _name: &str) -> Result<bool> {
+        Err(needs_session())
+    }
+    /// `InjectionPointRun` (a wait ends on a cancel).
+    fn injection_point_run(&self, _name: &str, _arg: Option<&str>) -> Result<()> {
+        Err(needs_session())
+    }
+    /// Wake the session waiting in point `name` (`injection_points_wakeup`).
+    fn injection_point_wakeup(&self, _name: &str) -> Result<()> {
+        Err(needs_session())
+    }
+    /// `InjectionPointList`: name, library, function.
+    fn injection_point_list(&self) -> Result<Vec<[String; 3]>> {
+        Err(needs_session())
+    }
+
     // Foreign-data wrappers ([`fdw`]).
 
     /// The options of column `attnum` of foreign table `relid`

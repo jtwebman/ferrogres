@@ -1783,6 +1783,49 @@ impl ext::Cx for ExtCx<'_, '_> {
         Ok(m.entry(key.to_string()).or_insert_with(init).clone())
     }
 
+    fn injection_point_attach(
+        &self,
+        name: &str,
+        library: &str,
+        function: &str,
+        data: usize,
+        local: bool,
+    ) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        let pid = if local { env.session.backend_pid } else { 0 };
+        let p = env.xact.cluster().injection_points();
+        ext::host::result(p.attach(name, library, function, data, pid))
+    }
+
+    fn injection_point_detach(&self, name: &str) -> ext::Result<bool> {
+        let env = ext::host::result(self.env())?;
+        Ok(env.xact.cluster().injection_points().detach(name))
+    }
+
+    fn injection_point_run(&self, name: &str, arg: Option<&str>) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        let p = env.xact.cluster().injection_points();
+        let notice = |e: errors::PgError| env.session.notices.borrow_mut().push(e);
+        let interrupts = || match env.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            )),
+            false => Ok(()),
+        };
+        ext::host::result(p.run(name, arg, env.session.backend_pid, &notice, &interrupts))
+    }
+
+    fn injection_point_wakeup(&self, name: &str) -> ext::Result<()> {
+        let env = ext::host::result(self.env())?;
+        ext::host::result(env.xact.cluster().injection_points().wakeup(name))
+    }
+
+    fn injection_point_list(&self) -> ext::Result<Vec<[String; 3]>> {
+        let env = ext::host::result(self.env())?;
+        Ok(env.xact.cluster().injection_points().list())
+    }
+
     fn fdw_column_options(&self, relid: Oid, attnum: i16) -> ext::Result<ext::fdw::Options> {
         ext::host::result((|| {
             let (io, env) = (self.io()?, self.env()?);

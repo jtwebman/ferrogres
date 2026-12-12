@@ -2445,7 +2445,16 @@ impl Transaction {
                     // matches xact.c RecordTransactionCommit
                     // (TransactionIdAsyncCommitTree)
                     let lsn = if commit && !sync { end } else { 0 };
-                    c.clog.set_tree_lsn(&c.smgr, &xids, status, lsn)
+                    if commit {
+                        // the commit record is on disk, not in pg_xact yet
+                        crate::injection_point!(self, "commit-before-clog-update")?;
+                    }
+                    c.clog.set_tree_lsn(&c.smgr, &xids, status, lsn)?;
+                    if !commit {
+                        // aborted in pg_xact, still running in the ProcArray
+                        crate::injection_point!(self, "transaction-abort-after-clog")?;
+                    }
+                    Ok(())
                 });
             drop(delay);
             // xact.c RecordTransactionCommit's SyncRepWaitForLSN: still
