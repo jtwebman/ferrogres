@@ -360,6 +360,15 @@ fn to_binary_ctx(
     {
         return Ok(b);
     }
+    let bt = cat.base_type(typ);
+    if matches!(bt, 22 | 30)
+        || cat.type_io(bt).is_none()
+            && cat.typ(bt).is_some_and(|t| {
+                matches!(t.typtype, b'r' | b'm' | b'e' | b'c') || t.typcategory == b'A'
+            })
+    {
+        return query::text_to_binary(ctx, bt, &String::from_utf8_lossy(text));
+    }
     to_binary(cat, dt, typ, text, conv)
 }
 

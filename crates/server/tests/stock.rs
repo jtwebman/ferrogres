@@ -11546,6 +11546,193 @@ fn bind_binary_params() {
     assert_eq!(a, run(&ours));
 }
 
+/// P1-390: range and multirange types through binary results, binary Bind
+/// parameters and COPY (FORMAT binary) out and in: bytes like stock's.
+#[test]
+fn binary_copy_range_multirange() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    // (expression, its type)
+    const VALS: &[(&str, &str)] = &[
+        ("int4range(1, 10)", "int4range"),
+        ("'empty'::int4range", "int4range"),
+        ("int4range(NULL, 5)", "int4range"),
+        ("int4range(5, NULL, '(]')", "int4range"),
+        ("int8range(-(2^40)::int8, 7, '[]')", "int8range"),
+        ("numrange(1.5, 2.25, '(]')", "numrange"),
+        ("numrange(NULL, NULL)", "numrange"),
+        ("tsrange('2001-02-03 04:05:06', 'infinity')", "tsrange"),
+        (
+            "tstzrange('2001-02-03 04:05:06+00', '2002-01-01 00:00:00+00', '()')",
+            "tstzrange",
+        ),
+        ("daterange('2001-02-03', '2001-03-04')", "daterange"),
+        (
+            "int4multirange(int4range(1, 3), int4range(5, 9))",
+            "int4multirange",
+        ),
+        ("'{}'::int4multirange", "int4multirange"),
+        (
+            "nummultirange(numrange(1, 2), numrange(4, NULL))",
+            "nummultirange",
+        ),
+        (
+            "tsmultirange(tsrange('2001-01-01', '2001-02-01'))",
+            "tsmultirange",
+        ),
+        ("tstzmultirange()", "tstzmultirange"),
+        (
+            "datemultirange(daterange('2001-01-01', '2001-02-01'), daterange('2002-01-01', NULL))",
+            "datemultirange",
+        ),
+        ("int8multirange(int8range(NULL, 3))", "int8multirange"),
+        (
+            "ARRAY[int4range(1, 2), 'empty', int4range(NULL, 9)]",
+            "int4range[]",
+        ),
+        ("'1 2'::int2vector", "int2vector"),
+        ("'ok'::mood", "mood"),
+        ("ARRAY['ok', 'sad']::mood[]", "mood[]"),
+        ("textr('a', 'zz', '[)')", "textr"),
+        ("textr(NULL, 'b')", "textr"),
+        ("textmr(textr('a', 'c'), textr('x', NULL))", "textmr"),
+    ];
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut out = Vec::new();
+        F::Query(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TYPE cmp AS (a int, b text); \
+             CREATE TYPE textr AS RANGE (subtype = text, collation = \"C\", multirange_type_name = textmr); \
+             CREATE TABLE rt (a int4range, b int8range, c numrange, d tsrange, e tstzrange, \
+                f daterange, m int4multirange, n datemultirange, t textr, u textmr); \
+             CREATE TABLE rt2 (LIKE rt); \
+             INSERT INTO rt VALUES (int4range(1,10), int8range(NULL,5), 'empty', \
+                tsrange('2001-01-01', NULL), \
+                tstzrange('2001-01-01 00:00+00', '2001-02-01 00:00+00', '[]'), \
+                daterange('2001-01-01', '2001-02-01', '(]'), \
+                int4multirange(int4range(1,3), int4range(5,9)), datemultirange(), \
+                textr('a','c'), textmr(textr('a','c'), textr('x',NULL))), \
+                (NULL, NULL, numrange(NULL, 1.5), NULL, NULL, NULL, '{}', NULL, NULL, NULL)"
+                .into(),
+        )
+        .write(&mut s)
+        .unwrap();
+        out.extend(until_ready(&mut r));
+        let extended = |s: &mut UnixStream,
+                        sql: &str,
+                        pf: Vec<i16>,
+                        params: Vec<Option<Vec<u8>>>,
+                        rf: Vec<i16>| {
+            for m in [
+                F::Parse {
+                    name: vec![],
+                    query: sql.as_bytes().to_vec(),
+                    param_types: vec![],
+                },
+                F::Bind {
+                    portal: vec![],
+                    statement: vec![],
+                    param_formats: pf,
+                    params,
+                    result_formats: rf,
+                },
+                F::Execute {
+                    portal: vec![],
+                    max_rows: 0,
+                },
+                F::Sync,
+            ] {
+                m.write(s).unwrap();
+            }
+        };
+        // binary results, then each value fed back as a binary parameter
+        for (v, ty) in VALS {
+            extended(&mut s, &format!("SELECT {v}"), vec![], vec![], vec![1]);
+            let m = until_ready(&mut r);
+            let bytes = m.iter().find_map(|m| match m {
+                B::DataRow(c) => c[0].clone(),
+                _ => None,
+            });
+            out.extend(m.into_iter().map(comparable));
+            let bytes = bytes.unwrap_or_else(|| panic!("no binary value for {v}: {out:?}"));
+            for rf in [0, 1] {
+                let q = format!("SELECT $1::{ty}");
+                extended(&mut s, &q, vec![1], vec![Some(bytes.clone())], vec![rf]);
+                out.extend(until_ready(&mut r).into_iter().map(comparable));
+            }
+        }
+        // *send called by name
+        F::Query(
+            "SELECT range_send(int4range(1, 5)), range_send('empty'::tsrange), \
+                multirange_send('{[1,2),[5,7)}'::int4multirange), range_send(textr('a', 'b'))"
+                .into(),
+        )
+        .write(&mut s)
+        .unwrap();
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        // composites send (no recv here)
+        extended(
+            &mut s,
+            "SELECT ROW(1, 'x')::cmp, ARRAY[ROW(2, NULL)::cmp]",
+            vec![],
+            vec![],
+            vec![1],
+        );
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        // a malformed value
+        extended(
+            &mut s,
+            "SELECT $1::int4range",
+            vec![1],
+            vec![Some(vec![0, 1, 2])],
+            vec![0],
+        );
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        extended(
+            &mut s,
+            "SELECT * FROM rt ORDER BY a NULLS LAST",
+            vec![],
+            vec![],
+            vec![1],
+        );
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        // COPY binary out, in again, and compare the tables as text
+        F::Query("COPY rt TO STDOUT (FORMAT binary)".into())
+            .write(&mut s)
+            .unwrap();
+        let m = until_ready(&mut r);
+        let data: Vec<u8> = m
+            .iter()
+            .filter_map(|m| match m {
+                B::CopyData(d) => Some(d.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        out.extend(m.into_iter().map(comparable));
+        F::Query("COPY rt2 FROM STDIN (FORMAT binary)".into())
+            .write(&mut s)
+            .unwrap();
+        F::CopyData(data).write(&mut s).unwrap();
+        F::CopyDone.write(&mut s).unwrap();
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        F::Query("SELECT * FROM rt2 ORDER BY a NULLS LAST".into())
+            .write(&mut s)
+            .unwrap();
+        out.extend(until_ready(&mut r).into_iter().map(comparable));
+        out
+    };
+    let a = run(&stock);
+    let dbg = format!("{a:?}");
+    // only the malformed parameter fails
+    assert_eq!(dbg.matches("ErrorResponse").count(), 1, "{dbg}");
+    assert_eq!(a, run(&ours));
+}
+
 /// P1-98: protocol portals and SQL cursors share one name space (Bind and
 /// DECLARE collide, CLOSE ALL and CLOSE name reach protocol portals), and
 /// binary results of reg* types are sent through the extended protocol,

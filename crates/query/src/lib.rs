@@ -1085,6 +1085,15 @@ pub fn bind_param_binary(ctx: &QueryCtx, typ: Oid, data: &[u8], n: i32) -> Resul
     copy::bind_recv(&cx.io, typ, data, n)
 }
 
+/// A text-format result value in binary format, for types without a
+/// built-in `type_io` (ranges, multiranges, arrays of them): `typinput`,
+/// then `typsend`.
+pub fn text_to_binary(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<Vec<u8>> {
+    let cx = copy::bare_cx(ctx);
+    let d = typeio::input(&cx.io, typ, text, -1)?;
+    copy::bin_send(&cx.io, typ, &d)
+}
+
 /// [`prepare`] for the extended protocol's Parse: analysis errors are
 /// raised, planning's are kept for Bind ([`Prepared::check_planned`]).
 pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
