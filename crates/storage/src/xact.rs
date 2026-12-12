@@ -2716,6 +2716,8 @@ fn add_origin(rec: &mut Record, (id, lsn, ts): (u16, u64, i64)) {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
+        // a held end isn't left running (and nothing is held from here)
+        let _ = self.end_held();
         if !self.done.get() && !self.worker {
             let _ = self.finish(false);
         }
