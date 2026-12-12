@@ -3259,6 +3259,35 @@ fn array_elem(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> Option<stora
         .then_some(t.typelem)
 }
 
+/// int2vector and oidvector send and receive like arrays of their element type.
+fn vector_elem(typ: storage::Oid) -> Option<storage::Oid> {
+    match typ {
+        22 => Some(21),
+        30 => Some(26),
+        _ => None,
+    }
+}
+
+/// Types sent as rows (`record_send`) or enum labels.
+fn is_row(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> bool {
+    typ == catalog::pseudo::RECORD || cat.typ(typ).is_some_and(|t| t.typtype == b'c')
+}
+
+fn is_enum(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> bool {
+    cat.typ(typ).is_some_and(|t| t.typtype == b'e')
+}
+
+/// The subtype when `typ` is a range or multirange type.
+fn range_sub(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> Option<storage::Oid> {
+    match cat.typ(typ)?.typtype {
+        b'r' => cat.range(typ).map(|r| r.rngsubtype),
+        b'm' => cat
+            .range(cat.get_multirange_range(typ))
+            .map(|r| r.rngsubtype),
+        _ => None,
+    }
+}
+
 /// `getTypeBinaryOutputInfo`/`getTypeBinaryInputInfo`: whether `typ` has
 /// the send (`out`) or receive function.
 // ponytail: built-in scalar types, arrays of them and the OID aliases;
@@ -3269,6 +3298,14 @@ fn bin_support(cat: &catalog::CatalogSnapshot, typ: storage::Oid, out: bool) -> 
     }
     if let Some(e) = array_elem(cat, typ) {
         return bin_support(cat, e, out);
+    }
+    let b = cat.base_type(typ);
+    if let Some(r) = range_sub(cat, b) {
+        return bin_support(cat, r, out);
+    }
+    // ponytail: no record_recv, so composites and record only send
+    if vector_elem(b).is_some() || is_enum(cat, b) || (out && is_row(cat, b)) {
+        return Ok(());
     }
     Err(if out {
         error!(
@@ -3292,6 +3329,38 @@ pub(crate) fn bin_send(cx: &IoCx, typ: storage::Oid, d: &types::Datum) -> Result
     }
     if crate::is_alias_type(typ) {
         return Ok(d.as_oid().to_be_bytes().to_vec());
+    }
+    let bt = cx.cat.base_type(typ);
+    if is_row(cx.cat, bt) {
+        return crate::exec::sysviewfuncs::record_send(cx, d);
+    }
+    // matches enum.c enum_send: the label
+    if is_enum(cx.cat, bt) {
+        return Ok(typeio::output(cx, bt, d)?.into_bytes());
+    }
+    if let Some(elem) = vector_elem(bt) {
+        let e = typeio::elem_info(cx.cat, elem)?;
+        return types::array::array_send(d.as_bytes(), &e, &mut |v| bin_send(cx, elem, v));
+    }
+    // matches rangetypes.c range_send, multirangetypes.c multirange_send
+    if let Some(sub) = range_sub(cx.cat, cx.cat.base_type(typ)) {
+        let bt = cx.cat.base_type(typ);
+        let multi = cx.cat.typ(bt).is_some_and(|t| t.typtype == b'm');
+        let rt = if multi {
+            cx.cat.get_multirange_range(bt)
+        } else {
+            bt
+        };
+        let rc = crate::exec::rangefuncs::range_cx(cx.cat, rt)?;
+        let info = rc.info();
+        let mut one = |v: &types::Datum| {
+            types::range::range_send(v.as_bytes(), &info, &mut |x| bin_send(cx, sub, x))
+        };
+        return if multi {
+            types::multirange::multirange_send(d.as_bytes(), &info, &mut one)
+        } else {
+            one(d)
+        };
     }
     let elem = array_elem(cx.cat, typ).ok_or_else(|| {
         error!(
@@ -3317,6 +3386,36 @@ fn bin_recv(cx: &IoCx, typ: storage::Oid, typmod: i32, buf: &mut &[u8]) -> Resul
         };
         *buf = rest;
         types::Datum::from_oid(u32::from_be_bytes(*b))
+    } else if is_enum(cx.cat, cx.cat.base_type(typ)) {
+        // matches enum.c enum_recv: a label
+        let bt = cx.cat.base_type(typ);
+        let s = std::mem::take(buf);
+        // ponytail: assumes a UTF8 server encoding
+        let label = String::from_utf8_lossy(s);
+        crate::exec::rangefuncs::enum_input(cx, bt, &label)?
+    } else if let Some(elem) = vector_elem(cx.cat.base_type(typ)) {
+        let e = typeio::elem_info(cx.cat, elem)?;
+        types::array::array_recv(buf, &e, &mut |b| bin_recv(cx, elem, typmod, b), &|o| {
+            type_name(cx.cat, o)
+        })?
+    } else if let Some(sub) = range_sub(cx.cat, cx.cat.base_type(typ)) {
+        // matches rangetypes.c range_recv, multirangetypes.c multirange_recv
+        let bt = cx.cat.base_type(typ);
+        let multi = cx.cat.typ(bt).is_some_and(|t| t.typtype == b'm');
+        let rt = if multi {
+            cx.cat.get_multirange_range(bt)
+        } else {
+            bt
+        };
+        let rc = crate::exec::rangefuncs::range_cx(cx.cat, rt)?;
+        let info = rc.info();
+        let mut one =
+            |b: &mut &[u8]| types::range::range_recv(b, &info, &mut |x| bin_recv(cx, sub, -1, x));
+        if multi {
+            types::multirange::multirange_recv(buf, bt, &info, &mut one)?
+        } else {
+            one(buf)?
+        }
     } else {
         let elem = array_elem(cx.cat, typ).ok_or_else(|| {
             error!(
