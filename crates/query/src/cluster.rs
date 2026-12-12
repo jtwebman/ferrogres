@@ -160,7 +160,11 @@ fn check_index_is_clusterable(cat: &CatalogSnapshot, relid: Oid, index: Oid) -> 
             ));
         }
     };
-    if cat.am_kind(ixrel.relam) != BTREE_AM_OID {
+    // amclusterable: btree and gist
+    if !matches!(
+        cat.am_kind(ixrel.relam),
+        BTREE_AM_OID | storage::gist::GIST_AM_OID
+    ) {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot cluster on index \"%s\" because access method does not support clustering",
@@ -482,7 +486,9 @@ fn read_rows(
     // off (the cost comparison itself isn't modelled). A catalog's rows
     // are sorted on the index's key columns (the same order; also right
     // for folders whose catalog indexes predate P2-4c).
-    let use_sort = index != 0 && (catalog || !index_scans_on(ctx));
+    // Only a btree is ever sorted (copy_table_data); gist is walked.
+    let gist = index != 0 && cat.am_kind(cat.rel_am(index)) == storage::gist::GIST_AM_OID;
+    let use_sort = index != 0 && !gist && (catalog || !index_scans_on(ctx));
     // An expression index: a heap scan sorted on the key values, which the
     // sort computes once per row (copytup_cluster); a plain index is walked.
     let infos = if index == 0 || catalog {
@@ -490,16 +496,25 @@ fn read_rows(
     } else {
         crate::indexcmds::open_indexes(cat, c, relid)?
     };
-    let expr = infos.iter().find(|i| i.oid == index && !i.exprs.is_empty());
+    let expr = (infos.iter()).find(|i| i.oid == index && !i.exprs.is_empty() && !gist);
     let mut out = Vec::new();
     let mut live = 0;
     if index != 0 && !use_sort && expr.is_none() {
         prog.set(P_PHASE, PHASE_INDEX_SCAN_HEAP);
         // an index scan with SnapshotAny: every member of each HOT chain
-        let bt = crate::partsupport::btree(cat, c, index)?;
-        for r in BtScan::new(c, &bt, Vec::new(), false) {
+        let bt;
+        let tids: Box<dyn Iterator<Item = Result<storage::Tid>>> = if gist {
+            let ix = crate::gistutil::gist_index(cat, c, index)?;
+            let mode = storage::gist::scan::Mode::Tuples { want_itup: false };
+            let hits = storage::gist::scan::search(c, &ix, &[], &[], mode, None)?;
+            Box::new(hits.into_iter().map(|h| Ok(h.tid)))
+        } else {
+            bt = crate::partsupport::btree(cat, c, index)?;
+            Box::new(BtScan::new(c, &bt, Vec::new(), false).map(|r| r.map(|(t, _)| t)))
+        };
+        for tid in tids {
             crate::indexcmds::ctx_check_cancel(ctx)?;
-            let (tid, _) = r?;
+            let tid = tid?;
             let mut chain = Vec::new();
             heapam::hot_search(c, loc, tid, |t| {
                 chain.push(t.clone());
