@@ -22166,6 +22166,83 @@ fn ssl_tls_connections() {
     stop(&bin, &mut s);
 }
 
+/// P9-16: `cert` with `clientname=DN` through a pg_ident map;
+/// `clientcert=verify-full` on a trust line whose user isn't the CN; an
+/// `ident` line whose client host has no Ident server (stock's messages).
+#[test]
+fn ssl_cert_dn_map_and_ident() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let out = s.psql(&[
+        "-c",
+        "create role dnuser login; create role vfuser login; create role ssltestuser login; \
+         create role identuser login",
+    ]);
+    assert!(out.contains("CREATE ROLE"), "{out}");
+    stop(&bin, &mut s);
+    ssl_setup(
+        &s,
+        "ssl_ca_file = 'ca.crt'\nlog_connections = authentication\n",
+    );
+    let data = s.dir.join("data");
+    std::fs::write(
+        data.join("pg_hba.conf"),
+        "local all all trust\n\
+         hostssl all dnuser 127.0.0.1/32 cert clientname=DN map=dn\n\
+         hostssl all vfuser,ssltestuser 127.0.0.1/32 trust clientcert=verify-full\n\
+         hostnossl all identuser 127.0.0.1/32 ident\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("pg_ident.conf"),
+        "dn \"O=Ferrogres,CN=ssltestuser\" dnuser\n",
+    )
+    .unwrap();
+    let log = start_tcp(&mut s, false);
+    let client = format!(
+        "sslmode=require sslcert={0}/client.crt sslkey={0}/client.key",
+        data.display()
+    );
+    let o = psql_tcp(
+        &s,
+        &format!("user=dnuser {client}"),
+        None,
+        "select system_user, client_dn from pg_stat_ssl where pid = pg_backend_pid()",
+    );
+    assert_eq!(
+        o,
+        "cert:O=Ferrogres,CN=ssltestuser|/CN=ssltestuser/O=Ferrogres\n"
+    );
+    // verify-full: the CN must be the user
+    let o = psql_tcp(&s, &format!("user=ssltestuser {client}"), None, "select 1");
+    assert_eq!(o, "1\n");
+    let o = psql_tcp(&s, &format!("user=vfuser {client}"), None, "select 1");
+    assert!(
+        o.contains("FATAL:  \"trust\" authentication failed for user \"vfuser\""),
+        "{o}"
+    );
+    let t = wait_log(&log, "CN mismatch", 10);
+    assert!(
+        t.contains("LOG:  certificate validation (clientcert=verify-full) failed for user \"vfuser\": CN mismatch"),
+        "{t}"
+    );
+    // ident: nothing answers on the client's port 113
+    let o = psql_tcp(&s, "user=identuser sslmode=disable", None, "select 1");
+    assert!(
+        o.contains("FATAL:  Ident authentication failed for user \"identuser\""),
+        "{o}"
+    );
+    let t = wait_log(&log, "Ident server", 10);
+    assert!(
+        t.contains("LOG:  could not connect to Ident server at address \"127.0.0.1\", port 113: Connection refused"),
+        "{t}"
+    );
+    stop(&bin, &mut s);
+}
+
 /// P9-25: `ssl_passphrase_command` unlocks an encrypted key (PKCS#8 PBES2);
 /// a wrong passphrase stops the server ("could not load private key file");
 /// a reload re-runs the command only with `..._supports_reload`, else the

@@ -759,6 +759,7 @@ fn run<S: Read + Write>(
     let auth_start = Instant::now();
     let port = crate::auth::Port {
         client,
+        server,
         fd: c.fd,
         user: &user,
         database: &database,
