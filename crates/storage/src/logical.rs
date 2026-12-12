@@ -718,8 +718,10 @@ const SNAP_MAGIC: u32 = 0x4652_5342; // "FRSB"
 /// The snapshot builder (snapbuild.c), its state at a WAL position.
 #[derive(Debug, Clone, Default)]
 struct Builder {
-    /// 0: no `XLOG_RUNNING_XACTS` seen yet; 1: waiting for `remaining`;
-    /// 2: consistent.
+    /// 0: no `XLOG_RUNNING_XACTS` seen yet; 1 (`BUILDING_SNAPSHOT`):
+    /// waiting for `remaining`, then for the next `XLOG_RUNNING_XACTS`;
+    /// 3 (`FULL_SNAPSHOT`): waiting for the transactions that record
+    /// listed (`remaining` again); 2: consistent.
     state: u8,
     remaining: Vec<TransactionId>,
     /// Transactions below it may have begun before we could see all
@@ -860,7 +862,7 @@ impl Decoder {
     /// (`SnapBuildWaitSnapshot`'s list).
     pub fn waiting_for(&self) -> &[TransactionId] {
         match self.builder.state {
-            1 => &self.builder.remaining,
+            1 | 3 => &self.builder.remaining,
             _ => &[],
         }
     }
@@ -1246,7 +1248,7 @@ impl Decoder {
         };
         let top = e.xids[0];
         let b = &mut self.builder;
-        if b.state == 1 {
+        if b.state == 1 || b.state == 3 {
             b.remaining.retain(|x| !e.xids.contains(x));
         }
         // DecodeTXNNeedSkip (the origin is the caller's to filter)
@@ -1288,7 +1290,7 @@ impl Decoder {
                     self.top_of.remove(&x);
                 }
             }
-            if self.builder.state == 1 && self.builder.remaining.is_empty() {
+            if self.builder.state == 3 && self.builder.remaining.is_empty() {
                 self.become_consistent(r.end, ev);
             }
             return;
@@ -1306,7 +1308,7 @@ impl Decoder {
                 b.cat_seq += 1;
             }
         }
-        if self.builder.state == 1 && self.builder.remaining.is_empty() {
+        if self.builder.state == 3 && self.builder.remaining.is_empty() {
             self.become_consistent(r.end, ev);
         }
         if !decoded {
@@ -1453,9 +1455,15 @@ impl Decoder {
                     b.state = 1;
                 }
             }
-            1 => {
+            1 | 3 => {
                 b.remaining.retain(|&x| !precedes(x, oldest));
-                if b.remaining.is_empty() {
+                if b.remaining.is_empty() && b.state == 1 {
+                    // BUILDING_SNAPSHOT -> FULL_SNAPSHOT: the transactions
+                    // running now began while it was being built
+                    b.state = 3;
+                    b.remaining = xids;
+                }
+                if self.builder.remaining.is_empty() {
                     self.become_consistent(r.end, ev);
                 }
             }
