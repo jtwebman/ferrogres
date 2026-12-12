@@ -541,6 +541,12 @@ pub enum ReplIdent {
 
 const XLOG_HEAP2_NEW_CID: u8 = 0x70;
 const XLH_INSERT_CONTAINS_NEW_TUPLE: u8 = 1 << 3;
+const XLH_INSERT_ON_TOAST_RELATION: u8 = 1 << 4;
+/// Ours (stock ignores it): a multi-insert's row that more rows on the same
+/// page follow, as within one `XLOG_HEAP2_MULTI_INSERT` (logical decoding
+/// keeps the rows' TOAST chunks until the page's last row,
+/// `clear_toast_afterwards`).
+pub const XLH_INSERT_MULTI_MORE: u8 = 1 << 6;
 const XLH_UPDATE_CONTAINS_OLD_TUPLE: u8 = 1 << 2;
 const XLH_UPDATE_CONTAINS_OLD_KEY: u8 = 1 << 3;
 const XLH_UPDATE_CONTAINS_NEW_TUPLE: u8 = 1 << 4;
@@ -657,6 +663,7 @@ fn only_tuple(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, tid: Tid) -> Re
 }
 
 /// heap_insert's XLOG_HEAP_INSERT: `t` is the tuple as stored.
+#[allow(clippy::too_many_arguments)]
 fn log_insert(
     pool: &mut Pool,
     x: &Transaction,
@@ -665,6 +672,7 @@ fn log_insert(
     t: &[u8],
     xid: TransactionId,
     speculative: bool,
+    extra: u8,
 ) -> Result<()> {
     let c = x.cluster();
     let (mut info, mut flags) = (XLOG_HEAP_INSERT, xlog::REGBUF_STANDARD);
@@ -690,6 +698,7 @@ fn log_insert(
     if logical == Some(false) {
         xlflags |= XLH_INSERT_CONTAINS_NEW_TUPLE;
         flags |= xlog::REGBUF_KEEP_DATA;
+        xlflags |= extra;
     }
     r.main.u16(at.tid.1).u8(xlflags);
     // xl_heap_header (t_infomask2, t_infomask, t_hoff), then bitmap and data
@@ -709,7 +718,18 @@ pub fn insert(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, None, 0)
+    insert_opts(x, rel, desc, values, None, 0, false)
+}
+
+/// [`insert`] of a TOAST chunk (`XLH_INSERT_ON_TOAST_RELATION`: logical
+/// decoding holds back streaming until the row using it comes).
+pub fn insert_toast(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Tid> {
+    insert_opts(x, rel, desc, values, None, 0, true)
 }
 
 /// [`insert`] with a [`BulkInsert`] state carried across the statement's
@@ -721,7 +741,7 @@ pub fn insert_bulk(
     values: &[Option<Datum>],
     bi: &mut BulkInsert,
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, Some(bi), 0)
+    insert_opts(x, rel, desc, values, Some(bi), 0, false)
 }
 
 /// `heap_insert` with `HEAP_INSERT_SPECULATIVE`: the new tuple's ctid
@@ -735,10 +755,11 @@ pub fn insert_speculative(
     values: &[Option<Datum>],
     token: u32,
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, None, token)
+    insert_opts(x, rel, desc, values, None, token, false)
 }
 
-/// `token`: 0, or a speculative insertion's.
+/// `token`: 0, or a speculative insertion's; `toast`: a TOAST chunk.
+#[allow(clippy::too_many_arguments)]
 fn insert_opts(
     x: &Transaction,
     rel: RelFileLocator,
@@ -746,6 +767,7 @@ fn insert_opts(
     values: &[Option<Datum>],
     bi: Option<&mut BulkInsert>,
     token: u32,
+    toast: bool,
 ) -> Result<Tid> {
     let xid = x.xid()?;
     let t = prepare(
@@ -768,7 +790,12 @@ fn insert_opts(
         let off = page::item_id(&p[..], at.tid.1).off as usize;
         put_ctid(&mut p[off..], (token, SPEC_TOKEN_OFFSET));
     }
-    log_insert(&mut pool, x, rel, at, &t, xid, token != 0)?;
+    let extra = if toast {
+        XLH_INSERT_ON_TOAST_RELATION
+    } else {
+        0
+    };
+    log_insert(&mut pool, x, rel, at, &t, xid, token != 0, extra)?;
     Ok(at.tid)
 }
 
@@ -979,10 +1006,21 @@ pub fn insert_multi(
         let blk = at.tid.0;
         // heap_multi_insert: one XLOG_HEAP2_MULTI_INSERT per page when frozen
         let mut on_page: Vec<(u16, usize)> = Vec::new();
+        // the next row goes on this page too (the check below)
+        let more = |pool: &mut Pool, i: usize| -> Result<u8> {
+            if i + 1 >= tups.len() {
+                return Ok(0);
+            }
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+            let fits =
+                page::heap_free_space(&p[..]) >= tups[i + 1].len().next_multiple_of(8) + save;
+            Ok(if fits { XLH_INSERT_MULTI_MORE } else { 0 })
+        };
         if frozen {
             on_page.push((at.tid.1, i));
         } else {
-            log_insert(&mut pool, x, rel, at, &tups[i], xid, false)?;
+            let extra = more(&mut pool, i)?;
+            log_insert(&mut pool, x, rel, at, &tups[i], xid, false, extra)?;
         }
         out.push(at.tid);
         i += 1;
@@ -997,7 +1035,8 @@ pub fn insert_multi(
             if frozen {
                 on_page.push((at.tid.1, i));
             } else {
-                log_insert(&mut pool, x, rel, at, &tups[i], xid, false)?;
+                let extra = more(&mut pool, i)?;
+                log_insert(&mut pool, x, rel, at, &tups[i], xid, false, extra)?;
             }
             out.push(at.tid);
             i += 1;

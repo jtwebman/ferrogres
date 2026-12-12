@@ -149,7 +149,14 @@ fn slot_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
         .and_then(|h| h.store().slots.get(&name).copied())
         .unwrap_or_default();
     let mut r = vec![Some(Datum::from_bytes(name.into_bytes()))];
-    for v in [s.spill_txns, s.spill_count, s.spill_bytes, 0, 0, 0] {
+    for v in [
+        s.spill_txns,
+        s.spill_count,
+        s.spill_bytes,
+        s.stream_txns,
+        s.stream_count,
+        s.stream_bytes,
+    ] {
         r.push(i8d(v));
     }
     for v in [s.mem_exceeded_count, s.total_txns, s.total_bytes, 0] {

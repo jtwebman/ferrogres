@@ -1588,6 +1588,18 @@ impl Transaction {
         drop(st);
         if depth == 0 {
             crate::predicate::register_xid(self, xid);
+        } else if c.slots.logical_info_active()
+            && let Some(top) = self.levels.borrow()[0].xid
+        {
+            // Logical decoding must know a subtransaction's top-level
+            // transaction before it ends (to stream it as part of it).
+            // Stock tags the subtransaction's first record with
+            // XLR_BLOCK_ID_TOPLEVEL_XID (IsSubxactTopXidLogPending); we log
+            // an XLOG_XACT_ASSIGNMENT (xtop, nsubxacts, xsub[]) instead,
+            // which stock's decoder and redo read too.
+            let mut r = Record::new(xlog::RM_XACT_ID, 0x50, xid);
+            r.main.u32(top).u32(1).u32(xid);
+            c.log(&r, false)?;
         }
         Ok(xid)
     }

@@ -139,6 +139,9 @@ pub struct Decoding {
     /// Historic catalogs by (catalog-changing commits seen, own xid,
     /// own command id), with relations by (tablespace, file).
     cats: HashMap<(u64, u32, u32), HistCat>,
+    /// Streamed transactions' command ids where their last block ended
+    /// (`ReorderBufferSaveTXNSnapshot`).
+    stream_cids: HashMap<u32, u32>,
     libraries: Arc<ext::Libraries>,
 }
 
@@ -155,7 +158,9 @@ impl Decoding {
         let mut dec = storage::logical::Decoder::new(s.database(), &s.snapbuild);
         dec.fast_forward = plugin.is_none();
         if let Some(e) = io.env {
-            let kb = e.guc.guc().int("logical_decoding_work_mem").max(64) as usize;
+            let g = e.guc.guc();
+            dec.immediate = g.enum_str("debug_logical_replication_streaming") == "immediate";
+            let kb = g.int("logical_decoding_work_mem").max(64) as usize;
             dec.set_spill(storage::logical::Spill {
                 cluster: e.xact.cluster().clone(),
                 slot: s.name(),
@@ -174,6 +179,7 @@ impl Decoding {
             next: s.restart_lsn(),
             prev: None,
             cats: HashMap::new(),
+            stream_cids: HashMap::new(),
             libraries: cat.rows.libraries.clone(),
         };
         if let Some(opts) = plugin {
@@ -184,6 +190,8 @@ impl Decoding {
                 .map_err(cb_error(&d.names, "startup", 0))?;
             d.plugin = Some(state);
             d.options = o;
+            d.dec.streaming = o.streaming;
+            d.dec.stream_from = d.start_at;
         }
         Ok(d)
     }
@@ -270,6 +278,7 @@ impl Decoding {
     /// `confirmed_flush`, if later) aren't sent (`start_decoding_at`).
     pub fn set_start(&mut self, lsn: Lsn) {
         self.start_at = self.start_at.max(lsn);
+        self.dec.stream_from = self.start_at;
     }
 
     /// The next WAL record to read.
@@ -285,16 +294,51 @@ impl Decoding {
         sink: &mut Option<Sink>,
     ) -> Result<()> {
         match ev {
+            Event::Commit(txn) if txn.streamed => {
+                if self.plugin.is_some() {
+                    self.replay(io, c, &txn, sink, Mode::StreamCommit)?;
+                }
+            }
             Event::Commit(txn) => {
                 // FilterByOrigin: the transaction isn't decoded at all
                 let filtered = txn.origin_id != 0
                     && (self.plugin.as_mut()).is_some_and(|p| p.filter_by_origin(txn.origin_id));
                 if txn.commit_lsn >= self.start_at && self.plugin.is_some() && !filtered {
-                    self.replay(io, c, &txn, sink)?;
+                    self.replay(io, c, &txn, sink, Mode::Commit)?;
                     if txn.has_changes() {
                         self.dec.stats.total_txns += 1;
                         self.dec.stats.total_bytes += txn.total_size as i64;
                     }
+                }
+            }
+            Event::Stream(txn) => {
+                if self.plugin.is_some() {
+                    self.replay(io, c, &txn, sink, Mode::Stream)?;
+                }
+            }
+            Event::StreamAbort {
+                top,
+                xid,
+                lsn,
+                time,
+            } => {
+                if let Some(p) = self.plugin.as_mut() {
+                    let t = dec::Txn {
+                        xid: top,
+                        commit_lsn: 0,
+                        origin_id: 0,
+                        origin_lsn: 0,
+                        commit_time: 0,
+                        first_lsn: 0,
+                        end_lsn: 0,
+                    };
+                    let ecx = crate::funccmds::ExtCx::new(Some(io));
+                    self.out.set_position(lsn, xid);
+                    if xid == top {
+                        self.stream_cids.remove(&top);
+                    }
+                    p.stream_abort(&ecx, &mut self.out, &t, xid, lsn, time)
+                        .map_err(cb_error(&self.names, "stream_abort", lsn))?;
                 }
             }
             Event::Message {
@@ -368,13 +412,17 @@ impl Decoding {
         c: &storage::Cluster,
         txn: &Txn,
         sink: &mut Option<Sink>,
+        mode: Mode,
     ) -> Result<()> {
         let mut plugin = self.plugin.take().expect("plugin");
-        let r = self.replay_with(io, c, txn, &mut *plugin, sink);
+        let r = self.replay_with(io, c, txn, &mut *plugin, sink, mode);
         self.plugin = Some(plugin);
         r
     }
 
+    /// `ReorderBufferProcessTXN` (streaming: a block of an in-progress
+    /// transaction, `ReorderBufferStreamTXN`; a streamed transaction's
+    /// commit: its last block, then `stream_commit`).
     fn replay_with(
         &mut self,
         io: &IoCx,
@@ -382,7 +430,9 @@ impl Decoding {
         txn: &Txn,
         p: &mut dyn dec::Decoder,
         sink: &mut Option<Sink>,
+        mode: Mode,
     ) -> Result<()> {
+        let streaming = mode != Mode::Commit;
         let names = self.names.clone();
         let h = |cb, lsn| cb_error(&names, cb, lsn);
         let t = dec::Txn {
@@ -394,13 +444,22 @@ impl Decoding {
             first_lsn: txn.first_lsn,
             end_lsn: txn.end_lsn,
         };
-        {
+        if streaming {
+            // the transaction's own catalog rows may have changed since
+            // its last block
+            self.cats.retain(|k, _| k.1 != txn.xid);
+        } else {
             let ecx = crate::funccmds::ExtCx::new(Some(io));
             self.out.set_position(txn.first_lsn, txn.xid);
             p.begin(&ecx, &mut self.out, &t)
                 .map_err(h("begin", txn.first_lsn))?;
         }
-        let mut cid = 0;
+        // the last change's position once a block is open
+        let mut started: Option<u64> = None;
+        let mut cid = match mode {
+            Mode::Commit => 0,
+            _ => self.stream_cids.remove(&txn.xid).unwrap_or(0),
+        };
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
         let mut toast: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
         let mut changes = txn.changes();
@@ -410,6 +469,24 @@ impl Decoding {
                 && self.out.len() >= SINK_ROWS
             {
                 f(self.out.take())?;
+            }
+            if streaming {
+                if started.is_none() {
+                    let ecx = crate::funccmds::ExtCx::new(Some(io));
+                    self.out.set_position(q.lsn, txn.xid);
+                    p.stream_start(&ecx, &mut self.out, &t)
+                        .map_err(h("stream_start", q.lsn))?;
+                }
+                started = Some(q.lsn);
+                // SetupCheckXidLive: a (sub)transaction found aborted
+                // before its change's catalog lookup ends the block, and
+                // what is left of it is dropped (ReorderBufferResetTXN)
+                if !matches!(q.change, Change::CommandId(_) | Change::Message { .. })
+                    && self.dec.did_abort(q.xid)
+                {
+                    self.dec.mark_aborted(q.xid);
+                    break;
+                }
             }
             let rel = match &q.change {
                 Change::CommandId(c) => {
@@ -421,8 +498,15 @@ impl Decoding {
                     let io2 = with_catalog(io, &cat);
                     let ecx = crate::funccmds::ExtCx::new(Some(&io2));
                     self.out.set_position(q.lsn, txn.xid);
-                    p.message(&ecx, &mut self.out, Some(&t), q.lsn, true, prefix, content)
-                        .map_err(h("message", q.lsn))?;
+                    match streaming {
+                        true => {
+                            p.stream_message(&ecx, &mut self.out, &t, q.lsn, true, prefix, content)
+                        }
+                        false => {
+                            p.message(&ecx, &mut self.out, Some(&t), q.lsn, true, prefix, content)
+                        }
+                    }
+                    .map_err(h("message", q.lsn))?;
                     continue;
                 }
                 Change::Truncate {
@@ -439,8 +523,21 @@ impl Decoding {
                     let io2 = with_catalog(io, &cat);
                     let ecx = crate::funccmds::ExtCx::new(Some(&io2));
                     self.out.set_position(q.lsn, txn.xid);
-                    p.truncate(&ecx, &mut self.out, &t, &rels, *cascade, *restart_seqs)
-                        .map_err(h("truncate", q.lsn))?;
+                    match streaming {
+                        true => p.stream_truncate(
+                            &ecx,
+                            &mut self.out,
+                            &t,
+                            q.xid,
+                            &rels,
+                            *cascade,
+                            *restart_seqs,
+                        ),
+                        false => {
+                            p.truncate(&ecx, &mut self.out, &t, &rels, *cascade, *restart_seqs)
+                        }
+                    }
+                    .map_err(h("truncate", q.lsn))?;
                     continue;
                 }
                 Change::Insert { rel, .. }
@@ -523,17 +620,32 @@ impl Decoding {
             let io2 = with_catalog(io, &cat);
             let ecx = crate::funccmds::ExtCx::new(Some(&io2));
             self.out.set_position(q.lsn, txn.xid);
-            p.change(&ecx, &mut self.out, &t, &r, &change)
-                .map_err(h("change", q.lsn))?;
+            match streaming {
+                true => p.stream_change(&ecx, &mut self.out, &t, q.xid, &r, &change),
+                false => p.change(&ecx, &mut self.out, &t, &r, &change),
+            }
+            .map_err(h("change", q.lsn))?;
             // ReorderBufferToastReset: the values this row used are done
             for id in used {
                 toast.remove(&id);
             }
         }
         let ecx = crate::funccmds::ExtCx::new(Some(io));
+        if let Some(last) = started {
+            self.out.set_position(last, txn.xid);
+            p.stream_stop(&ecx, &mut self.out, &t)
+                .map_err(h("stream_stop", last))?;
+        }
+        if mode == Mode::Stream {
+            self.stream_cids.insert(txn.xid, cid);
+            return Ok(());
+        }
         self.out.set_position(txn.end_lsn, txn.xid);
-        p.commit(&ecx, &mut self.out, &t, txn.commit_lsn)
-            .map_err(h("commit", txn.commit_lsn))
+        match mode {
+            Mode::StreamCommit => p.stream_commit(&ecx, &mut self.out, &t, txn.commit_lsn),
+            _ => p.commit(&ecx, &mut self.out, &t, txn.commit_lsn),
+        }
+        .map_err(h("commit", txn.commit_lsn))
     }
 
     /// `UpdateDecodingStats`: the counts so far to the slot's statistics.
@@ -553,6 +665,14 @@ impl Decoding {
             p.shutdown(&crate::funccmds::ExtCx::new(Some(io)));
         }
     }
+}
+
+/// How [`Decoding::replay_with`] hands a transaction over.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Commit,
+    Stream,
+    StreamCommit,
 }
 
 /// A deformed column: a value, NULL, or an out-of-line value whose chunks

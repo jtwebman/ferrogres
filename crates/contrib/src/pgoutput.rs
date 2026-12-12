@@ -1,15 +1,15 @@
 //! The logical replication output plugin (replication/pgoutput/pgoutput.c,
 //! the writing half of replication/logical/proto.c): publications'
 //! changes in the binary logical replication protocol, versions 1-4.
-// ponytail: streaming of in-progress transactions and two-phase are
-// accepted as options but never used (the server decodes neither), so a
-// subscriber asking for them gets whole transactions at commit.
+// ponytail: two-phase is accepted as an option but never used (the server
+// doesn't decode PREPARE), so a subscriber asking for it gets whole
+// transactions at COMMIT PREPARED.
 
 use ext::decoding::{
     Change, Decoder, Options, OutputPlugin, Published, Relation, Txn, Value, Writer,
 };
 use ext::{Cx, Function, Library, Oid, Registry, Result, error, sqlstate};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const LIBRARY: Library = Library {
     name: "pgoutput",
@@ -41,6 +41,16 @@ struct State {
     schema_sent: HashMap<Oid, Vec<u8>>,
     /// `PGOutputTxnData.sent_begin_txn`.
     sent_begin: bool,
+    /// `streaming = parallel` (stream aborts carry their LSN and time).
+    parallel: bool,
+    /// `in_streaming`: the open block's top-level xid, and the
+    /// (sub)transaction of the change being sent.
+    stream: Option<(u32, u32)>,
+    /// Transactions with a block sent (`rbtxn_is_streamed`).
+    streamed: HashSet<u32>,
+    /// Relation messages sent in each streamed transaction
+    /// (`streamed_txns`): they count once it commits.
+    stream_schema: HashMap<u32, HashMap<Oid, Vec<u8>>>,
 }
 
 fn conflicting() -> ext::Error {
@@ -74,8 +84,12 @@ impl OutputPlugin for PgOutput {
             publications: Vec::new(),
             schema_sent: HashMap::new(),
             sent_begin: false,
+            parallel: false,
+            stream: None,
+            streamed: HashSet::new(),
+            stream_schema: HashMap::new(),
         };
-        let opt = Options {
+        let mut opt = Options {
             binary: true,
             ..Default::default()
         };
@@ -212,6 +226,8 @@ impl OutputPlugin for PgOutput {
                 PROTO_STREAM_PARALLEL as i32
             ));
         }
+        opt.streaming = streaming != "off";
+        s.parallel = streaming == "parallel";
         if two_phase && version < PROTO_TWOPHASE {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
@@ -353,14 +369,27 @@ impl State {
         }
         msgs.push(m);
         let all: Vec<u8> = msgs.concat();
-        if self.schema_sent.get(&rel.oid) == Some(&all) {
+        let sent = match self.stream {
+            Some((top, _)) => self.stream_schema.entry(top).or_default(),
+            None => &mut self.schema_sent,
+        };
+        if sent.get(&rel.oid) == Some(&all) {
             return Ok(());
         }
-        self.schema_sent.insert(rel.oid, all);
+        sent.insert(rel.oid, all);
         for m in msgs {
-            out.write(m);
+            self.emit(out, m);
         }
         Ok(())
+    }
+
+    /// `OutputPluginWrite` of message `m`, with the (sub)transaction's xid
+    /// after its type byte in a streamed block.
+    fn emit(&self, out: &mut Writer, mut m: Vec<u8>) {
+        if let Some((_, xid)) = self.stream {
+            m.splice(1..1, xid.to_be_bytes());
+        }
+        out.write(m);
     }
 
     /// `logicalrep_write_tuple`.
@@ -522,7 +551,7 @@ impl Decoder for State {
                 (None, None) => {}
             }
         }
-        if !self.sent_begin {
+        if !self.sent_begin && self.stream.is_none() {
             self.send_begin(cx, out, txn)?;
         }
         self.maybe_send_schema(cx, out, rel, &p)?;
@@ -548,7 +577,7 @@ impl Decoder for State {
                 self.tuple(cx, &mut m, &target, old.as_deref().unwrap_or(&[]), &p)?;
             }
         }
-        out.write(m);
+        self.emit(out, m);
         Ok(())
     }
 
@@ -568,7 +597,7 @@ impl Decoder for State {
                 continue;
             }
             relids.push(rel.oid);
-            if !self.sent_begin {
+            if !self.sent_begin && self.stream.is_none() {
                 self.send_begin(cx, out, txn)?;
             }
             self.maybe_send_schema(cx, out, rel, &p)?;
@@ -583,7 +612,7 @@ impl Decoder for State {
         for r in relids {
             m.i32(r as i32);
         }
-        out.write(m);
+        self.emit(out, m);
         Ok(())
     }
 
@@ -603,6 +632,7 @@ impl Decoder for State {
         if transactional
             && let Some(t) = txn
             && !self.sent_begin
+            && self.stream.is_none()
         {
             self.send_begin(cx, out, t)?;
         }
@@ -613,7 +643,124 @@ impl Decoder for State {
             .string(prefix)
             .i32(content.len() as i32);
         m.extend_from_slice(content);
-        out.write(m);
+        self.emit(out, m);
         Ok(())
+    }
+
+    /// `pgoutput_stream_start`.
+    fn stream_start(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
+        let first = self.streamed.insert(txn.xid);
+        let mut m = Vec::new();
+        m.byte(b'S').i32(txn.xid as i32).byte(first as u8);
+        out.write(m);
+        if first
+            && txn.origin_id != 0
+            && let Some(name) = cx.origin_name(txn.origin_id)?
+        {
+            let mut m = Vec::new();
+            m.byte(b'O').i64(0).string(&name);
+            out.write(m);
+        }
+        self.stream = Some((txn.xid, txn.xid));
+        Ok(())
+    }
+
+    /// `pgoutput_stream_stop`.
+    fn stream_stop(&mut self, _cx: &dyn Cx, out: &mut Writer, _txn: &Txn) -> Result<()> {
+        out.write(vec![b'E']);
+        self.stream = None;
+        Ok(())
+    }
+
+    /// `pgoutput_stream_abort`.
+    fn stream_abort(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        xid: u32,
+        abort_lsn: u64,
+        abort_time: i64,
+    ) -> Result<()> {
+        let mut m = Vec::new();
+        m.byte(b'A').i32(txn.xid as i32).i32(xid as i32);
+        if self.parallel {
+            m.i64(abort_lsn as i64).i64(abort_time);
+        }
+        out.write(m);
+        // cleanup_rel_sync_cache
+        self.stream_schema.remove(&txn.xid);
+        if xid == txn.xid {
+            self.streamed.remove(&xid);
+        }
+        Ok(())
+    }
+
+    /// `pgoutput_stream_commit`.
+    fn stream_commit(
+        &mut self,
+        _cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        commit_lsn: u64,
+    ) -> Result<()> {
+        let mut m = Vec::new();
+        m.byte(b'c')
+            .i32(txn.xid as i32)
+            .byte(0)
+            .i64(commit_lsn as i64)
+            .i64(txn.end_lsn as i64)
+            .i64(txn.commit_time);
+        out.write(m);
+        // cleanup_rel_sync_cache
+        if let Some(sent) = self.stream_schema.remove(&txn.xid) {
+            self.schema_sent.extend(sent);
+        }
+        self.streamed.remove(&txn.xid);
+        Ok(())
+    }
+
+    fn stream_change(
+        &mut self,
+        cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        xid: u32,
+        rel: &Relation,
+        change: &Change,
+    ) -> Result<()> {
+        self.stream = Some((txn.xid, xid));
+        let r = self.change(cx, out, txn, rel, change);
+        self.stream = Some((txn.xid, txn.xid));
+        r
+    }
+
+    fn stream_truncate(
+        &mut self,
+        cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        xid: u32,
+        rels: &[Relation],
+        cascade: bool,
+        restart_seqs: bool,
+    ) -> Result<()> {
+        self.stream = Some((txn.xid, xid));
+        let r = self.truncate(cx, out, txn, rels, cascade, restart_seqs);
+        self.stream = Some((txn.xid, txn.xid));
+        r
+    }
+
+    fn stream_message(
+        &mut self,
+        cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        lsn: u64,
+        transactional: bool,
+        prefix: &str,
+        content: &[u8],
+    ) -> Result<()> {
+        self.message(cx, out, Some(txn), lsn, transactional, prefix, content)
     }
 }

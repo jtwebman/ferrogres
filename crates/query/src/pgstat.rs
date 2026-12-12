@@ -797,6 +797,9 @@ impl StatsHub {
         e.mem_exceeded_count += d.mem_exceeded_count;
         e.total_txns += d.total_txns;
         e.total_bytes += d.total_bytes;
+        e.stream_txns += d.stream_txns;
+        e.stream_count += d.stream_count;
+        e.stream_bytes += d.stream_bytes;
     }
 
     /// `pgstat_reset_replslot` (`reset`), or `pgstat_create_replslot`:

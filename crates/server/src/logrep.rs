@@ -15,8 +15,15 @@
 //! transactions committed at or after `X`, and it becomes READY (`r`)
 //! once the stream got past `X`.
 //!
-//! ponytail: no parallel apply, streaming or two-phase (the worker asks
-//! for neither), text values only (`binary` is not requested), sync runs
+//! Big transactions come streamed while in progress (`streaming = on`, and
+//! `parallel` asks for `on` too): each block's changes are spooled to a
+//! temporary file per transaction (`base/pgsql_tmp`, like stock's
+//! `stream_write_change` to a fileset), a rolled-back subtransaction's
+//! part is skipped, and the file is applied as one transaction at its
+//! stream commit (`apply_spooled_messages`).
+//!
+//! ponytail: no parallel apply or two-phase (the worker doesn't ask for
+//! it), text values only (`binary` is not requested), sync runs
 //! inline instead of in tablesync workers, rows are found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
@@ -236,6 +243,22 @@ struct Apply<'a> {
     /// The end of the last remote transaction applied.
     applied: u64,
     last_reported: (u64, u64),
+    /// Where streamed transactions are spooled.
+    temp: Option<std::rc::Rc<storage::buffile::TempFiles>>,
+    /// Streamed transactions not yet committed or aborted, by xid.
+    streams: HashMap<u32, Spool>,
+    /// The open stream block's transaction.
+    stream: Option<u32>,
+}
+
+/// A streamed transaction's changes so far (worker.c's changes file and
+/// `subxact_data`): messages without their xid, `[len u32][type][body]`.
+struct Spool {
+    file: storage::buffile::BufFile,
+    /// Subtransactions by where their first change starts.
+    subxacts: Vec<(u32, u64)>,
+    /// Parts of rolled-back subtransactions: (start, end).
+    cut: Vec<(u64, u64)>,
 }
 
 /// What makes an apply worker stop.
@@ -359,6 +382,9 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         received: 0,
         applied: 0,
         last_reported: (0, 0),
+        temp: None,
+        streams: HashMap::new(),
+        stream: None,
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.run()))
         .unwrap_or_else(|p| Err(panic_error(&*p)));
@@ -542,10 +568,15 @@ impl Apply<'_> {
             .collect();
         let origin_opt = self.sub.suborigin.clone().unwrap_or_else(|| "any".into());
         let cmd = format!(
-            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', origin {}, publication_names {})",
+            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', {}origin {}, publication_names {})",
             quote_ident(&slot),
             start >> 32,
             start as u32,
+            if self.sub.substream != b'f' {
+                "streaming 'on', "
+            } else {
+                ""
+            },
             quote_literal(&origin_opt),
             quote_literal(&pubs.join(","))
         );
@@ -629,15 +660,19 @@ impl Apply<'_> {
                 return Ok(Stop::Exit);
             }
             // send_feedback
-            let flush = if self.in_xact.is_some() {
+            let flush = if self.in_xact.is_some() || !self.streams.is_empty() {
                 self.applied
             } else {
                 self.received
             };
             let pos = (self.received, flush);
+            // a moved position is reported at most every 100ms: our
+            // walsender reads replies only between batches, and a flood of
+            // them could fill its socket while it waits to write to ours
+            let since = last_feedback.elapsed();
             if reply
-                || pos != self.last_reported
-                || last_feedback.elapsed() > Duration::from_secs(10)
+                || (pos != self.last_reported && since >= Duration::from_millis(100))
+                || since > Duration::from_secs(10)
             {
                 let mut m = vec![b'r'];
                 for v in [pos.0, pos.1, pos.1, query::pgstat::now() as u64] {
@@ -825,10 +860,118 @@ impl Apply<'_> {
         Ok(())
     }
 
+    /// `handle_streamed_transaction`: in a stream block, a change goes to
+    /// its transaction's file. True if it did.
+    fn spool(&mut self, d: &[u8]) -> R<bool> {
+        let Some(top) = self.stream else {
+            return Ok(false);
+        };
+        if !matches!(
+            d.first(),
+            Some(b'R' | b'Y' | b'I' | b'U' | b'D' | b'T' | b'M')
+        ) {
+            return Ok(d.first() == Some(&b'O'));
+        }
+        let xid = Msg(d, 1).u32();
+        let s = self.streams.get_mut(&top).ok_or_else(|| {
+            errors::error!(
+                sqlstate::PROTOCOL_VIOLATION,
+                "invalid transaction ID in streamed replication transaction"
+            )
+        })?;
+        if xid != top && !s.subxacts.iter().any(|x| x.0 == xid) {
+            s.subxacts.push((xid, s.file.len()));
+        }
+        let body = d.get(5..).unwrap_or(&[]);
+        s.file.write(&(body.len() as u32 + 1).to_le_bytes())?;
+        s.file.write(&d[..1])?;
+        s.file.write(body)?;
+        Ok(true)
+    }
+
+    /// `apply_handle_stream_commit` → `apply_spooled_messages`: the
+    /// spooled changes of `xid` as one transaction.
+    fn apply_spooled(&mut self, xid: u32, commit: u64, end: u64, ts: i64) -> R<()> {
+        let Some(mut s) = self.streams.remove(&xid) else {
+            return Err(errors::error!(
+                sqlstate::PROTOCOL_VIOLATION,
+                "invalid transaction ID in streamed replication transaction"
+            ));
+        };
+        self.sql("BEGIN")?;
+        self.in_xact = Some(commit);
+        s.file.rewind()?;
+        let mut len = [0u8; 4];
+        loop {
+            let at = s.file.tell();
+            if let Some(&(_, e)) = s.cut.iter().find(|c| c.0 == at) {
+                s.file.seek(e);
+                continue;
+            }
+            if !s.file.read(&mut len)? {
+                break;
+            }
+            let mut m = vec![0u8; u32::from_le_bytes(len) as usize];
+            if !s.file.read(&mut m)? {
+                break;
+            }
+            self.apply_message(&m)?;
+        }
+        drop(s);
+        self.sess.xact.tx()?.set_origin((self.origin, end, ts));
+        self.sql("COMMIT")?;
+        self.in_xact = None;
+        self.applied = end;
+        self.received = self.received.max(end);
+        Ok(())
+    }
+
     /// `apply_dispatch`.
     fn apply_message(&mut self, d: &[u8]) -> R<()> {
+        if self.spool(d)? {
+            return Ok(());
+        }
         let mut m = Msg(d, 1);
         match d.first().copied().unwrap_or(0) {
+            b'S' => {
+                // apply_handle_stream_start
+                let (xid, first) = (m.u32(), m.u8() == 1);
+                if first || !self.streams.contains_key(&xid) {
+                    let temp = self.temp.get_or_insert_with(|| {
+                        let root = self.shared.cluster().smgr.root().to_path_buf();
+                        storage::buffile::TempFiles::new(root, self.pid, Box::new(|_, _, _| {}))
+                    });
+                    let file = temp.create(storage::smgr::DEFAULT_TABLESPACE)?;
+                    let s = Spool {
+                        file,
+                        subxacts: Vec::new(),
+                        cut: Vec::new(),
+                    };
+                    self.streams.insert(xid, s);
+                }
+                self.stream = Some(xid);
+            }
+            b'E' => self.stream = None,
+            b'A' => {
+                // apply_handle_stream_abort: a subtransaction's changes
+                // (and its later siblings', nested in it) are cut off
+                let (xid, sub) = (m.u32(), m.u32());
+                if xid == sub {
+                    self.streams.remove(&xid);
+                } else if let Some(s) = self.streams.get_mut(&xid)
+                    && let Some(i) = s.subxacts.iter().position(|x| x.0 == sub)
+                {
+                    let start = s.subxacts[i].1;
+                    s.cut.retain(|c| c.0 < start);
+                    s.cut.push((start, s.file.len()));
+                    s.subxacts.truncate(i);
+                }
+            }
+            b'c' => {
+                let (xid, _flags) = (m.u32(), m.u8());
+                let (commit, end, ts) = (m.u64(), m.u64(), m.u64() as i64);
+                self.apply_spooled(xid, commit, end, ts)?;
+            }
             b'B' => {
                 let final_lsn = m.u64();
                 self.sql("BEGIN")?;
