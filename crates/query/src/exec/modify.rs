@@ -72,7 +72,10 @@ pub(crate) fn note_replica_identity(
             let cols = idx.map_or(Vec::new(), |i| {
                 (i.indkey.iter().take(i.indnkeyatts.max(0) as usize))
                     .filter(|&&a| a > 0)
-                    .map(|&a| a as usize - 1)
+                    .map(|&a| {
+                        let m = cat.attribute(rel.oid, a).and_then(|c| c.missing_value());
+                        (a as usize - 1, m)
+                    })
                     .collect()
             });
             ReplIdent::Key(cols)

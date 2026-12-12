@@ -535,8 +535,10 @@ pub enum ReplIdent {
     Nothing,
     /// `FULL`: the whole old row.
     Full,
-    /// `DEFAULT` / `USING INDEX`: these columns (0-based) of the old row.
-    Key(Vec<usize>),
+    /// `DEFAULT` / `USING INDEX`: these columns (0-based) of the old row,
+    /// with their `attmissingval` (a row stored before the column was
+    /// added has it: heap_deform_tuple's getmissingattr).
+    Key(Vec<(usize, Option<Datum>)>),
 }
 
 const XLOG_HEAP2_NEW_CID: u8 = 0x70;
@@ -629,8 +631,16 @@ fn replica_identity(
         ReplIdent::Full if old.infomask & HEAP_HASEXTERNAL == 0 => old.data.clone(),
         ReplIdent::Full => heap::form_tuple(desc, &deform()?.0)?,
         ReplIdent::Key(cols) if cols.is_empty() => return Ok(None),
-        ReplIdent::Key(cols) => {
+        ReplIdent::Key(key) => {
             let (mut v, external) = deform()?;
+            for (i, m) in key {
+                if *i >= old.natts()
+                    && let Some(d) = v.get_mut(*i)
+                {
+                    *d = m.clone();
+                }
+            }
+            let cols: Vec<usize> = key.iter().map(|k| k.0).collect();
             // (an out-of-line key is logged even unchanged: id_has_external)
             if let Some(new) = changed
                 && !cols.iter().any(|&i| external.get(i) == Some(&true))
