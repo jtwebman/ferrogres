@@ -192,6 +192,17 @@ impl Decoding {
             d.options = o;
             d.dec.streaming = o.streaming;
             d.dec.stream_from = d.start_at;
+            // ctx->twophase: the slot's, or turned on for it now
+            d.dec.twophase = o.twophase && (s.two_phase() || o.twophase_opt_given);
+            d.dec.two_phase_at = s.two_phase_at();
+            if d.dec.twophase
+                && !s.two_phase()
+                && let Some(e) = io.env
+            {
+                let c = e.xact.cluster();
+                c.slots.set_two_phase_at(&c.smgr, &s.name(), d.start_at)?;
+                d.dec.two_phase_at = d.start_at;
+            }
         }
         Ok(d)
     }
@@ -235,7 +246,10 @@ impl Decoding {
                     ));
                 }
             };
-            for ev in self.dec.process(&r)? {
+            let plugin = &mut self.plugin;
+            let mut filter =
+                |x: u32, gid: &str| plugin.as_mut().is_some_and(|p| p.filter_prepare(x, gid));
+            for ev in self.dec.process_with(&r, &mut filter)? {
                 self.event(io, &c, ev, &mut sink)?;
             }
             self.prev = Some(r.lsn);
@@ -294,6 +308,30 @@ impl Decoding {
         sink: &mut Option<Sink>,
     ) -> Result<()> {
         match ev {
+            Event::Prepare(txn) | Event::CommitPrepared(txn) | Event::RollbackPrepared(txn)
+                if txn.origin_id != 0
+                    && (self.plugin.as_mut())
+                        .is_some_and(|p| p.filter_by_origin(txn.origin_id)) => {}
+            Event::Prepare(txn) if self.plugin.is_some() => {
+                let mode = match txn.streamed {
+                    true => Mode::StreamPrepare,
+                    false => Mode::Prepare,
+                };
+                self.replay(io, c, &txn, sink, mode)?;
+                self.dec.stats.total_txns += !txn.streamed as i64;
+                self.dec.stats.total_bytes += txn.total_size as i64;
+            }
+            Event::CommitPrepared(txn) if self.plugin.is_some() => {
+                if txn.has_changes() {
+                    // prepared before two_phase_at: not sent at PREPARE
+                    self.replay(io, c, &txn, sink, Mode::Prepare)?;
+                }
+                self.finish_prepared(io, &txn, true)?;
+            }
+            Event::RollbackPrepared(txn) if self.plugin.is_some() => {
+                self.finish_prepared(io, &txn, false)?;
+            }
+            Event::Prepare(_) | Event::CommitPrepared(_) | Event::RollbackPrepared(_) => {}
             Event::Commit(txn) if txn.streamed => {
                 if self.plugin.is_some() {
                     self.replay(io, c, &txn, sink, Mode::StreamCommit)?;
@@ -325,12 +363,7 @@ impl Decoding {
                 if let Some(p) = self.plugin.as_mut() {
                     let t = dec::Txn {
                         xid: top,
-                        commit_lsn: 0,
-                        origin_id: 0,
-                        origin_lsn: 0,
-                        commit_time: 0,
-                        first_lsn: 0,
-                        end_lsn: 0,
+                        ..Default::default()
                     };
                     let ecx = crate::funccmds::ExtCx::new(Some(io));
                     self.out.set_position(lsn, xid);
@@ -432,18 +465,19 @@ impl Decoding {
         sink: &mut Option<Sink>,
         mode: Mode,
     ) -> Result<()> {
-        let streaming = mode != Mode::Commit;
+        let streaming = matches!(
+            mode,
+            Mode::Stream | Mode::StreamCommit | Mode::StreamPrepare
+        );
+        let prepare = matches!(mode, Mode::Prepare | Mode::StreamPrepare);
         let names = self.names.clone();
         let h = |cb, lsn| cb_error(&names, cb, lsn);
-        let t = dec::Txn {
-            xid: txn.xid,
-            commit_lsn: txn.commit_lsn,
-            origin_id: txn.origin_id,
-            origin_lsn: txn.origin_lsn,
-            commit_time: txn.commit_time,
-            first_lsn: txn.first_lsn,
-            end_lsn: txn.end_lsn,
-        };
+        let mut t = plugin_txn(txn);
+        if prepare {
+            // ReorderBufferReplay with the PREPARE's position and time
+            (t.commit_lsn, t.end_lsn) = (txn.prepare_lsn, txn.prepare_end);
+            t.commit_time = txn.prepare_time;
+        }
         if streaming {
             // the transaction's own catalog rows may have changed since
             // its last block
@@ -451,13 +485,19 @@ impl Decoding {
         } else {
             let ecx = crate::funccmds::ExtCx::new(Some(io));
             self.out.set_position(txn.first_lsn, txn.xid);
-            p.begin(&ecx, &mut self.out, &t)
-                .map_err(h("begin", txn.first_lsn))?;
+            match prepare {
+                true => p.begin_prepare(&ecx, &mut self.out, &t),
+                false => p.begin(&ecx, &mut self.out, &t),
+            }
+            .map_err(h(
+                if prepare { "begin_prepare" } else { "begin" },
+                txn.first_lsn,
+            ))?;
         }
         // the last change's position once a block is open
         let mut started: Option<u64> = None;
         let mut cid = match mode {
-            Mode::Commit => 0,
+            Mode::Commit | Mode::Prepare => 0,
             _ => self.stream_cids.remove(&txn.xid).unwrap_or(0),
         };
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
@@ -640,12 +680,45 @@ impl Decoding {
             self.stream_cids.insert(txn.xid, cid);
             return Ok(());
         }
+        self.out.set_position(t.end_lsn, txn.xid);
+        let (cb, r) = match mode {
+            Mode::StreamCommit => (
+                "stream_commit",
+                p.stream_commit(&ecx, &mut self.out, &t, t.commit_lsn),
+            ),
+            Mode::StreamPrepare => (
+                "stream_prepare",
+                p.stream_prepare(&ecx, &mut self.out, &t, t.commit_lsn),
+            ),
+            Mode::Prepare => ("prepare", p.prepare(&ecx, &mut self.out, &t, t.commit_lsn)),
+            _ => ("commit", p.commit(&ecx, &mut self.out, &t, t.commit_lsn)),
+        };
+        r.map_err(h(cb, t.commit_lsn))
+    }
+
+    /// `ReorderBufferFinishPrepared`'s `commit_prepared` /
+    /// `rollback_prepared` callback.
+    fn finish_prepared(&mut self, io: &IoCx, txn: &Txn, commit: bool) -> Result<()> {
+        let p = self.plugin.as_mut().expect("plugin");
+        let t = plugin_txn(txn);
+        let ecx = crate::funccmds::ExtCx::new(Some(io));
         self.out.set_position(txn.end_lsn, txn.xid);
-        match mode {
-            Mode::StreamCommit => p.stream_commit(&ecx, &mut self.out, &t, txn.commit_lsn),
-            _ => p.commit(&ecx, &mut self.out, &t, txn.commit_lsn),
-        }
-        .map_err(h("commit", txn.commit_lsn))
+        self.stream_cids.remove(&txn.xid);
+        let r = match commit {
+            true => p.commit_prepared(&ecx, &mut self.out, &t, txn.commit_lsn),
+            false => {
+                p.rollback_prepared(&ecx, &mut self.out, &t, txn.prepare_end, txn.prepare_time)
+            }
+        };
+        r.map_err(cb_error(
+            &self.names,
+            if commit {
+                "commit_prepared"
+            } else {
+                "rollback_prepared"
+            },
+            txn.commit_lsn,
+        ))
     }
 
     /// `UpdateDecodingStats`: the counts so far to the slot's statistics.
@@ -673,6 +746,25 @@ enum Mode {
     Commit,
     Stream,
     StreamCommit,
+    /// Two-phase: at PREPARE (`begin_prepare` .. `prepare`), or a
+    /// streamed one's last block and `stream_prepare`.
+    Prepare,
+    StreamPrepare,
+}
+
+/// The plugin's view of `txn`.
+fn plugin_txn(txn: &Txn) -> dec::Txn {
+    dec::Txn {
+        xid: txn.xid,
+        commit_lsn: txn.commit_lsn,
+        origin_id: txn.origin_id,
+        origin_lsn: txn.origin_lsn,
+        commit_time: txn.commit_time,
+        first_lsn: txn.first_lsn,
+        end_lsn: txn.end_lsn,
+        gid: txn.gid.clone(),
+        prepare_time: txn.prepare_time,
+    }
 }
 
 /// A deformed column: a value, NULL, or an out-of-line value whose chunks
@@ -919,6 +1011,9 @@ fn find_start_point(
                 Some((start, d.dec.catalog_xmin(), state)),
                 true,
             )?;
+            if slot.two_phase() {
+                c.slots.set_two_phase_at(&c.smgr, name, at)?;
+            }
             let (xmin, xmax, xip) = d.dec.initial_snapshot();
             let snap = storage::xact::Snapshot {
                 xmin,

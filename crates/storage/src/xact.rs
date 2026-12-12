@@ -2594,9 +2594,15 @@ impl Transaction {
             abort_stats,
         } = args;
         let c = self.cluster.clone();
-        if let Err(e) = crate::predicate::pre_commit(&self) {
+        // a failed PREPARE's abort doesn't move the origin: the remote
+        // transaction comes again (start_apply's replorigin_xact_clear)
+        let fail = |e| {
+            self.origin.set((0, 0, 0));
             let _ = self.finish(false);
-            return Err(e);
+            Err(e)
+        };
+        if let Err(e) = crate::predicate::pre_commit(&self) {
+            return fail(e);
         }
         let mut prepared_end = 0;
         let r = c.prepare_with(gid, catalog_changes, || {
@@ -2667,11 +2673,23 @@ impl Transaction {
                 tabstats,
             }
             .build();
+            // StartPrepare: the replication origin's position and time
+            let origin = self.origin.get();
+            let mut state = state;
+            if origin.0 != 0 {
+                state[56..64].copy_from_slice(&origin.1.to_le_bytes());
+                state[64..72].copy_from_slice(&origin.2.to_le_bytes());
+            }
             // EndPrepare: XLOG_XACT_PREPARE, flushed.
             let mut rec = Record::new(xlog::RM_XACT_ID, 0x10, top);
             rec.main = state.clone();
+            rec.origin = origin.0;
             let end = c.log(&rec, true)?;
             prepared_end = end;
+            if origin.0 != 0 {
+                // replorigin_session_advance
+                c.origins.advance(origin.0, origin.1, end, false);
+            }
             // MarkAsPrepared + PostPrepare_Locks: the dummy owner runs the
             // xid and holds the locks.
             let dummy = c.locks.new_owner();
@@ -2689,8 +2707,7 @@ impl Transaction {
             Ok((fxid, info, dummy, state, end))
         });
         if let Err(e) = r {
-            let _ = self.finish(false);
-            return Err(e);
+            return fail(e);
         }
         // EndPrepare's SyncRepWaitForLSN (not a commit: flush at most)
         if let Some(mode) = self.commit_wait.get().remote {
@@ -2710,7 +2727,8 @@ impl Transaction {
 /// `XactLogCommitRecord` / `XactLogAbortRecord` for `xid` with its
 /// committed (or aborting) subtransactions and the relations to remove.
 /// `twophase`: COMMIT/ROLLBACK PREPARED of the prepared `xid`, logged by
-/// a session whose own xid (0: none) is given. Not here: invalidation
+/// a session whose own xid (0: none) is given, with its GID if logged
+/// (`XACT_XINFO_HAS_GID`). Not here: invalidation
 /// messages, dropped stats and AccessExclusiveLock flags (hot standby and
 /// logical decoding need them, crash recovery not).
 /// The `xact_time` of an [`end_record`] (`xactStopTimestamp`).
@@ -2723,7 +2741,7 @@ pub(crate) fn end_record(
     xid: TransactionId,
     subxacts: &[TransactionId],
     rels: &[RelFileLocator],
-    twophase: Option<TransactionId>,
+    twophase: Option<(TransactionId, Option<&str>)>,
 ) -> Record {
     let mut info = match (commit, twophase.is_some()) {
         (true, false) => 0x00,
@@ -2739,13 +2757,16 @@ pub(crate) fn end_record(
         xinfo |= 1 << 2; // XACT_XINFO_HAS_RELFILELOCATORS
         info |= xlog::XLR_SPECIAL_REL_UPDATE;
     }
-    if twophase.is_some() {
+    if let Some((_, gid)) = twophase {
         xinfo |= 1 << 4; // XACT_XINFO_HAS_TWOPHASE
+        if gid.is_some() {
+            xinfo |= 1 << 7; // XACT_XINFO_HAS_GID
+        }
     }
     if xinfo != 0 {
         info |= 0x80; // XLOG_XACT_HAS_INFO
     }
-    let mut r = Record::new(xlog::RM_XACT_ID, info, twophase.unwrap_or(xid));
+    let mut r = Record::new(xlog::RM_XACT_ID, info, twophase.map_or(xid, |t| t.0));
     r.main.u64(xlog::timestamp_now() as u64);
     if xinfo != 0 {
         r.main.u32(xinfo);
@@ -2762,8 +2783,12 @@ pub(crate) fn end_record(
             r.main.locator(rel);
         }
     }
-    if twophase.is_some() {
+    if let Some((_, gid)) = twophase {
         r.main.u32(xid); // xl_xact_twophase
+        if let Some(g) = gid {
+            r.main.extend_from_slice(g.as_bytes());
+            r.main.push(0);
+        }
     }
     r
 }
@@ -2800,7 +2825,7 @@ fn running_xacts(st: &TransamState) -> (Record, Vec<TransactionId>) {
 
 /// `XACT_XINFO_HAS_DBINFO` on an [`end_record`]: the database (and the
 /// default tablespace) right after `xinfo`, as logical decoding wants.
-fn add_dbinfo(rec: &mut Record, db: Oid) {
+pub(crate) fn add_dbinfo(rec: &mut Record, db: Oid) {
     let mut m = rec.main[..8].to_vec();
     let xinfo = if rec.info & 0x80 != 0 {
         u32::from_le_bytes(rec.main[8..12].try_into().unwrap())
@@ -2816,7 +2841,7 @@ fn add_dbinfo(rec: &mut Record, db: Oid) {
 
 /// `XACT_XINFO_HAS_ORIGIN` on an [`end_record`] (`xl_xact_origin` last,
 /// the origin in the record's header).
-fn add_origin(rec: &mut Record, (id, lsn, ts): (u16, u64, i64)) {
+pub(crate) fn add_origin(rec: &mut Record, (id, lsn, ts): (u16, u64, i64)) {
     if rec.info & 0x80 == 0 {
         let mut m = rec.main[..8].to_vec();
         m.u32(0);

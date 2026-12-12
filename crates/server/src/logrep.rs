@@ -22,9 +22,13 @@
 //! part is skipped, and the file is applied as one transaction at its
 //! stream commit (`apply_spooled_messages`).
 //!
-//! ponytail: no parallel apply or two-phase (the worker doesn't ask for
-//! it), text values only (`binary` is not requested), sync runs
-//! inline instead of in tablesync workers, rows are found by the
+//! With `two_phase` (enabled once every table is READY), a remote PREPARE
+//! is prepared here as `pg_gid_<subid>_<xid>` and finished by COMMIT /
+//! ROLLBACK PREPARED, each carrying the origin.
+//!
+//! ponytail: no parallel apply, text values only (`binary` is not
+//! requested), sync runs inline instead of in tablesync workers, rows are
+//! found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
 //! launcher polls every database's catalogs each second, and only
@@ -562,18 +566,34 @@ impl Apply<'_> {
         );
         let mut conn = self.connect(&name)?;
         self.sync_tables()?;
+        // run_apply_worker: two_phase stays PENDING till every table is
+        // READY
+        if self.sub.subtwophasestate == TWOPHASE_PENDING && self.all_ready() {
+            let subid = self.sub.oid;
+            self.with_xact(|cat, x| {
+                let n =
+                    cat.sub_update(x, subid, |e| e.char("subtwophasestate", TWOPHASE_ENABLED))?;
+                Ok(((), Some(n)))
+            })?;
+            self.sub.subtwophasestate = TWOPHASE_ENABLED;
+        }
         // libpqrcv_startstreaming
         let pubs: Vec<String> = (self.sub.subpublications.iter())
             .map(|p| quote_ident(p))
             .collect();
         let origin_opt = self.sub.suborigin.clone().unwrap_or_else(|| "any".into());
         let cmd = format!(
-            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', {}origin {}, publication_names {})",
+            "START_REPLICATION SLOT {} LOGICAL {:X}/{:08X} (proto_version '4', {}{}origin {}, publication_names {})",
             quote_ident(&slot),
             start >> 32,
             start as u32,
             if self.sub.substream != b'f' {
                 "streaming 'on', "
+            } else {
+                ""
+            },
+            if self.sub.subtwophasestate == TWOPHASE_ENABLED {
+                "two_phase 'on', "
             } else {
                 ""
             },
@@ -607,6 +627,13 @@ impl Apply<'_> {
                 }
                 self.sync_tables()?;
                 self.mark_ready()?;
+                if self.sub.subtwophasestate == TWOPHASE_PENDING && self.all_ready() {
+                    self.log(
+                        "logical replication apply worker for subscription \"%s\" will restart so that two_phase can be enabled",
+                        args![name.as_str()],
+                    );
+                    return Ok(Stop::Restart);
+                }
             }
             let w = (self.sess.wait).start(storage::wait_event::LOGICAL_APPLY_MAIN);
             let ok = conn.wait(Duration::from_millis(100));
@@ -711,6 +738,11 @@ impl Apply<'_> {
         Ok(())
     }
 
+    /// `AllTablesyncsReady`: there are tables, all READY.
+    fn all_ready(&self) -> bool {
+        !self.states.is_empty() && self.states.values().all(|s| s.0 == b'r')
+    }
+
     /// The initial copy of every table still to be synchronized.
     fn sync_tables(&mut self) -> R<()> {
         let todo: Vec<Oid> = (self.states.iter())
@@ -768,7 +800,7 @@ impl Apply<'_> {
                 args![e],
             ));
         }
-        let at = match query::walrcv::create_slot(&mut c2, &slot, true, false, "use") {
+        let at = match query::walrcv::create_slot(&mut c2, &slot, true, (false, false), "use") {
             Ok(l) => parse_lsn(&l),
             Err(e) => {
                 return Err(PgError::new(
@@ -892,6 +924,15 @@ impl Apply<'_> {
     /// `apply_handle_stream_commit` → `apply_spooled_messages`: the
     /// spooled changes of `xid` as one transaction.
     fn apply_spooled(&mut self, xid: u32, commit: u64, end: u64, ts: i64) -> R<()> {
+        self.replay_spooled(xid, commit)?;
+        self.sess.xact.tx()?.set_origin((self.origin, end, ts));
+        self.sql("COMMIT")?;
+        self.applied_to(end);
+        Ok(())
+    }
+
+    /// The spooled changes of `xid` in a transaction left open.
+    fn replay_spooled(&mut self, xid: u32, commit: u64) -> R<()> {
         let Some(mut s) = self.streams.remove(&xid) else {
             return Err(errors::error!(
                 sqlstate::PROTOCOL_VIOLATION,
@@ -917,12 +958,41 @@ impl Apply<'_> {
             }
             self.apply_message(&m)?;
         }
-        drop(s);
-        self.sess.xact.tx()?.set_origin((self.origin, end, ts));
-        self.sql("COMMIT")?;
+        Ok(())
+    }
+
+    /// The remote transaction ending at `end` is done here.
+    fn applied_to(&mut self, end: u64) {
         self.in_xact = None;
         self.applied = end;
         self.received = self.received.max(end);
+    }
+
+    /// `apply_handle_prepare_internal`: the open transaction prepared as
+    /// remote `xid`'s GID, the origin at the remote PREPARE.
+    fn prepare(&mut self, xid: u32, end: u64, ts: i64) -> R<()> {
+        self.sess.xact.tx()?.set_origin((self.origin, end, ts));
+        let gid = twophase_gid(self.sub.oid, xid);
+        self.sql(&format!("PREPARE TRANSACTION {}", quote_literal(&gid)))?;
+        self.applied_to(end);
+        Ok(())
+    }
+
+    /// `apply_handle_commit_prepared` / `apply_handle_rollback_prepared`:
+    /// FinishPreparedTransaction in a transaction carrying the origin.
+    fn finish_prepared(&mut self, xid: u32, commit: bool, end: u64, ts: i64) -> R<()> {
+        let gid = twophase_gid(self.sub.oid, xid);
+        // a rollback of what never got prepared here (before two_phase
+        // was on) is skipped (LookupGXact)
+        let c = self.shared.cluster();
+        if commit || c.prepared_xacts().iter().any(|p| p.gid == gid) {
+            self.sql("BEGIN")?;
+            self.sess.xact.tx()?.set_origin((self.origin, end, ts));
+            let (user, su) = (self.sub.subowner, self.sess.superuser);
+            (self.sess.xact).finish_prepared(&gid, commit, user, su, &self.sess.guc)?;
+            self.sql("COMMIT")?;
+        }
+        self.applied_to(end);
         Ok(())
     }
 
@@ -971,6 +1041,31 @@ impl Apply<'_> {
                 let (xid, _flags) = (m.u32(), m.u8());
                 let (commit, end, ts) = (m.u64(), m.u64(), m.u64() as i64);
                 self.apply_spooled(xid, commit, end, ts)?;
+            }
+            b'b' => {
+                // apply_handle_begin_prepare
+                let prepare_lsn = m.u64();
+                self.sql("BEGIN")?;
+                self.in_xact = Some(prepare_lsn);
+            }
+            b'P' | b'p' => {
+                // apply_handle_prepare / apply_handle_stream_prepare
+                let (_flags, prepare_lsn, end) = (m.u8(), m.u64(), m.u64());
+                let (ts, xid) = (m.u64() as i64, m.u32());
+                if d[0] == b'p' {
+                    self.replay_spooled(xid, prepare_lsn)?;
+                }
+                self.prepare(xid, end, ts)?;
+            }
+            b'K' => {
+                let (_flags, _commit, end) = (m.u8(), m.u64(), m.u64());
+                let (ts, xid) = (m.u64() as i64, m.u32());
+                self.finish_prepared(xid, true, end, ts)?;
+            }
+            b'r' => {
+                let (_flags, _prepare_end, end) = (m.u8(), m.u64(), m.u64());
+                let (_prepare_time, ts, xid) = (m.u64(), m.u64() as i64, m.u32());
+                self.finish_prepared(xid, false, end, ts)?;
             }
             b'B' => {
                 let final_lsn = m.u64();
@@ -1180,6 +1275,15 @@ impl Apply<'_> {
         }
         self.sql(&sql).map(drop)
     }
+}
+
+/// `LOGICALREP_TWOPHASE_STATE_PENDING` / `_ENABLED`.
+const TWOPHASE_PENDING: u8 = b'p';
+const TWOPHASE_ENABLED: u8 = b'e';
+
+/// `TwoPhaseTransactionGid`.
+fn twophase_gid(subid: Oid, xid: u32) -> String {
+    format!("pg_gid_{subid}_{xid}")
 }
 
 fn conn_lost(c: &pgclient::Conn) -> PgError {

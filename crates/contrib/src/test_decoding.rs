@@ -1,7 +1,6 @@
 //! contrib/test_decoding/test_decoding.c: the example logical decoding
 //! output plugin, a text line per transaction boundary, row change,
 //! TRUNCATE and message.
-// ponytail: no two-phase callbacks (the server doesn't decode PREPARE).
 
 use ext::decoding::{Change, Decoder, Options, OutputPlugin, Relation, Txn, Value, Writer};
 use ext::hooks::quote_identifier;
@@ -60,7 +59,10 @@ impl OutputPlugin for TestDecoding {
             streams: Default::default(),
             stream_wrote: false,
         };
-        let mut opt = Options::default();
+        let mut opt = Options {
+            twophase: true,
+            ..Options::default()
+        };
         for (name, v) in options {
             match name.as_str() {
                 "include-xids" => s.include_xids = bool_opt(name, v, true)?,
@@ -189,9 +191,95 @@ fn qualified(namespace: &str, name: &str) -> String {
     format!("{}.{}", quote_identifier(namespace), quote_identifier(name))
 }
 
+/// `quote_literal_cstr`.
+fn quoted(s: &str) -> String {
+    String::from_utf8_lossy(&ext::util::quote_literal(s.as_bytes())).into_owned()
+}
+
+impl State {
+    /// A two-phase line: `what 'gid'`, the xid and the time if asked.
+    fn twophase_line(&self, cx: &dyn Cx, what: &str, txn: &Txn, at: i64) -> Result<String> {
+        let mut s = format!("{what} {}", quoted(&txn.gid));
+        if self.include_xids {
+            s.push_str(&format!(", txid {}", txn.xid));
+        }
+        if self.include_timestamp {
+            let t = cx.type_output(typoid::TIMESTAMPTZ, &Datum::from_i64(at))?;
+            s.push_str(&format!(" (at {t})"));
+        }
+        Ok(s)
+    }
+}
+
 impl Decoder for State {
     fn filter_by_origin(&mut self, _origin: u16) -> bool {
         self.only_local
+    }
+
+    fn filter_prepare(&mut self, _xid: u32, gid: &str) -> bool {
+        gid.contains("_nodecode")
+    }
+
+    fn begin_prepare(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
+        self.begin(cx, out, txn)
+    }
+
+    fn prepare(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn, _lsn: u64) -> Result<()> {
+        if self.skip_empty_xacts && !self.wrote {
+            return Ok(());
+        }
+        out.write(self.twophase_line(cx, "PREPARE TRANSACTION", txn, txn.prepare_time)?);
+        Ok(())
+    }
+
+    fn commit_prepared(
+        &mut self,
+        cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        _lsn: u64,
+    ) -> Result<()> {
+        out.write(self.twophase_line(cx, "COMMIT PREPARED", txn, txn.commit_time)?);
+        Ok(())
+    }
+
+    fn rollback_prepared(
+        &mut self,
+        cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        _prepare_end_lsn: u64,
+        _prepare_time: i64,
+    ) -> Result<()> {
+        out.write(self.twophase_line(cx, "ROLLBACK PREPARED", txn, txn.commit_time)?);
+        Ok(())
+    }
+
+    fn stream_prepare(
+        &mut self,
+        cx: &dyn Cx,
+        out: &mut Writer,
+        txn: &Txn,
+        _lsn: u64,
+    ) -> Result<()> {
+        let wrote = self.streams.remove(&txn.xid).unwrap_or(false);
+        if self.skip_empty_xacts && !wrote {
+            return Ok(());
+        }
+        let mut s = match self.include_xids {
+            true => format!(
+                "preparing streamed transaction TXN {}, txid {}",
+                quoted(&txn.gid),
+                txn.xid
+            ),
+            false => format!("preparing streamed transaction {}", quoted(&txn.gid)),
+        };
+        if self.include_timestamp {
+            let t = cx.type_output(typoid::TIMESTAMPTZ, &Datum::from_i64(txn.prepare_time))?;
+            s.push_str(&format!(" (at {t})"));
+        }
+        out.write(s);
+        Ok(())
     }
 
     fn begin(&mut self, _cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {

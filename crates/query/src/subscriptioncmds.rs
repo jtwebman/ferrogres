@@ -1074,16 +1074,24 @@ fn create_subscription(
         )?;
         if o.create_slot {
             let slot = o.slot_name.clone().unwrap_or_default();
-            crate::walrcv::create_slot(&mut conn, &slot, false, o.failover, "nothing").map_err(
-                |e| {
+            // two_phase is on at once when no table needs syncing first
+            let twophase = o.twophase
+                && !o.copy_data
+                && (snap.rows.subscription_rel.iter()).any(|r| r.srsubid == subid);
+            crate::walrcv::create_slot(&mut conn, &slot, false, (twophase, o.failover), "nothing")
+                .map_err(|e| {
                     error!(
                         sqlstate::PROTOCOL_VIOLATION,
                         "could not create replication slot \"%s\": %s",
                         slot.as_str(),
                         e.as_str()
                     )
-                },
-            )?;
+                })?;
+            if twophase {
+                snap = snap.sub_update(ctx.xact, subid, |e| {
+                    e.char("subtwophasestate", TWOPHASE_ENABLED)
+                })?;
+            }
             notices.push(PgError::new(
                 errors::Severity::Notice,
                 sqlstate::SUCCESSFUL_COMPLETION,

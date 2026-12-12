@@ -804,6 +804,11 @@ fn rebuild_relation(
     prog.set(P_PHASE, PHASE_REBUILD_INDEX);
     let mut ixs: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     ixs.sort_unstable();
+    if conc.is_none() && !ixs.is_empty() {
+        // reindex_index opens the table with ShareLock (shows in pg_locks
+        // of a prepared CLUSTER: test_decoding twophase)
+        crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE)?;
+    }
     for ix in ixs {
         let mut next = cur.reindex_new_file(x, ix, None)?;
         x.command_counter_increment()?;

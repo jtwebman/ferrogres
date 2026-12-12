@@ -609,14 +609,15 @@ impl Cluster {
 
     /// `FinishPreparedTransaction`: COMMIT PREPARED (`commit`) or
     /// ROLLBACK PREPARED of `gid`, by `user` in database `db`; `xid`: the
-    /// caller's own xid if any (the record's `xl_xid`).
+    /// caller's own xid if any (the record's `xl_xid`), `origin` its
+    /// replication origin state (`replorigin_xact_state`).
     pub fn finish_prepared(
         &self,
         gid: &str,
         commit: bool,
         (user, superuser): (Oid, bool),
         db: Oid,
-        xid: TransactionId,
+        (xid, origin): (TransactionId, (u16, u64, i64)),
         sync_rep_wait: &dyn Fn(Lsn),
     ) -> Result<Finished> {
         let mut list = self.twophase.list();
@@ -665,14 +666,32 @@ impl Cluster {
         xids.extend(&s.subxids);
         // RecordTransactionCommitPrepared / RecordTransactionAbortPrepared:
         // both flushed, the outcome in pg_xact before the xid stops running.
-        let rec = crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some(xid));
+        // XactLogCommitRecord / XactLogAbortRecord: database and GID for
+        // logical decoding
+        let logical = self.slots.logical_info_active();
+        let gid = logical.then_some(s.gid.as_str());
+        let mut rec = crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some((xid, gid)));
+        if logical {
+            crate::xact::add_dbinfo(&mut rec, db);
+        }
+        if origin.0 != 0 {
+            crate::xact::add_origin(&mut rec, origin);
+        }
         let delay = self
             .delay_checkpoint
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let end = self.log(&rec, true)?;
         if commit {
-            (self.commit_ts).set_tree(&self.smgr, &xids, crate::xact::xact_time(&rec), 0);
+            let ts = match origin {
+                (o, _, ts) if o != 0 && ts != 0 => ts,
+                _ => crate::xact::xact_time(&rec),
+            };
+            (self.commit_ts).set_tree(&self.smgr, &xids, ts, origin.0);
+        }
+        if origin.0 != 0 {
+            // replorigin_session_advance
+            self.origins.advance(origin.0, origin.1, end, false);
         }
         let status = if commit {
             crate::clog::XidStatus::Committed

@@ -497,6 +497,7 @@ impl<'a> Redo<'a> {
             commit,
             prepared,
             db: _,
+            gid: _,
             origin,
         }) = xact_end(r)
         else {
@@ -569,6 +570,13 @@ impl<'a> Redo<'a> {
             return Ok(());
         }
         self.twophase.push((fxid, r.main.clone(), false));
+        // PrepareRedoAdd: the origin's progress
+        if r.origin != 0
+            && let Some(o) = self.origins
+            && let Some(l) = r.main.get(56..64)
+        {
+            o.advance(r.origin, u64_at(l, 0), r.end, false);
+        }
         Ok(())
     }
 
@@ -1035,6 +1043,8 @@ pub(crate) struct XactEnd {
     pub prepared: bool,
     /// `XACT_XINFO_HAS_DBINFO`'s database.
     pub db: Option<u32>,
+    /// A prepared transaction's GID (`XACT_XINFO_HAS_GID`).
+    pub gid: Option<String>,
     /// The record's replication origin (0: none) and `xl_xact_origin`'s
     /// `origin_lsn`, `origin_timestamp`.
     pub origin: (u16, u64, i64),
@@ -1061,7 +1071,7 @@ pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
     } else {
         0
     };
-    let mut db = None;
+    let (mut db, mut gid) = (None, None);
     if xinfo & 1 != 0 {
         db = Some(u32_at(m, at)); // XACT_XINFO_HAS_DBINFO
         at += 8;
@@ -1100,6 +1110,13 @@ pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
         // xact_redo's parsed.twophase_xid
         xids[0] = u32_at(m, at);
         at += 4;
+        if xinfo & (1 << 7) != 0
+            && let Some(n) = m.get(at..).and_then(|g| g.iter().position(|&c| c == 0))
+        {
+            // XACT_XINFO_HAS_GID
+            gid = Some(String::from_utf8_lossy(&m[at..at + n]).into_owned());
+            at += n + 1;
+        }
     }
     let mut origin = (r.origin, 0, 0);
     if xinfo & (1 << 5) != 0
@@ -1118,5 +1135,6 @@ pub(crate) fn xact_end(r: &Rec) -> Option<XactEnd> {
         rels,
         prepared,
         db,
+        gid,
     })
 }

@@ -23,6 +23,12 @@
 //! last block) or `stream_abort`, also for each of its subtransactions
 //! that rolled back after being streamed.
 //!
+//! With [`Options::twophase`] on a `two_phase` slot, a prepared
+//! transaction comes at its PREPARE (`begin_prepare`, its changes,
+//! `prepare`; or `stream_prepare` after its last streamed block), then
+//! `commit_prepared` or `rollback_prepared` when it is finished, unless
+//! `filter_prepare` says to decode it at COMMIT PREPARED as usual.
+//!
 //! Values come as the catalogs were when the change was made (dropped
 //! columns included, flagged); type output and names go through the
 //! [`crate::Cx`] as usual.
@@ -39,6 +45,12 @@ pub struct Options {
     /// `ctx->streaming`: in-progress transactions are streamed (the
     /// `stream_*` callbacks).
     pub streaming: bool,
+    /// `ctx->twophase`: the plugin has the two-phase callbacks. Prepared
+    /// transactions are decoded at PREPARE when the slot has `two_phase`
+    /// (or `twophase_opt_given`, which then turns it on).
+    pub twophase: bool,
+    /// `ctx->twophase_opt_given`: the client asked for two-phase decoding.
+    pub twophase_opt_given: bool,
 }
 
 /// A column of a [`Relation`] (`pg_attribute`).
@@ -121,7 +133,7 @@ pub enum Change<'a> {
 }
 
 /// `ReorderBufferTXN`, as the callbacks see it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Txn {
     pub xid: u32,
     /// `final_lsn`: the commit record's start.
@@ -133,6 +145,9 @@ pub struct Txn {
     pub commit_time: i64,
     pub first_lsn: u64,
     pub end_lsn: u64,
+    /// A prepared transaction's GID and `prepare_time`.
+    pub gid: String,
+    pub prepare_time: i64,
 }
 
 /// Where a plugin writes its output. Rows carry the position and xid the
@@ -300,6 +315,60 @@ pub trait Decoder {
         _transactional: bool,
         _prefix: &str,
         _content: &[u8],
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `filter_prepare_cb`: `true` decodes prepared transaction `gid` at
+    /// COMMIT PREPARED as an ordinary transaction instead.
+    fn filter_prepare(&mut self, _xid: u32, _gid: &str) -> bool {
+        false
+    }
+    /// `begin_prepare_cb`: the changes of prepared `txn` follow.
+    fn begin_prepare(&mut self, _cx: &dyn Cx, _out: &mut Writer, _txn: &Txn) -> Result<()> {
+        Ok(())
+    }
+    /// `prepare_cb`: `txn` was prepared (`txn.commit_lsn`: the PREPARE
+    /// record's start, `end_lsn` its end).
+    fn prepare(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _prepare_lsn: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `commit_prepared_cb`: COMMIT PREPARED of `txn` (its `commit_*`
+    /// fields are the commit's).
+    fn commit_prepared(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _commit_lsn: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `rollback_prepared_cb`: ROLLBACK PREPARED of `txn`, whose PREPARE
+    /// ended at `prepare_end_lsn`.
+    fn rollback_prepared(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _prepare_end_lsn: u64,
+        _prepare_time: i64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `stream_prepare_cb`: the streamed `txn` was prepared (after its
+    /// last block).
+    fn stream_prepare(
+        &mut self,
+        _cx: &dyn Cx,
+        _out: &mut Writer,
+        _txn: &Txn,
+        _prepare_lsn: u64,
     ) -> Result<()> {
         Ok(())
     }
