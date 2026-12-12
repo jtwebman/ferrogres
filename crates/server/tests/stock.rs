@@ -2195,6 +2195,63 @@ fn vacuum_full_concurrent() {
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
+/// P1-375b: sessions whose catalogs are older than a TRUNCATE of `t` and
+/// many file drops after it (a transaction that did DDL, REPEATABLE READ,
+/// a prepared statement, a PL/pgSQL function's cached plan) read `t`
+/// as stock does: the dropped-files set keeps what live catalogs need.
+#[test]
+fn stale_catalog_many_drops() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&stock, &ours] {
+        let run = |s: &mut difftest::Session, sql: &str| {
+            let o = s.run(sql, None, false, false);
+            difftest::diff::render(&o, false, &Default::default()).join("\n")
+        };
+        let mut b = difftest::Session::connect(config(s)).unwrap();
+        run(
+            &mut b,
+            "create table t (x int); insert into t values (1), (2);
+             create table o (x int);
+             create function f() returns bigint language plpgsql
+               as $$ begin return (select sum(x) from t); end $$",
+        );
+        let mut a = Vec::new();
+        for setup in [
+            "begin; create table own (x int)",
+            "begin isolation level repeatable read; select 1",
+            "prepare p as select sum(x) from t; execute p",
+            "select f()",
+        ] {
+            let mut s = difftest::Session::connect(config(s)).unwrap();
+            let o = run(&mut s, setup);
+            a.push((s, o));
+        }
+        let mut out = String::new();
+        run(&mut b, "truncate t; insert into t values (7)");
+        for _ in 0..100 {
+            let o = run(&mut b, "truncate o");
+            if o.contains("ERROR") {
+                out += &o;
+            }
+        }
+        for ((s, setup), read) in a.iter_mut().zip([
+            "select sum(x) from t; commit",
+            "select sum(x) from t; commit",
+            "execute p",
+            "select f()",
+        ]) {
+            out += &format!("{setup}\n{}\n", run(s, read));
+        }
+        outs.push(out);
+    }
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// P2-73: VACUUM FULL and CLUSTER keep each row's xmin, the versions a
 /// REPEATABLE READ snapshot taken before still sees (its view and its
 /// "could not serialize" over a row updated since, through the rebuilt

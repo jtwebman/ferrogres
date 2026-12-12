@@ -549,7 +549,7 @@ impl Cluster {
 
     /// `GetOldestTransactionIdConsideredRunning`: like
     /// [`Self::oldest_nonremovable`] for every database, VACUUMs counted.
-    fn oldest_considered_running(&self) -> TransactionId {
+    pub(crate) fn oldest_considered_running(&self) -> TransactionId {
         self.horizon(None, None, false)
     }
 
@@ -803,10 +803,7 @@ impl Cluster {
     /// `DropRelationFiles` for one relation.
     pub(crate) fn drop_rel_files(&self, rel: RelFileLocator) -> Result<()> {
         // before the unlink: stale catalog snapshots look here
-        (self.dropped_files.lock().unwrap_or_else(|e| e.into_inner())).insert(RelFileLocator {
-            backend: None,
-            ..rel
-        });
+        self.note_dropped(rel);
         self.buffers.write(&self.io).forget(rel);
         // the file is gone for good: its per-file registries can go too
         self.target_blocks
@@ -2217,6 +2214,7 @@ impl Transaction {
                 r.main.u32(db.oid).u32(1).u32(db.tablespace);
                 c.log(&r, true)?;
                 c.buffers.write(&c.io).forget_db(db);
+                c.forget_dropped_db(db.oid);
                 let path = crate::smgr::db_path(db.tablespace, db.oid);
                 if c.smgr.remove_dir(&path).is_err() {
                     // remove_dbtablespaces: a WARNING, the commit stands.

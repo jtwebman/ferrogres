@@ -195,9 +195,17 @@ fn start_worker(shared: &Arc<Shared>, db: Oid, name: String, template: bool) {
         });
     }
     let shared = shared.clone();
+    /// Frees the worker's slot however its thread ends.
+    struct Slot(Arc<Shared>, i32);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            let mut w = self.0.autovac.lock().unwrap_or_else(|e| e.into_inner());
+            w.retain(|w| w.pid != self.1);
+        }
+    }
     crate::spawn_session(move || {
+        let _slot = Slot(shared.clone(), pid);
         worker(&shared, pid, db, &name, template);
-        shared.autovac.lock().unwrap().retain(|w| w.pid != pid);
     });
 }
 

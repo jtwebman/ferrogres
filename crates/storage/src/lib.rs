@@ -61,6 +61,7 @@ pub mod clog;
 pub mod commit_ts;
 pub mod control;
 pub mod dbenc;
+pub mod dropped;
 pub mod freespace;
 mod fsync;
 pub mod generic_xlog;
@@ -98,6 +99,7 @@ pub mod xlogreader;
 pub mod xlogrecovery;
 
 pub use control::ControlFile;
+pub use dropped::CatalogPin;
 pub use errors::{PgError, Result};
 pub use heap::{Attr, HeapScan, HeapTuple, ParallelBlocks, Tid, TmFailure};
 pub use smgr::{Fork, RelFileLocator, Smgr};
@@ -130,30 +132,6 @@ pub struct BufPin {
     /// The shared buffer pinned (`None` for a temporary relation's page,
     /// or one that couldn't be read).
     frame: Option<usize>,
-}
-
-/// Recently removed relation files, oldest first (bounded).
-#[derive(Default, Debug)]
-pub(crate) struct DroppedFiles(
-    std::collections::HashSet<RelFileLocator>,
-    std::collections::VecDeque<RelFileLocator>,
-);
-
-// ~2.5 MB at most; a catalog snapshot older than this many drops is
-// very unlikely (exact pruning: P1-375b).
-const DROPPED_FILES_KEEP: usize = 65536;
-
-impl DroppedFiles {
-    pub(crate) fn insert(&mut self, l: RelFileLocator) {
-        if self.0.insert(l) {
-            self.1.push_back(l);
-            if self.1.len() > DROPPED_FILES_KEEP
-                && let Some(old) = self.1.pop_front()
-            {
-                self.0.remove(&old);
-            }
-        }
-    }
 }
 
 /// An opened data folder and the state shared by everyone using it
@@ -216,12 +194,9 @@ pub struct ClusterState {
     /// smgr / relcache invalidation every backend gets): a session's
     /// [`TargetBlocks`] entry from an earlier count is stale.
     pub(crate) target_gens: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u64>>,
-    /// Relation files removed by an ended transaction (`backend` cleared):
-    /// a catalog snapshot that still names one is stale ([`Cluster::locator`]).
-    // ponytail: only the newest DROPPED_FILES_KEEP are remembered (a stale
-    // snapshot older than that many drops would miss one); exact pruning
-    // needs the oldest live catalog snapshot.
-    pub(crate) dropped_files: std::sync::Mutex<DroppedFiles>,
+    /// Relation files removed by an ended transaction: a catalog snapshot
+    /// that still names one is stale ([`Cluster::locator`], [`dropped`]).
+    pub(crate) dropped_files: dropped::Registry,
     /// System catalog files numbered like user relations (a catalog that
     /// VACUUM FULL / CLUSTER rewrote), seen by [`Cluster::locator`]: logical
     /// decoding logs their changes as a catalog's ([`Cluster::is_catalog_file`]).
@@ -696,15 +671,6 @@ impl Cluster {
             }
         }
         Ok(None)
-    }
-
-    /// Whether an ended transaction removed `rel`'s files.
-    fn file_dropped(&self, rel: RelFileLocator) -> bool {
-        let m = self.dropped_files.lock().unwrap_or_else(|e| e.into_inner());
-        m.0.contains(&RelFileLocator {
-            backend: None,
-            ..rel
-        })
     }
 
     /// Sequential scan of a heap's latest committed tuples (no snapshot;

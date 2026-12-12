@@ -433,32 +433,75 @@ impl Drop for Progress {
     }
 }
 
-const DROPPED_KEEP: usize = 4096;
-
-/// Recently dropped (db, oid, is_func) keys, oldest first (bounded).
+/// Committed-dropped (db, oid, is_func) keys, each with its drop number,
+/// kept while a session that began holding pending counts before the
+/// drop still holds them (stock: the shared entry's refcount,
+/// pgstat_shmem.c `pgstat_drop_entry` / `pgstat_release_entry_ref`).
 #[derive(Default)]
-struct Dropped(
-    HashSet<(Oid, Oid, bool)>,
-    std::collections::VecDeque<(Oid, Oid, bool)>,
-);
+struct Dropped {
+    keys: HashMap<(Oid, Oid, bool), u64>,
+    /// The last drop number given out.
+    seq: u64,
+    /// Sessions holding pending counts, by the drop number when they began.
+    holders: std::collections::BTreeMap<u64, usize>,
+    /// The bound `keys` were last pruned at.
+    pruned: u64,
+}
 
 impl Dropped {
     fn insert(&mut self, k: (Oid, Oid, bool)) {
-        if self.0.insert(k) {
-            self.1.push_back(k);
-            if self.1.len() > DROPPED_KEEP
-                && let Some(old) = self.1.pop_front()
-            {
-                self.0.remove(&old);
-            }
+        self.seq += 1;
+        self.keys.insert(k, self.seq);
+        // a session that began holding after a drop has no counts from
+        // before it
+        let bound = self.holders.keys().next().map_or(self.seq + 1, |&h| h + 1);
+        if bound != self.pruned {
+            self.pruned = bound;
+            self.keys.retain(|_, d| *d >= bound);
         }
     }
     fn contains(&self, k: &(Oid, Oid, bool)) -> bool {
-        self.0.contains(k)
+        self.keys.contains_key(k)
     }
     fn clear(&mut self) {
-        self.0.clear();
-        self.1.clear();
+        self.keys.clear();
+    }
+}
+
+/// A session's registration as holding pending counts since drop number
+/// `since` ([`Dropped::holders`]), until they are flushed.
+struct Holding(std::sync::Arc<StatsHub>, u64);
+
+impl Holding {
+    fn new(hub: &std::sync::Arc<StatsHub>) -> Holding {
+        let mut d = hub.dropped.lock().unwrap();
+        let since = d.seq;
+        *d.holders.entry(since).or_default() += 1;
+        Holding(hub.clone(), since)
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let mut d = self.0.dropped.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = d.holders.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                d.holders.remove(&self.1);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Holding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Holding({})", self.1)
+    }
+}
+
+impl std::fmt::Debug for StatsHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatsHub")
     }
 }
 
@@ -471,9 +514,6 @@ pub struct StatsHub {
     /// sessions' pending counts for them are discarded at flush (stock marks
     /// the shared entry dropped, `pgstat_drop_entry`, and a flush of a
     /// pending ref to it is skipped).
-    // ponytail: only the newest DROPPED_KEEP are remembered (a session
-    // holding pending counts for an older drop would resurrect the entry);
-    // exact pruning needs a pending-ref count per object.
     dropped: Mutex<Dropped>,
     /// `PgStartTime` and `PgReloadTime` (timestamptz; 0 = unset), set by the server.
     pub postmaster_start: std::sync::atomic::AtomicI64,
@@ -860,6 +900,11 @@ pub struct Local {
     pub no_track: bool,
     /// `pgstat_count_slru_page_zeroed`, not yet flushed.
     slru_zeroed: [i64; 8],
+    /// Where pending relation and function counts are flushed to: set,
+    /// they register as held until then ([`Holding`]); unset (tests),
+    /// nothing is registered.
+    pub hub: Option<std::sync::Arc<StatsHub>>,
+    holding: Option<Holding>,
     sink: TabStatus,
     /// Parallel workers wanted and launched (`pgstat_update_parallel_workers_stats`).
     parallel: (Counter, Counter),
@@ -879,7 +924,17 @@ impl Local {
             self.sink = TabStatus::default();
             return &mut self.sink;
         }
+        self.hold();
         self.tabs.entry(rel).or_default()
+    }
+
+    /// Pending relation or function counts are about to be held.
+    fn hold(&mut self) {
+        if self.holding.is_none()
+            && let Some(hub) = &self.hub
+        {
+            self.holding = Some(Holding::new(hub));
+        }
     }
 
     /// `ensure_tabstat_xact_level`.
@@ -1050,6 +1105,7 @@ impl Local {
             *up += total;
         }
         if ok {
+            self.hold();
             let f = self.funcs.entry(func).or_default();
             f.calls += 1;
             f.total_time += total;
@@ -1398,6 +1454,8 @@ impl Local {
             e.total_time += l.total_time;
             e.self_time += l.self_time;
         }
+        drop(dropped);
+        self.holding = None;
         // pgstat_database_flush_cb
         let e = s.dbs.entry(db).or_default();
         e.xact_commit += std::mem::take(&mut self.xact_commit);
@@ -1583,6 +1641,32 @@ mod tests {
 
     fn tab(hub: &StatsHub, rel: Oid) -> TabEntry {
         hub.store().tabs[&(1, rel)]
+    }
+
+    /// P1-375b: a dropped relation stays dropped for a session that counted
+    /// it before the drop, however many drops follow (the FIFO before kept
+    /// the newest 4096), so its flush doesn't bring the entry back; once
+    /// nobody holds counts from before, the next drop prunes the rest.
+    #[test]
+    fn dropped_kept_while_counts_pending() {
+        let hub = std::sync::Arc::new(StatsHub::default());
+        let mut a = Local {
+            db: 1,
+            hub: Some(hub.clone()),
+            ..Default::default()
+        };
+        a.count_insert(70_000, 1, 1);
+        a.at_eoxact(true);
+        hub.drop_rels(1, &[70_000]);
+        for r in 0..5000 {
+            hub.drop_rels(1, &[80_000 + r]);
+        }
+        assert_eq!(hub.dropped.lock().unwrap().keys.len(), 5001);
+        a.report(&hub, true);
+        assert!(!hub.store().tabs.contains_key(&(1, 70_000)));
+        // nobody holds counts now: this drop prunes them all
+        hub.drop_rels(1, &[90_000]);
+        assert!(hub.dropped.lock().unwrap().keys.is_empty());
     }
 
     /// stats.sql's TRUNCATE cases: n_tup_ins and n_live_tup/n_dead_tup.
