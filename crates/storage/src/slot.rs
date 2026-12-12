@@ -624,6 +624,24 @@ impl Slots {
         Ok(())
     }
 
+    /// Two-phase decoding on from `at` (`two_phase`, `two_phase_at`:
+    /// `CreateDecodingContext`, `DecodingContextFindStartpoint`), saved.
+    pub fn set_two_phase_at(&self, smgr: &Smgr, name: &str, at: Lsn) -> Result<()> {
+        let mut slots = lk(&self.slots);
+        let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
+            return Err(not_found(name));
+        };
+        s.data[112] = 1;
+        s.data[104..112].copy_from_slice(&at.to_le_bytes());
+        if !s.temporary() {
+            let dir = format!("{DIR}/{}", s.name());
+            let path = (format!("{dir}/state.tmp"), format!("{dir}/state"));
+            smgr.replace_file(&path.0, &path.1, &s.on_disk())?;
+        }
+        s.dirty = false;
+        Ok(())
+    }
+
     /// `PhysicalReplicationSlotNewXmin`.
     pub fn set_xmin(&self, name: &str, xmin: u32, catalog_xmin: u32) {
         if let Some(s) = lk(&self.slots).iter_mut().find(|s| s.name() == name) {

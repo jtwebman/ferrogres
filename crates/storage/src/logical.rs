@@ -24,8 +24,13 @@
 //! [`Event::StreamAbort`] or a streamed [`Event::Commit`]). Subtransactions
 //! are tied to their top-level transaction by `XLOG_XACT_ASSIGNMENT`.
 //!
-//! ponytail: no two-phase decoding (a
-//! prepared transaction is decoded at COMMIT PREPARED), no catalog rewrite
+//! With `twophase` (`ctx->twophase`), a prepared transaction goes to the
+//! plugin at its PREPARE ([`Event::Prepare`]) and stays as a stub until
+//! COMMIT/ROLLBACK PREPARED ([`Event::CommitPrepared`],
+//! [`Event::RollbackPrepared`]); one prepared before `two_phase_at`, or
+//! seen before `start_decoding_at`, keeps its changes until then.
+//!
+//! ponytail: no catalog rewrite
 //! mappings (VACUUM FULL of a catalog while decoding); a change's catalog
 //! snapshot is right about other transactions' commits but its `xmin` is
 //! the builder's at the time.
@@ -216,12 +221,43 @@ pub struct Txn {
     /// chunks whose row hasn't come yet (`RBTXN_HAS_PARTIAL_CHANGE`).
     streamable: bool,
     partial: bool,
+    /// It queued a change (`base_snapshot` set), even if they are gone.
+    pub based: bool,
+    /// PREPARE TRANSACTION's GID, record start and end, and time, once
+    /// seen (`RBTXN_IS_PREPARED`; `prepare_lsn` 0: not prepared).
+    pub gid: String,
+    pub prepare_lsn: Lsn,
+    pub prepare_end: Lsn,
+    pub prepare_time: i64,
 }
 
 impl Txn {
     /// Whether it has any change.
     pub fn has_changes(&self) -> bool {
         !self.changes.is_empty() || !self.spilled.is_empty()
+    }
+
+    /// Its changes dropped (sent at PREPARE already).
+    fn clear_changes(&mut self) {
+        self.changes = Vec::new();
+        self.spilled.clear();
+        (self.size, self.total_size) = (0, 0);
+    }
+
+    /// `ReorderBufferCommitChild`: subtransaction `t`'s changes become
+    /// part of this one.
+    fn absorb(&mut self, mut t: Txn) {
+        self.first_lsn = match self.first_lsn {
+            0 => t.first_lsn,
+            f => f.min(t.first_lsn),
+        };
+        self.changes.append(&mut t.changes);
+        self.spilled.append(&mut t.spilled);
+        self.tuplecids.extend(std::mem::take(&mut t.tuplecids));
+        self.catalog_changes |= t.catalog_changes;
+        self.based |= t.based;
+        self.size += t.size;
+        self.total_size += t.total_size;
     }
 
     /// Its changes in WAL order, the spilled ones read back as needed
@@ -244,6 +280,7 @@ impl Txn {
         }
         self.size += n;
         self.total_size += n;
+        self.based = true;
         self.changes.push(q);
         n
     }
@@ -661,7 +698,20 @@ pub enum Event {
     },
     /// The snapshot became consistent at this LSN (decoding can start).
     Consistent(Lsn),
+    /// A prepared transaction to hand over at its PREPARE
+    /// (`ReorderBufferPrepare`; `streamed`: after streamed blocks).
+    Prepare(Box<Txn>),
+    /// COMMIT PREPARED of a transaction handed over at its PREPARE
+    /// (`commit_*` the commit's). With changes: it wasn't (prepared before
+    /// `two_phase_at`), they go first as at PREPARE.
+    CommitPrepared(Box<Txn>),
+    /// ROLLBACK PREPARED (`commit_*` the rollback's).
+    RollbackPrepared(Box<Txn>),
 }
+
+/// `filter_prepare_cb`: whether prepared transaction (xid, GID) is
+/// decoded at COMMIT PREPARED as an ordinary one.
+pub type FilterPrepare<'a> = &'a mut dyn FnMut(TransactionId, &str) -> bool;
 
 const SNAP_MAGIC: u32 = 0x4652_5342; // "FRSB"
 
@@ -762,6 +812,10 @@ pub struct Decoder {
     pub stream_from: Lsn,
     /// `debug_logical_replication_streaming = immediate`.
     pub immediate: bool,
+    /// Prepared transactions are decoded at PREPARE (`ctx->twophase`),
+    /// those prepared from `two_phase_at` on.
+    pub twophase: bool,
+    pub two_phase_at: Lsn,
 }
 
 /// `DecodeXLogTuple`: `xl_heap_header` + data to a whole heap tuple.
@@ -1002,7 +1056,12 @@ impl Decoder {
     fn largest_streamable_top(&self) -> Option<TransactionId> {
         let mut best: Option<(usize, Lsn, TransactionId)> = None;
         for (&x, t) in &self.txns {
-            if self.top_of.contains_key(&x) || t.partial || !t.streamable || t.aborted {
+            if self.top_of.contains_key(&x)
+                || t.partial
+                || !t.streamable
+                || t.aborted
+                || t.prepare_lsn != 0
+            {
                 continue;
             }
             let total: usize = self.family(x).iter().map(|f| self.txns[f].total_size).sum();
@@ -1144,13 +1203,18 @@ impl Decoder {
 
     /// `LogicalDecodingProcessRecord`.
     pub fn process(&mut self, r: &Rec) -> Result<Vec<Event>> {
+        self.process_with(r, &mut |_, _| false)
+    }
+
+    /// [`Decoder::process`] with the plugin's `filter_prepare`.
+    pub fn process_with(&mut self, r: &Rec, filter: FilterPrepare) -> Result<Vec<Event>> {
         let mut ev = Vec::new();
         if self.wanted(r.xid) {
             self.txn(r.xid, r.lsn);
         }
         let op = r.op();
         match r.rmid {
-            xlog::RM_XACT_ID => self.xact(r, &mut ev),
+            xlog::RM_XACT_ID => self.xact(r, filter, &mut ev),
             xlog::RM_STANDBY_ID if op == 0x10 => self.running_xacts(r, &mut ev),
             xlog::RM_HEAP_ID if !self.fast_forward => self.heap(r, &mut ev)?,
             xlog::RM_HEAP2_ID if !self.fast_forward => self.heap2(r, &mut ev)?,
@@ -1160,7 +1224,7 @@ impl Decoder {
         Ok(ev)
     }
 
-    fn xact(&mut self, r: &Rec, ev: &mut Vec<Event>) {
+    fn xact(&mut self, r: &Rec, filter: FilterPrepare, ev: &mut Vec<Event>) {
         if r.op() & 0x70 == 0x50 && r.main.len() >= 8 {
             // XLOG_XACT_ASSIGNMENT: xtop, nsubxacts, xsub[]
             let (top, n) = (u32_at(&r.main, 0), u32_at(&r.main, 4) as usize);
@@ -1174,6 +1238,9 @@ impl Decoder {
             }
             return;
         }
+        if r.op() & 0x70 == 0x10 {
+            return self.prepare(r, filter, ev);
+        }
         let Some(e) = crate::xlogrecovery::xact_end(r) else {
             return;
         };
@@ -1182,46 +1249,51 @@ impl Decoder {
         if b.state == 1 {
             b.remaining.retain(|x| !e.xids.contains(x));
         }
+        // DecodeTXNNeedSkip (the origin is the caller's to filter)
+        let other_db = e.db.is_some_and(|d| d != self.db);
+        let decoded = self.consistent() && !precedes(top, self.builder.horizon) && !other_db;
+        // FilterPrepare: COMMIT/ROLLBACK PREPARED of what went to the
+        // plugin as prepared
+        let two_phase = e.prepared && self.twophase && {
+            let gid = (e.gid.clone())
+                .or_else(|| self.txns.get(&top).map(|t| t.gid.clone()))
+                .unwrap_or_default();
+            !filter(top, &gid)
+        };
         if !e.commit {
-            // ReorderBufferAbort, subtransactions first: the plugin hears
-            // of the streamed ones
-            for &x in e.xids[1..].iter().chain([&top]) {
-                if let Some(t) = self.txns.remove(&x) {
-                    self.mem -= t.size;
-                    if t.streamed {
-                        ev.push(Event::StreamAbort {
-                            top: self.top(x),
-                            xid: x,
-                            lsn: r.end,
-                            time: e.ts,
-                        });
-                    }
+            if two_phase && decoded && r.lsn >= self.stream_from {
+                // ReorderBufferFinishPrepared (rollback)
+                let mut txn = self.take_family(top, &e.xids[1..]);
+                if txn.based {
+                    txn.clear_changes();
+                    (txn.commit_lsn, txn.end_lsn, txn.commit_time) = (r.lsn, r.end, e.ts);
+                    (txn.origin_id, txn.origin_lsn) = (e.origin.0, e.origin.1);
+                    ev.push(Event::RollbackPrepared(Box::new(txn)));
                 }
-                self.top_of.remove(&x);
+            } else {
+                // ReorderBufferAbort, subtransactions first: the plugin
+                // hears of the streamed ones
+                for &x in e.xids[1..].iter().chain([&top]) {
+                    if let Some(t) = self.txns.remove(&x) {
+                        self.mem -= t.size;
+                        if t.streamed {
+                            ev.push(Event::StreamAbort {
+                                top: self.top(x),
+                                xid: x,
+                                lsn: r.end,
+                                time: e.ts,
+                            });
+                        }
+                    }
+                    self.top_of.remove(&x);
+                }
             }
             if self.builder.state == 1 && self.builder.remaining.is_empty() {
                 self.become_consistent(r.end, ev);
             }
             return;
         }
-        let mut txn = self.txns.remove(&top).unwrap_or_default();
-        for s in &e.xids[1..] {
-            self.top_of.remove(s);
-            if let Some(mut t) = self.txns.remove(s) {
-                txn.first_lsn = if txn.first_lsn == 0 {
-                    t.first_lsn
-                } else {
-                    txn.first_lsn.min(t.first_lsn)
-                };
-                txn.changes.append(&mut t.changes);
-                txn.spilled.append(&mut t.spilled);
-                txn.tuplecids.extend(std::mem::take(&mut t.tuplecids));
-                txn.catalog_changes |= t.catalog_changes;
-                txn.size += t.size;
-                txn.total_size += t.total_size;
-            }
-        }
-        self.mem -= txn.size;
+        let mut txn = self.take_family(top, &e.xids[1..]);
         let b = &mut self.builder;
         if b.state != 0 {
             b.seq += 1;
@@ -1237,27 +1309,108 @@ impl Decoder {
         if self.builder.state == 1 && self.builder.remaining.is_empty() {
             self.become_consistent(r.end, ev);
         }
-        let other_db = e.db.is_some_and(|d| d != self.db);
-        if self.consistent() && !precedes(top, self.builder.horizon) && !other_db {
-            txn.xid = top;
-            txn.subxids = e.xids[1..].to_vec();
-            txn.commit_lsn = r.lsn;
-            txn.end_lsn = r.end;
-            txn.commit_time = e.ts;
-            (txn.origin_id, txn.origin_lsn) = (e.origin.0, e.origin.1);
-            if txn.first_lsn == 0 {
-                txn.first_lsn = r.lsn;
-            }
-            txn.changes.sort_by_key(|q| q.lsn);
-            if txn.streamed {
-                // ReorderBufferStreamCommit: the last block's counts
-                let st = &mut self.stats;
-                st.stream_count += 1;
-                st.stream_bytes += txn.total_size as i64;
-                st.total_bytes += txn.total_size as i64;
-            }
-            ev.push(Event::Commit(Box::new(txn)));
+        if !decoded {
+            return;
         }
+        txn.xid = top;
+        txn.subxids = e.xids[1..].to_vec();
+        txn.commit_lsn = r.lsn;
+        txn.end_lsn = r.end;
+        txn.commit_time = e.ts;
+        (txn.origin_id, txn.origin_lsn) = (e.origin.0, e.origin.1);
+        if txn.first_lsn == 0 {
+            txn.first_lsn = r.lsn;
+        }
+        txn.changes.sort_by_key(|q| q.lsn);
+        if two_phase {
+            // ReorderBufferFinishPrepared: what was prepared before
+            // two_phase_at goes now, as at PREPARE
+            if r.lsn < self.stream_from || !txn.based {
+                return;
+            }
+            if txn.prepare_lsn == 0 || txn.prepare_lsn >= self.two_phase_at {
+                txn.clear_changes();
+            }
+            ev.push(Event::CommitPrepared(Box::new(txn)));
+            return;
+        }
+        if txn.streamed {
+            // ReorderBufferStreamCommit: the last block's counts
+            let st = &mut self.stats;
+            st.stream_count += 1;
+            st.stream_bytes += txn.total_size as i64;
+            st.total_bytes += txn.total_size as i64;
+        }
+        ev.push(Event::Commit(Box::new(txn)));
+    }
+
+    /// Top-level `top` with subtransactions `subs` merged in, out of the
+    /// buffer (`ReorderBufferCommitChild`).
+    fn take_family(&mut self, top: TransactionId, subs: &[TransactionId]) -> Txn {
+        let mut txn = self.txns.remove(&top).unwrap_or_default();
+        for s in subs {
+            self.top_of.remove(s);
+            if let Some(t) = self.txns.remove(s) {
+                txn.absorb(t);
+            }
+        }
+        self.mem -= txn.size;
+        txn
+    }
+
+    /// `DecodePrepare`: with two-phase decoding, prepared `xid` goes to
+    /// the plugin now ([`Event::Prepare`]) and a stub stays till it is
+    /// finished; one not decoded now (`ReorderBufferSkipPrepare`) keeps
+    /// its changes for COMMIT PREPARED.
+    fn prepare(&mut self, r: &Rec, filter: FilterPrepare, ev: &mut Vec<Event>) {
+        let Some(s) = crate::twophase::State::parse(&r.main) else {
+            return;
+        };
+        let xid = s.xid;
+        if !self.twophase || !self.txns.contains_key(&xid) || filter(xid, &s.gid) {
+            return;
+        }
+        let mut txn = self.take_family(xid, &s.subxids);
+        txn.xid = xid;
+        txn.subxids = s.subxids;
+        txn.gid = s.gid;
+        (txn.prepare_lsn, txn.prepare_end, txn.prepare_time) = (r.lsn, r.end, s.prepared_at);
+        (txn.commit_lsn, txn.end_lsn, txn.commit_time) = (r.lsn, r.end, s.prepared_at);
+        txn.origin_id = r.origin;
+        if txn.first_lsn == 0 {
+            txn.first_lsn = r.lsn;
+        }
+        let skip = !self.consistent()
+            || precedes(xid, self.builder.horizon)
+            || s.db != self.db
+            || r.lsn < self.stream_from;
+        if skip || !txn.based {
+            self.mem += txn.size;
+            self.txns.insert(xid, txn);
+            return;
+        }
+        let stub = Txn {
+            xid,
+            subxids: txn.subxids.clone(),
+            first_lsn: txn.first_lsn,
+            catalog_changes: txn.catalog_changes,
+            based: true,
+            streamed: txn.streamed,
+            gid: txn.gid.clone(),
+            prepare_lsn: r.lsn,
+            prepare_end: r.end,
+            prepare_time: s.prepared_at,
+            ..Default::default()
+        };
+        txn.changes.sort_by_key(|q| q.lsn);
+        if txn.streamed {
+            let st = &mut self.stats;
+            st.stream_count += 1;
+            st.stream_bytes += txn.total_size as i64;
+            st.total_bytes += txn.total_size as i64;
+        }
+        ev.push(Event::Prepare(Box::new(txn)));
+        self.txns.insert(xid, stub);
     }
 
     fn become_consistent(&mut self, lsn: Lsn, ev: &mut Vec<Event>) {

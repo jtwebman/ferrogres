@@ -665,7 +665,14 @@ impl Cluster {
         xids.extend(&s.subxids);
         // RecordTransactionCommitPrepared / RecordTransactionAbortPrepared:
         // both flushed, the outcome in pg_xact before the xid stops running.
-        let rec = crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some(xid));
+        // XactLogCommitRecord / XactLogAbortRecord: database and GID for
+        // logical decoding
+        let logical = self.slots.logical_info_active();
+        let gid = logical.then_some(s.gid.as_str());
+        let mut rec = crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some((xid, gid)));
+        if logical {
+            crate::xact::add_dbinfo(&mut rec, db);
+        }
         let delay = self
             .delay_checkpoint
             .read()

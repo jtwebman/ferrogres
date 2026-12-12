@@ -2695,7 +2695,8 @@ impl Transaction {
 /// `XactLogCommitRecord` / `XactLogAbortRecord` for `xid` with its
 /// committed (or aborting) subtransactions and the relations to remove.
 /// `twophase`: COMMIT/ROLLBACK PREPARED of the prepared `xid`, logged by
-/// a session whose own xid (0: none) is given. Not here: invalidation
+/// a session whose own xid (0: none) is given, with its GID if logged
+/// (`XACT_XINFO_HAS_GID`). Not here: invalidation
 /// messages, dropped stats and AccessExclusiveLock flags (hot standby and
 /// logical decoding need them, crash recovery not).
 /// The `xact_time` of an [`end_record`] (`xactStopTimestamp`).
@@ -2708,7 +2709,7 @@ pub(crate) fn end_record(
     xid: TransactionId,
     subxacts: &[TransactionId],
     rels: &[RelFileLocator],
-    twophase: Option<TransactionId>,
+    twophase: Option<(TransactionId, Option<&str>)>,
 ) -> Record {
     let mut info = match (commit, twophase.is_some()) {
         (true, false) => 0x00,
@@ -2724,13 +2725,16 @@ pub(crate) fn end_record(
         xinfo |= 1 << 2; // XACT_XINFO_HAS_RELFILELOCATORS
         info |= xlog::XLR_SPECIAL_REL_UPDATE;
     }
-    if twophase.is_some() {
+    if let Some((_, gid)) = twophase {
         xinfo |= 1 << 4; // XACT_XINFO_HAS_TWOPHASE
+        if gid.is_some() {
+            xinfo |= 1 << 7; // XACT_XINFO_HAS_GID
+        }
     }
     if xinfo != 0 {
         info |= 0x80; // XLOG_XACT_HAS_INFO
     }
-    let mut r = Record::new(xlog::RM_XACT_ID, info, twophase.unwrap_or(xid));
+    let mut r = Record::new(xlog::RM_XACT_ID, info, twophase.map_or(xid, |t| t.0));
     r.main.u64(xlog::timestamp_now() as u64);
     if xinfo != 0 {
         r.main.u32(xinfo);
@@ -2747,8 +2751,12 @@ pub(crate) fn end_record(
             r.main.locator(rel);
         }
     }
-    if twophase.is_some() {
+    if let Some((_, gid)) = twophase {
         r.main.u32(xid); // xl_xact_twophase
+        if let Some(g) = gid {
+            r.main.extend_from_slice(g.as_bytes());
+            r.main.push(0);
+        }
     }
     r
 }
@@ -2785,7 +2793,7 @@ fn running_xacts(st: &TransamState) -> (Record, Vec<TransactionId>) {
 
 /// `XACT_XINFO_HAS_DBINFO` on an [`end_record`]: the database (and the
 /// default tablespace) right after `xinfo`, as logical decoding wants.
-fn add_dbinfo(rec: &mut Record, db: Oid) {
+pub(crate) fn add_dbinfo(rec: &mut Record, db: Oid) {
     let mut m = rec.main[..8].to_vec();
     let xinfo = if rec.info & 0x80 != 0 {
         u32::from_le_bytes(rec.main[8..12].try_into().unwrap())
