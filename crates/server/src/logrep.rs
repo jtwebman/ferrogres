@@ -51,7 +51,8 @@
 //! found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
-//! launcher polls every database's catalogs each second, and only
+//! launcher rereads every database's catalogs each second (and when woken),
+//! and only
 //! update_missing / delete_missing conflicts are reported as such.
 
 use crate::session::{Registered, Session, encoding_name, panic_error};
@@ -85,11 +86,19 @@ struct Starts {
 pub fn launcher(shared: Arc<Shared>) {
     let starts: Arc<Mutex<Starts>> = Default::default();
     loop {
+        // WaitLatch: a commit of CREATE/ALTER SUBSCRIPTION or a worker's
+        // exit wakes it (ApplyLauncherWakeup), else it looks each second
         for _ in 0..10 {
             if shared.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            thread::sleep(Duration::from_millis(100));
+            if shared
+                .cluster()
+                .repworkers
+                .launcher_wait(Duration::from_millis(100))
+            {
+                break;
+            }
         }
         let c = shared.cluster();
         if c.in_recovery() {

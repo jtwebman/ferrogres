@@ -321,6 +321,9 @@ pub struct RepWorker {
 pub struct RepWorkers {
     w: Mutex<Vec<RepWorker>>,
     gone: Condvar,
+    /// The launcher's latch (`ApplyLauncherWakeup`).
+    wake: Mutex<bool>,
+    wake_cv: Condvar,
 }
 
 impl RepWorkers {
@@ -341,9 +344,27 @@ impl RepWorkers {
         true
     }
 
+    /// A worker exited: the launcher may restart it at once
+    /// (`logicalrep_worker_onexit`).
     pub fn finish(&self, pid: i32) {
         self.lk().retain(|w| w.pid != pid);
         self.gone.notify_all();
+        self.wake_launcher();
+    }
+
+    /// `ApplyLauncherWakeup`.
+    pub fn wake_launcher(&self) {
+        *self.wake.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.wake_cv.notify_all();
+    }
+
+    /// The launcher's sleep: until woken or `timeout`; whether it was woken.
+    pub fn launcher_wait(&self, timeout: Duration) -> bool {
+        let g = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut g, _) = (self.wake_cv)
+            .wait_timeout_while(g, timeout, |w| !*w)
+            .unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *g)
     }
 
     pub fn update(&self, pid: i32, f: impl FnOnce(&mut RepWorker)) {

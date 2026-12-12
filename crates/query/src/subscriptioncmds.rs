@@ -1048,6 +1048,10 @@ fn create_subscription(
         origin: o.origin.clone(),
     };
     let (subid, mut snap) = cat.sub_insert(ctx.xact, &new)?;
+    // matches src/backend/commands/subscriptioncmds.c CreateSubscription
+    if o.enabled || o.retaindeadtuples {
+        ctx.xact.launcher_wakeup_at_commit();
+    }
     // ReplicationOriginNameForLogicalRep
     crate::exec::originfuncs::create(&snap, ctx.xact, &format!("pg_{subid}"))?;
     if o.connect {
@@ -1344,6 +1348,9 @@ fn alter_subscription(
             )?;
             let v = o.enabled;
             edits.push(Box::new(move |e| e.bool("subenabled", v)));
+            if v {
+                ctx.xact.launcher_wakeup_at_commit();
+            }
         }
         A::Server => {
             let name = s.servername.clone().unwrap_or_default();
@@ -1732,6 +1739,8 @@ fn alter_owner(
     {
         notices.push(w);
     }
+    // the worker restarts with the new owner; the launcher starts it
+    ctx.xact.launcher_wakeup_at_commit();
     Ok(Some(cat.pubsub_set_owner(
         ctx.xact,
         PG_SUBSCRIPTION,
