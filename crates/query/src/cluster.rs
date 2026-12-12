@@ -707,7 +707,18 @@ fn rebuild_relation(
         });
     }
     let old_pages = x.cluster().nblocks(cat.locator(x.cluster(), relid)?)?;
-    let (rows, recently_dead) = read_rows(ctx, cat, relid, index, k.oldest_xmin, hist, prog)?;
+    let (mut rows, recently_dead) = read_rows(ctx, cat, relid, index, k.oldest_xmin, hist, prog)?;
+    // reform_and_rewrite_tuple: dropped columns' values go
+    let cols = cat.columns(relid);
+    for s in &mut rows {
+        if let Scanned::Live(_, r) = s {
+            for (v, a) in r.iter_mut().zip(cols) {
+                if a.attisdropped {
+                    *v = None;
+                }
+            }
+        }
+    }
     let removable = rows
         .iter()
         .filter(|s| matches!(s, Scanned::Dead(_)))
@@ -742,16 +753,9 @@ fn rebuild_relation(
     let mut num_tuples = 0;
     if conc.is_some() {
         let mut bi = heapam::BulkInsert::new(true);
-        let cols = cur.columns(relid);
         for s in rows {
-            if let Scanned::Live(_, mut r) = s {
+            if let Scanned::Live(_, r) = s {
                 num_tuples += 1;
-                // reform_tuple: dropped columns' values go
-                for (v, a) in r.iter_mut().zip(cols) {
-                    if a.attisdropped {
-                        *v = None;
-                    }
-                }
                 heapam::insert_bulk(x, st.new, &desc, &r, &mut bi)?;
                 if num_tuples % 1000 == 0 {
                     prog.set(P_TUPLES_INSERTED, num_tuples);

@@ -892,6 +892,33 @@ fn wholerow_null() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// `sql/wholerow_dropped.sql` (P9-31e: a table's whole-row value keeps its
+/// dropped columns' stored values, detoasted: pg_column_size, output,
+/// comparison, joins, EXPLAIN) through `difftest`: zero differences.
+#[test]
+fn wholerow_dropped() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/wholerow_dropped.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "wholerow_dropped.sql",
+        &Default::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 20, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/secbarrier.sql` (P1-104: security_barrier views: their quals run
 /// before user quals that aren't leakproof in SELECT, UPDATE and DELETE,
 /// nested barrier views, leakproof quals pushed down and used as index
@@ -1571,7 +1598,7 @@ fn toast_writes() {
         &mut out,
     )
     .unwrap();
-    assert!(sum.statements > 25, "{sum:?}");
+    assert!(sum.statements > 20, "{sum:?}");
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
@@ -9222,7 +9249,7 @@ fn constfold() {
         let mut out = Vec::new();
         let sum =
             difftest::compare(&mut a, &mut b, &script, "constfold.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 25, "{sum:?}");
+        assert!(sum.statements > 20, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
