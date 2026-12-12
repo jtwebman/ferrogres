@@ -358,6 +358,10 @@ pub struct Backend {
     pub progress: Option<(ProgressCommand, Oid, [i64; 20])>,
     /// `ProcNumber`, the backend ID of `pg_stat_get_backend_idset`.
     pub proc_number: u32,
+    /// `PGPROC.vxid.lxid`: the last local transaction id handed out, and
+    /// whether the backend holds its virtual xid now (a transaction runs).
+    pub lxid: u32,
+    pub vxid_active: bool,
     /// The `backend_type` of an auxiliary process ("checkpointer"); empty
     /// for a client backend.
     pub aux: &'static str,

@@ -21778,6 +21778,84 @@ fn lock_wait_introspection() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P1-392: pg_locks' virtualxid / virtualtransaction are per backend and
+/// transaction (`procnumber/lxid`): each session filtering by its own
+/// virtualtransaction sees only its own locks, the local xid stays through
+/// a transaction and counts up per transaction (procnumber masked).
+#[test]
+fn locks_vxid() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let me = "select virtualtransaction from pg_locks where locktype = 'virtualxid' \
+              and pid = pg_backend_pid()";
+    let mine = "select relation::regclass, mode from pg_locks where locktype = 'relation' \
+                and relation in ('vt1'::regclass, 'vt2'::regclass) \
+                and virtualtransaction = (select virtualtransaction from pg_locks \
+                where locktype = 'virtualxid' and pid = pg_backend_pid()) order by 1, 2";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table vt1 (a int)")),
+        (0, Run("create table vt2 (a int)")),
+        (0, Run("begin")),
+        (0, Run("lock table vt1 in share mode")),
+        (1, Run("begin")),
+        (1, Run("lock table vt2 in access share mode")),
+        (0, Run(mine)),
+        (1, Run(mine)),
+        (
+            0,
+            Run(
+                "select count(distinct virtualtransaction), count(distinct pid) \
+                 from pg_locks where locktype in ('virtualxid', 'relation') and pid is not null \
+                 and relation is not distinct from relation and pid in \
+                 (select pid from pg_stat_activity where state like 'idle in%' or pid = pg_backend_pid())",
+            ),
+        ),
+        (
+            0,
+            Run(&*Box::leak(
+                format!("create temp table v0 as {me}").into_boxed_str(),
+            )),
+        ),
+        (
+            0,
+            Run(
+                "select virtualtransaction = (select virtualtransaction from v0) from pg_locks where locktype = 'virtualxid' and pid = pg_backend_pid()",
+            ),
+        ),
+        (0, Run("commit")),
+        (1, Run("commit")),
+        // the next transaction takes the next local xid
+        (0, Run("begin")),
+        (
+            0,
+            Run(&*Box::leak(
+                format!("create temp table v1 as {me}").into_boxed_str(),
+            )),
+        ),
+        (0, Run("commit")),
+        (
+            0,
+            Run(
+                "select split_part((select virtualtransaction from v1), '/', 2)::int \
+                 - split_part((select virtualtransaction from v0), '/', 2)::int",
+            ),
+        ),
+        // idle: no virtualxid lock held
+        (
+            1,
+            Run(
+                "select count(*) from pg_locks where locktype = 'virtualxid' and virtualxid = split_part((select virtualtransaction from pg_locks where locktype = 'virtualxid' and pid = pg_backend_pid()), '/', 2)",
+            ),
+        ),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-36: a NOTICE reaches the client when it is raised, not when the
 /// statement ends: psql prints it while the DO block waits for a row lock
 /// (elog.c send_message_to_frontend + pq_flush). Same on both servers.
