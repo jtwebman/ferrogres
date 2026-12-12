@@ -395,6 +395,8 @@ impl Catalogs {
                 Ok(None) | Err(_) => false,
             }
         });
+        // all current now: files removed before don't concern them
+        m.values().for_each(|s| s.rows.class_pin.advance(c));
         Ok(())
     }
 
@@ -425,6 +427,8 @@ impl Catalogs {
                 },
                 None => {}
             }
+            // current now: files removed before don't concern it
+            (m.get(&db)).inspect(|s| s.rows.class_pin.advance(&self.cluster));
         }
         Ok(())
     }

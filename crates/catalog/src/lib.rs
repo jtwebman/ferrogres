@@ -208,6 +208,9 @@ pub struct Rows {
     /// aren't rebuilt yet: catalog writes skip them (index.c
     /// `SetReindexPending`, `ReindexIsProcessingIndex`).
     pub pending_reindex: Vec<Oid>,
+    /// Keeps the files `class` names after a rewrite removes them, while
+    /// these rows live ([`storage::CatalogPin`]).
+    pub class_pin: storage::CatalogPin,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -376,6 +379,18 @@ pub(crate) enum Source<'a> {
 }
 
 impl Source<'_> {
+    /// [`Cluster::catalog_pin`] for `pg_class` rows read from here.
+    fn pin(&self, c: &Cluster, db: Oid) -> storage::CatalogPin {
+        c.catalog_pin(
+            db,
+            match self {
+                Source::Latest => None,
+                Source::In(_, snap) => Some(snap.xmin),
+                Source::Historic(h) => Some(h.xmin),
+            },
+        )
+    }
+
     fn scan<'c>(&'c self, c: &'c Cluster, loc: RelFileLocator) -> Result<storage::HeapScan<'c>> {
         Ok(match self {
             Source::Latest => c.scan(loc)?,
@@ -483,6 +498,7 @@ fn fill_from(
         record_types: _,
         libraries: _,
         pending_reindex: _,
+        class_pin: _,
     } = rows;
     macro_rules! changed {
         ($f:ident) => {
@@ -500,6 +516,7 @@ fn fill_from(
     // descriptors; every other catalog is found and described by them.
     let loc = |relid, name| c.locator(Some(db), relid, name, 0, 0);
     if changed!(class) {
+        rows.class_pin = src.pin(c, db.oid);
         let desc = boot(bootstrap::PG_CLASS);
         let loc = loc(bootstrap::PG_CLASS, "pg_class")?;
         rows.class = read_from(c, src, shared, loc, &desc, "pg_class")?;
@@ -793,6 +810,9 @@ impl CatalogSnapshot {
                 if want(relid_of(&rows.$f), &|b: &Rows, o: &Rows| {
                     b.$f != o.$f && self.rows.$f != o.$f
                 }) {
+                    if relid_of(&rows.$f) == PgClass::RELID {
+                        rows.class_pin = x.cluster().catalog_pin(self.db.oid, Some(snap.xmin));
+                    }
                     rows.$f = get_in(x, &snap, self, &rows.$f)?;
                     hit = true;
                 }
