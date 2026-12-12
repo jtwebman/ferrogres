@@ -7810,7 +7810,10 @@ impl Planner<'_, '_> {
                 let col = |v: &Var| {
                     (v.varno == r && v.varlevelsup == 0).then(|| {
                         let unique = cost::has_unique_index(cat, relid, v.varattno);
-                        cost::ColStat::of(cat, relid, v.varattno, tuples, unique)
+                        cost::ColStat {
+                            cluster: Some(env.cluster),
+                            ..cost::ColStat::of(cat, relid, v.varattno, tuples, unique)
+                        }
                     })
                 };
                 if cost::clause_selectivity(cat, &or, &col) > 0.9 {

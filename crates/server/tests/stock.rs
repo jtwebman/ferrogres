@@ -3434,6 +3434,13 @@ fn extstats_estimates() {
     );
 }
 
+/// `sql/actual_range.sql` (P1-389: range estimates beyond a stale
+/// histogram read the actual min/max from a btree index).
+#[test]
+fn actual_range() {
+    difftest_file("actual_range.sql", include_str!("sql/actual_range.sql"), 40);
+}
+
 /// `sql/extstats_inherit.sql` (P1-271: appendrel parents' inherited
 /// statistics, virtual generated columns in statistics expressions, array
 /// element statistics, outer-join clause order, partitionwise memoize).

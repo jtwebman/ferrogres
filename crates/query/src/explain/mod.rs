@@ -5305,7 +5305,7 @@ impl<'a> Estimator<'a> {
         rels: &HashMap<(usize, usize), RelStat>,
         lvl: usize,
         v: &Var,
-    ) -> Option<cost::ColStat> {
+    ) -> Option<cost::ColStat<'a>> {
         if let Some(pv) = self
             .phv_vars
             .get(&(v.varno, v.varattno))
@@ -5320,7 +5320,10 @@ impl<'a> Estimator<'a> {
         }
         if r.2 != 0 {
             let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-            return Some(cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique));
+            return Some(cost::ColStat {
+                cluster: Some(self.cluster),
+                ..cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique)
+            });
         }
         let mut st = cost::ColStat {
             tuples: r.0,
@@ -7475,7 +7478,7 @@ impl<'a> Estimator<'a> {
         rels: &HashMap<(usize, usize), RelStat>,
         lvl: usize,
         v: &Var,
-    ) -> Option<cost::GroupRelInfo> {
+    ) -> Option<cost::GroupRelInfo<'a>> {
         let r = rels.get(&(lvl, v.varno))?;
         Some((v.varno, r.0, r.1, self.col_stat(rels, lvl, v)?, r.2))
     }

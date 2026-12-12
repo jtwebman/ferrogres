@@ -1109,8 +1109,8 @@ pub fn limit_args(offset: Option<&Expr>, count: Option<&Expr>) -> LimitArgs {
 
 /// What selectivity estimation knows of a column of a plain table
 /// (`examine_variable` without statistics).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ColStat {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColStat<'a> {
     /// The relation's tuple count.
     pub tuples: f64,
     /// A unique single-column index covers it (`has_unique_index`).
@@ -1129,11 +1129,14 @@ pub struct ColStat {
     pub acl_denied: bool,
     /// The statistics are the inheritance tree's (`stainherit`).
     pub inh: bool,
+    /// Where `relid`'s indexes can be read, for its column's current
+    /// least and greatest values (`get_actual_variable_range`).
+    pub cluster: Option<&'a storage::Cluster>,
 }
 
-impl ColStat {
+impl<'a> ColStat<'a> {
     /// Column `attno` of `relid` with its statistics, if any.
-    pub fn of(cat: &CatalogSnapshot, relid: Oid, attno: i16, tuples: f64, unique: bool) -> ColStat {
+    pub fn of(cat: &CatalogSnapshot, relid: Oid, attno: i16, tuples: f64, unique: bool) -> Self {
         ColStat {
             tuples,
             unique,
@@ -1143,11 +1146,12 @@ impl ColStat {
             stats: super::selfuncs::col_stats(cat, relid, attno, false),
             acl_denied: false,
             inh: false,
+            cluster: None,
         }
     }
 
     /// The same column with its inheritance tree's statistics.
-    pub fn inherited(self, cat: &CatalogSnapshot) -> ColStat {
+    pub fn inherited(self, cat: &CatalogSnapshot) -> Self {
         ColStat {
             inh: true,
             stats: super::selfuncs::col_stats(cat, self.relid, self.attno, true),
@@ -1157,7 +1161,7 @@ impl ColStat {
 
     /// The same relation without the column's statistics (for an
     /// expression over it).
-    pub fn expr(self) -> ColStat {
+    pub fn expr(self) -> Self {
         ColStat {
             unique: false,
             stats: None,
@@ -1167,7 +1171,7 @@ impl ColStat {
 }
 
 /// `None`: not a plain table column.
-pub type ColInfo<'a> = &'a dyn Fn(&Var) -> Option<ColStat>;
+pub type ColInfo<'a, 'c> = &'a dyn Fn(&Var) -> Option<ColStat<'c>>;
 
 /// `has_unique_index` (plancat.c); partial indexes never count (their
 /// predicate isn't proven here).
@@ -2543,12 +2547,12 @@ fn semi_clause_selectivity(
 
 /// A column's relation: (key, tuples, rows after its restrictions, the
 /// column, the table scanned (0: not a table, no extended statistics)).
-pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<GroupRelInfo>;
+pub type RelInfo<'a, 'c> = &'a dyn Fn(&Var) -> Option<GroupRelInfo<'c>>;
 
 /// What [`RelInfo`] gives.
-pub type GroupRelInfo = (usize, f64, f64, ColStat, Oid);
+pub type GroupRelInfo<'a> = (usize, f64, f64, ColStat<'a>, Oid);
 
-type GroupRel = Option<GroupRelInfo>;
+type GroupRel<'a> = Option<GroupRelInfo<'a>>;
 
 /// One `GroupVarInfo`: a Var, or an expression with statistics.
 enum GroupItem<'e> {
@@ -2644,7 +2648,11 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
 /// `examine_variable` of a grouping expression over one table that an
 /// extended statistics object has statistics on: its relation and
 /// `get_variable_numdistinct`.
-fn expr_numdistinct(cat: &CatalogSnapshot, e: &Expr, rel: RelInfo) -> Option<(GroupRelInfo, f64)> {
+fn expr_numdistinct<'c>(
+    cat: &CatalogSnapshot,
+    e: &Expr,
+    rel: RelInfo<'_, 'c>,
+) -> Option<(GroupRelInfo<'c>, f64)> {
     let e = strip(e);
     if matches!(e, Expr::Var(_)) {
         return None;
