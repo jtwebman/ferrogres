@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P1-392 (pg_locks vxids), P9-35 (wait events).
+- In flight: P9-35 (wait events).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4170,7 +4170,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: src/test/ldap TAP passes (or the non-passing parts are DEVIATIONS with reasons); fuzz target for the BER decoder if it uses unsafe (it shouldn't).
 
 ### P1-392 pg_locks: real virtualxid / virtualtransaction per backend
-- status: doing (p1-392)
+- status: done (proc numbers = existing pmchild slots; pgstat backend status gains lxid + vxid_active: next lxid at a backend's first command without a vxid, released when idle; pg_lock_status virtualtransaction = owner's procnumber/lxid (idle session advisory locks NULL, prepared -1/xid), other backends' virtualxid rows; log %v agrees. Stock test locks_vxid. regress 243, isolation 139. Left: exported snapshot ids keep lock-owner format; no ungranted virtualxid ShareLock rows for vxid waiters)
 - deps: none
 - owns: crates/query/src/exec/funcs.rs (pg_lock_status), crates/storage (per-backend proc number + local xid counter), crates/server (assign at backend start)
 - do: every backend reports virtualxid/virtualtransaction "1/1" (funcs.rs pg_lock_status, other_backend_locks), so a query filtering pg_locks by its own virtualtransaction (alter_table.sql's my_locks view) also sees other sessions' relation locks: regress alter_table failed once in a parallel group (testjsonb/pslot locks of concurrent tests showed up). Stock: procNumber/localTransactionId (lock.c GetLockStatusData, VirtualTransactionId; lxid increments per top-level transaction; procNumber 0..MaxBackends reused). Use one numbering everywhere vxids appear: pg_locks, pg_stat_activity? (no: backend_xid only), pg_prepared_xacts vxid -1/xid, P1-377's exported snapshot ids (snapmgr), log_line_prefix %v, pg_blocking_pids / pg_isolation_test_session_is_blocked (check they still work), virtualxid lock waits (CREATE INDEX CONCURRENTLY waits for vxids — check how WaitForLockers / GetLockConflicts work here).
@@ -4235,6 +4235,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-11 P1-392: pg_locks shows real per-backend virtual xids (regress alter_table flake).
 - 2026-12-11 P0-15: stock-test lock steps poll for blocked sessions; load-robust bounds; two clean full runs.
 - 2026-12-11 P9-16b: LDAP authentication (TAP ldap 76/76).
 - 2026-12-11 P9-16a: ident and OAuth authentication (oauth_validator TAP passes); GSSAPI/SSPI/PAM documented as deviations.
