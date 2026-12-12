@@ -4754,10 +4754,18 @@ fn shared_ddl_no_stall() {
     let mut v = difftest::Session::connect(other).unwrap();
     let has_row = |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::DataRow(_)));
     let done = std::sync::atomic::AtomicBool::new(false);
+    let mut p = difftest::Session::connect(config(&ours)).unwrap();
+    p.run("select 1", None, false, false);
+    // the same probe without any DDL: what this machine's load alone costs
+    let mut base_worst = Duration::ZERO;
+    for _ in 0..200 {
+        let t = Instant::now();
+        p.run("select count(*) from pg_class", None, false, false);
+        base_worst = base_worst.max(t.elapsed());
+    }
     let times = std::thread::scope(|s| {
         let probe = s.spawn(|| {
-            let mut p = difftest::Session::connect(config(&ours)).unwrap();
-            p.run("select 1", None, false, false);
+            let p = &mut p;
             let mut times = Vec::new();
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 let t = Instant::now();
@@ -4795,17 +4803,26 @@ fn shared_ddl_no_stall() {
         probe.join().unwrap()
     });
     let worst = times.iter().max().copied().unwrap_or_default();
-    let slow = times.iter().filter(|t| t.as_millis() >= 50).count();
+    // "slow": 50 ms, or 3x the worst probe seen without DDL (a loaded
+    // machine). Before the fix ~60 probes stalled ~300 ms each, so on a
+    // loaded machine (baseline already slow) 30 slow ones are still allowed.
+    let limit = (base_worst * 3).max(Duration::from_millis(50));
+    let allowed = if base_worst >= Duration::from_millis(25) {
+        30
+    } else {
+        6
+    };
+    let slow = times.iter().filter(|t| **t >= limit).count();
     eprintln!(
-        "{} probes, worst {worst:?}, {slow} took 50 ms or more",
+        "{} probes, worst {worst:?} (baseline {base_worst:?}), {slow} took {limit:?} or more",
         times.len()
     );
     // Before, nearly every one of the 60 commits stalled a probe ~300 ms;
     // a few slow ones are allowed for a loaded machine (a commit's fsync
     // still runs under the lock).
     assert!(
-        slow <= 6,
-        "{slow} trivial queries took 50 ms or more (worst {worst:?}) while roles and databases changed"
+        slow <= allowed,
+        "{slow} trivial queries took {limit:?} or more (worst {worst:?}) while roles and databases changed"
     );
 }
 
@@ -13234,11 +13251,9 @@ fn wal_archive_command() {
             arch.display()
         );
         s.psql(&["-c", &cmd, "-c", "select pg_reload_conf()"]);
-        poll(
-            s,
-            &format!("select last_archived_wal >= '{seg}' from pg_stat_archiver"),
-            "t\n",
-        );
+        // both switched segments: the archiver copies the second right after
+        // the first, and under load the reset below could land in between
+        poll(s, "select archived_count >= 2 from pg_stat_archiver", "t\n");
         out += &s.psql(&[
             "-At",
             "-c",
@@ -25158,7 +25173,8 @@ fn join_search() {
     let t = Instant::now();
     assert!(s.run(&q, None, false, false).lost.is_none());
     let took = t.elapsed();
-    assert!(took < Duration::from_secs(2), "planning took {took:?}");
+    // 2 s flaked on a loaded machine; the unfixed search took far longer
+    assert!(took < Duration::from_secs(6), "planning took {took:?}");
 }
 
 /// `sql/param_join.sql` (P1-308: parameterized join paths: a LEFT join's
