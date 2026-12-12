@@ -322,6 +322,13 @@ pub const TUPLE: u16 = 0x8000;
 // object); widen RelTag if a sub-object lock is ever needed.
 pub const OBJECT: u16 = 4;
 
+/// The `key4` of a parallel apply stream lock's and transaction lock's
+/// [`RelTag`] `(database, subscription, remote xid, APPLY_*)`
+/// (`SET_LOCKTAG_APPLY_TRANSACTION`, `PARALLEL_APPLY_LOCK_STREAM` /
+/// `_XACT`).
+pub const APPLY_STREAM: u16 = 5;
+pub const APPLY_XACT: u16 = 6;
+
 /// The shared lock table (`LockMethodLockHash` for relation tags).
 #[derive(Default, Debug)]
 pub(crate) struct LockTable {

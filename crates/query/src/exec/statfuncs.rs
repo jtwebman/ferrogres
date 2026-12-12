@@ -179,13 +179,15 @@ fn subscription_workers(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::
                 Some(Datum::from_oid(w.subid)),
                 (w.relid != 0).then(|| Datum::from_oid(w.relid)),
                 Some(Datum::from_i32(w.pid)),
-                None,
+                (w.leader_pid != 0).then(|| Datum::from_i32(w.leader_pid)),
                 lsn(w.received_lsn),
                 ts(w.last_send_time),
                 ts(w.last_receipt_time),
                 lsn(w.latest_end_lsn),
                 ts(w.latest_end_time),
-                txt(if w.relid == 0 {
+                txt(if w.leader_pid != 0 {
+                    "parallel apply"
+                } else if w.relid == 0 {
                     "apply"
                 } else {
                     "table synchronization"

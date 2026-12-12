@@ -18,18 +18,32 @@
 //! transactions committed at or after `X`, and it becomes READY (`r`)
 //! once the stream got past `X`.
 //!
-//! Big transactions come streamed while in progress (`streaming = on`, and
-//! `parallel` asks for `on` too): each block's changes are spooled to a
-//! temporary file per transaction (`base/pgsql_tmp`, like stock's
-//! `stream_write_change` to a fileset), a rolled-back subtransaction's
-//! part is skipped, and the file is applied as one transaction at its
-//! stream commit (`apply_spooled_messages`).
+//! Big transactions come streamed while in progress (`streaming = on`):
+//! each block's changes are spooled to a temporary file per transaction
+//! (`base/pgsql_tmp`, like stock's `stream_write_change` to a fileset), a
+//! rolled-back subtransaction's part is skipped, and the file is applied
+//! as one transaction at its stream commit (`apply_spooled_messages`).
+//!
+//! With `streaming = parallel` (applyparallelworker.c) a streamed
+//! transaction gets a parallel apply worker thread of its own (while
+//! fewer than max_parallel_apply_workers_per_subscription are busy and
+//! every table is READY), fed the messages through a bounded channel
+//! instead of shared memory queues: it applies them inside an open
+//! transaction as they arrive (subtransactions as savepoints) and
+//! commits, prepares or rolls back at the stream's end while the leader
+//! waits, which keeps the commit order. When the channel stays full for
+//! 9 s (or `debug_logical_replication_streaming = immediate`) the rest
+//! goes to a file that is fed to the worker at the end
+//! (`pa_switch_to_partial_serialize`).
 //!
 //! With `two_phase` (enabled once every table is READY), a remote PREPARE
 //! is prepared here as `pg_gid_<subid>_<xid>` and finished by COMMIT /
 //! ROLLBACK PREPARED, each carrying the origin.
 //!
-//! ponytail: no parallel apply, text values only (`binary` is not
+//! ponytail: no stream-lock / transaction-lock protocol between leader and
+//! parallel workers (a lock wait cycle through the leader hangs instead of
+//! ending in "deadlock detected"), no worker pool (a thread per streamed
+//! transaction), text values only (`binary` is not
 //! requested), sync runs inline instead of in tablesync workers, rows are
 //! found by the
 //! publisher's replica identity columns (not the local index), commits are
@@ -44,11 +58,12 @@ use errors::{PgError, args, sqlstate};
 use query::walrcv::{qualified, quote_ident, quote_literal};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use storage::Oid;
+use storage::lmgr::{ACCESS_EXCLUSIVE, ACCESS_SHARE, APPLY_STREAM, APPLY_XACT};
 use storage::origin::RepWorker;
 
 type R<T> = Result<T, PgError>;
@@ -111,7 +126,10 @@ pub fn launcher(shared: Arc<Shared>) {
                     || {},
                     move || {
                         let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
-                        let restart_now = apply_worker(&shared, pid, db, &dbname, subid);
+                        let restart_now = matches!(
+                            apply_worker(&shared, pid, db, &dbname, subid, None),
+                            Ok(Stop::Restart)
+                        );
                         let mut st = starts.lock().unwrap();
                         st.running.remove(&subid);
                         if restart_now {
@@ -164,6 +182,7 @@ fn last_tag(out: &[u8]) -> Option<String> {
 
 /// A relation the publisher described (`LogicalRepRelation`) and its
 /// local target.
+#[derive(Clone)]
 struct RemoteRel {
     nsp: String,
     name: String,
@@ -259,7 +278,50 @@ struct Apply<'a> {
     stream: Option<u32>,
     /// The change statements prepared so far, by text and parameter types.
     plans: HashMap<(String, Vec<Oid>), query::preparecmds::PreparedStmt>,
+    /// The leader's parallel apply workers, by remote xid.
+    pa: HashMap<u32, Pa>,
+    /// In a parallel apply worker: the transaction's remote xid, its
+    /// subtransactions with a savepoint (`subxactlist`), and the changes
+    /// of the current streaming block.
+    pa_xid: u32,
+    pa_subxacts: Vec<u32>,
+    pa_changes: u32,
+    /// A parallel apply worker: a streaming block ended (wait for the
+    /// next unless it is already there).
+    pa_block_end: bool,
+    /// Set once the parallel apply worker holds its transaction lock.
+    pa_started: Arc<AtomicBool>,
+    /// The parallel apply stream and transaction locks held.
+    locks: storage::lmgr::SessionLocks,
 }
+
+/// A parallel apply worker as its leader sees it
+/// (`ParallelApplyWorkerInfo`).
+struct Pa {
+    tx: mpsc::SyncSender<Vec<u8>>,
+    thread: thread::JoinHandle<R<Stop>>,
+    flags: Arc<Flags>,
+    /// `PARALLEL_TRANS_STARTED`.
+    started: Arc<AtomicBool>,
+    /// The leader holds the transaction's stream lock.
+    stream_locked: bool,
+    /// PARTIAL_SERIALIZE: the rest of the messages, fed to it at the end.
+    spool: Option<Spool>,
+}
+
+/// What a parallel apply worker starts with.
+struct Feed {
+    leader: i32,
+    rx: mpsc::Receiver<Vec<u8>>,
+    flags: Arc<Flags>,
+    started: Arc<AtomicBool>,
+    rels: HashMap<u32, RemoteRel>,
+    origin: u16,
+}
+
+/// Messages a parallel apply worker's channel holds (stock's 16 MB
+/// queue).
+const PA_QUEUE: usize = 4096;
 
 /// A statement's parameters: (type, text value or NULL).
 type Params = Vec<(Oid, Option<String>)>;
@@ -274,16 +336,60 @@ struct Spool {
     cut: Vec<(u64, u64)>,
 }
 
+impl Spool {
+    /// Appends the message made of `parts`.
+    fn put(&mut self, parts: &[&[u8]]) -> R<()> {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        self.file.write(&(len as u32).to_le_bytes())?;
+        for p in parts {
+            self.file.write(p)?;
+        }
+        Ok(())
+    }
+
+    /// The next message read, past the cut parts.
+    fn next(&mut self) -> R<Option<Vec<u8>>> {
+        while let Some(&(_, e)) = (self.cut.iter()).find(|c| c.0 == self.file.tell() && c.1 > c.0) {
+            self.file.seek(e);
+        }
+        let mut len = [0u8; 4];
+        if !self.file.read(&mut len)? {
+            return Ok(None);
+        }
+        let mut m = vec![0u8; u32::from_le_bytes(len) as usize];
+        Ok(self.file.read(&mut m)?.then_some(m))
+    }
+}
+
+/// `pa_savepoint_name`.
+fn pa_savepoint(subid: Oid, xid: u32) -> String {
+    format!("pg_sp_{subid}_{xid}")
+}
+
 /// What makes an apply worker stop.
 enum Stop {
     /// It is to be started again at once (parameter change).
     Restart,
     Exit,
+    /// A parallel apply worker finished its transaction.
+    Done,
 }
 
-/// `ApplyWorkerMain`; true: restart it without waiting.
-fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oid) -> bool {
-    let flags = Arc::new(Flags::default());
+/// `ApplyWorkerMain`, or `ParallelApplyWorkerMain` with `feed`.
+fn apply_worker(
+    shared: &Arc<Shared>,
+    pid: i32,
+    db: Oid,
+    dbname: &str,
+    subid: Oid,
+    mut feed: Option<Feed>,
+) -> R<Stop> {
+    let flags = (feed.as_ref()).map_or_else(|| Arc::new(Flags::default()), |f| f.flags.clone());
+    let backend = if feed.is_some() {
+        "logical replication parallel apply worker"
+    } else {
+        "logical replication apply worker"
+    };
     shared.sessions.lock().unwrap().insert(
         pid,
         Handle {
@@ -299,25 +405,25 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
     );
     let _registered = Registered(shared, pid);
     if shared.shutting_down.load(Ordering::SeqCst) || shared.crashed.load(Ordering::SeqCst) {
-        return false;
+        return Ok(Stop::Exit);
     }
-    let report = |e: PgError| shared.logger.log_as("logical replication apply worker", &e);
+    let report = |e: PgError| shared.logger.log_as(backend, &e);
     let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
-        return false;
+        return Ok(Stop::Exit);
     };
     let _proc = crate::session::ProcSlot(shared, proc);
     let cat = match shared.catalogs().get(db, dbname) {
         Ok(c) => c,
         Err(e) => {
             report(e);
-            return false;
+            return Ok(Stop::Exit);
         }
     };
     let Some(sub) = cat.subscription_by_oid(subid).cloned() else {
-        return false;
+        return Ok(Stop::Exit);
     };
     let Some(role) = cat.authid(sub.subowner) else {
-        return false;
+        return Ok(Stop::Exit);
     };
     let (user, superuser) = (role.rolname.clone(), role.rolsuper);
     let g = &shared.guc();
@@ -343,7 +449,7 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
     let encoding = (cat.database(db)).map_or(6, |d| d.encoding);
     if let Err(e) = guc.start_backend(&user, true, &opts, encoding_name(encoding)) {
         report(e);
-        return false;
+        return Ok(Stop::Exit);
     }
     let sess = Session::new(
         shared,
@@ -354,12 +460,12 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         flags.clone(),
     );
     sess.log.with(|c| {
-        c.backend = "logical replication apply worker";
+        c.backend = backend;
         c.pid = pid;
     });
     let now = query::pgstat::now();
     shared.stats.set_backend(pid, |b| {
-        b.aux = "logical replication apply worker";
+        b.aux = backend;
         b.db = db;
         b.user = sub.subowner;
         b.backend_start = now;
@@ -371,11 +477,12 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
     let w = RepWorker {
         subid,
         pid,
+        leader_pid: feed.as_ref().map_or(0, |f| f.leader),
         db,
         ..Default::default()
     };
     if !c.repworkers.start(w) {
-        return false;
+        return Ok(Stop::Exit);
     }
     let conninfo = sub.subconninfo.clone().unwrap_or_default();
     let mut a = Apply {
@@ -387,8 +494,11 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         dbname: dbname.to_string(),
         sub,
         conninfo,
-        origin: 0,
-        rels: HashMap::new(),
+        origin: feed.as_ref().map_or(0, |f| f.origin),
+        rels: feed
+            .as_mut()
+            .map(|f| std::mem::take(&mut f.rels))
+            .unwrap_or_default(),
         states: HashMap::new(),
         seen: None,
         in_xact: None,
@@ -399,22 +509,37 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         streams: HashMap::new(),
         stream: None,
         plans: HashMap::new(),
+        pa: HashMap::new(),
+        pa_xid: 0,
+        pa_subxacts: Vec::new(),
+        pa_changes: 0,
+        pa_block_end: false,
+        pa_started: feed
+            .as_ref()
+            .map_or_else(Default::default, |f| f.started.clone()),
+        locks: storage::lmgr::SessionLocks::new(&c, pid),
     };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.run()))
-        .unwrap_or_else(|p| Err(panic_error(&*p)));
-    let restart = match r {
-        Ok(Stop::Restart) => true,
-        Ok(Stop::Exit) => false,
-        Err(e) => {
-            a.sess.error(&mut a.out, e);
-            false
-        }
-    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &feed {
+        Some(f) => a.run_parallel(&f.rx),
+        None => a.run(),
+    }))
+    .unwrap_or_else(|p| Err(panic_error(&*p)));
+    if let Err(e) = &r {
+        a.sess.error(&mut a.out, e.clone());
+    }
+    // logicalrep_worker_detach: the parallel workers go with the leader
+    a.locks.unlock_all();
+    for (_, p) in a.pa.drain() {
+        p.flags.terminate.store(true, Ordering::SeqCst);
+        drop(p.tx);
+        let _ = p.thread.join();
+    }
     a.sess.end_session();
+    a.locks.unlock_all();
     // what DROP SUBSCRIPTION waits for: the origin is free then
     c.origins.release_all(pid);
     c.repworkers.finish(pid);
-    restart
+    r
 }
 
 impl Apply<'_> {
@@ -657,10 +782,10 @@ impl Apply<'_> {
             quote_ident(&slot),
             start >> 32,
             start as u32,
-            if self.sub.substream != b'f' {
-                "streaming 'on', "
-            } else {
-                ""
+            match self.sub.substream {
+                b'f' => "",
+                b'p' => "streaming 'parallel', ",
+                _ => "streaming 'on', ",
             },
             if self.sub.subtwophasestate == TWOPHASE_ENABLED {
                 "two_phase 'on', "
@@ -756,8 +881,15 @@ impl Apply<'_> {
                 self.log("data stream from publisher has ended", vec![]);
                 return Ok(Stop::Exit);
             }
+            // ProcessParallelApplyMessages: a worker that ended early failed
+            if let Some(&xid) =
+                (self.pa.iter()).find_map(|(x, p)| p.thread.is_finished().then_some(x))
+            {
+                self.pa_finish(xid)?;
+            }
             // send_feedback
-            let flush = if self.in_xact.is_some() || !self.streams.is_empty() {
+            let flush = if self.in_xact.is_some() || !self.streams.is_empty() || !self.pa.is_empty()
+            {
                 self.applied
             } else {
                 self.received
@@ -974,6 +1106,11 @@ impl Apply<'_> {
         ) {
             return Ok(d.first() == Some(&b'O'));
         }
+        if self.pa.contains_key(&top) {
+            self.pa_send(top, d)?;
+            // the leader keeps the relation map too (cleanup_rel_sync_cache)
+            return Ok(!matches!(d[0], b'R' | b'Y'));
+        }
         let xid = Msg(d, 1).u32();
         let s = self.streams.get_mut(&top).ok_or_else(|| {
             errors::error!(
@@ -984,11 +1121,361 @@ impl Apply<'_> {
         if xid != top && !s.subxacts.iter().any(|x| x.0 == xid) {
             s.subxacts.push((xid, s.file.len()));
         }
-        let body = d.get(5..).unwrap_or(&[]);
-        s.file.write(&(body.len() as u32 + 1).to_le_bytes())?;
-        s.file.write(&d[..1])?;
-        s.file.write(body)?;
+        s.put(&[&d[..1], d.get(5..).unwrap_or(&[])])?;
         Ok(true)
+    }
+
+    /// A new spool file.
+    fn spool_file(&mut self) -> R<Spool> {
+        let temp = self.temp.get_or_insert_with(|| {
+            let root = self.shared.cluster().smgr.root().to_path_buf();
+            storage::buffile::TempFiles::new(root, self.pid, Box::new(|_, _, _| {}))
+        });
+        Ok(Spool {
+            file: temp.create(storage::smgr::DEFAULT_TABLESPACE)?,
+            subxacts: Vec::new(),
+            cut: Vec::new(),
+        })
+    }
+
+    /// `pa_allocate_worker` (`pa_can_start` first): a parallel apply worker
+    /// for streamed transaction `xid`, if one may start.
+    fn pa_allocate(&mut self, xid: u32) {
+        let g = self.shared.guc();
+        if self.sub.substream != b'p'
+            || self.sub.subskiplsn != 0
+            || !self.all_ready()
+            || self.pa.len() >= g.int("max_parallel_apply_workers_per_subscription").max(0) as usize
+            || self.shared.cluster().repworkers.list().len()
+                >= g.int("max_logical_replication_workers").max(0) as usize
+            || self.shared.procs.lock().unwrap().is_empty()
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(PA_QUEUE);
+        let (flags, started) = (Arc::new(Flags::default()), Arc::new(AtomicBool::new(false)));
+        let feed = Feed {
+            leader: self.pid,
+            rx,
+            flags: flags.clone(),
+            started: started.clone(),
+            rels: self.rels.clone(),
+            origin: self.origin,
+        };
+        let (shared, db, dbname, subid) = (
+            self.shared.clone(),
+            self.db,
+            self.dbname.clone(),
+            self.sub.oid,
+        );
+        let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+        if let Ok(thread) = errors::stack::spawn_server_thread(
+            "logical replication parallel apply worker",
+            || {},
+            move || apply_worker(&shared, pid, db, &dbname, subid, Some(feed)),
+        ) {
+            let p = Pa {
+                tx,
+                thread,
+                flags,
+                started,
+                stream_locked: false,
+                spool: None,
+            };
+            self.pa.insert(xid, p);
+        }
+    }
+
+    /// `pa_lock_stream` / `pa_lock_transaction` and their unlocks: a
+    /// session lock on remote `xid`'s apply. A lock outside a transaction
+    /// waits in one of its own.
+    fn pa_lock(&mut self, xid: u32, kind: u16, mode: i32, take: bool) -> R<()> {
+        let tag = (self.db, self.sub.oid, xid, kind);
+        if !take {
+            self.locks.unlock(tag, mode);
+            return Ok(());
+        }
+        let own = self.sess.xact.tx().is_err();
+        if own {
+            self.sql("BEGIN")?;
+        }
+        let r = (self.locks).lock(self.sess.xact.tx()?, tag, mode, true);
+        if own {
+            let end = self.sql(if r.is_ok() { "COMMIT" } else { "ROLLBACK" });
+            r?;
+            end?;
+            return Ok(());
+        }
+        r.map(drop)
+    }
+
+    /// The leader takes (`true`) or gives up the stream lock of `xid`'s
+    /// worker, if it doesn't hold it already / holds it.
+    fn pa_stream_lock(&mut self, xid: u32, take: bool) -> R<()> {
+        match self.pa.get(&xid) {
+            Some(p) if p.stream_locked != take => {}
+            _ => return Ok(()),
+        }
+        self.pa_lock(xid, APPLY_STREAM, ACCESS_EXCLUSIVE, take)?;
+        if let Some(p) = self.pa.get_mut(&xid) {
+            p.stream_locked = take;
+        }
+        Ok(())
+    }
+
+    /// Whether `xid`'s worker gets the rest from a file.
+    fn pa_serialized(&self, xid: u32) -> bool {
+        self.pa.get(&xid).is_some_and(|p| p.spool.is_some())
+    }
+
+    /// `pa_send_data`, falling back to `pa_switch_to_partial_serialize`
+    /// when the worker's channel stays full.
+    fn pa_send(&mut self, xid: u32, d: &[u8]) -> R<()> {
+        let immediate =
+            (self.shared.guc()).enum_str("debug_logical_replication_streaming") == "immediate";
+        let Some(p) = self.pa.get_mut(&xid) else {
+            return Ok(());
+        };
+        if p.spool.is_none() {
+            if !immediate {
+                let (mut m, start) = (d.to_vec(), Instant::now());
+                let w = self
+                    .sess
+                    .wait
+                    .start(storage::wait_event::LOGICAL_APPLY_SEND_DATA);
+                let sent = loop {
+                    match p.tx.try_send(m) {
+                        Ok(()) => break Some(true),
+                        Err(mpsc::TrySendError::Full(back)) => m = back,
+                        Err(mpsc::TrySendError::Disconnected(_)) => break Some(false),
+                    }
+                    if start.elapsed() >= Duration::from_secs(9) {
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                };
+                drop(w);
+                match sent {
+                    Some(true) => return Ok(()),
+                    // it failed: pa_finish says how
+                    Some(false) => return self.pa_finish(xid),
+                    None => {}
+                }
+            }
+            self.log(
+                "logical replication apply worker will serialize the remaining changes of remote transaction %u to a file",
+                args![xid],
+            );
+            let s = self.spool_file()?;
+            self.pa.get_mut(&xid).expect("worker").spool = Some(s);
+            // the worker waits for the end of the transaction now
+            self.pa_stream_lock(xid, true)?;
+        }
+        let p = self.pa.get_mut(&xid).expect("worker");
+        p.spool.as_mut().expect("spool").put(&[d])
+    }
+
+    /// `pa_xact_finish`: feeds the worker what was serialized and waits
+    /// for it to end the transaction, which keeps the commit order.
+    fn pa_finish(&mut self, xid: u32) -> R<()> {
+        self.pa_stream_lock(xid, false)?;
+        let Some(mut p) = self.pa.remove(&xid) else {
+            return Ok(());
+        };
+        // ponytail: a blocking send; a full channel while the worker waits
+        // on a lock is a wait the deadlock detector doesn't see
+        if let Some(s) = &mut p.spool {
+            s.file.rewind()?;
+            while let Some(m) = s.next()? {
+                if p.tx.send(m).is_err() {
+                    break;
+                }
+            }
+        }
+        drop(p.tx);
+        // pa_wait_for_xact_finish: the worker's transaction lock, a wait
+        // the deadlock detector sees
+        let w = (self.sess.wait).start(storage::wait_event::LOGICAL_PARALLEL_APPLY_STATE_CHANGE);
+        while !p.started.load(Ordering::SeqCst) && !p.thread.is_finished() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(w);
+        let locked = self.pa_lock(xid, APPLY_XACT, ACCESS_SHARE, true);
+        if locked.is_ok() {
+            self.pa_lock(xid, APPLY_XACT, ACCESS_SHARE, false)?;
+        }
+        if let Err(e) = locked {
+            // the worker ends with the leader
+            p.flags.terminate.store(true, Ordering::SeqCst);
+            let _ = p.thread.join();
+            return Err(e);
+        }
+        let w = (self.sess.wait).start(storage::wait_event::LOGICAL_PARALLEL_APPLY_STATE_CHANGE);
+        let r = p.thread.join();
+        drop(w);
+        match r {
+            Ok(Ok(Stop::Done)) => Ok(()),
+            // ProcessParallelApplyMessage
+            Ok(Err(e)) => {
+                let me = errors::Msg::new("logical replication parallel apply worker");
+                let ctx = match e.context {
+                    Some(c) => errors::Msg {
+                        id: "%s\n%s",
+                        args: args![c, me],
+                    },
+                    None => me,
+                };
+                let mut e = errors::error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "logical replication parallel apply worker exited due to error"
+                );
+                e.context = Some(ctx);
+                Err(e)
+            }
+            _ => Err(errors::error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "lost connection to the logical replication parallel apply worker"
+            )),
+        }
+    }
+
+    /// `LogicalParallelApplyLoop`: the leader's messages of one streamed
+    /// transaction, till it is committed, prepared or rolled back.
+    fn run_parallel(&mut self, rx: &mpsc::Receiver<Vec<u8>>) -> R<Stop> {
+        if let Some(s) = self.reread()? {
+            return Ok(s);
+        }
+        let c = self.shared.cluster();
+        let mut next = None;
+        loop {
+            if self.shared.shutting_down.load(Ordering::SeqCst)
+                || self.sess.flags.terminate.load(Ordering::SeqCst)
+                || c.repworkers.should_stop(self.pid)
+            {
+                return Ok(Stop::Exit);
+            }
+            let d = match next.take() {
+                Some(d) => d,
+                None => {
+                    let w =
+                        (self.sess.wait).start(storage::wait_event::LOGICAL_PARALLEL_APPLY_MAIN);
+                    let d = rx.recv_timeout(Duration::from_millis(100));
+                    drop(w);
+                    match d {
+                        Ok(d) => d,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        // the leader is gone
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Stop::Exit),
+                    }
+                }
+            };
+            if self.pa_apply(&d)? {
+                let xid = self.pa_xid;
+                self.pa_lock(xid, APPLY_XACT, ACCESS_EXCLUSIVE, false)?;
+                return Ok(Stop::Done);
+            }
+            // pa_decr_and_wait_stream_block: no next block yet, so wait
+            // for the leader's stream lock (a wait the deadlock detector
+            // sees: the leader may be waiting for this transaction)
+            if std::mem::take(&mut self.pa_block_end) {
+                match rx.try_recv() {
+                    Ok(d) => next = Some(d),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let xid = self.pa_xid;
+                        self.pa_lock(xid, APPLY_STREAM, ACCESS_SHARE, true)?;
+                        self.pa_lock(xid, APPLY_STREAM, ACCESS_SHARE, false)?;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(Stop::Exit),
+                }
+            }
+        }
+    }
+
+    fn debug(&self, msg: &'static str, a: Vec<errors::Arg>) {
+        self.sess.log.log(&PgError::new(
+            errors::Severity::Debug1,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            msg,
+            a,
+        ));
+    }
+
+    /// A parallel apply worker's `apply_dispatch` (the TRANS_PARALLEL_APPLY
+    /// cases); true once the transaction is over.
+    fn pa_apply(&mut self, d: &[u8]) -> R<bool> {
+        let mut m = Msg(d, 1);
+        match d.first().copied().unwrap_or(0) {
+            b'S' => {
+                let (xid, first) = (m.u32(), m.u8() == 1);
+                if first {
+                    self.sql("BEGIN")?;
+                    self.pa_xid = xid;
+                    // held till the transaction ends: the leader waits on it
+                    self.pa_lock(xid, APPLY_XACT, ACCESS_EXCLUSIVE, true)?;
+                    self.pa_started.store(true, Ordering::SeqCst);
+                }
+                self.pa_changes = 0;
+            }
+            b'E' => {
+                self.debug(
+                    "applied %u changes in the streaming chunk",
+                    args![self.pa_changes],
+                );
+                self.pa_block_end = true;
+            }
+            b'R' | b'Y' | b'I' | b'U' | b'D' | b'T' | b'M' => {
+                // handle_streamed_transaction → pa_start_subtrans
+                let xid = m.u32();
+                self.pa_changes += 1;
+                if xid != self.pa_xid && !self.pa_subxacts.contains(&xid) {
+                    let sp = pa_savepoint(self.sub.oid, xid);
+                    self.debug(
+                        "defining savepoint %s in logical replication parallel apply worker",
+                        args![sp.as_str()],
+                    );
+                    self.sql(&format!("SAVEPOINT {sp}"))?;
+                    self.pa_subxacts.push(xid);
+                }
+                let mut c = vec![d[0]];
+                c.extend_from_slice(d.get(5..).unwrap_or(&[]));
+                self.apply_message(&c)?;
+            }
+            b'A' => {
+                // pa_stream_abort
+                let (xid, sub) = (m.u32(), m.u32());
+                if xid == sub {
+                    self.sql("ROLLBACK")?;
+                } else if let Some(i) = self.pa_subxacts.iter().position(|&x| x == sub) {
+                    let sp = pa_savepoint(self.sub.oid, sub);
+                    self.debug(
+                        "rolling back to savepoint %s in logical replication parallel apply worker",
+                        args![sp.as_str()],
+                    );
+                    self.sql(&format!("ROLLBACK TO SAVEPOINT {sp}"))?;
+                    self.pa_subxacts.truncate(i);
+                }
+                self.pa_block_end = xid != sub;
+                self.debug("finished processing the STREAM ABORT command", vec![]);
+                return Ok(xid == sub);
+            }
+            b'c' => {
+                let (_xid, _flags) = (m.u32(), m.u8());
+                let (_commit, end, ts) = (m.u64(), m.u64(), m.u64() as i64);
+                self.sess.xact.tx()?.set_origin((self.origin, end, ts));
+                self.sql("COMMIT")?;
+                self.debug("finished processing the STREAM COMMIT command", vec![]);
+                return Ok(true);
+            }
+            b'p' => {
+                let (_flags, _prepare_lsn, end) = (m.u8(), m.u64(), m.u64());
+                let (ts, xid) = (m.u64() as i64, m.u32());
+                self.prepare(xid, end, ts)?;
+                self.debug("finished processing the STREAM PREPARE command", vec![]);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
     }
 
     /// `apply_handle_stream_commit` → `apply_spooled_messages`: the
@@ -1012,20 +1499,7 @@ impl Apply<'_> {
         self.sql("BEGIN")?;
         self.in_xact = Some(commit);
         s.file.rewind()?;
-        let mut len = [0u8; 4];
-        loop {
-            let at = s.file.tell();
-            if let Some(&(_, e)) = s.cut.iter().find(|c| c.0 == at) {
-                s.file.seek(e);
-                continue;
-            }
-            if !s.file.read(&mut len)? {
-                break;
-            }
-            let mut m = vec![0u8; u32::from_le_bytes(len) as usize];
-            if !s.file.read(&mut m)? {
-                break;
-            }
+        while let Some(m) = s.next()? {
             self.apply_message(&m)?;
         }
         Ok(())
@@ -1071,31 +1545,52 @@ impl Apply<'_> {
         if self.spool(d)? {
             return Ok(());
         }
-        let mut m = Msg(d, 1);
+        // a streamed relation (kept by the leader too) is past its xid
+        let in_stream = self.stream.is_some() && matches!(d.first(), Some(b'R' | b'Y'));
+        let mut m = Msg(d, if in_stream { 5 } else { 1 });
         match d.first().copied().unwrap_or(0) {
             b'S' => {
                 // apply_handle_stream_start
                 let (xid, first) = (m.u32(), m.u8() == 1);
-                if first || !self.streams.contains_key(&xid) {
-                    let temp = self.temp.get_or_insert_with(|| {
-                        let root = self.shared.cluster().smgr.root().to_path_buf();
-                        storage::buffile::TempFiles::new(root, self.pid, Box::new(|_, _, _| {}))
-                    });
-                    let file = temp.create(storage::smgr::DEFAULT_TABLESPACE)?;
-                    let s = Spool {
-                        file,
-                        subxacts: Vec::new(),
-                        cut: Vec::new(),
-                    };
-                    self.streams.insert(xid, s);
+                if first {
+                    self.pa_allocate(xid);
                 }
                 self.stream = Some(xid);
+                if self.pa.contains_key(&xid) {
+                    self.pa_send(xid, d)?;
+                    // the worker may go on (Locking Considerations atop
+                    // applyparallelworker.c)
+                    if !self.pa_serialized(xid) {
+                        self.pa_stream_lock(xid, false)?;
+                    }
+                } else if first || !self.streams.contains_key(&xid) {
+                    let s = self.spool_file()?;
+                    self.streams.insert(xid, s);
+                }
             }
-            b'E' => self.stream = None,
+            b'E' => {
+                if let Some(xid) = self.stream.take() {
+                    // held till the next block: the worker waits for it
+                    self.pa_stream_lock(xid, true)?;
+                    self.pa_send(xid, d)?;
+                }
+            }
             b'A' => {
                 // apply_handle_stream_abort: a subtransaction's changes
                 // (and its later siblings', nested in it) are cut off
                 let (xid, sub) = (m.u32(), m.u32());
+                if self.pa.contains_key(&xid) {
+                    if xid != sub && !self.pa_serialized(xid) {
+                        // let the worker by, to wait again after the abort
+                        self.pa_stream_lock(xid, false)?;
+                        self.pa_stream_lock(xid, true)?;
+                    }
+                    self.pa_send(xid, d)?;
+                    if xid == sub {
+                        self.pa_finish(xid)?;
+                    }
+                    return Ok(());
+                }
                 if xid == sub {
                     self.streams.remove(&xid);
                 } else if let Some(s) = self.streams.get_mut(&xid)
@@ -1106,11 +1601,19 @@ impl Apply<'_> {
                     s.cut.push((start, s.file.len()));
                     s.subxacts.truncate(i);
                 }
+                self.debug("finished processing the STREAM ABORT command", vec![]);
             }
             b'c' => {
                 let (xid, _flags) = (m.u32(), m.u8());
                 let (commit, end, ts) = (m.u64(), m.u64(), m.u64() as i64);
+                if self.pa.contains_key(&xid) {
+                    self.pa_send(xid, d)?;
+                    self.pa_finish(xid)?;
+                    self.applied_to(end);
+                    return Ok(());
+                }
                 self.apply_spooled(xid, commit, end, ts)?;
+                self.debug("finished processing the STREAM COMMIT command", vec![]);
             }
             b'b' => {
                 // apply_handle_begin_prepare
@@ -1122,10 +1625,19 @@ impl Apply<'_> {
                 // apply_handle_prepare / apply_handle_stream_prepare
                 let (_flags, prepare_lsn, end) = (m.u8(), m.u64(), m.u64());
                 let (ts, xid) = (m.u64() as i64, m.u32());
+                if d[0] == b'p' && self.pa.contains_key(&xid) {
+                    self.pa_send(xid, d)?;
+                    self.pa_finish(xid)?;
+                    self.applied_to(end);
+                    return Ok(());
+                }
                 if d[0] == b'p' {
                     self.replay_spooled(xid, prepare_lsn)?;
                 }
                 self.prepare(xid, end, ts)?;
+                if d[0] == b'p' {
+                    self.debug("finished processing the STREAM PREPARE command", vec![]);
+                }
             }
             b'K' => {
                 let (_flags, _commit, end) = (m.u8(), m.u64(), m.u64());
