@@ -3123,8 +3123,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 hashed = Some(order);
             }
             let (mut plan, post) = make_sort_input_target(cat, q, plan);
-            // (an INSERT's columns it doesn't give are a projection too)
-            if matches!(q.command_type, CmdType::Select | CmdType::Insert) {
+            // (an INSERT's columns it doesn't give are a projection too,
+            // over a SELECT stock can't pull up: ours never pulls it up)
+            let kept_insert_select = q.command_type == CmdType::Insert
+                && matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)]
+                    if matches!(&q.rte(*r).kind, RteKind::Subquery(sq)
+                        if !sublinks::is_simple(cat, sq)));
+            if q.command_type == CmdType::Select || kept_insert_select {
                 // the top target list's junk columns (create_plan's
                 // apply_tlist_labeling reaches the scan through the Sort,
                 // Unique and Limit sharing its target list)
