@@ -139,6 +139,9 @@ pub struct Decoding {
     /// Historic catalogs by (catalog-changing commits seen, own xid,
     /// own command id), with relations by (tablespace, file).
     cats: HashMap<(u64, u32, u32), HistCat>,
+    /// Streamed transactions' command ids where their last block ended
+    /// (`ReorderBufferSaveTXNSnapshot`).
+    stream_cids: HashMap<u32, u32>,
     libraries: Arc<ext::Libraries>,
 }
 
@@ -176,6 +179,7 @@ impl Decoding {
             next: s.restart_lsn(),
             prev: None,
             cats: HashMap::new(),
+            stream_cids: HashMap::new(),
             libraries: cat.rows.libraries.clone(),
         };
         if let Some(opts) = plugin {
@@ -330,6 +334,9 @@ impl Decoding {
                     };
                     let ecx = crate::funccmds::ExtCx::new(Some(io));
                     self.out.set_position(lsn, xid);
+                    if xid == top {
+                        self.stream_cids.remove(&top);
+                    }
                     p.stream_abort(&ecx, &mut self.out, &t, xid, lsn, time)
                         .map_err(cb_error(&self.names, "stream_abort", lsn))?;
                 }
@@ -449,7 +456,10 @@ impl Decoding {
         }
         // the last change's position once a block is open
         let mut started: Option<u64> = None;
-        let mut cid = 0;
+        let mut cid = match mode {
+            Mode::Commit => 0,
+            _ => self.stream_cids.remove(&txn.xid).unwrap_or(0),
+        };
         // reassembled TOAST values by chunk_id: (chunk_seq, data)
         let mut toast: HashMap<Oid, Vec<(i32, Vec<u8>)>> = HashMap::new();
         let mut changes = txn.changes();
@@ -627,6 +637,7 @@ impl Decoding {
                 .map_err(h("stream_stop", last))?;
         }
         if mode == Mode::Stream {
+            self.stream_cids.insert(txn.xid, cid);
             return Ok(());
         }
         self.out.set_position(txn.end_lsn, txn.xid);
