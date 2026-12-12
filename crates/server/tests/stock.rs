@@ -13596,6 +13596,12 @@ fn admin_builtins() {
     psql_file("admin_builtins.sql", "pg_get_keywords");
 }
 
+/// P1-391: `pg_stat_autovacuum_scores` (components of the autovacuum score) matches stock.
+#[test]
+fn autovacuum_scores() {
+    psql_file("autovacuum_scores.sql", "avs_dead");
+}
+
 /// P9-23: pg_switch_wal() returns the end of the switch record (in the segment
 /// it switched from), the next insert is in the next segment, a second
 /// call at a segment start does nothing; pg_postmaster_start_time(),

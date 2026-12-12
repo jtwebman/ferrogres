@@ -461,6 +461,8 @@ pub struct Session {
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
     /// Signals another session (`kill`): set by the server.
     pub signal: Option<SignalHook>,
+    /// `pg_stat_get_autovacuum_scores`'s rows for a database's catalogs: set by the server.
+    pub av_scores: Option<AvScoresHook>,
     /// `GetSystemUser`: `method:identity` the client authenticated as (None: trust).
     pub system_user: Option<String>,
     /// The temporary files sorts and hash joins spill to, made on first
@@ -490,6 +492,23 @@ pub enum Sig {
     /// `PMSIGNAL_ROTATE_LOGFILE` (`pg_rotate_logfile`; the pid is ignored).
     RotateLog,
 }
+
+/// One row of `pg_stat_get_autovacuum_scores` (`AutoVacuumScores` + the decisions).
+pub struct AvScores {
+    pub relid: Oid,
+    pub score: f64,
+    pub xid: f64,
+    pub mxid: f64,
+    pub vac: f64,
+    pub vac_ins: f64,
+    pub anl: f64,
+    pub do_vacuum: bool,
+    pub do_analyze: bool,
+    pub wraparound: bool,
+}
+
+/// The scores of every table in the database (its oid) with these catalogs.
+pub type AvScoresHook = Arc<dyn Fn(Oid, &CatalogSnapshot) -> Vec<AvScores> + Send + Sync>;
 
 /// `kill(pid, sig)` on a client backend: false if there is none.
 pub type SignalHook = Arc<dyn Fn(i32, Sig) -> bool + Send + Sync>;
