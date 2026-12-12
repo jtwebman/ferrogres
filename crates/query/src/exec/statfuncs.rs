@@ -1,7 +1,7 @@
 //! The cumulative-statistics functions (src/backend/utils/adt/pgstatfuncs.c)
 //! over [`crate::pgstat`], and `pg_notify` & co.
 
-use super::funcs::{FnCx, Native};
+use super::funcs::{FnCx, Native, Rows};
 use crate::pgstat::{
     Backend, Consistency, DbEntry, Fixed, FuncEntry, IoView, Local, SHARED_KINDS, SLRU_NAMES,
     StatsHub, TabCounts, TabEntry,
@@ -784,6 +784,64 @@ fn backend_field(
     Ok(backend_by_id(cx, a)?.and_then(|(_, b)| f(&b, has_pgstat_permissions(cx, b.user))))
 }
 
+/// The calling session's own status entry (`MyProcPort` data).
+fn own_backend(cx: &FnCx) -> Result<Option<Backend>> {
+    let env = cx.env()?;
+    let pid = env.session.backend_pid;
+    Ok(env
+        .session
+        .stats_hub
+        .as_ref()
+        .and_then(|h| h.backends().into_iter().find(|(p, _)| *p == pid))
+        .map(|(_, b)| b))
+}
+
+fn inet_of(a: &(String, i32)) -> Option<Datum> {
+    types::network::inet_in(&a.0).ok().map(Datum::from_bytes)
+}
+
+/// `pg_stat_get_backend_client_addr` / `_port` (pgstatfuncs.c).
+fn backend_client(cx: &FnCx, a: &[Option<Datum>], port: bool) -> Result<Option<Datum>> {
+    let Some((_, b)) = backend_by_id(cx, a)? else {
+        return Ok(None);
+    };
+    if !has_pgstat_permissions(cx, b.user) {
+        return Ok(None);
+    }
+    Ok(match (&b.client, port) {
+        (Some(c), false) => inet_of(c),
+        (Some(c), true) => Some(Datum::from_i32(c.1)),
+        (None, true) => Some(Datum::from_i32(-1)),
+        (None, false) => None,
+    })
+}
+
+/// `inet_client_addr` .. `inet_server_port` (network.c): NULL on a Unix socket.
+fn inet_endpoint(cx: &FnCx, server: bool, port: bool) -> Result<Option<Datum>> {
+    let Some(b) = own_backend(cx)? else {
+        return Ok(None);
+    };
+    let Some(e) = (if server { &b.server } else { &b.client }) else {
+        return Ok(None);
+    };
+    Ok(if port {
+        Some(Datum::from_i32(e.1))
+    } else {
+        inet_of(e)
+    })
+}
+
+/// `pg_stat_get_backend_subxact`: (subxact_count, subxact_overflow), NULL
+/// for no such backend.
+// ponytail: other sessions' subtransaction counts aren't published; 0, false.
+fn backend_subxact(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let row = match backend_by_id(cx, a)? {
+        Some(_) => vec![Some(Datum::from_i32(0)), Some(Datum::from_bool(false))],
+        None => vec![None, None],
+    };
+    Ok(Box::new(std::iter::once(Ok(row))))
+}
+
 /// `HAS_PGSTAT_PERMISSIONS` (pgstatfuncs.c): `pg_read_all_stats`, or the
 /// privileges of the session's role (an auxiliary process has none).
 fn has_pgstat_permissions(cx: &FnCx, user: storage::Oid) -> bool {
@@ -1113,6 +1171,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_backend_activity_start" => {
             Scalar(|cx, a| backend_field(cx, a, |b, ok| ok.then(|| ts(b.query_start)).flatten()))
         }
+        "pg_stat_get_backend_client_addr" => Scalar(|cx, a| backend_client(cx, a, false)),
+        "pg_stat_get_backend_client_port" => Scalar(|cx, a| backend_client(cx, a, true)),
+        "pg_stat_get_backend_subxact" => Set(backend_subxact),
+        "inet_client_addr" => Scalar(|cx, _| inet_endpoint(cx, false, false)),
+        "inet_client_port" => Scalar(|cx, _| inet_endpoint(cx, false, true)),
+        "inet_server_addr" => Scalar(|cx, _| inet_endpoint(cx, true, false)),
+        "inet_server_port" => Scalar(|cx, _| inet_endpoint(cx, true, true)),
         "pg_stat_get_backend_wait_event_type" | "pg_stat_get_backend_wait_event" => {
             Scalar(|_, _| Ok(None))
         }

@@ -12,6 +12,12 @@ pub enum KeywordCategory {
 
 include!(concat!(env!("OUT_DIR"), "/keywords.rs"));
 
+/// Every keyword in kwlist.h order: text, category, `BARE_LABEL`
+/// (`ScanKeywords`, `ScanKeywordCategories`, `ScanKeywordBareLabel`).
+pub fn all() -> impl Iterator<Item = (&'static str, KeywordCategory, bool)> {
+    KEYWORDS.iter().map(|k| (k.0, k.2, k.3))
+}
+
 impl Keyword {
     /// The keyword's lower-case text, e.g. `"select"` (upstream's `yylval->keyword`).
     pub fn text(self) -> &'static str {

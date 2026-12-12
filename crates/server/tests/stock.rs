@@ -13097,6 +13097,16 @@ fn wal_segments_recycled() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P1-376: SQL-callable server functions that were missing (`pg_get_keywords`,
+/// `inet_*`, `has_tablespace_privilege`, `has_parameter_privilege`, `to_ascii`,
+/// `length(bytea, name)`, typmodin/out and send functions called by name,
+/// `oidvectortypes`, `pg_ls_logdir`, `pg_tablespace_databases` warnings, the
+/// file functions' privilege checks for non-superusers, ...) match stock.
+#[test]
+fn admin_builtins() {
+    psql_file("admin_builtins.sql", "pg_get_keywords");
+}
+
 /// P9-23: pg_switch_wal() returns the end of the switch record (in the segment
 /// it switched from), the next insert is in the next segment, a second
 /// call at a segment start does nothing; pg_postmaster_start_time(),

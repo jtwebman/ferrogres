@@ -260,7 +260,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "range_intersect_agg_transfn", "range_cmp", "range_lt", "range_le", "range_ge",
         "range_gt", "hash_range", "hash_range_extended", "hash_multirange_extended",
         "range_constructor2", "range_constructor3",
-        "range_merge_from_multirange",
+        "range_merge_from_multirange", "int4range_canonical", "int8range_canonical",
+        "daterange_canonical",
         "multirange_lower", "multirange_upper", "multirange_empty", "multirange_lower_inc",
         "multirange_upper_inc", "multirange_lower_inf", "multirange_upper_inf",
         "multirange_eq", "multirange_ne",
@@ -452,6 +453,20 @@ fn call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>> {
         "range_overright" => boolean(rg::range_overright(&i, &r(&a[0], &i)?, &r(&a[1], &i)?)?),
         "range_minus" => renc(&rg::range_minus(&i, &r(&a[0], &i)?, &r(&a[1], &i)?)?),
         "range_union" => renc(&rg::range_union(&i, &r(&a[0], &i)?, &r(&a[1], &i)?, true)?),
+        // matches rangetypes.c int4range_canonical & co: the type's canonical form
+        "int4range_canonical" | "int8range_canonical" | "daterange_canonical" => {
+            let x = r(&a[0], &i)?;
+            if x.empty {
+                renc(&x)
+            } else {
+                renc(&rg::make_range(
+                    &i,
+                    x.lower.clone(),
+                    x.upper.clone(),
+                    false,
+                )?)
+            }
+        }
         "range_merge" => renc(&rg::range_union(&i, &r(&a[0], &i)?, &r(&a[1], &i)?, false)?),
         "range_intersect" | "range_intersect_agg_transfn" => {
             renc(&rg::range_intersect(&i, &r(&a[0], &i)?, &r(&a[1], &i)?)?)

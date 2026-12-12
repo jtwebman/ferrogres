@@ -1792,6 +1792,7 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
         let Ok(k) = s.try_clone() else { continue };
         let shared = shared.clone();
         let client = s.peer_addr().ok();
+        let server = s.local_addr().ok();
         spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
@@ -1799,7 +1800,7 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
             let kill = Box::new(move || {
                 let _ = k.shutdown(Shutdown::Both);
             });
-            session::serve(s, client, Box::new(sock), wake, kill, shared)
+            session::serve(s, client, server, Box::new(sock), wake, kill, shared)
         });
     }
 }
@@ -1818,7 +1819,7 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
             let kill = Box::new(move || {
                 let _ = k.shutdown(Shutdown::Both);
             });
-            session::serve(s, None, Box::new(sock), wake, kill, shared)
+            session::serve(s, None, None, Box::new(sock), wake, kill, shared)
         });
     }
 }

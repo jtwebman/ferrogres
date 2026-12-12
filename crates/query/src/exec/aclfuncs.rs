@@ -2,8 +2,8 @@
 //! `aclexplode`, `makeaclitem`, `acldefault`, `aclcontains` (`aclitem_eq` and its hashes are catalog-free builtins).
 //! Looked up by `pg_proc.prosrc` from [`super::funcs::native`].
 //!
-//! Not here: foreign data wrappers, servers, tablespaces, large objects
-//! and parameters (the catalogs have no ACLs for them yet).
+//! Parameters (`has_parameter_privilege`) are superuser-only: there is no
+//! pg_parameter_acl catalog yet.
 
 use super::funcs::{FnCx, Native, Rows};
 use super::typeio::{self, oid};
@@ -90,6 +90,8 @@ const FUNCTION: &[(&str, AclMode)] = &[("EXECUTE", ACL_EXECUTE)];
 const LANGUAGE: &[(&str, AclMode)] = &[("USAGE", ACL_USAGE)];
 const SCHEMA: &[(&str, AclMode)] = &[("CREATE", ACL_CREATE), ("USAGE", ACL_USAGE)];
 const TYPE: &[(&str, AclMode)] = &[("USAGE", ACL_USAGE)];
+const TABLESPACE: &[(&str, AclMode)] = &[("CREATE", ACL_CREATE)];
+const PARAMETER: &[(&str, AclMode)] = &[("SET", ACL_SET), ("ALTER SYSTEM", ACL_ALTER_SYSTEM)];
 const USAGE_ONLY: &[(&str, AclMode)] = &[("USAGE", ACL_USAGE)];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,6 +107,8 @@ enum Kind {
     Type,
     Fdw,
     Server,
+    Tablespace,
+    Parameter,
 }
 
 fn role_oid(cx: &FnCx, d: &Datum, by_name: bool) -> Result<Oid> {
@@ -112,6 +116,10 @@ fn role_oid(cx: &FnCx, d: &Datum, by_name: bool) -> Result<Oid> {
         return Ok(d.as_oid());
     }
     let n = name_of(d);
+    // get_role_oid_or_public
+    if n == "public" {
+        return Ok(0);
+    }
     match cx.io.cat.authid_by_name(&n) {
         Some(a) => Ok(a.oid),
         None => Err(error!(
@@ -137,6 +145,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
             Kind::Type => cat.typ(o).is_some(),
             Kind::Fdw => cat.fdw_by_oid(o).is_some(),
             Kind::Server => cat.server_by_oid(o).is_some(),
+            Kind::Tablespace => cat.tablespace_by_oid(cx.env()?.xact, o)?.is_some(),
+            Kind::Parameter => true,
         };
         return Ok(exists.then_some(o));
     }
@@ -197,6 +207,18 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
                 ));
             }
         },
+        // get_tablespace_oid
+        Kind::Tablespace => match cat.tablespace_by_name(cx.env()?.xact, &n)? {
+            Some(t) => t.oid,
+            None => {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace \"%s\" does not exist",
+                    n.as_str()
+                ));
+            }
+        },
+        Kind::Parameter => 0,
         Kind::Type => {
             let names = guc::split_identifier_string(&n, b'.', cat.encoding()).unwrap_or_default();
             let v: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -232,7 +254,10 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
     };
     let pi = if has_user { 1 } else { 0 };
     let Some(obj) = object_oid(cx, kind, a[i].as_ref().unwrap(), parts[pi] == "name")? else {
-        return Ok(None);
+        // pg_tablespace_aclmask_ext: superusers pass before the lookup
+        return Ok(
+            (kind == Kind::Tablespace && cat.is_superuser(user)).then(|| Datum::from_bool(true))
+        );
     };
     i += 1;
     let privs = a[a.len() - 1].as_ref().map(text_of).unwrap_or_default();
@@ -310,6 +335,25 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
         Kind::Server => {
             let mode = parse(&privs, USAGE_ONLY)?;
             cat.object_aclcheck(PG_FOREIGN_SERVER_RELID, obj, user, mode)
+        }
+        // pg_tablespace_aclmask
+        Kind::Tablespace => {
+            let mode = parse(&privs, TABLESPACE)?;
+            match cat.tablespace_by_oid(cx.env()?.xact, obj)? {
+                None => return Ok(None),
+                Some(t) => {
+                    cat.is_superuser(user) || {
+                        let acl = (cat.acl(PG_TABLESPACE_RELID, obj, 0).cloned())
+                            .unwrap_or_else(|| acl_default(AclKind::Tablespace, t.spcowner));
+                        cat.aclmask(&acl, user, t.spcowner, mode, MaskHow::Any) != 0
+                    }
+                }
+            }
+        }
+        // pg_parameter_aclmask: superusers only, no pg_parameter_acl yet
+        Kind::Parameter => {
+            parse(&privs, PARAMETER)?;
+            cat.is_superuser(user)
         }
     };
     Ok(Some(Datum::from_bool(ok)))
@@ -590,6 +634,15 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "has_server_privilege_id_id" => has!(Kind::Server, "id_id"),
         "has_server_privilege_name" => has!(Kind::Server, "name"),
         "has_server_privilege_id" => has!(Kind::Server, "id"),
+        "has_tablespace_privilege_name_name" => has!(Kind::Tablespace, "name_name"),
+        "has_tablespace_privilege_name_id" => has!(Kind::Tablespace, "name_id"),
+        "has_tablespace_privilege_id_name" => has!(Kind::Tablespace, "id_name"),
+        "has_tablespace_privilege_id_id" => has!(Kind::Tablespace, "id_id"),
+        "has_tablespace_privilege_name" => has!(Kind::Tablespace, "name"),
+        "has_tablespace_privilege_id" => has!(Kind::Tablespace, "id"),
+        "has_parameter_privilege_name_name" => has!(Kind::Parameter, "name_name"),
+        "has_parameter_privilege_id_name" => has!(Kind::Parameter, "id_name"),
+        "has_parameter_privilege_name" => has!(Kind::Parameter, "name"),
         "has_type_privilege_name_name" => has!(Kind::Type, "name_name"),
         "has_type_privilege_name_id" => has!(Kind::Type, "name_id"),
         "has_type_privilege_id_name" => has!(Kind::Type, "id_name"),
