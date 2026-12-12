@@ -455,7 +455,9 @@ fn mark_query(
                         CmdType::Select => ACL_SELECT,
                         CmdType::Merge => merge_perms(q),
                     }
-                } else if q.locked.contains(&(i + 1)) {
+                } else if q.locked.contains(&(i + 1))
+                    || q.row_marks.iter().any(|m| m.rti == i + 1)
+                {
                     // ACL_SELECT_FOR_UPDATE
                     ACL_SELECT | ACL_UPDATE
                 } else {

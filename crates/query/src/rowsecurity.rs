@@ -228,7 +228,11 @@ pub(crate) fn row_marks(
                 .collect()
         };
         for (i, rte) in order {
-            if !from.contains(&(i + 1)) || !matches!(rte.kind, RteKind::Relation { .. }) {
+            // (a subquery's mark is for ruleutils and the rewriter: the
+            // planner ignores it, its relations got pushed-down ones)
+            if !from.contains(&(i + 1))
+                || !matches!(rte.kind, RteKind::Relation { .. } | RteKind::Subquery(_))
+            {
                 continue;
             }
             match out.iter_mut().find(|m| m.rti == i + 1) {
@@ -242,6 +246,7 @@ pub(crate) fn row_marks(
                     rti: i + 1,
                     strength: l.strength,
                     wait: l.wait_policy,
+                    pushed: false,
                 }),
             }
         }

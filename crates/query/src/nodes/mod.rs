@@ -1909,6 +1909,9 @@ pub struct RowMark {
     pub rti: usize,
     pub strength: parser::ast::LockClauseStrength,
     pub wait: parser::ast::LockWaitPolicy,
+    /// `pushedDown`: from a FOR UPDATE of the enclosing query (not printed
+    /// back by ruleutils).
+    pub pushed: bool,
 }
 
 /// A LockRows plan's row mark (`PlanRowMark` + `ExecAuxRowMark`): the

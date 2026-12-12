@@ -2370,6 +2370,8 @@ struct Solver<'s, 'a> {
     /// Each join relation's first pair of input relations
     /// ([`super::JoinOrder`]).
     pairs: &'s RefCell<Vec<(BTreeSet<usize>, BTreeSet<usize>)>>,
+    /// The level's range table length.
+    nrtable: usize,
     /// The join clauses of the problem being joined (for parameterized
     /// paths).
     /// `None`: no parameterized join paths here.
@@ -5149,7 +5151,8 @@ impl<'a> Solver<'_, 'a> {
                     jt,
                     restrict,
                     (rows, widths.0 + widths.1),
-                    jrels.len(),
+                    // (this join relation isn't among `pairs`)
+                    self.nrtable + self.pairs.borrow().len() + 1,
                 );
                 made.map(|(fr, paths)| {
                     for path in paths {
@@ -6211,7 +6214,7 @@ impl<'a> Solver<'_, 'a> {
             jointype,
             restrict,
             (rels[j].rows, width),
-            j,
+            self.nrtable + self.pairs.borrow().len(),
         ) else {
             return;
         };
@@ -6268,7 +6271,8 @@ impl<'a> Solver<'_, 'a> {
         jointype: JoinType,
         restrict: Vec<(usize, bool)>,
         (rows, width): (f64, i32),
-        j: usize,
+        // stock: list_length(rtable) + list_length(join_rel_list)
+        index: usize,
     ) -> Option<(FdwRel, Vec<Path>)> {
         // (a unique-ified side's join: stock passes JOIN_UNIQUE_INNER /
         // OUTER, which postgres_fdw's foreign_join_ok refuses)
@@ -6331,7 +6335,7 @@ impl<'a> Solver<'_, 'a> {
             rows,
             width,
             phv_inside: (self.phvs.iter()).any(|p| p.3.is_subset(jrels) && p.3 != *jrels),
-            index: jrels.last().copied().unwrap_or(0) + j,
+            index,
             lvl: LVL,
             target: &|s| self.fdw_target(s),
         };
@@ -8404,6 +8408,7 @@ impl Planner<'_, '_> {
                     top_fdw: RefCell::default(),
                     lat_quals: &lat_quals,
                     pairs: &pairs,
+                    nrtable: q.rtable.len(),
                     joininfo: RefCell::default(),
                     ec_made: &ec_made,
                     sel_cache: RefCell::default(),

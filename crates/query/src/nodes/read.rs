@@ -1785,12 +1785,13 @@ impl Reader<'_> {
             2 => W::Error,
             _ => W::Block,
         };
-        self.boolean("pushedDown")?;
+        let pushed = self.boolean("pushedDown")?;
         self.expect("}")?;
         Ok(RowMark {
             rti,
             strength,
             wait,
+            pushed,
         })
     }
 

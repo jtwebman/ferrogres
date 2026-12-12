@@ -218,6 +218,7 @@ impl JumbleState {
             j.u32(m.rti as u32);
             j.dbg(&m.strength);
             j.dbg(&m.wait);
+            j.bool(m.pushed);
         });
         self.opt(q.set_operations.as_deref(), |j, s| j.setop(s));
     }

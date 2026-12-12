@@ -1668,8 +1668,9 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         };
         let _ = write!(
             s,
-            "{{ROWMARKCLAUSE :rti {} :strength {strength} :waitPolicy {wait} :pushedDown false}}",
-            m.rti
+            "{{ROWMARKCLAUSE :rti {} :strength {strength} :waitPolicy {wait} :pushedDown {}}}",
+            m.rti,
+            if m.pushed { "true" } else { "false" }
         );
     });
     s.push_str(" :setOperations ");
