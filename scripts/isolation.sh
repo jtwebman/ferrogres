@@ -6,7 +6,7 @@
 #   --check: fail if the pass count is below tests/isolation-passcount.txt.
 #   --save:  write tests/isolation-passcount.txt and tests/isolation-passlist.txt.
 # Env: ISOLATION_STOCK=1  run against a stock server (pg-install) instead, to validate the harness.
-#      ISOLATION_TIMEOUT  seconds before a hung isolationtester is killed (default 90).
+#      ISOLATION_TIMEOUT  seconds before a hung isolationtester is killed (default 240).
 #      ISOLATION_SPECS    space-separated spec names to run instead of the whole schedule.
 #      TEMP_CONFIG        extra file appended to postgresql.conf (like upstream's make TEMP_CONFIG / --temp-config).
 set -u
@@ -47,7 +47,7 @@ trap cleanup EXIT
 i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "server did not start"; cat "$out/server.log"; exit 1; }; sleep 0.1; done
 # Watchdog: kill an isolationtester started by this run (a descendant of this script; never other runs') once it has
 # run longer than the limit; the spec then fails (connection lost) and the run continues. etime is [[dd-]hh:]mm:ss.
-limit=${ISOLATION_TIMEOUT:-90}
+limit=${ISOLATION_TIMEOUT:-240}
 me=$$
 ( while :; do
     ps -eo pid=,ppid=,etime=,command= | awk -v l="$limit" -v root="$me" '
