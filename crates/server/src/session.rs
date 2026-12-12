@@ -1342,7 +1342,10 @@ fn wait_for_message<S: Read + Write>(
             }
             None => -1,
         };
+        // (each round: a notify sent below ends it)
+        let w = sess.wait.start(storage::wait_event::CLIENT_READ);
         let (msg, woken) = crate::signals::wait_readable(c.fd, rx, ms)?;
+        drop(w);
         if woken {
             let mut b = [0; 64];
             while matches!(c.wake_rx.as_ref().map(|mut r| r.read(&mut b)), Some(Ok(n)) if n > 0) {}
@@ -1498,10 +1501,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             send_ready = false;
         }
         c.log.with(|x| x.query = None);
-        let w = sess.wait.start(storage::wait_event::CLIENT_READ);
-        let e = wait_for_message(c, sess, idle.take())?;
-        drop(w);
-        if let Some(e) = e {
+        if let Some(e) = wait_for_message(c, sess, idle.take())? {
             return c.report(&e);
         }
         // The type byte decides whether an error starts skip-till-Sync.

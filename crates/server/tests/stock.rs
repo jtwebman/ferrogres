@@ -14819,6 +14819,95 @@ fn psql_bg(s: &Server, args: &[&str]) -> std::thread::JoinHandle<String> {
     })
 }
 
+/// P9-35: pg_stat_activity's wait_event_type / wait_event (and
+/// pg_stat_get_backend_wait_event*) like stock's: a session blocked on a
+/// row lock (Lock/transactionid), on LOCK TABLE (Lock/relation), on an
+/// advisory lock, in pg_sleep (Timeout/PgSleep), idle in transaction
+/// (Client/ClientRead), a commit waiting for a synchronous standby
+/// (IPC/SyncRep), and the checkpointer, walwriter and autovacuum
+/// launcher idle in their main loops.
+#[test]
+fn wait_events_activity() {
+    let Some(bin) = bindir() else {
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let mut outs = Vec::new();
+    for s in [&stock, &ours] {
+        s.psql(&[
+            "-c",
+            "create table t (a int); insert into t values (1); create table l ()",
+        ]);
+        let mut h = difftest::Session::connect(config(s)).unwrap();
+        for q in [
+            "begin",
+            "update t set a = 2",
+            "lock table l",
+            "select pg_advisory_xact_lock(7)",
+        ] {
+            h.run(q, None, false, false);
+        }
+        let bg = [
+            "update t set a = 3",
+            "select * from l",
+            "select pg_advisory_xact_lock(7)",
+            "select pg_sleep(60)",
+        ]
+        .map(|q| psql_bg(s, &["-c", q]));
+        let q = "select count(*) from pg_stat_activity \
+                 where backend_type = 'client backend' and wait_event is not null";
+        poll_until(s, q, "5\n");
+        let mut out = s.psql(&[
+            "-c",
+            "select query, state, wait_event_type, wait_event from pg_stat_activity \
+             where backend_type = 'client backend' and pid <> pg_backend_pid() order by query, state",
+            "-c",
+            "select pg_stat_get_backend_wait_event_type(id), pg_stat_get_backend_wait_event(id) \
+             from pg_stat_get_backend_idset() id, pg_stat_activity a \
+             where a.pid = pg_stat_get_backend_pid(id) and a.query = 'select * from l'",
+        ]);
+        poll_until(
+            s,
+            "select string_agg(backend_type || ':' || wait_event_type || '/' || wait_event, ',' \
+             order by backend_type) from pg_stat_activity \
+             where backend_type in ('checkpointer', 'walwriter', 'autovacuum launcher')",
+            "autovacuum launcher:Activity/AutovacuumMain,checkpointer:Activity/CheckpointerMain,\
+             walwriter:Activity/WalWriterMain\n",
+        );
+        h.run("rollback", None, false, false);
+        s.psql(&[
+            "-c",
+            "select pg_cancel_backend(pid) from pg_stat_activity where query = 'select pg_sleep(60)'",
+        ]);
+        for b in bg {
+            b.join().unwrap();
+        }
+        // a commit waiting for a synchronous standby that isn't there
+        s.psql(&[
+            "-c",
+            "alter system set synchronous_standby_names = 'nobody'",
+            "-c",
+            "select pg_reload_conf()",
+        ]);
+        let w = psql_bg(s, &["-c", "insert into t values (4)"]);
+        poll_until(
+            s,
+            "select wait_event_type || '/' || wait_event from pg_stat_activity \
+             where query = 'insert into t values (4)'",
+            "IPC/SyncRep\n",
+        );
+        s.psql(&[
+            "-c",
+            "alter system reset synchronous_standby_names",
+            "-c",
+            "select pg_reload_conf()",
+        ]);
+        out += &w.join().unwrap();
+        outs.push(out);
+    }
+    assert_eq!(outs[1], outs[0]);
+}
+
 /// P9-33: with the synchronous standby away, a DDL commit waits before
 /// anyone else sees it, like stock: session B still runs queries and its
 /// own DDL (which waits for the standby too, not for A), and sees neither

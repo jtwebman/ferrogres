@@ -110,8 +110,10 @@ events! {
     WAIT_FOR_WAL_REPLAY = "IPC" "WaitForWalReplay";
     WAIT_FOR_WAL_FLUSH = "IPC" "WaitForWalFlush";
     WAIT_FOR_WAL_WRITE = "IPC" "WaitForWalWrite";
+    WAL_RECEIVER_WAIT_START = "IPC" "WalReceiverWaitStart";
     SAFE_SNAPSHOT = "IPC" "SafeSnapshot";
     PG_SLEEP = "Timeout" "PgSleep";
+    COMMIT_DELAY = "Timeout" "CommitDelay";
     VACUUM_DELAY = "Timeout" "VacuumDelay";
     RECOVERY_APPLY_DELAY = "Timeout" "RecoveryApplyDelay";
     DATA_FILE_READ = "IO" "DataFileRead";

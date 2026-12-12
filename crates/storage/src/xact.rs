@@ -316,9 +316,13 @@ impl Cluster {
         let Some((true, wait)) = commit else {
             return Ok(end);
         };
+        use crate::wait_event as we;
         if wait.delay_us > 0 && self.transam.lock().running.len() > wait.siblings as usize {
+            let _w = self.io.wait.start(we::COMMIT_DELAY);
             std::thread::sleep(std::time::Duration::from_micros(wait.delay_us as u64));
         }
+        // ponytail: the write and the fsync both show as WalSync
+        let _w = self.io.wait.start(we::WAL_SYNC);
         self.buffers
             .with_wal(false, |w, smgr| w.flush_to(smgr, end))?;
         Ok(end)

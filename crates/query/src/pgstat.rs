@@ -550,6 +550,12 @@ impl StatsHub {
         f(self.backends.lock().unwrap().entry(pid).or_default());
     }
 
+    /// Process `pid`'s wait event slot, for a process without a session
+    /// cluster handle (an auxiliary process's `my_wait_event_info`).
+    pub fn wait_slot(&self, pid: i32) -> storage::wait_event::WaitSlot {
+        (self.backends.lock().unwrap().entry(pid).or_default().wait).clone()
+    }
+
     /// The session ended (`pgstat_beshutdown_hook`).
     pub fn remove_backend(&self, pid: i32) {
         self.backends.lock().unwrap().remove(&pid);

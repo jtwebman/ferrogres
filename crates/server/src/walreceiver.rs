@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use storage::Cluster;
 use storage::standby::{self, Hooks, NeedWal, Outcome, WalRcvStatus};
+use storage::wait_event::{self, WaitSlot};
 use storage::xlog::{self, Lsn};
 
 fn hi(l: Lsn) -> u32 {
@@ -152,6 +153,7 @@ pub fn startup(shared: Arc<Shared>) {
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "startup");
     let mut hooks = Startup {
+        wait: shared.stats.wait_slot(pid),
         shared: shared.clone(),
         last_stream: None,
         rescanned: false,
@@ -237,6 +239,8 @@ struct Startup {
     restore_failed: Option<(String, Instant)>,
     /// For timestamps in messages.
     dt: types::DateTimeConfig,
+    /// Its wait event.
+    wait: WaitSlot,
 }
 
 impl Startup {
@@ -344,6 +348,7 @@ impl Hooks for Startup {
                 return waited;
             }
             waited = true;
+            let _w = self.wait.start(wait_event::RECOVERY_APPLY_DELAY);
             rec.wait(Duration::from_millis(left_ms.min(1000) as u64));
         }
     }
@@ -434,7 +439,9 @@ impl Hooks for Startup {
             drop(g);
             // new WAL may be there now: the caller reads again
             let before = rec.received.load(Ordering::SeqCst);
+            let w = self.wait.start(wait_event::RECOVERY_WAL_STREAM);
             rec.wait(Duration::from_millis(500));
+            drop(w);
             let streaming =
                 (rec.walrcv.lock().unwrap().as_ref()).is_some_and(|w| w.status != "waiting");
             if rec.received.load(Ordering::SeqCst) != before || streaming {
@@ -526,6 +533,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
     let rec = &c.recovery;
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "walreceiver");
+    let wait = shared.stats.wait_slot(pid);
     let g = shared.guc();
     let conninfo = g.str("primary_conninfo").to_string();
     let mut slot = g.str("primary_slot_name").to_string();
@@ -716,7 +724,15 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                 if rec.received_tli.swap(tli, Ordering::SeqCst) != tli {
                     rec.received.store(start, Ordering::SeqCst);
                 }
-                if !stream(shared, &mut conn, start, tli, archive_mode, &started_with) {
+                if !stream(
+                    shared,
+                    &wait,
+                    &mut conn,
+                    start,
+                    tli,
+                    archive_mode,
+                    &started_with,
+                ) {
                     return;
                 }
             }
@@ -752,6 +768,7 @@ fn walreceiver(shared: &Shared, start: Lsn, tli: u32) {
                 (start, tli) = r;
                 break;
             }
+            let _w = wait.start(wait_event::WAL_RECEIVER_WAIT_START);
             rec.wait_progress(Duration::from_millis(100), || restart().is_some());
         }
     }
@@ -818,6 +835,7 @@ fn fetch_history(
 /// then `libpqrcv_endstreaming`); `false`: stop (logged if an error).
 fn stream(
     shared: &Shared,
+    wait: &WaitSlot,
     conn: &mut pgclient::Conn,
     start: Lsn,
     tli: u32,
@@ -882,7 +900,10 @@ fn stream(
                 return false;
             }
         }
-        if !conn.wait(Duration::from_millis(100)) {
+        let w = wait.start(wait_event::WAL_RECEIVER_MAIN);
+        let ok = conn.wait(Duration::from_millis(100));
+        drop(w);
+        if !ok {
             break Some(conn.error_message().trim_end().to_string());
         }
         if let Some(e) = conn.take_error() {

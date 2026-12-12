@@ -329,6 +329,7 @@ fn apply_worker(shared: &Arc<Shared>, pid: i32, db: Oid, dbname: &str, subid: Oi
         b.backend_start = now;
         b.proc_number = proc;
         b.state = "active";
+        b.wait = sess.wait.clone();
     });
     let c = shared.cluster();
     let w = RepWorker {
@@ -576,7 +577,10 @@ impl Apply<'_> {
                 self.sync_tables()?;
                 self.mark_ready()?;
             }
-            if !conn.wait(Duration::from_millis(100)) {
+            let w = (self.sess.wait).start(storage::wait_event::LOGICAL_APPLY_MAIN);
+            let ok = conn.wait(Duration::from_millis(100));
+            drop(w);
+            if !ok {
                 return Err(conn_lost(&conn));
             }
             if let Some(e) = conn.take_error() {

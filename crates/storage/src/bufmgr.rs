@@ -884,7 +884,10 @@ impl Shared {
                 && a.compare_exchange(s, s + REFCOUNT_ONE, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
             {
-                match self.evict(smgr, b)? {
+                let w = io.wait.start(crate::wait_event::DATA_FILE_WRITE);
+                let ev = self.evict(smgr, b)?;
+                drop(w);
+                match ev {
                     Some(Some(w)) => {
                         let c = &mut lk(&self.counters).ctx[ctx];
                         c.writes += w as u64;
@@ -901,7 +904,10 @@ impl Shared {
             let Some(i) = self.sweep() else {
                 return Ok(None);
             };
-            let Some(ev) = self.evict(smgr, i)? else {
+            let w = io.wait.start(crate::wait_event::DATA_FILE_WRITE);
+            let ev = self.evict(smgr, i)?;
+            drop(w);
+            let Some(ev) = ev else {
                 continue;
             };
             let mut cn = lk(&self.counters);
@@ -1004,7 +1010,10 @@ impl Shared {
         }
         io.count_usage(|u| u.reads += 1);
         let (rel, fork, blk) = tag;
-        if let Err(e) = smgr.read_block(&rel, fork, blk, &mut page) {
+        let w = io.wait.start(crate::wait_event::DATA_FILE_READ);
+        let r = smgr.read_block(&rel, fork, blk, &mut page);
+        drop(w);
+        if let Err(e) = r {
             match idx {
                 Some(v) => self.put_back_invalid(v, tag, page),
                 None => self.forget_frameless(&tag),
@@ -1713,7 +1722,9 @@ impl Pool {
             if hit {
                 return Ok(());
             }
+            let w = self.io.wait.start(crate::wait_event::DATA_FILE_READ);
             smgr.read_block(&rel, fork, blk, buf)?;
+            drop(w);
             return match page::verify(&buf[..], blk, checksums) {
                 Ok(()) => Ok(()),
                 Err(_) => Err(invalid_page(&rel, fork, blk)),
