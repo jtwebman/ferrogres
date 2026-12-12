@@ -543,14 +543,14 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     // ExplainPrintPlan: the query id (compute_query_id = on only; `auto`
     // needs a module that asks for it and `regress` hides it).
     if opts.verbose
+        && prepared.query_id != 0
         && ctx
             .guc
             .guc()
             .show_opt("compute_query_id")
-            .is_some_and(|v| v == "on")
+            .is_none_or(|v| v != "regress")
     {
-        let id = crate::query_id(sql);
-        ex.out.integer("Query Identifier", None, id);
+        ex.out.integer("Query Identifier", None, prepared.query_id);
     }
     // Planning: buffer and/or memory usage
     let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks);

@@ -76,6 +76,8 @@ fn array_of(row: RowExpr) -> Expr {
         elements: vec![Expr::Row(row)],
         multidims: false,
         location: Loc(-1),
+        list_start: Loc(-1),
+        list_end: Loc(-1),
     })
 }
 

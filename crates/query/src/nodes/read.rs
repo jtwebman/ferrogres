@@ -773,11 +773,15 @@ impl<'a> Reader<'a> {
                     elements: self.list_field("elements", Reader::expr)?,
                     multidims: self.boolean("multidims")?,
                     location: Loc(-1),
+                    list_start: Loc(-1),
+                    list_end: Loc(-1),
                 };
                 self.int("list_start")?;
                 self.int("list_end")?;
                 Expr::Array(ArrayExpr {
                     location: self.location()?,
+                    list_start: Loc(-1),
+                    list_end: Loc(-1),
                     ..a
                 })
             }

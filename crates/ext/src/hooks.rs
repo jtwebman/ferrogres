@@ -40,6 +40,12 @@ pub struct Hooks {
     pub planner: Vec<&'static dyn PlannerHook>,
     pub xact: Vec<&'static dyn XactHook>,
     pub password_check: Vec<&'static dyn PasswordCheckHook>,
+    /// `post_parse_analyze_hook`, `planner_hook` timing and
+    /// `ProcessUtility_hook`.
+    pub statement: Vec<&'static dyn StatementHook>,
+    /// `EnableQueryId`: query identifiers are computed under
+    /// `compute_query_id = auto` while the library is loaded.
+    pub query_id: bool,
     /// Libraries loaded first (`_PG_init`'s `load_external_function`).
     pub requires: Vec<&'static str>,
     /// Its type input functions raise ordinary errors (they don't use
@@ -80,6 +86,16 @@ impl Registry {
         self.hooks.xact.push(h);
     }
 
+    /// `post_parse_analyze_hook`, planning and `ProcessUtility_hook`.
+    pub fn statement_hook(&mut self, h: &'static dyn StatementHook) {
+        self.hooks.statement.push(h);
+    }
+
+    /// `EnableQueryId`.
+    pub fn enable_query_id(&mut self) {
+        self.hooks.query_id = true;
+    }
+
     /// `check_password_hook`.
     pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
         self.hooks.password_check.push(h);
@@ -101,6 +117,81 @@ impl Registry {
     /// rules); its value is [`ExplainState::option`].
     pub fn explain_option(&mut self, name: &'static str) {
         self.hooks.explain_options.push(name);
+    }
+}
+
+// --- statements ---
+
+/// A constant the query identifier ignored (`LocationLen`): its byte
+/// offset in the query string and length (-1: a duplicate or unknown); a
+/// squashed list of constants (`squashed`) spans the list's inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocationLen {
+    pub location: i32,
+    pub length: i32,
+    pub squashed: bool,
+    /// A `$n` parameter of the statement (`PARAM_EXTERN`).
+    pub extern_param: bool,
+}
+
+/// What query jumbling found (`JumbleState`): the ignored constants, in
+/// location order with their lengths (`ComputeConstantLengths` done).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JumbleState {
+    pub clocations: Vec<LocationLen>,
+    pub highest_extern_param_id: i32,
+}
+
+/// The kind of a utility statement, for hooks that treat some apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtilityKind {
+    Execute,
+    Prepare,
+    /// COPY, FETCH, CREATE TABLE AS, REFRESH MATERIALIZED VIEW, SELECT
+    /// INTO: its row count is the rows processed.
+    Rows,
+    Other,
+}
+
+/// A statement as the statement hooks see it (`Query`/`PlannedStmt`'s
+/// `queryId`, `stmt_location`, `stmt_len` with the source text).
+#[derive(Clone, Copy, Debug)]
+pub struct Statement<'a> {
+    pub query_string: &'a str,
+    /// -1: unknown (the whole string).
+    pub stmt_location: i32,
+    /// 0: to the end of the string.
+    pub stmt_len: i32,
+    /// 0: not computed.
+    pub query_id: i64,
+    /// 0 for a top-level statement; statements run inside a utility
+    /// statement or a function nest deeper.
+    pub nesting_level: u32,
+    /// `None`: an optimizable statement.
+    pub utility: Option<UtilityKind>,
+}
+
+/// Statement hooks; each defaults to doing nothing.
+pub trait StatementHook: Send + Sync {
+    /// `post_parse_analyze_hook`: after parse analysis (`jumble`: when
+    /// query identifiers are computed).
+    fn post_parse_analyze(
+        &self,
+        _cx: &dyn Cx,
+        _s: &Statement,
+        _jumble: Option<&JumbleState>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// `planner_hook` around `standard_planner`: it took `elapsed`.
+    fn planned(&self, _cx: &dyn Cx, _s: &Statement, _elapsed: Duration) -> Result<()> {
+        Ok(())
+    }
+    /// `ProcessUtility_hook` around `standard_ProcessUtility`: utility
+    /// statement `s` ran in `elapsed`, processing `rows` (see
+    /// [`UtilityKind::Rows`]). Not called when it failed.
+    fn utility(&self, _cx: &dyn Cx, _s: &Statement, _elapsed: Duration, _rows: u64) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -689,6 +780,23 @@ pub trait QueryDesc {
     /// Time from `ExecutorStart` to `ExecutorEnd` (`query_instr->total`;
     /// zero before the end).
     fn total_time(&self) -> Duration;
+    /// `plannedstmt->queryId` (0: not computed).
+    fn query_id(&self) -> i64 {
+        0
+    }
+    /// `plannedstmt->stmt_location`, `stmt_len` in [`QueryDesc::source_text`].
+    fn stmt_location(&self) -> (i32, i32) {
+        (-1, 0)
+    }
+    /// `es_total_processed` (after the end).
+    fn rows_processed(&self) -> u64 {
+        0
+    }
+    /// The plan came from a prepared statement's cache
+    /// (`PlannedStmtOrigin`): `Some(true)` generic, `Some(false)` custom.
+    fn cached_plan(&self) -> Option<bool> {
+        None
+    }
     /// A new `ExplainState` for the statement's plan with `opts`.
     fn explain(&self, opts: &ExplainOptions) -> Box<dyn ExplainPrint + '_>;
 }

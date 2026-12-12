@@ -1450,6 +1450,10 @@ pub trait Cx {
     fn database_name(&self) -> String {
         String::new()
     }
+    /// `MyDatabaseId`.
+    fn database_oid(&self) -> Oid {
+        0
+    }
     /// `MyProcPid`.
     fn backend_pid(&self) -> i32 {
         0

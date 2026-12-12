@@ -940,6 +940,8 @@ impl ParseState<'_> {
                     elements,
                     multidims: false,
                     location: Loc(-1),
+                    list_start: Loc(a.rexpr_list_start),
+                    list_end: Loc(a.rexpr_list_end),
                 });
                 result = Some(self.cx.make_scalar_array_op(
                     &a.name,
@@ -1089,6 +1091,8 @@ impl ParseState<'_> {
             elements: out,
             multidims,
             location: Loc(a.location),
+            list_start: Loc(a.list_start),
+            list_end: Loc(a.list_end),
         }))
     }
 

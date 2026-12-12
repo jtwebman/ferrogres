@@ -955,9 +955,9 @@ impl Session {
                     self.notices.truncate(queued);
                 }
             } else if let Stmt::Copy(c) = &raw.stmt {
-                self.copy_stmt(sql, c, out, io)?
+                self.utility_hooked(sql, raw, |s| s.copy_stmt(sql, c, out, io))?
             } else {
-                match self.execute(sql, &raw.stmt) {
+                match self.utility_hooked(sql, raw, |s| s.execute(sql, &raw.stmt)) {
                     Ok(d) => d,
                     Err(e) => {
                         // FETCH's receiver starts up (RowDescription) before the
@@ -1607,6 +1607,97 @@ impl Session {
         };
         self.notices.extend(r.notices);
         Ok(Done::tag(&r.tag))
+    }
+
+    /// Runs utility statement `raw` with `run` (`ProcessUtility`), with the
+    /// loaded libraries' statement hooks around it (`ProcessUtility_hook`:
+    /// its query identifier, time and rows) and the nesting level raised
+    /// for what it runs (not for EXECUTE and PREPARE, as
+    /// pg_stat_statements counts their statements as top level).
+    fn utility_hooked(
+        &mut self,
+        sql: &str,
+        raw: &RawStmt,
+        run: impl FnOnce(&mut Self) -> Result<Done, PgError>,
+    ) -> Result<Done, PgError> {
+        let hooks = query::modules::statement_hooks(&self.shared.libraries, &self.guc);
+        let kind = query::modules::utility_kind(&raw.stmt);
+        let bump = !matches!(
+            kind,
+            ext::hooks::UtilityKind::Execute | ext::hooks::UtilityKind::Prepare
+        );
+        let jumble = if query::modules::query_id_enabled(&self.shared.libraries, &self.guc) {
+            let analyzed = matches!(
+                raw.stmt,
+                Stmt::Explain(_) | Stmt::DeclareCursor(_) | Stmt::CreateTableAs(_)
+            ) && !self.xact.is_aborted();
+            Some(if analyzed {
+                self.with_query_ctx(|ctx| {
+                    Ok(query::modules::utility_jumble(
+                        Some(ctx),
+                        sql,
+                        &raw.stmt,
+                        raw.stmt_location,
+                    ))
+                })?
+            } else {
+                query::modules::utility_jumble(None, sql, &raw.stmt, raw.stmt_location)
+            })
+        } else {
+            None
+        };
+        let level = self.query.nest_level.get();
+        if level == 0 {
+            self.query
+                .query_id
+                .set(jumble.as_ref().map_or(0, |(id, _)| *id));
+        }
+        let info = ext::hooks::Statement {
+            query_string: sql,
+            stmt_location: raw.stmt_location,
+            stmt_len: raw.stmt_len,
+            query_id: jumble.as_ref().map_or(0, |(id, _)| *id),
+            nesting_level: level,
+            utility: Some(kind),
+        };
+        if !hooks.is_empty() {
+            let cx = self.session_cx();
+            for h in &hooks {
+                ext::host::host_result(h.post_parse_analyze(
+                    &cx,
+                    &info,
+                    jumble.as_ref().map(|(_, j)| j),
+                ))?;
+            }
+        }
+        let start = std::time::Instant::now();
+        if bump {
+            self.query.nest_level.set(level + 1);
+        }
+        let r = run(self);
+        self.query.nest_level.set(level);
+        let d = r?;
+        if !hooks.is_empty() {
+            let rows = match kind {
+                ext::hooks::UtilityKind::Rows => (d.tag.rsplit(' ').next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            let cx = self.session_cx();
+            query::modules::utility_done(&cx, &hooks, &info, start.elapsed(), rows)?;
+        }
+        Ok(d)
+    }
+
+    /// A context for hooks between statements ([`query::modules::SessionCx`]).
+    fn session_cx(&self) -> query::modules::SessionCx<'_> {
+        query::modules::SessionCx {
+            session: &self.query,
+            guc: &self.guc,
+            role: (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid),
+            database: self.catalog.db.oid,
+        }
     }
 
     /// Runs one utility statement (`ProcessUtility` for the ones we have).

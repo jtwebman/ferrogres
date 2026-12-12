@@ -794,6 +794,8 @@ fn values_to_any(cat: &CatalogSnapshot, s: &SubLink) -> Option<Expr> {
         elements: exprs,
         multidims: false,
         location: Loc(-1),
+        list_start: Loc(-1),
+        list_end: Loc(-1),
     });
     super::fold_consts(cat, &mut arr);
     Some(Expr::ScalarArrayOp(ScalarArrayOpExpr {

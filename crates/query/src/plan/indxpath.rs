@@ -2221,6 +2221,8 @@ impl Rel<'_, '_> {
             elements: consts,
             multidims: false,
             location: Loc(-1),
+            list_start: Loc(-1),
+            list_end: Loc(-1),
         });
         super::fold_consts(self.cat, &mut arr);
         Some(Expr::ScalarArrayOp(ScalarArrayOpExpr {

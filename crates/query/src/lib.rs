@@ -137,6 +137,7 @@ mod partsupport;
 pub mod pgstat;
 mod pgstat_file;
 pub mod plan;
+pub mod queryjumble;
 mod policycmds;
 pub mod portalcmds;
 pub mod preparecmds;
@@ -289,53 +290,6 @@ pub type ExtShared = std::sync::Arc<
     >,
 >;
 
-/// The query identifier of statement `sql` (`queryId`, EXPLAIN VERBOSE's
-/// "Query Identifier").
-// ponytail: hash of the statement text (queryjumblefuncs.c ignores
-// constants and the EXPLAIN around it; this doesn't).
-pub(crate) fn query_id(sql: &str) -> i64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    statement_text(sql).hash(&mut h);
-    (h.finish() as i64) | 1
-}
-
-/// `sql` without a leading EXPLAIN and its options, trailing semicolons
-/// and whitespace differences, so EXPLAIN and plain runs share an ID.
-fn statement_text(sql: &str) -> String {
-    let mut s = sql.trim_start();
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("explain") {
-        s = s[7..].trim_start();
-        if let Some(r) = s.strip_prefix('(') {
-            s = r.split_once(')').map_or("", |(_, t)| t);
-        } else {
-            while let Some((w, t)) = s.split_once(char::is_whitespace) {
-                if !["analyze", "analyse", "verbose"]
-                    .iter()
-                    .any(|k| w.eq_ignore_ascii_case(k))
-                {
-                    break;
-                }
-                s = t.trim_start();
-            }
-        }
-    }
-    let words: Vec<&str> = s
-        .trim_end()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect();
-    words.join(" ")
-}
-
-#[test]
-fn statement_text_ignores_explain_and_spacing() {
-    let a = statement_text("EXPLAIN (VERBOSE, FORMAT TEXT) \nSELECT 1\n\tFROM t;\n");
-    assert_eq!(a, "SELECT 1 FROM t");
-    assert_eq!(statement_text("explain analyze verbose SELECT 1 FROM t"), a);
-    assert_eq!(statement_text("SELECT 1   FROM t;"), a);
-}
-
 /// What this crate keeps per session between statements; the session
 /// owns one and lends it to every [`QueryCtx`].
 #[derive(Default)]
@@ -382,6 +336,12 @@ pub struct Session {
     pub ext_shared: ExtShared,
     /// Planning a statement for EXPLAIN (the planner hooks' `es`).
     pub(crate) planning_explain: Cell<bool>,
+    /// The top-level statement's query identifier (0: none;
+    /// `pgstat_report_query_id`, pg_stat_activity.query_id).
+    pub query_id: Cell<i64>,
+    /// How deep statements run inside utility statements (the statement
+    /// hooks' `nesting_level`, pg_stat_statements' `nesting_level`).
+    pub nest_level: Cell<u32>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -948,6 +908,11 @@ pub struct Prepared {
     rls_env: Option<rowsecurity::RlsEnv>,
     /// The planner hooks' states (`pstmt->extension_state`).
     pub(crate) planner_state: modules::PlannerState,
+    /// `queryId` (0: not computed), the source text and the statement's
+    /// place in it (`stmt_location`, `stmt_len`).
+    pub query_id: i64,
+    pub(crate) source: std::rc::Rc<str>,
+    pub(crate) stmt_span: (i32, i32),
 }
 
 /// What rules made of a statement besides `query` (`QueryRewrite`'s
@@ -1125,6 +1090,30 @@ pub(crate) fn prepare_full(
         opened: Default::default(),
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    // parse_analyze: JumbleQuery, then post_parse_analyze_hook
+    let (query_id, jumble) = {
+        let g = ctx.guc.guc();
+        match modules::query_id_enabled(&ctx.catalog.rows.libraries, &g) {
+            true => {
+                let (id, j) = queryjumble::jumble_query(&query);
+                (id, Some(j))
+            }
+            false => (0, None),
+        }
+    };
+    let nest = ctx.session.nest_level.get();
+    if nest == 0 && query_id != 0 {
+        ctx.session.query_id.set(query_id);
+    }
+    let stmt_info = ext::hooks::Statement {
+        query_string: sql,
+        stmt_location: stmt.stmt_location,
+        stmt_len: stmt.stmt_len,
+        query_id,
+        nesting_level: nest,
+        utility: None,
+    };
+    modules::post_parse_analyze(ctx, &stmt_info, jumble.as_ref())?;
     // enum_in runs at parse time upstream, so an unsafe new value in a
     // literal is reported with a cursor position.
     if !ctx.session.enum_state().2.is_empty() {
@@ -1173,7 +1162,8 @@ pub(crate) fn prepare_full(
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact)?;
     env.inh_pins = ctx.xact.inh_pins();
-    env.planner_hooks = modules::planner_setup(ctx)?;
+    env.planner_hooks = modules::planner_setup(ctx, query_id)?;
+    let plan_start = std::time::Instant::now();
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
@@ -1252,6 +1242,9 @@ pub(crate) fn prepare_full(
             plan_one(analyze::empty_query(CmdType::Select))?
         }
     };
+    if query_id != 0 {
+        modules::planned(ctx, &stmt_info, plan_start.elapsed())?;
+    }
     let none = rules.skip_main.is_some();
     // the rows of a rule's SELECT (or RETURNING) go to the client too
     let rule_tl = || {
@@ -1310,6 +1303,9 @@ pub(crate) fn prepare_full(
         rules,
         rls_env: rls_used.then_some(rls),
         planner_state: env.planner_hooks.clone(),
+        query_id,
+        source: sql.into(),
+        stmt_span: (stmt.stmt_location, stmt.stmt_len),
     })
 }
 
@@ -1611,7 +1607,7 @@ fn execute_params_ex(
         })?;
         pending.extend(cx.notices.take());
         if let Some(w) = watch {
-            modules::executor_end(ctx, p, ext, w, cx.instr.take())?;
+            modules::executor_end(ctx, p, ext, w, cx.instr.take(), count as u64)?;
         }
     }
     if p.query.command_type != CmdType::Select && p.query.returning_list.is_empty() {
