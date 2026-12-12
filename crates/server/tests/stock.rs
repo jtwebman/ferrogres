@@ -14332,6 +14332,53 @@ fn logical_replication_our_subscriber() {
     assert!(want == got, "our publisher: {}", first_diff(&want, &got));
 }
 
+/// P9-37: rows committed after the subscription's slot but before the
+/// table's sync point come with the copy, and the stream skips them; the
+/// apply worker's restart once every table is READY (to enable two_phase)
+/// must not apply them again (it did: duplicate key, TAP 022's race).
+#[test]
+fn logical_replication_skipped_then_ready() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (p, s) = logical_pair(&bin, false, false);
+    p.psql(&[
+        "-c",
+        "create table t (a int primary key)",
+        "-c",
+        "create publication p for table t",
+    ]);
+    s.psql(&[
+        "-c",
+        "create table t (a int primary key)",
+        "-c",
+        &format!(
+            "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p with (two_phase = on, enabled = false)",
+            p.dir.display(),
+            p.port
+        ),
+    ]);
+    p.psql(&["-c", "insert into t select generate_series(1, 10)"]);
+    s.psql(&["-c", "alter subscription s enable"]);
+    poll_until(
+        &s,
+        "select count(*) from pg_subscription where subtwophasestate <> 'e'",
+        "0\n",
+    );
+    // the restart point is past the skipped rows (the race itself is rare)
+    let past = s.psql(&[
+        "-At",
+        "-c",
+        "select bool_and(o.remote_lsn >= r.srsublsn) from pg_subscription_rel r join pg_subscription u on u.oid = r.srsubid join pg_replication_origin_status o on o.external_id = 'pg_' || u.oid",
+    ]);
+    assert_eq!(past, "t\n");
+    p.psql(&["-c", "insert into t values (11)"]);
+    poll_until(&s, "select count(*), sum(a) from t", "11|66\n");
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+    assert!(!log.contains("duplicate key"), "{log}");
+}
+
 /// Streaming of big in-progress transactions from `publ` to `sub`
 /// (publisher's logical_decoding_work_mem = 64kB, subscription with
 /// streaming = on): a streamed transaction that rolls back, one with

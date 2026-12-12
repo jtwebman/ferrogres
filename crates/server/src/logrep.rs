@@ -16,7 +16,7 @@
 //! COPY's snapshot and its consistent point `X`; the table goes to
 //! SYNCDONE (`s`) at `X`, the stream applies its changes from
 //! transactions committed at or after `X`, and it becomes READY (`r`)
-//! once the stream got past `X`.
+//! once the stream got past `X` (the origin moves there with it).
 //!
 //! Big transactions come streamed while in progress (`streaming = on`):
 //! each block's changes are spooled to a temporary file per transaction
@@ -985,14 +985,29 @@ impl Apply<'_> {
 
     /// `process_syncing_tables_for_apply`: SYNCDONE tables the stream
     /// passed are READY.
+    ///
+    /// The stream skipped such a table's transactions that committed
+    /// before its sync point (the copy has them) without a local commit,
+    /// so the origin may still be behind them: a restart from there (for
+    /// two_phase, a parameter change, an error) would apply them again to
+    /// the READY table. So the change to READY also moves the origin to
+    /// where the stream is, which is what the feedback reports as flushed:
+    /// every remote transaction committed before it was applied or
+    /// skipped (one still streaming commits later, and is sent whole).
     fn mark_ready(&mut self) -> R<()> {
         let pos = self.received.max(self.applied);
         let done: Vec<(Oid, u64)> = (self.states.iter())
             .filter(|(_, (s, lsn))| *s == b's' && *lsn <= pos)
             .map(|(r, (_, l))| (*r, *l))
             .collect();
+        let (subid, origin) = (self.sub.oid, self.origin);
         for (relid, lsn) in done {
-            self.set_state(relid, b'r', Some(lsn))?;
+            self.with_xact(|cat, x| {
+                x.set_origin((origin, pos, 0));
+                let n = cat.sub_rel_set(x, subid, relid, b'r', Some(lsn as i64))?;
+                Ok(((), Some(n)))
+            })?;
+            self.states.insert(relid, (b'r', lsn));
         }
         Ok(())
     }
