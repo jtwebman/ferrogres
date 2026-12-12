@@ -559,6 +559,12 @@ impl Guc {
     /// Index of a built-in or placeholder parameter, by case-insensitive
     /// name or obsolete alias.
     fn lookup(&self, name: &str) -> Option<usize> {
+        // exact spelling first: a plain byte compare, much cheaper than
+        // case folding (in debug builds); DEFS is sorted case-folded, so a
+        // miss here proves nothing
+        if let Ok(i) = DEFS.binary_search_by(|d| d.name.cmp(name)) {
+            return Some(i);
+        }
         if let Ok(i) = DEFS.binary_search_by(|d| name_cmp(d.name, name)) {
             return Some(i);
         }

@@ -466,8 +466,10 @@ impl Apply<'_> {
             self.plans.insert(key.clone(), ent);
         }
         let ent = self.plans[&key].clone();
+        // begin_replication_step / end_replication_step: a statement start
+        // and, after it, a CommandCounterIncrement
         self.sess.flags.cancel.store(false, Ordering::SeqCst);
-        self.sess.start_xact_command();
+        self.sess.xact.stmt_start = types::datetime::current_timestamp();
         let n = loop {
             let r = self.sess.with_query_ctx(|ctx| {
                 // a lock wait that took up changes to the table: plan again
@@ -490,12 +492,14 @@ impl Apply<'_> {
             }
         };
         let (n, notices) = n?;
-        self.sess.notices.extend(notices);
-        self.sess.finish_xact_command()?;
-        self.out.clear();
-        let r = self.sess.send_notices(&mut self.out);
-        self.out.clear();
-        r?;
+        self.sess.xact.command_counter_increment()?;
+        if !notices.is_empty() || !self.sess.query.notices.borrow().is_empty() {
+            self.sess.notices.extend(notices);
+            self.out.clear();
+            let r = self.sess.send_notices(&mut self.out);
+            self.out.clear();
+            r?;
+        }
         Ok(n)
     }
 
