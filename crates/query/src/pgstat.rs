@@ -1663,7 +1663,7 @@ mod tests {
         }
         assert_eq!(hub.dropped.lock().unwrap().keys.len(), 5001);
         a.report(&hub, true);
-        assert!(hub.store().tabs.get(&(1, 70_000)).is_none());
+        assert!(!hub.store().tabs.contains_key(&(1, 70_000)));
         // nobody holds counts now: this drop prunes them all
         hub.drop_rels(1, &[90_000]);
         assert!(hub.dropped.lock().unwrap().keys.is_empty());

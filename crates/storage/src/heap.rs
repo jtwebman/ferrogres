@@ -67,8 +67,13 @@ pub struct Attr {
 /// `SharedRecordTypmodRegistry` for parallel workers); this one is shared
 /// by the whole cluster, so a typmod stays valid whatever snapshot or
 /// session reads it. Entries are deduplicated and never removed.
-// ponytail: grows with the distinct row shapes ever blessed; per-session
-// registries if that ever matters.
+// ponytail: grows with the distinct row shapes (column names and types,
+// no typmods) ever blessed: ~60 B per shape + ~64 B per column, so 1M
+// distinct 5-column shapes ~400 MB. Only apps that bless rows with
+// generated column aliases get there (stock's per-backend cache grows the
+// same way in a pooled backend); shapes shared by sessions are stored
+// once here. Per-session registries plus a shared one for parallel
+// query (SharedRecordTypmodRegistry) if such an app shows up.
 #[derive(Debug, Default)]
 pub struct RecordTypes(std::sync::Mutex<RecordTypesInner>);
 
