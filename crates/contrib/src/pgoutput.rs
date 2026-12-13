@@ -312,7 +312,10 @@ impl State {
                         "skipped loading publication \"%s\"",
                         ext::args![n.as_str()],
                     )
-                    .detail("The publication does not exist at this point in the WAL.", vec![])
+                    .detail(
+                        "The publication does not exist at this point in the WAL.",
+                        vec![],
+                    )
                     .hint("Create the publication if it does not exist.", vec![]),
                 );
             }
