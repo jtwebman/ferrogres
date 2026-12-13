@@ -160,6 +160,7 @@ impl CatalogSnapshot {
             )?;
         }
         x.cluster().smgr.create_tablespace_dirs(spcoid, location)?;
+        x.log_tablespace(spcoid, Some(location))?;
         Ok(spcoid)
     }
 
@@ -314,7 +315,7 @@ impl CatalogSnapshot {
                 "tablespace \"%s\" is not empty", &spc.spcname
             ));
         }
-        Ok(())
+        x.log_tablespace(spc.oid, None)
     }
 
     /// `SetRelationHasSubclass(relid, false)`, for ANALYZE of an inheritance

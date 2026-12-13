@@ -175,6 +175,7 @@ impl Session {
             dbname: dbname.into(),
         }));
         let cluster = Arc::new(shared.cluster().session());
+        let _ = flags.io.set(cluster.io.clone());
         let wait = cluster.io.wait.clone();
         let mut sess = Session {
             pid,
@@ -1444,24 +1445,28 @@ fn wait_for_message<S: Read + Write>(
 /// (`DoingCommandRead`): an open transaction holding up replay ends the
 /// session; with none (or a failed one) a lock, snapshot or tablespace
 /// conflict has nothing left to give up.
+// matches src/backend/tcop/postgres.c ProcessRecoveryConflictInterrupt,
+// report_recovery_conflict
 fn idle_conflict(sess: &Session) -> Option<PgError> {
     use storage::standby as sb;
+    use wire::TransactionStatus::{Failed, InBlock};
     let pending = sess.flags.conflict.swap(0, Ordering::SeqCst);
     if pending == 0 {
         return None;
     }
     sess.flags.cancel.store(false, Ordering::SeqCst);
     let reason = pending.trailing_zeros();
-    let open = sess.xact.status() == wire::TransactionStatus::InBlock;
-    let releasable = [
-        sb::CONFLICT_LOCK,
-        sb::CONFLICT_TABLESPACE,
-        sb::CONFLICT_SNAPSHOT,
-    ];
-    if !open && releasable.contains(&reason) {
-        return None;
-    }
-    Some(sess.recovery_conflict(reason, true))
+    let st = sess.xact.status();
+    let act = match reason {
+        sb::CONFLICT_DATABASE => true,
+        sb::CONFLICT_LOGICALSLOT => st != Failed,
+        // no lock wait while idle: no deadlock
+        sb::CONFLICT_STARTUP_DEADLOCK | sb::CONFLICT_BUFFERPIN_DEADLOCK => false,
+        // in a transaction (pins too live in one); an aborted one has
+        // nothing left to give up unless a subtransaction failed
+        _ => st == InBlock || (st == Failed && sess.xact.is_sub()),
+    };
+    act.then(|| sess.recovery_conflict(reason, true))
 }
 
 /// ProcessInterrupts' TransactionTimeoutPending.
@@ -1827,12 +1832,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
                 return c.report(&terminated(&sess.shared));
             }
-            // a dropped database's conflict ends the session
-            let db_conflict = 1 << storage::standby::CONFLICT_DATABASE;
+            // a dropped database's conflict, or one in a subtransaction,
+            // ends the session
             if e.code == sqlstate::QUERY_CANCELED
-                && sess.flags.conflict.load(Ordering::SeqCst) & db_conflict != 0
+                && let Some(f) = sess.fatal_conflict()
             {
-                let f = sess.recovery_conflict(storage::standby::CONFLICT_DATABASE, true);
                 return c.report(&f);
             }
             // ProcessInterrupts' ClientConnectionLost: nobody to tell; the

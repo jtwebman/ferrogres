@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type Page = Box<[u8; BLCKSZ]>;
 
@@ -370,9 +370,27 @@ pub struct SessionIo {
     /// The backend's own copy of `RedoRecPtr`, as of its last WAL insert
     /// (0: none yet, the current one counts).
     pub(crate) redo: std::sync::atomic::AtomicU64,
+    /// The shared heap blocks a scan of ours holds pinned
+    /// ([`crate::Cluster::pin`]: `PrivateRefCount`), once per pin.
+    pins: Mutex<Vec<Tag>>,
 }
 
 impl SessionIo {
+    /// `HoldingBufferPinThatDelaysRecovery` for block `blk` of `rel`'s
+    /// `fork`.
+    pub fn holds_pin(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
+        lk(&self.pins).contains(&(rel, fork, blk))
+    }
+
+    pub(crate) fn note_pin(&self, tag: Tag, pinned: bool) {
+        let mut v = lk(&self.pins);
+        if pinned {
+            v.push(tag);
+        } else if let Some(i) = v.iter().position(|t| *t == tag) {
+            v.swap_remove(i);
+        }
+    }
+
     /// This session's [`BufferUsage`] so far.
     pub fn buffer_usage(&self) -> BufferUsage {
         *lk(&self.usage)
@@ -603,14 +621,14 @@ impl Shared {
     /// `LockBufferForCleanup`'s sleep: until `tag`'s frame has at most
     /// `pins` pins (or is gone from the pool), woken by an unpin.
     // matches src/backend/storage/buffer/bufmgr.c LockBufferForCleanup
-    fn wait_pins(&self, tag: &Tag, pins: u32) {
+    fn wait_pins(&self, tag: &Tag, pins: u32, until: Option<Instant>) {
         self.io_waiters.fetch_add(1, Ordering::SeqCst);
         let mut g = lk(&self.io);
         // (the flag set under the mutex the unpin's wake takes: no lost
         // wakeup; the timeout covers a frame reused meanwhile)
         while let Some(i) = self.mapped(tag) {
             let s = self.state[i].fetch_or(BM_PIN_COUNT_WAITER, Ordering::SeqCst);
-            if refcount(s) <= pins {
+            if refcount(s) <= pins || until.is_some_and(|u| Instant::now() >= u) {
                 break;
             }
             g = (self.io_cv.wait_timeout(g, Duration::from_millis(1)))
@@ -2518,8 +2536,14 @@ impl Buffers {
     /// has no one else's pins.
     pub(crate) fn wait_for_pins(&self, rel: RelFileLocator, fork: Fork, blk: u32, pins: u32) {
         if rel.backend.is_none() {
-            self.shared().wait_pins(&(rel, fork, blk), pins);
+            self.shared().wait_pins(&(rel, fork, blk), pins, None);
         }
+    }
+
+    /// [`Self::wait_for_pins`] in redo (`LockBufferForCleanup`'s sleep):
+    /// for no pins at all on a shared block, at most until `until`.
+    pub(crate) fn wait_unpinned(&self, rel: RelFileLocator, fork: Fork, blk: u32, until: Instant) {
+        self.shared().wait_pins(&(rel, fork, blk), 0, Some(until));
     }
 
     /// Whether a shared block's frame is pinned by anyone

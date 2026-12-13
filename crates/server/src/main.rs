@@ -66,6 +66,9 @@ pub struct Flags {
     /// `client_connection_check_interval` found the client gone (and set
     /// `cancel`): end the session.
     pub client_gone: AtomicBool,
+    /// The session's buffer accounting, which knows the buffer pins it
+    /// holds (hot standby's buffer pin conflicts).
+    pub io: std::sync::OnceLock<Arc<storage::bufmgr::SessionIo>>,
 }
 
 /// A live session as other threads see it.
@@ -858,7 +861,7 @@ fn start(
     }
 
     write_opts_file(&data_dir, &log);
-    lock.set_status("ready   ");
+    pm_status(&shared, &lock);
     // (a standby's startup thread says when it takes connections)
     if !shared.cluster().in_recovery() {
         log(&report!(
@@ -887,6 +890,8 @@ fn start(
             Ok(SIGHUP) => reload(&shared),
             // pg_ctl logrotate / pg_ctl promote leave a file behind
             Ok(SIGUSR1) => {
+                // PMSIGNAL_BEGIN_HOT_STANDBY
+                pm_status(&shared, &lock);
                 // CheckLogrotateSignal
                 if std::fs::remove_file(data_dir.join("logrotate")).is_ok() {
                     shared.logger.rotate();
@@ -938,6 +943,21 @@ fn start(
         }
     }
     Ok(())
+}
+
+/// The lock file's status once the sockets are up: `ready` (pg_ctl -w
+/// returns), but in recovery only once hot standby takes connections
+/// (the startup thread's SIGUSR1), or `standby` without hot standby.
+// matches src/backend/postmaster/postmaster.c PM_STATUS_READY, PM_STATUS_STANDBY
+fn pm_status(shared: &Shared, lock: &LockFile) {
+    let c = shared.cluster();
+    if !c.in_recovery() {
+        lock.set_status("ready   ");
+    } else if !shared.guc().bool("hot_standby") {
+        lock.set_status("standby ");
+    } else if c.recovery.consistent.load(Ordering::SeqCst) {
+        lock.set_status("ready   ");
+    }
 }
 
 /// postmaster.c CreateOptsFile: `postmaster.opts`, the program and its

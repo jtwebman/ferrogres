@@ -720,6 +720,8 @@ impl Session {
         self.log.log(&e);
         (self.conv().error(&e, self.client_catalog().as_deref())).encode(out);
         self.xact.abort_current(&mut self.guc);
+        let sub = self.xact.tx().ok().filter(|_| self.xact.is_sub());
+        query::portalcmds::drop_failed_cursors(&self.query, sub);
         // ReplicationSlotRelease + ReplicationSlotCleanup: no slot is held
         // across a top-level error, and temporary ones go
         {
@@ -731,11 +733,27 @@ impl Session {
         self.send_notices_or_ascii(out);
     }
 
+    /// `report_recovery_conflict`'s FATAL for a cancelled statement: a
+    /// dropped database, or a conflict inside a subtransaction (the outer
+    /// transaction would keep what replay waits for); `None`: the
+    /// statement's ERROR does ([`Self::error`]).
+    // matches src/backend/tcop/postgres.c report_recovery_conflict
+    pub fn fatal_conflict(&self) -> Option<PgError> {
+        use storage::standby as sb;
+        let pending = self.flags.conflict.load(Ordering::SeqCst);
+        let reason = pending.trailing_zeros();
+        let fatal = pending != 0
+            && (reason == sb::CONFLICT_DATABASE
+                || (self.xact.is_sub() && reason != sb::CONFLICT_LOGICALSLOT));
+        fatal.then(|| {
+            self.flags.conflict.store(0, Ordering::SeqCst);
+            self.recovery_conflict(reason, true)
+        })
+    }
+
     /// postgres.c `report_recovery_conflict`'s error for `reason` (a
     /// `storage::standby::CONFLICT_*`), counted in pg_stat_database:
     /// the statement's ERROR, or with `fatal` the session's end.
-    // ponytail: a conflict inside a subtransaction cancels the statement
-    // only; stock ends the session.
     pub fn recovery_conflict(&self, reason: u32, fatal: bool) -> PgError {
         use storage::standby as sb;
         // matches src/backend/tcop/postgres.c errdetail_recovery_conflict

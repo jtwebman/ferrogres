@@ -18618,6 +18618,219 @@ fn ferro_standby_lock_conflict() {
     stop(&bin, &mut ours);
 }
 
+/// P2-81d: our hot standby's buffer pin, buffer deadlock and tablespace
+/// conflicts, as stock's (TAP recovery/031): a cursor's pinned page holds
+/// up VACUUM's prune until max_standby_streaming_delay ends its idle
+/// transaction; the same pin held while waiting for a lock only replay can
+/// release is a deadlock, cancelled after deadlock_timeout; DROP TABLESPACE
+/// ends a session with temporary files in it; a conflict inside a
+/// subtransaction ends the session. log_recovery_conflict_waits logs the
+/// waits; pg_stat_database_conflicts counts them.
+#[test]
+fn ferro_standby_pin_conflicts() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    stop(&bin, &mut ours);
+    let conf = ours.dir.join("data/postgresql.conf");
+    let mut c = std::fs::read_to_string(&conf).unwrap();
+    c += "allow_in_place_tablespaces = on\nautovacuum = off\nmax_prepared_transactions = 10\n";
+    std::fs::write(&conf, c).unwrap();
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    ours.psql(&[
+        "-c",
+        "create tablespace ts location ''",
+        "-c",
+        "create table t(a int, b int)",
+        "-c",
+        "insert into t select g % 3, 0 from generate_series(1, 20) g",
+        "-c",
+        "create table t2(a int)",
+    ]);
+    stop(&bin, &mut ours);
+    let mut standby = ferro_standby(
+        &bin,
+        &ours,
+        "max_standby_streaming_delay = 300\ndeadlock_timeout = 10\nlog_recovery_conflict_waits = on\n",
+    );
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    poll_until(&ours, "select 1", "1\n");
+    // replay caught up with the primary
+    let caught_up = |ours: &Server, standby: &Server| {
+        let lsn = ours.psql(&["-At", "-c", "select pg_current_wal_insert_lsn()"]);
+        let q = format!("select pg_last_wal_replay_lsn() >= '{}'", lsn.trim());
+        poll_until(standby, &q, "t\n");
+    };
+    caught_up(&ours, &standby);
+    let psql = || {
+        Command::new(bin.join("psql"))
+            .args(["-X", "-At", "-h"])
+            .arg(&standby.dir)
+            .args(["-p", &standby.port.to_string(), "-U", "postgres"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_l()
+            .unwrap()
+    };
+    let idle_in_xact = |what: &str| {
+        let q = format!(
+            "select count(*) from pg_stat_activity where state = 'idle in transaction' and query like '{what}%'"
+        );
+        poll_until(&standby, &q, "1\n");
+    };
+    use std::io::Write;
+    // (1) an idle transaction's cursor pins the page VACUUM prunes
+    ours.psql(&[
+        "-c",
+        "begin; insert into t values (1, 0); rollback",
+        "-c",
+        "begin; lock t; commit",
+    ]);
+    caught_up(&ours, &standby);
+    let mut s = psql();
+    let mut stdin = s.stdin.take().unwrap();
+    stdin
+        .write_all(b"begin;\ndeclare c cursor for select b from t;\nfetch forward from c;\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    idle_in_xact("fetch");
+    ours.psql(&["-c", "vacuum freeze t"]);
+    caught_up(&ours, &standby);
+    let _ = stdin.write_all(b"select 1;\n");
+    drop(stdin);
+    let err = String::from_utf8_lossy(&s.wait_with_output().unwrap().stderr).into_owned();
+    assert!(
+        err.contains(
+            "FATAL:  terminating connection due to conflict with recovery\n\
+             DETAIL:  User was holding shared buffer pin for too long.\n\
+             HINT:  In a moment you should be able to reconnect to the database and repeat your command.\n"
+        ),
+        "{err}"
+    );
+    // (2) the pin held while waiting for a lock replay holds: a deadlock
+    ours.psql(&[
+        "-c",
+        "begin; insert into t select g, 0 from generate_series(1, 100) g; rollback",
+        "-c",
+        "begin; lock t2; prepare transaction 'lock'",
+        "-c",
+        "insert into t values (170)",
+    ]);
+    caught_up(&ours, &standby);
+    let mut s = psql();
+    let mut stdin = s.stdin.take().unwrap();
+    stdin
+        .write_all(
+            b"begin;\ndeclare c cursor for select a from t;\nfetch forward from c;\nselect * from t2;\n",
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_locks where relation = 't2'::regclass and not granted",
+        "1\n",
+    );
+    ours.psql(&["-c", "vacuum freeze t"]);
+    caught_up(&ours, &standby);
+    drop(stdin);
+    let err = String::from_utf8_lossy(&s.wait_with_output().unwrap().stderr).into_owned();
+    assert!(
+        err.contains(
+            "ERROR:  canceling statement due to conflict with recovery\n\
+             DETAIL:  User transaction caused buffer deadlock with recovery.\n"
+        ),
+        "{err}"
+    );
+    ours.psql(&["-c", "rollback prepared 'lock'"]);
+    caught_up(&ours, &standby);
+    // (3) temporary files in a tablespace DROP TABLESPACE removes
+    let mut s = psql();
+    let mut stdin = s.stdin.take().unwrap();
+    stdin
+        .write_all(
+            b"begin;\nset temp_tablespaces = ts;\nset work_mem = '64kB';\n\
+              declare c cursor for select count(*) from generate_series(1, 6000);\n\
+              fetch forward from c;\n",
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    idle_in_xact("fetch");
+    poll_until(
+        &standby,
+        "select count(*) > 0 from pg_ls_tmpdir((select oid from pg_tablespace where spcname = 'ts'))",
+        "t\n",
+    );
+    ours.psql(&["-c", "drop tablespace ts"]);
+    caught_up(&ours, &standby);
+    let _ = stdin.write_all(b"select 1;\n");
+    drop(stdin);
+    let err = String::from_utf8_lossy(&s.wait_with_output().unwrap().stderr).into_owned();
+    assert!(
+        err.contains(
+            "FATAL:  terminating connection due to conflict with recovery\n\
+             DETAIL:  User was or might have been using tablespace that must be dropped.\n"
+        ),
+        "{err}"
+    );
+    poll_until(
+        &standby,
+        "select count(*) from pg_tablespace where spcname = 'ts'",
+        "0\n",
+    );
+    let tblspc = std::fs::read_dir(standby.dir.join("data/pg_tblspc")).unwrap();
+    assert_eq!(tblspc.count(), 0);
+    // (4) a running statement in a subtransaction: the session ends
+    let mut s = psql();
+    let mut stdin = s.stdin.take().unwrap();
+    stdin
+        .write_all(b"begin;\nsavepoint s;\nselect count(*), pg_sleep(30) from t2;\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()",
+        "1\n",
+    );
+    ours.psql(&["-c", "drop table t2"]);
+    drop(stdin);
+    let err = String::from_utf8_lossy(&s.wait_with_output().unwrap().stderr).into_owned();
+    assert!(
+        err.contains(
+            "FATAL:  terminating connection due to conflict with recovery\n\
+             DETAIL:  User was holding a relation lock for too long.\n"
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        standby.psql(&[
+            "-At",
+            "-c",
+            "select confl_bufferpin, confl_deadlock, confl_tablespace, confl_lock from pg_stat_database_conflicts where datname = 'postgres'",
+        ]),
+        "1|1|1|1\n"
+    );
+    let log = std::fs::read_to_string(standby.dir.join("ferro.log")).unwrap();
+    for m in [
+        "recovery conflict on buffer pin",
+        "recovery conflict on tablespace",
+        "recovery conflict on lock",
+    ] {
+        assert!(log.contains(&format!("ms: {m}\n")), "{m}: {log}");
+    }
+    assert!(
+        log.contains("LOG:  recovery finished waiting after "),
+        "{log}"
+    );
+    stop(&bin, &mut standby);
+    stop(&bin, &mut ours);
+}
+
 /// P9-24: `track_commit_timestamp`: off, the functions fail like stock's;
 /// on, commits (subtransactions and prepared ones too) get their time in
 /// `pg_commit_ts`, which survives a crash (replayed from the commit

@@ -542,6 +542,9 @@ impl Cluster {
             let frame = self
                 .buffers
                 .pin_frame(&self.io, &self.smgr, rel, Fork::Main, blk);
+            if frame.is_some() {
+                self.io.note_pin((rel, Fork::Main, blk), true);
+            }
             return BufPin { rel, blk, frame };
         }
         let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -556,6 +559,7 @@ impl Cluster {
     pub fn unpin(&self, pin: BufPin) {
         if pin.rel.backend.is_none() {
             if let Some(i) = pin.frame {
+                self.io.note_pin((pin.rel, Fork::Main, pin.blk), false);
                 self.buffers.unpin_frame(i);
             }
             return;

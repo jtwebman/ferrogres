@@ -2506,6 +2506,24 @@ impl Transaction {
         c.smgr.sync_dir(&to)
     }
 
+    /// tablespace.c's `XLOG_TBLSPC_CREATE` (with the `location`) or,
+    /// with `None`, `XLOG_TBLSPC_DROP`: the directories made or removed.
+    pub fn log_tablespace(&self, oid: Oid, location: Option<&str>) -> Result<()> {
+        use crate::xlogrecovery::{XLOG_TBLSPC_CREATE, XLOG_TBLSPC_DROP};
+        let op = if location.is_some() {
+            XLOG_TBLSPC_CREATE
+        } else {
+            XLOG_TBLSPC_DROP
+        };
+        let mut r = Record::new(xlog::RM_TBLSPC_ID, op, self.xid_if_any().unwrap_or(0));
+        r.main.u32(oid);
+        if let Some(l) = location {
+            r.main.extend_from_slice(l.as_bytes());
+            r.main.push(0);
+        }
+        self.cluster.log(&r, false).map(|_| ())
+    }
+
     /// DROP DATABASE: remove the directory and forget its pages when we
     /// commit.
     pub fn drop_database_dir(&self, db: Db) {

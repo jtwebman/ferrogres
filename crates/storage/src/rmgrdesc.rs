@@ -321,6 +321,14 @@ fn describe(r: &Rec, ts: &dyn Fn(i64) -> String) -> Option<String> {
             ),
             _ => String::new(),
         },
+        // tblspc_desc: xl_tblspc_create_rec {ts_id, ts_path}, xl_tblspc_drop_rec {ts_id}
+        5 => match op {
+            0x00 => {
+                let path = r.main.get(4..)?.split(|&b| b == 0).next()?;
+                format!("{} \"{}\"", d.u32(0)?, String::from_utf8_lossy(path))
+            }
+            _ => d.u32(0)?.to_string(),
+        },
         8 => match op {
             // xl_standby_locks {nlocks, {xid, dbOid, relOid}[]}
             0x00 => (0..d.i32(0)?.max(0) as usize)

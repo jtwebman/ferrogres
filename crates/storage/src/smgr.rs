@@ -562,6 +562,16 @@ impl Smgr {
     /// for an in-place tablespace, else a symlink to `location`) and the
     /// version directory inside it.
     pub fn create_tablespace_dirs(&self, oid: Oid, location: &str) -> Result<()> {
+        self.make_tablespace_dirs(oid, location, false)
+    }
+
+    /// [`Self::create_tablespace_dirs`] in redo (`InRecovery`): a version
+    /// directory already there is fine, an old symlink is replaced.
+    pub(crate) fn create_tablespace_dirs_redo(&self, oid: Oid, location: &str) -> Result<()> {
+        self.make_tablespace_dirs(oid, location, true)
+    }
+
+    fn make_tablespace_dirs(&self, oid: Oid, location: &str, redo: bool) -> Result<()> {
         use std::fs;
         let fail = |what: &str, p: &str, e: &io::Error| {
             let (code, m) = file_error(e);
@@ -610,12 +620,17 @@ impl Smgr {
                     "\"%s\" exists but is not a directory", &versioned
                 ));
             }
-            Ok(_) => {
+            Ok(_) if !redo => {
                 return Err(error!(
                     sqlstate::OBJECT_IN_USE,
                     "directory \"%s\" already in use as a tablespace", &versioned
                 ));
             }
+            Ok(_) => {}
+        }
+        if !in_place && redo {
+            // remove_tablespace_symlink
+            let _ = fs::remove_file(self.root.join(&linkloc));
         }
         #[cfg(unix)]
         if !in_place {
@@ -668,6 +683,66 @@ impl Smgr {
             _ => Err(rm_err("remove directory", &linkloc, &e)),
         })?;
         Ok(true)
+    }
+
+    /// Whether a database directory in tablespace `oid` has files (a
+    /// standby session's temporary files: `destroy_tablespace_directories`
+    /// would fail).
+    pub(crate) fn tablespace_has_files(&self, oid: Oid) -> bool {
+        let versioned = format!("pg_tblspc/{oid}/{TABLESPACE_VERSION_DIRECTORY}");
+        std::fs::read_dir(self.root.join(versioned)).is_ok_and(|dir| {
+            dir.filter_map(|d| d.ok())
+                .any(|d| std::fs::read_dir(d.path()).is_ok_and(|mut r| r.next().is_some()))
+        })
+    }
+
+    /// `destroy_tablespace_directories` in redo: what can't be removed is
+    /// a LOG message (`log`); false if a database directory in it (or a
+    /// standby session's `pgsql_tmp`) kept the version directory.
+    pub(crate) fn destroy_tablespace_dirs_redo(
+        &self,
+        oid: Oid,
+        log: &mut dyn FnMut(PgError),
+    ) -> bool {
+        use std::fs;
+        let linkloc = format!("pg_tblspc/{oid}");
+        let versioned = format!("{linkloc}/{TABLESPACE_VERSION_DIRECTORY}");
+        self.fds().forget_dir(&linkloc);
+        let mut fail = |what: &str, p: &str, e: &io::Error| {
+            let (code, m) = file_error(e);
+            let mut e = error!(code, "could not %s \"%s\": %m", what, p, m);
+            e.severity = errors::Severity::Log;
+            log(e);
+        };
+        match fs::read_dir(self.root.join(&versioned)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                fail("open directory", &versioned, &e);
+                return false;
+            }
+            Ok(dir) => {
+                for d in dir.filter_map(|d| d.ok()) {
+                    if let Err(e) = fs::remove_dir(d.path()) {
+                        let shown = format!("{versioned}/{}", d.file_name().to_string_lossy());
+                        fail("remove directory", &shown, &e);
+                    }
+                }
+                if let Err(e) = fs::remove_dir(self.root.join(&versioned)) {
+                    fail("remove directory", &versioned, &e);
+                    return false;
+                }
+            }
+        }
+        let full = self.root.join(&linkloc);
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.is_dir() => {
+                (fs::remove_dir(&full)).unwrap_or_else(|e| fail("remove directory", &linkloc, &e))
+            }
+            Ok(_) => (fs::remove_file(&full))
+                .unwrap_or_else(|e| fail("remove symbolic link", &linkloc, &e)),
+            Err(e) => fail("stat file", &linkloc, &e),
+        }
+        true
     }
 
     /// Make the directory of `rel`'s database (`TablespaceCreateDbspace`
