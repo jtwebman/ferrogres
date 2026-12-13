@@ -122,19 +122,36 @@ fn copy_loop(shared: &Shared, smgr: &Smgr) -> bool {
                 ));
                 return false;
             }
-            // ponytail: no archive modules (shared libraries) yet; stock's
-            // load_external_function error for a library it can't find.
+            // archive_library: load it (`_PG_init`, `_PG_archive_module_init`)
+            let mut module = None;
             if !lib.is_empty() {
+                let mut mg = (*g).clone();
+                match query::modules::archive_module(&shared.libraries, &mut mg, lib) {
+                    Some(m) => module = Some((m, mg)),
+                    None => {
+                        log(&report!(
+                            Error,
+                            sqlstate::UNDEFINED_FILE,
+                            "could not access file \"%s\": %m",
+                            lib.to_string(),
+                            "No such file or directory"
+                        ));
+                        return false;
+                    }
+                }
+            }
+            if let Some((m, mg)) = &module
+                && let Err(d) = m.check_configured(&|n| mg.get(n))
+            {
                 log(&report!(
-                    Error,
-                    sqlstate::UNDEFINED_FILE,
-                    "could not access file \"%s\": %m",
-                    lib.to_string(),
-                    "No such file or directory"
-                ));
+                    Warning,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "\"archive_mode\" enabled, yet archiving is not configured"
+                )
+                .detail("%s", errors::args![d]));
                 return false;
             }
-            if cmd.is_empty() {
+            if module.is_none() && cmd.is_empty() {
                 log(&report!(
                     Warning,
                     sqlstate::SUCCESSFUL_COMPLETION,
@@ -161,7 +178,7 @@ fn copy_loop(shared: &Shared, smgr: &Smgr) -> bool {
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
-            if archive_file(shared, smgr, cmd, &xlog) {
+            if archive_one(shared, smgr, cmd, module.as_ref(), &xlog) {
                 if let Err(e) = xlogarchive::mark_done(smgr, &xlog) {
                     let (code, m) = storage::smgr::file_error(&e);
                     let dir = "pg_wal/archive_status";
@@ -194,6 +211,27 @@ fn copy_loop(shared: &Shared, smgr: &Smgr) -> bool {
         }
     }
     true
+}
+
+/// One file through the archive module, or `archive_command`.
+fn archive_one(
+    shared: &Shared,
+    smgr: &Smgr,
+    cmd: &str,
+    module: Option<&(&'static dyn ext::hooks::ArchiveModule, guc::Guc)>,
+    xlog: &str,
+) -> bool {
+    let Some((m, mg)) = module else {
+        return archive_file(shared, smgr, cmd, xlog);
+    };
+    let path = format!("pg_wal/{xlog}");
+    match ext::host::host_result(m.archive_file(&|n| mg.get(n), smgr.root(), xlog, &path)) {
+        Ok(()) => true,
+        Err(e) => {
+            shared.logger.log_as("archiver", &e);
+            false
+        }
+    }
 }
 
 /// shell_archive.c `shell_archive_file`: run `archive_command` with %p

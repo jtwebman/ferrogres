@@ -5,6 +5,7 @@
 mod amcheck;
 mod auth_delay;
 mod auto_explain;
+mod basic_archive;
 mod bloom;
 mod btree_gin;
 mod btree_gist;
@@ -71,6 +72,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
     auth_delay::LIBRARY,
     auto_explain::LIBRARY,
+    basic_archive::LIBRARY,
     bloom::LIBRARY,
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,

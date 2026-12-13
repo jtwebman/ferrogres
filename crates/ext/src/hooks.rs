@@ -42,6 +42,8 @@ pub struct Hooks {
     pub password_check: Vec<&'static dyn PasswordCheckHook>,
     /// `ClientAuthentication_hook`.
     pub client_auth: Vec<&'static dyn ClientAuthHook>,
+    /// `_PG_archive_module_init` (`archive_library`).
+    pub archive_module: Option<&'static dyn ArchiveModule>,
     /// `post_parse_analyze_hook`, `planner_hook` timing and
     /// `ProcessUtility_hook`.
     pub statement: Vec<&'static dyn StatementHook>,
@@ -110,6 +112,11 @@ impl Registry {
     /// `check_password_hook`.
     pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
         self.hooks.password_check.push(h);
+    }
+
+    /// The library is an archive module (`archive_library`).
+    pub fn archive_module(&mut self, m: &'static dyn ArchiveModule) {
+        self.hooks.archive_module = Some(m);
     }
 
     /// `ClientAuthentication_hook`.
@@ -276,6 +283,24 @@ pub trait PasswordCheckHook: Sync {
 /// reads a parameter of the server's configuration. Called in load order.
 pub trait ClientAuthHook: Sync {
     fn client_authentication(&self, user: &str, ok: bool, guc: &dyn Fn(&str) -> Option<String>);
+}
+
+/// An archive module's callbacks (`ArchiveModuleCallbacks`). `guc` reads a
+/// parameter of the server's configuration; relative paths are relative to
+/// the data directory `datadir` (the archiver's working directory in stock).
+pub trait ArchiveModule: Sync {
+    /// `check_configured_cb`: `Err(detail)` when archiving isn't set up
+    /// (`arch_module_check_errdetail`).
+    fn check_configured(&self, guc: &dyn Fn(&str) -> Option<String>) -> core::result::Result<(), String>;
+    /// `archive_file_cb`: archive WAL file `file`, found at `path`; an
+    /// error fails the attempt (it is logged and retried).
+    fn archive_file(
+        &self,
+        guc: &dyn Fn(&str) -> Option<String>,
+        datadir: &std::path::Path,
+        file: &str,
+        path: &str,
+    ) -> Result<()>;
 }
 
 // --- OAuth validators ---

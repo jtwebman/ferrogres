@@ -40,6 +40,17 @@ pub fn client_auth_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh:
         .collect()
 }
 
+/// The archive module of library `lib` (`archive_library`), once loaded
+/// into `g` (its parameters defined).
+pub fn archive_module(
+    libs: &Arc<ext::Libraries>,
+    g: &mut Guc,
+    lib: &str,
+) -> Option<&'static dyn eh::ArchiveModule> {
+    load(libs, g, lib);
+    libs.hooks(ext::library_stem(lib))?.1.archive_module
+}
+
 /// The EXPLAIN options of the loaded libraries.
 fn loaded_explain_options(libs: &ext::Libraries, g: &Guc) -> Vec<&'static str> {
     (loaded(libs, g))
