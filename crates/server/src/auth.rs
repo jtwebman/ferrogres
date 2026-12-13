@@ -275,6 +275,10 @@ pub fn client_authentication<S: Read + Write>(
     if matches!(status, Status::Ok) && hba.clientcert == Some(true) {
         status = a.cert_auth(&is_member);
     }
+    let g = shared.guc();
+    for h in query::modules::client_auth_hooks(&shared.libraries, &g) {
+        h.client_authentication(port.user, matches!(status, Status::Ok), &|n| g.get(n));
+    }
     match status {
         Status::Ok => {}
         Status::Eof => return None,

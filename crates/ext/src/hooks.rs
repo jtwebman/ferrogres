@@ -40,6 +40,8 @@ pub struct Hooks {
     pub planner: Vec<&'static dyn PlannerHook>,
     pub xact: Vec<&'static dyn XactHook>,
     pub password_check: Vec<&'static dyn PasswordCheckHook>,
+    /// `ClientAuthentication_hook`.
+    pub client_auth: Vec<&'static dyn ClientAuthHook>,
     /// `post_parse_analyze_hook`, `planner_hook` timing and
     /// `ProcessUtility_hook`.
     pub statement: Vec<&'static dyn StatementHook>,
@@ -108,6 +110,11 @@ impl Registry {
     /// `check_password_hook`.
     pub fn password_check_hook(&mut self, h: &'static dyn PasswordCheckHook) {
         self.hooks.password_check.push(h);
+    }
+
+    /// `ClientAuthentication_hook`.
+    pub fn client_auth_hook(&mut self, h: &'static dyn ClientAuthHook) {
+        self.hooks.client_auth.push(h);
     }
 
     /// The library is an OAuth validator module (`oauth_validator_libraries`).
@@ -262,6 +269,13 @@ pub trait PasswordCheckHook: Sync {
         password_type: PasswordType,
         valid_until: Option<i64>,
     ) -> Result<()>;
+}
+
+/// `ClientAuthentication_hook`: called once authentication has finished,
+/// `ok` false when it failed (before the error reaches the client). `guc`
+/// reads a parameter of the server's configuration. Called in load order.
+pub trait ClientAuthHook: Sync {
+    fn client_authentication(&self, user: &str, ok: bool, guc: &dyn Fn(&str) -> Option<String>);
 }
 
 // --- OAuth validators ---

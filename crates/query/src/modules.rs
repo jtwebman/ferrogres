@@ -33,6 +33,13 @@ pub(crate) fn password_check_hooks(
         .collect()
 }
 
+/// The `ClientAuthentication_hook`s of the loaded libraries.
+pub fn client_auth_hooks(libs: &ext::Libraries, g: &Guc) -> Vec<&'static dyn eh::ClientAuthHook> {
+    (loaded(libs, g))
+        .flat_map(|(_, h)| h.client_auth.iter().copied())
+        .collect()
+}
+
 /// The EXPLAIN options of the loaded libraries.
 fn loaded_explain_options(libs: &ext::Libraries, g: &Guc) -> Vec<&'static str> {
     (loaded(libs, g))

@@ -3,6 +3,7 @@
 //! an extension's script. One module per extension.
 
 mod amcheck;
+mod auth_delay;
 mod auto_explain;
 mod bloom;
 mod btree_gin;
@@ -67,6 +68,7 @@ mod xml2;
 /// (its `contrib` feature).
 pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
+    auth_delay::LIBRARY,
     auto_explain::LIBRARY,
     bloom::LIBRARY,
     btree_gin::LIBRARY,
