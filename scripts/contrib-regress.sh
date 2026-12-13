@@ -30,11 +30,13 @@ if [ -z "$explicit" ] && [ -z "$stock" ]; then
 fi
 # modules run on a server of their own with their --temp-config
 TEMPCONF="test_decoding pg_stat_statements"
-pid=; watchdog=; tpid=
+pid=; watchdog=; tpid=; dirs=
 cleanup() {
   [ -n "$watchdog" ] && kill $watchdog 2>/dev/null
   [ -n "$tpid" ] && { kill -INT $tpid 2>/dev/null; wait $tpid 2>/dev/null; }
   [ -n "$pid" ] && { kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null; }
+  # data dirs go (each is ~1 GB; hundreds filled the disk once); their logs stay
+  [ -n "$dirs" ] && rm -rf $dirs
   [ -n "$lock" ] && rmdir "$lock"; true; }
 trap cleanup EXIT
 
@@ -42,6 +44,7 @@ trap cleanup EXIT
 # postgresql.conf) serving on $sock; sets $started to its pid
 start_server() {
   rm -rf "$1" "$sock/.s.PGSQL.$2" && mkdir -p "$sock"
+  dirs="$dirs $1"
   "$build/pg-install/bin/initdb" -D "$1" -U postgres -A trust --no-instructions > "$1.initdb.log" 2>&1 || { cat "$1.initdb.log"; exit 1; }
   # (as pg_regress --temp-instance: its max_prepared_transactions, then the --temp-config)
   [ -n "${3:-}" ] && { echo "max_prepared_transactions = 2"; cat "$3"; } >> "$1/postgresql.conf"
@@ -127,7 +130,7 @@ grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9]+})	" "$out/modules.tsv" | while IFS="
   # (stdout closed: an orphaned sleep must not hold the tee pipe open)
   ( sleep "$mtimeout"; kill $rp 2>/dev/null ) >/dev/null 2>&1 & tp=$!
   wait $rp; kill $tp 2>/dev/null
-  [ -n "$tpid" ] && { kill -INT $tpid 2>/dev/null; wait $tpid 2>/dev/null; tpid=; }
+  [ -n "$tpid" ] && { kill -INT $tpid 2>/dev/null; wait $tpid 2>/dev/null; tpid=; rm -rf "$data-$mod"; }
   n=$(echo $names | wc -w | tr -d ' ')
   sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$d/run.log" | sed "s|^|$mod/|" >> "$out/passed.txt"
   echo "$mod $(grep -cE '^ok ' "$d/run.log")/$n"
