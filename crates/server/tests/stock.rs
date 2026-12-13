@@ -14392,6 +14392,73 @@ fn logical_replication_skipped_then_ready() {
     assert!(!log.contains("duplicate key"), "{log}");
 }
 
+/// P9-39: a table REFRESH PUBLICATION (copy_data = false) made READY while
+/// the apply worker was busy gets the changes that come next, as stock's
+/// `logicalrep_rel_open` rereads a not-READY table's state (TAP 001 test
+/// 32's race: the worker kept the states it read before the REFRESH). The
+/// worker is held on a lock inside a remote transaction that also inserts
+/// into the new table, so the REFRESH lands mid-transaction.
+#[test]
+fn logical_replication_refresh_while_busy() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (p, s) = logical_pair(&bin, false, false);
+    for sv in [&p, &s] {
+        sv.psql(&[
+            "-c",
+            "create table a (x int)",
+            "-c",
+            "create table b (x int)",
+        ]);
+    }
+    p.psql(&["-c", "create publication p for table a"]);
+    s.psql(&[
+        "-c",
+        &format!(
+            "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p",
+            p.dir.display(),
+            p.port
+        ),
+    ]);
+    poll_until(
+        &s,
+        "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+        "0\n",
+    );
+    let holder = psql_bg(&s, &["-c", "begin; lock table a; select pg_sleep(600)"]);
+    poll_until(
+        &s,
+        "select count(*) from pg_stat_activity where query like '%pg_sleep(600)%' and pid <> pg_backend_pid()",
+        "1\n",
+    );
+    p.psql(&[
+        "-c",
+        "alter publication p add table b",
+        "-c",
+        "begin; insert into a values (1); insert into b values (1); commit",
+    ]);
+    poll_until(
+        &s,
+        "select count(*) from pg_locks where relation = 'a'::regclass and not granted",
+        "1\n",
+    );
+    s.psql(&[
+        "-c",
+        "alter subscription s refresh publication with (copy_data = false)",
+    ]);
+    s.psql(&["-At", "-c", "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(600)%' and pid <> pg_backend_pid()"]);
+    let _ = holder.join();
+    poll_until(
+        &s,
+        "select (select count(*) from a), (select count(*) from b)",
+        "1|1\n",
+    );
+    p.psql(&["-c", "insert into b values (2)"]);
+    poll_until(&s, "select count(*) from b", "2\n");
+}
+
 /// P9-38: an insert that hits a local row is an insert_exists conflict
 /// whose CONTEXT names the remote transaction's finish LSN; with
 /// disable_on_error the subscription is disabled, and SKIP (lsn = that)
