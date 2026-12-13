@@ -40,6 +40,18 @@ pub fn connect(
         Ok(o) => o,
         Err(e) => return Ok(Err(e)),
     };
+    // libpqsrv_check_proxy_conninfo (be-fe-helpers.c
+    // libpqsrv_is_valid_proxy_option: options writing local files or
+    // bypassing authentication)
+    if let Some((k, _)) =
+        (opts.iter()).find(|(k, _)| k.starts_with("oauth_") || k == "sslkeylogfile")
+    {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to set connection option \"%s\"",
+            k.as_str()
+        ));
+    }
     opts.insert(0, ("fallback_application_name".into(), appname.into()));
     opts.push(("replication".into(), "database".into()));
     // the conninfo's own options come first

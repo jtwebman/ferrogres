@@ -1413,6 +1413,21 @@ fn create_publication(
             cur = add_schemas(ctx, cur, pubid, &objs.schemas, true)?;
         }
     }
+    // with wal_level replica or more, a logical slot enables decoding
+    if ctx.guc.guc().enum_str("wal_level") == "minimal" {
+        notices.push(
+            PgError::new(
+                errors::Severity::Warning,
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "logical decoding must be enabled to publish logical changes",
+                vec![],
+            )
+            .hint(
+                "Before creating subscriptions, ensure that \"wal_level\" is set to \"replica\" or higher.",
+                vec![],
+            ),
+        );
+    }
     Ok(cur)
 }
 

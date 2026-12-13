@@ -4057,11 +4057,12 @@ pub(crate) fn truncate(
         }
     }
     let mut cur = copy(cat);
-    // RelationIsLogicallyLogged: permanent tables, not catalogs
+    // RelationIsLogicallyLogged: permanent tables (partitioned ones too,
+    // a root published via_root is truncated by its own id), not catalogs
     let logged: Vec<Oid> = (relids.iter().copied())
         .filter(|&r| {
             cur.rel(r).is_some_and(|c| {
-                c.relkind == b'r'
+                matches!(c.relkind, b'r' | b'p')
                     && c.relpersistence == b'p'
                     && r >= storage::xact::FIRST_NORMAL_OBJECT_ID
             })

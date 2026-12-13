@@ -309,6 +309,49 @@ struct Apply<'a> {
     pa_started: Arc<AtomicBool>,
     /// The parallel apply stream and transaction locks held.
     locks: storage::lmgr::SessionLocks,
+    /// What an error's context shows (`apply_error_callback_arg`).
+    ectx: ErrCtx,
+    /// `skip_xact_finish_lsn`: the remote transaction being skipped.
+    skip: u64,
+    /// A parallel apply worker.
+    parallel: bool,
+}
+
+/// `ApplyErrorCallbackArg`: the message being applied, its relation, and
+/// the remote transaction with its finish LSN.
+#[derive(Default)]
+struct ErrCtx {
+    command: u8,
+    rel: Option<(String, String)>,
+    xid: u32,
+    finish: u64,
+}
+
+/// `logicalrep_message_type`.
+fn message_type(t: u8) -> String {
+    match t {
+        b'B' => "BEGIN",
+        b'C' => "COMMIT",
+        b'O' => "ORIGIN",
+        b'I' => "INSERT",
+        b'U' => "UPDATE",
+        b'D' => "DELETE",
+        b'T' => "TRUNCATE",
+        b'R' => "RELATION",
+        b'Y' => "TYPE",
+        b'M' => "MESSAGE",
+        b'b' => "BEGIN PREPARE",
+        b'P' => "PREPARE",
+        b'K' => "COMMIT PREPARED",
+        b'r' => "ROLLBACK PREPARED",
+        b'S' => "STREAM START",
+        b'E' => "STREAM STOP",
+        b'c' => "STREAM COMMIT",
+        b'A' => "STREAM ABORT",
+        b'p' => "STREAM PREPARE",
+        _ => return format!("??? ({t})"),
+    }
+    .into()
 }
 
 /// A parallel apply worker as its leader sees it
@@ -385,6 +428,9 @@ const PA_QUEUE: usize = 4096;
 
 /// A statement's parameters: (type, text value or NULL).
 type Params = Vec<(Oid, Option<String>)>;
+
+/// Rows a statement returned, as text.
+type Rows = Vec<Vec<Option<String>>>;
 
 /// A streamed transaction's changes so far (worker.c's changes file and
 /// `subxact_data`): messages without their xid, `[len u32][type][body]`.
@@ -578,6 +624,9 @@ fn apply_worker(
             .as_ref()
             .map_or_else(Default::default, |f| f.started.clone()),
         locks: storage::lmgr::SessionLocks::new(&c, pid),
+        ectx: ErrCtx::default(),
+        skip: 0,
+        parallel: feed.is_some(),
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &feed {
         Some(f) => a.run_parallel(f),
@@ -586,6 +635,14 @@ fn apply_worker(
     .unwrap_or_else(|p| Err(panic_error(&*p)));
     if let Err(e) = &r {
         a.sess.error(&mut a.out, e.clone());
+        // DisableSubscriptionAndExit
+        if !a.parallel
+            && a.sub.subdisableonerr
+            && e.severity < errors::Severity::Fatal
+            && let Err(e) = a.disable()
+        {
+            a.sess.error(&mut a.out, e);
+        }
     }
     // logicalrep_worker_detach: the parallel workers go with the leader
     a.locks.unlock_all();
@@ -612,6 +669,147 @@ impl Apply<'_> {
         ));
     }
 
+    /// `DisableSubscriptionAndExit` after the error was reported.
+    fn disable(&mut self) -> R<()> {
+        let _ = self.sql("ROLLBACK");
+        let subid = self.sub.oid;
+        self.with_xact(|cat, x| {
+            let n = cat.sub_update(x, subid, |e| e.bool("subenabled", false))?;
+            Ok(((), Some(n)))
+        })?;
+        let name = self.sub.subname.clone();
+        self.log(
+            "subscription \"%s\" has been disabled because of an error",
+            args![name.as_str()],
+        );
+        Ok(())
+    }
+
+    /// `apply_error_callback`: the CONTEXT of an error applying a message.
+    fn add_context(&self, mut e: PgError) -> PgError {
+        let x = &self.ectx;
+        if x.command == 0 {
+            return e;
+        }
+        let origin = format!("pg_{}", self.sub.oid);
+        let cmd = message_type(x.command);
+        let (hi, lo) = ((x.finish >> 32) as u32, x.finish as u32);
+        let m = match (&x.rel, x.xid, x.finish) {
+            (None, 0, _) => errors::Msg {
+                id: "processing remote data for replication origin \"%s\" during message type \"%s\"",
+                args: args![origin, cmd],
+            },
+            (None, xid, 0) => errors::Msg {
+                id: "processing remote data for replication origin \"%s\" during message type \"%s\" in transaction %u",
+                args: args![origin, cmd, xid],
+            },
+            (None, xid, _) => errors::Msg {
+                id: "processing remote data for replication origin \"%s\" during message type \"%s\" in transaction %u, finished at %X/%08X",
+                args: args![origin, cmd, xid, hi, lo],
+            },
+            (Some((nsp, rel)), xid, 0) => errors::Msg {
+                id: "processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" in transaction %u",
+                args: args![origin, cmd, nsp.as_str(), rel.as_str(), xid],
+            },
+            (Some((nsp, rel)), xid, _) => errors::Msg {
+                id: "processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" in transaction %u, finished at %X/%08X",
+                args: args![origin, cmd, nsp.as_str(), rel.as_str(), xid, hi, lo],
+            },
+        };
+        e.context = Some(match e.context.take() {
+            Some(c) => errors::Msg {
+                id: "%s\n%s",
+                args: args![c, m],
+            },
+            None => m,
+        });
+        e
+    }
+
+    /// `set_apply_error_context_xact`.
+    fn set_xact(&mut self, xid: u32, finish: u64) {
+        self.ectx.xid = xid;
+        self.ectx.finish = finish;
+    }
+
+    /// `reset_apply_error_context_info` (the message type is restored by
+    /// [`Self::apply_message`]).
+    fn reset_xact(&mut self) {
+        self.ectx.rel = None;
+        self.set_xact(0, 0);
+    }
+
+    /// `maybe_start_skipping_changes`.
+    fn maybe_skip(&mut self, finish: u64) {
+        let skip = self.sub.subskiplsn as u64;
+        if skip == 0 || skip != finish {
+            return;
+        }
+        self.skip = finish;
+        self.log(
+            "logical replication starts skipping transaction at LSN %X/%08X",
+            args![(finish >> 32) as u32, finish as u32],
+        );
+    }
+
+    /// `stop_skipping_changes`.
+    fn stop_skipping(&mut self) {
+        let skip = std::mem::take(&mut self.skip);
+        if skip != 0 {
+            self.log(
+                "logical replication completed skipping transaction at LSN %X/%08X",
+                args![(skip >> 32) as u32, skip as u32],
+            );
+        }
+    }
+
+    /// `clear_subscription_skip_lsn`: a set skip-LSN goes with the first
+    /// remote transaction finished, in its transaction (or one of its own).
+    fn clear_skip_lsn(&mut self, finish: u64) -> R<()> {
+        let mine = self.sub.subskiplsn;
+        if mine == 0 || self.parallel {
+            return Ok(());
+        }
+        let own = self.sess.xact.tx().is_err();
+        if own {
+            self.sql("BEGIN")?;
+        }
+        let subid = self.sub.oid;
+        let cur = self.sess.xact.catalog()?.expect("a database session");
+        let x = self.sess.xact.tx()?;
+        x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false)?;
+        // a skip-LSN changed meanwhile stays
+        if (cur.subscription_by_oid(subid)).is_some_and(|s| s.subskiplsn == mine) {
+            let n = cur.sub_update(x, subid, |e| e.lsn(0))?;
+            let base = self.sess.xact.catalog_base(&cur);
+            self.sess.xact.set_catalog(base, Arc::new(n));
+        }
+        if own {
+            self.sql("COMMIT")?;
+        }
+        self.sub.subskiplsn = 0;
+        let mine = mine as u64;
+        if mine != finish {
+            let e = PgError::new(
+                errors::Severity::Warning,
+                sqlstate::WARNING,
+                "skip-LSN of subscription \"%s\" cleared",
+                args![self.sub.subname.as_str()],
+            )
+            .detail(
+                "Remote transaction's finish WAL location (LSN) %X/%08X did not match skip-LSN %X/%08X.",
+                args![
+                    (finish >> 32) as u32,
+                    finish as u32,
+                    (mine >> 32) as u32,
+                    mine as u32
+                ],
+            );
+            self.sess.log.log(&e);
+        }
+        Ok(())
+    }
+
     /// One statement as a simple query; its tag.
     fn sql(&mut self, sql: &str) -> R<Option<String>> {
         self.sql_io(sql, None)
@@ -631,7 +829,21 @@ impl Apply<'_> {
     /// Runs the change statement `sql` with parameters `params` from a
     /// plan cached for its text and types (`GetCachedPlan`); the rows it
     /// processed.
-    fn exec(&mut self, sql: String, params: Params) -> R<u64> {
+    ///
+    /// With `owner` the statement runs as that user (the table owner,
+    /// `SwitchToUntrustedUser`).
+    fn exec(&mut self, sql: String, params: Params, owner: Option<Oid>) -> R<u64> {
+        self.exec_rows(sql, params, owner, None)
+    }
+
+    /// [`Self::exec`], the rows it returns going to `rows`.
+    fn exec_rows(
+        &mut self,
+        sql: String,
+        params: Params,
+        owner: Option<Oid>,
+        mut rows: Option<&mut Rows>,
+    ) -> R<u64> {
         let (types, vals): (Vec<Oid>, Vec<Option<String>>) = params.into_iter().unzip();
         let key = (sql, types);
         if !self.plans.contains_key(&key) {
@@ -641,11 +853,19 @@ impl Apply<'_> {
                 self.plans.clear();
             }
             let raw = self.sess.parse(&key.0)?.pop().expect("one statement");
+            // a query's result columns, which the plan made again must keep
+            let result = match rows {
+                Some(_) => self.sess.with_query_ctx(|ctx| {
+                    let p = query::prepare_for_bind_params(&key.0, &raw, ctx, &key.1)?.0;
+                    Ok(p.columns().map(<[_]>::to_vec))
+                })?,
+                None => None,
+            };
             let ent = query::preparecmds::PreparedStmt::new(
                 key.0.as_str().into(),
                 Some(Rc::new(raw)),
                 key.1.clone(),
-                None,
+                result,
                 None,
             );
             self.plans.insert(key.clone(), ent);
@@ -657,6 +877,14 @@ impl Apply<'_> {
         self.sess.xact.stmt_start = types::datetime::current_timestamp();
         let n = loop {
             let r = self.sess.with_query_ctx(|ctx| {
+                let (user, _restricted) = match owner {
+                    Some(o) => {
+                        let (c, g) = ctx.switch_to_untrusted_user(o)?;
+                        (Some(c), g)
+                    }
+                    None => (None, None),
+                };
+                let ctx = user.as_ref().unwrap_or(ctx);
                 // a lock wait that took up changes to the table: plan again
                 ctx.xact.arm_lock_retry(false);
                 let params = (vals.iter().zip(&ent.param_types))
@@ -668,7 +896,13 @@ impl Apply<'_> {
                     .collect::<R<Vec<_>>>()?;
                 let p = query::preparecmds::bind_plan(&ent, &params, ctx)?;
                 query::check_permissions(&p, ctx)?;
-                let (tag, notices) = query::execute_params(&p, ctx, &params, &mut |_, _| Ok(()))?;
+                let mut sink = |r: Vec<Option<String>>, _| {
+                    if let Some(rows) = rows.as_mut() {
+                        rows.push(r);
+                    }
+                    Ok(())
+                };
+                let (tag, notices) = query::execute_params(&p, ctx, &params, &mut sink)?;
                 let n = tag.rsplit(' ').next().and_then(|n| n.parse().ok());
                 Ok((n.unwrap_or(0), notices))
             });
@@ -741,6 +975,13 @@ impl Apply<'_> {
                 args![name.as_str()],
             );
             return Ok(Some(Stop::Exit));
+        }
+        if self.sess.superuser && !cat.is_superuser(new.subowner) {
+            self.log(
+                "logical replication worker for subscription \"%s\" will restart because the subscription owner's superuser privileges have been revoked",
+                args![name.as_str()],
+            );
+            return Ok(Some(Stop::Restart));
         }
         let o = &self.sub;
         if new.subconninfo != o.subconninfo
@@ -952,7 +1193,8 @@ impl Apply<'_> {
                             w.last_send_time = send;
                             w.last_receipt_time = now;
                         });
-                        self.apply_message(&d[25..])?;
+                        self.apply_message(&d[25..])
+                            .map_err(|e| self.add_context(e))?;
                     }
                     Some(b'k') => {
                         let (end, send) = (m.u64(), m.u64() as i64);
@@ -1169,24 +1411,54 @@ impl Apply<'_> {
             ));
         }
         self.sql("BEGIN")?;
+        // LogicalRepSyncTableStart: the copy runs as the table owner
+        // unless run_as_owner (SwitchToUntrustedUser), which needs INSERT
+        // and no RLS
+        let user = if self.sub.subrunasowner {
+            self.sub.subowner
+        } else {
+            let owner = rel.relowner;
+            if !cat.member_can_set_role(self.sub.subowner, owner) {
+                let name = |r| cat.authid(r).map_or(String::new(), |a| a.rolname.clone());
+                return Err(errors::error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "role \"%s\" cannot SET ROLE to \"%s\"",
+                    name(self.sub.subowner),
+                    name(owner)
+                ));
+            }
+            let role = cat
+                .authid(owner)
+                .map_or(String::new(), |a| a.rolname.clone());
+            self.sql(&format!("SET LOCAL ROLE {}", quote_ident(&role)))?;
+            owner
+        };
+        check_rls(&cat, relid, user)?;
         self.sql_io(
             &format!("COPY {}{collist} FROM STDIN", qualified(&nsp, &relname)),
             Some(&mut c2),
         )?;
         while c2.get_result().is_some() {}
+        // the copy commits with the table's own origin (`pg_<subid>_<relid>`,
+        // ReplicationOriginNameForLogicalRep), gone once the table is synced
+        let oname = format!("pg_{}_{}", self.sub.oid, relid);
         {
             let cur = self.sess.xact.catalog()?.expect("a database session");
-            let n = cur.sub_rel_set(
-                self.sess.xact.tx()?,
-                self.sub.oid,
-                relid,
-                b's',
-                Some(at as i64),
-            )?;
+            let x = self.sess.xact.tx()?;
+            let n = cur.sub_rel_set(x, self.sub.oid, relid, b's', Some(at as i64))?;
+            let id = match query::exec::originfuncs::origin_by_name(&cur, x, &oname, true)? {
+                Some(id) => id,
+                None => query::exec::originfuncs::create(&cur, x, &oname)?,
+            };
+            x.set_origin((id, at, 0));
             let base = self.sess.xact.catalog_base(&cur);
             self.sess.xact.set_catalog(base, Arc::new(n));
         }
         self.sql("COMMIT")?;
+        self.with_xact(|cat, x| {
+            query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
+            Ok(((), None))
+        })?;
         self.states.insert(relid, (b's', at));
         if let Err(e) = query::walrcv::exec(&mut c2, "COMMIT") {
             return Err(PgError::new(
@@ -1478,7 +1750,7 @@ impl Apply<'_> {
                     }
                 }
             };
-            if self.pa_apply(&d)? {
+            if self.pa_apply(&d).map_err(|e| self.add_context(e))? {
                 let xid = self.pa_xid;
                 self.pa_lock(xid, APPLY_XACT, ACCESS_EXCLUSIVE, false)?;
                 return Ok(Stop::Done);
@@ -1535,6 +1807,7 @@ impl Apply<'_> {
             b'R' | b'Y' | b'I' | b'U' | b'D' | b'T' | b'M' => {
                 // handle_streamed_transaction → pa_start_subtrans
                 let xid = m.u32();
+                self.ectx.xid = self.pa_xid;
                 self.pa_changes += 1;
                 if xid != self.pa_xid && !self.pa_subxacts.contains(&xid) {
                     let sp = pa_savepoint(self.sub.oid, xid);
@@ -1591,6 +1864,15 @@ impl Apply<'_> {
     /// spooled changes of `xid` as one transaction.
     fn apply_spooled(&mut self, xid: u32, commit: u64, end: u64, ts: i64) -> R<()> {
         self.replay_spooled(xid, commit)?;
+        self.commit(commit, end, ts)
+    }
+
+    /// `apply_handle_commit_internal`: the open transaction committed with
+    /// the origin at the remote commit's end.
+    fn commit(&mut self, commit: u64, end: u64, ts: i64) -> R<()> {
+        self.stop_skipping();
+        self.clear_skip_lsn(commit)?;
+        // replorigin_session_origin_lsn / _timestamp
         self.sess.xact.tx()?.set_origin((self.origin, end, ts));
         self.sql("COMMIT")?;
         self.applied_to(end);
@@ -1605,6 +1887,7 @@ impl Apply<'_> {
                 "invalid transaction ID in streamed replication transaction"
             ));
         };
+        self.maybe_skip(commit);
         self.sql("BEGIN")?;
         self.in_xact = Some(commit);
         s.file.rewind()?;
@@ -1643,14 +1926,24 @@ impl Apply<'_> {
             self.sess.xact.tx()?.set_origin((self.origin, end, ts));
             let (user, su) = (self.sub.subowner, self.sess.superuser);
             (self.sess.xact).finish_prepared(&gid, commit, user, su, &self.sess.guc)?;
+            self.clear_skip_lsn(end)?;
             self.sql("COMMIT")?;
         }
         self.applied_to(end);
         Ok(())
     }
 
-    /// `apply_dispatch`.
+    /// `apply_dispatch`: the message type shows in an error's context till
+    /// the message is done.
     fn apply_message(&mut self, d: &[u8]) -> R<()> {
+        let saved = self.ectx.command;
+        self.ectx.command = d.first().copied().unwrap_or(0);
+        self.dispatch(d)?;
+        self.ectx.command = saved;
+        Ok(())
+    }
+
+    fn dispatch(&mut self, d: &[u8]) -> R<()> {
         if self.spool(d)? {
             return Ok(());
         }
@@ -1661,6 +1954,7 @@ impl Apply<'_> {
             b'S' => {
                 // apply_handle_stream_start
                 let (xid, first) = (m.u32(), m.u8() == 1);
+                self.set_xact(xid, 0);
                 if first {
                     self.pa_allocate(xid);
                 }
@@ -1683,11 +1977,13 @@ impl Apply<'_> {
                     self.pa_stream_lock(xid, true)?;
                     self.pa_send(xid, d)?;
                 }
+                self.reset_xact();
             }
             b'A' => {
                 // apply_handle_stream_abort: a subtransaction's changes
                 // (and its later siblings', nested in it) are cut off
                 let (xid, sub) = (m.u32(), m.u32());
+                self.set_xact(sub, 0);
                 if self.pa.contains_key(&xid) {
                     if xid != sub && !self.pa_serialized(xid) {
                         // let the worker by, to wait again after the abort
@@ -1711,22 +2007,28 @@ impl Apply<'_> {
                     s.subxacts.truncate(i);
                 }
                 self.debug("finished processing the STREAM ABORT command", vec![]);
+                self.reset_xact();
             }
             b'c' => {
                 let (xid, _flags) = (m.u32(), m.u8());
                 let (commit, end, ts) = (m.u64(), m.u64(), m.u64() as i64);
+                self.set_xact(xid, commit);
                 if self.pa.contains_key(&xid) {
                     self.pa_send(xid, d)?;
                     self.pa_finish(xid)?;
                     self.applied_to(end);
+                    self.reset_xact();
                     return Ok(());
                 }
                 self.apply_spooled(xid, commit, end, ts)?;
                 self.debug("finished processing the STREAM COMMIT command", vec![]);
+                self.reset_xact();
             }
             b'b' => {
                 // apply_handle_begin_prepare
-                let prepare_lsn = m.u64();
+                let (prepare_lsn, _end, _ts, xid) = (m.u64(), m.u64(), m.u64(), m.u32());
+                self.set_xact(xid, prepare_lsn);
+                self.maybe_skip(prepare_lsn);
                 self.sql("BEGIN")?;
                 self.in_xact = Some(prepare_lsn);
             }
@@ -1734,43 +2036,53 @@ impl Apply<'_> {
                 // apply_handle_prepare / apply_handle_stream_prepare
                 let (_flags, prepare_lsn, end) = (m.u8(), m.u64(), m.u64());
                 let (ts, xid) = (m.u64() as i64, m.u32());
+                if d[0] == b'p' {
+                    self.set_xact(xid, prepare_lsn);
+                }
                 if d[0] == b'p' && self.pa.contains_key(&xid) {
                     self.pa_send(xid, d)?;
                     self.pa_finish(xid)?;
                     self.applied_to(end);
+                    self.reset_xact();
                     return Ok(());
                 }
                 if d[0] == b'p' {
                     self.replay_spooled(xid, prepare_lsn)?;
                 }
                 self.prepare(xid, end, ts)?;
+                // the empty transaction a skipped one leaves is prepared too
+                self.stop_skipping();
+                self.clear_skip_lsn(prepare_lsn)?;
                 if d[0] == b'p' {
                     self.debug("finished processing the STREAM PREPARE command", vec![]);
                 }
+                self.reset_xact();
             }
             b'K' => {
-                let (_flags, _commit, end) = (m.u8(), m.u64(), m.u64());
+                let (_flags, commit, end) = (m.u8(), m.u64(), m.u64());
                 let (ts, xid) = (m.u64() as i64, m.u32());
+                self.set_xact(xid, commit);
                 self.finish_prepared(xid, true, end, ts)?;
+                self.reset_xact();
             }
             b'r' => {
                 let (_flags, _prepare_end, end) = (m.u8(), m.u64(), m.u64());
                 let (_prepare_time, ts, xid) = (m.u64(), m.u64() as i64, m.u32());
+                self.set_xact(xid, end);
                 self.finish_prepared(xid, false, end, ts)?;
+                self.reset_xact();
             }
             b'B' => {
-                let final_lsn = m.u64();
+                let (final_lsn, _ts, xid) = (m.u64(), m.u64(), m.u32());
+                self.set_xact(xid, final_lsn);
+                self.maybe_skip(final_lsn);
                 self.sql("BEGIN")?;
                 self.in_xact = Some(final_lsn);
             }
             b'C' => {
-                let (_flags, _commit, end, ts) = (m.u8(), m.u64(), m.u64(), m.u64() as i64);
-                // replorigin_session_origin_lsn / _timestamp
-                self.sess.xact.tx()?.set_origin((self.origin, end, ts));
-                self.sql("COMMIT")?;
-                self.in_xact = None;
-                self.applied = end;
-                self.received = self.received.max(end);
+                let (_flags, commit, end, ts) = (m.u8(), m.u64(), m.u64(), m.u64() as i64);
+                self.commit(commit, end, ts)?;
+                self.reset_xact();
             }
             b'R' => {
                 let relid = m.u32();
@@ -1836,6 +2148,15 @@ impl Apply<'_> {
         Ok(())
     }
 
+    /// Who a change to `r` runs as: its owner, unless the subscription
+    /// runs as its own owner (`run_as_owner`).
+    fn run_as(&self, r: &RemoteRel) -> Option<Oid> {
+        let cat = self.seen.as_ref()?;
+        (!self.sub.subrunasowner)
+            .then(|| r.local.and_then(|l| cat.rel(l.0)).map(|c| c.relowner))
+            .flatten()
+    }
+
     /// The relation a change is for, if it is applied (`None`: skip).
     fn target(&self, relid: u32) -> R<Option<&RemoteRel>> {
         let Some(r) = self.rels.get(&relid) else {
@@ -1853,7 +2174,7 @@ impl Apply<'_> {
                 r.name.as_str()
             ));
         };
-        if !self.should_apply(local) {
+        if self.skip != 0 || !self.should_apply(local) {
             return Ok(None);
         }
         let cat = self.catalog()?;
@@ -1864,6 +2185,7 @@ impl Apply<'_> {
             &r.name,
             r.cols.iter().map(|c| c.0.as_str()),
         )?;
+        check_rls(&cat, local, self.run_as(r).unwrap_or(self.sub.subowner))?;
         Ok(Some(r))
     }
 
@@ -1889,13 +2211,214 @@ impl Apply<'_> {
                 vals.join(", ")
             )
         };
-        self.exec(sql, ps).map(drop)
+        let owner = self.run_as(r);
+        let (local, remote) = (r.local, r.clone());
+        self.ectx.rel = Some((r.nsp.clone(), r.name.clone()));
+        match self.exec(sql, ps, owner) {
+            // CheckAndReportConflict, once the insert failed
+            Err(e) if e.code == sqlstate::UNIQUE_VIOLATION => {
+                let local = local.map_or(0, |l| l.0);
+                return Err(self
+                    .unique_conflict(local, &remote, new, None)?
+                    .unwrap_or(e));
+            }
+            r => r?,
+        };
+        self.ectx.rel = None;
+        Ok(())
+    }
+
+    /// `CT_INSERT_EXISTS` / `CT_UPDATE_EXISTS` (the update of the row found
+    /// by `search`) / `CT_MULTIPLE_UNIQUE_CONFLICTS`: the local rows the
+    /// remote row `new` collides with in `local`'s unique indexes, looked
+    /// up after the failed change's transaction is rolled back.
+    fn unique_conflict(
+        &mut self,
+        local: Oid,
+        r: &RemoteRel,
+        new: &[Val],
+        search: Option<&[Val]>,
+    ) -> R<Option<PgError>> {
+        self.sql("ROLLBACK")?;
+        let cat = self.catalog()?;
+        let Some(rel) = cat.rel(local) else {
+            return Ok(None);
+        };
+        let nsp = cat
+            .namespace(rel.relnamespace)
+            .map_or(String::new(), |n| n.nspname.clone());
+        let (relname, kind) = (rel.relname.clone(), rel.relkind);
+        let q = qualified(&nsp, &relname);
+        let cols: Vec<(String, i16)> = (cat.columns(local).iter())
+            .filter(|a| !a.attisdropped)
+            .map(|a| (a.attname.clone(), a.attnum))
+            .collect();
+        let track = self.sess.guc.bool("track_commit_timestamp");
+        let mut found = Vec::new();
+        let idxs: Vec<catalog::PgIndex> = (cat.indexes_of(local))
+            .filter(|i| {
+                i.indisunique && i.indimmediate && i.indexprs.is_none() && i.indpred.is_none()
+            })
+            .cloned()
+            .collect();
+        for idx in idxs {
+            let keys = &idx.indkey[..(idx.indnkeyatts as usize).min(idx.indkey.len())];
+            let (mut conds, mut ps, mut key_pos) = (Vec::new(), Params::new(), Vec::new());
+            for &k in keys {
+                let Some(a) = cat.attribute(local, k) else {
+                    break;
+                };
+                let v = (r.cols.iter().position(|c| c.0 == a.attname))
+                    .and_then(|i| new.get(i).cloned().flatten());
+                match v {
+                    Some(Some(v)) => {
+                        ps.push((a.atttypid, Some(v)));
+                        conds.push(format!("t.{} = ${}", quote_ident(&a.attname), ps.len()));
+                    }
+                    Some(None) if idx.indnullsnotdistinct => {
+                        conds.push(format!("t.{} IS NULL", quote_ident(&a.attname)));
+                    }
+                    _ => break,
+                }
+                key_pos.push(cols.iter().position(|c| c.1 == k).unwrap_or(0));
+            }
+            if conds.len() != keys.len() {
+                continue;
+            }
+            // not the row being updated
+            if let Some(t) = search {
+                conds.push(format!("NOT ({})", key_cond(r, t, &mut ps)));
+            }
+            let list: Vec<String> = cols
+                .iter()
+                .map(|c| format!("t.{}", quote_ident(&c.0)))
+                .collect();
+            let only = if kind == b'p' { "" } else { "ONLY " };
+            let sql = if track {
+                format!(
+                    "SELECT t.xmin, c.timestamp, c.roident, (SELECT o.roname FROM pg_catalog.pg_replication_origin o WHERE o.roident = c.roident), t.tableoid, {} FROM {only}{q} t, pg_catalog.pg_xact_commit_timestamp_origin(t.xmin) c WHERE {} LIMIT 1",
+                    list.join(", "),
+                    conds.join(" AND ")
+                )
+            } else {
+                format!(
+                    "SELECT t.xmin, NULL, NULL, NULL, t.tableoid, {} FROM {only}{q} t WHERE {} LIMIT 1",
+                    list.join(", "),
+                    conds.join(" AND ")
+                )
+            };
+            let mut rows = Rows::new();
+            self.sql("BEGIN")?;
+            let got = self.exec_rows(sql, ps, None, Some(&mut rows));
+            self.sql("ROLLBACK")?;
+            got?;
+            if let Some(row) = rows.pop() {
+                // a partitioned table's conflict is its leaf's, in the
+                // leaf's index (attached to `idx`)
+                let leaf: Oid = row[4]
+                    .as_deref()
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or(local);
+                let index = (cat.indexes_of(leaf))
+                    .find(|li| {
+                        li.indexrelid == idx.indexrelid
+                            || cat
+                                .partition_ancestors(li.indexrelid)
+                                .contains(&idx.indexrelid)
+                    })
+                    .map_or(idx.indexrelid, |li| li.indexrelid);
+                let iname = cat.rel(index).map_or(String::new(), |c| c.relname.clone());
+                found.push((iname, keys.to_vec(), key_pos, row, leaf));
+            }
+        }
+        let Some(&(.., leaf)) = found.first() else {
+            return Ok(None);
+        };
+        let (nsp, relname) = match cat.rel(leaf) {
+            Some(c) => (
+                cat.namespace(c.relnamespace)
+                    .map_or(nsp, |n| n.nspname.clone()),
+                c.relname.clone(),
+            ),
+            None => (nsp, relname),
+        };
+        let mut change = render(
+            "remote row %s",
+            args![slot_desc(
+                new.iter().filter_map(|v| v.as_ref()).map(|v| v.as_deref())
+            )],
+        );
+        if let Some(t) = search {
+            change = format!("{change}, {}", search_desc(&cat, r, t));
+        }
+        let mut detail = render("Could not apply remote change: %s.\n", args![change]);
+        for (n, (iname, keys, key_pos, row, _)) in found.iter().enumerate() {
+            if n > 0 {
+                detail.push('\n');
+            }
+            let vals = &row[5..];
+            let knames: Vec<String> = (keys.iter())
+                .filter_map(|&k| cat.attribute(local, k).map(|a| quote_ident(&a.attname)))
+                .collect();
+            let kvals: Vec<String> = (key_pos.iter())
+                .map(|&i| {
+                    vals.get(i)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_else(|| "null".into())
+                })
+                .collect();
+            let key = render(
+                "key %s",
+                args![format!("({})=({})", knames.join(", "), kvals.join(", "))],
+            );
+            let lrow = render(
+                "local row %s",
+                args![slot_desc(vals.iter().map(|v| v.as_deref()))],
+            );
+            let tuple = format!("{key}, {lrow}");
+            let xmin: u32 = row[0].as_deref().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let origin: u32 = row[2].as_deref().and_then(|x| x.parse().ok()).unwrap_or(0);
+            detail.push_str(&match (&row[1], origin, &row[3]) {
+                (None, ..) => render(
+                    "Key already exists in unique index \"%s\", modified in transaction %u: %s.",
+                    args![iname.as_str(), xmin, tuple],
+                ),
+                (Some(ts), 0, _) => render(
+                    "Key already exists in unique index \"%s\", modified locally in transaction %u at %s: %s.",
+                    args![iname.as_str(), xmin, ts.as_str(), tuple],
+                ),
+                (Some(ts), _, Some(o)) => render(
+                    "Key already exists in unique index \"%s\", modified by origin \"%s\" in transaction %u at %s: %s.",
+                    args![iname.as_str(), o.as_str(), xmin, ts.as_str(), tuple],
+                ),
+                (Some(ts), _, None) => render(
+                    "Key already exists in unique index \"%s\", modified by a non-existent origin in transaction %u at %s: %s.",
+                    args![iname.as_str(), xmin, ts.as_str(), tuple],
+                ),
+            });
+        }
+        let kind = match (found.len(), search) {
+            (2.., _) => "multiple_unique_conflicts",
+            (_, None) => "insert_exists",
+            (_, Some(_)) => "update_exists",
+        };
+        Ok(Some(
+            PgError::new(
+                errors::Severity::Error,
+                sqlstate::UNIQUE_VIOLATION,
+                "conflict detected on relation \"%s.%s\": conflict=%s",
+                args![nsp, relname, kind],
+            )
+            .detail("%s", args![detail]),
+        ))
     }
 
     fn update(&mut self, relid: u32, old: Option<&[Val]>, new: &[Val]) -> R<()> {
-        let Some(r) = self.target(relid)? else {
+        let Some(r) = self.target(relid)?.cloned() else {
             return Ok(());
         };
+        let r = &r;
         let mut ps = Params::new();
         let mut sets = Vec::new();
         for (((n, _), v), &t) in r.cols.iter().zip(new).zip(&r.types) {
@@ -1904,46 +2427,220 @@ impl Apply<'_> {
                 sets.push(format!("{} = ${}", quote_ident(n), ps.len()));
             }
         }
-        let (cond, ident) = key_cond(r, old.unwrap_or(new), &mut ps);
+        let search = old.unwrap_or(new);
+        let cond = key_cond(r, search, &mut ps);
         let target = format!("{}{}", only(r), qualified(&r.nsp, &r.name));
-        let (qual, remote) = (format!("{}.{}", r.nsp, r.name), row_desc(new));
         let sql = format!("UPDATE {target} SET {} WHERE {cond}", sets.join(", "));
-        if self.exec(sql, ps)? == 0 {
-            let detail = if remote.is_empty() {
-                format!("Could not find the row to be updated: {ident}.")
-            } else {
-                format!("Could not find the row to be updated: remote row {remote}, {ident}.")
-            };
-            self.conflict(&qual, "update_missing", detail);
+        let owner = self.run_as(r);
+        self.ectx.rel = Some((r.nsp.clone(), r.name.clone()));
+        let track = self.sess.guc.bool("track_commit_timestamp");
+        let mut view = None;
+        if track {
+            let (v, s, u) = view.insert(self.leaf(r, search, new));
+            let at = format!("{}{}", only(v), qualified(&v.nsp, &v.name));
+            if let Some((what, row)) = self.origin_differs(v, &at, &cond, &ps, owner)? {
+                let ident = search_desc(&*self.catalog()?, v, s);
+                let remote = render("remote row %s", args![row_desc(u)]);
+                let tuple = format!("{}, {remote}, {ident}", render("local row %s", args![row]));
+                let detail = match what {
+                    Modified::Locally(xmin, ts) => render(
+                        "Updating the row that was modified locally in transaction %u at %s: %s.",
+                        args![xmin, ts, tuple],
+                    ),
+                    Modified::By(o, xmin, ts) => render(
+                        "Updating the row that was modified by a different origin \"%s\" in transaction %u at %s: %s.",
+                        args![o, xmin, ts, tuple],
+                    ),
+                    Modified::Gone(xmin, ts) => render(
+                        "Updating the row that was modified by a non-existent origin in transaction %u at %s: %s.",
+                        args![xmin, ts, tuple],
+                    ),
+                };
+                self.conflict(v, "update_origin_differs", detail);
+            }
         }
+        let n = match self.exec(sql, ps, owner) {
+            Err(e) if e.code == sqlstate::UNIQUE_VIOLATION => {
+                let local = r.local.map_or(0, |l| l.0);
+                return Err(self
+                    .unique_conflict(local, r, new, Some(search))?
+                    .unwrap_or(e));
+            }
+            n => n?,
+        };
+        if n == 0 {
+            let (v, s, u) = match view {
+                Some(v) => v,
+                None => self.leaf(r, search, new),
+            };
+            let ident = search_desc(&*self.catalog()?, &v, &s);
+            let remote = render("remote row %s", args![row_desc(&u)]);
+            let detail = render(
+                "Could not find the row to be updated: %s.",
+                args![format!("{remote}, {ident}")],
+            );
+            self.conflict(&v, "update_missing", detail);
+        }
+        self.ectx.rel = None;
         Ok(())
     }
 
     fn delete(&mut self, relid: u32, old: &[Val]) -> R<()> {
-        let Some(r) = self.target(relid)? else {
+        let Some(r) = self.target(relid)?.cloned() else {
             return Ok(());
         };
+        let r = &r;
         let mut ps = Params::new();
-        let (cond, ident) = key_cond(r, old, &mut ps);
-        let qual = format!("{}.{}", r.nsp, r.name);
-        let sql = format!(
-            "DELETE FROM {}{} WHERE {cond}",
-            only(r),
-            qualified(&r.nsp, &r.name)
-        );
-        if self.exec(sql, ps)? == 0 {
-            self.conflict(
-                &qual,
-                "delete_missing",
-                format!("Could not find the row to be deleted: {ident}."),
-            );
+        let cond = key_cond(r, old, &mut ps);
+        let target = format!("{}{}", only(r), qualified(&r.nsp, &r.name));
+        let sql = format!("DELETE FROM {target} WHERE {cond}");
+        let owner = self.run_as(r);
+        self.ectx.rel = Some((r.nsp.clone(), r.name.clone()));
+        let track = self.sess.guc.bool("track_commit_timestamp");
+        let mut view = None;
+        if track {
+            let (v, s, _) = view.insert(self.leaf(r, old, old));
+            let at = format!("{}{}", only(v), qualified(&v.nsp, &v.name));
+            if let Some((what, row)) = self.origin_differs(v, &at, &cond, &ps, owner)? {
+                let ident = search_desc(&*self.catalog()?, v, s);
+                let tuple = format!("{}, {ident}", render("local row %s", args![row]));
+                let detail = match what {
+                    Modified::Locally(xmin, ts) => render(
+                        "Deleting the row that was modified locally in transaction %u at %s: %s.",
+                        args![xmin, ts, tuple],
+                    ),
+                    Modified::By(o, xmin, ts) => render(
+                        "Deleting the row that was modified by a different origin \"%s\" in transaction %u at %s: %s.",
+                        args![o, xmin, ts, tuple],
+                    ),
+                    Modified::Gone(xmin, ts) => render(
+                        "Deleting the row that was modified by a non-existent origin in transaction %u at %s: %s.",
+                        args![xmin, ts, tuple],
+                    ),
+                };
+                self.conflict(v, "delete_origin_differs", detail);
+            }
         }
+        if self.exec(sql, ps, owner)? == 0 {
+            let (v, s, _) = match view {
+                Some(v) => v,
+                None => self.leaf(r, old, old),
+            };
+            let ident = search_desc(&*self.catalog()?, &v, &s);
+            let detail = render("Could not find the row to be deleted: %s.", args![ident]);
+            self.conflict(&v, "delete_missing", detail);
+        }
+        self.ectx.rel = None;
         Ok(())
     }
 
+    /// The relation a conflict of the change searching `t` (new row `u`)
+    /// is reported on, and `t`, `u` in its columns: for a partitioned
+    /// target the leaf the search row routes to (worker.c
+    /// apply_handle_tuple_routing's ExecFindPartition), else `r` itself.
+    fn leaf(&mut self, r: &RemoteRel, t: &[Val], u: &[Val]) -> (RemoteRel, Vec<Val>, Vec<Val>) {
+        let same = || (r.clone(), t.to_vec(), u.to_vec());
+        let Some((root, b'p')) = r.local else {
+            return same();
+        };
+        let row: Vec<(&str, &str)> = (r.cols.iter().zip(t))
+            .filter_map(|((n, _), v)| Some((n.as_str(), v.as_ref()?.as_deref()?)))
+            .collect();
+        let leaf = self
+            .sess
+            .with_query_ctx(|ctx| query::find_partition(ctx, root, &row));
+        let (Ok(leaf), Ok(cat)) = (leaf, self.catalog()) else {
+            return same();
+        };
+        let Some(c) = cat.rel(leaf) else {
+            return same();
+        };
+        let cols: Vec<_> = cat
+            .columns(leaf)
+            .iter()
+            .filter(|a| !a.attisdropped)
+            .collect();
+        let pick = |vals: &[Val]| -> Vec<Val> {
+            (cols.iter())
+                .map(|a| match r.cols.iter().position(|c| c.0 == a.attname) {
+                    Some(i) => vals.get(i).cloned().unwrap_or(Some(None)),
+                    None => Some(None),
+                })
+                .collect()
+        };
+        let key = |n: &str| r.cols.iter().any(|c| c.1 && c.0 == n);
+        let v = RemoteRel {
+            nsp: (cat.namespace(c.relnamespace)).map_or(String::new(), |n| n.nspname.clone()),
+            name: c.relname.clone(),
+            cols: cols
+                .iter()
+                .map(|a| (a.attname.clone(), key(&a.attname)))
+                .collect(),
+            replident: r.replident,
+            local: Some((leaf, c.relkind)),
+            types: cols.iter().map(|a| a.atttypid).collect(),
+        };
+        (v, pick(t), pick(u))
+    }
+
+    /// `GetTupleTransactionInfo` of the local row an update or delete finds
+    /// (`FindReplTupleInLocalRel`), when its last change came from another
+    /// origin than this subscription's: who changed it, and the row.
+    // ponytail: a SELECT before the change, only with track_commit_timestamp
+    fn origin_differs(
+        &mut self,
+        r: &RemoteRel,
+        target: &str,
+        cond: &str,
+        ps: &Params,
+        owner: Option<Oid>,
+    ) -> R<Option<(Modified, String)>> {
+        if !self.sess.guc.bool("track_commit_timestamp") {
+            return Ok(None);
+        }
+        let Some((local, _)) = r.local else {
+            return Ok(None);
+        };
+        let cat = self.catalog()?;
+        let cols: Vec<String> = (cat.columns(local).iter())
+            .filter(|a| !a.attisdropped)
+            .map(|a| quote_ident(&a.attname))
+            .collect();
+        let sql = format!(
+            "SELECT xmin, (pg_catalog.pg_xact_commit_timestamp_origin(xmin)).timestamp, (pg_catalog.pg_xact_commit_timestamp_origin(xmin)).roident, {} FROM {target} WHERE {cond} LIMIT 1",
+            cols.join(", ")
+        );
+        let mut rows = Rows::new();
+        self.exec_rows(sql, ps.clone(), owner, Some(&mut rows))?;
+        let Some(row) = rows.pop() else {
+            return Ok(None);
+        };
+        let num = |i: usize| -> u32 { row[i].as_deref().and_then(|v| v.parse().ok()).unwrap_or(0) };
+        let (xmin, origin) = (num(0), num(2));
+        let Some(ts) = row[1].clone() else {
+            return Ok(None);
+        };
+        if origin == self.origin as u32 {
+            return Ok(None);
+        }
+        let what = if origin == 0 {
+            Modified::Locally(xmin, ts)
+        } else {
+            let names = cat.replication_origins(self.sess.xact.tx()?)?;
+            match names.into_iter().find(|o| o.0 == origin) {
+                Some((_, n)) => Modified::By(n, xmin, ts),
+                None => Modified::Gone(xmin, ts),
+            }
+        };
+        Ok(Some((
+            what,
+            slot_desc(row[3..].iter().map(|v| v.as_deref())),
+        )))
+    }
+
     /// `ReportApplyConflict` at LOG.
-    fn conflict(&self, rel: &str, kind: &str, detail: String) {
-        let (nsp, name) = rel.split_once('.').unwrap_or(("", rel));
+    fn conflict(&self, r: &RemoteRel, kind: &str, detail: String) {
+        let (nsp, name) = (r.nsp.as_str(), r.name.as_str());
         let e = PgError::new(
             errors::Severity::Log,
             sqlstate::T_R_SERIALIZATION_FAILURE,
@@ -2062,10 +2759,32 @@ fn only(r: &RemoteRel) -> &'static str {
     }
 }
 
+/// TargetPrivilegesCheck's: no RLS policies are applied here, so a table
+/// whose policies apply to `user` (check_enable_rls == RLS_ENABLED) is an
+/// error.
+fn check_rls(cat: &CatalogSnapshot, relid: Oid, user: Oid) -> R<()> {
+    let Some(rel) = cat.rel(relid).filter(|c| c.relrowsecurity) else {
+        return Ok(());
+    };
+    let bypass = (cat.authid(user)).is_some_and(|a| a.rolsuper || a.rolbypassrls);
+    if bypass || (cat.has_privs_of_role(user, rel.relowner) && !rel.relforcerowsecurity) {
+        return Ok(());
+    }
+    let name = cat
+        .authid(user)
+        .map_or(String::new(), |a| a.rolname.clone());
+    Err(errors::error!(
+        sqlstate::INSUFFICIENT_PRIVILEGE,
+        "user \"%s\" cannot replicate into relation with row-level security enabled: \"%s\"",
+        name,
+        rel.relname.as_str()
+    ))
+}
+
 /// The search condition on the replica identity columns (their values
-/// appended to `ps`), and how the conflict detail shows it.
-fn key_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> (String, String) {
-    let (mut conds, mut names, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+/// appended to `ps`).
+fn key_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> String {
+    let mut conds = Vec::new();
     for (((n, key), v), &ty) in r.cols.iter().zip(t).zip(&r.types) {
         let Some(v) = v.as_ref().filter(|_| *key) else {
             continue;
@@ -2077,32 +2796,94 @@ fn key_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> (String, String) {
             }
             None => format!("{} IS NULL", quote_ident(n)),
         });
-        names.push(n.clone());
-        vals.push(v.clone().unwrap_or_else(|| "null".into()));
     }
     if conds.is_empty() {
         conds.push("false".into());
     }
-    let ident = if r.replident == b'f' {
-        format!("replica identity full ({})", vals.join(", "))
-    } else {
-        format!(
-            "replica identity ({})=({})",
-            names.join(", "),
-            vals.join(", ")
-        )
-    };
     let cond = conds.join(" AND ");
     // without a key, duplicates are possible: one row only, as
     // RelationFindReplTupleSeq finds
     if r.replident == b'f' && only(r) == "ONLY " {
         let q = qualified(&r.nsp, &r.name);
-        return (
-            format!("ctid = (SELECT ctid FROM ONLY {q} WHERE {cond} LIMIT 1)"),
-            ident,
-        );
+        return format!("ctid = (SELECT ctid FROM ONLY {q} WHERE {cond} LIMIT 1)");
     }
-    (cond, ident)
+    cond
+}
+
+/// A message `id` with `args`, translated.
+fn render(id: &'static str, args: Vec<errors::Arg>) -> String {
+    errors::Msg { id, args }.render()
+}
+
+/// Who last changed a local row with a commit timestamp: (origin name,)
+/// xmin, commit time.
+enum Modified {
+    Locally(u32, String),
+    By(String, u32, String),
+    Gone(u32, String),
+}
+
+/// `ExecBuildSlotValueDescription`: `(v1, v2, ...)`, NULL as `null`, each
+/// value cut at 64 bytes.
+fn slot_desc<'a>(vals: impl Iterator<Item = Option<&'a str>>) -> String {
+    let v: Vec<String> = vals
+        .map(|v| match v {
+            None => "null".into(),
+            Some(v) if v.len() > 64 => {
+                let mut end = 64;
+                while !v.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &v[..end])
+            }
+            Some(v) => v.into(),
+        })
+        .collect();
+    format!("({})", v.join(", "))
+}
+
+/// `get_tuple_desc`'s search_desc: the searched row `t` by the local
+/// table's replica identity index or primary key
+/// (`GetRelationIdentityOrPK`), else whole.
+fn search_desc(cat: &CatalogSnapshot, r: &RemoteRel, t: &[Val]) -> String {
+    let Some((local, _)) = r.local else {
+        return String::new();
+    };
+    let val = |name: &str| -> Option<&str> {
+        let i = r.cols.iter().position(|c| c.0 == name)?;
+        t.get(i)?.as_ref()?.as_deref()
+    };
+    let ident = cat.rel(local).map_or(b'd', |c| c.relreplident);
+    let mut idxs = cat.indexes_of(local);
+    let idx = match ident {
+        b'i' => idxs.find(|i| i.indisreplident),
+        b'd' => idxs.find(|i| i.indisprimary),
+        _ => None,
+    }
+    .or_else(|| cat.indexes_of(local).find(|i| i.indisprimary));
+    match idx {
+        Some(i) => {
+            let keys = &i.indkey[..(i.indnkeyatts as usize).min(i.indkey.len())];
+            let (mut names, mut vals) = (Vec::new(), Vec::new());
+            for &k in keys {
+                let Some(a) = cat.attribute(local, k) else {
+                    continue;
+                };
+                names.push(quote_ident(&a.attname));
+                vals.push(val(&a.attname).unwrap_or("null").to_string());
+            }
+            let d = format!("({})=({})", names.join(", "), vals.join(", "));
+            render("replica identity %s", args![d])
+        }
+        None => {
+            let d = slot_desc(
+                (cat.columns(local).iter())
+                    .filter(|a| !a.attisdropped)
+                    .map(|a| val(&a.attname)),
+            );
+            render("replica identity full %s", args![d])
+        }
+    }
 }
 
 /// `remote row (...)` of a conflict's detail.

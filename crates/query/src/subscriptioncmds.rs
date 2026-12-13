@@ -583,6 +583,92 @@ fn target_rel(cat: &CatalogSnapshot, nsp: &str, rel: &str) -> Result<Oid> {
     Ok(r.oid)
 }
 
+/// `check_publications_origin_tables`: a warning when tables `pubs`
+/// publish are written by subscriptions on the publisher too (copying them
+/// with origin = none, or retain_dead_tuples with origin = any); `local`
+/// are tables the subscription already has, not checked for the copy.
+fn check_origin_tables(
+    conn: &mut pgclient::Conn,
+    pubs: &[String],
+    (copydata, rdt, origin): (bool, bool, &str),
+    local: &[(String, String)],
+    subname: &str,
+) -> Result<Option<PgError>> {
+    use crate::walrcv::quote_literal;
+    let none = origin.eq_ignore_ascii_case("none");
+    let (check_rdt, check_sync) = (rdt && !none, copydata && none);
+    if !check_rdt && !check_sync {
+        return Ok(None);
+    }
+    let mut sql = format!(
+        "SELECT DISTINCT P.pubname AS pubname\nFROM pg_publication P,\n     LATERAL pg_get_publication_tables(P.pubname) GPT\n     JOIN pg_subscription_rel PS ON (GPT.relid = PS.srrelid OR     GPT.relid IN (SELECT relid FROM pg_partition_ancestors(PS.srrelid) UNION                   SELECT relid FROM pg_partition_tree(PS.srrelid))),\n     pg_class C JOIN pg_namespace N ON (N.oid = C.relnamespace)\nWHERE C.oid = GPT.relid AND P.pubname IN ({})\n",
+        crate::walrcv::pub_literals(pubs)
+    );
+    for (nsp, rel) in local.iter().filter(|_| check_sync) {
+        sql += &format!(
+            "AND NOT (N.nspname = {} AND C.relname = {})\n",
+            quote_literal(nsp),
+            quote_literal(rel)
+        );
+    }
+    let r = crate::walrcv::exec(conn, &sql).map_err(|e| {
+        error!(
+            sqlstate::CONNECTION_FAILURE,
+            "could not receive list of replicated tables from the publisher: %s",
+            e.as_str()
+        )
+    })?;
+    let mut list: Vec<String> = Vec::new();
+    for p in (0..r.rows.len()).filter_map(|i| r.value(i, 0)) {
+        let p = format!("\"{p}\"");
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    }
+    if list.is_empty() {
+        return Ok(None);
+    }
+    let mut w = if check_sync {
+        warning(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "subscription \"%s\" requested copy_data with origin = NONE but might copy data that had a different origin",
+            args![subname],
+        )
+        .hint(
+            "Verify that initial data copied from the publisher tables did not come from other origins.",
+            vec![],
+        )
+    } else {
+        warning(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "subscription \"%s\" enabled retain_dead_tuples but might not reliably detect conflicts for changes from different origins",
+            args![subname],
+        )
+        .hint("Consider using origin = NONE or disabling retain_dead_tuples.", vec![])
+    };
+    w.detail = Some(errors::Msg::plural(
+        "The subscription subscribes to a publication (%s) that contains tables that are written to by other subscriptions.",
+        "The subscription subscribes to publications (%s) that contain tables that are written to by other subscriptions.",
+        list.len() as u64,
+        args![list.join(", ")],
+    ));
+    Ok(Some(w))
+}
+
+/// The (schema, name) of the tables subscription `subid` has.
+fn sub_tables(snap: &CatalogSnapshot, subid: Oid) -> Vec<(String, String)> {
+    (snap.rows.subscription_rel.iter())
+        .filter(|r| r.srsubid == subid)
+        .filter_map(|r| {
+            let c = snap.rel(r.srrelid)?;
+            Some((
+                snap.namespace(c.relnamespace)?.nspname.clone(),
+                c.relname.clone(),
+            ))
+        })
+        .collect()
+}
+
 /// `AlterSubscription_refresh` (and CREATE's table list): new published
 /// tables get a state (`i` to copy, else `r`), ones no longer published
 /// lose theirs.
@@ -1065,6 +1151,13 @@ fn create_subscription(
             &mut conn,
             &s.publication,
         )?);
+        notices.extend(check_origin_tables(
+            &mut conn,
+            &s.publication,
+            (o.copy_data, o.retaindeadtuples, &o.origin),
+            &[],
+            &s.subname,
+        )?);
         if o.retaindeadtuples {
             check_pub_dead_tuple_retention(&mut conn)?;
         }
@@ -1517,6 +1610,17 @@ fn alter_subscription(
         if !validate.is_empty() {
             notices.extend(crate::walrcv::check_publications(&mut conn, &validate)?);
         }
+        notices.extend(check_origin_tables(
+            &mut conn,
+            &pubs,
+            (
+                copy_data,
+                sub.subretaindeadtuples,
+                sub.suborigin.as_deref().unwrap_or("any"),
+            ),
+            &sub_tables(&cur, id),
+            &sub.subname,
+        )?);
         cur = refresh(ctx.xact, cur, id, &pubs, copy_data, &mut conn)?;
     }
     // the connection for modifying the slot or checking the publisher
@@ -1528,7 +1632,22 @@ fn alter_subscription(
             .map_or_else(|| subscription_conninfo(cat, &sub), Ok)?;
         let mut conn = publisher(&sub.subname, &c, must_use_password)?;
         if check_pub_rdt {
-            check_pub_dead_tuple_retention(&mut conn)?;
+            if retain_dead_tuples {
+                check_pub_dead_tuple_retention(&mut conn)?;
+            }
+            let origin = match o.is(ORIGIN) {
+                true => o.origin.as_str(),
+                false => sub.suborigin.as_deref().unwrap_or("any"),
+            };
+            let pubs = &sub.subpublications;
+            let opts = (false, retain_dead_tuples, origin);
+            notices.extend(check_origin_tables(
+                &mut conn,
+                pubs,
+                opts,
+                &[],
+                &sub.subname,
+            )?);
         }
         if update_slot && let Some(slot) = &sub.subslotname {
             // libpqrcv_alter_slot
