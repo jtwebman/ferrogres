@@ -49,6 +49,9 @@ pub struct Portal {
     formats: Vec<i16>,
     /// The values of the statement's `$n`.
     params: Vec<Option<types::Datum>>,
+    /// `paramValuesStr`: the values for error reports
+    /// (log_parameter_max_length_on_error).
+    params_str: Option<String>,
     /// Command tag and rows not sent yet, once it ran (Execute with a row limit).
     ran: Option<(String, VecDeque<Row>)>,
     /// A SELECT run by Execute with a row limit: its executor, resumed
@@ -370,6 +373,38 @@ fn to_binary_ctx(
         return query::text_to_binary(ctx, bt, &String::from_utf8_lossy(text));
     }
     to_binary(cat, dt, typ, text, conv)
+}
+
+/// `errcontext`: one more CONTEXT line, after the ones already there.
+fn errcontext(mut e: PgError, m: errors::Msg) -> PgError {
+    e.context = Some(match e.context.take() {
+        None => m,
+        Some(old) => errors::Msg {
+            id: "%s\n%s",
+            args: vec![errors::Arg::Msg(old), errors::Arg::Msg(m)],
+        },
+    });
+    e
+}
+
+/// `ParamsErrorCallback`: the portal's parameters, if kept for errors.
+// matches src/backend/nodes/params.c ParamsErrorCallback
+fn params_context(e: PgError, portal: &[u8], params: Option<&str>) -> PgError {
+    let Some(p) = params else { return e };
+    errcontext(
+        e,
+        if portal.is_empty() {
+            errors::Msg {
+                id: "unnamed portal with parameters: %s",
+                args: errors::args![p],
+            }
+        } else {
+            errors::Msg {
+                id: "portal \"%s\" with parameters: %s",
+                args: errors::args![lossy(portal), p],
+            }
+        },
+    )
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -2448,45 +2483,48 @@ impl Session {
         }
         let mut params = Vec::new();
         let conv = self.conv();
+        let on_error = self.guc.int("log_parameter_max_length_on_error");
         for (i, v) in values.iter().enumerate() {
             let fmt = format(param_formats, i);
             params.push(match v {
                 None => None,
                 Some(b) => {
                     let t = p.param_types.get(i).copied().unwrap_or(0);
-                    // BindParamCbData: the value stays hidden by default
-                    // (log_parameter_max_length_on_error = 0); none yet
-                    // while it's converted
+                    // BindParamCbData: the value once converted, cut to
+                    // log_parameter_max_length_on_error
                     let portal = &portal;
-                    let at = |converted: bool| {
-                        move |mut e: PgError| {
+                    let at = |val: Option<&str>| {
+                        let val = val.map(|v| crate::stmtlog::quoted(v, on_error));
+                        move |e: PgError| {
                             let n = (i + 1) as i32;
-                            e.context = Some(match (portal.is_empty(), converted) {
-                                (true, true) => errors::Msg {
-                                    id: "unnamed portal parameter $%d = %s",
-                                    args: errors::args![n, "'...'"],
+                            errcontext(
+                                e,
+                                match (portal.is_empty(), val) {
+                                    (true, Some(v)) => errors::Msg {
+                                        id: "unnamed portal parameter $%d = %s",
+                                        args: errors::args![n, v],
+                                    },
+                                    (true, None) => errors::Msg {
+                                        id: "unnamed portal parameter $%d",
+                                        args: errors::args![n],
+                                    },
+                                    (false, Some(v)) => errors::Msg {
+                                        id: "portal \"%s\" parameter $%d = %s",
+                                        args: errors::args![lossy(portal), n, v],
+                                    },
+                                    (false, None) => errors::Msg {
+                                        id: "portal \"%s\" parameter $%d",
+                                        args: errors::args![lossy(portal), n],
+                                    },
                                 },
-                                (true, false) => errors::Msg {
-                                    id: "unnamed portal parameter $%d",
-                                    args: errors::args![n],
-                                },
-                                (false, true) => errors::Msg {
-                                    id: "portal \"%s\" parameter $%d = %s",
-                                    args: errors::args![lossy(portal), n, "'...'"],
-                                },
-                                (false, false) => errors::Msg {
-                                    id: "portal \"%s\" parameter $%d",
-                                    args: errors::args![lossy(portal), n],
-                                },
-                            });
-                            e
+                            )
                         }
                     };
                     match fmt {
                         0 => {
-                            let b = conv.to_server(b).map_err(at(false))?;
-                            let s = utf8(&b).map_err(at(false))?;
-                            let at = at(true);
+                            let b = conv.to_server(b).map_err(at(None))?;
+                            let s = utf8(&b).map_err(at(None))?;
+                            let at = at(Some(s));
                             Some(
                                 self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
                                     .map_err(at)?,
@@ -2496,7 +2534,7 @@ impl Session {
                             self.with_query_ctx(|ctx| {
                                 query::bind_param_binary(ctx, t, b, (i + 1) as i32)
                             })
-                            .map_err(at(false))?,
+                            .map_err(at(None))?,
                         ),
                         f => {
                             return Err(error!(
@@ -2512,19 +2550,25 @@ impl Session {
         // the catalogs a lock wait took up). Planning checks the views read
         // first thing; PortalStart runs ExecutorStart (which checks all
         // permissions) for plain SELECTs; other statements start at Execute.
+        // BuildParamLogString: shown by errors from here on (ParamsErrorCallback)
+        let params_str = (on_error != 0 && !values.is_empty())
+            .then(|| crate::stmtlog::param_string(values, param_formats, on_error));
         let mut p = p;
-        if p.plan.is_some() {
-            let plan =
-                self.with_query_ctx_retry(|ctx| query::preparecmds::bind_plan(&p, &params, ctx))?;
-            self.with_query_ctx(|ctx| query::check_view_permissions(&plan, ctx))?;
-            plan.check_planned()?;
-            if plan.starts_at_bind() {
-                self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
+        let mut rest = || {
+            if p.plan.is_some() {
+                let plan = self
+                    .with_query_ctx_retry(|ctx| query::preparecmds::bind_plan(&p, &params, ctx))?;
+                self.with_query_ctx(|ctx| query::check_view_permissions(&plan, ctx))?;
+                plan.check_planned()?;
+                if plan.starts_at_bind() {
+                    self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
+                }
+                p.plan = Some(plan);
             }
-            p.plan = Some(plan);
-        }
-        // (PortalDefineQuery)
-        self.injection_point("bind-portal-defined")?;
+            // (PortalDefineQuery)
+            self.injection_point("bind-portal-defined")
+        };
+        rest().map_err(|e| params_context(e, &portal, params_str.as_deref()))?;
         let generation = self.xact.generation;
         let subid = self.xact.tx().ok().map(|t| t.subid());
         self.portals.insert(
@@ -2533,6 +2577,7 @@ impl Session {
                 stmt: p,
                 formats: result_formats,
                 params,
+                params_str,
                 ran: None,
                 live: None,
                 done: false,
@@ -2632,7 +2677,10 @@ impl Session {
                 lossy(name)
             ));
         }
-        let r = self.run_portal(out, io, name, max_rows);
+        let ps = self.portal(name).and_then(|p| p.params_str.clone());
+        let r = self
+            .run_portal(out, io, name, max_rows)
+            .map_err(|e| params_context(e, name, ps.as_deref()));
         // PortalRun's PG_CATCH: MarkPortalFailed
         if r.is_err()
             && let Some(p) = self.portal(name)

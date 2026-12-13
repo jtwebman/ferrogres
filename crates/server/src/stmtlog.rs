@@ -142,7 +142,7 @@ pub fn param_string(values: &[Option<Vec<u8>>], formats: &[i16], max: i32) -> St
             None => s += "NULL",
             Some(b) => {
                 // ponytail: binary values are shown as hex, not through the type's output
-                let mut t = if binary {
+                let t = if binary {
                     format!(
                         "\\x{}",
                         b.iter().map(|x| format!("{x:02x}")).collect::<String>()
@@ -150,18 +150,26 @@ pub fn param_string(values: &[Option<Vec<u8>>], formats: &[i16], max: i32) -> St
                 } else {
                     String::from_utf8_lossy(b).into_owned()
                 };
-                if max >= 0 && t.len() > max as usize {
-                    let mut n = max as usize;
-                    while !t.is_char_boundary(n) {
-                        n -= 1;
-                    }
-                    t.truncate(n);
-                }
-                s += &format!("'{}'", t.replace('\'', "''"));
+                s += &quoted(&t, max);
             }
         }
     }
     s
+}
+
+/// `appendStringInfoStringQuoted`: `'s'` with quotes doubled, cut to `max`
+/// bytes (-1: whole) and an ellipsis when cut.
+// matches src/backend/utils/mb/stringinfo_mb.c appendStringInfoStringQuoted
+pub fn quoted(s: &str, max: i32) -> String {
+    if max >= 0 && s.len() > max as usize {
+        let mut n = max as usize;
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        format!("'{}...'", s[..n].replace('\'', "''"))
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
 }
 
 /// `exec_execute_message`'s "execute %s: %s", with the Parameters detail.
