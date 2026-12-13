@@ -11196,11 +11196,9 @@ pub(super) fn foreign_copy_mark(cat: &CatalogSnapshot, relid: Oid, rti: usize) -
     })
 }
 
-fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
-    let rte = q.rte(r);
-    // a function returning a named composite: the row as that type,
-    // stamped with its version now, which EvalPlanQual's scan checks
-    // (execMain.c EvalPlanQualFetchRowMark, ExecStoreHeapTupleDatum)
+/// The named composite type and its table a function entry's row is
+/// (one function returning one, no ORDINALITY, as many columns).
+pub(super) fn function_rowtype(cat: &CatalogSnapshot, rte: &RangeTblEntry) -> Option<(Oid, Oid)> {
     if let RteKind::Function {
         functions,
         ordinality: false,
@@ -11208,11 +11206,20 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
         && let [f] = &functions[..]
         && let t = cat.base_type(f.funcexpr.typ())
         && let Some(relid) = cat.typ(t).map(|t| t.typrelid).filter(|&r| r != 0)
+        && cat.columns(relid).len() == f.colcount
     {
+        return Some((t, relid));
+    }
+    None
+}
+
+fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
+    let rte = q.rte(r);
+    // a function returning a named composite: the row as that type,
+    // stamped with its version now, which EvalPlanQual's scan checks
+    // (execMain.c EvalPlanQualFetchRowMark, ExecStoreHeapTupleDatum)
+    if let Some((t, relid)) = function_rowtype(cat, rte) {
         let cols = cat.columns(relid);
-        if cols.len() != f.colcount {
-            return None;
-        }
         return Some(Expr::Row(RowExpr {
             args: (cols.iter().enumerate())
                 .map(|(i, a)| {

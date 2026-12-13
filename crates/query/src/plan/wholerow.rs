@@ -366,6 +366,12 @@ fn recipe(
             Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
         }
         RteKind::Function { .. } | RteKind::Values { .. } if own(&row) => {
+            // (a named composite's row as that type: its version stamped,
+            // like the row mark's, ExecEvalWholeRowVar)
+            let mut row = row;
+            if let Some((t, _)) = super::function_rowtype(cat, rte) {
+                row.row_typeid = t;
+            }
             Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
         }
         RteKind::Join { aliasvars, .. } if aliasvars.len() != row.args.len() => None,
