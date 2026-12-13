@@ -660,10 +660,7 @@ impl Slots {
         for name in names {
             let mut last_signaled = 0;
             let mut slots = lk(&self.slots);
-            loop {
-                let Some(s) = slots.iter_mut().find(|s| s.name() == name) else {
-                    break;
-                };
+            while let Some(s) = slots.iter_mut().find(|s| s.name() == name) {
                 // Prevent invalidation of logical slots during binary upgrade
                 if s.invalidated() != 0 || (s.database() != 0 && binary_upgrade) {
                     break;
