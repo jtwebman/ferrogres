@@ -1,2 +1,6 @@
 commit_ts/commit_timestamp
 test_extensions/test_extdepend
+test_pg_dump/test_pg_dump
+unsafe_tests/alter_system_table
+unsafe_tests/rolenames
+unsafe_tests/setconfig
