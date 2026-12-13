@@ -4767,6 +4767,85 @@ fn pg_dump_parallel() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
+/// P9-44 (what upstream's pg_dump/002_pg_dump and test_pg_dump need):
+/// COMMENT ON POLICY, GRANT/REVOKE ON PARAMETER (pg_parameter_acl,
+/// has_parameter_privilege, pg_dumpall's GRANT ... ON PARAMETER), an
+/// extension script's GRANTs as initial privileges (pg_init_privs, so
+/// pg_dump only dumps the later ones), ALTER INDEX ... DEPENDS ON
+/// EXTENSION and the FATAL for an invalid database.
+#[test]
+fn pg_dump_privs_ext() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = "create database pdx;\n\\c pdx\n\
+        create role regress_pd_role;\n\
+        create table t (a int);\n\
+        alter table t enable row level security;\n\
+        create policy p1 on t using (true);\n\
+        comment on policy p1 on t is 'comment on policy';\n\
+        grant set, alter system on parameter Custom.Knob to regress_pd_role with grant option;\n\
+        grant all on parameter \"DateStyle\" to regress_pd_role with grant option;\n\
+        revoke grant option for all on parameter DateStyle from regress_pd_role;\n\
+        grant alter system on parameter full_page_writes to regress_pd_role;\n\
+        grant set on parameter work_mem to regress_pd_role;\n\
+        revoke set on parameter work_mem from regress_pd_role;\n\
+        revoke set on parameter nosuch.param from regress_pd_role;\n\
+        grant set on parameter nosuch to regress_pd_role;\n\
+        select parname, paracl from pg_parameter_acl order by 1;\n\
+        select has_parameter_privilege('regress_pd_role', 'datestyle', 'SET'),\n\
+          has_parameter_privilege('regress_pd_role', 'custom.knob', 'ALTER SYSTEM WITH GRANT OPTION'),\n\
+          has_parameter_privilege('regress_pd_role', 'work_mem', 'SET');\n\
+        create extension pg_buffercache;\n\
+        grant execute on function pg_buffercache_pages() to regress_pd_role;\n\
+        create index ti on t (a);\n\
+        alter index ti depends on extension pg_buffercache;\n\
+        alter index ti depends on extension pg_buffercache;\n\
+        select classid::regclass, objid::regclass, deptype from pg_depend\n\
+          where refclassid = 'pg_extension'::regclass and deptype = 'x';\n\
+        select classoid::regclass, objsubid, privtype, initprivs from pg_init_privs\n\
+          where privtype = 'e' order by 1, 4::text, 2;\n\
+        create database pd_invalid;\n\
+        update pg_database set datconnlimit = -2 where datname = 'pd_invalid';\n\
+        \\c pd_invalid\n";
+    let tool = |s: &Server, name: &str, args: &[&str]| {
+        let o = Command::new(bin.join(name))
+            .arg("-h")
+            .arg(&s.dir)
+            .args(["-p", &s.port.to_string(), "-U", "postgres"])
+            .args(args)
+            .output_l()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success() && err.is_empty(), "{err}");
+        // \restrict's key is random
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter(|l| !l.starts_with("\\restrict") && !l.starts_with("\\unrestrict"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    };
+    let run = |s: &Server| {
+        let mut out = psql_sql(s, "pdx.sql", sql);
+        out += &tool(s, "pg_dump", &["-d", "pdx"]);
+        let globals = tool(s, "pg_dumpall", &["-g"]);
+        out += &(globals.lines())
+            .filter(|l| l.contains("ON PARAMETER"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        out
+    };
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(a.contains("cannot connect to invalid database"), "{a}");
+    assert!(
+        a.contains("GRANT ALL ON FUNCTION public.pg_buffercache_pages()"),
+        "{a}"
+    );
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// CREATE/DROP/ALTER DATABASE and ALTER ROLE SET: `sql/databases.sql`
 /// (rows, settings applied at connection start, errors) gives the same
 /// psql output.

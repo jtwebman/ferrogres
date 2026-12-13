@@ -19,7 +19,9 @@ impl CatalogSnapshot {
         Ok((self.scan_raw(x, PG_PARAMETER_ACL, 3)?.into_iter())
             .map(|v| {
                 let oid = v[0].as_ref().map_or(0, |d| d.as_oid());
-                let name = v[1].as_ref().map_or(String::new(), |d| String::from_utf8_lossy(d.as_bytes()).into_owned());
+                let name = v[1].as_ref().map_or(String::new(), |d| {
+                    String::from_utf8_lossy(d.as_bytes()).into_owned()
+                });
                 (oid, name, v[2].as_ref().and_then(acl_from_datum))
             })
             .collect())
@@ -28,9 +30,7 @@ impl CatalogSnapshot {
     /// `ParameterAclCreate`: a new row with a NULL ACL for the canonical
     /// name `parname`.
     pub fn create_parameter_acl(&self, x: &Transaction, parname: &str) -> Result<Oid> {
-        let used: Vec<Oid> = (self.parameter_acls(x)?.into_iter())
-            .map(|r| r.0)
-            .collect();
+        let used: Vec<Oid> = (self.parameter_acls(x)?.into_iter()).map(|r| r.0).collect();
         let id = self.new_oid(x, |o| used.contains(&o))?;
         Writer { snap: self, x }.insert(
             PG_PARAMETER_ACL,

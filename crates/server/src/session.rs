@@ -879,7 +879,10 @@ fn run<S: Read + Write>(
                 "cannot connect to invalid database \"%s\"",
                 &database,
             )
-            .hint("Use DROP DATABASE to drop invalid databases.", errors::args![]),
+            .hint(
+                "Use DROP DATABASE to drop invalid databases.",
+                errors::args![],
+            ),
         );
     }
     if !db.datallowconn {

@@ -132,7 +132,9 @@ impl CatalogSnapshot {
     /// `DeleteInitPrivs`: the dropped objects' initial privileges
     /// (`(classoid, objoid)`, every sub-ID).
     pub(crate) fn delete_init_privs(&self, x: &Transaction, doomed: &[(Oid, Oid)]) -> Result<()> {
-        self.delete_where(x, PG_INIT_PRIVS, 2, |v| doomed.contains(&(o(v, 1), o(v, 0))))?;
+        self.delete_where(x, PG_INIT_PRIVS, 2, |v| {
+            doomed.contains(&(o(v, 1), o(v, 0)))
+        })?;
         Ok(())
     }
 }
