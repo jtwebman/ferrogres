@@ -32,6 +32,8 @@ if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   name=ferro-$(basename "$root"); inst="$build/tap-install-$(basename "$root")"
   cargo build -q --release -p server --features test-libs -p initdb --manifest-path "$root/Cargo.toml" || exit 1
   rm -rf "$inst" && mkdir -p "$inst" && cp -R "$tmpi/." "$inst/"
+  # extensions stock doesn't build (injection_points: overridden tests use it)
+  cp -n "$root"/crates/contrib/share/extension/* "$inst/share/postgresql/extension/"
   rm "$inst/bin/postgres"
   # our initdb (finds the `postgres` wrapper below next to itself, the share dir in ../share/postgresql)
   cp "$root/target/release/initdb" "$inst/bin/initdb"
