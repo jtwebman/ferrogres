@@ -3,7 +3,9 @@
 //! an extension's script. One module per extension.
 
 mod amcheck;
+mod auth_delay;
 mod auto_explain;
+mod basic_archive;
 mod bloom;
 mod btree_gin;
 mod btree_gist;
@@ -33,6 +35,7 @@ mod pageinspect;
 mod passwordcheck;
 mod pg_buffercache;
 mod pg_freespacemap;
+mod pg_logicalinspect;
 mod pg_overexplain;
 mod pg_plan_advice;
 mod pg_prewarm;
@@ -61,13 +64,16 @@ mod test_planner;
 mod testpl;
 mod tsm_system;
 mod unaccent;
+mod uuid_ossp;
 mod xml2;
 
 /// The libraries on the extension API ([`ext`]); the server links them in
 /// (its `contrib` feature).
 pub const LIBRARIES: &[ext::Library] = &[
     amcheck::LIBRARY,
+    auth_delay::LIBRARY,
     auto_explain::LIBRARY,
+    basic_archive::LIBRARY,
     bloom::LIBRARY,
     btree_gin::LIBRARY,
     btree_gist::LIBRARY,
@@ -89,6 +95,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     passwordcheck::LIBRARY,
     pg_buffercache::LIBRARY,
     pg_freespacemap::LIBRARY,
+    pg_logicalinspect::LIBRARY,
     pg_overexplain::LIBRARY,
     pg_plan_advice::LIBRARY,
     pg_prewarm::LIBRARY,
@@ -128,6 +135,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     tsm_system::ROWS,
     tsm_system::TIME,
     unaccent::LIBRARY,
+    uuid_ossp::LIBRARY,
     xml2::LIBRARY,
 ];
 

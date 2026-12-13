@@ -29,7 +29,7 @@ if [ -z "$explicit" ] && [ -z "$stock" ]; then
   lock="$build/clock-$port"
 fi
 # modules run on a server of their own with their --temp-config
-TEMPCONF="test_decoding pg_stat_statements pg_freespacemap pg_walinspect"
+TEMPCONF="test_decoding pg_stat_statements pg_freespacemap pg_walinspect basic_archive"
 pid=; watchdog=; tpid=; dirs=
 cleanup() {
   [ -n "$watchdog" ] && kill $watchdog 2>/dev/null
@@ -46,6 +46,8 @@ start_server() {
   rm -rf "$1" "$sock/.s.PGSQL.$2" && mkdir -p "$sock"
   dirs="$dirs $1"
   "$build/pg-install/bin/initdb" -D "$1" -U postgres -A trust --no-instructions > "$1.initdb.log" 2>&1 || { cat "$1.initdb.log"; exit 1; }
+  # modules stock doesn't build (uuid-ossp) ship their extension files in crates/contrib/share
+  echo "extension_control_path = '\$system:$root/crates/contrib/share'" >> "$1/postgresql.conf"
   # (as pg_regress --temp-instance: its max_prepared_transactions, then the --temp-config)
   [ -n "${3:-}" ] && { echo "max_prepared_transactions = 2"; cat "$3"; } >> "$1/postgresql.conf"
   "$root/target/release/ferrogres" -D "$1" -c ferrogres.allow_classical_crypto=on -p "$2" -k "$sock" -h localhost > "$1.log" 2>&1 &
@@ -77,7 +79,7 @@ export PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FERRO_STATEMENT_TIMEOUT:
 out="$build/contrib/$port"
 rm -rf "$out" && mkdir -p "$out"
 # lines: "SKIP<TAB>module" or "module<TAB>tests<TAB>pg_regress args"
-python3 -I - "$build/pg/meson-info/intro-tests.json" "$([ -z "$stock" ] && echo "$TEMPCONF")" > "$out/modules.tsv" <<'PY'
+python3 -I - "$build/pg/meson-info/intro-tests.json" "$([ -z "$stock" ] && echo "$TEMPCONF")" "$root" "$stock" > "$out/modules.tsv" <<'PY'
 import json, sys
 run, norun = {}, set()
 tempconf = set(sys.argv[2].split())
@@ -106,12 +108,17 @@ notshipped = {m for m in run if m.endswith(("_plperl", "_plpython"))}
 for m in sorted(notshipped): print("NOTSHIPPED\t" + m)
 for m in sorted(norun - set(run)): print("SKIP\t" + m)
 for m in sorted(set(run) - notshipped): print(m + "\t" + " ".join(run[m][1]) + "\t" + " ".join(run[m][0]))
+# uuid-ossp: stock is built without a UUID library, so it has no test; ours is run against
+# upstream's expected files (uuid_ossp.out is the OSSP library's output)
+if not sys.argv[4]:
+    d = sys.argv[3] + "/upstream/contrib/uuid-ossp"
+    print("uuid-ossp\tuuid_ossp\t--inputdir " + d + " --expecteddir " + d + " --dbname regression_uuid_ossp")
 PY
 grep '^SKIP' "$out/modules.tsv" | cut -f2 | tr '\n' ' ' | sed 's/^/contrib: skipped (no installcheck): /;s/$/\n/'
 grep '^NOTSHIPPED' "$out/modules.tsv" | cut -f2 | tr '\n' ' ' | sed 's/^/contrib: not shipped (DEVIATIONS.md): /;s/$/\n/'
 mtimeout=${FERRO_CONTRIB_TIMEOUT:-600}
 : > "$out/passed.txt"
-grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9]+})	" "$out/modules.tsv" | while IFS="	" read -r mod names args; do
+grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9-]+})	" "$out/modules.tsv" | while IFS="	" read -r mod names args; do
   d="$out/$mod"; mkdir -p "$d"
   # upstream's own --inputdir/--expecteddir/--dlpath/--load-extension; output goes under $d
   # cwd = the module's source dir (tests \copy 'data/..' relative to it, as upstream's runner does)
@@ -135,7 +142,7 @@ grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9]+})	" "$out/modules.tsv" | while IFS="
   sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$d/run.log" | sed "s|^|$mod/|" >> "$out/passed.txt"
   echo "$mod $(grep -cE '^ok ' "$d/run.log")/$n"
 done | tee "$out/summary.txt"
-total=$(grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9]+})	" "$out/modules.tsv" | awk -F'\t' '{n += split($2, a, " ")} END {print n+0}')
+total=$(grep -E "^(${FERRO_CONTRIB_ONLY:-[a-z_0-9-]+})	" "$out/modules.tsv" | awk -F'\t' '{n += split($2, a, " ")} END {print n+0}')
 sort -o "$out/passed.txt" "$out/passed.txt"
 passed=$(wc -l < "$out/passed.txt" | tr -d ' ')
 echo "contrib: $passed/$total passed (logs: $out/<module>/run.log, diffs: regression.diffs)"

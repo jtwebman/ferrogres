@@ -2562,6 +2562,29 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
         })())
     }
 
+    fn logical_snapshot(&self, lsn: u64) -> ext::Result<ext::storage::LogicalSnapshot> {
+        ext::host::result((|| {
+            let f = storage::logical::read_snapshot(&self.cluster()?.smgr, lsn)?;
+            Ok(ext::storage::LogicalSnapshot {
+                magic: f.magic,
+                checksum: f.checksum,
+                version: f.version,
+                state: f.state,
+                xmin: f.xmin,
+                xmax: f.xmax,
+                start_decoding_at: f.start_decoding_at,
+                two_phase_at: f.two_phase_at,
+                initial_xmin_horizon: f.initial_xmin_horizon,
+                building_full_snapshot: f.building_full_snapshot,
+                in_slot_creation: f.in_slot_creation,
+                last_serialized_snapshot: f.last_serialized_snapshot,
+                next_phase_at: f.next_phase_at,
+                committed: f.committed,
+                catchange: f.catchange,
+            })
+        })())
+    }
+
     fn wal_rm_name(&self, rmid: u8) -> Option<&'static str> {
         storage::rmgrdesc::rm_name(rmid)
     }

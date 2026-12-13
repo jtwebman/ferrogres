@@ -1,0 +1,2 @@
+logical_inspect
+pg_logicalinspect

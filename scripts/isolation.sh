@@ -45,6 +45,8 @@ echo "max_prepared_transactions = 10" >> "$data/postgresql.conf"
 [ -n "${TEMP_CONFIG:-}" ] && cat "$TEMP_CONFIG" >> "$data/postgresql.conf"
 if [ -n "$module" ]; then
   [ -f "$iso/extra.conf" ] && cat "$iso/extra.conf" >> "$data/postgresql.conf"
+  # a contrib module's --temp-config (its *.conf)
+  [ -n "$ldext" ] && cat "$iso"/*.conf >> "$data/postgresql.conf"
   echo "extension_control_path = '\$system:$root/crates/contrib/share'" >> "$data/postgresql.conf"
 fi
 if [ -n "${ISOLATION_STOCK:-}" ]; then
@@ -110,7 +112,7 @@ for t in ${ISOLATION_SPECS:-$schedule}; do
   "$build/pg-install/bin/dropdb" -h "$sock" -p "$port" -U postgres --force --if-exists isolation_regression > /dev/null 2>&1
   "$build/pg-install/bin/createdb" -h "$sock" -p "$port" -U postgres isolation_regression || exit 1
   # (--use-existing skips pg_regress's --load-extension)
-  [ -n "$ldext" ] && { "$build/pg-install/bin/psql" -qX -h "$sock" -p "$port" -U postgres -d isolation_regression -c "CREATE EXTENSION $ldext" || exit 1; }
+  [ -n "$ldext" ] && ! grep -q "CREATE EXTENSION" "$iso/specs/$t.spec" && { "$build/pg-install/bin/psql" -qX -h "$sock" -p "$port" -U postgres -d isolation_regression -c "CREATE EXTENSION $ldext" || exit 1; }
   "$build/pg/src/test/isolation/pg_isolation_regress" --host="$sock" --port="$port" --user=postgres \
     --use-existing --bindir="$build/pg-install/bin" \
     --inputdir="$iso" --expecteddir="$out" --outputdir="$out" "$t" 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"

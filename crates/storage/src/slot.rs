@@ -744,7 +744,14 @@ impl Slots {
     pub fn checkpoint(&self, smgr: &Smgr) -> Result<Lsn> {
         let mut slots = lk(&self.slots);
         let mut min = 0;
+        let mut logical_min = 0;
         for s in slots.iter_mut() {
+            if s.database() != 0
+                && s.restart_lsn() != 0
+                && (logical_min == 0 || s.restart_lsn() < logical_min)
+            {
+                logical_min = s.restart_lsn();
+            }
             if s.dirty && !s.temporary() {
                 let dir = format!("{DIR}/{}", s.name());
                 if s.database() != 0 {
@@ -767,6 +774,9 @@ impl Slots {
                 min = l;
             }
         }
+        // CheckPointSnapBuild: the last redo pointer is the upper bound
+        let redo = crate::control::ControlFile::read(smgr).map_or(0, |c| c.redo);
+        crate::logical::check_point_snap_build(smgr, logical_min.min(redo));
         Ok(min)
     }
 }

@@ -713,6 +713,8 @@ pub enum Event {
 /// decoded at COMMIT PREPARED as an ordinary one.
 pub type FilterPrepare<'a> = &'a mut dyn FnMut(TransactionId, &str) -> bool;
 
+const SNAPBUILD_MAGIC: u32 = 0x51A1_E001;
+const SNAPBUILD_VERSION: u32 = 6;
 const SNAP_MAGIC: u32 = 0x4652_5342; // "FRSB"
 
 /// The snapshot builder (snapbuild.c), its state at a WAL position.
@@ -730,6 +732,10 @@ struct Builder {
     xmin: TransactionId,
     /// Committed xids at or above `xmin`, with their commit's sequence.
     committed: Vec<(TransactionId, u64)>,
+    /// The catalog-changing ones among `committed` (`committed.xip` of a
+    /// serialized snapshot; pruned like it), and the next xid seen.
+    cat_committed: Vec<TransactionId>,
+    xmax: TransactionId,
     seq: u64,
     cat_seq: u64,
 }
@@ -867,6 +873,68 @@ impl Decoder {
         match self.builder.state {
             1 | 3 => &self.builder.remaining,
             _ => &[],
+        }
+    }
+
+    /// `SnapBuildSerialize`: the consistent builder's state to
+    /// `pg_logical/snapshots/<lsn>.snap` unless that exists (needs
+    /// [`Decoder::set_spill`]'s cluster; errors are ignored: the file is
+    /// only an aid for inspection and restarts).
+    // ponytail: the catchange list is every (sub)transaction of a catalog-changing top one
+    fn serialize_snapshot(&self, lsn: Lsn) {
+        let Some(sp) = &self.spill else { return };
+        let smgr = &sp.cluster.smgr;
+        let name = format!("{:X}-{:X}.snap", lsn >> 32, lsn as u32);
+        let path = format!("pg_logical/snapshots/{name}");
+        if smgr.stat_len(&path).is_some() {
+            return;
+        }
+        let b = &self.builder;
+        let mut cat: Vec<TransactionId> = Vec::new();
+        for (&x, _) in self.txns.iter().filter(|(_, t)| t.catalog_changes) {
+            cat.push(x);
+            cat.extend(
+                self.top_of
+                    .iter()
+                    .filter(|&(_, &top)| top == x)
+                    .map(|(&s, _)| s),
+            );
+        }
+        cat.sort_unstable();
+        cat.dedup();
+        let mut body = Vec::new();
+        body.u32(match b.state {
+            0 => 0,
+            1 => 1,
+            3 => 2,
+            _ => 3,
+        })
+        .u32(b.xmin)
+        .u32(b.xmax)
+        .u64(self.stream_from)
+        .u64(self.two_phase_at)
+        .u32(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u64(lsn)
+        .u32(0)
+        .u32(b.cat_committed.len() as u32)
+        .u32(cat.len() as u32);
+        for &x in b.cat_committed.iter().chain(&cat) {
+            body.u32(x);
+        }
+        let mut f = Vec::new();
+        f.u32(SNAPBUILD_MAGIC)
+            .u32(crate::crc32c(&body))
+            .u32(SNAPBUILD_VERSION)
+            .u32(body.len() as u32);
+        f.extend(body);
+        let tmp = format!("{path}.tmp");
+        let _ = smgr.remove_file(&tmp);
+        if smgr.write_at(&tmp, 0, &f).is_ok() {
+            let _ = smgr.rename_file(&tmp, &path);
         }
     }
 
@@ -1309,6 +1377,9 @@ impl Decoder {
             for &x in &e.xids {
                 if !precedes(x, b.xmin) {
                     b.committed.push((x, b.seq));
+                    if txn.catalog_changes {
+                        b.cat_committed.push(x);
+                    }
                 }
             }
             if txn.catalog_changes || txn.first_lsn == 0 || precedes(top, b.horizon) {
@@ -1430,6 +1501,7 @@ impl Decoder {
         }
         let h = b.horizon;
         b.committed.retain(|&(x, _)| !precedes(x, h));
+        b.cat_committed.retain(|&x| !precedes(x, h));
         self.txns.retain(|&x, _| !precedes(x, h));
         self.top_of.retain(|&x, _| !precedes(x, h));
         self.recount();
@@ -1491,6 +1563,9 @@ impl Decoder {
                     b.xmin = oldest;
                 }
                 b.committed.retain(|&(x, _)| !precedes(x, keep));
+                b.cat_committed.retain(|&x| !precedes(x, keep));
+                b.xmax = next;
+                self.serialize_snapshot(r.lsn);
             }
         }
     }
@@ -1777,5 +1852,129 @@ mod tests {
         assert_eq!(c.committed, vec![(11, 0), (12, 0)]);
         assert_eq!(c.remaining, vec![7]);
         assert!(Builder::deserialize(b"junk").is_none());
+    }
+}
+
+/// A serialized snapshot (`SnapBuildOnDisk`) as [`read_snapshot`] returns it.
+#[derive(Debug, Default)]
+pub struct SnapFile {
+    pub magic: u32,
+    pub checksum: u32,
+    pub version: u32,
+    /// `SnapBuildState` (0 start .. 3 consistent).
+    pub state: u32,
+    pub xmin: TransactionId,
+    pub xmax: TransactionId,
+    pub start_decoding_at: Lsn,
+    pub two_phase_at: Lsn,
+    pub initial_xmin_horizon: TransactionId,
+    pub building_full_snapshot: bool,
+    pub in_slot_creation: bool,
+    pub last_serialized_snapshot: Lsn,
+    pub next_phase_at: TransactionId,
+    pub committed: Vec<TransactionId>,
+    pub catchange: Vec<TransactionId>,
+}
+
+/// `SnapBuildRestoreSnapshot` (`missing_ok` false): the snapshot file of
+/// `lsn`, validated.
+pub fn read_snapshot(smgr: &crate::Smgr, lsn: Lsn) -> Result<SnapFile> {
+    use errors::{error, sqlstate};
+    let path = format!("pg_logical/snapshots/{:X}-{:X}.snap", lsn >> 32, lsn as u32);
+    let b = smgr.read_file_all(&path).map_err(|e| {
+        let (code, m) = crate::smgr::file_error(&e);
+        error!(code, "could not open file \"%s\": %m", path.as_str(), m)
+    })?;
+    let short = |got: usize, want: usize| {
+        error!(
+            sqlstate::DATA_CORRUPTED,
+            "could not read file \"%s\": read %d of %zu",
+            path.as_str(),
+            got as i32,
+            want
+        )
+    };
+    if b.len() < 16 {
+        return Err(short(b.len(), 16));
+    }
+    let mut f = SnapFile {
+        magic: u32_at(&b, 0),
+        checksum: u32_at(&b, 4),
+        version: u32_at(&b, 8),
+        ..Default::default()
+    };
+    if f.magic != SNAPBUILD_MAGIC {
+        return Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "snapbuild state file \"%s\" has wrong magic number: %u instead of %u",
+            path.as_str(),
+            f.magic,
+            SNAPBUILD_MAGIC
+        ));
+    }
+    if f.version != SNAPBUILD_VERSION {
+        return Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "snapbuild state file \"%s\" has unsupported version: %u instead of %u",
+            path.as_str(),
+            f.version,
+            SNAPBUILD_VERSION
+        ));
+    }
+    let body = &b[16..];
+    const FIXED: usize = 56;
+    if body.len() < FIXED {
+        return Err(short(body.len(), FIXED));
+    }
+    let (nc, nx) = (u32_at(body, 48) as usize, u32_at(body, 52) as usize);
+    let want = FIXED + 4 * (nc + nx);
+    if body.len() < want {
+        return Err(short(body.len(), want));
+    }
+    let sum = crate::crc32c(&body[..want]);
+    if sum != f.checksum {
+        return Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "checksum mismatch for snapbuild state file \"%s\": is %u, should be %u",
+            path.as_str(),
+            sum,
+            f.checksum
+        ));
+    }
+    f.state = u32_at(body, 0);
+    f.xmin = u32_at(body, 4);
+    f.xmax = u32_at(body, 8);
+    f.start_decoding_at = u64_at(body, 12);
+    f.two_phase_at = u64_at(body, 20);
+    f.initial_xmin_horizon = u32_at(body, 28);
+    f.building_full_snapshot = body[32] != 0;
+    f.in_slot_creation = body[33] != 0;
+    f.last_serialized_snapshot = u64_at(body, 36);
+    f.next_phase_at = u32_at(body, 44);
+    let xs: Vec<u32> = (0..nc + nx).map(|i| u32_at(body, FIXED + 4 * i)).collect();
+    f.committed = xs[..nc].to_vec();
+    f.catchange = xs[nc..].to_vec();
+    Ok(f)
+}
+
+/// `CheckPointSnapBuild`: remove the snapshot files (and leftover temporary
+/// ones) older than `cutoff`, the oldest logical `restart_lsn` but not past
+/// the redo pointer; with no `cutoff` (0), all of them. Errors are ignored.
+pub fn check_point_snap_build(smgr: &crate::Smgr, cutoff: Lsn) {
+    const DIR: &str = "pg_logical/snapshots";
+    for (name, regular) in smgr.list_dir(DIR).unwrap_or_default() {
+        if !regular {
+            continue;
+        }
+        let Some((hi, rest)) = name.split_once('-') else {
+            continue;
+        };
+        let lo = rest.split('.').next().unwrap_or("");
+        let (Ok(hi), Ok(lo)) = (u32::from_str_radix(hi, 16), u32::from_str_radix(lo, 16)) else {
+            continue;
+        };
+        if (u64::from(hi) << 32 | u64::from(lo)) < cutoff || cutoff == 0 {
+            let _ = smgr.remove_file(&format!("{DIR}/{name}"));
+        }
     }
 }

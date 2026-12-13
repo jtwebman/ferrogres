@@ -85,3 +85,23 @@ select i.resource_manager, i.record_type, i.start_lsn = r.start_lsn as same
 select * from pg_get_wal_record_info('0/0');
 select * from pg_get_wal_records_info(:'l2', :'l1');
 select * from pg_get_wal_stats('FFFFFFFF/FFFFFFFE', 'FFFFFFFF/FFFFFFFF');
+
+-- pg_logicalinspect: file name validation and privileges
+create extension pg_logicalinspect;
+select pg_get_logical_snapshot_info('0-40796E18.foo');
+select pg_get_logical_snapshot_info('0--40796E18.snap');
+select pg_get_logical_snapshot_info('-1--40796E18.snap');
+select pg_get_logical_snapshot_info('0/40796E18.foo.snap');
+select pg_get_logical_snapshot_info('0/40796E18.snap');
+select pg_get_logical_snapshot_info('');
+select pg_get_logical_snapshot_info(NULL);
+select pg_get_logical_snapshot_info('../snapshots');
+select pg_get_logical_snapshot_info('../snapshots/0-40796E18.snap');
+select pg_get_logical_snapshot_meta('0-40796E18.foo');
+select pg_get_logical_snapshot_meta('0-40796E18.foo.snap');
+select pg_get_logical_snapshot_meta('0/40796E18.snap');
+select pg_get_logical_snapshot_meta('');
+select pg_get_logical_snapshot_meta(NULL);
+select pg_get_logical_snapshot_meta('../snapshots');
+select has_function_privilege('pg_read_server_files', 'pg_get_logical_snapshot_info(text)', 'EXECUTE');
+select has_function_privilege('public', 'pg_get_logical_snapshot_meta(text)', 'EXECUTE');
