@@ -144,6 +144,9 @@ pub struct Shared {
     /// `mock_authentication_nonce` in pg_control).
     // ponytail: random per start, so a mock salt changes across restarts.
     pub mock_nonce: [u8; 32],
+    /// Started with `-b` by pg_upgrade (`IsBinaryUpgrade`): superusers only,
+    /// no autovacuum or logical replication launcher.
+    pub binary_upgrade: bool,
     /// The TLS configuration (`SSL_context`), `None` with `ssl` off; a
     /// reload replaces it.
     tls: RwLock<Option<Arc<tls::Config>>>,
@@ -606,7 +609,7 @@ fn start(
                 e.to_string()
             )
         })?;
-    let (data_dir, mut guc) = parse_args(args.into_iter())?;
+    let (data_dir, mut guc, binary_upgrade) = parse_args(args.into_iter())?;
     if let Some(d) = types::datetime::TzDb::find_share_dir() {
         guc.set_share_dir(d);
     }
@@ -700,6 +703,7 @@ fn start(
             let _ = types::uuid::strong_random(&mut n);
             n
         },
+        binary_upgrade,
         tls: RwLock::new(tls),
     });
     let now = std::time::SystemTime::now();
@@ -730,13 +734,11 @@ fn start(
         shared.cluster().set_standalone();
         return single::run(shared, lock, o);
     }
-    {
-        let shared = shared.clone();
-        spawn_session(move || autovacuum::launcher(shared));
-    }
-    {
-        let shared = shared.clone();
-        spawn_session(move || logrep::launcher(shared));
+    // postmaster.c / launcher.c ApplyLauncherRegister: neither in binary upgrade mode
+    if !binary_upgrade {
+        let (a, l) = (shared.clone(), shared.clone());
+        spawn_session(move || autovacuum::launcher(a));
+        spawn_session(move || logrep::launcher(l));
     }
     // the startup process of a standby / archive recovery
     if shared.cluster().in_recovery() {
@@ -1941,8 +1943,9 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
 /// Command line (postmaster.c `PostmasterMain` getopt subset). Values may
 /// be attached (`-p5432`) or separate (`-p 5432`). `-D` falls back to
 /// `$PGDATA`.
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc), PgError> {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc, bool), PgError> {
     let mut guc = Guc::new();
+    let mut binary_upgrade = false;
     guc.apply_environment(|v| std::env::var(v).ok());
     let mut set = |name: &str, v: &str| {
         guc.set(
@@ -1974,6 +1977,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc), 
                 return Err(bad("--%s requires a value", long.into()));
             };
             set(&name.replace('-', "_"), value)?;
+            continue;
+        }
+        // -b: binary upgrade mode (postmaster.c IsBinaryUpgrade), for pg_upgrade
+        if arg == "-b" {
+            binary_upgrade = true;
             continue;
         }
         let Some(opt) = arg
@@ -2010,7 +2018,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc), 
             "ferrogres"
         )
     })?;
-    Ok((data_dir, guc))
+    Ok((data_dir, guc, binary_upgrade))
 }
 
 /// Settings computed at startup, set as upstream does with

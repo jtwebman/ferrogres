@@ -939,6 +939,13 @@ fn run<S: Read + Write>(
     }
     let flags = Arc::new(Flags::default());
     let pid = c.pid;
+    if shared.binary_upgrade && !superuser {
+        return c.report(&report!(
+            Fatal,
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to connect in binary upgrade mode"
+        ));
+    }
     // matches postinit.c InitPostgres: the last connection slots are for
     // superusers and pg_use_reserved_connections members
     let (su_reserved, reserved) = (
