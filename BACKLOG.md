@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P2-81c (standby AccessExclusiveLocks). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P2-81c (standby AccessExclusiveLocks), P0-13e (parameter ACLs take effect). 
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4424,7 +4424,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: ecpg count rises (baseline saved); each protocol fix has a stock test.
 
 ### P0-13e GRANT SET / ALTER SYSTEM ON PARAMETER take effect (modules unsafe_tests/guc_privs)
-- status: todo
+- status: doing (p0-13e)
 - deps: none
 - owns: crates/guc, crates/query (pg_parameter_acl checks)
 - do: P9-44 stores pg_parameter_acl rows but the GUC layer never consults them: granted SET / ALTER SYSTEM are ignored (SET, ALTER ROLE SET, set_config). Also pg_describe_object/pg_identify_object/pg_get_object_address for parameter ACLs, DROP ROLE detail lines, synchronized_standby_slots check messages.
@@ -4436,6 +4436,48 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: crates/query (extension.c paths)
 - do: cyclic DROP CASCADE NOTICE, composite types as extension members, CREATE OR REPLACE / IF NOT EXISTS ownership errors (cor, cine), @extschema@ name validation, DROP EXTENSION with an event trigger, "SQL function ... statement 1" context, extension-script errors with LINE/QUERY, pg_temp in extension scripts.
 - done when: modules test_extensions passes.
+
+### P9-48 failover slot sync: pg_sync_replication_slots, slotsync worker (TAP ~67)
+- status: todo
+- deps: none
+- owns: crates/server (slotsync), crates/storage (slots)
+- do: from the 2026-12-13 TAP baseline: recovery/040_standby_failover_slots_sync dies at "function pg_sync_replication_slots is not implemented" (32 tests left), pg_basebackup/040_pg_createsubscriber the same (35). Stock slotsync.c: sync_replication_slots GUC, slotsync worker on the standby, pg_sync_replication_slots(), synced flag.
+- done when: TAP recovery/040 and pg_basebackup/040 pass.
+
+### P9-49 WAIT FOR LSN (TAP recovery/049, 51 left)
+- status: todo
+- deps: none
+- owns: crates/parser, crates/query, crates/storage (xlogwait)
+- do: from the TAP baseline: recovery/049_wait_for_lsn 17/18 then timeout; PG19 WAIT FOR LSN '...' [WITH (TIMEOUT ..., NO_THROW)] (xlogwait.c).
+- done when: TAP recovery/049 passes.
+
+### P9-50 max_slot_wal_keep_size and slot invalidation (TAP recovery/019; disk safety)
+- status: todo
+- deps: none
+- owns: crates/storage (slot, checkpoint WAL removal)
+- do: from the TAP baseline: recovery/019_replslot_limit 7/13 timeout. Without max_slot_wal_keep_size a stuck slot keeps WAL forever (disk fills). Stock: KeepLogSeg limits, InvalidateObsoleteReplicationSlots at checkpoint (wal_status lost/unreserved, invalidation_reason), idle_replication_slot_timeout; logical slots skipped in -b (P9-47 note).
+- done when: TAP recovery/019 passes.
+
+### P9-51 effective_wal_level: logical decoding enabled on demand (TAP recovery/051, 27 left)
+- status: todo
+- deps: none
+- owns: crates/storage, crates/server
+- do: from the TAP baseline: PG19 enables logical decoding at wal_level=replica when a logical slot is created (effective_wal_level, logicalctl.c); recovery/051 4/13.
+- done when: TAP recovery/051 passes.
+
+### P9-52 TAP bugs from the 2026-12-13 baseline
+- status: todo
+- deps: none
+- owns: varies
+- do: recovery/001_stream_rep dies after test 29 ("connection to server on socket ... failed": 38 left); pg_basebackup/010 checksum mismatch not reported (21); psql/001_basic \errverbose (16); test_misc/001_constraint_validation DEBUG messages about scans skipped (24); recovery/039_end_of_wal xl_prev checks (10); test_misc/013_temp_obj_multisession (9); recovery/013 + 022 crash restart with SIGQUIT/KILL of a backend (threads: maybe DEVIATIONS). Diagnose each, fix or record.
+- done when: each file passes or has a DEVIATIONS entry.
+
+### P8-19 C test modules on the ext API: dummy_seclabel, test_custom_stats, test_shmem, test_slru, test_aio
+- status: todo
+- deps: none
+- owns: crates/contrib (test modules), crates/ext
+- do: from the TAP baseline: "could not access file $libdir/<module>" kills pg_upgrade/006_transfer_modes (dummy_seclabel, 50 tests), test_custom_stats/001 (15), test_shmem/001 (14), test_slru/002 (17), test_aio/001+002+004 (~520). dummy_seclabel is a tiny security label provider (cheap); test_aio pokes AIO internals (decide port vs DEVIATIONS).
+- done when: each module either runs (TAP passes) or is listed in DEVIATIONS with why.
 
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
@@ -4468,6 +4510,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 TAP baseline refreshed: 25277/25485 (stock 26507/26511); gaps filed as P9-48..52, P8-19.
 - 2026-12-13 P1-401 + P1-402: pg_temp creation for every CREATE kind; $n via Parse/Bind in CTAS/EXPLAIN/COPY/CALL.
 - 2026-12-13 P0-13d: extended-protocol DECLARE CURSOR with $n params; ecpg 66/66.
 - 2026-12-13 P0-13c: modules 6/8, ecpg runner 58/66, strict types diff tests.
