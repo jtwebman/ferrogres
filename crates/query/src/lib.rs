@@ -1162,6 +1162,77 @@ pub fn prepare_for_bind_params(
     Ok((p, types))
 }
 
+/// A row version [`recently_deleted`] found: its deleter, the deleter's
+/// commit time (as text) and origin, and its column values as text
+/// (dropped columns left out).
+pub struct DeletedRow {
+    pub xmax: u32,
+    pub ts: String,
+    pub origin: u16,
+    pub row: Vec<Option<String>>,
+}
+
+/// The tuples of `relid` a scan with `SnapshotAny` finds `RECENTLY_DEAD`
+/// to `oldest_xmin` and whose deleter has a commit timestamp, the most
+/// recent deletion first: the candidates of execReplication.c
+/// RelationFindDeletedTupleInfoSeq (the caller compares them).
+// matches src/backend/executor/execReplication.c update_most_recent_deletion_info
+pub fn recently_deleted(ctx: &QueryCtx, relid: Oid, oldest_xmin: u32) -> Result<Vec<DeletedRow>> {
+    use storage::heap::{self, VacStatus};
+    let (x, cat) = (ctx.xact, ctx.catalog);
+    let c = x.cluster();
+    let cx = copy::bare_cx(ctx);
+    let desc = cat.tuple_desc(relid);
+    let cols = cat.columns(relid);
+    let mut out = Vec::new();
+    for t in storage::HeapScan::shared(c.clone(), cat.locator(c, relid)?)? {
+        let t = t?;
+        if heap::satisfies_vacuum(&t, c, oldest_xmin)? != VacStatus::RecentlyDead {
+            continue;
+        }
+        let xmax = heap::update_xid(&t, c)?;
+        if xmax == 0 {
+            continue;
+        }
+        let Some((ts, origin)) = c.commit_ts.get(&c.smgr, xmax)? else {
+            continue;
+        };
+        let vals = t.deform(c, cat, &desc)?;
+        let mut row = Vec::new();
+        for (i, v) in vals.into_iter().enumerate() {
+            let a = &cols[i];
+            if a.attisdropped {
+                continue;
+            }
+            let v = match v {
+                None if i >= t.natts() => a.missing_value(),
+                v => v,
+            };
+            row.push(match v {
+                Some(d) => Some(typeio::output(&cx.io, a.atttypid, &d)?),
+                None => None,
+            });
+        }
+        out.push((ts, xmax, origin, row));
+    }
+    out.sort_by_key(|d| std::cmp::Reverse(d.0));
+    out.into_iter()
+        .map(|(ts, xmax, origin, row)| {
+            let ts = typeio::output(
+                &cx.io,
+                types::typoid::TIMESTAMPTZ,
+                &types::Datum::from_i64(ts),
+            )?;
+            Ok(DeletedRow {
+                xmax,
+                ts,
+                origin,
+                row,
+            })
+        })
+        .collect()
+}
+
 /// `ExecFindPartition` from the partitioned table `root`: the leaf a row
 /// routes to, given as text values by column name (missing ones NULL).
 pub fn find_partition(ctx: &QueryCtx, root: Oid, row: &[(&str, &str)]) -> Result<Oid> {

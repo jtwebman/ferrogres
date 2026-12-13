@@ -65,8 +65,7 @@
 //! index stock would pick, [`ReplScans`]), commits are
 //! synchronous (so the flush position reported is the applied one), the
 //! launcher rereads every database's catalogs each second (and when woken),
-//! and only
-//! update_missing / delete_missing conflicts are reported as such.
+//! and an update_deleted search scans the whole table.
 
 use crate::session::{Registered, Session, encoding_name, panic_error};
 use crate::{Flags, Handle, Shared};
@@ -3334,11 +3333,19 @@ impl Apply<'_> {
             };
             let ident = search_desc(&*self.catalog()?, &v, &s);
             let remote = render("remote row %s", args![row_desc(&u)]);
-            let detail = render(
-                "Could not find the row to be updated: %s.",
-                args![format!("{remote}, {ident}")],
-            );
-            self.conflict(&v, "update_missing", detail);
+            let tuple = format!("{remote}, {ident}");
+            match self.find_deleted(&v, &s, owner)? {
+                Some(deleted) => {
+                    let mut detail =
+                        render("Could not find the row to be updated: %s.\n", args![tuple]);
+                    detail.push_str(&deleted);
+                    self.conflict(&v, "update_deleted", detail);
+                }
+                None => {
+                    let detail = render("Could not find the row to be updated: %s.", args![tuple]);
+                    self.conflict(&v, "update_missing", detail);
+                }
+            }
         }
         self.ectx.rel = None;
         Ok(())
@@ -3495,6 +3502,95 @@ impl Apply<'_> {
             what,
             slot_desc(row[3..].iter().map(|v| v.as_deref())),
         )))
+    }
+
+    /// `FindDeletedTupleInLocalRel`: whether the row the update searched
+    /// (`s`, in `r`'s columns) was deleted recently (since the leader apply
+    /// worker's `oldest_nonremovable_xid`) by a transaction of another
+    /// origin than this subscription's, and the DETAIL line saying who.
+    // ponytail: always a sequential scan (stock uses the RI index when it
+    // predates oldest_nonremovable_xid); candidates are compared in SQL
+    fn find_deleted(&mut self, r: &RemoteRel, s: &[Val], owner: Option<Oid>) -> R<Option<String>> {
+        if !self.sub.subretaindeadtuples || !self.sess.guc.bool("track_commit_timestamp") {
+            return Ok(None);
+        }
+        let Some((local, _)) = r.local else {
+            return Ok(None);
+        };
+        let oldest = if self.kind == Kind::Apply && !self.parallel {
+            self.nonremovable
+        } else {
+            let ws = self.shared.cluster().repworkers.list();
+            let leader = ws.iter().find(|w| {
+                w.subid == self.sub.oid && w.relid == 0 && !w.seqsync && w.leader_pid == 0
+            });
+            match leader {
+                Some(w) => w.oldest_nonremovable_xid,
+                None => {
+                    return Err(errors::error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "could not detect conflict as the leader apply worker has exited"
+                    ));
+                }
+            }
+        };
+        if oldest == 0 {
+            return Ok(None);
+        }
+        let found = self
+            .sess
+            .with_query_ctx(|ctx| query::recently_deleted(ctx, local, oldest))?;
+        let mut ps = Params::new();
+        let cond = match_cond(r, s, &mut ps);
+        let cat = self.catalog()?;
+        let cols: Vec<_> = (cat.columns(local).iter())
+            .filter(|a| !a.attisdropped)
+            .map(|a| (quote_ident(&a.attname), a.atttypid))
+            .collect();
+        if cols.is_empty() {
+            return Ok(None);
+        }
+        let names: Vec<&str> = cols.iter().map(|c| c.0.as_str()).collect();
+        let vals: Vec<String> = (0..cols.len())
+            .map(|i| format!("${}", ps.len() + 1 + i))
+            .collect();
+        let sql = format!(
+            "SELECT 1 FROM (VALUES ({})) t({}) WHERE {cond}",
+            vals.join(", "),
+            names.join(", ")
+        );
+        for d in found {
+            let mut p = ps.clone();
+            p.extend(cols.iter().map(|c| c.1).zip(d.row));
+            let mut rows = Rows::new();
+            self.exec_rows(sql.clone(), p, owner, Some(&mut rows))?;
+            if rows.is_empty() {
+                continue;
+            }
+            // the newest matching deletion decides
+            if d.origin == self.origin {
+                return Ok(None);
+            }
+            return Ok(Some(if d.origin == 0 {
+                render(
+                    "The row to be updated was deleted locally in transaction %u at %s.",
+                    args![d.xmax, d.ts],
+                )
+            } else {
+                let names = cat.replication_origins(self.sess.xact.tx()?)?;
+                match names.into_iter().find(|o| o.0 == u32::from(d.origin)) {
+                    Some((_, n)) => render(
+                        "The row to be updated was deleted by a different origin \"%s\" in transaction %u at %s.",
+                        args![n, d.xmax, d.ts],
+                    ),
+                    None => render(
+                        "The row to be updated was deleted by a non-existent origin in transaction %u at %s.",
+                        args![d.xmax, d.ts],
+                    ),
+                }
+            }));
+        }
+        Ok(None)
     }
 
     /// `ReportApplyConflict` at LOG.
@@ -4030,6 +4126,18 @@ fn local_index(cat: &CatalogSnapshot, r: &RemoteRel, rel: Oid) -> Option<Oid> {
 /// The search condition on the replica identity columns (their values
 /// appended to `ps`).
 fn key_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> String {
+    let cond = match_cond(r, t, ps);
+    // without a key, duplicates are possible: one row only, as
+    // RelationFindReplTupleSeq finds
+    if r.replident == b'f' && only(r) == "ONLY " {
+        let q = qualified(&r.nsp, &r.name);
+        return format!("ctid = (SELECT ctid FROM ONLY {q} WHERE {cond} LIMIT 1)");
+    }
+    cond
+}
+
+/// [`key_cond`] matching every row with the key (`tuples_equal`).
+fn match_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> String {
     let mut conds = Vec::new();
     for (((n, key), v), &ty) in r.cols.iter().zip(t).zip(&r.types) {
         let Some(v) = v.as_ref().filter(|_| *key) else {
@@ -4046,14 +4154,7 @@ fn key_cond(r: &RemoteRel, t: &[Val], ps: &mut Params) -> String {
     if conds.is_empty() {
         conds.push("false".into());
     }
-    let cond = conds.join(" AND ");
-    // without a key, duplicates are possible: one row only, as
-    // RelationFindReplTupleSeq finds
-    if r.replident == b'f' && only(r) == "ONLY " {
-        let q = qualified(&r.nsp, &r.name);
-        return format!("ctid = (SELECT ctid FROM ONLY {q} WHERE {cond} LIMIT 1)");
-    }
-    cond
+    conds.join(" AND ")
 }
 
 /// A message `id` with `args`, translated.
