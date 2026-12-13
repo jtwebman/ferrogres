@@ -1554,7 +1554,7 @@ fn nulled(q: &Query, p: &Path) -> bool {
 
 /// The first RESULT entry (in `remove_useless_results_recurse`'s order)
 /// that can go: the join at a path and the side it is on.
-/// (`keep_from`: [`one_item_from`]'s entries stay)
+/// (`keep_from`: [`one_item_from`]'s entries scoping a volatile qual stay)
 fn removable(
     cat: &CatalogSnapshot,
     q: &Query,
@@ -1581,7 +1581,16 @@ fn removable(
         nl || j.jointype == JoinType::Right,
         nl || j.jointype == JoinType::Left,
     );
-    let kept = |r: usize| keep_from && from_marker(q.rte(r));
+    // (one holding a volatile variable-free qual, whose scope it is)
+    let kept = |r: usize| {
+        keep_from
+            && from_marker(q.rte(r))
+            && (j.quals.iter()).any(|w| {
+                let mut cs = Vec::new();
+                super::conjuncts(w.clone(), &mut cs);
+                cs.iter().any(|e| volatile_const(cat, e))
+            })
+    };
     let l =
         (result_rel(cat, q, &j.larg)).filter(|&l| !kept(l) && rehomable(cat, q, l, &j.rarg, nl_l));
     let r =
