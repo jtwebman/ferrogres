@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-37 (launcher wakeup / TAP 022), P1-340p (postgres_fdw diff).
+- In flight: P1-340p (postgres_fdw diff), P9-38 (subscription TAP failures).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4212,11 +4212,18 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: the streaming scenario's 200k-row apply in a debug build is under 30 s; logical/subscription stock tests and TAP subscription counts unchanged; the 600 s wait in logical_stream_scenario back to the default.
 
 ### P9-37 launcher wakes on CREATE/ALTER SUBSCRIPTION commit (TAP 022 race)
-- status: doing (p9-37)
+- status: done (root cause: a transaction skipped during sync (table SYNCDONE) wrote nothing, so the origin lagged and a restart after READY re-applied it: duplicate rows; mark_ready moves the origin to the stream position. Launcher woken at commit (condvar in repworkers) and on worker exit; worker checks the subscription under its lock at start (DROP during restart hung). Stock test logical_replication_skipped_then_ready; TAP 022 5/5; subscription 452/473. Left: wal_retrieve_retry_interval not honoured exactly; no wakeup for the retain_dead_tuples conflict slot)
 - deps: none
 - owns: crates/server/src/logrep.rs (launcher), crates/query/src/subscriptioncmds.rs
 - do: from P9-34c: TAP subscription/022_twophase_cascade fails intermittently: our logical replication launcher polls once a second, so on a cascade (A -> B -> C) node B's tablesync may copy after node C's sync, and C re-applies B's copy inserts (duplicate key). Stock wakes the launcher at commit of CREATE/ALTER SUBSCRIPTION (ApplyLauncherWakeupAtCommit) and starts workers immediately. Do the same (wake the launcher thread at commit), and check whether the copy-vs-stream ordering issue remains (it would be a real bug: B's copy inserts must not be published twice).
 - done when: `FERRO_TAP_ONLY=022_twophase_cascade scripts/tap.sh` passes 5/5 runs; subscription TAP total not lower.
+
+### P9-38 subscription TAP failures (452/473)
+- status: doing (p9-38)
+- deps: none
+- owns: crates/server/src/logrep.rs, crates/query/src/subscriptioncmds.rs, crates/storage/src/logical.rs, crates/contrib pgoutput
+- do: from P9-37: `FERRO_TAP_ONLY='subscription' scripts/tap.sh` gives 452/473; failing files include 001_rep_changes, 013_partition, 014_binary, 020_messages, 024_add_drop_pub, 026_stats, 027_nosuperuser, 029_on_error (and the rest of the 21 failures). Group by cause and fix the cheapest groups first (binary apply, conflict types, disable_on_error, pg_stat_subscription_stats, error CONTEXT lines are in P9-34's list).
+- done when: subscription TAP count rises; logical stock tests pass.
 
 ### P9-35 wait events: pg_stat_activity wait_event_type / wait_event
 - status: done (storage/wait_event.rs: per-session slot (relaxed AtomicU32 + drop guard) in the session's cluster handle, names table moved to storage with compile-time lookup; Lock/* (relation, tuple, transactionid, spectoken, object, advisory, virtualxid), Client/ClientRead/Write, Timeout/PgSleep/VacuumDelay/CommitDelay/RecoveryApplyDelay, IPC/SyncRep/SafeSnapshot/WaitForWal*/WalReceiverWaitStart, IO/DataFileRead/Write/WalSync, Activity/*Main for checkpointer/walwriter/autovacuum/archiver/walreceiver/startup/apply/walsender; fake ClientRead removed. pgbench -S: no measurable overhead. Stock test wait_events_activity. Left: LWLock/BufferIO events, recovery conflict waits, parallel workers share the leader's slot, background I/O unmarked, WalSenderWaitForWal, extension wait events)
@@ -4284,6 +4291,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-12 P9-37: duplicate rows after a subscription restart (skipped-during-sync xacts re-applied) fixed; launcher wakeup at commit; TAP 022 stable.
 - 2026-12-12 P1-340o: postgres_fdw diff 55 -> ~30 hunks; FOR UPDATE through subqueries/views now locks rows.
 - 2026-12-12 P9-34c: parallel apply of streamed transactions; TAP 015/016/018/023 pass (subscription TAP ~452/473 with 022 passing).
 - 2026-12-12 P9-32: CLUSTER/REPACK choose index scan vs seqscan+sort by cost like stock.
