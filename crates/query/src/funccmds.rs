@@ -2451,6 +2451,104 @@ impl ext::storage::Storage for ExtCx<'_, '_> {
         })())
     }
 
+    fn wal_flush_lsn(&self) -> ext::Result<u64> {
+        ext::host::result((|| Ok(self.cluster()?.wal_flush_info()?.0))())
+    }
+
+    // matches contrib/pg_walinspect InitXLogReaderState, ReadNextXLogRecord
+    fn wal_records(
+        &self,
+        start: u64,
+        end: u64,
+        with_data: bool,
+    ) -> ext::Result<Vec<ext::storage::WalRecord>> {
+        use ext::storage as x;
+        ext::host::result((|| {
+            let c = self.cluster()?;
+            let flush = c.wal_flush_info()?.0;
+            let hi = |l: u64| (l >> 32) as u32;
+            let lo = |l: u64| l as u32;
+            if start < 8192 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "could not read WAL at LSN %X/%08X",
+                    hi(start),
+                    lo(start)
+                ));
+            }
+            let mut r = crate::exec::logicalfuncs::reader(c)?;
+            let mut pos = r.find_next(start)?.map_err(|e| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not find a valid record after %X/%08X: %s",
+                    hi(start),
+                    lo(start),
+                    e.message.render().as_str()
+                )
+            })?;
+            let mut out = Vec::new();
+            while pos < flush {
+                let rec = r.read(pos, None)?.map_err(|e| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "could not read WAL at %X/%08X: %s",
+                        hi(pos),
+                        lo(pos),
+                        e.message.render().as_str()
+                    )
+                })?;
+                if rec.end > end || rec.end > flush {
+                    break;
+                }
+                pos = rec.end;
+                let blocks = (rec.blocks.iter())
+                    .map(|b| x::WalBlock {
+                        id: b.id,
+                        locator: locator(&b.rel),
+                        fork: match b.fork {
+                            storage::Fork::Main => x::Fork::Main,
+                            storage::Fork::Fsm => x::Fork::Fsm,
+                            storage::Fork::Vm => x::Fork::Vm,
+                            storage::Fork::Init => x::Fork::Init,
+                        },
+                        blk: b.blk,
+                        data: (with_data && !b.data.is_empty()).then(|| b.data.clone()),
+                        data_len: b.data.len() as u32,
+                        image: b.image.as_ref().map(|i| x::WalImage {
+                            len: i.bytes.len() as u32,
+                            info: i.info,
+                            apply: i.apply(),
+                            hole_offset: i.hole_off as u32,
+                            hole_length: i.hole_len as u32,
+                            page: if with_data { i.page() } else { None },
+                        }),
+                    })
+                    .collect();
+                out.push(x::WalRecord {
+                    start: rec.lsn,
+                    end: rec.end,
+                    prev: rec.prev,
+                    xid: rec.xid,
+                    rmid: rec.rmid,
+                    info: rec.info,
+                    total_len: rec.total_len,
+                    main_len: rec.main.len() as u32,
+                    desc: storage::rmgrdesc::desc(&rec),
+                    blocks,
+                });
+            }
+            Ok(out)
+        })())
+    }
+
+    fn wal_rm_name(&self, rmid: u8) -> Option<&'static str> {
+        storage::rmgrdesc::rm_name(rmid)
+    }
+
+    fn wal_identify(&self, rmid: u8, info: u8) -> Option<&'static str> {
+        storage::rmgrdesc::identify(rmid, info)
+    }
+
     fn recorded_free_space(&self, rel: &ext::storage::Relation, blk: u32) -> ext::Result<u16> {
         ext::host::result((|| {
             let n = storage::freespace::recorded_block(self.cluster()?, host_locator(rel)?, blk)?;

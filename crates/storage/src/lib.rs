@@ -96,6 +96,7 @@ pub mod wait_event;
 pub mod xact;
 pub mod xlog;
 pub mod xlogarchive;
+pub mod rmgrdesc;
 pub mod xlogreader;
 pub mod xlogrecovery;
 

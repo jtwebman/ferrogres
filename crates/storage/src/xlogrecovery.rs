@@ -28,7 +28,7 @@
 use crate::bufmgr::{Pool, Tag};
 use crate::clog::{Clog, FIRST_NORMAL_XID, XACTS_PER_PAGE, XidStatus};
 use crate::xlog::{self, Lsn, RM_XLOG_ID};
-use crate::xlogreader::{BKPIMAGE_COMPRESSED, Block, Reader, Rec};
+use crate::xlogreader::{Block, Reader, Rec};
 use crate::{BLCKSZ, ControlFile, Fork, RelFileLocator, Smgr, page, u32_at, u64_at};
 use errors::{PgError, Result, error, report, sqlstate};
 
@@ -156,34 +156,7 @@ impl<'a> Redo<'a> {
     /// `RestoreBlockImage` into the block's page.
     fn restore(&mut self, r: &Rec, b: &Block) -> Result<()> {
         let img = b.image.as_ref().unwrap();
-        let (off, len) = (img.hole_off, img.hole_len);
-        let raw = BLCKSZ - len;
-        // matches xlogreader.c RestoreBlockImage
-        let unpacked;
-        let bytes = match img.info & BKPIMAGE_COMPRESSED {
-            0 => Some(&img.bytes),
-            0x04 => {
-                unpacked = types::pglz::decompress(&img.bytes, raw, true);
-                unpacked.as_ref()
-            }
-            0x08 => {
-                unpacked = types::lz4::decompress_safe(&img.bytes, raw);
-                unpacked.as_ref()
-            }
-            0x10 => {
-                use std::io::Read;
-                // matches xlogreader.c RestoreBlockImage (ZSTD_decompress)
-                let mut v = Vec::with_capacity(raw);
-                let ok = ruzstd::decoding::StreamingDecoder::new(&img.bytes[..])
-                    .ok()
-                    .and_then(|d| d.take(raw as u64 + 1).read_to_end(&mut v).ok());
-                unpacked = ok.map(|_| v);
-                unpacked.as_ref()
-            }
-            _ => None,
-        }
-        .filter(|u| u.len() == raw)
-        .ok_or_else(|| {
+        let bytes = img.page().ok_or_else(|| {
             error!(
                 sqlstate::DATA_CORRUPTED,
                 "could not decompress image at %X/%08X, block %d",
@@ -194,9 +167,7 @@ impl<'a> Redo<'a> {
         })?;
         let end = r.end;
         let p = self.buffer(b.rel, b.fork, b.blk, true, false)?.unwrap();
-        p[..off].copy_from_slice(&bytes[..off]);
-        p[off..off + len].fill(0);
-        p[off + len..].copy_from_slice(&bytes[off..]);
+        p.copy_from_slice(&bytes);
         if !page::is_new(&p[..]) {
             xlog::set_page_lsn(&mut p[..], end);
         }

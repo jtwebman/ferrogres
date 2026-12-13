@@ -41,6 +41,7 @@ mod pg_stat_statements;
 mod pg_surgery;
 mod pg_trgm;
 mod pg_visibility;
+mod pg_walinspect;
 mod pgcrypto;
 mod pgoutput;
 mod pgstattuple;
@@ -95,6 +96,7 @@ pub const LIBRARIES: &[ext::Library] = &[
     pg_surgery::LIBRARY,
     pg_trgm::LIBRARY,
     pg_visibility::LIBRARY,
+    pg_walinspect::LIBRARY,
     pgcrypto::LIBRARY,
     pgstattuple::LIBRARY,
     postgres_fdw::LIBRARY,
