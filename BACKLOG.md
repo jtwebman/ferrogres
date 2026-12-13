@@ -4390,6 +4390,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-45: shared catalogs in the cluster encoding; no panic on long high-bit names; TAP pg_dump/010 13/13.
 - 2026-12-13 P9-46: pgbench TAP 001 474/474.
 - 2026-12-13 P9-43: pg_upgrade binary upgrade support; TAP pg_upgrade/004 19/19, 002 19/20.
 - 2026-12-13 P9-44: pg_dump TAP 411/416 -> 14624/14627 (002_pg_dump, test_pg_dump full).
