@@ -1664,9 +1664,9 @@ impl Guc {
     }
 
     /// The backend-start part of `InitPostgres` (InitializeSessionUserId,
-    /// process_startup_options, CheckMyDatabase): who we are, then the
-    /// startup packet's options, then the database encoding. Errors should
-    /// be reported to the client as FATAL.
+    /// process_startup_options, CheckMyDatabase): the database encoding,
+    /// who we are, then the startup packet's options. Errors should be
+    /// reported to the client as FATAL.
     ///
     /// ponytail: pg_db_role_setting (ALTER ROLE/DATABASE SET) needs the
     /// catalog; apply it between the options and the encoding when it lands.
@@ -1678,6 +1678,15 @@ impl Guc {
         db_encoding: &str,
     ) -> Result<(), PgError> {
         self.backend = true;
+        // first: GUC_IS_NAME values (the user name too) are truncated at 63
+        // bytes of the database encoding (P9-45)
+        self.set(
+            "server_encoding",
+            Some(db_encoding),
+            Context::Internal,
+            Source::DynamicDefault,
+            Action::Set,
+        )?;
         self.set(
             "session_authorization",
             Some(user),
@@ -1701,13 +1710,6 @@ impl Guc {
         for (k, v) in options {
             self.set(k, Some(v), ctx, Source::Client, Action::Set)?;
         }
-        self.set(
-            "server_encoding",
-            Some(db_encoding),
-            Context::Internal,
-            Source::DynamicDefault,
-            Action::Set,
-        )?;
         self.set(
             "client_encoding",
             Some(db_encoding),
