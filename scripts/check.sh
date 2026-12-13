@@ -5,6 +5,8 @@
 # `--qfuzz-long` fuzzes ~10x more queries (several minutes).
 # `--isolation` runs the isolation-suite pass-count check (scripts/isolation.sh).
 set -eu
+# stock-dependent tests fail instead of skipping when the stock build is missing
+export FERRO_STRICT=1
 cd "$(dirname "$0")/.."
 cargo fmt --check
 cargo clippy -q --all-targets -- -D warnings

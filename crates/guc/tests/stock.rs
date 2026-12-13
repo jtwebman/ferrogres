@@ -12,7 +12,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The stock install's bin dir. Missing binaries skip the test, except under
+/// `FERRO_STRICT=1` / `CI=1` (set by scripts/check.sh), where they fail it.
 fn bindir() -> Option<PathBuf> {
+    let b = find_bindir().filter(|b| b.join("postgres").exists());
+    if b.is_none()
+        && (std::env::var_os("FERRO_STRICT").is_some() || std::env::var_os("CI").is_some())
+    {
+        panic!(
+            "stock Postgres binaries not found (PG_BIN or scripts/build-upstream.sh), and FERRO_STRICT/CI is set"
+        );
+    }
+    b
+}
+
+fn find_bindir() -> Option<PathBuf> {
     if let Ok(b) = std::env::var("PG_BIN") {
         return Some(b.into());
     }
