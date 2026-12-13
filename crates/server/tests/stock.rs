@@ -12475,6 +12475,63 @@ fn limited_execute() {
     assert_eq!(a, run(&ours));
 }
 
+/// P0-13d: DECLARE CURSOR with `$1` through Parse (no parameter types) and
+/// Bind, as ecpg's `EXEC SQL DECLARE ... WHERE i <= :i` sends it: Parse infers
+/// the types, Describe lists them, FETCH sees the bound value.
+#[test]
+fn declare_cursor_bind_params() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut msgs = vec![F::Query(
+            "BEGIN; CREATE TEMP TABLE dcb AS SELECT generate_series(1, 5) i".into(),
+        )];
+        msgs.push(F::Parse {
+            name: vec![],
+            query: "DECLARE dc CURSOR FOR SELECT i FROM dcb WHERE i <= $1".into(),
+            param_types: vec![],
+        });
+        msgs.push(F::Describe(wire::Target::Statement, vec![]));
+        msgs.push(F::Bind {
+            portal: b"p".to_vec(),
+            statement: vec![],
+            param_formats: vec![],
+            params: vec![Some(b"3".to_vec())],
+            result_formats: vec![],
+        });
+        msgs.extend([execute(0), F::Sync]);
+        msgs.push(F::Query("FETCH ALL FROM dc; COMMIT".into()));
+        // an extra value is still refused
+        msgs.push(F::Parse {
+            name: vec![],
+            query: "DECLARE dd CURSOR FOR SELECT 1".into(),
+            param_types: vec![],
+        });
+        msgs.push(F::Bind {
+            portal: vec![],
+            statement: vec![],
+            param_formats: vec![],
+            params: vec![Some(b"3".to_vec())],
+            result_formats: vec![],
+        });
+        msgs.push(F::Sync);
+        for m in msgs {
+            m.write(&mut s).unwrap();
+        }
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            out.extend(until_ready(&mut r));
+        }
+        out.into_iter().map(comparable).collect::<Vec<_>>()
+    };
+    assert_eq!(run(&stock), run(&ours));
+}
+
 /// P1-19: binary-format Bind parameters (int2/4/8, float8, numeric, text,
 /// bytea, bool, date, timestamptz, uuid, int4[], a domain, NULL, mixed text
 /// and binary formats) and the error cases: messages like stock's.
