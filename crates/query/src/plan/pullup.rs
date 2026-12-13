@@ -116,11 +116,11 @@ fn collect(q: &Query, n: &JoinNode, s: Slot, out: &mut Vec<Slot>) {
     }
 }
 
-/// `pull_up_subqueries` (prepjointree.c `pull_up_subqueries_recurse`) of
-/// a SELECT, UPDATE, DELETE or MERGE: the result relation is a table
-/// entry, never a subquery, so only the other FROM items are flattened.
+/// `pull_up_subqueries` (prepjointree.c `pull_up_subqueries_recurse`):
+/// the result relation is a table entry, never a subquery, so only the
+/// FROM items are flattened (an INSERT's `*SELECT*`, its only one).
 pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
-    if q.command_type == CmdType::Insert || q.set_operations.is_some() {
+    if q.set_operations.is_some() {
         return;
     }
     // (under FOR UPDATE a subquery is flattened unless it locks rows
