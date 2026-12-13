@@ -700,9 +700,11 @@ impl Session {
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
         // ProcessRecoveryConflictInterrupts while a statement runs
-        let pending = self.flags.conflict.swap(0, Ordering::SeqCst);
-        if e.code == sqlstate::QUERY_CANCELED && pending != 0 {
-            e = self.recovery_conflict(pending.trailing_zeros(), false);
+        if e.code == sqlstate::QUERY_CANCELED {
+            let pending = self.flags.conflict.swap(0, Ordering::SeqCst);
+            if pending != 0 {
+                e = self.recovery_conflict(pending.trailing_zeros(), false);
+            }
         }
         // Rows a statement produced before a panic are still in `shadow`
         // (`stream_rows` didn't get to move them): they go before the
