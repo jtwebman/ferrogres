@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-41 (retain_dead_tuples), P1-340r (postgres_fdw alias numbering after pruning).
+- In flight: P1-340r (postgres_fdw alias numbering after pruning), P9-42 (update_deleted).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4261,14 +4261,14 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: those TAP files pass.
 
 ### P9-41 retain_dead_tuples: conflict detection slot and oldest_nonremovable_xid
-- status: doing (p9-41)
+- status: done (p9-41: pg_conflict_detection slot created/advanced/dropped by the launcher, apply RDT phases + max_retention_duration stop/resume, walsender status reply, commits flagged before commit timestamp, synchronized_standby_slots, ALTER_REPLICATION_SLOT waits for an in-use slot; TAP 035 29/31 (13/15 = P9-42), subscription 610/612; stock test logical_replication_retain_dead_tuples. Gaps: injection-point part untested (no injection points in TAP build), no CheckPubDeadTupleRetention at worker start, standby catch-up does not wake synchronized_standby_slots waiters (10 s timeout), launcher not in pg_stat_activity)
 - deps: none
 - owns: crates/server/src/logrep.rs (launcher + apply worker), crates/server/src/walsender.rs (status request), crates/storage (slot xmin)
 - do: from P9-40c (TAP subscription/035 stops at test 5). Subscription DDL for retain_dead_tuples / max_retention_duration exists; nothing retains anything. Stock: the launcher creates the physical slot `pg_conflict_detection` (CreateConflictDetectionSlot, xmin = safe horizon, also for disabled subscriptions), drops it when no subscription retains, and moves its xmin to the min of the apply workers' `oldest_nonremovable_xid` once all retaining subscriptions are enabled (launcher.c ApplyLauncherMain, collect_min_nonremovable_xid, update_conflict_slot_xmin). Each apply worker runs the RDT phases (worker.c maybe_advance_nonremovable_xid: candidate = GetOldestActiveTransactionId, ask the publisher for its status with an 'r' message, walsender ProcessStandbyPSRequestMessage replies 's' (remote_lsn, oldest committing xid, next xid, time), wait for those to commit, wait for local apply flush past remote_lsn, publish the candidate); max_retention_duration stops retention (subretentionactive false, LOG) and resumes it. VACUUM must keep tuples newer than the slot xmin ("are dead but not yet removable"). Do not create the slot without the xmin advancement (unbounded bloat).
 - done when: TAP subscription/035 reaches update_deleted (tests 5-12, 14 and the no-tables xmin advance pass).
 
 ### P9-42 update_deleted conflict
-- status: todo
+- status: doing (p9-42)
 - deps: P9-41
 - owns: crates/server/src/logrep.rs, crates/query (a dead-tuple search the apply can call)
 - do: worker.c FindDeletedTupleInLocalRel: an UPDATE that finds no row looks (with SnapshotAny, through the RI/usable index if it existed before the slot's xmin, else sequentially; a lossy index match rechecked, a deferrable PK never used) for a recently dead tuple matching the key deleted by a transaction with a commit timestamp; reports conflict=update_deleted "The row to be updated was deleted locally in transaction %u at %s." / "...by a different origin...", else update_missing. pg_stat_subscription_stats.confl_update_deleted.
@@ -4354,6 +4354,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-12 P9-41: retain_dead_tuples slot and xmin advancement; subscription TAP 610/612.
 - 2026-12-12 P1-396: cursors plan for cursor_tuple_fraction (DECLARE, PL/pgSQL cursors); postgres_fdw hunk 6531 gone.
 - 2026-12-12 P9-40c: -b binary upgrade mode, log_statement_stats, apply uses stock's local index for lookups; subscription TAP 587/589 (only 035 left -> P9-41/42).
 - 2026-12-12 P1-340q: postgres_fdw diff 11 -> 3 hunks.
