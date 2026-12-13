@@ -1526,21 +1526,26 @@ impl Session {
     fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
         // wait.c ExecWaitStmt: a fixed REPEATABLE READ snapshot would hold
         // replay back
-        if matches!(stmt, Stmt::Wait(_))
-            && self.xact.snapshot_set()
-            && matches!(
+        if matches!(stmt, Stmt::Wait(_)) {
+            let strict = matches!(
                 self.guc.get("transaction_isolation").as_deref(),
                 Some("repeatable read" | "serializable")
-            )
-        {
-            return Err(error!(
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "WAIT cannot be executed while the current transaction holds a snapshot"
-            )
-            .detail(
-                "This transaction runs at an isolation level higher than READ COMMITTED, so it holds a snapshot from its first query until it ends.",
-                vec![],
-            ));
+            );
+            if (strict && self.xact.snapshot_set())
+                || query::portalcmds::cursors_hold_snapshot(&self.query)
+            {
+                let mut e = error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "WAIT cannot be executed while the current transaction holds a snapshot"
+                );
+                if strict {
+                    e = e.detail(
+                        "This transaction runs at an isolation level higher than READ COMMITTED, so it holds a snapshot from its first query until it ends.",
+                        vec![],
+                    );
+                }
+                return Err(e);
+            }
         }
         // VACUUM, CREATE/DROP TABLESPACE: PreventInTransactionBlock
         // (tiny hook here: the block state lives in the session).

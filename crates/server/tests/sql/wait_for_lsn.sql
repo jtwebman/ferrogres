@@ -28,3 +28,7 @@ BEGIN;
 SELECT 1;
 WAIT FOR LSN '0/0' WITH (mode 'primary_flush');
 COMMIT;
+BEGIN;
+DECLARE c CURSOR FOR SELECT 1;
+WAIT FOR LSN '0/0' WITH (mode 'primary_flush');
+ROLLBACK;
