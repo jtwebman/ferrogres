@@ -321,6 +321,11 @@ impl Cluster {
     /// The server encoding of database `db` (`pg_database.encoding`, which
     /// never changes): the encoding its relations store text in
     /// ([`dbenc`]). Read from `pg_database` once; "UTF8" if not found.
+    ///
+    /// `db` 0 (shared catalogs, P9-45): the encoding of the lowest-OID
+    /// database, template1 or else template0, i.e. initdb's. Stock stores
+    /// the bytes of whichever database's session wrote a row: in a cluster
+    /// of one encoding, this one (DEVIATIONS.md for mixed clusters).
     pub fn db_encoding(&self, db: Oid) -> &'static str {
         if let Some(e) = self.db_encodings.read().unwrap().get(&db) {
             return e;
@@ -329,16 +334,19 @@ impl Cluster {
             let loc = (self.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)).ok()?;
             let desc = bootstrap::desc(bootstrap::PG_DATABASE)?;
             let col = desc.iter().position(|a| a.name == "encoding")?;
+            let mut best: Option<(Oid, i32)> = None;
             for t in self.scan(loc).ok()? {
-                let v = t
-                    .ok()?
-                    .deform(self, &toast::SharedCatalogs, &desc[..=col])
+                // raw: oid and encoding need no conversion (converting datname
+                // would ask this for database 0)
+                let v = (t.ok()?)
+                    .deform_with(&desc[..=col], &mut |_| Ok(Vec::new()))
                     .ok()?;
-                if v[0].as_ref().map(|d| d.as_oid()) == Some(db) {
-                    return Some(types::mb::encoding_name(v[col].as_ref()?.as_i32()));
+                let oid = v[0].as_ref()?.as_oid();
+                if oid == db || (db == 0 && best.is_none_or(|(b, _)| oid < b)) {
+                    best = Some((oid, v[col].as_ref()?.as_i32()));
                 }
             }
-            None
+            best.map(|(_, e)| types::mb::encoding_name(e))
         })();
         match found {
             Some(e) => {

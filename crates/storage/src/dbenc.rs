@@ -2,7 +2,7 @@
 //! crates/server/src/clientenc.rs): text-like values are UTF8 in memory and
 //! in `pg_database.encoding` on disk, converted where heap and btree tuples
 //! are formed and deformed, so pages match stock's. Shared catalogs
-//! (database 0) stay UTF8.
+//! (database 0) use the cluster encoding (P9-45).
 //!
 //! P1-350a: heap tuples also convert text nested in arrays, composites
 //! (records) and domains over text, and jsonb and tsvector values. What a
@@ -443,6 +443,36 @@ impl Cx<'_> {
 }
 
 /// Whether `a`'s value `v` may hold text to convert.
+/// `name` values (and name_ops cstring keys) clipped to 63 bytes of `enc`,
+/// as `namein` would. Only a name typed in a database of another encoding
+/// than a shared catalog's is longer (P9-45: 63 LATIN1 bytes of a LATIN1
+/// database are up to 126 bytes of a UTF8 cluster).
+fn clip_names<'a>(
+    enc: &str,
+    desc: &[Attr],
+    values: &'a [Option<Datum>],
+) -> Cow<'a, [Option<Datum>]> {
+    let mut out = Cow::Borrowed(values);
+    for (i, (a, v)) in desc.iter().zip(values).enumerate() {
+        let (19 | 2275, Some(d)) = (a.typid, v) else {
+            continue;
+        };
+        let b = types::name_str(d.as_bytes());
+        let Ok(s) = std::str::from_utf8(b) else {
+            continue;
+        };
+        let keep = types::mb::clip_stored(s, types::NAMEDATALEN - 1, enc).0;
+        if keep.len() < s.len() {
+            out.to_mut()[i] = Some(Datum::from_bytes(if a.typid == 19 {
+                types::name_padded(keep)
+            } else {
+                keep.as_bytes().to_vec()
+            }));
+        }
+    }
+    out
+}
+
 fn needs(a: &Attr, v: &Option<Datum>) -> bool {
     (is_text(a.typid) || (!a.byval && a.typid != 0))
         && v.as_ref().is_some_and(|d| !d.as_bytes().is_ascii())
@@ -474,8 +504,9 @@ fn run(cx: &Cx, desc: &[Attr], values: &mut [Option<Datum>]) -> Result<()> {
 }
 
 /// The encoding text of relations in database `db` is stored in.
+/// Database 0 (shared catalogs): the cluster's, [`Cluster::db_encoding`].
 pub fn of(c: &Cluster, db: Oid) -> &'static str {
-    if db == 0 { "UTF8" } else { c.db_encoding(db) }
+    c.db_encoding(db)
 }
 
 /// `values` with text in encoding `enc()`, for forming a tuple (`enc` is
@@ -491,10 +522,11 @@ pub fn to_disk<'a>(
         return Ok(Cow::Borrowed(values));
     }
     let enc = enc();
+    let values = clip_names(enc, desc, values);
     if !types::mb::stored_differently(enc) {
-        return Ok(Cow::Borrowed(values));
+        return Ok(values);
     }
-    let mut out = values.to_vec();
+    let mut out = values.into_owned();
     let cx = Cx {
         c,
         enc,
