@@ -1433,51 +1433,22 @@ impl CatalogSnapshot {
                 e.set("typacl", Some(crate::acl_to_datum(a)));
             }
         })?;
-        if rel.relkind == b'c' {
-            if let (Some(old), Some(new)) = (&old_tacl, &new_tacl) {
-                let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
-                    let mut m = CatalogSnapshot::aclmembers(a);
-                    m.retain(|&r| r != who);
-                    m
-                };
-                self.update_acl_dependencies(
-                    x,
-                    PG_TYPE,
-                    tid,
-                    0,
-                    0,
-                    &strip(old, rel.relowner),
-                    &strip(new, owner),
-                )?;
-                rows.acls.insert((PG_TYPE, tid, 0), new.clone());
-            }
-            let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
-            let had = self.scan_raw(x, PG_SHDEPEND, 7)?.iter().any(|v| {
-                o(v, 0) == self.db.oid
-                    && (o(v, 1), o(v, 2)) == (PG_TYPE, tid)
-                    && v[6].as_ref().map_or(0, |d| d.as_char()) == b'o'
-            });
-            if had {
-                self.delete_where(x, PG_SHDEPEND, 7, |v| {
-                    o(v, 0) == self.db.oid
-                        && (o(v, 1), o(v, 2)) == (PG_TYPE, tid)
-                        && v[6].as_ref().map_or(0, |d| d.as_char()) == b'o'
-                })?;
-                if !is_pinned(PG_AUTHID, owner) {
-                    Writer { snap: self, x }.insert(
-                        PG_SHDEPEND,
-                        vec![
-                            ("dbid", oid(self.db.oid)),
-                            ("classid", oid(PG_TYPE)),
-                            ("objid", oid(tid)),
-                            ("objsubid", int4(0)),
-                            ("refclassid", oid(PG_AUTHID)),
-                            ("refobjid", oid(owner)),
-                            ("deptype", ch(b'o')),
-                        ],
-                    )?;
-                }
-            }
+        if let (Some(old), Some(new)) = (&old_tacl, &new_tacl) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_TYPE,
+                tid,
+                0,
+                0,
+                &strip(old, rel.relowner),
+                &strip(new, owner),
+            )?;
+            rows.acls.insert((PG_TYPE, tid, 0), new.clone());
         }
         // changeDependencyOnOwner (shdepChangeDep); a composite type has
         // none (its pg_type row carries it), nor do indexes and TOAST tables
