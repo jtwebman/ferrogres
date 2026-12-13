@@ -1021,8 +1021,9 @@ impl Guc {
                 return Ok(SetResult::Failed);
             }
             Context::SuBackend | Context::Backend => {
-                // ponytail: pg_parameter_aclcheck needs the catalog; no
-                // GRANT SET ON PARAMETER yet, so non-superusers are denied.
+                // ponytail: pg_parameter_aclcheck needs the catalog, so
+                // GRANT SET ON PARAMETER (pg_parameter_acl) isn't consulted
+                // and non-superusers are denied.
                 if def.context == Context::SuBackend && context == Context::Backend {
                     self.ereport(elevel, denied())?;
                     return Ok(SetResult::Failed);
