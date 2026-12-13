@@ -784,3 +784,5 @@ alter trigger a on only grandparent rename to b	syntax error at or near "only"	2
 SELECT * FROM rank() OVER (ORDER BY random())	syntax error at or near "ORDER"	28
 SELECT rank() OVER (PARTITION BY four, ORDER BY ten) FROM tenk1	syntax error at or near "ORDER"	40
 SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp __pg__is_not_null 1) AS f (v1)	option name "__pg__is_not_null" cannot be used in XMLTABLE	66
+create operator public.<<<< (leftarg = path, rightarg = path, commutator = operator(public.<<<<))	OK
+create aggregate x (sortop = operator(+), a = b)	OK

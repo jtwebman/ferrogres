@@ -435,7 +435,8 @@ impl Parser<'_, '_> {
             self.skip()?;
             return Ok(str_node(k.text()));
         }
-        if starts_typename(t) {
+        // OPERATOR '(' any_operator ')' (qual_all_Op), not a type named operator
+        if starts_typename(t) && !(t == T::Kw(K::OPERATOR) && self.tok_n(1)? == T::Ch('(')) {
             return Ok(Node::TypeName(Box::new(self.func_type()?)));
         }
         Ok(names_node(self.qual_op()?))
