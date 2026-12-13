@@ -1077,7 +1077,13 @@ pub fn close(c: &ClosePortalStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     "cannot drop pinned portal \"%s\"", n
                 ));
             }
-            map.remove(n).ok_or_else(|| does_not_exist(n))?;
+            let mut c = map.remove(n).ok_or_else(|| does_not_exist(n))?;
+            drop(map);
+            // PortalCleanup: ExecutorEnd (a foreign scan's end may fail)
+            if c.portal.node.is_some() {
+                c.portal
+                    .with_cx(ctx, |p, cx| p.node.as_mut().map_or(Ok(()), |n| n.end(cx)))?;
+            }
             Ok(done("CLOSE CURSOR"))
         }
     }

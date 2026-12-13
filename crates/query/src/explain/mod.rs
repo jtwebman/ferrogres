@@ -3844,6 +3844,14 @@ impl<'a> Ex<'a> {
                         | Plan::WindowAgg { child, .. } => source(child),
                         Plan::SetOp { left, .. } => source(left),
                         Plan::Result { .. } => Some(p),
+                        // a partitioned table's Append with the target
+                        // pushed into its members (apply_scanjoin_target_to_paths)
+                        Plan::Append {
+                            apprelid,
+                            relid,
+                            exprs,
+                            ..
+                        } if *apprelid > 0 && *relid != 0 && !exprs.is_empty() => Some(p),
                         _ => None,
                     }
                 }
