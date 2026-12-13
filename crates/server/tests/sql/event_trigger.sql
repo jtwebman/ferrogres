@@ -672,3 +672,17 @@ drop function evt_noop();
 drop function evt_noop() cascade;
 select count(*) from pg_event_trigger;
 drop table et2;
+-- P9-52a: a SECURITY DEFINER trigger function runs as its owner
+create function evt_definer() returns event_trigger language plpgsql
+  security definer as $$ begin raise notice 'evt_definer: % %', current_user, session_user; end $$;
+create event trigger evt_definer on ddl_command_start execute function evt_definer();
+create role regress_evt_definer;
+grant create on schema public to regress_evt_definer;
+set role regress_evt_definer;
+create table evt_definer_t (a int);
+drop table evt_definer_t;
+reset role;
+drop event trigger evt_definer;
+drop function evt_definer();
+revoke create on schema public from regress_evt_definer;
+drop role regress_evt_definer;
