@@ -963,8 +963,14 @@ pub(crate) fn log_msg(shared: &Shared, m: &'static str) {
 
 /// Client sessions still connected (autovacuum workers don't count).
 fn clients(shared: &Shared) -> usize {
+    // CountChildren(B_BACKEND): database walsenders don't count
+    let walsnds: Vec<i32> = (shared.cluster().walsnds.list().iter())
+        .map(|w| w.pid)
+        .collect();
     let s = shared.sessions.lock().unwrap();
-    s.values().filter(|h| !h.autovacuum).count()
+    (s.iter())
+        .filter(|(pid, h)| !h.autovacuum && !walsnds.contains(pid))
+        .count()
 }
 
 /// postmaster.c process_pm_reload_request: reread the config files (the
