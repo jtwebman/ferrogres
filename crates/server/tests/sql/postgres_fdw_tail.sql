@@ -57,3 +57,16 @@ close c;
 fetch c;
 abort;
 reset client_min_messages;
+-- a join clause between a pulled-up constant and a column makes the
+-- column's order useful (mergeopfamilies, get_useful_ecs_for_relation):
+-- the sorted remote scan at no extra cost wins (add_path)
+create table t1 (c1 int primary key, c2 int, c3 text);
+insert into t1 select i, i % 10, 'x' || i from generate_series(1, 1000) i;
+analyze t1;
+create foreign table ft1 (c1 int, c2 int, c3 text) server loopback options (table_name 't1');
+create foreign table ft2 (c1 int, c2 int, c3 text) server loopback options (table_name 't1', use_remote_estimate 'true');
+explain (verbose, costs off)
+select q.a, ft2.c1 from (select 13 from ft1 where c1 = 13) q(a) right join ft2 on (q.a = ft2.c1) where ft2.c1 between 10 and 15;
+select q.a, ft2.c1 from (select 13 from ft1 where c1 = 13) q(a) right join ft2 on (q.a = ft2.c1) where ft2.c1 between 10 and 15;
+explain (verbose, costs off)
+select q.a, ft2.c1 from (select 13 from ft1 where c1 = 13) q(a) right join ft2 on (ft2.c1 = q.a) where ft2.c1 between 10 and 15;
