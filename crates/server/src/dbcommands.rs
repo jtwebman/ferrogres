@@ -11,13 +11,11 @@
 
 use crate::Shared;
 use crate::session::Session;
-use crate::tcop::set_arg;
 use catalog::CreateDatabase;
 use errors::{PgError, Result, args, error, report, sqlstate};
-use guc::{Action, Context, Guc, Source};
 use parser::ast::{
     AlterDatabaseSetStmt, AlterRoleSetStmt, CreatedbStmt, DefElem, DropdbStmt, Node, RoleSpecType,
-    Stmt, VariableSetKind as V, VariableSetStmt,
+    Stmt, VariableSetStmt,
 };
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -184,128 +182,6 @@ fn terminate_others(shared: &Shared, me: i32, db: Oid, user: &str, superuser: bo
         (h.wake)();
     }
     Ok(())
-}
-
-/// The canonical spelling of a parameter name (`find_option`'s record name).
-fn canonical(name: &str) -> &str {
-    Guc::definition(name).map_or(name, |d| d.name)
-}
-
-/// guc.c `validate_option_array_item`: may this user put `name=value`
-/// (`value: None` = remove it) into a settings array? `Ok(false)` only
-/// with `skip_no_perm`.
-fn validate_item(
-    guc: &mut Guc,
-    name: &str,
-    value: Option<&str>,
-    superuser: bool,
-    skip_no_perm: bool,
-) -> Result<bool> {
-    let ctx = if superuser {
-        Context::Suset
-    } else {
-        Context::Userset
-    };
-    let test = |guc: &mut Guc| {
-        guc.set_ext(
-            name,
-            value,
-            ctx,
-            Source::Test,
-            Action::Set,
-            false,
-            None,
-            false,
-        )
-        .map(drop)
-    };
-    match guc.def_of(name) {
-        // Unknown: a valid custom name becomes a placeholder, which only a
-        // superuser may store; anything else is an error. Removing one is
-        // allowed also under a reserved prefix (`reset_custom`).
-        None => {
-            let reset_custom = value.is_none() && guc::valid_custom_name(name);
-            if !skip_no_perm && !reset_custom {
-                test(guc)?;
-            }
-            if superuser {
-                Ok(true)
-            } else if skip_no_perm {
-                Ok(false)
-            } else {
-                Err(error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to set parameter \"%s\"", name
-                ))
-            }
-        }
-        Some(d) => {
-            let allowed =
-                d.context == Context::Userset || (d.context == Context::Suset && superuser);
-            if !allowed && skip_no_perm {
-                return Ok(false);
-            }
-            test(guc)?;
-            Ok(true)
-        }
-    }
-}
-
-/// `GUCArrayAdd`.
-fn array_add(
-    guc: &mut Guc,
-    a: Option<Vec<String>>,
-    name: &str,
-    value: &str,
-    superuser: bool,
-) -> Result<Option<Vec<String>>> {
-    validate_item(guc, name, Some(value), superuser, false)?;
-    let name = canonical(name);
-    let item = format!("{name}={value}");
-    let prefix = format!("{name}=");
-    let mut a = a.unwrap_or_default();
-    match a.iter_mut().find(|c| c.starts_with(&prefix)) {
-        Some(c) => *c = item,
-        None => a.push(item),
-    }
-    Ok(Some(a))
-}
-
-/// `GUCArrayDelete`.
-fn array_delete(
-    guc: &mut Guc,
-    a: Option<Vec<String>>,
-    name: &str,
-    superuser: bool,
-) -> Result<Option<Vec<String>>> {
-    validate_item(guc, name, None, superuser, false)?;
-    let prefix = format!("{}=", canonical(name));
-    let rest: Vec<String> = a
-        .into_iter()
-        .flatten()
-        .filter(|c| !c.starts_with(&prefix))
-        .collect();
-    Ok((!rest.is_empty()).then_some(rest))
-}
-
-/// `GUCArrayReset`: drop what this user may drop.
-fn array_reset(
-    guc: &mut Guc,
-    a: Option<Vec<String>>,
-    superuser: bool,
-) -> Result<Option<Vec<String>>> {
-    let Some(a) = a else { return Ok(None) };
-    if superuser {
-        return Ok(None);
-    }
-    let mut keep = Vec::new();
-    for c in a {
-        let name = c.split('=').next().unwrap_or("");
-        if !validate_item(guc, name, None, superuser, true)? {
-            keep.push(c);
-        }
-    }
-    Ok((!keep.is_empty()).then_some(keep))
 }
 
 /// guc.c `ParseLongOption`: `name=value`, dashes in the name as underscores.
@@ -647,30 +523,17 @@ impl Session {
     /// `ExtractSetVariableArgs`: the value to store, `None` for the RESET
     /// forms.
     pub(crate) fn setting_value(&mut self, s: &VariableSetStmt) -> Result<Option<String>> {
-        let name = s.name.as_deref().unwrap_or("");
-        match s.kind {
-            V::Value => {
-                let args = s.args.iter().map(set_arg).collect::<Result<Vec<_>>>()?;
-                self.guc.flatten_set_args(name, &args)
-            }
-            V::Current => Ok(Some(self.guc.show(name)?.1)),
-            _ => Ok(None),
-        }
+        query::settingcmds::setting_value(&mut self.guc, s)
     }
 
-    /// `AlterSetting(db, role, setstmt)`.
-    fn alter_setting(&mut self, db: Oid, role: Oid, s: &VariableSetStmt) -> Result<()> {
-        let value = self.setting_value(s)?;
-        let name = s.name.as_deref().unwrap_or("");
-        let superuser = self.superuser;
-        let guc = &mut self.guc;
-        let edit = |old: Option<Vec<String>>| match (s.kind, &value) {
-            (V::ResetAll, _) => array_reset(guc, old, superuser),
-            (_, Some(v)) => array_add(guc, old, name, v, superuser),
-            (_, None) => array_delete(guc, old, name, superuser),
-        };
-        let x = self.xact.tx()?;
-        self.catalog.alter_setting(x, db, role, edit)
+    fn setting_who(&self) -> query::settingcmds::Who {
+        let (user, user_name) = self.user();
+        query::settingcmds::Who {
+            user,
+            user_name,
+            session_user: self.guc.str("session_authorization").to_string(),
+            superuser: self.superuser,
+        }
     }
 
     /// `AlterDatabase`.
@@ -834,108 +697,41 @@ impl Session {
 
     /// `AlterDatabaseSet`.
     fn alter_database_set(&mut self, s: &AlterDatabaseSetStmt) -> Result<()> {
-        let (user, _) = self.user();
+        let w = self.setting_who();
         let x = self.xact.tx()?;
-        let db = self
-            .catalog
-            .alter_database_target(x, &s.dbname, user, self.superuser)?;
-        self.alter_setting(db, 0, &s.setstmt)
+        query::settingcmds::alter_database_set(&mut self.guc, &self.catalog, x, &w, s)
     }
 
     /// user.c `AlterRoleSet`.
     fn alter_role_set(&mut self, s: &AlterRoleSetStmt) -> Result<()> {
-        let (user, _) = self.user();
-        let mut role = 0;
-        if let Some(r) = &s.role {
-            let name = match r.roletype {
-                RoleSpecType::CString => r.rolename.clone().unwrap_or_default(),
-                RoleSpecType::SessionUser => self.guc.str("session_authorization").to_string(),
-                RoleSpecType::CurrentRole | RoleSpecType::CurrentUser => self.user().1,
-                RoleSpecType::Public => "public".to_string(),
-            };
-            if r.roletype == RoleSpecType::CString && name.starts_with("pg_") {
-                return Err(error!(
-                    sqlstate::RESERVED_NAME,
-                    "role name \"%s\" is reserved", &name
-                )
-                .detail("Cannot alter reserved roles.", args![]));
-            }
-            let a = (r.roletype != RoleSpecType::Public)
-                .then(|| self.catalog.authid_by_name(&name))
-                .flatten()
-                .ok_or_else(|| {
-                    error!(
-                        sqlstate::UNDEFINED_OBJECT,
-                        "role \"%s\" does not exist", &name
-                    )
-                })?;
-            if a.rolsuper && !self.superuser {
-                return Err(error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to alter role"
-                )
-                .detail(
-                    "Only roles with the %s attribute may alter roles with the %s attribute.",
-                    args!["SUPERUSER", "SUPERUSER"],
-                ));
-            }
-            let createrole = self.catalog.authid(user).is_some_and(|u| u.rolcreaterole);
-            if !a.rolsuper
-                && !self.superuser
-                && a.oid != user
-                && !(createrole && self.catalog.is_admin_of_role(user, a.oid))
-            {
-                return Err(error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to alter role"
-                )
-                .detail(
-                    "Only roles with the %s attribute and the %s option on role \"%s\" may alter this role.",
-                    args!["CREATEROLE", "ADMIN", a.rolname.as_str()],
-                ));
-            }
-            role = a.oid;
-        }
-        let mut db = 0;
-        if let Some(name) = &s.database {
-            let x = self.xact.tx()?;
-            db = if s.role.is_none() {
-                self.catalog
-                    .alter_database_target(x, name, user, self.superuser)?
-            } else {
-                self.catalog.alter_database_target(x, name, user, true)?
-            };
-        }
-        if s.role.is_none() && s.database.is_none() && !self.superuser {
-            return Err(error!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied to alter setting"
-            )
-            .detail(
-                "Only roles with the %s attribute may alter settings globally.",
-                args!["SUPERUSER"],
-            ));
-        }
-        self.alter_setting(db, role, &s.setstmt)
+        let w = self.setting_who();
+        let x = self.xact.tx()?;
+        query::settingcmds::alter_role_set(&mut self.guc, &self.catalog, x, &w, s)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guc::Guc;
 
     #[test]
     fn setting_arrays() {
         let mut g = Guc::new();
-        let a = array_add(&mut g, None, "lc_messages", "C", true).unwrap();
-        let a = array_add(&mut g, a, "TIMEZONE", "UTC", true).unwrap();
-        let a = array_add(&mut g, a, "lc_messages", "POSIX", true).unwrap();
+        let a = query::settingcmds::array_add(&mut g, None, "lc_messages", "C", true).unwrap();
+        let a = query::settingcmds::array_add(&mut g, a, "TIMEZONE", "UTC", true).unwrap();
+        let a = query::settingcmds::array_add(&mut g, a, "lc_messages", "POSIX", true).unwrap();
         assert_eq!(a.as_deref().unwrap(), ["lc_messages=POSIX", "TimeZone=UTC"]);
-        assert!(array_add(&mut g, a.clone(), "work_mem", "nope", true).is_err());
-        assert!(array_add(&mut g, a.clone(), "nosuch", "1", true).is_err());
-        let a = array_delete(&mut g, a, "lc_messages", true).unwrap();
+        assert!(
+            query::settingcmds::array_add(&mut g, a.clone(), "work_mem", "nope", true).is_err()
+        );
+        assert!(query::settingcmds::array_add(&mut g, a.clone(), "nosuch", "1", true).is_err());
+        let a = query::settingcmds::array_delete(&mut g, a, "lc_messages", true).unwrap();
         assert_eq!(a.as_deref().unwrap(), ["TimeZone=UTC"]);
-        assert_eq!(array_delete(&mut g, a, "timezone", true).unwrap(), None);
+        assert_eq!(
+            query::settingcmds::array_delete(&mut g, a, "timezone", true).unwrap(),
+            None
+        );
         assert_eq!(parse_long_option("a-b=c=d"), ("a_b".into(), Some("c=d")));
     }
 }

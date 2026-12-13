@@ -64,6 +64,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::lockcmds::handles(stmt)
         || crate::cluster::handles(stmt)
         || crate::rolecmds::handles(stmt)
+        || crate::settingcmds::handles(stmt)
         || crate::schemacmds::handles(stmt)
         || crate::comment::handles(stmt)
         || crate::seqcmds::handles(stmt)
@@ -357,6 +358,9 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::cluster::handles(stmt) {
         return crate::cluster::run(sql, stmt, ctx);
+    }
+    if crate::settingcmds::handles(stmt) {
+        return crate::settingcmds::run(stmt, ctx);
     }
     if crate::rolecmds::handles(stmt) {
         return crate::rolecmds::run(sql, stmt, ctx);
