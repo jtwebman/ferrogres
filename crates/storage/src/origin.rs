@@ -296,9 +296,9 @@ mod tests {
 }
 
 /// A logical replication worker (launcher.c `LogicalRepWorker`): the
-/// subscription's apply worker (`relid` 0), a table's sync or a parallel
-/// apply worker (`leader_pid` set), and what pg_stat_subscription shows
-/// of it.
+/// subscription's apply worker (`relid` 0), a table's sync, the sequence
+/// sync or a parallel apply worker (`leader_pid` set), and what
+/// pg_stat_subscription shows of it.
 #[derive(Clone, Debug, Default)]
 pub struct RepWorker {
     pub subid: u32,
@@ -314,6 +314,12 @@ pub struct RepWorker {
     pub latest_end_time: i64,
     /// `logicalrep_worker_stop` asked it to end.
     pub stop: bool,
+    /// The sequence synchronization worker (`WORKERTYPE_SEQUENCESYNC`).
+    pub seqsync: bool,
+    /// A table synchronization worker's state (`relstate`, `relstate_lsn`):
+    /// SYNCWAIT (`w`) and CATCHUP (`c`) live only here.
+    pub relstate: u8,
+    pub relstate_lsn: Lsn,
 }
 
 /// The running logical replication workers (`LogicalRepCtx`).
@@ -336,7 +342,12 @@ impl RepWorkers {
     pub fn start(&self, w: RepWorker) -> bool {
         let mut l = self.lk();
         if w.leader_pid == 0
-            && (l.iter()).any(|o| o.subid == w.subid && o.relid == w.relid && o.leader_pid == 0)
+            && (l.iter()).any(|o| {
+                o.subid == w.subid
+                    && o.relid == w.relid
+                    && o.leader_pid == 0
+                    && o.seqsync == w.seqsync
+            })
         {
             return false;
         }
@@ -384,14 +395,43 @@ impl RepWorkers {
     /// `logicalrep_worker_stop` for all of subscription `subid`'s
     /// workers: ask, then wait (at most `wait`) until they are gone.
     pub fn stop(&self, subid: u32, wait: Duration) {
+        self.stop_where(subid, |_| true, wait)
+    }
+
+    /// `f` on subscription `subid`'s table synchronization worker for
+    /// `relid` (`logicalrep_worker_find(WORKERTYPE_TABLESYNC, ...)`), if
+    /// one runs.
+    pub fn with_tablesync<T>(
+        &self,
+        subid: u32,
+        relid: u32,
+        f: impl FnOnce(&mut RepWorker) -> T,
+    ) -> Option<T> {
+        let mut l = self.lk();
+        (l.iter_mut())
+            .find(|w| w.subid == subid && w.relid == relid && w.relid != 0 && w.leader_pid == 0)
+            .map(f)
+    }
+
+    /// `logicalrep_worker_stop(WORKERTYPE_TABLESYNC, subid, relid)`.
+    pub fn stop_tablesync(&self, subid: u32, relid: u32, wait: Duration) {
+        self.stop_where(subid, |w| w.relid == relid && w.leader_pid == 0, wait)
+    }
+
+    /// `logicalrep_worker_stop(WORKERTYPE_SEQUENCESYNC, ...)`.
+    pub fn stop_seqsync(&self, subid: u32, wait: Duration) {
+        self.stop_where(subid, |w| w.seqsync, wait)
+    }
+
+    fn stop_where(&self, subid: u32, f: impl Fn(&RepWorker) -> bool, wait: Duration) {
         let mut l = self.lk();
         let until = std::time::Instant::now() + wait;
         loop {
             // one started meanwhile (the launcher's) is asked too
-            for w in l.iter_mut().filter(|w| w.subid == subid) {
+            for w in l.iter_mut().filter(|w| w.subid == subid && f(w)) {
                 w.stop = true;
             }
-            if !l.iter().any(|w| w.subid == subid) {
+            if !l.iter().any(|w| w.subid == subid && f(w)) {
                 break;
             }
             let left = until.saturating_duration_since(std::time::Instant::now());

@@ -11,12 +11,20 @@
 //! carry the subscription's replication origin (`pg_<subid>`), whose
 //! progress is where streaming restarts.
 //!
-//! Table synchronization runs in the apply worker between remote
-//! transactions: a temporary slot made with `SNAPSHOT 'use'` gives the
-//! COPY's snapshot and its consistent point `X`; the table goes to
-//! SYNCDONE (`s`) at `X`, the stream applies its changes from
-//! transactions committed at or after `X`, and it becomes READY (`r`)
-//! once the stream got past `X` (the origin moves there with it).
+//! Each table to synchronize gets a tablesync worker thread (at most
+//! max_sync_workers_per_subscription at a time), stock's state machine:
+//! DATASYNC while it copies from a slot of its own made with `SNAPSHOT
+//! 'use'` (consistent point `X`); the copy commits as FINISHEDCOPY with
+//! the table's origin `pg_<subid>_<relid>` at `X`; then SYNCWAIT (in the
+//! worker's shared entry) until the apply worker, between transactions at
+//! `P`, sets CATCHUP to `max(X, P)` and waits; the tablesync worker streams
+//! its slot from its origin, applying only its table, until it got there,
+//! and marks the table SYNCDONE at that position `S` (its slot and origin
+//! go). The apply worker applies the table's changes from transactions
+//! committed at or after `S`, and makes it READY (`r`) once the stream
+//! got past `S` (its origin moves there with it). The sequences in INIT
+//! state get their publisher's values from a sequencesync worker
+//! (sequencesync.c).
 //!
 //! Big transactions come streamed while in progress (`streaming = on`):
 //! each block's changes are spooled to a temporary file per transaction
@@ -47,7 +55,7 @@
 //!
 //! ponytail: no parallel worker pool (a thread and session per streamed
 //! transaction), binary values are turned into text (receive, then
-//! output) to be applied, sync runs inline instead of in tablesync workers, rows are
+//! output) to be applied, sync workers poll each other (no latches), rows are
 //! found by the
 //! publisher's replica identity columns (not the local index), commits are
 //! synchronous (so the flush position reported is the applied one), the
@@ -140,7 +148,7 @@ pub fn launcher(shared: Arc<Shared>) {
                     move || {
                         let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
                         let restart_now = matches!(
-                            apply_worker(&shared, pid, db, &dbname, subid, None),
+                            apply_worker(&shared, pid, (db, &dbname), subid, None, Kind::Apply),
                             Ok(Stop::Restart)
                         );
                         let mut st = starts.lock().unwrap();
@@ -318,8 +326,17 @@ struct Apply<'a> {
     skip: u64,
     /// A parallel apply worker.
     parallel: bool,
-    /// The error being reported came from a table's synchronization.
-    sync_failed: bool,
+    kind: Kind,
+    /// The apply worker: when it last started each table's tablesync
+    /// worker.
+    table_starts: HashMap<Oid, Instant>,
+    /// The apply worker: when it last started a sequencesync worker
+    /// (`last_seqsync_start_time`), which sets `seq_done` once it
+    /// finished.
+    seq_start: Option<Instant>,
+    seq_done: Arc<AtomicBool>,
+    /// The subscription has sequences in INIT state.
+    pending_seqs: bool,
 }
 
 /// `ApplyErrorCallbackArg`: the message being applied, its relation, and
@@ -486,20 +503,33 @@ enum Stop {
     Done,
 }
 
-/// `ApplyWorkerMain`, or `ParallelApplyWorkerMain` with `feed`.
+/// A worker's job (`LogicalRepWorkerType`; a parallel apply worker is an
+/// apply worker with a [`Feed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Apply,
+    /// The table synchronization worker of a table.
+    Table(Oid),
+    /// The sequence synchronization worker.
+    Seq,
+}
+
+/// `ApplyWorkerMain`, `SequenceSyncWorkerMain`, `TableSyncWorkerMain`, or
+/// `ParallelApplyWorkerMain` with `feed`.
 fn apply_worker(
     shared: &Arc<Shared>,
     pid: i32,
-    db: Oid,
-    dbname: &str,
+    (db, dbname): (Oid, &str),
     subid: Oid,
     mut feed: Option<Feed>,
+    kind: Kind,
 ) -> R<Stop> {
     let flags = (feed.as_ref()).map_or_else(|| Arc::new(Flags::default()), |f| f.flags.clone());
-    let backend = if feed.is_some() {
-        "logical replication parallel apply worker"
-    } else {
-        "logical replication apply worker"
+    let backend = match (&feed, kind) {
+        (Some(_), _) => "logical replication parallel apply worker",
+        (None, Kind::Apply) => "logical replication apply worker",
+        (None, Kind::Table(_)) => "logical replication tablesync worker",
+        (None, Kind::Seq) => "logical replication sequencesync worker",
     };
     shared.sessions.lock().unwrap().insert(
         pid,
@@ -538,7 +568,7 @@ fn apply_worker(
     };
     let (user, superuser) = (role.rolname.clone(), role.rolsuper);
     let g = &shared.guc();
-    let opts: Vec<(String, String)> = [
+    let mut opts: Vec<(String, String)> = [
         ("session_replication_role", "replica"),
         ("search_path", ""),
         ("synchronous_commit", "on"),
@@ -556,6 +586,11 @@ fn apply_worker(
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
+    // SequenceSyncWorkerMain: sequences are set whatever
+    // default_transaction_read_only says
+    if kind == Kind::Seq {
+        opts.push(("default_transaction_read_only".into(), "off".into()));
+    }
     let mut guc = (**g).clone();
     let encoding = (cat.database(db)).map_or(6, |d| d.encoding);
     if let Err(e) = guc.start_backend(&user, true, &opts, encoding_name(encoding)) {
@@ -590,6 +625,8 @@ fn apply_worker(
         pid,
         leader_pid: feed.as_ref().map_or(0, |f| f.leader),
         db,
+        relid: if let Kind::Table(r) = kind { r } else { 0 },
+        seqsync: kind == Kind::Seq,
         ..Default::default()
     };
     if !c.repworkers.start(w) {
@@ -632,11 +669,16 @@ fn apply_worker(
         ectx: ErrCtx::default(),
         skip: 0,
         parallel: feed.is_some(),
-        sync_failed: false,
+        kind,
+        table_starts: HashMap::new(),
+        seq_start: None,
+        seq_done: Arc::default(),
+        pending_seqs: false,
     };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &feed {
-        Some(f) => a.run_parallel(f),
-        None => a.run(),
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (&feed, kind) {
+        (Some(f), _) => a.run_parallel(f),
+        (None, Kind::Seq) => a.run_seq(),
+        _ => a.run(),
     }))
     .unwrap_or_else(|p| Err(panic_error(&*p)));
     if let Err(e) = &r {
@@ -644,7 +686,11 @@ fn apply_worker(
         // pgstat_report_subscription_error (a parallel worker's error is
         // its leader's)
         if !a.parallel && e.severity < errors::Severity::Fatal {
-            let i = if a.sync_failed { 2 } else { 0 };
+            let i = match kind {
+                Kind::Seq => 1,
+                Kind::Table(_) => 2,
+                Kind::Apply => 0,
+            };
             shared.stats.count_sub(subid, i);
         }
         // DisableSubscriptionAndExit
@@ -706,7 +752,10 @@ impl Apply<'_> {
         if x.command == 0 {
             return e;
         }
-        let origin = format!("pg_{}", self.sub.oid);
+        let origin = match self.kind {
+            Kind::Table(r) => format!("pg_{}_{r}", self.sub.oid),
+            _ => format!("pg_{}", self.sub.oid),
+        };
         let cmd = message_type(x.command);
         let (hi, lo) = ((x.finish >> 32) as u32, x.finish as u32);
         let m = match (&x.rel, x.xid, x.finish) {
@@ -959,16 +1008,6 @@ impl Apply<'_> {
         Ok(t)
     }
 
-    fn set_state(&mut self, relid: Oid, state: u8, lsn: Option<u64>) -> R<()> {
-        let subid = self.sub.oid;
-        self.with_xact(|cat, x| {
-            let n = cat.sub_rel_set(x, subid, relid, state, lsn.map(|l| l as i64))?;
-            Ok(((), Some(n)))
-        })?;
-        self.states.insert(relid, (state, lsn.unwrap_or(0)));
-        Ok(())
-    }
-
     /// `maybe_reread_subscription` and the table states, when the
     /// catalogs changed.
     fn reread(&mut self) -> R<Option<Stop>> {
@@ -1019,8 +1058,12 @@ impl Apply<'_> {
             return Ok(Some(Stop::Restart));
         }
         self.sub = new;
-        self.states = (cat.rows.subscription_rel.iter())
-            .filter(|r| r.srsubid == self.sub.oid)
+        // FetchRelationStates: tables, and whether a sequence waits
+        let is_seq = |r: Oid| cat.rel(r).is_some_and(|c| c.relkind == b'S');
+        let mine = || (cat.rows.subscription_rel.iter()).filter(|r| r.srsubid == self.sub.oid);
+        self.pending_seqs = mine().any(|r| r.srsubstate != b'r' && is_seq(r.srrelid));
+        self.states = mine()
+            .filter(|r| !is_seq(r.srrelid))
             .map(|r| (r.srrelid, (r.srsubstate, r.srsublsn.unwrap_or(0) as u64)))
             .collect();
         // the local targets may have changed
@@ -1046,7 +1089,17 @@ impl Apply<'_> {
             Err(msg) => Err(PgError::new(
                 errors::Severity::Error,
                 sqlstate::CONNECTION_FAILURE,
-                "apply worker for subscription \"%s\" could not connect to the publisher: %s",
+                match self.kind {
+                    Kind::Apply => {
+                        "apply worker for subscription \"%s\" could not connect to the publisher: %s"
+                    }
+                    Kind::Table(_) => {
+                        "table synchronization worker for subscription \"%s\" could not connect to the publisher: %s"
+                    }
+                    Kind::Seq => {
+                        "sequencesync worker for subscription \"%s\" could not connect to the publisher: %s"
+                    }
+                },
                 args![self.sub.subname.as_str(), msg],
             )),
         }
@@ -1091,35 +1144,47 @@ impl Apply<'_> {
             return Ok(s);
         }
         let name = self.sub.subname.clone();
-        let Some(slot) = self.sub.subslotname.clone() else {
-            return Err(errors::error!(
-                sqlstate::INTERNAL_ERROR,
-                "subscription has no replication slot set"
-            ));
-        };
-        // the origin, made by CREATE SUBSCRIPTION (replorigin_session_setup)
-        let oname = format!("pg_{}", self.sub.oid);
-        let origin = self.with_xact(|cat, x| {
-            let id = query::exec::originfuncs::origin_by_name(cat, x, &oname, true)?;
-            let id = match id {
-                Some(id) => id,
-                None => query::exec::originfuncs::create(cat, x, &oname)?,
-            };
-            Ok((id, None))
-        })?;
         let c = self.shared.cluster();
-        c.origins.acquire(origin, self.pid, 0)?;
-        self.origin = origin;
-        let start = c.origins.get(origin).map_or(0, |s| s.remote_lsn);
-        self.log(
-            "logical replication apply worker for subscription \"%s\" has started",
-            args![name.as_str()],
-        );
-        let mut conn = self.connect(&name)?;
-        self.sync_tables()?;
+        let (slot, appname) = if let Kind::Table(relid) = self.kind {
+            // run_tablesync_worker: the copy, then the stream from the
+            // table's own slot and origin up to the apply worker's position
+            let Some(slot) = self.table_sync_start(relid)? else {
+                return Ok(Stop::Exit);
+            };
+            (slot.clone(), slot)
+        } else {
+            let Some(slot) = self.sub.subslotname.clone() else {
+                return Err(errors::error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "subscription has no replication slot set"
+                ));
+            };
+            // the origin, made by CREATE SUBSCRIPTION (replorigin_session_setup)
+            let oname = format!("pg_{}", self.sub.oid);
+            let origin = self.with_xact(|cat, x| {
+                let id = query::exec::originfuncs::origin_by_name(cat, x, &oname, true)?;
+                let id = match id {
+                    Some(id) => id,
+                    None => query::exec::originfuncs::create(cat, x, &oname)?,
+                };
+                Ok((id, None))
+            })?;
+            c.origins.acquire(origin, self.pid, 0)?;
+            self.origin = origin;
+            self.log(
+                "logical replication apply worker for subscription \"%s\" has started",
+                args![name.as_str()],
+            );
+            (slot, name.clone())
+        };
+        let start = c.origins.get(self.origin).map_or(0, |s| s.remote_lsn);
+        let mut conn = self.connect(&appname)?;
         // run_apply_worker: two_phase stays PENDING till every table is
-        // READY
-        if self.sub.subtwophasestate == TWOPHASE_PENDING && self.all_ready() {
+        // READY (a tablesync worker streams without it)
+        if self.kind == Kind::Apply
+            && self.sub.subtwophasestate == TWOPHASE_PENDING
+            && self.all_ready()
+        {
             let subid = self.sub.oid;
             self.with_xact(|cat, x| {
                 let n =
@@ -1143,7 +1208,7 @@ impl Apply<'_> {
                 b'p' => "streaming 'parallel', ",
                 _ => "streaming 'on', ",
             },
-            if self.sub.subtwophasestate == TWOPHASE_ENABLED {
+            if self.sub.subtwophasestate == TWOPHASE_ENABLED && self.kind == Kind::Apply {
                 "two_phase 'on', "
             } else {
                 ""
@@ -1181,9 +1246,21 @@ impl Apply<'_> {
                 if let Some(s) = self.reread()? {
                     return Ok(s);
                 }
-                self.sync_tables()?;
-                self.mark_ready()?;
-                if self.sub.subtwophasestate == TWOPHASE_PENDING && self.all_ready() {
+                if let Kind::Table(relid) = self.kind {
+                    // ProcessSyncingTablesForSync
+                    if self.stream.is_none() && self.table_sync_done(relid)? {
+                        drop(conn);
+                        self.table_sync_finish(relid, &slot)?;
+                        return Ok(Stop::Exit);
+                    }
+                } else {
+                    self.process_tables()?;
+                    self.sync_sequences();
+                }
+                if self.kind == Kind::Apply
+                    && self.sub.subtwophasestate == TWOPHASE_PENDING
+                    && self.all_ready()
+                {
                     self.log(
                         "logical replication apply worker for subscription \"%s\" will restart so that two_phase can be enabled",
                         args![name.as_str()],
@@ -1283,6 +1360,9 @@ impl Apply<'_> {
     /// read again (`logicalrep_rel_open`): a REFRESH may have added it
     /// since [`Self::reread`] (which runs only between transactions).
     fn should_apply(&self, relid: Oid) -> R<bool> {
+        if let Kind::Table(mine) = self.kind {
+            return Ok(relid == mine);
+        }
         let mut st = self.states.get(&relid).copied();
         if !matches!(st, Some((b'r', _))) {
             let cat = self.catalog()?;
@@ -1318,6 +1398,10 @@ impl Apply<'_> {
         for (relid, lsn) in done {
             self.with_xact(|cat, x| {
                 x.set_origin((origin, pos, 0));
+                // the tablesync origin, if its worker left it
+                x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false)?;
+                let oname = format!("pg_{subid}_{relid}");
+                query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
                 let n = cat.sub_rel_set(x, subid, relid, b'r', Some(lsn as i64))?;
                 Ok(((), Some(n)))
             })?;
@@ -1331,21 +1415,488 @@ impl Apply<'_> {
         !self.states.is_empty() && self.states.values().all(|s| s.0 == b'r')
     }
 
-    /// The initial copy of every table still to be synchronized.
-    fn sync_tables(&mut self) -> R<()> {
+    /// `LogicalRepSyncSequences`: the sequences in INIT state get the
+    /// publisher's values, in batches of 100 per transaction
+    /// (`copy_sequences`).
+    fn run_seq(&mut self) -> R<Stop> {
+        if !self.lock_subscription()? {
+            return Ok(Stop::Exit);
+        }
+        if let Some(s) = self.reread()? {
+            return Ok(s);
+        }
+        let name = self.sub.subname.clone();
+        self.log(
+            "logical replication sequence synchronization worker for subscription \"%s\" has started",
+            args![name.as_str()],
+        );
+        let cat = self.catalog()?;
+        let seqs: Vec<SeqInfo> = (cat.rows.subscription_rel.iter())
+            .filter(|r| r.srsubid == self.sub.oid && r.srsubstate == b'i')
+            .filter_map(|r| {
+                let c = cat.rel(r.srrelid).filter(|c| c.relkind == b'S')?;
+                Some(SeqInfo {
+                    relid: c.oid,
+                    nsp: cat.namespace(c.relnamespace)?.nspname.clone(),
+                    name: c.relname.clone(),
+                    found: false,
+                })
+            })
+            .collect();
+        if !seqs.is_empty() {
+            let app = format!(
+                "pg_{}_sequence_sync_{}",
+                self.sub.oid,
+                self.shared.cluster().control.system_identifier
+            );
+            let mut conn = self.connect(&app)?;
+            self.copy_sequences(&mut conn, seqs)?;
+        }
+        // FinishSyncWorker
+        self.log(
+            "logical replication sequence synchronization worker for subscription \"%s\" has finished",
+            args![name.as_str()],
+        );
+        Ok(Stop::Exit)
+    }
+
+    /// `copy_sequences`: problems are warned about per kind, then fail the
+    /// worker (`report_sequence_errors`).
+    fn copy_sequences(&mut self, conn: &mut pgclient::Conn, mut seqs: Vec<SeqInfo>) -> R<()> {
+        // mismatched, subscriber privileges, publisher privileges
+        let mut bad: [Vec<usize>; 3] = Default::default();
+        for base in (0..seqs.len()).step_by(100) {
+            let end = (base + 100).min(seqs.len());
+            let vals: Vec<String> = (base..end)
+                .map(|i| {
+                    let s = &seqs[i];
+                    format!(
+                        "({}, {}, {i})",
+                        quote_literal(&s.nsp),
+                        quote_literal(&s.name)
+                    )
+                })
+                .collect();
+            let sql = format!(
+                "SELECT s.seqidx, has_sequence_privilege(c.oid, 'SELECT'),\n       ps.*, seq.seqtypid,\n       seq.seqstart, seq.seqincrement, seq.seqmin,\n       seq.seqmax, seq.seqcycle\nFROM ( VALUES {} ) AS s (schname, seqname, seqidx)\nJOIN pg_namespace n ON n.nspname = s.schname\nJOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.seqname\nJOIN pg_sequence seq ON seq.seqrelid = c.oid\nJOIN LATERAL pg_get_sequence_data(seq.seqrelid) AS ps ON true\n",
+                vals.join(", ")
+            );
+            let r = query::walrcv::exec(conn, &sql).map_err(|e| {
+                errors::error!(
+                    sqlstate::CONNECTION_FAILURE,
+                    "could not fetch sequence information from the publisher: %s",
+                    e
+                )
+            })?;
+            self.sql("BEGIN")?;
+            if let Some(s) = self.reread()? {
+                let _ = self.sql("ROLLBACK");
+                return match s {
+                    Stop::Exit => Ok(()),
+                    _ => Err(errors::error!(
+                        sqlstate::ADMIN_SHUTDOWN,
+                        "terminating logical replication worker due to administrator command"
+                    )),
+                };
+            }
+            for row in 0..r.rows.len() {
+                let v = |c: usize| r.value(row, c);
+                let idx: usize = v(0).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+                if idx < base || idx >= end {
+                    return Err(errors::error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "invalid sequence index %d received from the publisher",
+                        idx as i32
+                    ));
+                }
+                let res = self.copy_sequence(&mut seqs[idx], &v).map_err(|e| {
+                    let s = &seqs[idx];
+                    let m = errors::Msg {
+                        id: "synchronizing sequence \"%s.%s\" for subscription \"%s\"",
+                        args: args![s.nsp.as_str(), s.name.as_str(), self.sub.subname.as_str()],
+                    };
+                    let mut e = e;
+                    e.context = Some(match e.context.take() {
+                        Some(c) => errors::Msg {
+                            id: "%s\n%s",
+                            args: args![c, m],
+                        },
+                        None => m,
+                    });
+                    e
+                })?;
+                let s = &seqs[idx];
+                match res {
+                    CopySeq::Done => {}
+                    CopySeq::Mismatch => bad[0].push(idx),
+                    CopySeq::SubPerm => bad[1].push(idx),
+                    CopySeq::PubPerm => bad[2].push(idx),
+                    CopySeq::Skipped if s.found => self.log(
+                        "skip synchronization of sequence \"%s.%s\" because it has been dropped concurrently",
+                        args![s.nsp.as_str(), s.name.as_str()],
+                    ),
+                    CopySeq::Skipped => {}
+                    CopySeq::NotSubscribed => self.log(
+                        "skip synchronization of sequence \"%s.%s\" because it is no longer part of subscription \"%s\"",
+                        args![s.nsp.as_str(), s.name.as_str(), self.sub.subname.as_str()],
+                    ),
+                }
+            }
+            self.sql("COMMIT")?;
+        }
+        let missing: Vec<usize> = (0..seqs.len()).filter(|&i| !seqs[i].found).collect();
+        if bad.iter().all(Vec::is_empty) && missing.is_empty() {
+            return Ok(());
+        }
+        let list = |l: &[usize]| {
+            (l.iter())
+                .map(|&i| format!("\"{}.{}\"", seqs[i].nsp, seqs[i].name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let warn = |one: &'static str, many: &'static str, l: &[usize]| {
+            let mut a = args![list(l)];
+            a.push(errors::Arg::Plural(many, l.len() as u64));
+            PgError::new(
+                errors::Severity::Warning,
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                one,
+                a,
+            )
+        };
+        if !bad[0].is_empty() {
+            self.sess.log.log(&warn(
+                "mismatched or renamed sequence on subscriber (%s)",
+                "mismatched or renamed sequences on subscriber (%s)",
+                &bad[0],
+            ));
+        }
+        if !bad[1].is_empty() {
+            let mut w = warn(
+                "insufficient privileges on subscriber sequence (%s)",
+                "insufficient privileges on subscriber sequences (%s)",
+                &bad[1],
+            );
+            if self.sub.subrunasowner {
+                w.hint = Some(errors::Msg::plural(
+                    "Grant UPDATE on the sequence to the subscription owner on the subscriber.",
+                    "Grant UPDATE on the sequences to the subscription owner on the subscriber.",
+                    bad[1].len() as u64,
+                    vec![],
+                ));
+            }
+            self.sess.log.log(&w);
+        }
+        if !bad[2].is_empty() {
+            let mut w = warn(
+                "insufficient privileges on publisher sequence (%s)",
+                "insufficient privileges on publisher sequences (%s)",
+                &bad[2],
+            );
+            w.hint = Some(errors::Msg::plural(
+                "Grant SELECT on the sequence to the role used for the replication connection on the publisher.",
+                "Grant SELECT on the sequences to the role used for the replication connection on the publisher.",
+                bad[2].len() as u64,
+                vec![],
+            ));
+            self.sess.log.log(&w);
+        }
+        if !missing.is_empty() {
+            self.sess.log.log(&warn(
+                "missing sequence on publisher (%s)",
+                "missing sequences on publisher (%s)",
+                &missing,
+            ));
+        }
+        Err(errors::error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "logical replication sequence synchronization failed for subscription \"%s\"",
+            self.sub.subname.as_str()
+        ))
+    }
+
+    /// `get_and_validate_seq_info` + `copy_sequence` of one row of the
+    /// publisher's (`v`: its text values), in the batch's transaction.
+    fn copy_sequence<'v>(
+        &mut self,
+        s: &mut SeqInfo,
+        v: &dyn Fn(usize) -> Option<&'v str>,
+    ) -> R<CopySeq> {
+        // has_sequence_privilege is NULL for a sequence dropped meanwhile
+        let Some(priv_) = v(1) else {
+            return Ok(CopySeq::Skipped);
+        };
+        let Some(last) = v(2) else {
+            if priv_ == "t" {
+                return Ok(CopySeq::Skipped);
+            }
+            s.found = true;
+            return Ok(CopySeq::PubPerm);
+        };
+        s.found = true;
+        let n = |c: usize| v(c).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        let lsn = v(4).map_or(0, parse_lsn);
+        let cur = self.sess.xact.catalog()?.expect("a database session");
+        let Some(rel) = cur.rel(s.relid).cloned() else {
+            return Ok(CopySeq::Skipped);
+        };
+        let x = self.sess.xact.tx()?;
+        let Some(f) = cur.sequence_form(x, s.relid)? else {
+            return Err(errors::error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for sequence %u",
+                s.relid
+            ));
+        };
+        let nsp = cur.namespace(rel.relnamespace).map(|n| n.nspname.as_str());
+        if f.seqtypid != n(5) as Oid
+            || f.seqstart != n(6)
+            || f.seqincrement != n(7)
+            || f.seqmin != n(8)
+            || f.seqmax != n(9)
+            || f.seqcycle != (v(10) == Some("t"))
+            || nsp != Some(s.nsp.as_str())
+            || rel.relname != s.name
+        {
+            return Ok(CopySeq::Mismatch);
+        }
+        // copy_sequence: the subscription's lock keeps a REFRESH from
+        // removing the sequence until this commits
+        let subid = self.sub.oid;
+        x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false)?;
+        if !(self.catalog()?.rows.subscription_rel.iter())
+            .any(|r| r.srsubid == subid && r.srrelid == s.relid)
+        {
+            return Ok(CopySeq::NotSubscribed);
+        }
+        // as the sequence's owner unless run_as_owner
+        let owner = (!self.sub.subrunasowner).then_some(rel.relowner);
+        let mut rows = Rows::new();
+        let ps = vec![(26, Some(s.relid.to_string()))];
+        let sql = "SELECT pg_catalog.has_sequence_privilege($1, 'UPDATE')".to_string();
+        self.exec_rows(sql, ps, owner, Some(&mut rows))?;
+        if rows.first().and_then(|r| r[0].as_deref()) != Some("t") {
+            return Ok(CopySeq::SubPerm);
+        }
+        let called = if v(3) == Some("t") { "t" } else { "f" };
+        let ps = vec![
+            (2205, Some(s.relid.to_string())),
+            (20, Some(last.to_string())),
+            (16, Some(called.to_string())),
+        ];
+        let sql = "SELECT pg_catalog.setval($1, $2, $3)".to_string();
+        self.exec_rows(sql, ps, owner, Some(&mut rows))?;
+        let cur = self.sess.xact.catalog()?.expect("a database session");
+        let x = self.sess.xact.tx()?;
+        let n = cur.sub_rel_set(x, subid, s.relid, b'r', Some(lsn as i64))?;
+        let base = self.sess.xact.catalog_base(&cur);
+        self.sess.xact.set_catalog(base, Arc::new(n));
+        Ok(CopySeq::Done)
+    }
+
+    /// `ProcessSyncingTablesForApply`: SYNCDONE tables the stream passed
+    /// are READY ([`Self::mark_ready`]); a table whose tablesync worker
+    /// waits (SYNCWAIT) is told to catch up to here (CATCHUP), and the
+    /// apply worker waits until it is SYNCDONE; a table without a worker
+    /// gets one.
+    fn process_tables(&mut self) -> R<()> {
+        self.mark_ready()?;
+        let pos = self.received.max(self.applied);
+        let (c, subid) = (self.shared.cluster(), self.sub.oid);
         let todo: Vec<Oid> = (self.states.iter())
-            .filter(|(_, (s, _))| matches!(s, b'i' | b'd'))
+            .filter(|(_, (s, _))| !matches!(s, b'r' | b's'))
             .map(|(r, _)| *r)
             .collect();
         for relid in todo {
-            self.sync_table(relid)
-                .inspect_err(|_| self.sync_failed = true)?;
+            let st = c.repworkers.with_tablesync(subid, relid, |w| {
+                let st = w.relstate;
+                if st == SYNCWAIT {
+                    w.relstate = CATCHUP;
+                    w.relstate_lsn = w.relstate_lsn.max(pos);
+                }
+                st
+            });
+            match st {
+                Some(SYNCWAIT) => self.wait_for_syncdone(relid)?,
+                Some(_) => {}
+                None => self.launch_sync(Kind::Table(relid)),
+            }
         }
         Ok(())
     }
 
-    /// `LogicalRepSyncTableStart` + `copy_table`.
-    fn sync_table(&mut self, relid: Oid) -> R<()> {
+    /// `wait_for_table_state_change(relid, SYNCDONE)`: until the catalog
+    /// says so, or the worker or the table is gone.
+    fn wait_for_syncdone(&mut self, relid: Oid) -> R<()> {
+        let (c, subid) = (self.shared.cluster(), self.sub.oid);
+        let _w = (self.sess.wait).start(storage::wait_event::LOGICAL_SYNC_STATE_CHANGE);
+        loop {
+            if self.shared.shutting_down.load(Ordering::SeqCst)
+                || self.sess.flags.terminate.load(Ordering::SeqCst)
+                || c.repworkers.should_stop(self.pid)
+            {
+                return Ok(());
+            }
+            let cat = self.catalog()?;
+            let st = (cat.rows.subscription_rel.iter())
+                .find(|r| r.srsubid == subid && r.srrelid == relid)
+                .map(|r| (r.srsubstate, r.srsublsn.unwrap_or(0) as u64));
+            match st {
+                None => return Ok(()),
+                Some((b's', lsn)) => {
+                    self.states.insert(relid, (b's', lsn));
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if c.repworkers.with_tablesync(subid, relid, |_| ()).is_none() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// `ProcessSequencesForSync`: a sequencesync worker when sequences
+    /// wait and none runs.
+    fn sync_sequences(&mut self) {
+        if self.seq_done.swap(false, Ordering::SeqCst) {
+            self.seq_start = None;
+        }
+        let workers = self.shared.cluster().repworkers.list();
+        if self.pending_seqs && !(workers.iter()).any(|w| w.subid == self.sub.oid && w.seqsync) {
+            self.launch_sync(Kind::Seq);
+        }
+    }
+
+    /// `launch_sync_worker`: a tablesync or sequencesync worker thread, if
+    /// a sync worker slot is free and that worker last started at least
+    /// wal_retrieve_retry_interval ago (a sequencesync worker that
+    /// finished may start again at once).
+    fn launch_sync(&mut self, kind: Kind) {
+        let g = self.shared.guc();
+        let workers = self.shared.cluster().repworkers.list();
+        let syncing = (workers.iter())
+            .filter(|w| w.subid == self.sub.oid && w.leader_pid == 0 && (w.seqsync || w.relid != 0))
+            .count();
+        let retry = Duration::from_millis(g.int("wal_retrieve_retry_interval").max(1) as u64);
+        let last = match kind {
+            Kind::Seq => self.seq_start,
+            Kind::Table(r) => self.table_starts.get(&r).copied(),
+            Kind::Apply => return,
+        };
+        if syncing >= g.int("max_sync_workers_per_subscription").max(0) as usize
+            || workers.len() >= g.int("max_logical_replication_workers").max(0) as usize
+            || last.is_some_and(|t| t.elapsed() < retry)
+        {
+            return;
+        }
+        match kind {
+            Kind::Table(r) => {
+                self.table_starts.insert(r, Instant::now());
+            }
+            _ => self.seq_start = Some(Instant::now()),
+        }
+        let (shared, db, dbname, subid) = (
+            self.shared.clone(),
+            self.db,
+            self.dbname.clone(),
+            self.sub.oid,
+        );
+        let done = self.seq_done.clone();
+        let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+        let name = match kind {
+            Kind::Seq => "logical replication sequencesync worker",
+            _ => "logical replication tablesync worker",
+        };
+        let _ = errors::stack::spawn_server_thread(
+            name,
+            || {},
+            move || {
+                let r = apply_worker(&shared, pid, (db, &dbname), subid, None, kind);
+                if kind == Kind::Seq && r.is_ok() {
+                    done.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+    }
+
+    /// `LogicalRepSyncTableStart`: the copy unless it is done
+    /// (FINISHEDCOPY), then SYNCWAIT till the apply worker says how far to
+    /// catch up (CATCHUP). The slot to stream from; `None` to just exit.
+    fn table_sync_start(&mut self, relid: Oid) -> R<Option<String>> {
+        let (c, subid, pid) = (self.shared.cluster(), self.sub.oid, self.pid);
+        let cat = self.catalog()?;
+        let state = (cat.rows.subscription_rel.iter())
+            .find(|r| r.srsubid == subid && r.srrelid == relid)
+            .map(|r| r.srsubstate);
+        let relname = cat.rel(relid).map_or(String::new(), |r| r.relname.clone());
+        self.log(
+            "logical replication table synchronization worker for subscription \"%s\", table \"%s\" has started",
+            args![self.sub.subname.as_str(), relname.as_str()],
+        );
+        let Some(state @ (b'i' | b'd' | b'f')) = state else {
+            self.log_sync_finished(relid);
+            return Ok(None);
+        };
+        c.repworkers.update(pid, |w| w.relstate = state);
+        let slot = query::walrcv::tablesync_slot_name(subid, relid, c.control.system_identifier);
+        let oname = format!("pg_{subid}_{relid}");
+        if state != b'f' {
+            self.table_copy(relid, &slot, &oname, state)?;
+        }
+        // replorigin_session_setup: the copy put the origin at the slot's
+        // consistent point, the catch-up moves it on
+        let origin = self.with_xact(|cat, x| {
+            let id = query::exec::originfuncs::origin_by_name(cat, x, &oname, false)?;
+            Ok((id.unwrap_or(0), None))
+        })?;
+        c.origins.acquire(origin, pid, 0)?;
+        self.origin = origin;
+        let start = c.origins.get(origin).map_or(0, |s| s.remote_lsn);
+        c.repworkers.update(pid, |w| {
+            w.relstate = SYNCWAIT;
+            w.relstate_lsn = start;
+        });
+        // wait_for_worker_state_change(CATCHUP)
+        let wait = self.sess.wait.clone();
+        let _w = wait.start(storage::wait_event::LOGICAL_SYNC_STATE_CHANGE);
+        loop {
+            if self.shared.shutting_down.load(Ordering::SeqCst)
+                || self.sess.flags.terminate.load(Ordering::SeqCst)
+                || c.repworkers.should_stop(pid)
+                || self.reread()?.is_some()
+            {
+                return Ok(None);
+            }
+            let st = (c.repworkers.list().iter())
+                .find(|w| w.pid == pid)
+                .map(|w| w.relstate);
+            if st == Some(CATCHUP) {
+                return Ok(Some(slot));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The copy of `LogicalRepSyncTableStart`: DATASYNC, then the rows as
+    /// of the new slot's consistent point, committed as FINISHEDCOPY with
+    /// the table's origin (`pg_<subid>_<relid>`) at that point.
+    fn table_copy(&mut self, relid: Oid, slot: &str, oname: &str, state: u8) -> R<()> {
+        let subid = self.sub.oid;
+        let mut c2 = self.connect(slot)?;
+        // a copy cut short left its slot
+        if state == b'd' {
+            let e = query::walrcv::drop_slot_at_pub(&mut c2, slot, true)?;
+            self.sess.log.log(&e);
+        }
+        (self.shared.cluster().repworkers).update(self.pid, |w| w.relstate = b'd');
+        self.with_xact(|cat, x| {
+            let n = cat.sub_rel_set(x, subid, relid, b'd', None)?;
+            if query::exec::originfuncs::origin_by_name(&n, x, oname, true)?.is_none() {
+                query::exec::originfuncs::create(&n, x, oname)?;
+            }
+            Ok(((), Some(n)))
+        })?;
         let cat = self.catalog()?;
         let Some(rel) = cat.rel(relid) else {
             return Ok(());
@@ -1354,31 +1905,6 @@ impl Apply<'_> {
             .namespace(rel.relnamespace)
             .map_or(String::new(), |n| n.nspname.clone());
         let relname = rel.relname.clone();
-        let subname = self.sub.subname.clone();
-        self.log(
-            "logical replication table synchronization worker for subscription \"%s\", table \"%s\" has started",
-            args![subname.as_str(), relname.as_str()],
-        );
-        if self.states.get(&relid).is_some_and(|s| s.0 == b'i') {
-            self.set_state(relid, b'd', None)?;
-        }
-        let slot = format!(
-            "pg_{}_sync_{}_{}",
-            self.sub.oid,
-            relid,
-            self.shared.cluster().control.system_identifier
-        );
-        let mut c2 = match query::walrcv::connect(&self.conninfo, &slot, false)? {
-            Ok(c) => c,
-            Err(msg) => {
-                return Err(PgError::new(
-                    errors::Severity::Error,
-                    sqlstate::CONNECTION_FAILURE,
-                    "table synchronization worker for subscription \"%s\" could not connect to the publisher: %s",
-                    args![subname.as_str(), msg],
-                ));
-            }
-        };
         if let Err(e) =
             query::walrcv::exec(&mut c2, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
         {
@@ -1389,14 +1915,20 @@ impl Apply<'_> {
                 args![e],
             ));
         }
-        let at = match query::walrcv::create_slot(&mut c2, &slot, true, (false, false), "use") {
+        let at = match query::walrcv::create_slot(
+            &mut c2,
+            slot,
+            false,
+            (false, self.sub.subfailover),
+            "use",
+        ) {
             Ok(l) => parse_lsn(&l),
             Err(e) => {
                 return Err(PgError::new(
                     errors::Severity::Error,
                     sqlstate::PROTOCOL_VIOLATION,
                     "could not create replication slot \"%s\": %s",
-                    args![slot.as_str(), e],
+                    args![slot, e],
                 ));
             }
         };
@@ -1454,9 +1986,8 @@ impl Apply<'_> {
             ));
         }
         self.sql("BEGIN")?;
-        // LogicalRepSyncTableStart: the copy runs as the table owner
-        // unless run_as_owner (SwitchToUntrustedUser), which needs INSERT
-        // and no RLS
+        // the copy runs as the table owner unless run_as_owner
+        // (SwitchToUntrustedUser), which needs INSERT and no RLS
         let user = if self.sub.subrunasowner {
             self.sub.subowner
         } else {
@@ -1485,27 +2016,6 @@ impl Apply<'_> {
             Some(&mut c2),
         )?;
         while c2.get_result().is_some() {}
-        // the copy commits with the table's own origin (`pg_<subid>_<relid>`,
-        // ReplicationOriginNameForLogicalRep), gone once the table is synced
-        let oname = format!("pg_{}_{}", self.sub.oid, relid);
-        {
-            let cur = self.sess.xact.catalog()?.expect("a database session");
-            let x = self.sess.xact.tx()?;
-            let n = cur.sub_rel_set(x, self.sub.oid, relid, b's', Some(at as i64))?;
-            let id = match query::exec::originfuncs::origin_by_name(&cur, x, &oname, true)? {
-                Some(id) => id,
-                None => query::exec::originfuncs::create(&cur, x, &oname)?,
-            };
-            x.set_origin((id, at, 0));
-            let base = self.sess.xact.catalog_base(&cur);
-            self.sess.xact.set_catalog(base, Arc::new(n));
-        }
-        self.sql("COMMIT")?;
-        self.with_xact(|cat, x| {
-            query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
-            Ok(((), None))
-        })?;
-        self.states.insert(relid, (b's', at));
         if let Err(e) = query::walrcv::exec(&mut c2, "COMMIT") {
             return Err(PgError::new(
                 errors::Severity::Error,
@@ -1514,11 +2024,76 @@ impl Apply<'_> {
                 args![e],
             ));
         }
+        {
+            let cur = self.sess.xact.catalog()?.expect("a database session");
+            let x = self.sess.xact.tx()?;
+            let n = cur.sub_rel_set(x, subid, relid, b'f', None)?;
+            let Some(id) = query::exec::originfuncs::origin_by_name(&cur, x, oname, true)? else {
+                return Err(errors::error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "replication origin \"%s\" does not exist",
+                    oname
+                ));
+            };
+            x.set_origin((id, at, 0));
+            let base = self.sess.xact.catalog_base(&cur);
+            self.sess.xact.set_catalog(base, Arc::new(n));
+        }
+        self.sql("COMMIT")?;
+        Ok(())
+    }
+
+    /// `ProcessSyncingTablesForSync`: caught up to where the apply worker
+    /// said (CATCHUP), the table is SYNCDONE here.
+    fn table_sync_done(&mut self, relid: Oid) -> R<bool> {
+        let (c, pid, subid) = (self.shared.cluster(), self.pid, self.sub.oid);
+        let pos = self.received.max(self.applied);
+        let caught_up = (c.repworkers.list().iter())
+            .find(|w| w.pid == pid)
+            .is_some_and(|w| w.relstate == CATCHUP && pos >= w.relstate_lsn);
+        if !caught_up {
+            return Ok(false);
+        }
+        c.repworkers.update(pid, |w| {
+            w.relstate = b's';
+            w.relstate_lsn = pos;
+        });
+        self.with_xact(|cat, x| {
+            let n = cat.sub_rel_set(x, subid, relid, b's', Some(pos as i64))?;
+            Ok(((), Some(n)))
+        })?;
+        Ok(true)
+    }
+
+    /// The rest of `ProcessSyncingTablesForSync` once SYNCDONE (the stream
+    /// ended): the slot and the origin go (`FinishSyncWorker`).
+    fn table_sync_finish(&mut self, relid: Oid, slot: &str) -> R<()> {
+        let mut conn = self.connect(slot)?;
+        let e = query::walrcv::drop_slot_at_pub(&mut conn, slot, false)?;
+        self.sess.log.log(&e);
+        drop(conn);
+        // replorigin_session_reset, then the origin (the apply worker drops
+        // it too if this fails)
+        self.shared.cluster().origins.release_all(self.pid);
+        let oname = format!("pg_{}_{relid}", self.sub.oid);
+        self.with_xact(|cat, x| {
+            query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
+            Ok(((), None))
+        })?;
+        self.log_sync_finished(relid);
+        Ok(())
+    }
+
+    /// `FinishSyncWorker` of a tablesync worker.
+    fn log_sync_finished(&self, relid: Oid) {
+        let rel = self
+            .catalog()
+            .ok()
+            .and_then(|c| c.rel(relid).map(|r| r.relname.clone()));
         self.log(
             "logical replication table synchronization worker for subscription \"%s\", table \"%s\" has finished",
-            args![subname.as_str(), relname.as_str()],
+            args![self.sub.subname.as_str(), rel.unwrap_or_default()],
         );
-        Ok(())
     }
 
     /// `handle_streamed_transaction`: in a stream block, a change goes to
@@ -1574,6 +2149,7 @@ impl Apply<'_> {
     fn pa_allocate(&mut self, xid: u32) {
         let g = self.shared.guc();
         if self.sub.substream != b'p'
+            || self.kind != Kind::Apply
             || self.sub.subskiplsn != 0
             || !self.all_ready()
             || self.pa.len() >= g.int("max_parallel_apply_workers_per_subscription").max(0) as usize
@@ -1605,7 +2181,7 @@ impl Apply<'_> {
         if let Ok(thread) = errors::stack::spawn_server_thread(
             "logical replication parallel apply worker",
             || {},
-            move || apply_worker(&shared, pid, db, &dbname, subid, Some(feed)),
+            move || apply_worker(&shared, pid, (db, &dbname), subid, Some(feed), Kind::Apply),
         ) {
             let p = Pa {
                 tx,
@@ -2751,6 +3327,30 @@ impl Apply<'_> {
         self.sql(&sql).map(drop)
     }
 }
+
+/// `LogicalRepSequenceInfo`: a sequence to synchronize; `found` once
+/// the publisher returned it.
+struct SeqInfo {
+    relid: Oid,
+    nsp: String,
+    name: String,
+    found: bool,
+}
+
+/// `CopySeqResult`.
+enum CopySeq {
+    Done,
+    Mismatch,
+    SubPerm,
+    PubPerm,
+    Skipped,
+    NotSubscribed,
+}
+
+/// `SUBREL_STATE_SYNCWAIT` / `_CATCHUP`: tablesync states only in the
+/// workers' shared entries.
+const SYNCWAIT: u8 = b'w';
+const CATCHUP: u8 = b'c';
 
 /// `LOGICALREP_TWOPHASE_STATE_PENDING` / `_ENABLED`.
 const TWOPHASE_PENDING: u8 = b'p';

@@ -187,6 +187,8 @@ fn subscription_workers(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::
                 ts(w.latest_end_time),
                 txt(if w.leader_pid != 0 {
                     "parallel apply"
+                } else if w.seqsync {
+                    "sequence synchronization"
                 } else if w.relid == 0 {
                     "apply"
                 } else {

@@ -413,7 +413,8 @@ fn sequence_last_value(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
 }
 
 /// `pg_get_sequence_data`: (last_value, is_called, page_lsn), all NULL if
-/// the caller can't see the sequence.
+/// the caller can't see the sequence or it was dropped while this waited
+/// for its lock (`try_relation_open`).
 fn get_sequence_data(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let relid = regclass_arg(a);
     let cat = cx.io.cat;
@@ -425,6 +426,11 @@ fn get_sequence_data(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
                 && !(r.relpersistence == b't'
                     && e.session.temp_namespace(e.xact) != Some(r.relnamespace)) =>
         {
+            e.xact
+                .lock_relation(cat.db.oid, relid, storage::lmgr::ACCESS_SHARE)?;
+            if (e.session.accepted_catalog(cat)).is_some_and(|c| c.rel(relid).is_none()) {
+                return Ok(Box::new(std::iter::once(Ok(vec![None, None, None]))));
+            }
             let d = sequence::read(e.xact.cluster(), cat.locator(e.xact.cluster(), relid)?)?;
             vec![
                 Some(Datum::from_i64(d.last_value)),

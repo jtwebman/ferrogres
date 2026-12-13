@@ -93,6 +93,41 @@ pub fn exec(conn: &mut Conn, sql: &str) -> std::result::Result<PgResult, String>
     }
 }
 
+/// `ReplicationSlotNameForTablesync`.
+pub fn tablesync_slot_name(subid: u32, relid: u32, sysid: u64) -> String {
+    format!("pg_{subid}_sync_{relid}_{sysid}")
+}
+
+/// `ReplicationSlotDropAtPubNode`: the NOTICE of a dropped slot; a
+/// missing one, if `missing_ok`, is only logged (the LOG returned).
+pub fn drop_slot_at_pub(conn: &mut Conn, name: &str, missing_ok: bool) -> Result<PgError> {
+    let r = conn.exec(&format!("DROP_REPLICATION_SLOT {} WAIT", quote_ident(name)));
+    let err = r.error_message().trim_end().to_string();
+    if r.ok() {
+        Ok(report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "dropped replication slot \"%s\" on publisher",
+            name
+        ))
+    } else if missing_ok && r.field(b'C').as_deref() == Some("42704") {
+        Ok(report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "could not drop replication slot \"%s\" on publisher: %s",
+            name,
+            err.as_str()
+        ))
+    } else {
+        Err(error!(
+            sqlstate::CONNECTION_FAILURE,
+            "could not drop replication slot \"%s\" on publisher: %s",
+            name,
+            err.as_str()
+        ))
+    }
+}
+
 /// `check_publications`: a warning for publications the publisher lacks.
 pub fn check_publications(conn: &mut Conn, pubs: &[String]) -> Result<Option<PgError>> {
     let sql = format!(
@@ -128,11 +163,12 @@ pub fn check_publications(conn: &mut Conn, pubs: &[String]) -> Result<Option<PgE
     })
 }
 
-/// `fetch_relation_list` (tables only): (schema, name, relkind).
-pub fn fetch_relation_list(conn: &mut Conn, pubs: &[String]) -> Result<Vec<(String, String)>> {
+/// `fetch_relation_list`: (schema, name, relkind) of the published
+/// tables and sequences.
+pub fn fetch_relation_list(conn: &mut Conn, pubs: &[String]) -> Result<Vec<(String, String, u8)>> {
+    let p = pub_literals(pubs);
     let sql = format!(
-        "SELECT DISTINCT n.nspname, c.relname, c.relkind, gpt.attrs\n   FROM pg_class c\n         JOIN pg_namespace n ON n.oid = c.relnamespace\n         JOIN ( SELECT (pg_get_publication_tables(VARIADIC array_agg(pubname::text))).*\n                FROM pg_publication\n                WHERE pubname IN ( {} )) AS gpt\n             ON gpt.relid = c.oid\n",
-        pub_literals(pubs)
+        "SELECT DISTINCT n.nspname, c.relname, c.relkind, gpt.attrs\n   FROM pg_class c\n         JOIN pg_namespace n ON n.oid = c.relnamespace\n         JOIN ( SELECT (pg_get_publication_tables(VARIADIC array_agg(pubname::text))).*\n                FROM pg_publication\n                WHERE pubname IN ( {p} )) AS gpt\n             ON gpt.relid = c.oid\nUNION ALL\n  SELECT DISTINCT s.schemaname, s.sequencename, 'S'::\"char\" AS relkind, NULL::int2vector AS attrs\n  FROM pg_catalog.pg_publication_sequences s\n  WHERE s.pubname IN ( {p} )",
     );
     let r = exec(conn, &sql).map_err(|e| {
         error!(
@@ -141,13 +177,14 @@ pub fn fetch_relation_list(conn: &mut Conn, pubs: &[String]) -> Result<Vec<(Stri
             e.as_str()
         )
     })?;
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String, u8)> = Vec::new();
     for i in 0..r.rows.len() {
         let t = (
             r.value(i, 0).unwrap_or("").to_string(),
             r.value(i, 1).unwrap_or("").to_string(),
+            r.value(i, 2).and_then(|k| k.bytes().next()).unwrap_or(b'r'),
         );
-        if out.contains(&t) {
+        if t.2 != b'S' && out.contains(&t) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot use different column lists for table \"%s.%s\" in different publications",
