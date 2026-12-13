@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Not stock's `PGSTAT_FILE_FORMAT_ID`, so stock rejects our file.
 const MAGIC: u32 = 0x4652_5354;
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const END: u32 = 0x454e_4421;
 
 trait Ser: Sized {
@@ -113,6 +113,7 @@ ser! {
         autoanalyze_count, total_vacuum_time, total_autovacuum_time, total_analyze_time,
         total_autoanalyze_time, stat_reset_time }
     FuncEntry { calls, total_time, self_time, stat_reset_time }
+    SubEntry { counts, reset }
     DbEntry { xact_commit, xact_rollback, blocks_fetched, blocks_hit, tuples_returned,
         tuples_fetched, tuples_inserted, tuples_updated, tuples_deleted, sessions,
         temp_files, temp_bytes, parallel_workers_to_launch, parallel_workers_launched,

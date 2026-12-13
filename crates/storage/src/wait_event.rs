@@ -109,6 +109,7 @@ events! {
     WAL_SENDER_WRITE_DATA = "Client" "WalSenderWriteData";
     LOGICAL_APPLY_SEND_DATA = "IPC" "LogicalApplySendData";
     LOGICAL_PARALLEL_APPLY_STATE_CHANGE = "IPC" "LogicalParallelApplyStateChange";
+    LOGICAL_SYNC_STATE_CHANGE = "IPC" "LogicalSyncStateChange";
     SYNC_REP = "IPC" "SyncRep";
     WAIT_FOR_WAL_REPLAY = "IPC" "WaitForWalReplay";
     WAIT_FOR_WAL_FLUSH = "IPC" "WaitForWalFlush";

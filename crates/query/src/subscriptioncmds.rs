@@ -566,7 +566,7 @@ fn publisher(sub: &str, conninfo: &str, must_use_password: bool) -> Result<pgcli
 
 /// The local table a published one is replicated into
 /// (`RangeVarGetRelid` + `CheckSubscriptionTargetRel`).
-fn target_rel(cat: &CatalogSnapshot, nsp: &str, rel: &str) -> Result<Oid> {
+fn target_rel(cat: &CatalogSnapshot, nsp: &str, rel: &str, remote: u8) -> Result<Oid> {
     let r = (cat.namespace_by_name(nsp)).and_then(|n| cat.rel_by_name(rel, n.oid));
     let Some(r) = r else {
         return Err(error!(
@@ -574,10 +574,21 @@ fn target_rel(cat: &CatalogSnapshot, nsp: &str, rel: &str) -> Result<Oid> {
             "relation \"%s.%s\" does not exist", nsp, rel
         ));
     };
-    if !matches!(r.relkind, b'r' | b'p') {
+    if !matches!(r.relkind, b'r' | b'p' | b'S') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "cannot use relation \"%s.%s\" as logical replication target", nsp, rel
+        ));
+    }
+    if (r.relkind == b'S') != (remote == b'S') {
+        let kind = |k| if k == b'S' { "sequence" } else { "table" };
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "relation \"%s.%s\" type mismatch: source \"%s\", target \"%s\"",
+            nsp,
+            rel,
+            kind(remote),
+            kind(r.relkind)
         ));
     }
     Ok(r.oid)
@@ -681,8 +692,8 @@ fn refresh(
     conn: &mut pgclient::Conn,
 ) -> Result<CatalogSnapshot> {
     let mut keep = Vec::new();
-    for (nsp, rel) in crate::walrcv::fetch_relation_list(conn, pubs)? {
-        let relid = target_rel(&snap, &nsp, &rel)?;
+    for (nsp, rel, kind) in crate::walrcv::fetch_relation_list(conn, pubs)? {
+        let relid = target_rel(&snap, &nsp, &rel, kind)?;
         keep.push(relid);
         let have =
             (snap.rows.subscription_rel.iter()).any(|r| r.srsubid == subid && r.srrelid == relid);
@@ -691,14 +702,36 @@ fn refresh(
             snap = snap.sub_rel_set(x, subid, relid, state, None)?;
         }
     }
-    let gone: Vec<Oid> = (snap.rows.subscription_rel.iter())
+    let gone: Vec<(Oid, u8)> = (snap.rows.subscription_rel.iter())
         .filter(|r| r.srsubid == subid && !keep.contains(&r.srrelid))
-        .map(|r| r.srrelid)
+        .map(|r| (r.srrelid, r.srsubstate))
         .collect();
-    for relid in gone {
+    let mut slots = Vec::new();
+    for &(relid, state) in &gone {
+        // a removed table's sync stops, its origin and slot go
+        if state != b'r' && !is_sequence(&snap, relid) {
+            (x.cluster().repworkers).stop_tablesync(
+                subid,
+                relid,
+                std::time::Duration::from_secs(60),
+            );
+            let origin = format!("pg_{subid}_{relid}");
+            crate::exec::originfuncs::drop_by_name(&snap, x, &origin, true)?;
+            if state != b's' {
+                let sysid = x.cluster().control.system_identifier;
+                slots.push(crate::walrcv::tablesync_slot_name(subid, relid, sysid));
+            }
+        }
         snap = snap.sub_rel_delete(x, subid, relid)?;
     }
+    for s in slots {
+        x.notice(crate::walrcv::drop_slot_at_pub(conn, &s, true)?);
+    }
     Ok(snap)
+}
+
+fn is_sequence(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    cat.rel(relid).is_some_and(|r| r.relkind == b'S')
 }
 
 /// `CheckPubDeadTupleRetention`.
@@ -1140,6 +1173,9 @@ fn create_subscription(
     }
     // ReplicationOriginNameForLogicalRep
     crate::exec::originfuncs::create(&snap, ctx.xact, &format!("pg_{subid}"))?;
+    if let Some(h) = &ctx.session.stats_hub {
+        h.create_sub(subid, true);
+    }
     if o.connect {
         let c = conninfo.unwrap();
         let mut conn = publisher(
@@ -1174,7 +1210,8 @@ fn create_subscription(
             // two_phase is on at once when no table needs syncing first
             let twophase = o.twophase
                 && !o.copy_data
-                && (snap.rows.subscription_rel.iter()).any(|r| r.srsubid == subid);
+                && (snap.rows.subscription_rel.iter())
+                    .any(|r| r.srsubid == subid && !is_sequence(&snap, r.srrelid));
             crate::walrcv::create_slot(&mut conn, &slot, false, (twophase, o.failover), "nothing")
                 .map_err(|e| {
                     error!(
@@ -1313,6 +1350,15 @@ fn alter_subscription(
     }
     let must_use_password = sub.subpasswordrequired && !owner_super;
     let id = sub.oid;
+    // nobody else does anything with it meanwhile
+    ctx.xact.lock_object(
+        0,
+        PG_SUBSCRIPTION,
+        id,
+        storage::lmgr::ACCESS_EXCLUSIVE,
+        false,
+    )?;
+    let mut refresh_seqs = false;
     let mut new_conninfo: Option<String> = None;
     let mut check_pub_rdt = false;
     let mut update_slot = false;
@@ -1583,16 +1629,13 @@ fn alter_subscription(
                     "ALTER SUBSCRIPTION ... REFRESH SEQUENCES"
                 ));
             }
-            // ponytail: no sequence synchronization
+            // AlterSubscription_refresh_seq: the publisher must be reached
             publisher(
                 &sub.subname,
                 orig_conninfo.as_deref().unwrap_or_default(),
                 must_use_password,
             )?;
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "%s is not supported yet", "ALTER SUBSCRIPTION ... REFRESH SEQUENCES"
-            ));
+            refresh_seqs = true;
         }
         A::Skip => {
             let lsn = o.lsn;
@@ -1622,6 +1665,19 @@ fn alter_subscription(
             &sub.subname,
         )?);
         cur = refresh(ctx.xact, cur, id, &pubs, copy_data, &mut conn)?;
+    }
+    if refresh_seqs {
+        // a running sequencesync worker stops first (it could mark
+        // sequences READY with values from before), then every sequence
+        // goes back to INIT
+        (ctx.xact.cluster().repworkers).stop_seqsync(id, std::time::Duration::from_secs(60));
+        let seqs: Vec<Oid> = (cur.rows.subscription_rel.iter())
+            .filter(|r| r.srsubid == id && is_sequence(&cur, r.srrelid))
+            .map(|r| r.srrelid)
+            .collect();
+        for relid in seqs {
+            cur = cur.sub_rel_set(ctx.xact, id, relid, b'i', None)?;
+        }
     }
     // the connection for modifying the slot or checking the publisher
     if update_slot || check_pub_rdt {
@@ -1716,71 +1772,72 @@ fn drop_subscription(
     )?;
     (x.cluster().repworkers).stop(sub.oid, std::time::Duration::from_secs(60));
     crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}", sub.oid), true)?;
-    // with a slot (or tablesync slots) the publisher must be reached
-    if let Some(slot) = &sub.subslotname {
-        // construct_subserver_conninfo: a lost USAGE is reported as the error
-        // of the connection, other failures are raised right away
-        let err: String = if sub.subserver != 0 && !server_usage(cat, sub.subowner, sub.subserver) {
-            let srv = cat
-                .server_by_oid(sub.subserver)
-                .map_or("", |s| s.srvname.as_str());
-            format!(
-                "subscription owner \"{}\" does not have permission on foreign server \"{}\"",
-                cat.role_name(sub.subowner),
-                srv
-            )
-        } else {
-            let c = if sub.subserver != 0 {
-                server_connection_string(cat, sub.subowner, sub.subserver)?
-            } else {
-                sub.subconninfo.clone().unwrap_or_default()
-            };
-            match walrcv_connect(&c, must_use_password, &d.subname)? {
-                Err(msg) => msg,
-                Ok(mut conn) => {
-                    // ReplicationSlotDropAtPubNode
-                    let sql = format!(
-                        "DROP_REPLICATION_SLOT {} WAIT",
-                        crate::walrcv::quote_ident(slot)
-                    );
-                    if let Err(e) = crate::walrcv::exec(&mut conn, &sql) {
-                        return Err(error!(
-                            sqlstate::CONNECTION_FAILURE,
-                            "could not drop replication slot \"%s\" on publisher: %s",
-                            slot.as_str(),
-                            e.as_str()
-                        ));
-                    }
-                    notices.push(PgError::new(
-                        errors::Severity::Notice,
-                        sqlstate::SUCCESSFUL_COMPLETION,
-                        "dropped replication slot \"%s\" on publisher",
-                        args![slot.as_str()],
-                    ));
-                    let plan = DropPlan {
-                        objects: vec![((PG_SUBSCRIPTION, sub.oid, 0), None, b'n')],
-                    };
-                    return Ok(Some(cat.drop_subscription(ctx.xact, &plan, sub.oid)?));
-                }
-            }
-        };
-        return Err(error!(
-            sqlstate::CONNECTION_FAILURE,
-            "could not connect to publisher when attempting to drop replication slot \"%s\": %s",
-            slot.as_str(),
-            err.as_str()
-        )
-        .hint(
-            "Use %s to disable the subscription, and then use %s to disassociate it from the slot.",
-            args![
-                "ALTER SUBSCRIPTION ... DISABLE",
-                "ALTER SUBSCRIPTION ... SET (slot_name = NONE)"
-            ],
-        ));
+    // ponytail: dropped at once, not at commit (a rolled-back DROP loses them)
+    if let Some(h) = &ctx.session.stats_hub {
+        h.create_sub(sub.oid, false);
+    }
+    // the tables not READY may have a tablesync origin and slot
+    let rstates: Vec<(Oid, u8)> = (cat.rows.subscription_rel.iter())
+        .filter(|r| r.srsubid == sub.oid && r.srsubstate != b'r' && !is_sequence(cat, r.srrelid))
+        .map(|r| (r.srrelid, r.srsubstate))
+        .collect();
+    for (relid, _) in &rstates {
+        crate::exec::originfuncs::drop_by_name(cat, x, &format!("pg_{}_{relid}", sub.oid), true)?;
     }
     let plan = DropPlan {
         objects: vec![((PG_SUBSCRIPTION, sub.oid, 0), None, b'n')],
     };
+    if sub.subslotname.is_none() && rstates.is_empty() {
+        return Ok(Some(cat.drop_subscription(ctx.xact, &plan, sub.oid)?));
+    }
+    // construct_subserver_conninfo: a lost USAGE is reported as the error
+    // of the connection, other failures are raised right away
+    let conn = if sub.subserver != 0 && !server_usage(cat, sub.subowner, sub.subserver) {
+        let srv = cat
+            .server_by_oid(sub.subserver)
+            .map_or("", |s| s.srvname.as_str());
+        Err(format!(
+            "subscription owner \"{}\" does not have permission on foreign server \"{}\"",
+            cat.role_name(sub.subowner),
+            srv
+        ))
+    } else {
+        let c = if sub.subserver != 0 {
+            server_connection_string(cat, sub.subowner, sub.subserver)?
+        } else {
+            sub.subconninfo.clone().unwrap_or_default()
+        };
+        walrcv_connect(&c, must_use_password, &d.subname)?
+    };
+    let mut conn = match (conn, &sub.subslotname) {
+        (Ok(c), _) => c,
+        // without a slot the tablesync slots are left to the user
+        (Err(_), None) => return Ok(Some(cat.drop_subscription(ctx.xact, &plan, sub.oid)?)),
+        (Err(err), Some(slot)) => {
+            return Err(error!(
+                sqlstate::CONNECTION_FAILURE,
+                "could not connect to publisher when attempting to drop replication slot \"%s\": %s",
+                slot.as_str(),
+                err.as_str()
+            )
+            .hint(
+                "Use %s to disable the subscription, and then use %s to disassociate it from the slot.",
+                args![
+                    "ALTER SUBSCRIPTION ... DISABLE",
+                    "ALTER SUBSCRIPTION ... SET (slot_name = NONE)"
+                ],
+            ));
+        }
+    };
+    // a SYNCDONE table's tablesync worker dropped its slot
+    let sysid = x.cluster().control.system_identifier;
+    for (relid, _) in rstates.iter().filter(|r| r.1 != b's') {
+        let name = crate::walrcv::tablesync_slot_name(sub.oid, *relid, sysid);
+        notices.push(crate::walrcv::drop_slot_at_pub(&mut conn, &name, true)?);
+    }
+    if let Some(slot) = &sub.subslotname {
+        notices.push(crate::walrcv::drop_slot_at_pub(&mut conn, slot, false)?);
+    }
     Ok(Some(cat.drop_subscription(ctx.xact, &plan, sub.oid)?))
 }
 

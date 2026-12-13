@@ -125,20 +125,20 @@ fn reset_one(cx: &FnCx, a: &[Option<Datum>], func: bool) -> Result<Option<Datum>
     void()
 }
 
-/// `pg_stat_get_subscription_stats`: all counts are 0, no apply worker
-/// runs; a never-reset subscription has no `stats_reset`.
+/// `pg_stat_get_subscription_stats`; a never-reset subscription has no
+/// `stats_reset`.
 fn sub_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let sub = oid0(a);
-    let reset = cx
+    let e = cx
         .env()?
         .session
         .stats_hub
         .as_ref()
         .and_then(|h| h.store().subs.get(&sub).copied())
-        .unwrap_or(0);
+        .unwrap_or_default();
     let mut r = vec![Some(Datum::from_oid(sub))];
-    r.extend((0..11).map(|_| i8d(0)));
-    r.push(ts(reset));
+    r.extend(e.counts.iter().map(|&n| i8d(n)));
+    r.push(ts(e.reset));
     one(r)
 }
 
@@ -187,6 +187,8 @@ fn subscription_workers(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::
                 ts(w.latest_end_time),
                 txt(if w.leader_pid != 0 {
                     "parallel apply"
+                } else if w.seqsync {
+                    "sequence synchronization"
                 } else if w.relid == 0 {
                     "apply"
                 } else {
@@ -1106,7 +1108,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     }
                 })?
                 .unwrap_or(false),
-                "replslot" | "subscription" | "backend" => false,
+                "subscription" => {
+                    stats(cx, |_, h, _| h.store().subs.contains_key(&obj))?.unwrap_or(false)
+                }
+                "replslot" | "backend" => false,
                 _ => {
                     return Err(error!(
                         sqlstate::INVALID_PARAMETER_VALUE,

@@ -150,16 +150,35 @@ pub struct DbEntry {
     pub stat_reset_time: i64,
 }
 
+/// A subscription's counts: apply, sequence sync and table sync errors,
+/// then the conflicts by `ConflictType`; the reset time (0: never).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct SubEntry {
+    pub counts: [i64; 11],
+    pub reset: i64,
+}
+
+/// `ConflictType` names, in `PgStat_StatSubEntry.conflict_count` order.
+pub const CONFLICT_TYPES: [&str; 8] = [
+    "insert_exists",
+    "update_origin_differs",
+    "update_exists",
+    "update_deleted",
+    "update_missing",
+    "delete_origin_differs",
+    "delete_missing",
+    "multiple_unique_conflicts",
+];
+
 /// The shared statistics of all databases (`pgStatLocal.shared_hash`).
 #[derive(Default, Clone, Debug)]
 pub struct Store {
     pub tabs: HashMap<(Oid, Oid), TabEntry>,
     pub funcs: HashMap<(Oid, Oid), FuncEntry>,
     pub dbs: HashMap<Oid, DbEntry>,
-    /// Subscription stats: only the reset time (no apply worker counts
-    /// anything), 0 when never reset.
-    // ponytail: entries of dropped subscriptions stay until restart
-    pub subs: HashMap<Oid, i64>,
+    /// Subscription stats (`PgStat_StatSubEntry`), made by CREATE and
+    /// removed by DROP SUBSCRIPTION.
+    pub subs: HashMap<Oid, SubEntry>,
     /// Replication slot stats by slot name (`PgStat_StatReplSlotEntry`),
     /// with their reset time (0: never). Creating a slot clears its entry.
     pub slots: HashMap<String, (storage::logical::Stats, i64)>,
@@ -791,7 +810,29 @@ impl StatsHub {
 
     /// `pgstat_reset` of a subscription's counters.
     pub fn reset_sub(&self, sub: Oid) {
-        self.store().subs.insert(sub, now());
+        self.store().subs.insert(
+            sub,
+            SubEntry {
+                reset: now(),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// `pgstat_create_subscription` (`create`) / `pgstat_drop_subscription`.
+    pub fn create_sub(&self, sub: Oid, create: bool) {
+        let mut s = self.store();
+        match create {
+            true => s.subs.insert(sub, SubEntry::default()),
+            false => s.subs.remove(&sub),
+        };
+    }
+
+    /// `pgstat_report_subscription_error` (`i`: 0 apply, 1 sequence sync,
+    /// 2 table sync) or, `i` = 3 + its `CONFLICT_TYPES` index,
+    /// `pgstat_report_subscription_conflict`.
+    pub fn count_sub(&self, sub: Oid, i: usize) {
+        self.store().subs.entry(sub).or_default().counts[i] += 1;
     }
 
     /// `pgstat_report_replslot`: slot `name`'s decoding counts.
