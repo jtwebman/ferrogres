@@ -12200,6 +12200,108 @@ fn bind_binary_params() {
     assert_eq!(a, run(&ours));
 }
 
+/// P9-46 (pgbench TAP 001): Bind parameter errors show the value cut to
+/// log_parameter_max_length_on_error ("unnamed portal parameter $2 = '1a'"),
+/// errors while the portal runs list its parameters ("unnamed portal with
+/// parameters: ...", after the error's own context), and CREATE TYPE/DOMAIN
+/// pg_temp.x makes the temp namespace: messages like stock's.
+#[test]
+fn bind_param_error_context() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let long = b"'Valame Dios!' dijo Sancho; 'no le dije yo a vuestra merced que mirase bien'";
+    // comparable() plus the CONTEXT field
+    let with_context = |m: B| match m {
+        B::ErrorResponse(f) => B::ErrorResponse(
+            f.into_iter()
+                .filter(|(c, _)| b"SVCMDHPW".contains(c))
+                .collect(),
+        ),
+        m => comparable(m),
+    };
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut out = Vec::new();
+        let v = |b: &[u8]| Some(b.to_vec());
+        for max in ["0", "10", "-1"] {
+            F::Query(format!("SET log_parameter_max_length_on_error = {max}").into())
+                .write(&mut s)
+                .unwrap();
+            until_ready(&mut r);
+            // (query, portal, values)
+            type Case<'a> = (&'a str, &'a [u8], Vec<Option<Vec<u8>>>);
+            let cases: Vec<Case> = vec![
+                ("SELECT $1::int, $2::int2", b"", vec![v(b"1"), v(b"1a")]),
+                ("SELECT $1::int, $2::int2", b"p", vec![v(b"1"), v(b"1a")]),
+                ("SELECT $1::jsonb", b"", vec![v(b"{ invalid ")]),
+                ("SELECT 1 / $1::int, $2::text", b"", vec![v(b"0"), None]),
+                ("SELECT 1 / $1::int, $2::text", b"p", vec![v(b"0"), v(long)]),
+                (
+                    "SELECT column1::jsonb FROM (VALUES ($1), ($2)) q",
+                    b"",
+                    vec![v(b"{ invalid "), v(long)],
+                ),
+                ("SELECT 1", b"", vec![]),
+            ];
+            for (q, portal, vals) in cases {
+                let msgs = [
+                    F::Parse {
+                        name: vec![],
+                        query: q.as_bytes().to_vec(),
+                        param_types: vec![],
+                    },
+                    F::Bind {
+                        portal: portal.to_vec(),
+                        statement: vec![],
+                        param_formats: vec![],
+                        params: vals,
+                        result_formats: vec![],
+                    },
+                    F::Execute {
+                        portal: portal.to_vec(),
+                        max_rows: 0,
+                    },
+                    F::Sync,
+                ];
+                for m in msgs {
+                    m.write(&mut s).unwrap();
+                }
+                out.extend(until_ready(&mut r).into_iter().map(with_context));
+            }
+        }
+        for q in [
+            "CREATE TYPE pg_temp.e AS ENUM ('a', 'b')",
+            "SELECT 'b'::pg_temp.e",
+            "DROP TYPE pg_temp.e",
+            "CREATE DOMAIN pg_temp.d AS int CHECK (VALUE > 0)",
+            "SELECT 1::pg_temp.d",
+        ] {
+            F::Query(q.into()).write(&mut s).unwrap();
+            out.extend(until_ready(&mut r).into_iter().map(with_context));
+        }
+        out
+    };
+    let a = run(&stock);
+    assert!(
+        a.iter()
+            .filter(|m| matches!(m, B::ErrorResponse(_)))
+            .count()
+            > 12
+            && a.iter()
+                .any(|m| field(m, b'W').is_some_and(|w| w.contains("que mirase bien'''"))),
+        "{a:?}"
+    );
+    let b = run(&ours);
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x, y, "message {i}");
+    }
+    assert_eq!(a.len(), b.len());
+}
+
 /// P1-390: range and multirange types through binary results, binary Bind
 /// parameters and COPY (FORMAT binary) out and in: bytes like stock's.
 #[test]

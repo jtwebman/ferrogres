@@ -4350,6 +4350,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - owns: whatever the failures point at (query, server, wire)
 - do: stock passes pgbench/001_pgbench_with_server 474/474; our stale passlist has ~90. Stock's pgbench client runs against our server: group failures by first error and fix the biggest groups (init modes incl. server-side generation and partitions, prepared/extended protocol, pipeline mode, \gset/\aset, error retries (serialization/deadlock), logging).
 - done when: 001 pass count rises substantially; numbers recorded here.
+- note (p9-46): 001 was already 465/474 on main; now 474/474 (002 stays 207/207). Fixed: CREATE TYPE/DOMAIN pg_temp.x makes the temp namespace (typecmds::type_creation_namespace_temp; range/shell type/CREATE FUNCTION pg_temp.x still do not), log_parameter_max_length_on_error (bind "parameter $n = ..." value, "portal with parameters" context while binding/running, ellipsis on cut values). Binary params in those strings are hex, not type output. Stock test bind_param_error_context.
 
 ### P9-47 pg_upgrade of logical replication slots
 - status: todo
