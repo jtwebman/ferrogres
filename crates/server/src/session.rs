@@ -117,7 +117,17 @@ impl Session {
         let sh = shared.clone();
         query.signal = Some(Arc::new(move |pid, sig| {
             if sig == query::Sig::Reload {
+                let seen = sh.reloads.load(Ordering::SeqCst);
                 crate::signals::raise(crate::signals::SIGHUP);
+                // Stock's postmaster takes the signal before it forks the
+                // next backend; here a new session could start from the old
+                // settings, so wait (bounded) for the reload to finish.
+                for _ in 0..2000 {
+                    if sh.reloads.load(Ordering::SeqCst) != seen {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 return true;
             }
             if sig == query::Sig::RotateLog {

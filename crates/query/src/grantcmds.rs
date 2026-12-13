@@ -1210,6 +1210,7 @@ pub(crate) fn revoke_role_from_objects(
                 gr.common(class, obj, ACL_USAGE)?
             }
             catalog::PG_TABLESPACE_RELID => gr.tablespace(obj)?,
+            catalog::PG_PARAMETER_ACL => gr.parameter(obj)?,
             _ => {}
         }
     }
