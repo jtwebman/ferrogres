@@ -2222,6 +2222,14 @@ fn drop_table(
                 )
             });
         }
+        if crate::tablecmds::is_system_class(cat, relid)
+            && !ctx.guc.guc().bool("allow_system_table_mods")
+        {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"%s\" is a system catalog", relname
+            ));
+        }
         // RangeVarCallbackForDropRelation: a partition's parent first, also
         // while its detach is pending (a query may still list it;
         // get_partition_parent(relid, true))

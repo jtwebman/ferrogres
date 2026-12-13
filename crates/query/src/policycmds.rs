@@ -78,7 +78,9 @@ fn policy_table(cx: &Cx, ctx: &QueryCtx, rv: &ast::RangeVar) -> Result<Oid> {
             &rv.relname,
         ));
     }
-    if crate::tablecmds::is_system_class(cat, relid) {
+    if crate::tablecmds::is_system_class(cat, relid)
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog",

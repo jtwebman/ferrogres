@@ -4964,6 +4964,50 @@ fn role_setting_in_plpgsql_drop_owned_initprivs() {
     assert!(a == b, "{}", first_diff(&a, &b));
 }
 
+/// P0-13c (unsafe_tests alter_system_table): what allow_system_table_mods
+/// = off refuses (CREATE INDEX, DROP RULE, DROP TABLE on a catalog) and
+/// = on lets through (policy, trigger, rule, FK, reserved schema and
+/// tablespace names, ADD CONSTRAINT USING INDEX on a catalog index).
+#[test]
+fn allow_system_table_mods_catalogs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let sql = "create database p013d;\n\\c p013d\n\
+        create function tf1() returns trigger language plpgsql as $$ begin return null; end $$;\n\
+        set allow_system_table_mods = off;\n\
+        create index p13_ix on pg_description (description);\n\
+        drop table pg_description;\n\
+        create rule r1 as on insert to pg_description do instead nothing;\n\
+        drop rule r1 on pg_description;\n\
+        set allow_system_table_mods = on;\n\
+        begin;\ncreate policy foo on pg_description for select using (description not like 'secret%');\nrollback;\n\
+        begin;\ncreate schema pg_foo;\nrollback;\n\
+        begin;\ndrop table pg_description;\nrollback;\n\
+        begin;\ncreate table foo (a oid, b oid, c int, foreign key (a, b, c) references pg_description);\nrollback;\n\
+        begin;\nalter table pg_namespace add constraint foo unique using index pg_namespace_nspname_index;\nrollback;\n\
+        create trigger t1 before insert on pg_description execute function tf1();\n\
+        alter trigger t1 on pg_description rename to t2;\n\
+        drop trigger t2 on pg_description;\n\
+        create rule r1 as on insert to pg_description do instead nothing;\n\
+        alter rule r1 on pg_description rename to r2;\n\
+        drop rule r2 on pg_description;\n\
+        set client_min_messages = error;\n\
+        create tablespace pg_foo location '/no/such/location';\n";
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| psql_sql(&stock, "p013d.sql", sql));
+        let b = s.spawn(|| psql_sql(&ours, "p013d.sql", sql));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("required by the database system"),
+        "stock output looks wrong:\n{a}"
+    );
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// CREATE DATABASE doesn't stall other sessions (P1-140): its fsyncs once
 /// ran under the buffer pool lock, so every page read anywhere waited ~1.5 s
 /// (5 s+ under the regress schedule's load).

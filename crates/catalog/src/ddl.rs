@@ -1572,9 +1572,19 @@ impl CatalogSnapshot {
         let rel = self.rel(relid).ok_or_else(|| crate::lookup_failed(relid))?;
         let relname = rel.relname.clone();
         if relid < FIRST_NORMAL_OBJECT_ID {
+            // (the caller checked allow_system_table_mods) findDependentObjects:
+            // the catalog is pinned
+            let kind = match rel.relkind {
+                b'v' => "view",
+                b'm' => "materialized view",
+                b'S' => "sequence",
+                b'f' => "foreign table",
+                _ => "table",
+            };
             return Err(error!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied: \"%s\" is a system catalog", &relname
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because it is required by the database system",
+                format!("{kind} {relname}").as_str()
             ));
         }
         if !matches!(rel.relkind, b'r' | b'v' | b'm' | b'S' | b'p' | b'f') {
