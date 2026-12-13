@@ -3,7 +3,7 @@
 //!
 //! ponytail: hooks not here accept any value that passes the type checks:
 //! TimeZone/log_timezone (names shown as given, no offsets/abbrevs),
-//! timezone_abbreviations, lc_* (no setlocale check), role and
+//! timezone_abbreviations, lc_messages/lc_collate/lc_ctype (no setlocale check), role and
 //! session_authorization (no role lookup), default_text_search_config,
 //! default_table_access_method's catalog part, default_tablespace, temp_tablespaces'
 //! catalog part, transaction_* (no snapshot/subxact state), client_encoding's
@@ -485,6 +485,12 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
             )));
         }
         ("application_name" | "cluster_name", Val::Str(Some(s))) => *s = clean_ascii(s),
+        // pg_locale.c check_locale_monetary / _numeric / _time: does the OS know it
+        ("lc_monetary" | "lc_numeric" | "lc_time", Val::Str(Some(s))) => {
+            if !types::locale::exists(s) {
+                return Err(invalid());
+            }
+        }
         ("DateStyle", Val::Str(Some(s))) => *s = datestyle(g, s)?,
         ("TimeZone", Val::Str(Some(s))) => {
             if let Some(db) = g.tzdb() {

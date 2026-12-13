@@ -210,9 +210,7 @@ pub fn cash_out(value: i64, loc: &Locale) -> String {
     }
     digits.reverse();
     let num: &[u8] = &digits;
-    let sp = |n: i32| -> &'static [u8] {
-        if sep_by_space == n { b" " } else { b"" }
-    };
+    let sp = |n: i32| -> &'static [u8] { if sep_by_space == n { b" " } else { b"" } };
     let cat = |parts: &[&[u8]]| String::from_utf8_lossy(&parts.concat()).into_owned();
     match (sign_posn, cs_precedes != 0) {
         (0, true) => cat(&[b"(", csymbol, sp(1), num, b")"]),

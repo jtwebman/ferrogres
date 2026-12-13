@@ -419,7 +419,11 @@ fn random_against_stock() {
             let iv = interval_in(i, -1, &cfg).unwrap();
             check(
                 format!("to_char({i}::interval)"),
-                opt_text(interval_to_char(iv, pic.as_bytes(), &Locale::default())),
+                opt_text(interval_to_char(
+                    iv,
+                    pic.as_bytes(),
+                    &DateTimeConfig::default(),
+                )),
                 query(
                     &mut c,
                     &format!("select to_char({}::interval, {})", lit(i), lit(pic)),
@@ -553,7 +557,7 @@ fn random_against_stock() {
             if let Ok(ts) = timestamp_in(&t, -1, &cfg) {
                 check(
                     format!("to_char({t}::timestamp, {pic:?})"),
-                    opt_text(timestamp_to_char(ts, p, &Locale::default())),
+                    opt_text(timestamp_to_char(ts, p, &DateTimeConfig::default())),
                     query(&mut c, &q(format!("{}::timestamp", lit(&t)))),
                 );
             }
@@ -569,7 +573,7 @@ fn random_against_stock() {
             if let Ok(iv) = interval_in(&i, -1, &cfg) {
                 check(
                     format!("to_char({i}::interval, {pic:?})"),
-                    opt_text(interval_to_char(iv, p, &Locale::default())),
+                    opt_text(interval_to_char(iv, p, &DateTimeConfig::default())),
                     query(&mut c, &q(format!("{}::interval", lit(&i)))),
                 );
             }

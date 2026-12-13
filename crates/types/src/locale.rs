@@ -91,7 +91,12 @@ fn c_names() -> Names {
 fn utf8(b: Vec<u8>) -> Vec<u8> {
     match String::from_utf8(b) {
         Ok(s) => s.into_bytes(),
-        Err(e) => e.into_bytes().iter().map(|&c| c as char).collect::<String>().into_bytes(),
+        Err(e) => e
+            .into_bytes()
+            .iter()
+            .map(|&c| c as char)
+            .collect::<String>()
+            .into_bytes(),
     }
 }
 

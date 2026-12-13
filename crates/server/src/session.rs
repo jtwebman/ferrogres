@@ -69,6 +69,8 @@ pub struct Session {
     pub xact_timer: (Option<u64>, Rc<Cell<Option<crate::timer::Key>>>, i32),
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
+    /// The `lc_monetary`, `lc_numeric`, `lc_time` values the cached locale data was read for.
+    pub locale: Option<([String; 3], Arc<types::locale::Locale>)>,
     /// temp_buffers as last handed to the local buffers.
     pub temp_buffers: i32,
     /// A second handle on the client socket, for notices sent while a
@@ -182,6 +184,7 @@ impl Session {
             conn_check: None,
             xact_timer: (None, xact_key, 0),
             abbrevs: None,
+            locale: None,
             temp_buffers: 0,
             sock: None,
             shadow: Default::default(),

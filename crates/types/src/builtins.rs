@@ -738,8 +738,8 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
             "float4_to_char" => c2!(|v: f32, f: &[u8], c: &DateTimeConfig| float4_to_char(v, f, &c.locale)),
             "float8_to_char" => c2!(|v: f64, f: &[u8], c: &DateTimeConfig| float8_to_char(v, f, &c.locale)),
             "numeric_to_number" => c2!(|v: &[u8], f: &[u8], c: &DateTimeConfig| numeric_to_number(v, f, &c.locale)),
-            "timestamp_to_char" => c2!(|v: i64, f: &[u8], c: &DateTimeConfig| timestamp_to_char(v, f, &c.locale)),
-            "interval_to_char" => c2!(|v: datetime::Interval, f: &[u8], c: &DateTimeConfig| interval_to_char(v, f, &c.locale)),
+            "timestamp_to_char" => c2!(|v: i64, f: &[u8], c: &DateTimeConfig| timestamp_to_char(v, f, c)),
+            "interval_to_char" => c2!(|v: datetime::Interval, f: &[u8], c: &DateTimeConfig| interval_to_char(v, f, c)),
         }
     }
     // cash.c: the lc_monetary scale (frac_digits)
@@ -1691,12 +1691,12 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     // formatting.c: NULL for an empty picture or an infinite value
     m.insert(
         "timestamp_to_char",
-        s2!(|t, f, c: C| formatting::timestamp_to_char(t, f, &c.locale)),
+        s2!(|t, f, c: C| formatting::timestamp_to_char(t, f, c)),
     );
     m.insert("timestamptz_to_char", s2!(formatting::timestamptz_to_char));
     m.insert(
         "interval_to_char",
-        s2!(|i, f, c: C| formatting::interval_to_char(i, f, &c.locale)),
+        s2!(|i, f, c: C| formatting::interval_to_char(i, f, c)),
     );
     m.insert(
         "numeric_to_number",

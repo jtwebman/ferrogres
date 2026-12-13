@@ -65,10 +65,10 @@ pub mod json;
 pub mod jsonb;
 pub mod jsonpath;
 mod libm;
+mod like;
 pub mod locale;
 #[cfg(unix)]
 mod locale_sys;
-mod like;
 pub mod lz4;
 pub mod mac;
 pub mod mb;

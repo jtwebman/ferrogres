@@ -435,8 +435,9 @@ fn dch_to_char(
     nodes: &[Node<Dk>],
     is_interval: bool,
     t: &TmToChar,
-    loc: &Locale,
+    cfg: &DateTimeConfig,
 ) -> Result<Vec<u8>> {
+    let loc = &*cfg.locale;
     let mut out: Vec<u8> = vec![];
     for n in nodes {
         let (kw, sfx) = match n {
@@ -545,7 +546,11 @@ fn dch_to_char(
                 };
                 let tm = sfx & S_TM != 0;
                 let s = if tm {
-                    loc_case(&loc.names[2 + full as usize][(t.mon - 1) as usize], kw.id)
+                    loc_case(
+                        &loc.names[2 + full as usize][(t.mon - 1) as usize],
+                        kw.id,
+                        cfg,
+                    )
                 } else {
                     case_like(name, kw.id)
                 };
@@ -568,7 +573,7 @@ fn dch_to_char(
                 };
                 let tm = sfx & S_TM != 0;
                 let s = if tm {
-                    loc_case(&loc.names[full as usize][t.wday as usize], kw.id)
+                    loc_case(&loc.names[full as usize][t.wday as usize], kw.id, cfg)
                 } else {
                     case_like(name, kw.id)
                 };
@@ -681,33 +686,15 @@ fn case_like(name: &str, id: Dk) -> String {
 }
 
 /// A localized name in the case the keyword asks for (`str_toupper_z`,
-/// `str_initcap_z`, `str_tolower_z`).
-///
-/// ponytail: Unicode case mapping, not the `lc_ctype` of the database.
-fn loc_case(name: &[u8], id: Dk) -> String {
+/// `str_initcap_z`, `str_tolower_z`), by the default collation's rules.
+fn loc_case(name: &[u8], id: Dk, cfg: &DateTimeConfig) -> String {
     use Dk::*;
-    let s = String::from_utf8_lossy(name);
-    match id {
-        MONTH | MON | DAY | DY => s.to_uppercase(),
-        month | mon | day | dy => s.to_lowercase(),
-        _ => {
-            let (mut out, mut word) = (String::new(), false);
-            for c in s.chars() {
-                if c.is_alphanumeric() {
-                    if word {
-                        out.extend(c.to_lowercase());
-                    } else {
-                        out.extend(c.to_uppercase());
-                    }
-                    word = true;
-                } else {
-                    out.push(c);
-                    word = false;
-                }
-            }
-            out
-        }
-    }
+    let kind = match id {
+        MONTH | MON | DAY | DY => crate::unicode_case::Kind::Upper,
+        month | mon | day | dy => crate::unicode_case::Kind::Lower,
+        _ => crate::unicode_case::Kind::Title,
+    };
+    String::from_utf8_lossy(&cfg.case_mode.convert(name, kind)).into_owned()
 }
 
 fn ts_range() -> PgError {
@@ -737,11 +724,15 @@ fn ts_tmtc(dt: Timestamp, attz: Option<&Tz>) -> Result<TmToChar> {
 }
 
 /// `timestamp_to_char`: NULL for an empty picture or an infinite value.
-pub fn timestamp_to_char(dt: Timestamp, fmt: &[u8], loc: &Locale) -> Result<Option<Vec<u8>>> {
+pub fn timestamp_to_char(
+    dt: Timestamp,
+    fmt: &[u8],
+    cfg: &DateTimeConfig,
+) -> Result<Option<Vec<u8>>> {
     if fmt.is_empty() || timestamp_not_finite(dt) {
         return Ok(None);
     }
-    dch_to_char(&dch_parse(fmt), false, &ts_tmtc(dt, None)?, loc).map(Some)
+    dch_to_char(&dch_parse(fmt), false, &ts_tmtc(dt, None)?, cfg).map(Some)
 }
 
 /// `timestamptz_to_char`, in the session time zone.
@@ -757,13 +748,13 @@ pub fn timestamptz_to_char(
         &dch_parse(fmt),
         false,
         &ts_tmtc(dt, Some(&cfg.timezone))?,
-        &cfg.locale,
+        cfg,
     )
     .map(Some)
 }
 
 /// `interval_to_char`.
-pub fn interval_to_char(it: Interval, fmt: &[u8], loc: &Locale) -> Result<Option<Vec<u8>>> {
+pub fn interval_to_char(it: Interval, fmt: &[u8], cfg: &DateTimeConfig) -> Result<Option<Vec<u8>>> {
     if fmt.is_empty() || it.not_finite() {
         return Ok(None);
     }
@@ -785,7 +776,7 @@ pub fn interval_to_char(it: Interval, fmt: &[u8], loc: &Locale) -> Result<Option
             .wrapping_add(itm.mday),
         ..Default::default()
     };
-    dch_to_char(&dch_parse(fmt), true, &t, loc).map(Some)
+    dch_to_char(&dch_parse(fmt), true, &t, cfg).map(Some)
 }
 
 // ---------------------------------------------------------------- to_timestamp / to_date
@@ -2442,7 +2433,8 @@ fn num_from_char(
     }
     let len = inp.len();
     let at = |i: usize| inp.get(i).copied().unwrap_or(0);
-    let starts = |i: usize, pat: &[u8]| !pat.is_empty() && inp.get(i..).is_some_and(|r| r.starts_with(pat));
+    let starts =
+        |i: usize, pat: &[u8]| !pat.is_empty() && inp.get(i..).is_some_and(|r| r.starts_with(pat));
     let mut number: Vec<u8> = vec![b' '];
     let (mut read_dec, mut read_post, mut read_pre) = (false, 0, 0);
     let mut p = 0;
@@ -2555,7 +2547,10 @@ fn num_from_char(
                 p += syms.thousands.len() - 1;
             }
             Nk::L => {
-                eat(&mut p, String::from_utf8_lossy(&syms.currency).chars().count());
+                eat(
+                    &mut p,
+                    String::from_utf8_lossy(&syms.currency).chars().count(),
+                );
                 continue;
             }
             Nk::RN | Nk::rn => {
@@ -2981,7 +2976,14 @@ mod tests {
     use super::*;
 
     fn n(v: &str, f: &str) -> String {
-        lossy(&numeric_to_char(&crate::numeric_in(v, -1).unwrap(), f.as_bytes(), &Locale::default()).unwrap())
+        lossy(
+            &numeric_to_char(
+                &crate::numeric_in(v, -1).unwrap(),
+                f.as_bytes(),
+                &Locale::default(),
+            )
+            .unwrap(),
+        )
     }
 
     /// numeric.sql's `bool_and(to_number(to_char(i, 'RN'), 'RN') = i)`.
@@ -2989,7 +2991,9 @@ mod tests {
     fn roman_round_trip() {
         for i in 1..=3999 {
             let r = int4_to_char(i, b"RN", &Locale::default()).unwrap();
-            let back = numeric_to_number(&r, b"RN", &Locale::default()).unwrap().unwrap();
+            let back = numeric_to_number(&r, b"RN", &Locale::default())
+                .unwrap()
+                .unwrap();
             assert_eq!(crate::numeric_out(&back), i.to_string());
         }
     }
@@ -3007,7 +3011,10 @@ mod tests {
             lossy(&int4_to_char(1234, b"9.99EEEE", &Locale::default()).unwrap()),
             " 1.23e+03"
         );
-        assert_eq!(lossy(&float8_to_char(-0.0, b"9.9", &Locale::default()).unwrap()), " -.0");
+        assert_eq!(
+            lossy(&float8_to_char(-0.0, b"9.9", &Locale::default()).unwrap()),
+            " -.0"
+        );
         let r = numeric_to_number(b"-34,338,492", b"99G999G999", &Locale::default())
             .unwrap()
             .unwrap();
@@ -3022,7 +3029,13 @@ mod tests {
         let cfg = DateTimeConfig::default();
         let ts =
             crate::datetime::timestamp::timestamp_in("1997-02-10 17:32:01.123", -1, &cfg).unwrap();
-        let f = |p: &str| lossy(&timestamp_to_char(ts, p.as_bytes(), &Locale::default()).unwrap().unwrap());
+        let f = |p: &str| {
+            lossy(
+                &timestamp_to_char(ts, p.as_bytes(), &DateTimeConfig::default())
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
         assert_eq!(
             f("DAY Day day DDD DD D"),
             "MONDAY    Monday    monday    041 10 2"
@@ -3035,7 +3048,7 @@ mod tests {
         let t = to_timestamp(b"2011-12-18 23:38:15", b"YYYY-MM-DD HH24:MI:SS", &cfg).unwrap();
         assert_eq!(
             lossy(
-                &timestamp_to_char(t, b"YYYY-MM-DD HH24:MI:SS", &Locale::default())
+                &timestamp_to_char(t, b"YYYY-MM-DD HH24:MI:SS", &DateTimeConfig::default())
                     .unwrap()
                     .unwrap()
             ),
