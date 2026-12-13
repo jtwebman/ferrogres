@@ -2002,7 +2002,7 @@ impl Planner<'_, '_> {
                     || self
                         .upper_needed
                         .get(&rti)
-                        .is_some_and(|s| s.iter().any(whole))
+                        .is_some_and(|s| s.iter().any(|a| whole(a) || table_row(a)))
                     || rowid.is_some()
                 {
                     target.push(0);
