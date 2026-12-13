@@ -174,6 +174,29 @@ pub(crate) fn type_creation_namespace(
     creation_namespace(cx, names)
 }
 
+/// [`type_creation_namespace`] that makes the session's temp namespace for
+/// `pg_temp.name` (QualifiedNameGetCreationNamespace's
+/// `AccessTempTableNamespace`); `made` gets the catalogs with it.
+pub(crate) fn type_creation_namespace_temp(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    names: &[String],
+    made: &mut Option<CatalogSnapshot>,
+) -> Result<(Oid, String)> {
+    match names {
+        [s, n] if s == "pg_temp" && cx.sp.temp.is_none() => {
+            // (the security-restricted check first; then "pg_temp" isn't there yet)
+            type_creation_namespace(cx, ctx, names).or_else(|e| {
+                if e.code != sqlstate::UNDEFINED_SCHEMA {
+                    return Err(e);
+                }
+                Ok((crate::utility::access_temp(cx, ctx, made)?, n.clone()))
+            })
+        }
+        _ => type_creation_namespace(cx, ctx, names),
+    }
+}
+
 /// What `DefineEnum` and friends do about an existing type of the name:
 /// move an automatic array type out of the way (`moveArrayTypeName`), else
 /// fail. A shell type is left for the caller.
@@ -203,9 +226,11 @@ pub(crate) fn already_exists(name: &str) -> PgError {
 }
 
 fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<CatalogSnapshot> {
-    let (ns, name) = type_creation_namespace(cx, ctx, &s.type_name)?;
-    let moved = make_room(cx.cat, ctx, &name, ns)?;
-    let cat = moved.as_ref().unwrap_or(cx.cat);
+    let mut made = None;
+    let (ns, name) = type_creation_namespace_temp(cx, ctx, &s.type_name, &mut made)?;
+    let base = made.as_ref().unwrap_or(cx.cat);
+    let moved = make_room(base, ctx, &name, ns)?;
+    let cat = moved.as_ref().unwrap_or(base);
     // an existing shell type is filled in
     if cat.typ_by_name(&name, ns).is_some_and(|t| t.typisdefined) {
         return Err(already_exists(&name));

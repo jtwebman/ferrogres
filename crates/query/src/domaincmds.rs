@@ -204,7 +204,10 @@ pub(crate) fn create_domain(
     ctx: &QueryCtx,
     s: &ast::CreateDomainStmt,
 ) -> Result<CatalogSnapshot> {
-    let (ns, name) = crate::typecmds::type_creation_namespace(cx, ctx, &s.domainname)?;
+    let mut made = None;
+    let (ns, name) =
+        crate::typecmds::type_creation_namespace_temp(cx, ctx, &s.domainname, &mut made)?;
+    let cx = &cx.with_cat(made.as_ref().unwrap_or(cx.cat));
     if !ctx.superuser
         && ctx.session.temp_namespace(ctx.xact) != Some(ns)
         && !cx.cat.object_aclcheck(
