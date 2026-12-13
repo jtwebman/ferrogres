@@ -643,7 +643,7 @@ pub(crate) fn as_definer<T>(
     let level = {
         let mut g = env.guc.guc();
         let level = g.new_nest_level();
-        if let Err(e) = crate::varcmds::set_function_items(&mut g, cx.io.cat, cx.io.sp, items, sc) {
+        if let Err(e) = crate::varcmds::set_function_items(&mut g, cx.io.cat, cx.io.sp, items, sc, owner) {
             g.end_nest_level(true, level);
             return Err(e);
         }

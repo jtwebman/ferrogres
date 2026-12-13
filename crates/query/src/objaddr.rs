@@ -472,6 +472,13 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             id.names = vec![s.subname.clone()];
             id.name = Some(s.subname.clone());
         }
+        // getObjectIdentityParts OCLASS_PARAMETER_ACL: the raw parameter name
+        PG_PARAMETER_ACL => {
+            let p = cat.rows.parameter_acl.iter().find(|p| p.oid == obj)?;
+            id.type_desc = "parameter ACL".into();
+            id.identity = p.parname.clone();
+            id.names = vec![p.parname.clone()];
+        }
         1260 => {
             let r = cat.authid(obj)?;
             id.type_desc = "role".into();

@@ -866,7 +866,7 @@ impl CatalogSnapshot {
 }
 
 /// Catalogs with an ACL column: `(relid, key column, subkey column, ACL
-/// column)`. Large objects, foreign servers and parameters aren't here.
+/// column)`. Large objects and foreign servers aren't here.
 pub(crate) const ACL_CATALOGS: &[(Oid, &str, Option<&str>, &str)] = &[
     (1259, "oid", None, "relacl"),
     (826, "oid", None, "defaclacl"),
@@ -879,6 +879,7 @@ pub(crate) const ACL_CATALOGS: &[(Oid, &str, Option<&str>, &str)] = &[
     (1417, "oid", None, "srvacl"),
     (1262, "oid", None, "datacl"),
     (1213, "oid", None, "spcacl"),
+    (6243, "oid", None, "paracl"),
 ];
 
 /// Every non-NULL ACL in the catalogs (`ACL_CATALOGS`), or only in

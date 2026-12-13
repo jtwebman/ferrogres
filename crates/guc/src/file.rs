@@ -502,6 +502,8 @@ impl Guc {
         name: Option<&str>,
         value: Option<&str>,
         superuser: bool,
+        // `pg_parameter_aclcheck(name, GetUserId(), ACL_ALTER_SYSTEM)`
+        granted: &dyn Fn(&str) -> bool,
     ) -> Result<(), PgError> {
         // matches src/backend/utils/misc/guc.c AlterSystemSetConfigFile
         if !self.bool("allow_alter_system") {
@@ -511,17 +513,22 @@ impl Guc {
             ));
         }
         if !superuser {
-            return Err(match name {
-                None => errors::error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to perform ALTER SYSTEM RESET ALL"
-                ),
-                Some(n) => errors::error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to set parameter \"%s\"",
-                    n
-                ),
-            });
+            match name {
+                None => {
+                    return Err(errors::error!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to perform ALTER SYSTEM RESET ALL"
+                    ));
+                }
+                Some(n) if !granted(&crate::name_for_parameter_acl(n)) => {
+                    return Err(errors::error!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to set parameter \"%s\"",
+                        n
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         if let Some(name) = name {
             match self.find_option(name, false, true, Severity::Debug5)? {

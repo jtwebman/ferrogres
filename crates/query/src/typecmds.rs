@@ -699,6 +699,13 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         catalog::PG_PUBLICATION
         | catalog::PG_PUBLICATION_REL
         | catalog::PG_PUBLICATION_NAMESPACE => crate::publicationcmds::describe(cx, class, obj),
+        catalog::PG_PARAMETER_ACL => Msg {
+            id: "parameter %s",
+            args: args![
+                (cat.rows.parameter_acl.iter().find(|p| p.oid == obj))
+                    .map_or("", |p| p.parname.as_str())
+            ],
+        },
         catalog::PG_SUBSCRIPTION => Msg {
             id: "subscription %s",
             args: args![

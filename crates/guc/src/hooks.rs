@@ -11,7 +11,7 @@
 //! backtrace_functions, debug_io_direct, log_connections,
 //! createrole_self_grant,
 //! wal_consistency_checking,
-//! synchronized_standby_slots and primary_slot_name.
+//! primary_slot_name and the existence part of synchronized_standby_slots.
 //! Add each when its subsystem lands.
 
 use crate::{Guc, Msg, Source, Val, enum_name, msg};
@@ -551,6 +551,52 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
                 "\"%s\" is too long (maximum %d characters).",
                 args!["default_table_access_method", 63],
             )));
+        }
+        // slot.c check_synchronized_standby_slots / validate_sync_standby_slots
+        // (ReplicationSlotValidateNameInternal; the slots' existence isn't checked)
+        ("synchronized_standby_slots", Val::Str(Some(s))) if !s.is_empty() => {
+            for n in split_identifier_string(s, b',', "UTF8").ok_or_else(list_invalid)? {
+                let err = |code, m: Msg, hint: Option<Msg>| HookErr {
+                    code,
+                    hint,
+                    ..detail(m)
+                };
+                if n.is_empty() {
+                    return Err(err(
+                        sqlstate::INVALID_NAME,
+                        msg("replication slot name \"%s\" is too short", args![n]),
+                        None,
+                    ));
+                }
+                if n.len() >= 64 {
+                    return Err(err(
+                        sqlstate::NAME_TOO_LONG,
+                        msg("replication slot name \"%s\" is too long", args![n]),
+                        None,
+                    ));
+                }
+                if !(n.bytes()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                {
+                    return Err(err(
+                        sqlstate::INVALID_NAME,
+                        msg("replication slot name \"%s\" contains invalid character", args![n]),
+                        Some(msg(
+                            "Replication slot names may only contain lower case letters, numbers, and the underscore character.",
+                            args![],
+                        )),
+                    ));
+                }
+                if n == "pg_conflict_detection" {
+                    return Err(err(
+                        sqlstate::RESERVED_NAME,
+                        msg("replication slot name \"%s\" is reserved", args![n]),
+                        Some(msg(
+                            "The name \"%s\" is reserved for the conflict detection slot.",
+                            args!["pg_conflict_detection"],
+                        )),
+                    ));
+                }
+            }
         }
         ("output_plugin_libraries", Val::Str(Some(s))) => {
             split_guc_list(s, b',').ok_or_else(list_invalid)?;

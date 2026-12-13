@@ -1641,14 +1641,15 @@ fn set_config(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     if let Some(v) = &value {
         crate::varcmds::check_transaction_setting(&guc, env.xact.nest_level() > 0, true, &n, v)?;
     }
+    let context = if superuser {
+        guc::Context::Suset
+    } else {
+        crate::varcmds::grant_context(&guc, cx.io.cat, env.role, &n, guc::Context::Userset)
+    };
     guc.set(
         &n,
         value.as_deref(),
-        if superuser {
-            guc::Context::Suset
-        } else {
-            guc::Context::Userset
-        },
+        context,
         guc::Source::Session,
         if local {
             guc::Action::Local
