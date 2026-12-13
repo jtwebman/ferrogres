@@ -586,6 +586,24 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             not_owner(ctx, r.relowner, O::Rule, &r.relname)?;
             Ok((2618, w.oid, 0))
         }
+        O::Policy => {
+            let mut ns = names(&c.object);
+            let name = ns.pop().unwrap_or("");
+            let relid = relation(cx, &ns)?;
+            let r = cat.rel(relid).unwrap();
+            let p = (cat.policies(relid).into_iter())
+                .find(|p| p.polname == name)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "policy \"%s\" for table \"%s\" does not exist",
+                        name,
+                        r.relname.as_str()
+                    )
+                })?;
+            not_owner(ctx, r.relowner, O::Policy, &r.relname)?;
+            Ok((catalog::PG_POLICY, p.oid, 0))
+        }
         O::Domconstraint => {
             let Node::List(l) = &c.object else {
                 return Err(not_supported("this COMMENT target"));

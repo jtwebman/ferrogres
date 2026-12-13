@@ -871,6 +871,17 @@ fn run<S: Read + Write>(
             &database,
         ));
     };
+    // database_is_invalid_form (an interrupted DROP DATABASE)
+    if db.datconnlimit == -2 {
+        return c.report(
+            &fatal(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot connect to invalid database \"%s\"",
+                &database,
+            )
+            .hint("Use DROP DATABASE to drop invalid databases.", errors::args![]),
+        );
+    }
     if !db.datallowconn {
         return c.report(&fatal(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
