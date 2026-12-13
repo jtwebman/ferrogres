@@ -169,6 +169,8 @@ struct Modify {
     prepared_rows: usize,
     /// The statement `p_name` is (`fmstate->query` after a rebuild).
     p_query: String,
+    /// The ctid the last row came back with (`tts_tid`).
+    ctid: Option<Datum>,
 }
 
 /// `postgresBeginForeignModify` / `create_foreign_modify`.
@@ -199,6 +201,7 @@ pub(super) fn begin(
         target,
         prepared_rows: 1,
         p_query: at(0).to_string(),
+        ctid: None,
     }))
 }
 
@@ -295,7 +298,9 @@ impl Modify {
             if res.rows.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(make_row(cx, &self.table, &self.retrieved, &res, 0)?.0));
+            let (row, ctid) = make_row(cx, &self.table, &self.retrieved, &res, 0)?;
+            self.ctid = ctid;
+            return Ok(Some(row));
         }
         Ok((res.cmd_tuples() > 0).then(|| row.map(<[_]>::to_vec).unwrap_or_default()))
     }
@@ -304,6 +309,10 @@ impl Modify {
 impl fdw::ForeignModify for Modify {
     fn batch_size(&self) -> usize {
         self.batch
+    }
+
+    fn ctid(&self) -> Option<Datum> {
+        self.ctid.clone()
     }
 
     fn insert(&mut self, cx: &dyn Cx, row: &[Option<Datum>]) -> Result<Option<Vec<Option<Datum>>>> {

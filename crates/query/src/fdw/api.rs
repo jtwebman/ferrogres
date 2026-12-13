@@ -1390,6 +1390,10 @@ impl ForeignModifyState for ExtModify {
         self.0.borrow().batch > 1
     }
 
+    fn ctid(&self) -> Option<types::Datum> {
+        self.0.borrow().m.ctid().map(ext::host::host_datum)
+    }
+
     fn end(&mut self, cx: &ExecCx) -> Result<()> {
         let mut b = self.0.borrow_mut();
         b.flush(cx)?;

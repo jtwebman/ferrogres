@@ -2205,13 +2205,12 @@ fn returning_extras_of(q: &Query) -> Vec<Var> {
 /// target list, the `n` RETURNING columns of the target list again hold
 /// what the executor reads back: the Vars RETURNING reads now (setrefs.c
 /// matches RETURNING against the subplan's output instead).
-fn refresh_returning_extras(q: &mut Query, n: Option<usize>) {
-    let Some(n) = n else { return };
+fn refresh_returning_extras(q: &mut Query, block: Option<(usize, usize)>) {
+    let Some((end, n)) = block else { return };
     let now = returning_extras_of(q);
     if n == 0 && now.is_empty() {
         return;
     }
-    let end = q.target_list.len();
     q.target_list.splice(
         end - n..end,
         now.into_iter().map(|v| TargetEntry {
@@ -2227,18 +2226,29 @@ fn refresh_returning_extras(q: &mut Query, n: Option<usize>) {
     renumber_junk(&mut q.target_list);
 }
 
-/// How many RETURNING columns end `q`'s target list, if they are where
-/// [`refresh_returning_extras`] expects them.
-fn returning_extras_block(q: &Query) -> Option<usize> {
+/// Where the RETURNING columns are in `q`'s target list (the end of
+/// their block, and how many), if they are where
+/// [`refresh_returning_extras`] expects them: at the end, or before the
+/// parents' row-mark tableoids.
+fn returning_extras_block(q: &Query) -> Option<(usize, usize)> {
     let want = returning_extras_of(q);
-    let end = q.target_list.len();
+    let tail = (q.target_list.iter().rev())
+        .take_while(|t| {
+            t.resjunk
+                && t.resname
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("tableoid"))
+                && matches!(&t.expr, Expr::Var(v) if v.varattno == -6)
+        })
+        .count();
+    let end = q.target_list.len() - tail;
     let block = q.target_list.get(end.checked_sub(want.len())?..end)?;
     (block.iter().zip(&want))
         .all(|(t, v)| {
             t.resjunk
                 && matches!(&t.expr, Expr::Var(w) if (w.varno, w.varattno) == (v.varno, v.varattno))
         })
-        .then_some(want.len())
+        .then_some((end, want.len()))
 }
 
 /// Inline the WITH items that are copied in.
@@ -2339,7 +2349,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .for_each(|t| window_funcs(&t.expr, &mut funcs));
         q.has_window_funcs = !funcs.is_empty();
     }
-    wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
@@ -2671,6 +2680,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         let ids = wholerow::var_ids(&rows);
         wholerow::remark(&mut q, &ids);
     }
+    // (after the row marks: their whole rows are computed at the scans too)
+    wholerow::scan_whole_rows(g.cat, &mut q);
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
     // (not into a view with INSTEAD OF triggers: no EvalPlanQual there)
@@ -4809,8 +4820,8 @@ fn foreign_modify_plans(
         let translate = |v: &[i16]| -> Vec<i16> {
             let mut r: Vec<i16> = v
                 .iter()
-                .filter(|&&a| a == 0 || tr(&a) > 0)
-                .map(|a| if *a == 0 { 0 } else { tr(a) })
+                .filter(|&&a| a == 0 || a == -1 || tr(&a) > 0)
+                .map(|a| if *a <= 0 { *a } else { tr(a) })
                 .collect();
             r.sort_unstable();
             r.dedup();
@@ -8723,7 +8734,10 @@ impl Planner<'_, '_> {
                 RteKind::Relation { relid, .. } => {
                     crate::generated::virtual_columns(self.cat, relid).unwrap_or_default()
                 }
-                RteKind::Function { .. } | RteKind::Cte { .. } | RteKind::Subquery(_) => Vec::new(),
+                RteKind::Function { .. }
+                | RteKind::Cte { .. }
+                | RteKind::Subquery(_)
+                | RteKind::Values { .. } => Vec::new(),
                 _ => continue,
             };
             for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
@@ -8855,7 +8869,10 @@ impl Planner<'_, '_> {
         // (a function scan's too: set_function_size_estimates' reltarget)
         let relid = match self.q.rte(rti).kind {
             RteKind::Relation { relid, .. } => relid,
-            RteKind::Function { .. } | RteKind::Cte { .. } | RteKind::Subquery(_) => 0,
+            RteKind::Function { .. }
+            | RteKind::Cte { .. }
+            | RteKind::Subquery(_)
+            | RteKind::Values { .. } => 0,
             _ => return scan,
         };
         // the reltarget: Vars (whole-row ones too) in order of appearance
@@ -11179,11 +11196,9 @@ pub(super) fn foreign_copy_mark(cat: &CatalogSnapshot, relid: Oid, rti: usize) -
     })
 }
 
-fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
-    let rte = q.rte(r);
-    // a function returning a named composite: the row as that type,
-    // stamped with its version now, which EvalPlanQual's scan checks
-    // (execMain.c EvalPlanQualFetchRowMark, ExecStoreHeapTupleDatum)
+/// The named composite type and its table a function entry's row is
+/// (one function returning one, no ORDINALITY, as many columns).
+pub(super) fn function_rowtype(cat: &CatalogSnapshot, rte: &RangeTblEntry) -> Option<(Oid, Oid)> {
     if let RteKind::Function {
         functions,
         ordinality: false,
@@ -11191,11 +11206,20 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
         && let [f] = &functions[..]
         && let t = cat.base_type(f.funcexpr.typ())
         && let Some(relid) = cat.typ(t).map(|t| t.typrelid).filter(|&r| r != 0)
+        && cat.columns(relid).len() == f.colcount
     {
+        return Some((t, relid));
+    }
+    None
+}
+
+fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
+    let rte = q.rte(r);
+    // a function returning a named composite: the row as that type,
+    // stamped with its version now, which EvalPlanQual's scan checks
+    // (execMain.c EvalPlanQualFetchRowMark, ExecStoreHeapTupleDatum)
+    if let Some((t, relid)) = function_rowtype(cat, rte) {
         let cols = cat.columns(relid);
-        if cols.len() != f.colcount {
-            return None;
-        }
         return Some(Expr::Row(RowExpr {
             args: (cols.iter().enumerate())
                 .map(|(i, a)| {

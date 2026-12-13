@@ -2935,7 +2935,7 @@ impl<'c> Mt<'c, '_> {
                     return Ok(None);
                 };
                 lrow = sent;
-                INVALID_TID
+                state.ctid().map_or(INVALID_TID, |d| tid_of(&d))
             } else {
                 let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
                 cx.stat(|s, n| s.count_insert(dt.rel.oid, n, 1));
@@ -3350,6 +3350,7 @@ impl<'c> Mt<'c, '_> {
         let Some(res) = state.exec(cx, operation, ctid.as_ref(), &wrow)? else {
             return Ok(None);
         };
+        let state_tid = state.ctid();
         // matches commands/trigger.c ExecARInsertTriggers (and the UPDATE
         // and DELETE ones): a foreign member of a statement whose table
         // has transition tables
@@ -3368,10 +3369,12 @@ impl<'c> Mt<'c, '_> {
         let _ = (oldrow, &main);
         let res = in_main(t, &res);
         // ExecDelete: the row the wrapper deleted is RETURNING's old row
+        // (store_returning_result: the remote row's ctid)
+        let tid = state_tid.map_or(INVALID_TID, |d| tid_of(&d));
         if self.want_old && operation == CmdType::Delete && old_whole.is_none() {
-            self.old = Some((res.clone(), INVALID_TID, toid));
+            self.old = Some((res.clone(), tid, toid));
         }
-        Ok(Some((res, INVALID_TID, toid)))
+        Ok(Some((res, tid, toid)))
     }
 }
 

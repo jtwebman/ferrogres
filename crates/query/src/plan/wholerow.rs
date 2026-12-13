@@ -71,7 +71,10 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
 // ponytail: single-table levels keep the ROW (the scan computes the final
 // target list there anyway)
 pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
-    if q.command_type != CmdType::Select {
+    if !matches!(
+        q.command_type,
+        CmdType::Select | CmdType::Update | CmdType::Delete
+    ) {
         return;
     }
     let mut rels = BTreeSet::new();
@@ -81,13 +84,17 @@ pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     if rels.len() < 2 {
         return;
     }
-    // (and of the relations computing their whole-row Var at their scan)
+    // (and of the relations computing their whole-row Var at their scan;
+    // not the UPDATE/DELETE target's, read through its row identity)
+    rels.remove(&q.result_relation);
     rels.retain(|&r| match &q.rte(r).kind {
         RteKind::Subquery(sub) => !takes_column(sub),
-        RteKind::Function { .. } => true,
+        RteKind::Function { .. } | RteKind::Values { .. } => true,
         _ => plain_table(q.rte(r)),
     });
+    let extras = super::returning_extras_block(q);
     replace_rows(cat, q, &rels);
+    super::refresh_returning_extras(q, extras);
 }
 
 /// Replace the whole-row ROWs of relations `targets` by their recipes.
@@ -192,7 +199,7 @@ fn replace_rows_in(cat: &catalog::CatalogSnapshot, q: &mut Query, nulls: &BTreeS
         if let Expr::Row(r) = &mut p.expr
             && matches!(
                 q.rtable[p.rti - 1].kind,
-                RteKind::Subquery(_) | RteKind::Function { .. }
+                RteKind::Subquery(_) | RteKind::Function { .. } | RteKind::Values { .. }
             )
         {
             r.wholerow = Syn(p.rti, 0, 0);
@@ -358,7 +365,13 @@ fn recipe(
         RteKind::Subquery(sub) if !takes_column(sub) => {
             Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
         }
-        RteKind::Function { .. } if own(&row) => {
+        RteKind::Function { .. } | RteKind::Values { .. } if own(&row) => {
+            // (a named composite's row as that type: its version stamped,
+            // like the row mark's, ExecEvalWholeRowVar)
+            let mut row = row;
+            if let Some((t, _)) = super::function_rowtype(cat, rte) {
+                row.row_typeid = t;
+            }
             Some(Recipe::Var(placeholder(q, rti, Expr::Row(row))))
         }
         RteKind::Join { aliasvars, .. } if aliasvars.len() != row.args.len() => None,

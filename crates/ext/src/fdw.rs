@@ -916,6 +916,11 @@ pub trait ForeignModify {
     /// none was; an empty row: deleted, the scan's row stands for it.
     fn delete(&mut self, cx: &dyn Cx, junk: &[Option<Datum>])
     -> Result<Option<Vec<Option<Datum>>>>;
+    /// The `ctid` of the row the last insert, update or delete returned
+    /// (`tts_tid`), if the wrapper fetches it (RETURNING ctid).
+    fn ctid(&self) -> Option<Datum> {
+        None
+    }
     /// `EndForeignModify` / `EndForeignInsert`.
     fn end(&mut self, cx: &dyn Cx) -> Result<()>;
 }

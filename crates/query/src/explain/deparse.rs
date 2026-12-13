@@ -1107,6 +1107,30 @@ impl<'a> Ex<'a> {
                     .levels
                     .get(lvl)
                     .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
+                // a subquery's resjunk column (a physical target list's):
+                // its subplan's expression (ruleutils.c get_variable)
+                if let Plan::SubqueryScan {
+                    scanrelid,
+                    child,
+                    level,
+                    ..
+                } = ctx
+                    && *scanrelid == varno
+                    && alias.is_none()
+                    && rte.is_some_and(|r| attno as usize > r.colnames.len())
+                    && let Some(c) = out_col(child, attno as usize - 1, level.unwrap_or(lvl))
+                    && !matches!(&*c.expr, Expr::Row(_))
+                {
+                    let paren = !matches!(&*c.expr, Expr::Var(_));
+                    if paren {
+                        buf.push('(');
+                    }
+                    buf.push_str(&self.deparse(&c.expr, c.ctx, c.lvl, prefix, false));
+                    if paren {
+                        buf.push(')');
+                    }
+                    return;
+                }
                 let refname = match &alias {
                     Some(a) => Some(a.clone()),
                     // (a scan initial pruning removed has no name:
