@@ -1288,7 +1288,9 @@ impl<'f> Estate<'f> {
             enrs: self.enrs.clone(),
         });
         let mode = parse_mode(e.mode);
-        let plan = self.in_stmt(Sql::Expr(id), |s| s.cx.prepare_with(&e.query, mode, names, cursor_options))?;
+        let plan = self.in_stmt(Sql::Expr(id), |s| {
+            s.cx.prepare_with(&e.query, mode, names, cursor_options)
+        })?;
         let params = (plan.types.iter().enumerate())
             .filter(|&(_, &t)| t != 0)
             .map(|(i, &t)| (i, t))

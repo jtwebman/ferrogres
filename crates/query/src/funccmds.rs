@@ -583,7 +583,8 @@ impl<'a, 'b> ExtCx<'a, 'b> {
                 }
             }
             None => {
-                let (p, ids) = HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref(), h.fast)?;
+                let (p, ids) =
+                    HostPlan::prepare(spi, &h.sql, &h.types, h.resolver.as_ref(), h.fast)?;
                 *h.valid_for.borrow_mut() = p.catalog.clone();
                 *h.plan.borrow_mut() = std::rc::Rc::new(p);
                 *h.ids.borrow_mut() = ids;
