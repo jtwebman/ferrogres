@@ -10513,6 +10513,7 @@ impl Builder<'_> {
                 if matches!(
                     jointype,
                     JoinType::Inner
+                        | JoinType::Semi
                         | JoinType::UniqueOuter
                         | JoinType::UniqueInner
                         | JoinType::UniqueInnerPartial
