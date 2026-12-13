@@ -1342,7 +1342,11 @@ fn dml_pullup() {
 /// target list shows its subquery's resjunk columns).
 #[test]
 fn sublink_nested() {
-    difftest_file("sublink_nested.sql", include_str!("sql/sublink_nested.sql"), 15);
+    difftest_file(
+        "sublink_nested.sql",
+        include_str!("sql/sublink_nested.sql"),
+        15,
+    );
 }
 
 /// `sql/view_acl.sql` (P1-118: permission checks through nested, barrier

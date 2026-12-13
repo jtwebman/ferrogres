@@ -4820,8 +4820,8 @@ fn foreign_modify_plans(
         let translate = |v: &[i16]| -> Vec<i16> {
             let mut r: Vec<i16> = v
                 .iter()
-                .filter(|&&a| a == 0 || tr(&a) > 0)
-                .map(|a| if *a == 0 { 0 } else { tr(a) })
+                .filter(|&&a| a == 0 || a == -1 || tr(&a) > 0)
+                .map(|a| if *a <= 0 { *a } else { tr(a) })
                 .collect();
             r.sort_unstable();
             r.dedup();

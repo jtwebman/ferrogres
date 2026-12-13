@@ -174,8 +174,12 @@ fn convert_quals_to(
         join_rtis(&j.rarg, &mut child);
         super::nullable(&j.rarg, &mut cnulled);
         let (available, nulled) = targets[k];
-        let (mut inner, rest) =
-            convert_quals_to(cat, q, j.quals.take(), &[(available, nulled), (&child, &cnulled)]);
+        let (mut inner, rest) = convert_quals_to(
+            cat,
+            q,
+            j.quals.take(),
+            &[(available, nulled), (&child, &cnulled)],
+        );
         j.quals = rest;
         stack(&mut j.rarg, inner.pop().unwrap_or_default());
         joins[k].extend(inner.pop().unwrap_or_default());

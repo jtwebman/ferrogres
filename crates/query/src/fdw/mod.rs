@@ -98,6 +98,11 @@ pub(crate) trait ForeignModifyState {
         ctid: Option<&types::Datum>,
         row: &Row,
     ) -> Result<Option<Row>>;
+    /// The ctid of the row [`Self::exec`] returned last, if the wrapper
+    /// fetched it.
+    fn ctid(&self) -> Option<types::Datum> {
+        None
+    }
     /// `EndForeignModify`.
     fn end(&mut self, cx: &ExecCx) -> Result<()>;
     /// INSERTs go in batches (`ri_BatchSize` > 1).
