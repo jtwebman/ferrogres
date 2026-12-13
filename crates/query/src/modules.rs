@@ -434,6 +434,14 @@ impl std::fmt::Debug for PlannerState {
 /// `planner_setup_hook` of the loaded libraries, for the statement the
 /// session runs.
 pub(crate) fn planner_setup(ctx: &crate::QueryCtx, query_id: i64) -> errors::Result<PlannerState> {
+    let mut st = planner_setup_libs(ctx, query_id)?;
+    if let Some(p) = ctx.session.server_planning.borrow().clone() {
+        st.0.push(("", p));
+    }
+    Ok(st)
+}
+
+fn planner_setup_libs(ctx: &crate::QueryCtx, query_id: i64) -> errors::Result<PlannerState> {
     let hooks = {
         let g = ctx.guc.guc();
         if g.loaded_libraries().is_empty() {

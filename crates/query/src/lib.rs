@@ -339,6 +339,9 @@ pub struct Session {
     pub ext_shared: ExtShared,
     /// Planning a statement for EXPLAIN (the planner hooks' `es`).
     pub(crate) planning_explain: Cell<bool>,
+    /// A planner hook of the server's own, after the libraries' (a logical
+    /// replication apply worker's choice of index per target table).
+    pub server_planning: RefCell<Option<std::rc::Rc<dyn ext::hooks::Planning>>>,
     /// The top-level statement's query identifier (0: none;
     /// `pgstat_report_query_id`, pg_stat_activity.query_id).
     pub query_id: Cell<i64>,
