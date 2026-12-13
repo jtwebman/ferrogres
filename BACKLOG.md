@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-31f + P1-398 (whole-row leftovers), P8-17a (contrib pg_walinspect, pgrowlocks, pg_freespacemap, tcn). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
+- In flight: P9-31f + P1-398 (whole-row leftovers), P8-17b (contrib auth_delay, pg_logicalinspect, basic_archive, uuid-ossp). tests/tap-passlist.txt is stale (2026-12-11): refresh with a full tap.sh --save before picking TAP tasks.
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -3928,7 +3928,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - done when: contrib pg_stat_statements regress (temp-config, via P0-13) passes; EXPLAIN VERBOSE query ids = stock.
 
 ### P8-17 missing contrib modules: pg_walinspect, pgrowlocks, pg_freespacemap, tcn, auth_delay, pg_logicalinspect, basic_archive, uuid-ossp
-- status: doing (p8-17a: pg_walinspect, pgrowlocks, pg_freespacemap, tcn)
+- status: doing (p8-17b: auth_delay, pg_logicalinspect, basic_archive, uuid-ossp; p8-17a merged: pg_walinspect, pgrowlocks, pg_freespacemap, tcn on the public ext API (Storage::recorded_free_space, wal_records/wal_identify/wal_rm_name, heap_tuple_locked, multixact_members, backend_xid_pid; storage rmgrdesc.rs); contrib 195/195, isolation contrib/pgrowlocks + contrib/tcn 1/1 (ISOLATION_MODULE=contrib/<m>); stock test contrib_inspect_modules. Gaps: pg_walinspect description only for Heap INSERT and XLOG NEXTOID; pgrowlocks has no -1 for pre-9.3 multis)
 - deps: P0-13
 - owns: crates/contrib, crates/ext
 - do: (2026-12-10 audit) not in crates/contrib, no task (stock installs all but basic_archive). uuid-ossp isn't in our stock build (no uuid lib) but uuid_generate_v4() is very widely used: build stock with --with-uuid=e2fs or compare against its expected file. All on the public ext API.
@@ -4359,6 +4359,13 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P9-43: binary_upgrade_check_logical_slot_pending_wal (and slot creation on the new cluster) not implemented; TAP pg_upgrade/003_logical_slots not tried.
 - done when: TAP pg_upgrade/003 passes.
 
+### P2-81 WAL records differ from stock's (pg_walinspect / pg_waldump visible)
+- status: todo
+- deps: none
+- owns: crates/storage (xlog record choice), crates/query (catalog in-place updates)
+- do: from P8-17a: (1) stock logs Heap INPLACE for in-place catalog updates (heap_inplace_update: pg_class relhasindex/relpages/stats, pg_database datfrozenxid ...) where we log INSERT; (2) stock logs a full-page image on a first catalog-page touch after a checkpoint where we don't (check FPI rules: full_page_writes, page LSN vs RedoRecPtr). (3) rmgrdesc descriptions beyond Heap INSERT / XLOG NEXTOID. RM_COMMIT_TS_ID was 5 (= Tablespace) until 2026-12-13, now 18 like upstream.
+- done when: pg_walinspect output for a scripted workload (CREATE TABLE, INSERT, VACUUM, checkpoint) matches stock record-for-record (LSNs masked); TAP pg_waldump counts recorded.
+
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
 - deps: P9-2, P9-3
@@ -4390,6 +4397,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P8-17a: contrib pg_walinspect, pgrowlocks, pg_freespacemap, tcn; contrib 195/195. RM_COMMIT_TS_ID fixed 5 -> 18 (5 is Tablespace).
 - 2026-12-13 P9-47: logical slots survive pg_upgrade; TAP pg_upgrade/003 20/20.
 - 2026-12-13 P9-45: shared catalogs in the cluster encoding; no panic on long high-bit names; TAP pg_dump/010 13/13.
 - 2026-12-13 P9-46: pgbench TAP 001 474/474.
