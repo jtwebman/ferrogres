@@ -81,7 +81,10 @@ pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     for n in &q.jointree.fromlist {
         super::rels_of(n, &mut rels);
     }
-    if rels.len() < 2 {
+    // (a grouped level's scan computes the grouping input, not the final
+    // target list)
+    let grouped = q.has_aggs || !q.group_clause.is_empty() || !q.grouping_sets.is_empty();
+    if rels.len() < 2 && !grouped {
         return;
     }
     // (and of the relations computing their whole-row Var at their scan;

@@ -635,6 +635,31 @@ impl<'a> Ex<'a> {
         {
             // a PlaceHolderVar the members' scans compute: its expression
             return Def::Expr(c);
+        } else if attno >= PHV_ATTNO
+            && let Some(rel) = (self.p.levels.get(lvl))
+                .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
+                .and_then(|r| self.cat.rel(r.relid))
+                .filter(|r| r.relkind == b'p')
+            && find(ctx, &|p| {
+                matches!(p, Plan::Project { tlist, layout, .. }
+                    if layout.iter().zip(tlist).any(|(&(_, a), e)| a == attno
+                        && matches!(e, Expr::Row(r)
+                            if r.row_typeid == rel.reltype && r.table_whole_row().is_some())))
+            })
+            .is_some()
+        {
+            // the parent's whole-row Var the partitions' groupings read
+            // (a Finalize Agg's input): converted to its row type
+            return Def::Expr(Col {
+                expr: Cow::Owned(Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
+                    arg: crate::analyze::var(varno, 0, 0, -1, 0),
+                    resulttype: rel.reltype,
+                    convertformat: CoercionForm::ExplicitCast,
+                    location: Loc(-1),
+                }))),
+                ctx,
+                lvl,
+            });
         }
         Def::Rte(lvl, varno)
     }
@@ -669,6 +694,19 @@ impl<'a> Ex<'a> {
 
     /// A child's output column as an upper node's tlist refers to it
     /// (parenthesized unless it is a plain column).
+    /// Whole row `r` (of Var `v`) is a child's whole-row Var converted to
+    /// its parent's type (stock: ConvertRowtypeExpr over the Var of the
+    /// child's type).
+    fn converted_row(&self, r: &RowExpr, v: &Var, ctx: &'a Plan, lvl: usize) -> bool {
+        match self.resolve(v.varno, 0, ctx, lvl) {
+            Def::Rte(l, vn) => (self.p.levels.get(l))
+                .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
+                .and_then(|e| self.cat.rel(e.relid))
+                .is_some_and(|c| c.reltype != r.row_typeid),
+            _ => false,
+        }
+    }
+
     pub(super) fn deparse_ref(&self, c: &Col<'a>, prefix: bool, showimplicit: bool) -> String {
         let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, showimplicit);
         let paren = match &*c.expr {
@@ -678,8 +716,11 @@ impl<'a> Ex<'a> {
                 Def::Expr(k) => self.phv_const(c.lvl, c.ctx, &k),
                 _ => false,
             },
-            // a whole-row Var computed at the scan (plan::wholerow)
-            Expr::Row(r) => self.whole_row_var(r, c.ctx, c.lvl).is_none(),
+            // a whole-row Var computed at the scan (plan::wholerow); a
+            // child's converted one is stock's ConvertRowtypeExpr
+            Expr::Row(r) => self
+                .whole_row_var(r, c.ctx, c.lvl)
+                .is_none_or(|v| self.converted_row(r, &v, c.ctx, c.lvl)),
             _ => true,
         };
         if paren { format!("({s})") } else { s }
@@ -1792,18 +1833,8 @@ impl<'a> Ex<'a> {
             }
             // `t.*` (the analyzer makes a whole-row Var a typed ROW of its columns)
             Expr::Row(r) if let Some(v) = self.whole_row_var(r, ctx, lvl) => {
-                // a child's whole-row Var converted to the parent's type
-                // (stock: ConvertRowtypeExpr over the Var of the child's
-                // type, implicit: shown as a cast only where showimplicit)
-                let child = showimplicit
-                    && match self.resolve(v.varno, 0, ctx, lvl) {
-                        Def::Rte(l, vn) => (self.p.levels.get(l))
-                            .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
-                            .and_then(|e| self.cat.rel(e.relid))
-                            .map(|c| c.reltype)
-                            .is_some_and(|t| t != r.row_typeid),
-                        _ => false,
-                    };
+                // (implicit: shown as a cast only where showimplicit)
+                let child = showimplicit && self.converted_row(r, &v, ctx, lvl);
                 if child {
                     buf.push('(');
                 }

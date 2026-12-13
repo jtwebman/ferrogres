@@ -93,3 +93,24 @@ reset enable_hashagg;
 reset enable_partitionwise_aggregate;
 drop table apt;
 drop table ap;
+-- P1-397: a whole-row reference under grouping is computed at the scan;
+-- partitionwise, each partition's scan returns its converted whole row
+create table wra (a int, b int, c text) partition by range (a);
+create table wra1 partition of wra for values from (0) to (10);
+create table wra2 (c text, b int, a int);
+alter table wra attach partition wra2 for values from (10) to (20);
+insert into wra select i % 20, i % 50, 'x' from generate_series(1, 3000) i;
+create table wrp (a int, b int, c text);
+insert into wrp select i % 20, i % 50, 'x' from generate_series(1, 300) i;
+analyze wra, wrp;
+explain (verbose, costs off) select a, count(t1) from wrp t1 group by a;
+explain (verbose, costs off) select a, count(t1) from wra t1 group by a;
+set enable_partitionwise_aggregate = true;
+explain (verbose, costs off) select a, count(t1) from wra t1 group by a;
+explain (verbose, costs off) select b, count(t1) from wra t1 group by b;
+explain (verbose, costs off)
+select a, count(t1), count(t1::text) from wra t1 where t1 is not null group by a;
+select a, count(t1), max(t1::text) from wra t1 group by a order by a limit 3;
+select b, count(t1), max(t1::text) from wra t1 group by b order by b limit 3;
+reset enable_partitionwise_aggregate;
+drop table wra, wrp;

@@ -139,3 +139,21 @@ select count(*), count(t2.b) from fprt1 t1 left join fprt2 t2 on t1.a = t2.b and
 select count(*) from fprt1 t1 left join fprt2 t2 on t1.a = t2.b where t2.b is null and t1.a < 20;
 select count(*), count(t1.a), count(t2.b) from fprt1 t1 full join fprt2 t2 on t1.a = t2.b and t2.b < 10;
 reset enable_partitionwise_join;
+-- P1-397: partitionwise aggregation over a whole-row reference: each
+-- partition's scan returns its converted whole row
+create table wpa (a int, b int, c text) partition by range (a);
+create table wpa_p1 (like wpa);
+create table wpa_p2 (like wpa);
+insert into wpa_p1 select i % 10, i % 50, 'x' from generate_series(1, 300) i;
+insert into wpa_p2 select i % 10 + 10, i % 50, 'y' from generate_series(1, 300) i;
+create foreign table fwpa_p1 partition of wpa for values from (0) to (10) server loopback options (table_name 'wpa_p1');
+create foreign table fwpa_p2 partition of wpa for values from (10) to (20) server loopback options (table_name 'wpa_p2');
+analyze wpa;
+set enable_partitionwise_aggregate = true;
+explain (verbose, costs off)
+select a, count(t1) from wpa t1 group by a having avg(b) < 22 order by 1;
+select a, count(t1) from wpa t1 group by a having avg(b) < 22 order by 1;
+explain (verbose, costs off)
+select b, count(t1), max(t1::text) from wpa t1 group by b order by 1 limit 3;
+select b, count(t1), max(t1::text) from wpa t1 group by b order by 1 limit 3;
+reset enable_partitionwise_aggregate;
