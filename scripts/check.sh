@@ -37,6 +37,7 @@ for a in "$@"; do
     scripts/ferro-regress.sh --check
     scripts/contrib-regress.sh --check
     scripts/modules-regress.sh --check
+    scripts/ecpg-regress.sh --check
   fi
   [ "$a" = --isolation ] && scripts/isolation.sh --check
 done
