@@ -4324,11 +4324,18 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: synchronous_commit=off shows stock's durability window in a crash test (only the last wal_writer_delay of commits may be lost, never corruption); wal_compression=lz4/zstd/pglz produce FPIs stock can read.
 
 ### P9-44 pg_dump TAP: 002_pg_dump, test_pg_dump, 001_basic
-- status: doing (p9-44)
+- status: doing (p9-44; branch done, for the lead to merge: COMMENT ON POLICY; FATAL "cannot connect to invalid database"; GRANT/REVOKE ON PARAMETER (pg_parameter_acl rows via catalog/parameter_acl.rs, has_parameter_privilege reads them; SET/ALTER SYSTEM still superuser-only, guc/lib.rs ponytail); ALTER ... [NO] DEPENDS ON EXTENSION; extension initial privileges in pg_init_privs (catalog/init_privs.rs: GRANTs in scripts, ALTER EXTENSION ADD/DROP, DeleteInitPrivs on drop, shdepend 'i'); access methods made by a script are members; tap.sh copies the server next to the `postgres` wrapper so it finds the install's share dir (test modules' extensions). TAP: 002_pg_dump 0/1 -> 13169/13169, test_pg_dump 0/1 -> 1044/1044, 001_basic 101/101 (was already), other pg_dump files all pass but 010_dump_connstr 10/13 (-> P9-45). Stock test pg_dump_privs_ext.)
 - deps: none
 - owns: whatever the failures point at (catalog functions pg_get_*def, query); scripts untouched
 - do: stock passes 26507/26511 TAP tests; our tests/tap-passlist.txt (stale, 7907) has 117 pg_dump and 0 test_pg_dump entries vs ~13.5k + ~1k in stock. Stock's pg_dump binary runs against our server, so failures are catalog queries / ruleutils output / COPY / dump-restore round trips. Group failures by first error, fix the biggest groups.
 - done when: pg_dump/002_pg_dump and modules test_pg_dump pass counts rise substantially; tap.sh numbers recorded here.
+
+### P9-45 non-UTF8 role/database names in shared catalogs (TAP pg_dump/010 3 left)
+- status: todo
+- deps: none
+- owns: crates/storage/src/dbenc.rs, crates/server/src/session.rs (startup), crates/catalog
+- do: from P9-44: in a LATIN1 database `CREATE ROLE "regress_<chars 150..202>"` panics (assertion "wrong length for column rolname", left 114 right 64): the lexer truncates the identifier at 63 LATIN1 bytes, but shared catalogs keep UTF8 (P1-346b), so the name column overflows. Stock stores the database-encoding bytes. Fix the truncation/storage of names going into shared catalogs (pg_authid, pg_database, pg_tablespace...) from non-UTF8 databases, then decode the startup packet's user/database names (raw client bytes; today from_utf8_lossy) in the encoding of the database they name (a prototype did that: find the pg_database row whose name decodes equal, use its encoding for both).
+- done when: TAP pg_dump/010_dump_connstr 13/13.
 
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
