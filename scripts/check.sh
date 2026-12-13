@@ -26,7 +26,11 @@ for a in "$@"; do
 done
 scripts/qfuzz.sh "$qfuzz_seeds" "$qfuzz_count" || { echo "check: qfuzz mismatch, repros in build/qfuzz/" >&2; exit 1; }
 for a in "$@"; do
-  [ "$a" = --regress ] && scripts/ferro-regress.sh --check
+  if [ "$a" = --regress ]; then
+    scripts/ferro-regress.sh --check
+    scripts/contrib-regress.sh --check
+    scripts/modules-regress.sh --check
+  fi
   [ "$a" = --isolation ] && scripts/isolation.sh --check
 done
 echo "check: ok"

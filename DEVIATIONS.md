@@ -461,3 +461,22 @@ again under the longer name it was created with. Text inside arrays in
 shared catalogs (pg_db_role_setting.setconfig) stays UTF8.
 
 No expected-file overrides.
+
+## src/test/modules: C-internals-only modules are not run
+
+`scripts/modules-regress.sh` runs the src/test/modules pg_regress tests that need only SQL
+(commit_ts, test_extensions, test_pg_dump, unsafe_tests). These test C code or the C extension
+API (a `.so` loaded into the backend), which a Rust server cannot load; the list is
+`SUITE_SKIP` in that script. No expected-file overrides.
+
+- test_binaryheap, test_bitmapset, test_bloomfilter, test_ginpostinglist, test_integerset,
+  test_lfind, test_radixtree, test_rbtree, test_tidstore, test_dsa: SQL wrappers around
+  PostgreSQL's C data structure libraries (lib/, nodes/, access/), which we do not have.
+- test_regex, test_predtest, test_saslprep: wrappers around C internals (regex engine
+  structures, predtest.c, SASLprep in common/) with their own Rust implementations tested elsewhere.
+- test_resowner, test_shm_mq, test_dsm_registry, test_lwlock_tranches, test_slru: shared memory,
+  ResourceOwner and LWLock C APIs, which we have no equivalent of.
+- test_copy_callbacks, test_custom_types, test_ddl_deparse, test_parser, test_oat_hooks,
+  test_rls_hooks, dummy_index_am, dummy_seclabel, plsample, spgist_name_ops: C hooks, index AM,
+  opclass, PL handler and parser callbacks (extension-API C code).
+- test_cplusplusext: checks that C++ extensions compile.

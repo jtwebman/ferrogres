@@ -90,11 +90,18 @@ Answered:
 - do: SF1 load and the 22 queries on stock, timings recorded.
 
 ### P0-13 test blind spots: stock tests fail (not skip) under CI=1; NO_INSTALLCHECK contrib, contrib isolation, src/test/modules + ecpg runners
-- status: todo
+- status: doing (p0-13b)
 - deps: none
 - owns: scripts/, crates/server/tests/stock.rs (skip logic)
-- do: (audit 2026-12-13: contrib NO_INSTALLCHECK modules via TEMPCONF in scripts/contrib-regress.sh, contrib isolation (tcn, pgrowlocks, pg_logicalinspect) and ISOLATION_MODULE=injection_points already done) left: stock tests still print "skipping" and pass when stock binaries are missing (stock.rs:387 etc.): make them fail when CI=1 / FERRO_STRICT=1 and have check.sh set it; a regress runner for the rest of src/test/modules (62 modules) and ecpg, with a DEVIATIONS list of C-internals-only modules (test_bitmapset, test_radixtree, ...).
-- done when: check.sh reports pass counts for each new suite; baselines saved; a missing stock binary fails check.sh.
+- do: part b landed (2026-12-13): `bindir()` in server/guc stock tests panics under FERRO_STRICT=1 / CI=1 (check.sh exports it); scripts/modules-regress.sh (via contrib-regress.sh with SUITE=modules) + tests/modules-passcount.txt; check.sh --regress now runs contrib and modules `--check`; DEVIATIONS.md lists the C-internals-only modules. Left: P0-13c.
+- done when: see P0-13c.
+
+### P0-13c ecpg runner; strict mode for the crates/types diff tests; fix modules failures
+- status: todo
+- deps: P0-13
+- owns: scripts/
+- do: (1) ecpg: meson test `ecpg/ecpg` (`upstream/src/interfaces/ecpg/test`) needs the stock ecpg preprocessor + compiled programs linked against libpq, run via pg_regress_ecpg against our server; write scripts/ecpg-regress.sh like contrib-regress.sh, baseline tests/ecpg-passcount.txt, call from check.sh --regress. (2) crates/types/tests/*_diff.rs skip with "stock server not running on port 54320": make them fail under FERRO_STRICT (check.sh must then start scripts/stock-server.sh). (3) modules baseline is 2/8: unsafe_tests (public role reserved msg, ALTER DATABASE SET in plpgsql, rules on system catalogs), test_extensions (CASCADE notice for cyclic, old_table1 type, error CONTEXT/QUERY for extension scripts, pg_temp schema in extension script), test_pg_dump (pg_init_privs content).
+- done when: check.sh reports an ecpg count; types diff tests fail when stock is missing.
 
 ## Phase 1 — Thin slice
 
