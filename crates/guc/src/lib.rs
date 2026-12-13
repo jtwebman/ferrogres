@@ -1664,8 +1664,8 @@ impl Guc {
     }
 
     /// The backend-start part of `InitPostgres` (InitializeSessionUserId,
-    /// process_startup_options, CheckMyDatabase): the database encoding,
-    /// who we are, then the startup packet's options. Errors should be
+    /// process_startup_options, CheckMyDatabase): the startup packet's
+    /// options, the database encoding, then who we are. Errors should be
     /// reported to the client as FATAL.
     ///
     /// ponytail: pg_db_role_setting (ALTER ROLE/DATABASE SET) needs the
@@ -1678,8 +1678,14 @@ impl Guc {
         db_encoding: &str,
     ) -> Result<(), PgError> {
         self.backend = true;
-        // first: GUC_IS_NAME values (the user name too) are truncated at 63
-        // bytes of the database encoding (P9-45)
+        let ctx = if superuser {
+            Context::SuBackend
+        } else {
+            Context::Backend
+        };
+        for (k, v) in options {
+            self.set(k, Some(v), ctx, Source::Client, Action::Set)?;
+        }
         self.set(
             "server_encoding",
             Some(db_encoding),
@@ -1687,6 +1693,9 @@ impl Guc {
             Source::DynamicDefault,
             Action::Set,
         )?;
+        // after the encoding (P9-45: GUC_IS_NAME values are truncated at 63
+        // bytes of it) and the options (whose client_encoding is checked
+        // below, once the encoding is known); Override wins over them
         self.set(
             "session_authorization",
             Some(user),
@@ -1702,14 +1711,6 @@ impl Guc {
             Source::DynamicDefault,
             Action::Set,
         )?;
-        let ctx = if superuser {
-            Context::SuBackend
-        } else {
-            Context::Backend
-        };
-        for (k, v) in options {
-            self.set(k, Some(v), ctx, Source::Client, Action::Set)?;
-        }
         self.set(
             "client_encoding",
             Some(db_encoding),
