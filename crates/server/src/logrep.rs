@@ -1399,7 +1399,6 @@ impl Apply<'_> {
             self.with_xact(|cat, x| {
                 x.set_origin((origin, pos, 0));
                 // the tablesync origin, if its worker left it
-                x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false)?;
                 let oname = format!("pg_{subid}_{relid}");
                 query::exec::originfuncs::drop_by_name(cat, x, &oname, true)?;
                 let n = cat.sub_rel_set(x, subid, relid, b'r', Some(lsn as i64))?;
@@ -1661,9 +1660,26 @@ impl Apply<'_> {
             return Ok(CopySeq::Mismatch);
         }
         // copy_sequence: the subscription's lock keeps a REFRESH from
-        // removing the sequence until this commits
+        // removing the sequence until this commits; the REFRESH SEQUENCES
+        // holding it stops this worker (its SIGTERM)
         let subid = self.sub.oid;
-        x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false)?;
+        let (c, pid, flags) = (self.shared.cluster(), self.pid, self.sess.flags.clone());
+        let stop = move || flags.terminate.load(Ordering::SeqCst) || c.repworkers.should_stop(pid);
+        x.set_lock_wait(storage::lmgr::LockWait {
+            cancel: Some(Rc::new(stop.clone())),
+            ..Default::default()
+        });
+        if let Err(e) = x.lock_object(0, catalog::PG_SUBSCRIPTION, subid, ACCESS_SHARE, false) {
+            return Err(match stop() {
+                true => PgError::new(
+                    errors::Severity::Fatal,
+                    sqlstate::ADMIN_SHUTDOWN,
+                    "terminating logical replication worker due to administrator command",
+                    vec![],
+                ),
+                false => e,
+            });
+        }
         if !(self.catalog()?.rows.subscription_rel.iter())
             .any(|r| r.srsubid == subid && r.srrelid == s.relid)
         {

@@ -2075,6 +2075,8 @@ fn copy_from(
     let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
         unreachable!()
     };
+    // matches src/backend/commands/copy.c DoCopy: table_openrv(RowExclusiveLock)
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ROW_EXCLUSIVE)?;
     let rel = cat.rel(relid).unwrap();
     use crate::trigger::{BEFORE, INSERT, INSTEAD, ROW};
     let ins = ROW | INSTEAD | INSERT;

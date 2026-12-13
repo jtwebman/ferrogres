@@ -14459,6 +14459,103 @@ fn logical_replication_refresh_while_busy() {
     poll_until(&s, "select count(*) from b", "2\n");
 }
 
+/// P9-40b: a table's tablesync worker is held in its COPY while the
+/// publisher changes the table and the apply worker streams past those
+/// changes; the worker then catches up from its own slot to where the apply
+/// worker is (SYNCWAIT -> CATCHUP -> SYNCDONE), its slot goes, and the
+/// sequences of a FOR ALL SEQUENCES publication get the publisher's values.
+#[test]
+fn logical_replication_tablesync_catchup() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (p, mut s) = logical_pair(&bin, false, false);
+    // the subscriber again, its log kept
+    stop(&bin, &mut s);
+    let _ = std::fs::remove_file(s.socket());
+    s.child = Some(spawn_ours(&s));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for sv in [&p, &s] {
+        sv.psql(&[
+            "-c",
+            "create table a (x int primary key)",
+            "-c",
+            "create table b (x int primary key)",
+            "-c",
+            "create sequence q",
+        ]);
+    }
+    p.psql(&[
+        "-c",
+        "insert into b select generate_series(1, 10)",
+        "-c",
+        "select setval('q', 42)",
+        "-c",
+        "create publication p for table a, b",
+        "-c",
+        "create publication ps for all sequences",
+    ]);
+    let holder = psql_bg(&s, &["-c", "begin; lock table b; select pg_sleep(600)"]);
+    poll_until(
+        &s,
+        "select count(*) from pg_stat_activity where query like '%pg_sleep(600)%' and pid <> pg_backend_pid()",
+        "1\n",
+    );
+    s.psql(&[
+        "-c",
+        &format!(
+            "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p, ps",
+            p.dir.display(),
+            p.port
+        ),
+    ]);
+    // b's copy waits for the lock (its slot is made), a is READY
+    poll_until(
+        &s,
+        "select count(*) from pg_locks where relation = 'b'::regclass and not granted",
+        "1\n",
+    );
+    poll_until(
+        &s,
+        "select srsubstate from pg_subscription_rel where srrelid = 'a'::regclass",
+        "r\n",
+    );
+    p.psql(&[
+        "-c",
+        "begin; insert into b select generate_series(11, 20); insert into a values (1); commit",
+    ]);
+    poll_until(&s, "select count(*) from a", "1\n");
+    s.psql(&["-At", "-c", "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(600)%' and pid <> pg_backend_pid()"]);
+    let _ = holder.join();
+    poll_until(
+        &s,
+        "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+        "0\n",
+    );
+    poll_until(&s, "select count(*), sum(x) from b", "20|210\n");
+    assert_eq!(
+        s.psql(&["-At", "-c", "select last_value, is_called from q"]),
+        "42|t\n"
+    );
+    p.psql(&["-c", "insert into b values (21)"]);
+    poll_until(&s, "select count(*) from b", "21\n");
+    assert_eq!(
+        p.psql(&[
+            "-At",
+            "-c",
+            "select count(*) from pg_replication_slots where slot_name like 'pg\\_%\\_sync\\_%'"
+        ]),
+        "0\n"
+    );
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+    assert!(!log.contains("duplicate key"), "{log}");
+}
+
 /// P9-38: an insert that hits a local row is an insert_exists conflict
 /// whose CONTEXT names the remote transaction's finish LSN; with
 /// disable_on_error the subscription is disabled, and SKIP (lsn = that)
