@@ -408,7 +408,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         });
         // (planner hooks: planned for this EXPLAIN)
         ctx.session.planning_explain.set(true);
+        let fast = matches!(&*stmt.query, parser::ast::Stmt::DeclareCursor(d)
+            if d.options & parser::ast::CURSOR_OPT_FAST_PLAN != 0);
+        ctx.session.planning_cursor.set(fast);
         let p = crate::prepare_full(sql, &raw, ctx, false, pp.as_ref(), None, Some(&hooks));
+        ctx.session.planning_cursor.set(false);
         ctx.session.planning_explain.set(false);
         let mut p = p?;
         if scroll && !crate::portalcmds::supports_backward(&p.plan.plan) {

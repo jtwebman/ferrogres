@@ -1264,6 +1264,12 @@ impl<'f> Estate<'f> {
     /// or a parameter's type changed (the host plans it again when the
     /// catalogs it used change).
     fn plan(&mut self, id: ExprId) -> Result<Rc<CachedPlan>> {
+        self.plan_opts(id, 0)
+    }
+
+    /// [`Self::plan`] with `cursor_options` (`exec_prepare_plan`'s: a
+    /// cursor's query is planned with `CURSOR_OPT_FAST_PLAN`).
+    fn plan_opts(&mut self, id: ExprId, cursor_options: i32) -> Result<Rc<CachedPlan>> {
         let func = self.func;
         let e = &func.exprs[id];
         let cached = e.plan.borrow().clone();
@@ -1282,7 +1288,9 @@ impl<'f> Estate<'f> {
             enrs: self.enrs.clone(),
         });
         let mode = parse_mode(e.mode);
-        let plan = self.in_stmt(Sql::Expr(id), |s| s.cx.prepare_with(&e.query, mode, names))?;
+        let plan = self.in_stmt(Sql::Expr(id), |s| {
+            s.cx.prepare_with(&e.query, mode, names, cursor_options)
+        })?;
         let params = (plan.types.iter().enumerate())
             .filter(|&(_, &t)| t != 0)
             .map(|(i, &t)| (i, t))
@@ -2926,7 +2934,7 @@ impl<'f> Estate<'f> {
         };
         let c = self.open_cursor_query(
             name.as_deref(),
-            scroll,
+            (scroll, opts),
             query,
             dynquery,
             params,
@@ -2951,7 +2959,7 @@ impl<'f> Estate<'f> {
     fn open_cursor_query(
         &mut self,
         name: Option<&str>,
-        scroll: Option<bool>,
+        (scroll, opts): (Option<bool>, i32),
         query: Option<ExprId>,
         dynquery: Option<ExprId>,
         params: &[ExprId],
@@ -2963,7 +2971,9 @@ impl<'f> Estate<'f> {
         } else if let Some(d) = dynquery {
             // exec_dynquery_with_params + SPI_cursor_parse_open
             let (sql, vals, types) = self.dyn_query(d, params)?;
-            let plan = self.in_stmt(Sql::Text(sql.clone()), |s| s.cx.prepare(&sql, &types))?;
+            let plan = self.in_stmt(Sql::Text(sql.clone()), |s| {
+                s.cx.prepare_cursor(&sql, &types, opts)
+            })?;
             return self.in_stmt(Sql::Text(sql), |s| {
                 (s.cx).cursor_open(&plan, Params::Values(&vals), s.read_only, name, scroll)
             });
@@ -2980,7 +2990,7 @@ impl<'f> Estate<'f> {
         } else {
             unreachable!("OPEN without a query")
         };
-        let p = self.plan(q)?;
+        let p = self.plan_opts(q, opts)?;
         self.in_stmt(Sql::Expr(q), |s| {
             let fetch = |i| s.fetch_param(i);
             (s.cx).cursor_open(&p.plan, Params::Fetch(&fetch), s.read_only, name, scroll)

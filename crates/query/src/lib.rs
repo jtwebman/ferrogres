@@ -342,6 +342,9 @@ pub struct Session {
     /// A planner hook of the server's own, after the libraries' (a logical
     /// replication apply worker's choice of index per target table).
     pub server_planning: RefCell<Option<std::rc::Rc<dyn ext::hooks::Planning>>>,
+    /// Planning a cursor's query (`CURSOR_OPT_FAST_PLAN`: for
+    /// `cursor_tuple_fraction` of its rows).
+    pub(crate) planning_cursor: Cell<bool>,
     /// The top-level statement's query identifier (0: none;
     /// `pgstat_report_query_id`, pg_stat_activity.query_id).
     pub query_id: Cell<i64>,
@@ -1290,6 +1293,11 @@ pub(crate) fn prepare_full(
         lockcmds::lock_query(ctx, q, None)?;
     }
     let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
+    // (taken: statements planned while this one is, by functions it
+    // calls, are not cursors)
+    if ctx.session.planning_cursor.take() {
+        env.fast_plan(&ctx.guc.guc());
+    }
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     env.spc_costs = ctx.catalog.tablespace_page_costs(ctx.xact)?;

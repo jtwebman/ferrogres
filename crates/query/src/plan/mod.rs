@@ -706,7 +706,10 @@ fn plan_inner<'a>(
         level_subs: Vec::new(),
         run_conds: Vec::new(),
         exists: false,
-        limit_hint: None,
+        // (a cursor's fraction, as a LIMIT of that fraction of the rows)
+        limit_hint: env
+            .filter(|e| e.tuple_fraction > 0.0)
+            .map(|e| (None, Some(Some(e.tuple_fraction)))),
         sort_by_group: false,
         sorted_by: Vec::new(),
         parallel_ok: parallel::mode_ok(cat, env, q),

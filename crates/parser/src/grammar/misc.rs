@@ -8,9 +8,6 @@ use super::common::{defelem, str_node};
 use super::*;
 use errors::sqlstate;
 
-/// CURSOR_OPT_FAST_PLAN (always added by DECLARE).
-const CURSOR_OPT_FAST_PLAN: i32 = 0x0100;
-
 impl Parser<'_, '_> {
     /// CopyStmt
     pub(crate) fn copy_stmt(&mut self) -> Result<Stmt> {
