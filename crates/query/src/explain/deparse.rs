@@ -702,7 +702,17 @@ impl<'a> Ex<'a> {
             Def::Rte(l, vn) => (self.p.levels.get(l))
                 .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
                 .and_then(|e| self.cat.rel(e.relid))
-                .is_some_and(|c| c.reltype != r.row_typeid),
+                .is_some_and(|c| {
+                    c.reltype != r.row_typeid
+                        // a partitioned parent's row its partitions'
+                        // scans compute (the members' projection)
+                        || (c.relkind == b'p'
+                            && find(ctx, &|p| {
+                                matches!(p, Plan::Append { apprelid, children, .. }
+                                    if *apprelid == vn && !children.is_empty())
+                            })
+                            .is_some())
+                }),
             _ => false,
         }
     }

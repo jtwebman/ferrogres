@@ -1340,6 +1340,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 },
                 Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
                     // pg_column_size of anything but a column is its in-memory size
+                    // ponytail: a value from a slot counts as stored (short
+                    // header); stock packs it only once a node stored the tuple
+                    // (Sort, Material, Hash), not through a scan's projection
                     f: match (cat.proc(f.funcid), args.first()) {
                         (Some(p), Some(a))
                             if p.prosrc == "pg_column_size" && !matches!(a, ExprState::Slot(_)) =>

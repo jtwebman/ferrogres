@@ -94,6 +94,15 @@ create table wpc () inherits (wp);
 insert into wp values (1, 'dropped', 1);
 insert into wpc values (2, 'dropped2', 2);
 alter table wp drop column d;
-select id, pg_column_size(wp) from wp order by id;
+-- (sorted: the sort stores the rows, short varlena headers in both)
+select pg_column_size(x) from (select wp as x from wp order by id offset 0) s;
+explain (verbose, costs off) select id, pg_column_size(wp) from wp order by id;
 select id, pg_column_size(wpc) from wpc order by id;
+create table wqp (id int, d text, a int);
+create table wqc (x int, id int, d text, a int);
+alter table wqc inherit wqp;
+insert into wqc values (0, 2, 'dropped2', 2);
+alter table wqp drop column d;
+select pg_column_size(x), x from (select wqp as x from wqp order by id offset 0) s;
+drop table wqp cascade;
 drop table wo, wp cascade;

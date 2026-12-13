@@ -1497,6 +1497,15 @@ fn replace_correlation(g: &mut Glob, e: &mut Expr) {
             *e = g.param_for(up, Expr::Var(v));
             return;
         }
+        // an outer table's whole row is one Param (stock's whole-row Var),
+        // so the outer scan's dropped columns' values are in it
+        Expr::Row(r) if r.table_whole_row().is_some_and(|v| v.varlevelsup > 0) => {
+            let up = r.table_whole_row().unwrap().varlevelsup;
+            let mut r = e.clone();
+            adjust_levels(&mut r, -(up as i32), 0);
+            *e = g.param_for(up, r);
+            return;
+        }
         Expr::Aggref(a) if a.agglevelsup > 0 => {
             let up = a.agglevelsup;
             let mut a = Expr::Aggref(a.clone());
@@ -11374,7 +11383,6 @@ fn whole_row_tables(q: &Query) -> BTreeSet<usize> {
         if let Expr::Row(r) = e
             && let Some(v) = r.table_whole_row()
             && v.varlevelsup == d
-            && d == 0
         {
             out.insert(v.varno);
         }
@@ -11389,7 +11397,7 @@ fn whole_row_tables(q: &Query) -> BTreeSet<usize> {
     out
 }
 
-fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
+pub(super) fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
     matches!(*k, RteKind::Relation { relkind, relid, inh: true, .. }
         if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))
 }
