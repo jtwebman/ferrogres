@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - 2026-12-10 audit tasks: data-loss ones done (P2-72, P2-73, P2-76, P1-372; follow-ups P2-77 injection points, P2-78 restart leftovers, P2-79 TOAST read path). Next: P8-14 (unblocks P8-11b..h plpgsql on ext::lang), P8-12/13/15 one-API leaks, P1-373 thread-locals, P9-13 timers; questions Q9/Q10. P1-365 slice c is the planner task (join, last regress file).
 - main (batch-1210b): regress **242/243** (only join left), isolation **139/139**, contrib **154/155** (only postgres_fdw left; 165 minus 10 not-shipped PL transform tests), stock binary ~385 tests green, qfuzz clean, crashtest -n 50 green. XML on by default; all ext incl. dblink/FDWs on the public ext API (P8-3 done). Batch check: `mkdir -p build; (scripts/check.sh --regress --isolation; scripts/contrib-regress.sh --check)` in a batch worktree.
-- In flight: P9-43 (pg_upgrade binary upgrade functions), P9-45 (non-UTF8 names in shared catalogs; panic).
+- In flight: P9-45 (non-UTF8 names in shared catalogs; panic), P9-46 (pgbench TAP).
 - batch-1210c7 (main 992409db, P9-21 + P8-11f): regress **243/243**, isolation **139/139**, contrib **154/155** (only postgres_fdw), stock binary green (408), crashtest 20/20.
 - Owner rules 2026-12-09: max 2 agents (owner allowed up to 5 for the night of 2026-12-09 only; whole-stock runs then use --test-threads=2 for the 32-segment shm limit); ONE public extension API for every extension, ours included (no unstable/internal tier).
 - Next candidates: P8-4c (bloom index-AM trait), P8-3 (hooks/FDW on ext; touches explain/plan_advice), P1-352 rest, P1-349 rest (join), P1-340 (postgres_fdw), P1-350 (encoding leftovers).
@@ -4282,7 +4282,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - done when: TAP subscription/035 passes (bar injection-point parts).
 
 ### P9-43 pg_upgrade: binary upgrade support functions
-- status: doing (p9-43)
+- status: done (p9-43: upgradefuncs.rs binary_upgrade_* incl. set_record_init_privs, set_missing_value, create_empty_extension, add_sub_rel_state, replorigin_advance, create_conflict_detection_slot; per-session next-values struct (only with -b), consumed once by CREATE ROLE/TABLESPACE/TABLE/VIEW/TYPE/ENUM/INDEX/TOAST/DATABASE OID; relfilenode may differ from OID; pg_largeobject TRUNCATE in -b; temp domain-over-array cleanup fix; TAP pg_upgrade/004 19/19, 002 19/20 (test 5 create_index plans under disk-full load, passed in 2 earlier runs); stock test pg_upgrade_binary_upgrade_keeps_oids. Left: P9-47, SECURITY LABEL on missing LO in -b)
 - deps: none
 - owns: crates/query (binary_upgrade_* functions, OID/relfilenumber preservation in CREATE paths), crates/catalog
 - do: from P9-40c: `-b` is accepted (binary upgrade mode: superusers only, no autovacuum or logical replication launcher), so pg_upgrade --check runs; a real upgrade stops at `binary_upgrade_set_next_pg_authid_oid` ("not implemented yet"). Stock: pg_upgrade_support.c (set_next_{pg_type,array_pg_type,multirange_*,heap_pg_class,heap_relfilenode,index_*,toast_*,pg_enum,pg_authid,pg_tablespace}_oid, set_record_init_privs, set_missing_value, create_empty_extension, logical_slot_has_caught_up, add_sub_rel_state, replorigin_advance, create_conflict_detection_slot, set_next_pg_*), with IsBinaryUpgrade branches in CREATE TYPE/TABLE/INDEX/ROLE/TABLESPACE/DATABASE/ENUM. Part of P9-7's pg_upgrade item.
@@ -4344,6 +4344,20 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - do: from P9-44: in a LATIN1 database `CREATE ROLE "regress_<chars 150..202>"` panics (assertion "wrong length for column rolname", left 114 right 64): the lexer truncates the identifier at 63 LATIN1 bytes, but shared catalogs keep UTF8 (P1-346b), so the name column overflows. Stock stores the database-encoding bytes. Fix the truncation/storage of names going into shared catalogs (pg_authid, pg_database, pg_tablespace...) from non-UTF8 databases, then decode the startup packet's user/database names (raw client bytes; today from_utf8_lossy) in the encoding of the database they name (a prototype did that: find the pg_database row whose name decodes equal, use its encoding for both).
 - done when: TAP pg_dump/010_dump_connstr 13/13.
 
+### P9-46 pgbench TAP: 001_pgbench_with_server
+- status: doing (p9-46)
+- deps: none
+- owns: whatever the failures point at (query, server, wire)
+- do: stock passes pgbench/001_pgbench_with_server 474/474; our stale passlist has ~90. Stock's pgbench client runs against our server: group failures by first error and fix the biggest groups (init modes incl. server-side generation and partitions, prepared/extended protocol, pipeline mode, \gset/\aset, error retries (serialization/deadlock), logging).
+- done when: 001 pass count rises substantially; numbers recorded here.
+
+### P9-47 pg_upgrade of logical replication slots
+- status: todo
+- deps: none
+- owns: crates/query/src/exec/upgradefuncs.rs, crates/server (slots)
+- do: from P9-43: binary_upgrade_check_logical_slot_pending_wal (and slot creation on the new cluster) not implemented; TAP pg_upgrade/003_logical_slots not tried.
+- done when: TAP pg_upgrade/003 passes.
+
 ### P9-16 auth methods beyond P9-2: cert, ident, LDAP, GSSAPI/GSS encryption, OAuth
 - status: todo (p9-16a merged: cert/clientcert were already complete (ssl/001 272/272), stock test ssl_cert_dn_map_and_ident added; ident (RFC 1413, no local-address bind: DEVIATIONS); OAuth: SASL OAUTHBEARER (server/auth/oauth.rs), public ext OAuthValidator, hba issuer/scope/validator/validator.*/delegate_ident_mapping + oauth_validator_libraries check, test validators in contrib, TAP oauth_validator 173/173 + 20/20; oauth lines outside hostssl are a classical-crypto startup item (bearer token in clear, like password; DEVIATIONS — owner may revisit); GSSAPI/SSPI/GSS encryption/PAM/BSD: stock's 'not supported by this build' (DEVIATIONS). Left -> P9-16b LDAP; OAuth validator shutdown timing + validator GUCs read from config files) (owner 2026-12-10: post-quantum only (plan.md); a method whose key exchange or credentials rely only on classical public-key crypto (e.g. Kerberos/GSSAPI encryption) is a deviation unless it runs inside the ML-KEM TLS)
 - deps: P9-2, P9-3
@@ -4375,6 +4389,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 ## Done log
 One line per finished task, newest first.
 
+- 2026-12-13 P9-43: pg_upgrade binary upgrade support; TAP pg_upgrade/004 19/19, 002 19/20.
 - 2026-12-13 P9-44: pg_dump TAP 411/416 -> 14624/14627 (002_pg_dump, test_pg_dump full).
 - 2026-12-12 P1-397: whole rows under grouping computed at the scan; postgres_fdw contrib 2/2 (contrib 192/192 expected).
 - 2026-12-12 P9-42: update_deleted conflict detection; subscription TAP 612/612.
