@@ -1664,9 +1664,9 @@ impl Guc {
     }
 
     /// The backend-start part of `InitPostgres` (InitializeSessionUserId,
-    /// process_startup_options, CheckMyDatabase): who we are, then the
-    /// startup packet's options, then the database encoding. Errors should
-    /// be reported to the client as FATAL.
+    /// process_startup_options, CheckMyDatabase): the startup packet's
+    /// options, the database encoding, then who we are. Errors should be
+    /// reported to the client as FATAL.
     ///
     /// ponytail: pg_db_role_setting (ALTER ROLE/DATABASE SET) needs the
     /// catalog; apply it between the options and the encoding when it lands.
@@ -1678,21 +1678,6 @@ impl Guc {
         db_encoding: &str,
     ) -> Result<(), PgError> {
         self.backend = true;
-        self.set(
-            "session_authorization",
-            Some(user),
-            Context::Backend,
-            Source::Override,
-            Action::Set,
-        )?;
-        let su = if superuser { "on" } else { "off" };
-        self.set(
-            "is_superuser",
-            Some(su),
-            Context::Internal,
-            Source::DynamicDefault,
-            Action::Set,
-        )?;
         let ctx = if superuser {
             Context::SuBackend
         } else {
@@ -1704,6 +1689,24 @@ impl Guc {
         self.set(
             "server_encoding",
             Some(db_encoding),
+            Context::Internal,
+            Source::DynamicDefault,
+            Action::Set,
+        )?;
+        // after the encoding (P9-45: GUC_IS_NAME values are truncated at 63
+        // bytes of it) and the options (whose client_encoding is checked
+        // below, once the encoding is known); Override wins over them
+        self.set(
+            "session_authorization",
+            Some(user),
+            Context::Backend,
+            Source::Override,
+            Action::Set,
+        )?;
+        let su = if superuser { "on" } else { "off" };
+        self.set(
+            "is_superuser",
+            Some(su),
             Context::Internal,
             Source::DynamicDefault,
             Action::Set,

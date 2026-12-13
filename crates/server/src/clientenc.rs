@@ -65,10 +65,14 @@
 //!   `collated_builtin`); libc single-byte collations still compare code
 //!   points (P1-337's tables, keyed by code point, stay as they are);
 //! - left as UTF8 (round-trips, not stock's bytes): text inside arrays,
-//!   composites, jsonb, tsvector, domains over text, extension types,
-//!   shared catalogs; hashing (hashtext, hash indexes and partitions) sees
+//!   composites, jsonb, tsvector, domains over text, extension types;
+//!   hashing (hashtext, hash indexes and partitions) sees
 //!   UTF8 bytes; GIN/GiST/SP-GiST/BRIN keys stay UTF8; SQL_ASCII databases
 //!   keep UTF8 text with character (not byte) semantics.
+//! - shared catalogs (P9-45) store text in the cluster's encoding (the
+//!   lowest-OID database's, `Cluster::db_encoding(0)`), stock's bytes when
+//!   every database has initdb's encoding; startup user/database names are
+//!   decoded from it. Stock stores the writing session's database bytes.
 //!
 //! `SET client_encoding` (and the startup packet's, `InitializeClientEncoding`)
 //! accepts what has a pg_conversion to and from the database encoding.

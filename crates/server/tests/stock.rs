@@ -143,6 +143,11 @@ fn sweep_orphans(bin: &Path) {
 impl Server {
     /// `tag`: from [`next_tag`], shared only by a stock/ours pair.
     fn start(bin: &Path, stock: bool, tag: usize) -> Server {
+        Server::start_enc(bin, stock, tag, "UTF8")
+    }
+
+    /// [`Server::start`] of a cluster of initdb encoding `enc`.
+    fn start_enc(bin: &Path, stock: bool, tag: usize, enc: &str) -> Server {
         static SWEEP: std::sync::Once = std::sync::Once::new();
         SWEEP.call_once(|| sweep_orphans(bin));
         // Short: Unix socket paths are limited to ~104 bytes.
@@ -164,7 +169,7 @@ impl Server {
                 "trust",
                 "--no-instructions",
                 "-E",
-                "UTF8",
+                enc,
                 "--locale=C",
             ])
             .output_l()
@@ -701,10 +706,15 @@ fn next_tag() -> usize {
 
 /// Stock and ours, started side by side.
 fn both(bin: &Path) -> (Server, Server) {
+    both_enc(bin, "UTF8")
+}
+
+/// [`both`] of initdb encoding `enc`.
+fn both_enc(bin: &Path, enc: &str) -> (Server, Server) {
     let tag = next_tag();
     std::thread::scope(|s| {
-        let st = s.spawn(|| Server::start(bin, true, tag));
-        let ou = s.spawn(|| Server::start(bin, false, tag));
+        let st = s.spawn(|| Server::start_enc(bin, true, tag, enc));
+        let ou = s.spawn(|| Server::start_enc(bin, false, tag, enc));
         (st.join().unwrap(), ou.join().unwrap())
     })
 }
@@ -11350,6 +11360,184 @@ fn single_byte_server_encoding() {
         }
         assert_eq!(a.len(), b.len(), "{db} {client}: message count");
     }
+}
+
+/// P9-45: in a LATIN1 cluster, role, database, tablespace and subscription
+/// names of 63 high-bit LATIN1 bytes (more than 63 bytes of UTF8), typed in
+/// LATIN1 and WIN1252 databases, are truncated and stored (pg_authid page
+/// bytes) like stock's, and a LATIN1 client connects as such a role to such
+/// a database. Across encodings (a UTF8 cluster's LATIN1 database, a LATIN1
+/// cluster's UTF8 one) stock stores the session's bytes; ours must only not
+/// panic.
+#[test]
+fn shared_catalog_names_non_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    // psql -c per statement (one session), stdout then stderr, raw bytes
+    let psql = |s: &Server, enc: &str, user: &[u8], db: &[u8], sql: &[String]| -> Vec<u8> {
+        let mut c = Command::new(s.bin.join("psql"));
+        c.args(["-X", "-h"])
+            .arg(&s.dir)
+            .args(["-p", &s.port.to_string(), "-U"])
+            .arg(OsStr::from_bytes(user))
+            .arg("-d")
+            .arg(OsStr::from_bytes(db))
+            .env("PGCLIENTENCODING", enc)
+            .env_remove("PGOPTIONS");
+        for q in sql {
+            c.arg("-c").arg(q);
+        }
+        let out = c.output_l().unwrap();
+        [out.stdout, out.stderr].concat()
+    };
+    let hi: String = (0xC0u8..=0xFF).map(char::from).collect();
+    let hi2: String = (0xA0u8..=0xDF).map(char::from).collect();
+    let pg = b"postgres".as_slice();
+    let (stock, ours) = both_enc(&bin, "LATIN1");
+    let setup: Vec<String> = [
+        format!("CREATE ROLE \"regress_{hi}\" SUPERUSER LOGIN"),
+        format!("CREATE ROLE \"regress_{hi2}\""),
+        format!("ALTER ROLE \"regress_{hi2}\" RENAME TO \"regress_x{hi2}\""),
+        format!("CREATE DATABASE \"regression{hi}\""),
+        "CREATE DATABASE regression_x".into(),
+        format!("ALTER DATABASE regression_x RENAME TO \"regression_y{hi2}\""),
+        "SET allow_in_place_tablespaces = on".into(),
+        format!("CREATE TABLESPACE \"regress_ts{hi}\" LOCATION ''"),
+        format!("ALTER TABLESPACE \"regress_ts{hi}\" RENAME TO \"regress_tt{hi2}\""),
+        format!("COMMENT ON ROLE \"regress_{hi}\" IS '{hi}'"),
+        "CREATE DATABASE w1252 TEMPLATE template0 ENCODING 'WIN1252' LOCALE 'C'".into(),
+    ]
+    .into();
+    let w1252: Vec<String> = [
+        format!("CREATE ROLE \"regress_w{hi}\" LOGIN"),
+        format!(
+            "CREATE SUBSCRIPTION \"regress_sub{hi}\" CONNECTION 'dbname=nowhere' PUBLICATION p WITH (connect = false)"
+        ),
+        format!("ALTER ROLE \"regress_w{hi}\" RENAME TO \"regress_v{hi2}\""),
+    ]
+    .into();
+    let check: Vec<String> = [
+        "SELECT rolname, length(rolname), octet_length(rolname::text) FROM pg_authid WHERE rolname LIKE 'regress%' ORDER BY 1",
+        "SELECT datname, length(datname) FROM pg_database WHERE datname LIKE 'regression%' ORDER BY 1",
+        "SELECT spcname, length(spcname) FROM pg_tablespace WHERE spcname LIKE 'regress%'",
+        "SELECT subname, length(subname) FROM pg_subscription",
+        "SELECT shobj_description(oid, 'pg_authid') FROM pg_authid WHERE rolname LIKE 'regress\\_\u{c0}%'",
+        "CREATE EXTENSION pageinspect",
+        "SELECT substring(t_data from 5 for 64) FROM heap_page_items(get_raw_page('pg_authid', 0)) WHERE substring(t_data from 5 for 7) = 'regress' AND t_xmax = 0 ORDER BY 1",
+    ]
+    .map(String::from)
+    .into();
+    for (what, enc, db, sql) in [
+        ("setup", "UTF8", pg, &setup),
+        ("win1252", "UTF8", b"w1252".as_slice(), &w1252),
+        ("check", "UTF8", pg, &check),
+    ] {
+        let (a, b) = (
+            psql(&stock, enc, pg, db, sql),
+            psql(&ours, enc, pg, db, sql),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&a),
+            String::from_utf8_lossy(&b),
+            "{what}"
+        );
+        assert!(
+            !a.is_empty() && !a.windows(5).any(|w| w == b"FATAL"),
+            "{what}"
+        );
+    }
+    // a LATIN1 client as the role, to the database (both truncated at 63
+    // bytes), and the WIN1252 database's role
+    let latin1 = |p: &str, s: &str| {
+        [
+            p.as_bytes(),
+            &s.chars().map(|c| c as u8).collect::<Vec<_>>(),
+        ]
+        .concat()
+    };
+    let who = [
+        "SELECT current_user, session_user, current_database(), length(current_user::text)"
+            .to_string(),
+    ];
+    for (user, db) in [
+        (latin1("regress_", &hi), latin1("regression", &hi)),
+        (latin1("regress_v", &hi2), latin1("regression_y", &hi2)),
+    ] {
+        let (a, b) = (
+            psql(&stock, "LATIN1", &user, &db, &who),
+            psql(&ours, "LATIN1", &user, &db, &who),
+        );
+        assert_eq!(a, b, "{}", String::from_utf8_lossy(&b));
+        assert!(
+            a.windows(6).any(|w| w == b"(1 row"),
+            "{}",
+            String::from_utf8_lossy(&a)
+        );
+    }
+    // across encodings: errors or clipped names, never a panic
+    let alive = |s: &Server, db: &[u8]| {
+        let out = psql(s, "UTF8", pg, db, &["SELECT 'alive'".into()]);
+        assert!(
+            out.windows(5).any(|w| w == b"alive"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    };
+    let cross = |s: &Server, db: &[u8], names: &str| {
+        let sql: Vec<String> = [
+            format!("CREATE ROLE \"regress_c{names}\""),
+            format!("ALTER ROLE \"regress_c{names}\" RENAME TO \"regress_d{names}\""),
+            format!("CREATE DATABASE \"regression_c{names}\""),
+            "SET allow_in_place_tablespaces = on".into(),
+            format!("CREATE TABLESPACE \"regress_tc{names}\" LOCATION ''"),
+        ]
+        .into();
+        let out = psql(s, "UTF8", pg, db, &sql);
+        assert!(
+            !out.windows(6).any(|w| w == b"PANIC:" || w == b"server"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        alive(s, db);
+    };
+    for s in [&stock, &ours] {
+        let out = psql(
+            s,
+            "UTF8",
+            pg,
+            pg,
+            &["CREATE DATABASE u8 TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'".into()],
+        );
+        assert!(
+            out.ends_with(b"CREATE DATABASE\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+    cross(&ours, b"u8", "\u{20ac}\u{8a9e}");
+    cross(&ours, b"u8", &hi[..62]);
+    drop((stock, ours));
+    let (stock, ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = psql(
+            s,
+            "UTF8",
+            pg,
+            pg,
+            &["CREATE DATABASE l1 TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'".into()],
+        );
+        assert!(
+            out.ends_with(b"CREATE DATABASE\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+    cross(&ours, b"l1", &hi);
+    cross(&ours, b"l1", &hi2);
 }
 
 /// P1-346c: EUC_JP database, UTF8, SJIS and EUC_JP clients

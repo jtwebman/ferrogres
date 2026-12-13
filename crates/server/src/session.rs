@@ -714,6 +714,15 @@ fn run<S: Read + Write>(
     shared: &Arc<Shared>,
 ) -> io::Result<()> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    // user and database names are raw bytes compared with the shared
+    // catalogs' (stock): those are in the cluster encoding (P9-45)
+    let enc = storage::dbenc::of(&shared.cluster(), 0);
+    let name = |b: &[u8]| {
+        types::mb::from_server(enc, b)
+            .ok()
+            .and_then(|u| String::from_utf8(u).ok())
+            .unwrap_or_else(|| text(b))
+    };
     let (mut user, mut database) = (String::new(), String::new());
     let mut options = Vec::new();
     let mut switches = Vec::new();
@@ -721,8 +730,8 @@ fn run<S: Read + Write>(
     let mut walsender = None;
     for (k, v) in params {
         match &k[..] {
-            b"user" => user = text(&v),
-            b"database" => database = text(&v),
+            b"user" => user = name(&v),
+            b"database" => database = name(&v),
             b"replication" => match crate::walsender::replication_param(&text(&v)) {
                 Ok(w) => walsender = w,
                 Err(e) => return c.report(&e),
@@ -767,10 +776,10 @@ fn run<S: Read + Write>(
     // Switches from `options` come before the other settings.
     switches.append(&mut options);
     let options = switches;
-    truncate_name(&mut user);
+    truncate_name(&mut user, enc);
     c.log
         .with(|x| x.login = Some((user.clone(), database.clone())));
-    truncate_name(&mut database);
+    truncate_name(&mut database, enc);
 
     // InitProcess (claimed in `serve`): before authentication, so a full
     // server says "too many clients" even for an unknown role
@@ -1320,12 +1329,10 @@ pub(crate) fn encoding_name(enc: i32) -> &'static str {
         .unwrap_or(&"SQL_ASCII")
 }
 
-/// NAMEDATALEN - 1 bytes, as upstream truncates user and database names.
-fn truncate_name(s: &mut String) {
-    let mut n = s.len().min(63);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
+/// NAMEDATALEN - 1 bytes (of encoding `enc`), as upstream truncates user
+/// and database names.
+fn truncate_name(s: &mut String, enc: &str) {
+    let n = types::mb::clip_stored(s, 63, enc).0.len();
     s.truncate(n);
 }
 

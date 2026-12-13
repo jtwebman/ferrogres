@@ -442,3 +442,22 @@ than the last on a page carry an extra `xl_heap_insert` flag bit (`0x40`)
 that stock ignores.
 
 No expected-file overrides.
+
+## Shared catalogs store text in the cluster encoding (P9-45)
+
+Stock writes the bytes of the writing session's database encoding into
+shared catalogs (pg_authid, pg_database, pg_tablespace, pg_subscription,
+pg_shdescription ...), so a name created in a LATIN1 database reads as
+invalid bytes from a UTF8 one. Ours stores them in the cluster encoding
+(that of the lowest-OID database, template1 or template0, i.e. initdb's)
+and converts to and from each session's: when every database has initdb's
+encoding (the usual case, and TAP pg_dump/010) the bytes are stock's.
+The startup packet's user and database names are decoded from that
+encoding. In a database of another encoding, a name with characters the
+cluster encoding lacks fails with the conversion error (stock stores it),
+and a name longer than 63 bytes in the cluster encoding is clipped to 63
+there (stock keeps the session's 63 bytes), so such a role is not found
+again under the longer name it was created with. Text inside arrays in
+shared catalogs (pg_db_role_setting.setconfig) stays UTF8.
+
+No expected-file overrides.
