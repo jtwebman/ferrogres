@@ -682,7 +682,10 @@ impl Cluster {
                 return Err(e);
             }
         }
-        let mut rec = crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some((xid, gid)));
+        // twophase.c RecordTransactionCommitPrepared: always
+        // XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK
+        let mut rec =
+            crate::xact::end_record(commit, s.xid, &s.subxids, rels, Some((xid, gid)), true);
         if logical {
             crate::xact::add_dbinfo(&mut rec, db);
         }

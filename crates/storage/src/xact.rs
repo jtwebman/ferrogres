@@ -1067,6 +1067,7 @@ impl Cluster {
         let multi = self.multixact.counters();
         let st = self.transam.lock();
         let (r, xids) = running_xacts(&st);
+        let locks = self.running_locks(&st);
         let next = st.next_xid as u32;
         let (next_xid, next_oid) = (st.next_xid, st.next_oid.wrapping_add(st.oid_count));
         let (oldest_xid, oldest_db) = (st.limits.oldest, st.limits.oldest_db);
@@ -1079,6 +1080,9 @@ impl Cluster {
         let slot_min = self.slots.checkpoint(&self.smgr)?;
         self.origins.checkpoint(&self.smgr)?;
         self.buffers.with_wal(true, |w, smgr| {
+            if let Some(l) = &locks {
+                w.insert_simple(smgr, l)?;
+            }
             w.insert_simple(smgr, &r)?;
             w.set_multi(multi);
             w.set_oldest_xid(oldest_xid, oldest_db);
@@ -1099,14 +1103,31 @@ impl Cluster {
     pub fn log_standby_snapshot(&self) -> Result<(xlog::Lsn, xlog::Lsn, TransactionId)> {
         let st = self.transam.lock();
         let (r, _) = running_xacts(&st);
+        let locks = self.running_locks(&st);
         let oldest = u32::from_le_bytes(r.main[16..20].try_into().unwrap());
         let lsns = self.buffers.with_wal(true, |w, smgr| {
+            if let Some(l) = &locks {
+                w.insert_simple(smgr, l)?;
+            }
             let end = w.insert_simple(smgr, &r)?;
             self.io.add_wal(w.last);
             Ok((w.prev(), end, oldest))
         })?;
         drop(st);
         Ok(lsns)
+    }
+
+    /// `LogStandbySnapshot`'s `XLOG_STANDBY_LOCK` before its
+    /// `XLOG_RUNNING_XACTS`: the relations' AccessExclusiveLocks held by
+    /// transactions with an xid (`GetRunningTransactionLocks`), if any.
+    fn running_locks(&self, st: &TransamState) -> Option<Record> {
+        let locks: Vec<_> = (self.locks.ae_relation_locks().into_iter())
+            .filter_map(|(o, db, rel)| {
+                let p = st.running.iter().find(|p| p.owner == o)?;
+                Some((p.xid, db, rel))
+            })
+            .collect();
+        (!locks.is_empty()).then(|| crate::standby::lock_record(&locks, 0))
     }
 
     /// A PANIC (or a failed WAL write) stopped the WAL: nothing more can
@@ -1302,6 +1323,9 @@ pub struct Transaction {
     pub(crate) inh_pins: RefCell<HashMap<Oid, Vec<Oid>>>,
     /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`: temp objects were used.
     accessed_temp: Cell<bool>,
+    /// `XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK`: a Standby LOCK record was
+    /// logged, so the end record tells standbys to release (`XACT_XINFO_HAS_AE_LOCKS`).
+    pub(crate) ae_locks: Cell<bool>,
     /// `MySerializableXact`: our id in the predicate lock manager, once a
     /// serializable snapshot was taken ([`crate::predicate`]).
     pub(crate) sxact: Cell<Option<u64>>,
@@ -1437,6 +1461,7 @@ impl Transaction {
             inplace: RefCell::default(),
             inh_pins: RefCell::default(),
             accessed_temp: Cell::new(false),
+            ae_locks: Cell::new(false),
             sxact: Cell::new(None),
             stable_xid: Cell::new(0),
             oldest_member: Cell::new(None),
@@ -1730,7 +1755,7 @@ impl Transaction {
     /// `AssignTransactionId`: parents first (`GetNewTransactionId`,
     /// `ExtendCLOG`, `ExtendSUBTRANS`, `SubTransSetParent`, the proc
     /// array's subxid cache).
-    fn assign_xid(&self, depth: usize) -> Result<TransactionId> {
+    pub(crate) fn assign_xid(&self, depth: usize) -> Result<TransactionId> {
         if let Some(x) = self.levels.borrow()[depth].xid {
             return Ok(x);
         }
@@ -1969,7 +1994,10 @@ impl Transaction {
             xids.extend(&sub.children);
             let rels = self.pending_rels(false, depth);
             r = c
-                .log(&end_record(false, x, &sub.children, &rels, None), false)
+                .log(
+                    &end_record(false, x, &sub.children, &rels, None, self.ae_locks.get()),
+                    false,
+                )
                 .and_then(|_| c.clog.set_tree(&c.smgr, &xids, XidStatus::Aborted));
             let top = self.top_xid_if_any();
             let mut st = c.transam.lock();
@@ -2579,7 +2607,7 @@ impl Transaction {
                 || !rels.is_empty()
                 || !self.pending_deletes.borrow().is_empty()
                 || self.shared_catalogs.get();
-            let mut rec = end_record(commit, top, &xids[1..], &rels, None);
+            let mut rec = end_record(commit, top, &xids[1..], &rels, None, self.ae_locks.get());
             if c.slots.logical_info_active() && self.db.get() != 0 {
                 add_dbinfo(&mut rec, self.db.get());
             }
@@ -2887,24 +2915,25 @@ impl Transaction {
     }
 }
 
-/// `XactLogCommitRecord` / `XactLogAbortRecord` for `xid` with its
-/// committed (or aborting) subtransactions and the relations to remove.
-/// `twophase`: COMMIT/ROLLBACK PREPARED of the prepared `xid`, logged by
-/// a session whose own xid (0: none) is given, with its GID if logged
-/// (`XACT_XINFO_HAS_GID`). Not here: invalidation
-/// messages, dropped stats and AccessExclusiveLock flags (hot standby and
-/// logical decoding need them, crash recovery not).
 /// The `xact_time` of an [`end_record`] (`xactStopTimestamp`).
 pub(crate) fn xact_time(rec: &Record) -> i64 {
     i64::from_le_bytes(rec.main[..8].try_into().unwrap())
 }
 
+/// `XactLogCommitRecord` / `XactLogAbortRecord` for `xid` with its
+/// committed (or aborting) subtransactions and the relations to remove.
+/// `twophase`: COMMIT/ROLLBACK PREPARED of the prepared `xid`, logged by
+/// a session whose own xid (0: none) is given, with its GID if logged
+/// (`XACT_XINFO_HAS_GID`); `ae_locks`: `XACT_XINFO_HAS_AE_LOCKS`. Not
+/// here: invalidation messages and dropped stats (hot standby and logical
+/// decoding need them, crash recovery not).
 pub(crate) fn end_record(
     commit: bool,
     xid: TransactionId,
     subxacts: &[TransactionId],
     rels: &[RelFileLocator],
     twophase: Option<(TransactionId, Option<&str>)>,
+    ae_locks: bool,
 ) -> Record {
     let mut info = match (commit, twophase.is_some()) {
         (true, false) => 0x00,
@@ -2919,6 +2948,9 @@ pub(crate) fn end_record(
     if !rels.is_empty() {
         xinfo |= 1 << 2; // XACT_XINFO_HAS_RELFILELOCATORS
         info |= xlog::XLR_SPECIAL_REL_UPDATE;
+    }
+    if ae_locks {
+        xinfo |= 1 << 6; // XACT_XINFO_HAS_AE_LOCKS
     }
     if let Some((_, gid)) = twophase {
         xinfo |= 1 << 4; // XACT_XINFO_HAS_TWOPHASE

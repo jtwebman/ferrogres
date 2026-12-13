@@ -147,6 +147,9 @@ pub struct DbEntry {
     pub temp_bytes: Counter,
     pub parallel_workers_to_launch: Counter,
     pub parallel_workers_launched: Counter,
+    /// Recovery conflicts by `RecoveryConflictReason` (`conflict_lock`
+    /// ...; database conflicts aren't counted).
+    pub conflicts: [Counter; 8],
     pub stat_reset_time: i64,
 }
 
@@ -607,6 +610,15 @@ impl StatsHub {
         let e = s.dbs.entry(db).or_default();
         e.temp_files += 1;
         e.temp_bytes += size as Counter;
+    }
+
+    /// `pgstat_report_recovery_conflict` (counted at once).
+    pub fn report_recovery_conflict(&self, db: Oid, reason: u32) {
+        // RECOVERY_CONFLICT_BUFFERPIN_DEADLOCK counts as STARTUP_DEADLOCK
+        let i = (reason as usize).min(6);
+        if i > 0 {
+            self.store().dbs.entry(db).or_default().conflicts[i] += 1;
+        }
     }
 
     /// `pgstat_report_vacuum`: `live` < 0 if unknown; `auto`: run by an

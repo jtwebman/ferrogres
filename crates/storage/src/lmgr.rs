@@ -496,6 +496,73 @@ impl LockTable {
         self.forget_owner(owner);
     }
 
+    /// The relations' AccessExclusiveLocks granted: (owner, database,
+    /// relation) (standby.c `GetRunningTransactionLocks`).
+    pub(crate) fn ae_relation_locks(&self) -> Vec<(u64, Oid, Oid)> {
+        let m = self.lock();
+        let rels = m.iter().filter(|(t, _)| t.2 == 0 && t.3 == 0);
+        rels.flat_map(|(t, e)| {
+            (e.granted.iter())
+                .filter(|g| g.1 & bit(ACCESS_EXCLUSIVE) != 0)
+                .map(|g| (g.0, t.0, t.1))
+        })
+        .collect()
+    }
+
+    /// The startup thread's `LockAcquire` of AccessExclusiveLock on `tag`
+    /// for `owner` (standby.c `StandbyAcquireAccessExclusiveLock`; `own`:
+    /// all of the startup thread's owners, which never wait for each
+    /// other). It queues like any waiter; while it waits, `resolve` runs
+    /// every 10 ms with the pids of the backends holding the lock
+    /// (`GetLockConflicts`), until it is granted or `resolve` says to stop.
+    pub(crate) fn acquire_for_recovery(
+        &self,
+        owner: u64,
+        own: &[u64],
+        tag: RelTag,
+        resolve: &mut dyn FnMut(&[i32]) -> bool,
+    ) {
+        let mode = ACCESS_EXCLUSIVE;
+        let mut m = self.lock();
+        let e = m.entry(tag).or_default();
+        if !e.blocked(own, mode, e.waiting.len()) {
+            e.grant(owner, mode);
+            return;
+        }
+        e.waiting.push((owner, mode));
+        loop {
+            let e = m.get_mut(&tag).unwrap();
+            let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
+            if !e.blocked(own, mode, pos) {
+                e.waiting.remove(pos);
+                e.grant(owner, mode);
+                return;
+            }
+            let holders: Vec<u64> = (e.granted.iter())
+                .filter(|g| !own.contains(&g.0))
+                .map(|g| g.0)
+                .collect();
+            drop(m);
+            let procs = self.procs().clone();
+            let pids = pid_list(holders.into_iter(), &procs, 0);
+            let go_on = resolve(&pids);
+            m = self.lock();
+            if !go_on {
+                let e = m.get_mut(&tag).unwrap();
+                e.waiting.retain(|q| q.0 != owner);
+                if e.unused() {
+                    m.remove(&tag);
+                }
+                drop(m);
+                self.changed.notify_all();
+                return;
+            }
+            m = (self.changed.wait_timeout(m, Duration::from_millis(10)))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     fn release(&self, owner: u64, locks: &[(RelTag, i32)]) {
         let mut m = self.lock();
         for &(tag, mode) in locks {
@@ -1040,10 +1107,26 @@ impl Transaction {
             return Ok(Got::Now);
         }
         self.count_fastpath_exceeded(tag, mode);
+        // lock.c LockAcquireExtended: a relation's AccessExclusiveLock is
+        // replayed on hot standbys, under an xid assigned before the lock
+        // is taken (LogAccessExclusiveLockPrepare)
+        let c = self.cluster();
+        let depth = self.nest_level();
+        let xid = match mode == ACCESS_EXCLUSIVE && tag.2 == 0 && tag.3 == 0 {
+            true if c.standby_info_active()? => Some(self.assign_xid(depth)?),
+            _ => None,
+        };
         let got = self.acquire_as(self.lock_owner, peer, tag, mode, wait)?;
         if got != Got::No {
-            let depth = self.nest_level();
             self.rel_locks.borrow_mut().push((tag, mode, depth));
+            if let Some(xid) = xid {
+                // standby.c LogAccessExclusiveLock
+                c.log(
+                    &crate::standby::lock_record(&[(xid, tag.0, tag.1)], xid),
+                    false,
+                )?;
+                self.ae_locks.set(true);
+            }
         }
         Ok(got)
     }

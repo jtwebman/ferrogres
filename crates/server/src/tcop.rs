@@ -699,18 +699,10 @@ impl Session {
             // the context (a lock wait's) stays
             e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
-        // ProcessRecoveryConflictInterrupt (PROCSIG_RECOVERY_CONFLICT_SNAPSHOT)
-        if e.code == sqlstate::QUERY_CANCELED && self.flags.conflict.swap(false, Ordering::SeqCst) {
-            e = PgError::new(
-                Severity::Error,
-                sqlstate::T_R_SERIALIZATION_FAILURE,
-                "canceling statement due to conflict with recovery",
-                vec![],
-            )
-            .detail(
-                "User query might have needed to see row versions that must be removed.",
-                vec![],
-            );
+        // ProcessRecoveryConflictInterrupts while a statement runs
+        let pending = self.flags.conflict.swap(0, Ordering::SeqCst);
+        if e.code == sqlstate::QUERY_CANCELED && pending != 0 {
+            e = self.recovery_conflict(pending.trailing_zeros(), false);
         }
         // Rows a statement produced before a panic are still in `shadow`
         // (`stream_rows` didn't get to move them): they go before the
@@ -735,6 +727,61 @@ impl Session {
         self.xact_started = false;
         self.sync_xact_timeout();
         self.send_notices_or_ascii(out);
+    }
+
+    /// postgres.c `report_recovery_conflict`'s error for `reason` (a
+    /// `storage::standby::CONFLICT_*`), counted in pg_stat_database:
+    /// the statement's ERROR, or with `fatal` the session's end.
+    // ponytail: a conflict inside a subtransaction cancels the statement
+    // only; stock ends the session.
+    pub fn recovery_conflict(&self, reason: u32, fatal: bool) -> PgError {
+        use storage::standby as sb;
+        // matches src/backend/tcop/postgres.c errdetail_recovery_conflict
+        let detail = match reason {
+            sb::CONFLICT_BUFFERPIN => "User was holding shared buffer pin for too long.",
+            sb::CONFLICT_LOCK => "User was holding a relation lock for too long.",
+            sb::CONFLICT_TABLESPACE => {
+                "User was or might have been using tablespace that must be dropped."
+            }
+            sb::CONFLICT_SNAPSHOT => {
+                "User query might have needed to see row versions that must be removed."
+            }
+            sb::CONFLICT_LOGICALSLOT => {
+                "User was using a logical replication slot that must be invalidated."
+            }
+            sb::CONFLICT_STARTUP_DEADLOCK => "User transaction caused deadlock with recovery.",
+            sb::CONFLICT_DATABASE => "User was connected to a database that must be dropped.",
+            _ => "User transaction caused buffer deadlock with recovery.",
+        };
+        if self.guc.bool("track_counts") {
+            (self.shared.stats).report_recovery_conflict(self.catalog.db.oid, reason);
+        }
+        if reason == sb::CONFLICT_DATABASE {
+            return report!(
+                Fatal,
+                sqlstate::DATABASE_DROPPED,
+                "terminating connection due to conflict with recovery"
+            )
+            .detail(detail, vec![]);
+        }
+        if !fatal {
+            return report!(
+                Error,
+                sqlstate::T_R_SERIALIZATION_FAILURE,
+                "canceling statement due to conflict with recovery"
+            )
+            .detail(detail, vec![]);
+        }
+        report!(
+            Fatal,
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "terminating connection due to conflict with recovery"
+        )
+        .detail(detail, vec![])
+        .hint(
+            "In a moment you should be able to reconnect to the database and repeat your command.",
+            vec![],
+        )
     }
 
     /// [`Self::send_notices`] where nothing can fail: what can't be

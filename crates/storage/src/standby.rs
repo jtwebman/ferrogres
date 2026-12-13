@@ -43,12 +43,24 @@ const DB_IN_ARCHIVE_RECOVERY: u32 = 5;
 const XLOG_END_OF_RECOVERY: u8 = 0x90;
 const XLOG_SWITCH: u8 = 0x40;
 const XLOG_RESTORE_POINT: u8 = 0x70;
+/// `XLOG_STANDBY_LOCK`.
+const XLOG_STANDBY_LOCK: u8 = 0x00;
 
 /// The signal files (xlogrecovery.c `STANDBY_SIGNAL_FILE`, `RECOVERY_SIGNAL_FILE`).
 pub const STANDBY_SIGNAL: &str = "standby.signal";
 pub const RECOVERY_SIGNAL: &str = "recovery.signal";
 /// pg_ctl promote's trigger file (`PROMOTE_SIGNAL_FILE`).
 pub const PROMOTE_SIGNAL: &str = "promote";
+
+/// `RecoveryConflictReason`: a session's pending conflicts are a bit
+/// mask of these (`PGPROC.pendingRecoveryConflicts`).
+pub const CONFLICT_DATABASE: u32 = 0;
+pub const CONFLICT_TABLESPACE: u32 = 1;
+pub const CONFLICT_LOCK: u32 = 2;
+pub const CONFLICT_SNAPSHOT: u32 = 3;
+pub const CONFLICT_LOGICALSLOT: u32 = 4;
+pub const CONFLICT_BUFFERPIN: u32 = 5;
+pub const CONFLICT_STARTUP_DEADLOCK: u32 = 6;
 
 /// `RecoveryPauseState`.
 pub const NOT_PAUSED: u8 = 0;
@@ -229,6 +241,11 @@ pub trait Hooks {
     /// wait for them up to `max_standby_*_delay`, then cancel them.
     /// [`Cluster::snapshot_conflicts`] tells who still conflicts.
     fn conflict(&mut self, horizon: u32, db: crate::Oid);
+    /// Replay waits, since `since`, for a relation lock the backends `pids`
+    /// hold (`ResolveRecoveryConflictWithLock`): once `max_standby_*_delay`
+    /// passed, cancel them. Called every 10 ms while it waits; false: stop
+    /// waiting.
+    fn lock_conflict(&mut self, pids: &[i32], since: std::time::Instant) -> bool;
     /// A restartpoint was made (`archive_cleanup_command`).
     fn restartpoint_done(&mut self) {}
     /// `allow_in_place_tablespaces`.
@@ -271,6 +288,14 @@ impl Cluster {
     /// `RecoveryInProgress()`.
     pub fn in_recovery(&self) -> bool {
         self.buffers.recovery.load(Ordering::SeqCst)
+    }
+
+    /// `XLogStandbyInfoActive()` on a primary: `wal_level` replica or
+    /// logical.
+    pub(crate) fn standby_info_active(&self) -> Result<bool> {
+        Ok(!self.in_recovery()
+            && self.buffers.wal_open()
+            && self.buffers.with_wal(false, |w, _| Ok(w.wal_level()))? >= 1)
     }
 
     /// walsender.c `GetStandbyFlushRecPtr`: how far a cascading walsender
@@ -392,6 +417,82 @@ impl Cluster {
             .map(|e| self.locks.pid_of(e.0))
             .filter(|&p| p != 0)
             .collect()
+    }
+}
+
+/// `xl_standby_locks` (`LogAccessExclusiveLocks`): `(xid, database,
+/// relation)` each; `xid` goes in the header (0: none).
+pub(crate) fn lock_record(locks: &[(u32, crate::Oid, crate::Oid)], xid: u32) -> xlog::Record {
+    let mut r = xlog::Record::new(xlog::RM_STANDBY_ID, XLOG_STANDBY_LOCK, xid);
+    r.main
+        .extend_from_slice(&(locks.len() as u32).to_le_bytes());
+    for &(x, db, rel) in locks {
+        for v in [x, db, rel] {
+            r.main.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    r
+}
+
+/// The startup thread's AccessExclusiveLocks for replayed transactions
+/// (standby.c `RecoveryLockXidHash`): per xid, a lock owner and its
+/// relations. Whatever is left goes when replay ends
+/// (`StandbyReleaseAllLocks`).
+struct RecoveryLocks<'a> {
+    c: &'a Cluster,
+    xids: std::collections::HashMap<u32, (u64, Vec<crate::lmgr::RelTag>)>,
+}
+
+impl RecoveryLocks<'_> {
+    /// `StandbyAcquireAccessExclusiveLock`: wait for the standby's
+    /// sessions to let go of the relation (`hooks` resolves the conflict).
+    fn acquire(&mut self, hooks: &mut dyn Hooks, xid: u32, db: crate::Oid, rel: crate::Oid) {
+        use crate::clog::XidStatus::{Aborted, Committed};
+        let c = self.c;
+        // already processed?
+        if xid == 0 || matches!(c.clog.status(&c.smgr, xid), Ok(Committed | Aborted)) {
+            return;
+        }
+        let mut own: Vec<u64> = self.xids.values().map(|v| v.0).collect();
+        let e = (self.xids.entry(xid)).or_insert_with(|| (c.locks.new_owner(), Vec::new()));
+        let tag = (db, rel, 0, 0);
+        if e.1.contains(&tag) {
+            return;
+        }
+        e.1.push(tag);
+        own.push(e.0);
+        let since = std::time::Instant::now();
+        let stop = &c.recovery.stop;
+        (c.locks).acquire_for_recovery(e.0, &own, tag, &mut |pids| {
+            !stop.load(Ordering::SeqCst) && hooks.lock_conflict(pids, since)
+        });
+    }
+
+    /// `StandbyReleaseLockTree`: the transaction ended.
+    fn release(&mut self, xids: &[u32]) {
+        for x in xids {
+            if let Some((owner, _)) = self.xids.remove(x) {
+                self.c.locks.release_all(owner);
+            }
+        }
+    }
+
+    /// `StandbyReleaseOldLocks`: the transactions before `oldest` that
+    /// aren't prepared ended without a record (a crash).
+    fn release_old(&mut self, oldest: u32, prepared: impl Fn(u32) -> bool) {
+        let old: Vec<u32> = (self.xids.keys())
+            .filter(|&&x| crate::xact::xid_precedes(x, oldest) && !prepared(x))
+            .copied()
+            .collect();
+        self.release(&old);
+    }
+}
+
+impl Drop for RecoveryLocks<'_> {
+    fn drop(&mut self) {
+        for (owner, _) in self.xids.values() {
+            self.c.locks.release_all(*owner);
+        }
     }
 }
 
@@ -577,6 +678,20 @@ pub fn run(
             }
         }
     }
+    // lock_twophase_standby_recover: their AccessExclusiveLocks too
+    let mut rlocks = RecoveryLocks {
+        c,
+        xids: Default::default(),
+    };
+    for (_, state, _) in &redo.twophase {
+        if let Some(s) = crate::twophase::State::parse(state) {
+            for (t, mode) in s.locks {
+                if mode == crate::lmgr::ACCESS_EXCLUSIVE && t.2 == 0 && t.3 == 0 {
+                    rlocks.acquire(hooks, s.xid, t.0, t.1);
+                }
+            }
+        }
+    }
     let min_recovery = u64_at(&control.raw, 144).max(ckpt.end);
     let mut backup = crate::backup::BackupEnd::from_control(&control.raw);
     let (mut pos, mut prev) = if control.redo < control.checkpoint {
@@ -661,6 +776,14 @@ pub fn run(
         {
             hooks.conflict(horizon, db);
         }
+        // standby_redo's XLOG_STANDBY_LOCK
+        if r.rmid == xlog::RM_STANDBY_ID && r.op() == XLOG_STANDBY_LOCK && r.main.len() >= 4 {
+            for i in 0..u32_at(&r.main, 0) as usize {
+                if let Some(l) = r.main.get(4 + 12 * i..16 + 12 * i) {
+                    rlocks.acquire(hooks, u32_at(l, 0), u32_at(l, 4), u32_at(l, 8));
+                }
+            }
+        }
         mr.replaying.store(r.end, Ordering::SeqCst);
         redo.apply(&r)?;
         redo.warnings.drain(..).for_each(&mut *log);
@@ -712,6 +835,9 @@ pub fn run(
         }
         let mut catalog = false;
         if let Some((xids, ts, commit)) = redo.ended.take() {
+            // xact_redo_commit / _abort's StandbyReleaseLockTree (also
+            // without XACT_XINFO_HAS_AE_LOCKS: nothing to release then)
+            rlocks.release(&xids);
             c.known_assigned_end(&xids);
             rec.last_xact_time.store(ts, Ordering::SeqCst);
             catalog = commit && redo.catalog_xids.iter().any(|x| xids.contains(x));
@@ -736,6 +862,8 @@ pub fn run(
                 initialized = true;
             }
             c.known_assigned_expire(Some(oldest));
+            let tp = &redo.twophase;
+            rlocks.release_old(oldest, |x| tp.iter().any(|e| e.0 as u32 == x));
         }
         if (redo.next_xid, redo.next_oid) != ids {
             ids = (redo.next_xid, redo.next_oid);
@@ -779,6 +907,8 @@ pub fn run(
             break true;
         }
     };
+    // ShutdownRecoveryTransactionEnvironment's StandbyReleaseAllLocks
+    drop(rlocks);
     if !promoted {
         return Ok(Outcome::Stopped);
     }

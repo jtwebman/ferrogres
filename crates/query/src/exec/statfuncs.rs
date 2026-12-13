@@ -1038,14 +1038,19 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_db_sessions" => db!(sessions),
         "pg_stat_get_db_temp_files" => db!(temp_files),
         "pg_stat_get_db_temp_bytes" => db!(temp_bytes),
-        "pg_stat_get_db_conflict_tablespace"
-        | "pg_stat_get_db_conflict_lock"
-        | "pg_stat_get_db_conflict_snapshot"
-        | "pg_stat_get_db_conflict_logicalslot"
-        | "pg_stat_get_db_conflict_bufferpin"
-        | "pg_stat_get_db_conflict_startup_deadlock"
-        | "pg_stat_get_db_conflict_all"
-        | "pg_stat_get_db_deadlocks"
+        // by RecoveryConflictReason
+        "pg_stat_get_db_conflict_tablespace" => Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts[1])),
+        "pg_stat_get_db_conflict_lock" => Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts[2])),
+        "pg_stat_get_db_conflict_snapshot" => Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts[3])),
+        "pg_stat_get_db_conflict_logicalslot" => Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts[4])),
+        "pg_stat_get_db_conflict_bufferpin" => Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts[5])),
+        "pg_stat_get_db_conflict_startup_deadlock" => {
+            Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts[6]))
+        }
+        "pg_stat_get_db_conflict_all" => {
+            Scalar(|cx, a| db_i64(cx, a, |e| e.conflicts.iter().sum()))
+        }
+        "pg_stat_get_db_deadlocks"
         | "pg_stat_get_db_checksum_failures"
         | "pg_stat_get_db_sessions_abandoned"
         | "pg_stat_get_db_sessions_fatal"

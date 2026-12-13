@@ -1388,6 +1388,9 @@ fn wait_for_message<S: Read + Write>(
         if fired() {
             return Ok(Some(xact_timeout()));
         }
+        if let Some(e) = idle_conflict(sess) {
+            return Ok(Some(e));
+        }
         let ms = match &idle {
             Some((at, _)) => {
                 let left = at.saturating_duration_since(Instant::now());
@@ -1413,6 +1416,30 @@ fn wait_for_message<S: Read + Write>(
             return Ok(None);
         }
     }
+}
+
+/// ProcessRecoveryConflictInterrupts while reading a command
+/// (`DoingCommandRead`): an open transaction holding up replay ends the
+/// session; with none (or a failed one) a lock, snapshot or tablespace
+/// conflict has nothing left to give up.
+fn idle_conflict(sess: &Session) -> Option<PgError> {
+    use storage::standby as sb;
+    let pending = sess.flags.conflict.swap(0, Ordering::SeqCst);
+    if pending == 0 {
+        return None;
+    }
+    sess.flags.cancel.store(false, Ordering::SeqCst);
+    let reason = pending.trailing_zeros();
+    let open = sess.xact.status() == wire::TransactionStatus::InBlock;
+    let releasable = [
+        sb::CONFLICT_LOCK,
+        sb::CONFLICT_TABLESPACE,
+        sb::CONFLICT_SNAPSHOT,
+    ];
+    if !open && releasable.contains(&reason) {
+        return None;
+    }
+    Some(sess.recovery_conflict(reason, true))
 }
 
 /// ProcessInterrupts' TransactionTimeoutPending.

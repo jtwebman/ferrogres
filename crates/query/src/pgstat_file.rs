@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Not stock's `PGSTAT_FILE_FORMAT_ID`, so stock rejects our file.
 const MAGIC: u32 = 0x4652_5354;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const END: u32 = 0x454e_4421;
 
 trait Ser: Sized {
@@ -117,7 +117,7 @@ ser! {
     DbEntry { xact_commit, xact_rollback, blocks_fetched, blocks_hit, tuples_returned,
         tuples_fetched, tuples_inserted, tuples_updated, tuples_deleted, sessions,
         temp_files, temp_bytes, parallel_workers_to_launch, parallel_workers_launched,
-        stat_reset_time }
+        conflicts, stat_reset_time }
     storage::logical::Stats { spill_txns, spill_count, spill_bytes, mem_exceeded_count,
         total_txns, total_bytes, stream_txns, stream_count, stream_bytes }
     IoView { hits, reads, extends, writes, fsyncs, evictions, evict_writes, wal_writes,
