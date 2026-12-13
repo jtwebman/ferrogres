@@ -17932,7 +17932,7 @@ fn ferro_standby_of_stock_primary() {
 /// reading the table, cancels it once max_standby_streaming_delay passes
 /// (stock's error), then drops; an idle transaction holding a table that
 /// TRUNCATE rewrites ends with stock's FATAL. pg_stat_database_conflicts
-/// counts both.
+/// counts both. DROP DATABASE's replay ends the database's sessions.
 #[test]
 fn ferro_standby_lock_conflict() {
     let Some(bin) = bindir() else {
@@ -17952,18 +17952,11 @@ fn ferro_standby_lock_conflict() {
     ours.child = Some(spawn_ours(&ours));
     poll_until(&ours, "select 1", "1\n");
     poll_until(&standby, "select count(*) from r", "100\n");
-    let psql = |args: &[&str]| {
+    let psql = |db: &str, args: &[&str]| {
         Command::new(bin.join("psql"))
             .args(["-X", "-At", "-h"])
             .arg(&standby.dir)
-            .args([
-                "-p",
-                &standby.port.to_string(),
-                "-U",
-                "postgres",
-                "-d",
-                "postgres",
-            ])
+            .args(["-p", &standby.port.to_string(), "-U", "postgres", "-d", db])
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -17972,7 +17965,7 @@ fn ferro_standby_lock_conflict() {
             .unwrap()
     };
     // a running statement: canceled
-    let q = psql(&["-c", "select count(*), pg_sleep(30) from r"]);
+    let q = psql("postgres", &["-c", "select count(*), pg_sleep(30) from r"]);
     poll_until(
         &standby,
         "select count(*) from pg_stat_activity where query like '%pg_sleep(30)%' and state = 'active' and pid <> pg_backend_pid()",
@@ -17986,7 +17979,7 @@ fn ferro_standby_lock_conflict() {
     );
     poll_until(&standby, "select to_regclass('r') is null", "t\n");
     // an idle transaction: the session ends
-    let mut idle = psql(&[]);
+    let mut idle = psql("postgres", &[]);
     use std::io::Write;
     let mut stdin = idle.stdin.take().unwrap();
     stdin
@@ -18020,6 +18013,39 @@ fn ferro_standby_lock_conflict() {
             "select confl_lock, confl_snapshot from pg_stat_database_conflicts where datname = 'postgres'",
         ]),
         "2|0\n"
+    );
+    // a dropped database's sessions end before its files go
+    ours.psql(&["-c", "create database gone"]);
+    poll_until(
+        &standby,
+        "select count(*) from pg_database where datname = 'gone'",
+        "1\n",
+    );
+    let mut idle = psql("gone", &[]);
+    let mut stdin = idle.stdin.take().unwrap();
+    stdin.write_all(b"select 1;\n").unwrap();
+    stdin.flush().unwrap();
+    poll_until(
+        &standby,
+        "select count(*) from pg_stat_activity where datname = 'gone'",
+        "1\n",
+    );
+    ours.psql(&["-c", "drop database gone"]);
+    poll_until(
+        &standby,
+        "select count(*) from pg_database where datname = 'gone'",
+        "0\n",
+    );
+    let _ = stdin.write_all(b"select 1;\n");
+    drop(stdin);
+    let out = idle.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with(
+            "FATAL:  terminating connection due to conflict with recovery\n\
+             DETAIL:  User was connected to a database that must be dropped.\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
     stop(&bin, &mut standby);
     stop(&bin, &mut ours);

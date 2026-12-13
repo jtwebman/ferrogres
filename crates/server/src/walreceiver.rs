@@ -524,6 +524,21 @@ impl Hooks for Startup {
         true
     }
 
+    fn database_conflict(&mut self, db: storage::Oid) {
+        let c = self.shared.cluster();
+        loop {
+            let pids: Vec<i32> = (self.shared.sessions.lock().unwrap().iter())
+                .filter(|(_, h)| h.db == db)
+                .map(|(p, _)| *p)
+                .collect();
+            if pids.is_empty() || c.recovery.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            self.signal_conflict(&pids, standby::CONFLICT_DATABASE);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn consistent(&mut self, lsn: Lsn) {
         self.shared.logger.log_as(
             "startup",

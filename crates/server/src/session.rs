@@ -1805,6 +1805,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
                 return c.report(&terminated(&sess.shared));
             }
+            // a dropped database's conflict ends the session
+            let db_conflict = 1 << storage::standby::CONFLICT_DATABASE;
+            if e.code == sqlstate::QUERY_CANCELED
+                && sess.flags.conflict.load(Ordering::SeqCst) & db_conflict != 0
+            {
+                let f = sess.recovery_conflict(storage::standby::CONFLICT_DATABASE, true);
+                return c.report(&f);
+            }
             // ProcessInterrupts' ClientConnectionLost: nobody to tell; the
             // session ends and its locks go with it.
             if e.code == sqlstate::QUERY_CANCELED && sess.flags.client_gone.load(Ordering::SeqCst) {

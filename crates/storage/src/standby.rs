@@ -20,11 +20,16 @@
 //! when the stream ends its own (`rescanLatestTimeLine`) becomes the
 //! target.
 //!
+//! Replay conflicts: a cleanup record's snapshot horizon
+//! ([`Hooks::conflict`]) and a relation's AccessExclusiveLock
+//! (`XLOG_STANDBY_LOCK`, held per replayed xid until its commit or abort:
+//! [`Hooks::lock_conflict`]) wait for the standby's sessions up to
+//! `max_standby_*_delay`, then cancel them; a dropped database's sessions
+//! end at once ([`Hooks::database_conflict`]).
+//!
 //! ponytail: restartpoints at every replayed checkpoint, in the replay
-//! thread, and they keep old WAL segments; no replay
-//! conflicts (a cleanup record doesn't wait for or cancel queries: rows
-//! a standby query still needs may go, as with `max_standby_*_delay = 0`
-//! minus the cancel); before the first `XLOG_RUNNING_XACTS` after starting
+//! thread, and they keep old WAL segments; no buffer pin or tablespace
+//! conflicts; before the first `XLOG_RUNNING_XACTS` after starting
 //! from an online checkpoint, snapshots miss the transactions running at it.
 
 use crate::control::ControlFile;
@@ -246,6 +251,9 @@ pub trait Hooks {
     /// passed, cancel them. Called every 10 ms while it waits; false: stop
     /// waiting.
     fn lock_conflict(&mut self, pids: &[i32], since: std::time::Instant) -> bool;
+    /// Database `db` is about to be dropped: end its sessions first
+    /// (`ResolveRecoveryConflictWithDatabase`).
+    fn database_conflict(&mut self, db: crate::Oid);
     /// A restartpoint was made (`archive_cleanup_command`).
     fn restartpoint_done(&mut self) {}
     /// `allow_in_place_tablespaces`.
@@ -783,6 +791,10 @@ pub fn run(
                     rlocks.acquire(hooks, u32_at(l, 0), u32_at(l, 4), u32_at(l, 8));
                 }
             }
+        }
+        // dbase_redo's XLOG_DBASE_DROP
+        if r.rmid == xlog::RM_DBASE_ID && r.op() == 0x20 && r.main.len() >= 4 {
+            hooks.database_conflict(u32_at(&r.main, 0));
         }
         mr.replaying.store(r.end, Ordering::SeqCst);
         redo.apply(&r)?;
