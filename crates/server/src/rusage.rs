@@ -83,13 +83,12 @@ impl Usage {
         let (r, cpu) = {
             // RUSAGE_THREAD
             let r = rusage(1);
-            let us = |t: Timeval| t.sec * 1_000_000 + t.usec as i64;
+            let us = |t: Timeval| t.sec * 1_000_000 + i64::from(t.usec);
             (r, (us(r.utime), us(r.stime)))
         };
         Usage {
             cpu,
-            #[allow(clippy::unnecessary_cast)] // c_long is i32 on some targets
-            l: r.l.map(|v| v as i64),
+            l: r.l.map(i64::from),
             t: Instant::now(),
         }
     }
