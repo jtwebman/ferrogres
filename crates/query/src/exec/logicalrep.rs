@@ -43,10 +43,14 @@ pub(crate) fn published(
     let Some(rel) = cat.rel(relid) else {
         return Ok(e);
     };
-    // LoadPublications (ponytail: no "skipped loading publication" WARNING)
+    // LoadPublications (the output plugin warns of the missing ones)
     let pubs: Vec<&PgPublication> = names
         .iter()
         .filter_map(|n| cat.publication_by_name(n))
+        .collect();
+    e.missing = (names.iter())
+        .filter(|n| cat.publication_by_name(n).is_none())
+        .cloned()
         .collect();
     let pubids = relation_publications(cat, relid, false);
     let schema_pubids = schema_publications(cat, rel.relnamespace);

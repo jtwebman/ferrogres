@@ -1146,6 +1146,8 @@ fn start_logical<S: Read + Write>(
                 d.report_stats(io);
                 end
             })?;
+            let reads = std::mem::take(&mut d.wal_reads);
+            (s.cluster.walsnds.wal_reads).fetch_add(reads, Ordering::Relaxed);
             write(d.out.take())?;
             // the output plugin's reports (elog in a walsender: the log)
             for n in sess.query.notices.borrow_mut().drain(..) {
@@ -1396,6 +1398,9 @@ fn stream_loop<S: Read + Write>(
             s.reloads = reloads;
             let _ = s.guc.process_config_file(guc::Context::Sighup);
             s.guc.take_messages();
+            // what the output plugin reports is logged at the new level
+            let min = s.guc.str("log_min_messages").to_string();
+            c.log.with(|x| x.min_messages = Some(min));
         }
         if !process_replies(c, s, st)? {
             return Ok(Flow::Exit);
@@ -1549,6 +1554,7 @@ fn send_data<S: Read + Write>(
         };
         let o = 25 + (at - st.sent) as usize;
         storage::xlog::read_wal(&s.cluster.smgr, st.seg_size, tli, at, &mut m[o..o + k])?;
+        (s.cluster.walsnds.wal_reads).fetch_add(1, Ordering::Relaxed);
         at += k as u64;
     }
     c.send(B::CopyData(m));

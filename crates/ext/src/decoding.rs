@@ -103,6 +103,8 @@ pub struct Published {
     pub columns: Option<Vec<i16>>,
     /// `publish_generated_columns = stored`.
     pub stored_gencols: bool,
+    /// Publications asked for that don't exist (at this point in the WAL).
+    pub missing: Vec<String>,
 }
 
 /// One column's value in a decoded row.

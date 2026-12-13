@@ -1665,11 +1665,12 @@ impl Decoder {
         };
         let prefix = String::from_utf8_lossy(p.strip_suffix(&[0]).unwrap_or(p)).into_owned();
         let content = content.to_vec();
+        // the message's position is its record's end (decode.c buf->endptr)
         if transactional {
-            self.queue(r.xid, r.lsn, Change::Message { prefix, content }, 0, ev)?;
+            self.queue(r.xid, r.end, Change::Message { prefix, content }, 0, ev)?;
         } else {
             ev.push(Event::Message {
-                lsn: r.lsn,
+                lsn: r.end,
                 xid: r.xid,
                 origin: r.origin,
                 prefix,

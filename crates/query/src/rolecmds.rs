@@ -1666,6 +1666,14 @@ impl St<'_, '_> {
                     c @ (catalog::PG_FOREIGN_DATA_WRAPPER | catalog::PG_FOREIGN_SERVER) => self
                         .cat()
                         .foreign_set_owner(self.ctx.xact, c, d.2, newrole)?,
+                    // AlterSubscriptionOwner_oid: only this database's
+                    // subscriptions (their objects live in it)
+                    catalog::PG_SUBSCRIPTION
+                        if !(self.cat().subscription_by_oid(d.2))
+                            .is_some_and(|s| s.subdbid == self.cat().db.oid) =>
+                    {
+                        continue;
+                    }
                     c @ (catalog::PG_PUBLICATION | catalog::PG_SUBSCRIPTION) => self
                         .cat()
                         .pubsub_set_owner(self.ctx.xact, c, d.2, newrole)?,

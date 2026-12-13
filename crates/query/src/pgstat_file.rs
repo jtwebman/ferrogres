@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Not stock's `PGSTAT_FILE_FORMAT_ID`, so stock rejects our file.
 const MAGIC: u32 = 0x4652_5354;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const END: u32 = 0x454e_4421;
 
 trait Ser: Sized {
@@ -120,7 +120,7 @@ ser! {
     storage::logical::Stats { spill_txns, spill_count, spill_bytes, mem_exceeded_count,
         total_txns, total_bytes, stream_txns, stream_count, stream_bytes }
     IoView { hits, reads, extends, writes, fsyncs, evictions, evict_writes, wal_writes,
-        wal_fsyncs, wal_records, wal_bytes, local, ctx, fastpath_exceeded }
+        wal_fsyncs, wal_records, wal_bytes, wal_sender_reads, local, ctx, fastpath_exceeded }
     Archiver { archived_count, last_archived_wal, last_archived_time, failed_count,
         last_failed_wal, last_failed_time }
     Fixed { reset, slru_reset, slru_zeroed, ckpt_timed, ckpt_requested, ckpt_performed,

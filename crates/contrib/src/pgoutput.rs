@@ -48,6 +48,8 @@ struct State {
     /// Relation messages sent in each streamed transaction
     /// (`streamed_txns`): they count once it commits.
     stream_schema: HashMap<u32, HashMap<Oid, Vec<u8>>>,
+    /// Missing publications warned about (once until they appear).
+    warned: HashSet<String>,
 }
 
 fn conflicting() -> ext::Error {
@@ -85,6 +87,7 @@ impl OutputPlugin for PgOutput {
             stream: None,
             streamed: HashSet::new(),
             stream_schema: HashMap::new(),
+            warned: HashSet::new(),
         };
         let mut opt = Options {
             binary: true,
@@ -295,6 +298,31 @@ fn publish_column(col: &ext::decoding::Column, p: &Published) -> bool {
 
 impl State {
     /// `pgoutput_send_begin` (+ `send_repl_origin`).
+    /// `get_rel_sync_entry`'s publications: `LoadPublications` warns of
+    /// the missing ones.
+    fn published(&mut self, cx: &dyn Cx, relid: Oid) -> Result<Published> {
+        let p = cx.published(&self.publications, relid)?;
+        self.warned.retain(|n| p.missing.contains(n));
+        for n in &p.missing {
+            if self.warned.insert(n.clone()) {
+                cx.notice(
+                    ext::Error::new(
+                        ext::Level::Warning,
+                        sqlstate::UNDEFINED_OBJECT,
+                        "skipped loading publication \"%s\"",
+                        ext::args![n.as_str()],
+                    )
+                    .detail(
+                        "The publication does not exist at this point in the WAL.",
+                        vec![],
+                    )
+                    .hint("Create the publication if it does not exist.", vec![]),
+                );
+            }
+        }
+        Ok(p)
+    }
+
     fn send_begin(&mut self, cx: &dyn Cx, out: &mut Writer, txn: &Txn) -> Result<()> {
         let mut m = Vec::new();
         m.byte(b'B')
@@ -509,7 +537,7 @@ impl Decoder for State {
         rel: &Relation,
         change: &Change,
     ) -> Result<()> {
-        let p = cx.published(&self.publications, rel.oid)?;
+        let p = self.published(cx, rel.oid)?;
         let (mut action, old, new) = match change {
             Change::Insert { new } if p.insert => (INSERT, None, *new),
             Change::Update { old, new } if p.update => (UPDATE, *old, *new),
@@ -605,7 +633,7 @@ impl Decoder for State {
     ) -> Result<()> {
         let mut relids = Vec::new();
         for rel in rels {
-            let p = cx.published(&self.publications, rel.oid)?;
+            let p = self.published(cx, rel.oid)?;
             if !p.truncate || (rel.is_partition && p.publish_as != rel.oid) {
                 continue;
             }

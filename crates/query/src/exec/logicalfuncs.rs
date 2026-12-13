@@ -143,6 +143,8 @@ pub struct Decoding {
     /// (`ReorderBufferSaveTXNSnapshot`).
     stream_cids: HashMap<u32, u32>,
     libraries: Arc<ext::Libraries>,
+    /// WAL pages read so far (`pg_stat_io`).
+    pub wal_reads: u64,
 }
 
 impl Decoding {
@@ -181,6 +183,7 @@ impl Decoding {
             cats: HashMap::new(),
             stream_cids: HashMap::new(),
             libraries: cat.rows.libraries.clone(),
+            wal_reads: 0,
         };
         if let Some(opts) = plugin {
             let p = output_plugin(io, &s.plugin())?;
@@ -271,6 +274,7 @@ impl Decoding {
                 break;
             }
         }
+        self.wal_reads += rd.reads;
         Ok(last_end)
     }
 

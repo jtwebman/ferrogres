@@ -160,6 +160,7 @@ mod statsext;
 mod statsext_import;
 mod statsimport;
 mod subscriptioncmds;
+pub use subscriptioncmds::subscription_conninfo;
 mod tablecmds;
 pub(crate) mod trigger;
 pub mod tsearchcmds;
@@ -609,7 +610,7 @@ impl analyze::ParamHooks for EnrHooks<'_> {
 }
 
 /// Guard of [`Session::restricted`] and [`QueryCtx::restricted_as`].
-pub(crate) struct SecRestricted<'a> {
+pub struct SecRestricted<'a> {
     session: &'a Session,
     /// The GUC nest level `RestrictSearchPath` opened.
     guc: Option<(&'a dyn GucCell, u32)>,
@@ -661,6 +662,40 @@ impl<'a> QueryCtx<'a> {
             Err(level) => self.guc.guc().end_nest_level(false, level),
         }
         (ctx, guard)
+    }
+}
+
+impl<'a> QueryCtx<'a> {
+    /// `SwitchToUntrustedUser`: a context running as `userid`, which the
+    /// current user must be able to SET ROLE to; when `userid` can't SET
+    /// ROLE back, it is a security-restricted operation with a GUC nest
+    /// level of its own until the guard drops.
+    // matches src/backend/utils/init/usercontext.c SwitchToUntrustedUser
+    pub fn switch_to_untrusted_user(
+        &self,
+        userid: Oid,
+    ) -> Result<(QueryCtx<'a>, Option<SecRestricted<'a>>)> {
+        let cat = self.catalog;
+        if !cat.member_can_set_role(self.role, userid) {
+            let name = |r| cat.authid(r).map_or(String::new(), |a| a.rolname.clone());
+            return Err(errors::error!(
+                errors::sqlstate::INSUFFICIENT_PRIVILEGE,
+                "role \"%s\" cannot SET ROLE to \"%s\"",
+                name(self.role),
+                name(userid)
+            ));
+        }
+        let ctx = QueryCtx {
+            role: userid,
+            superuser: cat.is_superuser(userid),
+            ..*self
+        };
+        if cat.member_can_set_role(userid, self.role) {
+            return Ok((ctx, None));
+        }
+        let mut guard = self.session.restricted();
+        guard.guc = Some((self.guc, self.guc.guc().new_nest_level()));
+        Ok((ctx, Some(guard)))
     }
 }
 
@@ -1121,6 +1156,22 @@ pub fn prepare_for_bind_params(
     Ok((p, types))
 }
 
+/// `ExecFindPartition` from the partitioned table `root`: the leaf a row
+/// routes to, given as text values by column name (missing ones NULL).
+pub fn find_partition(ctx: &QueryCtx, root: Oid, row: &[(&str, &str)]) -> Result<Oid> {
+    let cx = copy::bare_cx(ctx);
+    let row = (ctx.catalog.columns(root).iter())
+        .map(
+            |a| match row.iter().find(|c| !a.attisdropped && c.0 == a.attname) {
+                Some(c) => typeio::input(&cx.io, a.atttypid, c.1, a.atttypmod).map(Some),
+                None => Ok(None),
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    let r = partition::Router::new(ctx.catalog, root)?;
+    Ok(r.route(&cx, &row)?.0)
+}
+
 /// The input of a Bind parameter in text format.
 pub fn bind_param(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<types::Datum> {
     let cx = copy::bare_cx(ctx);
@@ -1131,6 +1182,22 @@ pub fn bind_param(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<types::Datum> 
 pub fn bind_param_binary(ctx: &QueryCtx, typ: Oid, data: &[u8], n: i32) -> Result<types::Datum> {
     let cx = copy::bare_cx(ctx);
     copy::bind_recv(&cx.io, typ, data, n)
+}
+
+/// Logical replication column `col`'s binary value as text: the type's
+/// receive function (worker.c slot_store_data), then its output.
+pub fn binary_to_text(ctx: &QueryCtx, typ: Oid, data: &[u8], col: i32) -> Result<String> {
+    let cx = copy::bare_cx(ctx);
+    let mut buf = data;
+    let d = copy::bin_recv(&cx.io, typ, -1, &mut buf)?;
+    if !buf.is_empty() {
+        return Err(errors::error!(
+            errors::sqlstate::INVALID_BINARY_REPRESENTATION,
+            "incorrect binary data format in logical replication column %d",
+            col
+        ));
+    }
+    typeio::output(&cx.io, typ, &d)
 }
 
 /// A text-format result value in binary format, for types without a

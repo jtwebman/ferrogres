@@ -14392,6 +14392,91 @@ fn logical_replication_skipped_then_ready() {
     assert!(!log.contains("duplicate key"), "{log}");
 }
 
+/// P9-38: an insert that hits a local row is an insert_exists conflict
+/// whose CONTEXT names the remote transaction's finish LSN; with
+/// disable_on_error the subscription is disabled, and SKIP (lsn = that)
+/// skips the transaction once enabled again (TAP 029).
+#[test]
+fn logical_replication_conflict_disable_skip() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (p, mut s) = logical_pair(&bin, false, false);
+    // the subscriber again, its log kept
+    stop(&bin, &mut s);
+    let _ = std::fs::remove_file(s.socket());
+    s.child = Some(spawn_ours(&s));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    p.psql(&[
+        "-c",
+        "create table t (a int, b text)",
+        "-c",
+        "create publication p for table t",
+    ]);
+    s.psql(&[
+        "-c",
+        "create table t (a int primary key, b text)",
+        "-c",
+        &format!(
+            "create subscription s connection 'host={} port={} user=postgres dbname=postgres' publication p with (disable_on_error = true)",
+            p.dir.display(),
+            p.port
+        ),
+    ]);
+    poll_until(
+        &s,
+        "select count(*) from pg_subscription_rel where srsubstate <> 'r'",
+        "0\n",
+    );
+    s.psql(&["-c", "insert into t values (1, 'local')"]);
+    p.psql(&["-c", "insert into t values (1, 'remote')"]);
+    poll_until(&s, "select subenabled from pg_subscription", "f\n");
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+    let at = (log.find("conflict=insert_exists")).unwrap_or_else(|| panic!("{log}"));
+    let rest = &log[at..];
+    assert!(
+        rest.contains("Could not apply remote change: remote row (1, remote).")
+            && rest
+                .contains("Key already exists in unique index \"t_pkey\", modified in transaction")
+            && rest.contains(": key (a)=(1), local row (1, local).")
+            && rest.contains("subscription \"s\" has been disabled because of an error")
+            && !rest.contains("WARNING"),
+        "{rest}"
+    );
+    let ctx = "for replication target relation \"public.t\" in transaction ";
+    let lsn = rest[rest.find(ctx).expect("context") + ctx.len()..]
+        .split(", finished at ")
+        .nth(1)
+        .and_then(|l| l.lines().next())
+        .expect("finish lsn")
+        .to_string();
+    s.psql(&[
+        "-c",
+        &format!("alter subscription s skip (lsn = '{lsn}')"),
+        "-c",
+        "alter subscription s enable",
+    ]);
+    poll_until(&s, "select subskiplsn = '0/0' from pg_subscription", "t\n");
+    p.psql(&["-c", "insert into t values (2, 'remote')"]);
+    poll_until(
+        &s,
+        "select string_agg(a || b, ',' order by a) from t",
+        "1local,2remote\n",
+    );
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+    assert!(
+        log.contains(&format!(
+            "logical replication completed skipping transaction at LSN {lsn}"
+        )),
+        "{log}"
+    );
+}
+
 /// Streaming of big in-progress transactions from `publ` to `sub`
 /// (publisher's logical_decoding_work_mem = 64kB, subscription with
 /// streaming = on): a streamed transaction that rolls back, one with
