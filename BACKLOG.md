@@ -93,7 +93,7 @@ Answered:
 - status: todo
 - deps: none
 - owns: scripts/, crates/server/tests/stock.rs (skip logic)
-- do: (2026-12-10 audit) stock tests print 'skipping' and pass when stock binaries are missing (stock.rs:350 etc.): make them fail when CI=1 / FERRO_STRICT=1 and have check.sh set it. contrib-regress.sh skips NO_INSTALLCHECK modules (pg_stat_statements, pg_walinspect, pg_freespacemap, test_decoding, basic_archive, pg_logicalinspect): run them the way upstream's `make check` does (temp-config); run contrib isolation specs (pgrowlocks, tcn, ...). Add a runner for src/test/modules (62 modules) regress/isolation and ecpg, with a DEVIATIONS list of modules that only test C internals (test_bitmapset, test_radixtree, ...).
+- do: (audit 2026-12-13: contrib NO_INSTALLCHECK modules via TEMPCONF in scripts/contrib-regress.sh, contrib isolation (tcn, pgrowlocks, pg_logicalinspect) and ISOLATION_MODULE=injection_points already done) left: stock tests still print "skipping" and pass when stock binaries are missing (stock.rs:387 etc.): make them fail when CI=1 / FERRO_STRICT=1 and have check.sh set it; a regress runner for the rest of src/test/modules (62 modules) and ecpg, with a DEVIATIONS list of C-internals-only modules (test_bitmapset, test_radixtree, ...).
 - done when: check.sh reports pass counts for each new suite; baselines saved; a missing stock binary fails check.sh.
 
 ## Phase 1 — Thin slice
@@ -353,7 +353,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `window.sql` core cases match stock.
 
 ### P1-37 query — grouping sets, ordered-set aggregates, hashed agg
-- status: todo (slices 1+2 done; left: HashAgg spill, eager aggregation (PG19), CREATE AGGREGATE ordered-set/hypothetical, HAVING-without-GROUP-BY Append plans, Merge Append; correctness bugs → P1-99)
+- status: done (audit 2026-12-13: exec/agg.rs HashAgg spill, plan/joinpath/eager.rs eager aggregation, castagg.rs ordered-set/hypothetical CREATE AGGREGATE, groupingsets passes; HAVING-without-GROUP-BY Append plan shapes not checked)
 - deps: P1-17
 - owns: crates/query
 - do: GROUPING SETS/ROLLUP/CUBE + `GROUPING()`, WITHIN GROUP ordered-set and hypothetical-set aggregates (`orderedsetaggs.c`), HashAgg (choice needs the Phase-3 cost model; until then a marked heuristic), grouping on hash-only types.
@@ -388,7 +388,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: regex-using lines of `strings.sql`/`regex.sql` match through the server.
 
 ### P1-42 query — row constructors, RowCompareExpr, composite values
-- status: todo (slice 1 done; slice 2: composite-returning fns in FROM, record SQL fns with coldef lists, PL/pgSQL row vars, `t.col.field`, record hash, record send/recv, COPY of composite columns, comparisons of arrays/enums/ranges/domains inside records)
+- status: done (audit 2026-12-13: catalog typecmp.rs hash_record, record_in/out/send/recv wired in catalog/ddl.rs, exec/record.rs, copy.rs binary composites; rowtypes.sql passes (243/243))
 - deps: P1-18
 - owns: crates/query, crates/types (record I/O)
 - do: `ROW(...)`/`(a, b)` values, record_in/out/send/recv, row comparisons `(a,b) < (c,d)` incl. subquery forms, whole-row references `t.*` as a value, field selection `(x).f`, composite-returning functions in FROM and target list.
@@ -503,7 +503,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo (reader now handles sublinks/joins/CTEs/setops via P1-31; re-survey built-in prosqlbody calls)
 - deps: P1-15, P1-18
 - owns: crates/query (nodes read, sqlfunc inlining)
-- do: read/execute stored prosqlbody/ev_action trees with `hasSubLinks` true (SubLink nodes inside stored Query), so built-in SQL functions like `obj_description`, `information_schema._pg_char_octet_length` run (today: `node field hasSubLinks other than false is not supported yet`). Survey other `not supported yet` node fields hit by built-in prosqlbody trees and fix those too.
+- do: (audit 2026-12-13: Reader accepts hasSubLinks and reads SubLink nodes, nodes/read.rs) left: survey every built-in pg_proc row with prosqlbody and call it through the server (obj_description, information_schema._pg_char_octet_length, ...), fix any other `not supported yet` node field, list what is refused.
 - done when: every built-in pg_proc row with prosqlbody whose features we support can be called through the server (list the rest).
 
 ### P1-59 storage — TOAST lookup speed
@@ -579,7 +579,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `plpgsql.sql`/`plpgsql_transaction.sql` remaining non-trigger hunks match.
 
 ### P1-67 planner — subquery pull-up, qual pushdown, semi/anti joins
-- status: todo (slice 1 done: IN/=ANY/EXISTS/NOT EXISTS in a plain SELECT's WHERE → semi/anti joins; left: pull_up_simple_subquery for FROM subqueries, sublinks in JOIN/ON quals, VALUES→ANY, NOT IN, `innerrel_is_unique`, join-order restrictions (clauseless joins a semi/anti join needs are only tried when a level finds nothing else), unique-ify on expressions, derived equalities for correlated IN, constant-false subquery folded before pull-up; planner bugs → P1-120)
+- status: done (audit 2026-12-13: plan/pullup.rs pull_up_simple_subquery/union_all, plan/sublinks.rs pull_up_sublinks, analyzejoins.rs innerrel_is_unique, subselect.sql passes (243/243); remaining plan-shape diffs are tracked by P1-339/P1-349/P1-123)
 - deps: P1-52
 - owns: crates/query (plan)
 - do: `prepjointree.c` pull_up_subqueries / pull_up_sublinks (IN/EXISTS → semi/anti join), qual pushdown into subqueries (`set_subquery_pathlist`), so EXPLAIN shapes and row order match stock.
@@ -649,7 +649,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those queries match stock (add to the typecmds/datetime stock tests).
 
 ### P1-77 types/CREATE TYPE leftovers
-- status: todo
+- status: done (audit 2026-12-13: lib.rs "unsafe use of new value" check, basetype.rs CREATE TYPE base types, typecmds.rs ALTER TYPE, types range/multirange send/recv, anycompatiblerange in catalog; enum/rangetypes/domain pass)
 - deps: P1-62
 - owns: crates/types, crates/catalog, crates/query (typecmds), crates/server (binary I/O)
 - do: `unsafe use of new value of enum type` check; binary protocol for ranges/multiranges/enums through `type_io`; CREATE TYPE base types (INPUT/OUTPUT …) (CREATE DOMAIN → P1-91); `anycompatiblerange`/`anycompatiblemultirange` resolution; ALTER TYPE rename/owner/schema/attributes; catalog lookups in index order where stock relies on it (pg_enum by (typid, sortorder)).
@@ -670,7 +670,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `create_operator.sql` fully matches stock.
 
 ### P1-80 COMMENT ON leftovers
-- status: todo
+- status: done (audit 2026-12-13: comment.rs covers extensions, FDW/servers, publications, event triggers, triggers, rules, policies (p9-44); regress 243/243)
 - deps: P1-78
 - owns: crates/query (comment), crates/catalog
 - do: COMMENT on collations, conversions, opclasses/opfamilies, text search objects, extensions, FDW objects, publications, large objects, triggers, rules, policies as those catalogs land; FK clauses in CREATE SCHEMA's embedded CREATE TABLE (with P2-4c); `DROP SCHEMA information_schema CASCADE` (drop_table refuses its relations as system catalogs).
@@ -680,7 +680,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P1-30
 - owns: crates/catalog, crates/query (tablecmds, ON CONFLICT)
-- do: ALTER TABLE … ALTER CONSTRAINT (ENFORCED/NOT ENFORCED, DEFERRABLE), deferred unique checks (`unique_key_recheck`, with P1-65 triggers), EXCLUDE constraints (needs gist → Phase 4, btree-only EXCLUDE first), PK on tables with inheritance children, rebuild constraints/indexes on ALTER COLUMN TYPE, predicate-implication arbiter inference (`predicate_implied_by`), `excluded.*`, `RETURNING old/new`, multi-column `SET (a, b) = (…)` in UPDATE, ON CONFLICT on views/partitions, lock waits (P2-5).
+- do: (audit 2026-12-13: deferred unique checks (unique_key_recheck), EXCLUDE (indexcmds.rs), ALTER CONSTRAINT, RETURNING old/new, excluded.* already done) left: PK on tables with inheritance children, predicate_implied_by arbiter inference, ON CONFLICT on views/partitions edge cases, rebuilding constraints/indexes on ALTER COLUMN TYPE if any case is missing.
 - done when: `constraints.sql`/`insert_conflict.sql` hunks left are other features.
 
 ### P1-82 analysis warnings off the thread-local; small leftovers
@@ -698,7 +698,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: constfold-related explain blocks in the suite match.
 
 ### P1-84 join planning leftovers
-- status: todo (slice 1 merge join done; left: equivalence classes, unique-inner costing, stored row estimates for EXPLAIN, hash join first-outer-row/bucket order, Incremental Sort, ORDER BY+LIMIT over joins, pathkeys from subqueries, VERBOSE Output order under Sort, semi/anti merge joins, exact Sort memory)
+- status: done (audit 2026-12-13: joinpath.rs merge join + EC (equivclass.rs) + Memoize + Incremental Sort + innerrel_is_unique, outerjoin.rs reduce_outer_joins; join.sql down to P1-349/P1-365 hunks)
 - deps: P1-26 (slice 1)
 - owns: crates/query (plan/joinpath.rs, exec join nodes)
 - do: Merge Join (+ FULL JOIN on merge-only clauses), multi-batch hash joins and stock's bucket order for unmatched inner rows, equivalence classes (derive `a = c`, push constants through `=`), outer-join reduction and reordering, semi/anti joins (with P1-67 sublink pull-up), LATERAL in the join search, parameterized inner index scans + Memoize, unique-inner costing (`Inner Unique`), hashing arrays/records/ranges, cost-based joins for SQL fns/SPI/CTAS, store planner row estimates for EXPLAIN, VERBOSE `Output:` column order.
@@ -2511,7 +2511,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: opclass_plsql_cmp.sql adds index build + index scan + a partitioned table by such an opclass, matching stock.
 
 ### P1-384 EXPLAIN Sort Key prints USING <op> for non-default sort operators
-- status: todo
+- status: done (audit 2026-12-13: explain/mod.rs sort-key printing emits USING <op> for non-default families (fam_op); regress 243/243)
 - deps: none
 - owns: crates/query/src/explain
 - do: from P1-382: stock prints `Sort Key: t.a USING <^` when the sort operator isn't the type's default btree < or > (explain.c show_sortorder_options); we omit it.
@@ -2844,6 +2844,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: none
 - owns: crates/storage (xlog write/flush)
+- do: (audit 2026-12-13: commit_delay/commit_siblings group-commit sleep exists, storage/xact.rs) left: Smgr::sync_by still does File::open + fsync per flush (smgr.rs:471); keep WAL segment fds open between flushes.
 - done when: WAL segments stay open between flushes and commits batch their fsyncs (xlog.c XLogFlush / XLogWrite with an open segment fd, commit_delay/group flush as stock); pgbench tpcb c=1 within ~2x of stock (P2-1b measured ~1.1k vs stock ~4.9k tps, profile dominated by open+fsync).
 
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
@@ -2925,7 +2926,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo (slice done in P1-189; left: ROW(const)::t_rec folding (clauses.c T_RowExpr); zero-column set ops (hash Disabled, no empty Sort Key); xid HashAggregate Disabled: true; Merge Append on expression keys / over DISTINCT subqueries; nested append flattening; UNION ALL in FROM as appendrel; min/max over appendrel; ordered Append multi-level partitions; merge joins over Merge Append; parent own vs inherited stats; int4range ANALYZE width 32 vs 14; ROW(..) NOT IN (subquery) "subquery has too few columns"; cross-type array/record hash join ops)
 - deps: —
 - owns: crates/query (plan: indxpath, prepunion/allpaths appendrels, minmax; exec hash for arrays/records)
-- do: first check correctness: indxpath matches a PlaceHolderVar qual to an index (exposed when inheritance members got index scans; join diff +17 lines) — make sure no wrong rows, match indxpath.c (PHVs never index quals unless phexpr is a plain Var eval'd at the rel). Then: array/record types hashable for HashAggregate/HashSetOp (hash_array/hash_record, typcache hash support); Merge Append on expression keys (abs(b), 1-id); flatten nested Merge Appends; UNION ALL in FROM subquery pulled up as appendrel (pull_up_simple_union_all); min/max over appendrel (planagg.c); ordered Append for multi-level partitions; merge joins over Merge Append; parent's own vs inherited stats; boolean quals as index conds (match_boolean_index_clause).
+- do: (audit 2026-12-13: boolean quals as index conds (indxpath.rs match_boolean_index_clause), Merge Append on expressions, UNION ALL pull-up (pullup.rs pull_up_simple_union_all) already done) left: PHV-qual index matching correctness check, ROW(const)::t_rec folding, hashable arrays/records for HashAgg/HashSetOp across types, ordered Append over multi-level partitions, merge joins over Merge Append, parent own vs inherited stats; see the status line.
 - done when: the join PHV hunk gone; listed hunks in union/inherit/partition_*/equivclass gone run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-188 triggers leftovers (after trigger_return_old)
@@ -3279,7 +3280,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: oracle stock test: same data + ANALYZE in both → pg_statistic (via pg_stats) equal; EXPLAIN (costs on) row estimates equal to stock for a set of eq/range/join/group/LIKE/IS NULL queries; `brin` regress file's brin_test plan and json/jsonb histogram_bounds match; regress count not lower.
 
 ### P2-9b ANALYZE/selectivity leftovers
-- status: todo
+- status: done (audit 2026-12-13: selfuncs.rs get_actual_variable_range + mergejoinscansel, analyzestats.rs compute_array_stats/ts_typanalyze/range_typanalyze, extstats_build.rs extended stats; minor leftovers (stored widths with compression, direct pg_statistic DML refresh) unchecked)
 - deps: P2-9
 - owns: crates/query (analyzestats.rs, plan/selfuncs.rs, plan/cost.rs merge join parts), crates/catalog/src/statistic.rs
 - do: get_actual_variable_range (btree min/max probe when the constant is in the first/last histogram bin; `id < 0` costs 4.30 like stock); mergejoinscansel (merge join scan fractions so stock's Merge Join choices match); ANALYZE of expression indexes, inheritance/partitioned parents (inh=true) and planner use of them; array element stats (compute_array_stats), tsvector (ts_typanalyze), range (range_typanalyze); extended statistics collection (pg_statistic_ext_data ndistinct/dependencies/mcv) + their selectivity use; index relpages/reltuples on ANALYZE; stored widths with compression; histogram collation check; ALTER COLUMN SET (...) updating the cached attoptions; direct pg_statistic DML refreshing the stats cache.
@@ -3375,12 +3376,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo (slices 2-5 done; left: PHVs evaluated at joins / with lateral refs (memoize Cache Key (t1.two + 1) + Filter: param scan + PHV out of index-cond matching), PHV for whole-row refs, preserved-side WHERE (move qual up), join case1 join-removal Nested Loop + CASE Join Filter, cast outside PHV (('1'::bigint)), PHVs in scan output lists where stock omits them, groupingsets Sort-over-presorted + GROUPING/subplan cases, EXPLAIN VERBOSE output lists (repeated group cols, full scan tlists under hash joins), Memoize under anti joins, EC members spanning two rels (generate_join_implied_equalities), outer-join reordering + merge/hash cost choices, parameterized join rels, index quals from clauses to two outer rels, semi/anti joins with param inner; merge join choices need P2-9b mergejoinscansel)
 - deps: P1-120
 - owns: crates/query (plan)
-- do: real EquivalenceClass generation (equivclass.c: derived join clauses like `sj1.a = sj2.a` from `a = b AND b = c`, `generate_base_implied_equalities` filters such as `Filter: (c = a)`), LEFT JOIN → inner reduction when a WHERE qual is strict on the nullable side (prepjointree.c `reduce_outer_joins`), parameterized inner index scans on nested loops, Material over unhashed uncorrelated SubPlans.
+- do: (audit 2026-12-13: EC generation (plan/equivclass.rs), reduce_outer_joins (plan/outerjoin.rs), parameterized inner index scans already done) left: the items listed in the status line (PHVs at joins, outer-join reordering, memoize under anti joins, parameterized join rels, ...).
 - done when: the 3-way join / correlated-IN explain cases noted in P1-67 and P1-120 match stock in `sublink_join.sql`, plus join.sql examples for outer-join reduction and parameterized index scans.
 
 
 ### P1-124 leftover utility statements ("query execution is not implemented yet", ~10 files)
-- status: todo (done: ALTER TYPE all forms, DROP CAST, DROP/ALTER AGGREGATE, ALTER INDEX RENAME/SET/RESET, SECURITY LABEL errors, CREATE/DROP ACCESS METHOD, CREATE/ALTER/DROP LANGUAGE; left: pg_conversion catalog + CREATE/ALTER/DROP CONVERSION, ALTER DATABASE (crates/server/src/dbcommands), CREATE TABLE … OF type (of_typename ignored → no columns/reloftype; blocks alter_table typed-table cases), CREATE TABLE … USING am (always heap, no dep), ALTER INDEX ALL IN TABLESPACE)
+- status: done (audit 2026-12-13: conversioncmds.rs + catalog/conversion.rs, server/dbcommands.rs ALTER DATABASE, tablecmds.rs check_of_type (typed tables), utility::relation_am (USING am), ALTER INDEX ALL IN TABLESPACE in utility.rs)
 - deps: —
 - owns: crates/query (utility dispatch + new DDL), crates/catalog (rows for these objects)
 - do: statements that still hit the "query execution is not implemented yet" fallback in regress, by count: ALTER TYPE (RENAME [VALUE|ATTRIBUTE], OWNER, SET SCHEMA, ADD/DROP/ALTER ATTRIBUTE, SET (…)) — rangetypes, multirangetypes, create_type, privileges, alter_column_type, domain, alter_table, rowtypes_alter, attribute_version, event_trigger; DROP/ALTER AGGREGATE; DROP CAST; CREATE/ALTER/DROP CONVERSION; ALTER INDEX (RENAME, SET TABLESPACE, ATTACH PARTITION, ALTER COLUMN SET STATISTICS, SET/RESET); ALTER LANGUAGE; SECURITY LABEL (no providers → stock's error); CREATE ACCESS METHOD; ALTER DATABASE (SET, RENAME, OWNER, CONNECTION LIMIT…). Catalog rows identical to stock; stock's error texts.
@@ -3619,7 +3620,7 @@ Test for the phase: data folders swap both ways with stock.
 - P2-4d btree vacuum/page deletion (with P2-9).
 
 ### P2-4f index scans leftovers
-- status: todo
+- status: done (audit 2026-12-13: plan/indxpath.rs match_orclause (OR -> ScalarArrayOp), plan/planagg.rs MIN/MAX via index)
 - deps: P2-4b
 - owns: crates/query (plan, exec scans)
 - do: OR-clause → ScalarArrayOp matching (`match_orclause_to_indexcol`, PG18+), MIN/MAX via index (`planagg.c`), parameterized inner index scans for nested loops if not done, Memoize later.
@@ -3629,7 +3630,7 @@ Test for the phase: data folders swap both ways with stock.
 - status: todo
 - deps: P2-4a
 - owns: crates/storage (nbtree, heapam), crates/query (tablecmds), fuzz/
-- do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5). Also (138 run, vacuum): "cannot insert oversized tuple of size 2712 on internal page of index \"no_index_cleanup_idx\"" where stock succeeds (pivot tuple suffix truncation / _bt_check_third_page limits).
+- do: (audit 2026-12-13: HOT (heap.rs HEAP_ONLY_TUPLE, heapam pruning), LP_DEAD marking + bottom-up deletion (nbtree/scan.rs kill_prior, delete.rs simpledel_pass), index value compression (nbtree/mod.rs TOAST_INDEX_HACK), ALTER TABLE rewrites rebuilding indexes, in-place pg_class updates (heapam inplace_update) already done) left: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing against corrupt pages (no fuzz/ dir is tracked at all; storage has unsafe in fsync.rs/predicate.rs, which check-unsafe-fuzz.sh requires a storage_* target for); the "cannot insert oversized tuple of size 2712 on internal page" case from vacuum (nbtsplitloc / _bt_check_third_page limits); index compression is always lz4 (ignores default_toast_compression); lock waits for unique conflicts / concurrent CREATE INDEX.
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
 - P2-5 (slices 1+2 done: xid waits, row locks, multixacts. Next: P1-122 table locks; then EvalPlanQual, `heap_lock_updated_tuple`, rowmarks through views/subqueries/inheritance children, ON CONFLICT/exclusion waits, deadlock detection + pg_locks, missing FOR UPDATE error checks, multixact truncation/freezing/wraparound, `pg_get_multixact_stats`, per-session multixact member cache) Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates. **Today FOR SHARE/FOR UPDATE take no row lock at all** (no LockRows node, no heap_lock_tuple, no XLOG_HEAP_LOCK, no waits). Includes multixacts from P2-2b: `compute_new_xmax_infomask`, `MultiXactIdCreate/Expand` writing pg_multixact pages + `XLOG_MULTIXACT_CREATE_ID` (reuse `storage::multixact` page code), checkpoint counters, `MultiXactIdGetUpdateXid` in visibility/UPDATE/DELETE. Also `pg_get_sequence_data` page_lsn is still 0.
 ### P2-6 TOAST writes
@@ -3640,7 +3641,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: stock reads values we compressed/toasted, byte-identical files for the same inserts where feasible.
 
 ### P2-6b TOAST write leftovers
-- status: todo
+- status: done (audit 2026-12-13: toast.rs unchanged_externals keeps pointers, ToastInfo.tuple_target + catalog toast_tuple_target, altertable.rs SET STORAGE/COMPRESSION, heapam rd_toastoid, ToastInfo built from the catalog snapshot (no pg_class scan); pg_statistic toasting not separately checked)
 - deps: P2-6
 - owns: crates/storage (toast, heapam), crates/types (Datum), crates/query (ALTER TABLE SET STORAGE)
 - do: keep unchanged toasted columns' pointers on UPDATE (needs a TOAST-pointer Datum variant; today re-saved), `toast_tuple_target` reloption, relcache so toasted writes don't scan pg_class/pg_attribute, ALTER TABLE … SET STORAGE / SET COMPRESSION, pg_statistic toasting (with P2-9), rewrite-time `rd_toastoid`.
@@ -3710,7 +3711,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: no catalog scans left in storage/toast.rs; toast stock tests + crashtest green.
 
 ### P2-75 commit timestamps (track_commit_timestamp)
-- status: todo
+- status: done (audit 2026-12-13: storage/commit_ts.rs (SLRU + ZEROPAGE WAL redo), exec/xidfuncs.rs pg_xact_commit_timestamp/_origin/pg_last_committed_xact, P9-24 done)
 - deps: none
 - owns: crates/storage (commit_ts SLRU + WAL), crates/query (functions)
 - do: (2026-12-10 audit) track_commit_timestamp only read by a subscription check; pg_xact_commit_timestamp, _origin, pg_last_committed_xact missing; no pg_commit_ts SLRU or WAL. PG18+ subscription conflict detection needs it. commit_ts.c.
@@ -3945,7 +3946,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 - status: todo
 - deps: none
 - owns: crates/ext, crates/query, crates/server
-- do: (2026-12-10 audit) none of these exist (autoprewarm missing: contrib/pg_prewarm.rs:14; CREATE TABLE USING ignored). TimescaleDB, Citus, pg_cron need them. Design each on the public API (threads not processes for bgworkers), port autoprewarm on it as the proof.
+- do: (audit 2026-12-13: ProcessUtility_hook and shmem_startup hook exist in ext/hooks.rs) left: background workers (threads), custom scan providers, table AMs (CREATE TABLE USING ignored); port autoprewarm (contrib/pg_prewarm.rs: "no autoprewarm worker") on bgworkers as the proof.
 - done when: autoprewarm works on bgworkers; a test extension with a custom scan, a table AM and a ProcessUtility hook passes its tests.
 
 ## Phase 9 — Production readiness (owner 2026-12-09: after the planned work)
@@ -4384,7 +4385,7 @@ Not scheduled ahead of phases 1–8 unless the owner says so. Check what already
 - status: todo
 - deps: P9-1, P9-6
 - owns: crates/query, crates/storage
-- do: (2026-12-10 audit) 13 pg_replication_origin_* functions missing (pg_replication_origin_create a stub at sysviewfuncs.rs:350); CREATE SUBSCRIPTION ... SERVER refused (subscriptioncmds.rs:625); summarize_wal + 3 WAL-summary functions missing (P9-5 says 'if cheap'). P9-6 doesn't name them.
+- do: (audit 2026-12-13: all pg_replication_origin_* functions exist, exec/originfuncs.rs; CREATE SUBSCRIPTION ... SERVER goes through the FDW connection function in subscriptioncmds.rs; pg_available_wal_summaries etc. listed in exec/adminfuncs.rs) left: the WAL summarizer itself (summarize_wal GUC is value-only, no summaries are written to pg_wal/summaries), and pg_combinebackup / incremental BASE_BACKUP on top of it.
 - done when: upstream subscription and pg_combinebackup TAP tests for these pass (P9-1 runner).
 
 ### P9-18 SIGHUP reload, pg_reload_conf, smart shutdown, SIGQUIT; bgwriter/checkpointer stats
