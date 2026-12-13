@@ -70,3 +70,17 @@ select q.a, ft2.c1 from (select 13 from ft1 where c1 = 13) q(a) right join ft2 o
 select q.a, ft2.c1 from (select 13 from ft1 where c1 = 13) q(a) right join ft2 on (q.a = ft2.c1) where ft2.c1 between 10 and 15;
 explain (verbose, costs off)
 select q.a, ft2.c1 from (select 13 from ft1 where c1 = 13) q(a) right join ft2 on (ft2.c1 = q.a) where ft2.c1 between 10 and 15;
+-- a sorted local join plan for EvalPlanQual keeps its join filter (the
+-- Sort is the outer plan's top: postgresGetForeignPlan)
+create function postgres_fdw_abs(int) returns int as $$
+begin
+return abs($1);
+end
+$$ language plpgsql immutable;
+create table local_tbl (c1 int not null, c2 int not null, c3 text, constraint local_tbl_pkey primary key (c1));
+insert into local_tbl select id, id % 10, to_char(id, 'FM0000') from generate_series(1, 1000) id;
+analyze local_tbl;
+alter server loopback options (add fdw_startup_cost '10000.0');
+explain (verbose, costs off)
+select * from local_tbl left join (select ft1.* from ft1 inner join ft2 on (ft1.c1 = ft2.c1 and ft1.c1 < 100 and (ft1.c1 - postgres_fdw_abs(ft2.c2)) = 0)) ss on (local_tbl.c3 = ss.c3) order by local_tbl.c1 for update of local_tbl;
+alter server loopback options (drop fdw_startup_cost);

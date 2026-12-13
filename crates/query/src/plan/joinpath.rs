@@ -10014,25 +10014,27 @@ impl Builder<'_> {
             outer: fr.epq.as_ref().map(|s| {
                 let mut p = self.build(&s.0);
                 // (postgresGetForeignPlan: the scan's local quals leave
-                // the local join's quals, an inner join's join quals)
-                if let Plan::NestLoop {
-                    jointype,
-                    joinqual: jq,
-                    qual: q,
-                    ..
-                }
-                | Plan::HashJoin {
-                    jointype,
-                    joinqual: jq,
-                    qual: q,
-                    ..
-                }
-                | Plan::MergeJoin {
-                    jointype,
-                    joinqual: jq,
-                    qual: q,
-                    ..
-                } = &mut p
+                // the local join's quals, an inner join's join quals; not
+                // under a sorted path's Sort, the plan's top there)
+                if fr.epq_sort.is_none()
+                    && let Plan::NestLoop {
+                        jointype,
+                        joinqual: jq,
+                        qual: q,
+                        ..
+                    }
+                    | Plan::HashJoin {
+                        jointype,
+                        joinqual: jq,
+                        qual: q,
+                        ..
+                    }
+                    | Plan::MergeJoin {
+                        jointype,
+                        joinqual: jq,
+                        qual: q,
+                        ..
+                    } = &mut p
                 {
                     q.retain(|e| !qual.contains(e));
                     if *jointype == JoinType::Inner {
