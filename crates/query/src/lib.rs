@@ -162,6 +162,7 @@ mod statsext_import;
 mod statsimport;
 mod subscriptioncmds;
 pub use subscriptioncmds::subscription_conninfo;
+pub use vacuum::checkpoint_complete;
 mod tablecmds;
 pub(crate) mod trigger;
 pub mod tsearchcmds;

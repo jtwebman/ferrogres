@@ -414,6 +414,27 @@ impl Cluster {
         })
     }
 
+    /// A slot's `wal_status` and `safe_wal_size` (slotfuncs.c, with
+    /// `GetWALAvailability`) from its `restart_lsn`; `None` before WAL is
+    /// open (a standby).
+    pub fn slot_wal_status(
+        &self,
+        restart: xlog::Lsn,
+    ) -> Option<(xlog::WalAvailability, Option<i64>)> {
+        if !self.buffers.wal_open() {
+            return None;
+        }
+        let slot_min = self.slots.min_restart_lsn();
+        (self.buffers)
+            .with_wal(false, |w, _| {
+                Ok((
+                    w.wal_availability(restart, slot_min),
+                    w.safe_wal_size(restart),
+                ))
+            })
+            .ok()
+    }
+
     /// What the WAL wakes after each flush (the walsenders' latches).
     pub fn wal_wakeup(&self) -> &crate::slot::WalSndWakeup {
         &self.buffers.wakeup
@@ -1064,6 +1085,14 @@ impl Cluster {
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
         self.checkpoint_twophase(Some(redo))?;
+        // KeepLogSeg + InvalidateObsoleteReplicationSlots, before the WAL
+        // goes: done here, with no lock held, since a slot's process is
+        // waited for. ponytail: as of the WAL's end now, not of the
+        // checkpoint record (stock's recptr), a few records earlier.
+        let slot_min = self.slots.min_restart_lsn();
+        let (oldest, idle) = (self.buffers)
+            .with_wal(false, |w, _| Ok(w.slot_limits(redo, w.end_lsn(), slot_min)))?;
+        (self.slots).invalidate_obsolete(&self.smgr, oldest, idle, false);
         let multi = self.multixact.counters();
         let st = self.transam.lock();
         let (r, xids) = running_xacts(&st);

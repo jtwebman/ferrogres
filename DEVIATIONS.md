@@ -480,3 +480,14 @@ API (a `.so` loaded into the backend), which a Rust server cannot load; the list
   test_rls_hooks, dummy_index_am, dummy_seclabel, plsample, spgist_name_ops: C hooks, index AM,
   opclass, PL handler and parser callbacks (extension-API C code).
 - test_cplusplusext: checks that C++ extensions compile.
+
+## Sessions are threads: TAP tests can't SIGSTOP one walsender (P9-50)
+
+TAP recovery/019_replslot_limit freezes a walsender (and walreceiver) with
+`kill 'STOP'` so its slot falls behind while still active; here a session is
+a thread of the one server process (its pid in pg_stat_activity is not an OS
+pid), so the signal reaches nothing. The patched copy
+`tests/overrides/recovery/t/019_replslot_limit.pl` holds the walsender in
+the injection point `walsender-loop` (attached `wait`, then woken) instead;
+everything else in the test is stock's. The point exists only in builds
+with the `injection-points` feature (`test-libs`).

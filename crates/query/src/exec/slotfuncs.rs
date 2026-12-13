@@ -105,21 +105,32 @@ fn get_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
             let physical = s.database() == 0;
             let restart = s.restart_lsn();
             let xid = |x: u32| (x != 0).then(|| Datum::from_i32(x as i32));
-            // ponytail: no max_slot_wal_keep_size, so WAL a slot needs is
-            // always kept: "reserved" (GetWALAvailability), safe_wal_size NULL.
-            let wal_status = match (s.invalidated(), restart) {
-                (0, 0) => None,
-                (0, _) => text("reserved"),
-                _ => text("lost"),
+            use storage::xlog::WalAvailability as A;
+            let (mut avail, safe) = match s.invalidated() {
+                0 => (cluster.slot_wal_status(restart)).unwrap_or((
+                    if restart == 0 {
+                        A::InvalidLsn
+                    } else {
+                        A::Reserved
+                    },
+                    None,
+                )),
+                _ => (A::Removed, None),
             };
-            const CAUSES: [&str; 5] = [
-                "none",
-                "wal_removed",
-                "rows_removed",
-                "wal_level_insufficient",
-                "idle_timeout",
-            ];
-            let cause = s.invalidated() as usize;
+            // a live process may have moved on past the removed segment
+            if avail == A::Removed && restart != 0 && s.active_pid.is_some() {
+                avail = A::Unreserved;
+            }
+            let wal_status = match avail {
+                A::InvalidLsn => None,
+                A::Reserved => text("reserved"),
+                A::Extended => text("extended"),
+                A::Unreserved => text("unreserved"),
+                A::Removed => text("lost"),
+            };
+            let safe = safe.filter(|_| avail != A::Removed).map(Datum::from_i64);
+            let cause = s.invalidated();
+            use storage::slot::{RS_INVAL_HORIZON, RS_INVAL_WAL_LEVEL};
             Ok(vec![
                 name(&s.name()),
                 if physical { None } else { name(&s.plugin()) },
@@ -133,7 +144,7 @@ fn get_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
                 lsn(restart),
                 lsn(s.confirmed_flush()),
                 wal_status,
-                None,
+                safe,
                 Some(Datum::from_bool(s.two_phase())),
                 if s.two_phase() {
                     lsn(s.two_phase_at())
@@ -141,9 +152,11 @@ fn get_slots(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
                     None
                 },
                 ts(s.inactive_since),
-                (!physical).then(|| Datum::from_bool(matches!(cause, 2 | 3))),
+                (!physical).then(|| {
+                    Datum::from_bool(matches!(cause, RS_INVAL_HORIZON | RS_INVAL_WAL_LEVEL))
+                }),
                 (cause != 0)
-                    .then(|| text(CAUSES.get(cause).copied().unwrap_or("none")))
+                    .then(|| text(storage::slot::invalidation_cause_name(cause)))
                     .flatten(),
                 Some(Datum::from_bool(s.failover())),
                 Some(Datum::from_bool(s.synced())),

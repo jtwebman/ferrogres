@@ -883,7 +883,7 @@ struct Acquired<'a> {
 
 impl<'a> Acquired<'a> {
     fn new(c: &'a storage::Cluster, name: &str, pid: i32) -> Result<Self> {
-        let slot = c.slots.acquire(name, pid)?;
+        let slot = c.slots.acquire_valid(name, pid)?;
         Ok(Acquired {
             c,
             name: name.to_string(),

@@ -32,6 +32,8 @@ if [ -n "$stock" ]; then inst=$tmpi; name=stock; else
   name=ferro-$(basename "$root"); inst="$build/tap-install-$(basename "$root")"
   cargo build -q --release -p server --features test-libs -p initdb --manifest-path "$root/Cargo.toml" || exit 1
   rm -rf "$inst" && mkdir -p "$inst" && cp -R "$tmpi/." "$inst/"
+  # extensions stock doesn't build (injection_points: overridden tests use it)
+  cp -n "$root"/crates/contrib/share/extension/* "$inst/share/postgresql/extension/"
   rm "$inst/bin/postgres"
   # our initdb (finds the `postgres` wrapper below next to itself, the share dir in ../share/postgresql)
   cp "$root/target/release/initdb" "$inst/bin/initdb"
@@ -81,7 +83,9 @@ def run(t):
                 for e in os.listdir(f"{ov}/{sub}"):
                     subprocess.run(["rm", "-rf", f"{d}/srcdir/{sub}/{e}"], check=True)
                     subprocess.run(["cp", "-R", f"{ov}/{sub}/{e}", f"{d}/srcdir/{sub}/{e}"], check=True)
-        srcdir = d + "/srcdir"
+        # the test script and -I paths name the copy (an overridden t/*.pl runs)
+        orig, srcdir = srcdir, d + "/srcdir"
+        c = [srcdir + x[len(orig):] if x == orig or x.startswith(orig + "/") else x for x in c]
     p = subprocess.Popen(c[c.index("--") + 1:], cwd=srcdir, env=env, stdout=open(d + "/tap", "w"),
                          stderr=open(d + "/stderr", "w"), start_new_session=True)
     try: rc = p.wait(tmo)

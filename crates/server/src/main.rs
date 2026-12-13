@@ -722,6 +722,7 @@ fn start(
             log(&e);
         }
     }
+    slot_hooks(&shared);
     // shmem_startup_hook of the preloaded libraries
     server_hooks(&shared, true, &log);
     {
@@ -872,7 +873,9 @@ fn start(
     loop {
         match signals.wait() {
             Ok(SIGUSR2) => {
-                if !crash_restart(&shared, &data_dir, &lock) {
+                let restarted = crash_restart(&shared, &data_dir, &lock);
+                slot_hooks(&shared);
+                if !restarted {
                     for f in &socket_files {
                         let _ = std::fs::remove_file(f);
                     }
@@ -1097,6 +1100,8 @@ fn wal_settings(guc: &Guc) -> storage::xlog::WalSettings {
         max_wal_size_mb: guc.int("max_wal_size") as u64,
         min_wal_size_mb: guc.int("min_wal_size") as u64,
         wal_keep_size_mb: guc.int("wal_keep_size") as u64,
+        max_slot_wal_keep_size_mb: guc.int("max_slot_wal_keep_size") as i64,
+        idle_slot_timeout_secs: guc.int("idle_replication_slot_timeout") as u32,
         completion_target: guc.real("checkpoint_completion_target"),
         recycle: guc.bool("wal_recycle"),
         archive_mode: pgarch::mode(guc),
@@ -1392,6 +1397,29 @@ fn end_sessions(shared: &Shared, walsenders: bool) -> bool {
         }
     }
     true
+}
+
+/// What slot invalidation at a checkpoint needs from us
+/// ([`storage::slot::SlotHooks`]): the log, SIGTERM to the session
+/// holding a slot, and `-b`.
+fn slot_hooks(shared: &Arc<Shared>) {
+    let logger = shared.logger.clone();
+    let weak = Arc::downgrade(shared);
+    shared.cluster().slots.set_hooks(storage::slot::SlotHooks {
+        log: Box::new(move |e| elog::Log::new(logger.clone(), "checkpointer").log(&e)),
+        terminate: Box::new(move |pid| {
+            let Some(sh) = weak.upgrade() else { return };
+            if let Some(h) = sh.sessions.lock().unwrap().get(&pid) {
+                terminate(h);
+                return;
+            }
+            // a physical walsender (not a session)
+            let cluster = sh.cluster();
+            cluster.walsnds.update(pid, |w| w.terminate = true);
+            cluster.wal_wakeup().wake();
+        }),
+        binary_upgrade: shared.binary_upgrade,
+    });
 }
 
 /// SIGTERM to a session: it ends with a FATAL.
@@ -1774,8 +1802,6 @@ fn walwriter(shared: &Shared) {
 }
 
 /// xlog.c `LogCheckpointEnd`.
-// ponytail: only the buffer count and the total time are known; the SLRU,
-// WAL file, sync and distance figures read as 0.
 fn log_checkpoint_end(
     shared: &Shared,
     log: &dyn Fn(&PgError),
@@ -1783,39 +1809,13 @@ fn log_checkpoint_end(
     bufs: u64,
     t0: Instant,
 ) {
-    let g = shared.guc();
-    let total = t0.elapsed().as_millis() as i64;
-    let nbuf = i64::from(g.int("shared_buffers")).max(1);
-    let (lsn, redo) = storage::control::ControlFile::read(&shared.cluster().smgr)
-        .map_or((0, 0), |c| (c.checkpoint, c.redo));
-    log(&report!(
-        Log,
-        sqlstate::SUCCESSFUL_COMPLETION,
-        "checkpoint complete:%s: wrote %d buffers (%.1f%%), wrote %d SLRU buffers; %d WAL file(s) added, %d removed, %d recycled; write=%ld.%03d s, sync=%ld.%03d s, total=%ld.%03d s; sync files=%d, longest=%ld.%03d s, average=%ld.%03d s; distance=%d kB, estimate=%d kB; lsn=%X/%08X, redo lsn=%X/%08X",
+    let nbuf = shared.guc().int("shared_buffers");
+    log(&query::checkpoint_complete(
+        &shared.cluster(),
+        nbuf,
         flags,
         bufs,
-        bufs as f64 * 100.0 / nbuf as f64,
-        0,
-        0,
-        0,
-        0,
-        total / 1000,
-        total % 1000,
-        0,
-        0,
-        total / 1000,
-        total % 1000,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        lsn >> 32,
-        lsn & 0xffff_ffff,
-        redo >> 32,
-        redo & 0xffff_ffff
+        t0,
     ));
 }
 
